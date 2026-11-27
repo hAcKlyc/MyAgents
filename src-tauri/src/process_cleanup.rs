@@ -19,7 +19,7 @@
 //! PowerShell chain. On restarts with live children, ~50–200 ms total.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
@@ -67,6 +67,14 @@ pub struct ProcessMatch {
     pub reason: String,
     pub exe: Option<String>,
     pub cmd: String,
+}
+
+impl ProcessMatch {
+    pub(crate) fn references_root(&self, root: &Path) -> bool {
+        let root = normalize_path_boundary(&root.to_string_lossy());
+        let exe = self.exe.as_deref().map(normalize_path_boundary);
+        process_match_reason(&normalize(&self.cmd), exe.as_deref(), &[], &[root]).is_some()
+    }
 }
 
 impl CleanupReport {

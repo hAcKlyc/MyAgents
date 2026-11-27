@@ -302,6 +302,8 @@ Session lifecycle owner 串行预热与真实发送，持有当前目标的进�
 
 Managed Codex 由 MyAgents 拥有 app-server launch config，所以可以把 Product capability 投影进去；system-cli Codex 继续由用户配置拥有，不接管。
 
+Rust 安装器在 `~/.myagents/runtimes/codex/` 发布通过验证的版本，并以 `installed.json` 决定后续启动使用的包。新包发布成功后和应用启动时，安装器在同一个安装锁下回收历史版本，保留当前版本和语义版本号最高的两个历史包。仍被进程引用的版本会延后回收，切换前的版本也会保留到下一轮清理，以容纳已解析路径但尚未启动的进程。登录与会话数据位于独立的 `CODEX_HOME`。
+
 `external-session/extensions.ts` 从当前权威配置编译 immutable snapshot，并用 desired/effective revision 管理 process generation：无进程等待下次启动，active turn 延后到 idle，idle 时安全 replacement。旧 generation 的结果不能回写新 revision。
 
 | Product capability | 投影 |

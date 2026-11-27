@@ -1009,6 +1009,7 @@ pub fn run() {
             // into Browser resources. Future app-locked revisions maintain
             // themselves in the background; a never-installed app stays idle.
             browser_resource::start_automatic_maintenance();
+            managed_codex::start_runtime_version_retention();
             #[cfg(target_os = "macos")]
             if let Err(error) =
                 notification::install_macos_notification_delegate(app.handle())

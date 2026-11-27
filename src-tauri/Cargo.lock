@@ -4516,6 +4516,7 @@ dependencies = [
  "rustls-platform-verifier",
  "same-file",
  "screencapturekit",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
