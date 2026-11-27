@@ -5,7 +5,7 @@ import { getSessionEngine } from '../session-engine';
 import type { ProviderEnv } from '../provider-types';
 import type { SessionEngineSnapshotMaterializePatch } from '../session-engine/types';
 import type { InteractionScenario } from '../system-prompt';
-import { isPermissionModeForRuntimeIdentity } from '../../shared/providerExecution';
+import { isRuntimePermissionMode } from '../../shared/types/runtime';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -182,11 +182,7 @@ export async function handleSessionConfigRoute(
       }
       const engine = getSessionEngine();
       const identity = engine.getRuntimeIdentity();
-      const valid = isPermissionModeForRuntimeIdentity(
-        payload.permissionMode,
-        identity.runtime,
-        identity.runtimeSource,
-      );
+      const valid = isRuntimePermissionMode(payload.permissionMode, identity.runtime);
       if (!valid) {
         return jsonResponse({ success: false, error: `Invalid permissionMode '${payload.permissionMode}' for ${identity.runtimeSource ?? identity.runtime}` }, 400);
       }
@@ -329,11 +325,7 @@ export async function handleSessionConfigRoute(
       }
       if (typeof requestedPermissionMode === 'string' && requestedPermissionMode.trim()) {
         const identity = getSessionEngine().getRuntimeIdentity();
-        const valid = isPermissionModeForRuntimeIdentity(
-          requestedPermissionMode,
-          identity.runtime,
-          identity.runtimeSource,
-        );
+        const valid = isRuntimePermissionMode(requestedPermissionMode, identity.runtime);
         if (!valid) {
           return jsonResponse({ success: false, error: `Invalid permissionMode '${requestedPermissionMode}' for ${identity.runtimeSource ?? identity.runtime}` }, 400);
         }

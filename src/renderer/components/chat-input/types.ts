@@ -74,8 +74,8 @@ export interface SimpleChatInputProps {
   onModelChange?: (modelId: string) => void;
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;
-  permissionMode?: PermissionMode;
-  onPermissionModeChange?: (mode: PermissionMode) => void;
+  permissionMode?: string;
+  onPermissionModeChange?: (mode: string) => void;
   apiKeys?: Record<string, string>;
   providerVerifyStatus?: Record<string, ProviderVerifyStatus>;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -144,7 +144,6 @@ export interface SimpleChatInputProps {
   toolbarPrefix?: React.ReactNode;
   contextIndicator?: React.ReactNode;
   runtime?: RuntimeType;
-  managedCodexPermissions?: boolean;
   /** True only for user-managed CLI controls; Integrated DSH keeps Product provider/tool controls. */
   usesExternalRuntimeControls?: boolean;
   runtimeModels?: RuntimeModelInfo[];

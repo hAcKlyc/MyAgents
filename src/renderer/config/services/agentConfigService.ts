@@ -1,3 +1,4 @@
+import { getDefaultRuntimePermissionMode } from '../../../shared/types/runtime';
 import { resolveAgentConfigMutation, type AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
@@ -1120,7 +1121,7 @@ export function projectMemoryEvolutionTaskRuntimeForAgent(
         ...agent.runtimeConfig,
         source: 'managed-provider',
         model: managedCodexAgentModel(agent),
-        permissionMode: managedCodexAgentPermission(agent) ?? 'auto-edit',
+        permissionMode: managedCodexAgentPermission(agent) ?? getDefaultRuntimePermissionMode('codex'),
       },
     };
   }

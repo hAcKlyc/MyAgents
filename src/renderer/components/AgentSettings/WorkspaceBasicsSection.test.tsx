@@ -8,6 +8,7 @@ import WorkspaceBasicsSection from './WorkspaceBasicsSection';
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
+  patchAgent: vi.fn(),
   refresh: vi.fn(),
   providers: [{
     id: 'test-provider', name: 'Test Provider', vendor: 'Test', cloudProvider: 'Test',
@@ -29,7 +30,7 @@ vi.mock('@/config/configService', () => ({
   getEnabledMcpServerIds: async () => ['test-tool'],
 }));
 vi.mock('@/config/services/agentConfigService', () => ({
-  patchAgentConfig: vi.fn(), patchAgentProjectConfig: mocks.patch,
+  patchAgentConfig: mocks.patchAgent, patchAgentProjectConfig: mocks.patch,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => ({ builtin: { installed: true } }) }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
@@ -101,6 +102,30 @@ describe('Workspace basics menus', () => {
     await user.click(await screen.findByRole('button', { name: 'Test Model' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('test-agent',
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
+  });
+
+  it.each(['managed-provider', 'system-cli'] as const)('uses native Codex permissions for %s', async source => {
+    const user = userEvent.setup();
+    const codexAgent: AgentConfig = {
+      ...agent,
+      runtime: 'codex',
+      runtimePreference: source === 'managed-provider'
+        ? { family: 'managed-provider', id: 'managed-codex' }
+        : { family: 'external', id: 'codex' },
+      runtimeConfig: { source, permissionMode: 'suggest' },
+    };
+    render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    if (source === 'system-cli') {
+      expect(screen.queryByRole('button', { name: '未启用工具' })).not.toBeInTheDocument();
+    }
+    await user.click(screen.getByRole('button', { name: 'Suggest' }));
+    expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^帮我批准/ }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(codexAgent.id, {
+      runtimeConfigPatch: { permissionMode: 'full-auto' },
+    }));
   });
 
   it('switches between rows and keeps tools open for multiple selections until an outside click', async () => {

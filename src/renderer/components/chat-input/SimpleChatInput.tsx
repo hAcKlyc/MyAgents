@@ -1,4 +1,3 @@
-import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
 import type { PermissionModeMenuItem } from '../PermissionModeMenu';
 import { agentMentionToken, activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
 import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
@@ -29,7 +28,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
-import { type PermissionMode, PERMISSION_MODES, type Provider, type ProviderVerifyStatus, getModelDisplayName } from '@/config/types';
+import { PERMISSION_MODES, type Provider, type ProviderVerifyStatus, getModelDisplayName } from '@/config/types';
 import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
 import { useConfigData } from '@/config/useConfigData';
 import { resolveEnterKeyAction, sendKeyHint } from '@/utils/chatSendKey';
@@ -204,7 +203,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   contextIndicator,
   active = true,
   runtime = 'builtin',
-  managedCodexPermissions = runtime === 'builtin' && isRuntimeBackedProvider(provider),
   usesExternalRuntimeControls = runtime !== 'builtin' && runtime !== 'dsh',
   runtimeModels,
   runtimeModelsLoading = false,
@@ -237,19 +235,16 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Compute display modes and model name based on runtime
   const permissionTextGroup = runtime === 'antigravity' ? 'antigravityPermissionModes' : 'permissionModes';
   const displayPermissionModes = useMemo<(PermissionModeMenuItem & { hidden?: boolean })[]>(() => {
-    if (managedCodexPermissions) {
-      return managedCodexPermissionMenu(t, runtime === 'builtin' ? 'product' : 'runtime');
-    }
     return (runtimePermissionModes ?? PERMISSION_MODES).map(mode => ({
       ...mode,
       label: t(`input.${permissionTextGroup}.${mode.value}.label`, { defaultValue: mode.label }),
       description: t(`input.${permissionTextGroup}.${mode.value}.description`, { defaultValue: mode.description }),
     }));
-  }, [managedCodexPermissions, runtime, runtimePermissionModes, permissionTextGroup, t]);
+  }, [runtimePermissionModes, permissionTextGroup, t]);
   const currentModeDisplay = displayPermissionModes.find(m => m.value === permissionMode)
     // Historical Codex read-only sessions remain read-only, but are no longer
     // offered as a new native preset. Never display a writable fallback for them.
-    ?? (runtime === 'codex' && String(permissionMode) === 'suggest' ? {
+    ?? (permissionMode === 'suggest' ? {
       value: permissionMode,
       label: t('input.permissionModes.suggest.label'),
       icon: '🔍',
@@ -996,7 +991,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } else if (value === 'fullAgency' || value === 'bypassPermissions' || value === 'no-restrictions' || value === 'full-autonomous') {
       toastRef.current.warning(t(runtime === 'dsh' ? 'input.dshAutonomyWarning' : 'input.autonomyWarning'), 5000);
     }
-    onPermissionModeChange?.(value as PermissionMode);
+    onPermissionModeChange?.(value);
   }, [permissionMode, onPermissionModeChange, runtime, showConfigLockedReason, t]);
 
   const cyclePermissionMode = useCallback(() => {

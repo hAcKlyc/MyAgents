@@ -222,7 +222,6 @@ import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeBackedProvider,
   managedCodexAgentModel, managedCodexAgentPermission,
-  managedCodexRuntimePermissionToProviderPermission,
   projectManagedCodexPermissionToRuntime,
   runtimeBackedProviderPermissionMode,
   toProviderExecutionIntent,
@@ -1853,15 +1852,13 @@ export default function Chat({
   const [runtimeModel, setRuntimeModel] = useState<string | undefined>(
     (currentAgent?.runtimeConfig as { model?: string } | undefined)?.model,
   );
-  const [runtimePermissionMode, setRuntimePermissionMode] = useState<string>(
-    coerceExternalRuntimePermissionForUi(
-      (currentAgent?.runtimeConfig as { permissionMode?: string } | undefined)
-        ?.permissionMode,
-      currentRuntime,
-    ) ||
-      getDefaultRuntimePermissionMode(currentRuntime) ||
-      'default',
-  );
+  const configuredRuntimePermission = (managedProviderRuntimeActive
+    ? managedCodexAgentPermission(currentAgent)
+    : coerceExternalRuntimePermissionForUi(
+        currentRuntime === 'dsh' ? currentAgent?.permissionMode : currentAgent?.runtimeConfig?.permissionMode,
+        currentRuntime,
+      )) ?? getDefaultRuntimePermissionMode(currentRuntime);
+  const [runtimePermissionMode, setRuntimePermissionMode] = useState(configuredRuntimePermission);
 
   // Sync runtimePermissionMode + runtimeModel when currentRuntime transitions.
   //
@@ -1882,17 +1879,7 @@ export default function Chat({
     const cfg = currentAgent?.runtimeConfig as
       | { permissionMode?: string; model?: string }
       | undefined;
-    const saved =
-      currentRuntime === 'dsh'
-        ? currentAgent?.permissionMode
-        : managedProviderRuntimeActive
-          ? managedCodexAgentPermission(currentAgent)
-          : cfg?.permissionMode;
-    const effective = managedProviderRuntimeActive
-      ? (projectManagedCodexPermissionToRuntime(saved) ?? 'auto-edit')
-      : (coerceExternalRuntimePermissionForUi(saved, currentRuntime) ??
-        (getDefaultRuntimePermissionMode(currentRuntime) || 'default'));
-    setRuntimePermissionMode(effective);
+    setRuntimePermissionMode(configuredRuntimePermission);
     setRuntimeModel(
       currentRuntime === 'dsh'
         ? undefined
@@ -2076,7 +2063,7 @@ export default function Chat({
     runtimeDetections.dsh.readiness !== 'ready' &&
     runtimeDetections.dsh.readiness !== 'unverified-dev-runtime';
   const effectiveRuntimePermissionMode = managedProviderRuntimeActive
-    ? projectManagedCodexPermissionToRuntime(runtimePermissionMode) ?? 'auto-edit'
+    ? projectManagedCodexPermissionToRuntime(runtimePermissionMode) ?? getDefaultRuntimePermissionMode('codex')
     : isExternalRuntime
     ? (coerceExternalRuntimePermissionForUi(
         runtimePermissionMode,
@@ -2358,14 +2345,6 @@ export default function Chat({
                 getDefaultRuntimePermissionMode(currentRuntime) ??
                 'default',
             );
-            const providerPermission = launchMessage.managedCodex || launchMessage.providerExecutionIdentity
-              ? managedCodexRuntimePermissionToProviderPermission(
-                  launchMessage.permissionMode,
-                )
-              : undefined;
-            if (providerPermission) {
-              setPermissionMode(providerPermission);
-            }
           } else {
             setPermissionMode(effectivePermission);
             // #244: the launcher choice is now the authoritative builtin mode —
@@ -3664,16 +3643,10 @@ export default function Chat({
         : (sessionMeta.permissionMode ?? fallbackMode)
       : sessionMeta.permissionMode;
     const runtimePermissionValue = snapshotIsManagedProvider
-      ? (projectManagedCodexPermissionToRuntime(rawMode) ?? 'auto-edit')
+      ? (projectManagedCodexPermissionToRuntime(rawMode) ?? getDefaultRuntimePermissionMode('codex'))
       : snapshotIsExternal
         ? coerceExternalRuntimePermissionForUi(rawMode, snapshotRuntime)
         : rawMode;
-    const providerPermissionValue = snapshotIsManagedProvider
-      ? managedCodexRuntimePermissionToProviderPermission(
-          runtimePermissionValue ??
-            getDefaultRuntimePermissionMode(snapshotRuntime),
-        )
-      : rawMode;
     const providerId = snapshotOwnsConfig
       ? snapshotIsManagedProvider
         ? managedProviderSnapshotProviderId(sessionMeta)
@@ -3743,11 +3716,11 @@ export default function Chat({
       );
     }
     if (
-      snapshotUsesProviderPicker &&
-      (snapshotOwnsConfig || providerPermissionValue)
+      snapshotUsesProviderPicker && !snapshotIsManagedProvider &&
+      (snapshotOwnsConfig || rawMode)
     ) {
       setPermissionMode(
-        (providerPermissionValue as PermissionMode | undefined) ?? 'auto',
+        (rawMode as PermissionMode | undefined) ?? 'auto',
       );
     }
     if (snapshotUsesProviderPicker && providerId) {
@@ -4036,16 +4009,11 @@ export default function Chat({
             }
           }
           if (adoptedPermission) {
-            const providerPermission = sidecarIsManagedProvider
-              ? managedCodexRuntimePermissionToProviderPermission(
-                  adoptedPermission,
-                )
-              : adoptedPermission;
             if (!sidecarUsesProviderPicker || sidecarIsManagedProvider) {
               setRuntimePermissionMode(adoptedPermission);
             }
-            if (sidecarUsesProviderPicker && providerPermission) {
-              setPermissionMode(providerPermission as PermissionMode);
+            if (sidecarUsesProviderPicker && !sidecarIsManagedProvider) {
+              setPermissionMode(adoptedPermission as PermissionMode);
             }
           }
           const adoptedProviderId = sidecarIsManagedProvider
@@ -4319,8 +4287,8 @@ export default function Chat({
               : {
                   builtinSelection: { providerId, model: targetModel },
                   builtinProviderEnvPolicy: 'preserve-provider-env' as const,
+                  permissionMode: effectivePermissionMode,
                 }),
-            permissionMode: effectivePermissionMode,
           });
           if (!persisted) return;
           setSelectedModel(targetModel);
@@ -4377,8 +4345,8 @@ export default function Chat({
           : {
               builtinSelection: { providerId, model },
               builtinProviderEnvPolicy: 'clear-stale-provider-env' as const,
+              permissionMode: effectivePermissionMode,
             }),
-        permissionMode: effectivePermissionMode,
       });
       if (!persisted) return;
 
@@ -4482,8 +4450,8 @@ export default function Chat({
           : {
               builtinSelection: { providerId: currentProviderId, model },
               builtinProviderEnvPolicy: 'preserve-provider-env' as const,
+              permissionMode: effectivePermissionMode,
             }),
-        permissionMode: effectivePermissionMode,
       });
       if (!persisted) return;
       setSelectedModel(model);
@@ -4651,7 +4619,8 @@ export default function Chat({
 
   // Handle permission mode change — same dual-write policy as handleModelChange.
   const handlePermissionModeChange = useCallback(
-    async (mode: PermissionMode) => {
+    async (mode: string) => {
+      if (guardCronConfigMutation()) return;
       // Lock in the user's explicit choice: mark the project as synced so
       // `effectivePermissionMode` (#244) trusts `permissionMode` from here on
       // instead of re-deriving from config — even if the one-time project-sync
@@ -4662,39 +4631,11 @@ export default function Chat({
       if (isExternalRuntime) {
         setRuntimePermissionMode(mode);
       } else {
-        setPermissionMode(mode);
+        setPermissionMode(mode as PermissionMode);
       }
     },
-    [isExternalRuntime, persistTabConfigChange],
+    [guardCronConfigMutation, isExternalRuntime, persistTabConfigChange],
   );
-
-  const handleInputPermissionModeChange = useCallback(
-    async (mode: PermissionMode) => {
-      if (guardCronConfigMutation()) return;
-      if (!managedProviderRuntimeActive) {
-        await handlePermissionModeChange(mode);
-        return;
-      }
-
-      const runtimeMode = projectManagedCodexPermissionToRuntime(mode);
-      if (!runtimeMode) return;
-      const persisted = await persistTabConfigChange({ permissionMode: runtimeMode });
-      if (!persisted) return;
-      projectSyncedRef.current = true;
-      setPermissionMode(mode);
-      setRuntimePermissionMode(runtimeMode);
-    },
-    [
-      managedProviderRuntimeActive,
-      handlePermissionModeChange,
-      persistTabConfigChange,
-      guardCronConfigMutation,
-    ],
-  );
-
-  const inputChromePermissionMode = managedProviderRuntimeActive
-    ? permissionMode
-    : effectivePermissionMode;
 
   const {
     target: questionTarget,
@@ -5150,9 +5091,7 @@ export default function Chat({
           currentProject,
           {
             providerExecutionIdentity: targetIntent,
-            // LaunchSessionBirthHint carries product-facing values. App is the
-            // sole birth owner and converts them to runtime vocabulary once.
-            permissionMode: inputChromePermissionMode,
+            permissionMode: effectivePermissionMode,
             reasoningEffort: targetEffort,
             mcpEnabledServers: workspaceMcpEnabled,
             enabledPluginIds: workspaceEnabledPlugins,
@@ -5172,7 +5111,7 @@ export default function Chat({
         const birth = buildProviderSwitchSessionBirth({
           providerId: pending.providerId,
           model: targetModel,
-          permissionMode: inputChromePermissionMode,
+          permissionMode: effectivePermissionMode,
           reasoningEffort,
           mcpEnabledServers: workspaceMcpEnabled,
           enabledPluginIds: workspaceEnabledPlugins,
@@ -5219,7 +5158,7 @@ export default function Chat({
                     model: targetModel,
                   },
                 }),
-            permissionMode: inputChromePermissionMode,
+            permissionMode: effectivePermissionMode,
           },
           snapshotWriteMode: 'disabled',
           patchProject,
@@ -5269,7 +5208,7 @@ export default function Chat({
     onLaunchRuntimeBackedProviderSession,
     providerUiProviders,
     transferBindingToForkedSession,
-    inputChromePermissionMode,
+    effectivePermissionMode,
     reasoningEffort,
     workspaceMcpEnabled,
     workspaceEnabledPlugins,
@@ -6815,8 +6754,8 @@ export default function Chat({
               reasoningEffort={reasoningEffort}
               onReasoningEffortChange={handleReasoningEffortChange}
               contextIndicator={contextIndicatorSlot}
-              permissionMode={inputChromePermissionMode}
-              onPermissionModeChange={handleInputPermissionModeChange}
+              permissionMode={effectivePermissionMode}
+              onPermissionModeChange={handlePermissionModeChange}
               apiKeys={apiKeys}
               providerVerifyStatus={providerVerifyStatus}
               inputRef={inputRef}
@@ -6877,7 +6816,6 @@ export default function Chat({
               onGoalDismiss={handleGoalDismiss}
               onSlashAction={handleSlashAction}
               runtime={inputChromeRuntime}
-              managedCodexPermissions={managedProviderRuntimeActive}
               usesExternalRuntimeControls={inputUsesExternalRuntimeControls}
                     managedReasoningModel={
                       managedProviderRuntimeActive
@@ -6895,11 +6833,7 @@ export default function Chat({
               runtimeModelsError={isConnected && runtimeModelsError && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
               onRuntimeModelsRetry={retryRuntimeModels}
               runtimeSupportsImageInput={currentRuntime === 'antigravity' ? systemInitInfo?.supportsImageInput : undefined}
-              runtimePermissionModes={
-                currentRuntime === 'dsh' || inputUsesExternalRuntimeControls
-                  ? runtimePermissionModes
-                  : undefined
-              }
+              runtimePermissionModes={runtimePermissionModes}
               queuedMessages={queuedMessages}
               onCancelQueued={handleCancelQueuedVoid}
               onForceExecuteQueued={handleForceExecuteQueuedVoid}

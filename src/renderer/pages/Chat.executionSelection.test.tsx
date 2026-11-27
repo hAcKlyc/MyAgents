@@ -24,6 +24,7 @@ import type { RuntimeSource, RuntimeType } from "../../shared/types/runtime";
 const mocks = vi.hoisted(() => ({
   config: {} as UseConfigResult,
   realPicker: false,
+  renderPermission: vi.fn(),
   input: null as ComponentProps<typeof SimpleChatInput> | null,
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
@@ -114,6 +115,7 @@ vi.mock("@/components/SimpleChatInput", async (importOriginal) => {
   return {
     default: (props: ComponentProps<typeof SimpleChatInput>) => {
       mocks.input = props;
+      mocks.renderPermission(props.permissionMode);
       if (mocks.realPicker) return <ImagePreviewProvider><Composer {...props} /></ImagePreviewProvider>;
       return (
         <div>
@@ -354,6 +356,21 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send.mock.calls[0][3]).toBeUndefined();
   });
 
+  it.each([
+    ["plan", "suggest"],
+    ["auto", "auto-edit"],
+  ] as const)("honors historical Agent permission %s on the first render and first send", async (stored, native) => {
+    mocks.config.projects[0].agentId = "historical";
+    mocks.config.config.agents = [{
+      id: "historical", name: "Agent", enabled: true, channels: [],
+      runtime: "codex", runtimeConfig: { source: "managed-provider" }, permissionMode: stored,
+    }];
+    render(<Harness initialMessage={{ text: "first send", managedCodex: true }} sidecarConfigDisposition="push" />);
+    expect(mocks.renderPermission.mock.calls[0]?.[0]).toBe(native);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[2]).toBe(native);
+  });
+
   it("sends an unpinned managed launch and changes permissions before a native model is known", async () => {
     const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined };
     mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
@@ -361,9 +378,9 @@ describe("Chat execution selection (#685)", () => {
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[3]).toBeUndefined();
     expect(mocks.send.mock.calls[0]?.[2]).toBe("suggest");
-    await act(async () => { await mocks.input?.onPermissionModeChange?.("fullAgency"); });
+    await act(async () => { await mocks.input?.onPermissionModeChange?.("full-auto"); });
     expect(mocks.patchSession).toHaveBeenCalledWith(snapshot.id,
-      expect.objectContaining({ permissionMode: "no-restrictions" }), expect.anything());
+      expect.objectContaining({ permissionMode: "full-auto" }), expect.anything());
   });
 
   it.each(["mimo-v2.5", "gpt-6.1"])(
@@ -442,7 +459,7 @@ describe("Chat execution selection (#685)", () => {
       await pending;
     });
     expect(adopted).toHaveBeenCalledOnce();
-    expect(mocks.input?.permissionMode).toBe("plan");
+    expect(mocks.input?.permissionMode).toBe("suggest");
     expect(mocks.input?.workspaceMcpEnabled).toEqual(["adopted-mcp"]);
     expect(mocks.input?.workspaceOfficialToolEnabled).toEqual([
       "image-understanding",
@@ -456,13 +473,9 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send.mock.calls[0]?.[2]).toBe("suggest");
   });
 
-  it.each([
-    ["suggest", "plan"],
-    ["auto-edit", "auto"],
-    ["no-restrictions", "fullAgency"],
-  ])(
-    "projects Managed adoption and maps %s to the %s picker permission",
-    async (runtimePermission, pickerPermission) => {
+  it.each(["suggest", "auto-edit", "full-auto", "no-restrictions"])(
+    "keeps the native %s permission across Managed adoption, picker and send",
+    async runtimePermission => {
       const get = mocks.get.getMockImplementation()!;
       mocks.get.mockImplementation(async (path: string) => {
         const response = await get(path);
@@ -481,7 +494,7 @@ describe("Chat execution selection (#685)", () => {
       expect(screen.getByTestId("model")).toHaveTextContent(chosenModel);
       expect(screen.getByTestId("provider")).toHaveTextContent("codex-sub");
       expect(screen.getByTestId("permission")).toHaveTextContent(
-        pickerPermission,
+        runtimePermission,
       );
       fireEvent.click(screen.getByText("Send"));
       await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
@@ -1005,7 +1018,7 @@ describe("Chat execution selection (#685)", () => {
       />,
     );
     await act(async () => {
-      await mocks.input?.onPermissionModeChange?.("fullAgency");
+      await mocks.input?.onPermissionModeChange?.("no-restrictions");
     });
     await act(async () => {
       await mocks.input?.onReasoningEffortChange?.("high");
@@ -1016,7 +1029,7 @@ describe("Chat execution selection (#685)", () => {
       await pending;
     });
     expect(adopted).toHaveBeenCalledOnce();
-    expect(mocks.input?.permissionMode).toBe("fullAgency");
+    expect(mocks.input?.permissionMode).toBe("no-restrictions");
     expect(mocks.input?.reasoningEffort).toBe("high");
     expect(mocks.input?.workspaceMcpEnabled).toEqual(["adopted-mcp"]);
     expect(mocks.input?.workspaceOfficialToolEnabled).toEqual([

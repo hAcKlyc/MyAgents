@@ -147,18 +147,16 @@ Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不
 
 推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed adapter 在当前进程内解析每轮有效 effort：显式支持值原样传递，默认/已知不支持值解析为模型声明的默认并显式发送，避免 `turn/start` 省略字段而保留上轮覆盖。空目录时保留显式选择。新 thread 尚未覆盖过原生 effort 时，默认选择可以省略字段启动首轮。恢复的 thread 或已发送显式 effort 的 thread 必须获知模型默认值才能清除覆盖，未知时返回可操作的错误。用户主动切换模型时，UI 与模型选择一起持久化仍受支持的 effort 或 default；能力加载本身不写回 Agent/Session。系统 CLI 的菜单暂保留既有选项。
 
-权限 UI 与 native 参数按 runtime source 分流，保留历史持久化 ID：
+内置 MyAgents (Codex) 与系统 Codex CLI 共用相同的权限预设。下表按 app-server 收到的原生参数列出。
 
-| Source / UI | 内部值 | approvalPolicy | sandbox | approvalsReviewer |
+| 两种来源的菜单 | 持久化模式 | approvalPolicy | sandbox | approvalsReviewer |
 |---|---|---|---|---|
-| managed 规划 | suggest | untrusted | read-only | user |
-| managed 请求批准 | auto-edit | on-request | workspace-write | auto_review |
-| managed 完全自主 | no-restrictions | never | danger-full-access | user |
-| system 请求批准 | auto-edit | on-request | workspace-write | user |
-| system 帮我批准 | full-auto | on-request | workspace-write | auto_review |
-| system 完全访问权限 | no-restrictions | never | danger-full-access | user |
+| 请求批准 | auto-edit | on-request | workspace-write | user |
+| 帮我批准 | full-auto | on-request | workspace-write | auto_review |
+| 完全访问权限 | no-restrictions | never | danger-full-access | user（无原生审批请求） |
+| 历史只读会话 | suggest | untrusted | read-only | user |
 
-system 菜单只提供上述三项；历史 suggest 仍按只读恢复，并保留真实只读显示。auto_review 是原生审批 reviewer，不等于 never 或直接开放网络。start/resume 与每轮 turn/start 均显式传 reviewer，避免切回人工审批时沿用旧 reviewer；原生响应未启用请求的 auto_review 时明确报不支持，不能静默降级。
+新交互会话没有指定权限时使用 full-auto。历史 suggest 或旧产品 plan 继续以只读模式恢复，三个可选项均不会在打开菜单时改写历史值。升级前托管来源显式保存的 auto-edit 会切换为人工审核，用户可选择「帮我批准」使用原生自动审核。thread/start、thread/resume 与每轮 turn/start 显式传 reviewer；原生响应未启用请求的 auto_review 时会报告不支持。
 
 现有 Process 保存该 generation 的 workspace sandbox：从原生 config/read 读取 network/额外 writable roots/tmp exclusions，再以 thread/start/resume 返回的 workspaceWrite 有效策略校准；从 Full Access 切回时仍使用该配置。只读规划保持旧网络限制。不得用 thread/resume 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 networkAccess=false 覆盖原生配置。未获批 command/exec 代理探针受网络限制只表示需要审批，不能据此显示整个 Codex 不可用。MyAgents Host Tool 自有审批仍属于客户端 dispatcher，不因原生 auto_review 绕过。
 

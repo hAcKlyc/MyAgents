@@ -1476,7 +1476,7 @@ pub(crate) fn project_permission_for_provider(
     }
     let trimmed = permission_mode.trim();
     match trimmed {
-        "suggest" | "auto-edit" | "no-restrictions" => trimmed.to_string(),
+        "suggest" | "auto-edit" | "full-auto" | "no-restrictions" => trimmed.to_string(),
         "auto" => "auto-edit".to_string(),
         "plan" => "suggest".to_string(),
         "fullAgency" => "no-restrictions".to_string(),
@@ -2223,6 +2223,24 @@ mod tests {
 
         assert_eq!(config.runtime.as_deref(), Some("builtin"));
         assert_eq!(config.permission_mode, "fullAgency");
+    }
+
+    #[test]
+    fn managed_codex_permission_preserves_native_modes_and_projects_legacy_aliases() {
+        for (configured, native) in [
+            ("auto-edit", "auto-edit"),
+            ("full-auto", "full-auto"),
+            ("no-restrictions", "no-restrictions"),
+            ("suggest", "suggest"),
+            ("auto", "auto-edit"),
+            ("plan", "suggest"),
+            ("fullAgency", "no-restrictions"),
+        ] {
+            assert_eq!(
+                project_permission_for_provider(Some(CODEX_SUBSCRIPTION_PROVIDER_ID), configured.to_string()),
+                native
+            );
+        }
     }
 
     #[test]

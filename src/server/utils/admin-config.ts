@@ -2048,12 +2048,7 @@ export function resolveWorkspaceConfig(
         `[runtime-coerce] dropping stale workspace permissionMode='${rawPermissionMode}' on runtime='${resolvedRuntime}'; falling back to runtime default. sessionId=${sessionMeta?.id ?? '<none>'} agentDir=${agentDir}`,
       );
     }
-    permissionMode =
-      coercedPermissionMode ??
-      (usesManagedCodexExecution
-        ? 'auto-edit'
-        : getDefaultRuntimePermissionMode(resolvedRuntime)) ??
-      'default';
+    permissionMode = coercedPermissionMode ?? getDefaultRuntimePermissionMode(resolvedRuntime);
   }
 
   // Gate on the signals that indicate a real workspace match — NOT permissionMode,

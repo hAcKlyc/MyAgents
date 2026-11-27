@@ -70,6 +70,7 @@ import {
 import {
   agentUsesManagedCodexProvider,
   managedCodexAgentModel,
+  managedCodexAgentPermission,
   projectManagedCodexPermissionToRuntime,
   isRuntimeBackedProviderId,
 } from '../../shared/providerExecution';
@@ -226,7 +227,7 @@ export default function Launcher({
   }, [isActive]);
 
   const [launcherPermissionMode, setLauncherPermissionMode] =
-    useState<PermissionMode>(config.defaultPermissionMode);
+    useState<string>(config.defaultPermissionMode);
   const [launcherProviderId, setLauncherProviderId] = useState<
     string | undefined
   >();
@@ -294,7 +295,7 @@ export default function Launcher({
   const launcherRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, launcherProvider?.id);
   // The same runtime-scoped value drives the menu and the new Session handoff.
   // Cached/configured permissions from another runtime are not portable.
-  const effectiveLauncherPermissionMode = (usesManagedCodexProvider ? projectManagedCodexPermissionToRuntime(launcherPermissionMode) ?? 'auto-edit' :
+  const effectiveLauncherPermissionMode = (usesManagedCodexProvider ? projectManagedCodexPermissionToRuntime(launcherPermissionMode) ?? getDefaultRuntimePermissionMode('codex') :
     projectPermissionModeForRuntime(launcherPermissionMode, launcherRuntime)
       ?? getDefaultRuntimePermissionMode(launcherRuntime)
   ) as PermissionMode;
@@ -542,8 +543,8 @@ export default function Launcher({
     if (isExternalRuntime) {
       setLauncherSelectedModel(agentRuntimeModel ?? undefined);
       setLauncherPermissionMode(
-        (usesManagedCodexProvider ? projectManagedCodexPermissionToRuntime(agentRuntimePermMode) ?? 'auto-edit' : projectPermissionModeForRuntime(agentRuntimePermMode, workspaceRuntime)
-          ?? getDefaultRuntimePermissionMode(workspaceRuntime)) as PermissionMode,
+        (usesManagedCodexProvider ? managedCodexAgentPermission(selectedAgent) ?? getDefaultRuntimePermissionMode('codex') : projectPermissionModeForRuntime(agentRuntimePermMode, workspaceRuntime)
+          ?? getDefaultRuntimePermissionMode(workspaceRuntime)),
       );
       setLauncherReasoningEffort(agentRuntimeReasoningEffort ?? 'default');
     } else {
@@ -559,7 +560,7 @@ export default function Launcher({
           : (projectPermissionModeForRuntime(selectedAgent?.permissionMode, workspaceRuntime)
             ?? projectPermissionModeForRuntime(selectedWorkspace.permissionMode, workspaceRuntime)
             ?? projectPermissionModeForRuntime(config.defaultPermissionMode, workspaceRuntime)
-            ?? getDefaultRuntimePermissionMode(workspaceRuntime)) as PermissionMode,
+            ?? getDefaultRuntimePermissionMode(workspaceRuntime)),
       );
       setLauncherSelectedModel(
         selectedAgent?.model ?? projectDefaults?.model ?? undefined,
@@ -610,7 +611,7 @@ export default function Launcher({
   // Write-back handlers: persist Launcher setting changes to the selected project
 
   const handleLauncherPermissionModeChange = useCallback(
-    (mode: PermissionMode) => {
+    (mode: string) => {
       setLauncherPermissionMode(mode);
       if (selectedWorkspace) {
         void persistInputOptionChange({

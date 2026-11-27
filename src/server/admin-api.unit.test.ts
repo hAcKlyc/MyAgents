@@ -2306,7 +2306,7 @@ describe('admin-api task runtime model identity', () => {
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
   });
 
-  it('rejects system-only permission values for inherited managed Codex', async () => {
+  it('accepts native automatic review for inherited managed Codex', async () => {
     const workspacePath = '/tmp/myagents-managed-task-permission';
     writeJson(join(scratch, '.myagents', 'config.json'), {
       agents: [{
@@ -2324,14 +2324,15 @@ describe('admin-api task runtime model identity', () => {
     const { handleTaskCreateDirect } = await import('./admin-api');
 
     const result = await handleTaskCreateDirect({
-      name: 'invalid-managed-permission',
+      name: 'automatic-review-task',
       workspacePath,
       permissionMode: 'full-auto',
     });
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain("'full-auto' is not valid");
-    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+    expect(result.success).toBe(true);
+    expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+      '/api/task/create-direct', 'POST', expect.objectContaining({ permissionMode: 'full-auto' }),
+    );
   });
 
   it('rejects inherited managed Codex when its runtime is not installed', async () => {
@@ -2568,7 +2569,7 @@ describe('admin-api agent set configuration intent', () => {
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
   });
 
-  it('rejects managed Codex full-auto instead of escalating it to no-restrictions', async () => {
+  it('persists managed Codex automatic review without escalating to unrestricted access', async () => {
     const workspacePath = '/tmp/myagents-agent-set-full-auto';
     const config = {
       agents: [{
@@ -2598,10 +2599,8 @@ describe('admin-api agent set configuration intent', () => {
       value: 'full-auto',
     });
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('Valid: suggest, auto-edit, no-restrictions');
-    expect(readConfig()).toEqual(config);
-    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+    expect(result.success).toBe(true);
+    expect(readConfig()).toMatchObject({ agents: [{ runtimeConfig: { permissionMode: 'full-auto' } }] });
   });
 
   it('rejects runtimeConfig permission values outside the selected system runtime vocabulary', async () => {
@@ -3044,7 +3043,7 @@ describe('admin-api agent set configuration intent', () => {
 
   it.each([
     { stored: { runtime: 'builtin' }, model: 'gpt-5.6-sol', permission: 'no-restrictions', source: 'managed-provider', providerId: 'codex-sub' },
-    { stored: { runtime: 'codex', runtimeConfig: { source: 'managed-provider' }, runtimePreference: { family: 'managed-provider', id: 'managed-codex' } }, model: null, permission: 'auto-edit', source: 'managed-provider', providerId: 'codex-sub' },
+    { stored: { runtime: 'codex', runtimeConfig: { source: 'managed-provider' }, runtimePreference: { family: 'managed-provider', id: 'managed-codex' } }, model: null, permission: 'full-auto', source: 'managed-provider', providerId: 'codex-sub' },
     { stored: { runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' } }, model: null, permission: 'full-auto', source: 'system-cli', providerId: null },
   ])('shows the effective Codex defaults for $stored', async ({ stored, model, permission, source, providerId }) => {
     writeJson(join(scratch, '.myagents', 'config.json'), {

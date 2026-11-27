@@ -108,8 +108,8 @@ interface BrandSectionProps {
   /** #324 — 推理强度 (pass-through to SimpleChatInput) */
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;
-  permissionMode?: PermissionMode;
-  onPermissionModeChange?: (mode: PermissionMode) => void;
+  permissionMode?: string;
+  onPermissionModeChange?: (mode: string) => void;
   apiKeys?: Record<string, string>;
   providerVerifyStatus?: Record<string, ProviderVerifyStatus>;
   // MCP
@@ -745,7 +745,6 @@ export default memo(function BrandSection({
                 onWorkspacePluginToggle={onWorkspacePluginToggle}
                 onRefreshProviders={onRefreshProviders}
                 runtime={runtime}
-                managedCodexPermissions={activeRuntime === 'managed-codex'}
                 usesExternalRuntimeControls={usesExternalRuntimeControls}
                 runtimeModels={runtimeModels}
                 runtimeModelsLoading={runtimeModelsLoading}

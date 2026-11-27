@@ -173,7 +173,7 @@ export function resolveSessionConfig(
       ? managedCodexAgentPermission(agent)
       : agent?.runtimeConfig?.permissionMode));
   const projectedPermissionMode = managedCodexSession
-    ? (projectManagedCodexPermissionToRuntime(rawPermissionMode) ?? 'auto-edit')
+    ? projectManagedCodexPermissionToRuntime(rawPermissionMode)
     : projectPermissionModeForRuntime(rawPermissionMode, runtime);
   const permissionMode = projectedPermissionMode
     ?? (runtime !== 'builtin' ? getDefaultRuntimePermissionMode(runtime) : undefined);

@@ -20,7 +20,8 @@ describe('Codex native permission presets', () => {
 
   it.each([
     ['system-cli', 'auto-edit', 'on-request', 'workspace-write', 'user'],
-    ['managed-provider', 'auto-edit', 'on-request', 'workspace-write', 'auto_review'],
+    ['managed-provider', 'auto-edit', 'on-request', 'workspace-write', 'user'],
+    ['managed-provider', 'full-auto', 'on-request', 'workspace-write', 'auto_review'],
     ['system-cli', 'full-auto', 'on-request', 'workspace-write', 'auto_review'],
     ['managed-provider', 'suggest', 'untrusted', 'read-only', 'user'],
     ['system-cli', 'suggest', 'untrusted', 'read-only', 'user'],
@@ -32,8 +33,8 @@ describe('Codex native permission presets', () => {
     expect(process).toMatchObject({ permissionMode: mode, approvalPolicy, sandbox, approvalsReviewer });
   });
 
-  it('resets the automatic reviewer when returning to human approval', async () => {
-    const process = { runtimeSource: 'system-cli', exited: false, supportsApprovalsReviewer: true };
+  it.each(['managed-provider', 'system-cli'])('resets the automatic reviewer when %s returns to human approval', async runtimeSource => {
+    const process = { runtimeSource, exited: false, supportsApprovalsReviewer: true };
     const runtime = new CodexRuntime();
     await runtime.setPermissionMode(process as unknown as RuntimeProcess, 'full-auto');
     await runtime.setPermissionMode(process as unknown as RuntimeProcess, 'auto-edit');

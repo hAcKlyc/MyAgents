@@ -15,10 +15,7 @@ import {
   canReuseSessionAcrossProviderExecutionBoundary,
   getProviderExecutionHistoryFamily,
   isAnthropicSubscriptionProviderIntent,
-  isPermissionModeForRuntimeIdentity,
   isRuntimeBackedProvider,
-  managedCodexProviderPermissionToRuntimePermission,
-  managedCodexRuntimePermissionToProviderPermission,
   projectManagedCodexPermissionToRuntime,
   runtimeConfigForRuntimeBackedProvider,
   toProviderExecutionIntent,
@@ -91,27 +88,12 @@ describe('provider execution identity', () => {
     });
   });
 
-  it('maps Managed Codex provider permission semantics onto Codex runtime permissions', () => {
-    expect(managedCodexProviderPermissionToRuntimePermission('auto')).toBe('auto-edit');
-    expect(managedCodexProviderPermissionToRuntimePermission('plan')).toBe('suggest');
-    expect(managedCodexProviderPermissionToRuntimePermission('fullAgency')).toBe('no-restrictions');
-    expect(managedCodexProviderPermissionToRuntimePermission('no-restrictions')).toBeUndefined();
-    expect(managedCodexProviderPermissionToRuntimePermission('full-auto')).toBeUndefined();
-
-    expect(managedCodexRuntimePermissionToProviderPermission('auto-edit')).toBe('auto');
-    expect(managedCodexRuntimePermissionToProviderPermission('suggest')).toBe('plan');
-    expect(managedCodexRuntimePermissionToProviderPermission('no-restrictions')).toBe('fullAgency');
-    expect(managedCodexRuntimePermissionToProviderPermission('full-auto')).toBeUndefined();
-
-    expect(projectManagedCodexPermissionToRuntime('fullAgency')).toBe('no-restrictions');
-    expect(projectManagedCodexPermissionToRuntime('no-restrictions')).toBe('no-restrictions');
-    expect(projectManagedCodexPermissionToRuntime('full-auto')).toBeUndefined();
-  });
-
-  it('validates permission against the complete runtime identity', () => {
-    expect(isPermissionModeForRuntimeIdentity('no-restrictions', 'codex', 'managed-provider')).toBe(true);
-    expect(isPermissionModeForRuntimeIdentity('full-auto', 'codex', 'managed-provider')).toBe(false);
-    expect(isPermissionModeForRuntimeIdentity('full-auto', 'codex', 'system-cli')).toBe(true);
+  it.each([
+    ['auto', 'auto-edit'], ['plan', 'suggest'], ['fullAgency', 'no-restrictions'],
+    ['suggest', 'suggest'], ['auto-edit', 'auto-edit'], ['full-auto', 'full-auto'],
+    ['no-restrictions', 'no-restrictions'], ['unknown', undefined],
+  ])('reads managed Codex permission %s as %s', (stored, native) => {
+    expect(projectManagedCodexPermissionToRuntime(stored)).toBe(native);
   });
 
   it('does not let a dormant managed provider id override an explicit system runtime', () => {

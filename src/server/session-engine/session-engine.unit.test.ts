@@ -1203,10 +1203,10 @@ describe('session-engine selector and adapters', () => {
     });
     await expect(updateExternalRuntimeConfigAtSelector({
       runtime: 'codex',
-      runtimeConfig: { permissionMode: 'full-auto' },
+      runtimeConfig: { permissionMode: 'unknown-mode' },
     })).resolves.toEqual({
       httpStatus: 400,
-      body: { success: false, error: "Invalid permissionMode 'full-auto' for managed-provider" },
+      body: { success: false, error: "Invalid permissionMode 'unknown-mode' for managed-provider" },
     });
     expect(mocks.updateExternalRuntimeConfig).not.toHaveBeenCalled();
 

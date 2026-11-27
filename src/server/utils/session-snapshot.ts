@@ -3,6 +3,7 @@ import {
   buildRuntimeChangePatch,
   coerceModelForRuntime,
   getMaxPermissionForRuntime,
+  getDefaultRuntimePermissionMode,
   resolveEffectiveRuntime,
   projectPermissionModeForRuntime,
   type RuntimeSource,
@@ -322,7 +323,7 @@ export function snapshotForOwnedSession(
       : agent.runtimeConfig?.reasoningEffort;
     const effectivePermissionMode = birthOverrides?.permissionMode
       ?? (agentUsesManagedCodexProvider(agent) ? managedCodexAgentPermission(agent) : undefined)
-      ?? 'auto-edit';
+      ?? getDefaultRuntimePermissionMode('codex');
     return {
       ...identity,
       reasoningEffort: coerceReasoningEffortSettingForRuntime(

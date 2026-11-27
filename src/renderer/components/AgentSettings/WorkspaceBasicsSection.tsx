@@ -1,4 +1,3 @@
-import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // WorkspaceBasicsSection — workspace name, icon, model, permission, MCP tools
@@ -28,8 +27,8 @@ import RuntimeSelector from '../RuntimeSelector';
 import { PermissionModeIcon, PermissionModeMenuContent, type PermissionModeMenuItem } from '../PermissionModeMenu';
 import { Popover } from '../ui/Popover';
 import type { RuntimeConfig } from '../../../shared/types/runtime';
-import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
-import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexRuntimePermissionToProviderPermission, managedCodexProviderPermissionToRuntimePermission } from '../../../shared/providerExecution';
+import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
+import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexAgentPermission } from '../../../shared/providerExecution';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
@@ -206,12 +205,12 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
   const handlePermissionSelect = useCallback((mode: string) => {
     if (mode === ANTIGRAVITY_FULL_ACCESS) toast.warning(tChat('input.antigravityAutonomyWarning'), 5000);
-    const patch = usesManagedCodexProvider ? { runtimeConfigPatch: { permissionMode: managedCodexProviderPermissionToRuntimePermission(mode) } } : isAntigravity
+    const patch = (currentRuntime === 'codex' || isAntigravity)
       ? { runtimeConfigPatch: { permissionMode: mode } }
       : { permissionMode: mode as AgentConfig['permissionMode'] };
     void saveAgentConfig(patch).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [usesManagedCodexProvider, isAntigravity, saveAgentConfig, toast, tChat]);
+  }, [currentRuntime, isAntigravity, saveAgentConfig, toast, tChat]);
 
   const handleNativeModelSelect = useCallback((model?: string) => {
     void saveAgentConfig({ runtimeConfigPatch: { model, reasoningEffort: 'default' } })
@@ -301,11 +300,14 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     setOpenPopup(null);
   }, []);
 
-  const effectivePermissionMode = usesManagedCodexProvider ? managedCodexRuntimePermissionToProviderPermission(agentRuntimeConfig?.permissionMode) ?? 'auto' : isAntigravity
-    ? agentRuntimeConfig?.permissionMode ?? getDefaultRuntimePermissionMode(currentRuntime)
-    : agent?.permissionMode ?? project?.permissionMode;
+  const effectivePermissionMode = usesManagedCodexProvider
+    ? managedCodexAgentPermission(agent) ?? getDefaultRuntimePermissionMode('codex')
+    : currentRuntime === 'codex' || isAntigravity
+      ? projectPermissionModeForRuntime(agentRuntimeConfig?.permissionMode, currentRuntime)
+        ?? getDefaultRuntimePermissionMode(currentRuntime)
+      : agent?.permissionMode ?? project?.permissionMode;
   const permissionTextKey = isAntigravity ? 'antigravityPermissionModes' : 'permissionModes';
-  const permissionModeChoices = usesManagedCodexProvider ? managedCodexPermissionMenu(tChat, 'product') : currentRuntime === 'dsh' || isAntigravity
+  const permissionModeChoices = currentRuntime === 'dsh' || currentRuntime === 'codex' || isAntigravity
     ? getRuntimePermissionModes(currentRuntime).map(mode => ({
         ...mode,
         label: tChat(`input.${permissionTextKey}.${mode.value}.label`, { defaultValue: mode.label }),
@@ -313,7 +315,9 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       }))
     : PERMISSION_MODES.map(mode => permissionText(mode.value, t));
   const permissionMode = permissionModeChoices.find(mode => mode.value === effectivePermissionMode)
-    ?? permissionModeChoices[0]!;
+    ?? (currentRuntime === 'codex' && effectivePermissionMode === 'suggest'
+      ? { value: 'suggest', label: tChat('input.permissionModes.suggest.label'), icon: '🔍' }
+      : permissionModeChoices[0]!);
 
   // #324 — agent-level 推理强度 default (builtin; no project fallback — the
   // agent is the only storage for this field).
@@ -576,7 +580,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       </div>
       )}
 
-      {(usesProductConfiguration || usesManagedCodexProvider || isAntigravity) && (
+      {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.permission')}</label>
         <button

@@ -32,12 +32,14 @@ describe("Agent Runtime preference migration", () => {
       migrateAgentRuntimePreferenceRecord({
         id: "managed",
         runtime: "codex",
-        runtimeConfig: { source: "managed-provider" },
+        runtimeConfig: { source: "managed-provider", permissionMode: "full-auto" },
         providerId: "codex-sub",
+        permissionMode: "fullAgency",
       }),
     ).toMatchObject({
       status: "migrated",
       agent: {
+        runtimeConfig: { source: "managed-provider", permissionMode: "full-auto" },
         runtimePreference: {
           family: "managed-provider",
           id: "managed-codex",

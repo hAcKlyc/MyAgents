@@ -29,8 +29,8 @@ describe('Task Codex permissions', () => {
   }
 
   it.each([
-    ['请求批准', 'suggest'],
-    ['帮我批准', 'auto-edit'],
+    ['请求批准', 'auto-edit'],
+    ['帮我批准', 'full-auto'],
     ['完全访问权限', 'no-restrictions'],
   ])('uses the CLI label %s for the managed task value %s', (label, value) => {
     const setPermissionMode = renderSource('managed-provider', '');
@@ -61,8 +61,8 @@ describe('Task Codex permissions', () => {
     expect(setPermissionMode).toHaveBeenCalledWith('full-auto');
   });
 
-  it('displays historical read-only task truthfully without adding a fourth selectable preset', () => {
-    renderSource('system-cli', 'suggest');
+  it.each(['system-cli', 'managed-provider'] as const)('preserves historical read-only tasks for %s', source => {
+    renderSource(source, 'suggest');
     const trigger = openPermissions();
     expect(trigger).toHaveTextContent('Suggest');
     expect(trigger).toHaveTextContent('只读');

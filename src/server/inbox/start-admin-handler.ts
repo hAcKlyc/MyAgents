@@ -186,7 +186,7 @@ export function resolveTargetAgentDefaults(
   const effectiveProductPermission =
     rawAgentPermission ?? rawProjectPermission ?? globalDefaultPermission;
   const permissionMode = usesManagedCodex
-    ? (managedCodexAgentPermission({ ...runtimeFacts, permissionMode: effectiveProductPermission }) ?? 'auto-edit')
+    ? (managedCodexAgentPermission({ ...runtimeFacts, permissionMode: effectiveProductPermission }) ?? getDefaultRuntimePermissionMode(runtime))
     : usesExternalCli
       ? (projectPermissionModeForRuntime(runtimeConfig?.permissionMode, runtime) ?? getDefaultRuntimePermissionMode(runtime))
       : (projectPermissionModeForRuntime(rawAgentPermission, runtime)

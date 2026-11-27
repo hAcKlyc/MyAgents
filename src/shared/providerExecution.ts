@@ -1,5 +1,5 @@
 import { createManagedCodexBinding, parseAgentRuntimePreference, resolveAgentRuntimePreference } from './integrated-runtimes/identity';
-import type { PermissionMode, Provider, ProviderExecution } from './config-types';
+import type { Provider, ProviderExecution } from './config-types';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, SUBSCRIPTION_PROVIDER_ID } from './config-types';
 import {
   canResumeAcrossProviderBoundary,
@@ -12,11 +12,9 @@ import {
   type ProviderRoute,
 } from './providerRoute';
 import {
-  isRuntimePermissionMode,
+  projectPermissionModeForRuntime,
   RUNTIME_CONFIG_PER_RUNTIME_FIELDS,
   type RuntimeConfig,
-  type RuntimeSource,
-  type RuntimeType,
 } from './types/runtime';
 
 export { getProviderExecutionConstraint } from './integrated-runtimes/provider-constraints';
@@ -50,18 +48,6 @@ function nonEmpty(value: string | null | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
 }
-
-const MANAGED_CODEX_PROVIDER_PERMISSION_TO_RUNTIME: Partial<Record<PermissionMode, string>> = {
-  auto: 'auto-edit',
-  plan: 'suggest',
-  fullAgency: 'no-restrictions',
-};
-
-const MANAGED_CODEX_RUNTIME_PERMISSION_TO_PROVIDER: Record<string, PermissionMode> = {
-  suggest: 'plan',
-  'auto-edit': 'auto',
-  'no-restrictions': 'fullAgency',
-};
 
 type ManagedCodexAgentIdentity = {
   providerId?: string | null;
@@ -178,52 +164,16 @@ export function createRuntimeBackedProviderIdentity(args: {
   };
 }
 
-export function managedCodexProviderPermissionToRuntimePermission(
-  permissionMode: string | null | undefined,
-): string | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  return MANAGED_CODEX_PROVIDER_PERMISSION_TO_RUNTIME[mode as PermissionMode];
-}
-
-/** Read-time projection for historical/session values. Never accepts the
- * system-Codex-only `full-auto` value. */
+/** Agent defaults may still use the historical product aliases. New selections use native Codex modes. */
 export function projectManagedCodexPermissionToRuntime(
   permissionMode: string | null | undefined,
 ): string | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  return managedCodexProviderPermissionToRuntimePermission(mode)
-    ?? (mode === 'suggest' || mode === 'auto-edit' || mode === 'no-restrictions'
-      ? mode
-      : undefined);
-}
-
-export function isManagedCodexRuntimePermissionMode(
-  permissionMode: string | null | undefined,
-): boolean {
-  const mode = nonEmpty(permissionMode);
-  return mode === 'suggest' || mode === 'auto-edit' || mode === 'no-restrictions';
-}
-
-/** Exact new-input validator for the complete execution identity. */
-export function isPermissionModeForRuntimeIdentity(
-  permissionMode: string | null | undefined,
-  runtime: RuntimeType,
-  runtimeSource?: RuntimeSource,
-): boolean {
-  return runtime === 'codex' && runtimeSource === 'managed-provider'
-    ? isManagedCodexRuntimePermissionMode(permissionMode)
-    : isRuntimePermissionMode(permissionMode, runtime);
-}
-
-export function managedCodexRuntimePermissionToProviderPermission(
-  permissionMode: string | null | undefined,
-): PermissionMode | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  if (mode === 'auto' || mode === 'plan' || mode === 'fullAgency') return mode;
-  return MANAGED_CODEX_RUNTIME_PERMISSION_TO_PROVIDER[mode];
+  switch (permissionMode?.trim()) {
+    case 'auto': return 'auto-edit';
+    case 'plan': return 'suggest';
+    case 'fullAgency': return 'no-restrictions';
+    default: return projectPermissionModeForRuntime(permissionMode, 'codex');
+  }
 }
 
 export function runtimeBackedProviderPermissionMode(
@@ -231,7 +181,7 @@ export function runtimeBackedProviderPermissionMode(
   permissionMode: string | null | undefined,
 ): string | undefined {
   if (identity.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
-    return managedCodexProviderPermissionToRuntimePermission(permissionMode);
+    return projectManagedCodexPermissionToRuntime(permissionMode);
   }
   return nonEmpty(permissionMode);
 }

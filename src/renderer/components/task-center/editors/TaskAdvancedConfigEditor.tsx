@@ -1,4 +1,3 @@
-import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import { Popover } from '@/components/ui/Popover';
 // TaskAdvancedConfigEditor — collapsible "高级配置" block shared by the
@@ -36,7 +35,6 @@ import {
   type RuntimeModelInfo,
   type RuntimeType,
 } from '@/../shared/types/runtime';
-import { isPermissionModeForRuntimeIdentity } from '@/../shared/providerExecution';
 import RuntimeSelector from '@/components/RuntimeSelector';
 import { runtimeOption, RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
@@ -362,13 +360,8 @@ export function TaskAdvancedConfigEditor(props: Props) {
 
   const permissionOptions = useMemo(() => {
     const follow = { value: FOLLOW_VALUE, label: t('advanced.permissionFollow') };
-    if (effectiveRuntime === 'codex' && effectiveRuntimeSource === 'managed-provider') {
-      return [follow, ...managedCodexPermissionMenu(tChat, 'runtime').map(m => ({
-        value: m.value, label: `${m.label} · ${m.description}`,
-      }))];
-    }
     return [follow, ...getRuntimePermissionModes(effectiveRuntime)
-      .filter(m => !m.hidden && isPermissionModeForRuntimeIdentity(m.value, effectiveRuntime, effectiveRuntimeSource))
+      .filter(m => !m.hidden)
       .map(m => {
         if (effectiveRuntime === 'antigravity') {
           const key = `input.antigravityPermissionModes.${m.value}`;
@@ -378,7 +371,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
         const description = t(`advanced.permissionModes.${effectiveRuntime}.${m.value}`, { defaultValue: m.description });
         return { value: m.value, label: m.description ? `${label} · ${description}` : label };
       })];
-  }, [effectiveRuntime, effectiveRuntimeSource, t, tChat]);
+  }, [effectiveRuntime, t, tChat]);
 
   const toggleMcp = (id: string) => {
     const current = mcpEnabledServers ?? [];

@@ -1,5 +1,4 @@
 import type { ImageAttachment } from '@/components/chat-input/types';
-import type { PermissionMode } from '@/config/types';
 import type { TabBase } from '@/tab-workspace/contracts';
 import type { CronDelivery, CronEndConditions, CronSchedule, ScheduledTaskKind } from '@/types/cronTask';
 import type { OfficialToolId } from '@/../shared/official-tools';
@@ -29,7 +28,7 @@ export interface InitialMessage {
   text: string;
   agentMentions?: import("../../../shared/agentMentions").AgentMentionSnapshot[];
   images?: ImageAttachment[];
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   mcpEnabledServers?: string[];
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];
@@ -45,7 +44,7 @@ export interface InitialMessage {
 
 /** Execution identity carried into Session birth even without a first message. */
 export interface LaunchSessionBirthHint {
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   mcpEnabledServers?: string[];
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];

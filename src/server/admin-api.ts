@@ -40,7 +40,6 @@ import {
   agentUsesManagedCodexProvider,
   managedCodexAgentModel,
   projectManagedCodexPermissionToRuntime,
-  isPermissionModeForRuntimeIdentity,
   managedCodexAgentPermission,
 } from '../shared/providerExecution';
 import {
@@ -163,6 +162,7 @@ import { buildReadMeContent } from './tools/generative-ui-tool';
 import { WIDGET_TRIGGER_GUIDANCE } from './system-prompt-cli-tools';
 import {
   VALID_RUNTIMES,
+  isRuntimePermissionMode,
   RUNTIME_DISPLAY_NAMES,
   getRuntimePermissionModes,
   getDefaultRuntimePermissionMode,
@@ -2598,7 +2598,7 @@ function resolveAgentConfigPatchIntent(
         };
       }
       const runtime = targetManagedCodex ? 'codex' : (nextAgent.runtime ?? 'builtin') as RuntimeType;
-      if (runtime === 'builtin' || !isPermissionModeForRuntimeIdentity(runtimeConfig.permissionMode, runtime, targetManagedCodex ? 'managed-provider' : undefined)) {
+      if (runtime === 'builtin' || !isRuntimePermissionMode(runtimeConfig.permissionMode, runtime)) {
         return {
           ok: false,
           response: {
@@ -2820,29 +2820,25 @@ function resolveAgentConfigPatchIntent(
       };
     }
     const requestedMode = rawPatch.permissionMode.trim();
-    if (finalUsesManagedCodex) {
-      const mode = projectManagedCodexPermissionToRuntime(requestedMode);
-      if (!mode) return { ok: false, response: { success: false, error: 'Invalid managed Codex permissionMode. Valid: suggest, auto-edit, no-restrictions.' } };
-      const nextRc = { ...(nextAgent.runtimeConfig as RuntimeConfig), permissionMode: mode };
-      nextAgent = { ...nextAgent, runtimeConfig: nextRc };
-      livePatch.runtimeConfig = nextRc;
-    } else if (finalIsExternalCli) {
-      if (!isPermissionModeForRuntimeIdentity(requestedMode, finalRuntime, 'system-cli')) {
+    if (finalUsesManagedCodex || finalIsExternalCli) {
+      const runtime = finalUsesManagedCodex ? 'codex' : finalRuntime;
+      const mode = finalUsesManagedCodex
+        ? projectManagedCodexPermissionToRuntime(requestedMode)
+        : projectPermissionModeForRuntime(requestedMode, runtime);
+      if (!mode) {
         return {
           ok: false,
           response: {
             success: false,
-            error: `Invalid permissionMode '${requestedMode}' for ${finalRuntime}. Run 'myagents runtime describe ${finalRuntime}' for valid values.`,
+            error: `Invalid permissionMode '${requestedMode}' for ${runtime}. Run 'myagents runtime describe ${runtime}' for valid values.`,
           },
         };
       }
-      const existingRc =
-        (nextAgent.runtimeConfig as RuntimeConfig | undefined) ?? {};
-      const nextRc: RuntimeConfig = { ...existingRc, permissionMode: requestedMode };
+      const nextRc: RuntimeConfig = { ...(nextAgent.runtimeConfig as RuntimeConfig | undefined), permissionMode: mode };
       nextAgent = { ...nextAgent, runtimeConfig: nextRc };
       livePatch.runtimeConfig = nextRc;
     } else if (finalRuntime === 'dsh') {
-      if (!isPermissionModeForRuntimeIdentity(requestedMode, 'dsh', 'integrated')) {
+      if (!isRuntimePermissionMode(requestedMode, 'dsh')) {
         return {
           ok: false,
           response: {
@@ -8962,7 +8958,7 @@ export async function handleAgentShow(payload: {
     ? managedCodexAgentModel(runtimeFacts)
     : usesExternalCliConfiguration ? runtimeConfig?.model : agent.model;
   const effectivePermissionMode = usesManagedCodex
-    ? (managedCodexAgentPermission(runtimeFacts) ?? 'auto-edit')
+    ? (managedCodexAgentPermission(runtimeFacts) ?? getDefaultRuntimePermissionMode('codex'))
     : usesExternalCliConfiguration
       ? (projectPermissionModeForRuntime(runtimeConfig?.permissionMode, runtime) ??
         getDefaultRuntimePermissionMode(runtime))
@@ -9469,20 +9465,8 @@ async function validateTaskOverrides(
         },
       };
     }
-    const modes = getRuntimePermissionModes(effectiveRuntime).filter((mode) =>
-      isPermissionModeForRuntimeIdentity(
-        mode.value,
-        effectiveRuntime,
-        effectiveRuntimeSource,
-      ),
-    );
-    if (
-      !isPermissionModeForRuntimeIdentity(
-        payload.permissionMode,
-        effectiveRuntime,
-        effectiveRuntimeSource,
-      )
-    ) {
+    if (!isRuntimePermissionMode(payload.permissionMode, effectiveRuntime)) {
+      const modes = getRuntimePermissionModes(effectiveRuntime);
       return {
         success: false,
         error: `--permissionMode '${payload.permissionMode}' is not valid for runtime '${effectiveRuntime}'. Valid: ${modes.map((m) => m.value).join(', ')}.`,

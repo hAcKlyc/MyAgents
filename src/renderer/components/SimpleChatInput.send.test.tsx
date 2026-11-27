@@ -5,7 +5,7 @@ import { createRef } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ImagePreviewProvider } from '@/context/ImagePreviewContext';
-import type { PermissionMode, Provider } from '@/config/types';
+import type { Provider } from '@/config/types';
 import { i18n } from '@/i18n';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import { MANAGED_BROWSER_MCP_ID } from '../../shared/browserTools';
@@ -435,7 +435,7 @@ describe('SimpleChatInput send paths', () => {
   ])('maps $name permission boundaries to the shared line icon vocabulary', async ({ runtime, modes, expectedIcons }) => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
-    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: modes.find(m => !m.hidden)!.value as PermissionMode });
+    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: modes.find(m => !m.hidden)!.value });
 
     await user.click(screen.getByTitle('切换执行模式'));
 
@@ -453,7 +453,7 @@ describe('SimpleChatInput send paths', () => {
 
   it('cycles Claude Code choices without returning to hidden modes', () => {
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime: 'claude-code', runtimePermissionModes: CC_PERMISSION_MODES, permissionMode: 'dontAsk' as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime: 'claude-code', runtimePermissionModes: CC_PERMISSION_MODES, permissionMode: 'dontAsk', onPermissionModeChange });
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true });
     expect(onPermissionModeChange).toHaveBeenCalledWith('acceptEdits');
   });
@@ -465,27 +465,25 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: initial as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: initial, onPermissionModeChange });
     await user.click(screen.getByTitle('切换执行模式'));
     await user.click(screen.getByText('完全自主'));
     expect(onPermissionModeChange).toHaveBeenCalledWith(key);
   });
 
-  it.each([
-    ['builtin', 'auto', 'plan'], // Chat persists product aliases.
-    ['codex', 'auto-edit', 'suggest'], // Launcher persists native values.
-  ] as const)('shows the Codex permission labels on the %s input and preserves read-only selection', async (runtime, current, readOnly) => {
+  it.each(['builtin', 'codex'] as const)('uses the same native Codex approval presets in the %s composer', async runtime => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime, managedCodexPermissions: true, permissionMode: current as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime, runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest', onPermissionModeChange });
     const trigger = screen.getByTitle('切换执行模式');
-    expect(trigger).toHaveTextContent('帮我批准');
+    expect(trigger).toHaveTextContent('Suggest');
     await user.click(trigger);
-    expect(screen.getByText('由 Codex 自动审查审批请求，仅潜在不安全操作需确认')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /^请求批准.*只读/ }));
-    expect(onPermissionModeChange).toHaveBeenCalledWith(readOnly);
+    await user.click(screen.getByRole('button', { name: /^帮我批准/ }));
+    expect(onPermissionModeChange).toHaveBeenCalledWith('full-auto');
   });
 
   it('shows only the three Antigravity choices and sends their own permission values', async () => {
@@ -493,7 +491,7 @@ describe('SimpleChatInput send paths', () => {
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
     renderInput({ runtime: 'antigravity', runtimePermissionModes: ANTIGRAVITY_PERMISSION_MODES,
-      permissionMode: 'plan' as PermissionMode, onPermissionModeChange });
+      permissionMode: 'plan', onPermissionModeChange });
     expect(screen.getByTitle('切换执行模式')).toHaveTextContent('规划');
     for (const choice of ANTIGRAVITY_PERMISSION_MODES.filter(mode => !mode.hidden)) {
       await user.click(screen.getByTitle('切换执行模式'));
@@ -509,7 +507,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime: 'codex', runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest' as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime: 'codex', runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest', onPermissionModeChange });
     expect(screen.getByTitle('切换执行模式')).toHaveTextContent('Suggest');
     await user.click(screen.getByTitle('切换执行模式'));
     expect(screen.getByText('请求批准')).toBeInTheDocument();

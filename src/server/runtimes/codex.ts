@@ -2857,18 +2857,17 @@ class CodexProcess implements RuntimeProcess {
 
 // ─── Permission mode mapping ───
 
-function mapPermissionMode(mode: string, source: RuntimeSource): {
+function mapPermissionMode(mode: string): {
   approval: CodexApprovalPolicy; sandbox: CodexSandboxMode; reviewer: CodexApprovalsReviewer;
 } {
   switch (mode) {
     case 'suggest':
       return { approval: 'untrusted', sandbox: 'read-only', reviewer: 'user' };
-    case 'auto-edit':
-      return { approval: 'on-request', sandbox: 'workspace-write', reviewer: source === 'managed-provider' ? 'auto_review' : 'user' };
     case 'full-auto':
       return { approval: 'on-request', sandbox: 'workspace-write', reviewer: 'auto_review' };
     case 'no-restrictions':
       return { approval: 'never', sandbox: 'danger-full-access', reviewer: 'user' };
+    case 'auto-edit':
     default:
       return { approval: 'on-request', sandbox: 'workspace-write', reviewer: 'user' };
   }
@@ -4223,7 +4222,7 @@ export class CodexRuntime implements AgentRuntime {
         || options.scenario.type === 'registeredAgent';
       const defaultPermissionMode = isHeadlessAutomation ? 'no-restrictions' : 'full-auto';
       const permMode = options.permissionMode || defaultPermissionMode;
-      const { approval, sandbox, reviewer } = mapPermissionMode(permMode, runtimeSource);
+      const { approval, sandbox, reviewer } = mapPermissionMode(permMode);
       codexProc.workspacePolicy = codexWorkspacePolicyFromConfig(
         nativeConfig as Parameters<typeof codexWorkspacePolicyFromConfig>[0],
       );
@@ -4649,7 +4648,7 @@ export class CodexRuntime implements AgentRuntime {
     const codexProc = process as CodexProcess;
     if (codexProc.exited) throw new Error('Codex process has exited');
     const nextMode = mode || codexProc.defaultPermissionMode;
-    const { approval, sandbox, reviewer } = mapPermissionMode(nextMode, codexProc.runtimeSource);
+    const { approval, sandbox, reviewer } = mapPermissionMode(nextMode);
     if (reviewer === 'auto_review' && !codexProc.supportsApprovalsReviewer) {
       throw new Error('This Codex CLI does not support Approve for me. Update Codex or select Ask for approval / Full Access.');
     }

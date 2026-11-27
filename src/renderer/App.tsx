@@ -217,7 +217,6 @@ import type {
 import {
   agentUsesManagedCodexProvider,
   managedCodexAgentModel, managedCodexAgentPermission,
-  managedCodexRuntimePermissionToProviderPermission,
   createRuntimeBackedProviderIdentity,
   isRuntimeBackedProvider,
   toProviderExecutionIntent,
@@ -283,7 +282,7 @@ function resolveInitialPermissionMode(args: {
   defaultPermissionMode?: unknown;
 }): InitialMessage['permissionMode'] | undefined {
   if (agentUsesManagedCodexProvider(args.agent)) {
-    return managedCodexRuntimePermissionToProviderPermission(managedCodexAgentPermission(args.agent));
+    return managedCodexAgentPermission(args.agent);
   }
   return (
     normalizeInitialPermissionMode(args.agent?.permissionMode) ??

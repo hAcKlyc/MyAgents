@@ -101,10 +101,7 @@ import {
   updateSessionMetadata,
 } from '../SessionStore';
 import { getLatestAssistantResultFromMessages, NO_TEXT_RESPONSE } from '../inbox/latest-result';
-import {
-  isPermissionModeForRuntimeIdentity,
-  managedCodexSessionIdentity,
-} from '../../shared/providerExecution';
+import { managedCodexSessionIdentity } from '../../shared/providerExecution';
 import type { SessionMessage, SessionMetadata } from '../types/session';
 import { shrinkReplayContentForClient } from '../utils/session-message-preview';
 import {
@@ -128,7 +125,7 @@ import {
   rollbackPendingProductSession,
 } from './product-session-binding';
 import { resolveSessionConfig } from '../utils/resolve-session-config';
-import { resolveScheduledTurnPermissionMode } from '../../shared/types/runtime';
+import { isRuntimePermissionMode, resolveScheduledTurnPermissionMode } from '../../shared/types/runtime';
 import { runtimeConfigModel, runtimeConfigSource } from './scheduled-turn-preparation';
 
 function waitForDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
@@ -429,11 +426,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
     },
 
     async sendDesktopMessage(request: DesktopMessageRequest): Promise<DesktopAdmissionResult> {
-      if (request.permissionMode !== undefined && !isPermissionModeForRuntimeIdentity(
-        request.permissionMode,
-        getActiveRuntimeType(),
-        getActiveRuntimeSource(),
-      )) {
+      if (request.permissionMode !== undefined && !isRuntimePermissionMode(request.permissionMode, getActiveRuntimeType())) {
         return {
           success: false,
           status: 400,

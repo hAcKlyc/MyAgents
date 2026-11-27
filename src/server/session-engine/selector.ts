@@ -21,7 +21,7 @@ import type {
   ExternalConfigSource,
   ExternalConfigUpdateResult,
 } from '../runtimes/external-session';
-import { isPermissionModeForRuntimeIdentity } from '../../shared/providerExecution';
+import { isRuntimePermissionMode } from '../../shared/types/runtime';
 import type { CapabilityOperationResult, SessionEngine, SessionEngineKind } from './types';
 import type { TurnOwner } from '../session-core/turn-queue';
 import { managementApi } from '../utils/management-api-client';
@@ -97,7 +97,7 @@ export async function updateExternalRuntimeConfigAtSelector(request: {
   }
   if (typeof requestedPermissionMode === 'string' && requestedPermissionMode.trim()) {
     const runtimeSource = getActiveRuntimeSource();
-    if (!isPermissionModeForRuntimeIdentity(requestedPermissionMode, activeRuntime, runtimeSource)) {
+    if (!isRuntimePermissionMode(requestedPermissionMode, activeRuntime)) {
       return {
         httpStatus: 400,
         body: {

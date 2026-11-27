@@ -735,6 +735,7 @@ import type { ImagePayload } from './runtimes/types';
 import { rehomeImagePayloadsForSession } from './runtimes/image-payload';
 import {
   VALID_RUNTIMES,
+  isRuntimePermissionMode,
   getMaxPermissionForRuntime,
 } from '../shared/types/runtime';
 import { runtimeTypeForBinding } from '../shared/integrated-runtimes/identity';
@@ -745,7 +746,6 @@ import type {
   RuntimeType,
 } from '../shared/types/runtime';
 import {
-  isPermissionModeForRuntimeIdentity,
   managedCodexSessionIdentity,
   type RuntimeBackedProviderIdentity,
 } from '../shared/providerExecution';
@@ -3062,13 +3062,7 @@ async function main() {
         if (!permissionMeta && payload.permissionMode !== undefined) {
           const birthPermissionMode = payload.permissionMode.trim();
           const runtimeIdentity = engine.getRuntimeIdentity();
-          if (
-            !isPermissionModeForRuntimeIdentity(
-              birthPermissionMode,
-              runtimeIdentity.runtime,
-              runtimeIdentity.runtimeSource,
-            )
-          ) {
+          if (!isRuntimePermissionMode(birthPermissionMode, runtimeIdentity.runtime)) {
             return jsonResponse(
               {
                 success: false,
@@ -4056,13 +4050,7 @@ async function main() {
             baseSnapshot.runtimeSource ??
             payloadProviderExecutionIdentity?.runtimeSource ??
             runtimeSourceValue;
-          if (
-            !isPermissionModeForRuntimeIdentity(
-              payloadPermissionMode,
-              snapshotRuntime,
-              snapshotRuntimeSource,
-            )
-          ) {
+          if (!isRuntimePermissionMode(payloadPermissionMode, snapshotRuntime)) {
             return jsonResponse(
               {
                 success: false,
@@ -4483,13 +4471,7 @@ async function main() {
               existingMeta.runtimeSource ??
               existingMeta.providerExecutionIdentity?.runtimeSource ??
               baseSnapshot?.runtimeSource;
-            if (
-              !isPermissionModeForRuntimeIdentity(
-                requestedPermissionMode,
-                permissionRuntime,
-                permissionRuntimeSource,
-              )
-            ) {
+            if (!isRuntimePermissionMode(requestedPermissionMode, permissionRuntime)) {
               return jsonResponse(
                 {
                   success: false,

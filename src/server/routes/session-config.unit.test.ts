@@ -342,7 +342,7 @@ describe('handleSessionConfigRoute', () => {
     });
   });
 
-  it('rejects full-auto when a managed Codex Session is being materialized', async () => {
+  it('accepts full-auto when a managed Codex Session is being materialized', async () => {
     mocks.engine.getRuntimeIdentity.mockReturnValue({
       kind: 'external',
       runtime: 'codex',
@@ -361,8 +361,10 @@ describe('handleSessionConfigRoute', () => {
       }),
     );
 
-    expect(response?.status).toBe(400);
-    expect(mocks.engine.materializePendingDesktopSession).not.toHaveBeenCalled();
+    expect(response?.status).toBe(200);
+    expect(mocks.engine.materializePendingDesktopSession).toHaveBeenCalledWith(expect.objectContaining({
+      snapshotPatch: { permissionMode: 'full-auto' },
+    }));
   });
 
   it('passes pending materialize phase and prepared id through to the active engine', async () => {
