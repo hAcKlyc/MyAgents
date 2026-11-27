@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMetadata } from '../types/session';
-const mocks = vi.hoisted(() => ({ context: vi.fn(), update: vi.fn(), mcp: vi.fn(), plugins: vi.fn(), official: vi.fn(), broadcast: vi.fn(), snapshot: vi.fn(), template: vi.fn(), birth: vi.fn(), effort: vi.fn() }));
-vi.mock('./im-model-selection', () => ({ modelContext: mocks.context, agentContext: () => ({ config: {}, agent: { id: 'a' }, workspacePath: '/workspace' }), sessionEffortChoices: () => ['low', 'high'], imSnapshotObservation: (m: SessionMetadata) => m.configSnapshotAt,
+const mocks = vi.hoisted(() => ({ context: vi.fn(), update: vi.fn(), mcp: vi.fn(), plugins: vi.fn(), official: vi.fn(), broadcast: vi.fn(), snapshot: vi.fn(), template: vi.fn(), birth: vi.fn(), effort: vi.fn(), providerEnv: vi.fn() }));
+vi.mock('./im-model-selection', async importOriginal => ({ ...await importOriginal<typeof import('./im-model-selection')>(), modelContext: mocks.context, agentContext: () => ({ config: {}, agent: { id: 'a' }, workspacePath: '/workspace' }), sessionEffortChoices: () => ['low', 'high'], imSnapshotObservation: (m: SessionMetadata) => m.configSnapshotAt,
   sameSelection: (a: { model: string }, b: { model: string }) => a.model === b.model, birthForSelection: mocks.birth }));
 vi.mock('../session-engine', () => ({ getSessionEngine: () => ({ getCurrentSessionContext: () => ({ sessionId: 'current' }), isBusy: () => false, updateMcpServers: mocks.mcp, updateEnabledPluginIds: mocks.plugins, updateOfficialToolIds: mocks.official, updateReasoningEffort: mocks.effort }) }));
 vi.mock('../SessionStore', () => ({ updateSessionMetadata: mocks.update, getSessionMetadata: () => undefined }));
 vi.mock('../sse', () => ({ broadcast: mocks.broadcast }));
 vi.mock('../plugins/store', () => ({ listInstalledPlugins: () => [{ id: 'plugin-a', name: 'Installed plugin' }] }));
-vi.mock('../utils/admin-config', () => ({ getAllEffectiveProviders: () => [{ id: 'p', models: [{ model: 'a' }] }], getEnabledMcpServerIds: () => ['mcp-a'], getAllMcpServers: () => [{ id: 'mcp-a', name: 'MCP A', env: { PRIVATE_TOKEN: 'secret' } }], resolveWorkspaceConfig: () => ({ mcpServers: [{ name: 'MCP A' }] }) }));
+vi.mock('../utils/admin-config', () => ({ resolveProviderEnv: mocks.providerEnv, getAllEffectiveProviders: () => [{ id: 'p', models: [{ model: 'a' }] }], getEnabledMcpServerIds: () => ['mcp-a'], getAllMcpServers: () => [{ id: 'mcp-a', name: 'MCP A', env: { PRIVATE_TOKEN: 'secret' } }], resolveWorkspaceConfig: () => ({ mcpServers: [{ name: 'MCP A' }] }) }));
 vi.mock('../utils/session-snapshot', () => ({ snapshotForImRuntimeSwitch: mocks.snapshot, snapshotForImSession: mocks.template }));
 vi.mock('../utils/managed-codex-readiness', () => ({ isManagedCodexProviderReady: () => true }));
 import { composeSidecarRequestHandler, resolveSidecarComposition } from '../sidecar-composition';
@@ -68,6 +68,20 @@ describe('Team AI peer config', () => {
     expect(body.profile).toMatchObject({ runtime: 'builtin', providerId: 'p', model: 'a', mcpEnabledServers: ['mcp-a'] });
     expect(body.apply).toEqual({ path: '/api/im/session-model-selection', body: { agentId: 'a', sessionId: 'current', snapshotObservation: 'observed', selection: optionA.selection, allowNewSession: false } });
   });
+
+  it.each([['xai-sub', 'grok-4.3', 'none'], ['p', 'a', 'minimal']])(
+    'retains target Provider effort %s on a Team model edit', async (providerId, model, effort) => {
+      const selection = { kind: 'product-provider', providerId, model };
+      const option = { ...optionA, selection };
+      mocks.template.mockReturnValue({ runtime: 'builtin', providerId, model, reasoningEffort: effort });
+      mocks.context.mockResolvedValue({ metadata: undefined, config: {}, agent: { id: 'a' }, workspacePath: '/workspace', options: [option] });
+      mocks.birth.mockReturnValue({ runtime: 'builtin', providerId, model });
+      mocks.providerEnv.mockReturnValue({ apiProtocol: 'openai' });
+      const body = await (await peerConfig('/api/im/peer-config/compose', { change: { selection } }))!.json();
+      expect(body.profile).toMatchObject({ providerId, model, reasoningEffort: effort });
+      expect(mocks.providerEnv).toHaveBeenCalledWith(providerId, {}, model);
+    },
+  );
 
   it('changes only the config when the current Session cannot take the change', async () => {
     mocks.birth.mockReturnValue({ runtime: 'builtin', providerId: 'q', model: 'b' });

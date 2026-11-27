@@ -61,6 +61,18 @@ describe('external runtime config snapshot guard', () => {
     }
   });
 
+  it.each(['high', 'max', 'off', 'default'])('restores and updates a DSH effort of %s', async effort => {
+    process.env.MYAGENTS_RUNTIME = 'dsh';
+    mocks.metadata = { ...mocks.metadata, runtime: 'dsh', runtimeSource: 'integrated', permissionMode: 'approval-required', reasoningEffort: effort };
+    await restoreExternalSessionState('snapshot-session', '/workspace', { type: 'desktop' });
+    const effective = effort === 'default' ? undefined : effort;
+    expect(getExternalSessionReasoningEffort()).toBe(effective);
+    await updateExternalRuntimeConfig({ reasoningEffort: effort === 'high' ? 'max' : 'high' });
+    const result = await updateExternalRuntimeConfig({ reasoningEffort: effort });
+    expect(result.success).toBe(true);
+    expect(getExternalSessionReasoningEffort()).toBe(effective);
+  });
+
   it('does not let IM runtime config sync mutate snapshotted desired state', async () => {
     const result = await updateExternalRuntimeConfig(
       {

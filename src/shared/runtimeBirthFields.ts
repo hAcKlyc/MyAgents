@@ -5,6 +5,7 @@ import {
 } from './types/runtime';
 import {
   REASONING_EFFORT_DEFAULT,
+  type ReasoningEffortRoute,
   coerceReasoningEffortSettingForRuntime,
 } from './reasoningEffort';
 
@@ -20,8 +21,9 @@ export function coerceRuntimeBirthPermissionMode(
 export function coerceRuntimeBirthReasoningEffort(
   value: string | null | undefined,
   runtime: RuntimeType,
+  route?: ReasoningEffortRoute,
 ): string | undefined {
   if (value === undefined || value === null) return undefined;
-  return coerceReasoningEffortSettingForRuntime(value, runtime)
+  return coerceReasoningEffortSettingForRuntime(value, runtime, route)
     ?? REASONING_EFFORT_DEFAULT;
 }

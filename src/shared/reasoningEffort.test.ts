@@ -86,6 +86,22 @@ describe('reasoningEffortChoices — per-surface vocabularies', () => {
 });
 
 describe('reasoning effort coercion', () => {
+  it('preserves DSH compiler intents before model discovery, independently of menu visibility', () => {
+    for (const effort of ['off', ...SDK_EFFORT_LEVELS]) {
+      expect(coerceReasoningEffortForRuntime(effort, 'dsh')).toBe(effort);
+      expect(coerceReasoningEffortSettingForRuntime(effort, 'dsh')).toBe(effort);
+    }
+    expect(coerceReasoningEffortForRuntime('minimal', 'dsh')).toBeUndefined();
+    expect(coerceReasoningEffortSettingForRuntime('default', 'dsh')).toBe('default');
+  });
+
+  it('validates the resolved Provider/model protocol without loosening Claude Code', () => {
+    const grok = { apiProtocol: 'openai', providerId: 'xai-sub', model: 'grok-4.3' } as const;
+    expect(coerceReasoningEffortForRuntime('none', 'builtin', grok)).toBe('none');
+    expect(coerceReasoningEffortForRuntime('minimal', 'builtin', { apiProtocol: 'openai' })).toBe('minimal');
+    expect(coerceReasoningEffortForRuntime('minimal', 'claude-code', grok)).toBeUndefined();
+  });
+
   it('wire coercion collapses default so runtimes receive no effort override', () => {
     expect(coerceReasoningEffortForRuntime(REASONING_EFFORT_DEFAULT, 'codex')).toBeUndefined();
   });

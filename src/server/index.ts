@@ -4091,9 +4091,13 @@ async function main() {
           }
           baseSnapshot.permissionMode = payloadPermissionMode;
         }
+        const effortProviderEnv = payload.reasoningEffort && snapshotRuntime === 'builtin' && baseSnapshot.providerId
+          ? resolveProviderEnv(baseSnapshot.providerId, birthConfig, baseSnapshot.model) : undefined;
         const payloadReasoningEffort = coerceRuntimeBirthReasoningEffort(
-          payload.reasoningEffort,
-          snapshotRuntime,
+          payload.reasoningEffort, snapshotRuntime, {
+            providerId: baseSnapshot.providerId, model: baseSnapshot.model,
+            apiProtocol: effortProviderEnv?.apiProtocol, providerBaseUrl: effortProviderEnv?.baseUrl,
+          },
         );
         if (payloadReasoningEffort !== undefined)
           baseSnapshot.reasoningEffort = payloadReasoningEffort;

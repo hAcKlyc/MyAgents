@@ -1,12 +1,11 @@
 import { getSessionEngine } from '../session-engine';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { peerProfileFromSession, resolvePeerProfileBirth, type PeerProfile } from '../utils/peer-profile';
-import { agentContext, birthForSelection, modelContext, imSnapshotObservation, sameSelection, sessionEffortChoices, type ImModelSelection } from './im-model-selection';
+import { agentContext, birthForSelection, effortForModelSelection, modelContext, imSnapshotObservation, sameSelection, sessionEffortChoices, type ImModelSelection } from './im-model-selection';
 import { getAllMcpServers, getEnabledMcpServerIds, resolveWorkspaceConfig } from '../utils/admin-config';
 import { buildSessionSnapshotPatchUpdates } from '../utils/session-snapshot-patch';
 import { snapshotForImRuntimeSwitch, snapshotForImSession } from '../utils/session-snapshot';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
-import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import type { SessionMetadata } from '../types/session';
 import { OFFICIAL_TOOLS, normalizeOfficialToolIds } from '../../shared/official-tools';
 import { listInstalledPlugins } from '../plugins/store';
@@ -98,7 +97,7 @@ async function handlePeerConfig(path: string, body: PeerConfigBody): Promise<Res
       providerExecutionIdentity: birth.providerExecutionIdentity,
       providerId: birth.providerExecutionIdentity ? undefined : birth.providerId,
       model: birth.model,
-      reasoningEffort: coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(config.reasoningEffort, option.capabilities), birth.runtime ?? 'builtin') ?? 'default',
+      reasoningEffort: effortForModelSelection(config.reasoningEffort, birth.runtime ?? 'builtin', option, configContext.config) ?? 'default',
     };
     if (observed && appliesNow(option.selection)) apply = { path: '/api/im/session-model-selection', body: { ...observed, selection: option.selection, allowNewSession: false } };
   } else if (change.effort !== undefined) {

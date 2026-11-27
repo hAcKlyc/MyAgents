@@ -46,8 +46,8 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
   if (metadata && !metadata.configSnapshotAt) throw new Error('Legacy Session must be frozen before model selection');
   const current = metadata ?? base ?? snapshotForImSession(agent, { managedCodexProviderReady: isManagedCodexProviderReady(config), runtimePolicy: { defaultIntegratedRuntime: config.defaultIntegratedRuntime } });
   // Effort choices and Provider compatibility depend on the endpoint of this Session or peer config.
-  const currentEnv = metadata ? resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }).providerEnv
-    : resolveProviderEnv(current.providerId ?? agent.providerId ?? 'anthropic-sub', config);
+  const currentEnv = current.runtime === 'codex' || current.runtime === 'antigravity' || current.runtime === 'claude-code' ? undefined : metadata ? resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }).providerEnv
+    : resolveProviderEnv(current.providerId ?? agent.providerId ?? 'anthropic-sub', config, current.model);
   const runtime = current.runtime ?? 'builtin';
   const nativeCli = (runtime === 'codex' || runtime === 'claude-code' || runtime === 'antigravity') && current.runtimeSource !== 'managed-provider';
   const options: ImModelOption[] = [];
@@ -98,6 +98,18 @@ export function sessionEffortChoices(context: Awaited<ReturnType<typeof modelCon
   return reasoningEffortChoices(current.runtime ?? 'builtin', context.currentEnv?.apiProtocol, current.providerId, current.model, context.currentEnv?.baseUrl);
 }
 
+/** Validate effort against the target model's wire protocol, including per-model providers. */
+export function effortForModelSelection(
+  previous: string | undefined, runtime: string, option: ImModelOption, config: ReturnType<typeof loadConfig>,
+) {
+  const { selection } = option;
+  const providerId = selection.kind === 'product-provider' ? selection.providerId : undefined;
+  const env = providerId !== undefined && runtime === 'builtin' ? resolveProviderEnv(providerId, config, selection.model) : undefined;
+  return coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(previous, option.capabilities), runtime, {
+    providerId, model: selection.model, apiProtocol: env?.apiProtocol, providerBaseUrl: env?.baseUrl,
+  });
+}
+
 export function birthForSelection(context: Awaited<ReturnType<typeof modelContext>>, selection: ImModelSelection) {
   const mutation = mutationForAgentModelSelection(context.agent, selection);
   const targetAgent = { ...context.agent, ...resolveAgentConfigMutation(context.agent, mutation) };
@@ -146,13 +158,14 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       const selection = option.selection;
       if (option.requiresNewSession) {
         if (body.allowNewSession !== true) return json({ success: false, error: '模型兼容性已变化，请重新发送 /model 查看列表' }, 409);
-        return json({ success: false, requiresNewSession: true, birth: { ...birthForSelection(context, selection), ...(sessionOnly ? {
-          reasoningEffort: coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(metadata.reasoningEffort, option.capabilities), selection.kind === 'external-cli' ? selection.runtime : selection.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID ? 'codex' : metadata.runtime ?? 'builtin'),
+        const birth = birthForSelection(context, selection);
+        return json({ success: false, requiresNewSession: true, birth: { ...birth, ...(sessionOnly ? {
+          reasoningEffort: effortForModelSelection(metadata.reasoningEffort, birth.runtime ?? 'builtin', option, context.config),
           mcpEnabledServers: metadata.mcpEnabledServers ?? [], enabledPluginIds: metadata.enabledPluginIds ?? [], enabledOfficialToolIds: metadata.enabledOfficialToolIds ?? [],
         } : {}) } }, 409);
       }
       const runtime = metadata.runtime ?? 'builtin';
-      const effort = coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(metadata.reasoningEffort, option.capabilities), runtime);
+      const effort = effortForModelSelection(metadata.reasoningEffort, runtime, option, context.config);
       const payload = selection.kind === 'external-cli' ? { model: selection.model, reasoningEffort: effort }
         : selection.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID
           ? { providerExecutionIdentity: createRuntimeBackedProviderIdentity({ providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: selection.model }), model: selection.model, reasoningEffort: effort }
@@ -163,7 +176,7 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       broadcast('chat:session-config-changed', { sessionId: updated.id });
       if (engine.getCurrentSessionContext().sessionId !== body.sessionId) return json({ success: false, sessionConfig: 'saved', runtimeApply: 'failed', error: '会话已切换，原会话模型已保存，请查看 /status' }, 409);
       let applied;
-      try { applied = await engine.applyModelSelection({ model: selection.model, providerEnv: selection.kind === 'product-provider' && selection.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID ? (metadata.providerId === selection.providerId ? context.currentEnv : resolveProviderEnv(selection.providerId, context.config)) : undefined, reasoningEffort: effort });
+      try { applied = await engine.applyModelSelection({ model: selection.model, providerEnv: selection.kind === 'product-provider' && selection.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID ? resolveProviderEnv(selection.providerId, context.config, selection.model) : undefined, reasoningEffort: effort });
       } catch { return json({ success: false, sessionConfig: 'saved', runtimeApply: 'failed', error: '会话模型已保存，运行时应用失败；请查看 /status 后重试' }, 500); }
       if (!applied.success) return json({ success: false, sessionConfig: 'saved', runtimeApply: 'failed', error: applied.error }, 500);
       if (sessionOnly) return json({ success: true, sessionConfig: 'saved', runtimeApply: applied.status ?? 'applied' });

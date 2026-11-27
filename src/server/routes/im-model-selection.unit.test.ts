@@ -96,6 +96,20 @@ describe('private IM Session model owner', () => {
     expect(await response!.json()).toMatchObject({ success: true });
     expect(metadata).toMatchObject({ reasoningEffort: 'default', permissionMode: 'plan', mcpEnabledServers: ['mcp-a'] });
   });
+  it.each([['xai-sub', 'grok-4.3', 'none'], ['alpha', 'two', 'minimal']])(
+    'preserves %s per-model effort during IM model selection', async (providerId, model, effort) => {
+      const provider = { id: providerId, name: providerId, type: 'api', apiProtocol: 'openai', models: [{ model, modelName: model }] };
+      const currentEnv = { ...env, providerId, apiProtocol: 'openai' };
+      mocks.providers.mockReturnValue([provider]);
+      mocks.resolve.mockReturnValue({ providerEnv: currentEnv });
+      mocks.env.mockReturnValue(currentEnv);
+      metadata = { ...metadata, providerId, model, providerRoute: createConcreteProviderRoute(providerId, model), reasoningEffort: effort };
+      const response = await choose(selection(providerId, model));
+      expect(await response!.json()).toMatchObject({ success: true });
+      expect(mocks.env).toHaveBeenCalledWith(providerId, expect.anything(), model);
+      expect(metadata.reasoningEffort).toBe(effort);
+    },
+  );
   it('keeps low permission, MCP and plugins while canonical routes materialize current credentials', async () => {
     const response = await choose();
     expect(response!.status).toBe(200);
@@ -228,7 +242,7 @@ describe('Team AI peer-config base', () => {
 
   it('resolves the Provider endpoint of the peer config, not the Agent default', async () => {
     const context = await modelContext('a', undefined, { runtime: 'builtin', providerId: 'beta', model: 'two' });
-    expect(mocks.env).toHaveBeenCalledWith('beta', expect.anything());
+    expect(mocks.env).toHaveBeenCalledWith('beta', expect.anything(), 'two');
     expect(context.currentEnv).toMatchObject({ providerId: 'beta' });
     expect(context.options.find(option => option.isCurrent)?.selection).toEqual(selection('beta', 'two'));
   });
