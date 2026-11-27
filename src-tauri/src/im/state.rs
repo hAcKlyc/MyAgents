@@ -170,6 +170,7 @@ pub(super) fn normalize_runtime_type(runtime: Option<&str>) -> String {
         Some("dsh") => "dsh".to_string(),
         Some("claude-code") => "claude-code".to_string(),
         Some("codex") => "codex".to_string(),
+        Some("antigravity") => "antigravity".to_string(),
         _ => "builtin".to_string(),
     }
 }

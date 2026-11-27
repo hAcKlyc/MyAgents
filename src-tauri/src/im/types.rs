@@ -2160,8 +2160,12 @@ mod tests {
             "bypassPermissions"
         );
         agent.runtime = Some("antigravity".to_string());
+        agent.provider_id = Some("codex-sub".to_string());
+        let config = channel.to_im_config(&agent);
+        assert_eq!(config.runtime_identity().runtime, "antigravity");
+        assert_eq!(config.runtime_identity().runtime_source.as_deref(), Some("system-cli"));
         assert_eq!(
-            channel.to_im_config(&agent).permission_mode,
+            config.permission_mode,
             "dangerously-skip-permissions"
         );
     }
