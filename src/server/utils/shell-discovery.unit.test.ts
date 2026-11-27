@@ -13,6 +13,17 @@ describe('external CLI shell discovery', () => {
   });
   afterEach(() => vi.unstubAllEnvs());
 
+  it.runIf(process.platform !== 'win32')('consumes the host snapshot without probing or inheriting its envelope', async () => {
+    vi.stubEnv('MYAGENTS_SHELL_SNAPSHOT_V1', JSON.stringify({
+      generation: 2, path: '/new/bin:/bin', proxy: { https_proxy: 'a b\\c\nd', NO_PROXY: '', UNKNOWN: 'discard' },
+    }));
+    const { ensureShellPath, getShellEnv, getDetectedTerminalProxyEnv } = await import('./shell');
+    expect((await ensureShellPath()).split(':')[0]).toBe('/new/bin');
+    expect(getDetectedTerminalProxyEnv()).toEqual({ https_proxy: 'a b\\c\nd', NO_PROXY: '' });
+    expect(getShellEnv()).not.toHaveProperty('MYAGENTS_SHELL_SNAPSHOT_V1');
+    expect(shell.execFile).not.toHaveBeenCalled();
+  });
+
   it.runIf(process.platform !== 'win32')('first use starts discovery and waits for user PATH ahead of fallback', async () => {
     const { ensureShellPath, getShellPath } = await import('./shell');
     const discovering = ensureShellPath();
@@ -20,7 +31,8 @@ describe('external CLI shell discovery', () => {
     const [, args, , complete] = shell.execFile.mock.calls[0];
     expect(args.slice(0, 3)).toEqual(['-i', '-l', '-c']);
     const selected = '/user-selected-node/bin';
-    complete(null, `banner\n__MYAGENTS_PATH_${process.pid}__${selected}:/opt/homebrew/bin:/usr/bin__MYAGENTS_PATH_${process.pid}__\n`);
+    const marker = args[3].split(' ').at(-1);
+    complete(null, ['banner\n', marker, `PATH=${selected}:/opt/homebrew/bin:/usr/bin`, marker, ''].join('\0'));
     expect((await discovering).split(':').slice(0, 3)).toEqual([selected, '/opt/homebrew/bin', '/usr/bin']);
     expect(getShellPath().split(':')[0]).toBe(selected);
     await ensureShellPath();

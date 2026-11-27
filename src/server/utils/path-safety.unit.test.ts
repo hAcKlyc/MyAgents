@@ -52,10 +52,9 @@ describe('validateExternalReadPathNode — blacklist (lexical, no fs)', () => {
 // Symlink-escape defense needs real inodes; POSIX only (Windows symlink needs
 // elevation). The headline attack: ~/.codex/evil_link → /etc, read through it.
 describe.skipIf(isWin)('validateExternalReadPathNode — symlink escape (real fs)', () => {
-  // Sandbox under HOME, NOT os.tmpdir(): on macOS tmpdir is /var/folders/... and
-  // /var is itself blacklisted, which would mask the symlink/realpath checks.
+  // POSIX /tmp remains readable under this policy, including macOS /private/tmp.
   let dir: string;
-  beforeAll(() => { dir = mkdtempSync(path.join(homedir(), '.ma-pathsafety-test-')); });
+  beforeAll(() => { dir = mkdtempSync('/tmp/ma-pathsafety-test-'); });
   afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
 
   it('accepts a real regular file (canonicalize on)', () => {

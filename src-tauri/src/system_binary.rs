@@ -88,7 +88,7 @@ pub fn augmented_path() -> std::ffi::OsString {
     append_windows_runtime_dirs(&mut parts);
 
     #[cfg(not(target_os = "windows"))]
-    let shell_path = detect_shell_path();
+    let shell_path = shell_environment(false).map(|snapshot| snapshot.path);
     #[cfg(target_os = "windows")]
     let shell_path: Option<String> = None;
     std::env::join_paths(merge_search_paths(
@@ -232,87 +232,221 @@ fn append_windows_runtime_dirs(parts: &mut Vec<String>) {
     }
 }
 
-/// Detect the user's full shell PATH by spawning an interactive login shell.
-///
-/// GUI apps (Tauri/Finder) inherit a minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`).
-/// Tools installed via NVM, fnm, app bundles (e.g., `/Applications/Codex.app/...`),
-/// or custom PATH entries in .zshrc are invisible to the hardcoded directory list.
-///
-/// This mirrors the TypeScript `getShellPath()` in `src/server/utils/shell.ts`:
-/// spawns `$SHELL -i -l -c 'echo $PATH'` with marker extraction to handle
-/// noisy .zshrc output (p10k, oh-my-zsh banners, conda, etc.).
-///
-/// Cached via `OnceLock` — only spawns once per process lifetime.
-#[cfg(not(target_os = "windows"))]
-fn detect_shell_path() -> Option<String> {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+const SIDECAR_SHELL_ENV: &str = "MYAGENTS_SHELL_SNAPSHOT_V1";
 
-    CACHED
-        .get_or_init(|| {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-            let marker = format!("__MYAGENTS_PATH_{}__", std::process::id());
-            // NOTE: ${PATH} (braced) is required — unbraced $PATH__MARKER__ would be
-            // parsed as a single variable name because underscores are valid identifiers.
-            let script = format!("echo \"{marker}${{PATH}}{marker}\"");
+#[cfg(unix)]
+#[derive(Clone, serde::Serialize)]
+struct ShellEnvironment {
+    generation: u64,
+    path: String,
+    proxy: std::collections::BTreeMap<String, String>,
+}
 
-            // Spawn with timeout to guard against .zshrc that launches tmux/screen.
-            let mut child = match crate::process_cmd::new(&shell)
-                .args(["-i", "-l", "-c", &script])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(_) => return None,
-            };
+// The probe lock serializes shell starts; Sidecar spawn only reads the published snapshot.
+#[cfg(unix)]
+#[derive(Default)]
+struct ShellDiscovery {
+    snapshot: std::sync::Mutex<Option<ShellEnvironment>>,
+    probe: std::sync::Mutex<()>,
+}
 
-            // Same five-second discovery budget as Node shell.ts.
-            let output = {
-                use std::time::{Duration, Instant};
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break child.wait_with_output(),
-                        Ok(None) if Instant::now() < deadline => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return None;
-                        }
-                    }
-                }
-            };
+#[cfg(unix)]
+fn shell_discovery() -> &'static ShellDiscovery {
+    static OWNER: std::sync::OnceLock<ShellDiscovery> = std::sync::OnceLock::new();
+    OWNER.get_or_init(ShellDiscovery::default)
+}
 
-            match output {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    // Extract PATH from between markers (immune to noisy shell output)
-                    let start_tag = &marker;
-                    let end_tag = &marker;
-                    if let Some(start) = stdout.find(start_tag) {
-                        let after_start = start + start_tag.len();
-                        if let Some(end) = stdout[after_start..].find(end_tag) {
-                            let path = &stdout[after_start..after_start + end];
-                            if path.len() > 10 {
-                                return Some(path.to_string());
-                            }
-                        }
-                    }
-                    None
-                }
-                _ => None,
+#[cfg(unix)]
+fn shell_environment(force: bool) -> Option<ShellEnvironment> {
+    let owner = shell_discovery();
+    let current = || {
+        owner
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    if !force {
+        if let Some(snapshot) = current() {
+            return Some(snapshot);
+        }
+    }
+    let _probe = owner.probe.lock().unwrap_or_else(|e| e.into_inner());
+    if !force {
+        if let Some(snapshot) = current() {
+            return Some(snapshot);
+        }
+    }
+    let shell = std::env::var_os("SHELL")
+        .filter(|value| std::path::Path::new(value).is_file())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut snapshot = discover_shell(crate::process_cmd::new(shell))?;
+    let mut published = owner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    snapshot.generation = published.as_ref().map_or(1, |prior| prior.generation + 1);
+    *published = Some(snapshot.clone());
+    Some(snapshot)
+}
+
+pub(crate) fn refresh_shell_environment(force: bool) {
+    #[cfg(unix)]
+    let _ = shell_environment(force);
+    #[cfg(not(unix))]
+    let _ = force;
+}
+
+pub(crate) fn apply_sidecar_shell_environment(cmd: &mut std::process::Command) {
+    cmd.env_remove(SIDECAR_SHELL_ENV);
+    #[cfg(unix)]
+    if let Some(snapshot) = shell_discovery()
+        .snapshot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if let Ok(json) = serde_json::to_string(snapshot) {
+            cmd.env(SIDECAR_SHELL_ENV, json);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn discover_shell(mut cmd: std::process::Command) -> Option<ShellEnvironment> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    // The user's interactive shell sets exported variables; a POSIX child serializes
+    // only our nine fields, including empty and multiline values (also works on fish).
+    let probe: String =
+        serde_json::from_str(include_str!("../../src/shared/terminal-shell-probe.json")).ok()?;
+    cmd.args(["-i", "-l", "-c", &format!("{probe} {marker}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::process_cmd::spawn_tree(&mut cmd).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // Keep only the tail: a verbose interactive rc can exceed the OS pipe buffer.
+        // The probe execs last, so its NUL-framed result follows any startup chatter.
+        const LIMIT: usize = 1024 * 1024;
+        let mut tail = std::collections::VecDeque::new();
+        let mut buf = [0; 8192];
+        while let Ok(n) = stdout.read(&mut buf) {
+            if n == 0 {
+                let _ = sender.send(parse_shell_output(tail.make_contiguous(), &marker));
+                break;
             }
-        })
-        .clone()
+            tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
+            tail.extend(&buf[..n]);
+        }
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                if let Ok(snapshot) =
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    return snapshot;
+                }
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[cfg(unix)]
+fn parse_shell_output(output: &[u8], marker: &str) -> Option<ShellEnvironment> {
+    let mut fields = output.split(|b| *b == 0);
+    fields.find(|field| *field == marker.as_bytes())?;
+    let path = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .strip_prefix("PATH=")?
+        .to_owned();
+    let mut proxy = std::collections::BTreeMap::new();
+    for field in fields {
+        if field == marker.as_bytes() {
+            return Some(ShellEnvironment {
+                generation: 0,
+                path,
+                proxy,
+            });
+        }
+        let (key, value) = std::str::from_utf8(field).ok()?.split_once('=')?;
+        if !matches!(
+            key,
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "all_proxy"
+                | "no_proxy"
+        ) {
+            return None;
+        }
+        proxy.insert(key.to_owned(), value.to_owned());
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::merge_search_paths;
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_probe_handles_login_noise_and_exported_values() {
+        let temp = tempfile::tempdir().unwrap();
+        for (binary, flags) in [
+            ("/bin/sh", ""),
+            ("/bin/bash", "--norc"),
+            ("/bin/zsh", "-f"),
+            ("/usr/bin/fish", "--no-config"),
+            ("/opt/homebrew/bin/fish", "--no-config"),
+        ] {
+            if !std::path::Path::new(binary).exists() {
+                continue;
+            }
+            // Emulate the startup rc in an isolated home before handing its
+            // command to the real shell parser. 200k exceeds a macOS pipe.
+            let wrapper = temp.path().join("fixture.sh");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    r#"
+                test "$1,$2,$3" = "-i,-l,-c" || exit 1
+                /usr/bin/head -c 200000 /dev/zero | /usr/bin/tr '\000' x
+                exec {binary} {flags} -c "$4"
+            "#
+                ),
+            )
+            .unwrap();
+            let mut cmd = crate::process_cmd::new("/bin/sh");
+            cmd.arg(wrapper)
+                .env_clear()
+                .env("HOME", temp.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("https_proxy", "a b\\c\nd=e")
+                .env("NO_PROXY", "");
+            let snapshot = super::discover_shell(cmd).expect(binary);
+            assert_eq!(snapshot.path, "/usr/bin:/bin");
+            assert_eq!(
+                snapshot.proxy.get("https_proxy").map(String::as_str),
+                Some("a b\\c\nd=e")
+            );
+            assert_eq!(snapshot.proxy.get("NO_PROXY").map(String::as_str), Some(""));
+            assert!(!snapshot.proxy.contains_key("HTTP_PROXY"));
+        }
+    }
 
     #[test]
     fn user_path_precedence_matches_sidecar() {

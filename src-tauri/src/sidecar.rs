@@ -299,6 +299,7 @@ fn append_sidecar_entrypoint_args(
     port: u16,
     role: SidecarProcessRole,
 ) {
+    crate::system_binary::apply_sidecar_shell_environment(cmd);
     cmd.env("MYAGENTS_APP_VERSION", env!("CARGO_PKG_VERSION"));
     cmd.env(
         "MYAGENTS_APP_BUILD_MODE",

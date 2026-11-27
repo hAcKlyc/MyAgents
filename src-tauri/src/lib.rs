@@ -920,6 +920,8 @@ pub fn run() {
 
             // Initialize global AppHandle for unified logging (IM module etc.)
             logger::init_app_handle(app.handle().clone());
+            #[cfg(unix)]
+            std::thread::spawn(|| system_binary::refresh_shell_environment(false));
 
             // Pattern 6: spawn the buffered writer task so subsequent
             // ulog_*! calls go through the bounded mpsc → BufWriter path

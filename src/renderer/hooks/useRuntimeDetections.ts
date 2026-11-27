@@ -19,7 +19,7 @@ export function useRuntimeDetections() {
   const retry = useCallback(() => setRequest(value => value + 1), []);
   useEffect(() => {
     let cancelled = false;
-    void invoke<RuntimeDetections>('cmd_detect_runtimes')
+    void invoke<RuntimeDetections>('cmd_detect_runtimes', { force: request > 0 })
       .then(detections => {
         if (!cancelled) setSnapshot({ request, detections });
       })

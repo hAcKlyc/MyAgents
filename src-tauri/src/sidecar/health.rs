@@ -92,8 +92,17 @@ pub(super) fn wait_for_readiness(port: u16, timeout_secs: u64) -> Result<(), Str
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_phase: Option<String> = None;
-    while std::time::Instant::now() < deadline {
-        match client.get(&url).send() {
+    let mut delays = [20, 40, 80, 150].into_iter();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match client
+            .get(&url)
+            .timeout(remaining.min(Duration::from_secs(2)))
+            .send()
+        {
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::NOT_FOUND {
@@ -120,7 +129,10 @@ pub(super) fn wait_for_readiness(port: u16, timeout_secs: u64) -> Result<(), Str
                 // Sidecar not yet listening, or transient error — try again.
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        let delay = Duration::from_millis(delays.next().unwrap_or(250));
+        std::thread::sleep(
+            delay.min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
     }
     let phase_part = last_phase
         .map(|p| format!(" (last phase: {})", p))
@@ -179,6 +191,18 @@ mod tests {
                 Err(error) => panic!("test accept: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn readiness_request_cannot_outlive_the_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Keep the listening socket alive without replying to the request.
+        let started = std::time::Instant::now();
+        assert!(wait_for_readiness(port, 1)
+            .unwrap_err()
+            .contains("timed out"));
+        assert!(started.elapsed() < Duration::from_millis(1800));
     }
 
     // Real loopback HTTP, with initialization controlled by the test. No Node

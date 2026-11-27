@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime, State};
 
@@ -3673,6 +3673,8 @@ pub struct RuntimeDetectionResult {
     pub version: Option<String>,
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub readiness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -3687,107 +3689,41 @@ struct RuntimeDetectionCache {
 const RUNTIME_DETECTION_CACHE_TTL: Duration = Duration::from_secs(30);
 const RUNTIME_DETECTION_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct RuntimeDetectionState {
-    cache: Option<RuntimeDetectionCache>,
-    in_progress: bool,
-}
-
-struct RuntimeDetectionGate {
-    state: Mutex<RuntimeDetectionState>,
-    done: Condvar,
-}
-
-enum RuntimeDetectionGateDecision {
-    CacheHit(HashMap<String, RuntimeDetectionResult>),
-    JoinInFlight,
-    RunDetection,
-}
-
-static RUNTIME_DETECTION_GATE: OnceLock<RuntimeDetectionGate> = OnceLock::new();
-
-fn should_use_runtime_detection_cache(now: Instant, cached_at: Instant, ttl: Duration) -> bool {
-    now.saturating_duration_since(cached_at) < ttl
-}
-
-fn clone_runtime_detection_cache_results(
-    cache: &RuntimeDetectionCache,
+/// Inventory runs on a blocking worker. One lock serializes scans and publishes
+/// their result; a manual refresh always starts a scan after the click.
+fn cached_runtime_detection(
+    cache: &Mutex<Option<RuntimeDetectionCache>>,
+    force: bool,
+    scan: impl FnOnce() -> HashMap<String, RuntimeDetectionResult>,
 ) -> HashMap<String, RuntimeDetectionResult> {
-    cache.results.clone()
-}
-
-fn runtime_detection_gate() -> &'static RuntimeDetectionGate {
-    RUNTIME_DETECTION_GATE.get_or_init(|| RuntimeDetectionGate {
-        state: Mutex::new(RuntimeDetectionState {
-            cache: None,
-            in_progress: false,
-        }),
-        done: Condvar::new(),
-    })
-}
-
-fn runtime_detection_gate_decision(
-    gate: &RuntimeDetectionGate,
-    now: Instant,
-    ttl: Duration,
-) -> RuntimeDetectionGateDecision {
-    let mut state = match gate.state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-
-    if let Some(cache) = state.cache.as_ref() {
-        if should_use_runtime_detection_cache(now, cache.detected_at, ttl) {
-            return RuntimeDetectionGateDecision::CacheHit(clone_runtime_detection_cache_results(
-                cache,
-            ));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !force {
+        if let Some(hit) = cache
+            .as_ref()
+            .filter(|hit| hit.detected_at.elapsed() < RUNTIME_DETECTION_CACHE_TTL)
+        {
+            emit_perf_trace(
+                PerfTrace::new(PerfTraceName::Runtime, "detect_cache_hit")
+                    .status("ok")
+                    .count(hit.results.len() as u64),
+            );
+            return hit.results.clone();
         }
     }
-
-    if state.in_progress {
-        RuntimeDetectionGateDecision::JoinInFlight
-    } else {
-        state.in_progress = true;
-        RuntimeDetectionGateDecision::RunDetection
-    }
-}
-
-fn wait_for_runtime_detection_result(
-    gate: &RuntimeDetectionGate,
-) -> HashMap<String, RuntimeDetectionResult> {
-    let mut state = match gate.state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-
-    while state.in_progress {
-        state = match gate.done.wait(state) {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-    }
-
-    state
-        .cache
-        .as_ref()
-        .map(clone_runtime_detection_cache_results)
-        .unwrap_or_default()
-}
-
-fn finish_runtime_detection(
-    gate: &RuntimeDetectionGate,
-    detected_at: Instant,
-    results: &HashMap<String, RuntimeDetectionResult>,
-) {
-    let mut state = match gate.state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    state.cache = Some(RuntimeDetectionCache {
-        detected_at,
+    let start = trace_start();
+    emit_perf_trace(PerfTrace::new(PerfTraceName::Runtime, "detect_start"));
+    let results = scan();
+    emit_perf_trace(
+        PerfTrace::new(PerfTraceName::Runtime, "detect_done")
+            .duration_ms(elapsed_ms(start))
+            .status("ok")
+            .count(results.len() as u64),
+    );
+    *cache = Some(RuntimeDetectionCache {
+        detected_at: Instant::now(),
         results: results.clone(),
     });
-    state.in_progress = false;
-    gate.done.notify_all();
+    results
 }
 
 fn run_runtime_detection(resource_dir: Option<&Path>) -> HashMap<String, RuntimeDetectionResult> {
@@ -3811,6 +3747,7 @@ fn run_runtime_detection_with_policy(
                 installed: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 path: None,
+                revision: None,
                 readiness: Some("ready".to_string()),
                 reason: None,
             }
@@ -3851,6 +3788,7 @@ fn runtime_not_distributed() -> RuntimeDetectionResult {
         installed: false,
         version: None,
         path: None,
+        revision: None,
         readiness: Some("unavailable".to_string()),
         reason: Some("not-distributed".to_string()),
     }
@@ -3860,11 +3798,14 @@ fn runtime_not_distributed() -> RuntimeDetectionResult {
 #[tauri::command]
 pub async fn cmd_detect_runtimes<R: Runtime>(
     app_handle: AppHandle<R>,
+    force: Option<bool>,
 ) -> HashMap<String, RuntimeDetectionResult> {
     let resource_dir = app_handle.path().resource_dir().ok();
-    tauri::async_runtime::spawn_blocking(move || detect_runtimes_blocking(resource_dir))
-        .await
-        .unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(move || {
+        detect_runtimes_blocking(resource_dir, force.unwrap_or_default())
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// The conversation branch menu needs the system Codex version, independently
@@ -3899,57 +3840,54 @@ pub async fn cmd_system_codex_version() -> Option<String> {
 
 fn detect_runtimes_blocking(
     resource_dir: Option<PathBuf>,
+    force: bool,
 ) -> HashMap<String, RuntimeDetectionResult> {
-    let now = Instant::now();
-    let gate = runtime_detection_gate();
-    match runtime_detection_gate_decision(gate, now, RUNTIME_DETECTION_CACHE_TTL) {
-        RuntimeDetectionGateDecision::CacheHit(results) => {
-            emit_perf_trace(
-                PerfTrace::new(PerfTraceName::Runtime, "detect_cache_hit")
-                    .status("ok")
-                    .count(results.len() as u64),
-            );
-            return results;
+    static CACHE: Mutex<Option<RuntimeDetectionCache>> = Mutex::new(None);
+    cached_runtime_detection(&CACHE, force, || {
+        if force {
+            crate::system_binary::refresh_shell_environment(true);
         }
-        RuntimeDetectionGateDecision::JoinInFlight => {
-            let start = trace_start();
-            emit_perf_trace(PerfTrace::new(PerfTraceName::Runtime, "detect_join"));
-            let results = wait_for_runtime_detection_result(gate);
-            emit_perf_trace(
-                PerfTrace::new(PerfTraceName::Runtime, "detect_join_done")
-                    .duration_ms(elapsed_ms(start))
-                    .status("ok")
-                    .count(results.len() as u64),
-            );
-            return results;
-        }
-        RuntimeDetectionGateDecision::RunDetection => {}
+        run_runtime_detection(resource_dir.as_deref())
+    })
+}
+
+/// Installation and file-backed login identity for directory caching. Never
+/// read credentials, execute the CLI, or expose an account/path in this key.
+fn cli_catalog_revision(path: &Path, auth_file: Option<&Path>) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut fingerprint = DefaultHasher::new();
+    for file in std::iter::once(path).chain(auth_file) {
+        let resolved = fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
+        resolved.hash(&mut fingerprint);
+        let metadata = fs::metadata(&resolved).ok();
+        metadata
+            .as_ref()
+            .map(fs::Metadata::len)
+            .hash(&mut fingerprint);
+        metadata
+            .and_then(|m| m.modified().ok())
+            .hash(&mut fingerprint);
     }
-
-    let start = trace_start();
-    emit_perf_trace(PerfTrace::new(PerfTraceName::Runtime, "detect_start"));
-
-    let results = run_runtime_detection(resource_dir.as_deref());
-
-    emit_perf_trace(
-        PerfTrace::new(PerfTraceName::Runtime, "detect_done")
-            .duration_ms(elapsed_ms(start))
-            .status("ok")
-            .count(results.len() as u64),
-    );
-
-    finish_runtime_detection(gate, Instant::now(), &results);
-
-    results
+    format!("{:016x}", fingerprint.finish())
 }
 
 fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
     match crate::system_binary::find(binary_name) {
         Some(path) => {
+            let auth_file = if binary_name == "codex" {
+                std::env::var_os("CODEX_HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+                    .map(|home| home.join("auth.json"))
+            } else {
+                None
+            };
             RuntimeDetectionResult {
                 installed: true,
                 version: None,
                 path: Some(path.to_string_lossy().to_string()),
+                revision: Some(cli_catalog_revision(&path, auth_file.as_deref())),
                 readiness: None,
                 reason: None,
             }
@@ -3958,6 +3896,7 @@ fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
             installed: false,
             version: None,
             path: None,
+            revision: None,
             readiness: Some("unavailable".to_string()),
             reason: Some("artifact-missing".to_string()),
         },
@@ -3991,6 +3930,7 @@ fn detect_dsh_runtime(resource_dir: Option<&Path>) -> RuntimeDetectionResult {
             installed: false,
             version: None,
             path: None,
+            revision: None,
             readiness: Some("unavailable".to_string()),
             reason: Some("artifact-invalid".to_string()),
         };
@@ -4008,6 +3948,7 @@ fn detect_dsh_runtime_with_lock(
             installed: false,
             version,
             path: None,
+            revision: None,
             readiness: Some("unavailable".to_string()),
             reason: Some("platform-unverified".to_string()),
         };
@@ -4030,6 +3971,7 @@ fn detect_dsh_runtime_with_lock(
             installed: false,
             version,
             path: None,
+            revision: None,
             readiness: Some("unavailable".to_string()),
             reason: Some("platform-unverified".to_string()),
         };
@@ -4064,6 +4006,7 @@ fn detect_dsh_runtime_with_lock(
                 installed: true,
                 version,
                 path: Some(root.to_string_lossy().to_string()),
+                revision: None,
                 readiness: Some(if release_ready { "ready" } else { "unverified-dev-runtime" }.to_string()),
                 reason: None,
             }
@@ -4072,6 +4015,7 @@ fn detect_dsh_runtime_with_lock(
             installed: false,
             version,
             path: None,
+            revision: None,
             readiness: Some("unavailable".to_string()),
             reason: Some("artifact-missing".to_string()),
         },
@@ -4158,28 +4102,6 @@ mod runtime_detection_cache_tests {
     }
 
     #[test]
-    fn runtime_detection_cache_hit_within_ttl() {
-        let cached_at = Instant::now();
-        let now = cached_at + Duration::from_secs(29);
-        assert!(should_use_runtime_detection_cache(
-            now,
-            cached_at,
-            Duration::from_secs(30),
-        ));
-    }
-
-    #[test]
-    fn runtime_detection_cache_miss_after_ttl() {
-        let cached_at = Instant::now();
-        let now = cached_at + Duration::from_secs(30);
-        assert!(!should_use_runtime_detection_cache(
-            now,
-            cached_at,
-            Duration::from_secs(30),
-        ));
-    }
-
-    #[test]
     fn dsh_only_detection_cannot_be_reenabled_by_installed_runtimes() {
         let policy = crate::runtime_distribution_policy::RuntimeDistributionPolicy::parse(
             r#"{
@@ -4248,97 +4170,49 @@ mod runtime_detection_cache_tests {
     }
 
     #[test]
-    fn runtime_detection_cache_returns_clone_not_shared_map() {
-        let mut results = HashMap::new();
-        results.insert(
-            "codex".to_string(),
-            RuntimeDetectionResult {
-                installed: true,
-                version: Some("1".to_string()),
-                path: Some("/bin/codex".to_string()),
-                readiness: Some("ready".to_string()),
-                reason: None,
-            },
-        );
-        let cache = RuntimeDetectionCache {
-            detected_at: Instant::now(),
-            results,
-        };
-
-        let mut cloned = clone_runtime_detection_cache_results(&cache);
-        cloned.insert(
-            "claude-code".to_string(),
-            RuntimeDetectionResult {
-                installed: false,
-                version: None,
-                path: None,
-                readiness: Some("unavailable".to_string()),
-                reason: Some("artifact-missing".to_string()),
-            },
-        );
-
-        assert!(cache.results.contains_key("codex"));
-        assert!(!cache.results.contains_key("claude-code"));
-    }
-
-    fn test_gate() -> RuntimeDetectionGate {
-        RuntimeDetectionGate {
-            state: Mutex::new(RuntimeDetectionState {
-                cache: None,
-                in_progress: false,
-            }),
-            done: Condvar::new(),
-        }
-    }
-
-    fn test_detection_result() -> RuntimeDetectionResult {
-        RuntimeDetectionResult {
-            installed: true,
-            version: Some("1.0.0".to_string()),
-            path: Some("/bin/codex".to_string()),
-            readiness: Some("ready".to_string()),
-            reason: None,
-        }
+    fn cli_directory_revision_changes_after_install_or_login_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("codex");
+        let auth = dir.path().join("auth.json");
+        fs::write(&executable, "v1").unwrap();
+        let revision = || cli_catalog_revision(&executable, Some(&auth));
+        let initial = revision();
+        fs::write(&executable, "v2-updated").unwrap();
+        assert_ne!(revision(), initial);
+        let logged_out = revision();
+        fs::write(&auth, "opaque fixture").unwrap();
+        assert_ne!(revision(), logged_out);
+        fs::remove_file(&auth).unwrap();
+        assert_eq!(revision(), logged_out);
     }
 
     #[test]
-    fn runtime_detection_gate_first_miss_runs_detection() {
-        let gate = test_gate();
-        match runtime_detection_gate_decision(&gate, Instant::now(), Duration::from_secs(30)) {
-            RuntimeDetectionGateDecision::RunDetection => {}
-            _ => panic!("expected first cold miss to run detection"),
-        }
-        let state = gate.state.lock().unwrap();
-        assert!(state.in_progress);
-    }
-
-    #[test]
-    fn runtime_detection_gate_concurrent_miss_joins_in_flight_detection() {
-        let gate = test_gate();
-        assert!(matches!(
-            runtime_detection_gate_decision(&gate, Instant::now(), Duration::from_secs(30)),
-            RuntimeDetectionGateDecision::RunDetection
-        ));
-        assert!(matches!(
-            runtime_detection_gate_decision(&gate, Instant::now(), Duration::from_secs(30)),
-            RuntimeDetectionGateDecision::JoinInFlight
-        ));
-    }
-
-    #[test]
-    fn runtime_detection_gate_cache_hit_returns_clone() {
-        let gate = test_gate();
-        let mut results = HashMap::new();
-        results.insert("codex".to_string(), test_detection_result());
-        finish_runtime_detection(&gate, Instant::now(), &results);
-
-        match runtime_detection_gate_decision(&gate, Instant::now(), Duration::from_secs(30)) {
-            RuntimeDetectionGateDecision::CacheHit(mut cached) => {
-                cached.remove("codex");
-                let state = gate.state.lock().unwrap();
-                assert!(state.cache.as_ref().unwrap().results.contains_key("codex"));
-            }
-            _ => panic!("expected cache hit"),
-        }
+    fn runtime_inventory_force_refresh_waits_for_running_scan_then_bypasses_its_result() {
+        let cache = Mutex::new(None);
+        let (scanning, started) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cache = &cache;
+            let first = scope.spawn(move || {
+                cached_runtime_detection(cache, false, || {
+                    scanning.send(()).unwrap();
+                    resume.recv().unwrap();
+                    HashMap::new()
+                })
+            });
+            started.recv().unwrap();
+            let forced = scope.spawn(move || {
+                cached_runtime_detection(cache, true, || {
+                    HashMap::from([("codex".to_string(), runtime_not_distributed())])
+                })
+            });
+            release.send(()).unwrap();
+            assert!(first.join().unwrap().is_empty());
+            assert!(forced.join().unwrap().contains_key("codex"));
+        });
+        let found = cached_runtime_detection(&cache, false, || panic!("expected refreshed cache"));
+        assert!(found.contains_key("codex"));
+        cache.lock().unwrap().as_mut().unwrap().detected_at -= RUNTIME_DETECTION_CACHE_TTL;
+        assert!(cached_runtime_detection(&cache, false, HashMap::new).is_empty());
     }
 }
