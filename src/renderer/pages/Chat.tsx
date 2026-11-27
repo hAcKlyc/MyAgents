@@ -749,7 +749,6 @@ export default function Chat({
     apiKeys,
     providerVerifyStatus,
     refreshProviderData,
-    refreshProviders,
     refreshConfig,
   } = useConfig();
   const currentProject = projects.find((p) =>
@@ -1422,7 +1421,10 @@ export default function Chat({
     }),
   );
   const [selectedModel, setSelectedModel] = useState<string | undefined>(
-    managedProviderRuntimeActive ? (initialMessage?.runtimeModel ?? managedCodexAgentModel(currentAgent)) : currentAgent?.model ??
+    managedProviderRuntimeActive
+      ? (initialMessage?.managedCodex ? initialMessage.runtimeModel
+        : initialMessage?.runtimeModel ?? managedCodexAgentModel(currentAgent))
+      : currentAgent?.model ??
       projectDefaults?.model ??
       currentProvider?.primaryModel,
   );
@@ -3572,8 +3574,8 @@ export default function Chat({
     }
     // Skip model override when joining existing sidecar — adoption effect will set the correct model
     const effectiveModel = managedProviderRuntimeActive ? managedCodexAgentModel(currentAgent) : currentAgent?.model ?? projectDefaults?.model;
-    if (effectiveModel && configDispositionRef.current === 'push') {
-      setSelectedModel(effectiveModel);
+    if ((effectiveModel || managedProviderRuntimeActive) && configDispositionRef.current === 'push') {
+      setSelectedModel(effectiveModel ?? undefined);
     }
     // #324 — same gating as model: builtin effort seeds from the agent default.
     // (External runtime seeding lives in the runtime-transition effect above.)
@@ -3581,7 +3583,9 @@ export default function Chat({
       !inputUsesExternalRuntimeControls &&
       configDispositionRef.current === 'push'
     ) {
-      setReasoningEffort(currentAgent?.reasoningEffort ?? 'default');
+      setReasoningEffort((managedProviderRuntimeActive
+        ? currentAgent?.runtimeConfig?.reasoningEffort
+        : currentAgent?.reasoningEffort) ?? 'default');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-time sync when project first loads
   }, [
@@ -3754,11 +3758,8 @@ export default function Chat({
     // primaryModel AND persist it to project/agent, permanently corrupting the
     // user's choice. Leave it; the send guard surfaces the unavailability instead.
     if (pinnedProviderUnavailable) return;
-    if (
-      currentProvider.type === 'subscription' &&
-      !isRuntimeBackedProvider(currentProvider)
-    )
-      return;
+    // Subscription catalogs are discovery, including the account-scoped Codex list.
+    if (currentProvider.type === 'subscription') return;
     if (
       !Array.isArray(currentProvider.models) ||
       currentProvider.models.length === 0
@@ -6783,10 +6784,6 @@ export default function Chat({
               globallyVisiblePlugins={globallyVisiblePlugins}
               workspaceEnabledPlugins={workspaceEnabledPlugins}
               onWorkspacePluginToggle={handleWorkspacePluginToggle}
-                    onRefreshProviders={async () => {
-                      await refreshProviders();
-                      setWorkspaceRefreshTrigger((value) => value + 1);
-                    }}
               onOpenAgentSettings={handleOpenAgentSettings}
               onWorkspaceRefresh={triggerWorkspaceRefresh}
               // Cron task props - the non-blocking status bar is rendered inside SimpleChatInput.
@@ -6817,17 +6814,9 @@ export default function Chat({
               onSlashAction={handleSlashAction}
               runtime={inputChromeRuntime}
               usesExternalRuntimeControls={inputUsesExternalRuntimeControls}
-                    managedReasoningModel={
-                      managedProviderRuntimeActive
-                        ? (codexModels.find(
-                            (model) => model.value === selectedModel,
-                          ) ?? null)
-                        : undefined
-              }
               runtimeModels={
-                      inputUsesExternalRuntimeControls
-                        ? runtimeModels
-                        : undefined
+                managedProviderRuntimeActive ? codexModels
+                  : inputUsesExternalRuntimeControls ? runtimeModels : undefined
               }
               runtimeModelsLoading={isConnected && runtimeModelsLoading && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
               runtimeModelsError={isConnected && runtimeModelsError && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}

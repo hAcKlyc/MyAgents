@@ -16,9 +16,10 @@ import { patchAgentConfig, patchAgentProjectConfig } from '@/config/services/age
 import { isProviderAvailable } from '@/config/services/providerService';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
 import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools';
+import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortAfterModelChange, reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
 import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
@@ -59,7 +60,7 @@ function permissionText(mode: string | null | undefined, t: TFunction<'settings'
 export default function WorkspaceBasicsSection({ project, agent, agentDir }: WorkspaceBasicsSectionProps) {
   const { t } = useTranslation('settings');
   const { t: tChat } = useTranslation('chat');
-  const { config, providers, apiKeys, providerVerifyStatus, managedCodexModelCatalogStatus, refreshProviders, patchProject, refreshConfig } = useConfig();
+  const { config, providers, apiKeys, providerVerifyStatus, managedCodexRuntimeModels, managedCodexModelCatalogStatus, refreshProviders, patchProject, refreshConfig } = useConfig();
   // Only credentialed providers — the picker must not expose a provider
   // the user can't actually use, and must match the Chat model switcher's
   // "available" set (see useAvailableProviders for rationale).
@@ -95,13 +96,17 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const isAntigravity = currentRuntime === 'antigravity';
   const systemCatalog = useRuntimeModelCatalog(isAntigravity ? 'antigravity' : undefined,
     openPopup === 'model', 'system-cli', isAntigravity ? runtimeDetection.detections.antigravity.revision : undefined);
-  const managedProvider = providers.find(provider => provider.id === 'codex-sub');
   const nativeCatalog = usesManagedCodexProvider ? {
-    models: (managedProvider?.models ?? []).map(model => ({ value: model.model, displayName: model.modelName || model.model })),
+    models: managedCodexRuntimeModels,
     loading: managedCodexModelCatalogStatus === 'loading',
     error: managedCodexModelCatalogStatus === 'error',
     retry: refreshProviders,
   } : systemCatalog;
+  const managedDefaultModel = usesManagedCodexProvider ? managedCodexRuntimeModels.find(model => model.isDefault) : undefined;
+  const nativeModel = usesManagedCodexProvider ? managedCodexAgentModel(agent) : agentRuntimeConfig?.model;
+  const defaultModelLabel = managedDefaultModel
+    ? tChat('input.runtimeDefaultModelWithName', { name: managedDefaultModel.displayName })
+    : t('agentSettings.basics.defaultModel');
   const availableProviders = useMemo(
     () => projectProvidersForRuntime(credentialedProviders, selectedRuntime, effectiveProviderId),
     [credentialedProviders, selectedRuntime, effectiveProviderId],
@@ -148,6 +153,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, []);
 
   const availableMcpServers = mcpServers.filter(s => globalEnabledMcp.includes(s.id));
+  const effectiveMcpServers = resolveDefaultMcpSelection(agent, project);
 
   // Save workspace metadata (name, icon) to Project + AgentConfig
   const saveProjectMeta = useCallback(async (updates: Partial<Pick<Project, 'displayName' | 'icon'>>) => {
@@ -213,10 +219,16 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, [currentRuntime, isAntigravity, saveAgentConfig, toast, tChat]);
 
   const handleNativeModelSelect = useCallback((model?: string) => {
-    void saveAgentConfig({ runtimeConfigPatch: { model, reasoningEffort: 'default' } })
+    const modelCapabilities = model
+      ? managedCodexRuntimeModels.find(item => item.value === model)
+      : managedDefaultModel;
+    const reasoningEffort = usesManagedCodexProvider
+      ? reasoningEffortAfterModelChange(agentRuntimeConfig?.reasoningEffort, modelCapabilities)
+      : 'default';
+    void saveAgentConfig({ runtimeConfigPatch: { model, reasoningEffort } })
       .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [saveAgentConfig, toast, tChat]);
+  }, [agentRuntimeConfig?.reasoningEffort, managedCodexRuntimeModels, managedDefaultModel, saveAgentConfig, toast, tChat, usesManagedCodexProvider]);
 
   // #324 — Product-configured runtimes persist effort on AgentConfig.
   const handleEffortSelect = useCallback((effort: string) => {
@@ -227,20 +239,19 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, [saveAgentConfig, usesManagedCodexProvider]);
 
   const handleMcpToggle = useCallback((serverId: string) => {
-    const current = agent?.mcpEnabledServers || [];
-    const enabled = !current.includes(serverId);
+    const enabled = !effectiveMcpServers.includes(serverId);
     if (serverId === MANAGED_BROWSER_MCP_ID && enabled && !managedBrowserReady) {
       toast.warning(t('toolbox.browserResource.installFirst'));
       return;
     }
     const newEnabled = applyBuiltinBrowserExecutionToolToggle(
-      current,
+      effectiveMcpServers,
       serverId,
       enabled,
       managedBrowserReady,
     );
     void saveAgentConfig({ mcpEnabledServers: newEnabled });
-  }, [agent?.mcpEnabledServers, managedBrowserReady, saveAgentConfig, t, toast]);
+  }, [effectiveMcpServers, managedBrowserReady, saveAgentConfig, t, toast]);
 
   // PRD 0.2.17 — Claude plugin enable list. Same two-layer model as MCP:
   // candidate pool = AppConfig.plugins ∩ enabledPlugins (Layer 1 visibility
@@ -278,7 +289,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   // "⚠ 暂不可用" hint when the saved provider fails `isProviderAvailable`.
   // This is cheaper than an automatic rewrite and keeps persistence as
   // the single source of truth for what was actually saved.
-  const effectiveModel = usesManagedCodexProvider ? managedCodexAgentModel(agent) : agent?.model ?? projectDefaults?.model;
+  const effectiveModel = usesManagedCodexProvider ? nativeModel : agent?.model ?? projectDefaults?.model;
   const selectedProvider = providers.find(p => p.id === (usesManagedCodexProvider ? 'codex-sub' : effectiveProviderId));
   const isSelectedProviderAvailable = selectedProvider
     ? isProviderAvailable(selectedProvider, apiKeys, providerVerifyStatus)
@@ -322,7 +333,9 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   // #324 — agent-level 推理强度 default (builtin; no project fallback — the
   // agent is the only storage for this field).
   const effectiveReasoningEffort = (usesManagedCodexProvider ? agentRuntimeConfig?.reasoningEffort : agent?.reasoningEffort) ?? 'default';
-  const effortModel = selectedProvider?.models?.find(model => model.model === (effectiveModel ?? selectedProvider.primaryModel));
+  const effortModel = effectiveModel
+    ? managedCodexRuntimeModels.find(model => model.value === effectiveModel)
+    : managedDefaultModel;
   const defaultEffortLabel = usesManagedCodexProvider && effortModel?.defaultReasoningEffort
     ? `${t('agentSettings.basics.defaultValue')} (${effortModel.defaultReasoningEffort})`
     : t('agentSettings.basics.defaultValue');
@@ -339,9 +352,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     ? (effectiveReasoningEffortChoices ?? [])
     : effectiveReasoningEffortChoices;
 
-  const effectiveMcpServers = agent?.mcpEnabledServers ?? project?.mcpEnabledServers;
   const enabledMcpNames = availableMcpServers
-    .filter(s => effectiveMcpServers?.includes(s.id))
+    .filter(s => effectiveMcpServers.includes(s.id))
     .map(s => s.name);
   const mcpSummary = enabledMcpNames.length === 0
     ? t('agentSettings.basics.noToolsSummary')
@@ -550,8 +562,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           onClick={() => setOpenPopup(openPopup === 'model' ? null : 'model')}
         >
           <span className="truncate">
-            {nativeCatalog.models.find(model => model.value === agentRuntimeConfig?.model)?.displayName
-              ?? agentRuntimeConfig?.model ?? t('agentSettings.basics.defaultModel')}
+            {nativeCatalog.models.find(model => model.value === nativeModel)?.displayName
+              ?? nativeModel ?? defaultModelLabel}
           </span>
           <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
         </button>
@@ -565,11 +577,11 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
               <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
             </div>
           )}
-          <button type="button" aria-pressed={!agentRuntimeConfig?.model} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-            {t('agentSettings.basics.defaultModel')}
+          <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+            {defaultModelLabel}
           </button>
           {nativeCatalog.models.map(model => (
-            <button key={model.value} type="button" aria-pressed={model.value === agentRuntimeConfig?.model} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+            <button key={model.value} type="button" aria-pressed={model.value === nativeModel} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
               {model.displayName}
             </button>
           ))}
@@ -686,7 +698,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
             </p>
           ) : (
             availableMcpServers.map(server => {
-              const checked = effectiveMcpServers?.includes(server.id) ?? false;
+              const checked = effectiveMcpServers.includes(server.id);
               return (
                 <label
                   key={server.id}

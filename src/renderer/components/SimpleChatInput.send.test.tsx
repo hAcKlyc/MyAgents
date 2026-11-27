@@ -22,7 +22,6 @@ import type { SimpleChatInputProps } from './chat-input/types';
 import { ToastProvider } from './Toast';
 
 const workspaceMocks = vi.hoisted(() => ({
-  modelCatalogStatus: 'ready' as 'ready' | 'loading' | 'error',
   discovery: vi.fn(),
   service: {
     isAvailable: true,
@@ -63,7 +62,7 @@ function deferred<T>() {
 vi.mock('@tauri-apps/api/core', () => ({ invoke: workspaceMocks.discovery }));
 
 vi.mock('@/config/useConfigData', () => ({
-  useConfigData: () => ({ config: { chatSendShortcut: 'enter' }, projects: [], managedCodexModelCatalogStatus: workspaceMocks.modelCatalogStatus }),
+  useConfigData: () => ({ config: { chatSendShortcut: 'enter' }, projects: [] }),
 }));
 
 vi.mock('@/hooks/useWorkspaceFileService', () => ({
@@ -104,22 +103,45 @@ describe('SimpleChatInput send paths', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
   });
 
-  it('requires a concrete model for a new managed selection even when the provider is ready', () => {
+  it('can send with the native default while the managed catalog is empty', async () => {
     const onSend = renderInput({
       runtime: 'codex', usesExternalRuntimeControls: false, providerAvailable: true,
       provider: { ...MANAGED_CODEX_PROVIDER, runtimeReady: true },
     });
     const textbox = screen.getByRole('textbox');
-    fireEvent.change(textbox, { target: { value: 'keep this draft until a model is chosen' } });
-    expect(screen.getAllByRole('button').at(-1)).toBeDisabled();
+    fireEvent.change(textbox, { target: { value: 'use native defaults' } });
+    expect(screen.getByTitle('切换模型')).toHaveTextContent('默认');
+    expect(screen.getAllByRole('button').at(-1)).not.toBeDisabled();
     fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter' });
-    expect(onSend).not.toHaveBeenCalled();
-    expect(textbox).toHaveValue('keep this draft until a model is chosen');
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+  });
+
+  it('shows the managed default and its reasoning options and tools on the launcher', async () => {
+    const server = { id: 'test-mcp', name: 'Test MCP', type: 'stdio' as const, isBuiltin: false };
+    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true };
+    renderInput({
+      mode: 'launcher', runtime: 'codex', usesExternalRuntimeControls: false,
+      provider, providers: [provider],
+      runtimeModels: [{
+        value: 'native-codex', displayName: 'Native Codex', isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      }],
+      onReasoningEffortChange: vi.fn(),
+      mcpServers: [server], workspaceMcpEnabled: [server.id], globalMcpEnabled: [server.id],
+    });
+    const modelTrigger = screen.getByTitle('切换模型');
+    expect(modelTrigger).toHaveTextContent('默认模型（Native Codex）');
+    fireEvent.click(modelTrigger);
+    expect(screen.getByTitle('Native Codex')).not.toHaveAttribute('aria-current');
+    const effort = screen.getByRole('button', { name: /推理强度.*默认/ });
+    fireEvent.mouseEnter(effort);
+    expect(await screen.findByRole('button', { name: 'high' })).toBeVisible();
+    fireEvent.click(screen.getByTitle(/使用工具/));
+    expect(await screen.findByText(server.name)).toBeVisible();
   });
 
   beforeEach(() => {
     vi.clearAllMocks();
-    workspaceMocks.modelCatalogStatus = 'ready';
     workspaceMocks.discovery.mockResolvedValue({ items: [], complete: true, networkStatus: 'connecting', authGeneration: 0, principalId: null, networkId: null });
     workspaceMocks.service.searchFilesPage.mockResolvedValue({ items: [], complete: true, hasMore: false, scanLimitReached: false, nextCursor: null });
     workspaceMocks.service.importBase64Files.mockResolvedValue({
@@ -137,11 +159,11 @@ describe('SimpleChatInput send paths', () => {
 
   it('shows a catalogue error and offers reload without discarding the selected model or draft', async () => {
     await i18n.changeLanguage('zh-CN');
-    workspaceMocks.modelCatalogStatus = 'error';
-    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true };
+    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true,
+      models: [{ model: 'saved-model', modelName: 'Installed catalog name', modelSeries: 'codex' }] };
     const refresh = vi.fn();
     renderInput({ runtime: 'codex', usesExternalRuntimeControls: false, provider,
-      providers: [provider], selectedModel: 'saved-model', onRefreshProviders: refresh });
+      providers: [provider], selectedModel: 'saved-model', runtimeModels: [], runtimeModelsError: true, onRuntimeModelsRetry: refresh });
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'my draft' } });
     fireEvent.click(screen.getByTitle('切换模型'));
     expect(screen.getByRole('status')).toHaveTextContent('模型列表加载失败');
@@ -375,7 +397,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const onReasoningEffortChange = vi.fn();
     const provider = { id: 'codex-sub', name: 'Codex', primaryModel: 'sol', models: [{ model: 'sol', modelName: 'Sol', defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'new-only-tier' }] }] } as Provider;
-    renderInput({ runtime: 'builtin', provider, providers: [provider], selectedModel: 'sol', reasoningEffort: 'high', managedReasoningModel: null, onReasoningEffortChange });
+    renderInput({ runtime: 'builtin', provider, providers: [provider], selectedModel: 'sol', reasoningEffort: 'high', runtimeModels: [], onReasoningEffortChange });
     fireEvent.click(screen.getByTitle('切换模型'));
     fireEvent.mouseEnter(screen.getByText('推理强度').parentElement!);
     expect(screen.queryByText('new-only-tier')).not.toBeInTheDocument();
@@ -1247,7 +1269,7 @@ describe('SimpleChatInput send paths', () => {
     const refresh = vi.fn();
     const input = (models: { value: string; displayName: string }[], loading = false) => (
       <ToastProvider><ImagePreviewProvider>
-        <SimpleChatInput runtime={runtime} isLoading={false} onSend={vi.fn()} runtimeModels={models} runtimeModelsLoading={loading} onRefreshProviders={refresh} />
+        <SimpleChatInput runtime={runtime} isLoading={false} onSend={vi.fn()} runtimeModels={models} runtimeModelsLoading={loading} onRuntimeModelsRetry={refresh} />
       </ImagePreviewProvider></ToastProvider>
     );
     const view = render(input([], true));

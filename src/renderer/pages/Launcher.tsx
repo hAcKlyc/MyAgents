@@ -2,6 +2,7 @@ import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from
 import { runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
+import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
 /**
  * Launcher - Main entry page for MyAgents
@@ -140,6 +141,7 @@ export default function Launcher({
     apiKeys,
     providerVerifyStatus,
     refreshProviders,
+    managedCodexRuntimeModels,
     managedCodexModelCatalogStatus,
     updateConfig,
   } = useConfig();
@@ -309,7 +311,7 @@ export default function Launcher({
     modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision,
   );
   const launcherRuntimeModels = usesManagedCodexProvider
-    ? (managedProvider?.models ?? []).map(m => ({ value: m.model, displayName: m.modelName || m.model, ...m }))
+    ? managedCodexRuntimeModels
     : launcherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
   const launcherRuntimePermissionModes: RuntimePermissionMode[] | undefined =
     launcherRuntime === 'antigravity' ? ANTIGRAVITY_PERMISSION_MODES : launcherRuntime === 'dsh'
@@ -570,11 +572,7 @@ export default function Launcher({
     setLauncherProviderId(
       selectedAgent?.providerId ?? projectDefaults?.providerId ?? undefined,
     );
-    setLauncherWorkspaceMcpEnabled(
-      selectedAgent?.mcpEnabledServers ??
-        selectedWorkspace.mcpEnabledServers ??
-        [],
-    );
+    setLauncherWorkspaceMcpEnabled(resolveDefaultMcpSelection(selectedAgent, selectedWorkspace));
     setLauncherOfficialToolEnabled(
       normalizeOfficialToolIds(
         selectedAgent?.enabledOfficialToolIds ??
@@ -638,7 +636,8 @@ export default function Launcher({
       const nextEffort = launcherRuntime === 'antigravity'
         ? 'default'
         : usesManagedCodexProvider
-        ? reasoningEffortAfterModelChange(launcherReasoningEffort, managedProvider?.models?.find(item => item.model === model))
+        ? reasoningEffortAfterModelChange(launcherReasoningEffort, launcherRuntimeModels.find(item =>
+            model ? item.value === model : item.isDefault))
         : launcherReasoningEffort;
       setLauncherReasoningEffort(nextEffort);
       if (nextEffort !== launcherReasoningEffort) toastRef.current.info(t('chat:input.reasoningModelReset'));
@@ -661,7 +660,7 @@ export default function Launcher({
       patchProject,
       isExternalRuntime,
       launcherReasoningEffort,
-      managedProvider,
+      launcherRuntimeModels,
       launcherRuntime,
       usesManagedCodexProvider,
       t,
@@ -926,7 +925,7 @@ export default function Launcher({
         ...(runtimeModel ? { runtimeModel } : {}),
         // #324 — hand-carry: don't bet the async agent-config write wins
         // the race against the new tab's mount/seed.
-        ...(launcherReasoningEffort !== 'default'
+        ...(usesManagedCodexProvider || launcherReasoningEffort !== 'default'
           ? { reasoningEffort: launcherReasoningEffort }
           : {}),
         ...(cron ? { cron } : {}),
@@ -1102,8 +1101,8 @@ export default function Launcher({
           isStarting={
             launchingProjectId === selectedWorkspace?.id && isStarting
           }
-          provider={launcherProvider}
-          providers={launcherProviders}
+          provider={usesManagedCodexProvider ? managedProvider : launcherProvider}
+          providers={usesManagedCodexProvider ? (managedProvider ? [managedProvider] : []) : launcherProviders}
           selectedModel={launcherSelectedModel}
           onProviderChange={handleLauncherProviderChange}
           onModelChange={handleLauncherModelChange}
@@ -1135,12 +1134,11 @@ export default function Launcher({
             }))}
           workspaceEnabledPlugins={launcherEnabledPlugins}
           onWorkspacePluginToggle={handleLauncherPluginToggle}
-          onRefreshProviders={refreshProviders}
           onGoToSettings={handleGoToSettings}
           runtime={
             launcherRuntime !== 'builtin' ? launcherRuntime : undefined
           }
-          usesExternalRuntimeControls={isExternalRuntime}
+          usesExternalRuntimeControls={isExternalRuntime && !usesManagedCodexProvider}
           runtimeModels={
             isExternalRuntime ? launcherRuntimeModels : undefined
           }

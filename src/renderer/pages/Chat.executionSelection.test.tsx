@@ -170,6 +170,7 @@ import {
   type Provider,
 } from "@/config/types";
 import { createRuntimeBackedProviderIdentity } from "../../shared/providerExecution";
+import { createPendingSessionId } from "../../shared/constants";
 
 const chosenModel = "gpt-6.1-sol";
 const laterModel = "gpt-6.1";
@@ -225,6 +226,7 @@ function Harness({
   runtime = "codex",
   source = "managed-provider",
   metadata = null,
+  sessionId = "session-selection",
   connected = true,
   active = true,
   restoring = false,
@@ -233,6 +235,7 @@ function Harness({
   runtime?: RuntimeType | null;
   source?: RuntimeSource | null;
   metadata?: SessionMetadata | null;
+  sessionId?: string;
   connected?: boolean;
   active?: boolean;
   restoring?: boolean;
@@ -249,7 +252,7 @@ function Harness({
           ...defaults,
           tabId: "tab-selection",
           agentDir: "/workspace",
-          sessionId: "session-selection",
+          sessionId,
           sessionRuntime: runtime,
           sessionRuntimeSource: source,
           sessionMeta,
@@ -331,10 +334,19 @@ beforeEach(() => {
 describe("Chat execution selection (#685)", () => {
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
-    render(<Harness metadata={ownedMetadata()} />);
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path === "/api/runtime/models?type=codex&source=managed-provider"
+      ? Promise.resolve({ models: [
+        { value: chosenModel, displayName: chosenModel },
+        { value: "session-only", displayName: "Session Native" },
+      ] })
+      : get(path));
+    render(<Harness metadata={ownedMetadata()} sidecarConfigDisposition="adopt" />);
     const trigger = await screen.findByTitle('切换模型');
     fireEvent.click(trigger);
     expect(await screen.findByRole('button', { current: true })).toHaveTextContent(chosenModel);
+    expect(screen.getByTitle('Session Native')).toBeVisible();
+    expect(screen.queryByTitle(laterModel)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'API' })).not.toBeInTheDocument();
     expect(screen.queryByTitle('explicit-api-model')).not.toBeInTheDocument();
     expect(mocks.patchSession).not.toHaveBeenCalled();
@@ -381,6 +393,25 @@ describe("Chat execution selection (#685)", () => {
     await act(async () => { await mocks.input?.onPermissionModeChange?.("full-auto"); });
     expect(mocks.patchSession).toHaveBeenCalledWith(snapshot.id,
       expect.objectContaining({ permissionMode: "full-auto" }), expect.anything());
+  });
+
+  it("keeps saved managed Agent values when a new Chat loads before its model catalog catches up", async () => {
+    mocks.config.projects[0].agentId = "managed-agent";
+    mocks.config.config.agents = [{
+      id: "managed-agent", name: "Agent", enabled: true, channels: [],
+      runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
+      model: "ordinary-model", reasoningEffort: "low", permissionMode: "plan",
+      runtimeConfig: { source: "managed-provider", model: "saved-codex-model", permissionMode: "auto-edit", reasoningEffort: "high" },
+    }];
+    render(<Harness sidecarConfigDisposition="push" sessionId={createPendingSessionId("tab-selection")} />);
+    await waitFor(() => expect(mocks.input?.selectedModel).toBe("saved-codex-model"));
+    expect(mocks.input?.reasoningEffort).toBe("high");
+    expect(mocks.input?.permissionMode).toBe("auto-edit");
+    expect(mocks.patchProject).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Send"));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBe("saved-codex-model");
+    expect(mocks.send.mock.calls[0]?.[6]).toBe("high");
   });
 
   it.each(["mimo-v2.5", "gpt-6.1"])(

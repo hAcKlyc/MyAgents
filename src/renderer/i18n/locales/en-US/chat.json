@@ -24,6 +24,7 @@
     "currentModel": "Current model",
     "workspaceRoot": "Workspace root",
     "modelDefault": "Default",
+    "runtimeDefaultModelWithName": "Default model ({{name}})",
     "selectModel": "Select model",
     "runtimeModelCatalogFailed": "Could not load models.",
     "runtimeImageUnsupported": "This runtime does not accept images. Remove the images to send. Your draft is preserved.",

@@ -4,12 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Project, Provider } from '@/config/types';
 import type { AgentConfig } from '@/../shared/types/agent';
+import type { RuntimeModelInfo } from '@/../shared/types/runtime';
 import WorkspaceBasicsSection from './WorkspaceBasicsSection';
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
   patchAgent: vi.fn(),
   refresh: vi.fn(),
+  managedCodexRuntimeModels: [] as RuntimeModelInfo[],
   providers: [{
     id: 'test-provider', name: 'Test Provider', vendor: 'Test', cloudProvider: 'Test',
     type: 'api', primaryModel: 'test-model', isBuiltin: false, config: {},
@@ -22,6 +24,7 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
   providers: mocks.providers,
   apiKeys: { 'test-provider': 'test-only-placeholder' },
   providerVerifyStatus: {},
+  managedCodexRuntimeModels: mocks.managedCodexRuntimeModels,
   patchProject: vi.fn(),
   refreshConfig: mocks.refresh,
 }) }));
@@ -46,9 +49,17 @@ const agent: AgentConfig = {
   runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' },
 };
 
+const managedAgent: AgentConfig = {
+  ...agent,
+  runtime: 'codex',
+  runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+  runtimeConfig: { source: 'managed-provider', permissionMode: 'auto-edit', reasoningEffort: 'high' },
+};
+
 describe('Workspace basics menus', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.managedCodexRuntimeModels = [];
     // jsdom has no layout. Supply a viewport and distinct row positions while
     // exercising the real shared Popover and Floating UI positioning code.
     vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(1024);
@@ -117,6 +128,42 @@ describe('Workspace basics menus', () => {
     await user.click(await screen.findByRole('button', { name: 'Test Model' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('test-agent',
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
+  });
+
+  it('shows the native Codex default and saves a selected model with compatible effort', async () => {
+    const user = userEvent.setup();
+    mocks.managedCodexRuntimeModels = [
+      { value: 'codex-other', displayName: 'Other Codex', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { value: 'codex-default', displayName: 'Native Codex', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ];
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: '默认模型（Native Codex）' }));
+    expect(mocks.patchAgent).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: true })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Other Codex' }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { model: 'codex-other', reasoningEffort: 'high' },
+    }));
+    rerender(<WorkspaceBasicsSection project={project} agent={{
+      ...managedAgent, runtimeConfig: { ...managedAgent.runtimeConfig, model: 'codex-other' },
+    }} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: 'Other Codex' }));
+    await user.click(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: false }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenLastCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { model: undefined, reasoningEffort: 'high' },
+    }));
+  });
+
+  it('uses the managed Agent tool selection when the old Project mirror still has tools', async () => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={{ ...project, mcpEnabledServers: ['test-tool'] }}
+      agent={managedAgent} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: '未启用工具' }));
+    const tool = await screen.findByRole('checkbox', { name: 'Test Tool' });
+    expect(tool).not.toBeChecked();
+    await user.click(tool);
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith(managedAgent.id,
+      { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
   });
 
   it('exposes the proxy row only for system Codex when switching sources', async () => {

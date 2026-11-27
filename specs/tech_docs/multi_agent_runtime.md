@@ -145,6 +145,8 @@ Codex 使用 JSON-RPC 2.0 app-server，一个进程在 Product Session 生命周
 
 Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不包括模型目录非空。目录属于 ConfigProvider 的临时发现状态：同一安装 / 账号刷新失败保留已发现模型，身份变化丢弃旧目录，输入框模型菜单展示加载 / 错误并提供显式刷新。保存的 Agent、Workspace、Provider 默认模型与 Session 执行模型不因目录失败而清空或替换；未选具体模型时仍可出生，Session 冻结 managed binding、来源和 codex-sub，由 app-server 使用原生默认模型。仅用户选择具体模型时，Session 才保存模型及对应的 providerExecutionIdentity。
 
+Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Agent 的 `runtimeConfig`，工具选择沿用 Agent 的 MCP 配置，新桌面会话在出生时采纳这套设置。「默认模型」会清除具体模型选择，原生目录标记默认项时显示其名称。换模型时保留仍受支持的推理档位，目录缺失时保留现有选择。
+
 推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed adapter 在当前进程内解析每轮有效 effort：显式支持值原样传递，默认/已知不支持值解析为模型声明的默认并显式发送，避免 `turn/start` 省略字段而保留上轮覆盖。空目录时保留显式选择。新 thread 尚未覆盖过原生 effort 时，默认选择可以省略字段启动首轮。恢复的 thread 或已发送显式 effort 的 thread 必须获知模型默认值才能清除覆盖，未知时返回可操作的错误。用户主动切换模型时，UI 与模型选择一起持久化仍受支持的 effort 或 default；能力加载本身不写回 Agent/Session。系统 CLI 的菜单暂保留既有选项。
 
 内置 MyAgents (Codex) 与系统 Codex CLI 共用相同的权限预设。下表按 app-server 收到的原生参数列出。

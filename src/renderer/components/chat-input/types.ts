@@ -101,7 +101,6 @@ export interface SimpleChatInputProps {
   }>;
   workspaceEnabledPlugins?: string[];
   onWorkspacePluginToggle?: (pluginId: string, enabled: boolean) => void;
-  onRefreshProviders?: () => void;
   onOpenAgentSettings?: () => void;
   /** Open the active Runtime's authoritative exact permission-rule inspector. */
   onWorkspaceRefresh?: () => void;
@@ -152,8 +151,6 @@ export interface SimpleChatInputProps {
   onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimeSupportsImageInput?: boolean;
-  /** Session-scoped capability; null means still unknown (do not use Global catalog). */
-  managedReasoningModel?: Pick<RuntimeModelInfo, 'supportedReasoningEfforts' | 'defaultReasoningEffort'> | null;
   runtimePermissionModes?: RuntimePermissionMode[];
   queuedMessages?: QueuedMessageInfo[];
   onCancelQueued?: (queueId: string) => void;

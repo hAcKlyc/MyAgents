@@ -133,7 +133,6 @@ interface BrandSectionProps {
   }>;
   workspaceEnabledPlugins?: string[];
   onWorkspacePluginToggle?: (pluginId: string, enabled: boolean) => void;
-  onRefreshProviders?: () => void;
   // Navigation
   onGoToSettings?: () => void;
   // Runtime (external runtimes adapt model/permission selectors)
@@ -200,7 +199,6 @@ export default memo(function BrandSection({
   globallyVisiblePlugins,
   workspaceEnabledPlugins,
   onWorkspacePluginToggle,
-  onRefreshProviders,
   onGoToSettings,
   runtime,
   usesExternalRuntimeControls,
@@ -743,7 +741,6 @@ export default memo(function BrandSection({
                 globallyVisiblePlugins={globallyVisiblePlugins}
                 workspaceEnabledPlugins={workspaceEnabledPlugins}
                 onWorkspacePluginToggle={onWorkspacePluginToggle}
-                onRefreshProviders={onRefreshProviders}
                 runtime={runtime}
                 usesExternalRuntimeControls={usesExternalRuntimeControls}
                 runtimeModels={runtimeModels}

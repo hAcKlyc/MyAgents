@@ -234,6 +234,7 @@ export interface ConfigDataValue {
     isLoading: boolean;
     error: string | null;
     managedCodexRuntimeUpdateInFlight: boolean;
+    managedCodexRuntimeModels: RuntimeModelInfo[];
     managedCodexModelCatalogStatus: 'loading' | 'ready' | 'error';
 }
 
@@ -1241,6 +1242,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         error,
         managedCodexRuntimeUpdateInFlight,
+        managedCodexRuntimeModels,
         managedCodexModelCatalogStatus,
     }), [
         config,
@@ -1251,6 +1253,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         error,
         managedCodexRuntimeUpdateInFlight,
+        managedCodexRuntimeModels,
         managedCodexModelCatalogStatus,
     ]);
 

@@ -931,7 +931,7 @@ describe('App helper launch', () => {
     Object.assign(mocks.agent, {
       runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
       runtimeConfig: { source: 'managed-provider', permissionMode: 'suggest' },
-      providerId: 'old-api', model: 'dormant-model',
+      providerId: 'old-api', model: 'dormant-model', reasoningEffort: 'high',
     });
     render(<App />);
     await act(async () => { latestLauncherProps().onLaunchProject(mocks.project); });
@@ -941,6 +941,22 @@ describe('App helper launch', () => {
     const opts = vi.mocked(mocks.createSession).mock.calls[0] as unknown as [string, string, Record<string, unknown>];
     expect(opts[2]).not.toHaveProperty('model');
     expect(opts[2]).not.toHaveProperty('providerExecutionIdentity');
+    expect(opts[2]).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('opens a new session with the saved Managed Codex model, permission, effort and tools', async () => {
+    Object.assign(mocks.agent, {
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-5.6-sol', permissionMode: 'auto-edit', reasoningEffort: 'high' },
+      mcpEnabledServers: ['filesystem'],
+    });
+    render(<App />);
+    await act(async () => { latestLauncherProps().onLaunchProject(mocks.project); });
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, 'codex',
+      expect.objectContaining({
+        runtimeSource: 'managed-provider', model: 'gpt-5.6-sol',
+        permissionMode: 'auto-edit', reasoningEffort: 'high', mcpEnabledServers: ['filesystem'],
+      }), expect.anything()));
   });
 
   it('uses a Launcher birth hint before stale config when opening an empty workspace', async () => {

@@ -24,6 +24,7 @@
     "currentModel": "当前模型",
     "workspaceRoot": "工作区根目录",
     "modelDefault": "默认",
+    "runtimeDefaultModelWithName": "默认模型（{{name}}）",
     "selectModel": "选择模型",
     "runtimeModelCatalogFailed": "暂时无法加载模型列表。",
     "runtimeImageUnsupported": "当前运行环境不接收图片。可移除图片后发送，草稿已保留。",

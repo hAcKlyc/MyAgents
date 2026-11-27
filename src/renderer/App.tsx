@@ -1,4 +1,5 @@
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
+import { resolveDefaultMcpSelection } from '../shared/mcpSelection';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
@@ -2040,21 +2041,15 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 initialMessage?.reasoningEffort ??
                 sessionBirthHint?.reasoningEffort ??
                 (identityResolvedFromCurrentConfig
-                  ? (normalizeStringSetting(
+                  ? normalizeStringSetting(
                       agentForLaunchBirth?.runtimeConfig?.reasoningEffort,
-                    ) ??
-                    normalizeStringSetting(
-                      agentForLaunchBirth?.reasoningEffort,
-                    ))
+                    )
                   : undefined),
               mcpEnabledServers:
                 initialMessage?.mcpEnabledServers ??
                 sessionBirthHint?.mcpEnabledServers ??
                 (identityResolvedFromCurrentConfig
-                  ? cloneStringArray(
-                      agentForLaunchBirth?.mcpEnabledServers ??
-                        project.mcpEnabledServers,
-                    )
+                  ? resolveDefaultMcpSelection(agentForLaunchBirth, project)
                   : undefined),
               enabledPluginIds:
                 initialMessage?.enabledPluginIds ??

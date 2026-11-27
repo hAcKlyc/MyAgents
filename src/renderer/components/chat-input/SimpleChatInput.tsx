@@ -28,7 +28,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
-import { PERMISSION_MODES, type Provider, type ProviderVerifyStatus, getModelDisplayName } from '@/config/types';
+import { PERMISSION_MODES, type Provider, type ProviderVerifyStatus, getModelDisplayName, withManagedCodexRuntimeModels } from '@/config/types';
 import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
 import { useConfigData } from '@/config/useConfigData';
 import { resolveEnterKeyAction, sendKeyHint } from '@/utils/chatSendKey';
@@ -168,7 +168,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   mcpEffectiveSnapshot = null,
   onWorkspaceMcpToggle,
   onMcpRetry,
-  onRefreshProviders,
   onOpenAgentSettings,
   onWorkspaceRefresh,
   cronModeEnabled = false,
@@ -210,7 +209,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimeSupportsImageInput,
-  managedReasoningModel,
   runtimePermissionModes,
   queuedMessages = [],
   onCancelQueued,
@@ -228,7 +226,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // without the three-site scan the prior duplicated ternary required.
   const effectiveMinLines = isLauncherMode ? LAUNCHER_MIN_LINES : 2;
   const isExternalRuntime = usesExternalRuntimeControls;
+  const usesManagedCodex = isRuntimeBackedProvider(provider);
   const usesProductMcp = !isExternalRuntime || runtime === 'antigravity';
+  const managedDefaultModel = usesManagedCodex ? runtimeModels?.find(model => model.isDefault) : undefined;
   const overlayRootRef = useRef<HTMLDivElement>(null);
   const attachmentSessionId = sessionId;
 
@@ -301,10 +301,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Ref for current provider availability — used in handleKeyDown without adding deps
   const isCurrentProviderAvailable = providerAvailable ?? (provider ? isProviderAvailable(provider, apiKeys, providerVerifyStatus) : false);
-  const currentModelId = selectedModel ?? provider?.primaryModel;
-  const managedModelSelectionMissing = !isExternalRuntime && isRuntimeBackedProvider(provider) && !currentModelId?.trim();
+  const currentModelId = selectedModel ?? (usesManagedCodex ? managedDefaultModel?.value : provider?.primaryModel);
   // External runtimes (Claude Code / Codex) authenticate via their own CLI — no MyAgents provider required.
-  const canSendMessage = !sendBlocked && !managedModelSelectionMissing && (isExternalRuntime || isCurrentProviderAvailable);
+  const canSendMessage = !sendBlocked && (isExternalRuntime || isCurrentProviderAvailable);
   const canSendMessageRef = useRef(canSendMessage);
   canSendMessageRef.current = canSendMessage;
   const availableProviderIdSet = useMemo(
@@ -315,7 +314,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Send-key preference (Enter vs ⌘/Ctrl+Enter). Shared with AI 小助理 / 问题反馈
   // via @/utils/chatSendKey. Mirrored to a ref so the big handleKeyDown callback
   // reads the latest value without re-binding (its deps are intentionally pinned).
-  const { config, projects, managedCodexModelCatalogStatus } = useConfigData();
+  const { config, projects } = useConfigData();
   const localWorkspaceIcons = useMemo(() => Object.fromEntries(
     resolveAgentWorkspaceProjections(projects, config.agents ?? []).agentProjections
       .map(identity => [identity.agentId, identity.project?.icon]),
@@ -448,7 +447,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const effortRowWrapRef = useRef<HTMLDivElement | null>(null);
   const effortCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // null = this surface has no reasoning-effort knob (unknown) → row hidden.
-  const managedEffort = isRuntimeBackedProvider(provider);
   const antigravitySelection = runtime === 'antigravity'
     ? resolveAntigravityModelSelection(runtimeModels, selectedModel)
     : null;
@@ -457,16 +455,16 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         ? runtimeModels?.find(model => model.isCurrent) ?? runtimeModels?.find(model => model.isDefault)
         : undefined))
     : undefined;
-  const effortModel = managedReasoningModel !== undefined
-    ? managedReasoningModel
-    : antigravityEffortModel ?? provider?.models?.find(model => model.model === (selectedModel ?? provider.primaryModel));
+  const effortModel = usesManagedCodex && runtimeModels !== undefined
+    ? runtimeModels.find(model => model.value === currentModelId)
+    : antigravityEffortModel ?? provider?.models?.find(model => model.model === currentModelId);
   const reportedDefaultEffort = runtime === 'antigravity'
     ? (reasoningEffort === REASONING_EFFORT_DEFAULT
         ? (antigravityEffortModel?.currentReasoningEffort
             ?? antigravitySelection?.legacyEffort
             ?? antigravityEffortModel?.defaultReasoningEffort)
         : antigravityEffortModel?.defaultReasoningEffort)
-    : managedEffort ? effortModel?.defaultReasoningEffort : undefined;
+    : usesManagedCodex ? effortModel?.defaultReasoningEffort : undefined;
   const defaultEffortLabel = reportedDefaultEffort
     ? `${t('input.reasoningDefault')} (${reportedDefaultEffort})`
     : t('input.reasoningDefault');
@@ -475,7 +473,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       ? (antigravityEffortModel?.supportedReasoningEfforts?.length
           ? antigravityEffortModel.supportedReasoningEfforts.map(option => option.reasoningEffort)
           : null)
-      : managedEffort
+      : usesManagedCodex
       ? (effortModel?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? [])
       : reasoningEffortChoices(
         runtime === 'dsh' ? 'dsh' : isExternalRuntime ? (runtime ?? 'builtin') : 'builtin',
@@ -521,7 +519,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   }, []);
   // Derive current model ID from prop or provider default — no hardcoded fallback
   // Get display name for current model (runtime-aware)
-  const currentModelName = isExternalRuntime
+  const currentModelName = usesManagedCodex
+    ? (selectedModel
+      ? runtimeModels?.find(model => model.value === selectedModel)?.displayName ?? selectedModel
+      : managedDefaultModel
+        ? t('input.runtimeDefaultModelWithName', { name: managedDefaultModel.displayName })
+        : t('input.modelDefault'))
+    : isExternalRuntime
     ? ((runtime === 'antigravity'
         ? antigravitySelection?.model?.displayName
         : runtimeModels?.find(m => m.value === selectedModel)?.displayName)
@@ -2108,9 +2112,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       selectionKey={`${runtime ?? 'external'}:${selectedModel ?? 'default'}`} modelSource={runtimeModels} />
                   </div>
                 ) : (() => {
-                  const availableProviders = availableProviderIdSet
+                  const availableProviders = (availableProviderIdSet
                     ? (providers ?? []).filter(p => availableProviderIdSet.has(p.id))
-                    : (providers ?? []).filter(p => isProviderAvailable(p, apiKeys, providerVerifyStatus));
+                    : (providers ?? []).filter(p => isProviderAvailable(p, apiKeys, providerVerifyStatus)))
+                    .map(p => isRuntimeBackedProvider(p) && runtimeModels !== undefined
+                      ? withManagedCodexRuntimeModels(p, runtimeModels)
+                      : p);
                   if (availableProviders.length === 0) {
                     return (
                       <div data-model-list>
@@ -2132,7 +2139,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   }
                   return (
                     <GroupedModelList onDismiss={dismissModelMenuLayer}
-                      selectedGroupId={provider?.id} selectedModelId={currentModelId}
+                      selectedGroupId={provider?.id} selectedModelId={usesManagedCodex ? selectedModel : currentModelId}
                       groups={providerModelGroups(availableProviders, (providerId, model) => {
                         if (onBuiltinModelSelect) onBuiltinModelSelect({ providerId, model });
                         else if (provider?.id !== providerId) onProviderChange?.(providerId, model);
@@ -2144,12 +2151,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                             <AlertIcon className="h-3 w-3 shrink-0 text-[var(--warning)]" />
                           </Tip>
                         ),
-                        notice: isRuntimeBackedProvider(p) && (p.models.length === 0 || managedCodexModelCatalogStatus === 'error') && (
+                        notice: isRuntimeBackedProvider(p) && (p.models.length === 0 || runtimeModelsError) && (
                           <div className="px-2 py-2 text-xs text-[var(--ink-muted)]" role="status">
-                            {t(managedCodexModelCatalogStatus === 'loading' ? 'input.modelCatalogLoading'
-                              : managedCodexModelCatalogStatus === 'error' ? 'input.modelCatalogFailed' : 'input.modelCatalogEmpty')}
-                            {onRefreshProviders && managedCodexModelCatalogStatus !== 'loading' && (
-                              <button type="button" className="ml-2 text-[var(--accent)]" onClick={() => onRefreshProviders()}>
+                            {t(runtimeModelsError ? 'input.modelCatalogFailed'
+                              : runtimeModelsLoading ? 'input.modelCatalogLoading' : 'input.modelCatalogEmpty')}
+                            {onRuntimeModelsRetry && !runtimeModelsLoading && (
+                              <button type="button" className="ml-2 text-[var(--accent)]" onClick={onRuntimeModelsRetry}>
                                 {t('input.refreshModelCatalog')}
                               </button>
                             )}
@@ -2213,7 +2220,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       >
                         {[REASONING_EFFORT_DEFAULT, ...effortChoices].map(level => {
                           const isSelected = reasoningEffort === level;
-                          const description = managedEffort || runtime === 'antigravity'
+                          const description = usesManagedCodex || runtime === 'antigravity'
                             ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? ''
                             : REASONING_EFFORT_DESCRIPTIONS[level] ?? '';
                           return (
@@ -2239,7 +2246,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                             </button>
                           );
                         })}
-                        <div hidden={managedEffort} className="mt-1 border-t border-[var(--line)] px-3 pb-1 pt-1.5 text-xs text-[var(--ink-muted)]/60">
+                        <div hidden={usesManagedCodex} className="mt-1 border-t border-[var(--line)] px-3 pb-1 pt-1.5 text-xs text-[var(--ink-muted)]/60">
                           {t('input.reasoningRequirement')}
                         </div>
                       </div>
@@ -2321,7 +2328,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   disabled={!canSendMessage || (!inputValue.trim() && images.length === 0)}
                   className="rounded-lg bg-[var(--button-primary-bg)] p-2 text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:bg-[var(--ink-muted)]/15 disabled:text-[var(--ink-muted)]/60"
                   title={!canSendMessage
-                    ? (providerUnavailableMessage ?? t(managedModelSelectionMissing ? 'input.selectModel' : 'input.providerUnavailableDefault'))
+                    ? (providerUnavailableMessage ?? t('input.providerUnavailableDefault'))
                     : `${t('input.send')} (${sendKeyHint(sendShortcut, isMac).shortcut})`}
                 >
                   <SendIcon className="h-4 w-4" />
