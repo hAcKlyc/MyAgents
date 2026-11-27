@@ -18,6 +18,12 @@ vi.mock('@/hooks/useWorkspaceFileService', () => ({ useWorkspaceFileService: () 
 vi.mock('@/components/WorkspaceConfigPanel', () => ({ default: () => <div data-testid="workspace-config-panel" /> }));
 vi.mock('@/api/sessionClient', () => ({ getSessions: mocks.sessions }));
 vi.mock('@/features/team-ai/client', () => ({ teamChannels: mocks.channels, teamAction: mocks.action, reviewTeamGroup: mocks.review, teamStates: mocks.states, teamPeerConfig: mocks.peerConfig }));
+vi.mock('@/hooks/useRuntimeDetections', () => ({
+  useRuntimeDetections: () => ({ detections: {
+    builtin: { installed: true }, dsh: { installed: true }, codex: { installed: true },
+    'claude-code': { installed: true }, antigravity: { installed: true },
+  } }),
+}));
 import TeamAi from './TeamAi';
 
 const project: Project = { id: 'workspace', agentId: 'agent', name: 'Support department', path: '/workspace', purpose: 'team-ai', providerId: null, permissionMode: null };

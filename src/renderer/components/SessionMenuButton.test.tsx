@@ -81,7 +81,7 @@ describe('SessionMenuButton', () => {
   it('distinguishes a managed Codex Session from the external Codex CLI', () => {
     const view = renderMenu({ runtime: 'codex', runtimeSource: 'managed-provider' });
     fireEvent.click(screen.getByRole('button', { name: '对话操作' }));
-    expect(screen.getByText('Managed Codex')).toBeInTheDocument();
+    expect(screen.getByText('MyAgents (Codex)')).toBeInTheDocument();
 
     view.rerender(
       <ToastProvider>
@@ -102,7 +102,7 @@ describe('SessionMenuButton', () => {
       </ToastProvider>,
     );
     expect(screen.getByText('Codex CLI')).toBeInTheDocument();
-    expect(screen.queryByText('Managed Codex')).not.toBeInTheDocument();
+    expect(screen.queryByText('MyAgents (Codex)')).not.toBeInTheDocument();
   });
 
   it('waits for the Session identity before naming its Runtime', () => {

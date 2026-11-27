@@ -266,10 +266,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
       pushRuntimeConfigToSidecar: m.pushRuntimeConfigToSidecar,
     });
 
-    expect(m.patchProject).toHaveBeenCalledWith('ws-1', {
-      providerId: 'codex-sub',
-      model: 'gpt-5.4-codex',
-    });
+    expect(m.patchProject).not.toHaveBeenCalled();
     expect(m.patchAgentConfig).toHaveBeenCalledWith('agent-1', {
       runtimeBackedProviderSelection: identity,
       permissionMode: 'fullAgency',

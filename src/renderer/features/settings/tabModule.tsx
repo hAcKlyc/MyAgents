@@ -35,6 +35,7 @@ const SettingsTabRenderer = memo(function SettingsTabRenderer({
         mode="settings"
         // A consumed intent is no navigation; an explicit untargeted open still selects the default.
         initialSection={tab.navigationIntent ? (tab.navigationIntent.section ?? 'providers') : undefined}
+        targetProviderId={tab.navigationIntent?.providerId}
         navigationNonce={generation}
         onSectionChange={generation === undefined ? undefined : () => binding.onNavigationConsumed(tab.id, generation)}
         isActive={isActive}

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import { TaskAdvancedConfigEditor } from './TaskAdvancedConfigEditor';
@@ -9,7 +9,7 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ config, projects: empt
 vi.mock('@/hooks/useAvailableProviders', () => ({ useAvailableProviders: () => empty }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => false }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ error: vi.fn() }) }));
-vi.mock('@/api/apiFetch', () => ({ apiGetJson: vi.fn().mockResolvedValue({ models: [] }) }));
+vi.mock('@/api/apiFetch', () => ({ apiFetch: vi.fn().mockImplementation(async () => Response.json({ models: [] })) }));
 
 describe('Task Codex permissions', () => {
   beforeEach(async () => { await i18n.changeLanguage('zh-CN'); });
@@ -44,7 +44,7 @@ describe('Task Codex permissions', () => {
     fireEvent.click(trigger);
     const follow = screen.getByRole('button', { current: true });
     await waitFor(() => expect(follow).toHaveFocus());
-    expect(screen.queryByRole('button', { expanded: false, name: /Codex/ })).toBeNull();
+    expect(within(follow.parentElement!).queryByRole('button', { expanded: false, name: /Codex/ })).toBeNull();
     fireEvent.keyDown(follow, { key: 'Escape' });
     expect(trigger).toHaveFocus();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');

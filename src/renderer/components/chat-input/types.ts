@@ -149,6 +149,7 @@ export interface SimpleChatInputProps {
   runtimeModels?: RuntimeModelInfo[];
   runtimeModelsLoading?: boolean;
   runtimeModelsError?: boolean;
+  onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimeSupportsImageInput?: boolean;
   /** Session-scoped capability; null means still unknown (do not use Global catalog). */

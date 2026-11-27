@@ -224,12 +224,16 @@ function Harness({
   source = "managed-provider",
   metadata = null,
   connected = true,
+  active = true,
+  restoring = false,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
-  runtime?: RuntimeType;
+  runtime?: RuntimeType | null;
   source?: RuntimeSource | null;
   metadata?: SessionMetadata | null;
   connected?: boolean;
+  active?: boolean;
+  restoring?: boolean;
 }) {
   const defaults = useContext(TabContext);
   const [sessionMeta, setSessionMeta] = useState(metadata);
@@ -237,7 +241,7 @@ function Harness({
     mocks.publishMetadata = setSessionMeta;
   }, [setSessionMeta]);
   return (
-    <TabActiveContext.Provider value={true}>
+    <TabActiveContext.Provider value={active}>
       <TabContext.Provider
         value={{
           ...defaults,
@@ -249,6 +253,7 @@ function Harness({
           sessionMeta,
           setSessionMeta,
           isConnected: connected,
+          isSessionLoading: restoring,
           sendMessage: mocks.send,
           apiGet: mocks.get,
           apiPost: mocks.post as TabContextValue["apiPost"],
@@ -294,7 +299,7 @@ beforeEach(() => {
       "codex-sub": { status: "valid", verifiedAt: "2026-11-02T00:00:00Z" },
     },
     patchProject: mocks.patchProject,
-    refreshProviderData: mocks.noop,
+    refreshProviderData: vi.fn(async () => undefined),
     refreshProviders: mocks.noop,
     refreshConfig: mocks.noop,
   } as unknown as UseConfigResult;
@@ -322,20 +327,43 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
-  it("opens the new-session confirmation only on selection and retains the original conversation on cancel", async () => {
+  it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
     render(<Harness metadata={ownedMetadata()} />);
     const trigger = await screen.findByTitle('切换模型');
     fireEvent.click(trigger);
-    fireEvent.click(await screen.findByRole('button', { name: 'API' }));
-    expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
-    fireEvent.click(screen.getByTitle('explicit-api-model'));
-    fireEvent.click(await screen.findByRole('button', { name: '取消' }));
-    expect(trigger).toHaveTextContent(chosenModel);
+    expect(await screen.findByRole('button', { current: true })).toHaveTextContent(chosenModel);
+    expect(screen.queryByRole('button', { name: 'API' })).not.toBeInTheDocument();
+    expect(screen.queryByTitle('explicit-api-model')).not.toBeInTheDocument();
     expect(mocks.patchSession).not.toHaveBeenCalled();
     expect(mocks.patchProject).not.toHaveBeenCalled();
-    fireEvent.click(trigger);
-    expect(screen.getByRole('button', { current: true })).toHaveTextContent(chosenModel);
+  });
+
+  it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {
+    const launch = { text: "## 用户反馈\n\nhelper native default", managedCodex: true };
+    const consumed = vi.fn();
+    const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined };
+    const view = render(<Harness restoring metadata={snapshot} initialMessage={launch} onInitialMessageConsumed={consumed} />);
+    await act(async () => {});
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(consumed).not.toHaveBeenCalled();
+    view.rerender(<Harness metadata={snapshot} initialMessage={launch} onInitialMessageConsumed={consumed} />);
+    await waitFor(() => expect(consumed).toHaveBeenCalledOnce());
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0][0]).toBe(launch.text);
+    expect(mocks.send.mock.calls[0][3]).toBeUndefined();
+  });
+
+  it("sends an unpinned managed launch and changes permissions before a native model is known", async () => {
+    const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined };
+    mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
+    render(<Harness metadata={snapshot} initialMessage={{ text: "native default", managedCodex: true, permissionMode: "plan" }} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBeUndefined();
+    expect(mocks.send.mock.calls[0]?.[2]).toBe("suggest");
+    await act(async () => { await mocks.input?.onPermissionModeChange?.("fullAgency"); });
+    expect(mocks.patchSession).toHaveBeenCalledWith(snapshot.id,
+      expect.objectContaining({ permissionMode: "no-restrictions" }), expect.anything());
   });
 
   it.each(["mimo-v2.5", "gpt-6.1"])(
@@ -786,8 +814,12 @@ describe("Chat execution selection (#685)", () => {
       mocks.get.mockImplementation((path: string) =>
         path === "/api/session/config" ? pending : get(path),
       );
-      mocks.config.projects[0].providerId = "codex-sub";
-      mocks.config.projects[0].model = chosenModel;
+      mocks.config.projects[0].agentId = "workspace-agent";
+      mocks.config.config.agents = [{
+        id: "workspace-agent", name: "Agent", enabled: true, channels: [], permissionMode: "auto",
+        runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
+        runtimeConfig: { source: "managed-provider", model: chosenModel },
+      }];
       if (sameTimestamp) {
         mocks.patchSession.mockImplementation(
           async (_id: string, patch: Partial<SessionMetadata>) => ({

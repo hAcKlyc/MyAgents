@@ -8,7 +8,8 @@ import { ImagePreviewProvider } from '@/context/ImagePreviewContext';
 import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import type { Provider } from '@/config/types';
 import { describe, expect, it, vi } from 'vitest';
-import { MANAGED_CODEX_PROVIDER } from '@/config/types';
+import type { RuntimeOption } from './runtimePresentation';
+import { DEFAULT_CONFIG, MANAGED_CODEX_PROVIDER } from '@/config/types';
 import { resolveInitialHelperModel } from './HelperModelPicker';
 
 describe('helper managed model selection', () => {
@@ -80,5 +81,37 @@ it.each(['feedback', 'settings'])('retains the draft and sends the chosen provid
     await user.keyboard('{Enter}');
     expect(dispatchHelperRequest).toHaveBeenLastCalledWith(expect.objectContaining({
         description: 'draft', providerId: 'Second', model: 'shared',
+    }));
+});
+
+it.each(['feedback', 'settings'])('switches runtime and sends the managed native default from %s', async surface => {
+    const user = userEvent.setup();
+    const close = vi.fn();
+    function Helper() {
+        const [option, setOption] = useState<RuntimeOption>('builtin');
+        const props = {
+            providers: [], providerVerifyStatus: {}, apiKeys: {}, appVersion: 'test',
+            runtimeSelection: { option, onChange: setOption, config: {
+                ...DEFAULT_CONFIG, managedCodexProviderDevGate: true,
+                managedCodexRuntimeInstall: { status: 'installed' as const, usable: true },
+                managedCodexAuth: { status: 'valid' as const, authMethod: 'chatgpt' as const },
+            } },
+        };
+        return surface === 'feedback'
+            ? <BugReportOverlay {...props} onClose={close} onNavigateToProviders={vi.fn()} />
+            : <SettingsHelperInbox {...props} />;
+    }
+    render(<ImagePreviewProvider><Helper /></ImagePreviewProvider>);
+    const input = screen.getByRole('textbox');
+    await user.type(input, 'managed default');
+    await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
+    await user.click(screen.getByRole('button', { name: 'MyAgents (Codex)' }));
+    expect(screen.getByTitle('Runtime: MyAgents (Codex)')).toBeInTheDocument();
+    expect(input).toHaveValue('managed default');
+    await user.click(input);
+    await user.keyboard('{Enter}');
+    expect(dispatchHelperRequest).toHaveBeenLastCalledWith(expect.objectContaining({
+        description: 'managed default', runtime: 'codex', runtimeSource: 'managed-provider',
+        providerId: undefined, model: undefined,
     }));
 });

@@ -35,6 +35,7 @@ export interface InitialMessage {
   enabledOfficialToolIds?: OfficialToolId[];
   builtinSelection?: { providerId: string; model: string };
   systemCliRuntime?: import('@/../shared/integrated-runtimes/identity').ExternalRuntimeId;
+  managedCodex?: boolean;
   runtimeModel?: string;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
@@ -49,6 +50,7 @@ export interface LaunchSessionBirthHint {
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];
   builtinSelection?: { providerId: string; model: string };
+  managedCodex?: boolean;
   runtimeModel?: string;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;

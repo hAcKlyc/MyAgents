@@ -9,12 +9,10 @@ import {
   type ChannelOverrides,
 } from '../../../shared/types/agent';
 import type { ImBotConfig } from '../../../shared/types/im';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../../shared/config-types';
 import {
   agentUsesManagedCodexProvider,
-  createRuntimeBackedProviderIdentity,
-  projectManagedCodexPermissionToRuntime,
-  runtimeConfigForRuntimeBackedProvider,
+  managedCodexAgentModel,
+  managedCodexAgentPermission,
 } from '../../../shared/providerExecution';
 import { type RuntimeConfig, type RuntimeType } from '../../../shared/types/runtime';
 import {
@@ -554,8 +552,6 @@ async function persistAgentConfigPatch(
   // transaction so the Agent subset, global MCP registry, and runtime payload
   // are all derived from the same disk-latest config.
   let resolvedMcpJson: string | undefined;
-
-  if (patch.runtimeBackedProviderSelection) patch = { ...patch, providerId: patch.runtimeBackedProviderSelection.providerId };
 
   // If providerId changed but providerEnvJson was NOT explicitly provided,
   // auto-resolve from provider registry + stored API keys.
@@ -1115,28 +1111,19 @@ export async function configureMemoryAutoUpdateTaskForAgent(
 }
 
 export function projectMemoryEvolutionTaskRuntimeForAgent(
-  agent: Pick<AgentConfig, 'providerId' | 'model' | 'permissionMode' | 'runtime' | 'runtimeConfig'>,
+  agent: Pick<AgentConfig, 'providerId' | 'model' | 'permissionMode' | 'runtime' | 'runtimeConfig' | 'runtimePreference'>,
 ): { runtime?: RuntimeType; runtimeConfig?: RuntimeConfig } {
-  const model = typeof agent.model === 'string' ? agent.model.trim() : '';
-  if (agentUsesManagedCodexProvider(agent) && model) {
-    const identity = createRuntimeBackedProviderIdentity({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model,
-    });
-    const runtimeConfig = runtimeConfigForRuntimeBackedProvider(identity, agent.runtimeConfig);
-    const permissionMode = projectManagedCodexPermissionToRuntime(
-      agent.permissionMode ?? agent.runtimeConfig?.permissionMode,
-    ) ?? 'auto-edit';
+  if (agentUsesManagedCodexProvider(agent)) {
     return {
-      runtime: identity.runtime,
+      runtime: 'codex',
       runtimeConfig: {
-        ...runtimeConfig,
-        ...(permissionMode ? { permissionMode } : {}),
-        ...(agent.runtimeConfig?.reasoningEffort ? { reasoningEffort: agent.runtimeConfig.reasoningEffort } : {}),
+        ...agent.runtimeConfig,
+        source: 'managed-provider',
+        model: managedCodexAgentModel(agent),
+        permissionMode: managedCodexAgentPermission(agent) ?? 'auto-edit',
       },
     };
   }
-
   return {
     runtime: agent.runtime,
     runtimeConfig: agent.runtimeConfig,

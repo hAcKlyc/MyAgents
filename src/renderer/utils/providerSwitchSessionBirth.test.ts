@@ -3,7 +3,6 @@ import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import { persistInputOptionChange } from '../api/persistInputOption';
 
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, PRESET_PROVIDERS } from '@/config/types';
-import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../shared/official-tools';
 import type { ProviderExecutionIntent } from '../../shared/providerExecution';
 import {
@@ -22,15 +21,13 @@ describe('buildProviderSwitchSessionBirth', () => {
       model: 'gpt-5.5-codex',
     };
 
-    expect(buildProviderSwitchSessionBirth({
-      targetIntent,
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'ignored-by-runtime-backed-intent',
+    expect(buildRuntimeBackedInitialSessionBirth({
+      identity: targetIntent,
       permissionMode: 'auto',
       reasoningEffort: 'max',
       mcpEnabledServers: ['filesystem'],
       enabledPluginIds: ['plugin-a'],
-      targetIntegratedRuntime: 'dsh',
+
     })).toEqual({
       runtime: 'codex',
       opts: {
@@ -58,13 +55,7 @@ describe('buildProviderSwitchSessionBirth', () => {
   });
 
   it('creates builtin provider sessions without requiring a workspace template write', () => {
-    const targetIntent: ProviderExecutionIntent = {
-      kind: 'builtin-provider',
-      route: createConcreteProviderRoute('openrouter', 'anthropic/claude-sonnet-4.6'),
-    };
-
     expect(buildProviderSwitchSessionBirth({
-      targetIntent,
       providerId: 'openrouter',
       model: 'anthropic/claude-sonnet-4.6',
       permissionMode: 'plan',
@@ -86,13 +77,7 @@ describe('buildProviderSwitchSessionBirth', () => {
   });
 
   it('carries official CLI tool selections into the new session snapshot', () => {
-    const targetIntent: ProviderExecutionIntent = {
-      kind: 'builtin-provider',
-      route: createConcreteProviderRoute('anthropic', 'claude-sonnet-4-6'),
-    };
-
     expect(buildProviderSwitchSessionBirth({
-      targetIntent,
       providerId: 'anthropic',
       model: 'claude-sonnet-4-6',
       permissionMode: 'auto',
@@ -113,15 +98,13 @@ describe('buildProviderSwitchSessionBirth', () => {
       model: 'gpt-5.4-codex',
     };
 
-    expect(buildProviderSwitchSessionBirth({
-      targetIntent,
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'ignored-by-runtime-backed-intent',
+    expect(buildRuntimeBackedInitialSessionBirth({
+      identity: targetIntent,
       permissionMode: 'fullAgency',
       reasoningEffort: 'xhigh',
       mcpEnabledServers: [],
       enabledPluginIds: [],
-      targetIntegratedRuntime: 'builtin',
+
     }).opts).toMatchObject({
       permissionMode: 'no-restrictions',
       reasoningEffort: 'xhigh',
@@ -137,40 +120,44 @@ describe('buildProviderSwitchSessionBirth', () => {
       model: 'gpt-5.4-codex',
     };
 
-    expect(buildProviderSwitchSessionBirth({
-      targetIntent,
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'ignored-by-runtime-backed-intent',
+    expect(buildRuntimeBackedInitialSessionBirth({
+      identity: targetIntent,
       permissionMode: 'plan',
       reasoningEffort: 'default',
       mcpEnabledServers: [],
       enabledPluginIds: [],
-      targetIntegratedRuntime: 'builtin',
+
     }).opts.permissionMode).toBe('suggest');
 
-    expect(buildProviderSwitchSessionBirth({
-      targetIntent,
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'ignored-by-runtime-backed-intent',
+    expect(buildRuntimeBackedInitialSessionBirth({
+      identity: targetIntent,
       permissionMode: 'fullAgency',
       reasoningEffort: 'default',
       mcpEnabledServers: [],
       enabledPluginIds: [],
-      targetIntegratedRuntime: 'builtin',
+
     }).opts.permissionMode).toBe('no-restrictions');
   });
 
-  it('returns from Managed Codex to the Agent\'s DSH Integrated Runtime', () => {
-    const targetProvider = PRESET_PROVIDERS.find(provider => provider.id === 'zhipu');
-    expect(targetProvider).toBeDefined();
-
+  it('keeps a DSH Session on DSH when its Agent has since chosen MyAgents (Codex)', () => {
+    const targetProvider = PRESET_PROVIDERS.find(provider => provider.id === 'zhipu')!;
     expect(resolveProviderSwitchIntegratedRuntime({
-      targetProvider: targetProvider!,
-      currentSessionRuntime: 'codex',
-      agentRuntimePreference: { family: 'integrated', id: 'dsh' },
-      legacyAgentRuntime: 'builtin',
-      legacyAgentProviderId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+      targetProvider, currentSessionRuntime: 'dsh',
+      agentRuntimePreference: { family: 'managed-provider', id: 'managed-codex' },
     })).toBe('dsh');
+  });
+
+  it('requires a runtime selection to enter managed Codex from an ordinary session', () => {
+    expect(() => buildProviderSwitchSessionBirth({
+      providerId: 'codex-sub', model: 'native-model', permissionMode: 'auto', reasoningEffort: 'default',
+      targetIntegratedRuntime: 'builtin', mcpEnabledServers: [], enabledPluginIds: [],
+    })).toThrow('Runtime menu');
+  });
+
+  it('lets a managed birth use its runtime default when no model is pinned', () => {
+    expect(buildRuntimeBackedInitialSessionBirth({})).toEqual({
+      runtime: 'codex', opts: { runtimeSource: 'managed-provider', providerId: 'codex-sub' },
+    });
   });
 
   it('uses the global default when returning from a managed Provider with no Agent Runtime choice', () => {
@@ -200,13 +187,7 @@ describe('buildProviderSwitchSessionBirth', () => {
   });
 
   it('creates an ordinary Provider Session on DSH when DSH remains selected', () => {
-    const targetIntent: ProviderExecutionIntent = {
-      kind: 'builtin-provider',
-      route: createConcreteProviderRoute('zhipu', 'glm-5.3'),
-    };
-
     expect(buildProviderSwitchSessionBirth({
-      targetIntent,
       providerId: 'zhipu',
       model: 'glm-5.3',
       permissionMode: 'auto',

@@ -21,12 +21,12 @@ export function projectProvidersForRuntime(
   runtime: RuntimeType,
   selectedProviderId?: string | null,
 ): Provider[] {
+  if (runtime === 'builtin') return providers.filter(provider => !isRuntimeBackedProvider(provider));
   if (runtime !== 'dsh') return [...providers];
   return providers.filter((provider) => {
     // Keep a selected fixed-owner model across a base change. It runs with its own executor.
-    return isRuntimeBackedProvider(provider)
-      || (provider.id === selectedProviderId && providerRequiresClaudeSdk(provider.id))
-      || isDshProviderEligible(provider);
+    return !isRuntimeBackedProvider(provider) && ((provider.id === selectedProviderId && providerRequiresClaudeSdk(provider.id))
+      || isDshProviderEligible(provider));
   });
 }
 
@@ -35,8 +35,8 @@ export function isProviderModelCompatibleWithRuntime(
   provider: Provider | undefined,
   model: string | undefined,
 ): boolean {
+  if ((runtime === 'builtin' || runtime === 'dsh') && isRuntimeBackedProviderId(provider?.id)) return false;
   if (runtime !== 'dsh') return true;
-  if (isRuntimeBackedProviderId(provider?.id)) return !!model;
   return !!provider && isDshModelSelectable(provider, model);
 }
 

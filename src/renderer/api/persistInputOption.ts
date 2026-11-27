@@ -60,8 +60,6 @@ export interface InputOptionFields {
    *  `builtinSelection`: the user picked a Provider, but the running session
    *  must carry runtime/source identity. */
   runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity;
-  /** Existing Session execution context, not an instruction to change provider/model defaults. */
-  runtimeBackedProviderContext?: RuntimeBackedProviderIdentity;
   /** Permission mode — split between `agent.permissionMode` (builtin) and
    *  `agent.runtimeConfig.permissionMode` (external) at the storage layer. */
   permissionMode?: PermissionMode | string;
@@ -309,9 +307,9 @@ export async function persistInputOptionChange(
         runtimeConfig.model = params.fields.runtimeModel ?? undefined;
       }
       if (params.fields.permissionMode !== undefined) {
-        runtimeConfig.permissionMode = (params.fields.runtimeBackedProviderSelection ?? params.fields.runtimeBackedProviderContext)
+        runtimeConfig.permissionMode = params.fields.runtimeBackedProviderSelection
           ? runtimeBackedProviderPermissionMode(
-            (params.fields.runtimeBackedProviderSelection ?? params.fields.runtimeBackedProviderContext)!,
+            params.fields.runtimeBackedProviderSelection,
             params.fields.permissionMode,
           )
           : params.fields.permissionMode;
@@ -340,10 +338,7 @@ function buildProjectPatch(
   const runtimeOwnsConfiguration = params.isExternalRuntime
     && !params.usesProductConfiguration;
 
-  if (fields.runtimeBackedProviderSelection !== undefined) {
-    patch.providerId = fields.runtimeBackedProviderSelection.providerId;
-    patch.model = fields.runtimeBackedProviderSelection.model;
-  } else if (!runtimeOwnsConfiguration && fields.builtinSelection !== undefined) {
+  if (!runtimeOwnsConfiguration && fields.builtinSelection !== undefined) {
     patch.providerId = fields.builtinSelection.providerId;
     patch.model = fields.builtinSelection.model;
   } else if (fields.providerId !== undefined) {
@@ -419,9 +414,9 @@ function buildSnapshotPatch(params: PersistInputOptionParams): SessionSnapshotPa
     patch.model = fields.builtinModel;
   }
   if (fields.permissionMode !== undefined) {
-    patch.permissionMode = (fields.runtimeBackedProviderSelection ?? fields.runtimeBackedProviderContext)
+    patch.permissionMode = fields.runtimeBackedProviderSelection
       ? runtimeBackedProviderPermissionMode(
-        (fields.runtimeBackedProviderSelection ?? fields.runtimeBackedProviderContext)!,
+        fields.runtimeBackedProviderSelection,
         fields.permissionMode,
       )
       : fields.permissionMode;
@@ -462,9 +457,6 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
   const writesOrdinaryProviderDefault = fields.builtinSelection !== undefined || fields.providerId !== undefined || fields.builtinModel !== undefined;
   if (fields.runtimeBackedProviderSelection !== undefined) {
     // The locked config writer resolves selection and strips stale managed fields.
-  } else if (fields.runtimeBackedProviderContext) {
-    if (fields.permissionMode !== undefined) patch.permissionMode = fields.permissionMode as PermissionMode;
-    if (fields.reasoningEffort !== undefined) patch.runtimeConfigPatch = { reasoningEffort: fields.reasoningEffort };
   } else if (runtimeOwnsConfiguration && !writesOrdinaryProviderDefault) {
     const next: Partial<RuntimeConfig> = {};
     if (fields.permissionMode !== undefined) next.permissionMode = fields.permissionMode;

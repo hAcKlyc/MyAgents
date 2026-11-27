@@ -215,6 +215,8 @@ import type {
 } from '../shared/types/record';
 import {
   agentUsesManagedCodexProvider,
+  managedCodexAgentModel, managedCodexAgentPermission,
+  managedCodexRuntimePermissionToProviderPermission,
   createRuntimeBackedProviderIdentity,
   isRuntimeBackedProvider,
   toProviderExecutionIntent,
@@ -272,11 +274,16 @@ function isRendererForegrounded(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
 
+type ManagedAgentPermission = Pick<import('../shared/types/agent').AgentConfig, 'providerId' | 'runtime' | 'permissionMode' | 'runtimePreference' | 'runtimeConfig'>;
+
 function resolveInitialPermissionMode(args: {
   project: Pick<Project, 'permissionMode'>;
-  agent?: { permissionMode?: unknown };
+  agent?: ManagedAgentPermission;
   defaultPermissionMode?: unknown;
 }): InitialMessage['permissionMode'] | undefined {
+  if (agentUsesManagedCodexProvider(args.agent)) {
+    return managedCodexRuntimePermissionToProviderPermission(managedCodexAgentPermission(args.agent));
+  }
   return (
     normalizeInitialPermissionMode(args.agent?.permissionMode) ??
     normalizeInitialPermissionMode(args.project.permissionMode) ??
@@ -1978,6 +1985,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           ? getProjectAgent(configForLaunchBirth, configProjects, project.path)
           : undefined;
         const initialMessageHasExecutionSelection = Boolean(
+          initialMessage?.managedCodex || sessionBirthHint?.managedCodex ||
           initialMessage?.systemCliRuntime ||
             initialMessage?.providerExecutionIdentity ||
             initialMessage?.builtinSelection ||
@@ -1986,31 +1994,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             sessionBirthHint?.builtinSelection ||
             sessionBirthHint?.runtimeModel,
         );
-        const runtimeBackedProviderIdentityFromConfig = (() => {
-          if (initialMessageHasExecutionSelection || !configForLaunchBirth) {
-            return undefined;
-          }
-          if (
-            !agentUsesManagedCodexProvider(agentForLaunchBirth) ||
-            !getManagedCodexProviderReadiness(configForLaunchBirth).selectable
-          ) {
-            return undefined;
-          }
-          const model =
-            normalizeStringSetting(agentForLaunchBirth?.model) ??
-            normalizeStringSetting(project.model);
-          if (!model) {
-            return undefined;
-          }
-          return createRuntimeBackedProviderIdentity({
-            providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-            model,
-          });
-        })();
-        const runtimeBackedProviderIdentity =
-          initialMessage?.providerExecutionIdentity ??
-          sessionBirthHint?.providerExecutionIdentity ??
-          runtimeBackedProviderIdentityFromConfig;
+        const managedFromAgent = !initialMessageHasExecutionSelection && agentUsesManagedCodexProvider(agentForLaunchBirth);
+        const explicitManaged = initialMessage?.managedCodex || sessionBirthHint?.managedCodex;
+        const managedModel = explicitManaged ? (initialMessage?.runtimeModel ?? sessionBirthHint?.runtimeModel)
+          : managedFromAgent && agentForLaunchBirth ? managedCodexAgentModel(agentForLaunchBirth) : undefined;
+        const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity ??
+          (managedModel ? createRuntimeBackedProviderIdentity({ providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: managedModel }) : undefined);
 
         // For ordinary new sessions (no sessionId), generate a temporary session ID;
         // the sidecar materializes it later. Runtime-backed providers are different:
@@ -2019,12 +2008,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // ensureSessionSidecar. This covers both explicit initial-message launches
         // and empty workspace opens whose Agent template uses Codex (订阅).
         let effectiveSessionId = createPendingSessionId(targetTabId);
-        if (runtimeBackedProviderIdentity) {
+        if (identity || explicitManaged || managedFromAgent) {
           try {
-            const identity = runtimeBackedProviderIdentity;
-            const identityResolvedFromCurrentConfig =
-              !initialMessage?.providerExecutionIdentity &&
-              !sessionBirthHint?.providerExecutionIdentity;
+            if (!getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
+              throw new Error('MyAgents (Codex) is not ready.');
+            }
+            const identityResolvedFromCurrentConfig = managedFromAgent;
             const birth = buildRuntimeBackedInitialSessionBirth({
               identity,
               permissionMode:
@@ -2079,7 +2068,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   : undefined),
             });
             console.log(
-              `[App] Runtime-backed provider launch birth: provider=${identity.providerId} runtime=${birth.runtime} source=${birth.opts.runtimeSource ?? 'none'} model=${identity.model}`,
+              `[App] Runtime-backed provider launch birth: provider=${birth.opts.providerId} runtime=${birth.runtime} source=${birth.opts.runtimeSource} model=${birth.opts.model ?? 'default'}`,
             );
             const prepared = await createSession(project.path, birth.runtime, {
               ...birth.opts,
@@ -3290,7 +3279,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // Optional initialSection parameter to open a specific section (e.g., 'providers')
   // Optional initialSelect to open a specific item's detail (skill/command/agent)
   const handleOpenSettings = useCallback(
-    async (initialSection?: string) => {
+    async (initialSection?: string, providerId?: string) => {
       // Track settings_open event
       track('settings_open', { section: initialSection ?? null });
       tabWorkspaceController.open('settings', {
@@ -3298,6 +3287,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         navigationIntent: {
           generation: tabWorkspaceController.nextIntentGeneration(),
           section: initialSection,
+          providerId,
         },
       });
     },
@@ -3632,6 +3622,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const handleOpenSettingsEvent = (
       event: CustomEvent<{
         section?: string;
+        providerId?: string;
         mcpServerId?: string;
         officialToolId?: OfficialToolId;
         selectItem?: CapabilityInitialSelect;
@@ -3652,7 +3643,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return;
       }
-      handleOpenSettings(section);
+      handleOpenSettings(section, event.detail?.providerId);
     };
     window.addEventListener(
       CUSTOM_EVENTS.OPEN_SETTINGS,
@@ -4402,73 +4393,27 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           project.agentId && configRef.current
             ? getAgentById(configRef.current, project.agentId)
             : undefined;
-        const helperRuntime = resolveEffectiveRuntime(
-          helperAgent?.runtime,
-          helperAgent?.runtimePreference,
-          helperAgent?.runtimeConfig?.source,
-          helperAgent?.providerId,
-          undefined,
-          configRef.current?.defaultIntegratedRuntime,
+        const helperRuntime = event.detail.runtime ?? resolveEffectiveRuntime(
+          helperAgent?.runtime, helperAgent?.runtimePreference, helperAgent?.runtimeConfig?.source,
+          helperAgent?.providerId, undefined, configRef.current?.defaultIntegratedRuntime,
         );
-        const helperUsesProductProvider =
-          helperRuntime === 'builtin' || helperRuntime === 'dsh';
-        const helperProviders = projectProvidersForRuntime(
-          appProvidersRef.current,
-          helperRuntime,
-        );
+        const managedHelper = helperRuntime === 'codex' && (event.detail.runtime !== undefined
+          ? event.detail.runtimeSource === 'managed-provider' : agentUsesManagedCodexProvider(helperAgent));
+        const helperUsesProductProvider = helperRuntime === 'builtin' || helperRuntime === 'dsh';
         let builtinSelection: { providerId: string; model: string } | undefined;
-        let providerExecutionIdentity:
-          | RuntimeBackedProviderIdentity
-          | undefined;
-        if (providerId && helperUsesProductProvider) {
-          const provider = helperProviders.find((p) => p.id === providerId);
-          if (
-            provider &&
-            isProviderAvailable(
-              provider,
-              appApiKeysRef.current,
-              appProviderVerifyStatusRef.current,
-            )
-          ) {
-            const targetModel = model ?? provider.primaryModel;
-            if (isRuntimeBackedProvider(provider)) {
-              const intent = toProviderExecutionIntent(provider, targetModel);
-              if (intent.kind === 'runtime-backed-provider') {
-                providerExecutionIdentity = intent;
-              }
-            } else {
-              builtinSelection = pairBuiltinSelection(provider, model);
-            }
+        if (helperUsesProductProvider) {
+          const choices = projectProvidersForRuntime(appProvidersRef.current, helperRuntime, providerId ?? helperAgent?.providerId);
+          const chosen = choices.find(provider => provider.id === providerId);
+          if (chosen && isProviderAvailable(chosen, appApiKeysRef.current, appProviderVerifyStatusRef.current)) {
+            builtinSelection = pairBuiltinSelection(chosen, model);
+          } else {
+            const fallback = resolveBuiltinSelection({ agent: helperAgent, workspace: project }, configRef.current!,
+              choices, appApiKeysRef.current, appProviderVerifyStatusRef.current);
+            if (fallback) builtinSelection = { providerId: fallback.provider.id, model: fallback.model };
           }
         }
-        if (
-          helperUsesProductProvider &&
-          !builtinSelection &&
-          !providerExecutionIdentity
-        ) {
-          const sel = resolveBuiltinSelection(
-            { agent: helperAgent, workspace: project },
-            configRef.current!,
-            helperProviders,
-            appApiKeysRef.current,
-            appProviderVerifyStatusRef.current,
-          );
-          if (sel) {
-            if (isRuntimeBackedProvider(sel.provider)) {
-              const intent = toProviderExecutionIntent(sel.provider, sel.model);
-              if (intent.kind === 'runtime-backed-provider') {
-                providerExecutionIdentity = intent;
-              }
-            } else {
-              builtinSelection = {
-                providerId: sel.provider.id,
-                model: sel.model,
-              };
-            }
-          }
-          // else: no provider available system-wide — let Chat tab show its
-          // empty-state guidance ("请先设置模型服务").
-        }
+        const nativeModel = event.detail.runtime ? model : managedHelper && helperAgent
+          ? managedCodexAgentModel(helperAgent) : helperAgent?.runtimeConfig?.model;
         const helperPermissionMode = resolveInitialPermissionMode({
           project,
           agent: helperAgent,
@@ -4484,12 +4429,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             ? { permissionMode: helperPermissionMode }
             : {}),
           ...(builtinSelection ? { builtinSelection } : {}),
-          ...(providerExecutionIdentity
-            ? {
-                providerExecutionIdentity,
-                runtimeModel: providerExecutionIdentity.model,
-              }
-            : {}),
+          ...(managedHelper ? { managedCodex: true }
+            : !helperUsesProductProvider ? { systemCliRuntime: helperRuntime } : {}),
+          ...(!helperUsesProductProvider && nativeModel ? { runtimeModel: nativeModel } : {}),
           images: event.detail.images,
         };
 
@@ -5167,9 +5109,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               providers={appProviders}
               apiKeys={appApiKeys}
               providerVerifyStatus={appProviderVerifyStatus}
-              initialProviderId={helperAgentDefaults.initialProviderId}
-              initialModel={helperAgentDefaults.initialModel}
-              onModelChange={helperAgentDefaults.onModelChange}
+              {...helperAgentDefaults}
               assistantEntry="tab_top"
             />
           )}

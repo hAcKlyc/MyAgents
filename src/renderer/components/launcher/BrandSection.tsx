@@ -1,3 +1,5 @@
+import type { RuntimeOption } from '@/components/runtimePresentation';
+import type { AppConfig } from '@/config/types';
 /**
  * BrandSection - Left panel of the Launcher page
  * Layout: owns the whole Launcher page. A 对话 / 记录 ModeSegment is pinned to
@@ -140,6 +142,7 @@ interface BrandSectionProps {
   runtimeModels?: RuntimeModelInfo[];
   runtimeModelsLoading?: boolean;
   runtimeModelsError?: boolean;
+  onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimePermissionModes?: RuntimePermissionMode[];
   // PRD 0.2.7 Phase F: runtime selector lives in the row below the input
@@ -150,10 +153,11 @@ interface BrandSectionProps {
   runtimeDetecting?: boolean;
   runtimeDetectionFailed?: boolean;
   onRuntimeDetectAgain?: () => void;
-  onRuntimeChange?: (runtime: RuntimeType) => void;
+  onRuntimeChange?: (runtime: RuntimeOption) => void;
   /** All runtimes (builtin + external) so the row's chip shows the full picture.
    *  Distinct from `runtime` which is the *external* runtime when in external mode. */
-  activeRuntime?: RuntimeType;
+  activeRuntime?: RuntimeOption;
+  managedCodexConfig?: AppConfig;
   /** Only the visible Launcher tab may respond to window-wide Tauri drag events. */
   isActive: boolean;
 }
@@ -203,6 +207,7 @@ export default memo(function BrandSection({
   runtimeModels,
   runtimeModelsLoading,
   runtimeModelsError,
+  onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimePermissionModes,
   runtimeSelectorAvailable,
@@ -212,6 +217,7 @@ export default memo(function BrandSection({
   onRuntimeDetectAgain,
   onRuntimeChange,
   activeRuntime,
+  managedCodexConfig,
   isActive,
 }: BrandSectionProps) {
   const { t, i18n } = useTranslation('launcher');
@@ -743,6 +749,7 @@ export default memo(function BrandSection({
                 runtimeModels={runtimeModels}
                 runtimeModelsLoading={runtimeModelsLoading}
                 runtimeModelsError={runtimeModelsError}
+                onModelMenuOpenChange={onModelMenuOpenChange}
                 onRuntimeModelsRetry={onRuntimeModelsRetry}
                 runtimePermissionModes={runtimePermissionModes}
                 /* PRD 0.2.7 Phase F: workspace + runtime selectors moved out of
@@ -796,6 +803,7 @@ export default memo(function BrandSection({
                   onSetDefaultWorkspace={onSetDefaultWorkspace}
                   showRuntime={!!runtimeSelectorAvailable}
                   runtime={activeRuntime}
+                  managedCodexConfig={managedCodexConfig}
                   runtimeDetections={runtimeDetections}
                   runtimeDetecting={runtimeDetecting}
                   runtimeDetectionFailed={runtimeDetectionFailed}

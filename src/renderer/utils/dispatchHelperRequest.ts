@@ -23,6 +23,8 @@ interface HelperRequestBase {
     description: string;
     /** Optional explicit provider override; handler falls back to helper Agent. */
     providerId?: string;
+    runtime?: import('../../shared/types/runtime').RuntimeType;
+    runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
     /** Optional explicit model override; handler falls back to helper Agent. */
     model?: string;
     /** Optional image attachments (data-url previews + File handles). */
@@ -61,6 +63,8 @@ export function dispatchHelperRequest(input: HelperRequestInput): void {
     const common = {
         description: input.description.trim(),
         providerId: input.providerId,
+        runtime: input.runtime,
+        runtimeSource: input.runtimeSource,
         model: input.model,
         images: input.images,
         resumeSessionId: input.resumeSessionId,

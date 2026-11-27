@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
     providerId: undefined as string | undefined,
     model: undefined as string | undefined,
     runtime: 'builtin',
+    runtimePreference: undefined as { family: string; id: string } | undefined,
     permissionMode: 'auto',
     reasoningEffort: undefined as string | undefined,
     runtimeConfig: undefined as { source?: string; permissionMode?: string; reasoningEffort?: string } | undefined,
@@ -575,6 +576,7 @@ describe('App helper launch', () => {
     tauriCoreMocks.invoke.mockImplementation(async () => undefined);
     mocks.sessionSidecarFetch.mockReset();
     mocks.agent.runtime = 'builtin';
+    mocks.agent.runtimePreference = undefined;
     mocks.agent.providerId = undefined;
     mocks.agent.model = undefined;
     mocks.agent.permissionMode = 'auto';
@@ -923,6 +925,22 @@ describe('App helper launch', () => {
         expect.objectContaining({ type: 'tab', id: expect.any(String), pendingSessionId: expect.stringMatching(/^pending-/) }),
       );
     });
+  });
+
+  it('opens MyAgents (Codex) using its native default while keeping a dormant API model', async () => {
+    Object.assign(mocks.agent, {
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', permissionMode: 'suggest' },
+      providerId: 'old-api', model: 'dormant-model',
+    });
+    render(<App />);
+    await act(async () => { latestLauncherProps().onLaunchProject(mocks.project); });
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, 'codex',
+      expect.objectContaining({ runtimeSource: 'managed-provider', providerId: 'codex-sub', permissionMode: 'suggest' }),
+      expect.anything()));
+    const opts = vi.mocked(mocks.createSession).mock.calls[0] as unknown as [string, string, Record<string, unknown>];
+    expect(opts[2]).not.toHaveProperty('model');
+    expect(opts[2]).not.toHaveProperty('providerExecutionIdentity');
   });
 
   it('uses a Launcher birth hint before stale config when opening an empty workspace', async () => {

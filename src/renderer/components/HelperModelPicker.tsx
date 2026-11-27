@@ -12,13 +12,20 @@
 // would invite drift — keeping one component keeps both surfaces in lock
 // step on the picker.
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { ChevronUpIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { isProviderAvailable } from '@/config/configService';
 import { isRuntimeBackedProvider } from '../../shared/providerExecution';
+import RuntimeSelector from './RuntimeSelector';
+import { type RuntimeOption, RUNTIME_PRESENTATION } from './runtimePresentation';
+import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
+import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { CC_MODELS } from '../../shared/types/runtime';
+import { projectProvidersForRuntime } from '@/utils/runtimeProviderProjection';
+import type { AppConfig } from '@/config/types';
 import { Popover, type PopoverPlacement } from '@/components/ui/Popover';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 
@@ -27,7 +34,21 @@ export interface HelperModelPickerValue {
     model: string;
 }
 
+export interface HelperRuntimeSelection {
+    option: RuntimeOption;
+    config: AppConfig;
+    onChange: (option: RuntimeOption) => void;
+}
+
+export function resolveHelperSelection(option: RuntimeOption, providers: Provider[], keys: Record<string, string>,
+    status: Record<string, ProviderVerifyStatus>, providerId?: string, model?: string): HelperModelPickerValue {
+    return option === 'builtin' || option === 'dsh'
+        ? resolveInitialHelperModel(projectProvidersForRuntime(providers, option, providerId), keys, status, { providerId, model })
+        : { providerId: '', model: model ?? '' };
+}
+
 export interface HelperModelPickerProps {
+    runtimeSelection?: HelperRuntimeSelection;
     providers: Provider[];
     apiKeys: Record<string, string>;
     verifyStatus: Record<string, ProviderVerifyStatus>;
@@ -35,6 +56,7 @@ export interface HelperModelPickerProps {
     onChange: (providerId: string, model: string) => void;
     /** Called when the user clicks the empty-state CTA (no provider configured). */
     onNavigateToProviders?: () => void;
+    onNavigateToRuntimeSettings?: () => void;
     /** Popover placement. Default `'top-start'` (toolbar at bottom of card). */
     placement?: PopoverPlacement;
     /**
@@ -87,12 +109,13 @@ export function resolveInitialHelperModel(
 }
 
 export function HelperModelPicker({
+    runtimeSelection,
     providers,
     apiKeys,
     verifyStatus,
     value,
     onChange,
-    onNavigateToProviders,
+    onNavigateToProviders, onNavigateToRuntimeSettings,
     placement = 'top-start',
     onOpenChange,
     triggerClassName,
@@ -106,15 +129,29 @@ export function HelperModelPicker({
         onOpenChange?.(v);
     }, [onOpenChange]);
 
+    const detection = useRuntimeDetections();
+    const option = runtimeSelection?.option ?? 'builtin';
+    const native = option !== 'builtin' && option !== 'dsh';
+    const catalogRuntime = option === 'codex' || option === 'antigravity' ? option : undefined;
+    const nativeCatalog = useRuntimeModelCatalog(catalogRuntime, open, 'system-cli',
+        catalogRuntime ? detection.detections[catalogRuntime].revision : undefined);
+    const nativeModels = option === 'managed-codex'
+        ? providers.find(isRuntimeBackedProvider)?.models.map(model => ({ value: model.model, displayName: model.modelName || model.model })) ?? []
+        : option === 'claude-code' ? CC_MODELS : nativeCatalog.models;
     const selectedProvider = providers.find(p => p.id === value.providerId);
-    const modelDisplayName = useMemo(() => {
+    const modelDisplayName = (() => {
+        if (native) return nativeModels.find(model => model.value === value.model)?.displayName || value.model || t('teamAi.defaultModel');
         if (!selectedProvider || !value.model) return t('helperModelPicker.noModelSelected');
         const m = selectedProvider.models.find(mod => mod.model === value.model);
         return m?.modelName || value.model;
-    }, [selectedProvider, value.model, t]);
+    })();
 
     return (
         <>
+            {runtimeSelection && <RuntimeSelector value={option} managedCodexConfig={runtimeSelection.config}
+                detections={detection.detections} detecting={detection.detecting} detectionFailed={detection.detectionFailed}
+                onDetectAgain={detection.retry} onChange={runtimeSelection.onChange} onOpenChange={onOpenChange}
+                onNavigateToProvider={onNavigateToRuntimeSettings} />}
             <button
                 ref={btnRef}
                 type="button"
@@ -132,7 +169,12 @@ export function HelperModelPicker({
                 maxHeight="364px" className="flex w-[292px] max-w-[calc(100vw-16px)] flex-col rounded-xl shadow-lg"
             >
                 {(() => {
-                    const availableProviders = providers.filter(p =>
+                    if (native) return <GroupedModelList flat selectedModelId={value.model} onDismiss={() => setOpen(false)}
+                        follow={{ name: t('teamAi.defaultModel'), selected: !value.model, select: () => { onChange('', ''); setOpen(false); } }}
+                        groups={[{ id: option, name: RUNTIME_PRESENTATION[option].name, models: nativeModels.map(model => ({
+                            id: model.value, name: model.displayName, select: () => { onChange('', model.value); setOpen(false); },
+                        })) }]} />;
+                    const availableProviders = projectProvidersForRuntime(providers, option, value.providerId).filter(p =>
                         isProviderAvailable(p, apiKeys, verifyStatus),
                     );
                     if (availableProviders.length === 0) {

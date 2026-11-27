@@ -18,16 +18,17 @@ import { CUSTOM_EVENTS } from '@/../shared/constants';
 import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortChoices, reasoningEffortAfterModelChange, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
 import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
+import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
 import RuntimeSelector from '../RuntimeSelector';
 import { PermissionModeIcon, PermissionModeMenuContent, type PermissionModeMenuItem } from '../PermissionModeMenu';
 import { Popover } from '../ui/Popover';
-import type { RuntimeType, RuntimeConfig } from '../../../shared/types/runtime';
+import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
-import { agentUsesManagedCodexProvider, toProviderExecutionIntent } from '../../../shared/providerExecution';
+import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexRuntimePermissionToProviderPermission, managedCodexProviderPermissionToRuntimePermission } from '../../../shared/providerExecution';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
@@ -35,7 +36,7 @@ import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { MANAGED_BROWSER_MCP_ID } from '@/../shared/browserTools';
 import {
   isProviderModelCompatibleWithRuntime,
-  projectProvidersForRuntime,
+  ordinaryProviderDefaults, projectProvidersForRuntime,
 } from '@/utils/runtimeProviderProjection';
 
 interface WorkspaceBasicsSectionProps {
@@ -58,7 +59,7 @@ function permissionText(mode: string | null | undefined, t: TFunction<'settings'
 export default function WorkspaceBasicsSection({ project, agent, agentDir }: WorkspaceBasicsSectionProps) {
   const { t } = useTranslation('settings');
   const { t: tChat } = useTranslation('chat');
-  const { config, providers, apiKeys, providerVerifyStatus, patchProject, refreshConfig } = useConfig();
+  const { config, providers, apiKeys, providerVerifyStatus, managedCodexModelCatalogStatus, refreshProviders, patchProject, refreshConfig } = useConfig();
   // Only credentialed providers — the picker must not expose a provider
   // the user can't actually use, and must match the Chat model switcher's
   // "available" set (see useAvailableProviders for rationale).
@@ -85,13 +86,22 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const agentRuntimeConfig = agent?.runtimeConfig as RuntimeConfig | undefined;
   const selectedRuntime = resolveAgentRuntimeSelection(agent, config.defaultIntegratedRuntime);
   const usesManagedCodexProvider = agentUsesManagedCodexProvider(agent);
-  const effectiveProviderId = agent?.providerId ?? project?.providerId;
+  const projectDefaults = ordinaryProviderDefaults(project);
+  const effectiveProviderId = agent?.providerId ?? projectDefaults?.providerId;
   const currentRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, effectiveProviderId);
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
   const usesExternalCliConfiguration = selectedRuntime !== 'builtin' && selectedRuntime !== 'dsh';
   const usesProductConfiguration = !usesExternalCliConfiguration;
   const isAntigravity = currentRuntime === 'antigravity';
-  const antigravityCatalog = useRuntimeModelCatalog(isAntigravity ? 'antigravity' : undefined, openPopup === 'model');
+  const systemCatalog = useRuntimeModelCatalog(isAntigravity ? 'antigravity' : undefined,
+    openPopup === 'model', 'system-cli', isAntigravity ? runtimeDetection.detections.antigravity.revision : undefined);
+  const managedProvider = providers.find(provider => provider.id === 'codex-sub');
+  const nativeCatalog = usesManagedCodexProvider ? {
+    models: (managedProvider?.models ?? []).map(model => ({ value: model.model, displayName: model.modelName || model.model })),
+    loading: managedCodexModelCatalogStatus === 'loading',
+    error: managedCodexModelCatalogStatus === 'error',
+    retry: refreshProviders,
+  } : systemCatalog;
   const availableProviders = useMemo(
     () => projectProvidersForRuntime(credentialedProviders, selectedRuntime, effectiveProviderId),
     [credentialedProviders, selectedRuntime, effectiveProviderId],
@@ -107,19 +117,16 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     return () => { isMountedRef.current = false; };
   }, []);
 
-  const handleRuntimeChange = useCallback(async (runtime: RuntimeType) => {
+  const handleRuntimeChange = useCallback(async (option: RuntimeOption) => {
     if (!agent) return;
     try {
       // buildRuntimeChangePatch scrubs cross-runtime non-portable fields
       // (model / permissionMode / additionalArgs) — see its doc in
       // shared/types/runtime.ts. Keep all 4 runtime-change callsites
       // funneling through this single helper.
-      await patchAgentConfig(agent.id, { runtime });
+      await patchAgentConfig(agent.id, runtimeChoicePatch(option));
       refreshConfig();
-      const label = runtime === 'antigravity' ? 'Antigravity CLI' : runtime === 'claude-code' ? 'Claude Code'
-        : runtime === 'dsh' ? 'DSH'
-        : runtime === 'codex' ? 'Codex'
-        : 'MyAgents';
+      const label = RUNTIME_PRESENTATION[option].name;
       toast.success(t('agentSettings.basics.runtimeChanged', { label }));
     } catch (err) {
       console.error('[runtime] Failed to save runtime:', err);
@@ -190,29 +197,22 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, [saveProjectMeta]);
 
   const handleModelSelect = useCallback((providerId: string, model: string) => {
-    const provider = availableProviders.find(p => p.id === providerId) ?? providers.find(p => p.id === providerId);
+    const provider = availableProviders.find(p => p.id === providerId);
     if (!provider) return;
-    const intent = toProviderExecutionIntent(provider, model);
-    if (intent.kind === 'runtime-backed-provider') {
-      const effort = reasoningEffortAfterModelChange(agent?.runtimeConfig?.reasoningEffort as string | undefined, provider.models?.find(item => item.model === model));
-      if (effort === 'default' && agent?.runtimeConfig?.reasoningEffort && agent.runtimeConfig.reasoningEffort !== 'default') toast.info(tChat('input.reasoningModelReset'));
-      void saveAgentConfig({ runtimeBackedProviderSelection: intent, reasoningEffort: effort });
-    } else {
-      void saveAgentConfig({ providerId, model });
-    }
+    void saveAgentConfig({ providerId, model });
     setOpenPopup(null);
-  }, [agent?.runtimeConfig, availableProviders, providers, saveAgentConfig, toast, tChat]);
+  }, [availableProviders, saveAgentConfig]);
 
   const handlePermissionSelect = useCallback((mode: string) => {
     if (mode === ANTIGRAVITY_FULL_ACCESS) toast.warning(tChat('input.antigravityAutonomyWarning'), 5000);
-    const patch = isAntigravity
+    const patch = usesManagedCodexProvider ? { runtimeConfigPatch: { permissionMode: managedCodexProviderPermissionToRuntimePermission(mode) } } : isAntigravity
       ? { runtimeConfigPatch: { permissionMode: mode } }
       : { permissionMode: mode as AgentConfig['permissionMode'] };
     void saveAgentConfig(patch).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [isAntigravity, saveAgentConfig, toast, tChat]);
+  }, [usesManagedCodexProvider, isAntigravity, saveAgentConfig, toast, tChat]);
 
-  const handleAntigravityModelSelect = useCallback((model?: string) => {
+  const handleNativeModelSelect = useCallback((model?: string) => {
     void saveAgentConfig({ runtimeConfigPatch: { model, reasoningEffort: 'default' } })
       .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
@@ -278,8 +278,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   // "⚠ 暂不可用" hint when the saved provider fails `isProviderAvailable`.
   // This is cheaper than an automatic rewrite and keeps persistence as
   // the single source of truth for what was actually saved.
-  const effectiveModel = agent?.model ?? project?.model;
-  const selectedProvider = providers.find(p => p.id === effectiveProviderId);
+  const effectiveModel = usesManagedCodexProvider ? managedCodexAgentModel(agent) : agent?.model ?? projectDefaults?.model;
+  const selectedProvider = providers.find(p => p.id === (usesManagedCodexProvider ? 'codex-sub' : effectiveProviderId));
   const isSelectedProviderAvailable = selectedProvider
     ? isProviderAvailable(selectedProvider, apiKeys, providerVerifyStatus)
       && isProviderModelCompatibleWithRuntime(
@@ -300,7 +300,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     setOpenPopup(null);
   }, []);
 
-  const effectivePermissionMode = isAntigravity
+  const effectivePermissionMode = usesManagedCodexProvider ? managedCodexRuntimePermissionToProviderPermission(agentRuntimeConfig?.permissionMode) ?? 'auto' : isAntigravity
     ? agentRuntimeConfig?.permissionMode ?? getDefaultRuntimePermissionMode(currentRuntime)
     : agent?.permissionMode ?? project?.permissionMode;
   const permissionTextKey = isAntigravity ? 'antigravityPermissionModes' : 'permissionModes';
@@ -398,7 +398,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
             <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.runtime')}</label>
             <div className="min-w-0 flex-1">
               <RuntimeSelector
-                value={selectedRuntime}
+                managedCodexConfig={config}
+                value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
                 detections={runtimeDetection.detections}
                 detecting={runtimeDetection.detecting}
                 detectionFailed={runtimeDetection.detectionFailed}
@@ -410,7 +411,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           </div>
 
           {/* External CLI runtime notice */}
-          {usesExternalCliConfiguration && (() => {
+          {usesExternalCliConfiguration && !usesManagedCodexProvider && (() => {
             const runtimeLabel = currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code'
               : currentRuntime === 'codex' ? 'Codex'
               : currentRuntime;
@@ -536,7 +537,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       </div>
       )}
 
-      {isAntigravity && agent && (
+      {(isAntigravity || usesManagedCodexProvider) && agent && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</label>
         <button
@@ -547,26 +548,26 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           onClick={() => setOpenPopup(openPopup === 'model' ? null : 'model')}
         >
           <span className="truncate">
-            {antigravityCatalog.models.find(model => model.value === agentRuntimeConfig?.model)?.displayName
+            {nativeCatalog.models.find(model => model.value === agentRuntimeConfig?.model)?.displayName
               ?? agentRuntimeConfig?.model ?? t('agentSettings.basics.defaultModel')}
           </span>
           <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
         </button>
         <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="w-[320px] max-w-[calc(100vw-16px)] space-y-0.5 overflow-y-auto rounded-xl p-1">
-          {antigravityCatalog.loading && (
+          {nativeCatalog.loading && (
             <div role="status" className="px-2 py-2 text-sm text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</div>
           )}
-          {antigravityCatalog.error && (
+          {nativeCatalog.error && (
             <div className="flex items-start justify-between gap-2 px-2 py-2 text-sm text-[var(--ink-muted)]">
               <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
-              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={antigravityCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
+              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
             </div>
           )}
-          <button type="button" aria-pressed={!agentRuntimeConfig?.model} onClick={() => handleAntigravityModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+          <button type="button" aria-pressed={!agentRuntimeConfig?.model} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
             {t('agentSettings.basics.defaultModel')}
           </button>
-          {antigravityCatalog.models.map(model => (
-            <button key={model.value} type="button" aria-pressed={model.value === agentRuntimeConfig?.model} onClick={() => handleAntigravityModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+          {nativeCatalog.models.map(model => (
+            <button key={model.value} type="button" aria-pressed={model.value === agentRuntimeConfig?.model} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
               {model.displayName}
             </button>
           ))}
@@ -574,7 +575,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       </div>
       )}
 
-      {(usesProductConfiguration || isAntigravity) && (
+      {(usesProductConfiguration || usesManagedCodexProvider || isAntigravity) && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.permission')}</label>
         <button
@@ -611,7 +612,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       )}
 
       {/* #324 推理强度 — hidden only for external CLI runtimes. */}
-      {usesProductConfiguration && visibleReasoningEffortChoices !== null && (
+      {(usesProductConfiguration || usesManagedCodexProvider) && visibleReasoningEffortChoices !== null && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</label>
         <button
@@ -657,7 +658,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       )}
 
       {/* Antigravity accepts the workspace selection at native Session creation. */}
-      {(usesProductConfiguration || currentRuntime === 'antigravity') && (
+      {(usesProductConfiguration || usesManagedCodexProvider || isAntigravity) && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.tools')}</label>
         <button
@@ -713,7 +714,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
        *  external CLI runtimes (CC/Codex manage their own plugins).
        *  Renders nothing when no plugin is globally visible — avoids an
        *  empty "未启用插件" row for users who haven't installed any. */}
-      {usesProductConfiguration && visiblePlugins.length > 0 && (
+      {(usesProductConfiguration || usesManagedCodexProvider) && visiblePlugins.length > 0 && (
       <div className="relative flex items-center gap-3">
         <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.plugins')}</label>
         <button

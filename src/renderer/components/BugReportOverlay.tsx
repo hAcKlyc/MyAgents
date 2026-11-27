@@ -11,7 +11,7 @@ import type { AssistantEntry } from '@/analytics';
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
-import { HelperModelPicker, resolveInitialHelperModel } from '@/components/HelperModelPicker';
+import { HelperModelPicker, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
 import { useImageAttachments } from '@/hooks/useImageAttachments';
 import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import { useChatComposerKeydown } from '@/hooks/useChatComposerKeydown';
@@ -25,6 +25,7 @@ interface BugReportOverlayProps {
     apiKeys: Record<string, string>;
     providerVerifyStatus: Record<string, ProviderVerifyStatus>;
     /** Helper Agent's persisted default — initial picker selection. */
+    runtimeSelection?: HelperRuntimeSelection;
     initialProviderId?: string;
     initialModel?: string;
     /** Called when user picks a model so caller can persist to helper Agent. */
@@ -35,7 +36,7 @@ interface BugReportOverlayProps {
 
 export default function BugReportOverlay({
     onClose, onNavigateToProviders, appVersion, providers, apiKeys, providerVerifyStatus,
-    initialProviderId, initialModel, onModelChange, assistantEntry,
+    runtimeSelection, initialProviderId, initialModel, onModelChange, assistantEntry,
 }: BugReportOverlayProps) {
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('settings');
@@ -57,20 +58,10 @@ export default function BugReportOverlay({
         pasteHandler,
     } = useImageAttachments();
 
-    // Default selection: prefer the helper Agent's persisted default (if the
-    // chosen provider is currently usable); fall back to the first available
-    // provider's primaryModel. Computed once at mount — subsequent prop
-    // changes don't reset the picker mid-session.
-    const [picked, setPicked] = useState(() =>
-        resolveInitialHelperModel(providers, apiKeys, providerVerifyStatus, {
-            providerId: initialProviderId,
-            model: initialModel,
-        }),
-    );
-    const selectedProviderId = picked.providerId;
-    const selectedModel = picked.model;
-
-    const hasValidModel = !!selectedProviderId && !!selectedModel;
+    const option = runtimeSelection?.option ?? 'builtin';
+    const native = option !== 'builtin' && option !== 'dsh';
+    const picked = resolveHelperSelection(option, providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel);
+    const hasValidModel = native || !!picked.providerId && !!picked.model;
     const hasText = description.trim().length > 0;
     const hasContent = hasText || images.length > 0;
     const canSubmit = hasContent && hasValidModel;
@@ -102,14 +93,16 @@ export default function BugReportOverlay({
         track('bug_report_submit', { has_screenshot: images.length > 0 });
         dispatchHelperRequest({
             description,
-            providerId: selectedProviderId,
-            model: selectedModel,
+            providerId: picked.providerId || undefined,
+            model: picked.model || undefined,
+            ...(runtimeSelection ? { runtime: option === 'managed-codex' ? 'codex' : option,
+                runtimeSource: option === 'managed-codex' ? 'managed-provider' as const : native ? 'system-cli' as const : undefined } : {}),
             appVersion,
             images,
             assistantEntry,
         });
         onClose();
-    }, [canSubmit, description, selectedProviderId, selectedModel, appVersion, images, assistantEntry, onClose]);
+    }, [canSubmit, description, picked, option, native, runtimeSelection, appVersion, images, assistantEntry, onClose]);
 
     // Send-key behavior follows the user's chatSendShortcut preference (shared
     // with the main chat box). The hook also supplies the IME composition
@@ -209,12 +202,13 @@ export default function BugReportOverlay({
 
                                 {/* Model selector */}
                                 <HelperModelPicker
+                                    runtimeSelection={runtimeSelection}
+                                    onNavigateToRuntimeSettings={onClose}
                                     providers={providers}
                                     apiKeys={apiKeys}
                                     verifyStatus={providerVerifyStatus}
                                     value={picked}
                                     onChange={(providerId, model) => {
-                                        setPicked({ providerId, model });
                                         onModelChange?.(providerId, model);
                                     }}
                                     onNavigateToProviders={onNavigateToProviders}

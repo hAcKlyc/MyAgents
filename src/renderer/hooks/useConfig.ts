@@ -20,6 +20,7 @@ export interface UseConfigResult {
     isLoading: boolean;
     error: string | null;
     managedCodexRuntimeUpdateInFlight: boolean;
+    managedCodexModelCatalogStatus: ReturnType<typeof useConfigData>['managedCodexModelCatalogStatus'];
 
     // Projects
     projects: Project[];

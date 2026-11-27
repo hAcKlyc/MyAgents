@@ -286,19 +286,18 @@ describe('Agent/Project configuration intent ownership', () => {
 
   it.each(['permission', 'effort'])('managed %s edit preserves latest model and provider defaults', async field => {
     const { persistInputOptionChange } = await import('@/api/persistInputOption');
-    state.config.agents![0] = { ...state.config.agents![0]!, providerId: 'codex-sub', runtime: 'builtin', model: 'model-b', runtimeConfig: { reasoningEffort: 'medium', envPolicy: { proxy: 'terminal' } } };
-    const context = { kind: 'runtime-backed-provider' as const, providerId: 'codex-sub' as const, model: 'stale-model-a', runtime: 'codex' as const, runtimeSource: 'managed-provider' as const };
+    state.config.agents![0] = { ...state.config.agents![0]!, providerId: 'ordinary-provider', model: 'ordinary-model',
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'model-b', reasoningEffort: 'medium', envPolicy: { proxy: 'terminal' } } };
     const writeSnapshot = vi.fn();
     const result = await persistInputOptionChange({ workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true,
-      fields: { runtimeBackedProviderContext: context, ...(field === 'permission' ? { permissionMode: 'fullAgency' } : { reasoningEffort: 'high' }) },
+      fields: field === 'permission' ? { permissionMode: 'no-restrictions' } : { reasoningEffort: 'high' },
       patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig, patchSnapshot: writeSnapshot,
     });
     expect(result.ok).toBe(true);
     expect(writeSnapshot).toHaveBeenCalledWith(field === 'permission' ? { permissionMode: 'no-restrictions' } : { reasoningEffort: 'high' });
-    expect(state.config.agents![0]).toMatchObject({ providerId: 'codex-sub', runtime: 'builtin', model: 'model-b' });
-    expect(state.config.agents![0]!.runtimeConfig).not.toHaveProperty('model');
-    expect(state.config.agents![0]!.runtimeConfig).not.toHaveProperty('permissionMode');
-    if (field === 'permission') expect(state.config.agents![0]!.permissionMode).toBe('fullAgency');
+    expect(state.config.agents![0]).toMatchObject({ providerId: 'ordinary-provider', model: 'ordinary-model', runtime: 'codex', runtimeConfig: { model: 'model-b' } });
+    if (field === 'permission') expect(state.config.agents![0]!.runtimeConfig?.permissionMode).toBe('no-restrictions');
     else expect(state.config.agents![0]!.runtimeConfig?.reasoningEffort).toBe('high');
   });
 

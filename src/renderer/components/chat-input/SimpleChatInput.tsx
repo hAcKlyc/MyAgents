@@ -206,6 +206,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   runtimeModels,
   runtimeModelsLoading = false,
   runtimeModelsError = false,
+  onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimeSupportsImageInput,
   managedReasoningModel,
@@ -401,6 +402,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   }, [configControlsLocked, showModeMenu, showModelMenu, showToolMenu]);
   const modeMenuOpen = showModeMenu && !configControlsLocked;
   const modelMenuOpen = showModelMenu && !configControlsLocked;
+  useEffect(() => {
+    onModelMenuOpenChange?.(modelMenuOpen);
+  }, [modelMenuOpen, onModelMenuOpenChange]);
   const toolMenuOpen = showToolMenu && !configControlsLocked;
   const visibleOfficialTools = useMemo(
     () => officialTools.filter(

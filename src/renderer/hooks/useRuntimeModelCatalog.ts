@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/api/apiFetch';
 import { runtimeModelCatalogPath } from '@/utils/runtimeModelCatalog';
-import type { RuntimeModelInfo } from '../../shared/types/runtime';
+import type { RuntimeModelInfo, RuntimeSource } from '../../shared/types/runtime';
 
 type CatalogRuntime = 'codex' | 'antigravity';
 interface CatalogState {
-  runtime: CatalogRuntime;
+  revision: string;
   request: number;
   models: RuntimeModelInfo[];
   status: 'ready' | 'error';
@@ -13,32 +13,35 @@ interface CatalogState {
 
 const EMPTY_CATALOG: RuntimeModelInfo[] = [];
 
-/** CLI discovery for the Launcher and saved Agent defaults. Chat uses its own Session API. */
-export function useRuntimeModelCatalog(runtime: CatalogRuntime | undefined, enabled = true) {
-  const [state, setState] = useState<CatalogState>();
+/** CLI discovery for the Launcher and saved Agent defaults. Chat reads its own Session. */
+export function useRuntimeModelCatalog(runtime: CatalogRuntime | undefined, enabled = true,
+  source: RuntimeSource = 'system-cli', revision = '') {
+  const [catalogs, setCatalogs] = useState<Record<string, CatalogState>>({});
   const [request, setRequest] = useState(0);
   const retry = useCallback(() => setRequest(value => value + 1), []);
+  const key = runtime ? runtime + '/' + source : '';
   useEffect(() => {
     if (!runtime || !enabled) return;
     const controller = new AbortController();
-    void apiFetch(runtimeModelCatalogPath(runtime, 'system-cli'), { signal: controller.signal })
+    void apiFetch(runtimeModelCatalogPath(runtime, source, revision), { signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data: { models: RuntimeModelInfo[] } = await response.json();
-        if (!controller.signal.aborted) setState({ runtime, request, models: data.models, status: 'ready' });
+        if (!controller.signal.aborted) setCatalogs(previous => ({
+          ...previous, [key]: { revision, request, models: data.models, status: 'ready' },
+        }));
       })
       .catch(() => {
         if (controller.signal.aborted) return;
-        setState(previous => ({
-          runtime,
-          request,
-          models: previous?.runtime === runtime ? previous.models : EMPTY_CATALOG,
-          status: 'error',
+        setCatalogs(previous => ({
+          ...previous,
+          [key]: { revision, request, status: 'error',
+            models: previous[key]?.revision === revision ? previous[key].models : EMPTY_CATALOG },
         }));
       });
     return () => controller.abort();
-  }, [runtime, enabled, request]);
-  const catalog = state?.runtime === runtime ? state : undefined;
+  }, [runtime, enabled, request, source, revision, key]);
+  const catalog = catalogs[key]?.revision === revision ? catalogs[key] : undefined;
   return {
     models: catalog?.models ?? EMPTY_CATALOG,
     loading: !!runtime && enabled && catalog?.request !== request,
