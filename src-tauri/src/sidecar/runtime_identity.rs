@@ -183,6 +183,7 @@ fn runtime_identity_from_preference(
     match (family, id) {
         ("integrated", "claude-agent-sdk") => Ok(RuntimeIdentity::new(Some("builtin"), None)),
         ("integrated", "dsh") => Ok(RuntimeIdentity::new(Some("dsh"), Some("integrated"))),
+        ("managed-provider", "managed-codex") => Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider"))),
         ("external", runtime @ ("claude-code" | "codex" | "antigravity")) => {
             Ok(RuntimeIdentity::new(Some(runtime), Some("system-cli")))
         }
@@ -210,9 +211,7 @@ fn runtime_identity_from_legacy_agent(
             if runtime_source == Some("managed-provider")
                 && provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) =>
         {
-            // This is the historical projection of the Provider constraint,
-            // not an explicit user-managed Codex preference.
-            Ok(RuntimeIdentity::new(Some("builtin"), None))
+            Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider")))
         }
         runtime @ ("claude-code" | "codex" | "antigravity") => {
             Ok(RuntimeIdentity::new(Some(runtime), Some("system-cli")))
@@ -255,6 +254,13 @@ fn resolve_agent_runtime_identity_from_values(
     projects: &serde_json::Value,
     workspace_path: &std::path::Path,
 ) -> Option<RuntimeIdentity> {
+    resolve_agent_runtime_identity_by_id_from_value(cfg, workspace_agent_id(projects, workspace_path)?)
+}
+
+fn workspace_agent_id<'a>(
+    projects: &'a serde_json::Value,
+    workspace_path: &std::path::Path,
+) -> Option<&'a str> {
     let matching_projects = projects
         .as_array()?
         .iter()
@@ -280,7 +286,40 @@ fn resolve_agent_runtime_identity_from_values(
         return None;
     }
 
-    resolve_agent_runtime_identity_by_id_from_value(cfg, agent_id)
+    Some(agent_id)
+}
+
+/// The Task selects its own Provider. Only take the workspace's integrated preference;
+/// the Agent's ordinary Provider and external/managed execution choice do not own this Task.
+pub(crate) fn task_integrated_runtime(
+    cfg: &serde_json::Value,
+    projects: &serde_json::Value,
+    workspace_path: &std::path::Path,
+) -> Result<String, String> {
+    let policy = crate::runtime_distribution_policy::policy();
+    let default = configured_distribution_default_runtime_identity_for(cfg, policy);
+    let agent = workspace_agent_id(projects, workspace_path).and_then(|id| {
+        cfg["agents"].as_array()?.iter().find(|agent| agent["id"].as_str() == Some(id))
+    });
+    let preference = match agent.filter(|_| policy.selector_available()) {
+        Some(agent) if agent.get("runtimePreference").is_some() => {
+            runtime_identity_from_preference(&agent["runtimePreference"])?
+        }
+        Some(agent) if agent.get("runtime").is_some_and(|rt| !rt.is_null()) => {
+            runtime_identity_from_legacy_agent(agent)?
+        }
+        _ => default.clone(),
+    };
+    let integrated = if matches!(preference.runtime.as_str(), "builtin" | "dsh") {
+        preference
+    } else {
+        default
+    };
+    let admitted = admit_runtime_identity_for(integrated, policy);
+    match admitted.compatibility_error {
+        Some(error) => Err(error),
+        None => Ok(admitted.runtime),
+    }
 }
 
 fn resolve_agent_runtime_identity_by_id_from_value(

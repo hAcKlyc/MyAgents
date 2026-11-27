@@ -1,0 +1,23 @@
+{
+  "tokendance": "portable",
+  "anthropic-sub": "builtin",
+  "xai-sub": "portable",
+  "antigravity-sub": "portable",
+  "opencode-go": "portable",
+  "anthropic-api": "builtin",
+  "deepseek": "portable",
+  "moonshot": "portable",
+  "moonshot-coding": "portable",
+  "zhipu": "portable",
+  "zhipu-ai": "portable",
+  "minimax": "portable",
+  "xiaomi-mimo": "portable",
+  "xiaomi-mimo-token-plan": "portable",
+  "google-gemini": "portable",
+  "volcengine": "portable",
+  "volcengine-api": "portable",
+  "siliconflow": "portable",
+  "zenmux": "portable",
+  "aliyun-bailian-coding": "portable",
+  "openrouter": "portable"
+}

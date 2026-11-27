@@ -15,6 +15,8 @@
 
 pub mod notification;
 pub mod notification_worker;
+mod provider_routing;
+use provider_routing::pin_runtime_for_provider_id;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -1607,6 +1609,10 @@ pub struct TaskStore {
 }
 
 impl TaskStore {
+    pub(crate) fn data_dir(&self) -> &Path {
+        self.jsonl_path.parent().expect("TaskStore owns tasks.jsonl under data_dir")
+    }
+
     /// Create a new store. Scans disk, runs crash-recovery migration on any
     /// running/verifying rows (PRD §9.1.1), and returns a handle with the live
     /// (post-recovery) map.
@@ -2559,10 +2565,12 @@ impl TaskStore {
         if let Some(trigger) = input.trigger.as_ref() {
             validate_task_trigger(trigger)?;
         }
-        // PRD 0.2.9 — Pin runtime='builtin' when provider_id is set with no
-        // explicit runtime (closes the "Agent runtime later flips to
-        // external" cross-talk hole). Idempotent.
-        pin_runtime_for_provider_id(&input.provider_id, &mut input.runtime);
+        pin_runtime_for_provider_id(
+            self.data_dir(),
+            &input.workspace_path,
+            &input.provider_id,
+            &mut input.runtime,
+        )?;
         // Provider/runtime identity invariants are enforced by the Task owner
         // for every ingress, not only by the Agent-facing Node preflight.
         validate_task_execution_routing(
@@ -2751,7 +2759,12 @@ impl TaskStore {
             validate_task_trigger(trigger)?;
         }
         // PRD 0.2.9 — Same pin+validate sequence as create_direct.
-        pin_runtime_for_provider_id(&input.provider_id, &mut input.runtime);
+        pin_runtime_for_provider_id(
+            self.data_dir(),
+            &input.workspace_path,
+            &input.provider_id,
+            &mut input.runtime,
+        )?;
         validate_task_execution_routing(
             &input.provider_id,
             &input.model,
@@ -3552,7 +3565,12 @@ impl TaskStore {
         // PRD 0.2.9 — Pin runtime='builtin' on the merged state when the
         // post-merge shape has provider_id set without an explicit runtime.
         // Mirrors the pin done in create_direct; closes the cross-talk hole.
-        pin_runtime_for_provider_id(&updated.provider_id, &mut updated.runtime);
+        pin_runtime_for_provider_id(
+            self.data_dir(),
+            &updated.workspace_path,
+            &updated.provider_id,
+            &mut updated.runtime,
+        )?;
         // Provider routing invariants on merged state. Runs after pin so the
         // external-exclusion rule fires correctly, and after all field merges
         // (including clear_provider_override) so the rules see the actual
@@ -4570,38 +4588,9 @@ fn validate_new_task_session_binding(
     Ok(())
 }
 
-/// PRD 0.2.9 — Validate the per-task provider routing invariants.
-///
-/// Three invariants enforced uniformly across Task write paths, including
-/// compatibility ingress and Legacy Cron migration:
-///
-///   1. **Pairing**: `provider_id.is_some()` ⇒ `model.is_some()`. Picking
-///      a provider without a model silently routes the chosen provider's
-///      API to the agent's default model — exactly the cross-provider
-///      misroute that #130 surfaced.
-///
-///   2. **External-runtime exclusion**: external runtimes (claude-code /
-///      codex) MUST NOT carry a builtin `provider_id`; they
-///      self-manage providers via their own CLI. A task with
-///      `runtime='codex' + provider_id='openai-...'` would either fail
-///      validation or, worse, get a model id that codex doesn't recognise.
-///
-///      `runtime: None` is treated as "force builtin" when `provider_id`
-///      is set — see invariant 3 below. This closes the codex-review
-///      finding "Agent runtime later switched to Codex/Claude Code → task
-///      survives with `providerId+model` and silently ignores them at
-///      execute time" (Codex P1 #5 against PRD 0.2.9): with `provider_id`
-///      set, the only valid runtime is `'builtin'` or `None` AND we
-///      additionally pin runtime='builtin' on save (see callers).
-///
-///   3. **No contradictory clear**: `clear_provider_override == true`
-///      together with `provider_id == Some(_)` is rejected at the input
-///      layer. The Rust merge order (apply provider_id, then clear)
-///      makes "clear win", but accepting the contradictory shape silently
-///      hides client bugs. Callers must send one or the other.
-///
-/// `provider_id`-aware runtime materialization (the matching pin) lives at
-/// the call sites — see `create_direct` / `update`.
+/// Explicit Provider routes are always concrete and belong to an Integrated runtime.
+/// When the caller omits the runtime, the write paths pin it against the target
+/// Provider and workspace Integrated preference before persisting the Task.
 fn validate_task_provider_routing(
     provider_id: &Option<String>,
     model: &Option<String>,
@@ -4674,6 +4663,7 @@ fn validate_task_execution_routing(
 /// row without mutating it. Cron compatibility uses this while a Running Task
 /// is still Running, before its stop→update→restart sequence begins.
 pub(crate) fn validate_task_update_execution_routing(
+    data_dir: &Path,
     existing: &Task,
     input: &TaskUpdateInput,
 ) -> Result<(), String> {
@@ -4709,7 +4699,9 @@ pub(crate) fn validate_task_update_execution_routing(
         runtime = None;
         runtime_config = None;
     }
-    pin_runtime_for_provider_id(&provider_id, &mut runtime);
+    validate_task_provider_routing(&provider_id, &model, &runtime)?;
+    let workspace = input.workspace_path.as_deref().unwrap_or(&existing.workspace_path);
+    pin_runtime_for_provider_id(data_dir, workspace, &provider_id, &mut runtime)?;
     validate_task_execution_routing(&provider_id, &model, &runtime, &runtime_config)
 }
 
@@ -4729,31 +4721,6 @@ fn should_cancel_pending_after_transition(
     exact_stop_confirmed
         && command_trigger
         && matches!(status, TaskStatus::Stopped | TaskStatus::Archived)
-}
-
-/// PRD 0.2.9 — Materialize `runtime: Some("builtin")` whenever a
-/// `provider_id` is set with `runtime: None`. This closes the cross-talk
-/// hole flagged by Codex review (P1 #5):
-///
-/// - User saves task with `runtime: None, provider_id: 'openai-...'`
-///   (relying on Agent runtime = builtin).
-/// - Later: user changes Agent runtime to codex.
-/// - Without pinning, the task survives validation but its provider
-///   fields are silently ignored at execute time (codex branch reads
-///   only runtimeConfig.model).
-/// - Pinning `runtime: 'builtin'` makes the task fail validation at
-///   next save (provider_id + external runtime is invariant 2),
-///   AND keeps execution honoring the chosen provider regardless of
-///   Agent's later runtime switch — providerId IS the user's pinned
-///   intent for THIS task.
-///
-/// Idempotent: if `runtime` is already `Some(_)`, do nothing. Validator
-/// runs after this materialization, so any non-None+external case still
-/// surfaces as a "外部 runtime 不允许 providerId" error.
-fn pin_runtime_for_provider_id(provider_id: &Option<String>, runtime: &mut Option<String>) {
-    if provider_id.is_some() && runtime.is_none() {
-        *runtime = Some("builtin".to_string());
-    }
 }
 
 /// Resolve `~/.myagents/tasks/<id>/` and verify the resolved path stays inside
@@ -8110,31 +8077,62 @@ mod tests {
         assert!(unchanged.runtime_config.is_none());
     }
 
-    /// PRD 0.2.9 — verify `pin_runtime_for_provider_id` materialises
-    /// `runtime: 'builtin'` when `provider_id` is set with no explicit
-    /// runtime. Closes the cross-talk hole flagged by Codex review.
     #[test]
-    fn pin_runtime_for_provider_id_materialises_builtin() {
-        // 1. provider_id set, runtime None → pin to builtin.
-        let mut rt: Option<String> = None;
-        pin_runtime_for_provider_id(&Some("openai-x".into()), &mut rt);
-        assert_eq!(rt, Some("builtin".into()));
+    fn task_provider_pins_preferred_engine_against_target_provider() {
+        let dir = tempdir().unwrap();
+        let mut config = serde_json::json!({
+            "defaultIntegratedRuntime": "dsh",
+            "agents": [{
+                "id": "agent", "providerId": "anthropic-sub",
+                "runtimePreference": {"family": "integrated", "id": "dsh"}
+            }]
+        });
+        let config_path = dir.path().join("config.json");
+        fs::write(&config_path, config.to_string()).unwrap();
+        fs::write(
+            dir.path().join("projects.json"),
+            r#"[{"path":"/workspace","agentId":"agent"}]"#,
+        ).unwrap();
+        let pin = |id: &str, runtime: &mut Option<String>| {
+            pin_runtime_for_provider_id(dir.path(), "/workspace", &Some(id.into()), runtime)
+        };
+        for (id, expected) in [
+            ("deepseek", "dsh"),
+            ("anthropic-sub", "builtin"),
+            ("anthropic-api", "builtin"),
+        ] {
+            let mut runtime = None;
+            pin(id, &mut runtime).unwrap();
+            assert_eq!(runtime.as_deref(), Some(expected));
+        }
+        for id in ["unknown", "codex-sub", "../config"] {
+            assert!(pin(id, &mut None).is_err());
+        }
+        fs::create_dir(dir.path().join("providers")).unwrap();
+        fs::write(
+            dir.path().join("providers/custom.json"),
+            r#"{"id":"custom","type":"api","apiProtocol":"openai","enabled":false}"#,
+        ).unwrap();
+        // Global config owns enablement; an older custom file's derived bit can be stale.
+        let mut custom = None;
+        pin("custom", &mut custom).unwrap();
+        assert_eq!(custom.as_deref(), Some("dsh"));
+        config["disabledProviderIds"] = serde_json::json!(["custom"]);
+        fs::write(&config_path, config.to_string()).unwrap();
+        assert!(pin("custom", &mut None).is_err());
+        let mut pinned = Some("builtin".to_string());
+        pin("deepseek", &mut pinned).unwrap();
+        assert_eq!(pinned.as_deref(), Some("builtin"));
 
-        // 2. provider_id None, runtime None → no change.
-        let mut rt2: Option<String> = None;
-        pin_runtime_for_provider_id(&None, &mut rt2);
-        assert_eq!(rt2, None);
-
-        // 3. provider_id set, runtime already set → no change (idempotent).
-        let mut rt3: Option<String> = Some("builtin".into());
-        pin_runtime_for_provider_id(&Some("openai-x".into()), &mut rt3);
-        assert_eq!(rt3, Some("builtin".into()));
-
-        // 4. provider_id set, runtime explicitly external → no change here
-        //    (validator catches the conflict afterward).
-        let mut rt4: Option<String> = Some("codex".into());
-        pin_runtime_for_provider_id(&Some("openai-x".into()), &mut rt4);
-        assert_eq!(rt4, Some("codex".into()));
+        // A historical managed Codex carrier has no integrated preference of its own.
+        config["agents"][0] = serde_json::json!({
+            "id":"agent", "runtime":"codex", "runtimeConfig":{"source":"managed-provider"},
+            "providerId":"codex-sub"
+        });
+        fs::write(config_path, config.to_string()).unwrap();
+        let mut runtime = None;
+        pin("deepseek", &mut runtime).unwrap();
+        assert_eq!(runtime.as_deref(), Some("dsh"));
     }
 
     #[tokio::test]

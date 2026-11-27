@@ -20,12 +20,12 @@ import {
     MANAGED_CODEX_REQUIRED_RUNTIME,
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
+    applyProviderPrimaryModels,
     getManagedCodexProviderReadiness,
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
 } from './types';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
-import { isRuntimeBackedProvider } from '../../shared/providerExecution';
 import type { TokenDanceAuthView } from '../../shared/tokendance';
 import type { AgentConfig } from '../../shared/types/agent';
 import { apiGetJson } from '@/api/apiFetch';
@@ -345,20 +345,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             providerOrder: config.providerOrder,
             disabledProviderIds: config.disabledProviderIds,
         };
-        const overrides = config.providerPrimaryModels;
-        if (!overrides || Object.keys(overrides).length === 0) {
-            return applyManagedCodexProviderReadiness(
-                applyProviderEnablementAndOrder(merged, providerOrderSettings),
-                readinessConfig,
-            );
-        }
-        // Apply user's primaryModel override directly on the Provider object
-        // so ALL consumers see the correct value without needing getEffectivePrimaryModel()
-        const withPrimaryOverrides = merged.map(p => {
-            const userPrimary = overrides[p.id];
-            if (!userPrimary || (!isRuntimeBackedProvider(p) && !p.models?.some(m => m.model === userPrimary))) return p;
-            return { ...p, primaryModel: userPrimary };
-        });
+        const withPrimaryOverrides = applyProviderPrimaryModels(merged, config.providerPrimaryModels);
         return applyManagedCodexProviderReadiness(
             applyProviderEnablementAndOrder(withPrimaryOverrides, providerOrderSettings),
             readinessConfig,

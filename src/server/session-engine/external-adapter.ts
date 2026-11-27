@@ -273,9 +273,9 @@ function createExternalProductSessionMetadata(
   };
 }
 
-export function createExternalSessionEngine(): SessionEngine {
+export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'external'): SessionEngine {
   return {
-    kind: 'external',
+    kind,
 
     isBusy() {
       return isExternalSessionBusy();
@@ -284,7 +284,7 @@ export function createExternalSessionEngine(): SessionEngine {
     getRuntimeIdentity() {
       const boundSessionId = getCurrentBoundSessionId();
       return {
-        kind: 'external',
+        kind,
         runtime: getActiveRuntimeType(),
         runtimeSource: getActiveRuntimeSource(),
         sessionId: getRuntimeSessionId(),
@@ -661,7 +661,8 @@ export function createExternalSessionEngine(): SessionEngine {
       }
 
       const operation = request.operation;
-      const managedCodexReady = isManagedCodexProviderReady(loadAdminConfig());
+      const config = loadAdminConfig();
+      const managedCodexReady = isManagedCodexProviderReady(config);
       const agent = findProjectAgentByWorkspacePath(request.workspacePath) as AgentConfig | undefined;
       let runtimeConfig = operation.runtimeConfig;
       if (metadata) {
@@ -678,6 +679,11 @@ export function createExternalSessionEngine(): SessionEngine {
       }
       if (operation.permissionMode) {
         runtimeConfig = { ...(runtimeConfig ?? {}), permissionMode: operation.permissionMode };
+      }
+      if (runtime === 'dsh') {
+        const { getDshTaskConfigurationError } = await import('../integrated-runtimes/dsh/session-provider');
+        const error = getDshTaskConfigurationError(request, config, runtimeConfig?.model);
+        if (error) return { success: false, code: 'configuration_failed', status: 400, error };
       }
       if (runtimeConfigSource(runtimeConfig) === 'managed-provider' && !managedCodexReady) {
         return {

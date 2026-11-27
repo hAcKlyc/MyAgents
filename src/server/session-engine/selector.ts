@@ -15,7 +15,6 @@ import {
 import { prepareDesktopQuery } from './query-reminder';
 import { createBuiltinSessionEngine } from './builtin-adapter';
 import { createExternalSessionEngine } from './external-adapter';
-import { createDshSessionEngine } from '../integrated-runtimes/dsh/adapter';
 import { getCurrentRuntimeType, isDshRuntime } from '../runtimes/factory';
 import type { ExternalRuntimeConfigPatch } from '../runtimes/types';
 import type {
@@ -37,7 +36,7 @@ function queryFacade(engine:SessionEngine):SessionEngine {
     }};
 }
 const builtinEngine = queryFacade(createBuiltinSessionEngine());
-const dshEngine = queryFacade(createDshSessionEngine());
+const dshEngine = queryFacade(createExternalSessionEngine('integrated'));
 const externalEngine = queryFacade(createExternalSessionEngine());
 
 function selectedNonBuiltinEngine(): SessionEngine {

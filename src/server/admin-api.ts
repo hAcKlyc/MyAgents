@@ -4,7 +4,7 @@ import { MODEL_ADD_OPTIONS_HELP } from '../shared/modelAddOptions';
 import { resolveAgentConfigMutation, mutationForAgentModelSelection, type AgentModelSelection } from '../shared/agentConfigMutation';
 import { resolveAgentWorkspaceProjections } from '../shared/agentWorkspaceIdentity';
 import { APP_BUILD_IDENTITY, SIDECAR_BUILD_IDENTITY, SIDECAR_STARTED_AT } from './build-identity';
-import { CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION } from '../shared/integrated-runtimes/identity';
+import { CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION, resolveAgentRuntimePreference } from '../shared/integrated-runtimes/identity';
 /**
  * Admin API — Self-Configuration endpoints for the CLI tool.
  *
@@ -26,6 +26,7 @@ import { promisify } from 'node:util';
 import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   PRESET_TEMPLATES,
+  isProviderEnabled,
   isProjectArchived,
   isProjectVisibleToUser,
   splitProviderModelInput,
@@ -47,6 +48,7 @@ import {
   reasoningEffortChoices,
 } from '../shared/reasoningEffort';
 import {
+  getProviderExecutionConstraint,
   isDshModelSelectable,
   isDshProviderEligible,
   providerRequiresClaudeSdk,
@@ -55,6 +57,7 @@ import {
   deriveCliToolKind,
   type CliToolRegistryEntry,
 } from '../shared/types/cliTools';
+import { AGENT_RUNTIME_DISTRIBUTION_POLICY, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -9289,8 +9292,8 @@ function mergeTaskRuntimeValidationPayload(
  *
  * Effective-runtime resolution (cross-review fix, v0.1.69):
  *   - If `payload.runtime` is set → use it.
- *   - Else if `payload.providerId` is set → builtin; Rust owns provider/model
- *     pair validation and pins the persisted Task runtime to builtin.
+ *   - Explicit Provider without a Runtime → validate the target Provider against the
+ *     workspace Integrated preference. Rust pins that choice when it saves the Task.
  *   - Else if `payload.model` / `payload.permissionMode` is set → resolve the
  *     agent's default runtime from `workspacePath` so we can still validate
  *     the model/mode against the correct allowlist. Without this step a
@@ -9406,7 +9409,33 @@ async function validateTaskOverrides(
     payload.providerId !== null &&
     payload.providerId !== ''
   ) {
-    effectiveRuntimeIdentity = { runtime: 'builtin' };
+    const config = loadConfig();
+    const provider = findEffectiveProvider(String(payload.providerId), config) as Provider | null;
+    if (!provider || !isProviderEnabled(provider)) {
+      return { success: false, error: `Unknown or disabled Provider '${payload.providerId}'.` };
+    }
+    try {
+      const constraint = getProviderExecutionConstraint(provider);
+      if (constraint.kind === 'requires-managed-runtime') return { success: false, error: 'Select the managed Codex Runtime for this Task.' };
+      const policy = AGENT_RUNTIME_DISTRIBUTION_POLICY;
+      let runtime: 'builtin' | 'dsh' = 'builtin';
+      if (constraint.kind === 'portable') {
+        const defaultId = resolveDefaultIntegratedRuntime(policy, config.defaultIntegratedRuntime);
+        const agent = taskWorkspaceAgent(payload, config);
+        const preference = isRuntimeSelectorAvailable(policy) && agent ? resolveAgentRuntimePreference({
+          runtimePreference: agent.runtimePreference,
+          runtime: agent.runtime,
+          runtimeSource: (agent.runtimeConfig as RuntimeConfig | undefined)?.source,
+          defaultIntegratedRuntime: defaultId,
+        }) : { family: 'integrated', id: defaultId } as const;
+        if (!preference) return { success: false, error: 'Invalid workspace Runtime preference.' };
+        runtime = integratedRuntimeType(preference.family === 'integrated' ? preference.id : defaultId);
+      }
+      if (!isRuntimeAllowedByDistribution(policy, runtime)) return { success: false, error: `Task Runtime '${runtime}' is not included in this distribution.` };
+      effectiveRuntimeIdentity = { runtime, runtimeSource: runtime === 'dsh' ? 'integrated' : undefined };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
   } else if (
     (payload.model !== undefined &&
       payload.model !== null &&
@@ -9703,6 +9732,17 @@ function resolveAgentRuntimeIdentityFromWorkspace(payload: {
   return runtime === 'builtin'
     ? { runtime }
     : { runtime, runtimeSource: runtimeSourceForRuntimeType(runtime) };
+}
+
+function taskWorkspaceAgent(payload: TaskOverrideFields, config: ReturnType<typeof loadConfig>) {
+  const projects = loadProjects();
+  const matches = typeof payload.workspacePath === 'string'
+    ? projects.filter(candidate => workspacePathsEqual(candidate.path, payload.workspacePath as string))
+    : projects.filter(candidate => candidate.id === payload.workspaceId);
+  if (matches.length > 1) return undefined;
+  const id = matches[0]?.agentId ?? (!matches.length && typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined);
+  if (!id || projects.filter(project => project.agentId === id).length > 1) return undefined;
+  return config.agents?.find(candidate => candidate.id === id);
 }
 
 function taskRuntimeConfigField(

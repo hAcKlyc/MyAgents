@@ -226,7 +226,7 @@ impl CronTaskManager {
         // status. Invalid/empty input must be a zero-side-effect rejection,
         // not a failed update that leaves the scheduler stopped.
         let input = task_update_from_cron_patch(&task, patch)?;
-        crate::task::validate_task_update_execution_routing(&task, &input)?;
+        crate::task::validate_task_update_execution_routing(store.data_dir(), &task, &input)?;
         store.validate_notification_update(&input).await?;
         let was_running = task.status == crate::task::TaskStatus::Running;
         if was_running {
@@ -883,7 +883,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            crate::task::validate_task_update_execution_routing(&running, &missing_model,)
+            crate::task::validate_task_update_execution_routing(tempfile::tempdir().unwrap().path(), &running, &missing_model,)
                 .unwrap_err()
                 .contains("model")
         );
@@ -901,6 +901,7 @@ mod tests {
         )
         .unwrap();
         assert!(crate::task::validate_task_update_execution_routing(
+            tempfile::tempdir().unwrap().path(),
             &running,
             &stale_managed_source,
         )

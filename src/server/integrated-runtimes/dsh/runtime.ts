@@ -26,7 +26,7 @@ import {
   type RuntimePermissionMode,
   type RuntimeType,
 } from '../../../shared/types/runtime';
-import { isConcreteProviderRoute } from '../../../shared/providerRoute';
+import { resolveDshSessionProvider } from './session-provider';
 import { INTERNAL_CLI_TOKEN_ENV } from '../../../shared/externalCliCapabilities';
 import { getSessionMetadata } from '../../SessionStore';
 import { withLogContext } from '../../logger-context';
@@ -36,7 +36,6 @@ import {
   findEffectiveProvider,
   loadConfig,
   resolveProviderEnv,
-  resolveWorkspaceConfig,
 } from '../../utils/admin-config';
 import { getHomeDir } from '../../utils/platform';
 import { getBundledNodePath } from '../../utils/runtime';
@@ -405,44 +404,17 @@ async function installedRuntime() {
   });
 }
 
-function providerForSession(options: SessionStartOptions, requestedOverride?: string): {
-  provider: Provider;
-  modelId: string;
-} {
-  const config = loadConfig();
-  const metadata = getSessionMetadata(options.sessionId);
-  // A fresh desktop turn carries its selection before native admission creates
-  // Product metadata. Existing Sessions resolve through their owned snapshot,
-  // including the shared legacy policy, rather than current Agent defaults.
-  const route = isConcreteProviderRoute(metadata?.providerRoute)
-    ? metadata.providerRoute
-    : !metadata && isConcreteProviderRoute(options.providerRoute)
-      ? options.providerRoute
-      : resolveWorkspaceConfig(options.workspacePath, metadata, { includeMcp: false }).providerRoute;
-  if (!isConcreteProviderRoute(route)) {
-    throw new Error('DSH Session has no concrete Provider authority');
-  }
-  const providerId = route.providerId;
-  const provider = findEffectiveProvider(providerId, config) as Provider | null;
-  if (!provider) throw new Error(`DSH Provider ${providerId} is unavailable`);
-  const modelId = requestedOverride || route.model;
-  return { provider: resolveProviderForModel(provider, modelId), modelId };
-}
-
 export async function compileConfiguration(
   options: SessionStartOptions,
   overrides?: { model?: string; permissionMode?: string; reasoningEffort?: string },
   previous?: DshConfiguration,
   onManagedDrain?: () => void,
 ): Promise<DshConfiguration> {
-  const selected = providerForSession(options, overrides?.model);
+  const config = loadConfig();
+  const selected = resolveDshSessionProvider(options, config, overrides?.model);
+  const { credential, constraint } = selected;
   const productMode = productPermissionMode(overrides?.permissionMode ?? options.permissionMode);
   const effort = reasoningSelection(overrides?.reasoningEffort ?? options.reasoningEffort);
-  const config = loadConfig();
-  const credential = resolveProviderEnv(selected.provider.id, config, selected.modelId);
-  if (!credential) throw new Error(`DSH Provider ${selected.provider.id} has no Host-owned credential`);
-  const constraint = getProviderExecutionConstraint(selected.provider);
-  if (constraint.kind !== 'portable') throw new Error(`DSH Provider ${selected.provider.id} belongs to another Runtime`);
   const reusable = credential.endpointSource && previous?.profile.provider === selected.provider.id
     && previous.profile.modelId === selected.modelId ? previous.preparedProvider : undefined;
   const preparedProvider = credential.endpointSource

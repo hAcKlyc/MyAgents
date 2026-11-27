@@ -31,6 +31,7 @@ import {
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   applyManagedCodexProviderReadiness,
   applyProviderEnablementAndOrder,
+  applyProviderPrimaryModels,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   completeModelAliases,
   getManagedCodexProviderReadiness,
@@ -1087,7 +1088,7 @@ export function getAllEffectiveProviders(
     providerConfig.presetRemovedModels,
   );
   return applyManagedCodexProviderReadiness(
-    applyProviderEnablementAndOrder(providersWithUserModels, providerConfig),
+    applyProviderEnablementAndOrder(applyProviderPrimaryModels(providersWithUserModels, providerConfig.providerPrimaryModels), providerConfig),
     providerConfig,
   ) as unknown as ProviderRecord[];
 }
@@ -1161,6 +1162,7 @@ export function isProviderDisabled(
 
 function providersForRouteResolution(config: AdminAppConfig): Array<{
   id: string;
+  primaryModel?: string;
   type: 'api' | 'subscription';
   enabled?: boolean;
   models: Array<{ model: string; modelName: string; modelSeries: string }>;
@@ -1171,6 +1173,7 @@ function providersForRouteResolution(config: AdminAppConfig): Array<{
       id: provider.id,
       type: provider.type === 'subscription' ? 'subscription' : 'api',
       enabled: provider.enabled === false ? false : true,
+      primaryModel: typeof provider.primaryModel === 'string' ? provider.primaryModel : undefined,
       models: models
         .map((model) => {
           if (!model || typeof model !== 'object') return undefined;
@@ -1402,6 +1405,13 @@ export function canonicalizeManagedProviderEnv(
   };
 }
 
+function resolveWorkspaceProviderRoute(
+  providerId: string, model: string | undefined, providers: ReturnType<typeof providersForRouteResolution>,
+): ProviderRoute {
+  const primaryModel = model?.trim() || providers.find(entry => entry.id === providerId && entry.enabled)?.primaryModel;
+  return resolveExplicitProviderRoute({ providerId, model: primaryModel, providers });
+}
+
 function resolveOwnedBuiltinProviderRoute(args: {
   sessionMeta?: SessionMetadata | null;
   config: AdminAppConfig;
@@ -1413,11 +1423,7 @@ function resolveOwnedBuiltinProviderRoute(args: {
   }
   const providers = providersForRouteResolution(config);
   if (sessionMeta.providerId) {
-    return resolveExplicitProviderRoute({
-      providerId: sessionMeta.providerId,
-      model: sessionMeta.model,
-      providers,
-    });
+    return resolveWorkspaceProviderRoute(sessionMeta.providerId, sessionMeta.model, providers);
   }
   if (sessionMeta.configSnapshotAt) {
     return resolveLegacyModelOnlyProviderRoute({
@@ -1910,11 +1916,9 @@ export function resolveWorkspaceConfig(
       (agent?.providerId as string | undefined) ||
       (config.defaultProviderId as string | undefined);
     if (providerId) {
-      const route = resolveExplicitProviderRoute({
-        providerId,
-        model: sessionMeta?.model ?? (agent?.model as string | undefined),
-        providers: providersForRouteResolution(config),
-      });
+      const route = resolveWorkspaceProviderRoute(
+        providerId, sessionMeta?.model ?? (agent?.model as string | undefined), providersForRouteResolution(config),
+      );
       providerRoute = isConcreteProviderRoute(route) ? route : undefined;
       providerEnv = resolveProviderEnv(
         providerId,
@@ -1949,20 +1953,15 @@ export function resolveWorkspaceConfig(
   // - builtin: session.model → agent.model → provider primary model
   // - external: session.model → agent.runtimeConfig.model → runtime default
   const rawModel = usesIntegratedProvider
-    ? snapshotOwnsConfig
-      ? isConcreteProviderRoute(providerRoute)
-        ? providerRoute.model
-        : sessionMeta?.model
-      : (sessionMeta?.model ??
-        (agent?.model as string | undefined) ??
-        undefined)
+    ? isConcreteProviderRoute(providerRoute) ? providerRoute.model
+      : sessionMeta?.model ?? (snapshotOwnsConfig ? undefined : agent?.model as string | undefined)
     : snapshotOwnsConfig
       ? sessionMeta?.model
       : (sessionMeta?.model ??
         (agentUsesRuntimeBackedProvider
           ? (agent?.model as string | undefined)
           : agentRuntimeConfig?.model));
-  let model = coerceModelForRuntime(rawModel, resolvedRuntime);
+  const model = coerceModelForRuntime(rawModel, resolvedRuntime);
   if (
     resolvedRuntime !== 'builtin' &&
     typeof rawModel === 'string' &&
@@ -1973,15 +1972,6 @@ export function resolveWorkspaceConfig(
       `[runtime-coerce] dropping stale workspace model='${rawModel}' on runtime='${resolvedRuntime}'; falling back to runtime default. sessionId=${sessionMeta?.id ?? '<none>'} agentDir=${agentDir}`,
     );
   }
-  if (!model && providerId && usesIntegratedProvider) {
-    const provider = findEffectiveProvider(providerId, config);
-    if (provider && isProviderEnabled(provider)) {
-      model = (provider as Record<string, unknown>).primaryModel as
-        | string
-        | undefined;
-    }
-  }
-
   // --- Resolve Reasoning Effort (#324) ---
   // Priority: session.reasoningEffort → agent.reasoningEffort (builtin) /
   // agent.runtimeConfig.reasoningEffort (external runtime). The snapshot may

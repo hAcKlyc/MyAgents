@@ -2060,6 +2060,20 @@ describe('admin-api task runtime model identity', () => {
     });
   });
 
+  it('validates the Task provider against the workspace DSH preference while the Agent uses Anthropic', async () => {
+    const workspacePath = '/tmp/task-prefers-dsh';
+    writeJson(join(scratch, '.myagents', 'config.json'), { agents: [
+      { id: 'dsh-owner', runtimePreference: { family: 'integrated', id: 'dsh' }, providerId: 'anthropic-sub' },
+    ] });
+    writeJson(join(scratch, '.myagents', 'projects.json'), [{ id: 'p', path: workspacePath, agentId: 'dsh-owner' }]);
+    const { getExternalRuntime } = await import('./runtimes/factory');
+    vi.spyOn(await getExternalRuntime('dsh'), 'detect').mockResolvedValueOnce({ installed: true });
+    const { handleTaskCreateDirect } = await import('./admin-api');
+    const result = await handleTaskCreateDirect({ name: 'dsh', workspacePath, providerId: 'deepseek', model: 'not-configured' });
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('configured for DSH') });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
   it('rejects managed-provider when the Task runtime is not Codex', async () => {
     const { handleTaskCreateDirect } = await import('./admin-api');
 

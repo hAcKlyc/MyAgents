@@ -329,6 +329,7 @@ const mocks = vi.hoisted(() => {
     getAllMcpServers: vi.fn(() => [{ id: 'fs' }, { id: 'browser' }]),
     getEffectiveMcpServers: vi.fn(() => [{ id: 'fs' }]),
     getEnabledMcpServerIds: vi.fn(() => ['fs', 'browser']),
+    findEffectiveProvider: vi.fn<(id: string) => Record<string, unknown> | null>(),
     findProvider: vi.fn((providerId: string) => ({ id: providerId, type: 'api_key' })),
     isProviderDisabled: vi.fn(() => state.providerDisabled),
     materializeProviderRouteEnv: vi.fn<() => unknown>(() => undefined),
@@ -488,6 +489,7 @@ vi.mock('../utils/admin-config', () => ({
   getEnabledMcpServerIds: mocks.getEnabledMcpServerIds,
   getEffectiveOfficialToolIdsForSession: mocks.getEffectiveOfficialToolIdsForSession,
   findProvider: mocks.findProvider,
+  findEffectiveProvider: mocks.findEffectiveProvider,
   isProviderDisabled: mocks.isProviderDisabled,
   loadConfig: mocks.loadConfig,
   materializeProviderRouteEnv: mocks.materializeProviderRouteEnv,
@@ -2274,6 +2276,43 @@ describe('session-engine selector and adapters', () => {
     expect(mocks.resetInteractionScenario).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['disabled Provider', { id: 'xai-sub', enabled: false }, 'grok-test', 'network', false],
+    ['deleted model', undefined, 'missing', 'network', false],
+    ['invalid OAuth grant', undefined, 'grok-test', 'auth_required', false],
+    ['missing API key', { id: 'deepseek', type: 'api', models: [{ model: 'grok-test' }] }, 'grok-test', 'missing-key', false],
+    ['transient OAuth verification failure', undefined, 'grok-test', 'network', true],
+  ] as const)('checks DSH Task configuration before dispatch: %s', async (_label, provider, model, reason, admitted) => {
+    mocks.state.useExternal = true;
+    mocks.getActiveRuntimeType.mockReturnValue('dsh');
+    mocks.getActiveRuntimeSource.mockReturnValue('integrated');
+    const providerId = provider?.id ?? 'xai-sub';
+    mocks.state.sessionMetadata.set('external-session', {
+      ...mocks.state.sessionMetadata.get('external-session'), runtime: 'dsh', model,
+      providerRoute: { kind: providerId === 'deepseek' ? 'provider' : 'subscription', providerId, model },
+    });
+    if (reason === 'missing-key') mocks.resolveProviderEnv.mockReturnValueOnce({
+      providerId, baseUrl: 'https://provider.example', apiKey: '', apiProtocol: 'anthropic',
+    });
+    mocks.findEffectiveProvider.mockReturnValueOnce(provider ?? {
+      id: 'xai-sub', type: 'subscription', subscriptionAuth: { kind: 'host-managed-oauth' },
+      apiProtocol: 'openai', upstreamFormat: 'responses', models: [{ model: 'grok-test' }],
+    });
+    const config = { chatQueueResponseMode: 'realtime', providerVerifyStatus: { 'xai-sub': { status: 'invalid', invalidReason: reason } } };
+    mocks.loadConfig.mockReturnValue(config);
+    try {
+      const result = await getSessionEngine().prepareScheduledTurn({
+        sessionId: 'external-session', workspacePath: '/workspace',
+        scenario: { type: 'cron', taskId: 't', intervalMinutes: 15, aiCanExit: false },
+        operation: { kind: 'task', initializeSession: false, beforeDispatch: async () => ({ accepted: true }) },
+      });
+      expect(result).toMatchObject(admitted ? { success: true } : { success: false, code: 'configuration_failed' });
+      expect(mocks.enqueueExternalIndependentTurn).not.toHaveBeenCalled();
+    } finally {
+      mocks.loadConfig.mockReturnValue({ chatQueueResponseMode: 'realtime' });
+    }
+  });
+
   it('binds and prepares an external Task with runtime-native config', async () => {
     mocks.state.useExternal = true;
     mocks.isExternalSessionStateRestoredFor.mockReturnValue(false);
@@ -3330,6 +3369,7 @@ describe('session-engine selector and adapters', () => {
 
     try {
       expect(getPermissionResponseEngine().kind).toBe('integrated');
+      expect(getPermissionResponseEngine().getRuntimeIdentity().kind).toBe('integrated');
       expect(getAskUserQuestionResponseEngine('stale-ask').kind).toBe('integrated');
       expect(getPlanApprovalResponseEngine('stale-plan').kind).toBe('integrated');
     } finally {

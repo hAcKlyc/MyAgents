@@ -400,10 +400,19 @@ export function getEffectivePrimaryModel(
   providerPrimaryModels?: Record<string, string>,
 ): string {
   const userOverride = providerPrimaryModels?.[provider.id];
-  if (userOverride && provider.models?.some((m) => m.model === userOverride)) {
+  if (userOverride && (provider.execution?.kind === "runtime-backed" || provider.models?.some((m) => m.model === userOverride))) {
     return userOverride;
   }
   return provider.primaryModel;
+}
+
+/** Apply user primary choices after merging the model catalog, on every surface. */
+export function applyProviderPrimaryModels(providers: Provider[], overrides?: Record<string, string>): Provider[] {
+  if (!overrides) return providers;
+  return providers.map(provider => {
+    const primaryModel = getEffectivePrimaryModel(provider, overrides);
+    return primaryModel === provider.primaryModel ? provider : { ...provider, primaryModel };
+  });
 }
 
 /**

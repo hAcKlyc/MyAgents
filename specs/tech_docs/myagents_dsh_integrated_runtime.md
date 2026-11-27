@@ -133,6 +133,8 @@ Plan 是独立状态，不等同于 permission mode。Host 显式退出与 Agent
 
 ## 8. Turn、队列与输出
 
+DSH 的 SessionEngine 与运行时身份均使用 `integrated`。Task 准入和原生启动共用 Session 的具体路由与本地凭据校验。无效模型、已禁用供应商、缺失 API key 或已失效的订阅返回 `configuration_failed`。代理连接与 OAuth 刷新由首次实际运行处理。
+
 所有 desktop、IM、Inbox、Task、Goal 和后台 turn 都经过 SessionEngine。Root admission 在 `turn/start` 前保存准确 Product input 与 operation identity；原生 receipt 才证明输入消费。RPC 返回、HTTP queued、进程 idle 都不能代替真实 terminal。
 
 普通消息由共享 operation queue 排序。Desktop 与 IM 手动输入使用同一响应偏好与实际 steer 能力；实时 IM 的请求结算由既有 interactive/ReplyRouter owner 在原生消费确认后关联。realtime 只有在当前 generation 有明确 steer target 且原生确认输入接纳后成立；明确未接收可降级为 turn-boundary，transport uncertainty 不自动重发。冷恢复取得的 operation 不具备 same-turn steer 资格。force-start 先停止并结算旧 turn 的 partial output，再提升目标项，不能丢弃无关排队消息。
