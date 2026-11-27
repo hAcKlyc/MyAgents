@@ -74,9 +74,10 @@ function trackedLiteralEvents(): Map<string, Set<string>> {
 }
 
 describe('analytics event registry', () => {
+  const tracked = trackedLiteralEvents();
+
   it('declares every tracked literal event in EventName', () => {
     const declared = declaredEventNames();
-    const tracked = trackedLiteralEvents();
 
     const missing = [...tracked.entries()]
       .filter(([event]) => !declared.has(event))
@@ -87,7 +88,6 @@ describe('analytics event registry', () => {
 
   it('keeps declared events tied to call sites unless explicitly allowlisted', () => {
     const declared = declaredEventNames();
-    const tracked = trackedLiteralEvents();
     const intentionallyDeclaredWithoutCallSite = new Set([
       // Legacy IM Bot event names kept for historical warehouse compatibility.
       // Current channel management flows use agent_channel_* events instead.
@@ -106,7 +106,6 @@ describe('analytics event registry', () => {
 
   it('documents every tracked literal event in analytics_design.md', () => {
     const doc = readFileSync(resolve(REPO_ROOT, 'specs/tech_docs/analytics_design.md'), 'utf-8');
-    const tracked = trackedLiteralEvents();
     const missing = [...tracked.keys()]
       .filter(event => !doc.includes(`\`${event}\``))
       .sort();

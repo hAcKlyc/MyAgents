@@ -17,7 +17,6 @@
 import { lookup } from 'node:dns/promises';
 import { isIP, type LookupFunction } from 'node:net';
 
-import AdmZip from 'adm-zip';
 import {
   Agent,
   getGlobalDispatcher,
@@ -81,7 +80,7 @@ export async function fetchSkillZip(src: RemoteSkillSource): Promise<ExtractedTr
   for (const url of candidates) {
     try {
       const { buffer, effectiveRef } = await downloadZip(url, src);
-      const files = extractZipInMemory(buffer);
+      const files = await extractZipInMemory(buffer);
       return { files, sourceUrl: url, effectiveRef };
     } catch (err) {
       if (err instanceof TarballFetchError && err.statusCode === 404 && candidates.length > 1) {
@@ -345,8 +344,9 @@ async function downloadZip(
 // Zip → in-memory tree, stripping the GitHub wrapper root if present
 // ---------------------------------------------------------------------------
 
-export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
-  let zip: AdmZip;
+export async function extractZipInMemory(buffer: Buffer): Promise<Map<string, Buffer>> {
+  const { default: AdmZip } = await import('adm-zip');
+  let zip: InstanceType<typeof AdmZip>;
   try {
     zip = new AdmZip(buffer);
   } catch (err) {

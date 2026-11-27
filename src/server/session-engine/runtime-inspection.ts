@@ -9,12 +9,12 @@ export async function inspectRuntime(runtime: RuntimeType) {
   const active = await getSessionEngine().inspectRuntime?.(runtime);
   if (active) return active;
   if (runtime === 'builtin') return null;
-  return await getExternalRuntime(runtime).inspectRuntime?.() ?? null;
+  return await (await getExternalRuntime(runtime)).inspectRuntime?.() ?? null;
 }
 
 /** Probe the exact selected installation without creating a session. */
 export async function detectRuntimeInstallation(runtime: RuntimeType, source?: RuntimeSource): Promise<boolean> {
   if (runtime === 'builtin') return true;
   if (runtime === 'codex' && source === 'managed-provider') return isManagedCodexRuntimeInstalled();
-  return isRuntimeSupported(runtime) && (await getExternalRuntime(runtime).detect({ includeVersion: false })).installed;
+  return isRuntimeSupported(runtime) && (await (await getExternalRuntime(runtime)).detect({ includeVersion: false })).installed;
 }

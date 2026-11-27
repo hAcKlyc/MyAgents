@@ -3375,7 +3375,7 @@ async function main() {
         const type = url.searchParams.get('type');
         if (!type)
           return jsonResponse({ error: 'Missing type parameter' }, 400);
-        const modes = getRuntimePermissionModes(
+        const modes = await getRuntimePermissionModes(
           type as import('../shared/types/runtime').RuntimeType,
         );
         return jsonResponse({ modes });

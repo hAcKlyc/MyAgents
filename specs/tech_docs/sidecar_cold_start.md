@@ -90,6 +90,8 @@ pre-warm 创建后续直接复用的真实 Query，builtin 的 Query-scoped 配�
 
 ## Tier 2 懒加载
 
+Admin、OpenAI bridge、ZIP 解析和具体 Runtime 实现均在首次使用时动态加载；标题生成复用同一加载入口并独立创建 adapter。DSH 的 SessionEngine 可同步选择，原生 Runtime 与存储管理只在实际操作时加载。生产采用单文件 bundle，验收检查这些模块的初始化调用是否发生在启动期。`.dependency-cruiser.cjs` 检查回流到重模块的静态依赖。
+
 ### 大模块改为 `await import()`
 
 | 模块 | 触发条件 |

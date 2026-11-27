@@ -232,7 +232,9 @@ describe('current Runtime configuration ownership', () => {
   it('reports the bundled SDK implementation version in both runtime discovery receipts', async () => {
     const { CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION } = await import('../shared/integrated-runtimes/identity');
     const { getExternalRuntime } = await import('./runtimes/factory');
-    const spies = (['dsh', 'claude-code', 'codex', 'antigravity'] as const).map(runtime => vi.spyOn(getExternalRuntime(runtime), 'detect').mockResolvedValue({ installed: false }));
+    const runtimes = ['dsh', 'claude-code', 'codex', 'antigravity'] as const;
+    const adapters = await Promise.all(runtimes.map(getExternalRuntime));
+    const spies = adapters.map(adapter => vi.spyOn(adapter, 'detect').mockResolvedValue({ installed: false }));
     try {
       const { handleRuntimeList, handleRuntimeDescribe } = await import('./admin-api');
       expect(await handleRuntimeList()).toMatchObject({ success: true, data: expect.arrayContaining([{ runtime: 'builtin', displayName: expect.any(String), installed: true, version: CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION }]) });
@@ -245,14 +247,16 @@ describe('current Runtime configuration ownership', () => {
     const { handleRuntimeList } = await import('./admin-api');
     const { promise, resolve } = Promise.withResolvers<void>();
     const runtimes = ['dsh', 'claude-code', 'codex', 'antigravity'] as const;
-    const spies = runtimes.map(runtime => vi.spyOn(getExternalRuntime(runtime), 'detect').mockImplementation(
+    const adapters = await Promise.all(runtimes.map(getExternalRuntime));
+    const spies = adapters.map(runtime => vi.spyOn(runtime, 'detect').mockImplementation(
       async () => {
         await promise;
-        return runtime === 'antigravity' ? { installed: true, path: '/fixture/agy' } : { installed: false };
+        return runtime.type === 'antigravity' ? { installed: true, path: '/fixture/agy' } : { installed: false };
       },
     ));
     try {
       const response = handleRuntimeList();
+      await Promise.resolve();
       for (const spy of spies) expect(spy).toHaveBeenCalledTimes(1);
       resolve();
       expect(await response).toMatchObject({
@@ -2104,7 +2108,7 @@ describe('admin-api task runtime model identity', () => {
 
   it('rejects Task subscription Providers because DSH admits ordinary API routes only', async () => {
     const { getExternalRuntime } = await import('./runtimes/factory');
-    vi.spyOn(getExternalRuntime('dsh'), 'detect').mockResolvedValueOnce({
+    vi.spyOn(await getExternalRuntime('dsh'), 'detect').mockResolvedValueOnce({
       installed: true, version: '0.0.0',
     });
     const { handleTaskCreateDirect } = await import('./admin-api');

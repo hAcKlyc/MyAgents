@@ -4815,9 +4815,9 @@ async function _doStartExternalSession(options: {
 }): Promise<void> {
   const runtimeType = getCurrentRuntimeType();
   const runtimeSource = getCurrentRuntimeSource();
-  const runtime = getExternalRuntime(runtimeType);
-  setExternalActiveRuntime(runtime);
   resetExternalUserRequestedStop();
+  const runtime = await getExternalRuntime(runtimeType);
+  setExternalActiveRuntime(runtime);
 
   // Issue #194 — resolve agent envPolicy from disk if caller didn't pass it
   // explicitly. Most call sites (sendExternalMessage, prewarm) don't have
@@ -9776,7 +9776,7 @@ export async function queryRuntimeModels(
         ? await runtime.queryModels({ runtimeSource, process, signal: options.signal })
         : await queryRuntimeModelsSingleFlight(
             runtimeType,
-            (signal) => getExternalRuntime(runtimeType).queryModels({ runtimeSource, signal }),
+            async (signal) => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal }),
             runtimeSource,
             options.signal,
           );
@@ -9814,10 +9814,10 @@ export async function queryRuntimeModels(
 /**
  * Get permission modes for a given runtime type
  */
-export function getRuntimePermissionModes(runtimeType: RuntimeType): unknown[] {
+export async function getRuntimePermissionModes(runtimeType: RuntimeType): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
   try {
-    const runtime = getExternalRuntime(runtimeType);
+    const runtime = await getExternalRuntime(runtimeType);
     return runtime.getPermissionModes();
   } catch {
     return [];

@@ -76,7 +76,7 @@ export async function loadSkillTree(src: ResolvedSkillSource): Promise<Extracted
 
     const localFile = readLocalRegularFile(src.absolutePath);
     return {
-      files: extractZipInMemory(localFile.buffer),
+      files: await extractZipInMemory(localFile.buffer),
       sourceUrl: pathToFileURL(localFile.path).href,
     };
   } catch (error) {

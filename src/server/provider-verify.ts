@@ -15,7 +15,6 @@ import { applyContextWindowSuffixForContextLength } from './utils/model-capabili
 import { ensureDirSync } from './utils/fs-utils';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
 import { sdkSubprocessUserMessage } from './utils/sdk-subprocess-diagnostics';
-import { getLastBridgeError } from './openai-bridge';
 import { getProxyForProviderUrl } from './proxy-state';
 import { SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import type { Provider } from '../shared/config-types';
@@ -170,6 +169,7 @@ async function verifyViaSdk(
     let weakBridgeError: string | undefined;
     const expectedBase = opts.upstreamBaseUrlForDiagnostics;
     if (expectedBase) {
+      const { getLastBridgeError } = await import('./openai-bridge');
       const bridgeErr = getLastBridgeError();
       if (bridgeErr && bridgeErr.timestamp >= startTime) {
         const normalizedBase = expectedBase.replace(/\/+$/, '');

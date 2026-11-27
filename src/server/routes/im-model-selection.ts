@@ -16,7 +16,6 @@ import { snapshotForImSession } from '../utils/session-snapshot';
 import { resolveWorkspaceConfig } from '../utils/admin-config';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { buildSessionSnapshotPatchUpdates } from '../utils/session-snapshot-patch';
-import { commitAgentModelSelection } from '../admin-api';
 import { broadcast } from '../sse';
 import type { SessionMetadata } from '../types/session';
 
@@ -187,7 +186,9 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       if (!applied.success) return json({ success: false, sessionConfig: 'saved', runtimeApply: 'failed', error: applied.error }, 500);
       if (sessionOnly) return json({ success: true, sessionConfig: 'saved', runtimeApply: applied.status ?? 'applied' });
       let defaults;
-      try { defaults = await commitAgentModelSelection(body.agentId, selection, effort); }
+      try {
+        const { commitAgentModelSelection } = await import('../admin-api');
+        defaults = await commitAgentModelSelection(body.agentId, selection, effort); }
       catch { defaults = { success: false, error: '当前会话已修改，Agent 默认模型保存失败' }; }
       return json({ success: defaults.success, sessionConfig: 'saved', runtimeApply: applied.status ?? 'applied', agentDefault: defaults.success ? 'saved' : 'failed', error: defaults.error, reloadPatch: defaults.success ? (defaults.data as { reloadPatch?: unknown })?.reloadPatch : undefined });
     }

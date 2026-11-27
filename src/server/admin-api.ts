@@ -8651,7 +8651,7 @@ export async function handleRuntimeList(): Promise<AdminResponse> {
   const rows = await Promise.all(VALID_RUNTIMES.map(async (runtime): Promise<RuntimeListRow> => {
     const detection = runtime === 'builtin'
       ? { installed: true, version: CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION }
-      : await getExternalRuntime(runtime).detect();
+      : await (await getExternalRuntime(runtime)).detect();
     return {
       runtime,
       displayName: RUNTIME_DISPLAY_NAMES[runtime],
@@ -8719,7 +8719,7 @@ export async function handleRuntimeDescribe(
     };
   }
 
-  const detection = await getExternalRuntime(runtimeArg).detect();
+  const detection = await (await getExternalRuntime(runtimeArg)).detect();
 
   // Only query models when the CLI is actually installed — otherwise we'd
   // waste 10+ seconds trying to spawn a binary that doesn't exist.
@@ -8817,7 +8817,7 @@ export async function handleRuntimeDiagnose(payload: {
     };
   }
 
-  const detection = await getExternalRuntime(runtimeArg).detect();
+  const detection = await (await getExternalRuntime(runtimeArg)).detect();
 
   if (!detection.installed) {
     return {
@@ -8842,7 +8842,7 @@ export async function handleRuntimeDiagnose(payload: {
     : undefined;
 
   try {
-    const rt = getExternalRuntime('codex');
+    const rt = await getExternalRuntime('codex');
     // Type-check the optional method — only CodexRuntime implements it today.
     if (
       typeof (rt as { runStandaloneDiagnostics?: unknown })
