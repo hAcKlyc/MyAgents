@@ -59,7 +59,7 @@ describe('runtime Provider projection', () => {
     expect(isProviderModelCompatibleWithRuntime('builtin', openrouter, 'missing')).toBe(true);
   });
 
-  it('keeps Managed Codex as a runtime-backed choice without admitting it as a DSH cell', () => {
+  it.each(['builtin', 'dsh'] as const)('excludes Managed Codex from ordinary providers on %s', runtime => {
     const managedCodex = {
       ...MANAGED_CODEX_PROVIDER,
       primaryModel: 'gpt-5.4-codex',
@@ -70,7 +70,7 @@ describe('runtime Provider projection', () => {
       }],
     };
 
-    expect(projectProvidersForRuntime([managedCodex], 'dsh')).toEqual([managedCodex]);
-    expect(isProviderModelCompatibleWithRuntime('dsh', managedCodex, 'gpt-5.4-codex')).toBe(true);
+    expect(projectProvidersForRuntime([managedCodex], runtime)).toEqual([]);
+    expect(isProviderModelCompatibleWithRuntime(runtime, managedCodex, 'gpt-5.4-codex')).toBe(false);
   });
 });

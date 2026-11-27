@@ -745,6 +745,7 @@ import type {
 } from '../shared/types/runtime';
 import {
   isPermissionModeForRuntimeIdentity,
+  managedCodexSessionIdentity,
   type RuntimeBackedProviderIdentity,
 } from '../shared/providerExecution';
 import {
@@ -3966,19 +3967,6 @@ async function main() {
               400,
             );
           }
-          if (
-            runtimeSourceValue === 'managed-provider' &&
-            !payloadProviderExecutionIdentity
-          ) {
-            return jsonResponse(
-              {
-                success: false,
-                error:
-                  'Managed Codex session creation requires providerExecutionIdentity.',
-              },
-              400,
-            );
-          }
         }
         // v0.1.69 Desktop session = owned snapshot. Capture model/permission/mcp/provider
         // from AgentConfig so the session is self-contained from creation onward.
@@ -4001,16 +3989,6 @@ async function main() {
           kind: 'desktop',
           surface: 'unknown',
         };
-        // PRD 0.2.34 §14 D14/D15 — 桌面渠道（悬浮球）创建 owned session 时把权限
-        // 种成该 runtime 的「最宽松」档（发完就走渠道默认无脑执行）。原子地在快照
-        // 构造期种入（复用既有 getMaxPermissionForRuntime），而非"创建后再 PATCH"
-        // ——后者 PATCH 失败会被吞、UI 与磁盘快照不一致（cross-review）。opt-in：
-        // 只有悬浮球传 seedMaxPermission，Tab/其它 createSession 行为不变。
-        if (payload?.seedMaxPermission === true) {
-          baseSnapshot.permissionMode = getMaxPermissionForRuntime(
-            (baseSnapshot.runtime ?? 'builtin') as RuntimeType,
-          );
-        }
         if (
           runtimeSourceValue &&
           (baseSnapshot.runtime ?? runtimeValue) !== 'builtin'
@@ -4050,9 +4028,15 @@ async function main() {
             );
           }
         }
+        if (baseSnapshot.runtime === 'codex' && baseSnapshot.runtimeSource === 'managed-provider') {
+          Object.assign(baseSnapshot, managedCodexSessionIdentity(baseSnapshot.model), { providerRoute: undefined, providerEnvJson: undefined });
+        }
         const snapshotRuntime = (baseSnapshot.runtime ??
           runtimeValue ??
           'builtin') as RuntimeType;
+        if (payload?.seedMaxPermission === true) {
+          baseSnapshot.permissionMode = getMaxPermissionForRuntime(snapshotRuntime);
+        }
         if (payload.permissionMode !== undefined) {
           if (typeof payload.permissionMode !== 'string') {
             return jsonResponse(
@@ -4112,12 +4096,12 @@ async function main() {
               400,
             );
           }
-          if (!baseSnapshot.providerExecutionIdentity) {
+          if (baseSnapshot.runtime !== 'codex' || baseSnapshot.runtimeSource !== 'managed-provider') {
             return jsonResponse(
               {
                 success: false,
                 error:
-                  'Prepared session birth requires providerExecutionIdentity.',
+                  'Prepared session birth requires Managed Codex.',
               },
               400,
             );

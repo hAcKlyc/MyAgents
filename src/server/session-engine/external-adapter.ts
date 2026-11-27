@@ -31,6 +31,7 @@ import {
   getExternalPendingInteractiveRequests,
   getExternalQueueStatus,
   getExternalSessionId,
+  getExternalRuntimeDesiredModel,
   getExternalSessionModel,
   getExternalSessionPermissionMode,
   getExternalSessionReasoningEffort,
@@ -99,10 +100,9 @@ import {
   updateSessionMetadata,
 } from '../SessionStore';
 import { getLatestAssistantResultFromMessages, NO_TEXT_RESPONSE } from '../inbox/latest-result';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import {
   isPermissionModeForRuntimeIdentity,
-  type RuntimeBackedProviderIdentity,
+  managedCodexSessionIdentity,
 } from '../../shared/providerExecution';
 import type { SessionMessage, SessionMetadata } from '../types/session';
 import { shrinkReplayContentForClient } from '../utils/session-message-preview';
@@ -218,7 +218,8 @@ type ExternalFreezeSnapshotPatch = Partial<SessionMetadata> & Pick<SessionMetada
 function buildExternalFreezeSnapshotPatch(): ExternalFreezeSnapshotPatch {
   const runtime = getActiveRuntimeType();
   const runtimeSource = getActiveRuntimeSource();
-  const model = getExternalSessionModel() ?? undefined;
+  const managed = runtime === 'codex' && runtimeSource === 'managed-provider';
+  const model = managed ? getExternalRuntimeDesiredModel() || undefined : getExternalSessionModel() ?? undefined;
   const permissionMode = getExternalSessionPermissionMode() ?? undefined;
   const reasoningEffort = getExternalSessionReasoningEffort() ?? undefined;
   const patch: ExternalFreezeSnapshotPatch = {
@@ -232,15 +233,7 @@ function buildExternalFreezeSnapshotPatch(): ExternalFreezeSnapshotPatch {
   const extensions = getProductExtensionConfigSnapshot();
   if (extensions.enabledPluginIds) patch.enabledPluginIds = extensions.enabledPluginIds;
   if (extensions.mcpServerIds) patch.mcpEnabledServers = extensions.mcpServerIds;
-  if (runtime === 'codex' && runtimeSource === 'managed-provider' && model) {
-    patch.providerExecutionIdentity = {
-      kind: 'runtime-backed-provider',
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID as RuntimeBackedProviderIdentity['providerId'],
-      runtime: 'codex',
-      runtimeSource: 'managed-provider',
-      model,
-    };
-  }
+  if (managed) Object.assign(patch, managedCodexSessionIdentity(model));
   return patch;
 }
 

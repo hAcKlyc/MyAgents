@@ -38,9 +38,10 @@ import {
 } from '../shared/config-types';
 import {
   agentUsesManagedCodexProvider,
-  createRuntimeBackedProviderIdentity,
+  managedCodexAgentModel,
+  projectManagedCodexPermissionToRuntime,
   isPermissionModeForRuntimeIdentity,
-  managedCodexProviderPermissionToRuntimePermission,
+  managedCodexAgentPermission,
 } from '../shared/providerExecution';
 import {
   REASONING_EFFORT_DEFAULT,
@@ -165,7 +166,6 @@ import {
   RUNTIME_DISPLAY_NAMES,
   getRuntimePermissionModes,
   getDefaultRuntimePermissionMode,
-  isRuntimePermissionMode,
   projectPermissionModeForRuntime,
   resolveEffectiveRuntime,
   runtimeSourceForRuntimeType,
@@ -1238,6 +1238,9 @@ export async function handleModelSetDefault(payload: {
 }): Promise<AdminResponse> {
   const { id } = payload;
   if (!id) return { success: false, error: 'Missing required field: id' };
+  if (id === CODEX_SUBSCRIPTION_PROVIDER_ID) {
+    return { success: false, error: 'MyAgents (Codex) is an Agent Runtime. Select it for an Agent or session instead of setting it as the global default provider.' };
+  }
   if (isProviderDisabled(id)) {
     return {
       success: false,
@@ -2553,21 +2556,8 @@ function resolveAgentConfigPatchIntent(
         },
       };
     }
-    // If switching explicitly to `dsh` while simultaneously supplying a non-codex-sub
-    // providerId, clear stale `codex-sub`/`anthropic-sub` on the seed agent so
-    // `resolveAgentConfigMutation` keeps `runtime: 'dsh'` instead of clamping to `'builtin'`.
-    const incomingProviderId =
-      typeof rawPatch.providerId === 'string' ? rawPatch.providerId.trim() : undefined;
-    const runtimeSeedAgent: AgentConfigSlim =
-      explicitRuntime === 'dsh' &&
-      incomingProviderId &&
-      incomingProviderId !== CODEX_SUBSCRIPTION_PROVIDER_ID &&
-      (nextAgent.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID ||
-        (typeof nextAgent.providerId === 'string' && providerRequiresClaudeSdk(nextAgent.providerId)))
-        ? { ...nextAgent, providerId: undefined }
-        : nextAgent;
     const rtPatch = resolveAgentConfigMutation(
-      runtimeSeedAgent as import('../shared/types/agent').AgentConfig,
+      nextAgent as import('../shared/types/agent').AgentConfig,
       { runtime: explicitRuntime as RuntimeType },
     );
     nextAgent = { ...nextAgent, ...rtPatch } as AgentConfigSlim;
@@ -2591,21 +2581,6 @@ function resolveAgentConfigPatchIntent(
       runtime: typeof nextAgent.runtime === 'string' ? nextAgent.runtime : undefined,
       runtimeConfig,
     });
-    if (
-      targetManagedCodex &&
-      (runtimeConfig.source !== undefined ||
-        runtimeConfig.model !== undefined ||
-        runtimeConfig.permissionMode !== undefined ||
-        runtimeConfig.additionalArgs !== undefined)
-    ) {
-      return {
-        ok: false,
-        response: {
-          success: false,
-          error: 'Managed Codex Agent defaults keep provider/model/permission in product fields, not runtimeConfig.',
-        },
-      };
-    }
     if (runtimeConfig.source === 'managed-provider' && !targetManagedCodex) {
       return {
         ok: false,
@@ -2622,8 +2597,8 @@ function resolveAgentConfigPatchIntent(
           response: { success: false, error: 'runtimeConfig.permissionMode must be a string.' },
         };
       }
-      const runtime = (nextAgent.runtime ?? 'builtin') as RuntimeType;
-      if (runtime === 'builtin' || !isRuntimePermissionMode(runtimeConfig.permissionMode, runtime)) {
+      const runtime = targetManagedCodex ? 'codex' : (nextAgent.runtime ?? 'builtin') as RuntimeType;
+      if (runtime === 'builtin' || !isPermissionModeForRuntimeIdentity(runtimeConfig.permissionMode, runtime, targetManagedCodex ? 'managed-provider' : undefined)) {
         return {
           ok: false,
           response: {
@@ -2633,8 +2608,9 @@ function resolveAgentConfigPatchIntent(
         };
       }
     }
-    nextAgent = { ...nextAgent, runtimeConfig };
-    livePatch.runtimeConfig = runtimeConfig;
+    const effectiveRuntimeConfig = targetManagedCodex ? { ...runtimeConfig, source: 'managed-provider' } : runtimeConfig;
+    nextAgent = { ...nextAgent, runtimeConfig: effectiveRuntimeConfig };
+    livePatch.runtimeConfig = effectiveRuntimeConfig;
   }
 
   // Resolve post-runtime effective identity before applying provider/model/permission/reasoningEffort.
@@ -2669,7 +2645,7 @@ function resolveAgentConfigPatchIntent(
       };
     }
     const providerId = rawPatch.providerId.trim();
-    if (currentIsExternalCli) {
+    if (currentIsExternalCli && (explicitRuntime !== undefined || providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID)) {
       return {
         ok: false,
         response: {
@@ -2714,30 +2690,11 @@ function resolveAgentConfigPatchIntent(
       };
     }
     if (providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
-      const modelStr =
-        typeof rawPatch.model === 'string' && rawPatch.model.trim()
-          ? rawPatch.model.trim()
-          : typeof nextAgent.model === 'string' && nextAgent.model.trim()
-            ? nextAgent.model.trim()
-            : '';
-      const patch = modelStr
-        ? resolveAgentConfigMutation(nextAgent as import('../shared/types/agent').AgentConfig, {
-            runtimeBackedProviderSelection: createRuntimeBackedProviderIdentity({
-              providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-              model: modelStr,
-            }),
-          })
-        : resolveAgentConfigMutation(nextAgent as import('../shared/types/agent').AgentConfig, {
-            providerId,
-          });
-      nextAgent = { ...nextAgent, ...patch } as AgentConfigSlim;
-      projectPatch.providerId = providerId;
-      if (patch.permissionMode) projectPatch.permissionMode = patch.permissionMode;
-      Object.assign(livePatch, {
-        ...patch,
-        providerEnvJson: null,
-        ...(Object.hasOwn(patch, 'runtimeConfig') ? { runtimeConfig: patch.runtimeConfig ?? null } : {}),
+      const patch = resolveAgentConfigMutation(nextAgent as import('../shared/types/agent').AgentConfig, {
+        runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
       });
+      nextAgent = { ...nextAgent, ...patch } as AgentConfigSlim;
+      Object.assign(livePatch, patch);
     } else {
       const env = resolveProviderEnv(providerId, currentConfig);
       const providerEnvJson = env ? JSON.stringify(env) : undefined;
@@ -2771,10 +2728,7 @@ function resolveAgentConfigPatchIntent(
     undefined,
     currentConfig.defaultIntegratedRuntime,
   );
-  const finalRuntime: RuntimeType =
-    finalPreferredRuntime === 'builtin' && finalUsesManagedCodex
-      ? 'codex'
-      : finalPreferredRuntime;
+  const finalRuntime: RuntimeType = finalPreferredRuntime;
   const finalIsExternalCli =
     finalRuntime === 'claude-code' ||
     finalRuntime === 'antigravity' ||
@@ -2790,7 +2744,7 @@ function resolveAgentConfigPatchIntent(
       };
     }
     const modelStr = rawPatch.model.trim();
-    if (finalIsExternalCli) {
+    if (finalIsExternalCli || finalUsesManagedCodex) {
       const existingRc =
         (nextAgent.runtimeConfig as RuntimeConfig | undefined) ?? {};
       const nextRc: RuntimeConfig = { ...existingRc, model: modelStr };
@@ -2867,19 +2821,11 @@ function resolveAgentConfigPatchIntent(
     }
     const requestedMode = rawPatch.permissionMode.trim();
     if (finalUsesManagedCodex) {
-      const validModes: PermissionMode[] = ['auto', 'plan', 'fullAgency'];
-      if (!validModes.includes(requestedMode as PermissionMode)) {
-        return {
-          ok: false,
-          response: {
-            success: false,
-            error: `Invalid managed Codex permissionMode. Valid: ${validModes.join(', ')}.`,
-          },
-        };
-      }
-      nextAgent = { ...nextAgent, permissionMode: requestedMode };
-      projectPatch.permissionMode = requestedMode;
-      livePatch.permissionMode = requestedMode;
+      const mode = projectManagedCodexPermissionToRuntime(requestedMode);
+      if (!mode) return { ok: false, response: { success: false, error: 'Invalid managed Codex permissionMode. Valid: suggest, auto-edit, no-restrictions.' } };
+      const nextRc = { ...(nextAgent.runtimeConfig as RuntimeConfig), permissionMode: mode };
+      nextAgent = { ...nextAgent, runtimeConfig: nextRc };
+      livePatch.runtimeConfig = nextRc;
     } else if (finalIsExternalCli) {
       if (!isPermissionModeForRuntimeIdentity(requestedMode, finalRuntime, 'system-cli')) {
         return {
@@ -8991,57 +8937,34 @@ export async function handleAgentShow(payload: {
   // runtime / permissionMode / runtimeConfig exist on the full AgentConfig
   // but not on the slim shape. Extract defensively.
   const storedRuntime = agent.runtime as RuntimeType | undefined;
-  const rawUsesManagedCodex = agentUsesManagedCodexProvider({
-    runtimePreference: agent.runtimePreference,
-    providerId: agent.providerId,
-    runtime: storedRuntime,
-    runtimeConfig: agent.runtimeConfig as { source?: string } | undefined,
-  });
+  const runtimeConfig = agent.runtimeConfig as RuntimeConfig | undefined;
+  const runtimeFacts = { ...agent, runtime: storedRuntime, runtimeConfig };
+  const usesManagedCodex = agentUsesManagedCodexProvider(runtimeFacts);
   const rootConfig = loadConfig();
   const preferredRuntime = resolveEffectiveRuntime(
     storedRuntime,
     agent.runtimePreference,
-    (agent.runtimeConfig as RuntimeConfig | undefined)?.source,
+    runtimeConfig?.source,
     agent.providerId,
     undefined,
     rootConfig.defaultIntegratedRuntime,
   );
-  const usesManagedCodex =
-    preferredRuntime === 'builtin' && rawUsesManagedCodex;
   const runtime: RuntimeType = usesManagedCodex ? 'codex' : preferredRuntime;
   const agentPermissionMode =
     (agent.permissionMode as string | undefined) ?? '';
-  const runtimeConfig =
-    (agent.runtimeConfig as Record<string, unknown> | undefined) ?? undefined;
 
-  // Per-runtime resolution of "effective" model / permissionMode
-  // (cross-review fix, v0.1.69):
-  //   - builtin       → read from agent.{model, permissionMode}
-  //   - CC/Codex → prefer agent.runtimeConfig.{model, permissionMode};
-  //     fall back to the top-level agent fields only when absent.
-  //
-  // External runtimes use distinct permission-mode vocabularies (`suggest`,
-  // `auto-edit`, `full-auto`, etc.) that do NOT intersect with the builtin
-  // enum. Reporting `agent.permissionMode = 'fullAgency'` as the effective
-  // value for a Codex agent would be actively misleading — the dispatch
-  // path never consults that field.
+  // System CLIs own their execution settings in runtimeConfig. Integrated
+  // Provider selections stay dormant while one of these CLIs is selected.
   const usesExternalCliConfiguration =
     runtime === 'claude-code' || runtime === 'antigravity' ||
     (runtime === 'codex' && !usesManagedCodex);
-  const rcModel = usesExternalCliConfiguration
-    ? (runtimeConfig?.model as string | undefined)
-    : undefined;
-  const rcPermissionMode = usesExternalCliConfiguration
-    ? (runtimeConfig?.permissionMode as string | undefined)
-    : undefined;
   const effectiveModel = usesManagedCodex
-    ? (agent.model as string | undefined)
-    : (rcModel ?? (agent.model as string | undefined));
+    ? managedCodexAgentModel(runtimeFacts)
+    : usesExternalCliConfiguration ? runtimeConfig?.model : agent.model;
   const effectivePermissionMode = usesManagedCodex
-    ? (managedCodexProviderPermissionToRuntimePermission(agentPermissionMode) ??
-      'auto-edit')
+    ? (managedCodexAgentPermission(runtimeFacts) ?? 'auto-edit')
     : usesExternalCliConfiguration
-      ? (projectPermissionModeForRuntime(rcPermissionMode, runtime) ??
+      ? (projectPermissionModeForRuntime(runtimeConfig?.permissionMode, runtime) ??
         getDefaultRuntimePermissionMode(runtime))
       : agentPermissionMode;
 
@@ -9075,7 +8998,7 @@ export async function handleAgentShow(payload: {
           : {}),
         model: effectiveModel || null,
         permissionMode: effectivePermissionMode || null,
-        providerId: usesExternalCliConfiguration ? null : (agent.providerId ?? null),
+        providerId: usesManagedCodex ? CODEX_SUBSCRIPTION_PROVIDER_ID : usesExternalCliConfiguration ? null : (agent.providerId ?? null),
         runtimeConfig: runtimeConfig ?? {},
         mcpEnabledServers: Array.isArray(agent.mcpEnabledServers)
           ? agent.mcpEnabledServers
@@ -9599,6 +9522,7 @@ async function validateTaskOverrides(
         },
       };
     }
+    return null;
   }
   if (
     modelOverride !== undefined &&
@@ -9667,43 +9591,14 @@ function computeOverriddenFields(payload: Record<string, unknown>): string[] {
 
 /**
  * Look up the workspace's agent and return its effective runtime identity.
- * Managed Codex is stored in the builtin/provider shape, so model validation
- * must project that raw config to `codex/managed-provider` before choosing a
- * catalogue.
+ * Resolve current preferences and historical Provider carriers before choosing a catalogue.
  *
  * Returns `undefined` when neither `workspacePath` nor `workspaceId` matches
  * an agent — forces the validator to reject rather than guess.
  */
-function resolveAgentRuntimeIdentityFromWorkspace(payload: {
-  workspacePath?: unknown;
-  workspaceId?: unknown;
-}): { runtime: RuntimeType; runtimeSource?: RuntimeSource } | undefined {
-  const wsPath =
-    typeof payload.workspacePath === 'string'
-      ? payload.workspacePath
-      : undefined;
-  const wsId =
-    typeof payload.workspaceId === 'string' ? payload.workspaceId : undefined;
-  if (!wsPath && !wsId) return undefined;
-
+function resolveAgentRuntimeIdentityFromWorkspace(payload: TaskOverrideFields): { runtime: RuntimeType; runtimeSource?: RuntimeSource } | undefined {
   const config = loadConfig();
-  const agents = config.agents ?? [];
-  const projects = loadProjects();
-  const project =
-    (wsPath
-      ? projects.find((candidate) =>
-          workspacePathsEqual(candidate.path, wsPath),
-        )
-      : undefined) ??
-    (wsId ? projects.find((candidate) => candidate.id === wsId) : undefined);
-  const agentId =
-    project?.agentId ??
-    (wsId && agents.some((candidate) => candidate.id === wsId)
-      ? wsId
-      : undefined);
-  const agent = agentId
-    ? agents.find((candidate) => candidate.id === agentId)
-    : undefined;
+  const agent = taskWorkspaceAgent(payload, config);
   if (!agent) return undefined;
 
   const raw = agent.runtime as unknown;
@@ -9718,7 +9613,6 @@ function resolveAgentRuntimeIdentityFromWorkspace(payload: {
     config.defaultIntegratedRuntime,
   );
   if (
-    preferredRuntime === 'builtin' &&
     agentUsesManagedCodexProvider({
       runtimePreference: agent.runtimePreference,
       providerId: agent.providerId,

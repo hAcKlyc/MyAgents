@@ -26,7 +26,7 @@ import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { promoteAgentMcpJsonToGlobal } from '../../shared/mcpConfig';
-import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, PermissionMode, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
+import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
 import {
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   applyManagedCodexProviderReadiness,
@@ -45,6 +45,7 @@ import {
 } from '../../shared/config-types';
 import {
   agentUsesManagedCodexProvider,
+  managedCodexAgentModel, managedCodexAgentPermission,
   isRuntimeBackedProvider,
   projectManagedCodexPermissionToRuntime,
 } from '../../shared/providerExecution';
@@ -67,7 +68,9 @@ import {
   coerceModelForRuntime,
   getDefaultRuntimePermissionMode,
   normalizeRuntime,
+  resolveEffectiveRuntime,
   projectPermissionModeForRuntime,
+  type RuntimeSource,
   type RuntimeType,
 } from '../../shared/types/runtime';
 import type { SessionMetadata } from '../types/session';
@@ -110,10 +113,6 @@ function getProjectsPath(): string {
 
 const CONFIG_LOCK_TIMEOUT_MS = 5000;
 const CONFIG_LOCK_STALE_MS = 30000;
-
-function isProductPermissionMode(value: unknown): value is PermissionMode {
-  return value === 'auto' || value === 'plan' || value === 'fullAgency';
-}
 
 export class ConfigBusyError extends Error {
   readonly code = 'CONFIG_BUSY';
@@ -187,6 +186,7 @@ export interface AdminAppConfig {
   providerOrder?: string[];
   disabledProviderIds?: string[];
   // Agent
+  agentRuntimePreferenceSchemaVersion?: number;
   agents?: AgentConfigSlim[];
   defaultPermissionMode?: string;
   claudeTranscriptCleanupPeriodDays?: number;
@@ -431,14 +431,17 @@ function fsyncDir(dir: string): void {
 // Projects read/write
 // ---------------------------------------------------------------------------
 
-export function loadProjects(): ProjectSlim[] {
+function readProjects(): ProjectSlim[] {
   const path = getProjectsPath();
   if (!existsSync(path)) return [];
+  const projects = JSON.parse(readFileSync(path, 'utf-8')) as ProjectSlim[];
+  normalizeProjectMcpSelections(projects);
+  return projects;
+}
+
+export function loadProjects(): ProjectSlim[] {
   try {
-    const raw = readFileSync(path, 'utf-8');
-    const projects = JSON.parse(raw) as ProjectSlim[];
-    normalizeProjectMcpSelections(projects);
-    return projects;
+    return readProjects();
   } catch {
     return [];
   }
@@ -488,7 +491,7 @@ export async function atomicModifyProjects(
         staleMs: CONFIG_LOCK_STALE_MS,
       },
       async () => {
-        const projects = loadProjects();
+        const projects = readProjects();
         const before = JSON.stringify(projects);
         const modified = await modifier(projects);
         normalizeProjectMcpSelections(modified);
@@ -1856,27 +1859,23 @@ export function resolveWorkspaceConfig(
   const boundRuntime = sessionMeta?.runtimeBinding
     ? runtimeTypeForBinding(sessionMeta.runtimeBinding)
     : undefined;
-  const resolvedRuntime: RuntimeType =
-    boundRuntime ??
-    (agentUsesRuntimeBackedProvider && !sessionMeta?.runtime
-      ? 'codex'
-      : normalizeRuntime(
-          (sessionMeta?.runtime as string | undefined) ??
-            (agent?.runtime as string | undefined),
-        ));
   const agentRuntimeConfig = agent?.runtimeConfig as
     | {
-        source?: string;
+        source?: RuntimeSource;
         model?: string;
         permissionMode?: string;
         reasoningEffort?: string;
       }
     | undefined;
-  const agentProductPermissionMode = isProductPermissionMode(
-    agent?.permissionMode,
-  )
-    ? agent.permissionMode
-    : undefined;
+  const resolvedRuntime: RuntimeType = boundRuntime ?? (sessionMeta?.runtime || snapshotOwnsConfig
+    ? normalizeRuntime(sessionMeta?.runtime)
+    : resolveEffectiveRuntime(
+        typeof agent?.runtime === 'string' ? agent.runtime : undefined, agent?.runtimePreference,
+        agentRuntimeConfig?.source, agentProviderId, undefined, config.defaultIntegratedRuntime,
+      ));
+  const managedAgentFields = { runtimePreference: agent?.runtimePreference, providerId: agentProviderId,
+    model: agent?.model, permissionMode: agent?.permissionMode,
+    runtime: typeof agent?.runtime === 'string' ? agent.runtime : undefined, runtimeConfig: agentRuntimeConfig };
   const resolvedRuntimeSource = sessionMeta?.runtimeBinding
     ? runtimeSourceForBinding(sessionMeta.runtimeBinding)
     : resolvedRuntime === 'builtin'
@@ -1889,7 +1888,7 @@ export function resolveWorkspaceConfig(
             'system-cli')
           : agentUsesRuntimeBackedProvider
             ? 'managed-provider'
-            : (agentRuntimeConfig?.source ?? 'system-cli');
+            : 'system-cli';
   const usesManagedCodexExecution =
     resolvedRuntime === 'codex' && resolvedRuntimeSource === 'managed-provider';
 
@@ -1938,7 +1937,7 @@ export function resolveWorkspaceConfig(
       config,
     );
     if (decoded) providerEnv = decoded;
-  } else if (!snapshotOwnsConfig && !providerEnv && agent?.providerEnvJson) {
+  } else if (usesIntegratedProvider && !snapshotOwnsConfig && !providerEnv && agent?.providerEnvJson) {
     // Backward-compat: legacy sessions without a snapshot fall back to agent's persisted env
     const decoded = decodeProviderEnvSnapshot(
       agent.providerEnvJson as string,
@@ -1959,7 +1958,7 @@ export function resolveWorkspaceConfig(
       ? sessionMeta?.model
       : (sessionMeta?.model ??
         (agentUsesRuntimeBackedProvider
-          ? (agent?.model as string | undefined)
+          ? managedCodexAgentModel(managedAgentFields)
           : agentRuntimeConfig?.model));
   const model = coerceModelForRuntime(rawModel, resolvedRuntime);
   if (
@@ -2036,8 +2035,7 @@ export function resolveWorkspaceConfig(
   } else {
     const rawPermissionMode = sessionMeta
       ? sessionMeta.permissionMode
-      : ((usesManagedCodexExecution ? agentProductPermissionMode : undefined) ??
-        agentRuntimeConfig?.permissionMode);
+      : (usesManagedCodexExecution ? managedCodexAgentPermission(managedAgentFields) : agentRuntimeConfig?.permissionMode);
     const coercedPermissionMode = usesManagedCodexExecution
       ? projectManagedCodexPermissionToRuntime(rawPermissionMode)
       : projectPermissionModeForRuntime(rawPermissionMode, resolvedRuntime);

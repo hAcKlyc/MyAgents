@@ -18,6 +18,7 @@ vi.mock('../SessionStore', async (importOriginal) => {
   return {
     ...actual,
     claimPreparedSessionForTurnAdmission: vi.fn(),
+    commitPreparedSessionForFirstUserTurn: vi.fn(),
     appendSessionMessages: vi.fn(),
     commitBuiltinConversationRewind: vi.fn(),
     prepareSessionTranscriptMutation: vi.fn(async () => undefined),

@@ -68,7 +68,7 @@ export function resolvePeerProfileBirth(
   const identity = value.providerExecutionIdentity as RuntimeBackedProviderIdentity | undefined;
   const providerId = identity?.providerId ?? (typeof value.providerId === 'string' ? value.providerId : undefined);
   const model = typeof value.model === 'string' ? value.model : undefined;
-  if (providerId && (runtime === 'builtin' || runtime === 'dsh' || identity)) {
+  if (providerId && (runtime === 'builtin' || runtime === 'dsh')) {
     const provider = getAllEffectiveProviders(config).find(candidate => candidate.id === providerId);
     if (!provider || !isProviderEnabled(provider)) return { kind: 'rejected', reason: 'provider' };
     const models = (provider as { models?: Array<{ model?: unknown }> }).models ?? [];
@@ -110,6 +110,11 @@ export function completePeerProfileSnapshot<T extends BirthSnapshot>(snapshot: T
   if (profile.model === undefined) {
     next.model = undefined;
     next.providerRoute = undefined;
+  }
+  if (profile.runtime === 'codex' && profile.runtimeSource === 'managed-provider' && !profile.model) {
+    next.providerExecutionIdentity = undefined;
+    next.providerId = 'codex-sub';
+    return next;
   }
   if (profile.providerId === undefined) {
     next.providerId = undefined;

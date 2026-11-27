@@ -2,6 +2,7 @@ import {
   getManagedCodexProviderReadiness,
   type AppConfig,
 } from '../../shared/config-types';
+import { AGENT_RUNTIME_DISTRIBUTION_POLICY, isRuntimeAllowedByDistribution } from '../../shared/integrated-runtimes/distribution-policy';
 import { loadConfig, type AdminAppConfig } from './admin-config';
 
 type ManagedCodexReadinessConfig = Pick<AppConfig,
@@ -14,7 +15,8 @@ type ManagedCodexReadinessConfig = Pick<AppConfig,
 export function isManagedCodexProviderReady(
   config: Partial<ManagedCodexReadinessConfig> | AdminAppConfig = loadConfig(),
 ): boolean {
-  return getManagedCodexProviderReadiness(config as ManagedCodexReadinessConfig).selectable;
+  return process.platform !== 'linux' && isRuntimeAllowedByDistribution(AGENT_RUNTIME_DISTRIBUTION_POLICY, 'codex', 'managed-provider')
+    && getManagedCodexProviderReadiness(config as ManagedCodexReadinessConfig).selectable;
 }
 
 export function managedCodexNotReadyMessage(context: string): string {

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use super::{is_external_runtime_type, normalize_runtime_type, runtime_source_for_runtime};
 
-const CODEX_SUBSCRIPTION_PROVIDER_ID: &str = "codex-sub";
+pub(super) const CODEX_SUBSCRIPTION_PROVIDER_ID: &str = "codex-sub";
 const ANTHROPIC_SUBSCRIPTION_PROVIDER_ID: &str = "anthropic-sub";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1374,6 +1374,7 @@ fn runtime_from_preference(
     match (preference.family.as_str(), preference.id.as_str()) {
         ("integrated", "claude-agent-sdk") => Ok(("builtin".to_string(), None)),
         ("integrated", "dsh") => Ok(("dsh".to_string(), Some("integrated".to_string()))),
+        ("managed-provider", "managed-codex") => Ok(("codex".to_string(), Some("managed-provider".to_string()))),
         ("external", runtime @ ("claude-code" | "codex" | "antigravity")) => {
             Ok((runtime.to_string(), Some("system-cli".to_string())))
         }
@@ -1382,6 +1383,7 @@ fn runtime_from_preference(
 }
 
 pub(crate) fn project_runtime_for_provider(
+    preference: Option<&RuntimePreferenceRust>,
     provider_id: Option<&str>,
     model: Option<&str>,
     runtime: Option<String>,
@@ -1392,22 +1394,27 @@ pub(crate) fn project_runtime_for_provider(
         .as_ref()
         .and_then(|value| value.get("source"))
         .and_then(|value| value.as_str());
-    // An explicit External CLI preference wins over dormant Product provider
-    // defaults. Integrated preferences remain subject to Provider constraints.
-    if is_external_runtime_type(&normalized_runtime)
-        && configured_source != Some("managed-provider")
-    {
-        return (runtime, runtime_config);
+    if preference.is_some_and(|p| p.family == "managed-provider" && p.id == "managed-codex") {
+        return (Some("codex".to_string()), ChannelConfigRust::runtime_config_for_preference(runtime_config, Some("managed-provider")));
     }
-    if provider_id == Some(ANTHROPIC_SUBSCRIPTION_PROVIDER_ID)
-        || provider_id == Some("anthropic-api")
+    if normalized_runtime == "codex" && configured_source == Some("managed-provider")
+        && provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) && preference.is_none()
+    {
+        let mut config = runtime_config.and_then(|value| value.as_object().cloned()).unwrap_or_default();
+        if config.get("model").and_then(|value| value.as_str()).is_none_or(str::is_empty) {
+            if let Some(model) = model.filter(|value| !value.is_empty()) {
+                config.insert("model".to_string(), serde_json::json!(model));
+            }
+        }
+        return (runtime, Some(serde_json::Value::Object(config)));
+    }
+    if !is_external_runtime_type(&normalized_runtime)
+        && matches!(provider_id, Some(ANTHROPIC_SUBSCRIPTION_PROVIDER_ID | "anthropic-api"))
     {
         return (Some("builtin".to_string()), None);
     }
     let uses_managed_codex = provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID)
-        && (normalized_runtime == "builtin"
-            || normalized_runtime == "dsh"
-            || (normalized_runtime == "codex" && configured_source == Some("managed-provider")));
+        && matches!(normalized_runtime.as_str(), "builtin" | "dsh");
 
     if !uses_managed_codex {
         if configured_source == Some("managed-provider") {
@@ -1546,6 +1553,11 @@ impl ChannelConfigRust {
         runtime_config: Option<serde_json::Value>,
         source: Option<&str>,
     ) -> Option<serde_json::Value> {
+        if source == Some("managed-provider") {
+            let mut config = runtime_config.and_then(|value| value.as_object().cloned()).unwrap_or_default();
+            config.insert("source".to_string(), serde_json::json!("managed-provider"));
+            return Some(serde_json::Value::Object(config));
+        }
         if source != Some("system-cli") {
             return runtime_config;
         }
@@ -1612,7 +1624,8 @@ impl ChannelConfigRust {
         policy: &crate::runtime_distribution_policy::RuntimeDistributionPolicy,
     ) -> Result<(Option<String>, Option<serde_json::Value>), String> {
         let (runtime, runtime_config) = self.selected_runtime_with_policy(agent, policy)?;
-        let projected = project_runtime_for_provider(provider_id, model, runtime, runtime_config);
+        let preference = agent.runtime_preference.as_ref().filter(|_| agent.runtime_selection_available);
+        let projected = project_runtime_for_provider(preference, provider_id, model, runtime, runtime_config);
         let projected_runtime = projected.0.as_deref().unwrap_or("builtin");
         let projected_source = projected
             .1
@@ -1642,7 +1655,7 @@ impl ChannelConfigRust {
             .and_then(|value| value.as_str())
             == Some("managed-provider")
         {
-            provider_id.as_deref()
+            Some(CODEX_SUBSCRIPTION_PROVIDER_ID)
         } else {
             None
         };
@@ -1662,6 +1675,17 @@ impl ChannelConfigRust {
         let runtime_compatible = runtime_projection.is_ok();
         let (runtime, runtime_config) =
             runtime_projection.unwrap_or_else(|_| (Some("builtin".to_string()), None));
+        let managed = runtime.as_deref() == Some("codex")
+            && runtime_config.as_ref().and_then(|cfg| cfg["source"].as_str()) == Some("managed-provider");
+        let (provider_id, model, provider_env_json) = if managed {
+            (
+                Some(CODEX_SUBSCRIPTION_PROVIDER_ID.to_owned()),
+                runtime_config.as_ref().and_then(|cfg| cfg["model"].as_str()).map(str::to_owned),
+                None,
+            )
+        } else {
+            (provider_id, model, agent.provider_env_json.clone())
+        };
         let permission_mode = self.effective_permission_mode(agent);
 
         ImConfig {
@@ -1696,7 +1720,7 @@ impl ChannelConfigRust {
             // by persist_bot_config_patch before the bc06386 fix moved writes to overrides).
             provider_id,
             model,
-            provider_env_json: agent.provider_env_json.clone(),
+            provider_env_json,
             mcp_servers_json: agent.mcp_servers_json.clone(),
             runtime,
             runtime_config,
@@ -2216,6 +2240,22 @@ mod tests {
     }
 
     #[test]
+    fn managed_preference_ignores_dormant_provider_and_uses_native_default() {
+        let mut agent = base_agent();
+        agent.runtime_preference = Some(RuntimePreferenceRust {
+            family: "managed-provider".to_string(), id: "managed-codex".to_string(),
+        });
+        agent.provider_id = Some("anthropic-api".to_string());
+        agent.model = Some("claude-haiku".to_string());
+        agent.provider_env_json = Some("dormant".to_string());
+        let effective = base_channel().to_im_config(&agent);
+        assert_eq!(effective.runtime.as_deref(), Some("codex"));
+        assert_eq!(effective.provider_id.as_deref(), Some(CODEX_SUBSCRIPTION_PROVIDER_ID));
+        assert!(effective.model.is_none() && effective.provider_env_json.is_none());
+        assert_eq!(effective.permission_mode, "no-restrictions");
+    }
+
+    #[test]
     fn agent_codex_subscription_projects_to_managed_runtime() {
         let mut agent = base_agent();
         agent.provider_id = Some(CODEX_SUBSCRIPTION_PROVIDER_ID.to_string());
@@ -2403,6 +2443,7 @@ mod tests {
     #[test]
     fn project_runtime_for_provider_preserves_explicit_runtime_when_provider_is_dormant() {
         let (runtime, runtime_config) = project_runtime_for_provider(
+            None,
             Some("openrouter"),
             Some("anthropic/claude-sonnet-4.6"),
             Some("codex".to_string()),
@@ -2423,6 +2464,7 @@ mod tests {
             "permissionMode": "full-auto"
         });
         let (runtime, projected) = project_runtime_for_provider(
+            None,
             Some(CODEX_SUBSCRIPTION_PROVIDER_ID),
             Some("gpt-5.5-codex"),
             Some("codex".to_string()),
@@ -2437,6 +2479,7 @@ mod tests {
     fn project_runtime_for_provider_does_not_let_stale_source_hijack_other_runtime() {
         let runtime_config = serde_json::json!({ "source": "managed-provider" });
         let (runtime, projected) = project_runtime_for_provider(
+            None,
             Some(CODEX_SUBSCRIPTION_PROVIDER_ID),
             Some("gpt-5.5-codex"),
             Some("claude-code".to_string()),

@@ -25,8 +25,8 @@ describe("Agent Runtime preference migration", () => {
     expect(
       migrateAgentRuntimePreferenceRecord({ id: "external", runtime: "claude-code" }),
     ).toMatchObject({
-      status: "migrated",
-      agent: { runtimePreference: { family: "external", id: "claude-code" } },
+      status: "unchanged",
+      agent: { id: "external", runtime: "claude-code" },
     });
     expect(
       migrateAgentRuntimePreferenceRecord({
@@ -39,8 +39,8 @@ describe("Agent Runtime preference migration", () => {
       status: "migrated",
       agent: {
         runtimePreference: {
-          family: "integrated",
-          id: "claude-agent-sdk",
+          family: "managed-provider",
+          id: "managed-codex",
         },
       },
     });

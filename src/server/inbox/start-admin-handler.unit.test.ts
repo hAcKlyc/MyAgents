@@ -380,6 +380,25 @@ describe('handleAdminSessionStart', () => {
     expect(mocks.cancellableFetch).not.toHaveBeenCalled();
   });
 
+  it('uses native defaults and enforces the managed permission ceiling when only dormant Provider fields exist', async () => {
+    mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
+      agent: {
+        runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+        runtimeConfig: { source: 'managed-provider' }, providerId: 'codex-sub', model: 'dormant-model', permissionMode: 'fullAgency',
+      },
+    }));
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(false));
+    const request = { agentId: 'agent-1', prompt: 'use native model' };
+    const result = await handleAdminSessionStart('', request, 'external-cli');
+    expect(result.status).toBe(200);
+    expect(result.response.effectiveConfig).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider', permissionMode: 'auto-edit' });
+    expect(result.response.effectiveConfig).not.toHaveProperty('model');
+
+    const denied = await handleAdminSessionStart('source-session', { ...request, permissionMode: 'no-restrictions' }, 'internal-session');
+    expect(denied.status).toBe(400);
+    expect(denied.response.error?.code).toBe('PERMISSION_ESCALATION_FORBIDDEN');
+  });
+
   it('honors project.permissionMode ceiling, rejects external-CLI --providerId without --runtime, validates external models, and accepts valid DSH/OpenAI reasoningEffort', async () => {
     // 1. project.permissionMode='plan' wins over config.defaultPermissionMode='fullAgency' when agent.permissionMode is unset
     mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
@@ -448,11 +467,11 @@ describe('handleAdminSessionStart', () => {
     mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
     const tier2Managed = await handleAdminSessionStart('source-session', {
       agentId: 'agent-1',
-      prompt: 'Managed codex tier2',
+      prompt: 'Managed codex default',
       providerId: 'codex-sub',
-      model: 'gpt-5.5',
     }, 'internal-session');
     expect(tier2Managed.status).toBe(200);
+    expect(tier2Managed.response.effectiveConfig?.model).toBeUndefined();
     expect(tier2Managed.response.effectiveConfig).toMatchObject({
       runtime: 'codex',
       runtimeSource: 'managed-provider',

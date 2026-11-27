@@ -34,6 +34,8 @@ vi.mock('../SessionStore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../SessionStore')>();
   return {
     ...actual,
+    getSessionMetadata: vi.fn(() => null),
+    claimPreparedSessionForTurnAdmission: vi.fn(async () => ({ status: 'not-found' })),
     commitPreparedSessionForFirstUserTurn: vi.fn(),
     saveSessionMetadata: vi.fn(async () => undefined),
     appendSessionMessages: storeMocks.appendSessionMessages,

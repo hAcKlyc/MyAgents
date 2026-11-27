@@ -17,7 +17,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 type Context = Pick<Awaited<ReturnType<typeof modelContext>>, 'config' | 'agent' | 'workspacePath'>;
 type ToolsChange = { mcpEnabledServers?: string[]; enabledPluginIds?: string[]; enabledOfficialToolIds?: string[] };
-type PeerConfigChange = { runtime?: string; selection?: ImModelSelection; effort?: string; tools?: ToolsChange };
+type PeerConfigChange = { runtime?: string; runtimeSource?: import('../../shared/types/runtime').RuntimeSource; selection?: ImModelSelection; effort?: string; tools?: ToolsChange };
 type PeerConfigBody = { agentId?: unknown; profile?: unknown; sessionId?: unknown; change?: PeerConfigChange };
 
 /** The complete config a peer's new Sessions use: its valid profile, else the Agent template. */
@@ -84,7 +84,10 @@ async function handlePeerConfig(path: string, body: PeerConfigBody): Promise<Res
   if (change.runtime !== undefined) {
     if (!(VALID_RUNTIMES as readonly string[]).includes(change.runtime)) return json({ success: false, error: 'Invalid Runtime' }, 400);
     // Runtime is a birth choice: carry portable choices, never touch the current Session.
-    const switched = snapshotForImRuntimeSwitch(config, change.runtime as RuntimeType);
+    if (change.runtimeSource === 'managed-provider' && (change.runtime !== 'codex' || !isManagedCodexProviderReady(owner.config))) {
+      return json({ success: false, error: 'Managed Codex is unavailable' }, 409);
+    }
+    const switched = snapshotForImRuntimeSwitch(config, change.runtime as RuntimeType, change.runtimeSource);
     next = peerProfileFromSession(switched);
   } else if (change.selection) {
     const option = configContext.options.find(o => sameSelection(o.selection, change.selection!));

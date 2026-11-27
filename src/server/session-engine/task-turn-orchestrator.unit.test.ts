@@ -68,6 +68,7 @@ vi.mock('../tools/cron-tools', async (importOriginal) => {
 
 function fakeEngine(options: {
   runtime?: 'builtin' | 'codex';
+  runtimeSource?: 'system-cli' | 'managed-provider';
   prepareResult?: Record<string, unknown>;
   turnResult?: Record<string, unknown>;
 } = {}) {
@@ -99,7 +100,7 @@ function fakeEngine(options: {
     getRuntimeIdentity: () => ({
       kind: runtime === 'builtin' ? 'builtin' : 'external',
       runtime,
-      ...(runtime === 'codex' ? { runtimeSource: 'system-cli' as const } : {}),
+      ...(runtime === 'codex' ? { runtimeSource: options.runtimeSource ?? 'system-cli' } : {}),
       sessionId: 'live-session',
     }),
     getSessionConfigSnapshot: () => ({
@@ -259,6 +260,16 @@ describe('Task turn orchestrator', () => {
       sessionId: 'session-1',
       operation: expect.objectContaining({ kind: 'task', initializeSession: true }),
     }));
+  });
+
+  it('freezes a managed Task without adopting the model reported by a previous generation', async () => {
+    const { findProjectAgentByWorkspacePath } = await import('../utils/admin-config');
+    vi.mocked(findProjectAgentByWorkspacePath).mockReturnValueOnce(undefined);
+    const { engine } = fakeEngine({ runtime: 'codex', runtimeSource: 'managed-provider' });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload({ initializeSession: true }), '/empty');
+    expect(result.success).toBe(true);
+    expect(mocks.createSession.mock.calls[0][1]).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider',
+      runtimeBinding: { family: 'managed-provider' }, providerId: 'codex-sub', model: undefined, providerExecutionIdentity: undefined });
   });
 
   it('fails closed when an existing Task Session cannot be bound', async () => {

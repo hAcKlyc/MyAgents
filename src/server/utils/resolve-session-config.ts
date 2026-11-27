@@ -9,9 +9,8 @@ import {
   projectPermissionModeForRuntime,
 } from '../../shared/types/runtime';
 import type { ProviderRoute } from '../../shared/providerRoute';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import {
-  agentUsesManagedCodexProvider,
+  agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexAgentPermission,
   projectManagedCodexPermissionToRuntime,
 } from '../../shared/providerExecution';
 import {
@@ -77,20 +76,13 @@ export function resolveSessionConfig(
     // projection instead of maintaining a second permission path.
     const eff = channel ? resolveEffectiveConfig(agent, channel) : { ...agent, permissionMode: getMaxPermissionForRuntime(agent.runtime ?? 'builtin') };
     const effectiveRuntime = eff.runtime ?? 'builtin';
-    const managedCodexSelected = agentUsesManagedCodexProvider({
-      runtimePreference: agent.runtimePreference,
-      providerId: eff.providerId,
-      runtime: agent.runtime,
-      runtimeConfig: agent.runtimeConfig,
-    });
-    if (managedCodexProviderReady && managedCodexSelected
-        && eff.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID && eff.model) {
+    if (agentUsesManagedCodexProvider(agent)) {
+      if (!managedCodexProviderReady) throw new Error('Managed Codex is not ready for IM Session birth');
       return {
         runtime: 'codex',
         runtimeSource: 'managed-provider',
-        model: eff.model,
-        permissionMode: projectManagedCodexPermissionToRuntime(eff.permissionMode)
-          ?? 'auto-edit',
+        model: managedCodexAgentModel(agent),
+        permissionMode: getMaxPermissionForRuntime('codex'),
         mcpEnabledServers: eff.mcpEnabledServers,
         providerId: undefined,
         providerRoute: undefined,
@@ -124,10 +116,10 @@ export function resolveSessionConfig(
   // Agent defaults (#395/#396), because that makes old conversations drift when
   // the Agent template changes.
   const snapshotOwnsConfig = Boolean(meta?.configSnapshotAt);
-  const agentUsesManagedProvider = Boolean(agent && agentUsesManagedCodexProvider(agent))
-    && managedCodexProviderReady
-    && typeof agent?.model === 'string'
-    && agent.model.trim().length > 0;
+  const agentUsesManagedProvider = agentUsesManagedCodexProvider(agent);
+  if (!meta?.runtimeBinding && !meta?.runtime && agentUsesManagedProvider && !managedCodexProviderReady) {
+    throw new Error('Managed Codex is not ready for Session birth');
+  }
   const runtime = meta?.runtimeBinding
     ? runtimeTypeForBinding(meta.runtimeBinding)
     : meta?.runtime ?? (agentUsesManagedProvider ? 'codex' : agent?.runtime) ?? 'builtin';
@@ -141,7 +133,7 @@ export function resolveSessionConfig(
       ? (meta.runtimeSource
         ?? meta.providerExecutionIdentity?.runtimeSource
         ?? 'system-cli')
-      : (agentUsesManagedProvider ? 'managed-provider' : agent?.runtimeConfig?.source ?? 'system-cli'));
+      : (agentUsesManagedProvider ? 'managed-provider' : 'system-cli'));
   const managedCodexSession = runtime === 'codex' && runtimeSource === 'managed-provider';
   // Snapshot vs agent-fallback for model. For external runtimes the snapshot
   // and agent fallback target different fields — snapshot holds the runtime
@@ -155,7 +147,7 @@ export function resolveSessionConfig(
     ? (snapshotOwnsConfig ? meta?.model : (meta?.model ?? agent?.model))
     : (snapshotOwnsConfig
       ? meta?.model
-      : (meta?.model ?? (agentUsesManagedProvider ? agent?.model : agent?.runtimeConfig?.model)));
+      : (meta?.model ?? (agentUsesManagedProvider && agent ? managedCodexAgentModel(agent) : agent?.runtimeConfig?.model)));
   // Coerce obviously-foreign models out before they reach the runtime CLI.
   // Heals existing stale snapshots written by the pre-fix snapshot helper
   // (e.g. cron tasks created on App ≤ 0.2.19 with runtime=codex but
@@ -178,7 +170,7 @@ export function resolveSessionConfig(
   const rawPermissionMode = usesIntegratedProvider
     ? (snapshotOwnsConfig ? meta?.permissionMode : (meta?.permissionMode ?? agent?.permissionMode))
     : (meta ? meta.permissionMode : (managedCodexSession
-      ? agent?.permissionMode
+      ? managedCodexAgentPermission(agent)
       : agent?.runtimeConfig?.permissionMode));
   const projectedPermissionMode = managedCodexSession
     ? (projectManagedCodexPermissionToRuntime(rawPermissionMode) ?? 'auto-edit')

@@ -11,7 +11,8 @@ import {
 } from '../../shared/integrated-runtimes/provider-constraints';
 import {
   agentUsesManagedCodexProvider,
-  managedCodexProviderPermissionToRuntimePermission,
+  managedCodexAgentModel,
+  managedCodexAgentPermission,
 } from '../../shared/providerExecution';
 import {
   REASONING_EFFORT_DEFAULT,
@@ -152,12 +153,8 @@ export function resolveTargetAgentDefaults(
     agent.runtimeConfig && typeof agent.runtimeConfig === 'object' && !Array.isArray(agent.runtimeConfig)
       ? (agent.runtimeConfig as RuntimeConfig)
       : undefined;
-  const rawUsesManagedCodex = agentUsesManagedCodexProvider({
-    runtimePreference: agent.runtimePreference,
-    providerId: typeof agent.providerId === 'string' ? agent.providerId : undefined,
-    runtime: storedRuntime,
-    runtimeConfig,
-  });
+  const runtimeFacts = { ...agent, runtime: storedRuntime, runtimeConfig };
+  const usesManagedCodex = agentUsesManagedCodexProvider(runtimeFacts);
   const preferredRuntime = resolveEffectiveRuntime(
     storedRuntime,
     agent.runtimePreference,
@@ -166,7 +163,6 @@ export function resolveTargetAgentDefaults(
     undefined,
     config.defaultIntegratedRuntime,
   );
-  const usesManagedCodex = preferredRuntime === 'builtin' && rawUsesManagedCodex;
   const runtime: RuntimeType = usesManagedCodex ? 'codex' : preferredRuntime;
   const runtimeSource = runtime === 'builtin'
     ? undefined
@@ -190,14 +186,14 @@ export function resolveTargetAgentDefaults(
   const effectiveProductPermission =
     rawAgentPermission ?? rawProjectPermission ?? globalDefaultPermission;
   const permissionMode = usesManagedCodex
-    ? (managedCodexProviderPermissionToRuntimePermission(effectiveProductPermission) ?? 'auto-edit')
+    ? (managedCodexAgentPermission({ ...runtimeFacts, permissionMode: effectiveProductPermission }) ?? 'auto-edit')
     : usesExternalCli
       ? (projectPermissionModeForRuntime(runtimeConfig?.permissionMode, runtime) ?? getDefaultRuntimePermissionMode(runtime))
       : (projectPermissionModeForRuntime(rawAgentPermission, runtime)
         ?? projectPermissionModeForRuntime(rawProjectPermission, runtime)
         ?? projectPermissionModeForRuntime(globalDefaultPermission, runtime)
         ?? getDefaultRuntimePermissionMode(runtime));
-  const providerId = !usesExternalCli
+  const providerId = usesManagedCodex ? CODEX_SUBSCRIPTION_PROVIDER_ID : !usesExternalCli
     ? (typeof agent.providerId === 'string' && agent.providerId.trim()
       ? agent.providerId.trim()
       : (typeof config.defaultProviderId === 'string' && config.defaultProviderId.trim()
@@ -205,7 +201,7 @@ export function resolveTargetAgentDefaults(
         : undefined))
     : undefined;
   const model = usesManagedCodex
-    ? (typeof agent.model === 'string' && agent.model.trim() ? agent.model.trim() : undefined)
+    ? managedCodexAgentModel(runtimeFacts)
     : usesExternalCli
       ? (typeof runtimeConfig?.model === 'string' && runtimeConfig.model.trim() ? runtimeConfig.model.trim() : undefined)
       : (typeof agent.model === 'string' && agent.model.trim() ? agent.model.trim() : undefined);
@@ -509,13 +505,6 @@ export async function handleAdminSessionStart(
     if (usesManagedCodex) {
       effectiveProviderId = CODEX_SUBSCRIPTION_PROVIDER_ID;
       effectiveModel = rawOverrides.model ?? (targetDefaults.usesManagedCodex ? targetDefaults.model : undefined);
-      if (!effectiveModel) {
-        return invalidOverrideError(
-          'MODEL_REQUIRED',
-          `Provider '${CODEX_SUBSCRIPTION_PROVIDER_ID}' requires --model.`,
-          { recoveryCommand: 'myagents runtime describe codex', message: 'See valid Codex models.' },
-        );
-      }
       if (rawOverrides.model !== undefined) {
         const modelErr = await validateExternalModelForStart(
           rawOverrides.model,

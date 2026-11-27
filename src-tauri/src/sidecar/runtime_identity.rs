@@ -343,86 +343,43 @@ fn resolve_agent_runtime_identity_by_id_with_policy(
         .as_array()?
         .iter()
         .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(agent_id))?;
-    let runtime = agent
-        .get("runtime")
-        .and_then(|value| value.as_str())
-        .unwrap_or("builtin");
-    let runtime_source = agent
-        .get("runtimeConfig")
-        .and_then(|value| value.as_object())
-        .and_then(|config| config.get("source"))
-        .and_then(|value| value.as_str());
-    let selection_available = policy.selector_available();
-    let preference = if selection_available {
+    let preference = if policy.selector_available() {
         match agent.get("runtimePreference") {
-            Some(preference) => runtime_identity_from_preference(preference).map(Some),
-            None if agent.get("runtime").is_none_or(serde_json::Value::is_null) => {
-                Ok(Some(configured_distribution_default_runtime_identity_for(
-                    cfg, policy,
-                )))
+            Some(preference) => runtime_identity_from_preference(preference),
+            None if agent["providerId"] == CODEX_SUBSCRIPTION_PROVIDER_ID
+                && matches!(agent["runtime"].as_str(), Some("builtin" | "dsh")) => {
+                Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider")))
             }
-            None => runtime_identity_from_legacy_agent(agent).map(Some),
+            None if agent.get("runtime").is_none_or(serde_json::Value::is_null) => {
+                Ok(configured_distribution_default_runtime_identity_for(cfg, policy))
+            }
+            None => runtime_identity_from_legacy_agent(agent),
         }
     } else {
-        Ok(Some(configured_distribution_default_runtime_identity_for(
-            cfg, policy,
-        )))
+        Ok(configured_distribution_default_runtime_identity_for(cfg, policy))
     };
-    let preference = match preference {
-        Ok(preference) => preference,
+    let preferred = match preference {
+        Ok(preferred) => preferred,
         Err(error) => return Some(RuntimeIdentity::incompatible(error)),
     };
-
-    // An explicitly selected External Runtime wins over dormant integrated or
-    // managed Provider template fields.
-    if let Some(preference) = preference.as_ref().filter(|identity| {
-        matches!(
-            identity.runtime.as_str(),
-            "claude-code" | "codex" | "antigravity"
-        )
-    }) {
-        return Some(admit_runtime_identity_for(preference.clone(), policy));
+    if preferred.runtime_source_label() == "system-cli" {
+        return Some(admit_runtime_identity_for(preferred, policy));
     }
-
     let provider_id = agent.get("providerId").and_then(|value| value.as_str());
-    if provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) {
-        return Some(if managed_codex_provider_ready(cfg) {
-            admit_runtime_identity_for(
-                RuntimeIdentity::new(Some("codex"), Some("managed-provider")),
-                policy,
-            )
-        } else {
-            RuntimeIdentity::incompatible("codex-sub requires a ready managed Codex Runtime")
-        });
-    }
-    if matches!(
-        provider_id,
-        Some(
-            ANTHROPIC_SUBSCRIPTION_PROVIDER_ID | "anthropic-api"
-        )
-    ) {
+    if preferred.runtime_source_label() == "managed-provider" || provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) {
+        if !managed_codex_provider_ready(cfg) {
+            return Some(RuntimeIdentity::incompatible("codex-sub requires a ready managed Codex Runtime"));
+        }
         return Some(admit_runtime_identity_for(
-            RuntimeIdentity::new(Some("builtin"), None),
-            policy,
+            RuntimeIdentity::new(Some("codex"), Some("managed-provider")), policy,
         ));
     }
-    if let Some(preference) = preference {
-        return Some(admit_runtime_identity_for(preference, policy));
-    }
-    if runtime != "builtin" {
-        // Only the readable legacy Managed Codex shape may retain this source.
-        // Other explicit runtimes win over dormant provider/source fields,
-        // matching the renderer/server Agent-template projection.
-        let explicit_runtime_source = runtime_source.filter(|source| *source != "managed-provider");
-        return Some(admit_runtime_identity_for(
-            RuntimeIdentity::new(Some(runtime), explicit_runtime_source),
-            policy,
-        ));
-    }
-    Some(admit_runtime_identity_for(
-        configured_distribution_default_runtime_identity_for(cfg, policy),
-        policy,
-    ))
+    let identity = if matches!(provider_id, Some(ANTHROPIC_SUBSCRIPTION_PROVIDER_ID | "anthropic-api")) {
+        RuntimeIdentity::new(Some("builtin"), None)
+    } else {
+        preferred
+    };
+    Some(admit_runtime_identity_for(identity, policy))
 }
 
 fn managed_codex_provider_ready(cfg: &serde_json::Value) -> bool {
@@ -925,6 +882,7 @@ mod tests {
             },
             "agents": [
                 { "id": "current", "runtime": "builtin", "providerId": CODEX_SUBSCRIPTION_PROVIDER_ID },
+                { "id": "explicit", "runtimePreference": {"family": "managed-provider", "id":"managed-codex"}, "providerId":"anthropic-sub" },
                 {
                     "id": "legacy",
                     "runtime": "codex",
@@ -943,7 +901,7 @@ mod tests {
             ]
         });
 
-        for agent_id in ["current", "legacy"] {
+        for agent_id in ["current", "legacy", "explicit"] {
             let identity = resolve_agent_runtime_identity_by_id_from_value(&config, agent_id)
                 .expect("managed Agent identity");
             assert_eq!(identity.runtime, "codex");

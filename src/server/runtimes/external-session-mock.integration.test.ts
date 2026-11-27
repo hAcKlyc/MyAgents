@@ -2562,6 +2562,9 @@ describe('external SessionEngine with fake runtime', () => {
     writeFileSync(
       join(harness.home, '.myagents', 'config.json'),
       JSON.stringify({
+        managedCodexProviderDevGate: true,
+        managedCodexRuntimeInstall: { usable: true },
+        managedCodexAuth: { status: 'valid', authMethod: 'chatgpt' },
         agents: [
           {
             id: 'agent-required-project-winners',
@@ -3499,6 +3502,9 @@ describe('external SessionEngine with fake runtime', () => {
     writeFileSync(
       join(harness.home, '.myagents', 'config.json'),
       JSON.stringify({
+        managedCodexProviderDevGate: true,
+        managedCodexRuntimeInstall: { usable: true },
+        managedCodexAuth: { status: 'valid', authMethod: 'chatgpt' },
         mcpEnabledServers: ['playwright'],
         agents: [
           {

@@ -2635,6 +2635,13 @@ type CodexCompactControl = {
   reject: (error: Error) => void;
 };
 
+function effortForNextCodexTurn(proc: CodexProcess): string | undefined {
+  if (proc.runtimeSource !== 'managed-provider') return proc.reasoningEffort || undefined;
+  const effort = resolveManagedCodexEffort(proc.models, proc.model, proc.reasoningEffort, !proc.nativeEffortMayBeOverridden);
+  if (effort) proc.nativeEffortMayBeOverridden = true;
+  return effort;
+}
+
 class CodexProcess implements RuntimeProcess {
   readonly pid: number;
   readonly runtimeGeneration: string;
@@ -2752,6 +2759,7 @@ class CodexProcess implements RuntimeProcess {
    *  turn/start (its `effort` overrides "this turn and subsequent turns"),
    *  which is also what makes setReasoningEffort an in-place update. */
   reasoningEffort = '';
+  nativeEffortMayBeOverridden = false;
   models: RuntimeModelInfo[] = [];
 
   /** MyAgents sessionId (from SessionStartOptions). Used as the attachment scope key
@@ -4168,6 +4176,8 @@ export class CodexRuntime implements AgentRuntime {
         catch (error) { console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error)); }
       }
 
+      codexProc.nativeEffortMayBeOverridden = Boolean(options.resumeSessionId);
+
       // 2. Determine permission mode
       const isHeadlessAutomation =
         options.scenario.type === 'im'
@@ -4303,9 +4313,7 @@ export class CodexRuntime implements AgentRuntime {
           sandbox,
           workspacePolicy: codexProc.workspacePolicy,
           model: options.model || null,
-          reasoningEffort: codexProc.runtimeSource === 'managed-provider'
-            ? resolveManagedCodexEffort(codexProc.models, codexProc.model, codexProc.reasoningEffort)
-            : codexProc.reasoningEffort || null,
+          reasoningEffort: effortForNextCodexTurn(codexProc),
           clientUserMessageId,
         }), 15_000) as { turn: { id: string } };
         this.completeRootTurnAdmission(codexProc, turnResult.turn.id, wrappedOnEvent);
@@ -4395,9 +4403,7 @@ export class CodexRuntime implements AgentRuntime {
         sandbox: codexProc.sandbox,
         workspacePolicy: codexProc.workspacePolicy,
         model: codexProc.model || null,
-        reasoningEffort: codexProc.runtimeSource === 'managed-provider'
-            ? resolveManagedCodexEffort(codexProc.models, codexProc.model, codexProc.reasoningEffort)
-            : codexProc.reasoningEffort || null,
+        reasoningEffort: effortForNextCodexTurn(codexProc),
         clientUserMessageId,
       }), null) as { turn: { id: string } };
       this.completeRootTurnAdmission(codexProc, turnResult.turn.id, (event) => {

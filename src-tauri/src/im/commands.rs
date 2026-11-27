@@ -1989,6 +1989,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
         }
         if should_refresh_channel_permission {
             let (_, projected_runtime_config) = types::project_runtime_for_provider(
+                updated_agent.runtime_preference.as_ref(),
                 updated_agent.provider_id.as_deref(),
                 updated_agent.model.as_deref(),
                 updated_agent.runtime.clone(),
@@ -2000,7 +2001,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
                 .and_then(|value| value.as_str())
                 == Some("managed-provider")
             {
-                updated_agent.provider_id.as_deref()
+                Some(types::CODEX_SUBSCRIPTION_PROVIDER_ID)
             } else {
                 None
             };
@@ -2018,6 +2019,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
             }
         }
         if runtime_identity_patch_present {
+            agent.config.runtime_preference = updated_agent.runtime_preference.clone();
             agent.config.runtime = updated_agent.runtime.clone();
             agent.config.runtime_config = updated_agent.runtime_config.clone();
             *agent.runtime_config.write().await = updated_agent.runtime_config.clone();

@@ -440,7 +440,7 @@ export function resolveBuiltinSelection(
     const modelSet = new Set(provider.models?.map(m => m.model) ?? []);
     const modelCandidates = [
         ctx.agent?.model,
-        ctx.workspace?.model,
+        isRuntimeBackedProviderId(ctx.workspace?.providerId) ? undefined : ctx.workspace?.model,
         provider.primaryModel,
     ].filter((m): m is string => !!m);
     const model = modelCandidates.find(m => modelSet.has(m)) ?? provider.primaryModel;

@@ -2,6 +2,7 @@ import {
   createClaudeSdkBinding,
   createDshBinding,
   createManagedCodexBinding,
+  parseAgentRuntimePreference,
   resolveAgentRuntimePreference,
   type AgentRuntimePreference,
   type EffectiveRuntimeBinding,
@@ -10,6 +11,7 @@ import {
 } from "./identity";
 import {
   isRuntimeSelectorAvailable,
+  isRuntimeAllowedByDistribution,
   resolveDefaultIntegratedRuntime,
   type AgentRuntimeDistributionPolicy,
 } from "./distribution-policy";
@@ -54,6 +56,7 @@ export type RuntimeResolutionResult =
       decision:
         | "existing-session"
         | "explicit-external"
+        | "explicit-managed"
         | "provider-required-integrated"
         | "provider-required-managed"
         | "selected-integrated"
@@ -175,20 +178,24 @@ function resolveExisting(
   if (binding.family === "external") {
     return resolveExternal(binding.id, input, "existing-session", binding);
   }
+  return resolveManaged(input, "existing-session", binding);
+}
+
+function resolveManaged(
+  input: RuntimeResolutionInput,
+  decision: "explicit-managed" | "provider-required-managed" | "existing-session",
+  binding?: Extract<EffectiveRuntimeBinding, { family: "managed-provider" }>,
+): RuntimeResolutionResult {
+  const runtimeKey = "managed-provider:managed-codex";
+  if (!isRuntimeAllowedByDistribution(input.policy, "codex", "managed-provider")) {
+    return { status: "failed", code: "runtime-not-allowed", runtimeKey,
+      message: "Managed Codex is not included in this distribution." };
+  }
   const readiness = input.readiness.managedCodex;
   if (!readinessAdmits(readiness, input.allowUnverifiedDevRuntime === true)) {
-    return failedReadiness(
-      "provider-runtime-not-ready",
-      "managed-provider:managed-codex",
-      readiness,
-    );
+    return failedReadiness("provider-runtime-not-ready", runtimeKey, readiness);
   }
-  return {
-    status: "resolved",
-    binding,
-    decision: "existing-session",
-    readiness: readiness.state,
-  };
+  return { status: "resolved", binding: binding ?? createManagedCodexBinding(), decision, readiness: readiness.state };
 }
 
 export function resolveEffectiveRuntimeBinding(
@@ -228,6 +235,12 @@ export function resolveEffectiveRuntimeBinding(
     };
   }
 
+  if (preference.family === "managed-provider"
+      || (preference.family === "integrated" && input.providerConstraint.kind === "requires-managed-runtime")) {
+    return resolveManaged(input, parseAgentRuntimePreference(input.agentPreference)?.family === "managed-provider"
+      ? "explicit-managed" : "provider-required-managed");
+  }
+
   if (preference.family === "external") {
     return resolveExternal(preference.id, input, "explicit-external");
   }
@@ -238,22 +251,6 @@ export function resolveEffectiveRuntimeBinding(
       input,
       "provider-required-integrated",
     );
-  }
-  if (input.providerConstraint.kind === "requires-managed-runtime") {
-    const readiness = input.readiness.managedCodex;
-    if (!readinessAdmits(readiness, input.allowUnverifiedDevRuntime === true)) {
-      return failedReadiness(
-        "provider-runtime-not-ready",
-        "managed-provider:managed-codex",
-        readiness,
-      );
-    }
-    return {
-      status: "resolved",
-      binding: createManagedCodexBinding(),
-      decision: "provider-required-managed",
-      readiness: readiness.state,
-    };
   }
 
   return resolveIntegrated(

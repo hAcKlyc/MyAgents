@@ -239,18 +239,17 @@ function projectAgentRuntime(
     : { family: 'integrated' as const, id: defaultIntegratedRuntime };
   if (!preference) return distributionDefault;
   const preferredRuntime = runtimeTypeForAgentRuntimePreference(preference);
+  if (preference.family === 'managed-provider') return 'codex';
   // Explicit External CLI intent wins over dormant Product Provider fields.
   if (preference.family === 'external') {
     return isRuntimeAllowedByDistribution(policy, preferredRuntime, 'system-cli')
       ? preferredRuntime
       : distributionDefault;
   }
-  // Product subscription Providers have fixed execution owners and constrain
-  // either Integrated preference before Session birth. Managed Codex keeps its
-  // historical builtin carrier in renderer-facing configuration.
+  // Legacy Provider constraints are applied after the explicit Runtime selection.
   if (executionProviderId === 'codex-sub') {
     return isRuntimeAllowedByDistribution(policy, 'codex', 'managed-provider')
-      ? 'builtin'
+      ? 'codex'
       : distributionDefault;
   }
   if (providerRequiresClaudeSdk(executionProviderId)) {
@@ -293,6 +292,8 @@ export interface RecoveryHint {
  */
 export interface RuntimeDetection {
   installed: boolean;
+  /** Opaque executable/auth-store metadata revision for system CLI discovery. */
+  revision?: string;
   version?: string;
   path?: string;
   /** Resolver-facing readiness; DSH remains experimental until native release evidence is accepted. */
@@ -420,19 +421,18 @@ export const RUNTIME_CONFIG_PER_RUNTIME_FIELDS = [
 export function buildRuntimeChangePatch(
   currentRuntimeConfig: RuntimeConfig | undefined,
   newRuntime: RuntimeType,
+  source?: RuntimeSource,
 ): {
   runtime: RuntimeType;
   runtimeConfig: RuntimeConfig | undefined;
   runtimePreference: AgentRuntimePreference;
 } {
-  const runtimePreference = agentRuntimePreferenceForRuntime(newRuntime);
-  if (!currentRuntimeConfig) {
-    return { runtime: newRuntime, runtimeConfig: undefined, runtimePreference };
-  }
+  const runtimePreference = agentRuntimePreferenceForRuntime(newRuntime, source);
   const next: RuntimeConfig = { ...currentRuntimeConfig };
   for (const k of RUNTIME_CONFIG_PER_RUNTIME_FIELDS) {
     delete next[k];
   }
+  if (runtimePreference.family === 'managed-provider') next.source = 'managed-provider';
   const hasFields = Object.keys(next).length > 0;
   return {
     runtime: newRuntime,

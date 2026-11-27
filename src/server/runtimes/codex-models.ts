@@ -38,7 +38,7 @@ export async function readCodexModels(rpc: ModelRpc): Promise<RuntimeModelInfo[]
 
 /** Resolve execution from this process's catalog without changing saved intent. */
 export function resolveManagedCodexEffort(
-  models: readonly RuntimeModelInfo[], model: string, effort: string,
+  models: readonly RuntimeModelInfo[], model: string, effort: string, nativeDefaultIsIntact = false,
 ): string | undefined {
   const capabilities = model
     ? models.find(item => item.value === model)
@@ -46,6 +46,7 @@ export function resolveManagedCodexEffort(
   const selected = normalizeReasoningEffort(reasoningEffortAfterModelChange(effort, capabilities));
   if (selected) return selected;
   if (capabilities?.defaultReasoningEffort) return capabilities.defaultReasoningEffort;
+  if (nativeDefaultIsIntact) return undefined;
   // Omitting effort keeps the previous turn's override, so it cannot implement
   // "model default". Leave saved intent intact and surface missing authority.
   throw new Error(`Codex has not provided a default reasoning effort for ${model || 'the default model'}. Refresh the model list or select an explicit effort.`);

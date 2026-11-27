@@ -3,7 +3,7 @@ import type { AgentConfig } from './types/agent';
 import { buildRuntimeChangePatch, getDefaultRuntimePermissionMode, projectPermissionModeForRuntime, type RuntimeConfig } from './types/runtime';
 import { providerRequiresClaudeSdk } from './integrated-runtimes/provider-constraints';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from './config-types';
-import { agentDefaultsForRuntimeBackedProvider, createRuntimeBackedProviderIdentity, agentUsesManagedCodexProvider, runtimeConfigForRuntimeBackedProviderDefault, type RuntimeBackedProviderIdentity } from './providerExecution';
+import { agentDefaultsForRuntimeBackedProvider, createRuntimeBackedProviderIdentity, agentUsesManagedCodexProvider, type RuntimeBackedProviderIdentity } from './providerExecution';
 
 /** Field intent, resolved only by the config writer against its locked latest record. */
 export type AgentConfigMutation = Partial<Omit<AgentConfig, 'id'>> & {
@@ -18,31 +18,29 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
       permissionMode: mutation.permissionMode,
       reasoningEffort: mutation.reasoningEffort,
     }));
-    // A legacy Agent may have only runtime=dsh. Preserve that base before storing the managed carrier.
-    const preference = resolveAgentRuntimePreference({ ...current, runtimeSource: current.runtimeConfig?.source });
-    if (!current.runtime && !current.runtimePreference) {
-      patch.runtime = undefined; // Keep following the configured Integrated default.
-    } else {
-      patch.runtimePreference = preference?.family === 'integrated' ? preference : undefined;
-    }
     delete patch.reasoningEffort;
   } else if (patch.runtime !== undefined && !Object.hasOwn(patch, 'runtimeConfig')) {
-    const switchingBase = (patch.runtime === 'builtin' || patch.runtime === 'dsh')
-      && (patch.providerId ?? current.providerId) === CODEX_SUBSCRIPTION_PROVIDER_ID;
-    Object.assign(patch, buildRuntimeChangePatch(current.runtimeConfig, patch.runtime));
-    if (switchingBase) {
-      patch.runtime = 'builtin';
-      if (agentUsesManagedCodexProvider(current)) {
-        patch.runtimeConfig = runtimeConfigForRuntimeBackedProviderDefault(current.runtimeConfig);
-      }
+    const source = patch.runtimePreference?.family === 'managed-provider' ? 'managed-provider' : undefined;
+    const next = buildRuntimeChangePatch(current.runtimeConfig, patch.runtime, source);
+    const previous = resolveAgentRuntimePreference({ ...current, runtimeSource: current.runtimeConfig?.source });
+    if (previous?.family === next.runtimePreference.family && previous.id === next.runtimePreference.id) {
+      next.runtimeConfig = current.runtimeConfig;
+    }
+    Object.assign(patch, next);
+    if (current.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
+      patch.providerId = undefined;
+      patch.model = undefined;
+      patch.providerEnvJson = undefined;
     }
   } else if (patch.providerId !== undefined && patch.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID
-    && (current.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID || current.runtimeConfig?.source === 'managed-provider')) {
-    const preference = resolveAgentRuntimePreference({ ...current, runtimeSource: current.runtimeConfig?.source });
-    if (preference?.family === 'integrated') {
-      const restored = buildRuntimeChangePatch(current.runtimeConfig, runtimeTypeForAgentRuntimePreference(preference));
-      if (current.runtime || current.runtimePreference) Object.assign(patch, restored);
-      else if (current.runtimeConfig) patch.runtimeConfig = restored.runtimeConfig;
+    && agentUsesManagedCodexProvider(current) && patch.runtime === undefined) {
+    const legacyBase = current.runtimePreference?.family === 'integrated'
+      ? runtimeTypeForAgentRuntimePreference(current.runtimePreference)
+      : current.runtime === 'builtin' || current.runtime === 'dsh' ? current.runtime : undefined;
+    if (legacyBase) Object.assign(patch, buildRuntimeChangePatch(current.runtimeConfig, legacyBase));
+    else if (current.runtime !== undefined || current.runtimePreference || current.runtimeConfig) {
+      const { runtimeConfig } = buildRuntimeChangePatch(current.runtimeConfig, 'builtin');
+      Object.assign(patch, { runtime: undefined, runtimePreference: undefined, runtimeConfig });
     }
   }
   if (runtimeConfigPatch) {

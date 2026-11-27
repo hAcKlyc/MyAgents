@@ -3787,6 +3787,8 @@ export function getCurrentBoundSessionId(): string {
   return getCurrentExternalBoundSessionId();
 }
 
+export { getExternalRuntimeDesiredModel };
+
 export function getExternalSessionModel(): string | null {
   return getExternalRuntimeDisplayModel();
 }

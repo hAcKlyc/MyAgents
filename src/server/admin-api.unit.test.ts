@@ -2415,7 +2415,7 @@ describe('admin-api agent set configuration intent', () => {
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
   });
 
-  it('stores managed Codex product permission without changing provider or model', async () => {
+  it('stores managed Codex permission in runtimeConfig without changing provider or model', async () => {
     const workspacePath = '/tmp/myagents-agent-set-managed-codex';
     writeJson(join(scratch, '.myagents', 'config.json'), {
       agents: [{
@@ -2451,23 +2451,24 @@ describe('admin-api agent set configuration intent', () => {
       providerId: 'codex-sub',
       model: 'gpt-5.6-sol',
       runtime: 'builtin',
-      permissionMode: 'fullAgency',
+      permissionMode: 'auto',
+      runtimeConfig: { permissionMode: 'no-restrictions' },
     });
     expect(readJson(join(scratch, '.myagents', 'projects.json'))[0]).toMatchObject({
       providerId: 'codex-sub',
       model: 'gpt-5.6-sol',
-      permissionMode: 'fullAgency',
+      permissionMode: 'auto',
     });
     expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
       '/api/agent/reload-config',
       'POST',
-      { agentId: 'agent-managed-codex', patch: { permissionMode: 'fullAgency' } },
+      { agentId: 'agent-managed-codex', patch: { runtimeConfig: { permissionMode: 'no-restrictions' } } },
     );
   });
 
   it.each([
     { runtime: 'builtin', runtimePreference: { family: 'integrated', id: 'dsh' }, base: 'dsh' },
-    { runtime: 'codex', runtimePreference: undefined, base: 'builtin' },
+    { runtime: 'codex', runtimePreference: undefined, base: undefined },
   ])('restores the integrated base when the CLI leaves managed Codex ($runtime)', async ({ runtime, runtimePreference, base }) => {
     writeJson(join(scratch, '.myagents', 'config.json'), {
       providerApiKeys: { deepseek: 'fixture-key' },
@@ -2480,7 +2481,8 @@ describe('admin-api agent set configuration intent', () => {
     const result = await handleAgentSet({ id: 'managed', key: 'providerId', value: 'deepseek' });
     expect(result.success, result.error).toBe(true);
     const saved = (readConfig().agents as Record<string, unknown>[])[0];
-    expect(saved).toMatchObject({ providerId: 'deepseek', runtime: base });
+    expect(saved.providerId).toBe('deepseek');
+    expect(saved.runtime).toBe(base);
     expect(saved).not.toHaveProperty('runtimeConfig');
   });
 
@@ -2593,7 +2595,7 @@ describe('admin-api agent set configuration intent', () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain('Valid: auto, plan, fullAgency');
+    expect(result.error).toContain('Valid: suggest, auto-edit, no-restrictions');
     expect(readConfig()).toEqual(config);
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
   });
@@ -2634,7 +2636,7 @@ describe('admin-api agent set configuration intent', () => {
     });
   });
 
-  it('keeps managed Agent permission out of runtimeConfig', async () => {
+  it('stores managed Agent permission in runtimeConfig', async () => {
     const config = {
       agents: [{
         id: 'agent-managed-runtime-config',
@@ -2655,9 +2657,8 @@ describe('admin-api agent set configuration intent', () => {
       value: { permissionMode: 'no-restrictions' },
     });
 
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('product fields');
-    expect(readConfig()).toEqual(config);
+    expect(result.success).toBe(true);
+    expect((readConfig().agents as Record<string, unknown>[])[0].runtimeConfig).toMatchObject({ source: 'managed-provider', permissionMode: 'no-restrictions' });
   });
 
   it.each([
@@ -2973,8 +2974,14 @@ describe('admin-api agent set configuration intent', () => {
     const result = await handleAgentSet({ id: 'agent-managed-set', key, value });
 
     expect(result.success).toBe(true);
-    expect((readConfig().agents as Record<string, unknown>[])[0]).toMatchObject({ [key]: value });
-    expect(readJson(join(scratch, '.myagents', 'projects.json'))[0]).toMatchObject({ [key]: value });
+    const saved = (readConfig().agents as Record<string, unknown>[])[0];
+    if (settingProvider) {
+      expect(saved).toMatchObject({ providerId: 'anthropic-sub', model: 'claude-sonnet-4-6', runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' }, runtimeConfig: { source: 'managed-provider' } });
+      expect(saved.runtimeConfig).not.toHaveProperty('model');
+    } else {
+      expect(saved.runtimeConfig).toMatchObject({ model: 'gpt-5.6-sol' });
+    }
+    expect(readJson(join(scratch, '.myagents', 'projects.json'))[0].model).toBe(settingProvider ? 'claude-sonnet-4-6' : 'gpt-5.4-codex');
   });
 
   it('rejects an unverified subscription provider before mutating either store', async () => {
@@ -3031,7 +3038,11 @@ describe('admin-api agent set configuration intent', () => {
     });
   });
 
-  it('shows managed Codex as its effective runtime instead of the stored builtin carrier', async () => {
+  it.each([
+    { stored: { runtime: 'builtin' }, model: 'gpt-5.6-sol', permission: 'no-restrictions', source: 'managed-provider', providerId: 'codex-sub' },
+    { stored: { runtime: 'codex', runtimeConfig: { source: 'managed-provider' }, runtimePreference: { family: 'managed-provider', id: 'managed-codex' } }, model: null, permission: 'auto-edit', source: 'managed-provider', providerId: 'codex-sub' },
+    { stored: { runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' } }, model: null, permission: 'full-auto', source: 'system-cli', providerId: null },
+  ])('shows the effective Codex defaults for $stored', async ({ stored, model, permission, source, providerId }) => {
     writeJson(join(scratch, '.myagents', 'config.json'), {
       agents: [{
         id: 'agent-managed-show',
@@ -3039,7 +3050,7 @@ describe('admin-api agent set configuration intent', () => {
         workspacePath: '/tmp/myagents-agent-managed-show',
         providerId: 'codex-sub',
         model: 'gpt-5.6-sol',
-        runtime: 'builtin',
+        ...stored,
         permissionMode: 'fullAgency',
       }],
     });
@@ -3057,10 +3068,10 @@ describe('admin-api agent set configuration intent', () => {
     expect(result.data).toMatchObject({
       effectiveDefaults: {
         runtime: 'codex',
-        runtimeSource: 'managed-provider',
-        providerId: 'codex-sub',
-        model: 'gpt-5.6-sol',
-        permissionMode: 'no-restrictions',
+        runtimeSource: source,
+        providerId,
+        model,
+        permissionMode: permission,
       },
     });
   });
@@ -3223,6 +3234,14 @@ describe('admin-api model add', () => {
       : [];
     expect(remaining.some(provider => provider.id === 'snapshot-provider')).toBe(false);
     expect(managementApiMocks.managementApi).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the ordinary default Provider when a managed Runtime is requested', async () => {
+    const { handleModelSetDefault } = await import('./admin-api');
+    writeJson(join(scratch, '.myagents', 'config.json'), { defaultProviderId: 'provider-a' });
+    const before = readConfig();
+    expect(await handleModelSetDefault({ id: 'codex-sub' })).toMatchObject({ success: false });
+    expect(readConfig()).toEqual(before);
   });
 
   it('does not report mutation success when app-wide invalidation fails', async () => {

@@ -36,7 +36,7 @@ it('uses the selected primary model to construct a DSH workspace route before ma
   const owned = { id: 'legacy-dsh', runtime: 'dsh', providerId: 'fake', configSnapshotAt: new Date().toISOString() } as Parameters<typeof resolveWorkspaceConfig>[1];
   expect(resolveWorkspaceConfig('/workspace', owned)).toMatchObject({ model: 'second', providerRoute: { providerId: 'fake', model: 'second' } });
   expect(resolveWorkspaceConfig('/workspace')).toMatchObject({
-    model: 'second', providerRoute: { providerId: 'fake', model: 'second' },
+    permissionMode: 'approval-required', model: 'second', providerRoute: { providerId: 'fake', model: 'second' },
   });
 });
 

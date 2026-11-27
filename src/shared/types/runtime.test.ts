@@ -99,7 +99,7 @@ describe('resolveEffectiveRuntime', () => {
       { family: 'integrated', id: 'dsh' },
       'integrated',
       'codex-sub',
-    )).toBe('builtin');
+    )).toBe('codex');
     expect(resolveEffectiveRuntime(
       'builtin',
       { family: 'external', id: 'codex' },
@@ -110,13 +110,14 @@ describe('resolveEffectiveRuntime', () => {
 
   test('selects the Agent base independently of the provider that owns a new Session', () => {
     const dsh = { runtime: 'dsh', runtimePreference: { family: 'integrated', id: 'dsh' } };
-    for (const providerId of ['codex-sub', 'anthropic-sub', 'anthropic-api']) {
+    for (const providerId of ['anthropic-sub', 'anthropic-api']) {
       expect(resolveAgentRuntimeSelection({ ...dsh, providerId })).toBe('dsh');
       expect(resolveEffectiveRuntime(dsh.runtime, dsh.runtimePreference, undefined, providerId)).toBe('builtin');
     }
     expect(resolveEffectiveRuntime(dsh.runtime, dsh.runtimePreference, undefined, 'xai-sub')).toBe('dsh');
-    expect(resolveAgentRuntimeSelection({ providerId: 'codex-sub' }, 'dsh')).toBe('dsh');
-    expect(resolveAgentRuntimeSelection({ runtime: 'codex', providerId: 'codex-sub', runtimeConfig: { source: 'managed-provider' } })).toBe('builtin');
+    expect(resolveAgentRuntimeSelection({ ...dsh, providerId: 'codex-sub' })).toBe('codex');
+    expect(resolveAgentRuntimeSelection({ providerId: 'codex-sub' }, 'dsh')).toBe('codex');
+    expect(resolveAgentRuntimeSelection({ runtime: 'codex', providerId: 'codex-sub', runtimeConfig: { source: 'managed-provider' } })).toBe('codex');
     expect(resolveAgentRuntimeSelection({ runtime: 'codex', providerId: 'codex-sub' })).toBe('codex');
   });
 

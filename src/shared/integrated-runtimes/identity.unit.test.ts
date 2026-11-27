@@ -47,7 +47,7 @@ describe("Integrated Runtime identity", () => {
         runtimeSource: "managed-provider",
         providerId: "codex-sub",
       }),
-    ).toEqual({ family: "integrated", id: "claude-agent-sdk" });
+    ).toEqual({ family: "managed-provider", id: "managed-codex" });
     expect(
       preferenceFromLegacyAgentFacts({
         runtime: "claude-code",

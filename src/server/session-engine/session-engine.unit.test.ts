@@ -195,6 +195,7 @@ const mocks = vi.hoisted(() => {
     getExternalPendingInteractiveRequests: vi.fn<() => Array<{ type: string; data: Record<string, unknown> }>>(() => []),
     getExternalSessionId: vi.fn(() => 'external-session'),
     getExternalNativeSessionId: vi.fn(() => 'runtime-thread-id'),
+    getExternalRuntimeDesiredModel: vi.fn(() => ''),
     getExternalSessionModel: vi.fn(() => 'gpt-5'),
     getExternalSessionPermissionMode: vi.fn(() => 'no-restrictions'),
     getExternalSessionReasoningEffort: vi.fn(() => 'medium'),
@@ -440,6 +441,7 @@ vi.mock('../runtimes/external-session', () => ({
   getExternalQueueStatus: mocks.getExternalQueueStatus,
   getExternalSessionId: mocks.getExternalSessionId,
   getExternalNativeSessionId: mocks.getExternalNativeSessionId,
+  getExternalRuntimeDesiredModel: mocks.getExternalRuntimeDesiredModel,
   getExternalSessionModel: mocks.getExternalSessionModel,
   getExternalSessionPermissionMode: mocks.getExternalSessionPermissionMode,
   getExternalSessionReasoningEffort: mocks.getExternalSessionReasoningEffort,
@@ -3289,33 +3291,21 @@ describe('session-engine selector and adapters', () => {
     expect(mocks.stopExternalSession).not.toHaveBeenCalled();
   });
 
-  it('freezes the current external IM session through the engine facade', async () => {
+  it.each(['chosen-model', ''])('freezes the managed IM desired model %j independently of the native report', async desired => {
     mocks.state.useExternal = true;
     mocks.getActiveRuntimeSource.mockReturnValueOnce('managed-provider');
-
-    const result = await getSessionEngine().freezeCurrentSessionForImDetach({
-      metadataBirthPending: true,
-    });
-
-    expect(result).toEqual(expect.objectContaining({ success: true, sessionId: 'external-session' }));
-    expect(mocks.updateSessionMetadata).toHaveBeenCalledWith(
-      'external-session',
-      expect.objectContaining({
-        runtime: 'codex',
-        runtimeSource: 'managed-provider',
-        model: 'gpt-5',
-        permissionMode: 'no-restrictions',
-        reasoningEffort: 'medium',
-        providerExecutionIdentity: {
-          kind: 'runtime-backed-provider',
-          providerId: 'codex-sub',
-          runtime: 'codex',
-          runtimeSource: 'managed-provider',
-          model: 'gpt-5',
-        },
-        configSnapshotAt: expect.any(String),
-      }),
-    );
+    mocks.getExternalRuntimeDesiredModel.mockReturnValueOnce(desired);
+    const result = await getSessionEngine().freezeCurrentSessionForImDetach({ metadataBirthPending: true });
+    expect(result).toMatchObject({ success: true, sessionId: 'external-session' });
+    expect(mocks.updateSessionMetadata).toHaveBeenCalledWith('external-session', expect.objectContaining({
+      runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub',
+      model: desired || undefined, permissionMode: 'no-restrictions', reasoningEffort: 'medium',
+      providerExecutionIdentity: desired ? {
+        kind: 'runtime-backed-provider', runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub', model: desired,
+      } : undefined,
+      runtimeBinding: expect.objectContaining({ family: 'managed-provider', id: 'managed-codex' }),
+      configSnapshotAt: expect.any(String),
+    }));
   });
 
   it('allows freezing explicit unindexed IM sessions with missing metadata', async () => {

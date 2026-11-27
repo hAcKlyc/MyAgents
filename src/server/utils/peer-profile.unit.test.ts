@@ -6,7 +6,7 @@ vi.mock('./admin-config', () => ({
     { id: 'anthropic', models: [{ model: 'opus' }, { model: 'sonnet' }] },
     { id: 'off', enabled: false, models: [{ model: 'x' }] },
     { id: 'custom-endpoint', models: [] },
-    { id: 'codex-sub', models: [] },
+    { id: 'codex-sub', enabled: false, models: [] },
   ],
   getAllMcpServers: () => [{ id: 'browser' }],
 }));

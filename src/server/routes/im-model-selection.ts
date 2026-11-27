@@ -3,6 +3,7 @@ import type { Provider } from '../../shared/config-types';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import { resolveAgentConfigMutation, mutationForAgentModelSelection, type AgentModelSelection } from '../../shared/agentConfigMutation';
 import { canReuseSessionAcrossProviderExecutionBoundary, createRuntimeBackedProviderIdentity, toProviderExecutionIntent } from '../../shared/providerExecution';
+import { isPerModelProtocolProvider, resolveModelProtocol, resolveProviderForModel } from '../../shared/provider-model-routing';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { projectProvidersForRuntime, isProviderModelCompatibleWithRuntime, resolveProviderSwitchIntegratedRuntime, platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
 import { workspacePathsEqual } from '../../shared/workspacePath';
@@ -55,7 +56,8 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
     const models = await queryRuntimeModels(runtime, { runtimeSource: current.runtimeSource ?? 'system-cli' });
     for (const model of models as import('../../shared/types/runtime').RuntimeModelInfo[]) options.push({ selection: { kind: 'external-cli', runtime, runtimeSource: current.runtimeSource ?? 'system-cli', model: model.value }, group: runtime === 'antigravity' ? 'Antigravity CLI' : runtime === 'codex' ? 'Codex CLI' : 'Claude Code', name: model.displayName, isCurrent: current.model === model.value || (runtime === 'antigravity' && !!model.isCurrent), requiresNewSession: false, capabilities: model });
   } else {
-    const managedModels = isManagedCodexProviderReady(config)
+    const managed = runtime === 'codex' && current.runtimeSource === 'managed-provider';
+    const managedModels = managed && isManagedCodexProviderReady(config)
       ? await queryRuntimeModels('codex', { runtimeSource: 'managed-provider' }) : undefined;
     const providers = projectProvidersForRuntime(getAllEffectiveProviders(config, managedModels as import('../../shared/types/runtime').RuntimeModelInfo[] | undefined)
       .filter(provider => !platformHiddenProviderIds(process.platform).includes(provider.id)) as unknown as Provider[], runtime);
@@ -64,17 +66,21 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
     // A runtime-backed identity (Managed Codex) carries the provider id instead of `providerId`.
     const currentProviderId = current.providerExecutionIdentity?.providerId ?? current.providerId;
     for (const provider of providers) {
+      if (managed && provider.id !== CODEX_SUBSCRIPTION_PROVIDER_ID) continue;
       if (getProviderSelectionError(provider as unknown as ReturnType<typeof getAllEffectiveProviders>[number], config)) continue;
+      const baseEnv = provider.id === CODEX_SUBSCRIPTION_PROVIDER_ID ? undefined : resolveProviderEnv(provider.id, config);
       for (const model of provider.models) {
         if (!isProviderModelCompatibleWithRuntime(runtime, provider, model.model)) continue;
         const nextIntent = toProviderExecutionIntent(provider, model.model);
-        const nextEnv = provider.id === current.providerId ? currentEnv : provider.id === CODEX_SUBSCRIPTION_PROVIDER_ID ? undefined : resolveProviderEnv(provider.id, config);
-        const requiresNewSession = !!metadata && !canReuseSessionAcrossProviderExecutionBoundary({ currentIntent: currentProvider, nextIntent, currentProviderEnv: currentEnv ? { ...currentEnv, model: current.model } : undefined, nextProviderEnv: nextEnv ? { ...nextEnv, model: model.model } : undefined, legacyCurrentProviderUnknown: !currentProvider && !currentEnv });
+        if (isPerModelProtocolProvider(provider) && !resolveModelProtocol(provider, model)) continue;
+        const routeProvider = resolveProviderForModel(provider, model.model);
+        const nextEnv = baseEnv && { ...baseEnv, apiProtocol: routeProvider.apiProtocol, upstreamFormat: routeProvider.upstreamFormat, baseUrl: routeProvider.config?.baseUrl ?? baseEnv.baseUrl };
+        const requiresNewSession = !!metadata && !managed && !canReuseSessionAcrossProviderExecutionBoundary({ currentIntent: currentProvider, nextIntent, currentProviderEnv: currentEnv ? { ...currentEnv, model: current.model } : undefined, nextProviderEnv: nextEnv ? { ...nextEnv, model: model.model } : undefined, legacyCurrentProviderUnknown: !currentProvider && !currentEnv });
         options.push({ selection: { kind: 'product-provider', providerId: provider.id, model: model.model }, group: provider.name, name: model.modelName, isCurrent: currentProviderId === provider.id && current.model === model.model, requiresNewSession, capabilities: model });
       }
     }
   }
-  return { config, workspacePath, agent, metadata, current, options, currentEnv: metadata || base ? currentEnv : undefined };
+  return { config, workspacePath, agent, metadata, current, options, currentEnv };
 }
 
 /** Observe desired execution fields, excluding transcript/activity and credentials. */

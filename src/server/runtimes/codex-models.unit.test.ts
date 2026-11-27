@@ -44,6 +44,22 @@ describe('Codex model capabilities', () => {
     expect(resolveManagedCodexEffort([], 'sol', 'future-tier')).toBe('future-tier');
     expect(() => resolveManagedCodexEffort([], 'sol', '')).toThrow('default reasoning effort');
   });
+  it('runs an empty-catalog thread with native defaults until an override has been sent', async () => {
+    const call = vi.fn().mockResolvedValue({ turn: { id: 'turn' } });
+    const state = { exited: false, runtimeSource: 'managed-provider', model: '', models: [], reasoningEffort: '', rpc: { call }, workspacePath: '/tmp', threadId: 'thread', activeRootTurnAdmission: null };
+    const process = state as unknown as RuntimeProcess;
+    const runtime = new CodexRuntime();
+    const send = () => runtime.sendMessage(process, 'hello', undefined, { clientUserMessageId: 'msg' });
+    await send();
+    expect(call.mock.calls[0][1]).not.toHaveProperty('effort');
+    state.activeRootTurnAdmission = null;
+    await runtime.setReasoningEffort(process, 'high');
+    await send();
+    state.activeRootTurnAdmission = null;
+    await runtime.setReasoningEffort(process, undefined);
+    await expect(send()).rejects.toThrow('default reasoning effort');
+  });
+
   it('does not return cached capabilities when the queried process exits', async () => {
     const state = { exited: false, rpc: { call: vi.fn(async () => { state.exited = true; return { data: [{ id: 'old' }] }; }) }, models };
     await expect(new CodexRuntime().queryModels({ runtimeSource: 'managed-provider', process: state as unknown as RuntimeProcess })).rejects.toThrow('exited');

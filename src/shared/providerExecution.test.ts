@@ -85,13 +85,9 @@ describe('provider execution identity', () => {
     }, {
       permissionMode: 'no-restrictions',
     })).toEqual({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'gpt-5.4-codex',
-      runtime: 'builtin',
-      permissionMode: 'fullAgency',
-      runtimeConfig: {
-        envPolicy: { proxy: 'terminal' },
-      },
+      runtime: 'codex',
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-5.4-codex', permissionMode: 'no-restrictions', envPolicy: { proxy: 'terminal' } },
     });
   });
 

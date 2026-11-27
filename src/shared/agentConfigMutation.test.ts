@@ -7,22 +7,17 @@ import type { AgentConfig } from './types/agent';
 const agent: AgentConfig = { id: 'a', name: 'test', enabled: false, permissionMode: 'auto', runtime: 'codex', channels: [], runtimeConfig: { model: 'model-b', permissionMode: 'full-auto', envPolicy: { proxy: 'terminal' } } };
 
 describe('Agent execution edits at the config writer', () => {
-  it.each([['runtime', 'model'], ['model', 'runtime']] as const)(
-    'preserves the DSH preference and managed model when choosing %s then %s', (first, second) => {
-      const model = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'gpt-example' });
-      const changes = { runtime: { runtime: 'dsh' as const }, model: { runtimeBackedProviderSelection: model } };
-      let current: AgentConfig = { ...agent, runtime: 'builtin', runtimeConfig: undefined };
-      for (const action of [first, second]) {
-        current = { ...current, ...resolveAgentConfigMutation(current, changes[action]) };
-      }
-      expect(resolveAgentRuntimeSelection(current)).toBe('dsh');
-      expect(agentUsesManagedCodexProvider(current)).toBe(true);
-      expect(current.model).toBe(model.model);
-      current = { ...current, ...resolveAgentConfigMutation(current, { providerId: 'deepseek', model: 'deepseek-example' }) };
-      expect(resolveAgentRuntimeSelection(current)).toBe('dsh');
-      expect(agentUsesManagedCodexProvider(current)).toBe(false);
-    },
-  );
+  it('chooses a managed model without overwriting the dormant ordinary route', () => {
+    const current: AgentConfig = { ...agent, runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-example' };
+    const identity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'gpt-example' });
+    const next = { ...current, ...resolveAgentConfigMutation(current, { runtimeBackedProviderSelection: identity }) };
+    expect(next).toMatchObject({ providerId: 'deepseek', model: 'deepseek-example', runtimeConfig: { source: 'managed-provider', model: 'gpt-example' } });
+    expect(resolveAgentRuntimeSelection(next)).toBe('codex');
+    expect(agentUsesManagedCodexProvider(next)).toBe(true);
+    const restored = { ...next, ...resolveAgentConfigMutation(next, { runtime: 'dsh' }) };
+    expect(restored).toMatchObject({ runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-example', runtimeConfig: { envPolicy: { proxy: 'terminal' } } });
+    expect(restored.runtimeConfig?.model).toBeUndefined();
+  });
   it('preserves Claude plan permissions when changing the base under a fixed Claude model', () => {
     const current: AgentConfig = { ...agent, runtime: 'builtin', providerId: 'anthropic-sub', permissionMode: 'plan' };
     const next = { ...current, ...resolveAgentConfigMutation(current, { runtime: 'dsh' }) };
@@ -31,25 +26,24 @@ describe('Agent execution edits at the config writer', () => {
   });
   it('keeps following the global default across a managed model round trip', () => {
     let current: AgentConfig = { ...agent, runtime: undefined, runtimeConfig: undefined, providerId: 'deepseek' };
-    for (const intent of [
-      { runtimeBackedProviderSelection: createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'gpt-example' }) },
-      { providerId: 'deepseek', model: 'deepseek-example' },
-    ]) {
-      current = { ...current, ...resolveAgentConfigMutation(current, intent) };
-      expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('dsh');
-      expect(resolveAgentRuntimeSelection(current, 'claude-agent-sdk')).toBe('builtin');
-    }
+    const identity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'gpt-example' });
+    current = { ...current, ...resolveAgentConfigMutation(current, { runtimeBackedProviderSelection: identity }) };
+    expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('codex');
+    current = { ...current, ...resolveAgentConfigMutation(current, { providerId: 'deepseek', model: 'deepseek-example' }) };
+    expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('dsh');
+    expect(resolveAgentRuntimeSelection(current, 'claude-agent-sdk')).toBe('builtin');
   });
-  it('reads an already saved DSH + Codex subscription workspace and keeps its managed settings on a base switch', () => {
+  it('reads an already saved DSH + Codex subscription workspace and clears legacy carrier fields on an explicit SDK switch', () => {
     const current: AgentConfig = {
       ...agent, providerId: 'codex-sub', runtime: 'dsh', runtimePreference: { family: 'integrated', id: 'dsh' },
       permissionMode: 'plan', runtimeConfig: { reasoningEffort: 'high', envPolicy: { proxy: 'terminal' } },
     };
-    expect(resolveAgentRuntimeSelection(current)).toBe('dsh');
+    expect(resolveAgentRuntimeSelection(current)).toBe('codex');
     expect(agentUsesManagedCodexProvider(current)).toBe(true);
     const next = { ...current, ...resolveAgentConfigMutation(current, { runtime: 'builtin' }) };
     expect(resolveAgentRuntimeSelection(next)).toBe('builtin');
-    expect(next.runtimeConfig).toEqual(current.runtimeConfig);
+    expect(next.runtimeConfig).toEqual({ envPolicy: { proxy: 'terminal' } });
+    expect(next.providerId).toBeUndefined();
     expect(next.permissionMode).toBe('plan');
   });
   it('changes only the requested field against latest state', () => {
@@ -90,8 +84,8 @@ describe('Agent execution edits at the config writer', () => {
       runtimeBackedProviderSelection: { kind: 'runtime-backed-provider', providerId: 'codex-sub', model: 'model-c', runtime: 'codex', runtimeSource: 'managed-provider' },
       permissionMode: 'fullAgency',
     });
-    expect(patch).toMatchObject({ providerId: 'codex-sub', runtime: 'builtin', permissionMode: 'fullAgency', model: 'model-c', runtimeConfig: { envPolicy: { proxy: 'terminal' } } });
-    expect(patch.runtimeConfig).not.toHaveProperty('model');
+    expect(patch).toMatchObject({ runtime: 'codex', runtimeConfig: { source: 'managed-provider', permissionMode: 'no-restrictions', model: 'model-c', envPolicy: { proxy: 'terminal' } } });
+    expect(patch).not.toHaveProperty('providerId');
   });
 });
 
