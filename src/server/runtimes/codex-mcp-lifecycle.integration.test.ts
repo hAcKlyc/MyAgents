@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -70,6 +70,34 @@ describe('Codex process MCP lifecycle', () => {
   function latest() {
     return events.filter(event => event.kind === 'mcp_effective_update').at(-1);
   }
+
+  it('starts independent bootstrap RPCs together and admits the thread after required configuration', async () => {
+    await mkdir(join(fixture.home, '.claude', 'skills'), { recursive: true });
+    const roots = Promise.withResolvers<void>();
+    const config = Promise.withResolvers<void>();
+    const call = rpcCall.getMockImplementation()!;
+    rpcCall.mockImplementation(async (method, ...rest) => {
+      if (method === 'skills/extraRoots/set') await roots.promise;
+      if (method === 'config/read') await config.promise;
+      if (method === 'model/list') throw new Error('fixture catalog unavailable');
+      return call(method, ...rest);
+    });
+    const starting = runtime.startSession({
+      sessionId: 'bootstrap', workspacePath: fixture.home, scenario: { type: 'desktop' }, runtimeSource: 'managed-provider',
+    }, () => {});
+    const methods = () => rpcCall.mock.calls.map(([method]) => method);
+    try {
+      await vi.waitFor(() => expect(methods()).toEqual(expect.arrayContaining(['skills/extraRoots/set', 'config/read', 'model/list'])));
+      expect(methods()).not.toContain('skills/list');
+      roots.resolve();
+      await vi.waitFor(() => expect(methods()).toContain('skills/list'));
+      expect(methods()).not.toContain('thread/start');
+      config.resolve();
+      const handle = await starting;
+      expect(methods()).toContain('thread/start');
+      await runtime.stopSession(handle);
+    } finally { roots.resolve(); config.resolve(); }
+  });
 
   it('invalidates callable catalogs on deliberate stop and rejects late ready events', async () => {
     const process = await start();

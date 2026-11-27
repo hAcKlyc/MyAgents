@@ -26,11 +26,11 @@ vi.mock('./installation', () => ({ resolveDshRuntimeInstallation: async (options
 vi.mock('./process-host', async original => ({
   ...await original<typeof import('./process-host')>(),
   DshRuntimeProcessHost: class {
-    constructor(options: { notificationHandlers: Record<string, (params: DshRpcObject) => unknown> }) {
-      fixture.notify = options.notificationHandlers['runtime/event'];
+    bindSessionPorts(_host: unknown, notifications: Record<string, (params: DshRpcObject) => unknown>) {
+      fixture.notify = notifications['runtime/event'];
     }
     identity = { runtimeGeneration: 'generation-1' };
-    state = 'running';
+    state = 'protocol-ready';
     pid = 1;
     start = async () => this.identity;
     request = (method: string, params: DshRpcObject) => fixture.request(method, params);
@@ -61,7 +61,7 @@ describe('DSH native collaboration boundaries', () => {
           return { state: 'applied', desiredRevision: snapshot.revision, effectiveRevision: snapshot.revision };
         }
         case 'extension/catalog': return { digest: 'a'.repeat(64), revision: fixture.extensionRevision, skills: [], tools: [] };
-        case 'session/create': return { runtimeSessionId: 'runtime-1', state: 'ready', toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
+        case 'session/create': return { runtimeSessionId: 'runtime-1', state: 'ready', durableHead: { sequence: 0 }, toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
         case 'config/apply': return { state: 'applied', effectiveRevision: params.revision };
         case 'permission/rules/list': return { permissionMode: 'full-autonomous', revision: 'policy-1', autoAllowTools: [], rules: [] };
         case 'turn/start': return { state: 'accepted' };
@@ -73,8 +73,11 @@ describe('DSH native collaboration boundaries', () => {
     });
     const runtime = new DshRuntime();
     const events: UnifiedEvent[] = [];
-    const process = await runtime.startSession({ sessionId: 'session-steer-reject', workspacePath,
-      permissionMode: 'full-autonomous', scenario: { type: 'desktop' } }, event => events.push(event));
+    const options = { sessionId: 'session-steer-reject', workspacePath, permissionMode: 'full-autonomous', scenario: { type: 'desktop' as const } };
+    const warm = await runtime.prewarmUnbound(options);
+    expect(fixture.request).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    const process = await warm.bind(options, event => events.push(event));
     try {
       const liveSource = { revision: 'live-extensions', workspacePath,
         skills: [], commands: [], agents: [], mcpServers: [], dynamicTools: [] };

@@ -62,6 +62,7 @@ import type {
   RuntimeConfigApplyMode,
   RuntimeConfigCapabilities,
   RuntimeInitialTurn,
+  SessionStartOptions,
   RuntimeProcess,
   UnifiedEvent,
   ImagePayload,
@@ -349,6 +350,10 @@ import {
 import {
   awaitExternalLifecycleStarting,
   beginExternalLifecycleStart,
+  getExternalUnbound,
+  setExternalUnbound,
+  takeExternalUnbound,
+  retireExternalUnbound,
   bindExternalSessionContext as bindExternalLifecycleSessionContext,
   buildExternalSystemInitPayload,
   clearExternalActiveRuntimeProcess,
@@ -3264,6 +3269,9 @@ export async function restoreExternalSessionState(
   }
   // If switching to a different session, reset all accumulated state to prevent contamination
   if (sessionId !== getExternalLifecycleSessionId()) {
+    const unbound = getExternalUnbound();
+    if (unbound?.target === sessionId) await awaitExternalLifecycleStarting();
+    else if (unbound) await retireExternalUnbound();
     resetModuleState();
   }
   bindExternalSessionContext({
@@ -3512,6 +3520,13 @@ async function applyExternalRuntimeConfigAtBoundary(
   source: ExternalConfigSource,
 ): Promise<ExternalConfigApplyResult> {
   applyDesiredExternalRuntimeConfigPatch(patch);
+  const warm = getExternalUnbound();
+  if (warm?.runtime === 'antigravity' && patch.permissionMode !== undefined) {
+    const next = { ...warm.options, permissionMode: patch.permissionMode };
+    if (!(await warm.ready).accepts(next) && getExternalUnbound() === warm && !isExternalLifecycleStarting()) {
+      await openUnboundTransport(warm.target, warm.runtime, next);
+    }
+  }
   if (patch.permissionMode !== undefined && getExternalActiveProcess()?.requiresPermissionModeRestart?.(patch.permissionMode)) {
     try {
       await applyPendingExternalProcessConfigInvalidation(undefined, true);
@@ -4766,8 +4781,9 @@ export async function startExternalSession(options: {
   skillAdmission?: ExternalSkillAdmission;
   requiredSystemSkill?: SystemSkillAdmissionRequirement;
 }): Promise<void> {
-  // Concurrency guard — wait for any in-flight start to finish
-  await awaitExternalLifecycleStarting();
+  // Several callers can wake on the same handshake. Only the first claims
+  // the next start; the others must wait for that generation as well.
+  while (isExternalLifecycleStarting()) await awaitExternalLifecycleStarting();
   if (isExternalLifecycleRunning()) {
     console.warn(
       '[external-session] Session already running, ignoring start request',
@@ -4905,7 +4921,8 @@ async function _doStartExternalSession(options: {
   // with "pending-". Fix: mint a real UUID here on the first start (not resume).
   const originalSessionId = options.sessionId;
   if (isPendingSessionId(options.sessionId) && !options.resumeSessionId) {
-    const realId = crypto.randomUUID();
+    const warm = getExternalUnbound();
+    const realId = warm?.target === originalSessionId ? warm.options.sessionId : crypto.randomUUID();
     console.log(
       `[external-session] Upgrading pending session ID: ${options.sessionId} → ${realId}`,
     );
@@ -5286,7 +5303,7 @@ async function _doStartExternalSession(options: {
   };
   let currentEventReceiver: ((event: UnifiedEvent) => void) | undefined;
   const nativeGeneration = getExternalRuntimeGeneration();
-  const startOnce = (resumeId: string | undefined): Promise<RuntimeProcess> => {
+  const startOnce = async (resumeId: string | undefined): Promise<RuntimeProcess> => {
     let writer = getActiveSessionTranscript(options.sessionId)?.writer;
     const receive = (event: UnifiedEvent): void => {
       writer ??= getActiveSessionTranscript(options.sessionId)?.writer;
@@ -5309,40 +5326,47 @@ async function _doStartExternalSession(options: {
       receiveRuntimeEvent(event);
     };
     currentEventReceiver = receive;
-    return runtime.startSession(
-      {
-        sessionId: options.sessionId,
-        workspacePath: options.workspacePath,
-        // Guarded turns split process startup from prompt transport. This lets
-        // Stop invalidate the promotion while initialize/resume is still
-        // awaiting and before any runtime can consume the prompt.
-        initialTurn: runtimeInitialTurn,
-        ...(runtimeType === 'claude-code' ? { onNativeSessionId: (id: string) => {
-          if (currentEventReceiver === receive && getExternalRuntimeGeneration() === nativeGeneration) setRuntimeSessionId(id);
-        } } : {}),
-        systemPromptAppend,
-        ...(dshSystemContext === undefined
-          ? {}
-          : { systemContext: dshSystemContext }),
-        model: startModel,
-        providerRoute: runtimeType === 'dsh'
-          ? options.messageOperation?.runtimeConfig.providerRoute
-          : undefined,
-        permissionMode: runtimePermissionMode,
-        reasoningEffort: startReasoningEffort,
-        requireReasoningEffort: existingMetadataAtStart?.materializationState === 'prepared' &&
-          existingMetadataAtStart.origin?.kind === 'session-inbox',
-        scenario: options.scenario,
-        resumeSessionId: resumeId,
-        disallowedTools,
-        envPolicy: resolvedEnvPolicy,
-        runtimeSource,
-        mcpServers: sessionMcpServers,
-        managedCodexExtensions: managedCodexExtensionSnapshot,
-        dshExtensions: dshExtensionSnapshot,
-      },
-      receive,
-    );
+    const startOptions: SessionStartOptions = {
+      sessionId: options.sessionId,
+      workspacePath: options.workspacePath,
+      // Guarded turns split process startup from prompt transport. This lets
+      // Stop invalidate the promotion while initialize/resume is still
+      // awaiting and before any runtime can consume the prompt.
+      initialTurn: runtimeInitialTurn,
+      ...(runtimeType === 'claude-code' ? { onNativeSessionId: (id: string) => {
+        if (currentEventReceiver === receive && getExternalRuntimeGeneration() === nativeGeneration) setRuntimeSessionId(id);
+      } } : {}),
+      systemPromptAppend,
+      ...(dshSystemContext === undefined
+        ? {}
+        : { systemContext: dshSystemContext }),
+      model: startModel,
+      providerRoute: runtimeType === 'dsh'
+        ? options.messageOperation?.runtimeConfig.providerRoute
+        : undefined,
+      permissionMode: runtimePermissionMode,
+      reasoningEffort: startReasoningEffort,
+      requireReasoningEffort: existingMetadataAtStart?.materializationState === 'prepared' &&
+        existingMetadataAtStart.origin?.kind === 'session-inbox',
+      scenario: options.scenario,
+      resumeSessionId: resumeId,
+      disallowedTools,
+      envPolicy: resolvedEnvPolicy,
+      runtimeSource,
+      mcpServers: sessionMcpServers,
+      managedCodexExtensions: managedCodexExtensionSnapshot,
+      dshExtensions: dshExtensionSnapshot,
+    };
+    const warm = takeExternalUnbound();
+    if (warm) {
+      const transport = await warm.ready;
+      if (warm.runtime === runtimeType && warm.options.sessionId === options.sessionId &&
+          warm.options.workspacePath === options.workspacePath && transport.accepts(startOptions)) {
+        return transport.bind(startOptions, receive);
+      }
+      await transport.stop();
+    }
+    return runtime.startSession(startOptions, receive);
   };
 
   let startedProcess: RuntimeProcess | null = null;
@@ -6987,7 +7011,7 @@ function ensureQueuedDshRootRecovery(): Promise<void> {
       scheduleExternalQueueDrainAfterTurnBoundary();
       return;
     }
-    const result = await prewarmExternalSession(current);
+    const result = await prewarmExternalSession({ ...current, bindExistingDsh: true });
     if (
       !result.prewarmed &&
       pendingQueuedDshRootRecoveryContext()?.sessionId === context.sessionId
@@ -8132,13 +8156,14 @@ export async function stopExternalSession(options?: {
   const canceledPromotion = preserveCurrentPromotion
     ? null
     : cancelExternalTurnPromotion({ preserveQueue });
+  const retiredWarm = getExternalUnbound() ? await retireExternalUnbound() : false;
   const active = getExternalActivePair();
   const reason = options?.reason ?? 'user';
   const isConfigRestart = reason === 'config-restart' || reason === 'conversation-mutation';
   if (!active) {
     if (!canceledPromotion) {
       clearPendingExternalProcessConfigRestarts();
-      return false;
+      return retiredWarm;
     }
     const settlement = await canceledPromotion.settled;
     if (settlement.status === 'termination-unconfirmed') return false;
@@ -8582,7 +8607,7 @@ export function tryAcquireExternalSessionMutationLease(): {
  */
 export function hasExternalRuntimeProcess(): boolean {
   const process = getExternalActiveProcess();
-  return Boolean(process && !process.exited);
+  return Boolean(getExternalUnbound() || (process && !process.exited));
 }
 
 export type ExternalConversationOperationResult = {
@@ -8748,6 +8773,7 @@ async function getDshConversationMutationPair(): Promise<
     sessionId,
     workspacePath,
     scenario: getExternalLifecycleScenario(),
+    bindExistingDsh: true,
   });
   if (!prewarm.prewarmed && !hasExternalRuntimeProcess()) return null;
   active = getExternalActivePair();
@@ -9511,31 +9537,6 @@ export async function retryLastExternalUserMessage(
   return rewindDshConversation(userMessageId, undefined, true);
 }
 
-/**
- * Pre-warm an external runtime process so the first user message skips the
- * cold-start cost (spawn + `initialize` + native Session open/resume +
- * prompt-file write). Integrated DSH is intentionally resume-only here: a fresh DSH
- * native Session is born with the first admitted Product turn, after Product
- * Session identity is stable.
- *
- * Called from the `/api/runtime/prewarm` HTTP endpoint when the frontend opens
- * a Chat tab backed by a persistent protocol runtime (Integrated DSH or Codex).
- * Claude Code's `-p` mode exits after every turn, so pre-warming it is wasted
- * work — the endpoint gates that out before reaching this path.
- *
- * Flow:
- *   1. Bail out if a session is already active (pre-warm is idempotent).
- *   2. Call startExternalSession with NO initialMessage — the runtime spawns
- *      the CLI, does its handshake, opens or resumes a session, and then sits
- *      idle. Fresh DSH Sessions skip this path.
- *   3. First real user message hits sendExternalMessage Case 3 (process alive)
- *      and writes directly to stdin via activeRuntime.sendMessage — no cold
- *      boot.
- *
- * The startExternalSession `startingPromise` guard serializes pre-warm against
- * any concurrent send, so a user who sends a message before pre-warm finishes
- * spawning is safely queued behind it.
- */
 export function resolvePrewarmModel(
   metaModel: string | undefined,
   callerModel: string | undefined,
@@ -9543,11 +9544,31 @@ export function resolvePrewarmModel(
   return metaModel ?? callerModel;
 }
 
+async function openUnboundTransport(target: string, runtimeType: RuntimeType, initial: SessionStartOptions): Promise<void> {
+  const finish = beginExternalLifecycleStart(target);
+  const retiring = retireExternalUnbound();
+  const ready = (async () => {
+    await retiring;
+    const runtime = await getExternalRuntime(runtimeType);
+    if (!runtime.prewarmUnbound) throw new Error(`Runtime ${runtimeType} cannot prewarm an unbound transport`);
+    initial.envPolicy = await resolveAgentEnvPolicy(initial.workspacePath);
+    return runtime.prewarmUnbound(initial);
+  })();
+  setExternalUnbound({ target, runtime: runtimeType, options: initial, ready });
+  try { await ready; }
+  catch (error) {
+    if (getExternalUnbound()?.ready === ready) takeExternalUnbound();
+    throw error;
+  } finally { finish(); }
+}
+
 export async function prewarmExternalSession(options: {
   sessionId: string;
   workspacePath: string;
   scenario: InteractionScenario;
   model?: string;
+  /** Native recovery / mutation needs the persisted DSH session before a user turn. */
+  bindExistingDsh?: boolean;
 }): Promise<{ prewarmed: boolean; reason?: string }> {
   const runtimeType = getCurrentRuntimeType();
   const start = nowMs();
@@ -9672,20 +9693,14 @@ export async function prewarmExternalSession(options: {
       ? getExternalRuntimeSessionId()
       : undefined;
 
-  if (runtimeType === 'dsh' && !resumeSessionId) {
-    emitPerfTrace({
-      trace: 'runtime',
-      phase: 'prewarm_skipped',
-      runtime: runtimeType,
-      sessionId: options.sessionId,
-      durationMs: elapsedMs(start),
-      status: 'skipped',
-      detail: { reason: 'awaiting_first_turn' },
-    });
-    return {
-      prewarmed: false,
-      reason: 'Fresh DSH Session starts with the first Product turn',
-    };
+  const canonicalDshTarget = runtimeType === 'dsh' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(options.sessionId);
+  const resumeDshWork = runtimeType === 'dsh' && (options.bindExistingDsh || meta?.pendingDshRootOperation ||
+    meta?.pendingDshMutation || Boolean(meta?.pendingDshInputs?.length));
+  if (resumeDshWork && !resumeSessionId) {
+    return { prewarmed: false, reason: 'No native DSH Session to resume' };
+  }
+  if (runtimeType === 'dsh' && !canonicalDshTarget && !resumeSessionId) {
+    return { prewarmed: false, reason: 'Fresh DSH Session starts with the first Product turn' };
   }
 
   // Permission always comes from the persisted Session/Agent authority. A Tab
@@ -9703,15 +9718,30 @@ export async function prewarmExternalSession(options: {
   );
 
   try {
-    await startExternalSession({
-      sessionId: options.sessionId,
-      workspacePath: options.workspacePath,
-      // initialMessage intentionally omitted — this is the pre-warm signal
-      model: effectiveModel,
-      permissionMode: effectivePermissionMode,
-      scenario: options.scenario,
-      resumeSessionId,
-    });
+    const idleDshTarget = canonicalDshTarget && !resumeDshWork;
+    if (idleDshTarget || (runtimeType === 'antigravity' && !resumeSessionId)) {
+      const current = getExternalUnbound();
+      if (current?.target === options.sessionId && current.runtime === runtimeType) {
+        return { prewarmed: false, reason: 'Session already warm' };
+      }
+      const initial: SessionStartOptions = {
+        ...options,
+        sessionId: isPendingSessionId(options.sessionId) ? crypto.randomUUID() : options.sessionId,
+        runtimeSource: getCurrentRuntimeSource(),
+        permissionMode: effectivePermissionMode,
+      };
+      await openUnboundTransport(options.sessionId, runtimeType, initial);
+    } else {
+      await startExternalSession({
+        sessionId: options.sessionId,
+        workspacePath: options.workspacePath,
+        // initialMessage intentionally omitted — this is the pre-warm signal
+        model: effectiveModel,
+        permissionMode: effectivePermissionMode,
+        scenario: options.scenario,
+        resumeSessionId,
+      });
+    }
   } catch (error) {
     emitPerfTrace({
       trace: 'runtime',

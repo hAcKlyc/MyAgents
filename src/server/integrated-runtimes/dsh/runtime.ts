@@ -50,6 +50,7 @@ import type {
   RuntimeConfigCapabilities,
   RuntimeProcess,
   SessionStartOptions,
+  UnboundRuntime,
   UnifiedEvent,
   UnifiedEventCallback,
 } from '../../runtimes/types';
@@ -898,26 +899,18 @@ export class DshRuntime implements AgentRuntime {
     return DSH_PERMISSION_MODES;
   }
 
-  async startSession(
-    options: SessionStartOptions,
-    onEvent: UnifiedEventCallback,
-  ): Promise<RuntimeProcess> {
+  async startSession(options: SessionStartOptions, onEvent: UnifiedEventCallback): Promise<RuntimeProcess> {
+    const ready = await this.prewarmUnbound(options);
+    return ready.bind(options, onEvent);
+  }
+
+  async prewarmUnbound(options: SessionStartOptions): Promise<UnboundRuntime> {
     if (options.runtimeSource && options.runtimeSource !== 'integrated') {
       throw new Error('DSH Runtime source must be integrated');
     }
-    const { installation, workspacePath, roots, workspaceIdentity, childEnvironment, environmentWithoutDigest } =
-      await prepareDshProcess(options.sessionId, options.workspacePath, true);
-    const attachments = new DshAttachmentRegistry(roots.attachmentRoot);
-    await attachments.initialize();
-    let processValue: DshProcess | undefined;
-    let drainRequested = false;
-    const onManagedDrain = () => {
-      if (drainRequested) return;
-      drainRequested = true;
-      if (processValue) void this.stopSession(processValue).catch(() => undefined);
-    };
-    const configuration = await compileConfiguration(options, undefined, undefined, onManagedDrain);
-    try {
+    const setup = await prepareDshProcess(options.sessionId, options.workspacePath, true);
+    const { installation, workspacePath, roots, workspaceIdentity, childEnvironment, environmentWithoutDigest } = setup;
+    let receive: UnifiedEventCallback | undefined;
     const initialize = createDshInitializeParams({
       productSessionId: options.sessionId,
       productVersion: packageJson.version,
@@ -927,6 +920,83 @@ export class DshRuntime implements AgentRuntime {
       interaction: scenarioCapability(options),
       webSearchAdapters: [DSH_CANONICAL_WEB_ADAPTER_ID],
     });
+    let admissionPhase = 'handshake';
+    const phase = (next: string): void => {
+      admissionPhase = next;
+      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.log(`[dsh] phase=${admissionPhase}`);
+      });
+    };
+    const host = new DshRuntimeProcessHost({
+      installation,
+      initialize,
+      childEnvironment,
+      // Process diagnostics belong to this captured Session even when admission
+      // fails or the shared product event receiver has retired its generation.
+      // console uses the existing UnifiedLogger persistence and UI log sink.
+      onStderrLine: line => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.warn(`[dsh] phase=${admissionPhase} ${line}`);
+      }),
+      redactStderrLine: redactDshDiagnosticLine,
+      onExit: exit => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.warn(`[dsh] phase=${admissionPhase} Process exited ${JSON.stringify({ ...exit, pid: host.pid, runtimeGeneration: host.identity?.runtimeGeneration })}`);
+      }),
+      onFailure: error => {
+        withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+          console.error(`[dsh] phase=${admissionPhase} ${redactDshDiagnosticLine(error.message)}`);
+        });
+        // Transport failure or native recovery-required fencing ends this
+        // generation. The shared lifecycle owner releases running state so
+        // later input can resume through native receipt reconciliation.
+        receive?.({ kind: 'session_complete', subtype: 'error', result: redactDshDiagnosticLine(error.message) });
+      },
+    });
+
+    const failAdmission = async (error: unknown): Promise<never> => {
+      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.error(`[dsh] phase=${admissionPhase} admission failed: ${redactDshDiagnosticLine(error instanceof Error ? error.message : String(error))}`);
+      });
+      await host.stop('session_admission_failed');
+      throw error;
+    };
+    const identity = await host.start().catch(failAdmission);
+    return {
+      accepts: next => host.state === 'protocol-ready' && scenarioCapability(next) === scenarioCapability(options),
+      stop: () => host.stop('unbound_retired'),
+      bind: async (next, onEvent) => {
+        try {
+          const process = await this.bindDshSession(next, onEvent, setup, host, phase, identity.runtimeGeneration, initialize.executionEnvironment);
+          receive = onEvent;
+          return process;
+        } catch (error) {
+          return failAdmission(error);
+        }
+      },
+    };
+  }
+
+  private async bindDshSession(
+    options: SessionStartOptions,
+    onEvent: UnifiedEventCallback,
+    setup: Awaited<ReturnType<typeof prepareDshProcess>>,
+    host: DshRuntimeProcessHost,
+    phase: (next: string) => void,
+    runtimeGeneration: string,
+    environment: DshExecutionEnvironment,
+  ): Promise<RuntimeProcess> {
+    const { workspacePath, roots } = setup;
+    const attachments = new DshAttachmentRegistry(roots.attachmentRoot);
+    await attachments.initialize();
+    let processValue: DshProcess | undefined;
+    let drainRequested = false;
+    const onManagedDrain = () => {
+      if (drainRequested) return;
+      drainRequested = true;
+      if (processValue) void this.stopSession(processValue).catch(() => undefined);
+    };
+    phase('provider-configuration');
+    const configuration = await compileConfiguration(options, undefined, undefined, onManagedDrain);
+    try {
     const extensionPlane: DshCompiledExtensionPlane = options.dshExtensions
       ? compileDshProductExtensionPlane(await projectDshManagedBrowser(options.dshExtensions, options.sessionId))
       : Object.freeze({
@@ -1100,46 +1170,11 @@ export class DshRuntime implements AgentRuntime {
         emitProductEvent({ kind: 'interactive_request_resolved', requestId: interactionId, status: 'cancelled' });
       },
     });
-    let admissionPhase = 'handshake';
-    const phase = (next: string): void => {
-      admissionPhase = next;
-      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.log(`[dsh] phase=${admissionPhase}`);
-      });
-    };
-    const host = new DshRuntimeProcessHost({
-      installation,
-      initialize,
-      hostHandlers,
-      notificationHandlers,
-      childEnvironment,
-      // Process diagnostics belong to this captured Session even when admission
-      // fails or the shared product event receiver has retired its generation.
-      // console uses the existing UnifiedLogger persistence and UI log sink.
-      onStderrLine: line => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.warn(`[dsh] phase=${admissionPhase} ${line}`);
-      }),
-      redactStderrLine: redactDshDiagnosticLine,
-      onExit: exit => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.warn(`[dsh] phase=${admissionPhase} Process exited ${JSON.stringify({ ...exit, pid: host.pid, runtimeGeneration: host.identity?.runtimeGeneration })}`);
-      }),
-      onFailure: error => {
-        withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-          console.error(`[dsh] phase=${admissionPhase} ${redactDshDiagnosticLine(error.message)}`);
-        });
-        // Transport failure or native recovery-required fencing ends this
-        // generation. The shared lifecycle owner releases running state so
-        // later input can resume through native receipt reconciliation.
-        emitProductEvent({ kind: 'session_complete', subtype: 'error', result: redactDshDiagnosticLine(error.message) });
-      },
-    });
-
+    host.bindSessionPorts(hostHandlers, notificationHandlers);
     try {
-      phase('handshake');
-      const identity = await host.start();
       projector = new DshRuntimeEventProjector({
         productSessionId: options.sessionId,
-        runtimeGeneration: identity.runtimeGeneration,
+        runtimeGeneration,
         onEvent: emitProductEvent,
         clientUserMessageIdForOperation: operationId => processValue?.operationUserMessages.get(operationId),
         clientUserMessageIdForInjection: messageId => processValue?.injectedUserMessages.has(messageId) || recoveringInputIds.has(messageId) ? messageId : undefined,
@@ -1316,7 +1351,7 @@ export class DshRuntime implements AgentRuntime {
         canonicalWeb,
         options,
         onEvent,
-        initialize.executionEnvironment,
+        environment,
         configuration,
         runtimeSessionId,
         extensionDigest,
@@ -1390,15 +1425,11 @@ export class DshRuntime implements AgentRuntime {
       }
       return processValue;
     } catch (error) {
-      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.error(`[dsh] phase=${admissionPhase} admission failed: ${redactDshDiagnosticLine(error instanceof Error ? error.message : String(error))}`);
-      });
       if (processValue) processValue.closeOwnedResources('session_admission_failed');
       else await configuration.preparedProvider?.release().catch(() => undefined);
       attachments.close();
       await canonicalWeb.close().catch(() => undefined);
       extensionPlane.hostToolDispatcher?.dispose('session_admission_failed');
-      await host.stop('session_admission_failed').catch(() => undefined);
       throw error;
     }
     } finally {

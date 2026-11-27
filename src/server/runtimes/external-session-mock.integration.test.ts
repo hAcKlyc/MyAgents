@@ -115,6 +115,7 @@ class FakeRuntimeProcess implements RuntimeProcess {
 }
 
 class FakeRuntime implements AgentRuntime {
+  prewarmUnbound?: AgentRuntime['prewarmUnbound'];
   type: RuntimeType = 'codex';
   readonly sentMessages: string[] = [];
   readonly sentModels: string[] = [];
@@ -10720,6 +10721,70 @@ describe('external SessionEngine with fake runtime', () => {
       broadcastEvents.some((event) => event.event === 'chat:agent-error'),
     ).toBe(false);
   });
+  it.each(['dsh', 'antigravity'] as const)('binds a %s unbound handshake only when a real message is admitted', async runtimeType => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }], { runtimeType });
+    const runtime = harness.runtime;
+    const bind = vi.fn(runtime.startSession.bind(runtime));
+    const stop = vi.fn(async () => {});
+    const handshake = Promise.withResolvers<void>();
+    const open = vi.fn(async () => {
+      await handshake.promise;
+      return { accepts: () => true, bind, stop };
+    });
+    runtime.prewarmUnbound = open;
+    const sessionId = runtimeType === 'dsh' ? 'f413af1c-5d08-475e-87be-95121261b5fc' : 'pending-acyclic';
+    const workspacePath = join(harness.home, 'workspace');
+    const warm = harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario: { type: 'desktop' } });
+    await waitFor(() => open.mock.calls.length === 1, 'transport handshake');
+    expect(harness.engine.isBusy()).toBe(false);
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(false);
+    expect(harness.externalSession.getExternalNativeSessionId()).toBe('');
+    expect(harness.sessionStore.getSessionMetadata(sessionId)).toBeNull();
+    const pendingSend = harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'bind now'), permissionMode: getMaxPermissionForRuntime(runtimeType),
+    });
+    expect(bind).not.toHaveBeenCalled();
+    handshake.resolve();
+    expect(await warm).toEqual({ prewarmed: true });
+    const sent = await pendingSend;
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    expect(bind).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+  });
+
+  it.each(['close', 'permission'] as const)('retires an in-flight unbound Antigravity handshake on %s', async action => {
+    const harness = await createHarness([], { runtimeType: 'antigravity' });
+    const first = Promise.withResolvers<void>();
+    const bind = vi.fn(harness.runtime.startSession.bind(harness.runtime));
+    const stop = vi.fn(async () => {});
+    const open = vi.fn(async (options: SessionStartOptions) => {
+      await first.promise;
+      return { accepts: (next: SessionStartOptions) => next.permissionMode === options.permissionMode, bind, stop };
+    });
+    harness.runtime.prewarmUnbound = open;
+    const sessionId = 'pending-acp-reconfigure';
+    const warm = harness.externalSession.prewarmExternalSession({
+      sessionId, workspacePath: join(harness.home, 'workspace'), scenario: { type: 'desktop' },
+    });
+    await waitFor(() => open.mock.calls.length === 1, 'first ACP handshake');
+    const permissionMode = 'dangerously-skip-permissions';
+    const changed = action === 'close' ? harness.externalSession.stopExternalSession()
+      : harness.externalSession.updateExternalRuntimeConfig({ permissionMode });
+    first.resolve();
+    await Promise.all([warm, changed]);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(bind).not.toHaveBeenCalled();
+    expect(harness.externalSession.getExternalNativeSessionId()).toBe('');
+    expect(harness.engine.isBusy()).toBe(false);
+    if (action === 'permission') {
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(open.mock.calls[1][0]).toMatchObject({ permissionMode, sessionId: open.mock.calls[0][0].sessionId });
+      await harness.externalSession.stopExternalSession();
+    } else expect(open).toHaveBeenCalledTimes(1);
+  });
+
   it('returns the current Antigravity catalog when a temporary query races the first prompt', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     let resolveInstalled!: (models: RuntimeModelInfo[]) => void;

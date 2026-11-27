@@ -490,6 +490,122 @@ describe("Chat execution selection (#685)", () => {
     },
   );
 
+  it("defers model discovery until the Session binding is ready", async () => {
+    const view = render(<Harness runtime="antigravity" source="system-cli" sidecarConfigDisposition="pending" />);
+    expect(mocks.get.mock.calls.some(([path]) => path.startsWith("/api/runtime/models"))).toBe(false);
+    view.rerender(<Harness runtime="antigravity" source="system-cli" sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.get.mock.calls.some(([path]) => path.startsWith("/api/runtime/models"))).toBe(true));
+  });
+
+  it("keeps the managed catalog when a warm Chat tab is hidden and shown", async () => {
+    const metadata = ownedMetadata();
+    const tab = (active: boolean) => <Harness active={active} metadata={metadata} sidecarConfigDisposition="push" />;
+    const requests = () => mocks.get.mock.calls.filter(([path]) => path.startsWith("/api/runtime/models"));
+    const view = render(tab(true));
+    await waitFor(() => expect(requests()).toHaveLength(1));
+    view.rerender(tab(false));
+    view.rerender(tab(true));
+    expect(requests()).toHaveLength(1);
+  });
+
+  it("keeps the helper's first send independent while its managed catalog waits for one prewarm", async () => {
+    const launch = { text: "feedback", managedCodex: true };
+    mocks.config.projects[0].agentId = "helper";
+    mocks.config.config.agents = [{
+      id: "helper", name: "Helper", enabled: true, channels: [], permissionMode: "auto",
+      runtimePreference: { family: "managed-provider", id: "managed-codex" },
+    }];
+    const metadata = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined };
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation(path => path === "/api/session/config"
+      ? Promise.resolve({ success: true, runtime: "codex", runtimeSource: "managed-provider", model: null })
+      : get(path));
+    const post = mocks.post.getMockImplementation()!;
+    let finish!: () => void;
+    const warm = new Promise<void>(resolve => { finish = resolve; });
+    mocks.post.mockImplementation(async <T,>(...args: Parameters<typeof post>) => {
+      if (args[0] === "/api/runtime/prewarm") {
+        await warm;
+        return { prewarmed: true } as T;
+      }
+      return await post(...args) as T;
+    });
+    const adopted = vi.fn();
+    const tab = (disposition: "adopt" | "push", connected: boolean, runtime: RuntimeType | null, restoring: boolean) =>
+      <Harness metadata={metadata} initialMessage={launch} sidecarConfigDisposition={disposition}
+        connected={connected} runtime={runtime} restoring={restoring} onSidecarConfigAdopted={adopted} />;
+    const catalogs = () => mocks.get.mock.calls.filter(([path]) => path.startsWith("/api/runtime/models"));
+    const prewarms = () => mocks.post.mock.calls.filter(([path]) => path === "/api/runtime/prewarm");
+    try {
+      const view = render(tab("adopt", false, null, true));
+      await waitFor(() => expect(adopted).toHaveBeenCalledOnce());
+      view.rerender(tab("push", true, null, true));
+      await waitFor(() => expect(prewarms()).toHaveLength(1));
+      expect(catalogs()).toHaveLength(0);
+      view.rerender(tab("push", true, "codex", false));
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+      view.rerender(<Harness metadata={metadata} sidecarConfigDisposition="push" />);
+      expect(prewarms()).toHaveLength(1);
+      expect(catalogs()).toHaveLength(0);
+      await act(async () => { finish(); });
+      expect(catalogs()).toHaveLength(1);
+    } finally {
+      finish();
+      mocks.post.mockImplementation(post);
+    }
+  });
+
+  it("reads an adopted snapshot-only managed Session's empty catalog without owning a prewarm", async () => {
+    const metadata = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined };
+    mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation(path => path === "/api/session/config"
+      ? Promise.resolve({ success: true, runtime: "codex", runtimeSource: "managed-provider", model: null })
+      : get(path));
+    const adopted = vi.fn();
+    const tab = (disposition: "adopt" | "push") =>
+      <Harness metadata={metadata} source={null} sidecarConfigDisposition={disposition} onSidecarConfigAdopted={adopted} />;
+    const catalogs = () => mocks.get.mock.calls.filter(([path]) => path.startsWith("/api/runtime/models"));
+    const view = render(tab("adopt"));
+    await waitFor(() => expect(adopted).toHaveBeenCalledOnce());
+    expect(catalogs()).toHaveLength(1);
+    expect(mocks.post.mock.calls.some(([path]) => path === "/api/runtime/prewarm")).toBe(false);
+    view.rerender(tab("push"));
+    await act(async () => {});
+    expect(catalogs()).toHaveLength(1);
+    expect(mocks.post.mock.calls.some(([path]) => path === "/api/runtime/prewarm")).toBe(false);
+  });
+
+  it("keeps managed discovery behind prewarm when Chat is hidden before it settles", async () => {
+    const post = mocks.post.getMockImplementation()!;
+    let finish!: () => void;
+    const warm = new Promise<void>(resolve => { finish = resolve; });
+    mocks.post.mockImplementation(async <T,>(...args: Parameters<typeof post>) => {
+      if (args[0] === "/api/runtime/prewarm") {
+        await warm;
+        return { prewarmed: true } as T;
+      }
+      return await post(...args) as T;
+    });
+    const metadata = ownedMetadata();
+    const tab = (active: boolean) => <Harness active={active} metadata={metadata} sidecarConfigDisposition="push" />;
+    const requests = () => mocks.get.mock.calls.filter(([path]) => path.startsWith("/api/runtime/models"));
+    try {
+      const view = render(tab(true));
+      await waitFor(() => expect(mocks.post.mock.calls.some(([path]) => path === "/api/runtime/prewarm")).toBe(true));
+      expect(requests()).toHaveLength(0);
+      view.rerender(tab(false));
+      expect(requests()).toHaveLength(0);
+      await act(async () => { finish(); });
+      expect(requests()).toHaveLength(0);
+      view.rerender(tab(true));
+      await waitFor(() => expect(requests()).toHaveLength(1));
+    } finally {
+      finish();
+      mocks.post.mockImplementation(post);
+    }
+  });
+
   it("shows catalog loading again on reconnect while keeping available CLI models", async () => {
     const get = mocks.get.getMockImplementation()!;
     const models = [{ value: "cli-model", displayName: "CLI model" }];
@@ -498,7 +614,7 @@ describe("Chat execution selection (#685)", () => {
     const catalog = vi.fn().mockResolvedValueOnce({ models }).mockReturnValue(refresh);
     mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=antigravity")
       ? catalog() : get(path));
-    const harness = (connected: boolean) => <Harness runtime="antigravity" source="system-cli" connected={connected} />;
+    const harness = (connected: boolean) => <Harness runtime="antigravity" source="system-cli" connected={connected} sidecarConfigDisposition="push" />;
     const view = render(harness(true));
     await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(models));
     view.rerender(harness(false));

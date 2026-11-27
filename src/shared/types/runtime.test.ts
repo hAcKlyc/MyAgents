@@ -174,6 +174,7 @@ describe('runtimeSourceForRuntimeType', () => {
 describe('runtimeSupportsPrewarm', () => {
   test('keeps every persistent protocol runtime in the shared prewarm set', () => {
     expect(runtimeSupportsPrewarm('dsh')).toBe(true);
+    expect(runtimeSupportsPrewarm('antigravity')).toBe(true);
     expect(runtimeSupportsPrewarm('codex')).toBe(true);
     expect(runtimeSupportsPrewarm('claude-code')).toBe(false);
     expect(runtimeSupportsPrewarm('builtin')).toBe(false);

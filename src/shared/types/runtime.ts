@@ -102,7 +102,7 @@ export const RUNTIME_DISPLAY_NAMES: Record<RuntimeType, string> = {
 
 /** Runtime processes that can be started before the first user turn. */
 export function runtimeSupportsPrewarm(runtime: RuntimeType): boolean {
-  return runtime === 'dsh' || runtime === 'codex';
+  return runtime === 'dsh' || runtime === 'codex' || runtime === 'antigravity';
 }
 
 /**

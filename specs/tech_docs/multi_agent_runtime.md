@@ -141,7 +141,7 @@ Codex 使用 JSON-RPC 2.0 app-server，一个进程在 Product Session 生命周
 
 原生 `webSearch.results`（standalone 搜索的 opaque JSON）必须保留在既有 `WebSearch` tool-result 的 `{results, answer}` 中；`answer` 保留 query/action 摘要，不能用查询顺序或 `openPage.url` 猜测 `ref_id` 的来源。无 results 的 hosted/旧协议保留原摘要。assistant 的 delta / nativeText 与产品 transcript 保留原文；引用的可读投影属于展示层，不改写 native history 或流式 offset。
 
-Managed Codex 的推理档位以实际 app-server `model/list` 返回的 `supportedReasoningEfforts` / `defaultReasoningEffort` 为权威，完整读取分页并透传到 RuntimeModelInfo 与 Provider 模型目录。聊天使用 Tab API 读取本 Session 已有进程的能力，不能借用 Global Sidecar 对新安装版本的目录。启动器与 Agent 配置使用安装版本的目录；刷新失败不改写用户选择。
+完成 initialize 后，模型目录、Skills 配置与扫描、原生 config/read 并行；Skills 扫描仍等待根目录配置完成，原生配置读取失败仍阻止 Session 启动。Managed Codex 的推理档位以实际 app-server `model/list` 返回的 `supportedReasoningEfforts` / `defaultReasoningEffort` 为权威，完整读取分页并透传到 RuntimeModelInfo 与 Provider 模型目录。聊天使用 Tab API 读取本 Session 已有进程的能力，不能借用 Global Sidecar 对新安装版本的目录。启动器与 Agent 配置使用安装版本的目录；刷新失败不改写用户选择。
 
 Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不包括模型目录非空。目录属于 ConfigProvider 的临时发现状态：同一安装 / 账号刷新失败保留已发现模型，身份变化丢弃旧目录，输入框模型菜单展示加载 / 错误并提供显式刷新。保存的 Agent、Workspace、Provider 默认模型与 Session 执行模型不因目录失败而清空或替换；未选具体模型时仍可出生，Session 冻结 managed binding、来源和 codex-sub，由 app-server 使用原生默认模型。仅用户选择具体模型时，Session 才保存模型及对应的 providerExecutionIdentity。
 
@@ -202,7 +202,7 @@ DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission
 
 ### 5.5 Antigravity CLI
 
-选择器中的 Antigravity CLI 使用 `system-cli`。用户在终端安装、运行 `agy` 并登录一次。桌面发现仅解析系统 CLI 路径，允许启动页立即展示已安装的外部 Runtime。CLI 版本是可选元数据，超时只省略版本，真实会话启动通过 `agy acp --process-per-session` 和 `initialize` 验证 worker 与 ACP 版本。Global Sidecar 的 Antigravity 模型发现合并并发请求，并缓存非空目录 60 秒。无活跃 ACP 进程时（起始页与尚未唤醒的对话页），模型菜单读取 `agy models` 并按与 ACP 一致的规则将多档推理强度变体折叠为「模型家族 + `supportedReasoningEfforts`」（单变体与非强度后缀条目保持原样）；会话唤醒后以本 Session worker 回报的 `configOptions`（`model` 与 `thought_level`）为运行期权威，推理档位只展示当前模型的已确认选项，同时兼容历史保存的扁平模型 ID（如 `gemini-4-neon-high`）的展示高亮与配置下发。仅提供扁平 ID 的旧 worker 继续接收原生 ID，用户选择的模型家族与档位由 adapter 映射到原生变体。目录未报告默认模型时，先通过显式选模确定可用档位。macOS Dev 已验证 Antigravity CLI 1.5.14。
+选择器中的 Antigravity CLI 使用 `system-cli`。用户在终端安装、运行 `agy` 并登录一次。桌面发现仅解析系统 CLI 路径，允许启动页立即展示已安装的外部 Runtime。CLI 版本是可选元数据，超时只省略版本，真实会话启动通过 `agy acp --process-per-session` 和 `initialize` 验证 worker 与 ACP 版本。Global Sidecar 的 Antigravity 模型发现合并并发请求，并缓存非空目录 60 秒。无活跃 ACP 进程时（起始页与尚未唤醒的对话页），模型菜单读取 `agy models` 并按与 ACP 一致的规则将多档推理强度变体折叠为「模型家族 + `supportedReasoningEfforts`」（单变体与非强度后缀条目保持原样）；已完成 initialize 的未绑定进程仍使用按目标 Session、代次隔离的临时目录。会话绑定后以本 Session worker 回报的 `configOptions`（`model` 与 `thought_level`）为运行期权威，推理档位只展示当前模型的已确认选项，同时兼容历史保存的扁平模型 ID（如 `gemini-4-neon-high`）的展示高亮与配置下发。返回临时查询结果前再次检查 Session 和 ACP 代次，若首轮已完成绑定，使用 ACP 目录（含空目录）。仅提供扁平 ID 的旧 worker 继续接收原生 ID，用户选择的模型家族与档位由 adapter 映射到原生变体。目录未报告默认模型时，先通过显式选模确定可用档位。macOS Dev 已验证 Antigravity CLI 1.5.14。
 
 每个使用中的 Session 由 adapter 启动一个 `agy acp --process-per-session`，通过 ACP stdio 直接通信。权限、原生工具执行和登录归 CLI 所有。Sidecar 通过 `session/new` 或 `session/resume` 传入 cwd、当前 MCP 和追加的场景指令，分别保留产品 ID 和原生 ID。原生会话可能先于产品首条消息建立，首次接纳必须把该 ID 和产品会话一并落盘。恢复失败保留原绑定和产品历史；已有历史但缺失绑定时仍可阅读，继续发送会收到明确错误。启动与恢复均重新下发显式模型、推理强度和权限模式。
 
@@ -287,11 +287,16 @@ model、permission、reasoning 与 capability changes 都先进入 source-aware 
 
 ### 6.4 pre-warm
 
-Pre-warm 只适用于可保持 idle process 的 Codex/DSH；Claude Code 每 turn 启动进程，不预热。
+Session lifecycle owner 串行预热与真实发送，持有当前目标的进程和握手 promise。首轮凭最新的 Product Session 配置接管同一进程；目标、进程级权限或环境变化时退休旧进程。配置更新、关闭 Tab 和恢复另一 Session 均通过这个 owner。各 Runtime 的预热终点如下。
 
-pre-warm 建立真实、可由后续首条消息复用的 process/thread，但不把 Session 标为 running、不启动 per-turn watchdog，也不凭空发布 Product metadata。首个真实 turn 在统一 materialization helper 中提交 metadata 和 user transcript。
+| Runtime | 预热终点 | 首轮或恢复 |
+|---|---|---|
+| Codex | app-server 与 thread 已建立 | 首个真实 turn 提交 Product metadata 和输入 |
+| Antigravity | 新建目标停在 ACP initialize | 首轮以当前模型、权限和 MCP 调用 session/new；已有原生 ID 的历史会话继续走 resume |
+| Integrated DSH | 已有规范 UUID 的空闲目标停在 runtime/status，含恢复、空 Tab 重置和显式预建 | 首轮编译 Provider/Profile、配置扩展并 create/resume。已有待对账的原生操作由原恢复入口接管。普通 pending-* 目标在首轮启动 |
+| Claude Code | 每轮新建进程 | 启动当前主进程的 CLI 与 hook |
 
-`isBusy()` 表达 turn activity；process liveness 由独立状态表达。idle pre-warm process不能阻塞 Goal、Memory 或其它需要 idle Session 的调用方。失败仅记录日志，真实 send 仍走正常 start/resume；cross-runtime mismatch、stale native id 或缺失 Product metadata 均 fail closed。
+未绑定的预热进程不产生原生历史、Product 消息、running 状态或 per-turn watchdog。`isBusy()` 只表达 turn activity。预热失败后真实发送可再次启动。
 
 ## 7. Managed Codex 扩展
 

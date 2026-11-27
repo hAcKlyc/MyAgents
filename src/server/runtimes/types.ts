@@ -535,11 +535,20 @@ export interface RuntimeDetectionOptions {
   includeVersion?: boolean;
 }
 
+/** A handshaken transport. Native session creation and turn configuration belong to bind(). */
+export interface UnboundRuntime<P extends RuntimeProcess = RuntimeProcess> {
+  accepts(options: SessionStartOptions): boolean;
+  bind(options: SessionStartOptions, onEvent: UnifiedEventCallback): Promise<P>;
+  stop(): Promise<void>;
+}
+
 /**
  * AgentRuntime interface — one implementation per CLI type
  */
 export interface AgentRuntime {
   readonly type: RuntimeType;
+
+  prewarmUnbound?(options: SessionStartOptions): Promise<UnboundRuntime>;
 
   /** How this runtime applies turn-scoped config changes at a safe boundary. */
   getConfigCapabilities?(): RuntimeConfigCapabilities;

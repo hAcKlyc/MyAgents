@@ -437,6 +437,18 @@ it("gives native model discovery 30 seconds", async () => {
   expect(timeout).toHaveBeenCalledWith(30_000);
 });
 
+it("handshakes an unbound process and applies the latest model on first binding", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const ready = await runtime.prewarmUnbound(options);
+  try {
+    expect(ready.accepts({ ...options, permissionMode: 'dangerously-skip-permissions' })).toBe(false);
+    expect(events).toEqual([]);
+    processHandle = await ready.bind({ ...options, model: 'model-b' }, receive);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(events.filter(event => event.kind === 'session_init')).toMatchObject([{ sessionId: 'native', model: 'model-b' }]);
+  } finally { if (!processHandle) await ready.stop(); }
+});
+
 it("projects real ACP command fields and replaces cumulative output without splitting root text", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);

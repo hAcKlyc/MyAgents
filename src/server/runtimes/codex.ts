@@ -4194,20 +4194,25 @@ export class CodexRuntime implements AgentRuntime {
       const enableManagedRawEvents = runtimeSource === 'managed-provider'
         && !options.resumeSessionId;
       await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents);
-      const skillProjection = await configureCodexSkillExtraRoots(
-        codexProc.rpc,
-        options.workspacePath,
-        CODEX_SKILL_EXTRA_ROOTS_SET_TIMEOUT_MS,
-        extensionSnapshot ? extensionMaterialization.skillRoots : undefined,
-        extensionSnapshot ? extensionMaterialization.skills : [],
-        CODEX_SKILL_LIST_TIMEOUT_MS,
-      );
+      const [skillProjection, models, nativeConfig] = await Promise.all([
+        configureCodexSkillExtraRoots(
+          codexProc.rpc,
+          options.workspacePath,
+          CODEX_SKILL_EXTRA_ROOTS_SET_TIMEOUT_MS,
+          extensionSnapshot ? extensionMaterialization.skillRoots : undefined,
+          extensionSnapshot ? extensionMaterialization.skills : [],
+          CODEX_SKILL_LIST_TIMEOUT_MS,
+        ),
+        runtimeSource === 'managed-provider'
+          ? readCodexModels(codexProc.rpc).catch(error => {
+              console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error));
+              return [];
+            })
+          : [],
+        codexProc.rpc.call('config/read', { cwd: options.workspacePath, includeLayers: false }, 10_000),
+      ]);
       codexProc.loadedSkillNames = skillProjection.loadedSkillNames;
-      if (runtimeSource === 'managed-provider') {
-        try { codexProc.models = await readCodexModels(codexProc.rpc); }
-        catch (error) { console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error)); }
-      }
-
+      codexProc.models = models;
       codexProc.nativeEffortMayBeOverridden = Boolean(options.resumeSessionId);
 
       // 2. Determine permission mode
@@ -4220,7 +4225,7 @@ export class CodexRuntime implements AgentRuntime {
       const permMode = options.permissionMode || defaultPermissionMode;
       const { approval, sandbox, reviewer } = mapPermissionMode(permMode, runtimeSource);
       codexProc.workspacePolicy = codexWorkspacePolicyFromConfig(
-        await codexProc.rpc.call('config/read', { cwd: options.workspacePath, includeLayers: false }, 10_000) as Parameters<typeof codexWorkspacePolicyFromConfig>[0],
+        nativeConfig as Parameters<typeof codexWorkspacePolicyFromConfig>[0],
       );
       codexProc.approvalsReviewer = reviewer;
       const threadModelProvider = resolveCodexThreadModelProvider(

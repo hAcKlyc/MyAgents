@@ -2,6 +2,7 @@ import {
   ClientApp,
   ndJsonStream,
   RequestError,
+  type AgentCapabilities,
   type ClientConnection,
   type CreateElicitationResponse,
   type ElicitationSchema,
@@ -73,6 +74,7 @@ import {
   type RuntimeProcess,
   type RuntimeWatchdogState,
   type SessionStartOptions,
+  type UnboundRuntime,
   type SubAgentScope,
   type UnifiedEvent,
   type UnifiedEventCallback,
@@ -367,8 +369,8 @@ class AntigravitySession implements RuntimeProcess {
   readonly pending = new Map<string, Pending>();
   constructor(
     private readonly child: SubprocessHandle,
-    readonly emit: UnifiedEventCallback,
-    readonly sessionMcpFingerprint: string,
+    public emit: UnifiedEventCallback,
+    public sessionMcpFingerprint: string,
     readonly scenario: SessionStartOptions["scenario"],
     readonly productSessionId: string,
     readonly skipPermissions: boolean,
@@ -1631,6 +1633,10 @@ export class AntigravityRuntime implements AgentRuntime {
     return normalizeAntigravityFlatModels(rawEntries);
   }
   async startSession(options: SessionStartOptions, emit: UnifiedEventCallback) {
+    const ready = await this.prewarmUnbound(options);
+    return ready.bind(options, emit);
+  }
+  async prewarmUnbound(options: SessionStartOptions): Promise<UnboundRuntime<AntigravitySession>> {
     const { path, env: resolvedEnv } = await executable(options.envPolicy);
     const env = buildAntigravitySessionEnv(resolvedEnv, options);
     const skipPermissions = options.permissionMode === ANTIGRAVITY_FULL_ACCESS;
@@ -1647,8 +1653,8 @@ export class AntigravityRuntime implements AgentRuntime {
     });
     const s = new AntigravitySession(
       child,
-      emit,
-      fingerprintSessionMcp(options.mcpServers ?? []),
+      () => {},
+      "",
       options.scenario,
       options.sessionId,
       skipPermissions,
@@ -1656,7 +1662,6 @@ export class AntigravityRuntime implements AgentRuntime {
       this.authRetryDelaysMs,
     );
     const agent = s.connection.agent;
-    let phase = "initialize";
     try {
       const hello = await agent.request(
         "initialize",
@@ -1675,6 +1680,31 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("Antigravity 需要 ACP v1");
       const caps = hello.agentCapabilities ?? {};
       s.image = caps.promptCapabilities?.image === true;
+      return {
+        accepts: next => !s.exited && !s.connection.signal.aborted &&
+          !s.requiresPermissionModeRestart(next.permissionMode) &&
+          next.envPolicy?.proxy === options.envPolicy?.proxy &&
+          next.scenario.type === options.scenario.type,
+        stop: () => this.stopSession(s),
+        bind: (next, emit) => this.bindSession(s, caps, env, next, emit),
+      };
+    } catch (error) {
+      await this.stopSession(s);
+      throw error instanceof RequestError ? nativeError(error, "initialize") : error;
+    }
+  }
+  private async bindSession(
+    s: AntigravitySession,
+    caps: AgentCapabilities,
+    env: Record<string, string | undefined>,
+    options: SessionStartOptions,
+    emit: UnifiedEventCallback,
+  ): Promise<AntigravitySession> {
+    const agent = s.connection.agent;
+    s.emit = emit;
+    s.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
+    let phase = "initialize";
+    try {
       if (options.resumeSessionId && !caps.sessionCapabilities?.resume)
         throw new Error("当前 Antigravity CLI 不支持恢复会话");
       if (

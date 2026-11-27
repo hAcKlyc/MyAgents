@@ -1924,6 +1924,8 @@ export default function Chat({
 
   // Codex models are dynamic (fetched from the CLI); CC models are static
   const [codexModels, setCodexModels] = useState<typeof CC_MODELS>([]);
+  const catalogInventoryRevision = !managedProviderRuntimeActive && (currentRuntime === 'antigravity' || currentRuntime === 'codex')
+    ? runtimeDetections[currentRuntime]?.revision : undefined;
   const agyCatalogSession = currentRuntime === 'antigravity' ? sessionRuntimeSessionId : null;
   const agyCatalogModel = currentRuntime === 'antigravity' ? runtimeModel : null;
   const agyCatalogInit = currentRuntime === 'antigravity' ? systemInitInfo : null;
@@ -1932,22 +1934,30 @@ export default function Chat({
   const [runtimeModelsRequest, setRuntimeModelsRequest] = useState(0);
   const retryRuntimeModels = useCallback(() => setRuntimeModelsRequest(request => request + 1), []);
   const [antigravityModels, setAntigravityModels] = useState<typeof CC_MODELS>([]);
+  const [catalogAfterPrewarm, setCatalogAfterPrewarm] = useState<string | null>(null);
+  const prewarmKey = sessionId && runtimeSupportsPrewarm(currentRuntime)
+    && (sessionRuntime === null || sessionRuntime === currentRuntime)
+    ? `${sessionId}::${currentRuntime}` : null;
+  // A launcher begins prewarming on adopt → push. Joining an existing Session
+  // should not schedule another prewarm just because its config read finished.
+  const prewarmConfigPending = configPending || (isAdopt && hadInitialMessage.current);
+  // A launcher handoff can adopt a freshly prepared Sidecar before it owns a Codex process.
+  // An existing Chat joining without a handoff can read its adopted catalog immediately.
+  const catalogReady = !configPending && (!managedProviderRuntimeActive || !prewarmKey
+    || catalogAfterPrewarm === prewarmKey
+    || (isAdopt ? !initialMessage : !hadInitialMessage.current && adoptedSessionRef.current === sessionId));
   useEffect(() => {
+    if (!catalogReady) return;
     if ((currentRuntime !== 'codex' && currentRuntime !== 'antigravity') || !isConnected) return;
     setRuntimeModelsLoading(true);
     setRuntimeModelsError(false);
     const setModels = currentRuntime === 'antigravity' ? setAntigravityModels : setCodexModels;
-    // AbortController so a tab-close (effect cleanup) silences the
-    // proxyFetch "Sidecar gone" warning that would otherwise fire when
-    // this in-flight request lands on a sidecar port that just got
-    // released. Tauri invoke can't be cancelled mid-flight, but the
-    // post-hoc filter in proxyFetch turns the rejection into a silent
-    // AbortError instead of a noisy lifecycle log line.
     const controller = new AbortController();
     apiGet(
       runtimeModelCatalogPath(
         currentRuntime,
         managedProviderRuntimeActive ? 'managed-provider' : 'system-cli',
+        catalogInventoryRevision,
       ),
       { signal: controller.signal },
     )
@@ -1967,53 +1977,25 @@ export default function Chat({
     currentRuntime,
     apiGet,
     isConnected,
-    configPending,
-    workspaceRefreshTrigger,
+    catalogReady,
+    sessionId,
+    catalogInventoryRevision,
     agyCatalogSession,
     agyCatalogModel,
     agyCatalogInit,
     runtimeModelsRequest,
   ]);
-  // ─── External runtime pre-warm (v0.1.68) ───
-  //
-  // DSH and Codex run as persistent protocol processes. On a cold
-  // start their first message otherwise pays process spawn + initialize /
-  // Session creation before the Provider request begins. DSH only uses this
-  // path to resume an existing native Session; a fresh DSH Session is created
-  // with the first admitted Product turn after Product identity is stable.
-  // Firing
-  // /api/runtime/prewarm as soon as the tab is ready
-  // overlaps that cost with the user still typing — by the time they hit
-  // send, the process is already alive and the message goes straight to
-  // stdin via sendExternalMessage Case 3.
-  //
-  // Only fires for persistent runtimes (backend no-ops for CC since `-p` mode exits
-  // per turn) and only once per (tab, session, runtime) combo — a ref keyed
-  // by sessionId+runtime guards against re-firing on model/permission changes
-  // or mid-session SSE reconnects. If the user sends a message before the
-  // pre-warm finishes, sendExternalMessage's `startingPromise` await safely
-  // serializes the two calls.
+  // One advisory prewarm per Session/runtime. The Session owner chooses
+  // whether to open a thread, resume history or keep only an idle handshake.
   const prewarmedKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!runtimeSupportsPrewarm(currentRuntime)) return;
-    if (!isActive || !isConnected || !sessionId) return;
-    // Only a 'push' tab prewarms the sidecar with ITS config (model/permission).
-    // 'pending' waits for the post-ensure resolver; 'adopt' must not override the
-    // live sidecar's config. (External-runtime sibling of the MCP/model push gates.)
-    if (configDispositionRef.current !== 'push') return;
-    // Prewarm only the frozen Session runtime after its identity is known.
-    if (sessionRuntime !== null && sessionRuntime !== currentRuntime) return;
-    // Do not gate on runtime-model list readiness. Codex model discovery can
-    // start its own app-server process; serializing it with pre-warm delays
-    // the first turn. An undefined model lets Codex use its default.
-    const key = `${sessionId}::${currentRuntime}`;
-    if (prewarmedKeyRef.current === key) return;
-    prewarmedKeyRef.current = key;
-    // AbortController so tab close (effect cleanup) silences the proxyFetch
-    // lifecycle warning when this request lands on a just-released sidecar
-    // port. The actual prewarm subprocess startup is fire-and-forget — if
-    // the tab closes mid-prewarm we don't care about the result anyway.
+    if (!isActive || !isConnected || !prewarmKey || configDispositionRef.current !== 'push') return;
+    if (prewarmedKeyRef.current === prewarmKey) return;
+    prewarmedKeyRef.current = prewarmKey;
+    // Release an unfinished attempt synchronously on hide or rebind. The next
+    // effect can run before the old transport delivers its abort rejection.
     const controller = new AbortController();
+    let settled = false;
     apiPost(
       '/api/runtime/prewarm',
       {
@@ -2029,33 +2011,24 @@ export default function Chat({
         // clear the ref to allow a retry when conditions change (e.g., sessionRuntime
         // populates later and matches currentRuntime).
         const data = res as { prewarmed?: boolean } | undefined;
-        if (managedProviderRuntimeActive && !controller.signal.aborted) {
-          void apiGet(runtimeModelCatalogPath('codex', 'managed-provider'), {
-            signal: controller.signal,
-          })
-            .then((result: unknown) => {
-              const models = (result as { models?: typeof CC_MODELS })?.models;
-              if (!controller.signal.aborted && models?.length)
-                setCodexModels(models);
-            })
-            .catch(() => {});
-        }
+        if (controller.signal.aborted) return;
+        settled = true;
+        if (managedProviderRuntimeActive) setCatalogAfterPrewarm(prewarmKey);
         if (data && data.prewarmed === false) {
           prewarmedKeyRef.current = null;
         }
       })
       .catch((err: unknown) => {
-        // Aborted (tab close, dep change) is the expected silent path.
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          prewarmedKeyRef.current = null; // allow re-fire if effect re-runs
-          return;
-        }
+        if (controller.signal.aborted) return;
+        settled = true;
         // Pre-warm failure is non-fatal — the first user message path still
         // starts the runtime normally (just without the latency optimization).
+        if (managedProviderRuntimeActive) setCatalogAfterPrewarm(prewarmKey);
         console.debug('[prewarm] request failed (non-fatal):', err);
         prewarmedKeyRef.current = null; // allow a later retry
       });
     return () => {
+      if (!settled) prewarmedKeyRef.current = null;
       controller.abort();
     };
     // Intentionally omit effectiveModel from deps —
@@ -2066,13 +2039,12 @@ export default function Chat({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     managedProviderRuntimeActive,
-    currentRuntime,
     isActive,
     isConnected,
     sessionId,
-    sessionRuntime,
+    prewarmKey,
     apiPost,
-    configPending,
+    prewarmConfigPending,
   ]);
 
   const runtimeModels =

@@ -52,9 +52,9 @@ DSH 使用应用内置的单一 Node，不回退系统 Node。Node/npm 组合由
 
 1. 解析受信安装目录、canonical workspace 与 Session-owned roots；
 2. 冻结 executionEnvironment、进程环境和 generation identity；
-3. 注册 reverse handlers，完成 `initialize` 的精确版本、格式、profile 与 capability 检查；
-4. 发送 `initialized`，读取状态并 create/resume 原生 Session；
-5. 准入成功后才允许用户 turn。
+3. 完成 `initialize` 的精确版本、格式、profile 与 capability 检查，发送 `initialized` 并读取 `runtime/status`。
+4. 规范 UUID 的空闲目标可停在此处，包含有历史的 Session。普通 `pending-*` 在首次用户输入接纳时进入上述流程。此时还没有绑定凭据、扩展或原生 Session。
+5. 首轮准入时读取最新 Provider 选择、编译配置、注册当前 generation 的 reverse handlers，安装 Session 扩展并 create/resume。已有待对账 operation、input 或 mutation 的恢复按原 journal 主动 resume。
 
 进程状态与 turn activity 分开。pre-warm 可建立真实 idle Runtime，但不能制造 running turn。transport/process failure 必须通过 `session_complete` 交给共享 lifecycle owner 释放该 generation；仅发 error status 会留下无法恢复的 running/process 状态。
 
