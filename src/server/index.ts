@@ -3409,21 +3409,12 @@ async function main() {
       if (pathname === '/hook/session-start' && request.method === 'POST') {
         try {
           const hookData = (await request.json()) as Record<string, unknown>;
-          const ccSessionId =
-            (hookData.session_id as string) ||
-            (hookData.sessionId as string) ||
-            '';
-          if (ccSessionId) {
-            console.log(
-              `[hook] CC SessionStart: session_id=${ccSessionId}, source=${hookData.source}`,
-            );
-            // Import and update the external session's CC session ID
-            const { setRuntimeSessionId } = await import(
-              './runtimes/external-session'
-            );
-            setRuntimeSessionId(ccSessionId);
-          }
-          return jsonResponse({ ok: true });
+          const { acceptClaudeSessionStart } = await import('./runtimes/claude-code');
+          const accepted = acceptClaudeSessionStart(
+            request.headers.get('X-MyAgents-Spawn'),
+            hookData.session_id ?? hookData.sessionId,
+          );
+          return jsonResponse({ ok: accepted }, accepted ? 200 : 409);
         } catch {
           return jsonResponse({ ok: false }, 500);
         }

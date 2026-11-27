@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { UnifiedEvent } from './types';
-import { ClaudeCodeRuntime } from './claude-code';
+import { ClaudeCodeRuntime, ClaudeCodeStreamParser } from './claude-code';
 
 describe('Claude Code NDJSON log ownership', () => {
+  it('honors is_error even when the CLI emits a successful result subtype', () => {
+    const runtime = new ClaudeCodeStreamParser();
+    expect(runtime.parseLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Login required' })))
+      .toMatchObject({ kind: 'session_complete', subtype: 'error', result: 'Login required' });
+    expect(runtime.parseLine(JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: true })))
+      .toMatchObject({ kind: 'session_complete', subtype: 'error_max_turns' });
+  });
+
   it('preserves local retraction and child supersedes before replacement content', () => {
-    const runtime = new ClaudeCodeRuntime() as unknown as { parseLine(line: string): UnifiedEvent | UnifiedEvent[] | null };
+    const runtime = new ClaudeCodeStreamParser();
     const parse = (frame: unknown) => runtime.parseLine(JSON.stringify(frame));
     expect(parse({ type: 'system', subtype: 'model_refusal_fallback', scope: 'local', retracted_message_uuids: ['refused'] }))
       .toEqual({ kind: 'native_retraction', scope: 'local', messageIds: ['refused'] });
@@ -19,7 +27,7 @@ describe('Claude Code NDJSON log ownership', () => {
   });
 
   it('preserves can_use_tool child authority independently of tool IDs', () => {
-    const runtime = new ClaudeCodeRuntime() as unknown as { parseLine(line: string): UnifiedEvent | null };
+    const runtime = new ClaudeCodeStreamParser();
     for (const agent_id of [undefined, 'background-child']) {
       expect(runtime.parseLine(JSON.stringify({ type: 'control_request', request_id: 'permission',
         request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'call', input: {}, agent_id },
@@ -28,7 +36,7 @@ describe('Claude Code NDJSON log ownership', () => {
   });
 
   it('retains model-message/block provenance and isolates child stream indexes', () => {
-    const runtime = new ClaudeCodeRuntime() as unknown as { parseLine(line: string): UnifiedEvent | null };
+    const runtime = new ClaudeCodeStreamParser();
     const parse = (frame: unknown) => runtime.parseLine(JSON.stringify(frame));
     const stream = (event: unknown, parent_tool_use_id?: string) => parse({ type: 'stream_event', parent_tool_use_id, event });
     stream({ type: 'message_start', message: { id: 'main-message' } });
@@ -38,6 +46,29 @@ describe('Claude Code NDJSON log ownership', () => {
     expect(stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } })).toMatchObject({ kind: 'tool_input_delta', toolUseId: 'main-tool', nativeSource: { messageId: 'main-message', blockIndex: 0 } });
     expect(stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } }, 'parent')).toMatchObject({ kind: 'tool_input_delta', toolUseId: 'child-tool', nativeSource: { messageId: 'child-message', parentToolUseId: 'parent', blockIndex: 0 } });
     expect(parse({ type: 'assistant', uuid: 'delivery', parent_tool_use_id: 'parent', message: { id: 'child-message', content: [{ type: 'text', text: 'full' }] } })).toMatchObject({ kind: 'message_replay', message: { id: 'delivery' }, nativeSource: { messageId: 'child-message', parentToolUseId: 'parent' } });
+  });
+
+  it('keeps parallel main and title stdout block indexes on their own processes', async () => {
+    const runtime = new ClaudeCodeRuntime() as unknown as {
+      readEvents(stream: ReadableStream<Uint8Array>, receive: (event: UnifiedEvent) => void, handle: { exited: boolean }): Promise<void>;
+    };
+    const stream = () => {
+      const pipe = new TransformStream<Uint8Array, Uint8Array>();
+      const input = pipe.writable.getWriter();
+      const events: UnifiedEvent[] = [];
+      const done = runtime.readEvents(pipe.readable, event => events.push(event), { exited: false });
+      const write = (event: unknown) => input.write(new TextEncoder().encode(JSON.stringify({ type: 'stream_event', event }) + '\n'));
+      return { input, events, done, write };
+    };
+    const main = stream(), title = stream();
+    await main.write({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'main', name: 'Read' } });
+    await title.write({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'title', name: 'Read' } });
+    const delta = { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } };
+    await Promise.all([main.write(delta), title.write(delta)]);
+    await Promise.all([main.input.close(), title.input.close()]);
+    await Promise.all([main.done, title.done]);
+    expect(main.events).toContainEqual(expect.objectContaining({ kind: 'tool_input_delta', toolUseId: 'main' }));
+    expect(title.events).toContainEqual(expect.objectContaining({ kind: 'tool_input_delta', toolUseId: 'title' }));
   });
 
   it('delivers all delta kinds without first-N or every-N payload logging', async () => {

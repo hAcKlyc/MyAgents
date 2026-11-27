@@ -123,11 +123,11 @@ stdin user message
 -> process exit
 ```
 
-MyAgents 把 native stream 归一化为 UnifiedEvent，并通过 SessionStart hook 获取可靠的 session id。权限模式使用 CLI 当前支持的 native vocabulary；产品权限只在 Runtime boundary 做可证明的映射。
+每个 `claude -p` 子进程独立解析 NDJSON，包括并行标题生成。只有当前主进程能提交 Session 的续接 ID。`result.is_error` 为真时按失败结算，即使 subtype 为 success。权限模式使用 CLI 当前支持的 native vocabulary；产品权限只在 Runtime boundary 做可证明的映射。
 
 系统 Claude Code CLI 的权限菜单与快捷键轮换只提供 Accept Edits、Bypass Permissions、Don't Ask。Manual、Auto、Plan 仍属于支持的运行参数，已有会话保留原权限并显示实际模式；隐藏菜单项不修改持久化权限。
 
-SessionStart 的应用自有 forwarder 通过 Sidecar `process.execPath` 启动，不从外部 CLI 的 PATH 寻找 Node。生成的 command 使用 Bash 安全参数引用并声明 `shell: bash`（Windows 使用产品已有 Git Bash）；保留 2.1.119/2.1.138 的旧 command-hook 支持，不依赖 2.1.139 新增的 `args`。外部 Runtime 与 AI Shell 的环境策略保持独立。
+真实 Claude Code 2.1.310 在 init 前中止时没有 stdout Session ID。在未登录环境中，新建与并行标题进程可输出各自的 init，恢复和压缩请求可能直接返回执行错误，工具审批未能进入。故保留 SessionStart hook。每次主进程启动生成独立设置文件，Sidecar 按启动标识校验回调，退出或启动失败时注销并清理文件。共享的只读 forwarder 通过 Sidecar `process.execPath` 启动，不从外部 CLI 的 PATH 寻找 Node。生成的 command 使用 Bash 安全参数引用并声明 `shell: bash`（Windows 使用产品已有 Git Bash）；保留 2.1.119/2.1.138 的旧 command-hook 支持，不依赖 2.1.139 新增的 `args`。外部 Runtime 与 AI Shell 的环境策略保持独立。
 
 IM/Agent Channel 通过 `native-card` 或 `text` 承接同步 `AskUserQuestion` 时，启动策略必须保留 stdio permission channel。full-agency 对普通工具可以 fast-path，但不能用 bypass mode 吞掉结构化提问。
 

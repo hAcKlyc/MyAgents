@@ -1,12 +1,33 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { buildSessionStartHookCommand } from './claude-code';
+import { acceptClaudeSessionStart, createClaudeSessionStartHook, buildSessionStartHookCommand } from './claude-code';
 import { spawn } from '../utils/subprocess';
 
 describe('owned Claude Code SessionStart forwarder', () => {
+  it('fences late callbacks and releases only the exact spawn settings', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'myagents-cc-hook-'));
+    const receiveA = vi.fn();
+    const receiveB = vi.fn();
+    const a = createClaudeSessionStartHook(1234, receiveA, directory)!;
+    const b = createClaudeSessionStartHook(1234, receiveB, directory)!;
+    try {
+      expect(a.settingsPath).not.toBe(b.settingsPath);
+      expect(acceptClaudeSessionStart(a.spawnId, 'stale')).toBe(false);
+      a.dispose();
+      expect(existsSync(a.settingsPath)).toBe(false);
+      expect(existsSync(b.settingsPath)).toBe(true);
+      expect(acceptClaudeSessionStart(b.spawnId, 'current')).toBe(true);
+      expect(receiveB).toHaveBeenCalledWith('current');
+      expect(receiveA).not.toHaveBeenCalled();
+      b.dispose();
+      expect(acceptClaudeSessionStart(b.spawnId, 'stale')).toBe(false);
+      expect(existsSync(b.settingsPath)).toBe(false);
+    } finally { a.dispose(); b.dispose(); rmSync(directory, { recursive: true, force: true }); }
+  });
+
   it('binds the forwarder to the Sidecar executable instead of PATH node', () => {
     expect(buildSessionStartHookCommand('/tmp/forwarder.cjs', 1234))
       .toBe(`'${process.execPath.replace(/'/g, "'\\''")}' '/tmp/forwarder.cjs' 1234`);

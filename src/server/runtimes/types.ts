@@ -78,6 +78,8 @@ export interface SessionStartOptions {
   sessionId: string;
   workspacePath: string;
   initialTurn?: RuntimeInitialTurn;
+  /** Session owner receiving the native continuation ID from a CLI lifecycle hook. */
+  onNativeSessionId?: (id: string) => void;
   systemPromptAppend?: string;
   /** Declarative Host context used only by the Integrated DSH Runtime. */
   systemContext?: DshSystemContextSnapshot;

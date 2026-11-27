@@ -6,8 +6,9 @@
 // System prompt: --append-system-prompt-file (file-based; inline would be silently truncated by cmd.exe on Windows)
 // Session: --session-id / --resume
 
+import { randomUUID } from 'node:crypto';
 import { spawn, type Subprocess } from '../utils/subprocess';
-import { writeFileSync , existsSync, unlinkSync, readdirSync, statSync } from 'fs';
+import { writeFileSync, existsSync, rmSync, unlinkSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import type { RuntimeDetection, RuntimeModelInfo, RuntimePermissionMode, RuntimeType } from '../../shared/types/runtime';
 import { CC_PERMISSION_MODES } from '../../shared/types/runtime';
@@ -135,7 +136,7 @@ process.stdin.on('data', (c) => chunks.push(c));
 process.stdin.on('end', () => {
   const body = Buffer.concat(chunks);
   const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/hook/session-start',
-    headers: { 'Content-Type': 'application/json', 'Content-Length': body.length } }, (r) => r.resume());
+    headers: { 'X-MyAgents-Spawn': process.argv[3], 'Content-Type': 'application/json', 'Content-Length': body.length } }, (r) => r.resume());
   req.on('error', () => {});
   req.end(body);
 });
@@ -159,18 +160,27 @@ export function buildSessionStartHookCommand(
   return `${quote(nodePath)} ${quote(forwarderPath)} ${sidecarPort}`;
 }
 
-function generateHookSettings(sidecarPort: number): string | null {
+let activeHook: { spawnId: string; receive: (id: string) => void } | undefined;
+
+export function acceptClaudeSessionStart(spawnId: string | null, sessionId: unknown): boolean {
+  if (!activeHook || activeHook.spawnId !== spawnId || typeof sessionId !== 'string' || !sessionId) return false;
+  activeHook.receive(sessionId);
+  return true;
+}
+
+export function createClaudeSessionStartHook(sidecarPort: number, receive: (id: string) => void, directory = HOOK_DIR) {
+  const spawnId = randomUUID();
+  const settingsPath = join(directory, `settings-${spawnId}.json`);
   try {
-    ensureDirSync(HOOK_DIR);
+    ensureDirSync(directory);
 
     // Write forwarder script (idempotent)
-    const forwarderPath = join(HOOK_DIR, 'forwarder.cjs');
+    const forwarderPath = join(directory, 'forwarder-v2.cjs');
     if (!existsSync(forwarderPath)) {
       writeFileSync(forwarderPath, FORWARDER_SCRIPT, { mode: 0o755 });
     }
 
     // Write settings JSON (per-process to avoid collisions)
-    const settingsPath = join(HOOK_DIR, `settings-${process.pid}.json`);
     writeFileSync(settingsPath, JSON.stringify({
       hooks: {
         SessionStart: [{
@@ -178,11 +188,19 @@ function generateHookSettings(sidecarPort: number): string | null {
           // Keep the Bash command-hook contract supported by older system CC
           // installs (exec-form args only arrived in 2.1.139). Explicit shell
           // also makes quoting independent of newer CC's PowerShell default.
-          hooks: [{ type: 'command', shell: 'bash', command: buildSessionStartHookCommand(forwarderPath, sidecarPort) }],
+          hooks: [{ type: 'command', shell: 'bash', command: buildSessionStartHookCommand(forwarderPath, sidecarPort) + ' ' + spawnId }],
         }],
       },
     }));
-    return settingsPath;
+    activeHook = { spawnId, receive };
+    return {
+      spawnId, settingsPath,
+      dispose() {
+        if (activeHook?.spawnId === spawnId) activeHook = undefined;
+        try { rmSync(settingsPath, { force: true }); }
+        catch (error) { console.warn('[claude-code] Failed to remove retired hook settings:', error); }
+      },
+    };
   } catch (err) {
     console.warn('[claude-code] Failed to generate hook settings:', err);
     return null;
@@ -197,7 +215,7 @@ class ClaudeCodeProcess implements RuntimeProcess {
   private proc: Subprocess;
   private encoder = new TextEncoder();
 
-  constructor(proc: Subprocess) {
+  constructor(proc: Subprocess, readonly disposeHook?: () => void) {
     this.proc = proc;
     this.pid = proc.pid;
   }
@@ -262,17 +280,9 @@ function mapPermissionModeToCc(mode: string): string {
   }
 }
 
+
 export class ClaudeCodeRuntime implements AgentRuntime {
   readonly type: RuntimeType = 'claude-code';
-
-  // Track content_block_index → toolUseId for associating input_json_delta with tool blocks
-  private blockIndexToToolUseId = new Map<string, string>();
-  private nativeMessageIds = new Map<string, string>();
-  // Track content_block_index → block type for correct stop events
-  private blockIndexToType = new Map<string, 'text' | 'thinking' | 'tool_use'>();
-  // PRD 0.2.32 — 最近一条主轮 assistant message 的 usage（context 占用源；result.usage 是
-  // 整 turn 累计不能用）。每条主轮 assistant message 覆盖，turn 末（result）消费后重置。
-  private lastMainAssistantUsage: { inputTokens: number; cacheReadTokens: number; cacheCreationTokens: number } | null = null;
 
   async detect(options?: RuntimeDetectionOptions): Promise<RuntimeDetection> {
     await ensureShellPath();
@@ -308,11 +318,6 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     options: SessionStartOptions,
     onEvent: UnifiedEventCallback,
   ): Promise<RuntimeProcess> {
-    // Clear stale state from previous sessions (singleton instance, maps persist)
-    this.nativeMessageIds.clear();
-    this.blockIndexToToolUseId.clear();
-    this.blockIndexToType.clear();
-
     // Age-based GC for tmp system-prompt files — see cleanupStaleSystemPrompts().
     cleanupStaleSystemPrompts();
 
@@ -421,13 +426,6 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     // Read the sidecar's HTTP port from the --port CLI arg
     const portArgIdx = process.argv.indexOf('--port');
     const sidecarPort = portArgIdx >= 0 ? parseInt(process.argv[portArgIdx + 1], 10) : 0;
-    if (sidecarPort > 0) {
-      const hookSettingsPath = generateHookSettings(sidecarPort);
-      if (hookSettingsPath) {
-        args.push('--settings', hookSettingsPath);
-      }
-    }
-
     // Additional args from config
     if (options.additionalArgs?.length) {
       args.push(...options.additionalArgs);
@@ -459,32 +457,35 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     const ccEnv = augmentedProcessEnv('claude-code', options.envPolicy);
     ccEnv.PWD = options.workspacePath;
     ccEnv.MYAGENTS_SESSION_ID = options.sessionId;
-    const proc = spawn([resolveCommand('claude', ccEnv), ...args], {
-      cwd: options.workspacePath,
-      env: ccEnv,
-      stdout: 'pipe',
-      stderr: 'pipe',
-      stdin: 'pipe',
-      detached: process.platform !== 'win32',
-      windowsHide: true,
-    });
-
-    const handle = new ClaudeCodeProcess(proc);
-
-    // Send initial message via stdin (must happen before reading stdout to avoid deadlock)
-    if (options.initialTurn) {
-      const content = buildMessageContent(options.initialTurn.message, options.initialTurn.images);
-      const userMsg = {
-        type: 'user',
-        message: { role: 'user', content },
-        parent_tool_use_id: null,
-      };
-      await handle.writeLine(JSON.stringify(userMsg));
-      console.log(`[claude-code] Initial message sent via stdin (${options.initialTurn.message.length} chars, ${options.initialTurn.images?.length ?? 0} images)`);
+    const hook = sidecarPort > 0 && options.onNativeSessionId
+      ? createClaudeSessionStartHook(sidecarPort, options.onNativeSessionId)
+      : undefined;
+    if (hook) args.push('--settings', hook.settingsPath);
+    let proc: Subprocess;
+    try {
+      proc = spawn([resolveCommand('claude', ccEnv), ...args], {
+        cwd: options.workspacePath,
+        env: ccEnv,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        stdin: 'pipe',
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+      });
+    } catch (error) {
+      hook?.dispose();
+      throw error;
     }
+    // Register retirement before writing stdin, which can already fail on EPIPE.
+    void proc.exited.then(() => hook?.dispose(), () => hook?.dispose());
+    const handle = new ClaudeCodeProcess(proc, hook?.dispose);
 
-    if (!proc.stdout || !proc.stderr) {
-      throw new Error('Claude Code process: stdout/stderr pipes unavailable');
+    try {
+      if (!proc.stdout || !proc.stderr) throw new Error('Claude Code process: stdout/stderr pipes unavailable');
+      if (options.initialTurn) await this.sendMessage(handle, options.initialTurn.message, options.initialTurn.images);
+    } catch (error) {
+      await this.stopSession(handle);
+      throw error;
     }
     // Pattern 6: every console.* and onEvent invocation triggered by the
     // event-pump runs inside an ALS frame stamped with `runtime` so the
@@ -591,6 +592,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
   }
 
   async stopSession(process: RuntimeProcess): Promise<void> {
+    (process as ClaudeCodeProcess).disposeHook?.();
     if (process.exited) return;
 
     // Close stdin to let CC finish naturally (awaits EOF propagation)
@@ -606,12 +608,6 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         }
       },
     });
-
-    // Clean up per-process hook settings file
-    try {
-      const settingsPath = join(HOOK_DIR, `settings-${process.pid}.json`);
-      if (existsSync(settingsPath)) unlinkSync(settingsPath);
-    } catch { /* best-effort cleanup */ }
   }
 
   // ─── Private: NDJSON event stream reader ───
@@ -621,6 +617,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     onEvent: UnifiedEventCallback,
     handle: ClaudeCodeProcess,
   ): Promise<void> {
+    const parser = new ClaudeCodeStreamParser();
     const reader = stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -647,7 +644,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
           // Raw NDJSON is transport. With --include-partial-messages it can
           // contain text/thinking/tool deltas, so diagnostics begin only after
           // parseLine() has reduced the frame to a semantic event summary.
-          const parsed = this.parseLine(line);
+          const parsed = parser.parseLine(line);
           if (parsed) {
             const events = Array.isArray(parsed) ? parsed : [parsed];
             for (const event of events) {
@@ -735,9 +732,20 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
   }
 
-  // ─── Private: NDJSON line parser ───
+}
 
-  private parseLine(line: string): UnifiedEvent | UnifiedEvent[] | null {
+/** Native block indexes, provenance and usage are scoped to one stdout stream. */
+export class ClaudeCodeStreamParser {
+  // Track content_block_index → toolUseId for associating input_json_delta with tool blocks
+  private readonly blockIndexToToolUseId = new Map<string, string>();
+  private readonly nativeMessageIds = new Map<string, string>();
+  // Track content_block_index → block type for correct stop events
+  private readonly blockIndexToType = new Map<string, 'text' | 'thinking' | 'tool_use'>();
+  // PRD 0.2.32 — 最近一条主轮 assistant message 的 usage（context 占用源；result.usage 是
+  // 整 turn 累计不能用）。每条主轮 assistant message 覆盖，turn 末（result）消费后重置。
+  private lastMainAssistantUsage: { inputTokens: number; cacheReadTokens: number; cacheCreationTokens: number } | null = null;
+
+  parseLine(line: string): UnifiedEvent | UnifiedEvent[] | null {
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(line);
@@ -845,7 +853,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
   }
 
-  private parseStreamEvent(event: Record<string, unknown> | undefined, parent = ''): UnifiedEvent | null {
+  private parseStreamEvent(event: Record<string, unknown> | undefined, parent: string): UnifiedEvent | null {
     if (!event) return null;
     const key = (index: number) => `${parent}:${index}`;
 
@@ -968,10 +976,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     if (typeof msg.model === 'string' && msg.model) {
       events.push({ kind: 'model_update', model: msg.model });
     }
+    const subtype = this.mapResultSubtype(msg.subtype as string);
     events.push({
       kind: 'session_complete',
       result: (msg.result as string) || '',
-      subtype: this.mapResultSubtype(msg.subtype as string),
+      subtype: msg.is_error === true && subtype === 'success' ? 'error' : subtype,
     });
     return events.length === 1 ? events[0]! : events;
   }

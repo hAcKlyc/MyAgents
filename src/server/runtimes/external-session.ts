@@ -5313,6 +5313,9 @@ async function _doStartExternalSession(options: {
         // Stop invalidate the promotion while initialize/resume is still
         // awaiting and before any runtime can consume the prompt.
         initialTurn: runtimeInitialTurn,
+        ...(runtimeType === 'claude-code' ? { onNativeSessionId: (id: string) => {
+          if (currentEventReceiver === receive && getExternalRuntimeGeneration() === nativeGeneration) setRuntimeSessionId(id);
+        } } : {}),
         systemPromptAppend,
         ...(dshSystemContext === undefined
           ? {}
