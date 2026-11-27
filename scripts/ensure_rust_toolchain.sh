@@ -33,7 +33,11 @@ else
 fi
 
 echo "  Rust toolchain: ${RUST_TOOLCHAIN}"
-rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+# A pinned, installed toolchain is already a complete local build input.
+# Calling "install" even on a hit makes rustup contact the distribution server.
+if ! rustup run "$RUST_TOOLCHAIN" rustc --version >/dev/null 2>&1; then
+    rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+fi
 
 for component in "${COMPONENTS[@]}"; do
     echo "  Rust component: ${component}"
