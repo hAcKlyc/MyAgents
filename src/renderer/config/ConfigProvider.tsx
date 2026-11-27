@@ -624,27 +624,27 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             return;
         }
 
-        let cancelled = false;
+        const controller = new AbortController();
         setManagedCodexCatalog(previous => ({
             key: managedCodexModelListKey,
             models: previous.key === managedCodexModelListKey ? previous.models : [],
             status: 'loading',
         }));
-        apiGetJson<{ models?: RuntimeModelInfo[] }>('/api/runtime/models?type=codex&source=managed-provider')
+        apiGetJson<{ models?: RuntimeModelInfo[] }>('/api/runtime/models?type=codex&source=managed-provider', { signal: controller.signal })
             .then((result) => {
-                if (cancelled) return;
+                if (controller.signal.aborted) return;
                 setManagedCodexCatalog({ key: managedCodexModelListKey,
                     models: Array.isArray(result.models) ? result.models : [], status: 'ready' });
             })
             .catch((err) => {
-                if (cancelled) return;
+                if (controller.signal.aborted) return;
                 console.warn('[managed-codex] failed to load provider model list', err);
                 // A failed refresh is not evidence that the installed runtime
                 // lost its models. Only an identity change discards its snapshot.
                 setManagedCodexCatalog(previous => ({ ...previous, status: 'error' }));
             });
 
-        return () => { cancelled = true; };
+        return () => controller.abort();
     }, [
         managedCodexReadiness.reason,
         managedCodexModelListKey,

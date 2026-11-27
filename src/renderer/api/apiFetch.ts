@@ -47,8 +47,8 @@ export async function apiPostJson<T>(endpoint: string, data: unknown): Promise<T
 /**
  * GET JSON from API endpoint
  */
-export async function apiGetJson<T>(endpoint: string): Promise<T> {
-    const response = await apiFetch(endpoint);
+export async function apiGetJson<T>(endpoint: string, options?: Pick<RequestInit, 'signal'>): Promise<T> {
+    const response = await apiFetch(endpoint, options);
 
     if (!response.ok) {
         const responseText = await response.text();

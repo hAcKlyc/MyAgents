@@ -1,7 +1,7 @@
 // Tauri IPC client for communicating with the Rust backend
 // Handles sidecar lifecycle and provides server URL for HTTP communication
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke, Resource } from '@tauri-apps/api/core';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
 
@@ -366,13 +366,7 @@ export function getActiveTabId(): string | undefined {
  * Proxy HTTP request through Rust to bypass WebView CORS
  * Falls back to native fetch in browser mode
  *
- * `options.signal` (AbortSignal) is honoured both at the front edge (already
- * aborted → throw immediately, never invoke Rust) and at the catch site
- * (aborted between request and failure → throw AbortError silently, no
- * "Sidecar gone" log noise). The underlying Tauri `invoke` cannot itself
- * be interrupted, but post-hoc filtering still lets callers — typically
- * useEffect cleanup paths fired by tab close — hide the expected
- * lifecycle warning that would otherwise spam the unified log.
+ * Abortable Sidecar requests receive a WebView-scoped Rust cancellation handle.
  */
 type ProxyWireRequest = {
     url?: string;
@@ -385,7 +379,8 @@ type ProxyWireRequest = {
 async function invokeProxyFetch(
     browserUrl: string,
     options: RequestInit | undefined,
-    invokeRequest: (request: ProxyWireRequest) => Promise<ProxyHttpResponse>,
+    invokeRequest: (request: ProxyWireRequest, cancellation?: Channel<number>) => Promise<ProxyHttpResponse>,
+    cancellable = true,
 ): Promise<Response> {
     const signal = options?.signal;
     // Pre-check: caller already aborted (e.g., useEffect cleanup ran before
@@ -430,12 +425,20 @@ async function invokeProxyFetch(
         headers[LOG_SESSION_HEADER] = correlation.sessionId;
     }
 
+    let resource: Resource | undefined;
+    const cancel = () => { void resource?.close().catch(() => {}); };
+    const cancellation = signal && cancellable ? new Channel<number>(rid => {
+        resource = new Resource(rid);
+        if (signal.aborted) cancel();
+    }) : undefined;
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
         const result = await invokeRequest({
             method,
             body,
             headers: Object.keys(headers).length > 0 ? headers : null,
-        });
+        }, cancellation);
+        signal?.throwIfAborted();
 
         // Pattern 2 §2.3.4 / §E — Large body via sidecar ref. Rust streamed
         // the upstream straight to disk; we fetch it back via plain HTTP
@@ -452,7 +455,7 @@ async function invokeProxyFetch(
         // every >1MB workspace load (issue #109). Verified at
         // src/server/index.ts (the `/refs/:id` handler).
         if (result.ref_url) {
-            const refResp = await fetch(result.ref_url);
+            const refResp = await fetch(result.ref_url, { signal });
             // Re-stamp headers from the original upstream so callers that
             // sniff content-type / etag continue to work, but the freshly
             // fetched response carries Content-Length itself.
@@ -483,14 +486,7 @@ async function invokeProxyFetch(
             headers: result.headers,
         });
     } catch (error) {
-        // If the caller aborted while the invoke was in flight, the Tauri
-        // task may still complete server-side, but the renderer-side
-        // promise should resolve as AbortError without polluting the log.
-        // This is the common tab-close case: Cmd+W triggered useEffect
-        // cleanup → controller.abort() → request was already on the wire
-        // hitting a sidecar port that just died. The Rust side already
-        // logs that at WARN ("[proxy] Request failed ..."); duplicating it
-        // here as a renderer "Sidecar gone" line is pure noise.
+        // Surface cancellation consistently across native and browser transports.
         if (signal?.aborted) {
             throw new DOMException('proxyFetch aborted', 'AbortError');
         }
@@ -517,6 +513,8 @@ async function invokeProxyFetch(
             console.error('[proxyFetch] Error:', error);
         }
         throw error;
+    } finally {
+        signal?.removeEventListener('abort', cancel);
     }
 }
 
@@ -533,9 +531,10 @@ export async function sessionSidecarFetch(
     options?: RequestInit,
 ): Promise<Response> {
     assertSidecarPath(path);
-    return invokeProxyFetch(path, options, (request) => invoke<ProxyHttpResponse>(
+    return invokeProxyFetch(path, options, (request, cancellation) => invoke<ProxyHttpResponse>(
         'session_sidecar_http_request',
         {
+            cancellation,
             sessionIdHint,
             sidecarOwnerType: owner.type,
             sidecarOwnerId: owner.id,
@@ -549,9 +548,9 @@ export async function globalSidecarFetch(
     options?: RequestInit,
 ): Promise<Response> {
     assertSidecarPath(path);
-    return invokeProxyFetch(path, options, (request) => invoke<ProxyHttpResponse>(
+    return invokeProxyFetch(path, options, (request, cancellation) => invoke<ProxyHttpResponse>(
         'global_sidecar_http_request',
-        { request: { ...request, path } },
+        { request: { ...request, path }, cancellation },
     ));
 }
 
@@ -565,7 +564,7 @@ export async function proxyAnalyticsFetch(
     return invokeProxyFetch(url, options, (request) => invoke<ProxyHttpResponse>(
         'proxy_analytics_http_request',
         { request: { ...request, url } },
-    ));
+    ), false);
 }
 
 /**

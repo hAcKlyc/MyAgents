@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 use crate::proxy_spill::{stream_response_body, ProxySpillManager, ResponsePolicy, StreamOutcome};
@@ -985,9 +985,37 @@ pub(crate) async fn acquire_global_dispatch_with_wait(
     }
 }
 
+// Dropping the WebView resource (JS AbortSignal, or WebView destruction) closes
+// the sender. Selecting the receiver drops the reqwest future and dispatch lease.
+struct ProxyCancellation { _sender: tokio::sync::oneshot::Sender<()> }
+impl tauri::Resource for ProxyCancellation {}
+
+async fn cancellable_request(
+    webview: tauri::Webview,
+    cancellation: Option<tauri::ipc::JavaScriptChannelId>,
+    request: impl std::future::Future<Output = Result<HttpResponse, String>>,
+) -> Result<HttpResponse, String> {
+    let Some(channel) = cancellation else { return request.await };
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let rid = webview.resources_table().add(ProxyCancellation { _sender: sender });
+    let result = if channel.channel_on(webview.clone()).send(rid).is_ok() {
+        tokio::select! {
+            biased;
+            _ = receiver => Err("Sidecar request cancelled".to_string()),
+            response = request => response,
+        }
+    } else {
+        Err("Sidecar request cancelled".to_string())
+    };
+    let _ = webview.resources_table().take::<ProxyCancellation>(rid);
+    result
+}
+
 #[tauri::command]
 pub async fn session_sidecar_http_request(
     app: AppHandle,
+    webview: tauri::Webview,
+    cancellation: Option<tauri::ipc::JavaScriptChannelId>,
     sidecar_manager: tauri::State<'_, ManagedSidecarManager>,
     spill_manager: tauri::State<'_, Arc<ProxySpillManager>>,
     session_id_hint: String,
@@ -995,6 +1023,7 @@ pub async fn session_sidecar_http_request(
     sidecar_owner_id: String,
     request: SidecarHttpRequest,
 ) -> Result<HttpResponse, String> {
+    cancellable_request(webview, cancellation, async {
     let owner = frontend_sidecar_owner(&sidecar_owner_type, sidecar_owner_id)?;
     let dispatch =
         acquire_session_dispatch_with_wait(sidecar_manager.inner(), &session_id_hint, &owner)
@@ -1006,20 +1035,25 @@ pub async fn session_sidecar_http_request(
     // not keep process retirement waiting on the macOS main run loop.
     drop(dispatch);
     response
+    }).await
 }
 
 #[tauri::command]
 pub async fn global_sidecar_http_request(
     app: AppHandle,
+    webview: tauri::Webview,
+    cancellation: Option<tauri::ipc::JavaScriptChannelId>,
     sidecar_manager: tauri::State<'_, ManagedSidecarManager>,
     spill_manager: tauri::State<'_, Arc<ProxySpillManager>>,
     request: SidecarHttpRequest,
 ) -> Result<HttpResponse, String> {
+    cancellable_request(webview, cancellation, async {
     let dispatch = acquire_global_dispatch_with_wait(sidecar_manager.inner()).await?;
     let request = request.resolve(&dispatch)?;
     let response = execute_http_request(app, spill_manager.inner().clone(), request, true).await;
     drop(dispatch);
     response
+    }).await
 }
 
 #[tauri::command]

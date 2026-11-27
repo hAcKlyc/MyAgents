@@ -1,7 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodexRuntime, JsonRpcClient } from './codex';
 import type { RuntimeProcess, UnifiedEvent } from './types';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as subprocess from '../utils/subprocess';
+import * as codexCommands from './codex-command-context';
 import type { Subprocess } from '../utils/subprocess';
+
+it('reports an unavailable installation separately from a successful empty model directory', async () => {
+  const context = vi.spyOn(codexCommands, 'resolveCodexCommandContext')
+    .mockRejectedValue(new Error('private CLI diagnostic'));
+  try {
+    await expect(new CodexRuntime().queryModels()).rejects.toThrow('Codex installation unavailable for system-cli');
+  } finally {
+    context.mockRestore();
+  }
+});
 
 describe('Codex input acknowledgement lifecycle', () => {
   let output: ReadableStreamDefaultController<Uint8Array>;
@@ -92,3 +107,73 @@ describe('Codex input acknowledgement lifecycle', () => {
     await assertion;
   });
 });
+
+it('retires a cancelled discovery process tree while an independent live RPC remains usable', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-model-cancel-'));
+  const marker = join(directory, 'descendant.pid');
+  const launch = subprocess.spawn;
+  // A system CLI shim can exit on TERM while its worker holds the inherited
+  // pipe open and ignores TERM. The temporary query owns the whole group.
+  const worker = `
+    process.on('SIGTERM', () => {});
+    require('node:fs').writeFileSync(process.argv[1], String(process.pid));
+    setInterval(() => {}, 1000);
+  `;
+  const shim = String.raw`
+    const { spawn } = require('node:child_process');
+    const lines = require('node:readline').createInterface({ input: process.stdin });
+    lines.on('line', line => {
+      const { method, id } = JSON.parse(line);
+      if (method === 'initialize') process.stdout.write(JSON.stringify({id,result:{}})+'\n');
+      if (method === 'model/list') {
+        spawn(process.execPath, ['-e', process.argv[2], process.argv[1]], {stdio:['ignore','inherit','inherit']});
+      }
+    });
+  `;
+  const liveServer = String.raw`
+    let requests = 0;
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id } = JSON.parse(line);
+      if (++requests > 1) process.stdout.write(JSON.stringify({id, result:{data:[{id:'live'}]}})+'\n');
+    });
+  `;
+  const live = launch([process.execPath, '-e', liveServer]);
+  const rpc = new JsonRpcClient(live);
+  const reading = rpc.startReading();
+  const processHandle = { rpc, exited: false, models: [] } as unknown as RuntimeProcess;
+  const context = vi.spyOn(codexCommands, 'resolveCodexCommandContext').mockResolvedValue({
+    source: 'system-cli', commandPath: join(directory, 'codex'), env: {},
+  });
+  let temporary: Subprocess | undefined;
+  const spawning = vi.spyOn(subprocess, 'spawn').mockImplementation((_argv, options) => {
+    temporary = launch([process.execPath, '-e', shim, marker, worker], options);
+    return temporary;
+  });
+  let descendant = 0;
+  try {
+    const runtime = new CodexRuntime();
+    const abort = new AbortController();
+    const temporaryQuery = runtime.queryModels({ signal: abort.signal });
+    const liveQuery = runtime.queryModels({ signal: abort.signal, process: processHandle });
+    const stopped = Promise.all([temporaryQuery, liveQuery].map(query =>
+      expect(query).rejects.toMatchObject({ name: 'AbortError' })));
+    await vi.waitFor(() => { descendant = Number(readFileSync(marker, 'utf8')); }, { timeout: 5_000 });
+    abort.abort();
+    await stopped;
+    expect(temporary?.pid).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(() => process.kill(descendant, 0)).toThrow());
+    expect(() => process.kill(temporary!.pid, 0)).toThrow();
+    await expect(runtime.queryModels({ process: processHandle })).resolves.toMatchObject([{ value: 'live' }]);
+    expect(spawning).toHaveBeenCalledTimes(1);
+  } finally {
+    // The fixture must clean up even if a future regression strands a child.
+    if (descendant) try { process.kill(descendant, 'SIGKILL'); } catch { /* exited */ }
+    temporary?.kill('SIGKILL');
+    rpc.destroy();
+    live.kill();
+    await Promise.all([live.exited, reading]);
+    spawning.mockRestore();
+    context.mockRestore();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 12_000);

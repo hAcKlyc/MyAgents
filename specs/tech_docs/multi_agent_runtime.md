@@ -359,7 +359,9 @@ CLI 诊断命令与真实 Session 启动使用同一个 env resolver 和 adapter
 
 Codex 模型和推理强度来自原生 `model/list`（含分页），不维护静态模型白名单。已有 Codex Session 查询自己的活跃 app-server，包含 `system-cli` 和 `managed-provider`；没有活跃对应 Session 时才临时启动已安装 CLI 查询。临时查询的五分钟缓存按 Runtime source、解析后 executable/文件 revision、原生 home 与 PATH 区分，安装来源变化不会沿用另一份 CLI 的目录。
 
-DSH 与 Codex 共用 `runtimeSupportsPrewarm()`，先建立 Product Session/config owner 再预热。DSH compact 使用 `session/compact`；reasoning delta 若无独立 block lifecycle，由 Host 补齐 start/stop 后投影，保持与 text/tool 的顺序。
+Launcher 打开模型菜单时查询目录。Rust 的安装探测以规范可执行文件路径、修改时间和大小生成不透明 revision；系统 Codex 还纳入其原生 home 中 `auth.json` 的文件元数据。revision 改变时界面立即清除旧目录，同一安装查询失败时继续显示上一次成功结果。托管 Codex 的账号与安装状态由 ConfigProvider 观测。
+
+DSH、Codex 与 Antigravity 共用 `runtimeSupportsPrewarm()`，先建立 Product Session/config owner 再预热。DSH compact 使用 `session/compact`；reasoning delta 若无独立 block lifecycle，由 Host 补齐 start/stop 后投影，保持与 text/tool 的顺序。
 
 ## 10. Context 用量
 

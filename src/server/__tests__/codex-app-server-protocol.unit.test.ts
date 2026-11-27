@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -582,6 +582,16 @@ describe('Codex app-server protocol helpers', () => {
     const installedKey = codexModelCacheKey('system-cli', context);
     writeFileSync(binary, 'updated installation');
     expect(codexModelCacheKey('system-cli', context)).not.toBe(installedKey);
+    const accountHome = tempWorkspace();
+    const authFile = join(accountHome, 'auth.json');
+    const sameTime = new Date(1_700_000_000_000);
+    const accountContext = { ...context, codexHome: accountHome };
+    writeFileSync(authFile, 'account A');
+    utimesSync(authFile, sameTime, sameTime);
+    const signedInKey = codexModelCacheKey('system-cli', accountContext);
+    writeFileSync(authFile, 'replacement account');
+    utimesSync(authFile, sameTime, sameTime);
+    expect(codexModelCacheKey('system-cli', accountContext)).not.toBe(signedInKey);
   });
 
   it('keeps system-cli Codex app-server startup free of managed provider MCP config', () => {

@@ -6,6 +6,16 @@ import type { RuntimeProcess } from './types';
 const models = [{ value: 'sol', displayName: 'Sol', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: ['low', 'high', 'ultra', 'future-tier'].map(reasoningEffort => ({ reasoningEffort })) }, { value: 'luna', displayName: 'Luna', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }];
 
 describe('Codex model capabilities', () => {
+  it('stops pagination when its subscriber leaves the live process', async () => {
+    const controller = new AbortController();
+    const call = vi.fn(async () => {
+      controller.abort(new Error('menu closed'));
+      return { data: [], nextCursor: 'page-two' };
+    });
+    await expect(readCodexModels({ call }, controller.signal)).rejects.toThrow('menu closed');
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
   it('reads every page, preserving canonical model IDs and future effort descriptions', async () => {
     const call = vi.fn().mockResolvedValueOnce({ data: [{ id: 'alias', model: 'sol', displayName: 'Sol', defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'future-tier', description: 'Native description' }] }], nextCursor: 'page2' }).mockResolvedValueOnce({ data: [{ id: 'luna' }], nextCursor: null });
     const result = await readCodexModels({ call });

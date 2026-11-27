@@ -3356,7 +3356,8 @@ async function main() {
             {
               runtimeSource,
               signal: request.signal,
-              throwOnError: type === 'antigravity',
+              throwOnError: type === 'codex' || type === 'antigravity',
+              inventoryRevision: url.searchParams.get('inventoryRevision') ?? undefined,
             },
           );
           return jsonResponse({ models });

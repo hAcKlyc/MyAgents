@@ -15,6 +15,7 @@ let activeCapabilityRevision: string | null = null;
 let isRunning = false;
 let startingPromise: Promise<void> | null = null;
 let startingSessionId: string | null = null;
+let promotedSession: { pending: string; product: string } | null = null;
 let userRequestedExternalStop = false;
 
 let lastSessionId = '';
@@ -40,6 +41,7 @@ export function resetExternalLifecycleState(): void {
   isRunning = false;
   startingPromise = null;
   startingSessionId = null;
+  promotedSession = null;
   userRequestedExternalStop = false;
   lastRuntimeSessionId = '';
   lastAnalyticsSource = 'desktop';
@@ -95,6 +97,7 @@ export function beginExternalLifecycleStart(sessionId: string): () => void {
 
 export function updateExternalLifecycleStartingSessionId(expected: string, next: string): void {
   if (startingSessionId === expected) {
+    promotedSession = { pending: expected, product: next };
     startingSessionId = next;
   }
 }
@@ -215,6 +218,11 @@ export function clearExternalRuntimeSessionId(): void {
 
 export function getExternalRuntimeSessionId(): string {
   return lastRuntimeSessionId;
+}
+
+export function matchesCurrentExternalProduct(expected: string): boolean {
+  const current = getCurrentExternalBoundSessionId();
+  return current === expected || (promotedSession?.pending === expected && promotedSession.product === current);
 }
 
 export function getCurrentExternalBoundSessionId(): string {

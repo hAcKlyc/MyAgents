@@ -8,8 +8,9 @@ import { parseAsyncQuestionSet } from '../../shared/asyncUserQuestions';
 // Session: thread/start (new) / thread/resume (continuing)
 
 import { randomUUID } from 'node:crypto';
+import { raceWithAbortSignal } from '../utils/cancellation';
 import { readCodexModels, resolveManagedCodexEffort } from './codex-models';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { spawn, type Subprocess, type SubprocessStdin } from '../utils/subprocess';
 import { writeFileSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
@@ -2405,19 +2406,20 @@ const modelCache = new Map<string, { models: RuntimeModelInfo[]; timestamp: numb
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 export function codexModelCacheKey(runtimeSource: RuntimeSource, context: CodexCommandContext): string {
-  // Include the resolved target: version-manager symlinks can select a different
-  // installation without changing the command spelling. Live sessions use RPC.
-  let executable = context.commandPath;
-  let revision = '';
-  try {
-    executable = realpathSync(executable);
-    const stat = statSync(executable);
-    revision = `${stat.size}:${stat.mtimeMs}`;
-  } catch { /* unavailable executable will fail at spawn */ }
+  // Keep the executable and file-backed account revisions aligned with Rust
+  // inventory, including symlink changes under the same configured path.
+  const fileIdentity = (path: string) => {
+    try {
+      const resolved = realpathSync(path);
+      const stat = statSync(resolved);
+      return [resolved, stat.size, stat.mtimeMs];
+    } catch { return [path]; }
+  };
+  const home = context.codexHome ?? context.env.CODEX_HOME
+    ?? join(context.env.HOME ?? context.env.USERPROFILE ?? homedir(), '.codex');
   return JSON.stringify([
-    runtimeSource, executable, context.version, revision,
-    context.codexHome ?? context.env.CODEX_HOME ?? context.env.HOME ?? context.env.USERPROFILE,
-    context.env.Path ?? context.env.PATH,
+    runtimeSource, fileIdentity(context.commandPath), context.version,
+    fileIdentity(join(home, 'auth.json')), home, context.env.Path ?? context.env.PATH,
   ]);
 }
 
@@ -2527,13 +2529,16 @@ export class JsonRpcClient {
   }
 
   /** Start the background reader loop. Must be called once after construction. */
-  async startReading(): Promise<void> {
+  async startReading(signal?: AbortSignal): Promise<void> {
     if (this.reading) return;
     this.reading = true;
     const stdout = this.proc.stdout;
     if (!stdout) return;
 
     const reader = (stdout as ReadableStream<Uint8Array>).getReader();
+    const stopReader = () => { void reader.cancel().catch(() => {}); };
+    signal?.addEventListener('abort', stopReader, { once: true });
+    if (signal?.aborted) stopReader();
     const decoder = new TextDecoder();
     let buffer = '';
 
@@ -2556,6 +2561,7 @@ export class JsonRpcClient {
       if (String(err).includes('cancel') || String(err).includes('closed')) return;
       console.error('[codex-rpc] Reader error:', summarizeCodexErrorForLog(err));
     } finally {
+      signal?.removeEventListener('abort', stopReader);
       reader.releaseLock();
       // Reject all pending requests
       for (const [, { reject }] of this.pending) {
@@ -3465,29 +3471,36 @@ export class CodexRuntime implements AgentRuntime {
     return { ...detection, version: detection.version.replace(/^codex-cli\s*/i, '') };
   }
 
-  async queryModels(options: { runtimeSource?: RuntimeSource; process?: RuntimeProcess } = {}): Promise<RuntimeModelInfo[]> {
+  async queryModels(options: { runtimeSource?: RuntimeSource; process?: RuntimeProcess; signal?: AbortSignal } = {}): Promise<RuntimeModelInfo[]> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     const runtimeSource = options.runtimeSource ?? 'system-cli';
     if (options.process && !options.process.exited) {
       const process = options.process as CodexProcess;
       try {
-        const models = await readCodexModels(process.rpc);
+        const discovery = readCodexModels(process.rpc, signal);
+        const models = await (signal ? raceWithAbortSignal(discovery, signal) : discovery);
         if (process.exited) throw new Error('Codex process exited during model discovery');
         process.models = models;
         return models;
       } catch (error) {
+        signal?.throwIfAborted();
         if (!process.exited && process.models.length) return process.models;
         throw error;
       }
     }
     let context: CodexCommandContext;
     try {
-      context = await resolveCodexCommandContext({ source: runtimeSource });
+      const resolving = resolveCodexCommandContext({ source: runtimeSource });
+      context = await (signal ? raceWithAbortSignal(resolving, signal) : resolving);
+      signal?.throwIfAborted();
     } catch (err) {
+      signal?.throwIfAborted();
       console.error(
         `[codex] Failed to resolve model runtime for source=${runtimeSource}:`,
         summarizeCodexErrorForLog(err),
       );
-      return [];
+      throw new Error(`Codex installation unavailable for ${runtimeSource}`);
     }
     const cacheKey = codexModelCacheKey(runtimeSource, context);
     // Return cached if fresh
@@ -3497,23 +3510,27 @@ export class CodexRuntime implements AgentRuntime {
     }
 
     try {
-      const models = await this.queryModelsViaAppServer(runtimeSource, context);
+      const models = await this.queryModelsViaAppServer(runtimeSource, context, signal);
+      signal?.throwIfAborted();
       modelCache.set(cacheKey, { models, timestamp: Date.now() });
       return models;
     } catch (err) {
+      signal?.throwIfAborted();
       console.error(
         `[codex] Failed to query models for source=${runtimeSource}:`,
         summarizeCodexErrorForLog(err),
       );
-      // Return cached even if stale, or empty
-      return cached?.models ?? [];
+      if (cached) return cached.models;
+      throw new Error(`Codex model discovery failed for ${runtimeSource}`);
     }
   }
 
   private async queryModelsViaAppServer(
     runtimeSource: RuntimeSource,
     context: CodexCommandContext,
+    signal?: AbortSignal,
   ): Promise<RuntimeModelInfo[]> {
+    signal?.throwIfAborted();
     // Spawn a temporary app-server to query model/list
     const codexEnv = context.env;
     const proc = spawn(buildCodexAppServerArgs({
@@ -3525,20 +3542,35 @@ export class CodexRuntime implements AgentRuntime {
       stderr: 'pipe',
       stdin: 'pipe',
       env: codexEnv,
+      detached: process.platform !== 'win32',
+      windowsHide: true,
     });
 
     const rpc = new JsonRpcClient(proc);
-    // Start reader in background (awaited in finally block below)
-    const readerDone = rpc.startReading();
+    const reader = new AbortController();
+    const readerDone = rpc.startReading(reader.signal);
 
+    let retirement: Promise<unknown> | undefined;
+    const stop = () => {
+      rpc.destroy();
+      // This disposable query has no turn to drain. A CLI shim may exit on
+      // TERM while its descendants ignore it, so stop the whole group at once.
+      if (proc.pid > 0) retirement ??= killWithEscalation({
+        pid: proc.pid, kill: signal => proc.kill(signal), waitForExit: () => proc.exited,
+      }, { gracefulSignal: 'SIGKILL', gracefulMs: 500, hardMs: 2_000, killTree: true });
+    };
+    signal?.addEventListener('abort', stop, { once: true });
     try {
       await initializeCodexRpc(rpc, 10_000);
 
-      return await readCodexModels(rpc);
+      return await readCodexModels(rpc, signal);
     } finally {
-      rpc.destroy();
-      try { proc.kill(); } catch { /* ignore */ }
-      await readerDone.catch(() => {});
+      signal?.removeEventListener('abort', stop);
+      stop();
+      await retirement;
+      // Even an unkillable or escaped CLI descendant may hold our stdout pipe.
+      reader.abort();
+      await readerDone;
     }
   }
 

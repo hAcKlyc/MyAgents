@@ -4,11 +4,12 @@ import { normalizeReasoningEffort, reasoningEffortAfterModelChange } from '../..
 type ModelRpc = { call(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> };
 
 /** Read the native catalog, including pagination. Never maintain effort enums here. */
-export async function readCodexModels(rpc: ModelRpc): Promise<RuntimeModelInfo[]> {
+export async function readCodexModels(rpc: ModelRpc, signal?: AbortSignal): Promise<RuntimeModelInfo[]> {
   const models: RuntimeModelInfo[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
   do {
+    signal?.throwIfAborted();
     const result = await rpc.call('model/list', { includeHidden: false, ...(cursor ? { cursor } : {}) }, 10_000) as {
       data: Array<{
         id: string; model?: string; displayName?: string; description?: string;

@@ -1,3 +1,4 @@
+import { raceWithAbortSignal } from '../utils/cancellation';
 import { antigravityToolTelemetryName } from '../../shared/antigravityToolTelemetry';
 import { projectMessagePage, type MessagePageRequest } from '../session-transcript/message-page';
 import { fingerprintSessionMcp } from '../session-core/mcp-sync-policy';
@@ -354,6 +355,7 @@ import {
   clearExternalPrewarmingSession,
   clearExternalRuntimeSessionId,
   getCurrentExternalBoundSessionId,
+  matchesCurrentExternalProduct,
   getExternalActivePair,
   getExternalActiveOfficialToolIds,
   getExternalActiveCapabilityRevision,
@@ -9743,64 +9745,62 @@ export async function queryRuntimeModels(
     runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
     signal?: AbortSignal;
     throwOnError?: boolean;
+    inventoryRevision?: string;
   } = {},
 ): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
   const runtimeSource =
     runtimeType === 'antigravity' ? 'system-cli' : runtimeType === 'codex' ? options.runtimeSource ?? 'system-cli' : undefined;
-  const catalogSessionId = getCurrentBoundSessionId();
-  const sessionCatalog = runtimeType === 'codex' || runtimeType === 'antigravity';
+  const sessionCatalog = (runtimeType === 'codex' || runtimeType === 'antigravity') &&
+    getCurrentRuntimeType() === runtimeType && getCurrentRuntimeSource() === runtimeSource;
+  const sessionRole = process.env.MYAGENTS_SIDECAR_ROLE === 'session';
+  const productId = getCurrentBoundSessionId();
+  const changed = () => new Error('Runtime Session changed during model discovery');
+  const readOwner = () => {
+    const pair = sessionCatalog ? getExternalActivePair() : null;
+    return pair?.runtime.type === runtimeType && !pair.process.exited ? pair : null;
+  };
+  const verifyProduct = () => {
+    options.signal?.throwIfAborted();
+    if (sessionCatalog && productId && !matchesCurrentExternalProduct(productId)) throw changed();
+  };
+  const waitForLifecycle = () => {
+    const starting = awaitExternalLifecycleStarting();
+    return options.signal ? raceWithAbortSignal(starting, options.signal) : starting;
+  };
   try {
-    if (sessionCatalog && getCurrentRuntimeType() === runtimeType && getCurrentRuntimeSource() === runtimeSource) {
-      await awaitExternalLifecycleStarting();
-    }
-    const runtime = sessionCatalog ? getExternalActiveRuntime() : null;
-    const process = runtime?.type === runtimeType && runtimeSource === getCurrentRuntimeSource()
-      ? getExternalActiveProcess()
-      : null;
-    const readAntigravitySessionCatalog = async () => {
-      if (runtimeType !== 'antigravity' || getCurrentRuntimeType() !== runtimeType) return null;
-      await awaitExternalLifecycleStarting();
-      options.signal?.throwIfAborted();
-      const current = getExternalActivePair();
-      const currentSessionId = getCurrentBoundSessionId();
-      if (current?.runtime.type !== runtimeType || current.process.exited) return null;
-      if (catalogSessionId && !isPendingSessionId(catalogSessionId) && catalogSessionId !== currentSessionId) {
-        throw new Error('Runtime Session changed during model discovery');
-      }
-      return current.runtime.queryModels({ process: current.process, runtimeSource, signal: options.signal });
-    };
-    let models: unknown[];
-    try {
-      models = runtime && process && !process.exited
-        ? await runtime.queryModels({ runtimeSource, process, signal: options.signal })
-        : await queryRuntimeModelsSingleFlight(
-            runtimeType,
-            async (signal) => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal }),
-            runtimeSource,
-            options.signal,
-          );
-    } catch (error) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
-      throw error;
-    }
+    if (sessionCatalog) await waitForLifecycle();
+    verifyProduct();
+    const generation = getExternalRuntimeGeneration();
+    const bound = readOwner();
+    const discoveryScope = sessionRole && sessionCatalog && runtimeType === 'antigravity' && !bound
+      ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
+      : sessionRole ? undefined : options.inventoryRevision;
+    const query = bound
+      ? bound.runtime.queryModels({ runtimeSource, process: bound.process, signal: options.signal })
+      : queryRuntimeModelsSingleFlight(
+          runtimeType,
+          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal }),
+          runtimeSource, options.signal, discoveryScope,
+        );
+    let result: unknown[];
+    let failure: { error: unknown } | undefined;
+    try { result = await query; }
+    catch (error) { failure = { error }; result = []; }
 
-    // A temporary Antigravity catalog can race a pending Tab's first prompt
-    // or a configuration restart. Use the ready process's native catalog.
-    if (runtimeType === 'antigravity' && !process && isExternalLifecycleStarting()) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
+    if (sessionCatalog && isExternalLifecycleStarting()) await waitForLifecycle();
+    verifyProduct();
+    const latest = readOwner();
+    if (sessionCatalog && (latest?.process !== bound?.process || generation !== getExternalRuntimeGeneration())) {
+      if (runtimeType !== 'antigravity' || !latest) throw changed();
+      // Even an empty directory published by this bound ACP worker is authoritative.
+      const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
+      verifyProduct();
+      if (readOwner()?.process !== latest.process) throw changed();
+      return models;
     }
-    const currentProcess = getExternalActiveRuntime()?.type === runtimeType && runtimeSource === getCurrentRuntimeSource()
-      ? getExternalActiveProcess()
-      : null;
-    if (sessionCatalog && currentProcess !== process) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
-      throw new Error('Runtime Session changed during model discovery');
-    }
-    return models;
+    if (failure) throw failure.error;
+    return result;
   } catch (err) {
     if (!options.signal?.aborted) {
       console.error(`[external-session] Failed to query models for ${runtimeType}:`,

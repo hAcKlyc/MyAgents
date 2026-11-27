@@ -11,7 +11,7 @@ interface InFlightModelQuery {
 const inFlightModelQueries = new Map<string, InFlightModelQuery>();
 // The app-wide Antigravity discovery catalog is separate from each live ACP session.
 const antigravityCatalogTtlMs = 60_000;
-let antigravityCatalog: { models: unknown[]; expiresAt: number } | undefined;
+let antigravityCatalog: { scope: string; models: unknown[]; expiresAt: number } | undefined;
 
 function modelQueryKey(runtimeType: RuntimeType, runtimeSource?: RuntimeSource): string {
   return `${runtimeType}:${runtimeSource ?? 'system-cli'}`;
@@ -22,18 +22,19 @@ export async function queryRuntimeModelsSingleFlight(
   queryer: (signal: AbortSignal) => Promise<unknown[]>,
   runtimeSource?: RuntimeSource,
   signal?: AbortSignal,
+  cacheScope?: string,
 ): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
   if (signal?.aborted) throw signal.reason ?? new Error('Runtime model query aborted');
 
-  const cacheAntigravityCatalog = runtimeType === 'antigravity'
-    && process.env.MYAGENTS_SIDECAR_ROLE === 'global';
-  if (cacheAntigravityCatalog && antigravityCatalog && Date.now() < antigravityCatalog.expiresAt) {
+  const scope = cacheScope ?? (process.env.MYAGENTS_SIDECAR_ROLE === 'global' ? 'global' : undefined);
+  const cacheAntigravityCatalog = runtimeType === 'antigravity' && scope !== undefined;
+  if (cacheAntigravityCatalog && antigravityCatalog?.scope === scope && Date.now() < antigravityCatalog.expiresAt) {
     emitPerfTrace({ trace: 'runtime', phase: 'model_list_cache_hit', runtime: runtimeType, status: 'ok' });
     return antigravityCatalog.models;
   }
 
-  const key = modelQueryKey(runtimeType, runtimeSource);
+  const key = JSON.stringify([modelQueryKey(runtimeType, runtimeSource), scope]);
   const existing = inFlightModelQueries.get(key);
   if (existing) {
     emitPerfTrace({
@@ -43,7 +44,7 @@ export async function queryRuntimeModelsSingleFlight(
       detail: { source: runtimeSource ?? 'system-cli' },
       status: 'ok',
     });
-    return subscribeToModelQuery(existing, signal);
+    return subscribeToModelQuery(key, existing, signal);
   }
 
   const start = nowMs();
@@ -64,7 +65,7 @@ export async function queryRuntimeModelsSingleFlight(
       const models = await queryer(controller.signal);
       controller.signal.throwIfAborted();
       if (cacheAntigravityCatalog && models.length > 0) {
-        antigravityCatalog = { models, expiresAt: Date.now() + antigravityCatalogTtlMs };
+        antigravityCatalog = { scope, models, expiresAt: Date.now() + antigravityCatalogTtlMs };
       }
       emitPerfTrace({
         trace: 'runtime',
@@ -101,10 +102,11 @@ export async function queryRuntimeModelsSingleFlight(
       if (inFlightModelQueries.get(key) === entry) inFlightModelQueries.delete(key);
     },
   );
-  return subscribeToModelQuery(entry, signal);
+  return subscribeToModelQuery(key, entry, signal);
 }
 
 function subscribeToModelQuery(
+  key: string,
   entry: InFlightModelQuery,
   signal?: AbortSignal,
 ): Promise<unknown[]> {
@@ -116,6 +118,7 @@ function subscribeToModelQuery(
       active = false;
       entry.subscribers -= 1;
       if (entry.subscribers === 0 && !entry.settled && !entry.controller.signal.aborted) {
+        if (inFlightModelQueries.get(key) === entry) inFlightModelQueries.delete(key);
         entry.controller.abort(new Error('Runtime model query cancelled by all subscribers'));
       }
     };
