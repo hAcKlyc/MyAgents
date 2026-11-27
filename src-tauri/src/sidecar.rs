@@ -27,6 +27,7 @@ pub(crate) mod cleanup;
 pub(crate) mod commands;
 pub(crate) mod cron_execute;
 pub(crate) mod health;
+pub(crate) mod hibernate;
 pub(crate) mod instances;
 pub(crate) mod legacy;
 pub(crate) mod manager;

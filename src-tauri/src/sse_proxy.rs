@@ -136,6 +136,23 @@ impl Default for SseProxyState {
 }
 
 impl SseProxyState {
+    /// A Tab uses its id as its SSE namespace. Capture the exact subscription
+    /// at park admission, since the same Tab may navigate to another Session.
+    pub(crate) async fn tab_subscription(&self, tab_id: &str) -> Option<u64> {
+        self.connections.lock().await.get(tab_id).map(|entry| entry.generation)
+    }
+
+    pub(crate) async fn stop_parked_tab(&self, tab_id: &str, expected: u64) {
+        let mut connections = self.connections.lock().await;
+        if let Some(connection) = connections.get(tab_id) {
+            if connection.generation == expected {
+                if let Some(mut old) = connections.remove(tab_id) {
+                    old.stop();
+                }
+            }
+        }
+    }
+
     /// A new main Renderer cannot adopt an old JS listener. Retire only its
     /// transport subscriptions; Session / Companion ownership is unchanged.
     pub(crate) async fn stop_tab_subscriptions(&self) {
@@ -175,7 +192,7 @@ pub async fn start_sse_proxy(
     session_id_hint: String,
     sidecar_owner_type: String,
     sidecar_owner_id: String,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if connection_key.is_empty() {
         return Err("SSE connection key must not be empty".to_string());
     }
@@ -198,7 +215,7 @@ pub async fn start_sse_proxy(
                 session_id_hint,
                 owner
             );
-            return Ok(());
+            return Ok(conn.generation);
         }
         ulog_debug!(
             "[sse-proxy] Replacing subscription {} (old_gen={}, old_hint={}, old_owner={:?})",
@@ -299,7 +316,7 @@ pub async fn start_sse_proxy(
         owner
     );
 
-    Ok(())
+    Ok(my_gen)
 }
 
 /// Stop one renderer subscription. This is the only operation that ends the
@@ -308,9 +325,15 @@ pub async fn start_sse_proxy(
 pub async fn stop_sse_proxy(
     state: tauri::State<'_, Arc<SseProxyState>>,
     connection_key: String,
+    expected_subscription_generation: Option<u64>,
 ) -> Result<(), String> {
     let mut connections = state.connections.lock().await;
 
+    if let Some(expected) = expected_subscription_generation {
+        if !connections.get(&connection_key).is_some_and(|entry| entry.generation == expected) {
+            return Ok(());
+        }
+    }
     if let Some(mut conn) = connections.remove(&connection_key) {
         conn.stop();
         ulog_info!("[sse-proxy] Stopped subscription {}", connection_key);
@@ -1918,6 +1941,17 @@ mod tests {
             }
             _ => panic!("the next bounded transport must recover normally"),
         }
+    }
+
+    #[tokio::test]
+    async fn late_park_retirement_preserves_the_tabs_new_subscription() {
+        let state = active_test_state("tab-test", 1).await;
+        let old = state.tab_subscription("tab-test").await.unwrap();
+        state.connections.lock().await.get_mut("tab-test").unwrap().generation = 2;
+        state.stop_parked_tab("tab-test", old).await;
+        assert_eq!(state.tab_subscription("tab-test").await, Some(2));
+        state.stop_parked_tab("tab-test", 2).await;
+        assert_eq!(state.tab_subscription("tab-test").await, None);
     }
 
     #[tokio::test]

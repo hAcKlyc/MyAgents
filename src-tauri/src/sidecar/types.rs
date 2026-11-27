@@ -6,6 +6,7 @@ use super::*;
 #[derive(Default)]
 struct DispatchGateState {
     accepting: bool,
+    parking: bool,
     in_flight: usize,
 }
 
@@ -25,6 +26,7 @@ impl DispatchGate {
         Arc::new(Self {
             state: Mutex::new(DispatchGateState {
                 accepting: true,
+                parking: false,
                 in_flight: 0,
             }),
             drained: Condvar::new(),
@@ -61,7 +63,32 @@ impl DispatchGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.accepting = false;
+        state.parking = false;
         DispatchDrain { gate: gate.clone() }
+    }
+
+    /// Unlike a permanent close, a park attempt may relinquish its fence. A
+    /// concurrent permanent close supersedes it and can never be reopened.
+    pub(super) fn try_park(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !state.accepting || state.in_flight != 0 {
+            return false;
+        }
+        state.accepting = false;
+        state.parking = true;
+        true
+    }
+
+    pub(super) fn is_parking(&self) -> bool {
+        self.state.lock().unwrap_or_else(|err| err.into_inner()).parking
+    }
+
+    pub(super) fn cancel_park(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.parking {
+            state.parking = false;
+            state.accepting = true;
+        }
     }
 
     fn wait_until_in_flight_at_most(&self, maximum: usize) {

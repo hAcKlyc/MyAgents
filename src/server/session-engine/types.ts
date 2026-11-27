@@ -397,10 +397,19 @@ export type ConversationOperationErrorCode =
   | 'storage_consistency_error'
   | 'restore_failed';
 
+/** The Runtime's existing mutation/admission barrier, held until rollback or removal. */
+export interface IdleRuntimeLease {
+  /** null while busy, otherwise last observed background completion in Unix ms (0 when none). */
+  idleSince(signal: AbortSignal): Promise<number | null>;
+  release(): void;
+  retire(): Promise<void>;
+}
+
 export interface SessionEngine {
   publishTranscriptSaveStatus(status: import('../../shared/sessionTranscript').TranscriptSaveStatus): void;
   kind: SessionEngineKind;
   isBusy(): boolean;
+  tryReserveIdleRuntime(): IdleRuntimeLease | null;
   getRuntimeIdentity(): SessionEngineRuntimeIdentity;
   getLiveSessionState(): SessionEngineLiveState;
   getLatestAssistantResult(): Promise<SessionEngineLatestResult>;

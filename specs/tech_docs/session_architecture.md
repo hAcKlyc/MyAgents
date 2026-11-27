@@ -296,6 +296,14 @@ Renderer replacement 停止主窗口 Tab 的旧 SSE transport，并由 BrowserMa
 
 主窗口可包含 BrowserPanel 原生子 WebView。Tauri `WebviewWindow` 的 command argument 与 `get_webview_window("main")` 只接受单 WebView 拓扑，不能用来判断原生主窗口是否存在。窗口显示、焦点、badge 使用 `get_window("main")`；renderer attach 从真实调用 `Webview` 验证其自身及所属 Window 的 label，防止子预览调用主界面恢复接口。
 
+### 后台 Chat Tab 休眠
+
+已发布的 Chat Tab 连续后台空闲满一小时后可释放 Session Sidecar。Renderer 保留已挂载的 Chat、草稿与滚动状态，每次前台切换发布递增的焦点版本。Rust 在 Session lifecycle 内核验代次、焦点版本和独占 Tab owner，根据 DispatchGate 中的在途请求数决定是否暂停新的准入。
+
+SDK 后台活动整表转为空、外部 Runtime 报告的子 Agent 终态、Antigravity 结算以及 DSH root Job 的原生结算时间都能补齐后台空闲起点。已知完成时间从该时刻起计满一小时，仍在运行而没有完成时间时从最后一次忙碌观察重新计时。
+
+Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和前台意图。回滚恢复该代次的准入与 SSE 对账。Node 确认收到仍有效的预留并完成原生退休后，Rust 才移除进程条目、发出 native stop event，再退休 SSE、浏览器资源和完整进程树。系统休眠可能跨越预留期限，超期或缺少确认时保留进程。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。
+
 ## 7. 配置写入方向
 
 ### 7.1 `sidecarConfigDisposition`

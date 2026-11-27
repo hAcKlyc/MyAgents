@@ -10029,6 +10029,26 @@ export function hasBuiltinBackgroundWork(): boolean {
   return hasQueryBackgroundWork();
 }
 
+let lastBuiltinBackgroundCompletion = 0;
+
+/** Hold the same mutation barrier consulted by autonomous SDK startup and admission. */
+export function tryReserveIdleBuiltinRuntime(): import('./session-engine/types').IdleRuntimeLease | null {
+  const quiet = () => !isSessionBusy() && !hasBuiltinBackgroundWork()
+    && !hasPendingInteractiveRequest() && !scheduledWatchdogAutoResumeSessions.has(sessionId);
+  if (!quiet() || getSessionMutationBarrier()) return null;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  void runSerializedSessionMutation(() => held);
+  return {
+    idleSince: async () => quiet() ? lastBuiltinBackgroundCompletion : null,
+    release,
+    retire: async () => {
+      abortPersistentSession({ notifyPendingRequests: false });
+      await awaitSessionTermination(3000, 'hibernate');
+    },
+  };
+}
+
 export async function waitForSessionIdle(
   timeoutMs: number = 600000,
   pollIntervalMs: number = 500
@@ -12636,6 +12656,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           const wasWorking = hasQueryBackgroundWork(activeQuery);
           replaceQueryBackgroundActivity(activeQuery, sdkMessage.tasks);
           if (wasWorking && !hasQueryBackgroundWork(activeQuery)) {
+            lastBuiltinBackgroundCompletion = Date.now();
             if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
             else applyDeferredRestartIfNeeded();
           }

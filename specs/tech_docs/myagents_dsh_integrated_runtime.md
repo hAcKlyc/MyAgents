@@ -143,6 +143,8 @@ Live event inbox 按 generation、sequence 与 identity 串行处理。精确重
 
 DSH 原生 Agent 目录投影到产品 Agent 树；个人任务按 Agent Session 读取，共享任务单独读取。中断只停止当前轮次，可延续子 Agent 可继续收消息。Shell Jobs 的创建、状态和停止归官方 Jobs/Shell 组件，不由 Host 重建调度器。
 
+后台 Tab 休眠时，DSH adapter 检查当前 Runtime 的 activity、原生子 Agent 与 root Session 中尚未结算的 Jobs。job/registered 和 job/settled 是 Jobs owner 记录的事实，检查从本次绑定的 durable head 开始，避免此前进程的历史 Job 阻塞当前代次。读取异常时保留进程。
+
 图片输出通过 Runtime image registry 与 generation-bound lease 进入共享 Tool Attachment 管道；图片字节不放入普通 event JSON。工具发布和模型随后读图各自取得有效 request scope。输入与 native history 的 image content reference 保留，由当前模型请求按能力消费，不通过永久改写历史移除图片。
 
 Provider `server_tool_use` 是独立、有界的内容投影，不进入 canonical Host permission，也不作为 root loading 状态。usage/latency 等可选统计缺失时省略，不填假零；统计异常不阻断有效正文或 terminal。工具执行成功与输出发布失败分开报告，不能因附件不可用把已经完成的副作用改写为未执行。

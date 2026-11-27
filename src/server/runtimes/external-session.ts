@@ -650,7 +650,8 @@ let currentTurnTraceId = '';
 let currentTurnTraceSessionId = '';
 let currentTurnAnalyticsSource: TurnAnalyticsSource | null = null;
 let currentTurnAnalyticsOrigin: SessionOrigin | null = null;
-let externalSessionMutationInFlight = false;
+let lastExternalBackgroundCompletion = 0;
+let externalSessionMutationInFlight: false | 'conversation' | 'hibernate' = false;
 /** Queue item whose force-send owns the current intentional turn interruption. */
 let externalForceTransferQueueId: string | null = null;
 let queuedDshRootRecovery: Readonly<{
@@ -1729,6 +1730,7 @@ export function __resetExternalSessionForTests(): void {
   }
   resetModuleState();
   externalSessionMutationInFlight = false;
+  lastExternalBackgroundCompletion = 0;
   commitCodexConversationRewindForTests = null;
 }
 
@@ -8391,15 +8393,36 @@ export function isExternalSessionActive(): boolean {
 
 /** External turn admission includes work accepted into the serialized queue. */
 export function isExternalSessionBusy(): boolean {
-  return (
-    externalSessionMutationInFlight ||
-    hasPendingDshNativeWork() ||
-    hasPendingAntigravityWork() ||
-    isExternalTurnBusy() ||
-    hasExternalSendInFlight() ||
-    hasExternalQueuedOperations() ||
-    isExternalOperationDrainInFlight()
-  );
+  return Boolean(externalSessionMutationInFlight) || externalWorkIsPending();
+}
+
+function externalWorkIsPending(): boolean {
+  return hasPendingDshNativeWork() || hasPendingAntigravityWork()
+    || isExternalTurnBusy() || hasExternalSendInFlight() || hasExternalQueuedOperations()
+    || isExternalOperationDrainInFlight();
+}
+
+export function tryReserveIdleExternalRuntime(): import('../session-engine/types').IdleRuntimeLease | null {
+  const quiet = () => !externalWorkIsPending() && !isExternalLifecycleStarting()
+    && !externalProcessConfigInvalidationInFlight && !getExternalPendingInteractiveRequests().length
+    && pendingBackgroundTurnSettlement === null && !getExternalActiveProcess()?.hasPendingBackgroundWork?.();
+  if (!quiet()) return null;
+  const lease = tryAcquireExternalSessionMutationLease('hibernate');
+  if (!lease) return null;
+  return {
+    release: lease.release,
+    idleSince: async signal => {
+      const active = getExternalActivePair();
+      const native = active?.runtime.hibernationIdleSince
+        ? await active.runtime.hibernationIdleSince(active.process, signal) : 0;
+      return native !== null && quiet() ? Math.max(native, lastExternalBackgroundCompletion) : null;
+    },
+    retire: async () => {
+      if (hasExternalRuntimeProcess() && !await stopExternalSession({ reason: 'conversation-mutation' })) {
+        throw new Error('Runtime retirement was not confirmed');
+      }
+    },
+  };
 }
 
 /** Retry through the Session's existing idle replacement and startup admission. */
@@ -8587,11 +8610,11 @@ export async function compactExternalContext(): Promise<{
 }
 
 /** Single atomic owner for reset, rewind, and fork Session-boundary mutations. */
-export function tryAcquireExternalSessionMutationLease(): {
+export function tryAcquireExternalSessionMutationLease(kind: 'conversation' | 'hibernate' = 'conversation'): {
   release: () => void;
 } | null {
   if (externalSessionMutationInFlight) return null;
-  externalSessionMutationInFlight = true;
+  externalSessionMutationInFlight = kind;
   return {
     release: () => {
       externalSessionMutationInFlight = false;
@@ -9571,6 +9594,7 @@ export async function prewarmExternalSession(options: {
   bindExistingDsh?: boolean;
 }): Promise<{ prewarmed: boolean; reason?: string }> {
   const runtimeType = getCurrentRuntimeType();
+  if (externalSessionMutationInFlight === 'hibernate') return { prewarmed: false, reason: 'Session is hibernating' };
   const start = nowMs();
   emitPerfTrace({
     trace: 'runtime',
@@ -11063,6 +11087,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       break;
 
     case 'background_work_settled':
+      lastExternalBackgroundCompletion = Date.now();
       if (isExternalTurnCompleted() && !isExternalTurnFinalizationInFlight()) {
         if (!settlePendingBackgroundTurn()) {
           setExternalSessionState('idle');
@@ -11421,6 +11446,9 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'subagent_lifecycle': {
+      if (event.status !== 'running') {
+        lastExternalBackgroundCompletion = Math.max(lastExternalBackgroundCompletion, event.observedAt);
+      }
       const product = presentation?.content;
       const target = product?.tool(event.parentToolUseId);
       const lifecycle = product

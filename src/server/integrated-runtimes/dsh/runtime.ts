@@ -82,7 +82,7 @@ import { buildDshQuestionAnswer, reconcileExpiredDshInteractionResponse } from '
 import { dshPermissionReview } from './permission-display';
 import { resolveDshProviderApiKey } from './provider-credential';
 import { releaseLargeValueRef } from '../../utils/large-value-store';
-import { DshMutationController } from './mutations';
+import { DshMutationController, dshJobIdleSince } from './mutations';
 import {
   parseDshPermissionRuleMutation,
   parseDshPermissionRulesSnapshot,
@@ -675,6 +675,7 @@ class DshProcess implements RuntimeProcess {
     readonly executionEnvironment: DshExecutionEnvironment,
     configuration: DshConfiguration,
     readonly runtimeSessionId: string,
+    readonly initialHistoryLength: number,
     extensionDigest: string,
     tools: readonly string[],
     readonly productTranscriptChangedAtStartup: boolean,
@@ -1354,6 +1355,7 @@ export class DshRuntime implements AgentRuntime {
         environment,
         configuration,
         runtimeSessionId,
+        binding.durableHead.sequence,
         extensionDigest,
         tools,
         recovery.recovered || turnReconciliation.transcriptChanged,
@@ -1558,6 +1560,26 @@ export class DshRuntime implements AgentRuntime {
     process.permissionRules = snapshot;
     if (emitDiagnostics) this.emitExtensionDiagnostics(process);
     return snapshot;
+  }
+
+  async hibernationIdleSince(runtimeProcess: RuntimeProcess, signal: AbortSignal): Promise<number | null> {
+    const process = dshProcess(runtimeProcess);
+    const status = await process.host.request('runtime/status', {}, { signal });
+    if (status.primarySessionState !== 'ready' || Object.values(status.active).some(value => value !== 0)) return null;
+    if (process.host.supportsNativeSubagents()) {
+      // Inactive catalog records belong to released child scopes. A resident child,
+      // including one that is settling its owned Jobs, is reported as running.
+      const children = await process.host.requestNativeSubagent('subagent/list', {}, { signal });
+      if (children.items.length >= 256 || children.items.some(child => child.activity !== 'inactive')) return null;
+    } else {
+      const work = await this.listAgentWork(runtimeProcess);
+      if (work.items.some(item => item.status === 'running' || item.handleState === 'stopping')) return null;
+    }
+    // Shell Jobs run after their tool calls have returned. Their owner appends
+    // these events to the native Session, independently of root/child turn state.
+    const history = await new DshMutationController(process.host, process.runtimeSessionId).readHistory(signal);
+    return !process.activeOperationId && process.pendingInteractions.size === 0
+      ? dshJobIdleSince(history, process.initialHistoryLength) : null;
   }
 
   async listAgentWork(runtimeProcess: RuntimeProcess, tasksFor?: string) {

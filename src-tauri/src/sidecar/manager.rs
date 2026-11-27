@@ -207,6 +207,7 @@ pub(super) enum GlobalMonitorSnapshot {
 /// Legacy support (v0.1.10):
 /// - instances: per-Tab Sidecar instances (for backward compatibility)
 pub struct SidecarManager {
+    pub(super) foreground_tab: Option<(String, u64)>,
     // ===== New Session-Centric Storage (v0.1.11) =====
     /// Session ID -> SessionSidecar (primary storage for Session-centric model)
     pub(super) sidecars: HashMap<String, SessionSidecar>,
@@ -290,6 +291,7 @@ impl SidecarManager {
         let (stop_events, _drop_initial_rx) = tokio::sync::broadcast::channel(64);
         let (terminal_events, _drop_terminal_rx) = tokio::sync::broadcast::channel(64);
         Self {
+            foreground_tab: None,
             sidecars: HashMap::new(),
             recovering_sidecars: HashMap::new(),
             instances: HashMap::new(),

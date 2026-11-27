@@ -586,6 +586,8 @@ pub fn run() {
             cron_task::commands::cmd_update_cron_task_fields,
             // Session owner reconciliation
             sidecar::commands::cmd_reconcile_session_tab_activation,
+            sidecar::hibernate::cmd_publish_tab_focus,
+            sidecar::hibernate::cmd_hibernate_tab_sidecar,
             // Session Inbox cross-sidecar delivery (PRD 0.2.18)
             crate::inbox::deliver::cmd_inbox_deliver,
             // Session-centric Sidecar API (v0.1.11)

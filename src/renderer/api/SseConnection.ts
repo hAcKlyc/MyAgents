@@ -144,6 +144,7 @@ export class SseConnection {
     private eventSource: EventSource | null = null;
     private tauriUnlisteners: UnlistenFn[] = [];
     private tauriActive = false;
+    private subscriptionGeneration?: number;
     private eventHandler: SseEventHandler | null = null;
     private statusHandler: SseConnectionStatusHandler | null = null;
     private connectionId: string;
@@ -504,7 +505,7 @@ export class SseConnection {
         // Command acknowledgement means the long-lived subscription is
         // installed. Only a forwarded envelope proves a physical transport.
         try {
-            await invoke('start_sse_proxy', {
+            this.subscriptionGeneration = await invoke<number>('start_sse_proxy', {
                 connectionKey: this.connectionId,
                 sessionIdHint,
                 sidecarOwnerType: this.sidecarOwner.type,
@@ -521,7 +522,7 @@ export class SseConnection {
         // flipped shouldReconnect to false; tear down the proxy we just
         // started and our listeners so nothing leaks.
         if (!this.shouldReconnect) {
-            try { await invoke('stop_sse_proxy', { connectionKey: this.connectionId }); }
+            try { await invoke('stop_sse_proxy', { connectionKey: this.connectionId, expectedSubscriptionGeneration: this.subscriptionGeneration }); }
             catch (error) { console.error(`[SSE ${this.connectionId}] stop_sse_proxy after cancel failed:`, error); }
             this.cleanupTauriListeners();
             return;
@@ -584,7 +585,7 @@ export class SseConnection {
         // Stop the Rust SSE proxy if we ever started it.
         if (this.tauriActive) {
             try {
-                await invoke('stop_sse_proxy', { connectionKey: this.connectionId });
+                await invoke('stop_sse_proxy', { connectionKey: this.connectionId, expectedSubscriptionGeneration: this.subscriptionGeneration });
             } catch (error) {
                 console.error(`[SSE ${this.connectionId}] Failed to stop Tauri SSE proxy:`, error);
             }

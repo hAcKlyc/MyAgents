@@ -2,6 +2,9 @@ import type { SessionEngine, InboxAdmissionResult } from "./types";
 import type { TaskResultEvent } from "../inbox/session-event";
 import { managementApi } from "../utils/management-api-client";
 
+let pendingReceipts = 0;
+export const hasPendingTaskNotificationReceipt = (): boolean => pendingReceipts !== 0;
+
 /** Task owns delivery into the target Session, not the model's response or IM
  * transport. Observe native dispatch acceptance without holding the Inbox lease. */
 export async function admitTaskNotification(
@@ -58,6 +61,7 @@ export async function admitTaskNotification(
     result.dispatchAcceptance ?? Promise.resolve({ accepted: true });
   // The ordinary Inbox/Runtime owns the input and any resulting reply. A later
   // provider error cannot retract an already accepted Task result.
+  pendingReceipts++;
   void acceptance.then(async (dispatch) => {
     await settle(dispatch.accepted ? "handed-off" : rejection ?? "failed", dispatch.error);
   }, async (error: unknown) => {
@@ -66,7 +70,7 @@ export async function admitTaskNotification(
     // TaskStore's existing timeout/restart recovery marks unconfirmed receipts
     // unknown. Never retry an input whose admission may already have succeeded.
     console.warn("[task-notification] Session handoff receipt not committed");
-  });
+  }).finally(() => { pendingReceipts--; });
   return result;
 }
 

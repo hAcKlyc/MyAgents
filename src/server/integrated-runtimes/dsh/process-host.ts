@@ -250,13 +250,13 @@ export class DshRuntimeProcessHost {
   }
 
   async requestNativeSubagent<Name extends keyof NativeSubagentMethods>(
-    method: Name, params: NativeSubagentMethods[Name]['params'],
+    method: Name, params: NativeSubagentMethods[Name]['params'], options?: { signal?: AbortSignal },
   ): Promise<NativeSubagentMethods[Name]['result']> {
     if (this.stateValue !== 'protocol-ready' || !this.client) throw new Error('DSH Runtime protocol is not ready');
     const call = (this.client as unknown as Record<string, unknown>)[nativeSubagentClientMethods[method]];
     if (typeof call !== 'function') throw new Error('DSH Runtime has no native subagent Host method');
     try {
-      return await Reflect.apply(call, this.client, [params]) as NativeSubagentMethods[Name]['result'];
+      return await Reflect.apply(call, this.client, options ? [params, options] : [params]) as NativeSubagentMethods[Name]['result'];
     } catch (error) {
       this.handleRequestFailure(error);
     }

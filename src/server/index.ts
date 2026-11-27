@@ -719,6 +719,7 @@ import { goalOrchestrator } from './session-engine';
 import { createTaskDispatchGuard } from './session-engine/task-turn-orchestrator';
 import { handleSessionEngineQueueRoute } from './routes/session-engine-queue';
 import { handleSessionEngineRuntimeRoute } from './routes/session-engine-runtime';
+import { sessionHibernation } from './session-engine/hibernation';
 import { handleSessionReadRoute } from './routes/session-read';
 import { handleChatStreamRoute } from './routes/chat-stream';
 import { handleSessionConfigRoute } from './routes/session-config';
@@ -2538,7 +2539,9 @@ async function main() {
         ?? undefined;
       const tabId = request.headers.get('x-myagents-tab-id') ?? undefined;
       return withLogContext({ requestId, sessionId, tabId }, () =>
-        dispatchRequest(request),
+        sidecarRole === 'session'
+          ? sessionHibernation.dispatch(request, () => dispatchRequest(request))
+          : dispatchRequest(request),
       );
     },
   } as Parameters<typeof honoServe>[0]);
@@ -2648,6 +2651,9 @@ async function main() {
         // meaningful gateway-forwarding check.
         const { status, body } = buildReadyResponseBody();
         return jsonResponse(body, status);
+      }
+      if (pathname === '/api/process/hibernate' && request.method === 'POST') {
+        return sessionHibernation.handle(request, getSessionEngine());
       }
       // Rust owns process-tree retirement. This bounded handshake lets the
       // Global Sidecar checkpoint Browser identity before Windows closes its

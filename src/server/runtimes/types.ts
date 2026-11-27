@@ -600,6 +600,7 @@ export interface AgentRuntime {
   ): Promise<RuntimeExtensionDiagnostics | null>;
 
   /** Inspect the authoritative Runtime permission policy for this Session. */
+  hibernationIdleSince?(process: RuntimeProcess, signal: AbortSignal): Promise<number | null>;
   listAgentWork?(process: RuntimeProcess, tasksFor?: string): Promise<RuntimeAgentWorkTree>;
   controlAgentWork?(process: RuntimeProcess, input: RuntimeAgentWorkControl): Promise<void>;
   listPermissionRules?(process: RuntimeProcess): Promise<RuntimePermissionRulesSnapshot>;

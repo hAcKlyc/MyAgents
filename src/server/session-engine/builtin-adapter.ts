@@ -71,6 +71,7 @@ import {
   switchToSession,
   waitForSessionIdle,
   hasBuiltinBackgroundWork,
+  tryReserveIdleBuiltinRuntime,
 } from '../agent-session';
 import type { MessageWire, PermissionMode } from '../agent-session';
 import type { ProviderEnv } from '../provider-types';
@@ -266,6 +267,7 @@ function messageWireToReplayMessage(message: MessageWire | SessionMessage): Sess
 export function createBuiltinSessionEngine(): SessionEngine {
   return {
     kind: 'builtin',
+    tryReserveIdleRuntime() { return tryReserveIdleBuiltinRuntime(); },
 
     isBusy() {
       return isSessionBusy();

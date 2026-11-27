@@ -330,6 +330,7 @@ export const TabContext = createContext<TabContextValue>(defaultContextValue);
  * so consumers subscribed to it won't re-render on every SSE chunk.
  */
 export interface TabApiContextValue {
+    transportPaused?: boolean;
     tabId: string;
     agentDir: string;
     apiGet: <T>(path: string, opts?: { signal?: AbortSignal }) => Promise<T>;

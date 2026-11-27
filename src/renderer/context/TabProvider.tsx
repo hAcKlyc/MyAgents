@@ -717,6 +717,9 @@ interface TabProviderProps {
   /** Whether this Tab is currently visible — fed into TabActiveContext for useTabActive() consumers */
   isActive?: boolean;
   /** Callback when generating state changes (for close confirmation) */
+  parking?: import('@/features/chat/tabContract').ChatTab['parking'];
+  onParkingIdle?: (tabId: string, idle: boolean) => void;
+  onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
   onGeneratingChange?: (isGenerating: boolean) => void;
   /** Callback when sessionId changes (e.g., backend creates real session from pending-xxx) */
   onSessionIdChange?: (
@@ -958,12 +961,18 @@ export default function TabProvider({
   sessionTitle,
   sidecarConfigDisposition = 'push',
   isActive,
+  parking, onParkingIdle, onTabWakeSettled,
   onGeneratingChange,
   onSessionIdChange,
   onTitleChange,
   onUnreadChange,
   claimSessionOpeningTransition,
 }: TabProviderProps) {
+  const wakingOwnerReady = parking?.ownerReady === true;
+  const transportPaused = !!parking && !wakingOwnerReady;
+  const pausedRef = useRef(transportPaused);
+  useLayoutEffect(() => { pausedRef.current = transportPaused; }, [transportPaused]);
+  const needsParkReconcile = useRef(false);
   const toast = useToastOptional();
   const initialPersistedSessionId =
     sessionId && !isPendingSessionId(sessionId) ? sessionId : null;
@@ -1469,6 +1478,14 @@ export default function TabProvider({
   useEffect(() => {
     onGeneratingChangeRef.current?.(isLoading);
   }, [isLoading]);
+
+  const idleForParking = isConnected && sessionState === 'idle' && !isLoading && !isSessionLoading
+    && !queuedMessages.length && !pendingPermission && !pendingAskUserQuestion
+    && !(pendingExitPlanMode && !pendingExitPlanMode.resolved)
+    && !(pendingEnterPlanMode && !pendingEnterPlanMode.resolved);
+  useEffect(() => {
+    if (!parking) onParkingIdle?.(tabId, idleForParking);
+  }, [parking, tabId, onParkingIdle, idleForParking]);
 
   // Refs for SSE handling
   const sseRef = useRef<SseConnection | null>(null);
@@ -5469,6 +5486,7 @@ export default function TabProvider({
 
   const handleSseEvent = useCallback(
     (eventName: string, data: unknown, metadata: SseEventMetadata) => {
+      if (pausedRef.current) return;
       const eventSessionId = metadata.sessionId;
       const liveRevision = metadata.liveRevision;
       if (eventSessionId && liveRevision !== undefined) {
@@ -5604,7 +5622,7 @@ export default function TabProvider({
   // projection convergence. Browser development mode retains EventSource.
   const connectSseImpl = useCallback(async () => {
     const connectingSessionId = currentSessionIdRef.current;
-    if (!connectingSessionId) return;
+    if (!connectingSessionId || pausedRef.current) return;
 
     if (sseRef.current?.isActive()) {
       if (attachedSseSessionIdRef.current === connectingSessionId) return;
@@ -5627,10 +5645,12 @@ export default function TabProvider({
       }
     }
 
+    if (pausedRef.current) return;
     const sse = createSseConnection(tabId, currentSessionIdRef);
     sse.setEventHandler(handleSseEvent);
     sse.setStatusHandler((status) => {
-      if (sseRef.current !== sse) return;
+      if (sseRef.current !== sse || pausedRef.current) return;
+      if (status === 'failed' && wakingOwnerReady) onTabWakeSettled?.(tabId, connectingSessionId, false);
       if (
         status === 'disconnected' ||
         status === 'reconnecting' ||
@@ -5649,6 +5669,13 @@ export default function TabProvider({
         const targetSessionId = currentSessionIdRef.current;
         const restore = persistedRestoreLifecycleRef.current;
         const connectionGeneration = sse.getConnectionGeneration();
+        if (needsParkReconcile.current && targetSessionId) {
+          needsParkReconcile.current = false;
+          const fence = beginPersistedRestore(targetSessionId, connectionGeneration, 'live-recovery');
+          requestLiveRestoreRef.current(targetSessionId, fence.restoreToken, 'live-recovery');
+          updateConnection(true);
+          return;
+        }
         if (olderRequest.current && olderRequest.current.generation !== connectionGeneration) {
           discardOlderRequest();
         }
@@ -5690,11 +5717,12 @@ export default function TabProvider({
         sseRef.current = null;
         attachedSseSessionIdRef.current = null;
         updateConnection(false);
+        if (wakingOwnerReady) onTabWakeSettled?.(tabId, connectingSessionId, false);
       }
       console.error(`[TabProvider ${tabId}] SSE connect failed:`, error);
       throw error;
     }
-  }, [tabId, handleSseEvent, beginPersistedRestore, updateConnection, discardOlderRequest]);
+  }, [tabId, handleSseEvent, beginPersistedRestore, updateConnection, discardOlderRequest, wakingOwnerReady, onTabWakeSettled]);
 
   // Public connectSse — every caller chains its own task onto the
   // previous task's tail, giving true serial execution. Without chaining,
@@ -5737,6 +5765,22 @@ export default function TabProvider({
   // path opens a chat tab without setting sessionId, SSE will silently
   // never connect — keep that invariant intact.
   useEffect(() => {
+    if (transportPaused) {
+      needsParkReconcile.current = true;
+      abortActiveRestoreRequest();
+      discardOlderRequest();
+      resetTabServerUrlCache(tabId);
+      const old = sseRef.current;
+      sseRef.current = null;
+      attachedSseSessionIdRef.current = null;
+      updateConnection(false);
+      if (old) {
+        const stopping = old.disconnect();
+        const previous = connectSseTailRef.current;
+        connectSseTailRef.current = Promise.allSettled([previous, stopping]).then(() => {});
+      }
+      return;
+    }
     // Rust must finish Session birth/owner reconciliation before attachment.
     // A managed-provider discussion may still await its real metadata row.
     if (!agentDir || !sessionId || (isPendingSessionId(sessionId) && sidecarConfigDisposition === 'pending')) return;
@@ -5801,7 +5845,7 @@ export default function TabProvider({
     return () => {
       cancelled = true;
     };
-  }, [agentDir, sessionId, tabId, connectSse, sidecarConfigDisposition, updateConnection]);
+  }, [agentDir, sessionId, tabId, connectSse, sidecarConfigDisposition, updateConnection, transportPaused, abortActiveRestoreRequest, discardOlderRequest]);
 
   // Cleanup on unmount - disconnect SSE and clear pending timers
   // NOTE: Sidecar lifecycle is now managed by App.tsx performCloseTab(),
@@ -5832,7 +5876,7 @@ export default function TabProvider({
       'session-sidecar:restarted',
       (event) => {
         const { sessionId: restartedSid, port } = event.payload;
-        if (restartedSid === currentSessionIdRef.current) {
+        if (!pausedRef.current && restartedSid === currentSessionIdRef.current) {
           console.log(
             `[TabProvider ${tabId}] Session Sidecar restarted on port ${port}; invalidating tab URL cache`,
           );
@@ -6820,6 +6864,7 @@ export default function TabProvider({
     }>(
       'cron:execution-complete',
       async (event) => {
+        if (pausedRef.current) return;
         const { internalSessionId } = event.payload;
         const currentSid = currentSessionIdRef.current;
         if (
@@ -6904,6 +6949,10 @@ export default function TabProvider({
   useEffect(() => clearSseAttachFallback, [clearSseAttachFallback]);
 
   useEffect(() => {
+    if (transportPaused) {
+      clearSseAttachFallback();
+      return;
+    }
     const prevSessionId = prevSessionIdRef.current;
     const isPendingSession = isPendingSessionId(sessionId);
     const wasPendingSession = isPendingSessionId(prevSessionId);
@@ -6968,7 +7017,16 @@ export default function TabProvider({
     restorePersistedSession,
     armSseAttachFallback,
     clearSseAttachFallback,
+    transportPaused,
   ]);
+
+  useEffect(() => {
+    if (!wakingOwnerReady || !isConnected || needsParkReconcile.current
+      || !sessionId || persistedRestoreLifecycle.sessionId !== sessionId) return;
+    if (persistedRestoreLifecycle.phase === 'ready' || persistedRestoreLifecycle.phase === 'failed') {
+      onTabWakeSettled?.(tabId, sessionId, persistedRestoreLifecycle.phase === 'ready');
+    }
+  }, [wakingOwnerReady, isConnected, sessionId, persistedRestoreLifecycle, tabId, onTabWakeSettled]);
 
   const retryCurrentSessionRestore = useCallback(
     async (targetMessageId?: string): Promise<CurrentSessionRestoreResult> => {
@@ -7399,13 +7457,14 @@ export default function TabProvider({
   const apiContextValue: TabApiContextValue = useMemo(
     () => ({
       tabId,
+      transportPaused,
       agentDir,
       apiGet: apiGetJson,
       apiPost: postJson,
       apiPut: apiPutJson,
       apiDelete: apiDeleteJson,
     }),
-    [tabId, agentDir, apiGetJson, postJson, apiPutJson, apiDeleteJson],
+    [tabId, agentDir, transportPaused, apiGetJson, postJson, apiPutJson, apiDeleteJson],
   );
 
   const isActiveValue = isActive ?? false;

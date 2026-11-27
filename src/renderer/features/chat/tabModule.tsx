@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense } from 'react';
 
+import { useTranslation } from 'react-i18next';
 import ChatBootOverlay from '@/components/ChatBootOverlay';
 import TabProvider from '@/context/TabProvider';
 import type { AdoptMigratedSessionOptions } from '@/context/TabContext';
@@ -35,6 +36,9 @@ export interface ChatOpenIntent {
 
 export interface ChatRenderBinding {
   startupError?: (tabId: string) => string | null;
+  onParkingIdle?: (tabId: string, idle: boolean) => void;
+  onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
+  onRetryWake?: (tabId: string) => Promise<void>;
   onRetryStartup?: (tabId: string) => Promise<void>;
   registerFileEditSubmitter?: (tabId: string, submit: () => Promise<boolean>) => () => void;
   windowPresentation: MainWindowPresentation;
@@ -84,6 +88,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
   isDeferred: boolean;
   binding: ChatRenderBinding;
 }) {
+  const { t } = useTranslation('chat');
   return (
     <TabProvider
       tabId={tab.id}
@@ -92,12 +97,21 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
       sessionTitle={tab.title}
       sidecarConfigDisposition={tab.sidecarConfigDisposition}
       isActive={isActive}
+      parking={tab.parking}
+      onParkingIdle={binding.onParkingIdle}
+      onTabWakeSettled={binding.onTabWakeSettled}
       onGeneratingChange={(isGenerating) => binding.onUpdateGenerating(tab.id, isGenerating)}
       onTitleChange={(title) => binding.onUpdateTitle(tab.id, title)}
       onUnreadChange={(hasUnread) => binding.onUpdateUnread(tab.id, hasUnread)}
       onSessionIdChange={(newSessionId, options) => binding.onUpdateSessionId(tab.id, newSessionId, options)}
       claimSessionOpeningTransition={(sessionId) => binding.claimSessionOpeningTransition(sessionId, tab.id)}
     >
+      {tab.parking?.failed && isActive && (
+        <div role="alert" className="absolute inset-x-0 top-2 z-20 mx-auto flex w-fit items-center gap-3 rounded-md bg-[var(--paper)] px-3 py-2 shadow">
+          {t('shell.boot.restoreFailed')}
+          <button className="text-[var(--accent)]" onClick={() => void binding.onRetryWake?.(tab.id)}>{t('shell.boot.retry')}</button>
+        </div>
+      )}
       {isDeferred ? (
         <ChatBootOverlay />
       ) : (

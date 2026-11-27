@@ -160,6 +160,7 @@ import {
   type NotificationBadgeItem,
   type NotificationBadgeTarget,
 } from '@/utils/notificationBadgeRegistry';
+import { useChatTabHibernation } from '@/features/chat/useChatTabHibernation';
 import { resetTabToLauncher } from '@/utils/sessionTermination';
 import {
   createSessionResourceTransitionState,
@@ -471,6 +472,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const tab = createNewTab();
     return { tabs: [tab] as Tab[], activeTabId: tab.id };
   });
+  const focusRevision = useRef(Date.now() * 1000);
+  const publishTabFocus = useCallback((tabId: string) => {
+    const revision = ++focusRevision.current;
+    if (isTauriEnvironment()) void tauriInvoke('cmd_publish_tab_focus', { tabId, focusRevision: revision })
+      .catch(error => console.warn('[App] Failed to publish Tab focus', error));
+  }, []);
+  useEffect(() => { publishTabFocus(initialWorkspace.activeTabId); }, [initialWorkspace, publishTabFocus]);
   const { state: tabWorkspace, controller: tabWorkspaceController } =
     useTabWorkspaceController<Tab, typeof builtinTabModules>({
       modules: builtinTabModules,
@@ -478,6 +486,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       initialActiveTabId: initialWorkspace.activeTabId,
       maxTabs: MAX_TABS,
       onCapacityRejected: handleTabCapacityRejected,
+      onFocusChanged: publishTabFocus,
       createId: generateTabId,
       isLastTabProtected: builtinTabWorkspacePolicy.isLastTabProtected,
     });
@@ -1403,7 +1412,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 .getSnapshot()
                 .tabs.filter(
                   (tab): tab is ChatTab =>
-                    tab.view === 'chat' && tab.sessionId === sessionId,
+                    tab.view === 'chat' && !tab.parking && tab.sessionId === sessionId,
                 )
                 .map((tab) => ({
                   captured: tabWorkspaceController.capture(tab.id)!,
@@ -1493,7 +1502,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   (tab): tab is ChatTab =>
                     tab.view === 'chat' &&
                     !!tab.sessionId &&
-                    stableGone.has(tab.sessionId),
+                    !tab.parking && stableGone.has(tab.sessionId),
                 )
                 .map((tab) => ({
                   captured: tabWorkspaceController.capture(tab.id)!,
@@ -1742,6 +1751,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               tabWorkspaceController.update(tabId, 'chat', (tab) => ({
                 ...tab,
                 sessionId: newSessionId,
+                ...(identityChanges ? { parking: undefined, idleForParking: false } : {}),
                 ...(options?.newConversation || (oldSessionId && !isPendingSessionId(oldSessionId) && identityChanges) ? { discussionId: undefined, initialMessage: undefined } : {}),
               }));
             });
@@ -2579,7 +2589,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           tab.sessionId === sessionId
             ? {
                 ...tab,
-                sidecarConfigDisposition: result.isNew
+                sidecarConfigDisposition: tab.parking ? 'adopt' : result.isNew
                   ? 'push'
                   : tab.sidecarConfigDisposition === 'pending'
                     ? 'adopt'
@@ -2603,6 +2613,25 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     },
     [reconcileExistingSessionTabOwner, tabWorkspaceController],
   );
+
+  const setTabParking = useCallback((target: ChatTab & { sessionId: string }, parking?: ChatTab['parking']) => {
+    tabWorkspaceController.update(target.id, 'chat', tab => tab.sessionId === target.sessionId
+      ? { ...tab, parking } : tab);
+  }, [tabWorkspaceController]);
+  const updateParkingIdle = useCallback((tabId: string, idle: boolean) => {
+    tabWorkspaceController.update(tabId, 'chat', tab => tab.idleForParking === idle
+      ? tab : { ...tab, idleForParking: idle });
+  }, [tabWorkspaceController]);
+  const finishTabWake = useCallback((tabId: string, sessionId: string, restored: boolean) => {
+    tabWorkspaceController.update(tabId, 'chat', tab => tab.parking?.ownerReady && tab.sessionId === sessionId
+      ? { ...tab, parking: restored ? undefined : { phase: 'parked', failed: true } } : tab);
+  }, [tabWorkspaceController]);
+  const wakeParkedTab = useChatTabHibernation({
+    tabs, activeId: activeTabId, focusRevision,
+    getTabs: () => tabWorkspaceController.getSnapshot().tabs,
+    transitioning: tab => !!loadingTabs[tab.id] || sessionResourceTransitionsRef.current.claims.has(tab.sessionId),
+    setParking: setTabParking, ensure: materializeExistingSessionTab,
+  });
 
   /**
    * Spawn a fresh Tab bound to an EXISTING session and reconcile its owner.
@@ -2707,6 +2736,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           // synchronously, then reconcile its process owner without yanking focus
           // back if the user moves elsewhere during a slow revive.
           setActiveTabId(targetTabId);
+          const existing = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === targetTabId);
+          if (existing?.view === 'chat' && existing.parking) {
+            if (existing.parking.phase === 'parked') await wakeParkedTab(targetTabId);
+            return true;
+          }
           const materialized = await materializeExistingSessionTab(
             targetTabId,
             sessionId,
@@ -2758,6 +2792,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [
       materializeExistingSessionTab,
       setActiveTabId,
+      wakeParkedTab,
       spawnTabForExistingSession,
       tabWorkspaceController,
       trackHistorySessionOpenAsync,
@@ -4791,6 +4826,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       windowPresentation,
       startupError: (tabId) => tabErrors[tabId] ?? null,
       onRetryStartup: retryDiscussionStartup,
+      onParkingIdle: updateParkingIdle,
+      onTabWakeSettled: finishTabWake,
+      onRetryWake: wakeParkedTab,
       onOpenHistorySession: handleOpenChatHistorySession,
       onOpenHistoryTag: handleOpenHistoryTag,
       onNewSession: handleNewSession,
@@ -4811,6 +4849,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [
       registerFileEditSubmitter,
       retryDiscussionStartup,
+      updateParkingIdle, finishTabWake, wakeParkedTab,
       tabErrors,
       claimSessionOpeningTransition,
       clearInitialMessage,

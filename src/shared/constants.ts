@@ -6,6 +6,7 @@ export const ATTACHMENTS_DIR_NAME = 'attachments';
  * New sessions start with a "pending-{tabId}" ID until the backend creates the real session
  */
 export const PENDING_SESSION_PREFIX = 'pending-';
+export const CHAT_TAB_HIBERNATION_IDLE_MS = 60 * 60 * 1000;
 
 /** Check if a sessionId is a pending (placeholder) session */
 export function isPendingSessionId(sessionId: string | null | undefined): boolean {

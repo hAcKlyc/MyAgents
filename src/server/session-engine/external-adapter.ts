@@ -52,6 +52,7 @@ import {
   hasExternalRuntimeProcess,
   isExternalSessionActive,
   isExternalSessionBusy,
+  tryReserveIdleExternalRuntime,
   tryAcquireExternalSessionMutationLease,
   isExternalSessionStateRestoredFor,
   isExternalTurnCurrent,
@@ -270,6 +271,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
   return {
     kind,
 
+    tryReserveIdleRuntime() { return tryReserveIdleExternalRuntime(); },
     isBusy() {
       return isExternalSessionBusy();
     },

@@ -2955,6 +2955,76 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('session-loading')).toHaveTextContent('false');
   });
 
+  it.each([true, false])('only unresolved plan requests block parking (exit approved=%s)', async approved => {
+    const sessionId = 'session-plan-parking';
+    const idle = vi.fn();
+    let tab!: ReturnType<typeof useTabState>;
+    function PlanProbe() {
+      const value = useTabState();
+      useEffect(() => { tab = value; }, [value]);
+      return null;
+    }
+    tauriHarness.proxyFetch.mockImplementation(async (_url: string, init?: RequestInit) => Response.json(
+      init?.method === 'POST' ? { success: true } : { success: true, session: {
+        id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', liveSessionState: 'idle', messages: [],
+      } },
+    ));
+    render(<TabProvider tabId="plans" agentDir="/tmp/workspace" sessionId={sessionId}
+      claimSessionOpeningTransition={allowSessionOpening} onParkingIdle={idle}><PlanProbe /></TabProvider>);
+    await waitFor(() => expect(idle).toHaveBeenLastCalledWith('plans', true));
+    emit('chat:status', { sessionState: 'running' });
+    emit('enter-plan-mode:request', { sessionId, requestId: 'enter', autoApproved: true });
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-complete', {});
+    expect(idle).toHaveBeenLastCalledWith('plans', true);
+    emit('exit-plan-mode:request', { sessionId, requestId: 'exit' });
+    expect(idle).toHaveBeenLastCalledWith('plans', false);
+    await act(async () => { expect(await tab.respondExitPlanMode(approved)).toBe(true); });
+    expect(tab.pendingExitPlanMode?.resolved).toBe(approved ? 'approved' : 'rejected');
+    expect(idle).toHaveBeenLastCalledWith('plans', true);
+  });
+
+  it.each(['transport', 'snapshot'] as const)('retains the mounted Chat across a %s wake failure and manual retry', async failure => {
+    const sessionId = 'parked-session';
+    const settled = vi.fn();
+    const original = { id: 'm1', role: 'user', content: 'existing message', timestamp: new Date(0).toISOString() };
+    const reply = { ...original, id: 'm2', role: 'assistant', content: 'arrived while parked' };
+    let messages = [original];
+    const snapshot = () => new Response(JSON.stringify({ success: true, session: {
+      id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', transcriptFormat: 2,
+      liveSessionState: 'idle', snapshotRevision: messages.length, messages,
+    } }));
+    tauriHarness.proxyFetch.mockImplementation(async () => snapshot());
+    function chat(parking?: import('@/features/chat/tabContract').ChatTab['parking']) {
+      return <TabProvider tabId="parked-tab" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening} parking={parking} onTabWakeSettled={settled}>
+        <input aria-label="draft" defaultValue="unsent draft" /><Probe />
+      </TabProvider>;
+    }
+    const { rerender } = render(chat());
+    await waitFor(() => expect(readActivity().historyCount).toBe(1));
+    const draft = screen.getByRole('textbox', { name: 'draft' });
+    const history = screen.getByTestId('history-content');
+    rerender(chat({ phase: 'parked' }));
+    await waitFor(() => expect(sseHarness.state.connected).toBe(false));
+
+    if (failure === 'transport') sseHarness.connection.connect.mockRejectedValueOnce(new Error('attach failed'));
+    else tauriHarness.proxyFetch.mockRejectedValueOnce(new Error('snapshot failed'));
+    sseHarness.state.generation++;
+    rerender(chat({ phase: 'waking', ownerReady: true }));
+    await waitFor(() => expect(settled).toHaveBeenCalledWith('parked-tab', sessionId, false));
+    rerender(chat({ phase: 'parked', failed: true }));
+    expect(history).toHaveTextContent('existing message');
+    expect(draft).toHaveValue('unsent draft');
+    messages = [original, reply];
+    sseHarness.state.generation++;
+    rerender(chat({ phase: 'waking', ownerReady: true }));
+    await waitFor(() => expect(settled).toHaveBeenCalledWith('parked-tab', sessionId, true));
+    expect(screen.getByRole('textbox', { name: 'draft' })).toBe(draft);
+    expect(screen.getByTestId('history-content')).toBe(history);
+    expect(JSON.parse(history.textContent!)).toEqual(['existing message', 'arrived while parked']);
+  });
+
   it('continues a stable reconnect without REST reload or loading chrome', async () => {
     let sessionGetCount = 0;
     tauriHarness.proxyFetch.mockImplementation(async (url: string, init?: RequestInit) => {

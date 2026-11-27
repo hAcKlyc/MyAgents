@@ -4798,6 +4798,12 @@ export class CodexRuntime implements AgentRuntime {
     void this.stopSession(codexProc, 'failure');
   }
 
+  async hibernationIdleSince(runtimeProcess: RuntimeProcess): Promise<number | null> {
+    const process = runtimeProcess as CodexProcess;
+    return !process.pendingRequests.size && !process.pendingHostCalls.size
+      && !process.activeSubAgentTurns.size && !process.pendingMainTurnCompletion ? 0 : null;
+  }
+
   private takeReadyPendingMainTurn(codexProc: CodexProcess): UnifiedEvent[] | null {
     if (
       codexProc.releaseHeldMainTurnOnExit

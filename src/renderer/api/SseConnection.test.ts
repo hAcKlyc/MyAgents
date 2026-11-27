@@ -32,7 +32,7 @@ const mocks = vi.hoisted(() => {
             listenerCounts.set(eventName, (listenerCounts.get(eventName) ?? 1) - 1);
         };
     };
-    const defaultInvokeImpl = async (_cmd: string, _args?: unknown) => undefined;
+    const defaultInvokeImpl = async (_cmd: string, _args?: unknown): Promise<number | undefined> => undefined;
     return {
         listenerCounts,
         state,
@@ -121,6 +121,19 @@ describe('SseConnection — listener cleanup invariants', () => {
             sidecarOwnerId: 'floating-ball',
         });
         await conn.disconnect();
+    });
+
+    it('uses the subscription generation so delayed retirement cannot detach a replacement', async () => {
+        let generation = 40;
+        mocks.invokeImpl.mockImplementation(async cmd => cmd === 'start_sse_proxy' ? ++generation : undefined);
+        const old = new SseConnection('tab', { current: 'session-a' });
+        const next = new SseConnection('tab', { current: 'session-a' });
+        await old.connect();
+        await next.connect();
+        await old.disconnect();
+        expect(mocks.invokeImpl).toHaveBeenLastCalledWith('stop_sse_proxy', { connectionKey: 'tab', expectedSubscriptionGeneration: 41 });
+        await next.disconnect();
+        expect(mocks.invokeImpl).toHaveBeenLastCalledWith('stop_sse_proxy', { connectionKey: 'tab', expectedSubscriptionGeneration: 42 });
     });
 
     it('mid-connect disconnect does not leak listeners', async () => {
@@ -559,6 +572,7 @@ describe('SseConnection — payload recovery lifecycle', () => {
                 firstStart = false;
                 await new Promise<void>(resolve => { acknowledge = resolve; });
             }
+            return command === 'start_sse_proxy' ? 1 : undefined;
         });
         vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
         const conn = new SseConnection('starting', { current: 'session-a' });
@@ -577,7 +591,7 @@ describe('SseConnection — payload recovery lifecycle', () => {
         acknowledge();
         await connecting;
         await vi.advanceTimersByTimeAsync(1000);
-        expect(mocks.invokeImpl).toHaveBeenCalledWith('stop_sse_proxy', { connectionKey: 'starting' });
+        expect(mocks.invokeImpl).toHaveBeenCalledWith('stop_sse_proxy', { connectionKey: 'starting', expectedSubscriptionGeneration: 1 });
         expect(mocks.invokeImpl.mock.calls.filter(call => call[0] === 'start_sse_proxy')).toHaveLength(userCancel ? 1 : 2);
         expect(conn.isActive()).toBe(!userCancel);
         if (!userCancel) expect(totalListeners()).toBeGreaterThan(0);

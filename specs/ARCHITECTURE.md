@@ -63,7 +63,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React Renderer 提供
 
 ### 2. Session、Sidecar 与 Owner
 
-`Session : Session Sidecar = 1 : 0..1`。Sidecar 是 Session 的执行容器，不是 Tab 的私有后端；Tab 只是 owner 之一。
+`Session : Session Sidecar = 1 : 0..1`。Sidecar 是 Session 的执行容器，不是 Tab 的私有后端；Tab 只是 owner 之一。 独占 Sidecar 的已发布 Chat Tab 连续后台空闲满一小时后可休眠。Tab 与会话继续存在，聚焦时经同一 ensure/reconcile 入口重新取得当前 Runtime，详见 Session 架构的“后台 Chat Tab 休眠”。
 
 ```rust
 pub enum SidecarOwner {
