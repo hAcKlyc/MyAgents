@@ -90,8 +90,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const effectiveProviderId = agent?.providerId ?? projectDefaults?.providerId;
   const currentRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, effectiveProviderId);
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
-  const usesExternalCliConfiguration = selectedRuntime !== 'builtin' && selectedRuntime !== 'dsh';
-  const usesProductConfiguration = !usesExternalCliConfiguration;
+  const usesProductConfiguration = selectedRuntime === 'builtin' || selectedRuntime === 'dsh';
+  const usesSystemCli = !usesProductConfiguration && !usesManagedCodexProvider;
   const isAntigravity = currentRuntime === 'antigravity';
   const systemCatalog = useRuntimeModelCatalog(isAntigravity ? 'antigravity' : undefined,
     openPopup === 'model', 'system-cli', isAntigravity ? runtimeDetection.detections.antigravity.revision : undefined);
@@ -416,7 +416,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           </div>
 
           {/* External CLI runtime notice */}
-          {usesExternalCliConfiguration && !usesManagedCodexProvider && (() => {
+          {usesSystemCli && (() => {
             const runtimeLabel = currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code'
               : currentRuntime === 'codex' ? 'Codex'
               : currentRuntime;
@@ -427,10 +427,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
             );
           })()}
 
-          {/* Issue #194 — proxy policy for external runtime subprocess.
-              Only relevant when the agent runs an external CLI (Codex / CC),
-              so hidden for builtin. */}
-          {usesExternalCliConfiguration && agent && (() => {
+          {usesSystemCli && agent && (() => {
             // Read current policy; default to 'myagents' for backwards compat.
             // runtimeConfig is on AgentConfig as a free-form record — keep the
             // narrow `as` cast so we don't expand its public schema unnecessarily.
@@ -580,42 +577,6 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       </div>
       )}
 
-      {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
-      <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.permission')}</label>
-        <button
-          ref={permissionButtonRef}
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'permission' ? null : 'permission')}
-        >
-          <span className="flex items-center gap-1.5">
-            <PermissionModeIcon
-              value={permissionMode.value}
-              fallback={permissionMode.icon}
-              className="h-4 w-4 shrink-0"
-            />
-            {permissionMode.label}
-          </span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-
-        <Popover
-          open={openPopup === 'permission'}
-          onClose={() => setOpenPopup(null)}
-          anchorRef={permissionButtonRef}
-          placement="bottom-start"
-          className="composer-toolbar-menu-enter w-72 py-1"
-        >
-          <PermissionModeMenuContent
-            items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))}
-            selectedValue={permissionMode.value}
-            header={tChat('input.permissionModeHeader')}
-            onSelect={handlePermissionSelect}
-          />
-        </Popover>
-      </div>
-      )}
-
       {/* #324 推理强度 — hidden only for external CLI runtimes. */}
       {(usesProductConfiguration || usesManagedCodexProvider) && visibleReasoningEffortChoices !== null && (
       <div className="relative flex items-center gap-3">
@@ -658,6 +619,42 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
             {t('agentSettings.basics.reasoningSupportHint')}
           </div>
+        </Popover>
+      </div>
+      )}
+
+      {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
+      <div className="relative flex items-center gap-3">
+        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.permission')}</label>
+        <button
+          ref={permissionButtonRef}
+          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
+          onClick={() => setOpenPopup(openPopup === 'permission' ? null : 'permission')}
+        >
+          <span className="flex items-center gap-1.5">
+            <PermissionModeIcon
+              value={permissionMode.value}
+              fallback={permissionMode.icon}
+              className="h-4 w-4 shrink-0"
+            />
+            {permissionMode.label}
+          </span>
+          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
+        </button>
+
+        <Popover
+          open={openPopup === 'permission'}
+          onClose={() => setOpenPopup(null)}
+          anchorRef={permissionButtonRef}
+          placement="bottom-start"
+          className="composer-toolbar-menu-enter w-72 py-1"
+        >
+          <PermissionModeMenuContent
+            items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))}
+            selectedValue={permissionMode.value}
+            header={tChat('input.permissionModeHeader')}
+            onSelect={handlePermissionSelect}
+          />
         </Popover>
       </div>
       )}

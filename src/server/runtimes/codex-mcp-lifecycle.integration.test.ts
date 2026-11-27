@@ -72,6 +72,19 @@ describe('Codex process MCP lifecycle', () => {
     return events.filter(event => event.kind === 'mcp_effective_update').at(-1);
   }
 
+  it.each([['managed-provider', 'myagents'], ['system-cli', 'terminal']] as const)(
+    'reports the effective proxy policy for %s with a saved terminal preference', async (runtimeSource, proxyPolicy) => {
+      const proc = await runtime.startSession({
+        sessionId: 'proxy-policy', workspacePath: fixture.home, scenario: { type: 'desktop' },
+        runtimeSource, envPolicy: { proxy: 'terminal' },
+      }, event => { events.push(event); });
+      await vi.waitFor(() => expect(events.find(event => event.kind === 'runtime_diagnostics')).toMatchObject({
+        diagnostics: { effectiveEnv: { proxyPolicy } },
+      }));
+      await runtime.stopSession(proc);
+    },
+  );
+
   describe.each(['system-cli', 'managed-provider'] as const)('%s native permissions', runtimeSource => {
     it.each(['thread/start', 'thread/resume'])('passes manual approval on %s and automatic review on the next turn', async method => {
       const proc = await runtime.startSession({

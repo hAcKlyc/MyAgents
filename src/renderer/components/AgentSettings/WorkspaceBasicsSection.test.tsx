@@ -69,6 +69,21 @@ describe('Workspace basics menus', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each([
+    { family: 'integrated', id: 'claude-agent-sdk' },
+    { family: 'integrated', id: 'dsh' },
+    { family: 'managed-provider', id: 'managed-codex' },
+  ] as const)('orders model, reasoning effort, permissions and tools for $id', async runtimePreference => {
+    render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} agentDir={project.path} />);
+    const labels = ['模型', '推理强度', '权限', '工具'];
+    const rows = await Promise.all(labels.map(async label =>
+      (await screen.findByText(label, { selector: 'label' })).parentElement,
+    ));
+    for (let i = 1; i < rows.length; i++) {
+      expect(rows[i - 1]?.nextElementSibling).toBe(rows[i]);
+    }
+  });
+
+  it.each([
     ['Test Provider / Test Model', 'Test Model', 136],
     ['默认', 'high', 236],
     ['未启用工具', 'Test Tool', 336],
@@ -102,6 +117,24 @@ describe('Workspace basics menus', () => {
     await user.click(await screen.findByRole('button', { name: 'Test Model' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('test-agent',
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
+  });
+
+  it('exposes the proxy row only for system Codex when switching sources', async () => {
+    const codexAgent: AgentConfig = {
+      ...agent, runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
+      runtimeConfig: { source: 'system-cli', envPolicy: { proxy: 'terminal' } },
+    };
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    expect(await screen.findByRole('radio', { name: /^跟随终端/ })).toBeChecked();
+
+    const managedAgent: AgentConfig = {
+      ...codexAgent, runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { ...codexAgent.runtimeConfig, source: 'managed-provider' },
+    };
+    rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: /^跟随终端/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: /^MyAgents 代理/ })).not.toBeInTheDocument();
   });
 
   it.each(['managed-provider', 'system-cli'] as const)('uses native Codex permissions for %s', async source => {

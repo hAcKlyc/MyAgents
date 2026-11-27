@@ -3677,10 +3677,8 @@ export class CodexRuntime implements AgentRuntime {
     // Capture the env we hand to Codex so the diagnostic snapshot reflects what
     // the subprocess actually saw (issue #194). The env policy is resolved by
     // the session caller from the agent's runtimeConfig.envPolicy.
-    const context = await resolveCodexCommandContext({
-      source: runtimeSource,
-      envPolicy: options.envPolicy,
-    });
+    const envPolicy = runtimeSource === 'system-cli' ? options.envPolicy : undefined;
+    const context = await resolveCodexCommandContext({ source: runtimeSource, envPolicy });
     const codexEnv = context.env;
     // Issue #194 — pin PWD to workspacePath so any Codex-internal tool that
     // consults `$PWD` (vs. the kernel-level cwd Rust's spawn passes) sees the
@@ -4366,7 +4364,7 @@ export class CodexRuntime implements AgentRuntime {
             codexEnv,
             options.workspacePath,
             codexProc.threadId,
-            options.envPolicy?.proxy ?? 'myagents',
+            envPolicy?.proxy ?? 'myagents',
             buildCodexSandboxPolicy(sandbox, options.workspacePath, codexProc.workspacePolicy),
             runtimeSource,
           );
