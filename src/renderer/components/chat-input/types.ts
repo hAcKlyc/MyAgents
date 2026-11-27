@@ -144,6 +144,7 @@ export interface SimpleChatInputProps {
   toolbarPrefix?: React.ReactNode;
   contextIndicator?: React.ReactNode;
   runtime?: RuntimeType;
+  managedCodexPermissions?: boolean;
   /** True only for user-managed CLI controls; Integrated DSH keeps Product provider/tool controls. */
   usesExternalRuntimeControls?: boolean;
   runtimeModels?: RuntimeModelInfo[];

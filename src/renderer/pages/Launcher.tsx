@@ -63,7 +63,6 @@ import {
   DSH_PERMISSION_MODES,
   getDefaultRuntimePermissionMode,
   isAgentRuntimeSelectorAvailable,
-  getRuntimePermissionModes,
   projectPermissionModeForRuntime,
   resolveAgentRuntimeSelection,
   resolveEffectiveRuntime,
@@ -72,7 +71,6 @@ import {
   agentUsesManagedCodexProvider,
   managedCodexAgentModel,
   projectManagedCodexPermissionToRuntime,
-  managedCodexProviderPermissionToRuntimePermission,
   isRuntimeBackedProviderId,
 } from '../../shared/providerExecution';
 import {
@@ -318,10 +316,7 @@ export default function Launcher({
       : launcherRuntime === 'claude-code'
         ? CC_PERMISSION_MODES
         : launcherRuntime === 'codex'
-          ? (usesManagedCodexProvider ? getRuntimePermissionModes('builtin').flatMap(mode => {
-              const value = managedCodexProviderPermissionToRuntimePermission(mode.value);
-              return value ? [{ ...mode, value }] : [];
-            }) : CODEX_PERMISSION_MODES)
+          ? CODEX_PERMISSION_MODES
           : undefined;
 
   const launcherProviderModelIncomplete =

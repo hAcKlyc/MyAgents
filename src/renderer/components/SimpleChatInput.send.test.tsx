@@ -471,14 +471,21 @@ describe('SimpleChatInput send paths', () => {
     expect(onPermissionModeChange).toHaveBeenCalledWith(key);
   });
 
-  it('uses product mode names and the native automatic-review description for managed Codex', async () => {
+  it.each([
+    ['builtin', 'auto', 'plan'], // Chat persists product aliases.
+    ['codex', 'auto-edit', 'suggest'], // Launcher persists native values.
+  ] as const)('shows the Codex permission labels on the %s input and preserves read-only selection', async (runtime, current, readOnly) => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
-    renderInput({ runtime: 'builtin', provider: { id: 'codex-sub', name: 'Codex' } as Provider, permissionMode: 'auto' });
-    await user.click(screen.getByTitle('切换执行模式'));
+    const onPermissionModeChange = vi.fn();
+    renderInput({ runtime, managedCodexPermissions: true, permissionMode: current as PermissionMode, onPermissionModeChange });
+    const trigger = screen.getByTitle('切换执行模式');
+    expect(trigger).toHaveTextContent('帮我批准');
+    await user.click(trigger);
     expect(screen.getByText('由 Codex 自动审查审批请求，仅潜在不安全操作需确认')).toBeInTheDocument();
-    expect(screen.getByText('规划')).toBeInTheDocument();
-    expect(screen.getByText('完全自主')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^请求批准.*只读/ }));
+    expect(onPermissionModeChange).toHaveBeenCalledWith(readOnly);
   });
 
   it('shows only the three Antigravity choices and sends their own permission values', async () => {

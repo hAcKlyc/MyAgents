@@ -1,3 +1,4 @@
+import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // WorkspaceBasicsSection — workspace name, icon, model, permission, MCP tools
@@ -304,7 +305,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     ? agentRuntimeConfig?.permissionMode ?? getDefaultRuntimePermissionMode(currentRuntime)
     : agent?.permissionMode ?? project?.permissionMode;
   const permissionTextKey = isAntigravity ? 'antigravityPermissionModes' : 'permissionModes';
-  const permissionModeChoices = currentRuntime === 'dsh' || isAntigravity
+  const permissionModeChoices = usesManagedCodexProvider ? managedCodexPermissionMenu(tChat, 'product') : currentRuntime === 'dsh' || isAntigravity
     ? getRuntimePermissionModes(currentRuntime).map(mode => ({
         ...mode,
         label: tChat(`input.${permissionTextKey}.${mode.value}.label`, { defaultValue: mode.label }),

@@ -28,14 +28,15 @@ describe('Task Codex permissions', () => {
     return trigger;
   }
 
-  it('retains all three managed product modes with their existing stored aliases', () => {
-    const setPermissionMode = renderSource('managed-provider');
+  it.each([
+    ['请求批准', 'suggest'],
+    ['帮我批准', 'auto-edit'],
+    ['完全访问权限', 'no-restrictions'],
+  ])('uses the CLI label %s for the managed task value %s', (label, value) => {
+    const setPermissionMode = renderSource('managed-provider', '');
     openPermissions();
-    const plan = screen.getByRole('button', { name: /^规划/ });
-    expect(screen.getByRole('button', { name: /^请求批准/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^完全自主/ })).toBeInTheDocument();
-    fireEvent.click(plan);
-    expect(setPermissionMode).toHaveBeenCalledWith('suggest');
+    fireEvent.click(screen.getByRole('button', { name: new RegExp('^' + label) }));
+    expect(setPermissionMode).toHaveBeenCalledWith(value);
   });
 
   it('focuses the flat CLI catalogue and returns to its trigger on Escape', async () => {

@@ -1,3 +1,5 @@
+import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
+import type { PermissionModeMenuItem } from '../PermissionModeMenu';
 import { agentMentionToken, activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
 import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -202,6 +204,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   contextIndicator,
   active = true,
   runtime = 'builtin',
+  managedCodexPermissions = runtime === 'builtin' && isRuntimeBackedProvider(provider),
   usesExternalRuntimeControls = runtime !== 'builtin' && runtime !== 'dsh',
   runtimeModels,
   runtimeModelsLoading = false,
@@ -233,21 +236,16 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Compute display modes and model name based on runtime
   const permissionTextGroup = runtime === 'antigravity' ? 'antigravityPermissionModes' : 'permissionModes';
-  const displayPermissionModes = runtimePermissionModes
-    ? runtimePermissionModes.map(m => ({
-      value: m.value as PermissionMode,
-      label: t(`input.${permissionTextGroup}.${m.value}.label`, { defaultValue: m.label }),
-      icon: m.icon,
-      description: t(`input.${permissionTextGroup}.${m.value}.description`, { defaultValue: m.description }),
-      sdkValue: m.value,
-      hidden: m.hidden,
-    }))
-    : PERMISSION_MODES.map(m => ({
-      ...m,
-      label: t(`input.permissionModes.${m.value}.label`, { defaultValue: m.label }),
-      description: t(`input.permissionModes.${m.value === 'auto' && isRuntimeBackedProvider(provider) ? 'full-auto' : m.value}.description`, { defaultValue: m.description }),
-      hidden: false,
+  const displayPermissionModes = useMemo<(PermissionModeMenuItem & { hidden?: boolean })[]>(() => {
+    if (managedCodexPermissions) {
+      return managedCodexPermissionMenu(t, runtime === 'builtin' ? 'product' : 'runtime');
+    }
+    return (runtimePermissionModes ?? PERMISSION_MODES).map(mode => ({
+      ...mode,
+      label: t(`input.${permissionTextGroup}.${mode.value}.label`, { defaultValue: mode.label }),
+      description: t(`input.${permissionTextGroup}.${mode.value}.description`, { defaultValue: mode.description }),
     }));
+  }, [managedCodexPermissions, runtime, runtimePermissionModes, permissionTextGroup, t]);
   const currentModeDisplay = displayPermissionModes.find(m => m.value === permissionMode)
     // Historical Codex read-only sessions remain read-only, but are no longer
     // offered as a new native preset. Never display a writable fallback for them.
@@ -1001,18 +999,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     onPermissionModeChange?.(value as PermissionMode);
   }, [permissionMode, onPermissionModeChange, runtime, showConfigLockedReason, t]);
 
-  // Cycle permission mode — runtime-aware:
-  // Builtin: auto → plan → fullAgency → auto
-  // External: cycle through runtimePermissionModes (CC or Codex specific modes)
   const cyclePermissionMode = useCallback(() => {
-    const modeOrder: string[] = runtimePermissionModes?.length
-      ? runtimePermissionModes.filter(m => !m.hidden).map(m => m.value)
-      : ['auto', 'plan', 'fullAgency'];
+    const modeOrder = displayPermissionModes.filter(mode => !mode.hidden).map(mode => mode.value);
     const currentIndex = modeOrder.indexOf(permissionMode);
     // If current mode not in list (e.g., mode from a different runtime), start from first
     const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % modeOrder.length;
     selectPermissionMode(modeOrder[nextIndex]);
-  }, [permissionMode, runtimePermissionModes, selectPermissionMode]);
+  }, [displayPermissionModes, permissionMode, selectPermissionMode]);
 
   // Send message - defined before handleKeyDown to avoid circular dependency
   // Note: isLoading guard removed to allow queuing messages while AI is responding

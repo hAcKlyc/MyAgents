@@ -6877,6 +6877,7 @@ export default function Chat({
               onGoalDismiss={handleGoalDismiss}
               onSlashAction={handleSlashAction}
               runtime={inputChromeRuntime}
+              managedCodexPermissions={managedProviderRuntimeActive}
               usesExternalRuntimeControls={inputUsesExternalRuntimeControls}
                     managedReasoningModel={
                       managedProviderRuntimeActive

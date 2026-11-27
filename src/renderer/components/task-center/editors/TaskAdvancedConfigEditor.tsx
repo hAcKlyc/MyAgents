@@ -1,3 +1,4 @@
+import { managedCodexPermissionMenu } from '@/utils/managedCodexPermissionMenu';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import { Popover } from '@/components/ui/Popover';
 // TaskAdvancedConfigEditor — collapsible "高级配置" block shared by the
@@ -35,7 +36,7 @@ import {
   type RuntimeModelInfo,
   type RuntimeType,
 } from '@/../shared/types/runtime';
-import { isPermissionModeForRuntimeIdentity, managedCodexProviderPermissionToRuntimePermission } from '@/../shared/providerExecution';
+import { isPermissionModeForRuntimeIdentity } from '@/../shared/providerExecution';
 import RuntimeSelector from '@/components/RuntimeSelector';
 import { runtimeOption, RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
@@ -95,6 +96,7 @@ interface Props {
 
 export function TaskAdvancedConfigEditor(props: Props) {
   const { t } = useTranslation('task');
+  const { t: tChat } = useTranslation('chat');
   const { t: tSettings } = useTranslation('settings');
   const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
@@ -358,52 +360,25 @@ export function TaskAdvancedConfigEditor(props: Props) {
     );
   }, [config]);
 
-  // Permission-mode options — runtime-specific. Each runtime defines its
-  // own set of permission strings (builtin: auto/plan/fullAgency/custom;
-  // CC: default/acceptEdits/bypassPermissions/plan/dontAsk/auto;
-  // Codex: auto-edit/full-auto/no-restrictions (managed uses product projection).
-  // Sourcing from the canonical
-  // `getRuntimePermissionModes` registry means adding a new runtime's
-  // perm modes only requires updating that one switch — the picker here
-  // surfaces them automatically.
-  const permissionOptions = useMemo(
-    () => [
-      { value: FOLLOW_VALUE, label: t('advanced.permissionFollow') },
-      ...(effectiveRuntime === 'codex' && effectiveRuntimeSource === 'managed-provider'
-        ? getRuntimePermissionModes('builtin').flatMap((m) => {
-          const value = managedCodexProviderPermissionToRuntimePermission(m.value);
-          return value ? [{
-            ...m, value,
-            label: t(`chat:input.permissionModes.${m.value}.label`, { defaultValue: m.label }),
-            description: m.value === 'auto'
-              ? t('chat:input.permissionModes.full-auto.description')
-              : t(`chat:input.permissionModes.${m.value}.description`, { defaultValue: m.description }),
-          }] : [];
-        })
-        : getRuntimePermissionModes(effectiveRuntime))
-        .filter((m) => !m.hidden && isPermissionModeForRuntimeIdentity(
-          m.value,
-          effectiveRuntime,
-          effectiveRuntimeSource,
-        ))
-        .map((m) => {
-          if (effectiveRuntime === 'antigravity') {
-            const key = `chat:input.antigravityPermissionModes.${m.value}`;
-            return { value: m.value, label: `${t(`${key}.label`)} · ${t(`${key}.description`)}` };
-          }
-          const label = effectiveRuntimeSource === 'managed-provider'
-            ? m.label
-            : t(`chat:input.permissionModes.${m.value}.label`, { defaultValue: m.label });
-          return {
-            value: m.value,
-            label: m.description
-              ? `${label} · ${effectiveRuntimeSource === 'managed-provider' ? m.description : t(`advanced.permissionModes.${effectiveRuntime}.${m.value}`, { defaultValue: m.description })}`
-              : label,
-          };
-        }),
-    ],
-    [effectiveRuntime, effectiveRuntimeSource, t],
-  );
+  const permissionOptions = useMemo(() => {
+    const follow = { value: FOLLOW_VALUE, label: t('advanced.permissionFollow') };
+    if (effectiveRuntime === 'codex' && effectiveRuntimeSource === 'managed-provider') {
+      return [follow, ...managedCodexPermissionMenu(tChat, 'runtime').map(m => ({
+        value: m.value, label: `${m.label} · ${m.description}`,
+      }))];
+    }
+    return [follow, ...getRuntimePermissionModes(effectiveRuntime)
+      .filter(m => !m.hidden && isPermissionModeForRuntimeIdentity(m.value, effectiveRuntime, effectiveRuntimeSource))
+      .map(m => {
+        if (effectiveRuntime === 'antigravity') {
+          const key = `input.antigravityPermissionModes.${m.value}`;
+          return { value: m.value, label: `${tChat(`${key}.label`)} · ${tChat(`${key}.description`)}` };
+        }
+        const label = tChat(`input.permissionModes.${m.value}.label`, { defaultValue: m.label });
+        const description = t(`advanced.permissionModes.${effectiveRuntime}.${m.value}`, { defaultValue: m.description });
+        return { value: m.value, label: m.description ? `${label} · ${description}` : label };
+      })];
+  }, [effectiveRuntime, effectiveRuntimeSource, t, tChat]);
 
   const toggleMcp = (id: string) => {
     const current = mcpEnabledServers ?? [];

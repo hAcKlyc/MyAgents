@@ -745,6 +745,7 @@ export default memo(function BrandSection({
                 onWorkspacePluginToggle={onWorkspacePluginToggle}
                 onRefreshProviders={onRefreshProviders}
                 runtime={runtime}
+                managedCodexPermissions={activeRuntime === 'managed-codex'}
                 usesExternalRuntimeControls={usesExternalRuntimeControls}
                 runtimeModels={runtimeModels}
                 runtimeModelsLoading={runtimeModelsLoading}
