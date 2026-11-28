@@ -468,6 +468,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
           channelDelivery: DESKTOP_CHANNEL_DELIVERY,
         },
       );
+      if (sent.admissionError) {
+        return { success: false, status: 409, error: sent.admissionError };
+      }
       const dispatchAcceptance = observeExternalDispatch(
         sent.dispatch,
         request.queueId,

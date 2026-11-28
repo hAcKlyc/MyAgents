@@ -1423,11 +1423,8 @@ describe('external SessionEngine with fake runtime', () => {
       permissionMode: 'workspace-autonomous',
       images: [{ kind: 'inline_base64', name: 'test.png', mimeType: 'image/png', data: 'AA==' }],
     });
-    await expect(send.dispatchAcceptance)
-      .resolves.toMatchObject({ accepted: false, error: expect.stringContaining('primary directory is unavailable') });
-    expect(broadcastEvents).toContainEqual(expect.objectContaining({
-      event: 'chat:agent-error', data: expect.objectContaining({ message: expect.stringContaining('primary directory is unavailable') }),
-    }));
+    expect(send).toMatchObject({ success: false, status: 409, error: expect.stringContaining('primary directory is unavailable') });
+    expect(broadcastEvents.some(event => event.event === 'chat:message-replay')).toBe(false);
     if (!pending) {
       await expect(harness.engine.rewindToUserMessage(previous.id))
         .resolves.toMatchObject({ success: false, error: expect.stringContaining('primary directory is unavailable') });

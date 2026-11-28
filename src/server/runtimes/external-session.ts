@@ -7266,6 +7266,7 @@ function enqueueExternalInput(
   queueResponseMode: 'realtime' | 'turn',
 ): {
   queued: boolean;
+  admissionError?: string;
   queueId?: string;
   isInFlight?: boolean;
   deliveryMode?: 'realtime' | 'turn';
@@ -7277,10 +7278,12 @@ function enqueueExternalInput(
   try {
     assertSessionPrimaryDirectory(context.workspacePath ?? getExternalLifecycleWorkspacePath());
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     return {
       queued: false,
+      admissionError: message,
       userMessageId: nextExternalUserMessageId(),
-      dispatch: Promise.resolve({ queued: false, error: error instanceof Error ? error.message : String(error) }),
+      dispatch: Promise.resolve({ queued: false, error: message }),
     };
   }
   if (context.asyncQuestionReply) {
