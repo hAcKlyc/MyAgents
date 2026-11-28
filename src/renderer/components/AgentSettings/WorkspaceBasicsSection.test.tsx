@@ -35,7 +35,11 @@ vi.mock('@/config/configService', () => ({
 vi.mock('@/config/services/agentConfigService', () => ({
   patchAgentConfig: mocks.patchAgent, patchAgentProjectConfig: mocks.patch,
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => ({ builtin: { installed: true } }) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => ({
+  builtin: { installed: true },
+  codex: { installed: true },
+  antigravity: { installed: true },
+}) }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ success: vi.fn(), info: vi.fn(), warning: vi.fn() }) }));
 
@@ -92,6 +96,20 @@ describe('Workspace basics menus', () => {
     for (let i = 1; i < rows.length; i++) {
       expect(rows[i - 1]?.nextElementSibling).toBe(rows[i]);
     }
+  });
+
+  it.each(['codex', 'antigravity'] as const)('shows model, effort, permissions and editable MCP for system %s', async runtime => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={project} agent={{
+      ...agent, runtime, runtimePreference: { family: 'external', id: runtime },
+    }} agentDir={project.path} />);
+    for (const label of ['模型', '推理强度', '权限', '工具']) {
+      expect(await screen.findByText(label, { selector: 'label' })).toBeVisible();
+    }
+    await user.click(screen.getByRole('button', { name: '未启用工具' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Test Tool' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith(agent.id,
+      { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
   });
 
   it.each([
@@ -195,9 +213,6 @@ describe('Workspace basics menus', () => {
       runtimeConfig: { source, permissionMode: 'suggest' },
     };
     render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
-    if (source === 'system-cli') {
-      expect(screen.queryByRole('button', { name: '未启用工具' })).not.toBeInTheDocument();
-    }
     await user.click(screen.getByRole('button', { name: 'Suggest' }));
     expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();

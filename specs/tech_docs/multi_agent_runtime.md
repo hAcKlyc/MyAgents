@@ -147,7 +147,9 @@ Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不
 
 Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Agent 的 `runtimeConfig`，工具选择沿用 Agent 的 MCP 配置，新桌面会话在出生时采纳这套设置。「默认模型」会清除具体模型选择，原生目录标记默认项时显示其名称。换模型时保留仍受支持的推理档位，目录缺失时保留现有选择。
 
-推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed adapter 在当前进程内解析每轮有效 effort：显式支持值原样传递，默认/已知不支持值解析为模型声明的默认并显式发送，避免 `turn/start` 省略字段而保留上轮覆盖。空目录时保留显式选择。新 thread 尚未覆盖过原生 effort 时，默认选择可以省略字段启动首轮。恢复的 thread 或已发送显式 effort 的 thread 必须获知模型默认值才能清除覆盖，未知时返回可操作的错误。用户主动切换模型时，UI 与模型选择一起持久化仍受支持的 effort 或 default；能力加载本身不写回 Agent/Session。系统 CLI 的菜单暂保留既有选项。
+推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed Codex 在当前进程内解析每轮有效 effort，显式支持值原样传递，默认或已知不支持值使用模型默认。系统 Codex 同样使用原生模型目录，用户的显式档位通过 `turn/start` 应用。清除已下发的覆盖时，系统 CLI 优先采用原生配置为当前模型提供的可用默认档位，否则采用模型目录的默认值。尚未覆盖的原生默认值可以省略。清除覆盖时必须显式发送默认档位，因为省略字段会保留旧值。无法获知确切默认值时返回可操作的错误。用户主动切换模型时，UI 一并保存兼容档位或恢复默认。能力加载本身不写回 Agent/Session。
+
+系统 Codex 使用同一可执行文件、工作目录和环境运行 `codex mcp list --json` 裁决原生有效服务名。追加项在独立 app-server 启动参数中投影，原生名称冲突或目录无法确认时，当前代次在对应工具行发布跳过原因。
 
 内置 MyAgents (Codex) 与系统 Codex CLI 共用相同的权限预设。下表按 app-server 收到的原生参数列出。
 
@@ -206,6 +208,8 @@ DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission
 
 每个使用中的 Session 由 adapter 启动一个 `agy acp --process-per-session`，通过 ACP stdio 直接通信。权限、原生工具执行和登录归 CLI 所有。Sidecar 通过 `session/new` 或 `session/resume` 传入 cwd、当前 MCP 和追加的场景指令，分别保留产品 ID 和原生 ID。原生会话可能先于产品首条消息建立，首次接纳必须把该 ID 和产品会话一并落盘。恢复失败保留原绑定和产品历史；已有历史但缺失绑定时仍可阅读，继续发送会收到明确错误。启动与恢复均重新下发显式模型、推理强度和权限模式。
 
+Antigravity 的工具选择随新会话建立并固化到 Session 快照，聊天菜单只读。CLI 1.5.18 恢复后的首轮可能尚未提供工作区原生 MCP，ACP 缺少首轮前的原生目录就绪确认，聊天中暂缓工具切换。
+
 桌面权限菜单提供「请求批准」(`accept-edits`)、「帮我批准」(`auto`) 和「完全访问权限」(`--dangerously-skip-permissions`)。前两项通过 ACP 的 `mode` 更新。完全访问权限属于 CLI 启动参数，进入或退出时由 Session 在轮次边界替换进程，用同一个原生 Session ID 恢复。新交互会话默认请求批准，历史 `default` / `plan` 仍按保存值执行。新 IM 会话和未显式指定权限的后台任务 / Goal 与其它 Runtime 一致，解析为最高无人值守权限 `dangerously-skip-permissions`，且不回改已有持久 Session 快照。
 
 启动 `agy acp` 前先按用户 Shell PATH 解析 `agy` 可执行文件，随后向子进程注入当前 Session 的内部 CLI 环境（`~/.myagents/bin` 优先于 `PATH`、`PWD`、`MYAGENTS_PORT`、`MYAGENTS_SESSION_ID`、`MYAGENTS_INTERNAL_CLI_TOKEN`），确保桌面、IM 与后台任务轮次均可稳定调用 `myagents` CLI。
@@ -216,11 +220,11 @@ DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission
 | 审批与问答 | 保留 CLI 提供的选项 ID、类型和文案。共享审批卡投影操作、目录及可用的文件 diff。支持可无损往返的标量表单。后台无交互入口时结束请求。 |
 | 工具与附件 | 用原生工具语义在既有 Shell、Read/Edit、搜索、子 Agent 与通用卡展示。ACP 活动输出是替换快照，按原调用更新内容和状态。1.5.14 Read 的正文按当前 native conversation 与原工具调用 ID，从 CLI 持久化的实际结果投影。 |
 | 子 Agent | 按当前 worker 已观察的 invoke_subagent 调用 ID，把原生子会话、内部工具与回复、报告、终态对齐到委派卡。父 prompt 返回后仍处理同一 ACP Session 的新内容，使用既有外部 Session 协作接纳与 V2 投影。收到 usage_update 后结算该次父续答，按已完成父回复的原生步骤顺序确认该轮消费了哪些报告。全部子任务结算及报告得到确认后发射 `background_work_settled` 并释放后台工作。IM 与 Task / Goal 轮次若在中间 `end_turn` 仍有未结算子 Agent，保持 `ReplySlot` 与 `runInjectedTurn` 绑定打开，直到全部子 Agent 结算与最终父续答完成再统一收口；显式停止、watchdog 超时或进程异常退出时立即清理并终止，不悬空。 |
-| 会话级 MCP | 按现有产品选择投影 stdio 和协商支持的远程传输；由 CLI 拥有的全局工具遵循其配置。选择或凭据变化在空闲边界重启并恢复同一 native session。无选中 MCP 时 `dispatch` 结算为 `settled/ready`；成功传入 ACP 但上游未回报工具目录时标记 `state: "unreported"` 与 `dispatch.releaseReason: "status_unreported"`（不误报 `status_read_failed`）；全部本地配置失败时标记 `terminal_status`。 |
+| 会话级 MCP | 综合原生全局清单、工作区 MCP 文件及启用插件的命名空间检查冲突，再通过 ACP 追加 stdio 和协商支持的远程传输。选择或凭据变化在空闲边界替换进程并恢复同一原生会话。无选中 MCP 时 `dispatch` 结算为 `settled/ready`。ACP 接受配置但未回报工具目录时保留 `state: "unreported"`。全部本地投影失败时标记 `terminal_status`。 |
 | Skills 投影 | `agy 1.5.14` 仅原生发现工作区内 `.agents/skills`（及 `.agent/`、`_agents/`、`_agent/`）并跳过指向工作区外的符号链接。Host 不污染用户仓库或全局 `~/.gemini`，在启动/恢复会话时通过 `_meta.antigravity.systemPrompt.append` 注入精简 `<myagents-skills>` 渐进披露索引（名称、摘要与规范 `SKILL.md` 绝对路径），并严格按规范路径与名称排除 `agy` 已原生加载的目录，同时遵循 `project-capabilities.ts` 的启用/禁用选择与必需系统 Skill 策略。 |
 | 历史与命令 | 产品拥有 transcript，CLI 拥有执行上下文。原生命令、标题和计划投影至现有界面。精确 Fork、Rewind、历史 Retry 和手动压缩依照能力门控。 |
 
-watchdog 由外部 Session owner 统一结算。Antigravity adapter 报告当前工具与子 Agent 的活动，以及可观察的原生后台任务进度。工作活跃时允许最长 60 分钟无进展。后台任务记录不可用时，已知任务 ID 本身不延长 watchdog，独立的工具和子 Agent 活动仍有效。历史会话保存的推理档位已不可用时可沿用原生可用档位恢复；新 Inbox 会话必须应用其请求的档位后才接纳首次执行。
+watchdog 由外部 Session owner 统一结算。Antigravity adapter 报告当前工具与子 Agent 的活动，以及可观察的原生后台任务进度。工作活跃时允许最长 60 分钟无进展。后台任务记录不可用时，已知任务 ID 本身不延长 watchdog，独立的工具和子 Agent 活动仍有效。桌面会话与新 Inbox 会话必须应用显式档位后才接纳执行。其他入口仍可按历史兼容处理已不可用的持久档位。
 
 后台父回复直接作为助手段持久化。子状态、读取结果和步骤来自 CLI 拥有的原生记录，父回复内容继续来自同一 ACP 连接。PromptResponse 的 Antigravity 1.5.14 用量是本轮增量，usage_update 是上下文占用。普通测试使用替代 ACP 子进程和临时工作区。带账号验证用 `MYAGENTS_TEST_AGY=1 npm run test:credentialed -- src/server/runtimes/antigravity.credentialed.test.ts`，覆盖真实写入审批、取消后磁盘无副作用、换进程恢复和会话级 MCP 撤销。
 

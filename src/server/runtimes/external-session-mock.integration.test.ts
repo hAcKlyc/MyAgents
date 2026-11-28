@@ -3640,11 +3640,20 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('does not pretend an unmanaged external Runtime supports MCP retry', async () => {
-    const harness = await createHarness([]);
+    const harness = await createHarness([], { runtimeType: 'claude-code' });
     expect(await harness.engine.retryMcpServer('playwright')).toEqual({
       success: false,
       status: 400,
       errorCode: 'unsupported_runtime',
+    });
+  });
+
+  it('accepts system Codex MCP retries only for a failed or stopped session addition', async () => {
+    const harness = await createHarness([], { runtimeType: 'codex' });
+    expect(await harness.engine.retryMcpServer('unselected')).toEqual({
+      success: false,
+      status: 409,
+      errorCode: 'server_not_failed',
     });
   });
 
@@ -4529,6 +4538,30 @@ describe('external SessionEngine with fake runtime', () => {
     expect(
       (await harness.sessionStore.getSessionData(sessionId))?.messages ?? [],
     ).toEqual([]);
+  });
+
+  it('keeps queued desktop input retryable when a CLI config update is rejected at the turn boundary', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'first answer', completeDelayMs: 250 }], {
+      rejectPermissionConfig: true,
+    });
+    const sessionId = 'session-queued-cli-config-reject';
+    const workspacePath = join(harness.home, 'workspace');
+    const first = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'first turn'), permissionMode: 'no-restrictions',
+    });
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.externalSession.updateExternalRuntimeConfig({ permissionMode: 'full-auto' }))
+      .resolves.toMatchObject({ success: true, status: 'queued' });
+    const next = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'keep this queued draft'), permissionMode: 'full-auto',
+    });
+    expect(next).toMatchObject({ success: true, queued: true });
+    await expect.poll(() => broadcastEvents.filter(event => event.event === 'queue:cancelled'))
+      .toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ failedUserMessage: expect.objectContaining({ content: 'keep this queued draft' }) }),
+      }));
+    expect(harness.runtime.sentMessages).toEqual(['first turn']);
+    expect(harness.runtime.effectivePermissionMode).toBe('no-restrictions');
   });
 
 
@@ -10983,15 +11016,21 @@ describe('external SessionEngine with fake runtime', () => {
       expect(harness.runtime.startSessionResumeIds).toEqual([undefined, native]);
     }
   });
-  it('retains raw Antigravity MCP selection across a globally filtered desktop push', async () => {
+  it('retains the owned Antigravity MCP selection across globally filtered and stale desktop pushes', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     await harness.engine.sendDesktopMessage({
       ...desktopRequest('agy-mcp-raw', join(harness.home, 'workspace'), 'hello'), permissionMode: 'default',
     });
     expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+    await harness.sessionStore.updateSessionMetadata('agy-mcp-raw', {
+      mcpEnabledServers: ['temporarily-disabled'],
+    });
     expect((await harness.engine.updateMcpServers([], ['temporarily-disabled'])).success).toBe(true);
     expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual(['temporarily-disabled']);
     expect((await harness.engine.updateMcpServers([], [])).success).toBe(true);
+    expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual(['temporarily-disabled']);
+    await harness.sessionStore.updateSessionMetadata('agy-mcp-raw', { mcpEnabledServers: [] });
+    expect((await harness.engine.updateMcpServers([], ['temporarily-disabled'])).success).toBe(true);
     expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual([]);
   });
   it.each(['stop', 'force'] as const)('applies the desktop %s queue contract to Antigravity', async action => {

@@ -4282,6 +4282,7 @@ export async function updateSessionMetadata(
         | 'reasoningEffort'
         | 'permissionMode'
         | 'mcpEnabledServers'
+        | 'systemCodexMcpSelectionVersion'
         | 'enabledPluginIds'
         | 'enabledOfficialToolIds'
         | 'providerId'

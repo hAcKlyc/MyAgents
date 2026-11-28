@@ -37,7 +37,15 @@ describe('Codex process MCP lifecycle', () => {
     rpcCall = vi.spyOn(JsonRpcClient.prototype, 'call').mockImplementation(async (method, params) => {
       if (method === 'thread/start' || method === 'thread/resume') {
         notify('mcpServer/startupStatus/updated', { name: 'fixture', status: 'ready', threadId: null });
-        return { thread: { id: 'native-thread' }, model: 'fixture-model', approvalsReviewer: (params as { approvalsReviewer: string }).approvalsReviewer };
+        const requested = params as { approvalsReviewer: string; approvalPolicy: string; sandbox: string };
+        return {
+          thread: { id: 'native-thread' }, model: 'fixture-model',
+          approvalsReviewer: requested.approvalsReviewer, approvalPolicy: requested.approvalPolicy,
+          sandbox: {
+            type: requested.sandbox === 'danger-full-access' ? 'dangerFullAccess' : requested.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite',
+            writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+          },
+        };
       }
       if (method === 'mcpServerStatus/list') return { data: [{ name: 'fixture', tools: { lookup: {} }, authStatus: 'unsupported' }] };
       if (method === 'turn/start') return { turn: { id: 'fixture-turn' } };
@@ -72,6 +80,30 @@ describe('Codex process MCP lifecycle', () => {
     return events.filter(event => event.kind === 'mcp_effective_update').at(-1);
   }
 
+  it('preserves native MCP settings and their reserved credential names', async () => {
+    const { buildCodexAppServerLaunchConfig } = await import('./codex');
+    const codexEnv = { NO_PROXY: 'native.example' };
+    const server = (id: string, env?: Record<string, string>) => ({
+      id, name: id, type: 'stdio' as const, isBuiltin: false, command: 'node', env,
+    });
+    const launch = buildCodexAppServerLaunchConfig({
+      commandPath: '/fixture/codex', runtimeSource: 'system-cli', codexEnv,
+      nativeMcp: { names: new Set(['native_tool']), environmentKeys: new Set(['NATIVE_MCP_TOKEN']) },
+      mcpServers: [
+        server('native.tool'),
+        server('unsafe_env', { NATIVE_MCP_TOKEN: 'fixture-only' }),
+        server('extra'),
+      ],
+    });
+    expect(launch.mcpServerNames).toEqual(['extra']);
+    expect(launch.skippedMcpServers).toEqual(new Map([
+      ['native.tool', 'MCP_NATIVE_NAME_CONFLICT'],
+      ['unsafe_env', 'MCP_CONFIG_INVALID'],
+    ]));
+    expect(codexEnv).toEqual({ NO_PROXY: 'native.example' });
+    expect(launch.args.join(' ')).not.toContain('fixture-only');
+  });
+
   it.each([['managed-provider', 'myagents'], ['system-cli', 'terminal']] as const)(
     'reports the effective proxy policy for %s with a saved terminal preference', async (runtimeSource, proxyPolicy) => {
       const proc = await runtime.startSession({
@@ -97,13 +129,33 @@ describe('Codex process MCP lifecycle', () => {
       }), expect.any(Number));
 
       await runtime.setPermissionMode(proc, 'full-auto');
+      if (runtimeSource === 'system-cli') {
+        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'auto-edit' });
+      }
       await runtime.sendMessage(proc, 'test', undefined, { clientUserMessageId: 'message-id' });
       expect(rpcCall).toHaveBeenCalledWith('turn/start', expect.objectContaining({
         sandboxPolicy: expect.objectContaining({ type: 'workspaceWrite', networkAccess: false }),
         approvalPolicy: 'on-request', approvalsReviewer: 'auto_review',
       }), null);
+      if (runtimeSource === 'system-cli') {
+        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'full-auto', reasoningEffort: 'medium' });
+      }
       await runtime.stopSession(proc);
     });
+  });
+
+  it('rejects a reported system Codex sandbox that differs from the requested permission', async () => {
+    const dispatch = rpcCall.getMockImplementation()!;
+    rpcCall.mockImplementation(async (method, ...args) => {
+      const response = await dispatch(method, ...args);
+      return method === 'thread/start'
+        ? { ...(response as object), sandbox: { type: 'readOnly', networkAccess: false } }
+        : response;
+    });
+    await expect(runtime.startSession({
+      sessionId: 'system-native-permission', workspacePath: fixture.home, scenario: { type: 'desktop' },
+      runtimeSource: 'system-cli', permissionMode: 'auto-edit',
+    }, () => {})).rejects.toThrow(/did not apply permissionMode 'auto-edit'/);
   });
 
   it('starts independent bootstrap RPCs together and admits the thread after required configuration', async () => {

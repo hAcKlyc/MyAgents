@@ -56,6 +56,9 @@
     "dshAutonomyWarning": "Full autonomy skips tool approvals and can use the computer and internet within your user account's permissions.",
     "toolsTitle": "Use tools",
     "toolsLabel": "Tools",
+    "antigravityMcpReadOnly": "MCP selection is fixed for this chat. You can change it before starting a new chat.",
+    "nativeMcp": "Native CLI MCP",
+    "nativeMcpUnreported": "The CLI has not reported its native MCP servers.",
     "runtimeConfigAfterCurrentTurn": "Changes take effect after this turn.",
     "antigravityManagedTools": "Managed by Antigravity CLI",
     "toolsHeader": "Tools enabled in this chat",
@@ -83,7 +86,9 @@
         "MCP_CONFIG_INVALID": "Invalid tool startup arguments",
         "MCP_CONNECTION_FAILED": "Tool connection interrupted",
         "MCP_NEEDS_AUTH": "Tool authorization required",
-        "MCP_RUNTIME_EXITED": "Tool runtime exited unexpectedly"
+        "MCP_RUNTIME_EXITED": "Tool runtime exited unexpectedly",
+        "MCP_NATIVE_NAME_CONFLICT": "Skipped because the CLI already has a server with this name",
+        "MCP_NATIVE_INVENTORY_UNAVAILABLE": "Could not verify the CLI's MCP names. Retry to check again."
       },
       "retryErrors": {
         "endpoint_unavailable": "Reconnect endpoint unavailable (HTTP 404); update or restart the app",

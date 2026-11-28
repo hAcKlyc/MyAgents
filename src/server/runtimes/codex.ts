@@ -67,6 +67,7 @@ import {
 import type { ToolAttachment } from '../../shared/types/tool-attachment';
 import type { SubagentLifecycleStatus } from '../../shared/types/subagent-lifecycle';
 import { MCP_PREWARM_GRACE_MS } from '../session-core/mcp-prewarm-policy';
+import { fingerprintSessionMcp } from '../session-core/mcp-sync-policy';
 import { classifyMcpFailure, type McpFailureCode } from '../../shared/mcpFailure';
 import { MYAGENTS_TOOL_CALL_TIMEOUT_MS } from '../session-core/tool-call-policy';
 import { summarizeSensitiveValueForLog } from '../utils/log-summary';
@@ -79,6 +80,7 @@ import type {
   ManagedCodexSkillSpec,
 } from './managed-codex/extensions/contracts';
 import {
+  codexMcpServerName,
   projectManagedCodexMcpLaunchConfig,
 } from './managed-codex/extensions/mcp-launch-projection';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
@@ -223,8 +225,10 @@ type CodexWorkspacePolicy = Extract<CodexSandboxPolicy, { type: 'workspaceWrite'
 interface CodexThreadPermissionResult {
   thread: { id: string };
   model?: string;
+  approvalPolicy?: CodexApprovalPolicy;
   approvalsReviewer?: string;
   sandbox?: CodexSandboxPolicy;
+  reasoningEffort?: string | null;
 }
 
 /** Native config/read already resolves user and trusted project configuration.
@@ -254,6 +258,23 @@ function adoptCodexThreadPermissions(proc: CodexProcess, result: CodexThreadPerm
     throw new Error('This Codex CLI did not enable Approve for me. Update Codex or select Ask for approval / Full Access.');
   }
   if (result.sandbox?.type === 'workspaceWrite') proc.workspacePolicy = result.sandbox;
+  if (proc.runtimeSource === 'system-cli') {
+    const expectedSandbox = {
+      'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess',
+    }[proc.sandbox];
+    if ((result.approvalPolicy !== undefined && result.approvalPolicy !== proc.approvalPolicy) ||
+        (result.approvalsReviewer !== undefined && result.approvalsReviewer !== proc.approvalsReviewer) ||
+        (result.sandbox !== undefined && result.sandbox.type !== expectedSandbox)) {
+      throw new Error(`Codex did not apply permissionMode '${proc.permissionMode}'. Check the CLI's approval and sandbox configuration.`);
+    }
+    const reportedPermission = result.approvalPolicy !== undefined &&
+      result.approvalsReviewer !== undefined && result.sandbox !== undefined;
+    proc.confirmedCliConfig = {
+      model: result.model || undefined,
+      permissionMode: reportedPermission ? proc.permissionMode : undefined,
+      reasoningEffort: result.reasoningEffort ?? undefined,
+    };
+  }
 }
 
 export const CODEX_INITIALIZE_CAPABILITIES = Object.freeze({
@@ -846,16 +867,24 @@ function buildManagedCodexMcpConfigArgs(
   };
 }
 
+interface SystemCodexMcpInventory {
+  names: ReadonlySet<string>;
+  environmentKeys: ReadonlySet<string>;
+}
+
 export function buildCodexAppServerLaunchConfig(args: {
   commandPath: string;
   runtimeSource: RuntimeSource;
   codexEnv: Record<string, string | undefined>;
   mcpServers?: readonly McpServerDefinition[];
   extensionConfigArgs?: readonly string[];
+  nativeMcp?: SystemCodexMcpInventory;
 }): {
   args: string[];
   mcpServerNames: string[];
   modelProvider?: string;
+  skippedMcpServers?: ReadonlyMap<string, McpFailureCode>;
+  mcpServerIdsByName?: ReadonlyMap<string, string>;
 } {
   const codexArgs = [
     args.commandPath,
@@ -875,9 +904,77 @@ export function buildCodexAppServerLaunchConfig(args: {
     codexArgs.push(...mcpConfig.args);
     mcpServerNames = mcpConfig.serverNames;
   }
+  let skippedMcpServers: Map<string, McpFailureCode> | undefined;
+  let mcpServerIdsByName: Map<string, string> | undefined;
+  if (args.runtimeSource === 'system-cli' && args.mcpServers?.length) {
+    const skipped = new Map<string, McpFailureCode>();
+    skippedMcpServers = skipped;
+    const extraServers = args.mcpServers.filter(server => {
+      const name = codexMcpServerName(server.id);
+      const reason = server.type === 'stdio' && server.command === '__builtin__'
+        ? 'MCP_CONFIG_INVALID'
+        : !args.nativeMcp ? 'MCP_NATIVE_INVENTORY_UNAVAILABLE'
+        : name && args.nativeMcp.names.has(name) ? 'MCP_NATIVE_NAME_CONFLICT' : undefined;
+      if (!reason) return true;
+      skipped.set(server.id, reason);
+      return false;
+    });
+    const projection = projectManagedCodexMcpLaunchConfig(extraServers, args.codexEnv, {
+      preserveParentEnv: true,
+      reservedEnvKeys: args.nativeMcp?.environmentKeys,
+    });
+    for (const failure of projection.failures) {
+      skippedMcpServers.set(failure.serverId, 'MCP_CONFIG_INVALID');
+    }
+    Object.assign(args.codexEnv, projection.envPatch);
+    codexArgs.push(...projection.args);
+    mcpServerNames = projection.serverNames;
+    mcpServerIdsByName = new Map(projection.serverNames.map((name, index) => [name, projection.acceptedServerIds[index]!]));
+  }
   codexArgs.push(...(args.extensionConfigArgs ?? []));
   codexArgs.push('app-server');
-  return { args: codexArgs, mcpServerNames, modelProvider };
+  return { args: codexArgs, mcpServerNames, modelProvider, skippedMcpServers, mcpServerIdsByName };
+}
+
+/** Let the installed CLI resolve user, workspace, policy, and plugin configuration. */
+async function readSystemCodexMcpInventory(
+  context: CodexCommandContext, cwd: string,
+): Promise<SystemCodexMcpInventory | undefined> {
+  const abort = AbortSignal.timeout(10_000);
+  const child = spawn([context.commandPath, 'mcp', 'list', '--json'], {
+    cwd, env: context.env, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
+    detached: process.platform !== 'win32',
+  });
+  const stop = () => { child.kill('SIGKILL'); };
+  abort.addEventListener('abort', stop, { once: true });
+  try {
+    const [code, output] = await raceWithAbortSignal(Promise.all([
+      child.exited, new Response(child.stdout).text(),
+    ]), abort);
+    if (code !== 0) return undefined;
+    const rows: unknown = JSON.parse(output);
+    if (!Array.isArray(rows)) return undefined;
+    const names = new Set<string>();
+    const environmentKeys = new Set<string>();
+    for (const row of rows) {
+      if (typeof row?.name !== 'string' || !row.name || !row.transport) return undefined;
+      names.add(row.name);
+      // A previously unset env key can still belong to a configured native server.
+      const { bearer_token_env_var, env_http_headers, env_vars } = row.transport;
+      for (const key of [
+        bearer_token_env_var,
+        ...Object.values(env_http_headers ?? {}),
+        ...(env_vars ?? []),
+      ]) {
+        if (typeof key === 'string') environmentKeys.add(key);
+      }
+    }
+    return { names, environmentKeys };
+  } catch {
+    return undefined;
+  } finally {
+    abort.removeEventListener('abort', stop);
+  }
 }
 
 export function resolveCodexThreadModelProvider(
@@ -2641,9 +2738,27 @@ type CodexCompactControl = {
   reject: (error: Error) => void;
 };
 
+function systemCodexTurnEffort(proc: CodexProcess, requested: string): string | undefined {
+  const model = proc.models.find(item => item.value === proc.model)
+    ?? (!proc.model ? proc.models.find(item => item.isDefault) : undefined);
+  const supported = model?.supportedReasoningEfforts;
+  if (requested) {
+    if (supported && !supported.some(item => item.reasoningEffort === requested)) {
+      throw new Error(`Codex reasoningEffort '${requested}' is unavailable for '${proc.model}'.`);
+    }
+    return requested;
+  }
+  if (!proc.nativeEffortMayBeOverridden) return undefined;
+  const configured = proc.nativeDefaultEffort;
+  if (configured && supported?.some(item => item.reasoningEffort === configured)) return configured;
+  if (model?.defaultReasoningEffort) return model.defaultReasoningEffort;
+  throw new Error(`Codex cannot restore the default reasoningEffort for '${proc.model}'.`);
+}
+
 function effortForNextCodexTurn(proc: CodexProcess): string | undefined {
-  if (proc.runtimeSource !== 'managed-provider') return proc.reasoningEffort || undefined;
-  const effort = resolveManagedCodexEffort(proc.models, proc.model, proc.reasoningEffort, !proc.nativeEffortMayBeOverridden);
+  const effort = proc.runtimeSource === 'system-cli'
+    ? systemCodexTurnEffort(proc, proc.reasoningEffort)
+    : resolveManagedCodexEffort(proc.models, proc.model, proc.reasoningEffort, !proc.nativeEffortMayBeOverridden);
   if (effort) proc.nativeEffortMayBeOverridden = true;
   return effort;
 }
@@ -2651,6 +2766,11 @@ function effortForNextCodexTurn(proc: CodexProcess): string | undefined {
 class CodexProcess implements RuntimeProcess {
   readonly pid: number;
   readonly runtimeGeneration: string;
+  sessionMcpFingerprint?: string;
+  confirmedCliConfig?: RuntimeProcess['confirmedCliConfig'];
+  nativeDefaultModel = '';
+  nativeDefaultEffort = '';
+  systemModelOverride = false;
   exited = false;
   loadedSkillNames: readonly string[] = [];
   private proc: Subprocess;
@@ -2785,6 +2905,15 @@ class CodexProcess implements RuntimeProcess {
     this.pid = proc.pid;
     this.runtimeGeneration = this.processGeneration;
     this.rpc = new JsonRpcClient(proc);
+  }
+
+  confirmCliTurnConfig(reasoningEffort?: string): void {
+    if (this.runtimeSource !== 'system-cli') return;
+    this.confirmedCliConfig = {
+      model: this.model || this.confirmedCliConfig?.model,
+      permissionMode: this.permissionMode,
+      reasoningEffort: reasoningEffort ?? this.confirmedCliConfig?.reasoningEffort,
+    };
   }
 
   async writeLine(_line: string): Promise<void> {
@@ -3690,7 +3819,11 @@ export class CodexRuntime implements AgentRuntime {
       : undefined;
     const extensionMaterialization = materializeManagedCodexExtensions(extensionSnapshot);
     let runtimeMcpServers = extensionSnapshot?.mcpServers ?? options.mcpServers;
-    const usesManagedBrowserHost = runtimeSource === 'managed-provider'
+    const nativeMcp = runtimeSource === 'system-cli' && runtimeMcpServers?.length
+      ? await readSystemCodexMcpInventory(context, options.workspacePath)
+      : undefined;
+    const usesManagedBrowserHost = (runtimeSource === 'managed-provider'
+      || (nativeMcp && !nativeMcp.names.has(MANAGED_BROWSER_MCP_ID)))
       && runtimeMcpServers?.some(
         server => server.id === MANAGED_BROWSER_MCP_ID && server.command === '__browser_host__',
       ) === true;
@@ -3768,6 +3901,7 @@ export class CodexRuntime implements AgentRuntime {
       codexEnv,
       mcpServers: runtimeMcpServers,
       extensionConfigArgs: extensionMaterialization.configArgs,
+      nativeMcp,
     });
     const mcpStartup = createCodexMcpStartupBarrier(launchConfig.mcpServerNames);
     console.log(
@@ -3813,6 +3947,9 @@ export class CodexRuntime implements AgentRuntime {
     codexProc.workspacePath = options.workspacePath;
     codexProc.scenario = options.scenario;
     codexProc.runtimeSource = runtimeSource;
+    if (runtimeSource === 'system-cli') {
+      codexProc.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
+    }
     codexProc.version = context.version ?? '';
 
     // Dedup guard: prevent double session_complete from notification + process exit
@@ -3856,6 +3993,7 @@ export class CodexRuntime implements AgentRuntime {
     const authBlockedMcpServerNames = new Set<string>();
     let lastMcpToolCatalog: string[] = [];
     let lastNativeMcpToolCatalog: string[] = [];
+    let reportedNativeMcpNames: string[] | undefined;
     const extensionToolCatalog = extensionSnapshot?.dynamicTools.map(tool => tool.name) ?? [];
     let mcpCatalogRevision = 0;
     let mcpDispatch: import('../../shared/mcpEffectiveState').McpEffectiveSnapshot['dispatch'] = {
@@ -3913,38 +4051,54 @@ export class CodexRuntime implements AgentRuntime {
     };
     const publishMcpEffective = (observationStale = false): void => {
       const now = Date.now();
+      const systemIds = launchConfig.mcpServerIdsByName;
       wrappedOnEvent({
         kind: 'mcp_effective_update',
         configGeneration: 1,
         configFingerprint: extensionSnapshot?.revision
+          ?? codexProc.sessionMcpFingerprint
           ?? effectiveMcpServerNames.join('|'),
         catalogGeneration: mcpCatalogRevision,
         ...(browserHostGeneration !== undefined ? { browserHostGeneration } : {}),
         dispatch: mcpDispatch,
-        servers: effectiveMcpServerNames.map(name => {
+        nativeServerNames: codexProc.exited ? undefined : reportedNativeMcpNames,
+        servers: [...effectiveMcpServerNames.map(name => {
           const liveState = liveMcpStates.get(name) ?? 'starting';
           const catalogObserved = observedMcpToolCounts.has(name);
+          const waitingState = runtimeSource === 'system-cli' && mcpDispatch.state !== 'waiting'
+            ? 'unreported' as const : 'starting' as const;
+          const browserUnavailable = runtimeSource === 'system-cli'
+            && browserCapabilityInitiallyUnavailable && name === MANAGED_BROWSER_MCP_ID;
           const state = codexProc.exited
             ? codexProc.shutdownReason === 'stop' ? 'stopped' as const : 'failed' as const
+            : browserUnavailable
+              ? 'failed' as const
             : admissionQueuedServerNames.has(name)
             ? 'queued' as const
             : authBlockedMcpServerNames.has(name)
               ? 'needs_auth' as const
             : liveState === 'ready'
-            ? (catalogObserved ? 'ready' as const : 'starting' as const)
+            ? (catalogObserved ? 'ready' as const : waitingState)
             : liveState === 'failed'
               ? 'failed' as const
-              : 'starting' as const;
+              : waitingState;
           return {
-            id: name,
+            id: systemIds?.get(name) ?? name,
+            ...(systemIds ? { nativeName: name } : {}),
             desired: true,
             state,
             toolCount: state === 'ready' ? (observedMcpToolCounts.get(name) ?? 0) : 0,
-            ...(state === 'failed' ? { errorCode: mcpFailureCodes.get(name) ?? 'MCP_STARTUP_FAILED' } : {}),
+            ...(state === 'failed' ? {
+              errorCode: browserUnavailable ? 'MCP_CONNECTION_FAILED' : mcpFailureCodes.get(name) ?? 'MCP_STARTUP_FAILED',
+            } : {}),
             attemptGeneration: 1,
             updatedAt: now,
           };
-        }),
+        }), ...Array.from(launchConfig.skippedMcpServers ?? [], ([id, errorCode]) => ({
+          id, desired: true, state: 'failed' as const, toolCount: 0, errorCode,
+          nativeName: codexMcpServerName(id) ?? undefined,
+          attemptGeneration: 1, updatedAt: now,
+        }))],
         tools: [...lastNativeMcpToolCatalog],
         ...(observationStale ? { observationStale: true } : {}),
       });
@@ -3960,6 +4114,10 @@ export class CodexRuntime implements AgentRuntime {
       wrappedOnEvent({ kind: 'runtime_tool_catalog', tools: combinedTools });
     };
     const emitMcpToolCatalog = (servers: readonly CodexMcpServerStatus[]): void => {
+      if (runtimeSource === 'system-cli') {
+        reportedNativeMcpNames = servers.map(server => server.name)
+          .filter(name => !launchConfig.mcpServerIdsByName?.has(name)).sort();
+      }
       observedMcpToolCounts.clear();
       authBlockedMcpServerNames.clear();
       for (const server of servers) {
@@ -4200,17 +4358,18 @@ export class CodexRuntime implements AgentRuntime {
           extensionSnapshot ? extensionMaterialization.skills : [],
           CODEX_SKILL_LIST_TIMEOUT_MS,
         ),
-        runtimeSource === 'managed-provider'
-          ? readCodexModels(codexProc.rpc).catch(error => {
-              console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error));
-              return [];
-            })
-          : [],
+        readCodexModels(codexProc.rpc).catch(error => {
+          console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error));
+          return [];
+        }),
         codexProc.rpc.call('config/read', { cwd: options.workspacePath, includeLayers: false }, 10_000),
       ]);
       codexProc.loadedSkillNames = skillProjection.loadedSkillNames;
       codexProc.models = models;
-      codexProc.nativeEffortMayBeOverridden = Boolean(options.resumeSessionId);
+      codexProc.nativeEffortMayBeOverridden = runtimeSource === 'managed-provider' && Boolean(options.resumeSessionId);
+      const systemConfig = (nativeConfig as { config?: { model?: string; model_reasoning_effort?: string } }).config;
+      codexProc.nativeDefaultModel = systemConfig?.model || models.find(model => model.isDefault)?.value || '';
+      codexProc.nativeDefaultEffort = systemConfig?.model_reasoning_effort || '';
 
       // 2. Determine permission mode
       const isHeadlessAutomation =
@@ -4235,7 +4394,8 @@ export class CodexRuntime implements AgentRuntime {
       codexProc.approvalPolicy = approval;
       codexProc.sandbox = sandbox;
       codexProc.model = options.model || '';
-      codexProc.reasoningEffort = options.reasoningEffort || '';
+      codexProc.systemModelOverride = runtimeSource === 'system-cli' && Boolean(options.model);
+      codexProc.reasoningEffort = options.reasoningEffort === 'default' ? '' : options.reasoningEffort || '';
 
       // 3. Start or resume thread. The MCP window begins at this native
       // startup boundary, not at process spawn/initialize.
@@ -4248,7 +4408,8 @@ export class CodexRuntime implements AgentRuntime {
         const resumeParams = {
           threadId: options.resumeSessionId,
           cwd: options.workspacePath,
-          model: options.model || null,
+          model: runtimeSource === 'system-cli' && options.model === ''
+            ? codexProc.nativeDefaultModel || null : options.model || null,
           ...(threadModelProvider ? { modelProvider: threadModelProvider } : {}),
           approvalPolicy: approval,
           approvalsReviewer: reviewer,
@@ -4260,6 +4421,9 @@ export class CodexRuntime implements AgentRuntime {
         adoptCodexThreadPermissions(codexProc, result);
         codexProc.threadId = result.thread.id;
         if (!codexProc.model && result.model) codexProc.model = result.model;
+        if (runtimeSource === 'system-cli' && options.reasoningEffort === 'default' && result.reasoningEffort) {
+          codexProc.nativeEffortMayBeOverridden = true;
+        }
 
         // Emit synthetic session_init — thread/resume doesn't trigger notifications
         // but external-session needs it for session ID sync and frontend needs
@@ -4338,6 +4502,7 @@ export class CodexRuntime implements AgentRuntime {
         }
         this.beginRootTurnAdmission(codexProc, clientUserMessageId);
         const input = buildCodexInput(options.initialTurn.message, options.initialTurn.images);
+        const reasoningEffort = effortForNextCodexTurn(codexProc);
         const turnResult = await codexProc.rpc.call('turn/start', buildCodexTurnStartParams({
           threadId: codexProc.threadId,
           input,
@@ -4347,9 +4512,10 @@ export class CodexRuntime implements AgentRuntime {
           sandbox,
           workspacePolicy: codexProc.workspacePolicy,
           model: options.model || null,
-          reasoningEffort: effortForNextCodexTurn(codexProc),
+          reasoningEffort,
           clientUserMessageId,
         }), 15_000) as { turn: { id: string } };
+        codexProc.confirmCliTurnConfig(reasoningEffort);
         this.completeRootTurnAdmission(codexProc, turnResult.turn.id, wrappedOnEvent);
       }
 
@@ -4428,6 +4594,7 @@ export class CodexRuntime implements AgentRuntime {
     const admission = codexProc.activeRootTurnAdmission!;
     const startedAt = Date.now();
     try {
+      const reasoningEffort = effortForNextCodexTurn(codexProc);
       const turnResult = await codexProc.rpc.call('turn/start', buildCodexTurnStartParams({
         threadId: codexProc.threadId,
         input,
@@ -4437,9 +4604,10 @@ export class CodexRuntime implements AgentRuntime {
         sandbox: codexProc.sandbox,
         workspacePolicy: codexProc.workspacePolicy,
         model: codexProc.model || null,
-        reasoningEffort: effortForNextCodexTurn(codexProc),
+        reasoningEffort,
         clientUserMessageId,
       }), null) as { turn: { id: string } };
+      codexProc.confirmCliTurnConfig(reasoningEffort);
       this.completeRootTurnAdmission(codexProc, turnResult.turn.id, (event) => {
         withLogContext({ runtime: 'codex', runtimeSource: codexProc.runtimeSource }, () => {
           const handler = codexProc.rootEventHandler;
@@ -4634,7 +4802,15 @@ export class CodexRuntime implements AgentRuntime {
   async setModel(process: RuntimeProcess, model: string | undefined): Promise<void> {
     const codexProc = process as CodexProcess;
     if (codexProc.exited) throw new Error('Codex process has exited');
+    if (codexProc.runtimeSource === 'system-cli' && !model) {
+      if (!codexProc.systemModelOverride) return;
+      if (!codexProc.nativeDefaultModel) throw new Error('Codex did not report a default model.');
+      codexProc.model = codexProc.nativeDefaultModel;
+      codexProc.systemModelOverride = false;
+      return;
+    }
     codexProc.model = model ?? '';
+    codexProc.systemModelOverride = codexProc.runtimeSource === 'system-cli' && Boolean(model);
   }
 
   /**
@@ -4664,6 +4840,7 @@ export class CodexRuntime implements AgentRuntime {
   async setReasoningEffort(process: RuntimeProcess, effort: string | undefined): Promise<void> {
     const codexProc = process as CodexProcess;
     if (codexProc.exited) throw new Error('Codex process has exited');
+    if (codexProc.runtimeSource === 'system-cli') systemCodexTurnEffort(codexProc, effort ?? '');
     codexProc.reasoningEffort = effort ?? '';
   }
 

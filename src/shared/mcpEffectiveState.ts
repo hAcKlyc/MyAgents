@@ -13,6 +13,8 @@ export type McpEffectiveServerState =
 export type McpDispatchState = 'waiting' | 'released' | 'settled';
 
 export interface McpEffectiveServerSnapshot {
+  /** Name used in the external runtime's MCP tool catalog. */
+  nativeName?: string;
   id: string;
   desired: boolean;
   state: McpEffectiveServerState;
@@ -43,6 +45,8 @@ export interface McpEffectiveSnapshot {
     releaseReason?: 'ready' | 'timeout' | 'terminal_status' | 'status_read_failed' | 'status_unreported' | 'cancelled';
   };
   servers: McpEffectiveServerSnapshot[];
+  /** Names reported by the CLI's native configuration or runtime catalog. */
+  nativeServerNames?: string[];
   /** Only tools proven callable in this exact catalog generation. */
   tools: string[];
   observationStale?: boolean;
@@ -56,6 +60,7 @@ export function invalidateMcpEffectiveSnapshot(snapshot: McpEffectiveSnapshot): 
     revision: snapshot.revision + 1,
     observedAt: Date.now(),
     servers: [],
+    nativeServerNames: undefined,
     tools: [],
     dispatch: { state: 'released', releaseReason: 'cancelled' },
     observationStale: true,

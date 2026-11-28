@@ -119,7 +119,7 @@ function pushCodexConfigArg(
   target.push('-c', `${key}=${valueToml}`);
 }
 
-function codexMcpServerName(id: string): string | null {
+export function codexMcpServerName(id: string): string | null {
   const normalized = id.replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '');
   return normalized || null;
 }
@@ -234,6 +234,7 @@ function canExposeMcpEnvKeyToCodexParent(key: string): boolean {
 export function projectManagedCodexMcpLaunchConfig(
   servers: readonly McpServerDefinition[] | undefined,
   parentEnv: Readonly<Record<string, string | undefined>>,
+  options?: { preserveParentEnv?: boolean; reservedEnvKeys?: ReadonlySet<string> },
 ): ManagedCodexMcpLaunchProjection {
   if (!servers || servers.length === 0) {
     return {
@@ -295,6 +296,10 @@ export function projectManagedCodexMcpLaunchConfig(
           );
         }
         for (const [key, value] of serverEnv) {
+          if (options?.preserveParentEnv && parentEnv[key] !== value &&
+              (parentEnv[key] !== undefined || options.reservedEnvKeys?.has(key))) {
+            reject(`env key ${key} conflicts with the system CLI environment`);
+          }
           const assigned = nextAssignedParentEnv.get(key);
           if (
             assigned &&
@@ -358,7 +363,11 @@ export function projectManagedCodexMcpLaunchConfig(
           const envName = uniqueCodexMcpEnvVarName(
             serverName,
             header,
-            new Set(nextAssignedParentEnv.keys()),
+            new Set([
+              ...nextAssignedParentEnv.keys(),
+              ...(options?.preserveParentEnv ? Object.keys(parentEnv) : []),
+              ...(options?.reservedEnvKeys ?? []),
+            ]),
           );
           serverEnvPatch[envName] = resolvedHeaderValue;
           nextAssignedParentEnv.set(envName, {
@@ -424,7 +433,7 @@ export function projectManagedCodexMcpLaunchConfig(
     }
   }
 
-  if (serverNames.length > 0) {
+  if (serverNames.length > 0 && !options?.preserveParentEnv) {
     envPatch.NO_PROXY = CODEX_MCP_NO_PROXY_VAL;
     envPatch.no_proxy = CODEX_MCP_NO_PROXY_VAL;
   }

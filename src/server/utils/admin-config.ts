@@ -21,7 +21,7 @@ import {
 } from 'fs';
 import { resolve } from 'path';
 import { getHomeDirOrNull } from './platform';
-import { normalizeConfigMcpSelections, normalizeProjectMcpSelections, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
+import { hasLegacySystemCodexMcpSelection, normalizeConfigMcpSelections, normalizeProjectMcpSelections, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
 import { workspacePathsEqual } from '../../shared/workspacePath';
@@ -1808,30 +1808,7 @@ export function resolveWorkspaceConfig(
     matchingProjects.length === 1 ? matchingProjects[0] : undefined;
   const agent = findRuntimeAgentForWorkspace(config, projects, agentDir);
 
-  // --- Resolve MCP ---
-  // Session snapshot first (PRD §6 D2/D9): if the session captured its own enabled
-  // server list, intersect with the global-enabled set so users disabling a server
-  // globally still wins (security stays at the global lever, locked sessions just
-  // pin their feature surface).
-  let mcpServers: McpServerDefinition[] = [];
   const snapshotOwnsConfig = Boolean(sessionMeta?.configSnapshotAt);
-
-  const selectedMcpServerIds = includeMcp
-    ? options?.mcpServerIds ?? sessionMeta?.mcpEnabledServers ?? (snapshotOwnsConfig ? [] : resolveDefaultMcpSelection(agent, project))
-    : undefined;
-  if (selectedMcpServerIds) {
-      const allServers = getAllMcpServers(config);
-      const globalEnabled = new Set(getEnabledMcpServerIds(config));
-      const sessionEnabled = new Set(selectedMcpServerIds);
-      mcpServers = allServers.filter(
-        (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
-      );
-  }
-  console.log(
-    includeMcp
-      ? `[config] mcpResolution=resolved mcpCount=${mcpServers.length}`
-      : '[config] mcpResolution=skipped reason=caller-excluded-mcp',
-  );
 
   // --- Resolve MyAgents official CLI tools ---
   const globalOfficialTools = new Set(
@@ -1891,6 +1868,38 @@ export function resolveWorkspaceConfig(
             : 'system-cli';
   const usesManagedCodexExecution =
     resolvedRuntime === 'codex' && resolvedRuntimeSource === 'managed-provider';
+
+  // --- Resolve MCP ---
+  // Session snapshot first (PRD §6 D2/D9): if the session captured its own enabled
+  // server list, intersect with the global-enabled set so users disabling a server
+  // globally still wins (security stays at the global lever, locked sessions just
+  // pin their feature surface).
+  let mcpServers: McpServerDefinition[] = [];
+
+  const legacyCodexMcp = sessionMeta && hasLegacySystemCodexMcpSelection({
+    runtime: resolvedRuntime,
+    runtimeSource: resolvedRuntimeSource,
+    systemCodexMcpSelectionVersion: sessionMeta.systemCodexMcpSelectionVersion,
+  });
+  const selectedMcpServerIds = !includeMcp
+    ? undefined
+    : legacyCodexMcp
+      ? []
+      : options?.mcpServerIds ?? sessionMeta?.mcpEnabledServers
+        ?? (snapshotOwnsConfig ? [] : resolveDefaultMcpSelection(agent, project));
+  if (selectedMcpServerIds) {
+      const allServers = getAllMcpServers(config);
+      const globalEnabled = new Set(getEnabledMcpServerIds(config));
+      const sessionEnabled = new Set(selectedMcpServerIds);
+      mcpServers = allServers.filter(
+        (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
+      );
+  }
+  console.log(
+    includeMcp
+      ? `[config] mcpResolution=resolved mcpCount=${mcpServers.length}`
+      : '[config] mcpResolution=skipped reason=caller-excluded-mcp',
+  );
 
   // --- Resolve Provider ---
   // Priority: session.providerId → agent.providerId → config.defaultProviderId → persisted snapshot

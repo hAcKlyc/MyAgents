@@ -68,3 +68,13 @@ export function normalizeConfigMcpSelections(config: unknown): boolean {
 export function normalizeProjectMcpSelections(projects: unknown): void {
   if (Array.isArray(projects)) projects.forEach(normalizeMcpSelectionField);
 }
+/** Older system-Codex sessions could store MCP IDs without ever applying them. */
+export function hasLegacySystemCodexMcpSelection(session: {
+  runtime?: string;
+  runtimeSource?: string;
+  systemCodexMcpSelectionVersion?: 1;
+}): boolean {
+  return session.runtime === 'codex'
+    && (session.runtimeSource ?? 'system-cli') === 'system-cli'
+    && session.systemCodexMcpSelectionVersion !== 1;
+}

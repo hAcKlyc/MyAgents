@@ -633,9 +633,8 @@ export default function Launcher({
   const handleLauncherModelChange = useCallback(
     (model: string | undefined) => {
       setLauncherSelectedModel(model);
-      const nextEffort = launcherRuntime === 'antigravity'
-        ? 'default'
-        : usesManagedCodexProvider
+      const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
+      const nextEffort = usesNativeEffort
         ? reasoningEffortAfterModelChange(launcherReasoningEffort, launcherRuntimeModels.find(item =>
             model ? item.value === model : item.isDefault))
         : launcherReasoningEffort;
@@ -647,7 +646,7 @@ export default function Launcher({
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
           fields: isExternalRuntime
-            ? { runtimeModel: model ?? null, ...(launcherRuntime === 'antigravity' || usesManagedCodexProvider ? { reasoningEffort: nextEffort } : {}) }
+            ? { runtimeModel: model ?? null, ...(usesNativeEffort ? { reasoningEffort: nextEffort } : {}) }
             : { builtinModel: model ?? null },
           patchProject,
           patchAgentConfig,
@@ -662,7 +661,6 @@ export default function Launcher({
       launcherReasoningEffort,
       launcherRuntimeModels,
       launcherRuntime,
-      usesManagedCodexProvider,
       t,
     ],
   );
@@ -913,9 +911,9 @@ export default function Launcher({
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
-        mcpEnabledServers: launcherWorkspaceMcpEnabled.filter((id) =>
-          launcherGlobalMcpEnabled.includes(id),
-        ),
+        mcpEnabledServers: !usesManagedCodexProvider && (selectedRuntime === 'codex' || selectedRuntime === 'antigravity')
+          ? [...launcherWorkspaceMcpEnabled]
+          : launcherWorkspaceMcpEnabled.filter((id) => launcherGlobalMcpEnabled.includes(id)),
         ...(carriedEnabledPlugins.length > 0
           ? { enabledPluginIds: carriedEnabledPlugins }
           : {}),
@@ -925,7 +923,8 @@ export default function Launcher({
         ...(runtimeModel ? { runtimeModel } : {}),
         // #324 — hand-carry: don't bet the async agent-config write wins
         // the race against the new tab's mount/seed.
-        ...(usesManagedCodexProvider || launcherReasoningEffort !== 'default'
+        ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity' ||
+          launcherReasoningEffort !== 'default'
           ? { reasoningEffort: launcherReasoningEffort }
           : {}),
         ...(cron ? { cron } : {}),

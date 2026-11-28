@@ -104,7 +104,7 @@ interface BrandSectionProps {
   providers?: Provider[];
   selectedModel?: string;
   onProviderChange?: (id: string, targetModel?: string) => void;
-  onModelChange?: (id: string) => void;
+  onModelChange?: (id?: string) => void;
   /** #324 — 推理强度 (pass-through to SimpleChatInput) */
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;

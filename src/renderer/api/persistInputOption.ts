@@ -304,7 +304,7 @@ export async function persistInputOptionChange(
           runtimeConfig.model = params.fields.builtinModel ?? undefined;
         }
       } else if (params.fields.runtimeModel !== undefined) {
-        runtimeConfig.model = params.fields.runtimeModel ?? undefined;
+        runtimeConfig.model = params.fields.runtimeModel ?? '';
       }
       if (params.fields.permissionMode !== undefined) {
         runtimeConfig.permissionMode = params.fields.runtimeBackedProviderSelection

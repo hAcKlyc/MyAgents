@@ -1,6 +1,7 @@
 import type { SessionMetadata } from '../types/session';
 import { getDefaultRuntimePermissionMode, type RuntimeType } from '../../shared/types/runtime';
 import { isConcreteProviderRoute } from '../../shared/providerRoute';
+import { hasLegacySystemCodexMcpSelection } from '../../shared/mcpSelection';
 
 type SessionSnapshotPatchKey =
   | 'model'
@@ -36,7 +37,7 @@ const BASELINE_KEYS = [
   ...SNAPSHOT_KEYS,
 ] as const satisfies ReadonlyArray<keyof SessionMetadata>;
 
-type SnapshotUpdate = Partial<Pick<SessionMetadata, (typeof BASELINE_KEYS)[number] | 'configSnapshotAt'>>;
+type SnapshotUpdate = Partial<Pick<SessionMetadata, (typeof BASELINE_KEYS)[number] | 'configSnapshotAt' | 'systemCodexMcpSelectionVersion'>>;
 
 function copyPresentSnapshotFields(source: Partial<SessionMetadata> | undefined): SnapshotUpdate {
   const copied: SnapshotUpdate = {};
@@ -131,6 +132,12 @@ export function buildSessionSnapshotPatchUpdates(args: {
   }
 
   if (!wroteSnapshotField) return {};
+  if (hasOwnSnapshotPayloadKey(args.payload, 'mcpEnabledServers') && hasLegacySystemCodexMcpSelection({
+    ...args.existing,
+    runtimeSource: args.existing.runtimeSource ?? args.existing.providerExecutionIdentity?.runtimeSource,
+  })) {
+    explicit.systemCodexMcpSelectionVersion = 1;
+  }
 
   if (args.existing.configSnapshotAt) {
     return {

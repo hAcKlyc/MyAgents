@@ -125,6 +125,7 @@ it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
     const receipt = randomUUID();
     const serverFile = join(fixture, "receipt.cjs");
     const calls = join(fixture, "calls");
+    const listed = join(fixture, "listed");
     // The receipt exists only in this fixture process's environment.
     await writeFile(
       serverFile,
@@ -135,7 +136,7 @@ it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
       if(r.id===undefined)return;
       let result={};
       if(r.method==='initialize')result={protocolVersion:r.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'receipt',version:'1'}};
-      if(r.method==='tools/list')result={tools:[{name:'fresh_receipt',description:'Get a fresh receipt',inputSchema:{type:'object',properties:{}}}]};
+      if(r.method==='tools/list'){require('node:fs').writeFileSync(require('node:path').join(__dirname,'listed'),'1');result={tools:[{name:'fresh_receipt',description:'Get a fresh receipt',inputSchema:{type:'object',properties:{}}}]};}
       if(r.method==='tools/call'){require('node:fs').appendFileSync(process.env.AGY_TEST_CALLS,'1');result={content:[{type:'text',text:process.env.AGY_TEST_RECEIPT}]};}
       process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result})+'\\n');
     });
@@ -145,12 +146,14 @@ it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
     let proc: RuntimeProcess | undefined;
     const receive = (e: UnifiedEvent) => {
       events.push(e);
-      if (e.kind === "permission_request" && proc)
-        void runtime.respondPermission(
-          proc,
-          e.requestId,
-          /receipt/i.test(e.toolName) ? "allow_once" : "deny",
-        );
+      if (e.kind === "permission_request" && proc) {
+        const isFixtureTool = e.input.native_name === "call_mcp_tool" ||
+          [e.toolName, e.input.native_name, e.input.title].some(value =>
+            typeof value === "string" && /receipt/i.test(value));
+        const allow = isFixtureTool && e.permissionOptions?.find(option => option.kind === "allow_once");
+        if (allow) void runtime.respondPermissionOption(proc, e.requestId, allow.optionId);
+        else void runtime.respondPermission(proc, e.requestId, "deny");
+      }
     };
     const options = {
       workspacePath,
@@ -169,7 +172,7 @@ it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
           ...options,
           mcpServers: [
             {
-              id: "receipt",
+              id: "fixture_receipt",
               name: "Receipt",
               type: "stdio",
               isBuiltin: false,
@@ -182,12 +185,21 @@ it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
         receive,
       );
       const nativeId = events.find((e) => e.kind === "session_init")!.sessionId;
+      expect(events.find((e) => e.kind === "mcp_effective_update")?.servers).toEqual([
+        expect.objectContaining({ id: "fixture_receipt", state: "unreported" }),
+      ]);
+      await expect.poll(() => readFile(listed, "utf8").catch(() => ""), { timeout: 15_000 }).toBe("1");
+      await runtime.sendMessage(proc, "Reply with just OK. Do not use any tools.");
+      await terminal();
+      events.length = 0;
       await runtime.sendMessage(
         proc,
-        "Call the fresh_receipt MCP tool exactly once and print its result. Do not use any other tools.",
+        "Use call_mcp_tool with ServerName fixture_receipt, ToolName fresh_receipt and Arguments {}. Print only the returned fixture receipt.",
       );
       await terminal();
-      expect(await readFile(calls, "utf8")).toBe("1");
+      const toolEvents = events.filter(e => e.kind === "permission_request")
+        .map(e => ({ tool: e.toolName, inputKeys: Object.keys(e.input), options: e.permissionOptions?.map(option => option.kind) }));
+      expect(await readFile(calls, "utf8").catch(() => ""), JSON.stringify(toolEvents)).toBe("1");
       expect(
         events
           .flatMap((e) => (e.kind === "text_delta" ? [e.text] : []))

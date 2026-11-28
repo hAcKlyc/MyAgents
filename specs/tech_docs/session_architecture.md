@@ -94,6 +94,8 @@ session selected IDs
 
 同 ID definition 变化需要更新 Runtime MCP surface；Project 默认变化不能改写已有 Session 的选择。 新会话与无 snapshot 的兼容解析统一读取 Agent 的选择；Agent 存在时其缺省/空选择不会回落到旧 Project 镜像，只有无 Agent 才使用 Project。桌面 pending、reset、Companion、Task 的默认解析遵循相同规则。MCP 在进入 SDK 前构建失败时，由该 Query/map owner 保存有界失败码并进入现有 effective snapshot 与 pre-warm 裁决，不能从 desired 集合中消失。
 
+系统 Codex CLI 与 Antigravity CLI 的桌面聊天菜单将模型、推理强度与权限保存至当前 Session 快照。Agent 默认变化由后续新 Session 采纳。系统 Codex 聊天可修改工具选择，既有外部 Session 代次替换在下一轮前应用。新建系统 Codex Session 的 `systemCodexMcpSelectionVersion` 确认其 MCP ID 可执行。未带该字段的旧会话保留历史，直到会话菜单明确修改 MCP 选择才启用追加。Antigravity 已有聊天的工具选择只读，恢复继续使用自己的快照。
+
 ### 3.2 活跃时间、置顶与 Tag
 
 `lastActiveAt` 是 meaningful Session activity 的排序时间，不等于最后一条真人消息时间，也不随任意 JSONL 写入变化。被 turn lifecycle 接纳的可见工作在 admission 和 terminal 更新；pre-warm、replay、silent heartbeat、Memory maintenance 与纯历史重写不更新。需要真人输入时间的调用方应读取消息时间戳。

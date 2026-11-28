@@ -738,6 +738,60 @@ describe("Chat execution selection (#685)", () => {
     },
   );
 
+  it("holds the Launcher MCP selection through the Antigravity birth", async () => {
+    const profile = mocks.config.projects[0];
+    profile.mcpEnabledServers = ['agent-default'];
+    const launch: InitialMessage = {
+      text: 'launch', systemCliRuntime: 'antigravity', mcpEnabledServers: [], enabledOfficialToolIds: [],
+    };
+    const post = mocks.post.getMockImplementation()!;
+    let finish!: () => void;
+    const officialSync = new Promise<void>(resolve => { finish = resolve; });
+    mocks.post.mockImplementation(async <T,>(...args: Parameters<typeof post>) => {
+      if (args[0] === '/api/official-tools/session-enable') await officialSync;
+      return await post(...args) as T;
+    });
+    const tab = (message?: InitialMessage) => <Harness runtime="antigravity" source="system-cli"
+      sessionId={createPendingSessionId('tab-selection')} initialMessage={message} sidecarConfigDisposition="push" />;
+    const mcpPushes = () => mocks.post.mock.calls.filter(([path]) => path === '/api/mcp/set');
+    try {
+      const view = render(tab(launch));
+      await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/official-tools/session-enable', { enabledIds: [] }));
+      expect(mcpPushes()).toEqual([['/api/mcp/set', { servers: [], selectedIds: [] }]]);
+      expect(mocks.send).not.toHaveBeenCalled();
+
+      mocks.config.projects = [{ ...profile, mcpEnabledServers: ['changed-default'] }];
+      mocks.config.config = { ...mocks.config.config, mcpEnabledServers: ['changed-default'] };
+      view.rerender(tab(launch));
+      expect(mocks.input?.workspaceMcpEnabled).toEqual([]);
+      expect(mcpPushes()).toHaveLength(1);
+
+      await act(async () => { finish(); });
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+      view.rerender(tab());
+      expect(mcpPushes()).toHaveLength(1);
+      expect(mocks.input?.workspaceMcpEnabled).toEqual([]);
+    } finally {
+      finish();
+      mocks.post.mockImplementation(post);
+    }
+  });
+
+  it.each([{ saved: ['saved'] }, { saved: [] }])('keeps legacy Antigravity MCP $saved when Agent defaults refresh', async ({ saved }) => {
+    const profile = mocks.config.projects[0];
+    profile.mcpEnabledServers = ['agent-default'];
+    const metadata = {
+      ...ownedMetadata(), runtime: 'antigravity', runtimeSource: 'system-cli',
+      providerExecutionIdentity: undefined, configSnapshotAt: undefined, mcpEnabledServers: saved,
+    } as SessionMetadata;
+    const tab = () => <Harness runtime="antigravity" source="system-cli" metadata={metadata} sidecarConfigDisposition="push" />;
+    const view = render(tab());
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(saved));
+    mocks.config.projects = [{ ...profile, mcpEnabledServers: ['changed-default'] }];
+    view.rerender(tab());
+    expect(mocks.input?.workspaceMcpEnabled).toEqual(saved);
+  });
+
   it("uses execution identity over stale duplicate launch fields without requiring catalog membership", async () => {
     const futureModel = "gpt-future-model";
     render(
@@ -879,6 +933,7 @@ describe("Chat execution selection (#685)", () => {
           ? "integrated"
           : null;
       const model = external ? chosenModel : "mimo-v2.5";
+      const selectedModel = external ? "before-adopt" : model;
       const permission = external
         ? "full-auto"
         : runtime === "dsh"
@@ -919,14 +974,31 @@ describe("Chat execution selection (#685)", () => {
         />,
       );
       await waitFor(() => expect(adopted).toHaveBeenCalledOnce());
-      expect(screen.getByTestId("model")).toHaveTextContent(model);
+      expect(screen.getByTestId("model")).toHaveTextContent(selectedModel);
       expect(screen.getByTestId("permission")).toHaveTextContent(permission);
       fireEvent.click(screen.getByText("Send"));
       await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
-      expect(mocks.send.mock.calls[0]?.[3]).toBe(model);
+      expect(mocks.send.mock.calls[0]?.[3]).toBe(selectedModel);
       expect(mocks.send.mock.calls[0]?.[2]).toBe(permission);
     },
   );
+
+  it('keeps the native default intent when adopting a running system Codex session', async () => {
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation(async (path: string) => path === '/api/session/config'
+      ? { success: true, runtime: 'codex', runtimeSource: 'system-cli', model: chosenModel, permissionMode: 'suggest' }
+      : get(path));
+    const adopted = vi.fn();
+    render(<Harness source="system-cli" metadata={{
+      ...ownedMetadata(), runtimeSource: 'system-cli', providerId: undefined,
+      providerExecutionIdentity: undefined, model: undefined,
+    }} sidecarConfigDisposition="adopt" onSidecarConfigAdopted={adopted} />);
+    await waitFor(() => expect(adopted).toHaveBeenCalledOnce());
+    expect(mocks.input?.selectedModel).toBeUndefined();
+    fireEvent.click(screen.getByText('Send'));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBeUndefined();
+  });
 
   it("lets an explicit model switch update the owned snapshot and subsequent send", async () => {
     render(

@@ -1405,12 +1405,12 @@ export default function TabProvider({
     // lastContextUsage; new-session paths (reset/adopt) also clear explicitly for immediacy.
     liveContextUsageSessionIdRef.current = null;
     setContextUsage(null);
+    setMcpEffectiveSnapshot((previous) => previous?.sessionId === sessionId ? previous : null);
     if (!shouldPreservePendingBirthSnapshots) {
       if (previousSessionId !== sessionId) { setPendingDesktopMessages([]); setQueuedMessages([]); }
       setAgentPlanTodos(null);
       setSdkSlashCommands([]);
       setSystemInitInfo(null);
-      setMcpEffectiveSnapshot(null);
     }
   }, [sessionId, setPendingDesktopMessages]);
 
@@ -4338,6 +4338,7 @@ export default function TabProvider({
           const connectedId = attachedSseSessionIdRef.current;
           if (
             !payload ||
+            !payloadSessionId ||
             !shouldAcceptSessionScopedSseSnapshot({
               connectedSessionId: connectedId,
               currentSessionId: currentId,
@@ -4355,9 +4356,16 @@ export default function TabProvider({
             );
             break;
           }
-          setMcpEffectiveSnapshot((previous) =>
-            reduceMcpEffectiveSnapshot(previous, payload),
-          );
+          setMcpEffectiveSnapshot((previous) => {
+            if (
+              previous && previous.sessionId !== payloadSessionId &&
+              !isPendingSessionId(payloadSessionId) &&
+              (payloadSessionId === currentId || isPendingSessionId(previous.sessionId))
+            ) {
+              return payload;
+            }
+            return reduceMcpEffectiveSnapshot(previous, payload);
+          });
           break;
         }
 
@@ -5367,11 +5375,32 @@ export default function TabProvider({
 
         case 'queue:cancelled': {
           // A queued message was cancelled — remove from frontend queue
-          const payload = data as { queueId: string } | null;
+          const payload = data as {
+            queueId: string;
+            sessionId?: string;
+            failedUserMessage?: WireSessionMessage;
+          } | null;
           if (payload?.queueId) {
+            if (payload.sessionId && !shouldAcceptInteractiveEvent(payload.sessionId)) break;
             console.log(
               `[TabProvider] queue:cancelled queueId=${payload.queueId}`,
             );
+            if (payload.failedUserMessage) {
+              // The native Runtime rejected the turn before it consumed the
+              // queued input. Project it through the ordinary desktop retry UI.
+              const failed = {
+                ...wireSessionMessageToMessage(payload.failedUserMessage),
+                deliveryStatus: 'failed' as const,
+              };
+              const clientRequestId = failed.metadata?.clientRequestId;
+              setPendingDesktopMessages(rows => [
+                ...rows.filter(row => row.id !== failed.id &&
+                  (!clientRequestId || row.metadata?.clientRequestId !== clientRequestId)),
+                failed,
+              ]);
+              startedQueueIdsRef.current.add(payload.queueId);
+              setTimeout(() => startedQueueIdsRef.current.delete(payload.queueId), 5000);
+            }
             setQueuedMessages((prev) =>
               prev.filter((q) => q.queueId !== payload.queueId),
             );
@@ -5479,6 +5508,7 @@ export default function TabProvider({
       projectAcceptedFirstUserTitle,
       consumeTranscriptSaveStatus,
       setHistoryMessages,
+      setPendingDesktopMessages,
       updateDisplayedMessages,
       flushTranscriptToolEvents,
     ],
@@ -6059,6 +6089,8 @@ export default function TabProvider({
       const retainFailedSend = (deliveryUnconfirmed = false) => {
         if (hasCanonicalRow()) return;
         setPendingDesktopMessages(rows => {
+          if (rows.some(row => row.id !== pendingMessage.id &&
+              row.metadata?.clientRequestId === clientRequestId)) return rows;
           const failed = { ...pendingMessage, deliveryStatus: 'failed' as const, deliveryUnconfirmed };
           return rows.some(row => row.id === pendingMessage.id)
             ? rows.map(row => row.id === pendingMessage.id ? failed : row)
@@ -6128,7 +6160,8 @@ export default function TabProvider({
             });
 
             if (response.queued && response.queueId) {
-              setPendingDesktopMessages(rows => rows.filter(row => row.metadata?.clientRequestId !== clientRequestId));
+              setPendingDesktopMessages(rows => rows.filter(row =>
+                row.deliveryStatus === 'failed' || row.metadata?.clientRequestId !== clientRequestId));
               pendingAttachmentsRef.current = null;
               const realQueueId = response.queueId;
               if (!response.isInFlight) {

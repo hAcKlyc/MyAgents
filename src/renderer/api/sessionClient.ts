@@ -102,6 +102,7 @@ export interface SessionMetadata {
     reasoningEffort?: string;
     permissionMode?: string;
     mcpEnabledServers?: string[];
+    systemCodexMcpSelectionVersion?: 1;
     /** Snapshot Claude cc-plugin enabled list. */
     enabledPluginIds?: string[];
     /** Snapshot MyAgents official CLI tool enabled list. */

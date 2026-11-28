@@ -40,8 +40,9 @@ import { supportsHostAskUserQuestion } from "../host-interaction";
 import { classifyMcpFailure } from "../../shared/mcpFailure";
 import type { McpEffectiveServerSnapshot } from "../../shared/mcpEffectiveState";
 import { randomUUID } from "node:crypto";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import type { McpServerDefinition } from "../../shared/config-types";
 import { INTERNAL_CLI_TOKEN_ENV } from "../../shared/externalCliCapabilities";
 import {
@@ -138,8 +139,9 @@ async function queryCli(
   arg: string | string[],
   policy?: RuntimeEnvPolicy,
   signal?: AbortSignal,
+  sessionContext?: { path: string; env: NodeJS.ProcessEnv; cwd: string },
 ) {
-  const { path, env } = await executable(policy);
+  const { path, env } = sessionContext ?? await executable(policy);
   const abort = AbortSignal.any([
     AbortSignal.timeout(arg === "models" ? 30_000 : 15_000),
     ...(signal ? [signal] : []),
@@ -150,6 +152,7 @@ async function queryCli(
   const captureStderr = help || arg === "models";
   const child = spawn([path, ...args], {
     env,
+    cwd: sessionContext?.cwd,
     stdin: "ignore",
     stdout: "pipe",
     stderr: captureStderr ? "pipe" : "ignore",
@@ -172,6 +175,102 @@ async function queryCli(
     return { path, output: (output || (help ? stderr : "")).trim() };
   } finally {
     abort.removeEventListener("abort", stop);
+  }
+}
+
+const AGY_WORKSPACE_CONFIG_DIRS = [".agents", ".agent", "_agents", "_agent"];
+
+async function readAntigravityConfig(file: string): Promise<Record<string, unknown> | undefined> {
+  const content = await readFile(file, "utf-8").catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (content === undefined) return undefined;
+  const config: unknown = JSON.parse(content);
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid native configuration");
+  return config as Record<string, unknown>;
+}
+
+/** Documentation scopes project discovery to the workspace and its repository ancestors. */
+async function readAntigravityProjectMcp(cwd: string, env: NodeJS.ProcessEnv) {
+  const workspace = resolve(cwd);
+  const ancestors = [workspace];
+  for (let current = workspace; ; current = dirname(current)) {
+    const git = await stat(join(current, ".git")).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (git) {
+      if (current !== workspace) ancestors.push(current);
+      break;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      ancestors.splice(1);
+      break;
+    }
+    if (current !== workspace) ancestors.push(current);
+  }
+  const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+  const repoConfig = await readAntigravityConfig(join(ancestors.at(-1) ?? workspace, ".gemini", "config.json"));
+  const personal = repoConfig?.personal_customization_dir;
+  if (typeof personal === "string" && personal) {
+    const username = (process.platform === "win32" ? env.USERNAME : env.USER) || "";
+    if (personal.includes("{user}") && !username) return undefined;
+    ancestors.push(resolve(ancestors.at(-1) ?? workspace, personal.replaceAll("{user}", username)));
+  }
+  const directories = ancestors.flatMap(parent => AGY_WORKSPACE_CONFIG_DIRS.map(name => join(parent, name)));
+  const names = new Set<string>();
+  for (const directory of directories) {
+    const definitions = (await readAntigravityConfig(join(directory, "mcp_config.json")))?.mcpServers ?? {};
+    if (!definitions || typeof definitions !== "object" || Array.isArray(definitions)) return undefined;
+    for (const name of Object.keys(definitions)) names.add(name);
+    // The installed CLI's plugin list covers its registry. Local discovery
+    // manifests and project plugin folders have a separate native resolver.
+    if (await readAntigravityConfig(join(directory, "plugins.json"))) return undefined;
+    const plugins = await readdir(join(directory, "plugins"), { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    if (plugins.some(entry => entry.isDirectory() || entry.isSymbolicLink())) return undefined;
+  }
+  if (await readAntigravityConfig(join(home, ".gemini", "config", "plugins.json"))) return undefined;
+  return names;
+}
+
+/** ACP accepts injected definitions directly, so reserve native names before binding. */
+async function readAntigravityMcpNames(path: string, env: NodeJS.ProcessEnv, cwd: string, signal: AbortSignal) {
+  const context = { path, env, cwd };
+  try {
+    const [global, plugins, project] = await Promise.all([
+      queryCli(["mcp", "list"], undefined, signal, context),
+      queryCli(["plugin", "list", "--json"], undefined, signal, context),
+      readAntigravityProjectMcp(cwd, env),
+    ]);
+    const names = new Set<string>();
+    if (global.output !== "No MCP servers configured.") {
+      const [header, ...rows] = global.output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (!/^NAME\s+TYPE\s+STATUS\s+COMMAND\/URL$/.test(header ?? "")) return undefined;
+      for (const row of rows) {
+        const match = /^(\S+)\s+\S+\s+\S+\s+/.exec(row);
+        if (!match) return undefined;
+        names.add(match[1]);
+      }
+    }
+    const nativePlugins: unknown = JSON.parse(plugins.output);
+    if (!Array.isArray(nativePlugins)) return undefined;
+    for (const plugin of nativePlugins) {
+      if (typeof plugin?.name !== "string" || typeof plugin.enabled !== "boolean") return undefined;
+      if (!plugin.enabled || plugin.mcpServers == null) continue;
+      if (!Array.isArray(plugin.mcpServers) || !plugin.mcpServers.every((name: unknown) => typeof name === "string")) {
+        return undefined;
+      }
+      for (const name of plugin.mcpServers) names.add(`${plugin.name}_${name}`);
+    }
+    const reserved = project && new Set([...names, ...project]);
+    return { configured: [...names].sort(), reserved };
+  } catch {
+    return undefined;
   }
 }
 
@@ -1510,6 +1609,14 @@ class AntigravitySession implements RuntimeProcess {
   requiresPermissionModeRestart(mode: string | undefined) {
     return this.skipPermissions !== (mode === ANTIGRAVITY_FULL_ACCESS);
   }
+  get confirmedCliConfig(): RuntimeProcess['confirmedCliConfig'] {
+    if (!this.initialized) return undefined;
+    return {
+      model: this.getCurrentModel(),
+      permissionMode: this.skipPermissions ? ANTIGRAVITY_FULL_ACCESS : this.selectedOption("mode"),
+      reasoningEffort: this.selectedOption("thought_level"),
+    };
+  }
   async setOption(configId: string, value: string) {
     const result = await this.connection.agent
       .request(
@@ -1686,7 +1793,7 @@ export class AntigravityRuntime implements AgentRuntime {
           next.envPolicy?.proxy === options.envPolicy?.proxy &&
           next.scenario.type === options.scenario.type,
         stop: () => this.stopSession(s),
-        bind: (next, emit) => this.bindSession(s, caps, env, next, emit),
+        bind: (next, emit) => this.bindSession(s, caps, path, env, next, emit),
       };
     } catch (error) {
       await this.stopSession(s);
@@ -1696,6 +1803,7 @@ export class AntigravityRuntime implements AgentRuntime {
   private async bindSession(
     s: AntigravitySession,
     caps: AgentCapabilities,
+    path: string,
     env: Record<string, string | undefined>,
     options: SessionStartOptions,
     emit: UnifiedEventCallback,
@@ -1718,6 +1826,9 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("当前 Antigravity CLI 不支持 MyAgents 场景指令");
       const servers: McpServer[] = [];
       const projected: McpEffectiveServerSnapshot[] = [];
+      const nativeNames = options.mcpServers?.length
+        ? await readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal)
+        : undefined;
       for (const definition of options.mcpServers ?? []) {
         const status = {
           id: definition.id,
@@ -1726,6 +1837,13 @@ export class AntigravityRuntime implements AgentRuntime {
           attemptGeneration: 1,
           updatedAt: Date.now(),
         };
+        const nameTaken = nativeNames?.reserved?.has(definition.id) || nativeNames?.configured.includes(definition.id);
+        const skipReason = nameTaken ? "MCP_NATIVE_NAME_CONFLICT"
+          : !nativeNames?.reserved ? "MCP_NATIVE_INVENTORY_UNAVAILABLE" : undefined;
+        if (skipReason) {
+          projected.push({ ...status, state: "failed", errorCode: skipReason });
+          continue;
+        }
         try {
           let server = definition;
           if (
@@ -1797,7 +1915,7 @@ export class AntigravityRuntime implements AgentRuntime {
         const effort = options.reasoningEffort;
         if (!(await this.applyReasoningEffort(s, effort))) {
           const offered = s.selectOptions("thought_level").map((option) => option.value);
-          if (options.requireReasoningEffort) {
+          if (options.requireReasoningEffort || options.scenario.type === "desktop") {
             throw unsupportedConfigOptionError("thought_level", effort, offered);
           }
           console.warn(
@@ -1823,15 +1941,22 @@ export class AntigravityRuntime implements AgentRuntime {
           : projected.some((server) => server.state === "unreported")
             ? ({ state: "released", releaseReason: "status_unreported" } as const)
             : ({ state: "released", releaseReason: "terminal_status" } as const);
-      emit({
+      const publishMcp = (configured?: string[]) => emit({
         kind: "mcp_effective_update",
         configGeneration: 1,
         catalogGeneration: 1,
         configFingerprint: s.sessionMcpFingerprint,
         dispatch: mcpDispatch,
         servers: projected,
+        nativeServerNames: configured,
         tools: [],
       });
+      publishMcp(nativeNames?.configured);
+      if (!options.mcpServers?.length) {
+        void readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal).then(result => {
+          if (result && !s.exited && !s.connection.signal.aborted) publishMcp(result.configured);
+        });
+      }
       const remote = new Set(
         options.mcpServers
           ?.filter(

@@ -227,7 +227,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const effectiveMinLines = isLauncherMode ? LAUNCHER_MIN_LINES : 2;
   const isExternalRuntime = usesExternalRuntimeControls;
   const usesManagedCodex = isRuntimeBackedProvider(provider);
-  const usesProductMcp = !isExternalRuntime || runtime === 'antigravity';
+  const usesCliSessionSettings = isExternalRuntime && (
+    runtime === 'antigravity' || (runtime === 'codex' && mcpEffectiveSnapshot?.runtimeSource !== 'managed-provider')
+  );
+  const usesProductMcp = !isExternalRuntime || usesCliSessionSettings;
+  const antigravityMcpReadOnly = runtime === 'antigravity' && !isLauncherMode;
   const managedDefaultModel = usesManagedCodex ? runtimeModels?.find(model => model.isDefault) : undefined;
   const overlayRootRef = useRef<HTMLDivElement>(null);
   const attachmentSessionId = sessionId;
@@ -425,9 +429,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       .filter(server => server.desired)
       .map(server => configuredServers.get(server.id) ?? { id: server.id, name: server.id });
   }, [isExternalRuntime, mcpEffectiveSnapshot, mcpServers, runtimeMcpServers]);
-  const antigravityNativeMcpServers = runtime === 'antigravity'
-    ? runtimeMcpServers.filter(server => !mcpServers.some(configured => configured.id === server.id))
-    : [];
+  const cliNativeMcpServers = useMemo(() => {
+    if (!usesCliSessionSettings) return [];
+    const names = new Set(mcpEffectiveSnapshot?.nativeServerNames);
+    for (const server of runtimeMcpServers) {
+      const selected = mcpEffectiveSnapshot?.servers.find(item => (item.nativeName ?? item.id) === server.id);
+      if (!selected?.desired || selected.errorCode === 'MCP_NATIVE_NAME_CONFLICT') names.add(server.id);
+    }
+    return [...names].sort();
+  }, [usesCliSessionSettings, runtimeMcpServers, mcpEffectiveSnapshot]);
   const enabledToolEntryCount = useMemo(() => {
     const enabledMcpEntryCount = !usesProductMcp
       ? externalMcpServers.length
@@ -437,8 +447,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     const enabledOfficialEntryCount = visibleOfficialTools.filter(
       tool => workspaceOfficialToolEnabled.includes(tool.id),
     ).length;
-    return enabledMcpEntryCount + enabledOfficialEntryCount + antigravityNativeMcpServers.length;
-  }, [antigravityNativeMcpServers.length, externalMcpServers.length, globalMcpEnabled, usesProductMcp, mcpServers, visibleOfficialTools, workspaceMcpEnabled, workspaceOfficialToolEnabled]);
+    return enabledMcpEntryCount + enabledOfficialEntryCount + cliNativeMcpServers.length;
+  }, [cliNativeMcpServers.length, externalMcpServers.length, globalMcpEnabled, usesProductMcp, mcpServers, visibleOfficialTools, workspaceMcpEnabled, workspaceOfficialToolEnabled]);
 
   // #324 — 推理强度 submenu (fixed bottom row of the model menu). Opens on
   // hover/click of the row; share the 120ms close delay with the portaled
@@ -455,8 +465,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         ? runtimeModels?.find(model => model.isCurrent) ?? runtimeModels?.find(model => model.isDefault)
         : undefined))
     : undefined;
-  const effortModel = usesManagedCodex && runtimeModels !== undefined
-    ? runtimeModels.find(model => model.value === currentModelId)
+  const usesCodexCatalog = usesManagedCodex || (isExternalRuntime && runtime === 'codex');
+  const codexEffortModel = runtimeModels?.find(model => selectedModel ? model.value === selectedModel : model.isDefault);
+  const effortModel = usesCodexCatalog && runtimeModels !== undefined
+    ? codexEffortModel
     : antigravityEffortModel ?? provider?.models?.find(model => model.model === currentModelId);
   const reportedDefaultEffort = runtime === 'antigravity'
     ? (reasoningEffort === REASONING_EFFORT_DEFAULT
@@ -464,8 +476,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
             ?? antigravitySelection?.legacyEffort
             ?? antigravityEffortModel?.defaultReasoningEffort)
         : antigravityEffortModel?.defaultReasoningEffort)
-    : usesManagedCodex ? effortModel?.defaultReasoningEffort : undefined;
-  const defaultEffortLabel = reportedDefaultEffort
+    : usesCodexCatalog ? effortModel?.defaultReasoningEffort : undefined;
+  const defaultEffortLabel = reportedDefaultEffort && !(usesCliSessionSettings && runtime === 'codex')
     ? `${t('input.reasoningDefault')} (${reportedDefaultEffort})`
     : t('input.reasoningDefault');
   const effortChoices = onReasoningEffortChange
@@ -473,7 +485,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       ? (antigravityEffortModel?.supportedReasoningEfforts?.length
           ? antigravityEffortModel.supportedReasoningEfforts.map(option => option.reasoningEffort)
           : null)
-      : usesManagedCodex
+      : usesCodexCatalog
       ? (effortModel?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? [])
       : reasoningEffortChoices(
         runtime === 'dsh' ? 'dsh' : isExternalRuntime ? (runtime ?? 'builtin') : 'builtin',
@@ -529,7 +541,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     ? ((runtime === 'antigravity'
         ? antigravitySelection?.model?.displayName
         : runtimeModels?.find(m => m.value === selectedModel)?.displayName)
-      ?? (runtime === 'antigravity' ? selectedModel || runtimeModels?.find(m => m.isCurrent)?.displayName : undefined)
+      ?? (usesCliSessionSettings ? selectedModel : undefined)
+      ?? (runtime === 'antigravity' ? runtimeModels?.find(m => m.isCurrent)?.displayName : undefined)
       ?? runtimeModels?.find(m => m.isDefault)?.displayName
       ?? t('input.modelDefault'))
     : (currentModelId
@@ -1763,7 +1776,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     <div className="px-3 py-2 text-xs font-medium text-[var(--ink-muted)] border-b border-[var(--line)]">
                       {t('input.toolsHeader')}
                     </div>
-                    {visibleOfficialTools.length > 0 || externalMcpServers.length > 0 || antigravityNativeMcpServers.length > 0 || (usesProductMcp && mcpServers.some(s => globalMcpEnabled.includes(s.id))) ? (
+                    {usesCliSessionSettings && mode === 'chat' && cliNativeMcpServers.length === 0 &&
+                      mcpEffectiveSnapshot?.nativeServerNames === undefined && (
+                        <div className="px-3 pt-2 text-xs text-[var(--ink-muted)]">{t('input.nativeMcpUnreported')}</div>
+                      )}
+                    {visibleOfficialTools.length > 0 || externalMcpServers.length > 0 || cliNativeMcpServers.length > 0 || (usesProductMcp && mcpServers.some(s => globalMcpEnabled.includes(s.id))) ? (
                       <>
                       {visibleOfficialTools.map((tool) => {
                         const isEnabled = workspaceOfficialToolEnabled.includes(tool.id);
@@ -1835,13 +1852,21 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           })()}
                         </div>
                       ))}
-                      {antigravityNativeMcpServers.length > 0 && (
+                      {cliNativeMcpServers.length > 0 && (
                         <div className="border-t border-[var(--line-subtle)] px-3 py-2">
-                          <div className="text-xs font-medium text-[var(--ink-muted)]">{t('input.antigravityManagedTools')}</div>
-                          {antigravityNativeMcpServers.map(server => (
-                            <div key={server.id} className="truncate pt-1 text-sm text-[var(--ink)]">{server.name}</div>
+                          <div className="text-xs font-medium text-[var(--ink-muted)]">{t('input.nativeMcp')}</div>
+                          {cliNativeMcpServers.map(name => (
+                            <div key={name} className="truncate pt-1 text-sm text-[var(--ink)]">{name}</div>
                           ))}
                         </div>
+                      )}
+                      {usesCliSessionSettings && cliNativeMcpServers.length > 0 && mcpServers.some(server => globalMcpEnabled.includes(server.id)) && (
+                        <div className="border-t border-[var(--line-subtle)] px-3 pt-2 text-xs font-medium text-[var(--ink-muted)]">
+                          {t('input.toolsLabel')}
+                        </div>
+                      )}
+                      {antigravityMcpReadOnly && mcpServers.some(server => globalMcpEnabled.includes(server.id)) && (
+                        <p className="px-3 pt-2 text-xs text-[var(--ink-muted)]">{t('input.antigravityMcpReadOnly')}</p>
                       )}
                       {mcpServers
                         .filter(s => usesProductMcp && globalMcpEnabled.includes(s.id))
@@ -1885,11 +1910,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                                 aria-label={server.name}
                                 role="switch"
                                 aria-checked={isEnabled}
+                                disabled={antigravityMcpReadOnly}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onWorkspaceMcpToggle?.(server.id, !isEnabled);
                                 }}
-                                className={`relative ml-2 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${isEnabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
+                                className={`relative ml-2 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:cursor-default disabled:opacity-60 ${isEnabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
                                   }`}
                               >
                                 <span
@@ -2081,12 +2107,23 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     ) : (
                       <div className="px-3 py-2 text-sm text-[var(--ink-muted)]">{t('input.modelCatalogEmpty')}</div>
                     ))}
+                    {usesCliSessionSettings && onModelChange && (
+                      <button type="button" aria-pressed={!selectedModel}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onModelChange();
+                          setShowModelMenu(false);
+                        }}
+                        className="w-full rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                        {t('input.modelDefault')}
+                      </button>
+                    )}
                     {runtimeModels.map(model => {
                       const isSelected = runtime === 'antigravity'
                         ? (antigravitySelection?.model
                             ? antigravitySelection.model.value === model.value
-                            : (!selectedModel && Boolean(model.isCurrent ?? model.isDefault)))
-                        : (selectedModel === model.value || (!selectedModel && Boolean(model.isDefault)));
+                            : false)
+                        : selectedModel === model.value;
                       return (
                         <button
                           ref={isSelected ? selectedModelRowRef : undefined}
@@ -2220,7 +2257,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       >
                         {[REASONING_EFFORT_DEFAULT, ...effortChoices].map(level => {
                           const isSelected = reasoningEffort === level;
-                          const description = usesManagedCodex || runtime === 'antigravity'
+                          const description = usesCodexCatalog || runtime === 'antigravity'
                             ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? ''
                             : REASONING_EFFORT_DESCRIPTIONS[level] ?? '';
                           return (

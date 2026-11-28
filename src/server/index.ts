@@ -4462,20 +4462,26 @@ async function main() {
                     })
                   : undefined;
               })();
+          const snapshotRuntime = existingMeta.runtimeBinding
+            ? runtimeTypeForBinding(existingMeta.runtimeBinding)
+            : (existingMeta.runtime ?? baseSnapshot?.runtime ?? 'builtin') as RuntimeType;
+          if (snapshotRuntime === 'antigravity' && payload.mcpEnabledServers !== undefined) {
+            return jsonResponse(
+              { success: false, error: 'Antigravity tool selection is fixed for an existing chat.' },
+              409,
+            );
+          }
           if (typeof payload.permissionMode === 'string') {
             const requestedPermissionMode = payload.permissionMode.trim();
-            const permissionRuntime = (existingMeta.runtime ??
-              baseSnapshot?.runtime ??
-              'builtin') as RuntimeType;
             const permissionRuntimeSource =
               existingMeta.runtimeSource ??
               existingMeta.providerExecutionIdentity?.runtimeSource ??
               baseSnapshot?.runtimeSource;
-            if (!isRuntimePermissionMode(requestedPermissionMode, permissionRuntime)) {
+            if (!isRuntimePermissionMode(requestedPermissionMode, snapshotRuntime)) {
               return jsonResponse(
                 {
                   success: false,
-                  error: `Invalid permissionMode '${payload.permissionMode}' for ${permissionRuntimeSource ?? permissionRuntime}.`,
+                  error: `Invalid permissionMode '${payload.permissionMode}' for ${permissionRuntimeSource ?? snapshotRuntime}.`,
                 },
                 400,
               );

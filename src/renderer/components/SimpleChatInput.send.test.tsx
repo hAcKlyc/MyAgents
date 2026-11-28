@@ -845,6 +845,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('en-US');
     const user = userEvent.setup();
     renderInput({
+      runtime: 'claude-code',
       runtimeMcpTools: [
         'mcp__playwright__browser_click',
         'mcp__playwright__browser_navigate',
@@ -863,6 +864,63 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('tavily-search')).toBeInTheDocument();
     expect(toolsButton).toHaveTextContent('2');
     expect(screen.queryByText('browser_click')).not.toBeInTheDocument();
+  });
+
+  it('keeps a native Codex MCP service read-only alongside the skipped MyAgents selection', async () => {
+    await i18n.changeLanguage('en-US');
+    const user = userEvent.setup();
+    renderInput({
+      runtime: 'codex',
+      runtimeMcpTools: ['mcp__native_search__lookup'],
+      mcpServers: [{ id: 'native.search', name: 'MyAgents Search' }],
+      globalMcpEnabled: ['native.search'],
+      workspaceMcpEnabled: ['native.search'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'codex', runtimeSource: 'system-cli',
+        runtimeGeneration: 1, configGeneration: 1, configFingerprint: 'fixture',
+        catalogGeneration: 1, revision: 1, observedAt: 1, dispatch: { state: 'settled' },
+        servers: [{
+          id: 'native.search', nativeName: 'native_search', desired: true, state: 'failed',
+          errorCode: 'MCP_NATIVE_NAME_CONFLICT', toolCount: 0, attemptGeneration: 1, updatedAt: 1,
+        }],
+        tools: ['mcp__native_search__lookup'],
+      },
+    });
+    await user.click(screen.getByTitle('Use tools'));
+    expect(screen.getByText('Native CLI MCP')).toBeVisible();
+    expect(screen.getByText('native_search')).toBeVisible();
+    expect(screen.getByText('MyAgents Search')).toBeVisible();
+    expect(screen.getByText('Skipped because the CLI already has a server with this name')).toBeVisible();
+  });
+
+  it.each([
+    { runtime: 'antigravity', mode: 'chat', readOnly: true },
+    { runtime: 'antigravity', mode: 'launcher', readOnly: false },
+    { runtime: 'codex', mode: 'chat', readOnly: false },
+  ] as const)('uses the Tools label with $runtime $mode selection', async ({ runtime, mode, readOnly }) => {
+    await i18n.changeLanguage('zh-CN');
+    const user = userEvent.setup();
+    const onWorkspaceMcpToggle = vi.fn();
+    renderInput({
+      mode, runtime, usesExternalRuntimeControls: true,
+      mcpServers: [{ id: 'receipt', name: 'Receipt' }],
+      globalMcpEnabled: ['receipt'], workspaceMcpEnabled: ['receipt'], onWorkspaceMcpToggle,
+    });
+    const toolsButton = screen.getByTitle('使用工具');
+    expect(toolsButton).toHaveTextContent('工具');
+    await user.click(toolsButton);
+
+    const tool = screen.getByRole('switch', { name: 'Receipt', checked: true });
+    if (readOnly) {
+      expect(tool).toBeDisabled();
+      expect(screen.getByText('此会话的 MCP 服务已固定。可在新会话开始前调整。')).toBeVisible();
+      await user.click(tool);
+      expect(onWorkspaceMcpToggle).not.toHaveBeenCalled();
+    } else {
+      expect(tool).toBeEnabled();
+      await user.click(tool);
+      expect(onWorkspaceMcpToggle).toHaveBeenCalledWith('receipt', false);
+    }
   });
 
   it('counts Managed Runtime MCP rows and only shows error status details', async () => {

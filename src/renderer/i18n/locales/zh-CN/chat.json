@@ -56,6 +56,9 @@
     "dshAutonomyWarning": "完全自主将跳过工具审批，允许在当前用户权限范围内使用电脑与互联网。",
     "toolsTitle": "使用工具",
     "toolsLabel": "工具",
+    "antigravityMcpReadOnly": "此会话的 MCP 服务已固定。可在新会话开始前调整。",
+    "nativeMcp": "CLI 原生 MCP",
+    "nativeMcpUnreported": "CLI 尚未报告原生 MCP 服务。",
     "runtimeConfigAfterCurrentTurn": "更改将在当前轮结束后生效。",
     "antigravityManagedTools": "由 Antigravity CLI 管理",
     "toolsHeader": "工具 (在此对话中启用)",
@@ -83,7 +86,9 @@
         "MCP_CONFIG_INVALID": "工具启动参数有误",
         "MCP_CONNECTION_FAILED": "工具连接已中断",
         "MCP_NEEDS_AUTH": "工具需要重新授权",
-        "MCP_RUNTIME_EXITED": "工具环境异常退出"
+        "MCP_RUNTIME_EXITED": "工具环境异常退出",
+        "MCP_NATIVE_NAME_CONFLICT": "与 CLI 原生服务同名，已跳过",
+        "MCP_NATIVE_INVENTORY_UNAVAILABLE": "无法确认 CLI 的 MCP 服务名称，可以重试检测"
       },
       "retryErrors": {
         "endpoint_unavailable": "重连接口不可用（HTTP 404），请更新或重启应用",

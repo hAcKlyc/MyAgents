@@ -776,8 +776,8 @@ let pendingExternalOfficialToolsRestart = false;
 let pendingExternalCapabilityRestart = false;
 // Store only selection intent. Resolve definitions and credentials from the
 // current Product catalog when creating or replacing the native session.
-let antigravityMcpIds: string[] | null = null;
-let pendingAntigravityMcpRestart = false;
+let cliSessionMcpIds: string[] | null = null;
+let pendingCliSessionMcpRestart = false;
 let externalProcessConfigInvalidationInFlight: Promise<void> | null = null;
 let dshDesiredExtensionSnapshot: ManagedCodexExtensionSnapshot | null = null;
 let dshExtensionStatus: RuntimeExtensionDiagnostics | null = null;
@@ -788,7 +788,7 @@ function clearPendingExternalProcessConfigRestarts(): void {
   pendingExternalProxyRestartOriginalKey = null;
   pendingExternalOfficialToolsRestart = false;
   pendingExternalCapabilityRestart = false;
-  pendingAntigravityMcpRestart = false;
+  pendingCliSessionMcpRestart = false;
   setManagedCodexExtensionRestartPending(false);
 }
 
@@ -797,7 +797,7 @@ function pendingExternalProcessConfigRestartReasons(): string[] {
     ...(pendingExternalProxyRestart ? ['proxy'] : []),
     ...(pendingExternalOfficialToolsRestart ? ['official-tools'] : []),
     ...(pendingExternalCapabilityRestart ? ['capabilities'] : []),
-    ...(pendingAntigravityMcpRestart ? ['antigravity-mcp'] : []),
+    ...(pendingCliSessionMcpRestart ? ['cli-session-mcp'] : []),
     ...(isManagedCodexExtensionRestartPending()
       ? ['managed-codex-extensions']
       : []),
@@ -872,7 +872,7 @@ function applyPendingExternalProcessConfigInvalidation(
       if (reasons.includes('official-tools')) {
         pendingExternalOfficialToolsRestart = true;
       }
-      if (reasons.includes('antigravity-mcp')) pendingAntigravityMcpRestart = true;
+      if (reasons.includes('cli-session-mcp')) pendingCliSessionMcpRestart = true;
       if (reasons.includes('capabilities')) {
         pendingExternalCapabilityRestart = true;
       }
@@ -1243,12 +1243,29 @@ function finalizeRejectedExternalOperation(
 function clearExternalQueueWithCancellation(
   terminal: 'cancelled' | 'failed' = 'cancelled',
   reason = 'External queued turn was cancelled',
+  retainDesktopInput = false,
 ): void {
   for (const item of clearExternalQueueOperationsWithCancellation()) {
-    broadcast('queue:cancelled', { queueId: item.queueId });
+    publishQueuedExternalCancellation(item, retainDesktopInput);
     finalizeRejectedExternalOperation(item, terminal, reason);
   }
   clearPendingRealtimeSteeredUserMessagesWithCancellation();
+}
+
+function publishQueuedExternalCancellation(item: ExternalMessageOperation, retainInput = false): void {
+  const { message, surfaced } = item.userProjection;
+  const retain = retainInput && usesCliSessionMcp() && item.inputSource === 'desktop' && !surfaced;
+  broadcast('queue:cancelled', {
+    queueId: item.queueId,
+    ...(retain ? {
+      sessionId: item.context.sessionId,
+      failedUserMessage: {
+        id: message.id, role: 'user', timestamp: message.timestamp, content: item.text,
+        attachments: message.attachments, metadata: message.metadata,
+        desktopQuery: message.desktopQuery, asyncQuestionReply: message.asyncQuestionReply,
+      },
+    } : {}),
+  });
 }
 
 function clearPendingRealtimeSteeredUserMessagesWithCancellation(): void {
@@ -1700,7 +1717,7 @@ function resetModuleState(): void {
   pendingExternalToolInputTransports.clear();
   activeExternalEnvPolicy = undefined;
   clearPendingExternalProcessConfigRestarts();
-  antigravityMcpIds = null;
+  cliSessionMcpIds = null;
   cancelPendingBackgroundTurnSettlement();
   resetManagedCodexExtensionState();
   dshDesiredExtensionSnapshot = null;
@@ -2590,6 +2607,15 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     origin: params.birthOrigin,
   });
   const birthRoute = params.runtimeConfig.providerRoute;
+  if (scenario.type === 'desktop' && usesCliSessionMcp()) {
+    // Freeze the configuration admitted for this first turn. The launcher
+    // can supply a per-session choice ahead of an asynchronous UI refresh.
+    meta.model = params.runtimeConfig.model;
+    meta.permissionMode = params.runtimeConfig.permissionMode ?? meta.permissionMode;
+    meta.reasoningEffort = params.runtimeConfig.reasoningEffort || 'default';
+    if (cliSessionMcpIds !== null) meta.mcpEnabledServers = [...cliSessionMcpIds];
+    meta.configSnapshotAt ??= new Date().toISOString();
+  }
   if (getCurrentRuntimeType() === 'dsh' && isConcreteProviderRoute(birthRoute)) {
     meta.providerRoute = { ...birthRoute };
     meta.providerId = birthRoute.providerId;
@@ -3485,8 +3511,9 @@ async function applyRuntimeConfigFieldAtBoundary(
     );
     // Both native RPC and next-turn setters can reject unsupported policy.
     // Never dispatch under the previous (possibly broader) permissions.
-    if (key === 'model' || key === 'permissionMode' || active.runtime.type === 'antigravity') {
-      return `${key} ${mode} failed: ${message}`;
+    if (key === 'model' || key === 'permissionMode' || usesCliSessionMcp()) {
+      const confirmed = active.process.confirmedCliConfig?.[key];
+      return `${key} ${mode} failed: ${message}${confirmed ? ` Last confirmed value was ${confirmed}.` : ''}`;
     }
     warnings.push(`${key} ${mode} failed: ${message}`);
   }
@@ -3816,6 +3843,11 @@ export function getExternalSessionPermissionMode(): string | null {
   return getExternalRuntimeDisplayPermissionMode();
 }
 
+export function getConfirmedCliRuntimeConfig(): RuntimeProcess['confirmedCliConfig'] {
+  const process = getExternalActiveProcess();
+  return process && !process.exited ? process.confirmedCliConfig : undefined;
+}
+
 function buildCurrentAssistantSnapshotContent(): string | null {
   return buildCurrentExternalAssistantSnapshotContent();
 }
@@ -3956,6 +3988,22 @@ function isManagedCodexProductRuntime(): boolean {
     getCurrentRuntimeType() === 'codex' &&
     getCurrentRuntimeSource() === 'managed-provider'
   );
+}
+
+function usesCliSessionMcp(runtime = getCurrentRuntimeType(), source = getCurrentRuntimeSource()): boolean {
+  return runtime === 'antigravity' || (runtime === 'codex' && source === 'system-cli');
+}
+
+function cliMcpSelectionOverride(
+  metadata: SessionMetadata | null,
+  requestedIds: readonly string[] | null,
+  scenario: InteractionScenario,
+  runtime = getCurrentRuntimeType(),
+): readonly string[] | undefined {
+  // The desktop PATCH is the selection owner even if the live update is
+  // delayed while a Tab adopts its existing Sidecar.
+  return metadata && (runtime === 'codex' || scenario.type === 'desktop')
+    ? undefined : requestedIds ?? undefined;
 }
 
 function isDshProductRuntime(): boolean {
@@ -4317,17 +4365,17 @@ export async function handleExternalMcpServersChange(
   servers: readonly import('../../shared/config-types').McpServerDefinition[],
   selectedIds?: readonly string[],
 ): Promise<ProductExtensionUpdateResult & { servers?: string[] }> {
-  const antigravity = getCurrentRuntimeType() === 'antigravity';
-  if (!antigravity && !isManagedCodexProductRuntime() && !isDshProductRuntime()) {
+  const cliMcp = usesCliSessionMcp();
+  if (!cliMcp && !isManagedCodexProductRuntime() && !isDshProductRuntime()) {
     const result = notApplicableProductExtensionResult('mcp');
     return { ...result, servers: servers.map((server) => server.id) };
   }
-  const requestedIds = [...new Set(antigravity && selectedIds ? selectedIds : servers.map((server) => server.id))];
+  const requestedIds = [...new Set(cliMcp && selectedIds ? selectedIds : servers.map((server) => server.id))];
   await awaitExternalLifecycleStarting();
   const workspacePath = getExternalLifecycleWorkspacePath();
   const sessionId = getExternalLifecycleSessionId();
   if (!workspacePath) {
-    if (antigravity) antigravityMcpIds = requestedIds;
+    if (cliMcp) cliSessionMcpIds = requestedIds;
     return {
       ...pendingProductExtensionOwnerResult('mcp'),
       servers: requestedIds,
@@ -4335,23 +4383,24 @@ export async function handleExternalMcpServersChange(
   }
   try {
     const metadata = sessionId ? getExternalSessionMetadata(sessionId) : null;
-    const authoritative = resolveWorkspaceConfig(workspacePath, metadata, {
+    const resolved = resolveWorkspaceConfig(workspacePath, metadata, {
       includeMcp: true,
-      ...(antigravity ? { mcpServerIds: requestedIds } : {}),
-    }).mcpServers;
-    if (antigravity) {
-      antigravityMcpIds = requestedIds;
+      mcpServerIds: cliMcp ? cliMcpSelectionOverride(metadata, requestedIds, getExternalLifecycleScenario()) : undefined,
+    });
+    const authoritative = resolved.mcpServers;
+    if (cliMcp) {
+      cliSessionMcpIds = [...(resolved.selectedMcpServerIds ?? [])];
       const process = getExternalActiveProcess();
       const desiredRevision = fingerprintSessionMcp(authoritative);
       const effectiveRevision = process && !process.exited ? process.sessionMcpFingerprint ?? null : null;
       const busy = isExternalSessionBusy();
-      pendingAntigravityMcpRestart = effectiveRevision !== null && effectiveRevision !== desiredRevision;
-      if (pendingAntigravityMcpRestart && !busy) {
+      pendingCliSessionMcpRestart = effectiveRevision !== null && effectiveRevision !== desiredRevision;
+      if (pendingCliSessionMcpRestart && !busy) {
         await applyPendingExternalProcessConfigInvalidation();
       }
       return {
         success: true,
-        servers: requestedIds,
+        servers: cliSessionMcpIds,
         extensionStatus: {
           desiredRevision,
           effectiveRevision: hasExternalRuntimeProcess() ? effectiveRevision : null,
@@ -4375,7 +4424,7 @@ export async function handleExternalMcpServersChange(
     return { ...result, servers: requestedIds };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (antigravity) return {
+    if (cliMcp) return {
       success: false, error: message, servers: requestedIds,
       extensionStatus: { desiredRevision: '', effectiveRevision: null, state: 'failed',
         components: [{ component: 'mcp', state: 'failed', code: 'mcp_selection_rejected', message }] },
@@ -4476,7 +4525,7 @@ export function getProductExtensionConfigSnapshot(): {
   }
   if (!isManagedCodexProductRuntime()) {
     return {
-      mcpServerIds: getCurrentRuntimeType() === 'antigravity' ? antigravityMcpIds : null,
+      mcpServerIds: usesCliSessionMcp() ? cliSessionMcpIds : null,
       agentNames: null,
       enabledPluginIds: null,
     };
@@ -4961,16 +5010,19 @@ async function _doStartExternalSession(options: {
       : 'auto'
     : startPermissionMode;
 
-  const acpConfig = runtimeType === 'antigravity'
-    ? resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, { includeMcp: true, mcpServerIds: antigravityMcpIds ?? undefined })
+  const cliMcpConfig = usesCliSessionMcp(runtimeType, runtimeSource)
+    ? resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, {
+        includeMcp: true,
+        mcpServerIds: cliMcpSelectionOverride(existingMetadataAtStart, cliSessionMcpIds, options.scenario, runtimeType),
+      })
     : undefined;
-  const sessionMcpServers = acpConfig ? acpConfig.mcpServers : runtimeType === 'codex' && runtimeSource === 'managed-provider'
+  const sessionMcpServers = cliMcpConfig ? cliMcpConfig.mcpServers : runtimeType === 'codex' && runtimeSource === 'managed-provider'
       ? (getProductExtensionSessionMcpServers() ??
         resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, {
           includeMcp: true,
         }).mcpServers)
       : undefined;
-  if (acpConfig?.selectedMcpServerIds) antigravityMcpIds = [...acpConfig.selectedMcpServerIds];
+  if (cliMcpConfig?.selectedMcpServerIds) cliSessionMcpIds = [...cliMcpConfig.selectedMcpServerIds];
   const dshMcpServers =
     runtimeType === 'dsh'
       ? (getProductExtensionSessionMcpServers() ??
@@ -5342,12 +5394,15 @@ async function _doStartExternalSession(options: {
       ...(dshSystemContext === undefined
         ? {}
         : { systemContext: dshSystemContext }),
-      model: startModel,
+      model: startModel ?? (runtimeType === 'codex' && runtimeSource === 'system-cli'
+        && existingMetadataAtStart?.configSnapshotAt ? '' : undefined),
       providerRoute: runtimeType === 'dsh'
         ? options.messageOperation?.runtimeConfig.providerRoute
         : undefined,
       permissionMode: runtimePermissionMode,
-      reasoningEffort: startReasoningEffort,
+      reasoningEffort: runtimeType === 'codex' && runtimeSource === 'system-cli' &&
+        existingMetadataAtStart?.reasoningEffort === 'default' && !startReasoningEffort
+        ? 'default' : startReasoningEffort,
       requireReasoningEffort: existingMetadataAtStart?.materializationState === 'prepared' &&
         existingMetadataAtStart.origin?.kind === 'session-inbox',
       scenario: options.scenario,
@@ -6185,11 +6240,15 @@ async function dispatchExternalMessageOperation(
     }
   }
 
-  const acpProcess = getCurrentRuntimeType() === 'antigravity' && getExternalActiveProcess();
-  if (acpProcess && !acpProcess.exited && acpProcess.sessionMcpFingerprint) {
+  const cliProcess = usesCliSessionMcp() && getExternalActiveProcess();
+  if (cliProcess && !cliProcess.exited && cliProcess.sessionMcpFingerprint) {
     const workspacePath = operation.context.workspacePath ?? getExternalLifecycleWorkspacePath();
-    const config = resolveWorkspaceConfig(workspacePath, getExternalSessionMetadata(operation.context.sessionId), { includeMcp: true, mcpServerIds: antigravityMcpIds ?? undefined });
-    pendingAntigravityMcpRestart = fingerprintSessionMcp(config.mcpServers) !== acpProcess.sessionMcpFingerprint;
+    const metadata = getExternalSessionMetadata(operation.context.sessionId);
+    const config = resolveWorkspaceConfig(workspacePath, metadata, {
+      includeMcp: true,
+      mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, getExternalLifecycleScenario()),
+    });
+    pendingCliSessionMcpRestart = fingerprintSessionMcp(config.mcpServers) !== cliProcess.sessionMcpFingerprint;
   }
   // A previous config change may have reached a terminal boundary while the
   // old process could not be stopped. Never let a later send silently reuse
@@ -7448,7 +7507,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
         const message = `External runtime config apply failed: ${applyResult.error}`;
         console.error(`[external-session] ${message}`);
         broadcast('chat:agent-error', { message });
-        clearExternalQueueWithCancellation('failed', message);
+        clearExternalQueueWithCancellation('failed', message, true);
         setExternalSessionState('idle');
         return;
       }
@@ -7531,7 +7590,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
       );
       if (result && !result.queued && !result.terminationUnconfirmed) {
         rollbackReservedExternalTurnAfterDrainFailure();
-        broadcast('queue:cancelled', { queueId: item.queueId });
+        publishQueuedExternalCancellation(item, !cancelledBeforeDispatch && Boolean(result.error));
         finalizeRejectedExternalOperation(
           item,
           cancelledBeforeDispatch || !result.error ? 'cancelled' : 'failed',
@@ -7547,7 +7606,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
         const message = err instanceof Error ? err.message : String(err);
         settleExternalMessageOperation(item, { queued: false, error: message });
         rollbackReservedExternalTurnAfterDrainFailure();
-        broadcast('queue:cancelled', { queueId: item.queueId });
+        publishQueuedExternalCancellation(item, true);
         finalizeRejectedExternalOperation(item, 'failed', message);
       }
     }
@@ -8429,8 +8488,8 @@ export function tryReserveIdleExternalRuntime(): import('../session-engine/types
 export async function retryExternalMcpServer(
   serverId: string,
 ): Promise<McpRetryResult> {
-  const antigravity = getCurrentRuntimeType() === 'antigravity';
-  if (!antigravity && !isManagedCodexProductRuntime()) {
+  const cliMcp = usesCliSessionMcp();
+  if (!cliMcp && !isManagedCodexProductRuntime()) {
     return { success: false, status: 400, errorCode: 'unsupported_runtime' };
   }
   if (
@@ -8447,12 +8506,13 @@ export async function retryExternalMcpServer(
   const sessionId = getExternalLifecycleSessionId();
   const workspacePath = getExternalLifecycleWorkspacePath();
   const scenario = getExternalLifecycleScenario();
-  const getDesiredServers = () => antigravity
-    ? resolveWorkspaceConfig(workspacePath, getExternalSessionMetadata(sessionId), {
-        includeMcp: true,
-        mcpServerIds: antigravityMcpIds ?? undefined,
-      }).mcpServers
-    : getManagedCodexDesiredSnapshot()?.mcpServers ?? [];
+  const getDesiredServers = () => {
+    if (!cliMcp) return getManagedCodexDesiredSnapshot()?.mcpServers ?? [];
+    const metadata = getExternalSessionMetadata(sessionId);
+    return resolveWorkspaceConfig(workspacePath, metadata, {
+      includeMcp: true, mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, scenario),
+    }).mcpServers;
+  };
   if (
     !failed?.desired ||
     (failed.state !== 'failed' && failed.state !== 'stopped') ||
@@ -8473,7 +8533,7 @@ export async function retryExternalMcpServer(
       const now = Date.now();
       const snapshot = setExternalMcpEffectiveSnapshot({
         configGeneration: previousSnapshot.configGeneration,
-        configFingerprint: antigravity
+        configFingerprint: cliMcp
           ? fingerprintSessionMcp(servers)
           : getManagedCodexDesiredSnapshot()?.revision ?? previousSnapshot.configFingerprint,
         catalogGeneration: (current?.catalogGeneration ?? 0) + 1,
@@ -8494,7 +8554,7 @@ export async function retryExternalMcpServer(
   try {
     pendingExternalCapabilityRestart = true;
     await applyPendingExternalProcessConfigInvalidation();
-    if (antigravity) {
+    if (cliMcp) {
       await startExternalSession({
         sessionId,
         workspacePath,
@@ -11821,7 +11881,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'mcp_runtime_replacement_required': {
-      if (getCurrentRuntimeType() === 'antigravity') {
+      if (usesCliSessionMcp()) {
         pendingExternalCapabilityRestart = true;
         if (!isExternalSessionBusy()) void applyPendingExternalProcessConfigInvalidation().catch(() => {});
         break;

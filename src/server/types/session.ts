@@ -149,6 +149,8 @@ export interface SessionMetadata {
   permissionMode?: string;
   /** Snapshot MCP enabled list. For owned sessions, undefined means no session-local list. */
   mcpEnabledServers?: string[];
+  /** System Codex can apply these IDs as session-local additions. */
+  systemCodexMcpSelectionVersion?: 1;
   /** Snapshot Claude cc-plugin enabled list. For owned sessions, undefined means no session-local list. */
   enabledPluginIds?: string[];
   /** Snapshot MyAgents official CLI tool enabled list. Separate from MCP/plugin ids. */
@@ -374,6 +376,9 @@ export function createSessionMetadata(
       delete metadata.runtimeSource;
     }
     delete metadata.runtimeBindingCompatibility;
+    if (metadata.runtime === 'codex' && metadata.runtimeSource === 'system-cli') {
+      metadata.systemCodexMcpSelectionVersion = 1;
+    }
   } else {
     delete metadata.runtimeBinding;
     metadata.runtimeBindingCompatibility = resolution.compatibility;

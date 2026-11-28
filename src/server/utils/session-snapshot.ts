@@ -21,6 +21,7 @@ import {
 } from '../../shared/providerExecution';
 import { createManagedCodexBinding, createDshBinding, resolveDshPlatformTarget } from '../../shared/integrated-runtimes/identity';
 import type { SessionBirthOverrides } from '../../shared/sessionPermissionCeiling';
+import { hasLegacySystemCodexMcpSelection } from '../../shared/mcpSelection';
 
 /** Complete Product Session execution snapshots. Desktop, Task and IM share
  * the owned snapshot compiler; IM changes only its birth permission policy.
@@ -67,7 +68,10 @@ export function snapshotForForkedSession(
     model: source.model ?? fallback?.model,
     reasoningEffort: source.reasoningEffort ?? fallback?.reasoningEffort,
     permissionMode: source.permissionMode ?? fallback?.permissionMode,
-    mcpEnabledServers: source.mcpEnabledServers
+    mcpEnabledServers: hasLegacySystemCodexMcpSelection({
+      ...source,
+      runtimeSource: source.runtimeSource ?? source.providerExecutionIdentity?.runtimeSource,
+    }) ? [] : source.mcpEnabledServers
       ? [...source.mcpEnabledServers]
       : fallback?.mcpEnabledServers ? [...fallback.mcpEnabledServers] : undefined,
     enabledPluginIds: source.enabledPluginIds

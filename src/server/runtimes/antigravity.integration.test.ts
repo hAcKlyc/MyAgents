@@ -402,11 +402,15 @@ let directory: string;
 let processHandle: Awaited<ReturnType<typeof runtime.startSession>> | undefined;
 async function setup() {
   directory = await mkdtemp(join(tmpdir(), "MyAgents 测试 "));
+  vi.stubEnv(process.platform === "win32" ? "USERPROFILE" : "HOME", directory);
   const spawn = vi
     .spyOn(subprocess, "spawn")
-    .mockImplementation((_argv, options) =>
-      originalSpawn([process.execPath, "-e", fixture], options),
-    );
+    .mockImplementation((argv, options) => {
+      const command = argv[1];
+      const script = command === "mcp" ? "console.log('No MCP servers configured.')"
+        : command === "plugin" ? "console.log('[]')" : fixture;
+      return originalSpawn([process.execPath, "-e", script], options);
+    });
   const options = {
     workspacePath: directory,
     sessionId: "product",
@@ -426,6 +430,7 @@ afterEach(async () => {
   if (processHandle) await runtime.stopSession(processHandle);
   processHandle = undefined;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
@@ -444,7 +449,7 @@ it("handshakes an unbound process and applies the latest model on first binding"
     expect(ready.accepts({ ...options, permissionMode: 'dangerously-skip-permissions' })).toBe(false);
     expect(events).toEqual([]);
     processHandle = await ready.bind({ ...options, model: 'model-b' }, receive);
-    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls.filter(([argv]) => argv[1] === "acp")).toHaveLength(1);
     expect(events.filter(event => event.kind === 'session_init')).toMatchObject([{ sessionId: 'native', model: 'model-b' }]);
   } finally { if (!processHandle) await ready.stop(); }
 });
@@ -1027,12 +1032,10 @@ lines.on('line', line => {
   expect(warn).toHaveBeenCalledWith(expect.stringContaining("configId=mode value=auto"));
 });
 
-it("reconciles unsupported persisted reasoningEffort at startup while rejecting unsupported live switches", async () => {
+it("applies the native default when cleared and rejects unsupported live switches", async () => {
   const { options, receive } = await setup();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-  // Persisted 'max' is not in model-a's offered ['medium', 'high']: startup keeps native 'high' instead of crashing.
-  processHandle = await runtime.startSession({ ...options, model: "model-a", reasoningEffort: "max" }, receive);
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining("Ignoring unsupported persisted reasoningEffort='max'"));
+  processHandle = await runtime.startSession({ ...options, model: "model-a", reasoningEffort: "medium" }, receive);
+  await runtime.setReasoningEffort(processHandle, undefined);
   const catalog = await runtime.queryModels({ process: processHandle });
   expect(catalog[0]).toMatchObject({ value: "model-a", isCurrent: true, currentReasoningEffort: "high" });
 
@@ -1043,7 +1046,7 @@ it("reconciles unsupported persisted reasoningEffort at startup while rejecting 
 it("rejects a fresh guarded configuration whose effort cannot be applied", async () => {
   const { options, receive, events } = await setup();
   await expect(runtime.startSession({
-    ...options, model: "model-a", reasoningEffort: "max", requireReasoningEffort: true,
+    ...options, model: "model-a", reasoningEffort: "max",
   }, receive)).rejects.toThrow(/推理强度 "max".*medium、high/);
   expect(events.some((event) => event.kind === "session_init")).toBe(false);
 });
@@ -1274,6 +1277,50 @@ it("emits accurate MCP dispatch semantics instead of status_read_failed", async 
     dispatch: { state: "released", releaseReason: "terminal_status" },
     servers: [expect.objectContaining({ id: "bad-remote", desired: true, state: "failed" })],
   });
+});
+
+it("keeps global, workspace and enabled plugin names out of the session MCP additions", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const fallback = spawn.getMockImplementation()!;
+  spawn.mockImplementation((argv, spawnOptions) => {
+    if (argv[1] === "mcp") {
+      return originalSpawn([process.execPath, "-e",
+        "console.log('NAME  TYPE  STATUS  COMMAND/URL\\nbase  stdio  Enabled  node')"], spawnOptions);
+    }
+    if (argv[1] === "plugin") {
+      return originalSpawn([process.execPath, "-e",
+        "console.log(JSON.stringify([{name:'plugin',enabled:true,mcpServers:['extra']}]))"], spawnOptions);
+    }
+    return fallback(argv, spawnOptions);
+  });
+  const folder = join(directory, ".agents");
+  await mkdir(folder);
+  await writeFile(join(folder, "mcp_config.json"), JSON.stringify({ mcpServers: { project: {} } }));
+  await mkdir(join(directory, ".git"));
+  const child = join(directory, "nested");
+  await mkdir(child);
+  await mkdir(join(directory, "_agent"));
+  await writeFile(join(directory, "_agent", "mcp_config.json"), JSON.stringify({ mcpServers: { legacy_folder: {} } }));
+  processHandle = await runtime.startSession({
+    ...options,
+    workspacePath: child,
+    mcpServers: ["base", "project", "legacy_folder", "plugin_extra", "addition"].map(id => ({
+      id, name: id, type: "stdio", isBuiltin: false, command: process.execPath, args: ["-v"],
+    })),
+  }, receive);
+  expect(events.find(event => event.kind === "mcp_effective_update")?.servers).toMatchObject([
+    { id: "base", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "project", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "legacy_folder", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "plugin_extra", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "addition", state: "unreported" },
+  ]);
+  await runtime.stopSession(processHandle);
+  processHandle = undefined;
+  events.length = 0;
+  processHandle = await runtime.startSession({ ...options, workspacePath: child }, receive);
+  await expect.poll(() => events.filter(event => event.kind === "mcp_effective_update").at(-1)?.nativeServerNames)
+    .toEqual(["base", "plugin_extra"]);
 });
 
 it("steers an active prompt in-place via concurrent session/prompt, preserves in-flight tools, and accumulates delta usage", async () => {

@@ -1872,6 +1872,20 @@ describe('TabProvider session activity ownership', () => {
       sessionState: 'starting',
     });
 
+    const mcpSnapshot = {
+      runtime: 'antigravity', runtimeGeneration: 1, configGeneration: 1,
+      configFingerprint: 'fixture', catalogGeneration: 1, revision: 1,
+      observedAt: Date.now(), dispatch: { state: 'settled' }, servers: [], tools: [],
+    };
+    emit('chat:mcp-effective-snapshot', {
+      ...mcpSnapshot, sessionId: 'pending-upgrade', runtimeGeneration: 2,
+    });
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: 'session-upgrade' });
+    emit('chat:mcp-effective-snapshot', {
+      ...mcpSnapshot, sessionId: 'pending-upgrade', runtimeGeneration: 3,
+    });
+    expect(screen.getByTestId('mcp-runtime-generation')).toHaveTextContent('1');
+
     sseHarness.connection.disconnect.mockClear();
     tauriHarness.proxyFetch.mockClear();
     view.rerender(
@@ -1894,6 +1908,9 @@ describe('TabProvider session activity ownership', () => {
     });
     expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
     expect(tauriHarness.proxyFetch).not.toHaveBeenCalled();
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: null, runtimeGeneration: 4 });
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: 'other-session', runtimeGeneration: 4 });
+    expect(screen.getByTestId('mcp-runtime-generation')).toHaveTextContent('1');
   });
 
   it('keeps history and identity when reset is rejected', async () => {

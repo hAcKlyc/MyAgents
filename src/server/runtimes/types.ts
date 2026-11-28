@@ -152,6 +152,8 @@ export interface RuntimeWatchdogState {
 export interface RuntimeProcess {
   readonly pid: number;
   readonly sessionMcpFingerprint?: string;
+  /** Native settings confirmed by this CLI generation. */
+  readonly confirmedCliConfig?: { model?: string; permissionMode?: string; reasoningEffort?: string };
   /** Adapter-observed work that continues between foreground turns. */
   hasPendingBackgroundWork?(): boolean;
   /** Optional probe for runtime-owned async work during watchdog evaluation. */
@@ -470,6 +472,7 @@ export type UnifiedEvent = (
     browserHostGeneration?: number;
     dispatch: import('../../shared/mcpEffectiveState').McpEffectiveSnapshot['dispatch'];
     servers: import('../../shared/mcpEffectiveState').McpEffectiveServerSnapshot[];
+    nativeServerNames?: string[];
     tools: string[];
     observationStale?: boolean;
   }
