@@ -562,6 +562,8 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  /** Additional canonical directories available to new Sessions of this Project. */
+  relatedWorkspacePaths?: string[];
   lastOpened?: string;
   /** Launcher right rail pin time. Pinned workspaces sort newest-first. */
   pinnedAt?: string | undefined;
@@ -1040,10 +1042,12 @@ export interface AppConfig {
    *  SDK 的对话树按工作区落盘，跨工作区 resume 必然 "No conversation found"；
    *  默认工作区变更时必须轮换新 session（验收实战教训）。 */
   floatingBallSessionWorkspace?: string;
+  floatingBallSessionProjectId?: string;
   /** 悬浮球工作区绑定覆盖（PRD 0.2.34 §14 D17）。null / 缺省 = 跟随主端默认
    *  工作区（config.defaultWorkspacePath）；设为具体工作区路径 = 钉死在该工作区
    *  （不再跟随默认）。切换它触发 session 轮换（铸新 owned session）。 */
   floatingBallWorkspaceOverride?: string | null;
+  floatingBallWorkspaceOverrideProjectId?: string;
   /** 鼠标悬停悬浮球时自动展开半透明伴侣窗。缺省视同 true；关闭后点击
    *  悬浮球仍会打开 pin 态窗口。 */
   floatingBallHoverPeekEnabled?: boolean;
@@ -1140,6 +1144,7 @@ export interface AppConfig {
   // ===== Default Workspace =====
   // Path to the default workspace shown on Launcher
   defaultWorkspacePath?: string;
+  defaultWorkspaceProjectId?: string;
 
   // ===== Launcher Last-Used Settings =====
   // Persisted on send from Launcher, restored on next app launch

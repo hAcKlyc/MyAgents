@@ -98,10 +98,16 @@ pub(crate) async fn invoke(
     let caller = if let Some(source) = live_source {
         let catalog = read_local_catalog(manager).await?;
         let path = crate::cron_task::normalize_path(&source.workspace_path.to_string_lossy());
-        let mut identities = catalog.iter().filter(|item| {
-            let canonical = std::fs::canonicalize(&item.path)
-                .unwrap_or_else(|_| std::path::PathBuf::from(&item.path));
-            crate::cron_task::normalize_path(&canonical.to_string_lossy()) == path
+        let project_binding =
+            crate::session_metadata::local_session_project_binding(&source.product_session_id);
+        let mut identities = catalog.iter().filter(|item| match &project_binding {
+            Some(Some(project_id)) => &item.local_workspace_id == project_id,
+            Some(None) => false,
+            None => {
+                let canonical = std::fs::canonicalize(&item.path)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&item.path));
+                crate::cron_task::normalize_path(&canonical.to_string_lossy()) == path
+            }
         });
         let identity = identities
             .next()

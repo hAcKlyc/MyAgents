@@ -831,6 +831,7 @@ describe('App helper launch', () => {
 
     expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, 'codex', {
       runtimeSource: 'managed-provider', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+      projectId: mocks.project.id,
       origin: { kind: 'desktop', surface: 'agent_card' }, prepareForFirstUserMessage: true,
       materializationSourceSessionId: expect.stringMatching(/^pending-/),
     }, expect.objectContaining({ type: 'tab', pendingSessionId: expect.stringMatching(/^pending-/) }));
@@ -2295,6 +2296,7 @@ describe('App helper launch', () => {
         mocks.project.path,
         'tab',
         expect.stringMatching(/^tab-/),
+        { projectId: mocks.project.id },
       );
       expect(mocks.chatProps.length).toBeGreaterThan(0);
     });
@@ -2633,6 +2635,7 @@ describe('App helper launch', () => {
       mocks.project.path,
       'tab',
       expect.stringMatching(/^tab-/),
+      { projectId: mocks.project.id },
     );
   });
 
@@ -2671,6 +2674,7 @@ describe('App helper launch', () => {
       mocks.project.path,
       'tab',
       expect.stringMatching(/^tab-/),
+      { projectId: mocks.project.id },
     );
     expect(mocks.toast.error).not.toHaveBeenCalledWith(
       expect.stringContaining('provider'),

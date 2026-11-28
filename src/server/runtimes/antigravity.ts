@@ -1904,8 +1904,15 @@ export class AntigravityRuntime implements AgentRuntime {
           });
         }
       }
+      const additionalDirectories = (caps.sessionCapabilities as { additionalDirectories?: unknown } | undefined)?.additionalDirectories;
+      const relatedPaths = options.relatedWorkspacePaths ?? [];
+      const supportsDirectories = additionalDirectories !== undefined && additionalDirectories !== null && additionalDirectories !== false;
+      if (relatedPaths.length > 0 && !supportsDirectories) {
+        console.warn('[antigravity] ACP did not advertise additional workspace directories');
+      }
       const params = {
         cwd: options.workspacePath,
+        ...(supportsDirectories && relatedPaths.length > 0 ? { additionalDirectories: [...relatedPaths] } : {}),
         mcpServers: servers,
         _meta: {
           antigravity: {

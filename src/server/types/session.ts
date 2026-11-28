@@ -51,6 +51,10 @@ export interface SessionMetadata {
   /** Set only by the creation owner. Absence is the existing V1 contract. */
   transcriptFormat?: 2;
   agentDir: string;
+  /** Stable product ownership even after this Session's primary directory changes role. */
+  projectId?: string | null;
+  /** The additional canonical roots fixed at Session birth. */
+  relatedWorkspacePaths?: string[];
   title: string;
   createdAt: string;
   lastActiveAt: string;

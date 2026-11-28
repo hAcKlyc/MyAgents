@@ -1965,6 +1965,7 @@ pub async fn monitor_session_sidecars(
             let attempt = restart_identity.attempt;
             let first_owner = restart_identity.owner;
             let workspace = restart_identity.workspace_path;
+            let workspace_birth = restart_identity.workspace_birth;
             let pinned_runtime = restart_identity.runtime;
             let pinned_runtime_source = restart_identity.runtime_source;
             let mgr = manager.clone();
@@ -1981,6 +1982,7 @@ pub async fn monitor_session_sidecars(
                     pinned_runtime,
                     pinned_runtime_source,
                     Some(recovery_epoch),
+                    workspace_birth,
                 )
             })
             .await;

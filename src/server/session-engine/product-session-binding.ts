@@ -12,6 +12,7 @@ import {
   updateSessionMetadataForBinding,
 } from '../SessionStore';
 import { createSessionMetadata, ownsSessionMetadataBirth, type SessionMetadata } from '../types/session';
+import { snapshotSessionWorkspace, type SessionWorkspaceSnapshot } from '../utils/session-workspace-directories';
 
 export type ProductSessionSnapshotPatch = Pick<
   SessionMetadata,
@@ -48,6 +49,7 @@ export type ProductSessionMaterializationResult = {
 export let currentProductSessionId = '';
 let allowLazySessionMaterialization = true;
 let pendingDesktopMaterialization: PendingProductSessionMaterialization | null = null;
+let pendingWorkspace: { sessionId: string; path: string; snapshot: SessionWorkspaceSnapshot } | undefined;
 let currentProductSessionContext = {
   workspacePath: '',
   hasInitialPrompt: false,
@@ -59,13 +61,23 @@ export function getCurrentProductSessionId(): string {
   return currentProductSessionId;
 }
 
+/** Prepare and launch may run separately. They must use the same Project snapshot. */
+export function getPendingProductWorkspace(path: string): SessionWorkspaceSnapshot {
+  if (pendingWorkspace?.sessionId === currentProductSessionId && pendingWorkspace.path === path) {
+    return pendingWorkspace.snapshot;
+  }
+  const snapshot = snapshotSessionWorkspace(path, currentProductSessionId);
+  pendingWorkspace = { sessionId: currentProductSessionId, path, snapshot };
+  return snapshot;
+}
+
 /** Read facts of the identity this lifecycle owns. A locally issued birth has
  * no cold metadata yet; allowing a request to fill missing metadata (Inbox)
  * does not grant this lifecycle birth authority. Restore callers still read
  * SessionStore directly before adopting an existing identity. */
 export function getCurrentProductSessionMetadata(): SessionMetadata | null {
   const active = getActiveSessionTranscript(currentProductSessionId);
-  if (active) return active.metadata;
+  if (active) return getSessionMetadata(currentProductSessionId);
   return allowLazySessionMaterialization ? null : getSessionMetadata(currentProductSessionId);
 }
 
@@ -528,7 +540,10 @@ export async function freezeCurrentProductSessionMetadata(options: {
       error: `Session metadata not found for non-birth-pending IM session ${targetSessionId}.`,
     };
   }
-  const metadata = createSessionMetadata(options.workspacePath, patch);
+  const metadata = createSessionMetadata(options.workspacePath, {
+    ...getPendingProductWorkspace(options.workspacePath),
+    ...patch,
+  });
   metadata.id = targetSessionId;
   metadata.title = 'New Chat';
   await saveSessionMetadata(metadata);

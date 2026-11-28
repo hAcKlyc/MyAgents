@@ -187,7 +187,7 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText('Hidden Agent')).not.toBeInTheDocument();
     expect(screen.queryByText('Archived Agent')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Agent Beta/ }));
-    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith({ defaultWorkspacePath: '/agents/beta' }));
+    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ defaultWorkspacePath: '/agents/beta' })));
   });
 
   it('redirects a saved desktop-pet route and removes unsupported/update controls without changing config', async () => {

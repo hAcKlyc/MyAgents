@@ -985,6 +985,17 @@
       "basicInfo": "Basic info",
       "name": "Name",
       "workspace": "Workspace",
+      "directories": {
+        "primary": "Primary",
+        "add": "Add folder",
+        "expand": "Show more ({{count}})",
+        "collapse": "Show fewer",
+        "promote": "Set as primary",
+        "remove": "Remove",
+        "actions": "More actions for {{path}}",
+        "saved": "Workspace folders updated for new chats.",
+        "primaryConflict": "This folder is already the primary folder of another Agent."
+      },
       "runtime": "Runtime",
       "networkProxy": "Network proxy",
       "model": "Model",

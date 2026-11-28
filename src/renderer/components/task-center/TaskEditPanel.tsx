@@ -285,9 +285,8 @@ export function TaskEditPanel({
     [projects],
   );
   const workspace = useMemo(
-    () => visibleProjects.find((project) =>
-      workspacePathsEqual(project.path, draft.workspacePath),
-    ) ?? visibleProjects.find((project) => project.id === draft.workspaceId) ?? null,
+    () => visibleProjects.find(project => project.id === draft.workspaceId)
+      ?? visibleProjects.find(project => workspacePathsEqual(project.path, draft.workspacePath)) ?? null,
     [draft.workspaceId, draft.workspacePath, visibleProjects],
   );
   const projectOptions = useMemo(
@@ -301,7 +300,8 @@ export function TaskEditPanel({
   );
   const sessionOptions = useMemo(
     () => sessions
-      .filter((session) => workspace && workspacePathsEqual(session.agentDir, workspace.path))
+      .filter(session => workspace && (session.projectId === undefined
+        ? workspacePathsEqual(session.agentDir, workspace.path) : session.projectId === workspace.id))
       .map((session, index) => ({
         value: session.id,
         label: index === 0

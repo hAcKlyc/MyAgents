@@ -196,7 +196,7 @@ interface GlobalSidebarProps {
     initialMessage?: InitialMessage,
     entryIntent?: 'open_workspace' | 'workspace_init',
   ) => Promise<boolean>;
-  onOpenSession: (session: SessionMetadata, project: Project) => Promise<boolean>;
+  onOpenSession: (session: SessionMetadata, project?: Project) => Promise<boolean>;
   onRenameSession: (sessionId: string, title: string) => Promise<SessionMetadata | null>;
   historyTagIntent?: { id: number; tag: string } | null;
   onHistoryTagIntentConsumed?: (id: number) => void;
@@ -963,7 +963,7 @@ export default memo(function GlobalSidebar({
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
     const opened = await onOpenWorkspace(project, initialMessage, entryIntent);
     if (opened) {
-      void touchProject(project.id).catch(() => {});
+      if (project) void touchProject(project.id).catch(() => {});
       if (
         activeTabIdRef.current === sourceActiveTabId
         && resourceSurfaceInteractionGenerationRef.current === interactionGeneration
@@ -973,7 +973,7 @@ export default memo(function GlobalSidebar({
     }
   }, [closeFlyout, onOpenWorkspace, touchProject]);
 
-  const handleOpenSession = useCallback(async (session: SessionMetadata, project: Project) => {
+  const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project) => {
     const sourceActiveTabId = activeTabIdRef.current;
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
     try {
@@ -991,7 +991,7 @@ export default memo(function GlobalSidebar({
         setSearchOpen(false);
         closeFlyout();
       }
-      void touchProject(project.id).catch(() => {});
+      if (project) void touchProject(project.id).catch(() => {});
     } catch (error) {
       // Navigation rejection keeps the resource surface available for retry.
       console.error('[GlobalSidebar] Failed to open Session:', error);
@@ -1726,13 +1726,17 @@ function WorkspaceTree({
 
   const sessionsByWorkspace = useMemo(() => {
     const map = new Map<string, SessionMetadata[]>();
+    const workspaceByProject = new Map(projects.map(project => [project.id, project.path]));
     for (const session of taskCenterData.sessions) {
+      if (session.origin?.kind === 'registered-agent') continue;
       if (!showAutomationSessions && isAutomationHistoryOrigin(session.origin, {
         cronTaskId: session.cronTaskId,
         source: session.source,
       })) continue;
       if (sessionView === 'favorites' && !session.favorite) continue;
-      const key = normalizeWorkspacePathIdentity(session.agentDir);
+      const workspace = session.projectId === undefined ? session.agentDir : workspaceByProject.get(session.projectId ?? '');
+      if (!workspace) continue;
+      const key = normalizeWorkspacePathIdentity(workspace);
       const list = map.get(key) ?? [];
       list.push(session);
       map.set(key, list);
@@ -1741,7 +1745,7 @@ function WorkspaceTree({
       map.set(key, sortWorkspaceSessions(list));
     }
     return map;
-  }, [sessionView, showAutomationSessions, taskCenterData.sessions]);
+  }, [projects, sessionView, showAutomationSessions, taskCenterData.sessions]);
 
   const tabBySession = useMemo(() => {
     const map = new Map<string, Tab>();

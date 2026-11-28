@@ -828,7 +828,7 @@ export default function Launcher({
   const handleSetDefault = useCallback(
     async (project: Project) => {
       try {
-        await updateConfig({ defaultWorkspacePath: project.path });
+        await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
       } catch (err) {
         console.error('[Launcher] failed to set default workspace:', err);
         toastRef.current.warning(t('toasts.setDefaultFailed'));

@@ -1077,6 +1077,7 @@ pub(super) mod lifecycle_contract_tests {
                 session_id: session_id.to_string(),
                 management_id: session_id.to_string(),
                 workspace_path: PathBuf::from("/tmp/workspace"),
+                workspace_birth: None,
                 state,
                 owners: owners(vec![SidecarOwner::Tab("tab-a".to_string())]),
                 completion_claims: HashSet::new(),
@@ -1645,6 +1646,7 @@ pub struct SessionSidecar {
     /// Reserved for future use (e.g., workspace-aware operations)
     #[allow(dead_code)]
     pub workspace_path: PathBuf,
+    pub(crate) workspace_birth: Option<crate::session_metadata::SessionWorkspace>,
     /// Lifecycle state: Starting → Healthy → Dead
     pub state: SidecarState,
     /// Set of owners currently using this Sidecar

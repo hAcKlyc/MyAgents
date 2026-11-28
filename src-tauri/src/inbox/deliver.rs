@@ -496,6 +496,17 @@ pub(crate) async fn prepare_fresh_session(
             .as_ref()
             .and_then(|identity| identity.runtime_source.clone()),
     );
+    let workspace_snapshot = match crate::im::project_id_for_agent(&prepared.request.agent_id) {
+        Some(project_id) => match crate::session_metadata::current_project_workspace(&project_id) {
+            Ok(Some(snapshot)) => {
+                prepared.request.workspace_path = snapshot.agent_dir.clone();
+                Some(snapshot)
+            }
+            Ok(None) => return Err(prepared.outcome("rejected", Some("Agent workspace no longer exists".to_string()))),
+            Err(error) => return Err(prepared.outcome("rejected", Some(error))),
+        },
+        None => None,
+    };
     let ensure =
         crate::sidecar::ensure_session_sidecar_with_runtime_identity_override_lifecycle_held(
             lifecycle.clone(),
@@ -506,6 +517,7 @@ pub(crate) async fn prepare_fresh_session(
             transient_owner.clone(),
             runtime_override,
             runtime_source_override,
+            workspace_snapshot,
         )
         .await;
     let (port, process_generation) = match ensure {
@@ -678,7 +690,7 @@ async fn prepare_delivery<F:FnOnce(&str)->bool>(app:&AppHandle,manager:&ManagedS
     let (port,generation)=if let Some(binding)=healthy {binding}else {
         let path=path.ok_or(DeliverOutcome::SessionNotFound)?;
         let result=crate::sidecar::ensure_session_sidecar_with_runtime_identity_override_lifecycle_held(
-            lifecycle,app.clone(),manager.clone(),to_sid,path,owner,None,None).await
+            lifecycle,app.clone(),manager.clone(),to_sid,path,owner,None,None,None).await
             .map_err(|_|DeliverOutcome::DeliveryFailed {reason:"TARGET_PREPARATION_FAILED".into()})?;
         (result.port,result.generation)
     };

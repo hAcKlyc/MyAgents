@@ -21,18 +21,20 @@ import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspace
 
 interface WorkspaceGeneralTabProps {
   agentDir: string;
+  projectId?: string;
   initialAddChannelPlatform?: ChannelType;
   onInitialAddChannelPlatformConsumed?: () => void;
 }
 
 export default function WorkspaceGeneralTab({
   agentDir,
+  projectId,
   initialAddChannelPlatform,
   onInitialAddChannelPlatformConsumed,
 }: WorkspaceGeneralTabProps) {
   const { t } = useTranslation('settings');
   const { config, projects, patchProject, refreshConfig } = useConfig();
-  const project = projects.find(p => workspacePathsEqual(p.path, agentDir));
+  const project = projects.find(p => projectId ? p.id === projectId : workspacePathsEqual(p.path, agentDir));
   const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
   const isProactive = agent?.enabled === true;
   const { statuses, refresh: refreshStatuses } = useAgentStatuses(!!agent);

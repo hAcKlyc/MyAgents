@@ -168,7 +168,8 @@ export function acceptClaudeSessionStart(spawnId: string | null, sessionId: unkn
   return true;
 }
 
-export function createClaudeSessionStartHook(sidecarPort: number, receive: (id: string) => void, directory = HOOK_DIR) {
+export function createClaudeSessionStartHook(sidecarPort: number, receive: (id: string) => void, directory = HOOK_DIR,
+  permissions?: { additionalDirectories: readonly string[]; workingDirectoriesAsGiven: readonly string[] }) {
   const spawnId = randomUUID();
   const settingsPath = join(directory, `settings-${spawnId}.json`);
   try {
@@ -182,6 +183,7 @@ export function createClaudeSessionStartHook(sidecarPort: number, receive: (id: 
 
     // Write settings JSON (per-process to avoid collisions)
     writeFileSync(settingsPath, JSON.stringify({
+      ...(permissions ? { permissions } : {}),
       hooks: {
         SessionStart: [{
           matcher: '*',
@@ -457,10 +459,13 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     const ccEnv = augmentedProcessEnv('claude-code', options.envPolicy);
     ccEnv.PWD = options.workspacePath;
     ccEnv.MYAGENTS_SESSION_ID = options.sessionId;
+    const directories = options.relatedWorkspacePaths;
+    const permissions = directories?.length ? { additionalDirectories: directories, workingDirectoriesAsGiven: directories } : undefined;
     const hook = sidecarPort > 0 && options.onNativeSessionId
-      ? createClaudeSessionStartHook(sidecarPort, options.onNativeSessionId)
+      ? createClaudeSessionStartHook(sidecarPort, options.onNativeSessionId, HOOK_DIR, permissions)
       : undefined;
     if (hook) args.push('--settings', hook.settingsPath);
+    else if (permissions) args.push('--settings', JSON.stringify({ permissions }));
     let proc: Subprocess;
     try {
       proc = spawn([resolveCommand('claude', ccEnv), ...args], {

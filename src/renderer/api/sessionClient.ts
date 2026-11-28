@@ -56,6 +56,8 @@ export interface SessionMetadata {
     transcriptFormat?: 2;
     id: string;
     agentDir: string;
+    projectId?: string | null;
+    relatedWorkspacePaths?: string[];
     title: string;
     createdAt: string;
     lastActiveAt: string;
@@ -227,6 +229,7 @@ export async function createSession(
         origin?: SessionOrigin;
         prepareForFirstUserMessage?: boolean;
         materializationSourceSessionId?: string;
+        projectId?: string;
     },
     owner?: { type: 'tab' | 'companion'; id: string; pendingSessionId?: string },
 ): Promise<SessionMetadata> {
@@ -253,7 +256,9 @@ export async function createSession(
         const pendingSessionId = owner.pendingSessionId ?? `pending-${crypto.randomUUID()}`;
         let ownedSessionId = pendingSessionId;
         await ensureSessionSidecar(pendingSessionId, agentDir, owner.type, owner.id,
-            runtime ? { runtime, runtimeSource: opts?.runtimeSource } : undefined);
+            runtime || opts?.projectId
+                ? { runtime, runtimeSource: opts?.runtimeSource, projectId: opts?.projectId }
+                : undefined);
         const post = async (id: string, body: MaterializePostBody): Promise<MaterializeResponse> => {
             const preparing = body.phase === 'prepare';
             const response = await sessionSidecarFetch(id, owner,

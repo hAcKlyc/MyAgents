@@ -84,6 +84,7 @@ export function isInlineImagePayload(img: ImagePayload): img is InlineImagePaylo
 export interface SessionStartOptions {
   sessionId: string;
   workspacePath: string;
+  relatedWorkspacePaths?: readonly string[];
   initialTurn?: RuntimeInitialTurn;
   /** Session owner receiving the native continuation ID from a CLI lifecycle hook. */
   onNativeSessionId?: (id: string) => void;

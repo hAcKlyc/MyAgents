@@ -2022,6 +2022,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             const prepared = await createSession(project.path, birth.runtime, {
               ...birth.opts,
               origin: launchOrigin,
+              ...(project.agentId && isProjectVisibleToUser(project) ? { projectId: project.id } : {}),
               ...(managedBirth ? {
                 prepareForFirstUserMessage: true,
                 materializationSourceSessionId: effectiveSessionId,
@@ -2127,6 +2128,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           project.path,
           'tab',
           targetTabId,
+          ...(isPendingSessionId(effectiveSessionId) && project.agentId && isProjectVisibleToUser(project)
+            ? [{ projectId: project.id }] as const
+            : [] as const),
         );
         perfMark('launch_ensured', { tabId: targetTabId });
         console.log(`[App] Session Sidecar ensured: isNew=${result.isNew}`);
@@ -3029,9 +3033,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return;
       }
+      const target = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
       await handleOpenTargetSession(
         sessionId,
-        sourceTab.agentDir,
+        target?.agentDir ?? sourceTab.agentDir,
         title,
         historyEntrySource,
       );
@@ -3044,7 +3049,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
    * Prepare a distinct conversation before releasing this Tab's source owner.
    */
   const handleNewSession = useCallback(
-    async (tabId: string, sourceSessionId: string): Promise<boolean> => {
+    async (tabId: string, sourceSessionId: string, newWorkspacePath?: string, workspaceProjectId?: string): Promise<boolean> => {
       const currentTab = tabWorkspaceController
         .getSnapshot()
         .tabs.find((t) => t.id === tabId);
@@ -3057,15 +3062,17 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
 
       const oldSessionId = currentTab.sessionId;
+      const workspacePath = newWorkspacePath ?? currentTab.agentDir;
 
       // Each birth needs its own slot, including when the source is pending.
       const pendingSessionId = createPendingSessionId(`${tabId}-${crypto.randomUUID()}`);
       try {
         await ensureSessionSidecar(
           pendingSessionId,
-          currentTab.agentDir,
+          workspacePath,
           'tab',
           tabId,
+          ...(workspaceProjectId ? [{ projectId: workspaceProjectId }] as const : [] as const),
         );
         if (!(await reconcileSessionTabActivation(pendingSessionId, tabId))) {
           throw new Error(
@@ -3094,6 +3101,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // on the new session (e.g. user clicks "New Session" while still in IM Bot adoption window)
         tabWorkspaceController.update(tabId, 'chat', (tab) => ({
           ...tab,
+          agentDir: workspacePath,
           sessionId: pendingSessionId,
           discussionId: undefined,
           initialMessage: undefined,
@@ -4219,6 +4227,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       const { sessionId, workspacePath, preview, historyEntrySource } =
         event.detail ?? {};
       if (!sessionId || !workspacePath) return;
+      const metadata = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
+      const sessionWorkspace = metadata?.agentDir ?? workspacePath;
       const pendingFilePreview: FilePreviewIntent | undefined = preview?.path
         ? {
             id: `fp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -4230,7 +4240,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         : undefined;
 
       const workspace = configProjectsRef.current.find((p) =>
-        workspacePathsEqual(p.path, workspacePath),
+        metadata?.projectId ? p.id === metadata.projectId : workspacePathsEqual(p.path, sessionWorkspace),
       );
       if (!workspace) {
         console.warn(
@@ -4240,9 +4250,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
       await handleOpenTargetSession(
         sessionId,
-        workspace?.path ?? workspacePath,
-        workspace?.displayName ||
-          getFolderName(workspace?.path ?? workspacePath),
+        sessionWorkspace,
+        metadata ? getSessionDisplayText(metadata) : workspace?.displayName || getFolderName(sessionWorkspace),
         historyEntrySource,
         { pendingFilePreview },
       );
@@ -4533,10 +4542,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const handleOpenBugReport = useCallback(() => setShowBugReport(true), []);
 
   const handleOpenSidebarSession = useCallback(
-    (session: SessionMetadata, project: Project) =>
+    (session: SessionMetadata) =>
       handleOpenTargetSession(
         session.id,
-        project.path,
+        session.agentDir,
         getSessionDisplayText(session),
         'global_sidebar',
       ),

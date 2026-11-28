@@ -594,15 +594,16 @@ export default function FloatingBallPetSettings() {
                             </p>
                         </div>
                         <CustomSelect
-                            value={config.floatingBallWorkspaceOverride ?? ''}
+                            value={projects.find(project => project.id === config.floatingBallWorkspaceOverrideProjectId)?.path
+                                ?? config.floatingBallWorkspaceOverride ?? ''}
                             size="md"
                             options={workspaceOptions}
                             onChange={async (value) => {
                                 const next = value || null;
-                                if (next && !projects.find((project) => workspacePathsEqual(project.path, next))) {
-                                    await addProject(next);
-                                }
-                                await updateConfig({ floatingBallWorkspaceOverride: next });
+                                const project = next
+                                    ? projects.find(project => workspacePathsEqual(project.path, next)) ?? await addProject(next)
+                                    : undefined;
+                                await updateConfig({ floatingBallWorkspaceOverride: next, floatingBallWorkspaceOverrideProjectId: project?.id });
                                 toast.success(t('floatingBallPet.toasts.workspaceBindingUpdated'));
                             }}
                             className="w-full shrink-0 sm:w-72"

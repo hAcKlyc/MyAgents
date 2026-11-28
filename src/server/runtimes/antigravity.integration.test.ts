@@ -439,6 +439,26 @@ afterEach(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
+it.each([['session/new', true], ['session/resume', true], ['session/new', false]] as const)(
+  'gates the full workspace list for %s on the advertised ACP capability (%s)', async (method, advertised) => {
+    const { options, receive, spawn } = await setup();
+    const related = [join(directory, 'shared'), join(directory, 'docs')];
+    const source = fixture.replace("sessionCapabilities:{resume:{}}", `sessionCapabilities:{resume:{}${advertised ? ',additionalDirectories:{}' : ''}}`)
+      .replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+        if (JSON.stringify(f.params.additionalDirectories ?? null) !== ${JSON.stringify(JSON.stringify(advertised ? related : null))}) {
+          return send({id:f.id,error:{code:-32602,message:'wrong additional directories'}});
+        }
+        return reply({sessionId:'native',configOptions:configOptions()});
+      }
+      if (f.method === 'session/new')`);
+    spawn.mockImplementation((_argv, config) => originalSpawn([process.execPath, '-e', source], config));
+    processHandle = await runtime.startSession({ ...options, relatedWorkspacePaths: related,
+      ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+    }, receive);
+    expect(processHandle).toBeDefined();
+  },
+);
+
 it("gives native model discovery 30 seconds", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   vi.spyOn(subprocess, "spawn").mockImplementation((_argv, options) =>

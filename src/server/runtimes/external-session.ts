@@ -130,6 +130,7 @@ import {
   type SessionCompletionTerminal,
 } from '../../shared/sessionCompletion';
 import { isPendingSessionId } from '../../shared/constants';
+import { assertSessionPrimaryDirectory, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   resolveManualInputResponseMode,
   type TurnOwner,
@@ -773,6 +774,7 @@ let firstThinkingDeltaTraceEmitted = false;
 let firstTextDeltaTraceEmitted = false;
 const activeToolTraceStarts = new Map<string, number>();
 let activeExternalEnvPolicy: RuntimeEnvPolicy | undefined;
+const runtimeProcessWorkspaceRoots = new WeakMap<RuntimeProcess, readonly string[]>();
 let pendingExternalProxyRestart = false;
 let pendingExternalProxyRestartOriginalKey: string | null = null;
 let pendingExternalOfficialToolsRestart = false;
@@ -807,6 +809,19 @@ function pendingExternalProcessConfigRestartReasons(): string[] {
   ];
 }
 
+function externalWorkspaceDirectoriesChanged(
+  process: RuntimeProcess | null | undefined,
+  context: Pick<ExternalSendContext, 'sessionId' | 'workspacePath' | 'scenario'>,
+): boolean {
+  const applied = process && runtimeProcessWorkspaceRoots.get(process);
+  if (!applied) return false;
+  const workspacePath = context.workspacePath ?? getExternalLifecycleWorkspacePath();
+  const snapshot = getExternalSessionMetadata(context.sessionId)
+    ?? (context.scenario.type === 'registeredAgent' ? {}
+      : pendingBirthForSession(context.sessionId)?.workspaceSnapshot ?? snapshotSessionWorkspace(workspacePath, context.sessionId));
+  return !sameWorkspaceDirectories(applied, resolveSessionWorkspaceDirectories(workspacePath, snapshot).relatedPaths);
+}
+
 function invalidateExternalMcpProjection(): void {
   const snapshot = invalidateExternalMcpEffectiveSnapshot();
   if (snapshot) broadcast('chat:mcp-effective-snapshot', snapshot);
@@ -815,6 +830,7 @@ function invalidateExternalMcpProjection(): void {
 function applyPendingExternalProcessConfigInvalidation(
   preservePromotion?: ExternalTurnPromotionToken | null,
   restartForPermissionMode = false,
+  restartForWorkspaceDirectories = false,
 ): Promise<void> {
   if (externalProcessConfigInvalidationInFlight) {
     return externalProcessConfigInvalidationInFlight;
@@ -824,6 +840,7 @@ function applyPendingExternalProcessConfigInvalidation(
 
   const reasons = pendingExternalProcessConfigRestartReasons();
   if (restartForPermissionMode) reasons.push('permission-mode');
+  if (restartForWorkspaceDirectories) reasons.push('workspace-directories');
   if (reasons.length === 0) return Promise.resolve();
   const proxyOriginalKey = pendingExternalProxyRestartOriginalKey;
 
@@ -2284,7 +2301,7 @@ function pendingBirthForSession(
  * resume and generic allow-missing requests still require their cold identity. */
 function getExternalSessionMetadata(sessionId: string): SessionMetadata | null {
   const active = getActiveSessionTranscript(sessionId);
-  if (active) return active.metadata;
+  if (active) return getSessionMetadata(sessionId);
   return pendingBirthForSession(sessionId)
     ? null
     : getSessionMetadata(sessionId);
@@ -2634,7 +2651,9 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     );
   }
 
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as
+  const workspaceSnapshot = scenario.type === 'registeredAgent' ? undefined
+    : pendingBirth?.workspaceSnapshot ?? snapshotSessionWorkspace(workspacePath, sessionId);
+  const agent = findProjectAgentByWorkspacePath(workspacePath, workspaceSnapshot?.projectId) as
     | AgentConfig
     | undefined;
   const title = deriveSessionTitle(messageText.trim(), 40) || 'New Chat';
@@ -2649,6 +2668,7 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     fallbackRuntime: getCurrentRuntimeType(),
     title,
     origin: params.birthOrigin,
+    workspaceSnapshot,
   });
   const birthRoute = params.runtimeConfig.providerRoute;
   if (scenario.type === 'desktop' && usesCliSessionMcp()) {
@@ -4827,9 +4847,10 @@ export function getLastExternalAssistantText(): string {
  */
 async function resolveAgentEnvPolicy(
   workspacePath: string,
+  projectId?: string | null,
 ): Promise<import('../../shared/types/runtime').RuntimeEnvPolicy | undefined> {
   const { resolveAgentEnvPolicy: shared } = await import('./env-utils');
-  return shared(workspacePath);
+  return shared(workspacePath, projectId);
 }
 
 /**
@@ -4919,17 +4940,21 @@ async function _doStartExternalSession(options: {
   skillAdmission?: ExternalSkillAdmission;
   requiredSystemSkill?: SystemSkillAdmissionRequirement;
 }): Promise<void> {
+  assertSessionPrimaryDirectory(options.workspacePath);
   const runtimeType = getCurrentRuntimeType();
   const runtimeSource = getCurrentRuntimeSource();
   resetExternalUserRequestedStop();
   const runtime = await getExternalRuntime(runtimeType);
   setExternalActiveRuntime(runtime);
+  const existingMetadataAtStart = getExternalSessionMetadata(options.sessionId);
+  const workspaceSnapshot = existingMetadataAtStart ?? (options.scenario.type === 'registeredAgent'
+    ? {} : pendingBirthForSession(options.sessionId)?.workspaceSnapshot ?? snapshotSessionWorkspace(options.workspacePath, options.sessionId));
 
   // Issue #194 — resolve agent envPolicy from disk if caller didn't pass it
   // explicitly. Most call sites (sendExternalMessage, prewarm) don't have
   // access to the agent config, so doing it here avoids N copies of the lookup.
   const resolvedEnvPolicy =
-    options.envPolicy ?? (await resolveAgentEnvPolicy(options.workspacePath));
+    options.envPolicy ?? (await resolveAgentEnvPolicy(options.workspacePath, workspaceSnapshot.projectId));
   activeExternalEnvPolicy = resolvedEnvPolicy;
 
   // Build system prompt using MyAgents' three-layer architecture.
@@ -4946,7 +4971,7 @@ async function _doStartExternalSession(options: {
   //
   // Generative-UI widget guidance is universal (no MCP equivalent) and is
   // selected for desktop scenarios without a Channel binding.
-  const existingMetadataAtStart = getExternalSessionMetadata(options.sessionId);
+  const workspaceDirectories = resolveSessionWorkspaceDirectories(options.workspacePath, workspaceSnapshot);
   if (runtimeType === 'antigravity' && !options.resumeSessionId && existingMetadataAtStart
     && (existingMetadataAtStart.runtimeBinding?.id === 'antigravity' || existingMetadataAtStart.runtime === 'antigravity')
     && ((existingMetadataAtStart.stats?.messageCount ?? 0) > 0 ||
@@ -4963,6 +4988,7 @@ async function _doStartExternalSession(options: {
     ...await readChannelPromptOptions(),
     userCliToolsEnabled: isCliToolRegistryEnabled(),
     enabledOfficialToolIds,
+    workspaceDirectories,
   } as const;
   const baseSystemPrompt =
     runtimeType === 'dsh'
@@ -5138,6 +5164,7 @@ async function _doStartExternalSession(options: {
     pendingExternalSessionBirth = {
       sessionId: options.sessionId,
       workspacePath: options.workspacePath,
+      workspaceSnapshot,
       scenario: options.scenario,
       runtimeSessionId: pendingBirthForSession(options.sessionId)
         ?.runtimeSessionId,
@@ -5421,6 +5448,7 @@ async function _doStartExternalSession(options: {
     const startOptions: SessionStartOptions = {
       sessionId: options.sessionId,
       workspacePath: options.workspacePath,
+      relatedWorkspacePaths: workspaceDirectories.relatedPaths,
       // Guarded turns split process startup from prompt transport. This lets
       // Stop invalidate the promotion while initialize/resume is still
       // awaiting and before any runtime can consume the prompt.
@@ -5578,6 +5606,7 @@ async function _doStartExternalSession(options: {
       enabledOfficialToolIds,
       externalSkillAdmission.revision,
     );
+    runtimeProcessWorkspaceRoots.set(process, workspaceDirectories.relatedPaths);
     if (managedCodexExtensionSnapshot) {
       markManagedCodexExtensionEffective(
         managedCodexExtensionSnapshot,
@@ -6046,6 +6075,11 @@ async function dispatchExternalMessageOperation(
   }
   let resolvedImages: ResolvedImagePayload[] | undefined;
   try {
+    assertSessionPrimaryDirectory(operation.context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch (error) {
+    return { queued: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
     resolvedImages = context?.sessionId
       ? resolveImagePayloads(context.sessionId, images)
       : undefined;
@@ -6296,14 +6330,20 @@ async function dispatchExternalMessageOperation(
   // old process could not be stopped. Never let a later send silently reuse
   // that invalid prompt/env owner: retry invalidation before selecting Case 3.
   const turnPermissionMode = _permissionMode ?? context?.permissionMode ?? getExternalRuntimeDesiredPermissionMode();
-  const restartForPermissionMode = getExternalActiveProcess()?.requiresPermissionModeRestart?.(turnPermissionMode);
+  const currentProcess = getExternalActiveProcess();
+  const restartForPermissionMode = currentProcess?.requiresPermissionModeRestart?.(turnPermissionMode);
+  const restartForWorkspaceDirectories = externalWorkspaceDirectoriesChanged(currentProcess, operation.context);
   if (
     restartForPermissionMode ||
+    restartForWorkspaceDirectories ||
     externalProcessConfigInvalidationInFlight ||
     pendingExternalProcessConfigRestartReasons().length > 0
   ) {
     try {
-      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode);
+      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode, restartForWorkspaceDirectories);
+      if (restartForWorkspaceDirectories && currentProcess === getExternalActiveProcess()) {
+        throw new Error('Workspace directories changed. Wait for the background commands to finish and retry.');
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6784,7 +6824,12 @@ async function steerExternalMessage(input: {
   const userMsg = input.operation.userProjection.message;
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   const active = getExternalActiveSteerPair();
-  if (!active) {
+  if (!active || externalWorkspaceDirectoriesChanged(active.process, input.context)) {
+    return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
+  }
+  try {
+    assertSessionPrimaryDirectory(input.context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch {
     return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
   }
 
@@ -7248,7 +7293,8 @@ function enqueueExternalInput(
     context = { ...context, queueId, beforeDispatch: guard };
   }
   const lifecycleState = getExternalLifecycleState();
-  const canSteerActiveTurn = getExternalActiveSteerPair() !== null;
+  const steerPair = getExternalActiveSteerPair();
+  const canSteerActiveTurn = steerPair !== null && !externalWorkspaceDirectoriesChanged(steerPair.process, context);
   const pendingDshRootBlocksAdmission =
     Boolean(getPendingDshRootOperation()) && !canSteerActiveTurn;
   // Mid-turn defer: turn-level external runtimes hold this as a queue pill
@@ -9546,7 +9592,7 @@ export async function forkExternalConversation(
 
     const legacyAgent = source.configSnapshotAt
       ? undefined
-      : (findProjectAgentByWorkspacePath(source.agentDir) as
+      : (findProjectAgentByWorkspacePath(source.agentDir, source.projectId) as
           | AgentConfig
           | undefined);
     const legacyFallback = legacyAgent
@@ -9675,7 +9721,7 @@ async function openUnboundTransport(target: string, runtimeType: RuntimeType, in
     await retiring;
     const runtime = await getExternalRuntime(runtimeType);
     if (!runtime.prewarmUnbound) throw new Error(`Runtime ${runtimeType} cannot prewarm an unbound transport`);
-    initial.envPolicy = await resolveAgentEnvPolicy(initial.workspacePath);
+    initial.envPolicy = await resolveAgentEnvPolicy(initial.workspacePath, getExternalSessionMetadata(target)?.projectId);
     return runtime.prewarmUnbound(initial);
   })();
   setExternalUnbound({ target, runtime: runtimeType, options: initial, ready });
@@ -9854,6 +9900,8 @@ export async function prewarmExternalSession(options: {
         sessionId: isPendingSessionId(options.sessionId) ? crypto.randomUUID() : options.sessionId,
         runtimeSource: getCurrentRuntimeSource(),
         permissionMode: effectivePermissionMode,
+        relatedWorkspacePaths: resolveSessionWorkspaceDirectories(options.workspacePath,
+          meta ?? (options.scenario.type === 'registeredAgent' ? {} : snapshotSessionWorkspace(options.workspacePath, options.sessionId))).relatedPaths,
       };
       await openUnboundTransport(options.sessionId, runtimeType, initial);
     } else {

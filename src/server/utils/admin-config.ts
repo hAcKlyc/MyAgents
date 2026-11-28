@@ -162,6 +162,12 @@ export class ProviderBusyError extends Error {
 
 /** Lightweight AppConfig subset used by admin operations */
 export interface AdminAppConfig {
+  defaultWorkspacePath?: string;
+  defaultWorkspaceProjectId?: string;
+  floatingBallWorkspaceOverride?: string | null;
+  floatingBallWorkspaceOverrideProjectId?: string;
+  floatingBallSessionWorkspace?: string;
+  floatingBallSessionProjectId?: string;
   themeId?: string;
   themeSelectionExplicit?: boolean;
   appearanceMode?: 'system' | 'light' | 'dark';
@@ -234,6 +240,7 @@ export interface ProjectSlim {
   id: string;
   name: string;
   path: string;
+  relatedWorkspacePaths?: string[];
   agentId?: string;
   archivedAt?: string;
   hidden?: boolean;
@@ -1457,9 +1464,10 @@ function findRuntimeAgentForWorkspace(
   config: AdminAppConfig,
   projects: ProjectSlim[],
   agentDir: string,
+  projectId?: string | null,
 ): AgentConfigSlim | undefined {
   const matchingProjects = projects.filter((project) =>
-    workspacePathsEqual(project.path, agentDir),
+    projectId === undefined ? workspacePathsEqual(project.path, agentDir) : project.id === projectId,
   );
   if (matchingProjects.length === 1) {
     const project = matchingProjects[0];
@@ -1474,7 +1482,7 @@ function findRuntimeAgentForWorkspace(
     ).agentProjections.find((projection) => projection.projectId === project.id)
       ?.agent;
   }
-  if (matchingProjects.length > 1) return undefined;
+  if (matchingProjects.length > 1 || projectId !== undefined) return undefined;
   return resolveAgentWorkspaceProjections(
     projects,
     config.agents ?? [],
@@ -1492,8 +1500,9 @@ function findRuntimeAgentForWorkspace(
  */
 export function findProjectAgentByWorkspacePath(
   agentDir: string,
+  projectId?: string | null,
 ): AgentConfigSlim | undefined {
-  return findRuntimeAgentForWorkspace(loadConfig(), loadProjects(), agentDir);
+  return findRuntimeAgentForWorkspace(loadConfig(), loadProjects(), agentDir, projectId);
 }
 
 export type ImProviderRoutingResult =
@@ -1802,11 +1811,11 @@ export function resolveWorkspaceConfig(
 
   const projects = loadProjects();
   const matchingProjects = projects.filter((p) =>
-    workspacePathsEqual(p.path, agentDir),
+    sessionMeta?.projectId === undefined ? workspacePathsEqual(p.path, agentDir) : p.id === sessionMeta.projectId,
   );
   const project =
     matchingProjects.length === 1 ? matchingProjects[0] : undefined;
-  const agent = findRuntimeAgentForWorkspace(config, projects, agentDir);
+  const agent = findRuntimeAgentForWorkspace(config, projects, agentDir, sessionMeta?.projectId);
 
   const snapshotOwnsConfig = Boolean(sessionMeta?.configSnapshotAt);
 

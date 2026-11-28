@@ -5534,7 +5534,7 @@ function SettingsPage({
                       variant="panel"
                       onSelect={async (project) => {
                         try {
-                          await updateConfig({ defaultWorkspacePath: project.path });
+                          await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
                           toast.success(tSettings('general.defaultWorkspaceSaved'));
                         } catch (error) {
                           console.error('[Settings] Failed to set default workspace:', error);

@@ -16,6 +16,8 @@ pub struct CronExecutePayload {
     /// own runtime/model/MCP configuration.
     #[serde(default)]
     pub initialize_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
     /// Session ID whose Task owner prevents Sidecar release during execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -138,7 +140,7 @@ fn runtime_source_from_runtime_config(
 
 enum BackgroundSidecarAccess {
     /// Task reservation already owns the Session metadata-birth lifecycle.
-    Reserved(Arc<SessionLifecycleGuard>),
+    Reserved(Arc<SessionLifecycleGuard>, Option<crate::session_metadata::SessionWorkspace>),
     /// Goal dispatch attached its owner and revalidated state before entering
     /// the shared transport.
     Attached(u16),
@@ -165,6 +167,7 @@ pub async fn ensure_goal_sidecar_owner<R: Runtime>(
         session_id,
         PathBuf::from(workspace_path),
         owner,
+        None,
         None,
         None,
     )
@@ -200,6 +203,7 @@ pub async fn execute_cron_task<R: Runtime>(
         .initialize_session
         .then(|| payload.runtime_config.clone())
         .flatten();
+    let workspace_snapshot = payload.workspace_snapshot.clone();
     execute_background_turn(
         app_handle,
         manager,
@@ -213,7 +217,7 @@ pub async fn execute_cron_task<R: Runtime>(
         owner,
         "task_execute",
         timeout,
-        BackgroundSidecarAccess::Reserved(session_lifecycle),
+        BackgroundSidecarAccess::Reserved(session_lifecycle, workspace_snapshot),
     )
     .await
 }
@@ -277,7 +281,7 @@ async fn execute_background_turn<R: Runtime, P: serde::Serialize>(
 
     let (port, sidecar_is_new) = match sidecar_access {
         BackgroundSidecarAccess::Attached(port) => (port, false),
-        BackgroundSidecarAccess::Reserved(session_lifecycle) => {
+        BackgroundSidecarAccess::Reserved(session_lifecycle, workspace_snapshot) => {
             let runtime_source_override =
                 runtime_source_from_runtime_config(runtime_config.as_ref());
             let result = ensure_session_sidecar_with_runtime_identity_override_lifecycle_held(
@@ -289,6 +293,7 @@ async fn execute_background_turn<R: Runtime, P: serde::Serialize>(
                 owner,
                 runtime_override,
                 runtime_source_override,
+                workspace_snapshot,
             )
             .await
             .map_err(|e| {
@@ -469,6 +474,7 @@ mod tests {
             execution_number: Some(1),
             schedule_kind: Some("every".to_string()),
             activation_event: None,
+            workspace_snapshot: None,
         }
     }
 
@@ -532,7 +538,7 @@ mod tests {
     fn reserved_task_dispatch_uses_the_held_lifecycle_entrypoint() {
         let source = include_str!("cron_execute.rs");
         let reserved_branch = source
-            .split("BackgroundSidecarAccess::Reserved(session_lifecycle) => {")
+            .split("BackgroundSidecarAccess::Reserved(session_lifecycle, workspace_snapshot) => {")
             .nth(1)
             .expect("reserved Task dispatch branch must exist")
             .split("ulog_info!(\n        \"[sidecar] Background Sidecar ready")

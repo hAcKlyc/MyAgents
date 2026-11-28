@@ -37,6 +37,7 @@ import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { MANAGED_BROWSER_MCP_ID } from '@/../shared/browserTools';
+import WorkspaceDirectories from './WorkspaceDirectories';
 import {
   isProviderModelCompatibleWithRuntime,
   ordinaryProviderDefaults, projectProvidersForRuntime,
@@ -407,12 +408,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       </div>
 
       {/* Workspace path — read-only */}
-      <div className="flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.workspace')}</label>
-        <span className="flex-1 truncate rounded-lg px-3 py-1.5 text-sm text-[var(--ink-subtle)]" title={agentDir}>
-          {agentDir}
-        </span>
-      </div>
+      <WorkspaceDirectories project={project} agentDir={agentDir} />
 
       {/* Runtime (v0.1.59) — only visible when multi-agent runtime is enabled in developer settings */}
       {runtimeSelectorAvailable && (

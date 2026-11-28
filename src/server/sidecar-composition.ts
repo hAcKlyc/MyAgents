@@ -122,6 +122,7 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/process/graceful-shutdown',
   '/api/session/messages',
   '/api/session-tags',
+  '/api/workspace/directories',
   '/api/subscription/status',
   '/api/subscription/verify',
   '/api/subscription/login/start',

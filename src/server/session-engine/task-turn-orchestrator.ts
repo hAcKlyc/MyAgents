@@ -44,6 +44,7 @@ export type TaskExecutePayload = {
   prompt: string;
   managedKind?: string;
   initializeSession?: boolean;
+  workspaceSnapshot?: { agentDir: string; projectId: string | null; relatedWorkspacePaths: string[] };
   sessionId: string;
   aiCanExit?: boolean;
   permissionMode?: string;
@@ -122,7 +123,7 @@ async function initializeTaskSession(
   guard: DispatchGuard,
   lease: NonNullable<ReturnType<typeof beginTaskSessionBirth>>,
 ): Promise<{ accepted: true; sessionId: string } | { accepted: false; error: string; code?: string }> {
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as AgentConfig | undefined;
+  const agent = findProjectAgentByWorkspacePath(workspacePath, payload.workspaceSnapshot?.projectId ?? undefined) as AgentConfig | undefined;
   const runtimeIdentity = engine.getRuntimeIdentity();
   const runtime = runtimeIdentity.runtime;
   const runtimeSource = runtime === 'builtin'
@@ -147,6 +148,10 @@ async function initializeTaskSession(
   taskSnapshot.id = payload.sessionId;
   taskSnapshot.origin = origin;
   taskSnapshot.cronTaskId = payload.taskId;
+  if (payload.workspaceSnapshot) {
+    taskSnapshot.projectId = payload.workspaceSnapshot.projectId ?? undefined;
+    taskSnapshot.relatedWorkspacePaths = payload.workspaceSnapshot.relatedWorkspacePaths;
+  }
   const maintenanceKind = normalizeSystemMaintenanceKind(payload.managedKind);
   if (maintenanceKind) taskSnapshot.systemMaintenanceKind = maintenanceKind;
 

@@ -118,6 +118,35 @@ describe('Codex process MCP lifecycle', () => {
   );
 
   describe.each(['system-cli', 'managed-provider'] as const)('%s native permissions', runtimeSource => {
+    it.each(['thread/start', 'thread/resume'])('keeps all confirmed workspace roots through %s and turn launch', async method => {
+      const related = join(fixture.home, 'related');
+      const native = join(fixture.home, 'native');
+      const roots = [fixture.home, related, native];
+      const dispatch = rpcCall.getMockImplementation()!;
+      rpcCall.mockImplementation(async (name, ...args) => {
+        if (name === 'config/read') return { config: { sandbox_workspace_write: { writable_roots: [native], exclude_slash_tmp: true } } };
+        const result = await dispatch(name, ...args);
+        return name === method ? {
+          ...result as object,
+          runtimeWorkspaceRoots: roots,
+          sandbox: { type: 'workspaceWrite', writableRoots: [related, native], networkAccess: false,
+            excludeTmpdirEnvVar: false, excludeSlashTmp: true },
+        } : result;
+      });
+      const process = await runtime.startSession({
+        sessionId: 'multi-root', workspacePath: fixture.home, relatedWorkspacePaths: [related],
+        scenario: { type: 'desktop' }, runtimeSource, permissionMode: 'auto-edit', reasoningEffort: 'medium',
+        ...(method === 'thread/resume' ? { resumeSessionId: 'native-thread' } : {}),
+      }, () => {});
+      expect(rpcCall).toHaveBeenCalledWith(method, expect.objectContaining({ runtimeWorkspaceRoots: roots }), expect.any(Number));
+      await runtime.sendMessage(process, 'test', undefined, { clientUserMessageId: 'message-id' });
+      expect(rpcCall).toHaveBeenCalledWith('turn/start', expect.objectContaining({
+        runtimeWorkspaceRoots: roots,
+        sandboxPolicy: expect.objectContaining({ writableRoots: [related, native], excludeSlashTmp: true }),
+      }), null);
+      await runtime.stopSession(process);
+    });
+
     it.each(['thread/start', 'thread/resume'])('passes manual approval on %s and automatic review on the next turn', async method => {
       const proc = await runtime.startSession({
         sessionId: 'product-session', workspacePath: fixture.home, scenario: { type: 'desktop' },

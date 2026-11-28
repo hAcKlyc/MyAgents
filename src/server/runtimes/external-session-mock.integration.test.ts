@@ -890,6 +890,7 @@ async function createHarness(
   ({ createSessionMetadata } = await import('../types/session'));
   const home = mkdtempSync(join(tmpdir(), 'myagents-external-mock-'));
   mkdirSync(join(home, '.myagents'), { recursive: true });
+  mkdirSync(join(home, 'workspace'));
   for (const name of REQUIRED_SYSTEM_SKILLS) {
     const skillDir = join(home, '.myagents', 'skills', name);
     mkdirSync(skillDir, { recursive: true });
@@ -11051,7 +11052,6 @@ describe('external SessionEngine with fake runtime', () => {
     const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource: 'system-cli' });
     const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
     const workspacePath = join(harness.home, 'workspace');
-    mkdirSync(workspacePath);
     await resetProductSessionBinding({ sessionId: 'pending-cli-birth' });
     const snapshot = {
       runtime, runtimeSource: 'system-cli' as const, model: 'workspace-model',

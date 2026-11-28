@@ -1092,7 +1092,7 @@ export async function ensureSessionSidecar(
     workspacePath: string,
     ownerType: 'tab' | 'companion',
     ownerId: string,
-    birth?: { runtime: string; runtimeSource?: string },
+    birth?: { runtime?: string; runtimeSource?: string; projectId?: string },
 ): Promise<EnsureSidecarResult> {
     if (!isTauri()) {
         return { port: 3000, isNew: false };
@@ -1104,7 +1104,7 @@ export async function ensureSessionSidecar(
             workspacePath,
             ownerType,
             ownerId,
-            ...(birth ? { birthRuntime: birth.runtime, birthRuntimeSource: birth.runtimeSource } : {}),
+            ...(birth ? { birthRuntime: birth.runtime, birthRuntimeSource: birth.runtimeSource, birthProjectId: birth.projectId } : {}),
         });
         console.debug(`[tauriClient] ensureSessionSidecar: session=${sessionId}, owner=${ownerType}:${ownerId}, port=${result.port}, isNew=${result.isNew}`);
         return result;

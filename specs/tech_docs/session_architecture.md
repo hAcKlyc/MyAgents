@@ -72,6 +72,8 @@ DSH 原生会话使用官方 JSONL persistence，Runtime 自己的 coordination 
 
 ### 3.1 配置快照
 
+Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspacePaths`。目录变更在 Project 锁内提交。更换主目录前，SessionStore 为可确认归属的旧记录补写 `projectId`，保留原 `agentDir`。新会话保存 `projectId`、主目录 `agentDir` 和关联目录快照。继续、恢复、重试和 fork 沿用原会话的目录，新会话读取 Project 当前值。侧栏与搜索按 Project 归属显示，打开历史时按 `agentDir` 执行。
+
 已打开 Chat 的配置快照修改通过 `sessionSidecarFetch` 携带 Tab owner 调用 `PATCH /sessions/:id`，由对应 Session Sidecar 的 `SessionStore` 同时发布磁盘 metadata 并更新活动 V2 binding。不能经 Global Sidecar 保存后仅推送 runtime config：下一轮的 Session 快照会仍读到旧 binding，覆盖刚选的新配置。生产 Session Sidecar 只接受自身 Session ID 的 PATCH；未打开会话的标题、收藏等管理修改保留 Global 入口。
 
 `configSnapshotAt` 存在表示 Session 拥有自己的执行配置快照。此后缺失字段代表产品默认或未固定，不能重新回落到 Agent/Project 当前值。Agent/Project 配置只用于：

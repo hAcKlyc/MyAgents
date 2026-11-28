@@ -105,6 +105,7 @@ function renderTemplate(template: string, vars: Record<string, string>): string 
 // ===== Main entry =====
 
 export interface SystemPromptOptions {
+  workspaceDirectories?: { primaryPath: string; relatedPaths: string[]; unavailablePaths: string[] };
   /**
    * Current runtime driving this session, used to render a runtime-accurate
    * identity line in L1. Defaults to 'builtin' (Claude Agent SDK) if omitted.
@@ -163,6 +164,14 @@ const DSH_CAPABILITY_ROUTING = 'MyAgents capabilities are progressively disclose
 
 function buildProductSessionPrompt(scenario: InteractionScenario, options?: SystemPromptOptions): string {
   const parts: string[] = [];
+
+  if (options?.workspaceDirectories) {
+    const { primaryPath, relatedPaths, unavailablePaths } = options.workspaceDirectories;
+    parts.push([
+      'Use the primary directory as the working directory and the base for relative paths. Related directories are independent absolute paths. Unavailable directories are unavailable for this execution.',
+      JSON.stringify({ primaryDirectory: primaryPath, relatedDirectories: relatedPaths, unavailableDirectories: unavailablePaths }),
+    ].join('\n'));
+  }
 
   // Entry surfaces are not conversation identity. Rust's exact Session binding
   // owns the environment; actual input source and delivery live in turn context.

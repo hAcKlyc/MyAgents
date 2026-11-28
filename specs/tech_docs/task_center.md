@@ -87,6 +87,8 @@ timer handle 只负责“何时触发”。真正的 AI Turn 是独立执行作�
 
 每个 Task 最多一个 Trigger，Source 固定复用现有时间调度，不能在 Trigger 内复制 interval/cron/timezone。旧 Task 没有 `trigger` 时按 `time + always` 解释，不批量回写。`command` 配置是结构化 `executable + args + cwd + timeoutMs`；Rust 不拼 shell 字符串，bare `node`/`node.exe` 固定解析为 bundled Node.js v24，其他 bare executable 走系统二进制发现。
 
+默认 cwd 的 Detector 使用本次执行选定的会话主目录。TaskStore 记录 checkpoint 对应的目录，目录变化时从空 checkpoint 开始，先结算已入列事件。命中的 pending activation 保存本次目录快照，恢复投送沿用它。显式脚本 cwd 由脚本配置控制。
+
 command tick 的边界固定为：
 
 ```text
@@ -109,6 +111,7 @@ Task 执行统一经过 `task_execution.rs` -> Rust Sidecar bridge -> Node `Sess
 
 - 已存在的 Session：runtime/model/provider/reasoning/MCP 全部继承该 Session；Task 不做 turn-scoped 覆盖或回滚。
 - 新建执行 Session，或首次 materialize 专属 single-session Session：Task 配置只用于初始化一次。
+- 继续执行使用实际 Session 的主目录。普通 AI Task 新建会话时，按稳定 `workspace_id` 读取 Project 的完整目录配置，已有 Detector 决策时使用其快照。历史入口用关联 Session 的实际目录打开。
 - 从当前 Chat 创建 single-session Task 时，Renderer 先通过既有 Session materialization transaction 得到真实 Session identity，再提交 Task；新 Task 与显式改绑的持久化边界在同一 Session lifecycle guard 内拒绝空值、`pending-*` 和不存在的 Session metadata。materialize 失败、取消、Session 并发删除或 Tab 已卸载都不会留下半绑定 Task。升级前已存在且未改绑的 legacy 缺失 binding 仍可编辑；new-session 的 scheduler reservation 不变。
 - 新 Task Session 的 metadata 创建权由 scheduler 根据 `SessionStore` 决定，**与 Sidecar `EnsureSidecarResult.isNew` 无关**。guard、shared lease 与停止确认的完整事务见[第 6 节](#6-数据完整性)。
 - single-session 的持久 binding 若既没有逻辑 Sidecar owner，也没有 Session metadata，执行前换成新 UUID 并原子重绑，绝不复活被用户删除的 Session id；`task:session-rebound` 提示 UI。`AttachedSession` 终态不能 generic rerun，后续工作必须重新 claim/reopen 并创建新的 Attached Task。

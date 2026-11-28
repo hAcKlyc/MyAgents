@@ -187,6 +187,8 @@ name/description。Integrated DSH 在调用 Skill 时通过 DSH `resourceBase` �
 
 ### Builtin Claude Agent SDK
 
+通用提示词组装会使用当前 Session 的主目录与关联目录快照，显式标记本次不可用的路径。主目录仍是相对路径和项目指令的入口。DSH 复用同一个产品提示词片段。原生 Runtime 各自按已验证的目录与当前权限执行。
+
 `src/server/agent-session.ts` 在 Query 创建时使用：
 
 ```text

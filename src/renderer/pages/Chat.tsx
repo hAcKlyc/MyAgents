@@ -583,7 +583,7 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onNewSession?: (sourceSessionId: string) => Promise<boolean>;
+  onNewSession?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
     sessionId: string,
@@ -753,9 +753,10 @@ export default function Chat({
     refreshProviderData,
     refreshConfig,
   } = useConfig();
-  const currentProject = projects.find((p) =>
-    workspacePathsEqual(p.path, agentDir),
-  );
+  const sessionProjectId = projectedSessionMeta?.projectId === undefined
+    ? sessionMeta?.projectId : projectedSessionMeta.projectId;
+  const currentProject = projects.find(p => sessionProjectId === undefined
+    ? workspacePathsEqual(p.path, agentDir) : p.id === sessionProjectId);
   // AgentConfig is source of truth for AI settings, Project is fallback for non-agent workspaces
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
@@ -6374,7 +6375,7 @@ export default function Chat({
                           )}
                   </button>
                   <SessionHistoryDropdown
-                    agentDir={agentDir}
+                    agentDir={currentProject?.path ?? agentDir}
                     currentSessionId={sessionId}
                     onSelectSession={(id, title) =>
                       handleSelectSession(id, title, 'chat_dropdown')
@@ -7370,9 +7371,10 @@ export default function Chat({
       )}
 
       {/* Workspace Config Panel */}
-      {showWorkspaceConfig && (
+      {showWorkspaceConfig && sessionProjectId !== null && (
         <WorkspaceConfigPanel
           agentDir={agentDir}
+          projectId={sessionProjectId ?? undefined}
           onClose={() => {
             setShowWorkspaceConfig(false);
             setWorkspaceConfigInitialTab(undefined);

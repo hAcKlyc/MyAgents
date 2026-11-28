@@ -302,6 +302,8 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const sourcePath = join(testState.home, '.myagents', 'sessions', `${legacy.id}.jsonl`);
     const sourceBytes = await readFile(sourcePath);
     const target = createSessionMetadata('/workspace', { runtime: 'builtin' });
+    // The source may acquire its stable owner while native fork work is running.
+    await store.bindLegacyWorkspaceSessions('project-before-promotion', legacy.agentDir);
     testState.beforeTranscriptPublish = async () => {
       expect(store.isHistoryVisibleSession(store.getSessionMetadata(target.id)!)).toBe(false);
       expect(store.getActiveSessionTranscript(target.id)).toBeUndefined();
@@ -309,6 +311,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
     };
     await store.publishForkSession(target, rows, legacy.id);
     expect(store.isHistoryVisibleSession(store.getSessionMetadata(target.id)!)).toBe(true);
+    expect(store.getSessionMetadata(target.id)?.projectId).toBe('project-before-promotion');
     expect((await store.getSessionData(target.id))?.messages).toEqual(rows);
     expect(store.getActiveSessionTranscript(target.id)).toBeUndefined();
     expect((await readFile(sourcePath)).equals(sourceBytes)).toBe(true);

@@ -513,19 +513,23 @@ function executionEnvironment(
   workspaceIdentity: string,
   attachmentRoot: string,
   allowedEnvironmentKeys: readonly string[],
+  additionalRoots: readonly string[] = [],
 ): Omit<DshExecutionEnvironment, 'digest'> {
   const windows = process.platform === 'win32';
+  const workspace = {
+    identity: workspaceIdentity,
+    canonicalRoot: workspacePath,
+    ...(additionalRoots.length > 0 ? { additionalRoots } : {}),
+  };
   return {
     revision: `myagents-dsh-execution-v2:${hash(
       resolveDshPlatformTarget(process.platform, process.arch),
       workspaceIdentity,
       workspacePath,
       attachmentRoot,
+      ...additionalRoots,
     )}`,
-    workspace: {
-      identity: workspaceIdentity,
-      canonicalRoot: workspacePath,
-    },
+    workspace,
     executables: {
       bundledNodeRef: 'bundled-node',
       shellRef: 'runtime-shell',
@@ -549,12 +553,19 @@ function executionEnvironment(
 }
 
 /** Process bootstrap is shared by execution and offline storage management. */
-async function prepareDshProcess(sessionId: string, requestedWorkspace: string, allowSessionTools: boolean) {
+async function prepareDshProcess(sessionId: string, requestedWorkspace: string, allowSessionTools: boolean,
+  relatedPaths: readonly string[] = []) {
   const installation = await installedRuntime();
   const workspacePath = await realpath(requestedWorkspace);
   if (normalize(workspacePath) !== workspacePath) throw new Error('DSH workspace path is not canonical');
   const roots = await createOwnedRoots(sessionId);
   const workspaceIdentity = `myagents-workspace-v1:${hash(workspacePath)}`;
+  const [protocolMajor = 0, protocolMinor = 0] = dshLock.protocol.version.split('.').map(Number);
+  const supportsAdditionalRoots = process.platform !== 'win32'
+    && (protocolMajor > 6 || (protocolMajor === 6 && protocolMinor >= 3));
+  if (relatedPaths.length > 0 && !supportsAdditionalRoots) {
+    console.warn('[dsh] Additional workspace directory grants are unavailable for this platform or installed protocol');
+  }
   const commandDirectories = (await ensureShellPath()).split(delimiter)
     .filter(entry => entry.length > 0 && isAbsolute(entry));
   const childEnvironment = buildDshChildEnvironment({
@@ -568,7 +579,8 @@ async function prepareDshProcess(sessionId: string, requestedWorkspace: string, 
     } : null,
   });
   return { installation, workspacePath, roots, workspaceIdentity, childEnvironment,
-    environmentWithoutDigest: executionEnvironment(workspacePath, workspaceIdentity, roots.attachmentRoot, childEnvironment.allowedKeys) };
+    environmentWithoutDigest: executionEnvironment(workspacePath, workspaceIdentity, roots.attachmentRoot,
+      childEnvironment.allowedKeys, supportsAdditionalRoots ? relatedPaths : []) };
 }
 
 /** No Provider, extension inventory, Agent or Product history is admitted here. */
@@ -909,7 +921,7 @@ export class DshRuntime implements AgentRuntime {
     if (options.runtimeSource && options.runtimeSource !== 'integrated') {
       throw new Error('DSH Runtime source must be integrated');
     }
-    const setup = await prepareDshProcess(options.sessionId, options.workspacePath, true);
+    const setup = await prepareDshProcess(options.sessionId, options.workspacePath, true, options.relatedWorkspacePaths);
     const { installation, workspacePath, roots, workspaceIdentity, childEnvironment, environmentWithoutDigest } = setup;
     let receive: UnifiedEventCallback | undefined;
     const initialize = createDshInitializeParams({
@@ -962,7 +974,8 @@ export class DshRuntime implements AgentRuntime {
     };
     const identity = await host.start().catch(failAdmission);
     return {
-      accepts: next => host.state === 'protocol-ready' && scenarioCapability(next) === scenarioCapability(options),
+      accepts: next => host.state === 'protocol-ready' && scenarioCapability(next) === scenarioCapability(options)
+        && JSON.stringify(next.relatedWorkspacePaths ?? []) === JSON.stringify(options.relatedWorkspacePaths ?? []),
       stop: () => host.stop('unbound_retired'),
       bind: async (next, onEvent) => {
         try {

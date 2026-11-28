@@ -343,6 +343,7 @@ import {
   type BackgroundAgentPermissionMode,
 } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
+import { assertSessionPrimaryDirectory, resolveWorkspaceBirthForProject, type SessionWorkspaceBirth } from './utils/session-workspace-directories';
 import { ensureDirSync, ensureDir, isDirEntry } from './utils/fs-utils';
 import {
   buildMemoryUpdateReminder,
@@ -2348,7 +2349,24 @@ async function main() {
     `args parsed, port=${port}, role=${sidecarRoleLabel}, agentDir=${dirDisplay}`,
   );
 
-  let currentAgentDir = await ensureAgentDir(agentDir);
+  const restoredAtBoot = initialSessionId ? getSessionMetadata(initialSessionId) : null;
+  const rawWorkspaceBirth = process.env.MYAGENTS_SESSION_WORKSPACE_BIRTH;
+  delete process.env.MYAGENTS_SESSION_WORKSPACE_BIRTH;
+  const workspaceBirth = !restoredAtBoot && rawWorkspaceBirth
+    ? JSON.parse(rawWorkspaceBirth) as SessionWorkspaceBirth : undefined;
+  let currentAgentDir = restoredAtBoot || workspaceBirth ? resolve(expandTilde(agentDir)) : await ensureAgentDir(agentDir);
+  if (workspaceBirth) {
+    if (!workspacePathsEqual(workspaceBirth.agentDir, currentAgentDir)) throw new Error('Workspace birth path mismatch');
+    assertSessionPrimaryDirectory(currentAgentDir);
+  }
+  let primaryUnavailableAtBoot = false;
+  if (restoredAtBoot) {
+    try {
+      assertSessionPrimaryDirectory(currentAgentDir);
+    } catch {
+      primaryUnavailableAtBoot = true;
+    }
+  }
   startupBeacon('ensureAgentDir done');
 
   // Initialize unified logging system (intercepts console.log and sends to SSE)
@@ -3803,6 +3821,24 @@ async function main() {
         });
       }
 
+      if (pathname === '/api/workspace/directories' && request.method === 'GET') {
+        const { unavailableWorkspaceDirectories } = await import('./routes/workspace-directories');
+        return jsonResponse({ unavailable: unavailableWorkspaceDirectories(url.searchParams.get('projectId') ?? '') });
+      }
+      if (pathname === '/api/workspace/directories' && request.method === 'POST') {
+        const { updateWorkspaceDirectories } = await import('./routes/workspace-directories');
+        const { WorkspaceAgentRegistrationError } = await import('./utils/agent-workspace-identity');
+        try {
+          const { status, ...result } = await updateWorkspaceDirectories(await request.json().catch(() => null));
+          return jsonResponse(result, status);
+        } catch (error) {
+          if (error instanceof WorkspaceAgentRegistrationError) {
+            return jsonResponse({ success: false, code: error.code, error: error.message }, 409);
+          }
+          throw error;
+        }
+      }
+
       // GET /sessions - List all sessions or filter by agentDir
       if (pathname === '/sessions' && request.method === 'GET') {
         try {
@@ -3837,6 +3873,7 @@ async function main() {
       if ((pathname === '/sessions' || pathname === '/api/session/birth') && request.method === 'POST') {
         type CreateSessionPayload = {
           agentDir: string;
+          projectId?: string;
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
@@ -3864,7 +3901,12 @@ async function main() {
           );
         }
 
-        const agentDirValue = payload?.agentDir?.trim();
+        const selectedWorkspace = pathname === '/sessions' && typeof payload?.projectId === 'string'
+          ? resolveWorkspaceBirthForProject(payload.projectId) : undefined;
+        if (pathname === '/sessions' && payload?.projectId !== undefined && !selectedWorkspace) {
+          return jsonResponse({ success: false, error: 'Agent workspace is unavailable' }, 409);
+        }
+        const agentDirValue = selectedWorkspace?.agentDir ?? payload?.agentDir?.trim();
         if (!agentDirValue) {
           return jsonResponse(
             { success: false, error: 'agentDir is required.' },
@@ -3975,7 +4017,9 @@ async function main() {
         // from AgentConfig so the session is self-contained from creation onward.
         // The frontend's runtime override (payload.runtime) wins over agent.runtime — Tab UI
         // can pin a session to a specific runtime independent of the Agent's default.
-        const agent = findProjectAgentByWorkspacePath(agentDirValue) as
+        if (selectedWorkspace) assertSessionPrimaryDirectory(agentDirValue);
+        const agent = findProjectAgentByWorkspacePath(agentDirValue,
+          pathname === '/api/session/birth' ? workspaceBirth?.projectId : selectedWorkspace?.projectId) as
           | AgentConfig
           | undefined;
         const baseSnapshot: Partial<SessionMetadata> = agent
@@ -4131,7 +4175,13 @@ async function main() {
         }
         // This endpoint's unbound form creates an explicit unopened fork target.
         // Ordinary desktop births use their own Sidecar above and never wait here.
-        const session = await createSession(agentDirValue, baseSnapshot);
+        const session = await createSession(agentDirValue, {
+          ...baseSnapshot,
+          ...(selectedWorkspace ? {
+            projectId: selectedWorkspace.projectId,
+            relatedWorkspacePaths: selectedWorkspace.relatedWorkspacePaths,
+          } : {}),
+        });
         if (!(await publishSessionForHandoff(session.id))) {
           void deleteSession(session.id, { kind: 'user-delete' });
           return jsonResponse({ success: false, error: 'Unable to publish the new Session target.' }, 503);
@@ -11653,7 +11703,10 @@ description: >
           if (
             currentSessionContext.sessionId !== message.toSessionId ||
             !currentWorkspacePath ||
-            !workspacePathsEqual(currentWorkspacePath, identity.workspacePath)
+            (workspaceBirth
+              ? identity.project?.id !== workspaceBirth.projectId
+                || !workspacePathsEqual(currentWorkspacePath, workspaceBirth.agentDir)
+              : !workspacePathsEqual(currentWorkspacePath, identity.workspacePath))
           ) {
             return jsonResponse(
               { accepted: false, reason: 'target Sidecar identity mismatch' },
@@ -11668,7 +11721,7 @@ description: >
             message,
             {
               sessionId: message.toSessionId,
-              workspacePath: identity.workspacePath,
+              workspacePath: currentWorkspacePath,
               agent: identity.agent as unknown as AgentConfig,
               project: identity.project,
               config: registry.config,
@@ -12057,7 +12110,7 @@ description: >
               currentAgentDir,
               initialPrompt,
               initialSessionId,
-              { preWarmDisabled: noPreWarm },
+              { preWarmDisabled: noPreWarm || primaryUnavailableAtBoot, primaryUnavailable: primaryUnavailableAtBoot, workspaceBirth },
             );
             console.log('[startup] initializeAgent done');
             emitDeferredPhaseDone('sdk-init');

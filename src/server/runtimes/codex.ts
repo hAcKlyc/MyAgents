@@ -14,6 +14,7 @@ import { homedir, tmpdir } from 'node:os';
 import { spawn, type Subprocess, type SubprocessStdin } from '../utils/subprocess';
 import { writeFileSync, existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { workspacePathsEqual } from '../../shared/workspacePath';
 import type {
   RuntimeDetection, RuntimeModelInfo, RuntimePermissionMode, RuntimeType,
   RuntimeAuthStatus, RuntimeFeatureFlag, RuntimeMcpServerInfo, RuntimeAppInfo,
@@ -228,6 +229,7 @@ interface CodexThreadPermissionResult {
   approvalPolicy?: CodexApprovalPolicy;
   approvalsReviewer?: string;
   sandbox?: CodexSandboxPolicy;
+  runtimeWorkspaceRoots?: string[];
   reasoningEffort?: string | null;
 }
 
@@ -253,6 +255,10 @@ export function codexWorkspacePolicyFromConfig(result: {
 }
 
 function adoptCodexThreadPermissions(proc: CodexProcess, result: CodexThreadPermissionResult): void {
+  if (proc.workspaceRoots && !proc.workspaceRoots.every(root => result.runtimeWorkspaceRoots?.some(path => workspacePathsEqual(path, root)))) {
+    proc.workspaceRoots = undefined;
+    console.warn('[codex] CLI did not confirm the requested workspace roots');
+  }
   proc.supportsApprovalsReviewer = typeof result.approvalsReviewer === 'string';
   if (proc.approvalsReviewer === 'auto_review' && result.approvalsReviewer !== 'auto_review') {
     throw new Error('This Codex CLI did not enable Approve for me. Update Codex or select Ask for approval / Full Access.');
@@ -1265,6 +1271,7 @@ export function buildCodexTurnStartParams(args: {
   approvalsReviewer?: CodexApprovalsReviewer;
   sandbox: CodexSandboxMode;
   workspacePolicy?: CodexWorkspacePolicy;
+  workspaceRoots?: string[];
   model?: string | null;
   /** #324 — reasoning effort level; falsy = omit (Codex default applies).
    *  Schema: TurnStartParams.effort "Override the reasoning effort for this
@@ -1276,6 +1283,7 @@ export function buildCodexTurnStartParams(args: {
     threadId: args.threadId,
     input: args.input,
     cwd: args.cwd,
+    ...(args.workspaceRoots ? { runtimeWorkspaceRoots: args.workspaceRoots } : {}),
     approvalPolicy: args.approvalPolicy,
     approvalsReviewer: args.approvalsReviewer ?? 'user',
     sandboxPolicy: buildCodexSandboxPolicy(args.sandbox, args.cwd, args.workspacePolicy),
@@ -2871,6 +2879,7 @@ class CodexProcess implements RuntimeProcess {
   releaseHeldMainTurnOnExit = false;
 
   workspacePath = '';
+  workspaceRoots?: string[];
   scenario: InteractionScenario = { type: 'desktop' };
   runtimeSource: RuntimeSource = 'system-cli';
   model = '';
@@ -4376,6 +4385,11 @@ export class CodexRuntime implements AgentRuntime {
       codexProc.workspacePolicy = codexWorkspacePolicyFromConfig(
         nativeConfig as Parameters<typeof codexWorkspacePolicyFromConfig>[0],
       );
+      if (options.relatedWorkspacePaths?.length) {
+        codexProc.workspaceRoots = [...new Set([
+          options.workspacePath, ...options.relatedWorkspacePaths, ...codexProc.workspacePolicy.writableRoots,
+        ])];
+      }
       codexProc.approvalsReviewer = reviewer;
       const threadModelProvider = resolveCodexThreadModelProvider(
         launchConfig.modelProvider,
@@ -4401,6 +4415,7 @@ export class CodexRuntime implements AgentRuntime {
         const resumeParams = {
           threadId: options.resumeSessionId,
           cwd: options.workspacePath,
+          ...(codexProc.workspaceRoots ? { runtimeWorkspaceRoots: codexProc.workspaceRoots } : {}),
           model: runtimeSource === 'system-cli' && options.model === ''
             ? codexProc.nativeDefaultModel || null : options.model || null,
           ...(threadModelProvider ? { modelProvider: threadModelProvider } : {}),
@@ -4433,6 +4448,7 @@ export class CodexRuntime implements AgentRuntime {
         // New thread
         const startParams = {
           cwd: options.workspacePath,
+          ...(codexProc.workspaceRoots ? { runtimeWorkspaceRoots: codexProc.workspaceRoots } : {}),
           model: options.model || null,
           ...(threadModelProvider ? { modelProvider: threadModelProvider } : {}),
           approvalPolicy: approval,
@@ -4504,6 +4520,7 @@ export class CodexRuntime implements AgentRuntime {
           approvalsReviewer: reviewer,
           sandbox,
           workspacePolicy: codexProc.workspacePolicy,
+          workspaceRoots: codexProc.workspaceRoots,
           model: options.model || null,
           reasoningEffort,
           clientUserMessageId,
@@ -4595,6 +4612,7 @@ export class CodexRuntime implements AgentRuntime {
         approvalsReviewer: codexProc.approvalsReviewer,
         sandbox: codexProc.sandbox,
         workspacePolicy: codexProc.workspacePolicy,
+        workspaceRoots: codexProc.workspaceRoots,
         model: codexProc.model || null,
         reasoningEffort,
         clientUserMessageId,

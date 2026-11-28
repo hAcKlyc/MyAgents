@@ -50,7 +50,7 @@ export type OwnedSessionSnapshot = Pick<
 export function snapshotForForkedSession(
   source: SessionMetadata,
   legacyFallback?: OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt'>,
-): OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt'> {
+): OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt' | 'projectId' | 'relatedWorkspacePaths'> {
   const fallback = source.configSnapshotAt ? undefined : legacyFallback;
   const runtimeIdentity = source.runtimeBinding
     ? { runtimeBinding: source.runtimeBinding }
@@ -62,6 +62,8 @@ export function snapshotForForkedSession(
           ? { runtimeBindingCompatibility: fallback.runtimeBindingCompatibility }
           : {};
   return {
+    projectId: source.projectId,
+    relatedWorkspacePaths: source.relatedWorkspacePaths && [...source.relatedWorkspacePaths],
     runtime: source.runtime ?? fallback?.runtime ?? 'builtin',
     runtimeSource: source.runtimeSource ?? fallback?.runtimeSource,
     ...runtimeIdentity,

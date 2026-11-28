@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
@@ -17,6 +17,84 @@ fn sessions_path() -> Result<std::path::PathBuf, String> {
     crate::app_dirs::myagents_data_dir()
         .map(|dir| dir.join("sessions.json"))
         .ok_or_else(|| "无法定位 MyAgents 数据目录".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionWorkspace {
+    pub agent_dir: String,
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub related_workspace_paths: Vec<String>,
+}
+
+fn persisted_session_row(session_id: &str) -> Option<Value> {
+    let sessions = crate::config_io::read_config_json(&sessions_path().ok()?).ok()?;
+    let session = sessions.as_array()?.iter().find(|row| {
+        row.get("id").and_then(Value::as_str) == Some(session_id)
+    })?;
+    Some(session.clone())
+}
+
+pub(crate) fn persisted_session_workspace(session_id: &str) -> Option<SessionWorkspace> {
+    serde_json::from_value(persisted_session_row(session_id)?).ok()
+}
+
+/// A legacy row can fall back to its recorded path only when it has no
+/// explicit owner and is not owned by a registered Space Agent.
+pub(crate) fn local_session_project_binding(session_id: &str) -> Option<Option<String>> {
+    let Some(session) = persisted_session_row(session_id) else {
+        return Some(None);
+    };
+    if session.pointer("/origin/kind").and_then(Value::as_str) == Some("registered-agent") {
+        return Some(None);
+    }
+    session.get("projectId").map(|id| id.as_str().map(str::to_owned))
+}
+
+fn projects_catalog() -> Result<Value, String> {
+    let path = sessions_path()?.with_file_name("projects.json");
+    crate::config_io::read_config_json(&path)
+}
+
+pub(crate) fn current_project_workspace(project_id: &str) -> Result<Option<SessionWorkspace>, String> {
+    let path = sessions_path()?.with_file_name("projects.json");
+    if !path.exists() { return Ok(None); }
+    let catalog = crate::config_io::read_config_json(&path)?;
+    let mut matches = catalog.as_array().ok_or("Workspace catalog is unavailable")?.iter()
+        .filter(|row| row.get("id").and_then(Value::as_str) == Some(project_id));
+    let Some(project) = matches.next() else { return Ok(None); };
+    if matches.next().is_some() || project.get("hidden").and_then(Value::as_bool) == Some(true)
+        || project.get("archivedAt").and_then(Value::as_str).is_some_and(|value| !value.is_empty()) {
+        return Err("Agent workspace is unavailable".to_string());
+    }
+    let path = project.get("path").and_then(Value::as_str).ok_or("Agent workspace has no primary directory")?;
+    validate_session_primary_directory(path)?;
+    let related_workspace_paths = project.get("relatedWorkspacePaths").cloned()
+        .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?.unwrap_or_default();
+    Ok(Some(SessionWorkspace {
+        agent_dir: path.to_string(), project_id: Some(project_id.to_string()), related_workspace_paths,
+    }))
+}
+
+pub(crate) fn validate_session_primary_directory(path: &str) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(path)
+        .map(crate::commands::normalize_security_path)
+        .map_err(|_| format!("Agent primary directory is unavailable: {path}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("Agent primary directory is unavailable: {path}"));
+    }
+    let expected = Path::new(path);
+    #[cfg(target_os = "macos")]
+    let expected = ["tmp", "var"].into_iter()
+        .find(|alias| expected.starts_with(Path::new("/").join(alias)))
+        .map(|_| Path::new("/private").join(path.trim_start_matches('/')))
+        .unwrap_or_else(|| expected.to_path_buf());
+    if crate::cron_task::normalize_path(&canonical.to_string_lossy())
+        != crate::cron_task::normalize_path(&expected.to_string_lossy()) {
+        return Err(format!("Agent primary directory no longer resolves to its saved location: {path}"));
+    }
+    Ok(())
 }
 
 pub(crate) fn redact_session_metadata(mut session: Value) -> Option<Value> {
@@ -64,14 +142,20 @@ fn read_session_metadata(agent_dir: Option<String>) -> Result<Vec<Value>, String
         .as_deref()
         .map(crate::cron_task::normalize_path)
         .filter(|value| !value.is_empty());
+    let projects = agent_dir_identity.as_ref().and_then(|_| projects_catalog().ok());
 
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
         if let Some(expected) = agent_dir_identity.as_deref() {
-            let current = session
-                .get("agentDir")
-                .and_then(Value::as_str)
-                .map(crate::cron_task::normalize_path);
+            if session.pointer("/origin/kind").and_then(Value::as_str) == Some("registered-agent") {
+                continue;
+            }
+            let current = match session.get("projectId") {
+                Some(owner) => owner.as_str().and_then(|id| projects.as_ref().and_then(Value::as_array).and_then(|projects| {
+                    projects.iter().find(|project| project.get("id").and_then(Value::as_str) == Some(id))
+                }).and_then(|project| project.get("path")).and_then(Value::as_str)),
+                None => session.get("agentDir").and_then(Value::as_str),
+            }.map(crate::cron_task::normalize_path);
             if current.as_deref() != Some(expected) {
                 continue;
             }

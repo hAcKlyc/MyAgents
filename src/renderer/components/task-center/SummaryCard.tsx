@@ -51,8 +51,9 @@ export function SummaryCard({ task, stats }: Props) {
   const { projects } = useConfig();
   const { statuses } = useAgentStatuses();
   const workspace = useMemo(
-    () => projects.find((p) => workspacePathsEqual(p.path, task.workspacePath)) ?? null,
-    [projects, task.workspacePath],
+    () => projects.find(p => p.id === task.workspaceId)
+      ?? projects.find(p => workspacePathsEqual(p.path, task.workspacePath)) ?? null,
+    [projects, task.workspaceId, task.workspacePath],
   );
   // Agent names are keyed by the Rust `agent.id` UUID on workspaces;
   // resolve to a human-readable name so the preview doesn't show a raw

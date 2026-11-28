@@ -528,7 +528,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             loadedConfig.defaultWorkspacePath = undefined;
             await atomicModifyConfig(c => (
                 workspacePathsEqual(c.defaultWorkspacePath, hiddenDefaultProject.path)
-                    ? { ...c, defaultWorkspacePath: undefined }
+                    ? { ...c, defaultWorkspacePath: undefined, defaultWorkspaceProjectId: undefined }
                     : c
             ));
             console.log('[ConfigProvider] Cleared defaultWorkspacePath pointing at hidden workspace');
@@ -1050,7 +1050,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
 
         const newConfig = await atomicModifyConfig(c => (
             workspacePathsEqual(c.defaultWorkspacePath, result.project.path)
-                ? { ...c, defaultWorkspacePath: undefined }
+                ? { ...c, defaultWorkspacePath: undefined, defaultWorkspaceProjectId: undefined }
                 : c
         ));
         if (acceptLocalDiskWrite()) setConfig(newConfig);

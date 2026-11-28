@@ -114,6 +114,7 @@ import type { AgentConfig } from '../../shared/types/agent';
 import { createMaterializedSessionMetadata, isLiveFollowScenario } from '../utils/session-materialization';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { managedCodexNotReadyMessage } from '../utils/managed-codex-readiness';
+import { bindWorkspaceBirth, resolveWorkspaceBirthForReset, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   commitPendingProductSession,
   freezeCurrentProductSessionMetadata,
@@ -241,7 +242,8 @@ function createExternalProductSessionMetadata(
   scenario: 'desktop' | 'agent-channel',
   origin?: import('../../shared/session-origin').SessionOrigin,
 ): { metadata: SessionMetadata; snapshotKind: string } {
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as AgentConfig | undefined;
+  const workspaceSnapshot = snapshotSessionWorkspace(workspacePath, sessionId);
+  const agent = findProjectAgentByWorkspacePath(workspacePath, workspaceSnapshot.projectId) as AgentConfig | undefined;
   const runtime = getActiveRuntimeType();
   const runtimeSource = getActiveRuntimeSource();
   const metadata = createMaterializedSessionMetadata({
@@ -255,6 +257,7 @@ function createExternalProductSessionMetadata(
     fallbackRuntime: runtime,
     title: 'New Chat',
     origin,
+    workspaceSnapshot,
   });
   return {
     metadata,
@@ -1075,6 +1078,14 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         if (getCurrentProductSessionId() !== options.sourceSessionId) {
           return { success: false, sourceUnchanged: true, error: 'Session identity changed before new conversation' };
         }
+        let workspaceBirth;
+        try {
+          const source = getSessionMetadata(options.sourceSessionId)
+            ?? snapshotSessionWorkspace(workspacePath, options.sourceSessionId);
+          workspaceBirth = resolveWorkspaceBirthForReset(workspacePath, source.projectId);
+        } catch (error) {
+          return { success: false, sourceUnchanged: true, error: String(error) };
+        }
         if (options.channelBound) {
           const freeze = await freezeCurrentProductSessionMetadata({
             workspacePath,
@@ -1091,6 +1102,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
             return { success: false, error: 'External runtime process did not stop' };
           }
         }
+        if (workspaceBirth) bindWorkspaceBirth(options.targetSessionId, workspaceBirth);
         await resetProductSessionBinding({
           sessionId: options.targetSessionId,
           workspacePath,

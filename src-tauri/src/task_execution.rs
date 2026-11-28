@@ -9,6 +9,7 @@ use crate::sidecar::{
     SessionLifecycleGuard, SidecarOwner,
 };
 use crate::task::{Task, TaskExecutionMode, TaskRunMode, TaskStatus};
+use crate::session_metadata::{current_project_workspace, persisted_session_workspace, SessionWorkspace};
 use crate::{ulog_error, ulog_warn};
 
 #[derive(Debug)]
@@ -72,6 +73,22 @@ pub(crate) fn select_execution_session(task: &Task) -> String {
 
 pub(crate) fn uses_session_engine(task: &Task) -> bool {
     task.managed_kind.as_deref() != Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH)
+}
+
+pub(crate) fn task_execution_workspace(task: &Task, existing_session_id: Option<&str>) -> Result<SessionWorkspace, String> {
+    if let Some(session) = existing_session_id.and_then(persisted_session_workspace) {
+        crate::session_metadata::validate_session_primary_directory(&session.agent_dir)?;
+        return Ok(session);
+    }
+    if task.managed_kind.is_none() && task.executor == crate::task::TaskExecutor::Agent {
+        if let Some(workspace) = current_project_workspace(&task.workspace_id)? {
+            return Ok(workspace);
+        }
+        if Uuid::parse_str(&task.workspace_id).is_ok() {
+            return Err("Task Agent workspace no longer exists".to_string());
+        }
+    }
+    Ok(SessionWorkspace { agent_dir: task.workspace_path.clone(), project_id: None, related_workspace_paths: Vec::new() })
 }
 
 fn schedule_kind(task: &Task) -> Option<String> {
@@ -168,8 +185,26 @@ pub(crate) async fn execute_task(
     initialize_session: bool,
     session_lifecycle: Arc<SessionLifecycleGuard>,
     activation: Option<crate::task_trigger::TaskActivationPayload>,
+    activation_workspace: Option<SessionWorkspace>,
 ) -> Result<TaskExecutionOutcome, TaskExecutionFailure> {
     let started = Instant::now();
+    let workspace = match (initialize_session, activation_workspace) {
+        (true, Some(snapshot)) => snapshot,
+        (true, None) => task_execution_workspace(task, None)
+            .map_err(TaskExecutionFailure::permanent)?,
+        (false, snapshot) => {
+            let current = task_execution_workspace(task, Some(session_id.as_str()))
+                .map_err(TaskExecutionFailure::permanent)?;
+            if snapshot.as_ref().is_some_and(|checked| checked != &current) {
+                return Err(TaskExecutionFailure::permanent(
+                    "The Task Session binding changed after the Detector ran".to_string(),
+                ));
+            }
+            current
+        }
+    };
+    crate::session_metadata::validate_session_primary_directory(&workspace.agent_dir)
+        .map_err(TaskExecutionFailure::permanent)?;
 
     let is_memory_evolution = matches!(
         task.managed_kind.as_deref(),
@@ -205,7 +240,7 @@ pub(crate) async fn execute_task(
             });
         }
         crate::workspace_files::memory_rules::ensure_memory_rule_substrate_for_workspace(
-            &task.workspace_path,
+            &workspace.agent_dir,
         )
         .map_err(|error| {
             TaskExecutionFailure::permanent(format!("ensure memory rule substrate: {error}"))
@@ -228,6 +263,7 @@ pub(crate) async fn execute_task(
         prompt,
         managed_kind: task.managed_kind.clone(),
         initialize_session,
+        workspace_snapshot: initialize_session.then(|| workspace.clone()),
         session_id: Some(session_id.clone()),
         ai_can_exit: Some(
             task.end_conditions
@@ -259,7 +295,7 @@ pub(crate) async fn execute_task(
     let result = execute_cron_task(
         handle,
         &sidecar,
-        &task.workspace_path,
+        &workspace.agent_dir,
         payload,
         session_lifecycle,
     )

@@ -485,6 +485,7 @@ vi.mock('../runtimes/external-session', () => ({
 }));
 
 vi.mock('../utils/admin-config', () => ({
+  loadProjects: () => [],
   findProjectAgentByWorkspacePath: mocks.findProjectAgentByWorkspacePath,
   getAllMcpServers: mocks.getAllMcpServers,
   getEffectiveMcpServers: mocks.getEffectiveMcpServers,

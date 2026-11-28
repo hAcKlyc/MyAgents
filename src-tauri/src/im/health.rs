@@ -816,7 +816,7 @@ mod tests {
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
         router.upsert_peer_session(peer(session_key, "session-a"));
 
-        let transition = router.stage_new_session_binding(session_key);
+        let transition = router.stage_new_session_binding(session_key).unwrap();
         health
             .persist_active_sessions_snapshot(router.active_sessions(), router.peer_history())
             .await

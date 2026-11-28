@@ -6,7 +6,6 @@ import { canReuseSessionAcrossProviderExecutionBoundary, createRuntimeBackedProv
 import { isPerModelProtocolProvider, resolveModelProtocol, resolveProviderForModel } from '../../shared/provider-model-routing';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { projectProvidersForRuntime, isProviderModelCompatibleWithRuntime, resolveProviderSwitchIntegratedRuntime, platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
-import { workspacePathsEqual } from '../../shared/workspacePath';
 import { createHash } from 'node:crypto';
 import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange, reasoningEffortChoices, type ModelReasoningCapabilities } from '../../shared/reasoningEffort';
 import { getSessionEngine, queryRuntimeModels } from '../session-engine';
@@ -18,6 +17,7 @@ import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { buildSessionSnapshotPatchUpdates } from '../utils/session-snapshot-patch';
 import { broadcast } from '../sse';
 import type { SessionMetadata } from '../types/session';
+import { sessionBelongsToWorkspace } from '../utils/session-workspace-directories';
 
 export type ImModelSelection = AgentModelSelection;
 export type ImModelOption = { selection: ImModelSelection; group: string; name: string; isCurrent: boolean; requiresNewSession: boolean; capabilities?: ModelReasoningCapabilities };
@@ -32,17 +32,18 @@ export function agentContext(agentId: string) {
   const projects = loadProjects().filter(p => p.agentId === agentId);
   if (projects.length !== 1 || !projects[0].path) throw new Error('Agent workspace is unavailable or ambiguous');
   const workspacePath = projects[0].path;
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as AgentConfig | undefined;
+  const agent = findProjectAgentByWorkspacePath(workspacePath, projects[0].id) as AgentConfig | undefined;
   if (!agent || agent.id !== agentId) throw new Error('Agent is unavailable');
-  return { config, workspacePath, agent };
+  return { config, workspacePath, agent, projectId: projects[0].id };
 }
 
 /** Reads persisted authority without binding the Global Host to a Product Session.
  *  `base` lists options relative to a Team AI peer config instead of a Session. */
 export async function modelContext(agentId: string, sessionId?: string, base?: Partial<SessionMetadata>) {
-  const { config, workspacePath, agent } = agentContext(agentId);
+  const { config, workspacePath: primaryPath, agent, projectId } = agentContext(agentId);
   const metadata = sessionId ? getSessionMetadata(sessionId) : null;
-  if (sessionId && (!metadata || !workspacePathsEqual(metadata.agentDir, workspacePath))) throw new Error('Session workspace does not match Agent');
+  if (sessionId && (!metadata || !sessionBelongsToWorkspace(metadata, projectId, primaryPath))) throw new Error('Session workspace does not match Agent');
+  const workspacePath = metadata?.agentDir ?? primaryPath;
   if (metadata && !metadata.configSnapshotAt) throw new Error('Legacy Session must be frozen before model selection');
   const current = metadata ?? base ?? snapshotForImSession(agent, { managedCodexProviderReady: isManagedCodexProviderReady(config), runtimePolicy: { defaultIntegratedRuntime: config.defaultIntegratedRuntime } });
   // Effort choices and Provider compatibility depend on the endpoint of this Session or peer config.
@@ -79,7 +80,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
       }
     }
   }
-  return { config, workspacePath, agent, metadata, current, options, currentEnv };
+  return { config, workspacePath, primaryPath, projectId, agent, metadata, current, options, currentEnv };
 }
 
 /** Observe desired execution fields, excluding transcript/activity and credentials. */
@@ -131,7 +132,7 @@ export function birthForSelection(context: Awaited<ReturnType<typeof modelContex
   const birth = snapshotForImSession(targetAgent, { runtimeOverride: targetRuntime,
     runtimeSourceOverride: selection.kind === 'product-provider' && selection.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID ? 'managed-provider' : undefined,
     managedCodexProviderReady: isManagedCodexProviderReady(context.config) });
-  return { agentDir: context.workspacePath, runtime: birth.runtime, runtimeSource: birth.runtimeSource, seedMaxPermission: true, providerExecutionIdentity: birth.providerExecutionIdentity, providerId: birth.providerId, model: birth.model, reasoningEffort: birth.reasoningEffort, mcpEnabledServers: birth.mcpEnabledServers, enabledPluginIds: birth.enabledPluginIds, enabledOfficialToolIds: birth.enabledOfficialToolIds, origin: { kind: 'agent-channel', surface: 'channel_message' } };
+  return { agentDir: context.primaryPath, projectId: context.projectId, runtime: birth.runtime, runtimeSource: birth.runtimeSource, seedMaxPermission: true, providerExecutionIdentity: birth.providerExecutionIdentity, providerId: birth.providerId, model: birth.model, reasoningEffort: birth.reasoningEffort, mcpEnabledServers: birth.mcpEnabledServers, enabledPluginIds: birth.enabledPluginIds, enabledOfficialToolIds: birth.enabledOfficialToolIds, origin: { kind: 'agent-channel', surface: 'channel_message' } };
 }
 
 export async function handleImModelRoute(path: string, request: Request): Promise<Response | null> {

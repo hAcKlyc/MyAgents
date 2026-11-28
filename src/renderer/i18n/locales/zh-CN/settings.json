@@ -985,6 +985,17 @@
       "basicInfo": "基础信息",
       "name": "名称",
       "workspace": "工作区",
+      "directories": {
+        "primary": "主目录",
+        "add": "添加目录",
+        "expand": "展示更多（{{count}}）",
+        "collapse": "收起",
+        "promote": "设置为主目录",
+        "remove": "删除",
+        "actions": "{{path}} 的更多操作",
+        "saved": "工作区目录已更新，对新会话生效。",
+        "primaryConflict": "该目录已是另一个 Agent 的主目录。"
+      },
       "runtime": "运行环境",
       "networkProxy": "网络代理",
       "model": "模型",

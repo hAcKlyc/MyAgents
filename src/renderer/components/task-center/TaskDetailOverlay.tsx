@@ -129,11 +129,9 @@ export function TaskDetailOverlay({
   const toast = useToast();
   const { config, projects } = useConfig();
   const workspace = useMemo(
-    () =>
-      projects.find((x) =>
-        workspacePathsEqual(x.path, task.workspacePath),
-      ) ?? null,
-    [projects, task.workspacePath],
+    () => projects.find(project => project.id === task.workspaceId)
+      ?? projects.find(project => workspacePathsEqual(project.path, task.workspacePath)) ?? null,
+    [projects, task.workspaceId, task.workspacePath],
   );
   const agentId = workspace?.agentId ?? null;
   const agentLabel = useMemo(() => {

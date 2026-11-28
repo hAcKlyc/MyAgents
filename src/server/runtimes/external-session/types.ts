@@ -182,6 +182,7 @@ export interface ExternalQueuedConfigOperation {
 export type ExternalTurnOperation = ExternalQueuedMessageOperation | ExternalQueuedConfigOperation;
 
 export interface PendingExternalSessionBirth {
+  workspaceSnapshot?: import('../../utils/session-workspace-directories').SessionWorkspaceSnapshot;
   sessionId: string;
   workspacePath: string;
   scenario: InteractionScenario;
