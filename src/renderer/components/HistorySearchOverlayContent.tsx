@@ -292,22 +292,24 @@ export default memo(function HistorySearchOverlayContent({
         setSearchQuery('');
     }, []);
 
-    const projectsByWorkspace = useMemo(() => {
+    const { projectsById, projectsByWorkspace } = useMemo(() => {
+        const byId = new Map<string, Project>();
         const byWorkspace = new Map<string, Project>();
         for (const project of projects) {
+            if (!byId.has(project.id)) byId.set(project.id, project);
             byWorkspace.set(normalizeWorkspacePathIdentity(project.path), project);
         }
-        return byWorkspace;
+        return { projectsById: byId, projectsByWorkspace: byWorkspace };
     }, [projects]);
 
     const getProjectForSession = useCallback(
         (session: SessionMetadata): Project | undefined => {
-            if (session.origin?.kind === 'registered-agent') return undefined;
+            if (session.origin?.kind === 'registered-agent' || session.projectId === null) return undefined;
             return session.projectId === undefined
                 ? projectsByWorkspace.get(normalizeWorkspacePathIdentity(session.agentDir))
-                : projects.find(project => project.id === session.projectId);
+                : projectsById.get(session.projectId);
         },
-        [projects, projectsByWorkspace],
+        [projectsById, projectsByWorkspace],
     );
 
     const userTagSummaries = useMemo(
@@ -364,25 +366,17 @@ export default memo(function HistorySearchOverlayContent({
         })),
     ], [workspaceOptions, t]);
 
-    // Filter sessions
-    const filteredSessions = useMemo(() => {
-        return sessions.filter(session => {
-            if (browseFilter === 'favorite' && !session.favorite) return false;
-            if (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag)) return false;
-
-            // Workspace filter
-            if (workspaceFilter !== 'all') {
-                const proj = getProjectForSession(session);
-                if (!proj || getFolderName(proj.path) !== workspaceFilter) return false;
-            }
-
-            return true;
-        });
+    const browseRows = useMemo(() => {
+        const rows: Array<{ session: SessionMetadata; project?: Project }> = [];
+        for (const session of sessions) {
+            if (browseFilter === 'favorite' && !session.favorite) continue;
+            if (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag)) continue;
+            const project = getProjectForSession(session);
+            if (workspaceFilter !== 'all' && (!project || getFolderName(project.path) !== workspaceFilter)) continue;
+            rows.push({ session, project });
+        }
+        return rows;
     }, [sessions, browseFilter, selectedUserTag, workspaceFilter, getProjectForSession]);
-
-    const browseRows = useMemo(() => filteredSessions.map(session => ({
-        session, project: getProjectForSession(session),
-    })), [filteredSessions, getProjectForSession]);
 
     // Paste-to-jump (Issue #260): if the query is a pasted session id (bare or
     // the `SessionID: <uuid>` copy-button format), resolve it directly against

@@ -1,4 +1,3 @@
-import type { QueueStatusItem } from '../../session-engine/types';
 import { desktopContextOf } from '../../../shared/agentMentions';
 import { stripLeadingSystemReminder } from "../../../shared/systemReminder";
 import type { ImagePayload } from '../types';
@@ -6,7 +5,7 @@ import type { ExternalRuntimeConfigPatch, ExternalRuntimeConfigSnapshot } from '
 import { canDrainExternalQueue, shouldQueueExternalSend } from '../external-queue-policy';
 import { mergeRuntimeConfigPatches } from '../../session-core/runtime-config-policy';
 import type { ChatQueueResponseMode } from '../../../shared/config-types';
-import type { TurnOwner } from '../../session-core/turn-queue';
+import type { QueueStatusItem, TurnOwner } from '../../session-core/turn-queue';
 import type { SessionMessage } from '../../types/session';
 import type {
   ExternalConfigSource,

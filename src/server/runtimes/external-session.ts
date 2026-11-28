@@ -22,7 +22,7 @@ import {
   type AsyncQuestionSet,
   type AsyncQuestionReply,
 } from '../../shared/asyncUserQuestions';
-import type { QueueStatusItem } from '../session-engine/types';
+import type { QueueStatusItem } from '../session-core/turn-queue';
 import { getExternalPendingMessageOperations } from './external-session/operation-queue';
 // External Runtime Session Handler (v0.1.59)
 //

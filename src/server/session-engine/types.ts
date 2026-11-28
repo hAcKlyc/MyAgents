@@ -30,6 +30,7 @@ import type {
   DispatchGuard,
   DesktopDeliveryMode,
   QueueCancelResult,
+  QueueStatusItem,
   TurnIdentity,
   ManualTurnContract,
   TurnOwner,
@@ -233,19 +234,6 @@ export type ScheduledTurnPreparationResult = {
   error?: string;
   code?: 'session_bind_failed' | 'configuration_failed' | 'scenario_failed';
   status?: number;
-};
-
-export type QueueStatusItem = {
-  id: string;
-  messagePreview: string;
-  clientRequestId?: string;
-  isInFlight?: boolean;
-  deliveryMode?: DesktopDeliveryMode;
-  asyncQuestionReply?: AsyncQuestionReply;
-  agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
-  primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
-  canCancel?: boolean;
-  canForceExecute?: boolean;
 };
 
 export type SessionEngineRuntimeIdentity = {

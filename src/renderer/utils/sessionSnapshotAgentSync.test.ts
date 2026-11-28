@@ -33,6 +33,7 @@ describe('buildAgentPatchFromSessionSnapshot', () => {
         source: 'managed-provider',
         model: 'gpt-5.5-codex',
         envPolicy: { proxy: 'terminal' },
+        permissionMode: 'full-auto',
         reasoningEffort: 'high',
       },
       mcpEnabledServers: ['filesystem'],

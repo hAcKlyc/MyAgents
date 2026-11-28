@@ -2,6 +2,8 @@ import {
   normalizeChatQueueResponseMode,
   type ChatQueueResponseMode,
 } from '../../shared/config-types';
+import type { AgentMentionSnapshot, DesktopPrimaryContext } from '../../shared/agentMentions';
+import type { AsyncQuestionReply } from '../../shared/asyncUserQuestions';
 
 export type QueueAdmissionAction =
   | 'direct'
@@ -14,6 +16,19 @@ export type RealtimeHandoff = 'sdk-inflight' | 'local-queue';
 export type QueueLocation = 'message' | 'pending-mid-turn' | 'turn-boundary' | 'in-flight';
 
 export type DesktopDeliveryMode = 'realtime' | 'turn';
+
+export type QueueStatusItem = {
+  id: string;
+  messagePreview: string;
+  clientRequestId?: string;
+  isInFlight?: boolean;
+  deliveryMode?: DesktopDeliveryMode;
+  asyncQuestionReply?: AsyncQuestionReply;
+  agentMentions?: AgentMentionSnapshot[];
+  primaryContext?: DesktopPrimaryContext;
+  canCancel?: boolean;
+  canForceExecute?: boolean;
+};
 
 export type QueueCancelResult =
   | { status: 'cancelled'; cancelledText: string }
