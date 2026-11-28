@@ -1,3 +1,4 @@
+import type { AgentRuntimePreference } from '@/../shared/integrated-runtimes/identity';
 import type { AgentConfigMutation } from '../../shared/agentConfigMutation';
 // Shared "user changed an option in the input toolbar" persistence policy.
 //
@@ -23,7 +24,7 @@ import type { AgentConfigMutation } from '../../shared/agentConfigMutation';
 //    Launcher (without).
 
 import { type PermissionMode, type Project, type McpServerDefinition } from '@/config/types';
-import { type RuntimeConfig } from '@/../shared/types/runtime';
+import { type RuntimeConfig, type RuntimeModelInfo } from '@/../shared/types/runtime';
 import { createConcreteProviderRoute, type ProviderRoute } from '@/../shared/providerRoute';
 import {
   runtimeBackedProviderPermissionMode,
@@ -88,6 +89,9 @@ export interface PersistInputOptionParams {
   /** Integrated runtimes such as DSH use the shared process adapter while
    * Product Agent/Project fields continue to own Provider/model/permission. */
   usesProductConfiguration?: boolean;
+  /** Runtime that owns an edit to native Agent defaults. */
+  runtimePreference?: AgentRuntimePreference;
+  runtimeModelCatalog?: readonly RuntimeModelInfo[];
   fields: InputOptionFields;
 
   /** Disk writers — injected so the helper has zero direct module imports
@@ -441,8 +445,11 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
   const patch: AgentConfigMutation = {};
   const { fields } = params;
   const runtimeOwnsConfiguration = params.isExternalRuntime && !params.usesProductConfiguration;
-  if (fields.runtimeBackedProviderSelection) {
-    patch.runtimeBackedProviderSelection = fields.runtimeBackedProviderSelection;
+  const managedModel = params.runtimePreference?.family === 'managed-provider'
+    ? fields.runtimeBackedProviderSelection?.model : undefined;
+  const providerSwitch = managedModel === undefined ? fields.runtimeBackedProviderSelection : undefined;
+  if (providerSwitch) {
+    patch.runtimeBackedProviderSelection = providerSwitch;
     if (fields.permissionMode !== undefined) patch.permissionMode = fields.permissionMode as PermissionMode;
     if (fields.reasoningEffort !== undefined) patch.reasoningEffort = fields.reasoningEffort;
   } else if (fields.builtinSelection !== undefined) {
@@ -455,14 +462,19 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
   if (fields.enabledOfficialToolIds !== undefined) patch.enabledOfficialToolIds = fields.enabledOfficialToolIds;
 
   const writesOrdinaryProviderDefault = fields.builtinSelection !== undefined || fields.providerId !== undefined || fields.builtinModel !== undefined;
-  if (fields.runtimeBackedProviderSelection !== undefined) {
-    // The locked config writer resolves selection and strips stale managed fields.
-  } else if (runtimeOwnsConfiguration && !writesOrdinaryProviderDefault) {
+  if (providerSwitch) {
+    // A confirmed provider change can establish a different Agent Runtime.
+  } else if (managedModel !== undefined || (runtimeOwnsConfiguration && !writesOrdinaryProviderDefault)) {
     const next: Partial<RuntimeConfig> = {};
     if (fields.permissionMode !== undefined) next.permissionMode = fields.permissionMode;
-    if (fields.runtimeModel !== undefined) next.model = fields.runtimeModel ?? undefined;
-    if (fields.reasoningEffort !== undefined) next.reasoningEffort = fields.reasoningEffort;
-    if (Object.keys(next).length > 0) patch.runtimeConfigPatch = next;
+    if (managedModel !== undefined || fields.runtimeModel !== undefined) next.model = managedModel ?? fields.runtimeModel ?? undefined;
+    // Model changes derive Agent effort from the locked Agent, independently
+    // of the effort calculated for a live Session.
+    if (fields.reasoningEffort !== undefined && !params.runtimeModelCatalog) next.reasoningEffort = fields.reasoningEffort;
+    if (params.runtimePreference && Object.keys(next).length > 0) {
+      patch.runtimeConfigPatch = { preference: params.runtimePreference, fields: next,
+        ...(params.runtimeModelCatalog ? { modelCatalog: params.runtimeModelCatalog } : {}) };
+    }
   } else {
     if (fields.permissionMode !== undefined) patch.permissionMode = fields.permissionMode as PermissionMode;
     if (fields.builtinSelection !== undefined) patch.model = fields.builtinSelection.model;

@@ -109,6 +109,53 @@ fn request_sidecar_generation(headers: &HeaderMap) -> Result<u64, Json<serde_jso
     })
 }
 
+#[derive(Deserialize)]
+struct RuntimeModelCatalogQuery {
+    runtime: String,
+}
+
+async fn runtime_model_catalog_target_handler(
+    headers: HeaderMap,
+    Query(query): Query<RuntimeModelCatalogQuery>,
+) -> (HeaderMap, Json<serde_json::Value>) {
+    let generation = match request_sidecar_generation(&headers) {
+        Ok(generation) => generation,
+        Err(Json(value)) => return no_store_json(value),
+    };
+    let current = get_sidecar_state()
+        .and_then(|sidecars| sidecars.lock().ok()?.global_process_binding())
+        .is_some_and(|(_, current)| generation == current);
+    if !current {
+        return no_store_json(serde_json::json!({
+            "ok": false, "error": "Global Sidecar generation changed",
+        }));
+    }
+    let binary = match query.runtime.as_str() {
+        "codex" => "codex",
+        "antigravity" => "agy",
+        _ => {
+            return no_store_json(
+                serde_json::json!({ "ok": false, "error": "Runtime does not have a system CLI catalog" }),
+            )
+        }
+    };
+    if !crate::runtime_distribution_policy::policy().allows_external(&query.runtime) {
+        return no_store_json(
+            serde_json::json!({ "ok": false, "error": "Runtime is unavailable in this distribution" }),
+        );
+    }
+    let target = tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::system_cli_catalog_target(binary)
+    })
+    .await;
+    match target {
+        Ok(Some(target)) => no_store_json(serde_json::json!({ "ok": true, "target": target })),
+        _ => no_store_json(
+            serde_json::json!({ "ok": false, "error": "System CLI installation unavailable" }),
+        ),
+    }
+}
+
 /// Start the internal management API server on a random port
 /// Returns the port number for injection into Sidecar env vars
 pub async fn start_management_api() -> Result<u16, String> {
@@ -128,6 +175,10 @@ pub async fn start_management_api() -> Result<u16, String> {
     let app = Router::new()
         .route("/api/app/config-changed", post(app_config_changed_handler))
         .route("/api/external-cli/admit", post(external_cli_admit_handler))
+        .route(
+            "/api/runtime/model-catalog-target",
+            get(runtime_model_catalog_target_handler),
+        )
         .route("/api/session/text-page", post(session_text_page_handler))
         .route(
             "/api/agent-network/discovery",

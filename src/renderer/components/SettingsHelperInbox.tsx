@@ -22,7 +22,7 @@ import { useTranslation } from 'react-i18next';
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import { useImageAttachments } from '@/hooks/useImageAttachments';
-import { HelperModelPicker, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
+import { HelperModelPicker, type HelperModelPickerProps, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
 import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
 import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import { track } from '@/analytics';
@@ -43,7 +43,7 @@ interface SettingsHelperInboxProps {
     initialProviderId?: string;
     initialModel?: string;
     /** Persist user's picker change back to the helper Agent. */
-    onModelChange?: (providerId: string, model: string) => void;
+    onModelChange?: HelperModelPickerProps['onChange'];
 }
 
 export default function SettingsHelperInbox({
@@ -313,13 +313,7 @@ export default function SettingsHelperInbox({
                             verifyStatus={providerVerifyStatus}
                             value={picked}
                             placement="top-end"
-                            onChange={(providerId, model) => {
-                                // Persist to helper agent — disk state is the
-                                // single source of truth; the useMemo above
-                                // re-derives `picked` once useConfigData
-                                // surfaces the change.
-                                onModelChange?.(providerId, model);
-                            }}
+                            onChange={onModelChange}
                         />
                         <Tip label={submitTip.label} shortcut={submitTip.shortcut} position="top" align="end">
                             <button

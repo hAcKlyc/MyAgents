@@ -3853,9 +3853,15 @@ fn detect_runtimes_blocking(
 
 /// Installation and file-backed login identity for directory caching. Never
 /// read credentials, execute the CLI, or expose an account/path in this key.
-fn cli_catalog_revision(path: &Path, auth_file: Option<&Path>) -> String {
+fn cli_catalog_revision(
+    path: &Path,
+    search_path: &std::ffi::OsStr,
+    auth_file: Option<&Path>,
+) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut fingerprint = DefaultHasher::new();
+    search_path.hash(&mut fingerprint);
+    path.hash(&mut fingerprint);
     for file in std::iter::once(path).chain(auth_file) {
         let resolved = fs::canonicalize(file).unwrap_or_else(|_| file.to_owned());
         resolved.hash(&mut fingerprint);
@@ -3871,27 +3877,56 @@ fn cli_catalog_revision(path: &Path, auth_file: Option<&Path>) -> String {
     format!("{:016x}", fingerprint.finish())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SystemCliCatalogTarget {
+    executable: String,
+    search_path: String,
+    revision: String,
+}
+
+pub(crate) fn system_cli_catalog_target(binary_name: &str) -> Option<SystemCliCatalogTarget> {
+    let cwd = std::env::current_dir().ok()?;
+    cli_catalog_target_in_path(binary_name, &crate::system_binary::augmented_path(), &cwd)
+}
+
+fn cli_catalog_target_in_path(
+    binary_name: &str,
+    search_path: &std::ffi::OsStr,
+    cwd: &Path,
+) -> Option<SystemCliCatalogTarget> {
+    // The target will run in the Sidecar's cwd. Anchor both the executable
+    // and any relative dependencies in PATH to the discovery cwd.
+    let search_path =
+        std::env::join_paths(std::env::split_paths(search_path).map(|dir| cwd.join(dir))).ok()?;
+    let executable = crate::system_binary::find_in_path(binary_name, &search_path)?;
+    let auth_file = if binary_name == "codex" {
+        std::env::var_os("CODEX_HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+            .map(|home| home.join("auth.json"))
+    } else {
+        None
+    };
+    let revision = cli_catalog_revision(&executable, &search_path, auth_file.as_deref());
+    Some(SystemCliCatalogTarget {
+        executable: executable.to_string_lossy().into_owned(),
+        search_path: search_path.to_string_lossy().into_owned(),
+        revision,
+    })
+}
+
 fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
-    match crate::system_binary::find(binary_name) {
-        Some(path) => {
-            let auth_file = if binary_name == "codex" {
-                std::env::var_os("CODEX_HOME")
-                    .filter(|home| !home.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
-                    .map(|home| home.join("auth.json"))
-            } else {
-                None
-            };
-            RuntimeDetectionResult {
-                installed: true,
-                version: None,
-                path: Some(path.to_string_lossy().to_string()),
-                revision: Some(cli_catalog_revision(&path, auth_file.as_deref())),
-                readiness: None,
-                reason: None,
-            }
-        }
+    match system_cli_catalog_target(binary_name) {
+        Some(target) => RuntimeDetectionResult {
+            installed: true,
+            version: None,
+            path: Some(target.executable),
+            revision: Some(target.revision),
+            readiness: None,
+            reason: None,
+        },
         None => RuntimeDetectionResult {
             installed: false,
             version: None,
@@ -4175,8 +4210,13 @@ mod runtime_detection_cache_tests {
         let executable = dir.path().join("codex");
         let auth = dir.path().join("auth.json");
         fs::write(&executable, "v1").unwrap();
-        let revision = || cli_catalog_revision(&executable, Some(&auth));
+        let revision =
+            || cli_catalog_revision(&executable, std::ffi::OsStr::new("/first"), Some(&auth));
         let initial = revision();
+        assert_ne!(
+            cli_catalog_revision(&executable, std::ffi::OsStr::new("/second"), Some(&auth)),
+            initial
+        );
         fs::write(&executable, "v2-updated").unwrap();
         assert_ne!(revision(), initial);
         let logged_out = revision();
@@ -4184,6 +4224,50 @@ mod runtime_detection_cache_tests {
         assert_ne!(revision(), logged_out);
         fs::remove_file(&auth).unwrap();
         assert_eq!(revision(), logged_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_catalog_recheck_projects_the_new_absolute_launch_target_and_search_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let app = tempfile::tempdir().unwrap();
+        for dir in ["first", "second"] {
+            let install = app.path().join(dir);
+            fs::create_dir(&install).unwrap();
+            let executable = install.join("agy");
+            fs::write(&executable, "#!/bin/sh").unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let find = |relative| {
+            cli_catalog_target_in_path("agy", std::ffi::OsStr::new(relative), app.path()).unwrap()
+        };
+        let first = find("first");
+        let second = find("second");
+        assert_eq!(Path::new(&second.executable), app.path().join("second/agy"));
+        assert_eq!(Path::new(&second.search_path), app.path().join("second"));
+        assert_ne!(first.revision, second.revision);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_catalog_revision_tracks_the_selected_alias_with_stable_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let app = tempfile::tempdir().unwrap();
+        let executable = app.path().join("wrapper");
+        fs::write(&executable, "#!/bin/sh").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        for alias in ["local", "fallback"] {
+            let install = app.path().join(alias);
+            fs::create_dir(&install).unwrap();
+            symlink(&executable, install.join("agy")).unwrap();
+        }
+        let path = std::ffi::OsStr::new("local:fallback");
+        let first = cli_catalog_target_in_path("agy", path, app.path()).unwrap();
+        fs::remove_file(app.path().join("local/agy")).unwrap();
+        let next = cli_catalog_target_in_path("agy", path, app.path()).unwrap();
+        assert_eq!(first.search_path, next.search_path);
+        assert_ne!(first.executable, next.executable);
+        assert_ne!(first.revision, next.revision);
     }
 
     #[test]

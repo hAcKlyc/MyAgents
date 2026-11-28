@@ -160,7 +160,7 @@ describe('Workspace basics menus', () => {
     expect(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: true })).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Other Codex' }));
     await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(managedAgent.id, {
-      runtimeConfigPatch: { model: 'codex-other', reasoningEffort: 'high' },
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { model: 'codex-other' }, modelCatalog: mocks.managedCodexRuntimeModels },
     }));
     rerender(<WorkspaceBasicsSection project={project} agent={{
       ...managedAgent, runtimeConfig: { ...managedAgent.runtimeConfig, model: 'codex-other' },
@@ -168,7 +168,7 @@ describe('Workspace basics menus', () => {
     await user.click(screen.getByRole('button', { name: 'Other Codex' }));
     await user.click(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: false }));
     await waitFor(() => expect(mocks.patchAgent).toHaveBeenLastCalledWith(managedAgent.id, {
-      runtimeConfigPatch: { model: undefined, reasoningEffort: 'high' },
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { model: undefined }, modelCatalog: mocks.managedCodexRuntimeModels },
     }));
   });
 
@@ -219,7 +219,7 @@ describe('Workspace basics menus', () => {
     expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /^帮我批准/ }));
     await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(codexAgent.id, {
-      runtimeConfigPatch: { permissionMode: 'full-auto' },
+      runtimeConfigPatch: { preference: codexAgent.runtimePreference, fields: { permissionMode: 'full-auto' } },
     }));
   });
 

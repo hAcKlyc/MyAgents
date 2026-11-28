@@ -1,9 +1,10 @@
+import { agentRuntimePreferenceForRuntime } from '@/../shared/integrated-runtimes/identity';
 import { useCallback } from 'react';
 import { useConfigData } from '@/config/useConfigData';
 import { useConfigActions } from '@/config/useConfigActions';
 import { patchAgentConfig } from '@/config/services/agentConfigService';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
-import { resolveAgentRuntimeSelection } from '@/../shared/types/runtime';
+import { resolveAgentRuntimeSelection, type RuntimeModelInfo } from '@/../shared/types/runtime';
 import { agentUsesManagedCodexProvider, managedCodexAgentModel } from '@/../shared/providerExecution';
 import { runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import type { AgentConfigMutation } from '@/../shared/agentConfigMutation';
@@ -32,8 +33,11 @@ export function useHelperAgentModelDefaults() {
     },
     initialProviderId: product ? agent?.providerId : undefined,
     initialModel: product ? agent?.model : managed && agent ? managedCodexAgentModel(agent) : agent?.runtimeConfig?.model,
-    onModelChange: (providerId: string, model: string) => {
-      void save(product ? { providerId, model } : { runtimeConfigPatch: { model: model || undefined } }).catch(console.error);
+    onModelChange: (providerId: string, model: string, modelCatalog?: readonly RuntimeModelInfo[]) => {
+      void save(product ? { providerId, model } : { runtimeConfigPatch: {
+        preference: agentRuntimePreferenceForRuntime(runtime, managed ? 'managed-provider' : undefined),
+        fields: { model: model || undefined }, modelCatalog,
+      } }).catch(console.error);
     },
   };
 }

@@ -11,7 +11,7 @@ import type { AssistantEntry } from '@/analytics';
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
-import { HelperModelPicker, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
+import { HelperModelPicker, type HelperModelPickerProps, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
 import { useImageAttachments } from '@/hooks/useImageAttachments';
 import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import { useChatComposerKeydown } from '@/hooks/useChatComposerKeydown';
@@ -29,7 +29,7 @@ interface BugReportOverlayProps {
     initialProviderId?: string;
     initialModel?: string;
     /** Called when user picks a model so caller can persist to helper Agent. */
-    onModelChange?: (providerId: string, model: string) => void;
+    onModelChange?: HelperModelPickerProps['onChange'];
     /** Fine-grained helper launch location for session_new analytics. */
     assistantEntry?: AssistantEntry;
 }
@@ -208,9 +208,7 @@ export default function BugReportOverlay({
                                     apiKeys={apiKeys}
                                     verifyStatus={providerVerifyStatus}
                                     value={picked}
-                                    onChange={(providerId, model) => {
-                                        onModelChange?.(providerId, model);
-                                    }}
+                                    onChange={onModelChange}
                                     onNavigateToProviders={onNavigateToProviders}
                                     onOpenChange={(open) => { menuOpenRef.current = open; }}
                                     triggerClassName="flex items-center gap-1 rounded-lg px-2 py-1 text-sm text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"

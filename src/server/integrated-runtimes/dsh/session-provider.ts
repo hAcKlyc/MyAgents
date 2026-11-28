@@ -43,9 +43,9 @@ export function resolveDshSessionProvider(
 }
 
 /** Return only errors the scheduler can prove permanent before starting DSH. */
-export function getDshTaskConfigurationError(options: DshSessionRoute, config: AdminAppConfig, model?: string): string | undefined {
+export function getDshTaskConfigurationError(options: DshSessionRoute, config: AdminAppConfig): string | undefined {
   try {
-    const { provider, constraint } = resolveDshSessionProvider(options, config, model);
+    const { provider, constraint } = resolveDshSessionProvider(options, config);
     if (constraint.credentialKind === 'host-managed-oauth') {
       // Rust removes verification on logout or quarantine. A network or rate-limit
       // outcome preserves the grant and can succeed on the next dispatch.

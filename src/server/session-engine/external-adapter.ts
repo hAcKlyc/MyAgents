@@ -652,7 +652,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
       const config = loadAdminConfig();
       const managedCodexReady = isManagedCodexProviderReady(config);
       const agent = findProjectAgentByWorkspacePath(request.workspacePath) as AgentConfig | undefined;
-      let runtimeConfig = operation.runtimeConfig;
+      let runtimeConfig = operation.runtimeConfig && { ...operation.runtimeConfig };
       if (metadata) {
         const resolved = resolveSessionConfig(metadata, agent, undefined, 'owned', {
           managedCodexProviderReady: managedCodexReady,
@@ -670,7 +670,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
       }
       if (runtime === 'dsh') {
         const { getDshTaskConfigurationError } = await import('../integrated-runtimes/dsh/session-provider');
-        const error = getDshTaskConfigurationError(request, config, runtimeConfig?.model);
+        // DSH starts from the owned Provider route on every turn, including birth.
+        if (runtimeConfig) delete runtimeConfig.model;
+        const error = getDshTaskConfigurationError(request, config);
         if (error) return { success: false, code: 'configuration_failed', status: 400, error };
       }
       if (runtimeConfigSource(runtimeConfig) === 'managed-provider' && !managedCodexReady) {

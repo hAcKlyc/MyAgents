@@ -100,12 +100,11 @@ afterAll(() => {
 });
 
 describe("Agent Runtime preference migration", () => {
-  it("migrates Agent and Channel intent without activating dormant Provider fields", async () => {
+  it("migrates Agent settings while keeping dormant Channel fields intact", async () => {
+    const original = JSON.parse(readFileSync(configPath, "utf8"));
     expect(await migration.migrateAgentRuntimePreferences()).toEqual({
       migratedAgents: 1,
-      migratedChannels: 1,
       incompatibleAgentIds: ["invalid-agent"],
-      incompatibleChannelIds: ["agent/invalid"],
     });
     const config = JSON.parse(readFileSync(configPath, "utf8")) as {
       agentRuntimePreferenceSchemaVersion: number;
@@ -121,39 +120,13 @@ describe("Agent Runtime preference migration", () => {
       runtime: "codex",
       runtimePreference: { family: "managed-provider", id: "managed-codex" },
     });
-    const channels = config.agents[0].channels as Array<Record<string, unknown>>;
-    expect(config.agents[1]).toEqual({id: "system", runtime: "codex", channels: [{ id: "inherited", overrides: { providerId: "codex-sub" } }] });
-    expect(channels[0]).toEqual({
-      id: "external", type: "feishu", enabled: true,
-      overrides: {
-        runtime: "claude-code",
-        runtimeConfig: { source: "managed-provider" },
-      },
-    });
-    expect(channels[1]).toMatchObject({
-      id: "managed",
-      overrides: {
-        runtime: "codex",
-        runtimePreference: {
-          family: "managed-provider",
-          id: "managed-codex",
-        },
-      },
-    });
-    expect(channels[2]).toMatchObject({
-      id: "invalid",
-      overrides: {
-        runtimePreference: { family: "integrated", id: "pi" },
-      },
-    });
+    expect(config.agents.map(agent => agent.channels)).toEqual(original.agents.map((agent: Record<string, unknown>) => agent.channels));
 
     const configTime = statSync(configPath).mtimeMs;
     const projectTime = statSync(join(testHome, ".myagents", "projects.json")).mtimeMs;
     expect(await migration.migrateAgentRuntimePreferences()).toEqual({
       migratedAgents: 0,
-      migratedChannels: 0,
       incompatibleAgentIds: [],
-      incompatibleChannelIds: [],
     });
     expect(statSync(configPath).mtimeMs).toBe(configTime);
     expect(statSync(join(testHome, ".myagents", "projects.json")).mtimeMs).toBe(projectTime);

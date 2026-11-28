@@ -1,20 +1,17 @@
 use super::*;
+use crate::main_renderer::MainRendererState;
 use crate::sse_proxy::SseProxyState;
 
 #[tauri::command]
-pub fn cmd_publish_tab_focus(
-    state: tauri::State<'_, ManagedSidecarManager>,
+pub async fn cmd_publish_tab_focus(
+    renderer: tauri::State<'_, MainRendererState>,
+    renderer_id: String,
     tab_id: String,
     focus_revision: u64,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|error| error.to_string())?;
-    if manager
-        .foreground_tab
-        .as_ref()
-        .is_none_or(|(_, revision)| focus_revision > *revision)
-    {
-        manager.foreground_tab = Some((tab_id, focus_revision));
-    }
+    renderer
+        .publish_tab_focus(&renderer_id, tab_id, focus_revision)
+        .await;
     Ok(())
 }
 
@@ -42,16 +39,11 @@ struct ParkTarget<'a> {
     session_id: &'a str,
     tab_id: &'a str,
     generation: u64,
-    focus_revision: u64,
 }
 
 impl ParkTarget<'_> {
     fn matches(&self, manager: &SidecarManager) -> bool {
-        manager
-            .foreground_tab
-            .as_ref()
-            .is_some_and(|(tab, revision)| tab != self.tab_id && *revision == self.focus_revision)
-            && manager.current_generation(self.session_id) == self.generation
+        manager.current_generation(self.session_id) == self.generation
             && !manager.recovering_sidecars.contains_key(self.session_id)
             && manager
                 .sidecars
@@ -65,12 +57,15 @@ impl ParkTarget<'_> {
                 })
     }
 
-    fn begin(&self, manager: &SidecarManager) -> Option<u16> {
+    fn begin(&self, manager: &SidecarManager) -> Option<(u16, DispatchLease)> {
         if !self.matches(manager) {
             return None;
         }
         let sidecar = manager.sidecars.get(self.session_id)?;
-        sidecar.dispatch_gate.try_park().then_some(sidecar.port)
+        Some((
+            sidecar.port,
+            DispatchGate::try_park(&sidecar.dispatch_gate)?,
+        ))
     }
 
     fn cancel(&self, manager: &SidecarManager) {
@@ -89,14 +84,20 @@ impl ParkTarget<'_> {
                 .is_some_and(|sidecar| !sidecar.is_dead() && sidecar.dispatch_gate.is_parking())
     }
 
-    fn take_retired(&self, manager: &mut SidecarManager) -> Option<SessionSidecar> {
-        if manager.generation_for(self.session_id) != Some(self.generation)
-            || !manager
-                .sidecars
-                .get(self.session_id)?
-                .dispatch_gate
-                .is_parking()
-        {
+    fn settle(
+        &self,
+        manager: &mut SidecarManager,
+        authorized: bool,
+        cancel_confirmed: bool,
+    ) -> Option<SessionSidecar> {
+        if !authorized || cancel_confirmed {
+            self.cancel(manager);
+            return None;
+        }
+        // Last-owner release may have closed the gate permanently since Rust
+        // authorized retirement. The park's dispatch lease still pins that
+        // exact writer so this lifecycle can confirm its tree has exited.
+        if manager.generation_for(self.session_id) != Some(self.generation) {
             return None;
         }
         // The Tab still represents the durable Session. Retire the entry with
@@ -112,6 +113,8 @@ impl ParkTarget<'_> {
 pub async fn cmd_hibernate_tab_sidecar(
     state: tauri::State<'_, ManagedSidecarManager>,
     sse: tauri::State<'_, Arc<SseProxyState>>,
+    renderer: tauri::State<'_, MainRendererState>,
+    renderer_id: String,
     session_id: String,
     tab_id: String,
     expected_generation: u64,
@@ -123,7 +126,7 @@ pub async fn cmd_hibernate_tab_sidecar(
         return Ok(ParkOutcome::Declined);
     }
     let manager = state.inner();
-    let Some(_lifecycle) =
+    let Some(lifecycle) =
         super::session_lifecycle::try_acquire_session_lifecycle(&[&session_id]).await
     else {
         return Ok(ParkOutcome::Declined);
@@ -132,13 +135,16 @@ pub async fn cmd_hibernate_tab_sidecar(
         session_id: &session_id,
         tab_id: &tab_id,
         generation: expected_generation,
-        focus_revision,
     };
-    let port = {
-        let state = manager.lock().map_err(|error| error.to_string())?;
-        target.begin(&state)
-    };
-    let Some(port) = port else {
+    let reserved = renderer
+        .with_background_tab(&renderer_id, &tab_id, focus_revision, || {
+            let state = manager.lock().map_err(|error| error.to_string())?;
+            Ok::<_, String>(target.begin(&state))
+        })
+        .await
+        .transpose()?
+        .flatten();
+    let Some((port, lease)) = reserved else {
         return Ok(ParkOutcome::Declined);
     };
     let subscription = sse.tab_subscription(&tab_id).await;
@@ -172,17 +178,21 @@ pub async fn cmd_hibernate_tab_sidecar(
     };
     // This is the foreground/park arbitration point. The keyed lifecycle and
     // closed dispatch gate keep this precise generation fenced after the decision.
-    let authorized = {
-        let mut state = manager.lock().map_err(|error| error.to_string())?;
-        reservation.is_some_and(|reservation| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            reservation.reservation_id == reservation_id
-                && u128::from(reservation.expires_at) > now.as_millis() + 4_000
-                && target.authorize_retirement(&mut state)
+    let authorized = renderer
+        .with_background_tab(&renderer_id, &tab_id, focus_revision, || {
+            let mut state = manager.lock().map_err(|error| error.to_string())?;
+            Ok::<_, String>(reservation.is_some_and(|reservation| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                reservation.reservation_id == reservation_id
+                    && u128::from(reservation.expires_at) > now.as_millis() + 4_000
+                    && target.authorize_retirement(&mut state)
+            }))
         })
-    };
+        .await
+        .transpose()?
+        .unwrap_or(false);
     // The system may suspend between the Rust decision and Node receiving this
     // message. Only Node can confirm its reservation still controlled admission.
     // Allow room for DSH shutdown and the adapter's bounded stop escalation.
@@ -192,28 +202,32 @@ pub async fn cmd_hibernate_tab_sidecar(
             .send()
             .await
             .is_ok_and(|response| response.status().is_success());
+    let reusable = !confirmed
+        && request("cancel")
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT);
     let retired = {
         let mut state = manager.lock().map_err(|error| error.to_string())?;
-        confirmed.then(|| target.take_retired(&mut state)).flatten()
+        let retired = target.settle(&mut state, authorized, reusable);
+        drop(lease);
+        retired
     };
     let Some(mut retired) = retired else {
-        let _ = request("cancel").send().await;
-        let state = manager.lock().map_err(|error| error.to_string())?;
-        target.cancel(&state);
         return Ok(rejected);
     };
-    if let Some(subscription) = subscription {
-        sse.stop_parked_tab(&tab_id, subscription).await;
-    }
     let manager = manager.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _lifecycle = lifecycle;
         super::session_lifecycle::retire_session_browser(&manager, &session_id);
-        // Keep the keyed lifecycle until the precise contained tree can no longer execute.
         retired.process.kill_and_wait()
     })
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
+    if let Some(subscription) = subscription {
+        sse.stop_parked_tab(&tab_id, subscription).await;
+    }
     Ok(ParkOutcome::Parked)
 }
 
@@ -223,7 +237,6 @@ mod tests {
 
     fn fixture() -> (SidecarManager, ParkTarget<'static>) {
         let mut manager = SidecarManager::new();
-        manager.foreground_tab = Some(("foreground".to_string(), 2));
         manager.insert_test_ready_frontend_sidecar(
             "session",
             32001,
@@ -233,13 +246,12 @@ mod tests {
             session_id: "session",
             tab_id: "tab",
             generation: manager.current_generation("session"),
-            focus_revision: 2,
         };
         (manager, target)
     }
 
     #[tokio::test]
-    async fn hibernate_refuses_admitted_requests_other_owners_and_stale_focus() {
+    async fn hibernate_refuses_admitted_requests_and_other_owners() {
         let (mut manager, target) = fixture();
         let gate = manager.sidecars["session"].dispatch_gate.clone();
         let request = DispatchGate::try_acquire(&gate).unwrap();
@@ -259,8 +271,7 @@ mod tests {
             .remove_owner(&task);
         assert!(target.begin(&manager).is_some());
         assert!(DispatchGate::try_acquire(&gate).is_none());
-        manager.foreground_tab = Some(("tab".into(), 3));
-        assert!(!target.authorize_retirement(&mut manager));
+        assert!(target.authorize_retirement(&mut manager));
         target.cancel(&manager);
         assert!(DispatchGate::try_acquire(&gate).is_some());
     }
@@ -272,9 +283,7 @@ mod tests {
         let mut terminal = manager.terminal_events.subscribe();
         assert!(target.begin(&manager).is_some());
         assert!(target.authorize_retirement(&mut manager));
-        // A focus after arbitration waits for this retirement before waking.
-        manager.foreground_tab = Some(("tab".into(), 3));
-        let retired = target.take_retired(&mut manager).unwrap();
+        let retired = target.settle(&mut manager, true, false).unwrap();
         assert_eq!(
             stop.try_recv().unwrap(),
             ("session".to_string(), target.generation)
@@ -290,6 +299,38 @@ mod tests {
         target.cancel(&manager);
         assert!(manager.sidecars["session"].is_reusable());
         drop(retired);
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_retirement_reuses_only_after_confirmed_cancel() {
+        let (mut manager, target) = fixture();
+        let (_, lease) = target.begin(&manager).unwrap();
+        assert!(target.authorize_retirement(&mut manager));
+        assert!(target.settle(&mut manager, true, true).is_none());
+        drop(lease);
+        assert!(manager.sidecars["session"].is_reusable());
+
+        let (_, lease) = target.begin(&manager).unwrap();
+        assert!(target.authorize_retirement(&mut manager));
+        let retired = target.settle(&mut manager, true, false).unwrap();
+        drop(lease);
+        assert_eq!(manager.current_generation("session"), 0);
+        drop(retired);
+    }
+
+    #[tokio::test]
+    async fn owner_release_waits_for_the_exact_park_dispatch() {
+        let (mut manager, target) = fixture();
+        let (_, lease) = target.begin(&manager).unwrap();
+        let owner = SidecarOwner::Tab("tab".into());
+        let release = manager.remove_session_owner("session", &owner);
+        assert!(release.stopped);
+        let mut retired = target.settle(&mut manager, true, false).unwrap();
+        let drain = release.drain.unwrap();
+        drop(lease);
+        retired.process.kill_and_wait().unwrap();
+        drain.wait();
+        assert!(manager.finish_unowned_session_retirement(&drain).is_empty());
     }
 
     #[tokio::test]

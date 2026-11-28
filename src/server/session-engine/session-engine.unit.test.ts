@@ -2315,6 +2315,31 @@ describe('session-engine selector and adapters', () => {
     }
   });
 
+  it('uses the frozen DSH route on first and subsequent Task turns despite a native model field', async () => {
+    mocks.state.useExternal = true;
+    mocks.getActiveRuntimeType.mockReturnValue('dsh');
+    mocks.getActiveRuntimeSource.mockReturnValue('integrated');
+    mocks.state.sessionMetadata.set('external-session', {
+      ...mocks.state.sessionMetadata.get('external-session'),
+      runtime: 'dsh', configSnapshotAt: '2026-11-01T00:00:00.000Z', model: 'deepseek-flash',
+      providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' },
+    });
+    for (const initializeSession of [true, false]) {
+      mocks.findEffectiveProvider.mockReturnValueOnce({
+        id: 'deepseek', type: 'api', apiProtocol: 'anthropic', models: [{ model: 'deepseek-flash' }],
+      });
+      const result = await getSessionEngine().prepareScheduledTurn({
+        sessionId: 'external-session', workspacePath: '/workspace',
+        scenario: { type: 'cron', taskId: 't', intervalMinutes: 15, aiCanExit: false },
+        operation: { kind: 'task', initializeSession, runtimeConfig: { model: 'deepseek-pro' },
+          beforeDispatch: async () => ({ accepted: true }) },
+      });
+      expect(result).toMatchObject({ success: true, runtimeConfig: { source: 'integrated' } });
+      expect(result).not.toHaveProperty('runtimeConfig.model');
+      expect(mocks.resolveProviderEnv).toHaveBeenLastCalledWith('deepseek', expect.anything(), 'deepseek-flash');
+    }
+  });
+
   it('binds and prepares an external Task with runtime-native config', async () => {
     mocks.state.useExternal = true;
     mocks.isExternalSessionStateRestoredFor.mockReturnValue(false);

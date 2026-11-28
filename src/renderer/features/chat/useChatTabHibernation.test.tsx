@@ -22,7 +22,7 @@ function setup(initial: ChatTab[]) {
   const setParking = vi.fn((target: ChatTab, parking?: ChatTab['parking']) => {
     tabs = tabs.map(t => t.id === target.id && t.sessionId === target.sessionId ? { ...t, parking } : t);
   });
-  const inputs = { getTabs, setParking, focusRevision, ensure, transitioning: () => false };
+  const inputs = { getTabs, setParking, rendererId: 'test-renderer', focusRevision, ensure, transitioning: () => false };
   const hook = renderHook(({ activeId }) => useChatTabHibernation({ ...inputs, tabs, activeId }),
     { initialProps: { activeId: 'active' } });
   const render = (activeId: string, nextTabs = tabs) => { tabs = nextTabs; hook.rerender({ activeId }); };
@@ -43,7 +43,7 @@ it('parks one published idle background tab per tick, after a continuous hour', 
   expect(mocks.invoke).not.toHaveBeenCalled();
   await advance(TICK);
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('cmd_hibernate_tab_sidecar', {
-    sessionId: 'session-a', tabId: 'a', expectedGeneration: 9, focusRevision: 23,
+    rendererId: 'test-renderer', sessionId: 'session-a', tabId: 'a', expectedGeneration: 9, focusRevision: 23,
   });
   await advance(TICK);
   expect(mocks.invoke.mock.calls[1][1].tabId).toBe('b');

@@ -69,14 +69,17 @@ impl DispatchGate {
 
     /// Unlike a permanent close, a park attempt may relinquish its fence. A
     /// concurrent permanent close supersedes it and can never be reopened.
-    pub(super) fn try_park(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+    pub(super) fn try_park(gate: &Arc<Self>) -> Option<DispatchLease> {
+        let mut state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
         if !state.accepting || state.in_flight != 0 {
-            return false;
+            return None;
         }
         state.accepting = false;
         state.parking = true;
-        true
+        // Keep last-owner teardown from detaching this generation while the
+        // two admission gates are being settled.
+        state.in_flight = 1;
+        Some(DispatchLease { gate: gate.clone() })
     }
 
     pub(super) fn is_parking(&self) -> bool {

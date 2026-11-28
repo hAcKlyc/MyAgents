@@ -442,6 +442,20 @@ it("gives native model discovery 30 seconds", async () => {
   expect(timeout).toHaveBeenCalledWith(30_000);
 });
 
+it("spawns the catalog target with its matching PATH without changing the Sidecar environment", async () => {
+  const executable = join(tmpdir(), "fresh-cli", "agy");
+  const searchPath = join(tmpdir(), "fresh-cli");
+  const originalPath = process.env.PATH;
+  const spawn = vi.spyOn(subprocess, "spawn").mockImplementation((_argv, options) =>
+    originalSpawn([process.execPath, "-e", "console.log('fresh\\tFresh')"], options));
+  const models = await runtime.queryModels({ catalogTarget: { executable, searchPath, revision: "fresh" } });
+  expect(models).toEqual([{ value: "fresh", displayName: "Fresh" }]);
+  expect(spawn).toHaveBeenCalledWith([executable, "models"], expect.objectContaining({
+    env: expect.objectContaining({ [process.platform === "win32" ? "Path" : "PATH"]: searchPath }),
+  }));
+  expect(process.env.PATH).toBe(originalPath);
+});
+
 it("handshakes an unbound process and applies the latest model on first binding", async () => {
   const { options, receive, events, spawn } = await setup();
   const ready = await runtime.prewarmUnbound(options);

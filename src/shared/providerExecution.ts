@@ -89,7 +89,23 @@ export function managedCodexAgentPermission(agent: ManagedCodexAgentIdentity | n
   }
   const historical = agent.runtime === 'codex' && agent.runtimeConfig?.source === 'managed-provider';
   return projectManagedCodexPermissionToRuntime(historical
-    ? agent.runtimeConfig?.permissionMode ?? agent.permissionMode : agent.permissionMode);
+    ? nonEmpty(agent.runtimeConfig?.permissionMode) ?? agent.permissionMode : agent.permissionMode);
+}
+
+/** Project a historical carrier onto the fields owned by Managed Codex. */
+export function migrateManagedCodexAgentRuntimeConfig(
+  agent: ManagedCodexAgentIdentity & { runtimeConfig?: RuntimeConfig },
+): RuntimeConfig {
+  const model = managedCodexAgentModel(agent);
+  const permissionMode = managedCodexAgentPermission(agent);
+  const { reasoningEffort, envPolicy } = agent.runtimeConfig ?? {};
+  return {
+    source: 'managed-provider',
+    ...(model ? { model } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(envPolicy ? { envPolicy } : {}),
+  };
 }
 
 /** A managed thread can let Codex choose its model; only concrete models have a model identity. */

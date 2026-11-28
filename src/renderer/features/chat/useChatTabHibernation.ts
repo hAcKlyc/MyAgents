@@ -10,6 +10,7 @@ type Target = ChatTab & { sessionId: string };
 interface Inputs {
   tabs: readonly Tab[];
   activeId: string;
+  rendererId: string | null;
   focusRevision: { current: number };
   getTabs: () => readonly Tab[];
   transitioning: (tab: Target) => boolean;
@@ -57,7 +58,8 @@ export function useChatTabHibernation(input: Inputs) {
       if (checking) return;
       checking = true;
       try {
-        const { getTabs, focusRevision, transitioning, setParking } = latest.current;
+        const { getTabs, rendererId, focusRevision, transitioning, setParking } = latest.current;
+        if (!rendererId) return;
         const candidate = Array.from(idle.current.entries())
           .filter(([, item]) => Date.now() - item.since >= CHAT_TAB_HIBERNATION_IDLE_MS)
           .sort(([, a], [, b]) => a.lastAttempt - b.lastAttempt)
@@ -79,7 +81,7 @@ export function useChatTabHibernation(input: Inputs) {
         setParking(target, { phase: 'parking' });
         try {
           const result = await invoke<'parked' | 'declined' | 'busy' | { idleSince: number }>('cmd_hibernate_tab_sidecar', {
-            sessionId: target.sessionId, tabId: id, expectedGeneration: generation, focusRevision: revision,
+            rendererId, sessionId: target.sessionId, tabId: id, expectedGeneration: generation, focusRevision: revision,
           });
           if (result === 'busy') clock.since = Date.now();
           else if (typeof result === 'object') clock.since = Math.max(clock.since, result.idleSince);

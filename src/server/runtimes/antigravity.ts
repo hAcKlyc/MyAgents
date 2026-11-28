@@ -75,6 +75,7 @@ import {
   type RuntimeDetectionOptions,
   type RuntimeProcess,
   type RuntimeWatchdogState,
+  type SystemCliCatalogTarget,
   type SessionStartOptions,
   type UnboundRuntime,
   type SubAgentScope,
@@ -94,10 +95,10 @@ const rpcDeadline = (ms = 30_000) => ({
   stopWaitingOnCancel: true,
 });
 
-async function executable(policy?: RuntimeEnvPolicy) {
+async function executable(policy?: RuntimeEnvPolicy, catalogTarget?: SystemCliCatalogTarget) {
   await ensureShellPath();
-  const env = augmentedProcessEnv('antigravity', policy);
-  return { env, path: resolveCommand("agy", env) };
+  const env = augmentedProcessEnv('antigravity', policy, catalogTarget?.searchPath);
+  return { env, path: catalogTarget?.executable ?? resolveCommand("agy", env) };
 }
 
 function prependMyAgentsBinToPath(env: Record<string, string | undefined>): void {
@@ -140,7 +141,7 @@ async function queryCli(
   arg: string | string[],
   policy?: RuntimeEnvPolicy,
   signal?: AbortSignal,
-  sessionContext?: { path: string; env: NodeJS.ProcessEnv; cwd: string },
+  sessionContext?: { path: string; env: NodeJS.ProcessEnv; cwd?: string },
 ) {
   const { path, env } = sessionContext ?? await executable(policy);
   const abort = AbortSignal.any([
@@ -1743,6 +1744,7 @@ export class AntigravityRuntime implements AgentRuntime {
       "models",
       options?.envPolicy,
       options?.signal,
+      options?.catalogTarget ? await executable(options.envPolicy, options.catalogTarget) : undefined,
     );
     const rawEntries = output.split(/\r?\n/).flatMap((line) => {
       const [value, displayName] = line.split("\t").map((part) => part.trim());

@@ -1,3 +1,4 @@
+import { agentRuntimePreferenceForRuntime } from '@/../shared/integrated-runtimes/identity';
 import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // WorkspaceBasicsSection — workspace name, icon, model, permission, MCP tools
@@ -19,7 +20,7 @@ import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortAfterModelChange, reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
 import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
@@ -93,6 +94,9 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const currentRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, effectiveProviderId);
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
   const usesProductConfiguration = selectedRuntime === 'builtin' || selectedRuntime === 'dsh';
+  const preference = useMemo(() => agentRuntimePreferenceForRuntime(
+    currentRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined,
+  ), [currentRuntime, usesManagedCodexProvider]);
   const usesSystemCli = !usesProductConfiguration && !usesManagedCodexProvider;
   const isAntigravity = currentRuntime === 'antigravity';
   const systemModelRuntime = usesSystemCli && (currentRuntime === 'codex' || isAntigravity) ? currentRuntime : undefined;
@@ -222,30 +226,26 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const handlePermissionSelect = useCallback((mode: string) => {
     if (mode === ANTIGRAVITY_FULL_ACCESS) toast.warning(tChat('input.antigravityAutonomyWarning'), 5000);
     const patch = (currentRuntime === 'codex' || isAntigravity)
-      ? { runtimeConfigPatch: { permissionMode: mode } }
+      ? { runtimeConfigPatch: { preference, fields: { permissionMode: mode } } }
       : { permissionMode: mode as AgentConfig['permissionMode'] };
     void saveAgentConfig(patch).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [currentRuntime, isAntigravity, saveAgentConfig, toast, tChat]);
+  }, [currentRuntime, isAntigravity, preference, saveAgentConfig, toast, tChat]);
 
   const handleNativeModelSelect = useCallback((model?: string) => {
-    const modelCapabilities = model
-      ? nativeModels.find(item => item.value === model)
-      : nativeDefaultModel;
-    const reasoningEffort = reasoningEffortAfterModelChange(nativeEffort, modelCapabilities);
-    void saveAgentConfig({ runtimeConfigPatch: { model, reasoningEffort } })
+    void saveAgentConfig({ runtimeConfigPatch: { preference, fields: { model }, modelCatalog: nativeModels } })
       .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [nativeModels, nativeDefaultModel, nativeEffort, saveAgentConfig, toast, tChat]);
+  }, [nativeModels, preference, saveAgentConfig, toast, tChat]);
 
   // #324 — Product-configured runtimes persist effort on AgentConfig.
   const handleEffortSelect = useCallback((effort: string) => {
     const family = antigravityModel?.model?.value;
     void saveAgentConfig(usesNativeModelSettings
-      ? { runtimeConfigPatch: { reasoningEffort: effort, ...(family && family !== nativeModel ? { model: family } : {}) } }
-      : { reasoningEffort: effort });
+      ? { runtimeConfigPatch: { preference, fields: { reasoningEffort: effort, ...(family && family !== nativeModel ? { model: family } : {}) } } }
+      : { reasoningEffort: effort }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [saveAgentConfig, usesNativeModelSettings, antigravityModel?.model?.value, nativeModel]);
+  }, [saveAgentConfig, usesNativeModelSettings, preference, antigravityModel?.model?.value, nativeModel, toast, tChat]);
 
   const handleMcpToggle = useCallback((serverId: string) => {
     const enabled = !effectiveMcpServers.includes(serverId);
@@ -458,7 +458,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
               rawPolicy === 'terminal' ? 'terminal' : 'myagents';
 
             const onSelect = (next: 'myagents' | 'terminal') => {
-              void patchAgentConfig(agent.id, { runtimeConfigPatch: { envPolicy: { proxy: next } } });
+              void patchAgentConfig(agent.id, { runtimeConfigPatch: { preference, fields: { envPolicy: { proxy: next } } } })
+                .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
             };
 
             const radio = (

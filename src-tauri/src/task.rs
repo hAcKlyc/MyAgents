@@ -2573,6 +2573,14 @@ impl TaskStore {
         )?;
         // Provider/runtime identity invariants are enforced by the Task owner
         // for every ingress, not only by the Agent-facing Node preflight.
+        normalize_dsh_task_model(
+            self.data_dir(),
+            &input.workspace_path,
+            input.runtime.as_deref(),
+            &mut input.model,
+            &mut input.runtime_config,
+            false,
+        )?;
         validate_task_execution_routing(
             &input.provider_id,
             &input.model,
@@ -3505,6 +3513,8 @@ impl TaskStore {
         if input.clear_trigger {
             updated.trigger = None;
         }
+        let replace_legacy_model = input.runtime_config.is_none()
+            && (input.model.is_some() || input.clear_provider_override);
         if let Some(v) = input.model {
             updated.model = if v.trim().is_empty() { None } else { Some(v) };
         }
@@ -3575,6 +3585,14 @@ impl TaskStore {
         // external-exclusion rule fires correctly, and after all field merges
         // (including clear_provider_override) so the rules see the actual
         // post-update shape, not the input fragments.
+        normalize_dsh_task_model(
+            self.data_dir(),
+            &updated.workspace_path,
+            updated.runtime.as_deref(),
+            &mut updated.model,
+            &mut updated.runtime_config,
+            replace_legacy_model,
+        )?;
         validate_task_execution_routing(
             &updated.provider_id,
             &updated.model,
@@ -4614,6 +4632,61 @@ fn validate_task_provider_routing(
     Ok(())
 }
 
+/// DSH freezes a single Product Provider model at Session birth.
+fn normalize_dsh_task_model(
+    data_dir: &Path,
+    workspace: &str,
+    runtime: Option<&str>,
+    model: &mut Option<String>,
+    runtime_config: &mut Option<serde_json::Value>,
+    replace_legacy_model: bool,
+) -> Result<(), String> {
+    let Some(config) = runtime_config
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let Some(legacy) = config.get("model") else {
+        return Ok(());
+    };
+    let uses_dsh = match runtime {
+        Some(runtime) => runtime == "dsh",
+        None => {
+            crate::sidecar::runtime_identity::inherited_workspace_runtime(
+                data_dir,
+                Path::new(workspace),
+            )
+            .runtime
+                == "dsh"
+        }
+    };
+    if !uses_dsh {
+        return Ok(());
+    }
+    if !replace_legacy_model {
+        if !legacy.is_null() && !legacy.is_string() {
+            return Err("runtimeConfig.model must be a string".into());
+        }
+        let legacy = legacy
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let current = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let (Some(current), Some(legacy)) = (current, legacy) {
+            if current != legacy {
+                return Err("DSH Task model conflicts with runtimeConfig.model. Select the Task model again.".into());
+            }
+        }
+        *model = current.or(legacy).map(str::to_string);
+    }
+    config.remove("model");
+    Ok(())
+}
+
 fn validate_task_execution_routing(
     provider_id: &Option<String>,
     model: &Option<String>,
@@ -4699,9 +4772,29 @@ pub(crate) fn validate_task_update_execution_routing(
         runtime = None;
         runtime_config = None;
     }
-    validate_task_provider_routing(&provider_id, &model, &runtime)?;
-    let workspace = input.workspace_path.as_deref().unwrap_or(&existing.workspace_path);
+    let has_legacy_model = runtime_config
+        .as_ref()
+        .and_then(|config| config.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_legacy_model {
+        validate_task_provider_routing(&provider_id, &model, &runtime)?;
+    }
+    let workspace = input
+        .workspace_path
+        .as_deref()
+        .unwrap_or(&existing.workspace_path);
     pin_runtime_for_provider_id(data_dir, workspace, &provider_id, &mut runtime)?;
+    let replace_legacy_model =
+        input.runtime_config.is_none() && (input.model.is_some() || input.clear_provider_override);
+    normalize_dsh_task_model(
+        data_dir,
+        workspace,
+        runtime.as_deref(),
+        &mut model,
+        &mut runtime_config,
+        replace_legacy_model,
+    )?;
     validate_task_execution_routing(&provider_id, &model, &runtime, &runtime_config)
 }
 
@@ -8006,6 +8099,59 @@ mod tests {
         // 6. External runtime without provider override — accepted (the
         //    common case for codex/cc tasks).
         assert!(validate_task_provider_routing(&None, &None, &Some("codex".into()),).is_ok());
+    }
+
+    #[tokio::test]
+    async fn inherited_dsh_task_model_is_stored_only_on_the_product_route() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::write(
+            data.join("config.json"),
+            r#"{"defaultIntegratedRuntime":"dsh"}"#,
+        )
+        .unwrap();
+        let store = TaskStore::new(data);
+
+        let legacy_config = serde_json::json!({"model": "model-b"});
+        let mut create = sample_direct_input(&workspace);
+        create.model = Some("model-a".into());
+        create.runtime_config = Some(legacy_config.clone());
+        let error = store.create_direct(create).await.unwrap_err();
+        assert!(error.contains("Select the Task model again"));
+
+        let mut create = sample_direct_input(&workspace);
+        create.runtime_config = Some(legacy_config.clone());
+        let canonical = store.create_direct(create).await.unwrap();
+        assert_eq!(canonical.runtime, None);
+        assert_eq!(canonical.model.as_deref(), Some("model-b"));
+        assert_eq!(canonical.runtime_config, Some(serde_json::json!({})));
+
+        let mut migrate = sample_direct_input(&workspace);
+        migrate.model = Some("model-a".into());
+        migrate.runtime_config = Some(legacy_config.clone());
+        let legacy = store
+            .create_migrated(migrate, TaskStatus::Todo, "historical fixture".into())
+            .await
+            .unwrap();
+        let mut bad_update = empty_update_input(&legacy.id);
+        bad_update.model = Some("model-a".into());
+        bad_update.runtime_config = Some(legacy_config);
+        assert!(store
+            .update(bad_update)
+            .await
+            .unwrap_err()
+            .contains("Select the Task model again"));
+
+        let mut reselect = empty_update_input(&legacy.id);
+        reselect.model = Some("model-a".into());
+        validate_task_update_execution_routing(store.data_dir(), &legacy, &reselect).unwrap();
+        let repaired = store.update(reselect).await.unwrap();
+        assert_eq!(repaired.runtime, None);
+        assert_eq!(repaired.model.as_deref(), Some("model-a"));
+        assert_eq!(repaired.runtime_config, Some(serde_json::json!({})));
     }
 
     #[test]

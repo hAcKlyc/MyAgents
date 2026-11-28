@@ -92,7 +92,9 @@ Session identity、恢复与配置 snapshot 见 [`session_architecture.md`](sess
 
 MyAgents (Codex) 的 Agent 偏好是 `{ family: 'managed-provider', id: 'managed-codex' }`，兼容字段为 `runtime: 'codex'` 和 `runtimeConfig.source: 'managed-provider'`。模型、权限和推理强度属于 runtimeConfig。切换运行环境保留普通 Provider 偏好，SDK 和 DSH 的模型列表仅提供各自可用的普通 Provider。CLI 的 `--providerId codex-sub` 继续作为托管来源的别名，`--runtime codex` 选择系统 CLI。
 
-启动时 v2 迁移在配置锁内按有效旧身份转换 Agent 与渠道 override，清理全局 codex-sub 默认值，再在 Project 锁内清除唯一归属于托管 Agent 的旧 codex-sub 模型组合。两个步骤成功后标记版本，重试从已经转换的配置继续。TS 与 Rust 在迁移前使用相同的旧身份规则。
+启动时 v2 迁移在配置锁内按有效旧身份转换 Agent，保留只读的历史渠道设置，清理全局 codex-sub 默认值，再在 Project 锁内清除唯一归属于托管 Agent 的旧 codex-sub 模型组合。两个步骤成功后标记版本，重试从已经转换的配置继续。TS 与 Rust 在迁移前使用相同的旧身份规则。
+
+桌面全局型号目录使用 Rust 当前探测出的系统 CLI 路径和匹配的 PATH，型号缓存随该启动目标的版本变化。已有会话的目录继续由会话运行时提供。
 
 owned desktop/Task/IM Session 持久化完整执行 identity 与配置 snapshot；Agent Channel 的 model/provider/permission/MCP 选择同样服从 Session。默认 reload 不改旧会话，也不触发 drift rotation；显式模型选择经 SessionEngine operation 应用，忙时下一轮生效。Analytics 和真实执行身份检查须携带完整 source，不能把 managed 与 system usage 合并。
 

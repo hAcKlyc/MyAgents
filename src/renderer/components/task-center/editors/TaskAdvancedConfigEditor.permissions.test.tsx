@@ -5,14 +5,19 @@ import { TaskAdvancedConfigEditor } from './TaskAdvancedConfigEditor';
 
 const config = { agents: [] };
 const empty: never[] = [];
-vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ config, projects: empty, providers: empty, apiKeys: {}, providerVerifyStatus: {} }) }));
-vi.mock('@/hooks/useAvailableProviders', () => ({ useAvailableProviders: () => empty }));
+const deepseek = {
+  id: 'deepseek', name: 'DeepSeek', type: 'api', config: { baseUrl: 'http://localhost' },
+  models: [{ model: 'model-a', modelName: 'Model A' }], primaryModel: 'model-a',
+};
+let availableProviders: unknown[] = [];
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ config, projects: empty, providers: availableProviders, apiKeys: {}, providerVerifyStatus: {} }) }));
+vi.mock('@/hooks/useAvailableProviders', () => ({ useAvailableProviders: () => availableProviders }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => false }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ error: vi.fn() }) }));
 vi.mock('@/api/apiFetch', () => ({ apiFetch: vi.fn().mockImplementation(async () => Response.json({ models: [] })) }));
 
 describe('Task Codex permissions', () => {
-  beforeEach(async () => { await i18n.changeLanguage('zh-CN'); });
+  beforeEach(async () => { availableProviders = []; await i18n.changeLanguage('zh-CN'); });
 
   function renderSource(source: 'managed-provider' | 'system-cli', permissionMode = 'auto-edit') {
     const setPermissionMode = vi.fn();
@@ -49,6 +54,19 @@ describe('Task Codex permissions', () => {
     fireEvent.keyDown(follow, { key: 'Escape' });
     expect(trigger).toHaveFocus();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('reselects the original DSH model and clears its historical model field', async () => {
+    availableProviders = [deepseek];
+    const setRuntimeConfig = vi.fn();
+    const setModel = vi.fn();
+    render(<TaskAdvancedConfigEditor runtime="dsh" runtimeConfig={{ model: 'legacy-model' }}
+      providerId="deepseek" model="model-a" setRuntime={vi.fn()} setProviderId={vi.fn()} setModel={setModel}
+      setRuntimeConfig={setRuntimeConfig} setPermissionMode={vi.fn()} setMcpEnabledServers={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /Model A/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Model A', current: true }));
+    expect(setModel).toHaveBeenCalledWith('model-a');
+    expect(setRuntimeConfig).toHaveBeenCalledWith({});
   });
 
   it('offers only native presets for the external CLI', () => {

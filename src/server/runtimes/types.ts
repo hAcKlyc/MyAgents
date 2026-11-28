@@ -18,6 +18,13 @@ import type { DshProductExtensionSource } from '../integrated-runtimes/dsh/exten
 import type { PermissionOperationDisplay, PermissionReview } from '../../shared/types/runtime';
 import type { ToolPermissionOption } from '../../shared/types/toolPermission';
 
+/** Rust's launch target for one disposable Desktop inventory query. */
+export interface SystemCliCatalogTarget {
+  executable: string;
+  searchPath: string;
+  revision: string;
+}
+
 export interface InlineImagePayload {
   kind?: 'inline_base64';
   /** Stable logical attachment identity supplied by renderer surfaces. */
@@ -571,6 +578,7 @@ export interface AgentRuntime {
     process?: RuntimeProcess;
     runtimeSource?: RuntimeSource;
     envPolicy?: RuntimeEnvPolicy;
+    catalogTarget?: SystemCliCatalogTarget;
     signal?: AbortSignal;
   }): Promise<RuntimeModelInfo[]>;
 

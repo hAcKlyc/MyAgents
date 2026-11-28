@@ -18,6 +18,39 @@ it('reports an unavailable installation separately from a successful empty model
   }
 });
 
+it('launches disposable Codex discovery from the current Rust executable and search path', async () => {
+  const executable = join(tmpdir(), 'fresh-cli', process.platform === 'win32' ? 'codex.exe' : 'codex');
+  const searchPath = join(tmpdir(), 'fresh-cli');
+  const originalPath = process.env.PATH;
+  const launch = subprocess.spawn;
+  let model = 'old';
+  const server = String.raw`
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (id == null) return;
+      const result = method === 'model/list' ? { data: [{ id: process.argv[1] }] } : {};
+      process.stdout.write(JSON.stringify({ id, result }) + String.fromCharCode(10));
+    });
+  `;
+  const spawn = vi.spyOn(subprocess, 'spawn').mockImplementation((_args, options) =>
+    launch([process.execPath, '-e', server, model], options));
+  try {
+    const runtime = new CodexRuntime();
+    const query = (revision: string) => runtime.queryModels({ catalogTarget: { executable, searchPath, revision } });
+    await expect(query('previous')).resolves.toMatchObject([{ value: 'old' }]);
+    model = 'fresh';
+    await expect(query('fresh')).resolves.toMatchObject([{ value: 'fresh' }]);
+    await expect(query('fresh')).resolves.toMatchObject([{ value: 'fresh' }]);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenCalledWith(expect.arrayContaining([executable, 'app-server']), expect.objectContaining({
+      env: expect.objectContaining({ [process.platform === 'win32' ? 'Path' : 'PATH']: searchPath }),
+    }));
+    expect(process.env.PATH).toBe(originalPath);
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
 describe('Codex input acknowledgement lifecycle', () => {
   let output: ReadableStreamDefaultController<Uint8Array>;
   let rpc: JsonRpcClient;

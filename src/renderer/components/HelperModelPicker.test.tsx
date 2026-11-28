@@ -10,7 +10,8 @@ import type { Provider } from '@/config/types';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeOption } from './runtimePresentation';
 import { DEFAULT_CONFIG, MANAGED_CODEX_PROVIDER } from '@/config/types';
-import { resolveInitialHelperModel } from './HelperModelPicker';
+import { HelperModelPicker, resolveInitialHelperModel } from './HelperModelPicker';
+import { i18n } from '@/i18n';
 
 describe('helper managed model selection', () => {
     const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true };
@@ -25,9 +26,23 @@ describe('helper managed model selection', () => {
     });
 });
 
-vi.mock('@/config/useConfigData', () => ({ useConfigData: () => ({ projects: [], config: {} }) }));
+const managedCodexRuntimeModels = [
+    { value: 'old', displayName: 'Prior Model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    { value: 'default-model', displayName: 'Native Default', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+];
+vi.mock('@/config/useConfigData', () => ({ useConfigData: () => ({ projects: [], config: {}, managedCodexRuntimeModels }) }));
 vi.mock('@/config/useConfigActions', () => ({ useConfigActions: () => ({}) }));
 vi.mock('@/utils/dispatchHelperRequest', () => ({ dispatchHelperRequest: vi.fn() }));
+
+it('uses the native default and its effort catalog when the helper follows Managed Codex', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<HelperModelPicker providers={[]} apiKeys={{}} verifyStatus={{}} value={{ providerId: '', model: 'old' }}
+        runtimeSelection={{ option: 'managed-codex', config: DEFAULT_CONFIG, onChange: vi.fn() }} onChange={onChange} />);
+    await user.click(screen.getByRole('button', { name: 'Prior Model' }));
+    await user.click(screen.getByTitle(i18n.t('app:teamAi.defaultModel')));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('', '', managedCodexRuntimeModels);
+});
 
 it.each(['feedback', 'settings'])('retains the draft and sends the chosen provider from %s', async surface => {
     const user = userEvent.setup();

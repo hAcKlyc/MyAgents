@@ -1756,7 +1756,13 @@ pub(crate) fn finish_session_owner_release(
         // The exact generation remains manager-authoritative with admission
         // closed while this waits. No global manager mutex is held here.
         drain.wait();
-        retire_session_browser(manager, &drain.session_id);
+        let owns_generation = {
+            let state = manager.lock().unwrap_or_else(|error| error.into_inner());
+            state.owns_session_generation_drain(&drain)
+        };
+        if owns_generation {
+            retire_session_browser(manager, &drain.session_id);
+        }
         let retired = {
             // Owner removal already committed before the drain. Recovering a
             // poisoned lock here is required to finish that same transition;

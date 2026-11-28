@@ -2126,6 +2126,39 @@ describe('admin-api task runtime model identity', () => {
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
   });
 
+  it.each(['task', 'cron'] as const)('repairs a historical DSH model from a %s model-only update', async kind => {
+    const { getExternalRuntime } = await import('./runtimes/factory');
+    const detect = vi.spyOn(await getExternalRuntime('dsh'), 'detect').mockResolvedValue({ installed: true, version: '0.0.0' });
+    runtimeModelMocks.queryRuntimeModels.mockResolvedValueOnce([]);
+    const id = 'dsh-legacy-model';
+    if (kind === 'cron') managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, tasks: [{ id }] });
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, task: {
+      id, workspacePath: '/tmp/myagents-dsh-legacy-task', runtime: 'dsh', model: 'model-a',
+      runtimeConfig: { source: 'integrated', model: 'model-b' },
+    } }).mockResolvedValueOnce({ ok: true, task: { id } });
+    const { handleTaskUpdate, handleCronUpdate } = await import('./admin-api');
+    const patch = { model: 'model-a' };
+    const payload = kind === 'task' ? { id, ...patch } : { taskId: id, patch };
+    try {
+      const result = kind === 'task' ? await handleTaskUpdate({ id, ...patch }) : await handleCronUpdate({ taskId: id, patch });
+      expect(result.success).toBe(true);
+      expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith(`/api/${kind}/update`, 'POST', payload);
+    } finally {
+      detect.mockRestore();
+    }
+  });
+
+  it('rejects unequal DSH model fields before a new Task reaches the store', async () => {
+    const { handleTaskCreateDirect } = await import('./admin-api');
+    const result = await handleTaskCreateDirect({
+      name: 'dsh-conflicting-model', runtime: 'dsh', model: 'model-a',
+      runtimeConfig: { source: 'integrated', model: 'model-b' },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Select the Task model again');
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
   it('validates a Task update against the persisted complete runtime identity', async () => {
     managementApiMocks.managementApi
       .mockResolvedValueOnce({

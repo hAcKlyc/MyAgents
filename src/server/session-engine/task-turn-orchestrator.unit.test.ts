@@ -67,7 +67,7 @@ vi.mock('../tools/cron-tools', async (importOriginal) => {
 });
 
 function fakeEngine(options: {
-  runtime?: 'builtin' | 'codex';
+  runtime?: 'builtin' | 'codex' | 'dsh';
   runtimeSource?: 'system-cli' | 'managed-provider';
   prepareResult?: Record<string, unknown>;
   turnResult?: Record<string, unknown>;
@@ -232,6 +232,32 @@ describe('Task turn orchestrator', () => {
     const prompt = runInjectedTurn.mock.calls[0][0].prompt;
     expect(prompt).not.toContain('Task collaboration:');
     expect(prompt).not.toContain('myagents task comment');
+  });
+
+  it('normalizes a historical DSH model when creating the frozen Session route', async () => {
+    const { engine } = fakeEngine({ runtime: 'dsh' });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine,
+      payload({ initializeSession: true, providerId: 'deepseek', runtimeConfig: { model: 'deepseek-flash' } }),
+      '/workspace',
+    );
+    expect(result).toMatchObject({ success: true });
+    expect(mocks.createSession).toHaveBeenCalledWith('/workspace', expect.objectContaining({
+      model: 'deepseek-flash',
+      providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' },
+    }));
+  });
+
+  it('rejects conflicting historical DSH fields only when materializing a new Session', async () => {
+    const { engine, prepareScheduledTurn } = fakeEngine({ runtime: 'dsh' });
+    const options = { providerId: 'deepseek', model: 'deepseek-flash', runtimeConfig: { model: 'deepseek-pro' } };
+    const orchestrator = createTaskTurnOrchestrator();
+    const result = await orchestrator.runScheduledTurn(engine, payload({ ...options, initializeSession: true }), '/workspace');
+    expect(result).toMatchObject({ success: false, status: 400, code: 'configuration_failed' });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(prepareScheduledTurn).not.toHaveBeenCalled();
+    mocks.metadata.set('session-1', { id: 'session-1', model: 'deepseek-flash' });
+    expect(await orchestrator.runScheduledTurn(engine, payload(options), '/workspace')).toMatchObject({ success: true });
+    expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
   it('materializes one exact external Session before runtime-native preparation', async () => {

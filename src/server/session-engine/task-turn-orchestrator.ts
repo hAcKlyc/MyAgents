@@ -1,6 +1,7 @@
 import { managedCodexSessionIdentity } from '../../shared/providerExecution';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import type { SessionOrigin } from '../../shared/session-origin';
+import { resolveDshTaskModel } from '../../shared/types/task';
 import type { RuntimeConfig, RuntimeType } from '../../shared/types/runtime';
 import type { RequiredSystemSkill } from '../../shared/systemSkills';
 import type { AgentConfig } from '../../shared/types/agent';
@@ -127,6 +128,12 @@ async function initializeTaskSession(
   const runtimeSource = runtime === 'builtin'
     ? undefined
     : (runtimeIdentity.runtimeSource ?? 'system-cli');
+  let taskModel = payload.model;
+  if (runtime === 'dsh') {
+    const selection = resolveDshTaskModel(taskModel, payload.runtimeConfig?.model);
+    if (selection.error) return { accepted: false, code: 'configuration_failed', error: selection.error };
+    taskModel = selection.model;
+  }
   const agentSnapshot: Partial<SessionMetadata> = agent
     ? snapshotForOwnedSession(agent, {
         runtimeOverride: runtime,
@@ -151,17 +158,17 @@ async function initializeTaskSession(
   } else if (payload.providerId) {
     taskSnapshot.providerId = payload.providerId;
     taskSnapshot.providerEnvJson = undefined;
-    if (payload.model) {
-      taskSnapshot.model = payload.model;
-      taskSnapshot.providerRoute = createConcreteProviderRoute(payload.providerId, payload.model);
+    if (taskModel) {
+      taskSnapshot.model = taskModel;
+      taskSnapshot.providerRoute = createConcreteProviderRoute(payload.providerId, taskModel);
     } else {
       taskSnapshot.model = undefined;
       taskSnapshot.providerRoute = undefined;
     }
-  } else if (payload.model) {
-    taskSnapshot.model = payload.model;
+  } else if (taskModel) {
+    taskSnapshot.model = taskModel;
     if (taskSnapshot.providerId) {
-      taskSnapshot.providerRoute = createConcreteProviderRoute(taskSnapshot.providerId, payload.model);
+      taskSnapshot.providerRoute = createConcreteProviderRoute(taskSnapshot.providerId, taskModel);
     }
   }
   if (payload.mcpEnabledServers !== undefined) {
@@ -220,7 +227,7 @@ export function createTaskTurnOrchestrator() {
                 success: false,
                 error: initialized.error,
                 ...(initialized.code ? { code: initialized.code } : {}),
-                status: 409,
+                status: initialized.code === 'configuration_failed' ? 400 : 409,
               };
             }
             effectiveSessionId = initialized.sessionId;

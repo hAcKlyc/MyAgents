@@ -1,3 +1,5 @@
+import { managementApi } from '../utils/management-api-client';
+import type { SystemCliCatalogTarget } from './types';
 import { raceWithAbortSignal } from '../utils/cancellation';
 import { antigravityToolTelemetryName } from '../../shared/antigravityToolTelemetry';
 import { projectMessagePage, type MessagePageRequest } from '../session-transcript/message-page';
@@ -9859,6 +9861,7 @@ export async function queryRuntimeModels(
     signal?: AbortSignal;
     throwOnError?: boolean;
     inventoryRevision?: string;
+    desktopInventory?: boolean;
   } = {},
 ): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
@@ -9886,14 +9889,24 @@ export async function queryRuntimeModels(
     verifyProduct();
     const generation = getExternalRuntimeGeneration();
     const bound = readOwner();
-    const discoveryScope = sessionRole && sessionCatalog && runtimeType === 'antigravity' && !bound
-      ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
-      : sessionRole ? undefined : options.inventoryRevision;
+    let catalogTarget: SystemCliCatalogTarget | undefined;
+    if (options.desktopInventory && process.env.MYAGENTS_SIDECAR_ROLE === 'global'
+        && runtimeSource === 'system-cli' && (runtimeType === 'codex' || runtimeType === 'antigravity')) {
+      const result = await managementApi(`/api/runtime/model-catalog-target?runtime=${runtimeType}`, 'GET', undefined,
+        { parentSignal: options.signal });
+      options.signal?.throwIfAborted();
+      if (result.ok !== true) throw new Error(String(result.error ?? 'System CLI installation unavailable'));
+      catalogTarget = result.target as SystemCliCatalogTarget;
+    }
+    const discoveryScope = catalogTarget?.revision
+      ?? (sessionRole && sessionCatalog && runtimeType === 'antigravity' && !bound
+        ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
+        : sessionRole ? undefined : options.inventoryRevision);
     const query = bound
       ? bound.runtime.queryModels({ runtimeSource, process: bound.process, signal: options.signal })
       : queryRuntimeModelsSingleFlight(
           runtimeType,
-          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal }),
+          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal, catalogTarget }),
           runtimeSource, options.signal, discoveryScope,
         );
     let result: unknown[];

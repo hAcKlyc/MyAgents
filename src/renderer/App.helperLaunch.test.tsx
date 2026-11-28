@@ -1624,7 +1624,7 @@ describe('App helper launch', () => {
         activeTabId: 'offer-0',
       },
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.recordGet).toHaveBeenCalledTimes(12));
     await act(async () => latestSidebarProps().onOpenSettings());
     await act(async () => completeValidation());
@@ -1648,7 +1648,7 @@ describe('App helper launch', () => {
       tabs: kind === 'failed-live' ? [persistedTab] : [], activeTabId: kind === 'failed-live' ? 'same-tab' : null,
       ...(kind === 'pending' ? { pendingRestore: { version: 1, tabs: [persistedTab], activeTabId: 'same-tab' } } : {}),
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [{ sessionId, tabId: 'same-tab' }] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [{ sessionId, tabId: 'same-tab' }] }} />);
     await waitFor(() => expect(mocks.startBackgroundCompletion).toHaveBeenCalledWith(sessionId));
     expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
     // Even a previously captured callback cannot reattach during retirement.
@@ -1668,7 +1668,7 @@ describe('App helper launch', () => {
       view: 'chat', id: 'failed-tab', agentDir: mocks.project.path,
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Failed',
     }], activeTabId: 'failed-tab' }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await screen.findByTestId('restore-session');
     await waitFor(() => expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore.tabs[0].id).toBe('failed-tab'));
     fireEvent.click(screen.getByTestId('restore-session'));
@@ -1685,7 +1685,7 @@ describe('App helper launch', () => {
         sessionId: '11111111-2222-4333-8444-555555555555', title: 'Pending',
       }], activeTabId: 'pending-tab' },
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(latestTabbarProps().tabs).toEqual([
       expect.objectContaining({ id: 'live-tab', view: 'record' }),
     ]));
@@ -1701,10 +1701,10 @@ describe('App helper launch', () => {
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Recovering',
     }], activeTabId: 'recovering-tab' }));
     mocks.canRestoreSession.mockReturnValueOnce(new Promise(() => {}));
-    const first = render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    const first = render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.canRestoreSession).toHaveBeenCalled());
     first.unmount();
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
       '11111111-2222-4333-8444-555555555555', mocks.project.path, 'tab', 'recovering-tab',
     ));
@@ -1716,7 +1716,7 @@ describe('App helper launch', () => {
       view: 'chat', id: 'surviving-tab', agentDir: mocks.project.path,
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Surviving',
     }], activeTabId: 'surviving-tab' }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [
       { tabId: 'surviving-tab', sessionId: '11111111-2222-4333-8444-555555555555' },
       { tabId: 'orphan-tab', sessionId: '11111111-2222-4333-8444-555555555556' },
     ] }} />);

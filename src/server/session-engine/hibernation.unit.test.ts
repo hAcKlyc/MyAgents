@@ -102,6 +102,7 @@ describe('Session idle generation reservation', () => {
     expect((await call('retire')).status).toBe(409);
     expect(lease.retire).not.toHaveBeenCalled();
     expect(lease.release).toHaveBeenCalledOnce();
+    expect((await call('cancel')).status).toBe(204);
   });
 
   it('keeps admission closed while cancellation races an unacknowledged native retirement', async () => {
@@ -114,14 +115,26 @@ describe('Session idle generation reservation', () => {
     await call();
     const retiring = call('retire');
     await began;
-    const cancelling = call('cancel');
+    expect((await call('cancel')).status).toBe(409);
     const send = () => owner.dispatch(new Request('http://local/chat/send', { method: 'POST' }), async () => new Response());
     expect((await send()).status).toBe(503);
     expect(lease.release).not.toHaveBeenCalled();
     finish();
-    await Promise.all([retiring, cancelling]);
-    expect((await send()).status).toBe(200);
-    expect(lease.release).toHaveBeenCalledOnce();
+    expect((await retiring).status).toBe(204);
+    vi.advanceTimersByTime(60_000);
+    expect((await call('retire')).status).toBe(409);
+    expect((await call('cancel')).status).toBe(409);
+    expect((await send()).status).toBe(503);
+    expect(lease.release).not.toHaveBeenCalled();
+  });
+
+  it('does not reopen when the native retirement fails after it starts', async () => {
+    const { call, lease, owner } = fixture();
+    lease.retire.mockRejectedValueOnce(new Error('native retirement failed'));
+    await call();
+    await expect(call('retire')).rejects.toThrow('native retirement failed');
+    expect((await call('cancel')).status).toBe(409);
+    expect((await owner.dispatch(new Request('http://local/chat/send'), async () => new Response())).status).toBe(503);
   });
 
   it('keeps previous commands admitted throughout asynchronous processing', async () => {

@@ -359,7 +359,7 @@ class FakeRuntime implements AgentRuntime {
     return { installed: true, version: 'fake-runtime' };
   }
 
-  async queryModels(): Promise<RuntimeModelInfo[]> {
+  async queryModels(_options?: Parameters<AgentRuntime['queryModels']>[0]): Promise<RuntimeModelInfo[]> {
     return [];
   }
 
@@ -1703,6 +1703,37 @@ describe('external SessionEngine with fake runtime', () => {
     },
   );
 
+
+  it('scopes Desktop Global discovery to the Rust launch target and leaves Session discovery on its own environment', async () => {
+    const harness = await createHarness([], { runtimeType: 'antigravity' });
+    const host = await import('../utils/management-api-client');
+    const first = { executable: '/install-a/agy', searchPath: '/install-a', revision: 'a' };
+    const next = { executable: '/install-b/agy', searchPath: '/install-b', revision: 'b' };
+    const read = vi.spyOn(host, 'managementApi')
+      .mockResolvedValueOnce({ ok: true, target: first })
+      .mockResolvedValue({ ok: true, target: next });
+    const discovery = vi.spyOn(harness.runtime, 'queryModels')
+      .mockResolvedValueOnce([{ value: 'a', displayName: 'A' }])
+      .mockResolvedValueOnce([{ value: 'b', displayName: 'B' }])
+      .mockResolvedValueOnce([{ value: 'session', displayName: 'Session' }]);
+    const query = () => harness.externalSession.queryRuntimeModels('antigravity', {
+      desktopInventory: true, inventoryRevision: 'unchanged-view', throwOnError: true,
+    });
+    try {
+      vi.stubEnv('MYAGENTS_SIDECAR_ROLE', 'global');
+      await expect(query()).resolves.toEqual([{ value: 'a', displayName: 'A' }]);
+      await expect(query()).resolves.toEqual([{ value: 'b', displayName: 'B' }]);
+      expect(discovery.mock.calls[0][0]).toMatchObject({ catalogTarget: first });
+      expect(discovery.mock.calls[1][0]).toMatchObject({ catalogTarget: next });
+      vi.stubEnv('MYAGENTS_SIDECAR_ROLE', 'session');
+      await expect(query()).resolves.toEqual([{ value: 'session', displayName: 'Session' }]);
+      expect(discovery.mock.calls[2][0]?.catalogTarget).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllEnvs();
+      read.mockRestore();
+    }
+  });
 
   it.each(['system-cli', 'managed-provider'] as const)('discards installed model discovery when prewarm publishes the %s Session process', async (runtimeSource) => {
     const harness = await createHarness([], {

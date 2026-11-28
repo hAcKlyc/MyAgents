@@ -34,7 +34,8 @@ describe('helper Agent defaults', () => {
     const { result } = renderHook(useHelperAgentModelDefaults);
     expect(result.current.runtimeSelection.option).toBe('managed-codex');
     expect(result.current.initialModel).toBeUndefined();
-    act(() => result.current.onModelChange('', 'native-model'));
-    await waitFor(() => expect(state.patch).toHaveBeenCalledWith('helper', { runtimeConfigPatch: { model: 'native-model' } }));
+    const modelCatalog = [{ value: 'native-model', displayName: 'Native', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }];
+    act(() => result.current.onModelChange('', 'native-model', modelCatalog));
+    await waitFor(() => expect(state.patch).toHaveBeenCalledWith('helper', { runtimeConfigPatch: { preference: { family: 'managed-provider', id: 'managed-codex' }, fields: { model: 'native-model' }, modelCatalog } }));
   });
 });

@@ -115,10 +115,11 @@ describe('Agent/Project configuration intent ownership', () => {
   it('keeps a newer model when a stale toolbar edits only effort', async () => {
     const { persistInputOptionChange } = await import('../../api/persistInputOption');
     const stale = { model: 'model-a', permissionMode: 'full-auto' };
-    state.config.agents![0].runtimeConfig = { ...stale };
-    await patchAgentConfig('agent-1', { runtimeConfigPatch: { model: 'model-b' } });
+    const runtimePreference = { family: 'external', id: 'codex' } as const;
+    Object.assign(state.config.agents![0], { runtime: 'codex', runtimePreference, runtimeConfig: stale });
+    await patchAgentConfig('agent-1', { runtimeConfigPatch: { preference: runtimePreference, fields: { model: 'model-b' } } });
     await persistInputOptionChange({
-      workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true, fields: { reasoningEffort: 'high' },
+      workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true, runtimePreference, fields: { reasoningEffort: 'high' },
       patchAgentConfig, patchAgentProjectConfig, patchProject: async () => {},
     });
     expect(state.config.agents![0].runtimeConfig).toEqual({ model: 'model-b', permissionMode: 'full-auto', reasoningEffort: 'high' });
@@ -291,6 +292,7 @@ describe('Agent/Project configuration intent ownership', () => {
       runtimeConfig: { source: 'managed-provider', model: 'model-b', reasoningEffort: 'medium', envPolicy: { proxy: 'terminal' } } };
     const writeSnapshot = vi.fn();
     const result = await persistInputOptionChange({ workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true,
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
       fields: field === 'permission' ? { permissionMode: 'no-restrictions' } : { reasoningEffort: 'high' },
       patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig, patchSnapshot: writeSnapshot,
     });
@@ -299,6 +301,46 @@ describe('Agent/Project configuration intent ownership', () => {
     expect(state.config.agents![0]).toMatchObject({ providerId: 'ordinary-provider', model: 'ordinary-model', runtime: 'codex', runtimeConfig: { model: 'model-b' } });
     if (field === 'permission') expect(state.config.agents![0]!.runtimeConfig?.permissionMode).toBe('no-restrictions');
     else expect(state.config.agents![0]!.runtimeConfig?.reasoningEffort).toBe('high');
+  });
+
+  it('saves a session edit without changing Agent defaults after a runtime switch', async () => {
+    const { persistInputOptionChange } = await import('@/api/persistInputOption');
+    const current = { source: 'system-cli' as const, model: 'system-model', permissionMode: 'suggest' };
+    Object.assign(state.config.agents![0], { runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
+      runtimeConfig: current });
+    const patchSnapshot = vi.fn();
+    const pushRuntimeConfigToSidecar = vi.fn();
+    const result = await persistInputOptionChange({ workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true,
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' }, fields: { permissionMode: 'no-restrictions' },
+      patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig, patchSnapshot, pushRuntimeConfigToSidecar,
+    });
+    expect(result.snapshotWriteFailed).toBe(false);
+    expect(result.errors[0]).toContain('Agent Runtime changed');
+    expect(patchSnapshot).toHaveBeenCalledWith({ permissionMode: 'no-restrictions' });
+    expect(pushRuntimeConfigToSidecar).toHaveBeenCalledWith({ permissionMode: 'no-restrictions' });
+    expect(state.config.agents![0].runtimeConfig).toEqual(current);
+  });
+
+  it('keeps a Managed Codex toolbar model change in place after the Agent default switches', async () => {
+    const { persistInputOptionChange } = await import('@/api/persistInputOption');
+    const current = { source: 'system-cli' as const, model: 'system-model' };
+    Object.assign(state.config.agents![0], { runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
+      runtimeConfig: current });
+    const patchSnapshot = vi.fn();
+    const pushRuntimeConfigToSidecar = vi.fn();
+    const selection = { kind: 'runtime-backed-provider', providerId: 'codex-sub',
+      runtime: 'codex', runtimeSource: 'managed-provider', model: 'managed-model' } as const;
+    const result = await persistInputOptionChange({ workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: true,
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      fields: { runtimeBackedProviderSelection: selection, reasoningEffort: 'default' },
+      runtimeModelCatalog: [{ value: 'managed-model', displayName: 'Managed Model', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+      patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig, patchSnapshot, pushRuntimeConfigToSidecar,
+    });
+    expect(result.snapshotWriteFailed).toBe(false);
+    expect(result.errors[0]).toContain('Agent Runtime changed');
+    expect(patchSnapshot).toHaveBeenCalledWith(expect.objectContaining({ providerExecutionIdentity: selection, model: 'managed-model' }));
+    expect(pushRuntimeConfigToSidecar).toHaveBeenCalledWith({ model: 'managed-model', reasoningEffort: 'default' });
+    expect(state.config.agents![0].runtimeConfig).toEqual(current);
   });
 
   it('restores only committed fields and preserves an unrelated concurrent Agent update', async () => {

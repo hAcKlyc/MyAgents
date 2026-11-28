@@ -188,7 +188,16 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       let defaults;
       try {
         const { commitAgentModelSelection } = await import('../admin-api');
-        defaults = await commitAgentModelSelection(body.agentId, selection, effort); }
+        const agentSelection: AgentModelSelection = runtime === 'codex' && metadata.runtimeSource === 'managed-provider'
+          ? { kind: 'external-cli', runtime, runtimeSource: 'managed-provider', model: selection.model }
+          : selection;
+        const modelCatalog = agentSelection.kind === 'external-cli' ? context.options.map(item => ({
+          ...item.capabilities, value: item.selection.model, displayName: item.name,
+        })) : undefined;
+        defaults = modelCatalog
+          ? await commitAgentModelSelection(body.agentId, agentSelection, undefined, modelCatalog)
+          : await commitAgentModelSelection(body.agentId, agentSelection, effort);
+      }
       catch { defaults = { success: false, error: '当前会话已修改，Agent 默认模型保存失败' }; }
       return json({ success: defaults.success, sessionConfig: 'saved', runtimeApply: applied.status ?? 'applied', agentDefault: defaults.success ? 'saved' : 'failed', error: defaults.error, reloadPatch: defaults.success ? (defaults.data as { reloadPatch?: unknown })?.reloadPatch : undefined });
     }

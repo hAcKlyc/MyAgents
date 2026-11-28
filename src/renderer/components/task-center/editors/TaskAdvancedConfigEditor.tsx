@@ -323,16 +323,15 @@ export function TaskAdvancedConfigEditor(props: Props) {
   // the explicit clear flag (handled at the caller level via
   // `setProviderId(undefined) + setModel(undefined)`) so nothing stays
   // half-set.
-  const selectBuiltinFollow = useCallback(() => {
-    setProviderId(undefined);
-    setModel(undefined);
+  const selectProductModel = useCallback((provider?: string, model?: string) => {
+    setProviderId(provider);
+    setModel(model);
+    if (effectiveRuntime === 'dsh' && runtimeConfig?.model) {
+      // A repeat selection still repairs the historical model carrier.
+      setRuntimeConfig(clearRuntimeModelOverride(runtimeConfig) ?? {});
+    }
     setModelPickerOpen(null);
-  }, [setProviderId, setModel]);
-  const selectBuiltinModel = useCallback((pid: string, mid: string) => {
-    setProviderId(pid);
-    setModel(mid);
-    setModelPickerOpen(null);
-  }, [setProviderId, setModel]);
+  }, [effectiveRuntime, runtimeConfig, setProviderId, setModel, setRuntimeConfig]);
   const selectExternalFollow = useCallback(() => {
     if (runtimeConfig?.model) {
       setRuntimeConfig(clearRuntimeModelOverride(runtimeConfig));
@@ -488,8 +487,8 @@ export function TaskAdvancedConfigEditor(props: Props) {
               pickedProvider={pickedProvider}
               pickedProviderAvailable={pickedProviderAvailable}
               pickedModelLabel={pickedModelLabel}
-              onSelectBuiltinFollow={selectBuiltinFollow}
-              onSelectBuiltinModel={selectBuiltinModel}
+              onSelectBuiltinFollow={() => selectProductModel()}
+              onSelectBuiltinModel={selectProductModel}
               // External
               effectiveRuntime={effectiveRuntime}
               effectiveRuntimeLabel={effectiveRuntimeLabel}

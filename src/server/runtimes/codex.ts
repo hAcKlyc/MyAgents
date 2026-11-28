@@ -3590,7 +3590,7 @@ export class CodexRuntime implements AgentRuntime {
     return { ...detection, version: detection.version.replace(/^codex-cli\s*/i, '') };
   }
 
-  async queryModels(options: { runtimeSource?: RuntimeSource; process?: RuntimeProcess; signal?: AbortSignal } = {}): Promise<RuntimeModelInfo[]> {
+  async queryModels(options: NonNullable<Parameters<AgentRuntime['queryModels']>[0]> = {}): Promise<RuntimeModelInfo[]> {
     const { signal } = options;
     signal?.throwIfAborted();
     const runtimeSource = options.runtimeSource ?? 'system-cli';
@@ -3610,7 +3610,7 @@ export class CodexRuntime implements AgentRuntime {
     }
     let context: CodexCommandContext;
     try {
-      const resolving = resolveCodexCommandContext({ source: runtimeSource });
+      const resolving = resolveCodexCommandContext({ source: runtimeSource, catalogTarget: options.catalogTarget });
       context = await (signal ? raceWithAbortSignal(resolving, signal) : resolving);
       signal?.throwIfAborted();
     } catch (err) {
@@ -3621,7 +3621,9 @@ export class CodexRuntime implements AgentRuntime {
       );
       throw new Error(`Codex installation unavailable for ${runtimeSource}`);
     }
-    const cacheKey = codexModelCacheKey(runtimeSource, context);
+    const cacheKey = options.catalogTarget
+      ? `desktop-system-cli:${options.catalogTarget.revision}`
+      : codexModelCacheKey(runtimeSource, context);
     // Return cached if fresh
     const cached = modelCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < MODEL_CACHE_TTL_MS) {

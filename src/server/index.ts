@@ -3358,6 +3358,7 @@ async function main() {
               signal: request.signal,
               throwOnError: type === 'codex' || type === 'antigravity',
               inventoryRevision: url.searchParams.get('inventoryRevision') ?? undefined,
+              desktopInventory: true,
             },
           );
           return jsonResponse({ models });
@@ -12000,7 +12001,7 @@ description: >
             const agentResult = await migrateAgentRuntimePreferences();
             const sessionResult = await migrateSessionRuntimeBindings();
             console.log(
-              `[migration] Runtime bindings: agents=${agentResult.migratedAgents} channels=${agentResult.migratedChannels} incompatibleAgents=${agentResult.incompatibleAgentIds.length} incompatibleChannels=${agentResult.incompatibleChannelIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,
+              `[migration] Runtime bindings: agents=${agentResult.migratedAgents} incompatibleAgents=${agentResult.incompatibleAgentIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,
             );
             emitDeferredPhaseDone('cleanup');
           },

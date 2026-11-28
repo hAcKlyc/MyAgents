@@ -1,3 +1,4 @@
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
@@ -297,6 +298,9 @@ export default function Launcher({
   const launcherRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, launcherProvider?.id);
   // The same runtime-scoped value drives the menu and the new Session handoff.
   // Cached/configured permissions from another runtime are not portable.
+  const launcherPreference = useMemo(() => agentRuntimePreferenceForRuntime(
+    launcherRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined,
+  ), [launcherRuntime, usesManagedCodexProvider]);
   const effectiveLauncherPermissionMode = (usesManagedCodexProvider ? projectManagedCodexPermissionToRuntime(launcherPermissionMode) ?? getDefaultRuntimePermissionMode('codex') :
     projectPermissionModeForRuntime(launcherPermissionMode, launcherRuntime)
       ?? getDefaultRuntimePermissionMode(launcherRuntime)
@@ -586,6 +590,7 @@ export default function Launcher({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
+          runtimePreference: launcherPreference,
           fields: { permissionMode: mode },
           patchProject,
           patchAgentConfig,
@@ -597,6 +602,7 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
+      launcherPreference,
     ],
   );
 
@@ -604,9 +610,9 @@ export default function Launcher({
     (model: string | undefined) => {
       setLauncherSelectedModel(model);
       const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
+      const modelCapabilities = launcherRuntimeModels.find(item => model ? item.value === model : item.isDefault);
       const nextEffort = usesNativeEffort
-        ? reasoningEffortAfterModelChange(launcherReasoningEffort, launcherRuntimeModels.find(item =>
-            model ? item.value === model : item.isDefault))
+        ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities)
         : launcherReasoningEffort;
       setLauncherReasoningEffort(nextEffort);
       if (nextEffort !== launcherReasoningEffort) toastRef.current.info(t('chat:input.reasoningModelReset'));
@@ -615,8 +621,10 @@ export default function Launcher({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
+          runtimePreference: launcherPreference,
+          runtimeModelCatalog: usesNativeEffort ? launcherRuntimeModels : undefined,
           fields: isExternalRuntime
-            ? { runtimeModel: model ?? null, ...(usesNativeEffort ? { reasoningEffort: nextEffort } : {}) }
+            ? { runtimeModel: model ?? null }
             : { builtinModel: model ?? null },
           patchProject,
           patchAgentConfig,
@@ -628,6 +636,7 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
+      launcherPreference,
       launcherReasoningEffort,
       launcherRuntimeModels,
       launcherRuntime,
@@ -653,6 +662,7 @@ export default function Launcher({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
+          runtimePreference: launcherPreference,
           fields: {
             reasoningEffort: effort,
             ...(normalizedModel ? { runtimeModel: normalizedModel } : {}),
@@ -667,6 +677,7 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
+      launcherPreference,
       launcherSelectedModel,
       launcherRuntime, launcherRuntimeModels,
     ],

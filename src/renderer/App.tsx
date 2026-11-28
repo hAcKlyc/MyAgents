@@ -457,12 +457,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const tab = createNewTab();
     return { tabs: [tab] as Tab[], activeTabId: tab.id };
   });
-  const focusRevision = useRef(Date.now() * 1000);
+  const focusRevision = useRef(0);
+  const rendererId = rendererAttachment.rendererId;
   const publishTabFocus = useCallback((tabId: string) => {
     const revision = ++focusRevision.current;
-    if (isTauriEnvironment()) void tauriInvoke('cmd_publish_tab_focus', { tabId, focusRevision: revision })
+    if (rendererId) void tauriInvoke('cmd_publish_tab_focus', { rendererId, tabId, focusRevision: revision })
       .catch(error => console.warn('[App] Failed to publish Tab focus', error));
-  }, []);
+  }, [rendererId]);
   useEffect(() => { publishTabFocus(initialWorkspace.activeTabId); }, [initialWorkspace, publishTabFocus]);
   const { state: tabWorkspace, controller: tabWorkspaceController } =
     useTabWorkspaceController<Tab, typeof builtinTabModules>({
@@ -2579,7 +2580,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       ? { ...tab, parking: restored ? undefined : { phase: 'parked', failed: true } } : tab);
   }, [tabWorkspaceController]);
   const wakeParkedTab = useChatTabHibernation({
-    tabs, activeId: activeTabId, focusRevision,
+    tabs, activeId: activeTabId, rendererId, focusRevision,
     getTabs: () => tabWorkspaceController.getSnapshot().tabs,
     transitioning: tab => !!loadingTabs[tab.id] || sessionResourceTransitionsRef.current.claims.has(tab.sessionId),
     setParking: setTabParking, ensure: materializeExistingSessionTab,

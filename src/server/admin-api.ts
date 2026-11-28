@@ -1,3 +1,4 @@
+import { resolveDshTaskModel } from '../shared/types/task';
 import { readChannelIdentities, projectConfiguredChannel, projectScopedChannels } from './utils/channel-discovery';
 import { nextAgentNetworkExposureRevision } from "../shared/config-types";
 import { MODEL_ADD_OPTIONS_HELP } from '../shared/modelAddOptions';
@@ -6189,12 +6190,12 @@ export async function handleCronUpdate(payload: {
     // Runtime updates are patches. Validate against the persisted complete
     // identity so changing runtimeConfig/model alone cannot inherit an
     // unrelated current-Agent default.
-    validationPayload = {
-      ...(current.data as Record<string, unknown>),
-      ...payload.patch,
-    };
+    validationPayload = mergeTaskRuntimeValidationPayload(
+      current.data as Record<string, unknown>,
+      payload.patch,
+    );
   }
-  const validationError = await validateTaskOverrides(validationPayload);
+  const validationError = await validateTaskOverrides(validationPayload, payload.patch);
   if (validationError) return validationError;
   const resp = await managementApi('/api/cron/update', 'POST', payload);
   if (resp.ok) {
@@ -7057,7 +7058,7 @@ export async function handleTaskUpdate(
       payload,
     );
   }
-  const validationError = await validateTaskOverrides(validationPayload);
+  const validationError = await validateTaskOverrides(validationPayload, payload);
   if (validationError) return validationError;
   const resp = await managementApi('/api/task/update', 'POST', payload);
   return wrapMgmtResponse(resp);
@@ -9222,6 +9223,7 @@ function mergeTaskRuntimeValidationPayload(
  */
 async function validateTaskOverrides(
   payload: TaskOverrideFields,
+  patch?: Record<string, unknown>,
 ): Promise<AdminResponse | null> {
   if (
     payload.providerId !== undefined &&
@@ -9258,14 +9260,12 @@ async function validateTaskOverrides(
   );
   const hasProviderOverride =
     typeof payload.providerId === 'string' && payload.providerId.trim() !== '';
-  const hasModelOverride =
-    typeof payload.model === 'string' && payload.model.trim() !== '';
-  if (hasProviderOverride && !hasModelOverride) {
-    return {
-      success: false,
-      error:
-        '--providerId requires --model so the Task cannot cross-route a provider to an inherited model.',
-    };
+  const missingProviderModel = {
+    success: false,
+    error: '--providerId requires --model so the Task cannot cross-route a provider to an inherited model.',
+  };
+  if (hasProviderOverride && ![payload.model, runtimeConfigModel].some(value => typeof value === 'string' && value.trim())) {
+    return missingProviderModel;
   }
   if (
     hasProviderOverride &&
@@ -9391,6 +9391,16 @@ async function validateTaskOverrides(
   }
   const { runtime: effectiveRuntime, runtimeSource: effectiveRuntimeSource } =
     effectiveRuntimeIdentity;
+  const replacesLegacyModel = patch?.runtimeConfig == null
+    && (typeof patch?.model === 'string' || patch?.clearProviderOverride === true);
+  const dshModel = effectiveRuntime === 'dsh'
+    ? resolveDshTaskModel(payload.model, replacesLegacyModel ? undefined : runtimeConfigModel)
+    : undefined;
+  if (dshModel?.error) return { success: false, error: dshModel.error };
+  const productModel = dshModel ? dshModel.model : payload.model;
+  if (hasProviderOverride && (typeof productModel !== 'string' || !productModel.trim())) {
+    return missingProviderModel;
+  }
   if (runtimeConfigSource === 'integrated' && effectiveRuntime !== 'dsh') {
     return {
       success: false,
@@ -9483,8 +9493,8 @@ async function validateTaskOverrides(
   // trust the caller". builtin runtime model ids depend on the active
   // provider — out of scope for this validator.
   const modelOverride =
-    effectiveRuntime === 'builtin' || runtimeConfigModel === undefined
-      ? payload.model
+    effectiveRuntime === 'builtin' || dshModel || runtimeConfigModel === undefined
+      ? productModel
       : runtimeConfigModel;
   if (
     effectiveRuntime === 'dsh' &&
@@ -9937,18 +9947,25 @@ async function commitAgentConfigIntent(
 }
 
 /** IM owns the subsequent Rust refresh after releasing its peer fence. */
-export async function commitAgentModelSelection(id: string, selection: AgentModelSelection, effort?: string): Promise<AdminResponse> {
+export async function commitAgentModelSelection(
+  id: string,
+  selection: AgentModelSelection,
+  effort?: string,
+  modelCatalog?: readonly RuntimeModelInfo[],
+): Promise<AdminResponse> {
   return commitAgentConfigIntent(id, (current, config) => {
-    if (selection.kind === 'product-provider') {
-      const provider = getAllEffectiveProviders(config).find(candidate => candidate.id === selection.providerId);
+    const providerId = selection.kind === 'product-provider' ? selection.providerId
+      : selection.runtimeSource === 'managed-provider' ? CODEX_SUBSCRIPTION_PROVIDER_ID : undefined;
+    if (providerId) {
+      const provider = getAllEffectiveProviders(config).find(candidate => candidate.id === providerId);
       const error = provider ? getProviderSelectionError(provider, config) : '供应商已不可用';
       const models = Array.isArray(provider?.models) ? provider.models : [];
-      if (error || (selection.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID && !models.some(model => model && typeof model === 'object' && model.model === selection.model))) {
+      if (error || (providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID && !models.some(model => model && typeof model === 'object' && model.model === selection.model))) {
         return { ok: false, response: { success: false, error: error ?? '模型已不可用，Agent 默认设置未修改' } };
       }
     }
     const agent = current as import('../shared/types/agent').AgentConfig;
-    const patch = resolveAgentConfigMutation(agent, mutationForAgentModelSelection(agent, selection, effort));
+    const patch = resolveAgentConfigMutation(agent, mutationForAgentModelSelection(agent, selection, effort, modelCatalog));
     return { ok: true, agent: { ...current, ...patch } as AgentConfigSlim, projectPatch: patch, livePatch: patch };
   }, 'model-selection');
 }

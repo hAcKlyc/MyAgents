@@ -48,10 +48,11 @@ const USER_RELATIVE_DIRS: &[&str] = &[
 ///
 /// Returns the full path to the binary, or `None` if not found anywhere.
 pub fn find(binary_name: &str) -> Option<PathBuf> {
-    // Preserve user shell selection before common discovery fallbacks.
-    let search_path = augmented_path();
+    find_in_path(binary_name, &augmented_path())
+}
 
-    which::which_in(binary_name, Some(&search_path), ".").ok()
+pub(crate) fn find_in_path(binary_name: &str, search_path: &std::ffi::OsStr) -> Option<PathBuf> {
+    which::which_in(binary_name, Some(search_path), ".").ok()
 }
 
 /// Build an augmented PATH string that includes common system binary directories.

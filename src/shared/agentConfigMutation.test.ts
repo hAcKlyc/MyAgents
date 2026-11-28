@@ -4,6 +4,9 @@ import { agentUsesManagedCodexProvider, createRuntimeBackedProviderIdentity } fr
 import { resolveAgentRuntimeSelection } from './types/runtime';
 import type { AgentConfig } from './types/agent';
 
+const systemCodex = { family: 'external', id: 'codex' } as const;
+const managedCodex = { family: 'managed-provider', id: 'managed-codex' } as const;
+
 const agent: AgentConfig = { id: 'a', name: 'test', enabled: false, permissionMode: 'auto', runtime: 'codex', channels: [], runtimeConfig: { model: 'model-b', permissionMode: 'full-auto', envPolicy: { proxy: 'terminal' } } };
 
 describe('Agent execution edits at the config writer', () => {
@@ -47,9 +50,59 @@ describe('Agent execution edits at the config writer', () => {
     expect(next.permissionMode).toBe('plan');
   });
   it('changes only the requested field against latest state', () => {
-    const patch = resolveAgentConfigMutation(agent, { runtimeConfigPatch: { reasoningEffort: 'high' } });
+    const patch = resolveAgentConfigMutation(agent, { runtimeConfigPatch: { preference: systemCodex, fields: { reasoningEffort: 'high' } } });
     expect(patch).toEqual({ runtimeConfig: { ...agent.runtimeConfig, reasoningEffort: 'high' } });
     expect(patch).not.toHaveProperty('runtimeConfigPatch');
+  });
+  it('keeps historical model, permission, and effort when reselecting Managed Codex', () => {
+    const current: AgentConfig = {
+      ...agent, runtime: 'builtin', providerId: 'codex-sub', model: 'gpt-fixture',
+      runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' },
+      permissionMode: 'plan', runtimeConfig: { reasoningEffort: 'high', envPolicy: { proxy: 'terminal' } },
+    };
+    expect(resolveAgentConfigMutation(current, { runtime: 'codex', runtimePreference: managedCodex })).toMatchObject({
+      runtime: 'codex', runtimePreference: managedCodex, providerId: undefined, model: undefined,
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-fixture', permissionMode: 'suggest',
+        reasoningEffort: 'high', envPolicy: { proxy: 'terminal' } },
+    });
+  });
+  it('rejects a stale native edit for a different Codex source', () => {
+    expect(() => resolveAgentConfigMutation(agent, {
+      runtimeConfigPatch: { preference: managedCodex, fields: { permissionMode: 'no-restrictions' } },
+    })).toThrow('Agent Runtime changed');
+  });
+  it('checks a selected model against the latest saved effort', () => {
+    const current: AgentConfig = { ...agent, runtimeConfig: { ...agent.runtimeConfig, reasoningEffort: 'high' } };
+    const change = (reasoningEffort: string) => resolveAgentConfigMutation(current, {
+      runtimeConfigPatch: { preference: systemCodex, fields: { model: 'next' },
+        modelCatalog: [{ value: 'next', displayName: 'Next', supportedReasoningEfforts: [{ reasoningEffort }] }] },
+    });
+    expect(change('high').runtimeConfig?.reasoningEffort).toBe('high');
+    expect(change('low').runtimeConfig?.reasoningEffort).toBe('default');
+  });
+  it('validates latest Agent effort against the actual catalog default when clearing the model', () => {
+    const current: AgentConfig = { ...agent, runtimePreference: managedCodex, runtimeConfig: { ...agent.runtimeConfig, reasoningEffort: 'high' } };
+    const patch = resolveAgentConfigMutation(current, {
+      runtimeConfigPatch: { preference: managedCodex, fields: { model: undefined },
+        modelCatalog: [{ value: 'default-model', displayName: 'Native Default', isDefault: true,
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }] },
+    });
+    expect(patch.runtimeConfig).toMatchObject({ reasoningEffort: 'default', model: undefined });
+  });
+  it('preserves the latest effort encoded in a historical Antigravity family selection', () => {
+    const current: AgentConfig = {
+      ...agent, runtime: 'antigravity', runtimeConfig: { model: 'gemini-neon-high' },
+    };
+    const preference = { family: 'external', id: 'antigravity' } as const;
+    const modelCatalog = [
+      { value: 'gemini-neon', displayName: 'Gemini Neon',
+        supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'low' }] },
+      { value: 'another', displayName: 'Another',
+        supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ];
+    expect(resolveAgentConfigMutation(current, {
+      runtimeConfigPatch: { preference, fields: { model: 'another' }, modelCatalog },
+    }).runtimeConfig).toEqual({ model: 'another', reasoningEffort: 'high' });
   });
   it('scrubs runtime-specific values while retaining current environment policy', () => {
     const patch = resolveAgentConfigMutation(agent, { runtime: 'claude-code' });

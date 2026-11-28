@@ -18,12 +18,13 @@ import { useTranslation } from 'react-i18next';
 
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { isProviderAvailable } from '@/config/configService';
+import { useConfigData } from '@/config/useConfigData';
 import { isRuntimeBackedProvider } from '../../shared/providerExecution';
 import RuntimeSelector from './RuntimeSelector';
 import { type RuntimeOption, RUNTIME_PRESENTATION } from './runtimePresentation';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
-import { CC_MODELS } from '../../shared/types/runtime';
+import { CC_MODELS, type RuntimeModelInfo } from '../../shared/types/runtime';
 import { projectProvidersForRuntime } from '@/utils/runtimeProviderProjection';
 import type { AppConfig } from '@/config/types';
 import { Popover, type PopoverPlacement } from '@/components/ui/Popover';
@@ -53,7 +54,7 @@ export interface HelperModelPickerProps {
     apiKeys: Record<string, string>;
     verifyStatus: Record<string, ProviderVerifyStatus>;
     value: HelperModelPickerValue;
-    onChange: (providerId: string, model: string) => void;
+    onChange?: (providerId: string, model: string, modelCatalog?: readonly RuntimeModelInfo[]) => void;
     /** Called when the user clicks the empty-state CTA (no provider configured). */
     onNavigateToProviders?: () => void;
     onNavigateToRuntimeSettings?: () => void;
@@ -130,13 +131,14 @@ export function HelperModelPicker({
     }, [onOpenChange]);
 
     const detection = useRuntimeDetections();
+    const { managedCodexRuntimeModels } = useConfigData();
     const option = runtimeSelection?.option ?? 'builtin';
     const native = option !== 'builtin' && option !== 'dsh';
     const catalogRuntime = option === 'codex' || option === 'antigravity' ? option : undefined;
     const nativeCatalog = useRuntimeModelCatalog(catalogRuntime, open, 'system-cli',
         catalogRuntime ? detection.detections[catalogRuntime].revision : undefined);
-    const nativeModels = option === 'managed-codex'
-        ? providers.find(isRuntimeBackedProvider)?.models.map(model => ({ value: model.model, displayName: model.modelName || model.model })) ?? []
+    const nativeModels: readonly RuntimeModelInfo[] = option === 'managed-codex'
+        ? managedCodexRuntimeModels
         : option === 'claude-code' ? CC_MODELS : nativeCatalog.models;
     const selectedProvider = providers.find(p => p.id === value.providerId);
     const modelDisplayName = (() => {
@@ -170,9 +172,9 @@ export function HelperModelPicker({
             >
                 {(() => {
                     if (native) return <GroupedModelList flat selectedModelId={value.model} onDismiss={() => setOpen(false)}
-                        follow={{ name: t('teamAi.defaultModel'), selected: !value.model, select: () => { onChange('', ''); setOpen(false); } }}
+                        follow={{ name: t('teamAi.defaultModel'), selected: !value.model, select: () => { onChange?.('', '', nativeModels); setOpen(false); } }}
                         groups={[{ id: option, name: RUNTIME_PRESENTATION[option].name, models: nativeModels.map(model => ({
-                            id: model.value, name: model.displayName, select: () => { onChange('', model.value); setOpen(false); },
+                            id: model.value, name: model.displayName, select: () => { onChange?.('', model.value, nativeModels); setOpen(false); },
                         })) }]} />;
                     const availableProviders = projectProvidersForRuntime(providers, option, value.providerId).filter(p =>
                         isProviderAvailable(p, apiKeys, verifyStatus),
@@ -195,7 +197,7 @@ export function HelperModelPicker({
                         <GroupedModelList onDismiss={() => setOpen(false)}
                             selectedGroupId={value.providerId} selectedModelId={value.model}
                             groups={providerModelGroups(availableProviders, (providerId, model) => {
-                                onChange(providerId, model);
+                                onChange?.(providerId, model);
                                 setOpen(false);
                             }, true)} />
                     );

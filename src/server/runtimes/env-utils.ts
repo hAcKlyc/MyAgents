@@ -76,8 +76,10 @@ function which(command: string, pathStr: string): string | null {
 export function augmentedProcessEnv(
   runtime: ExternalRuntimeId,
   policy?: RuntimeEnvPolicy,
+  searchPath?: string,
 ): Record<string, string | undefined> {
   const env = getShellEnv();
+  if (searchPath !== undefined) env[process.platform === 'win32' ? 'Path' : 'PATH'] = searchPath;
 
   if (policy?.proxy !== 'terminal') return getRuntimeProxyEnvironment(runtime, env);
 

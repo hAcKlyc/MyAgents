@@ -184,7 +184,9 @@ describe('private IM Session model owner', () => {
     metadata.providerExecutionIdentity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'old' });
     await choose(selection('codex-sub', 'codex-live'));
     expect(metadata.reasoningEffort).toBe('default');
-    expect(mocks.commit).toHaveBeenCalledWith('a', selection('codex-sub', 'codex-live'), 'default');
+    expect(mocks.commit).toHaveBeenCalledWith('a', {
+      kind: 'external-cli', runtime: 'codex', runtimeSource: 'managed-provider', model: 'codex-live',
+    }, undefined, [expect.objectContaining({ value: 'codex-live', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })]);
   });
   it('refuses unproven legacy metadata without promoting it from current defaults', async () => {
     metadata.configSnapshotAt = undefined;

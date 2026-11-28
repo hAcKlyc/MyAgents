@@ -304,7 +304,7 @@ Renderer replacement 停止主窗口 Tab 的旧 SSE transport，并由 BrowserMa
 
 SDK 后台活动整表转为空、外部 Runtime 报告的子 Agent 终态、Antigravity 结算以及 DSH root Job 的原生结算时间都能补齐后台空闲起点。已知完成时间从该时刻起计满一小时，仍在运行而没有完成时间时从最后一次忙碌观察重新计时。
 
-Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和前台意图。回滚恢复该代次的准入与 SSE 对账。Node 确认收到仍有效的预留并完成原生退休后，Rust 才移除进程条目、发出 native stop event，再退休 SSE、浏览器资源和完整进程树。系统休眠可能跨越预留期限，超期或缺少确认时保留进程。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。
+Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和当前 Renderer attachment 的前台序号。收到退休确认后，Rust 回收精确进程代次、对应 SSE 和浏览器资源。退休请求结果不明时，只有 Node 明确确认该代次仍可接收工作，Rust 才重新开放准入；否则沿相同回收路径完成进程树退出。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。
 
 ## 7. 配置写入方向
 

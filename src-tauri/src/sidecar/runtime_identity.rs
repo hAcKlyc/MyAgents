@@ -240,6 +240,24 @@ pub(crate) fn resolve_agent_runtime_identity_from_config(
     resolve_agent_runtime_identity_from_values(&cfg, &projects, workspace_path)
 }
 
+/// Read the same inherited Runtime a new Session in this workspace will use.
+pub(crate) fn inherited_workspace_runtime(
+    data_dir: &std::path::Path,
+    workspace_path: &std::path::Path,
+) -> RuntimeIdentity {
+    let cfg = crate::config_io::read_config_json(&data_dir.join("config.json")).unwrap_or_default();
+    let projects =
+        crate::config_io::read_config_json(&data_dir.join("projects.json")).unwrap_or_default();
+    resolve_agent_runtime_identity_from_values(&cfg, &projects, workspace_path).unwrap_or_else(
+        || {
+            configured_distribution_default_runtime_identity_for(
+                &cfg,
+                crate::runtime_distribution_policy::policy(),
+            )
+        },
+    )
+}
+
 pub(crate) fn resolve_agent_runtime_identity_by_id_from_config(
     agent_id: &str,
 ) -> Option<RuntimeIdentity> {

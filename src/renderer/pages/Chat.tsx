@@ -1,3 +1,4 @@
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
 import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
@@ -245,6 +246,7 @@ import {
 } from '../../shared/types/runtime';
 import type {
   RuntimeType,
+  RuntimeModelInfo,
   RuntimeSource,
   RuntimeDetections,
   RuntimeConfig,
@@ -3245,6 +3247,7 @@ export default function Chat({
       model?: string | null;
       /** External runtime model. Routed to `agent.runtimeConfig.model`. */
       runtimeModel?: string | null;
+      runtimeModelCatalog?: readonly RuntimeModelInfo[];
       permissionMode?: PermissionMode | string;
       /** #324 — 推理强度 setting ('default' | level). The helper routes it to
        *  `agent.reasoningEffort` (builtin) / `agent.runtimeConfig.reasoningEffort`
@@ -3294,6 +3297,8 @@ export default function Chat({
         agentId: currentProject.agentId ?? null,
         isExternalRuntime,
         usesProductConfiguration: currentRuntime === 'dsh',
+        runtimePreference: agentRuntimePreferenceForRuntime(currentRuntime, currentRuntimeSource),
+        runtimeModelCatalog: nextManagedModel ? codexModels : patch.runtimeModelCatalog,
         fields: {
           builtinSelection: patch.builtinSelection,
           builtinProviderEnvPolicy: patch.builtinProviderEnvPolicy,
@@ -3393,6 +3398,7 @@ export default function Chat({
       sessionId,
       isExternalRuntime,
       currentRuntime,
+      currentRuntimeSource,
       cliSessionSettings,
       currentAgent?.runtimeConfig,
       patchSnapshot,
@@ -4521,6 +4527,7 @@ export default function Chat({
         : undefined;
       const persisted = await persistTabConfigChange({
         runtimeModel: model ?? null,
+        runtimeModelCatalog: usesNativeEffort ? (runtimeModels ?? []) : undefined,
         ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
       });
       if (!persisted) return;
