@@ -130,7 +130,7 @@ import {
   type SessionCompletionTerminal,
 } from '../../shared/sessionCompletion';
 import { isPendingSessionId } from '../../shared/constants';
-import { assertSessionPrimaryDirectory, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
+import { assertSessionPrimaryDirectory, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, SessionPrimaryDirectoryError, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   resolveManualInputResponseMode,
   type TurnOwner,
@@ -2461,6 +2461,7 @@ async function resumePendingDshRootOperation(
   setExternalSessionMessages(sessionId, transcript.messages, transcript.cursor);
   const images = resolveImagePayloads(sessionId, replay.images);
   assertDshResolvedImagesMatch(pending, images);
+  assertSessionPrimaryDirectory(getExternalLifecycleWorkspacePath());
 
   clearExternalPrewarmingSession();
   setExternalTurnCompleted(false);
@@ -2546,6 +2547,7 @@ async function resumePendingDshInputs(
           clientUserMessageId: input.clientUserMessageId,
         });
       } else {
+        assertSessionPrimaryDirectory(context.workspacePath ?? getExternalLifecycleWorkspacePath());
         await runtime.steerMessage(process, replay.message, images, {
           clientOperationId: input.clientOperationId,
           clientUserMessageId: input.clientUserMessageId,
@@ -3481,6 +3483,8 @@ export async function restoreExternalSessionState(
     try {
       await prewarmExternalSession({ sessionId, workspacePath, scenario });
     } catch (error) {
+      // A missing primary delays native recovery. Product history is already restored.
+      if (error instanceof SessionPrimaryDirectoryError) return { success: true };
       return {
         success: false,
         error: `DSH root operation recovery failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -7126,7 +7130,7 @@ function pendingQueuedDshRootRecoveryContext(): Readonly<{
   const workspacePath = getExternalLifecycleWorkspacePath();
   if (!sessionId || !workspacePath) return null;
   const metadata = getSessionMetadata(sessionId);
-  if (!metadata?.pendingDshRootOperation && !metadata?.pendingDshInputs?.length)
+  if (!metadata?.pendingDshRootOperation && !metadata?.pendingDshMutation && !metadata?.pendingDshInputs?.length)
     return null;
   return { sessionId, workspacePath, scenario: getExternalLifecycleScenario() };
 }
@@ -7163,8 +7167,8 @@ function ensureQueuedDshRootRecovery(): Promise<void> {
     }
   })()
     .catch((error) => {
-      const message =
-        'DSH root operation recovery failed before queued dispatch';
+      const message = error instanceof SessionPrimaryDirectoryError
+        ? error.message : 'DSH root operation recovery failed before queued dispatch';
       console.error(
         `[external-session] ${message}:`,
         summarizeExternalRuntimeMessageForLog(error),
@@ -7270,6 +7274,15 @@ function enqueueExternalInput(
   userMessageId: string;
   dispatch: Promise<ExternalSendResult>;
 } {
+  try {
+    assertSessionPrimaryDirectory(context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch (error) {
+    return {
+      queued: false,
+      userMessageId: nextExternalUserMessageId(),
+      dispatch: Promise.resolve({ queued: false, error: error instanceof Error ? error.message : String(error) }),
+    };
+  }
   if (context.asyncQuestionReply) {
     const reply = context.asyncQuestionReply;
     const sessionId = context.sessionId;
@@ -8706,6 +8719,8 @@ export async function compactExternalContext(): Promise<{
 
   let started = false;
   try {
+    const unavailable = externalConversationWorkspaceFailure(getExternalLifecycleWorkspacePath());
+    if (unavailable) return unavailable;
     const active = await getCodexConversationBranchPair();
     if (!active || active.process.exited || !active.runtime.compactContext) {
       return {
@@ -8805,6 +8820,14 @@ export type ExternalConversationOperationResult = {
   title?: string;
 };
 
+function externalConversationWorkspaceFailure(workspacePath: string): ExternalConversationOperationResult | undefined {
+  try {
+    assertSessionPrimaryDirectory(workspacePath);
+  } catch (error) {
+    return { success: false, status: 409, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function externalConversationBranchFailure(
   error: unknown,
 ): ExternalConversationOperationResult {
@@ -8900,6 +8923,7 @@ async function recoverPendingDshConversationMutationAfterLease(): Promise<void> 
     restartSidecarForConversationMutation('source-stop-unconfirmed');
     return;
   }
+  if (externalConversationWorkspaceFailure(workspacePath)) return;
   const recovery = await prewarmExternalSession({
     sessionId,
     workspacePath,
@@ -9011,6 +9035,8 @@ async function forkDshConversation(
         error: 'The DSH Session binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(source.agentDir);
+    if (unavailable) return unavailable;
     const active = await getDshConversationMutationPair();
     if (!active) {
       return {
@@ -9170,6 +9196,8 @@ async function rewindDshConversation(
         error: 'The DSH Session binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(metadata.agentDir);
+    if (unavailable) return unavailable;
     const active = await getDshConversationMutationPair();
     if (!active) {
       return {
@@ -9370,6 +9398,8 @@ export async function rewindExternalConversation(
     if (!metadata || !data || !metadata.runtimeSessionId) {
       return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'The Codex conversation binding is unavailable' };
     }
+    const unavailable = externalConversationWorkspaceFailure(metadata.agentDir);
+    if (unavailable) return unavailable;
     const targetUserIndex = data.messages.findIndex(message => message.id === userMessageId && message.role === 'user');
     const anchoredAssistants = data.messages.filter(message => (
       message.role === 'assistant'
@@ -9550,6 +9580,8 @@ export async function forkExternalConversation(
         error: 'The Codex conversation binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(source.agentDir);
+    if (unavailable) return unavailable;
     const targetIndex = source.messages.findIndex(
       (message) =>
         message.id === assistantMessageId && message.role === 'assistant',
@@ -9715,6 +9747,7 @@ export function resolvePrewarmModel(
 }
 
 async function openUnboundTransport(target: string, runtimeType: RuntimeType, initial: SessionStartOptions): Promise<void> {
+  assertSessionPrimaryDirectory(initial.workspacePath);
   const finish = beginExternalLifecycleStart(target);
   const retiring = retireExternalUnbound();
   const ready = (async () => {

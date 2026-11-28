@@ -1,5 +1,6 @@
 import type { UnifiedEvent } from './types';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1389,6 +1390,65 @@ function runInjectedTurn(harness: Harness, request: TestInjectedTurnRequest) {
 }
 
 describe('external SessionEngine with fake runtime', () => {
+  it.each(['settled', 'interrupted'] as const)('keeps a %s DSH session readable without recreating its missing workspace during restore', async (state) => {
+    const harness = await createHarness([{ kind: 'success', text: 'recovered turn' }], { runtimeType: 'dsh' });
+    const sessionId = '39783cbd-727f-4e43-8a93-372f5699db39';
+    const runtimeSessionId = `runtime-${sessionId}`;
+    const workspacePath = join(harness.home, 'workspace');
+    const movedPath = join(harness.home, 'moved-workspace');
+    const previous = { id: `user-${sessionId}`, role: 'user' as const, content: 'existing DSH turn', timestamp: '2026-09-05T00:00:00.000Z' };
+    await harness.sessionStore.saveSessionMetadata(createSessionMetadata(workspacePath, {
+      id: sessionId, runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId,
+      configSnapshotAt: '2026-09-05T00:00:00.000Z',
+    }));
+    const transcript = await harness.sessionStore.loadSessionTranscript(sessionId);
+    const pending = state === 'interrupted' ? await harness.sessionStore.beginDshRootOperation({
+      sessionId, cursor: transcript.cursor, runtimeSessionId, clientOperationId: previous.id,
+      userMessage: previous, productImageSha256: [],
+    }) : undefined;
+    if (pending) expect(pending).toMatchObject({ success: true });
+    await expect(harness.sessionStore.appendSessionMessages(sessionId, transcript.cursor, [previous]))
+      .resolves.toMatchObject({ ok: true });
+    renameSync(workspacePath, movedPath);
+
+    const scenario = { type: 'desktop' as const };
+    await expect(harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
+      .resolves.toEqual({ success: true });
+    await harness.engine.updateAgents({});
+    expect(existsSync(workspacePath)).toBe(false);
+    await expect(harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario }))
+      .rejects.toThrow('primary directory is unavailable');
+    const send = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'must not start'),
+      permissionMode: 'workspace-autonomous',
+      images: [{ kind: 'inline_base64', name: 'test.png', mimeType: 'image/png', data: 'AA==' }],
+    });
+    await expect(send.dispatchAcceptance)
+      .resolves.toMatchObject({ accepted: false, error: expect.stringContaining('primary directory is unavailable') });
+    expect(broadcastEvents).toContainEqual(expect.objectContaining({
+      event: 'chat:agent-error', data: expect.objectContaining({ message: expect.stringContaining('primary directory is unavailable') }),
+    }));
+    if (!pending) {
+      await expect(harness.engine.rewindToUserMessage(previous.id))
+        .resolves.toMatchObject({ success: false, error: expect.stringContaining('primary directory is unavailable') });
+    }
+    expect((await harness.sessionStore.getSessionData(sessionId))?.messages.map(message => message.content))
+      .toEqual(['existing DSH turn']);
+    expect(harness.runtime.sentMessages).toEqual([]);
+    expect(harness.runtime.startSessionInitialMessages).toEqual([]);
+    expect(existsSync(join(harness.home, '.myagents', 'attachments', sessionId))).toBe(false);
+    expect(existsSync(workspacePath)).toBe(false);
+    if (pending?.success) {
+      expect(harness.sessionStore.getSessionMetadata(sessionId)?.pendingDshRootOperation)
+        .toMatchObject(pending.value);
+      renameSync(movedPath, workspacePath);
+      await expect(harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario }))
+        .resolves.toMatchObject({ prewarmed: true });
+      await waitFor(() => harness.runtime.sentMessages.includes(previous.content), 'recovered the pending DSH turn');
+      expect(harness.runtime.startSessionResumeIds).toEqual([runtimeSessionId]);
+    }
+  });
+
   it('settles a 45-minute media-only Codex turn with 94 tools and drains a queued IM follow-up', async () => {
     // Exercise watchdog ticks and wall-clock duration without waiting 45 minutes.
     // Keep file IO and the fake Runtime's setTimeout callbacks on real timers.

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -1802,6 +1802,60 @@ it('refuses a diagnostic fork point even if its source contract carries a confli
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
   expect(await agent.forkSession('d')).toMatchObject({ success: false, error: 'This message has no exact native fork boundary' });
   expect(state.sdkFork).not.toHaveBeenCalled();
+});
+
+it.each(['resume', 'rewind'] as const)('preserves builtin history when a missing primary returns and the user chooses %s', async action => {
+  const workspace = join(state.home, 'missing-primary');
+  const movedWorkspace = `${workspace}-moved`;
+  const sdkSessionId = randomUUID();
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin', sdkSessionId });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  const history = [
+    { id: 'u', role: 'user' as const, content: 'question', timestamp: 't', sdkUuid: 'native-u' },
+    { id: 'a', role: 'assistant' as const, content: 'answer', timestamp: 't', sdkUuid: 'native-a' },
+  ];
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, history)).toMatchObject({ ok: true });
+  await rename(workspace, movedWorkspace);
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true, primaryUnavailable: true });
+  expect(agent.getMessages().map(message => message.id)).toEqual(['u', 'a']);
+  const send = () => agent.enqueueUserMessage('continue', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await expect(send()).resolves.toMatchObject({ error: expect.stringContaining('primary directory is unavailable') });
+  await expect(agent.rewindSession('u')).resolves.toMatchObject({ success: false, error: expect.stringContaining('primary directory is unavailable') });
+  await expect(agent.forkSession('a')).resolves.toMatchObject({ success: false, error: expect.stringContaining('primary directory is unavailable') });
+  expect(state.sdkRead).not.toHaveBeenCalled();
+  expect(state.query).not.toHaveBeenCalled();
+  expect(agent.getMessages().map(message => message.id)).toEqual(['u', 'a']);
+
+  await rename(movedWorkspace, workspace);
+  const nativeRows = [{ type: 'user', uuid: 'native-u', message: { role: 'user', content: 'question' } }];
+  state.sdkRead.mockResolvedValue(nativeRows);
+  if (action === 'resume') {
+    await send();
+  } else {
+    const delayedProbe = Promise.withResolvers<typeof nativeRows>();
+    state.sdkRead.mockImplementationOnce(() => delayedProbe.promise);
+    const queued = send();
+    await vi.waitFor(() => expect(state.sdkRead).toHaveBeenCalledTimes(1));
+    try {
+      await expect(agent.rewindSession('u')).resolves.toMatchObject({ success: true });
+    } finally {
+      delayedProbe.resolve(nativeRows);
+    }
+    await queued;
+  }
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+  const options = state.query.mock.calls[0][0].options;
+  const currentSdkSessionId = store.getSessionMetadata(meta.id)?.sdkSessionId;
+  if (action === 'resume') {
+    expect(options.resume).toBe(sdkSessionId);
+    expect(currentSdkSessionId).toBe(sdkSessionId);
+  } else {
+    expect(options.resume).toBeUndefined();
+    expect(currentSdkSessionId).not.toBe(sdkSessionId);
+    expect(options.sessionId).toBe(currentSdkSessionId);
+  }
 });
 
 it('preserves diagnostics through native fork and cold retry using remapped user UUIDs', async () => {

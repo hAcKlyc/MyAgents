@@ -72,20 +72,22 @@ export function validateSavedWorkspacePath(path: string): string | undefined {
   }
 }
 
+export class SessionPrimaryDirectoryError extends Error {}
+
 export function assertSessionPrimaryDirectory(primaryPath: string): void {
   let canonical: string;
   try {
     canonical = realpathSync.native(primaryPath);
     if (!statSync(canonical).isDirectory()) throw new Error('Not a directory');
   } catch {
-    throw new Error(`Workspace primary directory is unavailable: ${primaryPath}`);
+    throw new SessionPrimaryDirectoryError(`Workspace primary directory is unavailable: ${primaryPath}`);
   }
   // Historical macOS Sessions could record system path aliases.
   const persisted = process.platform === 'darwin'
     ? primaryPath.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1')
     : primaryPath;
   if (!workspacePathsEqual(canonical, persisted)) {
-    throw new Error(`Workspace primary directory no longer resolves to its saved location: ${primaryPath}`);
+    throw new SessionPrimaryDirectoryError(`Workspace primary directory no longer resolves to its saved location: ${primaryPath}`);
   }
 }
 

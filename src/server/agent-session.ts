@@ -1896,6 +1896,7 @@ export function startOneShotBridge(
 // 仅由非 pre-warm 的 system_init 设为 true，仅由 sessionId 变更设为 false。
 // Pre-warm 永不修改此标志 — 从结构上消除超时/重试导致的状态错误。
 let sessionRegistered = false;
+let deferredBuiltinResumeSessionId: string | undefined;
 
 // Explicit rewind boundaries live in Session metadata. Native UUID sets remain
 // file-checkpoint observations; they never authorize dropping a history boundary.
@@ -8266,6 +8267,8 @@ export async function initializeAgent(
     initMeta = resolved.metadata;
   }
   resetSessionMaterializationState({ allowLazySessionMaterialization: !initialSessionId });
+  deferredBuiltinResumeSessionId = initMeta && options?.primaryUnavailable && getCurrentRuntimeType() === 'builtin'
+    ? initialSessionId : undefined;
 
   if (initialSessionId) {
     // Use caller-specified session_id (IM / Tab opening existing session / CronTask)
@@ -9162,6 +9165,31 @@ export async function enqueueUserMessage(
   }
 
   await resolvePendingBuiltinConversationMutationForActiveSession();
+  if (sessionId === deferredBuiltinResumeSessionId) {
+    const resumeSessionId = sessionId;
+    const resumeDir = agentDir;
+    assertSessionPrimaryDirectory(resumeDir);
+    const meta = getCurrentProductSessionMetadata();
+    if (meta) {
+      const decision = await decideBuiltinSessionResume({
+        meta, currentRuntime: getCurrentRuntimeType(), agentDir: resumeDir, probeSdkTranscript: sdkGetSessionMessages,
+      });
+      const activeMutation = getSessionMutationBarrier();
+      if (activeMutation) await activeMutation;
+      if (sessionId !== resumeSessionId || agentDir !== resumeDir) {
+        throw new Error('Session changed while checking the restored workspace');
+      }
+      assertSessionPrimaryDirectory(resumeDir);
+      const currentMeta = getCurrentProductSessionMetadata();
+      if (currentMeta && deferredBuiltinResumeSessionId === resumeSessionId
+        && resolveBuiltinSdkSessionId(currentMeta) === resolveBuiltinSdkSessionId(meta)
+        && currentMeta.sdkResumeSessionAt === meta.sdkResumeSessionAt) {
+        if (!decision.shouldResume && decision.reason === 'probe-error') throw decision.error;
+        sessionRegistered = decision.shouldResume;
+      }
+    }
+    deferredBuiltinResumeSessionId = undefined;
+  }
   if (admissionTicket?.canceled) {
     return { queued: false, error: 'Queue item was cancelled before dispatch' };
   }
@@ -9676,7 +9704,6 @@ export async function enqueueUserMessage(
       try {
         const written = await writeBase64FilesToAgentDir(
           resolvedImages!.map((img) => ({ name: img.name, content: img.data })),
-          targetDir,
           agentDir,
         );
         fallbackPaths = written.map((w) => w.relativePath);
@@ -10633,6 +10660,7 @@ export async function rewindSession(userMessageId: string): Promise<{
   let fileOutcome: { fileRewindStatus?: FileRewindStatus; skippedLinks?: number } = {};
   const doRewind = async () => {
     const productSessionId = sessionId;
+    assertSessionPrimaryDirectory(agentDir);
     const observedHistory = getBuiltinMessages();
     // 1. 找到目标 user message
     const targetIndex = observedHistory.findIndex(m => m.id === userMessageId && m.role === 'user');
@@ -10727,6 +10755,7 @@ export async function rewindSession(userMessageId: string): Promise<{
       });
     }
     sessionRegistered = Boolean(resumeSessionAt);
+    if (deferredBuiltinResumeSessionId === productSessionId) deferredBuiltinResumeSessionId = undefined;
     setPendingReloadAnchor(undefined);
     if (!resumeSessionAt) {
       clearCurrentSessionUuids();
@@ -10844,6 +10873,7 @@ export async function forkSession(assistantMessageId: string, targetSessionId?: 
           return { success: true, newSessionId: prior.id, agentDir: prior.agentDir, title: prior.title };
         }
       }
+      assertSessionPrimaryDirectory(source.agentDir);
       await assertCompleteSessionForkSource(sourceId);
       const messages = getBuiltinMessages();
       const index = messages.findIndex(message => message.id === assistantMessageId && message.role === 'assistant');

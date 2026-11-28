@@ -33,6 +33,8 @@ Session 不是单一对象，而是同一产品会话在不同生命周期阶段
 
 ### 2.1 新建、恢复与 SDK probe
 
+已有 Session 的主目录不可用时，Sidecar 仍服务已保存的历史。运行时启动、执行和使用原生历史的操作会校验持久的主目录。全局技能与命令投影只在已存在的主目录下创建子目录。主目录恢复后，首次启动 builtin 重新执行原有的 SDK transcript probe，保留该 Session 的原生身份。
+
 builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcript 是否存在：
 
 1. probe 成功且 transcript 存在时，以 `resume` 恢复；
