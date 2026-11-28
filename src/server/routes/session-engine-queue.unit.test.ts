@@ -21,6 +21,7 @@ async function readJson(response: Response): Promise<Record<string, unknown>> {
 describe('handleSessionEngineQueueRoute', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.engine.getQueueStatus.mockReturnValue([]);
   });
 
   it('returns null for unrelated routes', async () => {
@@ -75,23 +76,37 @@ describe('handleSessionEngineQueueRoute', () => {
     });
   });
 
-  it('marks a missing force target as stale so the renderer can converge', async () => {
+  it.each([{ queueStatus: [] }, { queueStatus: [{ id: 'q1', messagePreview: 'legacy pending' }] }])(
+    'marks an untracked force target as stale (%j)',
+    async ({ queueStatus }) => {
+      mocks.engine.forceQueuedMessage.mockResolvedValueOnce(false);
+      mocks.engine.getQueueStatus.mockReturnValueOnce(queueStatus);
+
+      const response = await handleSessionEngineQueueRoute(
+        '/chat/queue/force',
+        new Request('http://local/chat/queue/force', {
+          method: 'POST',
+          body: JSON.stringify({ queueId: 'q1' }),
+        }),
+      );
+
+      expect(response?.status).toBe(200);
+      expect(await readJson(response!)).toEqual({
+        success: false,
+        stale: true,
+        error: 'Queue item not found',
+      });
+    },
+  );
+
+  it('does not mark an in-flight force target as stale', async () => {
     mocks.engine.forceQueuedMessage.mockResolvedValueOnce(false);
-
-    const response = await handleSessionEngineQueueRoute(
-      '/chat/queue/force',
-      new Request('http://local/chat/queue/force', {
-        method: 'POST',
-        body: JSON.stringify({ queueId: 'q1' }),
-      }),
-    );
-
-    expect(response?.status).toBe(200);
-    expect(await readJson(response!)).toEqual({
-      success: false,
-      stale: true,
-      error: 'Queue item not found',
-    });
+    mocks.engine.getQueueStatus.mockReturnValueOnce([{ id: 'q1', messagePreview: 'pending', isInFlight: true }]);
+    const response = await handleSessionEngineQueueRoute('/chat/queue/force', new Request('http://local/chat/queue/force', {
+      method: 'POST', body: JSON.stringify({ queueId: 'q1' }),
+    }));
+    expect(response?.status).toBe(409);
+    expect(await readJson(response!)).toEqual({ success: false, error: 'Queue item cannot be moved now' });
   });
 
   it('reports an unavailable force handoff without telling the renderer to remove its target', async () => {

@@ -79,6 +79,7 @@ export type DesktopAdmissionResult = {
   success: boolean;
   queued?: boolean;
   queueId?: string;
+  queueRevision?: number;
   isInFlight?: boolean;
   deliveryMode?: DesktopDeliveryMode;
   canCancel?: boolean;
@@ -234,7 +235,18 @@ export type ScheduledTurnPreparationResult = {
   status?: number;
 };
 
-export type QueueStatusItem = { id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply; agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext; canCancel?: boolean; canForceExecute?: boolean };
+export type QueueStatusItem = {
+  id: string;
+  messagePreview: string;
+  clientRequestId?: string;
+  isInFlight?: boolean;
+  deliveryMode?: DesktopDeliveryMode;
+  asyncQuestionReply?: AsyncQuestionReply;
+  agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
+  primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
+  canCancel?: boolean;
+  canForceExecute?: boolean;
+};
 
 export type SessionEngineRuntimeIdentity = {
   kind: SessionEngineKind;

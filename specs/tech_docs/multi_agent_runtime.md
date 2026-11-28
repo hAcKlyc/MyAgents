@@ -218,7 +218,7 @@ Antigravity 的工具选择随新会话建立并固化到 Session 快照，聊�
 
 | 产品交互 | Antigravity 行为 |
 |---|---|
-| 发送、停止、立即发送 | prompt 写入后确认派发。运行中遵循 `chatQueueResponseMode`：`realtime` 模式（及 Inbox 实时投递）通过同会话并发 `session/prompt` 实时插入当前轮，旧 prompt 让出所有权并累计其 delta 用量，新 prompt 在观察到后续原生进展、被更晚 steer 接替或正常终结时才确认消费（迟到拒绝或未消费即取消则发出 `user_message_cancelled` 而非伪确认）；若当前正在等待审批或问答、或存在未结算子 Agent 后台工作，明确返回不可 steer 并按原顺序降级至 turn-boundary 队列。`turn` 模式直接进入现有队列。停止由原生 cancel 结束当前轮；普通停止和指定排队项优先发送分别复用现有队列语义。若当前 prompt 以原生格式临时鉴权警告和 `end_turn` 结束且没有接手的后继 prompt，adapter 在同一原生会话按有界退避续跑；整个产品轮次合计用量。 |
+| 发送、停止、立即发送 | prompt 写入后确认派发，普通桌面排队消息也在此时进入聊天与历史。运行中遵循 `chatQueueResponseMode`：`realtime` 模式（及 Inbox 实时投递）通过同会话并发 `session/prompt` 实时插入当前轮，旧 prompt 让出所有权并累计其 delta 用量，新 prompt 在观察到后续原生进展、被更晚 steer 接替或正常终结时才确认消费（已看到前一 prompt 正常让出时，原生因等待审批或问答明确拒绝尚未确认消费的桌面输入时，原队列条目降级至下一轮。未消费即停止的输入发出 `user_message_cancelled`）；若当前正在等待审批或问答、或存在未结算子 Agent 后台工作，明确返回不可 steer 并按原顺序降级至 turn-boundary 队列。`turn` 模式直接进入现有队列。停止由原生 cancel 结束当前轮；普通停止和指定排队项优先发送分别复用现有队列语义。若当前 prompt 以原生格式临时鉴权警告和 `end_turn` 结束且没有接手的后继 prompt，adapter 在同一原生会话按有界退避续跑；整个产品轮次合计用量。 |
 | 审批与问答 | 保留 CLI 提供的选项 ID、类型和文案。共享审批卡投影操作、目录及可用的文件 diff。支持可无损往返的标量表单。后台无交互入口时结束请求。 |
 | 工具与附件 | 用原生工具语义在既有 Shell、Read/Edit、搜索、子 Agent 与通用卡展示。ACP 活动输出是替换快照，按原调用更新内容和状态。1.5.14 Read 的正文按当前 native conversation 与原工具调用 ID，从 CLI 持久化的实际结果投影。 |
 | 子 Agent | 按当前 worker 已观察的 invoke_subagent 调用 ID，把原生子会话、内部工具与回复、报告、终态对齐到委派卡。父 prompt 返回后仍处理同一 ACP Session 的新内容，使用既有外部 Session 协作接纳与 V2 投影。收到 usage_update 后结算该次父续答，按已完成父回复的原生步骤顺序确认该轮消费了哪些报告。全部子任务结算及报告得到确认后发射 `background_work_settled` 并释放后台工作。IM 与 Task / Goal 轮次若在中间 `end_turn` 仍有未结算子 Agent，保持 `ReplySlot` 与 `runInjectedTurn` 绑定打开，直到全部子 Agent 结算与最终父续答完成再统一收口；显式停止、watchdog 超时或进程异常退出时立即清理并终止，不悬空。 |

@@ -30,6 +30,7 @@ const configOptions = () => [
 ];
 let turn;
 let settleAuthCancelledPrompt;
+let rejectSteerOnCancel;
 let recoverAfterFramedQuote = false;
 lines.on('line', line => {
   const f = JSON.parse(line);
@@ -68,6 +69,8 @@ lines.on('line', line => {
   }
   if (f.method === 'session/close') return reply({});
   if (f.method === 'session/cancel') {
+    rejectSteerOnCancel?.();
+    rejectSteerOnCancel = undefined;
     if (turn !== undefined) {
       const cancelled = turn;
       turn = undefined;
@@ -79,14 +82,16 @@ lines.on('line', line => {
     const promptText = f.params.prompt[0]?.text ?? '';
     const update = (data, sessionId = 'native') => send({method:'session/update',params:{sessionId,update:data}});
     const content = text => ({type:'content',content:{type:'text',text}});
-    if (turn !== undefined && promptText === 'steer-permission-race') {
-      return send({
+    if (turn !== undefined && ['steer-permission-race', 'steer-stop-race', 'steer-near-permission'].includes(promptText)) {
+      const reject = () => send({
         id:f.id,
         error:{
           code:-32603,
-          message:"Can't add this prompt to session native: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+          message:(promptText === 'steer-near-permission' ? 'Unrelated error: ' : '') + "Can't add this prompt to session native: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
         },
       });
+      if (promptText === 'steer-stop-race') { rejectSteerOnCancel = reject; return; }
+      return reject();
     }
     if (turn !== undefined && promptText === 'steer-invalid') {
       return send({id:f.id,error:{code:-32602,message:'Empty prompt'}});
@@ -1449,6 +1454,19 @@ it("falls back to RuntimeSteerUnavailableError when a permission is pending or r
   await expect.poll(() => events.slice(startIdx).find((event) => event.kind === "turn_complete")?.status).toBe("completed");
 });
 
+it("cancels a pending steer when an exact permission refusal races with Stop", async () => {
+  const { options, receive, events } = await setup();
+  processHandle = await runtime.startSession(options, receive);
+  await runtime.sendMessage(processHandle, "steer-root");
+  await expect.poll(() => events.some(event => event.kind === "text_delta")).toBe(true);
+  const steer = runtime.steerMessage(processHandle, "steer-stop-race", undefined, { clientUserMessageId: "u-stop-race" });
+  await runtime.interruptTurn(processHandle);
+  await expect(steer).resolves.toBeUndefined();
+  await expect.poll(() => events.find(event => event.kind === "turn_complete")?.status).toBe("cancelled");
+  expect(events.filter(event => "clientUserMessageId" in event && event.clientUserMessageId === "u-stop-race"))
+    .toEqual([{ kind: "user_message_cancelled", clientUserMessageId: "u-stop-race" }]);
+});
+
 it("preserves the active turn on non-retryable steer errors and cancels a steered turn cleanly", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);
@@ -1460,6 +1478,8 @@ it("preserves the active turn on non-retryable steer errors and cancels a steere
     .then(() => null, (error: unknown) => error);
   expect(invalidError).toBeInstanceOf(Error);
   expect(isRuntimeSteerUnavailableError(invalidError)).toBe(false);
+  await expect(runtime.steerMessage(processHandle, "steer-near-permission", undefined, { clientUserMessageId: "u-near-match" }))
+    .rejects.toSatisfy((error: unknown) => !isRuntimeSteerUnavailableError(error));
   expect(events.some((event) => event.kind === "turn_complete")).toBe(false);
   expect(runtime.canSteerMessage(processHandle)).toBe(true);
 
@@ -1500,7 +1520,7 @@ it("preserves the successor terminal when out-of-order responses settle the stee
   expect(completeIdx).toBeGreaterThan(earlyTextIdx);
 });
 
-it("does not confirm consumption from predecessor tail text or delayed usage_update before a late steer rejection", async () => {
+it("defers a late permission rejection without treating predecessor tail text as consumption", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);
   await runtime.sendMessage(processHandle, "steer-root");
@@ -1513,12 +1533,15 @@ it("does not confirm consumption from predecessor tail text or delayed usage_upd
   expect(events).toContainEqual({ kind: "text_delta", text: "Tail from predecessor." });
   expect(events.some((event) => event.kind === "context_update")).toBe(true);
   expect(events.some((event) => event.kind === "user_message_accepted")).toBe(false);
-  const cancelledIdx = events.findIndex(
-    (event) => event.kind === "user_message_cancelled" && event.clientUserMessageId === "u-late-reject",
+  const deferredIdx = events.findIndex(
+    (event) => event.kind === "user_message_deferred" && event.clientUserMessageId === "u-late-reject",
   );
   const completeIdx = events.findIndex((event) => event.kind === "turn_complete");
-  expect(cancelledIdx).toBeGreaterThanOrEqual(0);
-  expect(completeIdx).toBeGreaterThan(cancelledIdx);
+  expect(deferredIdx).toBeGreaterThanOrEqual(0);
+  expect(events.filter(event => "clientUserMessageId" in event && event.clientUserMessageId === "u-late-reject"))
+    .toEqual([{ kind: "user_message_deferred", clientUserMessageId: "u-late-reject" }]);
+  expect(completeIdx).toBeGreaterThan(deferredIdx);
+  expect(events[completeIdx]).toMatchObject({ status: "completed" });
 });
 
 it("confirms a steered prompt when an unanswered permission stays open across handoff", async () => {

@@ -474,6 +474,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         success: true,
         queued: sent.queued,
         queueId: sent.queueId,
+        queueRevision: sent.queueRevision,
         isInFlight: sent.isInFlight,
         deliveryMode: sent.deliveryMode,
         canCancel: sent.canCancel,
@@ -863,7 +864,10 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
 
     async cancelQueuedMessage(queueId) {
       const cancellation = await cancelExternalQueueItem(queueId);
-      if (!cancellation) return { status: 'not_found' as const };
+      if (!cancellation) {
+        const pending = getExternalQueueStatus().some(item => item.id === queueId && item.isInFlight);
+        return { status: pending ? 'not_cancelled' as const : 'not_found' as const };
+      }
       const settlement = await cancellation.promotion?.settled;
       if (
         settlement

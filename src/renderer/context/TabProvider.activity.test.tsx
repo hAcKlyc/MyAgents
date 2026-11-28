@@ -1267,6 +1267,51 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('question-replies')).toHaveTextContent('[]');
   });
 
+  it.each(['cancelled', 'demoted'] as const)(
+    'keeps the %s Antigravity queue state when the original HTTP receipt arrives late',
+    async outcome => {
+      let respond!: (response: Response) => void;
+      let clientRequestId!: string;
+      tauriHarness.proxyFetch.mockImplementation((url: string, request: RequestInit) => {
+        if (!url.endsWith('/chat/send')) throw new Error(`Unexpected proxyFetch call: ${url}`);
+        clientRequestId = JSON.parse(String(request.body)).clientRequestId;
+        return new Promise<Response>(resolve => { respond = resolve; });
+      });
+      render(<TabProvider tabId="agy-queue-receipt" agentDir="/tmp/workspace" sessionId="pending-agy-queue-receipt" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+      emit('chat:status', { sessionState: 'running' });
+      fireEvent.click(screen.getByText('send message'));
+      await waitFor(() => expect(respond).toBeDefined());
+      expect(readQueueIds()).toEqual([expect.stringMatching(/^opt-/)]);
+      const [optimisticId] = readQueueIds();
+      emit('queue:added', { queueId: 'other-ingress', clientRequestId: null, messageText: 'IM input' });
+      expect(readQueueIds()).toEqual([optimisticId, 'other-ingress']);
+      emit('queue:started', { queueId: 'other-ingress', clientRequestId: null, sessionId: 'pending-agy-queue-receipt' });
+      // A duplicate start must not fall back to the unrelated optimistic pill.
+      emit('queue:started', { queueId: 'other-ingress', clientRequestId: null, sessionId: 'pending-agy-queue-receipt' });
+      expect(readQueueIds()).toEqual([optimisticId]);
+      const identity = { queueId: 'agy-q', clientRequestId };
+      emit('queue:added', {
+        ...identity, messageText: 'hello', isInFlight: true, deliveryMode: 'realtime',
+        canCancel: false, canForceExecute: false,
+      });
+      expect(readQueueIds()).toEqual(['agy-q']);
+      if (outcome === 'cancelled') emit('queue:cancelled', identity);
+      else emit('queue:added', {
+        ...identity, messageText: 'hello', isInFlight: false, deliveryMode: 'turn',
+        canCancel: true, canForceExecute: true,
+      });
+      await act(async () => { respond(new Response(JSON.stringify({
+        success: true, queued: true, queueId: 'agy-q', isInFlight: true,
+        deliveryMode: 'realtime', canCancel: false, canForceExecute: false,
+      }))); });
+      const queue = JSON.parse(screen.getByTestId('question-queue').textContent!);
+      expect(queue).toEqual(outcome === 'cancelled' ? [] : [
+        expect.objectContaining({ queueId: 'agy-q', deliveryMode: 'turn', isInFlight: false, canCancel: true, canForceExecute: true }),
+      ]);
+    },
+  );
+
   it('does not resurrect an async queue item cancelled before the HTTP receipt', async () => {
     let respond!: (response: Response) => void;
     tauriHarness.proxyFetch.mockImplementation(() => new Promise<Response>(resolve => { respond = resolve; }));
@@ -2946,6 +2991,69 @@ describe('TabProvider session activity ownership', () => {
 
     expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['absent', 'demoted', 'failed'] as const)(
+    'keeps the %s Antigravity queue after reconnect and a delayed HTTP receipt',
+    async outcome => {
+      const sessionId = 'session-agy-queue-recovery';
+      const identity = { queueId: 'agy-q', clientRequestId: '' };
+      const snapshot = (snapshotRevision: number) => Response.json({
+        success: true,
+        session: {
+          id: sessionId, runtime: 'antigravity', agentDir: '/tmp/workspace', transcriptFormat: 2,
+          snapshotRevision, liveSessionState: 'idle', hasMoreBefore: false,
+          messages: [{ id: 'prior', role: 'user', content: 'previous turn', timestamp: new Date(0).toISOString() }],
+          queuedMessages: outcome === 'demoted' && snapshotRevision > 1 ? [{
+            id: identity.queueId, clientRequestId: identity.clientRequestId, messagePreview: 'hello',
+            deliveryMode: 'turn', canCancel: true, canForceExecute: true,
+          }] : [],
+        },
+      });
+      const receipt = Promise.withResolvers<Response>();
+      const restore = Promise.withResolvers<Response>();
+      let reads = 0;
+      tauriHarness.proxyFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/chat/send')) {
+          identity.clientRequestId = JSON.parse(String(init?.body)).clientRequestId;
+          return receipt.promise;
+        }
+        expect(url).toContain(`/sessions/${sessionId}?`);
+        return ++reads === 1 ? snapshot(1) : restore.promise;
+      });
+      render(<TabProvider tabId="agy-restore" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(readActivity().historyCount).toBe(1));
+      fireEvent.click(screen.getByText('send message'));
+      await waitFor(() => expect(identity.clientRequestId).not.toBe(''));
+      expect(readQueueIds()).toEqual([]);
+      act(() => { sseHarness.state.generation = 2; sseHarness.state.statusHandler?.('connected'); });
+      emit('chat:init', { sessionId, snapshotRevision: 5, sessionState: 'idle', transcriptFormat: 2 });
+      await waitFor(() => expect(reads).toBe(2));
+      if (outcome === 'failed') {
+        emit('queue:cancelled', {
+          ...identity, sessionId,
+          failedUserMessage: {
+            id: 'agy-failed', role: 'user', content: 'hello', timestamp: new Date(1).toISOString(),
+            metadata: { source: 'desktop', clientRequestId: identity.clientRequestId },
+          },
+        }, { sessionId, liveRevision: 4 });
+      }
+      await act(async () => { restore.resolve(snapshot(5)); });
+      await act(async () => {
+        receipt.resolve(Response.json({
+          success: true, queued: true, queueId: identity.queueId, queueRevision: 3,
+          deliveryMode: 'realtime', isInFlight: true, canCancel: false, canForceExecute: false,
+        }));
+      });
+      expect(JSON.parse(screen.getByTestId('question-queue').textContent!)).toEqual(
+        outcome === 'demoted' ? [expect.objectContaining({
+          queueId: identity.queueId, deliveryMode: 'turn', canCancel: true, canForceExecute: true,
+        })] : [],
+      );
+      expect(JSON.parse(screen.getByTestId('history-delivery').textContent!)).toEqual(
+        outcome === 'failed' ? [null, 'failed'] : [null],
+      );
+    },
+  );
 
   it.each([1, 2])('recovers an idle reconnect gap through the paginated snapshot (V%s)', async format => {
     let reads = 0;

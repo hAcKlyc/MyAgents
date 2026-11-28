@@ -11100,6 +11100,89 @@ describe('external SessionEngine with fake runtime', () => {
     expect((await harness.engine.updateMcpServers([], ['temporarily-disabled'])).success).toBe(true);
     expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual([]);
   });
+  it('restores an unconfirmed Antigravity steer and reuses its queue id after an explicit late rejection', async () => {
+    const harness = await createHarness([
+      { kind: 'silent' }, { kind: 'success', text: 'B done' },
+    ], { runtimeType: 'antigravity', realtimeSteering: true, config: { chatQueueResponseMode: 'realtime' } });
+    const sessionId = 'agy-steer-deferred';
+    const workspacePath = join(harness.home, 'workspace');
+    const send = (text: string) => harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default', clientRequestId: text,
+    });
+    const first = await send('A');
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    const second = await send('B');
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', isInFlight: true, deliveryMode: 'realtime',
+      canCancel: false, canForceExecute: false,
+    })]);
+    await waitFor(() => harness.runtime.steeredMessages.length === 1, 'Antigravity steer submitted');
+    await second.dispatchAcceptance;
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({ id: second.queueId, isInFlight: true })]);
+    harness.runtime.emitForTest({
+      kind: 'user_message_deferred', clientUserMessageId: harness.runtime.steeredMessages[0].clientUserMessageId!,
+    });
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', deliveryMode: 'turn',
+    })]);
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+    expect(harness.runtime.sentMessages).toEqual(['A', 'B']);
+    expect(broadcastEvents.filter(({ event }) => event === 'queue:started')).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ queueId: second.queueId, clientRequestId: 'B' }) }),
+    ]);
+    expect(harness.engine.getQueueStatus()).toEqual([]);
+  });
+
+  it.each(['failure', 'success'] as const)('orders an Antigravity queued write relative to early native events (%s)', async outcome => {
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity' });
+    const sessionId = 'agy-queued-write-failure';
+    const workspacePath = join(harness.home, 'workspace');
+    const send = (text: string) => harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default', clientRequestId: text,
+    });
+    const first = await send('A');
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    const write = Promise.withResolvers<void>();
+    const sendMessage = vi.spyOn(harness.runtime, 'sendMessage').mockReturnValueOnce(write.promise);
+    const second = await send('B');
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', isInFlight: true, canCancel: false,
+    })]);
+    expect(broadcastEvents).toContainEqual({
+      event: 'queue:added', data: expect.objectContaining({ queueId: second.queueId, isInFlight: true, canCancel: false }),
+    });
+    await expect(harness.engine.cancelQueuedMessage(second.queueId!)).resolves.toEqual({ status: 'not_cancelled' });
+    if (outcome === 'success') {
+      harness.runtime.emitForTest({ kind: 'text_delta', text: 'B answer' });
+      harness.runtime.emitForTest({ kind: 'text_stop' });
+      harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed', result: 'B answer' });
+      expect(broadcastEvents.some(({ event }) => event === 'queue:started')).toBe(false);
+      write.resolve();
+      await expect(second.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      const messages = (await harness.sessionStore.getSessionData(sessionId))?.messages ?? [];
+      const user = messages.findIndex(message => message.role === 'user' && message.content === 'B');
+      const assistant = messages.findIndex(message => message.role === 'assistant' && JSON.stringify(message.content).includes('B answer'));
+      expect(user).toBeGreaterThanOrEqual(0);
+      expect(assistant).toBeGreaterThan(user);
+      return;
+    }
+    write.reject(new Error('CLI pipe unavailable'));
+    await expect(second.dispatchAcceptance).resolves.toMatchObject({ accepted: false });
+    expect(harness.engine.getQueueStatus()).toEqual([]);
+    expect(broadcastEvents).toContainEqual({
+      event: 'queue:cancelled', data: expect.objectContaining({
+        queueId: second.queueId, clientRequestId: 'B', failedUserMessage: expect.objectContaining({ content: 'B' }),
+      }),
+    });
+    expect(broadcastEvents.some(({ event }) => event === 'queue:started')).toBe(false);
+    const data = await harness.sessionStore.getSessionData(sessionId);
+    expect(data?.messages.filter(message => message.role === 'user').map(message => message.content)).toEqual(['A']);
+  });
+
   it.each(['stop', 'force'] as const)('applies the desktop %s queue contract to Antigravity', async action => {
     const harness = await createHarness([
       { kind: 'silent' }, { kind: 'success', text: 'C done' }, { kind: 'success', text: 'B done' },

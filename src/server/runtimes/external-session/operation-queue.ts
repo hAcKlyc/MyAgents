@@ -1,6 +1,6 @@
+import type { QueueStatusItem } from '../../session-engine/types';
 import { desktopContextOf } from '../../../shared/agentMentions';
 import { stripLeadingSystemReminder } from "../../../shared/systemReminder";
-import type { AsyncQuestionReply } from '../../../shared/asyncUserQuestions';
 import type { ImagePayload } from '../types';
 import type { ExternalRuntimeConfigPatch, ExternalRuntimeConfigSnapshot } from '../types';
 import { canDrainExternalQueue, shouldQueueExternalSend } from '../external-queue-policy';
@@ -425,10 +425,20 @@ export function settleExternalMessageOperation(
   item.settleDispatchAcceptance(result);
 }
 
-export function getExternalQueueStatusSnapshot(): Array<{ id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply; agentMentions?: import("../../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../../shared/agentMentions").DesktopPrimaryContext; canCancel?: boolean; canForceExecute?: boolean }> {
+export function getExternalQueueStatusSnapshot(includeDesktopReceipt = false): QueueStatusItem[] {
   return externalOperationQueue
     .filter((q): q is ExternalQueuedMessageOperation => q.kind === 'message')
-    .map(q => ({ id: q.queueId, messagePreview: stripLeadingSystemReminder(q.text).slice(0, 100), agentMentions: q.context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(q.context.desktopQuery?.primaryContext), ...(q.context.asyncQuestionReply ? { asyncQuestionReply: q.context.asyncQuestionReply } : {}) }));
+    .map(q => ({
+      id: q.queueId,
+      messagePreview: stripLeadingSystemReminder(q.text).slice(0, 100),
+      agentMentions: q.context.desktopQuery?.agentMentions,
+      primaryContext: desktopContextOf(q.context.desktopQuery?.primaryContext),
+      ...(q.context.asyncQuestionReply ? { asyncQuestionReply: q.context.asyncQuestionReply } : {}),
+      ...(includeDesktopReceipt ? {
+        clientRequestId: q.context.clientRequestId,
+        deliveryMode: q.deliveryMode,
+      } : {}),
+    }));
 }
 
 export function chainExternalSend<T>(

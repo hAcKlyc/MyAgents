@@ -505,6 +505,7 @@ export type UnifiedEvent = (
   // a visible user bubble; the turn/steer RPC response alone is only transport
   // acknowledgement.
   | { kind: 'user_message_accepted'; clientUserMessageId?: string }
+  | { kind: 'user_message_deferred'; clientUserMessageId: string }
   | { kind: 'user_message_cancelled'; clientUserMessageId: string }
 
   // === Passthrough for unrecognized events ===

@@ -416,10 +416,11 @@ interface PromptRun {
   readonly settle: (outcome: PromptSettlement) => void;
   readonly clientUserMessageId?: string;
   readonly steered: boolean;
-  accepted: boolean;
+  userMessageResolved: boolean;
   outcome?: PromptSettlement;
   supersededBy?: PromptRun;
   predecessorAwaitedAuth?: boolean;
+  predecessorCompleted?: boolean;
 }
 
 class AntigravitySession implements RuntimeProcess {
@@ -951,7 +952,7 @@ class AntigravitySession implements RuntimeProcess {
     }
     if (
       this.activePrompt?.steered &&
-      !this.activePrompt.accepted &&
+      !this.activePrompt.userMessageResolved &&
       !this.promptCancellationRequested &&
       !(kind === "agent_message_chunk" && update.content.type === "text" &&
         isAntigravityTransientAuthWarning(update.content.text)) &&
@@ -1267,7 +1268,7 @@ class AntigravitySession implements RuntimeProcess {
       settle,
       clientUserMessageId: options?.clientUserMessageId,
       steered: options?.steered === true,
-      accepted: options?.steered !== true,
+      userMessageResolved: options?.steered !== true,
     };
   }
   private buildPromptBlocks(message: string, images: ResolvedImagePayload[] = []) {
@@ -1291,8 +1292,8 @@ class AntigravitySession implements RuntimeProcess {
     }
   }
   private confirmSteeredPrompt(run: PromptRun) {
-    if (!run.steered || run.accepted) return;
-    run.accepted = true;
+    if (!run.steered || run.userMessageResolved) return;
+    run.userMessageResolved = true;
     this.publishReadResults();
     this.closeBlock();
     this.emit({
@@ -1304,12 +1305,19 @@ class AntigravitySession implements RuntimeProcess {
     if (this.activePrompt && !this.promptCancellationRequested) this.confirmSteeredPrompt(this.activePrompt);
   }
   private cancelUnconfirmedSteeredPrompt(run: PromptRun) {
-    if (!run.steered || run.accepted || !run.clientUserMessageId) return;
-    run.accepted = true;
+    if (!run.steered || run.userMessageResolved || !run.clientUserMessageId) return;
+    run.userMessageResolved = true;
     this.emit({
       kind: "user_message_cancelled",
       clientUserMessageId: run.clientUserMessageId,
     });
+  }
+  private deferRejectedSteer(run: PromptRun, error: unknown): boolean {
+    if (!run.predecessorCompleted || run.userMessageResolved || !run.clientUserMessageId ||
+        this.promptCancellationRequested || !isAntigravitySteerUnavailableError(error, this.sessionId)) return false;
+    run.userMessageResolved = true;
+    this.emit({ kind: "user_message_deferred", clientUserMessageId: run.clientUserMessageId });
+    return true;
   }
   private cancelPendingSteers() {
     const run = this.activePrompt;
@@ -1335,14 +1343,16 @@ class AntigravitySession implements RuntimeProcess {
       this.finishPromptResult(outcome.result);
       return;
     }
-    const retryPredecessor = run.predecessorAwaitedAuth && !run.accepted;
-    this.cancelUnconfirmedSteeredPrompt(run);
+    const retryPredecessor = run.predecessorAwaitedAuth && !run.userMessageResolved;
+    const deferred = this.deferRejectedSteer(run, outcome.error);
+    if (!deferred) this.cancelUnconfirmedSteeredPrompt(run);
     if (retryPredecessor && !this.connection.signal.aborted && !this.exited) {
       this.retryAfterAuthWarning();
       return;
     }
     if (!this.exited) {
-      this.finishTurn("failed", nativeError(outcome.error, "session/prompt").message);
+      if (deferred) this.finishTurn("completed");
+      else this.finishTurn("failed", nativeError(outcome.error, "session/prompt").message);
     }
   }
   private handoffSteeredPrompt(next: PromptRun, yieldedCleanly: boolean) {
@@ -1355,6 +1365,7 @@ class AntigravitySession implements RuntimeProcess {
     } else if (!this.promptCancellationRequested) {
       this.flushHeldTransientAuthWarning();
     }
+    next.predecessorCompleted = yieldedCleanly;
     this.activePrompt = next;
     if (next.outcome) {
       if (
@@ -1475,7 +1486,7 @@ class AntigravitySession implements RuntimeProcess {
             if (run.supersededBy && !this.exited && !this.connection.signal.aborted) {
               const next = run.supersededBy;
               run.supersededBy = undefined;
-              this.cancelUnconfirmedSteeredPrompt(run);
+              if (!this.deferRejectedSteer(run, e)) this.cancelUnconfirmedSteeredPrompt(run);
               this.handoffSteeredPrompt(next, false);
               run.settle(outcome);
               return;
@@ -1535,12 +1546,17 @@ class AntigravitySession implements RuntimeProcess {
       ]);
       if (winner.source === "next") {
         if (winner.outcome.kind === "rejected") {
-          if (isAntigravitySteerUnavailableError(winner.outcome.error))
+          if (isAntigravitySteerUnavailableError(winner.outcome.error, this.sessionId)) {
+            if (this.promptCancellationRequested) {
+              this.cancelUnconfirmedSteeredPrompt(next);
+              return;
+            }
             throw new RuntimeSteerUnavailableError(
               winner.outcome.error instanceof Error
                 ? winner.outcome.error.message
                 : String(winner.outcome.error),
             );
+          }
           throw nativeError(winner.outcome.error, "session/prompt");
         }
         // `next` resolved before `previous` settled; wait for `previous` so
@@ -1660,11 +1676,9 @@ class AntigravitySession implements RuntimeProcess {
   }
 }
 
-function isAntigravitySteerUnavailableError(error: unknown): boolean {
-  return (
-    error instanceof RequestError &&
-    /waiting for a permission or question answer/i.test(error.message)
-  );
+function isAntigravitySteerUnavailableError(error: unknown, sessionId: string): boolean {
+  return error instanceof RequestError && error.code === -32603 &&
+    error.message === `Can't add this prompt to session ${sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`;
 }
 function nativeError(error: unknown, method: string) {
   if (error instanceof RequestError) {

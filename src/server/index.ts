@@ -3181,6 +3181,7 @@ async function main() {
             success: true,
             queued: result.queued,
             ...(result.queueId ? { queueId: result.queueId } : {}),
+            ...(result.queueRevision !== undefined ? { queueRevision: result.queueRevision } : {}),
             ...(result.isInFlight !== undefined ? { isInFlight: result.isInFlight } : {}),
             ...(result.deliveryMode ? { deliveryMode: result.deliveryMode } : {}),
             ...(result.canCancel !== undefined ? { canCancel: result.canCancel } : {}),

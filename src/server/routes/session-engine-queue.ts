@@ -40,8 +40,12 @@ export async function handleSessionEngineQueueRoute(
       return jsonResponse({ success: false, error: 'queueId is required' }, 400);
     }
     try {
-      const result = await getSessionEngine().forceQueuedMessage(queueId);
+      const engine = getSessionEngine();
+      const result = await engine.forceQueuedMessage(queueId);
       if (!result) {
+        if (engine.getQueueStatus().some(item => item.id === queueId && item.isInFlight)) {
+          return jsonResponse({ success: false, error: 'Queue item cannot be moved now' }, 409);
+        }
         return jsonResponse({ success: false, stale: true, error: 'Queue item not found' });
       }
       return jsonResponse({ success: true });

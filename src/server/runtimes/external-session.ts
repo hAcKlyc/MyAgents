@@ -22,6 +22,7 @@ import {
   type AsyncQuestionSet,
   type AsyncQuestionReply,
 } from '../../shared/asyncUserQuestions';
+import type { QueueStatusItem } from '../session-engine/types';
 import { getExternalPendingMessageOperations } from './external-session/operation-queue';
 // External Runtime Session Handler (v0.1.59)
 //
@@ -1042,6 +1043,7 @@ interface PendingRealtimeSteeredUserMessage {
   channelDelivery: TurnChannelDelivery;
   userChannelProjection: ExternalUserChannelProjection;
   admission?: Promise<void>;
+  originalUserContent?: SessionMessage['content'];
   steerAcknowledged: boolean;
   executionTurnId?: string;
 }
@@ -1123,7 +1125,13 @@ function notifyExternalMessageDispatchAccepted(
   onDispatchAccepted?.();
 }
 
-async function admitExternalAsyncQuestionReply(
+function projectsUserMessageAfterDispatch(runtimeType: RuntimeType, operation: ExternalMessageOperation): boolean {
+  return Boolean(operation.context.asyncQuestionReply) ||
+    (runtimeType === 'antigravity' && operation.inputSource === 'desktop' &&
+      operation.userProjection.surfaceMode === 'queue-started');
+}
+
+async function admitExternalUserMessageAfterDispatch(
   operation: ExternalMessageOperation,
   generation: number,
   onDispatchAccepted: (() => void) | undefined,
@@ -1148,7 +1156,7 @@ async function admitExternalAsyncQuestionReply(
     // Native admission already succeeded. Keep the accepted live projection;
     // the existing transcript append path can persist its tail at turn end.
     console.error(
-      '[external-session] Failed to persist accepted async question answer:',
+      '[external-session] Failed to persist accepted user message:',
       error,
     );
   }
@@ -1254,11 +1262,36 @@ function clearExternalQueueWithCancellation(
   clearPendingRealtimeSteeredUserMessagesWithCancellation();
 }
 
+function externalQueueIdentity(context: ExternalSendContext): { clientRequestId?: string | null } {
+  return getCurrentRuntimeType() === 'antigravity'
+    ? { clientRequestId: context.clientRequestId ?? null }
+    : {};
+}
+
+function publishExternalQueueAdded(
+  { queueId, text, context, deliveryMode }: Pick<ExternalMessageOperation, 'queueId' | 'text' | 'context' | 'deliveryMode'>,
+  isInFlight: boolean,
+): void {
+  broadcast('queue:added', {
+    queueId,
+    ...externalQueueIdentity(context),
+    messageText: visibleDesktopMirrorText(text).slice(0, 100),
+    agentMentions: context.desktopQuery?.agentMentions,
+    primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
+    asyncQuestionReply: context.asyncQuestionReply,
+    isInFlight,
+    deliveryMode,
+    canCancel: !isInFlight,
+    canForceExecute: !isInFlight,
+  });
+}
+
 function publishQueuedExternalCancellation(item: ExternalMessageOperation, retainInput = false): void {
   const { message, surfaced } = item.userProjection;
   const retain = retainInput && usesCliSessionMcp() && item.inputSource === 'desktop' && !surfaced;
   broadcast('queue:cancelled', {
     queueId: item.queueId,
+    ...externalQueueIdentity(item.context),
     ...(retain ? {
       sessionId: item.context.sessionId,
       failedUserMessage: {
@@ -1290,7 +1323,7 @@ function clearPendingRealtimeSteeredUserMessagesWithCancellation(): void {
         continue;
       }
       markExternalUserMessageRetracted(pending.operation);
-      broadcast('queue:cancelled', { queueId: pending.queueId });
+      publishQueuedExternalCancellation(pending.operation);
       finalizeRejectedExternalOperation(pending.operation, 'cancelled', 'Session stopped before input consumption was confirmed');
     }
   }
@@ -1405,6 +1438,7 @@ function surfaceRealtimeSteeredUserMessage(
   markExternalUserMessageSurfaced(entry.operation);
   broadcast('queue:started', {
     queueId: entry.queueId,
+    ...externalQueueIdentity(entry.operation.context),
     sessionId: entry.sessionId,
     midTurnBreak: true,
     userMessage: {
@@ -1590,7 +1624,9 @@ function publishExternalUiEvent(event: string, data: unknown): void {
       ? (data as { sessionId: string }).sessionId
       : '';
   const sessionId = payloadSessionId || getExternalLifecycleSessionId();
-  if (sessionId && participatesInLiveRestore(event, data)) {
+  const antigravityQueueEvent = getCurrentRuntimeType() === 'antigravity' &&
+    (event === 'queue:added' || event === 'queue:cancelled');
+  if (sessionId && (participatesInLiveRestore(event, data) || antigravityQueueEvent)) {
     broadcastLive(event, data, {
       sessionId,
       nextRevision: nextExternalLiveRevision,
@@ -5147,7 +5183,7 @@ async function _doStartExternalSession(options: {
 
   let turnAdmissionActivated = false;
   const initialOperationGeneration = getExternalOperationGeneration();
-  let persistInitialQuestionReply: (() => Promise<void>) | undefined;
+  let persistInitialAfterDispatch: (() => Promise<void>) | undefined;
   const admitInitialMessage = async (): Promise<string | undefined> => {
     if (!options.initialMessage || turnAdmissionActivated) return;
     const messageOperation = options.messageOperation;
@@ -5191,9 +5227,10 @@ async function _doStartExternalSession(options: {
       : undefined;
     const userMsg = messageOperation.userProjection.message;
     userMsg.content = decoratePreparedExternalChannelInput(String(userMsg.content), messageOperation.context);
-    if (!messageOperation.context.asyncQuestionReply) {
-    pushExternalSessionMessage(userMsg);
-    markExternalUserMessageInTranscript(messageOperation);
+    const projectAfterDispatch = projectsUserMessageAfterDispatch(runtimeType, messageOperation);
+    if (!projectAfterDispatch) {
+      pushExternalSessionMessage(userMsg);
+      markExternalUserMessageInTranscript(messageOperation);
     }
     resetTurnAccumulators();
     seedTurnWatchdogEstimate();
@@ -5207,7 +5244,7 @@ async function _doStartExternalSession(options: {
         options.turnBinding.onTerminal,
       );
     }
-    if (runtimeType !== 'antigravity' && !messageOperation.context.asyncQuestionReply) {
+    if (runtimeType !== 'antigravity' && !projectAfterDispatch) {
     notifyExternalMessageDispatchAccepted(
       messageOperation,
       options.sessionId,
@@ -5242,8 +5279,8 @@ async function _doStartExternalSession(options: {
       userChannelProjection,
       runtimeImages: options.initialImages,
     });
-    if (messageOperation.context.asyncQuestionReply) {
-      persistInitialQuestionReply = persistInitialMessage;
+    if (projectAfterDispatch) {
+      persistInitialAfterDispatch = persistInitialMessage;
     } else {
       await persistInitialMessage();
     }
@@ -5608,6 +5645,10 @@ async function _doStartExternalSession(options: {
             status: 'dispatched',
           });
         }
+        if (runtimeType === 'antigravity' && persistInitialAfterDispatch &&
+          (process.exited || getExternalActiveProcess() !== process)) {
+          throw new Error('Antigravity CLI exited before queued input could be sent');
+        }
         await runtime.sendMessage(
           process,
           options.initialRuntimeMessage ?? options.initialMessage!,
@@ -5618,8 +5659,8 @@ async function _doStartExternalSession(options: {
           },
         );
         if (runtimeType === 'antigravity' && options.messageOperation) {
-          if (options.messageOperation.context.asyncQuestionReply && persistInitialQuestionReply) {
-            await admitExternalAsyncQuestionReply(options.messageOperation, initialOperationGeneration, options.onDispatchAccepted, persistInitialQuestionReply);
+          if (persistInitialAfterDispatch) {
+            await admitExternalUserMessageAfterDispatch(options.messageOperation, initialOperationGeneration, options.onDispatchAccepted, persistInitialAfterDispatch);
           } else {
             notifyExternalMessageDispatchAccepted(options.messageOperation, options.sessionId, options.onDispatchAccepted);
           }
@@ -5647,12 +5688,12 @@ async function _doStartExternalSession(options: {
           clientOperationId: options.messageOperation?.dshClientOperationId,
         },
       );
-      if (options.messageOperation && persistInitialQuestionReply) {
-        await admitExternalAsyncQuestionReply(
+      if (options.messageOperation && persistInitialAfterDispatch) {
+        await admitExternalUserMessageAfterDispatch(
           options.messageOperation,
           initialOperationGeneration,
           options.onDispatchAccepted,
-          persistInitialQuestionReply,
+          persistInitialAfterDispatch,
         );
       }
     }
@@ -6407,8 +6448,7 @@ async function dispatchExternalMessageOperation(
       });
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) || operation.userProjection.surfaced,
       };
     } catch (err) {
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6492,8 +6532,7 @@ async function dispatchExternalMessageOperation(
       });
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) || operation.userProjection.surfaced,
       };
     } catch (err) {
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6530,6 +6569,7 @@ async function dispatchExternalMessageOperation(
     return { queued: false, error: 'No active runtime' };
   }
   let runtimeDispatchStarted = false;
+  const projectAfterDispatch = projectsUserMessageAfterDispatch(activeRuntime.type, operation);
   let turnAdmissionActivated = false;
   const operationGeneration = getExternalOperationGeneration();
   try {
@@ -6568,9 +6608,9 @@ async function dispatchExternalMessageOperation(
     const admissionActivityAt = shouldRecordAdmissionActivity(activityFacts)
       ? new Date().toISOString()
       : undefined;
-    if (!operation.context.asyncQuestionReply) {
-    pushExternalSessionMessage(userMsg);
-    markExternalUserMessageInTranscript(operation);
+    if (!projectAfterDispatch) {
+      pushExternalSessionMessage(userMsg);
+      markExternalUserMessageInTranscript(operation);
     }
     setExternalTurnCompleted(false);
     setExternalLastTurnSucceeded(false); // Reset for this turn (prevents stale text on failure)
@@ -6598,7 +6638,7 @@ async function dispatchExternalMessageOperation(
     if (dispatchPromotion) {
       finishExternalTurnPromotion(dispatchPromotion, { status: 'dispatched' });
     }
-    if (activeRuntime.type !== 'antigravity' && !operation.context.asyncQuestionReply) {
+    if (activeRuntime.type !== 'antigravity' && !projectAfterDispatch) {
     notifyExternalMessageDispatchAccepted(
       operation,
       getExternalLifecycleSessionId(),
@@ -6635,9 +6675,14 @@ async function dispatchExternalMessageOperation(
       userChannelProjection,
       runtimeImages: resolvedImages,
     });
-    if (!operation.context.asyncQuestionReply) await persistUserMessage();
+    if (!projectAfterDispatch) await persistUserMessage();
     if (activeProcess.exited || getExternalActiveProcess() !== activeProcess) {
-      return { queued: !operation.context.asyncQuestionReply };
+      return {
+        queued: !projectAfterDispatch,
+        ...(projectAfterDispatch && activeRuntime.type === 'antigravity' && !getExternalUserRequestedStop()
+          ? { error: 'Antigravity CLI exited before queued input could be sent' }
+          : {}),
+      };
     }
     runtimeDispatchStarted = true;
     await activeRuntime.sendMessage(
@@ -6649,11 +6694,11 @@ async function dispatchExternalMessageOperation(
         clientOperationId: operation.dshClientOperationId,
       },
     );
-    if (activeRuntime.type === 'antigravity' && !operation.context.asyncQuestionReply) {
+    if (activeRuntime.type === 'antigravity' && !projectAfterDispatch) {
       notifyExternalMessageDispatchAccepted(operation, getExternalLifecycleSessionId(), onDispatchAccepted);
     }
-    if (operation.context.asyncQuestionReply) {
-      await admitExternalAsyncQuestionReply(
+    if (projectAfterDispatch) {
+      await admitExternalUserMessageAfterDispatch(
         operation,
         operationGeneration,
         onDispatchAccepted,
@@ -6662,8 +6707,7 @@ async function dispatchExternalMessageOperation(
     }
     return {
       queued:
-        !operation.context.asyncQuestionReply ||
-        operation.userProjection.surfaced,
+        !projectAfterDispatch || operation.userProjection.surfaced,
     };
   } catch (err) {
     if (
@@ -6674,8 +6718,7 @@ async function dispatchExternalMessageOperation(
     ) {
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectAfterDispatch || operation.userProjection.surfaced,
       };
     }
     if (err instanceof ExternalTurnPromotionCanceledError) {
@@ -6742,7 +6785,7 @@ async function steerExternalMessage(input: {
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   const active = getExternalActiveSteerPair();
   if (!active) {
-    return deferRealtimeOperationToTurnBoundary(input);
+    return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
   }
 
   let resolvedImages: ResolvedImagePayload[] | undefined;
@@ -6757,7 +6800,8 @@ async function steerExternalMessage(input: {
       '[external-session] failed to resolve realtime steer image attachments:',
       err,
     );
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    markExternalUserMessageRetracted(input.operation);
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: message } };
   }
 
@@ -6766,7 +6810,8 @@ async function steerExternalMessage(input: {
   );
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   if (!guarded.accepted) {
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    markExternalUserMessageRetracted(input.operation);
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: guarded.error } };
   }
 
@@ -6824,6 +6869,7 @@ async function steerExternalMessage(input: {
       resolvedImages,
     ),
     admission: admission.promise,
+    originalUserContent,
     steerAcknowledged: false,
     executionTurnId: getExternalExecutionTurnId() ?? undefined,
   });
@@ -6870,7 +6916,7 @@ async function steerExternalMessage(input: {
     );
     admission.resolve();
     if (
-      getCurrentRuntimeType() !== 'dsh' &&
+      active.runtime.type !== 'dsh' && active.runtime.type !== 'antigravity' &&
       acknowledgePendingRealtimeSteeredUserMessage(userMsg.id) &&
       isExternalTurnCompleted()
     ) {
@@ -6894,11 +6940,18 @@ async function steerExternalMessage(input: {
         }
       }
       forgetPendingRealtimeSteeredUserMessage(userMsg.id);
+      if (active.runtime.type === 'antigravity' && getExternalUserRequestedStop()) {
+        if (!input.operation.userProjection.retracted) {
+          markExternalUserMessageRetracted(input.operation);
+          publishQueuedExternalCancellation(input.operation);
+        }
+        return { result: { queued: false } };
+      }
       // This input was not admitted. Rebuild its context at the next actual
       // turn boundary rather than nesting the rejected steer projection.
       userMsg.content = originalUserContent;
       input.context.channelSnapshot = undefined;
-      return deferRealtimeOperationToTurnBoundary(input);
+      return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
     }
     const message = err instanceof Error ? err.message : String(err);
     if (dshIntentPersisted) {
@@ -6916,32 +6969,18 @@ async function steerExternalMessage(input: {
     );
     forgetPendingRealtimeSteeredUserMessage(userMsg.id);
     markExternalUserMessageRetracted(input.operation);
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: message } };
   }
 }
 
-function deferRealtimeOperationToTurnBoundary(input: {
-  queueId: string;
-  text: string;
-  operation: ExternalMessageOperation;
-  generation: number;
-}): ExternalRealtimeSteerDispatch {
-  input.operation.deliveryMode = 'turn';
-  const queued = enqueueExistingExternalMessageOperation(
-    input.operation,
-    input.generation,
-  );
-  broadcast('queue:added', {
-    queueId: input.queueId,
-    messageText: visibleDesktopMirrorText(input.text).slice(0, 100),
-    agentMentions: input.operation.context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(input.operation.context.desktopQuery?.primaryContext),
-    asyncQuestionReply: input.operation.context.asyncQuestionReply,
-    isInFlight: false,
-    deliveryMode: 'turn',
-    canCancel: true,
-    canForceExecute: true,
-  });
+function deferRealtimeOperationToTurnBoundary(
+  operation: ExternalMessageOperation,
+  generation: number,
+): ExternalRealtimeSteerDispatch {
+  operation.deliveryMode = 'turn';
+  const queued = enqueueExistingExternalMessageOperation(operation, generation);
+  publishExternalQueueAdded(operation, false);
   return {
     result: { queued: true },
     deferredDispatchAcceptance: queued.dispatchAcceptance,
@@ -7020,16 +7059,7 @@ function enqueueExternalQueuedMessage(
       dispatch: Promise.resolve({ queued: false, error: queued.error }),
     };
   }
-  broadcast('queue:added', {
-    queueId: queued.queueId,
-    messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-    asyncQuestionReply: context.asyncQuestionReply,
-    isInFlight: false,
-    deliveryMode,
-    canCancel: true,
-    canForceExecute: true,
-  });
+  publishExternalQueueAdded({ queueId: queued.queueId, text, context, deliveryMode }, false);
   void ensureQueuedDshRootRecovery().catch(() => undefined);
   scheduleExternalQueueDrainAfterDirectAdmission();
   return {
@@ -7286,16 +7316,7 @@ function enqueueExternalInput(
       inputSource,
       queueId,
     });
-    broadcast('queue:added', {
-      queueId,
-      messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-      asyncQuestionReply: context.asyncQuestionReply,
-      isInFlight: true,
-      deliveryMode: 'realtime',
-      canCancel: false,
-      canForceExecute: false,
-    });
+    publishExternalQueueAdded(operation, true);
     const generation = getExternalOperationGeneration();
     const dispatch = withExternalMessageOperation(operation, () =>
       chainExternalSend(
@@ -7366,11 +7387,7 @@ function enqueueExternalInput(
     userMessage: createExternalUserMessage(text, images, context.sessionId),
     surfaceMode: context.asyncQuestionReply ? 'queue-started' : 'chat-replay',
   });
-  if (context.asyncQuestionReply) {
-    broadcast('queue:added', { queueId: operation.queueId, messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-      asyncQuestionReply: context.asyncQuestionReply, isInFlight: true, deliveryMode: 'turn', canCancel: false, canForceExecute: false });
-  }
+  if (context.asyncQuestionReply) publishExternalQueueAdded(operation, true);
   const generation = getExternalOperationGeneration();
   const dispatch = runExternalMessageOperation(
     text,
@@ -7383,6 +7400,7 @@ function enqueueExternalInput(
       ? () =>
           broadcast('queue:started', {
             queueId: operation.queueId,
+            ...externalQueueIdentity(operation.context),
             sessionId: context.sessionId,
             userMessage: operation.userProjection.message,
           })
@@ -7391,12 +7409,12 @@ function enqueueExternalInput(
   )
     .then((result) => {
       if (!result.queued && context.asyncQuestionReply)
-        broadcast('queue:cancelled', { queueId: operation.queueId });
+        publishQueuedExternalCancellation(operation);
       return result;
     })
     .catch((err) => {
       if (context.asyncQuestionReply)
-        broadcast('queue:cancelled', { queueId: operation.queueId });
+        publishQueuedExternalCancellation(operation);
       if (isExternalQueueGenerationStaleError(err)) {
         return { queued: false };
       }
@@ -7453,8 +7471,12 @@ export function enqueueExternalSendForDesktop(
   text: string, images: ImagePayload[] | undefined,
   permissionMode: string | undefined, model: string | undefined,
   context: ExternalSendContext,
-): ReturnType<typeof enqueueExternalManualInput> {
-  return enqueueExternalManualInput(text, images, permissionMode, model, context, 'desktop');
+) {
+  const queued = enqueueExternalManualInput(text, images, permissionMode, model, context, 'desktop');
+  return {
+    ...queued,
+    queueRevision: getCurrentRuntimeType() === 'antigravity' && queued.queueId ? getExternalLiveRevision() : undefined,
+  };
 }
 
 export function enqueueExternalSendForIm(
@@ -7528,6 +7550,9 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
       return;
     }
 
+    if (getCurrentRuntimeType() === 'antigravity' && item.inputSource === 'desktop') {
+      publishExternalQueueAdded(item, true);
+    }
     if (realtimeOnly) {
       try {
         const dispatched = await withExternalMessageOperation(item, () => chainExternalSend(
@@ -7567,6 +7592,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
           setExternalOperationDrainInFlight(false);
           broadcast('queue:started', {
             queueId: item.queueId,
+            ...externalQueueIdentity(item.context),
             sessionId: item.context.sessionId,
             userMessage: {
               id: userMsg.id,
@@ -7776,7 +7802,7 @@ export async function cancelExternalQueueItem(
     broadcast('queue:cancelled', { queueId });
     return { cancelledText: '', promotion };
   }
-  broadcast('queue:cancelled', { queueId });
+  publishQueuedExternalCancellation(item);
   finalizeRejectedExternalOperation(
     item,
     'cancelled',
@@ -7793,7 +7819,7 @@ export function cancelExternalQueuedTurnsByOwner(
     preserveQueue: true,
   });
   for (const item of items) {
-    broadcast('queue:cancelled', { queueId: item.queueId });
+    publishQueuedExternalCancellation(item);
     finalizeRejectedExternalOperation(
       item,
       'cancelled',
@@ -7813,16 +7839,30 @@ export function hasExternalQueuedTurnByOwner(
 }
 
 /** Current external queue (for /chat/queue/status). Mirrors builtin getQueueStatus shape. */
-export function getExternalQueueStatus(): Array<{ id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply; agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext; canCancel?: boolean; canForceExecute?: boolean }> {
-  const queued = getExternalQueueStatusSnapshot();
-  const waiting = [
+export function getExternalQueueStatus(): QueueStatusItem[] {
+  const isAntigravity = getCurrentRuntimeType() === 'antigravity';
+  const queued = getExternalQueueStatusSnapshot(isAntigravity);
+  const pending = new Set([
     ...getExternalPendingMessageOperations(),
     ...pendingRealtimeSteeredUserMessages.map((entry) => entry.operation),
-  ];
-  for (const operation of waiting) {
-    if (!operation.context.asyncQuestionReply || operation.userProjection.surfaced || operation.userProjection.retracted) continue;
-    if (queued.some(item => item.id === operation.queueId)) continue;
-    queued.push({ id: operation.queueId, messagePreview: visibleDesktopMirrorText(operation.text).slice(0, 100), agentMentions: operation.context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(operation.context.desktopQuery?.primaryContext), asyncQuestionReply: operation.context.asyncQuestionReply, canCancel: false, canForceExecute: false });
+  ]);
+  const queuedIds = new Set(queued.map((item) => item.id));
+  for (const operation of pending) {
+    const { context, userProjection } = operation;
+    const antigravityDesktopInput = isAntigravity &&
+      operation.inputSource === 'desktop' && userProjection.surfaceMode === 'queue-started';
+    if ((!context.asyncQuestionReply && !antigravityDesktopInput) ||
+      userProjection.surfaced || userProjection.retracted || queuedIds.has(operation.queueId)) continue;
+    queued.push({
+      id: operation.queueId,
+      messagePreview: visibleDesktopMirrorText(operation.text).slice(0, 100),
+      agentMentions: context.desktopQuery?.agentMentions,
+      primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
+      asyncQuestionReply: context.asyncQuestionReply,
+      ...(isAntigravity ? { clientRequestId: context.clientRequestId, isInFlight: true, deliveryMode: operation.deliveryMode } : {}),
+      canCancel: false,
+      canForceExecute: false,
+    });
   }
   if (getCurrentRuntimeType() !== 'dsh') return queued;
   const ids = new Set(queued.map((item) => item.id));
@@ -10957,11 +10997,11 @@ function handleUnifiedEvent(event: UnifiedEvent): void {
     // Native terminal notifications can precede the turn/start response. Keep
     // accepted user -> assistant content ordered using the queue owner's native
     // admission promise. This never waits for product persistence. Early native
-    // output cannot be assigned to the preceding user while the answer's actual
+    // output cannot be assigned to the preceding user while the current input's
     // admission is still being resolved.
     const pending = getExternalPendingMessageOperations().find((operation) =>
       Boolean(
-        operation.context.asyncQuestionReply &&
+        projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) &&
           isExternalTurnCurrent(operation.queueId) &&
           !operation.userProjection.retracted,
       ),
@@ -11961,13 +12001,18 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       break;
     }
 
+    case 'user_message_deferred':
     case 'user_message_cancelled': {
-      const entry = takePendingRealtimeSteeredUserMessage(
-        event.clientUserMessageId,
-      );
-      if (entry) {
+      const entry = takePendingRealtimeSteeredUserMessage(event.clientUserMessageId);
+      if (!entry) break;
+      if (event.kind === 'user_message_deferred' && entry.operation.inputSource === 'desktop' &&
+        entry.originalUserContent !== undefined) {
+        entry.operation.userProjection.message.content = entry.originalUserContent;
+        entry.operation.context.channelSnapshot = undefined;
+        deferRealtimeOperationToTurnBoundary(entry.operation, getExternalOperationGeneration());
+      } else {
         markExternalUserMessageRetracted(entry.operation);
-        broadcast('queue:cancelled', { queueId: entry.queueId });
+        publishQueuedExternalCancellation(entry.operation);
         finalizeRejectedExternalOperation(entry.operation, 'cancelled', 'Runtime cancelled queued input before consumption');
       }
       break;
@@ -12000,7 +12045,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       // RPC-acknowledged pill at the turn boundary. An unresolved RPC is not
       // acceptance: it may still return the exact no-active rejection and must
       // remain available for turn-boundary demotion without transcript writes.
-      if (getCurrentRuntimeType() !== 'dsh')
+      if (getCurrentRuntimeType() !== 'dsh' && getCurrentRuntimeType() !== 'antigravity')
         surfaceAcknowledgedPendingRealtimeSteeredUserMessages();
       if (getCurrentRuntimeType() !== 'antigravity') {
         finalizeExternalSubagentLifecycleProjection(
