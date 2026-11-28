@@ -36,6 +36,7 @@ import {
   completeModelAliases,
   getManagedCodexProviderReadiness,
   isProviderEnabled,
+  isProviderSuspended,
   mergePresetCustomModels,
   PRESET_MCP_SERVERS,
   PRESET_PROVIDERS,
@@ -1088,7 +1089,7 @@ export function getAllEffectiveProviders(
   // the in-app picker accepts it.
   const providerConfig = c as unknown as AppConfig;
   const providersWithManagedCodex = withManagedCodexProviderCatalog(
-    [...presetProviders, ...customProviders] as unknown as Provider[],
+    [...presetProviders, ...customProviders].filter(provider => !isProviderSuspended(provider.id)) as unknown as Provider[],
     providerConfig,
     runtimeModels,
   );
@@ -1166,6 +1167,7 @@ export function isProviderDisabled(
   providerId: string,
   config?: AdminAppConfig,
 ): boolean {
+  if (isProviderSuspended(providerId)) return true;
   const provider = findEffectiveProvider(providerId, config);
   return !!provider && !isProviderEnabled(provider);
 }
@@ -1377,6 +1379,9 @@ export function materializeProviderRouteEnv(
 export function canonicalizeManagedProviderEnv(
   providerEnv: ResolvedProviderEnv,
 ): ResolvedProviderEnv {
+  if (isProviderSuspended(providerEnv.providerId) || isProviderSuspended(providerEnv.endpointSource?.providerId)) {
+    throw new Error('Antigravity 订阅暂不可用，请选择其他模型供应商。');
+  }
   const source = providerEnv.credentialSource;
   if (providerEnv.endpointSource || providerEnv.providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
     if (source || providerEnv.providerId !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
@@ -1740,6 +1745,7 @@ export function decodeProviderEnvSnapshot(
   if (providerId && isProviderDisabled(providerId, config)) return undefined;
   try {
     const parsed = JSON.parse(snapshotJson) as ResolvedProviderEnv;
+    if (isProviderSuspended(parsed.providerId) || isProviderSuspended(parsed.endpointSource?.providerId)) return undefined;
     if (!parsed.providerName && providerId) {
       const provider = findEffectiveProvider(providerId, config);
       if (typeof provider?.name === 'string')
@@ -1963,6 +1969,11 @@ export function resolveWorkspaceConfig(
       config,
     );
     if (decoded) providerEnv = decoded;
+  }
+  if (isProviderSuspended(providerId)) {
+    // Retain the selected identity so a headless builtin session cannot fall
+    // through to native Anthropic authentication after a release suspension.
+    providerEnv = { providerId };
   }
 
   // --- Resolve Model ---

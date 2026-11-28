@@ -275,7 +275,7 @@ import {
   SESSION_BOUND_CHANNEL_DELIVERY,
   type TurnChannelDelivery,
 } from './session-core/channel-delivery';
-import { normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
+import { isProviderSuspended, normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
 import {
   LOCAL_COMMAND_OUTPUT_TAG,
   SYSTEM_REMINDER_CLOSE,
@@ -10642,6 +10642,11 @@ export function retryBuiltinUserMessage(
   replay: (result: Awaited<ReturnType<typeof rewindSession>>) => Promise<import('./session-engine/types').CapabilityOperationResult>,
 ): Promise<import('./session-engine/types').CapabilityOperationResult> {
   return runSerializedSessionMutation(async () => {
+    const meta = getCurrentProductSessionMetadata();
+    const providerId = isConcreteProviderRoute(meta?.providerRoute) ? meta.providerRoute.providerId : meta?.providerId;
+    if (isProviderSuspended(providerId ?? configState.currentProviderEnv?.providerId)) {
+      return { success: false, status: 409, error: 'Antigravity 订阅暂不可用，请选择其他模型供应商。' };
+    }
     const result = await rewindSession(userMessageId);
     return result.success ? replay(result) : result;
   });

@@ -36,9 +36,9 @@
 
 ### Antigravity 订阅（`antigravity-sub`）
 
-通过客户端连接 Google Antigravity 账户，应用自动准备与维护所需 CLIProxy 组件，并读取组件提供的模型目录；可由 Claude Agent SDK 或支持该 Provider 的 DeepSeek Harness 执行。登录完成不要求再添加 API Key，实际可用性以账户、组件与模型状态为准。它不等于 Grok OAuth 或用户安装的 Codex。
+当前版本暂停此订阅。供应商设置和模型选择均隐藏该入口，已有账号资料和会话历史保留。独立的 Antigravity CLI Runtime 仍可从运行环境菜单选择，并使用本机 CLI 的登录状态。
 
-订阅卡片的信息按钮说明接入方式：Claude 使用官方 Agent SDK、Codex 使用内置 Codex CLI，Grok/Antigravity 提示非官方 API 接入风险。说明用于帮助用户判断接入路径，不能把它扩展成账号安全或供应商政策的永久保证。
+订阅卡片的信息按钮说明接入方式。Claude 使用官方 Agent SDK，Codex 使用内置 Codex CLI，Grok 由 MyAgents 代管登录。
 
 ## Runtime 类型
 

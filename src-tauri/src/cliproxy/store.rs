@@ -124,6 +124,12 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn for_data_dir(data: &Path) -> Self {
+        Self {
+            root: data.join("providers/cliproxy"),
+        }
+    }
+
     pub fn account_root(&self) -> PathBuf {
         self.root.join("antigravity-sub")
     }

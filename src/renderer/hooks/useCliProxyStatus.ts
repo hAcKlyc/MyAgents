@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CliProxyStatus } from '../../shared/cliproxy';
+import { ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID, isProviderSuspended } from '../../shared/config-types';
 import { getCliProxyStatus } from '@/config/services/cliproxyService';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import { isLinuxDesktop } from '@/utils/desktopPlatform';
@@ -10,7 +11,7 @@ export function useCliProxyStatus() {
   const [status, setStatus] = useState<CliProxyStatus | null>(null);
   const lifecycle = useRef({ active: false, sequence: 0 });
   const refresh = useCallback(async () => {
-    if (isLinuxDesktop()) return;
+    if (isProviderSuspended(ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) || isLinuxDesktop()) return;
     const owner = lifecycle.current;
     const request = ++owner.sequence;
     try {
@@ -19,7 +20,7 @@ export function useCliProxyStatus() {
     } catch { /* Keep the last product view during App startup. */ }
   }, []);
   useEffect(() => {
-    if (isLinuxDesktop()) return;
+    if (isProviderSuspended(ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) || isLinuxDesktop()) return;
     const owner = lifecycle.current;
     owner.active = true;
     const controller = new AbortController();

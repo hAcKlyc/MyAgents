@@ -73,6 +73,7 @@ import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+  isProviderSuspended,
   normalizeDisabledProviderIds,
   normalizeProviderOrder,
   type AppConfig,
@@ -3284,7 +3285,8 @@ function SettingsPage({
   // providers from useConfig includes both preset and custom providers
   const showCliProxy = shouldShowCliProxyProvider(cliProxy.status);
   const allProviders = useMemo(() => providers.filter(provider =>
-    provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy), [providers, showCliProxy]);
+    !isProviderSuspended(provider.id)
+    && (provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy)), [providers, showCliProxy]);
   const managedCodexProviderGateEnabled =
     !linuxDesktop && isManagedCodexProviderGateEnabled(config);
   const managedCodexReadiness = useMemo(
@@ -3301,22 +3303,25 @@ function SettingsPage({
     () => normalizeProxyScope(config.proxySettings?.scope),
     [config.proxySettings?.scope],
   );
+  const visibleProxyScope = useMemo(() => proxyScope.mode === 'custom'
+    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isProviderSuspended(id)) }
+    : proxyScope, [proxyScope]);
   const proxyScopeSelectedProviderNames = useMemo(
-    () => proxyScope.mode === 'custom'
-      ? (proxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
-      : providers.map(provider => provider.name),
-    [providers, proxyScope],
+    () => visibleProxyScope.mode === 'custom'
+      ? (visibleProxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
+      : providers.filter(provider => !isProviderSuspended(provider.id)).map(provider => provider.name),
+    [providers, visibleProxyScope],
   );
   const proxyScopeSummary = useMemo(() => {
     const parts = describeProxyScopeSummary({
       enabled: config.proxySettings?.enabled === true,
-      scope: proxyScope,
+      scope: visibleProxyScope,
       selectedProviderNames: proxyScopeSelectedProviderNames,
     });
     return parts.map(part => tSettings(part.key, part.values)).join(' · ');
   }, [
     config.proxySettings?.enabled,
-    proxyScope,
+    visibleProxyScope,
     proxyScopeSelectedProviderNames,
     tSettings,
   ]);

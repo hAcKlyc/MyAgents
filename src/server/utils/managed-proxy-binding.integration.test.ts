@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type { ProviderEnv } from '../provider-types';
 
+vi.mock('../../shared/managed-cliproxy-available.json', () => ({ default: true }));
+
 const api = vi.hoisted(() => vi.fn());
 vi.mock('./management-api-client', () => ({ managementApi: api }));
 import { assertManagedProviderPrepared, controlManagedProxyBinding, prepareProviderBinding, validateManagedProxyBinding } from './managed-proxy-binding';

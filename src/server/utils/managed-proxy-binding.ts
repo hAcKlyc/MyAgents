@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ManagedProxyBinding } from '../../shared/cliproxy';
 import { cliproxySdkSystemPrompt } from '../../shared/cliproxy';
-import { completeModelAliases } from '../../shared/config-types';
+import { completeModelAliases, isProviderSuspended } from '../../shared/config-types';
 import type { ProviderEnv } from '../provider-types';
 import { managementApi } from './management-api-client';
 
@@ -83,6 +83,9 @@ export async function prepareProviderBinding(args: {
   onDrain?: () => void;
 }): Promise<PreparedProvider> {
   const { providerEnv, controller } = args;
+  if (isProviderSuspended(providerEnv?.providerId) || isProviderSuspended(providerEnv?.endpointSource?.providerId)) {
+    throw new ManagedProxyError('provider_disabled', 'Antigravity 订阅暂不可用，请选择其他模型供应商。');
+  }
   if (!providerEnv?.endpointSource) {
     return { providerEnv, beforeTurn: async () => {}, reportTerminal: async () => {}, release: async () => {} };
   }

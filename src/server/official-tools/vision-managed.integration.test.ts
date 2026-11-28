@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
+
+vi.mock('../../shared/managed-cliproxy-available.json', () => ({ default: true }));
 import type { ProviderEnv } from '../provider-types';
 import { assertManagedProviderPrepared } from '../utils/managed-proxy-binding';
 

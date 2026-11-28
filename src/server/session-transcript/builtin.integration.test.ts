@@ -1628,6 +1628,27 @@ it('settles the rewind boundary before a successful turn triggers a deferred res
     .toEqual(['original', 'replacement']));
 });
 
+it('rejects retry before touching history when the saved subscription is suspended', async () => {
+  const workspace = join(state.home, 'suspended-provider-retry');
+  await mkdir(workspace);
+  const providerId = 'antigravity-sub';
+  const meta = await store.createSession(workspace, {
+    runtime: 'builtin', providerId, model: 'historical-model',
+    providerRoute: { kind: 'subscription', providerId, model: 'historical-model' },
+  });
+  const rows = [
+    { id: 'u', role: 'user' as const, content: 'question', timestamp: 't', sdkUuid: 'native-u' },
+    { id: 'a', role: 'assistant' as const, content: 'answer', timestamp: 't', sdkUuid: 'native-a' },
+  ];
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  await expect(engine.retryUserMessage('u')).resolves.toMatchObject({ success: false, status: 409, error: expect.stringContaining('Antigravity 订阅暂不可用') });
+  expect((await store.loadSessionTranscript(meta.id)).messages).toMatchObject(rows);
+  expect(state.query).not.toHaveBeenCalled();
+});
+
 it.each([false, true])('retries past an independent product diagnostic with cold restore=%s', async coldRestore => {
   const workspace = join(state.home, 'diagnostic-retry');
   await mkdir(workspace);

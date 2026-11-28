@@ -32,7 +32,7 @@ import { getExternalPendingMessageOperations } from './external-session/operatio
 // We only need to: spawn process, relay events, and handle permission delegation.
 
 import { createHash } from 'node:crypto';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, isProviderSuspended } from '../../shared/config-types';
 import { getProcessProxyEnvKey, getProviderProxyScopeKey, getRuntimeProxyEnvironment, setProcessProxyConfig } from '../proxy-state';
 import { isConcreteProviderRoute } from '../../shared/providerRoute';
 
@@ -3479,7 +3479,8 @@ export async function restoreExternalSessionState(
   console.log(
     `[external-session] Restored state for session ${sessionId}, runtimeSessionId=${JSON.stringify(summarizeSensitiveValueForLog(getExternalRuntimeSessionId()))} (${getExternalSessionMessageCount()} messages), permissionMode=${getExternalRuntimeDesiredPermissionMode() || '(default)'}, model=${getExternalRuntimeDesiredModel() || '(default)'}, effort=${getExternalRuntimeDesiredReasoningEffort() || '(default)'}`,
   );
-  if (currentRuntimeType === 'dsh' && meta?.pendingDshRootOperation) {
+  if (currentRuntimeType === 'dsh' && meta?.pendingDshRootOperation
+      && !isProviderSuspended(isConcreteProviderRoute(meta.providerRoute) ? meta.providerRoute.providerId : meta.providerId)) {
     try {
       await prewarmExternalSession({ sessionId, workspacePath, scenario });
     } catch (error) {

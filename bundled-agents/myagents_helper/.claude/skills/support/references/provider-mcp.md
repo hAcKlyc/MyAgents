@@ -40,7 +40,7 @@ myagents model verify <provider-id> --model <model-id> --json
 - Anthropic 1M context 报错：优先查 entitlement / extra usage，不先改模型 ID 猜测。
 - `codex-sub`：同时看 Provider readiness 与 `[managed-codex]`，保留 `runtimeSource`。
 - `xai-sub`：查 `[grok-auth]` 的 login/refresh/entitlement/rate-limit 分类。不要读取 Grok credential store，也不要让用户提供 OAuth token。
-- `antigravity-sub`：分别查 CLIProxy 组件 readiness、浏览器授权 stage、原版账号摘要、模型目录和 Session binding；保留拒绝/超时/暂时查询失败的区别，不用 Grok 或 system-cli Codex 登录诊断代替。
+- `antigravity-sub` 当前暂停。已有会话需要选择其他模型供应商后再继续。独立 Antigravity CLI 的使用和登录仍走其 Runtime 入口。
 - “以前能用”：对比最近登录刷新、Provider/代理变化、供应商状态与实际失败时间。
 
 ## MCP Ground truth

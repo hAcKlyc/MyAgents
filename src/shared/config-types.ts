@@ -17,6 +17,7 @@ import type { UiLanguage } from './i18n';
 import type { OfficialToolId, OfficialToolSettings } from './official-tools';
 import type { SubscriptionVerifyFailureKind } from './subscription';
 import managedCodexRuntimeLock from './managed-codex-runtime.json';
+import managedCliProxyAvailable from './managed-cliproxy-available.json';
 import {
   MANAGED_BROWSER_MCP_ID,
   STANDARD_PLAYWRIGHT_MCP_ID,
@@ -255,6 +256,10 @@ export const XAI_SUBSCRIPTION_PRIMARY_MODEL = 'grok-4.6';
 /** OAuth and protocol translation are owned by the managed CLIProxy process. */
 export const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID = 'antigravity-sub';
 
+export function isProviderSuspended(providerId: string | null | undefined): boolean {
+  return providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !managedCliProxyAvailable;
+}
+
 export type BuiltinSubscriptionProviderId =
   | typeof SUBSCRIPTION_PROVIDER_ID
   | typeof XAI_SUBSCRIPTION_PROVIDER_ID
@@ -369,9 +374,9 @@ export function applyProviderEnablementAndOrder<T extends ProviderOrderable>(
 }
 
 export function isProviderEnabled(
-  provider: { enabled?: unknown } | null | undefined,
+  provider: { id?: string; enabled?: unknown } | null | undefined,
 ): boolean {
-  return provider?.enabled !== false;
+  return !isProviderSuspended(provider?.id) && provider?.enabled !== false;
 }
 
 /**

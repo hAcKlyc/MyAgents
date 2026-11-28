@@ -105,6 +105,10 @@ impl Drop for StagingDirectory {
 }
 
 impl ComponentStore {
+    pub(super) fn installed_root(data: &Path) -> PathBuf {
+        data.join("runtimes/cliproxy")
+    }
+
     pub fn bundled_installed(&self) -> Result<Installed> {
         let approval = self.bundled_approval()?;
         let mut manifest = approval.verify()?;
@@ -131,7 +135,7 @@ impl ComponentStore {
                 ..Default::default()
             }),
             installation: Mutex::new(()),
-            root: data.join("runtimes/cliproxy"),
+            root: Self::installed_root(data),
             bundled,
             state_path,
             app_version,
