@@ -344,36 +344,9 @@ export default function Launcher({
     [imageUnderstandingConfiguredForInput],
   );
 
-  // Load MCP servers when workspace changes
+  // MCP definitions and global availability are shared across workspaces.
   useEffect(() => {
-    const load = async () => {
-      try {
-        const servers = await getAllMcpServers();
-        const enabled = await getEnabledMcpServerIds();
-        setLauncherMcpServers(servers);
-        setLauncherGlobalMcpEnabled(enabled);
-        setLauncherWorkspaceMcpEnabled(
-          selectedAgent?.mcpEnabledServers ??
-            selectedWorkspace?.mcpEnabledServers ??
-            [],
-        );
-      } catch (err) {
-        console.warn('[Launcher] Failed to load MCP servers:', err);
-      }
-    };
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedWorkspace?.id]);
-
-  // Refresh MCP local state when tab becomes active (inactive → active transition).
-  // Config/projects/providers/apiKeys are shared via ConfigProvider and auto-sync.
-  // MCP servers are local state, so we reload them from disk on tab activation.
-  const prevIsActiveRef = useRef(isActive);
-  useEffect(() => {
-    const wasInactive = !prevIsActiveRef.current;
-    prevIsActiveRef.current = isActive;
-    if (!wasInactive || !isActive) return;
-
+    if (!isActive) return;
     void (async () => {
       try {
         const servers = await getAllMcpServers();
@@ -381,13 +354,10 @@ export default function Launcher({
         setLauncherMcpServers(servers);
         setLauncherGlobalMcpEnabled(enabled);
       } catch (err) {
-        console.warn(
-          '[Launcher] Failed to reload MCP servers on activation:',
-          err,
-        );
+        console.warn('[Launcher] Failed to load MCP servers:', err);
       }
     })();
-  }, [isActive]);
+  }, [isActive, selectedWorkspace?.id]);
 
   // PRD 0.2.17 — Launcher plugin toggle (local state only; persisted via
   // launcherLastUsed at send time and carried to the new Tab via
@@ -920,7 +890,9 @@ export default function Launcher({
         enabledOfficialToolIds: carriedOfficialTools,
         ...(builtinSelection ? { builtinSelection } : {}),
         ...(usesManagedCodexProvider ? { managedCodex: true } : isExternalRuntime ? { systemCliRuntime: selectedRuntime } : {}),
-        ...(runtimeModel ? { runtimeModel } : {}),
+        ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity'
+          ? { runtimeModel: runtimeModel ?? null }
+          : runtimeModel ? { runtimeModel } : {}),
         // #324 — hand-carry: don't bet the async agent-config write wins
         // the race against the new tab's mount/seed.
         ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity' ||

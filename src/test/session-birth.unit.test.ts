@@ -68,6 +68,19 @@ describe('createSession production owner routing', () => {
         expect(mocks.apiPostJson).not.toHaveBeenCalled();
     });
 
+    it.each([undefined, null, 'native-model'])('preserves model override %s on desktop birth', async model => {
+        mocks.sessionSidecarFetch.mockImplementation(async (_id, _owner, path) => Response.json(path === '/api/session/birth'
+            ? { success: true, session: metadata }
+            : { success: true, sessionId: metadata.id, metadata }));
+        const owner = { type: 'tab' as const, id: 'owner-1', pendingSessionId: 'pending-owner-1' };
+
+        await createSession(metadata.agentDir, 'codex', { runtimeSource: 'managed-provider', model }, owner);
+
+        const payload = JSON.parse(mocks.sessionSidecarFetch.mock.calls[0][3].body);
+        if (model === undefined) expect(payload).not.toHaveProperty('model');
+        else expect(payload).toHaveProperty('model', model);
+    });
+
     it('keeps unopened targets on the Global creation route', async () => {
         mocks.apiPostJson.mockResolvedValue({ success: true, session: metadata });
         await expect(createSession(metadata.agentDir, 'builtin')).resolves.toEqual(metadata);

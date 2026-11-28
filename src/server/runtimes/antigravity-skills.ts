@@ -22,7 +22,7 @@ import type {
 } from '../../shared/projectCapabilities';
 import { parseSkillFrontmatter } from '../../shared/slashCommands';
 
-const NATIVE_CUSTOMIZATION_DIRS = ['.agents', '.agent', '_agents', '_agent'] as const;
+export const NATIVE_CUSTOMIZATION_DIRS = ['.agents', '.agent', '_agents', '_agent'] as const;
 const MAX_ANCESTOR_WALK_DEPTH = 16;
 const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 const MAX_DESCRIPTION_CHARS = 600;
@@ -45,36 +45,32 @@ function tryRealpath(targetPath: string): string | null {
   }
 }
 
-function hasGitMarker(dirPath: string): boolean {
-  try {
-    lstatSync(join(dirPath, '.git'));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Mirror agy's ancestor walk from cwd up to the nearest `.git` root.
- * When no `.git` ancestor exists within the walk cap, only `workspaceRealPath`
- * itself is inspected so unrelated parent directories are never scanned.
+ * Walk from the workspace up to its repository root. Without a repository,
+ * the CLI only reads the workspace. Report a capped walk to callers that
+ * need to know whether every native configuration source was observed.
  */
-function resolveNativeDiscoveryScope(workspaceRealPath: string): {
+export function resolveNativeDiscoveryScope(workspaceRealPath: string): {
   searchDirs: string[];
   containmentRoot: string;
+  complete: boolean;
 } {
   const walked: string[] = [];
+  const workspaceOnly = { searchDirs: [workspaceRealPath], containmentRoot: workspaceRealPath };
   let current = workspaceRealPath;
   for (let depth = 0; depth <= MAX_ANCESTOR_WALK_DEPTH; depth += 1) {
     walked.push(current);
-    if (hasGitMarker(current)) {
-      return { searchDirs: walked, containmentRoot: current };
+    try {
+      lstatSync(join(current, '.git'));
+      return { searchDirs: walked, containmentRoot: current, complete: true };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { ...workspaceOnly, complete: false };
     }
     const parent = dirname(current);
-    if (parent === current) break;
+    if (parent === current) return { ...workspaceOnly, complete: true };
     current = parent;
   }
-  return { searchDirs: [workspaceRealPath], containmentRoot: workspaceRealPath };
+  return { ...workspaceOnly, complete: false };
 }
 
 /**

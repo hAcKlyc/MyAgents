@@ -218,7 +218,7 @@ export async function createSession(
         runtimeSource?: RuntimeSource;
         providerExecutionIdentity?: RuntimeBackedProviderIdentity;
         providerId?: string;
-        model?: string;
+        model?: string | null;
         permissionMode?: string;
         reasoningEffort?: string;
         mcpEnabledServers?: string[];

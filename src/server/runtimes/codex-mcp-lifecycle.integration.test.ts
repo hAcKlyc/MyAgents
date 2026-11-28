@@ -138,7 +138,7 @@ describe('Codex process MCP lifecycle', () => {
         approvalPolicy: 'on-request', approvalsReviewer: 'auto_review',
       }), null);
       if (runtimeSource === 'system-cli') {
-        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'full-auto', reasoningEffort: 'medium' });
+        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'auto-edit', reasoningEffort: undefined });
       }
       await runtime.stopSession(proc);
     });

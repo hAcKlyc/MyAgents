@@ -35,7 +35,6 @@ import {
   getExternalSessionModel,
   getExternalSessionPermissionMode,
   getExternalSessionReasoningEffort,
-  getConfirmedCliRuntimeConfig,
   getExternalSessionState,
   getExternalSessionWorkspacePath,
   getExternalSystemInitPayload,
@@ -363,7 +362,6 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         providerRoute: providerRoute ?? null,
         providerExecutionIdentity: session?.providerExecutionIdentity ?? null,
         reasoningEffort: getExternalSessionReasoningEffort() ?? 'default',
-        confirmedRuntimeConfig: getConfirmedCliRuntimeConfig(),
       };
     },
 

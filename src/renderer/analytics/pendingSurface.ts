@@ -21,13 +21,30 @@
  *     不触发 session_new，会让 context 滞留）
  */
 
-import type { AssistantEntry, EntryIntent, Surface } from './types';
+import { originAnalyticsFields, originFromDesktopSurface, type SessionOrigin } from '../../shared/session-origin';
+import type { AssistantEntry, EntryIntent, SessionNewParams, Surface } from './types';
 
 export interface PendingSessionBirthContext {
   surface: Surface;
   entryIntent: EntryIntent;
   hasInitialMessage: boolean;
   assistantEntry?: AssistantEntry;
+}
+
+export function desktopSessionBirthProperties(
+  birth: PendingSessionBirthContext,
+  identity: Pick<SessionNewParams, 'session_id' | 'tab_id' | 'runtime' | 'runtime_source' | 'agent_hash'>,
+  origin: SessionOrigin | undefined = originFromDesktopSurface(birth.surface),
+) {
+  return {
+    ...identity,
+    ...originAnalyticsFields(origin),
+    source: 'desktop',
+    triggered_by: birth.surface,
+    entry_intent: birth.entryIntent,
+    has_initial_message: birth.hasInitialMessage,
+    assistant_entry: birth.assistantEntry,
+  } satisfies SessionNewParams & { source: 'desktop' };
 }
 
 const pendingByTab = new Map<string, PendingSessionBirthContext>();

@@ -43,7 +43,7 @@ builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcri
 
 ### 2.2 pending materialization
 
-`pending-{tabId}` 是尚未实体化的新 Tab identity。普通惰性出生在首个被 Runtime 接纳的 turn 时实体化；显式桌面出生可在首轮前完成 prepare → owner rekey → commit，绑定真实 Product Session。已提交的空 V2 Session 仍是有效会话，不能按 legacy 空草稿规则隐藏。
+`pending-{tabId}` 是尚未实体化的新 Tab identity。普通惰性出生在首个被 Runtime 接纳的 turn 时实体化；显式桌面出生可在首轮前完成 prepare → owner rekey → commit，绑定真实 Product Session。起始页发送到系统 Codex 或 Antigravity 时，在打开 Chat 前沿用此事务，把模型、推理强度、权限和工具选择提交到快照。首轮与重试使用同一份配置。已提交的空 V2 Session 仍是有效会话，不能按 legacy 空草稿规则隐藏。
 
 Chat 菜单在 pending 阶段展示本次启动已解析的 Runtime 意图；这只是 UI 投影，不伪造持久 metadata。`chat:system-init` 的 pending→real 升级经 App 接纳后，`TabProvider` 从当前 Session Sidecar 读取 metadata，菜单优先使用 birth snapshot；metadata 尚未写入时，可使用同一 Session 的 live Runtime 报告。SSE-native 新生会话不走历史 REST restore，因此这次 metadata 读取不能依赖恢复流程；请求结果和 live Runtime 都必须按当前 Session id 防止迟到写回。已有真实 Session 在自己的 metadata 或 live Runtime 到达前不借用当前 Agent 默认值或其它 Session 的 Runtime。
 

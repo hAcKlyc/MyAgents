@@ -309,7 +309,6 @@ export type SessionEngineConfigSnapshot = {
   providerRoute?: ProviderRoute | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity | null;
   reasoningEffort: string | null;
-  confirmedRuntimeConfig?: { model?: string; permissionMode?: string; reasoningEffort?: string };
 };
 
 export type SessionEngineCurrentContext = {

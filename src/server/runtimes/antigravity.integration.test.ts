@@ -1297,6 +1297,22 @@ it("keeps global, workspace and enabled plugin names out of the session MCP addi
   await mkdir(folder);
   await writeFile(join(folder, "mcp_config.json"), JSON.stringify({ mcpServers: { project: {} } }));
   await mkdir(join(directory, ".git"));
+  await writeFile(join(folder, "plugins.json"), JSON.stringify({ entries: [], inherits: [] }));
+  const personalConfig = join(directory, ".gemini", "config");
+  await mkdir(personalConfig, { recursive: true });
+  await writeFile(join(personalConfig, "plugins.json"), JSON.stringify({ exclude: ["example"] }));
+  const localPlugin = join(folder, "plugins", "mcp-plugin");
+  const skillPlugin = join(folder, "plugins", "skill-plugin");
+  const implicitNamePlugin = join(folder, "plugins", "directory-name");
+  await mkdir(join(localPlugin, ".gemini-plugin"), { recursive: true });
+  await mkdir(implicitNamePlugin);
+  await mkdir(skillPlugin);
+  await writeFile(join(localPlugin, "plugin.json"), JSON.stringify({ name: "shadowed" }));
+  await writeFile(join(localPlugin, ".gemini-plugin", "plugin.json"), JSON.stringify({ name: "local" }));
+  await writeFile(join(implicitNamePlugin, "plugin.json"), JSON.stringify({ version: "1.0.0" }));
+  await writeFile(join(implicitNamePlugin, "mcp_config.json"), JSON.stringify({ mcpServers: { tool: {} } }));
+  await writeFile(join(localPlugin, "mcp_config.json"), JSON.stringify({ mcpServers: { tool: {} } }));
+  await writeFile(join(skillPlugin, "plugin.json"), JSON.stringify({ name: "skill-only" }));
   const child = join(directory, "nested");
   await mkdir(child);
   await mkdir(join(directory, "_agent"));
@@ -1304,7 +1320,7 @@ it("keeps global, workspace and enabled plugin names out of the session MCP addi
   processHandle = await runtime.startSession({
     ...options,
     workspacePath: child,
-    mcpServers: ["base", "project", "legacy_folder", "plugin_extra", "addition"].map(id => ({
+    mcpServers: ["base", "project", "legacy_folder", "plugin_extra", "local_tool", "directory-name_tool", "addition"].map(id => ({
       id, name: id, type: "stdio", isBuiltin: false, command: process.execPath, args: ["-v"],
     })),
   }, receive);
@@ -1313,6 +1329,8 @@ it("keeps global, workspace and enabled plugin names out of the session MCP addi
     { id: "project", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
     { id: "legacy_folder", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
     { id: "plugin_extra", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "local_tool", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "directory-name_tool", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
     { id: "addition", state: "unreported" },
   ]);
   await runtime.stopSession(processHandle);
@@ -1321,6 +1339,20 @@ it("keeps global, workspace and enabled plugin names out of the session MCP addi
   processHandle = await runtime.startSession({ ...options, workspacePath: child }, receive);
   await expect.poll(() => events.filter(event => event.kind === "mcp_effective_update").at(-1)?.nativeServerNames)
     .toEqual(["base", "plugin_extra"]);
+});
+
+it("leaves native MCP in charge when a plugin manifest references opaque sources", async () => {
+  const { options, receive, events } = await setup();
+  const folder = join(directory, ".agents");
+  await mkdir(folder);
+  await writeFile(join(folder, "plugins.json"), JSON.stringify({ inherits: [{ path: "/external/plugins.json" }] }));
+  processHandle = await runtime.startSession({
+    ...options,
+    mcpServers: [{ id: "addition", name: "addition", type: "stdio", isBuiltin: false, command: process.execPath }],
+  }, receive);
+  expect(events.find(event => event.kind === "mcp_effective_update")?.servers).toMatchObject([
+    { id: "addition", state: "failed", errorCode: "MCP_NATIVE_INVENTORY_UNAVAILABLE" },
+  ]);
 });
 
 it("steers an active prompt in-place via concurrent session/prompt, preserves in-flight tools, and accumulates delta usage", async () => {

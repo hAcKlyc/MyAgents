@@ -145,7 +145,7 @@ Codex 使用 JSON-RPC 2.0 app-server，一个进程在 Product Session 生命周
 
 Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不包括模型目录非空。目录属于 ConfigProvider 的临时发现状态：同一安装 / 账号刷新失败保留已发现模型，身份变化丢弃旧目录，输入框模型菜单展示加载 / 错误并提供显式刷新。保存的 Agent、Workspace、Provider 默认模型与 Session 执行模型不因目录失败而清空或替换；未选具体模型时仍可出生，Session 冻结 managed binding、来源和 codex-sub，由 app-server 使用原生默认模型。仅用户选择具体模型时，Session 才保存模型及对应的 providerExecutionIdentity。
 
-Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Agent 的 `runtimeConfig`，工具选择沿用 Agent 的 MCP 配置，新桌面会话在出生时采纳这套设置。「默认模型」会清除具体模型选择，原生目录标记默认项时显示其名称。换模型时保留仍受支持的推理档位，目录缺失时保留现有选择。
+Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Agent 的 `runtimeConfig`，工具选择沿用 Agent 的 MCP 配置，新桌面会话在出生时采纳这套设置。「默认模型」会清除具体模型选择，原生目录标记默认项时显示其名称。桌面出生请求省略 `model` 时继承 Agent，传 `null` 时由 CLI 选默认模型，传具体 ID 时冻结该模型及对应的执行身份。换模型时保留仍受支持的推理档位，目录缺失时保留现有选择。
 
 推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed Codex 在当前进程内解析每轮有效 effort，显式支持值原样传递，默认或已知不支持值使用模型默认。系统 Codex 同样使用原生模型目录，用户的显式档位通过 `turn/start` 应用。清除已下发的覆盖时，系统 CLI 优先采用原生配置为当前模型提供的可用默认档位，否则采用模型目录的默认值。尚未覆盖的原生默认值可以省略。清除覆盖时必须显式发送默认档位，因为省略字段会保留旧值。无法获知确切默认值时返回可操作的错误。用户主动切换模型时，UI 一并保存兼容档位或恢复默认。能力加载本身不写回 Agent/Session。
 
@@ -160,7 +160,7 @@ Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Age
 | 完全访问权限 | no-restrictions | never | danger-full-access | user（无原生审批请求） |
 | 历史只读会话 | suggest | untrusted | read-only | user |
 
-新交互会话没有指定权限时使用 full-auto。历史 suggest 或旧产品 plan 继续以只读模式恢复，三个可选项均不会在打开菜单时改写历史值。升级前托管来源显式保存的 auto-edit 会切换为人工审核，用户可选择「帮我批准」使用原生自动审核。thread/start、thread/resume 与每轮 turn/start 显式传 reviewer；原生响应未启用请求的 auto_review 时会报告不支持。
+新交互会话没有指定权限时使用 full-auto。历史 suggest 或旧产品 plan 继续以只读模式恢复，三个可选项均不会在打开菜单时改写历史值。升级前托管来源显式保存的 auto-edit 会切换为人工审核，用户可选择「帮我批准」使用原生自动审核。thread/start、thread/resume 与每轮 turn/start 显式传 reviewer；thread/start 和 thread/resume 的原生配置回报用于确认有效值。原生响应未启用请求的 auto_review 时会报告不支持。turn/start ACK 仅确认 turn 接纳。
 
 现有 Process 保存该 generation 的 workspace sandbox：从原生 config/read 读取 network/额外 writable roots/tmp exclusions，再以 thread/start/resume 返回的 workspaceWrite 有效策略校准；从 Full Access 切回时仍使用该配置。只读规划保持旧网络限制。不得用 thread/resume 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 networkAccess=false 覆盖原生配置。未获批 command/exec 代理探针受网络限制只表示需要审批，不能据此显示整个 Codex 不可用。MyAgents Host Tool 自有审批仍属于客户端 dispatcher，不因原生 auto_review 绕过。
 
@@ -208,7 +208,7 @@ DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission
 
 每个使用中的 Session 由 adapter 启动一个 `agy acp --process-per-session`，通过 ACP stdio 直接通信。权限、原生工具执行和登录归 CLI 所有。Sidecar 通过 `session/new` 或 `session/resume` 传入 cwd、当前 MCP 和追加的场景指令，分别保留产品 ID 和原生 ID。原生会话可能先于产品首条消息建立，首次接纳必须把该 ID 和产品会话一并落盘。恢复失败保留原绑定和产品历史；已有历史但缺失绑定时仍可阅读，继续发送会收到明确错误。启动与恢复均重新下发显式模型、推理强度和权限模式。
 
-Antigravity 的工具选择随新会话建立并固化到 Session 快照，聊天菜单只读。CLI 1.5.18 恢复后的首轮可能尚未提供工作区原生 MCP，ACP 缺少首轮前的原生目录就绪确认，聊天中暂缓工具切换。
+Antigravity 的工具选择随新会话建立并固化到 Session 快照，聊天菜单只读。CLI 1.5.18 恢复后的首轮可能尚未提供工作区原生 MCP，ACP 缺少首轮前的原生目录就绪确认，聊天中暂缓工具切换。追加工具前，用 CLI 的全局 MCP 和已启用插件清单，再沿 Skills 共用的工作区发现范围读取项目 MCP。空插件清单和不带 MCP 的本地插件可继续追加。遇到无法识别的插件发现来源时，跳过追加并沿用原生工具。
 
 桌面权限菜单提供「请求批准」(`accept-edits`)、「帮我批准」(`auto`) 和「完全访问权限」(`--dangerously-skip-permissions`)。前两项通过 ACP 的 `mode` 更新。完全访问权限属于 CLI 启动参数，进入或退出时由 Session 在轮次边界替换进程，用同一个原生 Session ID 恢复。新交互会话默认请求批准，历史 `default` / `plan` 仍按保存值执行。新 IM 会话和未显式指定权限的后台任务 / Goal 与其它 Runtime 一致，解析为最高无人值守权限 `dangerously-skip-permissions`，且不回改已有持久 Session 快照。
 

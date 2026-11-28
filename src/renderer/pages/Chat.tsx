@@ -462,10 +462,10 @@ function buildProviderSwitchDialogCopy(
 }
 
 function coerceExternalRuntimeModelForUi(
-  model: string | undefined,
+  model: string | null | undefined,
   runtime: RuntimeType,
 ): string | undefined {
-  return runtime === 'builtin' ? model : coerceModelForRuntime(model, runtime);
+  return runtime === 'builtin' ? model ?? undefined : coerceModelForRuntime(model, runtime);
 }
 
 function coerceExternalRuntimePermissionForUi(
@@ -1422,7 +1422,7 @@ export default function Chat({
   );
   const [selectedModel, setSelectedModel] = useState<string | undefined>(
     managedProviderRuntimeActive
-      ? (initialMessage?.managedCodex ? initialMessage.runtimeModel
+      ? (initialMessage?.managedCodex ? initialMessage.runtimeModel ?? undefined
         : initialMessage?.runtimeModel ?? managedCodexAgentModel(currentAgent))
       : currentAgent?.model ??
       projectDefaults?.model ??
@@ -1539,7 +1539,9 @@ export default function Chat({
   // push while this is true so the two pushers can't race and stomp the launcher
   // choice; autoSend clears it after its MCP block, handing later config-change
   // re-pushes back to the mount effect. (codex review: dual MCP-push race.)
-  const launcherOwnsInitialMcpRef = useRef(hadInitialMessage.current);
+  const launchRuntime = initialMessage?.systemCliRuntime;
+  const systemCliBirth = launchRuntime === 'codex' || launchRuntime === 'antigravity';
+  const launcherOwnsInitialMcpRef = useRef(hadInitialMessage.current && !systemCliBirth);
   const launcherOwnsInitialOfficialToolsRef = useRef(hadInitialMessage.current);
   const [launcherMcpFallbackRevision, setLauncherMcpFallbackRevision] =
     useState(0);
@@ -2237,6 +2239,7 @@ export default function Chat({
 
     const launchMessage = initialMessage;
     initialMessageConsumedRef.current = true;
+    const cliBirthSnapshot = systemCliBirth && sessionMeta?.configSnapshotAt ? sessionMeta : undefined;
 
     // Resolved values hoisted out of `try` so the `catch` failure-recovery path
     // (PRD 0.2.7 §4.5) can reference them when restoring the launcher draft.
@@ -2256,7 +2259,9 @@ export default function Chat({
     // forces the agent→project→global fallback (there's no explicit choice to
     // honor on this auto-send).
     const initialRuntimePermission = isExternalRuntime
-      ? coerceInitialMessageRuntimePermission(launchMessage, currentRuntime)
+      ? (cliBirthSnapshot
+        ? coerceExternalRuntimePermissionForUi(cliBirthSnapshot.permissionMode, currentRuntime)
+        : coerceInitialMessageRuntimePermission(launchMessage, currentRuntime))
       : undefined;
     const effectivePermission = (
       isExternalRuntime
@@ -2274,11 +2279,13 @@ export default function Chat({
             defaultPermissionMode: config.defaultPermissionMode,
           })
     ) as PermissionMode;
-    const launchModel = launchMessage.managedCodex ? launchMessage.runtimeModel : launchProviderSelection
+    const launchModel = launchProviderSelection
       ? launchProviderSelection.model
+      : launchMessage.managedCodex
+        ? (launchMessage.runtimeModel === undefined ? sessionMeta?.model : launchMessage.runtimeModel ?? undefined)
       : inputUsesExternalRuntimeControls
         ? (coerceExternalRuntimeModelForUi(
-            launchMessage.runtimeModel,
+            cliBirthSnapshot ? cliBirthSnapshot.model : launchMessage.runtimeModel,
             currentRuntime,
           ) ??
           (launchMessage.systemCliRuntime || launchMessage.managedCodex ? undefined : effectiveModel))
@@ -2289,20 +2296,15 @@ export default function Chat({
       : currentProvider;
     const providerRoute = buildBuiltinProviderRoute(provider, launchModel);
     const providerEnv = providerRoute ? undefined : buildProviderEnv(provider);
-    const cliMcpBirth = launchMessage.systemCliRuntime === 'codex' ||
-      launchMessage.systemCliRuntime === 'antigravity';
     const launchTurnEffort = inputUsesExternalRuntimeControls
-      ? (cliMcpBirth ? launchMessage.reasoningEffort : undefined)
+      ? (systemCliBirth ? (cliBirthSnapshot ? cliBirthSnapshot.reasoningEffort : launchMessage.reasoningEffort) : undefined)
       : (launchMessage.reasoningEffort ?? reasoningEffort);
 
     const autoSend = async () => {
       try {
         const launcherMcp = launchMessage.mcpEnabledServers;
-        const ownsCliMcpBirth = cliMcpBirth && launcherMcp !== undefined;
-        if (ownsCliMcpBirth) setWorkspaceMcpEnabled(launcherMcp);
-        // An empty CLI selection is explicit birth intent. Other runtimes can
-        // omit an empty initial push because their unconfigured set is empty.
-        if (launcherMcp && (ownsCliMcpBirth || launcherMcp.length > 0)) {
+        // System CLIs read their tool selection from the Session created by App.
+        if (!systemCliBirth && launcherMcp?.length) {
           const allServers = await getAllMcpServers();
           syncMcpServerNames(allServers);
           const globalEnabled = await getEnabledMcpServerIds();
@@ -2318,8 +2320,7 @@ export default function Chat({
             'explicit',
           );
         }
-        // The CLI selection is still needed to create the Session snapshot.
-        if (!ownsCliMcpBirth) launcherOwnsInitialMcpRef.current = false;
+        launcherOwnsInitialMcpRef.current = false;
 
         // 1b. PRD 0.2.17 — Sync plugin selection (Launcher → new Tab handoff).
         // Both `setWorkspaceEnabledPlugins` local state AND a session-enable
@@ -2332,7 +2333,7 @@ export default function Chat({
           });
         }
 
-        if (launchMessage.enabledOfficialToolIds !== undefined) {
+        if (!cliBirthSnapshot && launchMessage.enabledOfficialToolIds !== undefined) {
           setWorkspaceOfficialToolEnabled(
             normalizeOfficialToolIds(launchMessage.enabledOfficialToolIds),
           );
@@ -2343,7 +2344,7 @@ export default function Chat({
         launcherOwnsInitialOfficialToolsRef.current = false;
 
         // 3. Update local UI state to reflect Launcher choices
-        if (launchMessage.permissionMode) {
+        if (!cliBirthSnapshot && launchMessage.permissionMode) {
           // External runtime has its own permission mode state (runtimePermissionMode),
           // while builtin uses permissionMode. Set the correct one based on runtime.
           if (isExternalRuntime) {
@@ -2368,9 +2369,9 @@ export default function Chat({
           providerInitRef.current = true;
         } else if (launchMessage.managedCodex) {
           setSelectedProviderId('codex-sub');
-          setSelectedModel(launchMessage.runtimeModel);
+          setSelectedModel(launchModel);
           providerInitRef.current = true;
-        } else if (inputUsesExternalRuntimeControls) {
+        } else if (!cliBirthSnapshot && inputUsesExternalRuntimeControls) {
           if (launchMessage.systemCliRuntime || launchMessage.runtimeModel) {
             setRuntimeModel(
               coerceExternalRuntimeModelForUi(
@@ -2384,7 +2385,7 @@ export default function Chat({
         // write having landed before this tab seeded from currentAgent).
         // Set BEFORE the sends below so the builtin send payload carries it;
         // for external runtimes push it explicitly (no payload channel).
-        if (launchMessage.reasoningEffort) {
+        if (!cliBirthSnapshot && launchMessage.reasoningEffort) {
           const launchReasoningEffort = inputUsesExternalRuntimeControls
             ? (coerceReasoningEffortForUi(
                 launchMessage.reasoningEffort,
@@ -2392,9 +2393,9 @@ export default function Chat({
               ) ?? 'default')
             : launchMessage.reasoningEffort;
           setReasoningEffort(launchReasoningEffort);
-          if (!cliMcpBirth && configDispositionRef.current === 'pending') {
+          if (!systemCliBirth && configDispositionRef.current === 'pending') {
             deferredEffortPushRef.current = launchReasoningEffort;
-          } else if (!cliMcpBirth) {
+          } else if (!systemCliBirth) {
             pushReasoningEffort(launchReasoningEffort);
           }
         }
@@ -2953,10 +2954,7 @@ export default function Chat({
         if (!isConnected) return;
         if (isSessionLoading) return;
 
-        if (launcherOwnsInitialMcpRef.current) {
-          if (!cliSessionSettings || !sessionSnapshotOwnsConfig) return;
-          launcherOwnsInitialMcpRef.current = false;
-        }
+        if (launcherOwnsInitialMcpRef.current) return;
 
         // CRITICAL: Always sync effective MCP servers to backend on initial load
         // This ensures the Agent SDK has correct MCP config (including empty = no MCP)
@@ -3002,8 +3000,6 @@ export default function Chat({
     configPending, // re-run when the instant-flip disposition resolves (pending→push)
     isConnected, // re-push MCP when the sidecar becomes reachable (re)connect — see guard above
     isSessionLoading,
-    cliSessionSettings,
-    sessionSnapshotOwnsConfig,
     workspaceMcpEnabled,
     config?.mcpEnabledServers,
     config?.mcpServerEnv,
@@ -3129,13 +3125,12 @@ export default function Chat({
 
   // Future defaults follow their Agent owner until the Session freezes them.
   useEffect(() => {
-    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined ||
-        (cliSessionSettings && launcherOwnsInitialMcpRef.current)) return;
+    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined) return;
     setWorkspaceMcpEnabled(resolveDefaultMcpSelection(
       hasMcpDefaultAgent ? { mcpEnabledServers: agentMcpDefaults } : undefined,
       { mcpEnabledServers: projectMcpDefaults },
     ));
-  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot, cliSessionSettings]);
+  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot]);
 
   useEffect(() => {
     if (sessionMeta?.configSnapshotAt) return;

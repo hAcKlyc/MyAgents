@@ -2907,15 +2907,6 @@ class CodexProcess implements RuntimeProcess {
     this.rpc = new JsonRpcClient(proc);
   }
 
-  confirmCliTurnConfig(reasoningEffort?: string): void {
-    if (this.runtimeSource !== 'system-cli') return;
-    this.confirmedCliConfig = {
-      model: this.model || this.confirmedCliConfig?.model,
-      permissionMode: this.permissionMode,
-      reasoningEffort: reasoningEffort ?? this.confirmedCliConfig?.reasoningEffort,
-    };
-  }
-
   async writeLine(_line: string): Promise<void> {
     // For Codex, messages go through RPC, not raw stdin.
     // This is kept for interface compliance; actual messaging uses rpc.call().
@@ -4515,7 +4506,6 @@ export class CodexRuntime implements AgentRuntime {
           reasoningEffort,
           clientUserMessageId,
         }), 15_000) as { turn: { id: string } };
-        codexProc.confirmCliTurnConfig(reasoningEffort);
         this.completeRootTurnAdmission(codexProc, turnResult.turn.id, wrappedOnEvent);
       }
 
@@ -4607,7 +4597,6 @@ export class CodexRuntime implements AgentRuntime {
         reasoningEffort,
         clientUserMessageId,
       }), null) as { turn: { id: string } };
-      codexProc.confirmCliTurnConfig(reasoningEffort);
       this.completeRootTurnAdmission(codexProc, turnResult.turn.id, (event) => {
         withLogContext({ runtime: 'codex', runtimeSource: codexProc.runtimeSource }, () => {
           const handler = codexProc.rootEventHandler;

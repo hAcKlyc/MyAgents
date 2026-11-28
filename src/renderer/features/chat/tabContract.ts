@@ -35,7 +35,8 @@ export interface InitialMessage {
   builtinSelection?: { providerId: string; model: string };
   systemCliRuntime?: import('@/../shared/integrated-runtimes/identity').ExternalRuntimeId;
   managedCodex?: boolean;
-  runtimeModel?: string;
+  /** An explicit null selects the runtime default. Omit to inherit the Agent. */
+  runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
   requiredSystemSkill?: ProductSystemSkillRequirement;
@@ -50,7 +51,8 @@ export interface LaunchSessionBirthHint {
   enabledOfficialToolIds?: OfficialToolId[];
   builtinSelection?: { providerId: string; model: string };
   managedCodex?: boolean;
-  runtimeModel?: string;
+  /** An explicit null selects the runtime default. Omit to inherit the Agent. */
+  runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
   origin?: SessionOrigin;

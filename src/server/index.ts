@@ -3840,7 +3840,7 @@ async function main() {
           seedMaxPermission?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
           providerId?: string;
-          model?: string;
+          model?: string | null;
           permissionMode?: string;
           reasoningEffort?: string;
           mcpEnabledServers?: string[];
@@ -4016,7 +4016,7 @@ async function main() {
             baseSnapshot.providerRoute = undefined;
           }
           if (payload.model !== undefined) {
-            baseSnapshot.model = payload.model;
+            baseSnapshot.model = payload.model ?? undefined;
           }
           if (
             (baseSnapshot.runtime ?? runtimeValue ?? 'builtin') === 'builtin' &&

@@ -738,43 +738,47 @@ describe("Chat execution selection (#685)", () => {
     },
   );
 
-  it("holds the Launcher MCP selection through the Antigravity birth", async () => {
+  it.each(['codex', 'antigravity'] as const)("uses the owned %s birth snapshot for the first send and retry", async (runtime) => {
     const profile = mocks.config.projects[0];
-    profile.mcpEnabledServers = ['agent-default'];
-    const launch: InitialMessage = {
-      text: 'launch', systemCliRuntime: 'antigravity', mcpEnabledServers: [], enabledOfficialToolIds: [],
+    profile.agentId = "launcher-agent";
+    const agent = {
+      id: profile.agentId, name: "Launcher Agent", enabled: true, channels: [], runtime, permissionMode: "auto" as const,
+      mcpEnabledServers: ['agent-default'],
+      runtimeConfig: { model: 'agent-model', reasoningEffort: 'medium', permissionMode: 'accept-edits' },
     };
-    const post = mocks.post.getMockImplementation()!;
-    let finish!: () => void;
-    const officialSync = new Promise<void>(resolve => { finish = resolve; });
-    mocks.post.mockImplementation(async <T,>(...args: Parameters<typeof post>) => {
-      if (args[0] === '/api/official-tools/session-enable') await officialSync;
-      return await post(...args) as T;
-    });
-    const tab = (message?: InitialMessage) => <Harness runtime="antigravity" source="system-cli"
-      sessionId={createPendingSessionId('tab-selection')} initialMessage={message} sidecarConfigDisposition="push" />;
-    const mcpPushes = () => mocks.post.mock.calls.filter(([path]) => path === '/api/mcp/set');
-    try {
-      const view = render(tab(launch));
-      await waitFor(() => expect(mocks.post).toHaveBeenCalledWith('/api/official-tools/session-enable', { enabledIds: [] }));
-      expect(mcpPushes()).toEqual([['/api/mcp/set', { servers: [], selectedIds: [] }]]);
-      expect(mocks.send).not.toHaveBeenCalled();
+    mocks.config.config = { ...mocks.config.config, agents: [agent] };
+    const metadata = {
+      ...ownedMetadata("saved-model"), runtime, runtimeSource: 'system-cli',
+      providerId: undefined, providerExecutionIdentity: undefined,
+      permissionMode: runtime === 'codex' ? 'suggest' : 'auto',
+      reasoningEffort: 'high', mcpEnabledServers: [],
+    } as SessionMetadata;
+    const launch: InitialMessage = {
+      text: 'launch', systemCliRuntime: runtime, runtimeModel: 'stale-model',
+      mcpEnabledServers: ['stale-tool'], reasoningEffort: 'low',
+    };
+    mocks.send.mockResolvedValueOnce(false);
+    const tab = (message?: InitialMessage) => <Harness runtime={runtime} source="system-cli"
+      metadata={metadata} initialMessage={message} sidecarConfigDisposition="push" />;
+    const view = render(tab(launch));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[2]).toBe(metadata.permissionMode);
+    expect(mocks.send.mock.calls[0]?.[3]).toBe("saved-model");
+    expect(mocks.send.mock.calls[0]?.[6]).toBe("high");
 
-      mocks.config.projects = [{ ...profile, mcpEnabledServers: ['changed-default'] }];
-      mocks.config.config = { ...mocks.config.config, mcpEnabledServers: ['changed-default'] };
-      view.rerender(tab(launch));
-      expect(mocks.input?.workspaceMcpEnabled).toEqual([]);
-      expect(mcpPushes()).toHaveLength(1);
-
-      await act(async () => { finish(); });
-      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
-      view.rerender(tab());
-      expect(mcpPushes()).toHaveLength(1);
-      expect(mocks.input?.workspaceMcpEnabled).toEqual([]);
-    } finally {
-      finish();
-      mocks.post.mockImplementation(post);
-    }
+    mocks.config.config = { ...mocks.config.config, agents: [{
+      ...agent, mcpEnabledServers: ['changed-default'],
+      runtimeConfig: { model: 'changed-model', reasoningEffort: 'low',
+        permissionMode: runtime === 'codex' ? 'no-restrictions' : 'accept-edits' },
+    }] };
+    view.rerender(tab());
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual([]));
+    fireEvent.click(screen.getByText("Send"));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(2));
+    expect(mocks.send.mock.calls[1]?.[2]).toBe(metadata.permissionMode);
+    expect(mocks.send.mock.calls[1]?.[3]).toBe("saved-model");
+    expect(mocks.send.mock.calls[1]?.[6]).toBe("high");
+    expect(mocks.post).not.toHaveBeenCalledWith('/api/mcp/set', expect.objectContaining({ selectedIds: ['stale-tool'] }));
   });
 
   it.each([{ saved: ['saved'] }, { saved: [] }])('keeps legacy Antigravity MCP $saved when Agent defaults refresh', async ({ saved }) => {

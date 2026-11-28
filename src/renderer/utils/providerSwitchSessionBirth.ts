@@ -15,7 +15,7 @@ export type ProviderSwitchSessionBirth = {
     runtimeSource?: RuntimeSource;
     providerExecutionIdentity?: Extract<ProviderExecutionIntent, { kind: 'runtime-backed-provider' }>;
     providerId?: string;
-    model?: string;
+    model?: string | null;
     permissionMode?: string;
     reasoningEffort?: string;
     mcpEnabledServers?: string[];
@@ -59,6 +59,7 @@ export function buildProviderSwitchSessionBirth(args: {
 
 export function buildRuntimeBackedInitialSessionBirth(args: {
   identity?: Extract<ProviderExecutionIntent, { kind: 'runtime-backed-provider' }>;
+  model?: string | null;
   permissionMode?: string;
   reasoningEffort?: string;
   mcpEnabledServers?: string[];
@@ -73,12 +74,14 @@ export function buildRuntimeBackedInitialSessionBirth(args: {
     args.reasoningEffort !== undefined
       ? coerceRuntimeBirthReasoningEffort(args.reasoningEffort, 'codex')
       : undefined;
+  const model = args.identity?.model ?? args.model;
   return {
     runtime: 'codex',
     opts: {
       runtimeSource: 'managed-provider',
       providerId: 'codex-sub',
-      ...(args.identity ? { providerExecutionIdentity: args.identity, model: args.identity.model } : {}),
+      ...(args.identity ? { providerExecutionIdentity: args.identity } : {}),
+      ...(model !== undefined ? { model } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(args.mcpEnabledServers !== undefined ? { mcpEnabledServers: args.mcpEnabledServers } : {}),

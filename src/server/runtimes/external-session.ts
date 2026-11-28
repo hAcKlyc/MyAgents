@@ -2326,7 +2326,7 @@ async function persistExternalUserMessageAdmission(params: {
   );
   markExternalUserMessagePersisted(params.operation);
 
-  if (metadataResult.preparedExisting) {
+  if (metadataResult.preparedExisting || metadataResult.seedDefaultTitle) {
     try {
       const updated = await commitPreparedSessionForFirstUserTurn(
         params.sessionId,
@@ -2520,7 +2520,7 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
   metadataBirthPending?: boolean;
   birthOrigin?: SessionOrigin;
   runtimeConfig: ExternalRuntimeConfigSnapshot;
-}): Promise<{ preparedExisting: boolean; runtimeSessionId?: string }> {
+}): Promise<{ preparedExisting: boolean; runtimeSessionId?: string; seedDefaultTitle?: boolean }> {
   const { sessionId, workspacePath, messageText, origin, scenario, turnPath } =
     params;
   if (!sessionId) {
@@ -2554,7 +2554,13 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
       }
     }
     clearPendingExternalSessionBirth(sessionId);
-    return { preparedExisting: false };
+    // The just-admitted user message is already in the active transcript.
+    return {
+      preparedExisting: false,
+      seedDefaultTitle: scenario.type === 'desktop' && usesCliSessionMcp() &&
+        existing.title === 'New Chat' && existing.titleSource !== 'user' &&
+        (existing.stats?.messageCount ?? 0) <= 1,
+    };
   }
 
   const hasOwnedFreshStartAuthority =
@@ -2608,12 +2614,10 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
   });
   const birthRoute = params.runtimeConfig.providerRoute;
   if (scenario.type === 'desktop' && usesCliSessionMcp()) {
-    // Freeze the configuration admitted for this first turn. The launcher
-    // can supply a per-session choice ahead of an asynchronous UI refresh.
+    // An ordinary pending Chat can still materialize on its first turn.
     meta.model = params.runtimeConfig.model;
     meta.permissionMode = params.runtimeConfig.permissionMode ?? meta.permissionMode;
     meta.reasoningEffort = params.runtimeConfig.reasoningEffort || 'default';
-    if (cliSessionMcpIds !== null) meta.mcpEnabledServers = [...cliSessionMcpIds];
     meta.configSnapshotAt ??= new Date().toISOString();
   }
   if (getCurrentRuntimeType() === 'dsh' && isConcreteProviderRoute(birthRoute)) {
@@ -3841,11 +3845,6 @@ export function getExternalSessionModel(): string | null {
 
 export function getExternalSessionPermissionMode(): string | null {
   return getExternalRuntimeDisplayPermissionMode();
-}
-
-export function getConfirmedCliRuntimeConfig(): RuntimeProcess['confirmedCliConfig'] {
-  const process = getExternalActiveProcess();
-  return process && !process.exited ? process.confirmedCliConfig : undefined;
 }
 
 function buildCurrentAssistantSnapshotContent(): string | null {

@@ -11016,6 +11016,42 @@ describe('external SessionEngine with fake runtime', () => {
       expect(harness.runtime.startSessionResumeIds).toEqual([undefined, native]);
     }
   });
+  it.each(['codex', 'antigravity'] as const)('dispatches the committed %s Launcher settings and names the Session from its first admission', async runtime => {
+    const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource: 'system-cli' });
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath);
+    await resetProductSessionBinding({ sessionId: 'pending-cli-birth' });
+    const snapshot = {
+      runtime, runtimeSource: 'system-cli' as const, model: 'workspace-model',
+      permissionMode: runtime === 'codex' ? 'auto-edit' : 'accept-edits',
+      reasoningEffort: 'high', mcpEnabledServers: [],
+      configSnapshotAt: new Date().toISOString(),
+    };
+    const prepared = await harness.engine.materializePendingDesktopSession({
+      workspacePath, phase: 'prepare', birthSnapshot: snapshot,
+    });
+    expect(prepared).toMatchObject({ success: true, metadata: snapshot });
+    const committed = await harness.engine.materializePendingDesktopSession({
+      workspacePath, phase: 'commit', preparedSessionId: prepared.sessionId,
+    });
+    expect(committed).toMatchObject({ success: true, metadata: snapshot });
+
+    const request = desktopRequest(committed.sessionId!, workspacePath, 'First Launcher message');
+    const admitted = await harness.engine.sendDesktopMessage({
+      ...request, permissionMode: snapshot.permissionMode, model: undefined, reasoningEffort: undefined,
+    });
+    await expect(admitted.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(harness.runtime.effectivePermissionMode).toBe(snapshot.permissionMode);
+    expect(harness.runtime.effectiveModel).toBe(snapshot.model);
+    expect(harness.runtime.effectiveEffort).toBe(snapshot.reasoningEffort);
+    expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual([]);
+    expect(harness.sessionStore.getSessionMetadata(committed.sessionId!)).toMatchObject({
+      ...snapshot, title: 'First Launcher message',
+    });
+  });
+
   it('retains the owned Antigravity MCP selection across globally filtered and stale desktop pushes', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     await harness.engine.sendDesktopMessage({

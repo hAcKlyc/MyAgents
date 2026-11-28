@@ -1415,6 +1415,22 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText(/完全访问权限允许 Antigravity/)).toBeInTheDocument();
   });
 
+  it('lets the Managed Codex Launcher return to the native default', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onModelChange = vi.fn();
+    const provider = { id: 'codex-sub', name: 'MyAgents (Codex)', models: [] } as unknown as Provider;
+    renderInput({
+      mode: 'launcher', runtime: 'codex', usesExternalRuntimeControls: false,
+      provider, providers: [provider], availableProviderIds: [provider.id],
+      runtimeModels: [{ value: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', isDefault: true }],
+      selectedModel: 'gpt-5.6-sol', onModelChange,
+    });
+
+    fireEvent.click(screen.getByTitle('切换模型'));
+    fireEvent.click(screen.getByRole('button', { name: /^默认$/ }));
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it('does not show the custom model service row for user-managed CLI runtimes', async () => {
     const user = userEvent.setup();
     renderInput({

@@ -2177,6 +2177,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   return (
                     <GroupedModelList onDismiss={dismissModelMenuLayer}
                       selectedGroupId={provider?.id} selectedModelId={usesManagedCodex ? selectedModel : currentModelId}
+                      follow={usesManagedCodex && isLauncherMode && onModelChange ? {
+                        name: t('input.modelDefault'), selected: !selectedModel,
+                        select: () => {
+                          onModelChange();
+                          setShowModelMenu(false);
+                        },
+                      } : undefined}
                       groups={providerModelGroups(availableProviders, (providerId, model) => {
                         if (onBuiltinModelSelect) onBuiltinModelSelect({ providerId, model });
                         else if (provider?.id !== providerId) onProviderChange?.(providerId, model);

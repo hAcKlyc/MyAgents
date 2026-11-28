@@ -1,5 +1,4 @@
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
-import { resolveDefaultMcpSelection } from '../shared/mcpSelection';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
@@ -18,6 +17,7 @@ import {
   hashAgentName,
   hashAgentNameSync,
 } from '@/analytics';
+import { desktopSessionBirthProperties } from '@/analytics/pendingSurface';
 import {
   forwardRecordAnalyticsMilestone,
   type RecordAnalyticsMilestone,
@@ -184,14 +184,8 @@ import type {
   TaskCreateRequest,
   TaskDiscussionRequest,
 } from '../shared/taskDiscussion';
-import {
-  normalizeOfficialToolIds,
-  type OfficialToolId,
-} from '../shared/official-tools';
-import {
-  CODEX_SUBSCRIPTION_PROVIDER_ID,
-  getManagedCodexProviderReadiness,
-} from '../shared/config-types';
+import type { OfficialToolId } from '../shared/official-tools';
+import { getManagedCodexProviderReadiness } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import type { CapabilityInitialSelect } from '../shared/skillsTypes';
 import {
@@ -206,6 +200,7 @@ import {
 } from '@/config/services/agentConfigService';
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
+  projectPermissionModeForRuntime,
   runtimeSourceForRuntimeType,
   type RuntimeSource,
   type RuntimeType,
@@ -217,8 +212,7 @@ import type {
 } from '../shared/types/record';
 import {
   agentUsesManagedCodexProvider,
-  managedCodexAgentModel, managedCodexAgentPermission,
-  createRuntimeBackedProviderIdentity,
+  managedCodexAgentPermission,
   isRuntimeBackedProvider,
   toProviderExecutionIntent,
   type RuntimeBackedProviderIdentity,
@@ -290,15 +284,6 @@ function resolveInitialPermissionMode(args: {
     normalizeInitialPermissionMode(args.project.permissionMode) ??
     normalizeInitialPermissionMode(args.defaultPermissionMode)
   );
-}
-
-function normalizeStringSetting(value: unknown): string | undefined {
-  const trimmed = typeof value === 'string' ? value.trim() : '';
-  return trimmed || undefined;
-}
-
-function cloneStringArray(value: string[] | undefined): string[] | undefined {
-  return value ? [...value] : undefined;
 }
 
 interface SessionRuntimeOpenIdentity {
@@ -1990,107 +1975,72 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           await releaseTabSession(oldSessionForLaunch, targetTabId);
         }
 
+        const launchOrigin = sessionBirthHint?.origin ?? originFromDesktopSurface(pendingSurfaceForLaunch.surface);
         const configForLaunchBirth = configRef.current;
         const agentForLaunchBirth = configForLaunchBirth
           ? getProjectAgent(configForLaunchBirth, configProjects, project.path)
           : undefined;
-        const initialMessageHasExecutionSelection = Boolean(
+        const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity;
+        const runtimeModel = initialMessage?.runtimeModel !== undefined
+          ? initialMessage.runtimeModel : sessionBirthHint?.runtimeModel;
+        const systemCli = initialMessage?.systemCliRuntime;
+        const systemCliBirth = systemCli === 'codex' || systemCli === 'antigravity';
+        const managedBirth = !systemCliBirth && Boolean(identity ||
           initialMessage?.managedCodex || sessionBirthHint?.managedCodex ||
-          initialMessage?.systemCliRuntime ||
-            initialMessage?.providerExecutionIdentity ||
-            initialMessage?.builtinSelection ||
-            initialMessage?.runtimeModel ||
-            sessionBirthHint?.providerExecutionIdentity ||
-            sessionBirthHint?.builtinSelection ||
-            sessionBirthHint?.runtimeModel,
-        );
-        const managedFromAgent = !initialMessageHasExecutionSelection && agentUsesManagedCodexProvider(agentForLaunchBirth);
-        const explicitManaged = initialMessage?.managedCodex || sessionBirthHint?.managedCodex;
-        const managedModel = explicitManaged ? (initialMessage?.runtimeModel ?? sessionBirthHint?.runtimeModel)
-          : managedFromAgent && agentForLaunchBirth ? managedCodexAgentModel(agentForLaunchBirth) : undefined;
-        const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity ??
-          (managedModel ? createRuntimeBackedProviderIdentity({ providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: managedModel }) : undefined);
+          (!systemCli && !initialMessage?.builtinSelection && !sessionBirthHint?.builtinSelection &&
+            runtimeModel === undefined && agentUsesManagedCodexProvider(agentForLaunchBirth)));
 
-        // For ordinary new sessions (no sessionId), generate a temporary session ID;
-        // the sidecar materializes it later. Runtime-backed providers are different:
-        // Rust must read runtime/runtimeSource/providerExecutionIdentity from
-        // sessions.json before spawning, so create a real session metadata row before
-        // ensureSessionSidecar. This covers both explicit initial-message launches
-        // and empty workspace opens whose Agent template uses Codex (订阅).
+        // Managed Codex binds its execution identity before opening Chat. A
+        // Launcher send to a configurable system CLI uses the same birth path
+        // so the Session already owns the selected settings when Chat opens.
         let effectiveSessionId = createPendingSessionId(targetTabId);
-        if (identity || explicitManaged || managedFromAgent) {
+        if (managedBirth || systemCliBirth) {
           try {
-            if (!getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
+            if (managedBirth && !getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
               throw new Error('MyAgents (Codex) is not ready.');
             }
-            const identityResolvedFromCurrentConfig = managedFromAgent;
-            const birth = buildRuntimeBackedInitialSessionBirth({
+            const birth = systemCliBirth ? {
+              runtime: systemCli,
+              opts: {
+                runtimeSource: 'system-cli' as const,
+                model: runtimeModel,
+                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, systemCli),
+                reasoningEffort: initialMessage?.reasoningEffort,
+                mcpEnabledServers: initialMessage?.mcpEnabledServers,
+                enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds,
+              },
+            } : buildRuntimeBackedInitialSessionBirth({
               identity,
-              permissionMode:
-                initialMessage?.permissionMode ??
-                sessionBirthHint?.permissionMode ??
-                (identityResolvedFromCurrentConfig
-                  ? resolveInitialPermissionMode({
-                      project,
-                      agent: agentForLaunchBirth,
-                      defaultPermissionMode:
-                        configForLaunchBirth?.defaultPermissionMode,
-                    })
-                  : undefined),
-              reasoningEffort:
-                initialMessage?.reasoningEffort ??
-                sessionBirthHint?.reasoningEffort ??
-                (identityResolvedFromCurrentConfig
-                  ? normalizeStringSetting(
-                      agentForLaunchBirth?.runtimeConfig?.reasoningEffort,
-                    )
-                  : undefined),
-              mcpEnabledServers:
-                initialMessage?.mcpEnabledServers ??
-                sessionBirthHint?.mcpEnabledServers ??
-                (identityResolvedFromCurrentConfig
-                  ? resolveDefaultMcpSelection(agentForLaunchBirth, project)
-                  : undefined),
-              enabledPluginIds:
-                initialMessage?.enabledPluginIds ??
-                sessionBirthHint?.enabledPluginIds ??
-                (identityResolvedFromCurrentConfig
-                  ? cloneStringArray(
-                      agentForLaunchBirth?.enabledPluginIds ??
-                        project.enabledPluginIds,
-                    )
-                  : undefined),
-              enabledOfficialToolIds:
-                initialMessage?.enabledOfficialToolIds ??
-                sessionBirthHint?.enabledOfficialToolIds ??
-                (identityResolvedFromCurrentConfig
-                  ? normalizeOfficialToolIds(
-                      agentForLaunchBirth?.enabledOfficialToolIds ??
-                        project.enabledOfficialToolIds ??
-                        [],
-                    )
-                  : undefined),
+              model: runtimeModel,
+              permissionMode: initialMessage?.permissionMode ?? sessionBirthHint?.permissionMode,
+              reasoningEffort: initialMessage?.reasoningEffort ?? sessionBirthHint?.reasoningEffort,
+              mcpEnabledServers: initialMessage?.mcpEnabledServers ?? sessionBirthHint?.mcpEnabledServers,
+              enabledPluginIds: initialMessage?.enabledPluginIds ?? sessionBirthHint?.enabledPluginIds,
+              enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds ?? sessionBirthHint?.enabledOfficialToolIds,
             });
-            console.log(
-              `[App] Runtime-backed provider launch birth: provider=${birth.opts.providerId} runtime=${birth.runtime} source=${birth.opts.runtimeSource} model=${birth.opts.model ?? 'default'}`,
-            );
             const prepared = await createSession(project.path, birth.runtime, {
               ...birth.opts,
-              origin:
-                sessionBirthHint?.origin ??
-                originFromDesktopSurface(pendingSurfaceForLaunch?.surface),
-              prepareForFirstUserMessage: true,
-              materializationSourceSessionId: effectiveSessionId,
+              origin: launchOrigin,
+              ...(managedBirth ? {
+                prepareForFirstUserMessage: true,
+                materializationSourceSessionId: effectiveSessionId,
+              } : {}),
             }, { type: 'tab', id: targetTabId, pendingSessionId: effectiveSessionId });
+            if (!tabWorkspaceController.capture(targetTabId)) {
+              await releaseTabSession(prepared.id, targetTabId);
+              return false;
+            }
             effectiveSessionId = prepared.id;
           } catch (err) {
             console.error(
-              '[App] Failed to create runtime-backed provider session:',
+              '[App] Failed to create desktop session:',
               err,
             );
             setTabErrors((prev) => ({
               ...prev,
-              [targetTabId]: t('appChrome.codexSessionCreateFailed'),
+              [targetTabId]: systemCliBirth
+                ? t('appChrome.launchFailed', { message: err instanceof Error ? err.message : String(err) })
+                : t('appChrome.codexSessionCreateFailed'),
             }));
             setLoadingTabs((prev) => ({ ...prev, [targetTabId]: false }));
             launchingTabRef.current = null;
@@ -2107,16 +2057,24 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // string, which we surface via `setTabErrors` → Launcher.startError.
         // For finer-grained UX (inline phase banner during the brief
         // pending → ready window) callers can use `useSessionReady`.
-        // Apply the pending surface to the final target tab (persistent ownership
-        // may have rerouted `targetTabId` to a freshly-created tab).
-        // Set BEFORE ensureSessionSidecar — the backend may emit chat:system-init
-        // synchronously once readiness lands, and the target TabProvider needs to
-        // consume the surface from this tabId at that moment.
+        // Explicit CLI births already have a committed ID. For lazy births,
+        // make the surface available to the target Tab before system-init.
         track('workspace_open', {
           ...workspaceOpenAnalytics,
           tab_id: targetTabId,
         });
-        setPendingSessionBirth(targetTabId, pendingSurfaceForLaunch);
+        if (systemCliBirth) {
+          clearPendingSessionBirth(targetTabId);
+          track('session_new', desktopSessionBirthProperties(pendingSurfaceForLaunch, {
+            session_id: effectiveSessionId,
+            tab_id: targetTabId,
+            runtime: systemCli,
+            runtime_source: 'system-cli',
+            agent_hash: workspaceOpenAnalytics.agent_hash,
+          }, launchOrigin));
+        } else {
+          setPendingSessionBirth(targetTabId, pendingSurfaceForLaunch);
+        }
 
         // INSTANT-NAV: flip to the chat shell BEFORE awaiting the sidecar boot, so the
         // user lands in Chat instantly (the boot runs under the "AI 启动中" overlay).
@@ -4441,8 +4399,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             if (fallback) builtinSelection = { providerId: fallback.provider.id, model: fallback.model };
           }
         }
-        const nativeModel = event.detail.runtime ? model : managedHelper && helperAgent
-          ? managedCodexAgentModel(helperAgent) : helperAgent?.runtimeConfig?.model;
+        const nativeModel = event.detail.runtime ? model ?? null
+          : managedHelper ? undefined : helperAgent?.runtimeConfig?.model;
         const helperPermissionMode = resolveInitialPermissionMode({
           project,
           agent: helperAgent,
@@ -4454,13 +4412,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             scenario === 'space_tool_install'
               ? description
               : buildSupportPrompt(description, appVersion ?? ''),
-          ...(helperPermissionMode
+          ...(!managedHelper && helperPermissionMode
             ? { permissionMode: helperPermissionMode }
             : {}),
           ...(builtinSelection ? { builtinSelection } : {}),
           ...(managedHelper ? { managedCodex: true }
             : !helperUsesProductProvider ? { systemCliRuntime: helperRuntime } : {}),
-          ...(!helperUsesProductProvider && nativeModel ? { runtimeModel: nativeModel } : {}),
+          ...(!helperUsesProductProvider && nativeModel !== undefined ? { runtimeModel: nativeModel } : {}),
           images: event.detail.images,
         };
 

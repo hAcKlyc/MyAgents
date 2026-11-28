@@ -48,6 +48,7 @@ import {
   birthContextForSurface,
 } from '@/analytics';
 import type { PendingSessionBirthContext } from '@/analytics';
+import { desktopSessionBirthProperties } from '@/analytics/pendingSurface';
 import { useConfigData } from '@/config/useConfigData';
 import { getProjectAgent } from '@/config/services/agentConfigService';
 import { notifyConfigChanged } from '@/config/services/appConfigService';
@@ -64,7 +65,6 @@ import {
 import { updateSession } from '@/api/sessionClient';
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
-  originAnalyticsFields,
   originFromDesktopSurface,
 } from '../../shared/session-origin';
 import {
@@ -1885,20 +1885,13 @@ export default function TabProvider({
           ? analyticsRuntimeSource(runtime, runtimeSourceOverride)
           : meta.runtimeSource;
       const origin = originFromDesktopSurface(birth.surface);
-      const originFields = originAnalyticsFields(origin);
-      track('session_new', {
+      track('session_new', desktopSessionBirthProperties(birth, {
         session_id: newSessionId,
         tab_id: tabId,
-        source: 'desktop',
-        triggered_by: birth.surface,
-        ...originFields,
-        entry_intent: birth.entryIntent,
         runtime,
         runtime_source: runtimeSource,
-        has_initial_message: birth.hasInitialMessage,
-        assistant_entry: birth.assistantEntry,
         agent_hash: meta.agentHash,
-      });
+      }, origin));
       void updateSession(newSessionId, { origin }).catch((error) => {
         console.warn(
           `[TabProvider] Failed to persist origin for session ${newSessionId}:`,
