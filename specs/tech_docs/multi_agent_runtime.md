@@ -166,6 +166,8 @@ Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Age
 
 现有 Process 保存该 generation 的 workspace sandbox：从原生 config/read 读取 network/额外 writable roots/tmp exclusions，再以 thread/start/resume 返回的 workspaceWrite 有效策略校准；从 Full Access 切回时仍使用该配置。只读规划保持旧网络限制。不得用 thread/resume 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 networkAccess=false 覆盖原生配置。未获批 command/exec 代理探针受网络限制只表示需要审批，不能据此显示整个 Codex 不可用。MyAgents Host Tool 自有审批仍属于客户端 dispatcher，不因原生 auto_review 绕过。
 
+会话配置关联目录时，托管和系统 Codex 都在连接初始化时声明 `experimentalApi`，以便 `thread/start`、`thread/resume` 和 `turn/start` 使用 `runtimeWorkspaceRoots`。目录范围仍以当前会话的快照和原生回执为准。`experimentalRawEvents` 独立控制，仅用于托管 Codex 的新线程。
+
 一个 Session Sidecar 最终只绑定一个 root thread。RPC response 和 notification 可乱序到达，turn owner 必须按 thread、turn 与 caller message identity 关联，不能仅凭“收到 completed”提交错误 turn。
 
 `agentMessage.phase` 的 `commentary`、`partial_answer` 和 `final_answer` 只描述文本阶段；即使完成一段回答，后面仍可能有工具或其它文本。文本块在 `item/completed` 关闭，主轮次只由对应 `turn/completed` 与既有子 Agent 结算 gate 结束。原始 `additional_tools` item 是工具目录，不是工具调用，不进入产品工具 trace 或改变子 Agent 关联。

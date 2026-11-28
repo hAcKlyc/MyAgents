@@ -123,7 +123,13 @@ describe('Codex process MCP lifecycle', () => {
       const native = join(fixture.home, 'native');
       const roots = [fixture.home, related, native];
       const dispatch = rpcCall.getMockImplementation()!;
+      let experimentalApi = false;
       rpcCall.mockImplementation(async (name, ...args) => {
+        const params = args[0] as { capabilities?: { experimentalApi?: boolean }; runtimeWorkspaceRoots?: string[] } | undefined;
+        if (name === 'initialize') experimentalApi = params?.capabilities?.experimentalApi === true;
+        if (params?.runtimeWorkspaceRoots && !experimentalApi) {
+          throw new Error(`${name}.runtimeWorkspaceRoots requires experimentalApi capability`);
+        }
         if (name === 'config/read') return { config: { sandbox_workspace_write: { writable_roots: [native], exclude_slash_tmp: true } } };
         const result = await dispatch(name, ...args);
         return name === method ? {
@@ -139,6 +145,12 @@ describe('Codex process MCP lifecycle', () => {
         ...(method === 'thread/resume' ? { resumeSessionId: 'native-thread' } : {}),
       }, () => {});
       expect(rpcCall).toHaveBeenCalledWith(method, expect.objectContaining({ runtimeWorkspaceRoots: roots }), expect.any(Number));
+      const threadParams = rpcCall.mock.calls.find(([name]) => name === method)?.[1];
+      if (runtimeSource === 'managed-provider' && method === 'thread/start') {
+        expect(threadParams).toHaveProperty('experimentalRawEvents', true);
+      } else {
+        expect(threadParams).not.toHaveProperty('experimentalRawEvents');
+      }
       await runtime.sendMessage(process, 'test', undefined, { clientUserMessageId: 'message-id' });
       expect(rpcCall).toHaveBeenCalledWith('turn/start', expect.objectContaining({
         runtimeWorkspaceRoots: roots,
@@ -153,6 +165,9 @@ describe('Codex process MCP lifecycle', () => {
         runtimeSource, permissionMode: 'auto-edit', reasoningEffort: 'medium',
         ...(method === 'thread/resume' ? { resumeSessionId: 'native-thread' } : {}),
       }, () => {});
+      expect(rpcCall).toHaveBeenCalledWith('initialize', expect.objectContaining({
+        capabilities: expect.objectContaining({ experimentalApi: runtimeSource === 'managed-provider' && method === 'thread/start' }),
+      }), expect.any(Number));
       expect(rpcCall).toHaveBeenCalledWith(method, expect.objectContaining({
         sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user',
       }), expect.any(Number));

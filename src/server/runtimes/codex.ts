@@ -4342,15 +4342,13 @@ export class CodexRuntime implements AgentRuntime {
     }
 
     try {
-      // 1. Initialize handshake
-      // Managed runtime is pinned to a schema that supports the experimental
-      // raw response-item stream on new threads. It restores semantic
-      // information that typed v2 subAgentActivity omits. Resume has no raw-
-      // events request field, and System CLI may be older, so both retain the
-      // stable handshake surface.
+      // Runtime workspace roots require the connection-wide experimental API
+      // for both start and resume. Raw response items remain specific to new
+      // managed threads and recover metadata omitted by typed subAgentActivity.
+      const relatedWorkspacePaths = options.relatedWorkspacePaths ?? [];
       const enableManagedRawEvents = runtimeSource === 'managed-provider'
         && !options.resumeSessionId;
-      await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents);
+      await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents || relatedWorkspacePaths.length > 0);
       const [skillProjection, models, nativeConfig] = await Promise.all([
         configureCodexSkillExtraRoots(
           codexProc.rpc,
@@ -4385,9 +4383,9 @@ export class CodexRuntime implements AgentRuntime {
       codexProc.workspacePolicy = codexWorkspacePolicyFromConfig(
         nativeConfig as Parameters<typeof codexWorkspacePolicyFromConfig>[0],
       );
-      if (options.relatedWorkspacePaths?.length) {
+      if (relatedWorkspacePaths.length > 0) {
         codexProc.workspaceRoots = [...new Set([
-          options.workspacePath, ...options.relatedWorkspacePaths, ...codexProc.workspacePolicy.writableRoots,
+          options.workspacePath, ...relatedWorkspacePaths, ...codexProc.workspacePolicy.writableRoots,
         ])];
       }
       codexProc.approvalsReviewer = reviewer;
