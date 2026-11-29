@@ -179,10 +179,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn retires_only_previous_managed_writers_without_reading_account_files() {
+        use std::os::unix::process::ExitStatusExt;
+
         let temp = tempfile::tempdir().unwrap();
-        let data = temp.path();
-        let installed = component::ComponentStore::installed_root(data);
-        let account = store::Store::for_data_dir(data).account_root();
+        let data = temp.path().canonicalize().unwrap();
+        let installed = component::ComponentStore::installed_root(&data);
+        let account = store::Store::for_data_dir(&data).account_root();
         let run = account.join("run");
         std::fs::create_dir_all(&installed).unwrap();
         std::fs::create_dir_all(&run).unwrap();
@@ -193,17 +195,35 @@ mod tests {
         std::fs::copy("/bin/sleep", &managed).unwrap();
         std::fs::copy("/bin/sleep", &independent).unwrap();
         let mut managed_child = crate::process_cmd::new(&managed).arg("15").spawn().unwrap();
+        let managed_pid = managed_child.id();
         // The test owns this child, so reap it concurrently as the OS would
         // for a writer left behind by an exited App.
         let reaper = std::thread::spawn(move || managed_child.wait().unwrap());
         let mut independent_child = crate::process_cmd::new(&independent).arg("30").spawn().unwrap();
-        let result = retire_stale_processes([installed, run]).await;
+        let roots = [installed, run];
+        // Wait until the OS can report the fixture as a previous writer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let visible = loop {
+            if crate::process_cleanup::find_matching_processes_with_roots(&[], &roots)
+                .iter()
+                .any(|process| process.pid == managed_pid)
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        let result = retire_stale_processes(roots).await;
         let independent_running = independent_child.try_wait().unwrap().is_none();
         let _ = independent_child.kill();
         let _ = independent_child.wait();
-        let managed_exited = !reaper.join().unwrap().success();
+        let managed_exit = reaper.join().unwrap();
+        assert!(visible, "managed fixture was never visible to native discovery");
         result.unwrap();
-        assert!(managed_exited && independent_running);
+        assert_eq!(managed_exit.signal(), Some(libc::SIGKILL));
+        assert!(independent_running, "cleanup stopped the independent fixture");
         assert_eq!(std::fs::read_to_string(account_state).unwrap(), "fixture account");
     }
 
