@@ -59,6 +59,36 @@ export async function verifyHistoryScroll(page, fixtureUrl, output) {
     report.navigation.push({ messageId, action, reached, offsets });
     if (!reached || offsets.some(offset => offset === null || Math.abs(offset) > 2)) failures.push(`${action}: query ${messageId} did not stay aligned`);
   };
+  const startMotionTrace = () => scroller.evaluate(el => {
+    if (!window.historyMotion) {
+      const scrollTo = el.scrollTo.bind(el);
+      el.scrollTo = options => {
+        window.historyMotion.commands.push({ ...options, from: el.scrollTop });
+        scrollTo(options);
+      };
+      const scrollBy = el.scrollBy.bind(el);
+      el.scrollBy = options => {
+        window.historyMotion.relative.push({ ...options, from: el.scrollTop });
+        scrollBy(options);
+      };
+      el.addEventListener('wheel', event => window.historyMotion.inputs.push({ delta: event.deltaY, top: el.scrollTop }), { capture: true });
+      el.addEventListener('scroll', () => window.historyMotion.positions.push(el.scrollTop));
+    }
+    window.historyMotion = { commands: [], relative: [], inputs: [], positions: [] };
+  });
+  const readMotionTrace = () => page.evaluate(() => window.historyMotion);
+  const startNearJump = async (from, to) => {
+    const start = await page.evaluate(() => window.audit.snapshot().top);
+    const offset = await measureRow(to);
+    assert.ok(offset !== null && Math.abs(offset) > 80 && Math.abs(offset) < 600,
+      `expected ${to} to be mounted within one viewport of ${from}, got ${offset}`);
+    await startMotionTrace();
+    await page.evaluate(id => window.audit.ctrl.scrollToQuery(id), to);
+    await page.waitForFunction(({ start, offset }) => {
+      const progress = (window.audit.snapshot().top - start) * Math.sign(offset);
+      return progress > 2 && progress < Math.abs(offset) - 5;
+    }, { start, offset }, { timeout: 1000 });
+  };
 
   await open();
   await openRail();
@@ -87,6 +117,50 @@ export async function verifyHistoryScroll(page, fixtureUrl, output) {
     window.audit.ctrl.scrollToQuery('h240');
   });
   await verifyPlacement('h240', 'newer request superseded a pending measurement');
+
+  await open();
+  assert.equal(await measureRow('h250'), null, 'distant test row should start unmounted');
+  await startMotionTrace();
+  await page.evaluate(() => window.audit.ctrl.scrollToQuery('h250'));
+  await verifyPlacement('h250', 'distant node with no animation');
+  report.distantMotion = await readMotionTrace();
+  assert.equal(report.distantMotion.commands[0]?.behavior, 'auto');
+
+  await openRail();
+  const nearby = await findButton(254);
+  await startMotionTrace();
+  await nearby.click();
+  await verifyPlacement('h254', 'nearby node with animation');
+  report.nearbyMotion = await readMotionTrace();
+  const motionStart = report.nearbyMotion.commands[0]?.from;
+  const motionEnd = report.nearbyMotion.positions.at(-1);
+  assert.ok(report.nearbyMotion.commands.every(command => command.behavior === 'auto') &&
+    report.nearbyMotion.positions.some(top => motionStart + 2 < top && top < motionEnd - 5),
+    'nearby click did not produce an intermediate position');
+
+  await startNearJump('h254', 'h250');
+  await page.evaluate(() => window.audit.ctrl.scrollToQuery('h70'));
+  await verifyPlacement('h70', 'distant node superseded a nearby animation');
+
+  await page.evaluate(() => window.audit.ctrl.scrollToQuery('h250'));
+  await verifyPlacement('h250', 'start of wheel takeover case');
+  const chatBox = await scroller.boundingBox();
+  await page.mouse.move(chatBox.x + chatBox.width / 3, chatBox.y + chatBox.height / 2);
+  await startNearJump('h250', 'h254');
+  const wheelFrom = await page.evaluate(() => window.audit.snapshot().top);
+  await page.mouse.wheel(0, -120);
+  const movedUp = await page.waitForFunction(top => window.audit.snapshot().top < top - 10, wheelFrom, { timeout: 500 })
+    .then(() => true, () => false);
+  const afterInput = await page.evaluate(() => ({
+    top: window.audit.snapshot().top,
+    commandCount: window.historyMotion.commands.length,
+  }));
+  // Observe past the virtualizer's old completion window so a late replay
+  // cannot masquerade as a successful interruption.
+  await page.waitForTimeout(1250);
+  report.wheelTakeover = { from: wheelFrom, afterInput, final: await page.evaluate(() => window.audit.snapshot()), ...await readMotionTrace() };
+  if (!movedUp || report.wheelTakeover.final.top > afterInput.top + 2 || report.wheelTakeover.final.follow !== false ||
+      report.wheelTakeover.commands.length !== afterInput.commandCount) failures.push('wheel takeover was overwritten by the previous nearby jump');
 
   await open();
   // Production wheel input on an untouched range, not a jump to warmed rows.

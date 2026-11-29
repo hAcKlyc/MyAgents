@@ -78,6 +78,7 @@ interface TrustedViewportAnchor {
 }
 
 const MESSAGE_SCOPE_SELECTOR = '[data-chat-search-scope][data-message-id]';
+const NEARBY_QUERY_SCROLL_MS = 180;
 const DEFAULT_WINDOW_PRESENTATION: MainWindowPresentation = {
   surfaceAvailable: true,
   generation: 0,
@@ -107,6 +108,15 @@ function findMessageScope(root: HTMLElement, messageId: string): HTMLElement | n
 
 function getScrollerRect(scroller: HTMLElement): DOMRect {
   return scroller.getBoundingClientRect();
+}
+
+function getNearbyQueryTop(scroller: HTMLElement, messageId: string): number | null {
+  const target = findMessageScope(scroller, messageId)?.getBoundingClientRect();
+  if (!target || target.height <= 0) return null;
+  const viewport = getScrollerRect(scroller);
+  const offset = target.top - viewport.top;
+  if (Math.abs(offset) > viewport.height) return null;
+  return Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + offset));
 }
 
 function getVisibleMessageScopes(scroller: HTMLElement): HTMLElement[] {
@@ -537,7 +547,8 @@ export function useChatScrollController({
   }, [messageIndexById, restoreAnchor]);
 
   const scrollToQuery = useCallback((messageId: string) => {
-    if (!isActiveRef.current || !isCurrentViewportAdmitted() || !scrollerRef.current ||
+    const scroller = scrollerRef.current;
+    if (!isActiveRef.current || !isCurrentViewportAdmitted() || !scroller ||
         !virtuosoRef.current || !messageIndexByIdRef.current.has(messageId)) return;
     pauseAutoScroll();
     const intent: PendingAnchorRestore = {
@@ -548,7 +559,32 @@ export function useChatScrollController({
       presentationGeneration: presentationGenerationRef.current,
     };
     pendingAnchorRef.current = intent;
-    restoreAnchor(intent.anchor, undefined, intent);
+    const settleQuery = () => restoreAnchor(intent.anchor, undefined, intent);
+    const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    const targetTop = motionPreference?.matches ? null : getNearbyQueryTop(scroller, messageId);
+    const from = scroller.scrollTop;
+    if (targetTop === null || Math.abs(targetTop - from) <= 1) {
+      settleQuery();
+      return;
+    }
+
+    // Use the same pending intent as exact index navigation. A wheel or a
+    // newer click invalidates the next frame without stopping native motion,
+    // which can consume the browser's first wheel input during a smooth scroll.
+    const startedAt = performance.now();
+    const advance = (now: number) => {
+      if (pendingAnchorRef.current !== intent || intent.requestedIndex !== undefined ||
+          !isActiveRef.current || !isCurrentViewportAdmitted() || scrollerRef.current !== scroller) return;
+      const progress = Math.min(1, (now - startedAt) / NEARBY_QUERY_SCROLL_MS);
+      if (progress === 1 || motionPreference?.matches) {
+        settleQuery();
+        return;
+      }
+      const eased = 1 - (1 - progress) ** 3;
+      virtuosoRef.current?.scrollTo({ top: from + (targetTop - from) * eased, behavior: 'auto' });
+      requestAnimationFrame(advance);
+    };
+    requestAnimationFrame(advance);
   }, [isCurrentViewportAdmitted, pauseAutoScroll, restoreAnchor, scrollerRef, virtuosoRef]);
 
   const scrollToMessage = useCallback((messageId: string, options: ScrollToMessageOptions = {}) => {

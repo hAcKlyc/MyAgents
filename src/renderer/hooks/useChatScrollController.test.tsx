@@ -200,6 +200,53 @@ describe('useChatScrollController', () => {
     expect(controls.scrollBy).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { top: 170, reduced: false, animate: true },
+    { top: 650, reduced: false, animate: false },
+    { top: 170, reduced: true, animate: false },
+  ])('animation $animate for a mounted query at $top with reduced motion $reduced', ({ top, reduced, animate }) => {
+    const matchMedia = vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: reduced } as MediaQueryList);
+    const now = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.push(callback);
+      return frames.length;
+    });
+    try {
+      const scroller = document.createElement('div');
+      Object.defineProperties(scroller, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } });
+      const row = document.createElement('div');
+      row.dataset.chatSearchScope = '';
+      row.dataset.messageId = 'query';
+      setRect(scroller, { top: 30, bottom: 430 });
+      setRect(row, { top, bottom: top + 60 });
+      scroller.append(row);
+      controls.scrollerRef.current = scroller;
+
+      const { result, rerender } = renderHook(({ messages }) => useChatScrollController({ messages, isActive: true }), {
+        initialProps: { messages: [msg('query')] },
+      });
+      act(() => result.current.onViewportAdmissionChanged(true, 0));
+      act(() => result.current.scrollToQuery('query'));
+      if (animate) {
+        expect(controls.scrollToIndex).not.toHaveBeenCalled();
+        act(() => frames.shift()?.(150));
+        expect(controls.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: expect.any(Number), behavior: 'auto' });
+      } else {
+        expect(frames).toHaveLength(0);
+        expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 0, behavior: 'auto' }));
+      }
+      rerender({ messages: [msg('older'), msg('query')] });
+      expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 1, behavior: 'auto' }));
+      act(() => frames.shift()?.(180));
+      expect(controls.scrollTo).toHaveBeenCalledTimes(animate ? 1 : 0);
+    } finally {
+      raf.mockRestore();
+      now.mockRestore();
+      matchMedia.mockRestore();
+    }
+  });
+
   it('does not run a queued tool refinement after newer user input', () => {
     const scroller = document.createElement('div');
     const tool = document.createElement('div');
