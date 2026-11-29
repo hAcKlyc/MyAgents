@@ -877,6 +877,8 @@ async function createHarness(
     deferMessagePersistOnCall?: number;
     rejectMessagePersist?: boolean;
     runtimeSource?: 'integrated' | 'system-cli' | 'managed-provider';
+    managedCodexReady?: boolean;
+    dshPlatform?: { os: NodeJS.Platform; arch: NodeJS.Architecture };
     withManagedHostDispatcher?: boolean;
     omittedLoadedSkillNames?: readonly string[];
     recoveredActiveRoot?: Readonly<{
@@ -888,6 +890,22 @@ async function createHarness(
   } = {},
 ): Promise<Harness> {
   vi.resetModules();
+  const dshPlatform = options.dshPlatform;
+  if (dshPlatform) {
+    vi.doMock('../../shared/integrated-runtimes/identity', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../shared/integrated-runtimes/identity')>();
+      return {
+        ...actual,
+        resolveDshPlatformTarget: () => actual.resolveDshPlatformTarget(dshPlatform.os, dshPlatform.arch),
+      };
+    });
+  }
+  if (options.managedCodexReady) {
+    vi.doMock('../utils/managed-codex-readiness', async (importOriginal) => ({
+      ...await importOriginal<typeof import('../utils/managed-codex-readiness')>(),
+      isManagedCodexProviderReady: () => true,
+    }));
+  }
   ({ createSessionMetadata } = await import('../types/session'));
   const home = mkdtempSync(join(tmpdir(), 'myagents-external-mock-'));
   mkdirSync(join(home, '.myagents'), { recursive: true });
@@ -1151,6 +1169,8 @@ afterEach(async () => {
   }
   restoreEnv();
   vi.restoreAllMocks();
+  vi.doUnmock('../../shared/integrated-runtimes/identity');
+  vi.doUnmock('../utils/managed-codex-readiness');
   vi.doUnmock('../tools/channel-messaging');
   vi.doUnmock('./factory');
   vi.doUnmock('../utils/im-mirror');
@@ -1185,10 +1205,9 @@ describe('Runtime turn analytics', () => {
       { kind: 'success', text: 'resumed Intel answer' },
     ], {
       runtimeType: 'dsh', runtimeSource: 'integrated',
+      dshPlatform: { os: 'darwin', arch: 'x64' },
       config: { defaultProviderId: 'deepseek', providerApiKeys: { deepseek: 'synthetic-test-key' } },
     });
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
     const sessionId = `dsh-intel-${birthState}`;
     const workspacePath = join(harness.home, 'workspace');
     if (birthState === 'orphaned-native') {
@@ -1205,6 +1224,7 @@ describe('Runtime turn analytics', () => {
       model: 'deepseek-flash', permissionMode: 'full-autonomous',
     });
     const first = await harness.engine.sendDesktopMessage(request('first Intel question'));
+    expect(first.success, first.error).toBe(true);
     await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
     const metadata = harness.sessionStore.getSessionMetadata(sessionId);
@@ -2644,7 +2664,7 @@ describe('external SessionEngine with fake runtime', () => {
   it('prewarms and sends with historical project copies of required Skills', async () => {
     const harness = await createHarness(
       [{ kind: 'success', text: 'required project winners admitted' }],
-      { runtimeSource: 'managed-provider' },
+      { runtimeSource: 'managed-provider', managedCodexReady: true },
     );
     const sessionId = 'session-required-project-winners';
     const workspacePath = join(harness.home, 'workspace');
@@ -3584,7 +3604,7 @@ describe('external SessionEngine with fake runtime', () => {
     ['failed', 'concurrent-prewarm'],
   ] as const)('recovers %s Managed Codex MCP with startup failure %s without replay or config writes', async (state, failStartup) => {
     const harness = await createHarness([{ kind: 'success', text: 'interrupted reply', completeDelayMs: 60_000 }], {
-      runtimeSource: 'managed-provider',
+      runtimeSource: 'managed-provider', managedCodexReady: true,
     });
     const sessionId = 'session-mcp-retry';
     const workspacePath = join(harness.home, 'workspace');
