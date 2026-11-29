@@ -174,6 +174,8 @@ Task、Goal 与 Agent Channel 都复用 Product Session 和同一 Runtime queue�
 
 ### 工作区、附件与本地计算
 
+Agent 与 Project 通过稳定 ID 关联。Project 持有当前主目录和关联目录，Session 出生时保存自己的目录快照。切换主目录后，新会话采用 Project 当前值，恢复、重试和 fork 沿用原快照。目录快照和历史归属见 [Session 架构](./tech_docs/session_architecture.md#31-配置快照)。
+
 工作区文件 IO 属于 Rust/Tauri，不依赖 Sidecar。Runtime 产出的富媒体统一归一为 Tool Attachment 引用；用户附件、Tool Attachment 与 Record media 都通过受控资源协议投影给 WebView，二进制不进入普通控制面 JSON。
 
 DocumentProcessingManager 和 SpeechRecognitionManager 分别拥有全局队列、Worker generation、取消与结果发布；Document/Media Worker 只执行单次计算，不拥有队列、持久化或公开 artifact。共享 ONNX Runtime 与本地计算优先级由 Rust 应用级 owner 协调。

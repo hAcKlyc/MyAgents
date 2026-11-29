@@ -133,13 +133,15 @@ stdin user message
 
 系统 Claude Code CLI 的权限菜单与快捷键轮换只提供 Accept Edits、Bypass Permissions、Don't Ask。Manual、Auto、Plan 仍属于支持的运行参数，已有会话保留原权限并显示实际模式；隐藏菜单项不修改持久化权限。
 
+每次启动主进程时，通过 `--settings` 将 Session 当前可用的关联目录写入原生 `permissions.additionalDirectories` 和 `permissions.workingDirectoriesAsGiven`。有 SessionStart hook 时复用其设置文件，否则以内联设置传入。主目录继续作为进程 cwd。
+
 真实 Claude Code 2.1.310 在 init 前中止时没有 stdout Session ID。在未登录环境中，新建与并行标题进程可输出各自的 init，恢复和压缩请求可能直接返回执行错误，工具审批未能进入。故保留 SessionStart hook。每次主进程启动生成独立设置文件，Sidecar 按启动标识校验回调，退出或启动失败时注销并清理文件。共享的只读 forwarder 通过 Sidecar `process.execPath` 启动，不从外部 CLI 的 PATH 寻找 Node。生成的 command 使用 Bash 安全参数引用并声明 `shell: bash`（Windows 使用产品已有 Git Bash）；保留 2.1.119/2.1.138 的旧 command-hook 支持，不依赖 2.1.139 新增的 `args`。外部 Runtime 与 AI Shell 的环境策略保持独立。
 
 IM/Agent Channel 通过 `native-card` 或 `text` 承接同步 `AskUserQuestion` 时，启动策略必须保留 stdio permission channel。full-agency 对普通工具可以 fast-path，但不能用 bypass mode 吞掉结构化提问。
 
 ### 5.3 Codex
 
-Codex 使用 JSON-RPC 2.0 app-server，一个进程在 Product Session 生命周期内持久存在。adapter 拥有 initialize、thread start/resume/read/fork、turn start/steer/interrupt、权限请求与订阅关联。
+Codex 使用 JSON-RPC 2.0 app-server。同一活跃进程跨轮复用，进程释放后用原生 thread ID 恢复，详见 [后台 Chat Tab 休眠](./session_architecture.md#后台-chat-tab-休眠)。adapter 拥有 initialize、thread start/resume/read/fork、turn start/steer/interrupt、权限请求与订阅关联。
 
 原生 `webSearch.results`（standalone 搜索的 opaque JSON）必须保留在既有 `WebSearch` tool-result 的 `{results, answer}` 中；`answer` 保留 query/action 摘要，不能用查询顺序或 `openPage.url` 猜测 `ref_id` 的来源。无 results 的 hosted/旧协议保留原摘要。assistant 的 delta / nativeText 与产品 transcript 保留原文；引用的可读投影属于展示层，不改写 native history 或流式 offset。
 
@@ -166,7 +168,7 @@ Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Age
 
 现有 Process 保存该 generation 的 workspace sandbox：从原生 config/read 读取 network/额外 writable roots/tmp exclusions，再以 thread/start/resume 返回的 workspaceWrite 有效策略校准；从 Full Access 切回时仍使用该配置。只读规划保持旧网络限制。不得用 thread/resume 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 networkAccess=false 覆盖原生配置。未获批 command/exec 代理探针受网络限制只表示需要审批，不能据此显示整个 Codex 不可用。MyAgents Host Tool 自有审批仍属于客户端 dispatcher，不因原生 auto_review 绕过。
 
-会话配置关联目录时，托管和系统 Codex 都在连接初始化时声明 `experimentalApi`，以便 `thread/start`、`thread/resume` 和 `turn/start` 使用 `runtimeWorkspaceRoots`。目录范围仍以当前会话的快照和原生回执为准。`experimentalRawEvents` 独立控制，仅用于托管 Codex 的新线程。
+会话存在可用的关联目录时，托管和系统 Codex 都在连接初始化时声明 `experimentalApi`，以便 `thread/start`、`thread/resume` 和 `turn/start` 使用 `runtimeWorkspaceRoots`。目录范围仍以当前会话的快照和原生回执为准。`experimentalRawEvents` 独立控制，仅用于托管 Codex 的新线程。
 
 一个 Session Sidecar 最终只绑定一个 root thread。RPC response 和 notification 可乱序到达，turn owner 必须按 thread、turn 与 caller message identity 关联，不能仅凭“收到 completed”提交错误 turn。
 
@@ -207,6 +209,8 @@ DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission
 详细协议、制品边界与恢复规则见 [DSH 集成指南](./myagents_dsh_integrated_runtime.md)。
 
 ### 5.5 Antigravity CLI
+
+新建与恢复会话共用同一份目录快照。仅当 ACP 初始化声明 `sessionCapabilities.additionalDirectories` 时，adapter 才向 `session/new` 和 `session/resume` 传入可用的关联目录。旧 CLI 继续使用主目录作为原生 cwd，由场景提示词提供已配置目录的信息。
 
 选择器中的 Antigravity CLI 使用 `system-cli`。用户在终端安装、运行 `agy` 并登录一次。桌面发现仅解析系统 CLI 路径，允许启动页立即展示已安装的外部 Runtime。CLI 版本是可选元数据，超时只省略版本，真实会话启动通过 `agy acp --process-per-session` 和 `initialize` 验证 worker 与 ACP 版本。Global Sidecar 的 Antigravity 模型发现合并并发请求，并缓存非空目录 60 秒。无活跃 ACP 进程时（起始页与尚未唤醒的对话页），模型菜单读取 `agy models` 并按与 ACP 一致的规则将多档推理强度变体折叠为「模型家族 + `supportedReasoningEfforts`」（单变体与非强度后缀条目保持原样）；已完成 initialize 的未绑定进程仍使用按目标 Session、代次隔离的临时目录。会话绑定后以本 Session worker 回报的 `configOptions`（`model` 与 `thought_level`）为运行期权威，推理档位只展示当前模型的已确认选项，同时兼容历史保存的扁平模型 ID（如 `gemini-4-neon-high`）的展示高亮与配置下发。返回临时查询结果前再次检查 Session 和 ACP 代次，若首轮已完成绑定，使用 ACP 目录（含空目录）。仅提供扁平 ID 的旧 worker 继续接收原生 ID，用户选择的模型家族与档位由 adapter 映射到原生变体。目录未报告默认模型时，先通过显式选模确定可用档位。macOS Dev 已验证 Antigravity CLI 1.5.14。
 
