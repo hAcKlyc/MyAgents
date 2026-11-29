@@ -63,7 +63,7 @@ export async function verifyHistoryScroll(page, fixtureUrl, output) {
     if (!window.historyMotion) {
       const scrollTo = el.scrollTo.bind(el);
       el.scrollTo = options => {
-        window.historyMotion.commands.push({ ...options, from: el.scrollTop });
+        window.historyMotion.commands.push({ ...options, from: el.scrollTop, at: performance.now() });
         scrollTo(options);
       };
       const scrollBy = el.scrollBy.bind(el);
@@ -162,18 +162,37 @@ export async function verifyHistoryScroll(page, fixtureUrl, output) {
   if (!movedUp || report.wheelTakeover.final.top > afterInput.top + 2 || report.wheelTakeover.final.follow !== false ||
       report.wheelTakeover.commands.length !== afterInput.commandCount) failures.push('wheel takeover was overwritten by the previous nearby jump');
 
+  await page.evaluate(() => window.audit.ctrl.scrollToQuery('h250'));
+  await verifyPlacement('h250', 'start of append and suspension cases');
+  await startMotionTrace();
+  const appendedAt = await page.evaluate(async () => {
+    window.audit.ctrl.scrollToQuery('h254');
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    window.audit.appendHistory();
+    return performance.now();
+  });
+  await page.waitForFunction(() => window.audit.seed.length === 302);
+  await verifyPlacement('h254', 'an unrelated appended message leaves the nearby animation running');
+  report.appendMotion = { appendedAt, ...await readMotionTrace() };
+  const appendEnd = report.appendMotion.positions.at(-1);
+  if (!report.appendMotion.commands.some(command => command.at > appendedAt + 35 && command.top < appendEnd - 5)) {
+    failures.push('adding a new tail message prematurely snapped the nearby animation');
+  }
+
+  await startNearJump('h254', 'h250');
+  await page.evaluate(() => window.audit.setActive(false));
+  const viewport = page.locator('[data-viewport-phase]');
+  await page.waitForFunction(() => document.querySelector('[data-viewport-phase]').dataset.viewportPhase !== 'renderable');
+  await viewport.evaluate(el => { el.parentElement.style.width = '760px'; });
+  await page.evaluate(() => window.audit.setActive(true));
+  await verifyPlacement('h254', 'tab suspension restores the last trusted reading position');
+
   await open();
   // Production wheel input on an untouched range, not a jump to warmed rows.
   const box = await scroller.boundingBox();
   await page.mouse.move(box.x + box.width / 3, box.y + box.height / 2);
-  await scroller.evaluate(el => {
-    window.wheelScrollWrites = [];
-    const scrollBy = el.scrollBy.bind(el);
-    el.scrollBy = location => {
-      window.wheelScrollWrites.push(location);
-      scrollBy(location);
-    };
-  });
+  await startMotionTrace();
   for (let i = 0; i < 110; i++) {
     const before = await page.evaluate(() => window.audit.snapshot());
     await page.mouse.wheel(0, -40);
@@ -192,7 +211,7 @@ export async function verifyHistoryScroll(page, fixtureUrl, output) {
   const initial = report.wheel[0].before;
   const final = await page.evaluate(() => window.audit.snapshot());
   report.wheelFinal = final;
-  report.wheelScrollWrites = await page.evaluate(() => window.wheelScrollWrites);
+  report.wheelScrollWrites = (await readMotionTrace()).relative;
   assert.ok(initial.top - final.top > 2500, 'wheel did not traverse the unmeasured history');
   assert.ok(Math.abs(initial.height - final.height) > 200, 'wheel did not exercise a material height-estimate correction');
   await writeFile(resolve(output, 'history-scroll.json'), JSON.stringify(report, null, 2));

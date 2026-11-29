@@ -60,10 +60,7 @@ const patches = {
         "      cancelScrollToIndex: S,\n      scrollTargetReached: w,"
       ],
       [
-        [
-          "              S(), pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), E.onTargetReached?.(), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (S(), q === \"smooth\") {",
-          "              S(), pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (S(), q === \"smooth\") {"
-        ],
+        "              S(), pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (S(), q === \"smooth\") {",
         "              if (activeRequest !== request) return;\n              clearIndexActivity();\n              if (activeRequest !== request) return;\n              activeRequest = null;\n              pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), E.onIndexSettled?.(true), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (q === \"smooth\") {"
       ],
       [
@@ -181,10 +178,7 @@ const patches = {
         "{cancelScrollToIndex:S,scrollTargetReached:w,scrollToIndex:T,topListHeight:E}"
       ],
       [
-        [
-          "const Ft=pt=>{S(),pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),H.onTargetReached?.(),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(S(),q===\"smooth\")",
-          "const Ft=pt=>{S(),pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(S(),q===\"smooth\")"
-        ],
+        "const Ft=pt=>{S(),pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(S(),q===\"smooth\")",
         "const Ft=pt=>{if(activeRequest!==request)return;clearIndexActivity();if(activeRequest!==request)return;activeRequest=null;pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),H.onIndexSettled?.(true),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(q===\"smooth\")"
       ],
       [

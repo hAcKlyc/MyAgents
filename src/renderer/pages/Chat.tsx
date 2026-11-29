@@ -4119,7 +4119,6 @@ export default function Chat({
     isActive,
     windowPresentation,
     sessionId,
-    rootRef: chatContentRef,
   });
   const {
     virtuosoRef,
@@ -4163,7 +4162,7 @@ export default function Chat({
       beforePrepend: () => {
         const anchor = captureAnchor('prepend-older');
         if (anchor) {
-          restoreAnchorAfterNextCommit(anchor, { behavior: 'auto' });
+          restoreAnchorAfterNextCommit(anchor);
         }
       },
     });

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useVirtuosoScroll } from '@/hooks/useVirtuosoScroll';
 import type { RowLayoutChangeReason } from '@/context/ChatRowLayoutContext';
@@ -19,10 +19,6 @@ export interface ScrollToMessageOptions {
   behavior?: 'smooth' | 'auto';
 }
 
-export interface RestoreAnchorOptions {
-  behavior?: 'auto' | 'smooth';
-}
-
 export interface ChatScrollController {
   virtuosoRef: ReturnType<typeof useVirtuosoScroll>['virtuosoRef'];
   scrollerRef: ReturnType<typeof useVirtuosoScroll>['scrollerRef'];
@@ -39,7 +35,7 @@ export interface ChatScrollController {
   scrollToQuery: (messageId: string) => void;
   scrollToTool: (toolId: string, hostMessageId?: string) => void;
   captureAnchor: (label: string) => ScrollAnchorSnapshot | null;
-  restoreAnchorAfterNextCommit: (anchor: ScrollAnchorSnapshot, options?: RestoreAnchorOptions) => void;
+  restoreAnchorAfterNextCommit: (anchor: ScrollAnchorSnapshot) => void;
   onRowLayoutChanged: (messageId: string, reason: RowLayoutChangeReason) => void;
 }
 
@@ -49,7 +45,6 @@ export interface UseChatScrollControllerOptions {
   isActive: boolean;
   windowPresentation?: MainWindowPresentation;
   sessionId?: string | null;
-  rootRef?: RefObject<HTMLElement | null>;
 }
 
 interface ViewportContinuitySnapshot {
@@ -60,16 +55,14 @@ interface ViewportContinuitySnapshot {
   presentationGeneration: number;
 }
 
-interface PendingAnchorRestore {
-  id: number;
+type PendingAnchorRestore = {
   anchor: ScrollAnchorSnapshot;
-  options?: RestoreAnchorOptions;
-  pending: boolean;
-  source: 'layout' | 'continuity' | 'query';
-  requestedIndex?: number;
-  indexSettled?: boolean;
   presentationGeneration: number;
-}
+} & (
+  | { source: 'layout'; pending: boolean }
+  | { source: 'continuity'; id: number; pending: boolean; requestedIndex?: number }
+  | { source: 'query'; requestedIndex?: number; indexSettled?: boolean }
+);
 
 interface TrustedViewportAnchor {
   correctedTop?: number;
@@ -110,13 +103,17 @@ function getScrollerRect(scroller: HTMLElement): DOMRect {
   return scroller.getBoundingClientRect();
 }
 
+function clampScrollTop(scroller: HTMLElement, top: number): number {
+  return Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, top));
+}
+
 function getNearbyQueryTop(scroller: HTMLElement, messageId: string): number | null {
   const target = findMessageScope(scroller, messageId)?.getBoundingClientRect();
   if (!target || target.height <= 0) return null;
   const viewport = getScrollerRect(scroller);
   const offset = target.top - viewport.top;
   if (Math.abs(offset) > viewport.height) return null;
-  return Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + offset));
+  return clampScrollTop(scroller, scroller.scrollTop + offset);
 }
 
 function getVisibleMessageScopes(scroller: HTMLElement): HTMLElement[] {
@@ -146,7 +143,6 @@ export function useChatScrollController({
   isActive,
   windowPresentation = DEFAULT_WINDOW_PRESENTATION,
   sessionId,
-  rootRef,
 }: UseChatScrollControllerOptions): ChatScrollController {
   const userScrollIntentRef = useRef<() => void>(() => {});
   const forwardUserScrollIntent = useCallback(() => {
@@ -171,9 +167,6 @@ export function useChatScrollController({
   const sessionIdRef = useRef(sessionId ?? null);
   // eslint-disable-next-line react-hooks/refs
   sessionIdRef.current = sessionId ?? null;
-  const rootRefRef = useRef(rootRef);
-  // eslint-disable-next-line react-hooks/refs
-  rootRefRef.current = rootRef;
   const pendingAnchorRef = useRef<PendingAnchorRestore | null>(null);
   const [anchorRestoreTick, setAnchorRestoreTick] = useState(0);
   // Admission is an epoch token, not a boolean. App may commit a newer native
@@ -291,11 +284,7 @@ export function useChatScrollController({
     }
   }, []);
 
-  const restoreAnchor = useCallback((
-    anchor: ScrollAnchorSnapshot,
-    options: RestoreAnchorOptions | undefined,
-    restoreIntent: PendingAnchorRestore,
-  ) => {
+  const restoreAnchor = useCallback((restoreIntent: PendingAnchorRestore) => {
     if (
       !isActiveRef.current || restoreIntent.presentationGeneration !== presentationGenerationRef.current
       || admittedPresentationGenerationRef.current !== restoreIntent.presentationGeneration
@@ -306,6 +295,7 @@ export function useChatScrollController({
     // reattaching its imperative handle. The parent commit can still issue the
     // request, provided this callback does not mark it as already sent.
     if (!scroller || !virtualizer) return;
+    const { anchor } = restoreIntent;
     const restoreSessionId = sessionIdRef.current;
     const index = messageIndexByIdRef.current.get(anchor.messageId);
     if (index === undefined) {
@@ -333,13 +323,18 @@ export function useChatScrollController({
       const scrollerTop = getScrollerRect(scroller).top;
       const nextOffset = scope.getBoundingClientRect().top - scrollerTop;
       const internal = anchor.reading ? readingAnchorDelta(scope, anchor.reading, scrollerTop) : null;
-      const delta = internal ?? nextOffset - anchor.offsetFromViewportTop;
-      // Even a zero offset completes the index-mounting transaction. Otherwise
-      // a late size/smooth callback can replay its coarse start alignment.
-      if (restoreIntent.requestedIndex !== undefined || Math.abs(delta) >= 1) {
+      let delta = internal ?? nextOffset - anchor.offsetFromViewportTop;
+      if (restoreIntent.source === 'query') {
+        const top = scroller.scrollTop;
+        delta = clampScrollTop(scroller, top + delta) - top;
+      }
+      // Continuity can finish from itemsRendered while its index request is
+      // still live. Queries already waited for the virtualizer to settle.
+      const finishMount = restoreIntent.source === 'continuity' && restoreIntent.requestedIndex !== undefined;
+      if (finishMount || Math.abs(delta) >= 1) {
         const handle = virtuosoRef.current;
         if (!handle) return false;
-        handle.scrollBy({ top: internal == null ? delta : Math.round(delta), behavior: options?.behavior ?? 'auto' });
+        handle.scrollBy({ top: internal == null ? delta : Math.round(delta), behavior: 'auto' });
       }
       return true;
     };
@@ -384,23 +379,21 @@ export function useChatScrollController({
     }
 
     // Recovery settles by ID from itemsRendered after mounting the target.
-    if (restoreIntent.requestedIndex === undefined) {
+    if (restoreIntent.source === 'continuity' && restoreIntent.requestedIndex === undefined) {
       restoreIntent.requestedIndex = index;
       virtualizer.scrollToIndex({
         index,
         align: 'start',
-        behavior: options?.behavior ?? 'auto',
+        behavior: 'auto',
       });
     }
   }, [completePendingAnchor, rememberTrustedAnchor, scrollerRef, virtuosoRef]);
 
-  const restoreAnchorAfterNextCommit = useCallback((anchor: ScrollAnchorSnapshot, options?: RestoreAnchorOptions) => {
+  const restoreAnchorAfterNextCommit = useCallback((anchor: ScrollAnchorSnapshot) => {
     if (!isCurrentViewportAdmitted()) return;
     if (pendingAnchorRef.current && pendingAnchorRef.current.source !== 'layout') return;
     pendingAnchorRef.current = {
-      id: ++continuitySequenceRef.current,
       anchor,
-      options,
       pending: true,
       source: 'layout',
       presentationGeneration: presentationGenerationRef.current,
@@ -487,7 +480,6 @@ export function useChatScrollController({
     pendingAnchorRef.current = {
       id: snapshot.id,
       anchor: snapshot.anchor,
-      options: { behavior: 'auto' },
       pending: true,
       source: 'continuity',
       presentationGeneration: snapshot.presentationGeneration,
@@ -519,47 +511,50 @@ export function useChatScrollController({
 
   useLayoutEffect(() => {
     const pending = pendingAnchorRef.current;
-    if (!pending?.pending) return;
+    if (!pending || pending.source === 'query' || !pending.pending) return;
     if (
       !isActiveRef.current
       || !isCurrentViewportAdmitted()
       || pending.presentationGeneration !== presentationGenerationRef.current
     ) return;
     pending.pending = false;
-    restoreAnchor(pending.anchor, pending.options, pending);
+    restoreAnchor(pending);
   }, [anchorRestoreTick, isCurrentViewportAdmitted, restoreAnchor]);
 
   const onItemsRendered = useCallback(() => {
     const pending = pendingAnchorRef.current;
     if (!pending || pending.source === 'layout' || pending.requestedIndex === undefined) return;
-    if (
-      !isCurrentViewportAdmitted()
-      || pending.presentationGeneration !== presentationGenerationRef.current
-    ) return;
-    restoreAnchor(pending.anchor, pending.options, pending);
-  }, [isCurrentViewportAdmitted, restoreAnchor]);
+    restoreAnchor(pending);
+  }, [restoreAnchor]);
 
   useLayoutEffect(() => {
     const pending = pendingAnchorRef.current;
-    if (pending?.source === 'query' && pending.requestedIndex !== messageIndexById.get(pending.anchor.messageId)) {
-      restoreAnchor(pending.anchor, pending.options, pending);
+    if (pending?.source === 'query' && pending.requestedIndex !== undefined &&
+        pending.requestedIndex !== messageIndexById.get(pending.anchor.messageId)) {
+      restoreAnchor(pending);
     }
   }, [messageIndexById, restoreAnchor]);
 
   const scrollToQuery = useCallback((messageId: string) => {
     const scroller = scrollerRef.current;
+    const initialIndex = messageIndexByIdRef.current.get(messageId);
     if (!isActiveRef.current || !isCurrentViewportAdmitted() || !scroller ||
-        !virtuosoRef.current || !messageIndexByIdRef.current.has(messageId)) return;
+        !virtuosoRef.current || initialIndex === undefined) return;
+    const trusted = lastTrustedAnchorRef.current;
+    const sessionId = sessionIdRef.current;
+    let anchor = trusted?.sessionId === sessionId ? trusted.anchor : null;
+    if (!anchor && pendingAnchorRef.current?.source !== 'query' && !continuitySnapshotRef.current) {
+      anchor = readAnchor('before-query-navigation');
+    }
     pauseAutoScroll();
+    if (anchor) lastTrustedAnchorRef.current = { sessionId, anchor };
     const intent: PendingAnchorRestore = {
-      id: ++continuitySequenceRef.current,
       anchor: { messageId, offsetFromViewportTop: 0, label: 'query-navigation' },
-      pending: false,
       source: 'query',
       presentationGeneration: presentationGenerationRef.current,
     };
     pendingAnchorRef.current = intent;
-    const settleQuery = () => restoreAnchor(intent.anchor, undefined, intent);
+    const settleQuery = () => restoreAnchor(intent);
     const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
     const targetTop = motionPreference?.matches ? null : getNearbyQueryTop(scroller, messageId);
     const from = scroller.scrollTop;
@@ -576,7 +571,7 @@ export function useChatScrollController({
       if (pendingAnchorRef.current !== intent || intent.requestedIndex !== undefined ||
           !isActiveRef.current || !isCurrentViewportAdmitted() || scrollerRef.current !== scroller) return;
       const progress = Math.min(1, (now - startedAt) / NEARBY_QUERY_SCROLL_MS);
-      if (progress === 1 || motionPreference?.matches) {
+      if (progress === 1 || motionPreference?.matches || messageIndexByIdRef.current.get(messageId) !== initialIndex) {
         settleQuery();
         return;
       }
@@ -585,7 +580,7 @@ export function useChatScrollController({
       requestAnimationFrame(advance);
     };
     requestAnimationFrame(advance);
-  }, [isCurrentViewportAdmitted, pauseAutoScroll, restoreAnchor, scrollerRef, virtuosoRef]);
+  }, [isCurrentViewportAdmitted, pauseAutoScroll, readAnchor, restoreAnchor, scrollerRef, virtuosoRef]);
 
   const scrollToMessage = useCallback((messageId: string, options: ScrollToMessageOptions = {}) => {
     const index = messageIndexByIdRef.current.get(messageId);
@@ -615,15 +610,16 @@ export function useChatScrollController({
       requestAnimationFrame(() => {
         if (!isCurrentNavigation?.()) return;
         const scroller = scrollerRef.current;
-        const root = rootRefRef.current?.current ?? scroller;
-        if (!root || !scroller) return;
-        const el = root.querySelector<HTMLElement>(`[data-tool-id="${escapeCssIdentifier(toolId)}"]`);
-        if (!el || !scroller.contains(el)) return;
-        // The mounted tool now owns precise placement; retire its index stage.
-        pauseAutoScroll();
+        const virtualizer = virtuosoRef.current;
+        if (!scroller || !virtualizer) return;
+        const el = scroller.querySelector<HTMLElement>(`[data-tool-id="${escapeCssIdentifier(toolId)}"]`);
+        if (!el) return;
+        // The pixel command retires the library's index stage. Clear only the
+        // application anchors left behind while the tool row was mounting.
+        cancelViewportNavigation();
         const target = el.getBoundingClientRect();
         const viewport = scroller.getBoundingClientRect();
-        virtuosoRef.current?.scrollTo({
+        virtualizer.scrollTo({
           top: scroller.scrollTop + target.top - viewport.top + (target.height - viewport.height) / 2,
           behavior: 'smooth',
         });
@@ -631,7 +627,7 @@ export function useChatScrollController({
         window.setTimeout(() => el.classList.remove('agent-status-flash'), 1500);
       });
     });
-  }, [pauseAutoScroll, scrollerRef, scrollToMessage, virtuosoRef]);
+  }, [cancelViewportNavigation, scrollerRef, scrollToMessage, virtuosoRef]);
 
   const onRowLayoutChanged = useCallback((messageId: string, reason: RowLayoutChangeReason) => {
     if (!isActiveRef.current || !isCurrentViewportAdmitted()) return;
@@ -648,13 +644,13 @@ export function useChatScrollController({
     }
     // Following geometry belongs to MessageList's measured alignment path.
     // The controller only compensates a reading anchor here.
-    if (followEnabledRef.current) return;
+    if (followEnabledRef.current || pendingAnchorRef.current?.source === 'query') return;
     if (!messageIndexByIdRef.current.has(messageId)) return;
     const trusted = lastTrustedAnchorRef.current;
     const anchor = trusted?.sessionId === sessionIdRef.current && trusted.anchor.reading
       ? trusted.anchor : captureAnchor(reason);
     if (!anchor) return;
-    restoreAnchorAfterNextCommit(anchor, { behavior: 'auto' });
+    restoreAnchorAfterNextCommit(anchor);
   }, [captureAnchor, followEnabledRef, isCurrentViewportAdmitted, pauseAutoScroll, restoreAnchorAfterNextCommit]);
 
   const onViewportScroll = useCallback(() => {

@@ -40,7 +40,7 @@ function Fixture(){
  const [live,setLive]=useState(!cold),[spacer,setSpacer]=useState(176);
  const rootRef=useRef(null);
  const model=useChatScrollModel({historyMessages:[...history,done],streamingMessage:null,sessionId:'fixture'});
- const ctrl=useChatScrollController({messages:model.data,isActive:true,sessionId:'fixture',rootRef});
+ const ctrl=useChatScrollController({messages:model.data,isActive:true,sessionId:'fixture'});
  const reportHeight=useCallback(h=>setSpacer(Math.ceil(h)),[]);
  useLayoutEffect(()=>{window.audit={stop:()=>setLive(false),snapshot:()=>{
    const e=ctrl.scrollerRef.current,tail=e?.querySelector('[data-message-id="tail"]');
@@ -49,7 +49,7 @@ function Fixture(){
      panel:!!document.querySelector('[aria-label="展开 Agent 状态面板"]')};
  }}});
  return <TabContext.Provider value={{tabId:'fixture',sessionId:'fixture',sessionState:live?'running':'idle',
- messages:model.data,streamingMessage:live?done:null,agentPlanTodos:null}}>
+ historyMessages:live?history:model.data,streamingMessage:live?done:null,agentPlanTodos:null}}>
  <div ref={rootRef} style={{height:640,width:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
  <MessageList messages={model.data} isLoading={false} sessionState="idle" isStreaming={false} sessionId="fixture"
  firstItemIndex={100000} heightEstimateSeed={model.heightEstimateSeed} layoutByMessageId={model.layoutByMessageId}
@@ -61,7 +61,7 @@ function Fixture(){
  agentStatusSlot={<AgentStatusPanel containerRef={rootRef} onJumpToTool={noop}/>}/>
  </div></TabContext.Provider>;
 }
-createRoot(document.getElementById('root')).render(<ThemeRuntimeProvider selection={null}><ConfigDataContext.Provider value={{config:DEFAULT_CONFIG}}><ToastProvider><ImagePreviewProvider><Fixture/></ImagePreviewProvider></ToastProvider></ConfigDataContext.Provider></ThemeRuntimeProvider>);
+createRoot(document.getElementById('root')).render(<ThemeRuntimeProvider selection={null}><ConfigDataContext.Provider value={{config:DEFAULT_CONFIG,projects:[]}}><ToastProvider><ImagePreviewProvider><Fixture/></ImagePreviewProvider></ToastProvider></ConfigDataContext.Provider></ThemeRuntimeProvider>);
 `;
 const server = await createServer({
   configFile: resolve(repo, 'vite.config.ts'), cacheDir: resolve(output, 'vite-cache'),

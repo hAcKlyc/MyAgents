@@ -22,7 +22,7 @@ const followOnly = process.argv.includes('--follow-only');
 const historyOnly = process.argv.includes('--history-only');
 assert.ok(['webkit', 'chrome', 'chromium'].includes(engine), 'Choose webkit, chrome or chromium');
 const entryId = repo + '/src/renderer/__scroll_audit.tsx';
-const entry=`import React,{useState,useRef,useLayoutEffect} from 'react';
+const entry=`import React,{useState,useLayoutEffect} from 'react';
 import {createRoot} from 'react-dom/client';
 import {i18n} from './i18n';
 import {ThemeRuntimeProvider} from './theme/ThemeRuntime';
@@ -54,17 +54,18 @@ function Fixture(){
  const [permission,setPermission]=useState(false);
  const [searchOpen,setSearchOpen]=useState(false);
  const [olderPage,setOlderPage]=useState([]);
+ const [addedHistory,setAddedHistory]=useState([]);
  const [height,setHeight]=useState(640);
  const [spacer,setSpacer]=useState(176);
- const rootRef=useRef(null);
- const model=useChatScrollModel({historyMessages:loaded?(olderPage.length?[...olderPage,...history]:history):[],streamingMessage:loaded?sm:null,sessionId:session});
- const ctrl=useChatScrollController({messages:model.data,isActive:active,sessionId:session,rootRef});
+ const model=useChatScrollModel({historyMessages:loaded?(olderPage.length||addedHistory.length?[...olderPage,...history,...addedHistory]:history):[],streamingMessage:loaded?sm:null,sessionId:session});
+ const ctrl=useChatScrollController({messages:model.data,messageIndices:model.messageIndices,isActive:active,sessionId:session});
  const search=useChatSearch({active:searchOpen,messages:model.data,scrollerRef:ctrl.scrollerRef,scrollToMessage:ctrl.scrollToMessage,pauseAutoScroll:ctrl.pauseAutoScroll});
  useLayoutEffect(()=>{window.audit={ctrl,search,readingAnchorDelta,setActive,setSession,setLoaded,load:()=>setLoaded(true),seed:model.heightEstimateSeed,
  readState:()=>new Promise(resolve=>ctrl.virtuosoRef.current.getState(resolve)),setSearchOpen,setLoading,setHeight,setSpacer,setPermission,
+ appendHistory:()=>setAddedHistory([mk('added-query','Appended query','user')]),
  prependOlder:()=>{
   const anchor=ctrl.captureAnchor('prepend-older');
-  if(anchor) ctrl.restoreAnchorAfterNextCommit(anchor,{behavior:'auto'});
+  if(anchor) ctrl.restoreAnchorAfterNextCommit(anchor);
   setOlderPage(mixedHistory.slice(0,80).map(row=>({...row,id:'old-'+row.id})));
  },
  showDisclosure:()=>setSm(prev=>({...prev,content:[{type:'thinking',thinking:'Expanded thinking content with many lines. '.repeat(100),isComplete:true},{type:'text',text:'Disclosure tail.'}]})),
@@ -75,7 +76,7 @@ function Fixture(){
   const anchor=rows.find(row=>row.getBoundingClientRect().bottom>(er?.top??0));
   return {top:el?.scrollTop,height:el?.scrollHeight,viewport:el?.clientHeight,gap:el?el.scrollHeight-el.scrollTop-el.clientHeight:null,follow:ctrl.followEnabledRef.current,statusY:status?.getBoundingClientRect().top,statusH:status?.getBoundingClientRect().height,anchor:anchor?.dataset.messageId,anchorY:anchor?anchor.getBoundingClientRect().top-er.top:null};
  }}});
- return <div ref={rootRef} style={{height,width:historyScenario?950:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
+ return <div style={{height,width:historyScenario?950:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
  {historyScenario && <QueryNavigator messages={model.visibleHistory} scrollContainerRef={ctrl.scrollerRef} pauseAutoScroll={ctrl.pauseAutoScroll}
  onNavigateToQuery={ctrl.scrollToQuery} />}
  <MessageList firstItemIndex={100000-olderPage.length} messages={model.data} streamingMessage={loaded?sm:null} isLoading={loading} sessionState={loading?'running':'idle'} isStreaming={loading} sessionId={session} isActive={active}
