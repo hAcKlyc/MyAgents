@@ -9,7 +9,33 @@ const installed = resolve(import.meta.dirname, '../node_modules/react-virtuoso')
 const names = ['index.mjs', 'index.cjs'];
 const sources = names.map(name => readFileSync(resolve(installed, 'dist', name), 'utf8'));
 // Reconstruct each previously shipped byte contract, independently of the installer.
-const navigationRepair = source => source
+const withoutIndexSettlement = source => source
+  .replace("  ot(Lt, It, Gt, De),\n  { singleton: !0 }\n);\nfunction Wo(t)", "  ot(Lt, It, Gt),\n  { singleton: !0 }\n);\nfunction Wo(t)")
+  .replace("            return f = setTimeout(() => {\n              if (activeRequest !== request) return;\n              S();\n              E.onIndexSettled?.(false);\n            }, 1200), _(c, !0),", "            return f = setTimeout(() => {\n              S();\n            }, 1200), _(c, !0),")
+  .replace("              if (activeRequest !== request) return;\n              clearIndexActivity();\n              if (activeRequest !== request) return;\n              activeRequest = null;\n              pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), E.onIndexSettled?.(true), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (q === \"smooth\") {", "              S(), pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (S(), q === \"smooth\") {")
+  .replace("            [request, y, k, u, g, C, z, O],\n            V,\n            N,\n            Z\n          ]) => {\n            const E = request.location, F = $n(E),", "            [E, y, k, u, g, C, z, O],\n            V,\n            N,\n            Z\n          ]) => {\n            const F = $n(E),")
+  .replace("    function S() {\n      activeRequest = null;\n      clearIndexActivity();\n    }\n    Y(T, location => {\n      const request = { location };\n      activeRequest = request;\n      clearIndexActivity();\n      if (activeRequest !== request) return;\n      const position = () => {\n        if (activeRequest === request) {\n          h = null;\n          _(positionRequest, request);\n        }\n      };\n      if (it(recalcInProgress)) h = yt(I(P(recalcInProgress), W(value => !value)), position);\n      else position();\n    });\n    return L(\n      I(\n        positionRequest,\n        $(n, x, o, R, l, i, p),", "    return L(\n      I(\n        T,\n        $(n, x, o, R, l, i, p),")
+  .replace("    { log: p },\n    { recalcInProgress }\n  ]) => {\n    const T = U(), w = U(), R = v(0), positionRequest = U();\n    let h = null, f = null, a = null, activeRequest = null;\n    function clearIndexActivity() {", "    { log: p }\n  ]) => {\n    const T = U(), w = U(), R = v(0);\n    let h = null, f = null, a = null;\n    function S() {")
+  .replace("ot(Lt,xt,Wt,je),{singleton:!0});function Vo(t)", "ot(Lt,xt,Wt),{singleton:!0});function Vo(t)")
+  .replace("return f=setTimeout(()=>{if(activeRequest!==request)return;S();H.onIndexSettled?.(false)},1200),j(c,!0),", "return f=setTimeout(()=>{S()},1200),j(c,!0),")
+  .replace("const Ft=pt=>{if(activeRequest!==request)return;clearIndexActivity();if(activeRequest!==request)return;activeRequest=null;pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),H.onIndexSettled?.(true),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(q===\"smooth\")", "const Ft=pt=>{S(),pt?(O(\"retrying to scroll to\",{location:H},dt.DEBUG),j(T,H)):(j(w,!0),O(\"list did not change, scroll successful\",{},dt.DEBUG))};if(S(),q===\"smooth\")")
+  .replace("B(([[request,y,k,u,g,C,z,O],G,_,Z])=>{const H=request.location,F=Nn(H),", "B(([[H,y,k,u,g,C,z,O],G,_,Z])=>{const F=Nn(H),")
+  .replace("j(c,!1)}function S(){activeRequest=null;clearIndexActivity()}Y(T,location=>{const request={location};activeRequest=request;clearIndexActivity();if(activeRequest!==request)return;const position=()=>{if(activeRequest===request){h=null;j(positionRequest,request)}};if(it(recalcInProgress))h=yt(x(P(recalcInProgress),W(value=>!value)),position);else position()});return L(x(positionRequest,D(n,I,o,E,l,i,p)", "j(c,!1)}return L(x(T,D(n,I,o,E,l,i,p)")
+  .replace("{log:p},{recalcInProgress}])=>{const T=$(),w=$(),E=v(0),positionRequest=$();let h=null,f=null,a=null,activeRequest=null;function clearIndexActivity(){", "{log:p}])=>{const T=$(),w=$(),E=v(0);let h=null,f=null,a=null;function S(){");
+const fractionalRepair = source => withoutIndexSettlement(source)
+  .replace('      scrollTo: d,\n      smoothScrollTargetReached: m,', '      scrollTo: d,\n      scrollBy: cancelOnScrollBy,\n      smoothScrollTargetReached: m,')
+  .replace('    }\n    return L(\n      I(\n        T,\n        $(n, x, o, R, l, i, p),', '    }\n    Y(cancelOnScrollBy, S);\n    return L(\n      I(\n        T,\n        $(n, x, o, R, l, i, p),')
+  .replace('      const imperativeBy = S === "scrollBy" && f.cancelScrollToIndex !== void 0;\n      if (S === "scrollTo" || imperativeBy) f.cancelScrollToIndex?.();\n      const y = f[e.methods[S]];\n      _(y, imperativeBy ? { ...E, imperativeBy } : E);', '      if (S === "scrollTo") f.cancelScrollToIndex?.();\n      const y = f[e.methods[S]];\n      _(y, E);')
+  .replace('  function x({ imperativeBy, ...p }) {\n    if (imperativeBy) {\n      const wasSmooth = l.current !== null;\n      if (c.current !== null) clearTimeout(c.current);\n      c.current = null;\n      l.current = null;\n      if (!p.top && !p.left && !wasSmooth) return;\n    }\n    s === !0', '  function x(p) {\n    if (c.current !== null) clearTimeout(c.current);\n    c.current = null;\n    l.current = null;\n    s === !0')
+  .replace('I(ze(I(n, W(hasScrollDistance), Bt(!0)), I(n, W(hasScrollDistance), Bt(!1), dn(200))), et())', 'I(ze(I(n, Bt(!0)), I(n, Bt(!1), dn(200))), et())')
+  .replace('Mo = 0, hasScrollDistance = location => Boolean(location.top || location.left), pe', 'Mo = 0, pe')
+  .replace('scrollingInProgress:c,scrollTo:d,smoothScrollTargetReached:m,viewportHeight:I', 'scrollingInProgress:c,scrollTo:d,scrollBy:cancelOnScrollBy,smoothScrollTargetReached:m,viewportHeight:I')
+  .replace('j(c,!1)}return L(x(T,D(n,I,o,E,l,i,p)', 'j(c,!1)}Y(cancelOnScrollBy,S);return L(x(T,D(n,I,o,E,l,i,p)')
+  .replace('a[S]=H=>{const imperativeBy=S==="scrollBy"&&f.cancelScrollToIndex!==void 0;if(S==="scrollTo"||imperativeBy)f.cancelScrollToIndex?.();const y=f[e.methods[S]];j(y,imperativeBy?{...H,imperativeBy}:H)', 'a[S]=H=>{if(S==="scrollTo")f.cancelScrollToIndex?.();const y=f[e.methods[S]];j(y,H)')
+  .replace('function I({imperativeBy,...p}){if(imperativeBy){const wasSmooth=l.current!==null;if(c.current!==null)clearTimeout(c.current);c.current=null;l.current=null;if(!p.top&&!p.left&&!wasSmooth)return}s===!0', 'function I(p){if(c.current!==null)clearTimeout(c.current);c.current=null;l.current=null;s===!0')
+  .replace('T=ht(x(ke(x(n,W(hasScrollDistance),Bt(!0)),x(n,W(hasScrollDistance),Bt(!1),an(200))),et()),!1)', 'T=ht(x(ke(x(n,Bt(!0)),x(n,Bt(!1),an(200))),et()),!1)')
+  .replace('Wo=0,hasScrollDistance=location=>Boolean(location.top||location.left),fe', 'Wo=0,fe');
+const navigationRepair = source => fractionalRepair(source)
   .replace("  const extent = A(\"totalListHeight\") + a;\n  const endPadding = !r && !s && !h ? Math.ceil(extent) - extent : 0;\n  const E = A(\"EmptyPlaceholder\"), y = A(\"ScrollSeekPlaceholder\") ?? rr,", "  const E = A(\"EmptyPlaceholder\"), y = A(\"ScrollSeekPlaceholder\") ?? rr,")
   .replace("paddingBottom: n.offsetBottom + endPadding,", "paddingBottom: n.offsetBottom,")
   .replace("height: Math.ceil(scrollExtent), width: 1", "height: scrollExtent, width: 1")
@@ -81,6 +107,13 @@ test('upgrades the extent repair while retaining internal index measurements', (
 }));
 test('upgrades the navigation repair to one coherent fractional geometry model', () => fixture(directory => {
   names.forEach((name, index) => writeFileSync(resolve(directory, 'dist', name), navigationRepair(sources[index])));
+  assert.throws(() => patchReactVirtuoso(directory, true), /npm run postinstall/);
+  patchReactVirtuoso(directory);
+  patchReactVirtuoso(directory, true);
+  names.forEach((name, index) => assert.equal(readFileSync(resolve(directory, 'dist', name), 'utf8'), sources[index]));
+}));
+test('upgrades the fractional geometry repair without cancelling index work on internal scrollBy', () => fixture(directory => {
+  names.forEach((name, index) => writeFileSync(resolve(directory, 'dist', name), fractionalRepair(sources[index])));
   assert.throws(() => patchReactVirtuoso(directory, true), /npm run postinstall/);
   patchReactVirtuoso(directory);
   patchReactVirtuoso(directory, true);

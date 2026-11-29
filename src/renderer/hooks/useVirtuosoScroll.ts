@@ -75,8 +75,8 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
         followEnabledRef.current = false;
         towardBottomRef.current = false;
         clearForceDegradeTimer();
-        // Cancel an in-flight smooth jump, including search navigation. scrollBy
-        // goes through Virtuoso but, unlike scrollTo(currentTop), isn't elided.
+        // The patched virtualizer cancels pending index/native motion here.
+        // An idle cancellation emits no DOM scroll or programmatic direction.
         virtuosoRef.current?.scrollBy({ top: 0, behavior: 'auto' });
     }, [clearForceDegradeTimer]);
 

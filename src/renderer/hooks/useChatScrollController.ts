@@ -36,6 +36,7 @@ export interface ChatScrollController {
   isViewportRecoveryFenced: boolean;
   /** Returned predicate fences a caller's delayed range/tool refinement. */
   scrollToMessage: (messageId: string, options?: ScrollToMessageOptions) => (() => boolean) | undefined;
+  scrollToQuery: (messageId: string) => void;
   scrollToTool: (toolId: string, hostMessageId?: string) => void;
   captureAnchor: (label: string) => ScrollAnchorSnapshot | null;
   restoreAnchorAfterNextCommit: (anchor: ScrollAnchorSnapshot, options?: RestoreAnchorOptions) => void;
@@ -64,8 +65,9 @@ interface PendingAnchorRestore {
   anchor: ScrollAnchorSnapshot;
   options?: RestoreAnchorOptions;
   pending: boolean;
-  source: 'layout' | 'continuity';
-  mountRequested: boolean;
+  source: 'layout' | 'continuity' | 'query';
+  requestedIndex?: number;
+  indexSettled?: boolean;
   presentationGeneration: number;
 }
 
@@ -250,7 +252,7 @@ export function useChatScrollController({
   }, [isCurrentViewportAdmitted, readAnchor]);
 
   const rememberTrustedAnchor = useCallback((label: string) => {
-    if (!isCurrentViewportAdmitted() || followEnabledRef.current !== false) return;
+    if (!isCurrentViewportAdmitted() || followEnabledRef.current !== false || pendingAnchorRef.current?.source === 'query') return;
     const trusted = lastTrustedAnchorRef.current;
     if (trusted?.anchor.reading && trusted.correctedTop === scrollerRef.current?.scrollTop &&
         trusted.sessionId === sessionIdRef.current) return;
@@ -285,11 +287,15 @@ export function useChatScrollController({
     restoreIntent: PendingAnchorRestore,
   ) => {
     if (
-      restoreIntent.presentationGeneration !== presentationGenerationRef.current
+      !isActiveRef.current || restoreIntent.presentationGeneration !== presentationGenerationRef.current
       || admittedPresentationGenerationRef.current !== restoreIntent.presentationGeneration
     ) return;
     const scroller = scrollerRef.current;
-    if (!scroller) return;
+    const virtualizer = virtuosoRef.current;
+    // Virtuoso can publish itemsRendered from its props layout effect before
+    // reattaching its imperative handle. The parent commit can still issue the
+    // request, provided this callback does not mark it as already sent.
+    if (!scroller || !virtualizer) return;
     const restoreSessionId = sessionIdRef.current;
     const index = messageIndexByIdRef.current.get(anchor.messageId);
     if (index === undefined) {
@@ -320,20 +326,45 @@ export function useChatScrollController({
       const delta = internal ?? nextOffset - anchor.offsetFromViewportTop;
       // Even a zero offset completes the index-mounting transaction. Otherwise
       // a late size/smooth callback can replay its coarse start alignment.
-      if (restoreIntent.mountRequested || Math.abs(delta) >= 1) {
-        virtuosoRef.current?.scrollBy({ top: internal == null ? delta : Math.round(delta), behavior: options?.behavior ?? 'auto' });
+      if (restoreIntent.requestedIndex !== undefined || Math.abs(delta) >= 1) {
+        const handle = virtuosoRef.current;
+        if (!handle) return false;
+        handle.scrollBy({ top: internal == null ? delta : Math.round(delta), behavior: options?.behavior ?? 'auto' });
       }
       return true;
     };
 
-    const mountedScope = findMessageScope(scroller, anchor.messageId);
-    if (mountedScope) {
-      if (adjustOffset()) {
-        lastTrustedAnchorRef.current = { sessionId: restoreSessionId, anchor, correctedTop: scroller.scrollTop };
-        completePendingAnchor(restoreIntent);
-      }
+    const settleMounted = () => {
+      if (!adjustOffset()) return false;
+      completePendingAnchor(restoreIntent);
+      if (restoreIntent.source === 'query') rememberTrustedAnchor(anchor.label);
+      else lastTrustedAnchorRef.current = { sessionId: restoreSessionId, anchor, correctedTop: scroller.scrollTop };
+      return true;
+    };
+
+    if (restoreIntent.source === 'query' &&
+        (restoreIntent.requestedIndex !== index || !restoreIntent.indexSettled)) {
+      if (restoreIntent.requestedIndex === index) return;
+      restoreIntent.requestedIndex = index;
+      restoreIntent.indexSettled = false;
+      // A mounted row can still move when the virtualizer measures earlier
+      // rows. Wait for this index request's own measurement settlement.
+      const location = {
+        index,
+        align: 'start' as const,
+        behavior: 'auto' as const,
+        onIndexSettled: (reached: boolean) => {
+          if (pendingAnchorRef.current !== restoreIntent || restoreIntent.requestedIndex !== index ||
+              messageIndexByIdRef.current.get(anchor.messageId) !== index) return;
+          restoreIntent.indexSettled = true;
+          if (!settleMounted() && !reached) completePendingAnchor(restoreIntent);
+        },
+      };
+      virtualizer.scrollToIndex(location);
       return;
     }
+
+    if (settleMounted()) return;
 
     // Normal row-layout compensation only targets a currently visible row. If
     // it vanished, fail closed instead of exposing a start-aligned jump.
@@ -342,29 +373,26 @@ export function useChatScrollController({
       return;
     }
 
-    // Continuity recovery is presentation-fenced. Ask Virtuoso to mount the
-    // exact item once, then finish from its itemsRendered callback; no RAF or
-    // timer guesses when WebView geometry becomes trustworthy.
-    if (!restoreIntent.mountRequested) {
-      restoreIntent.mountRequested = true;
-      virtuosoRef.current?.scrollToIndex({
+    // Recovery settles by ID from itemsRendered after mounting the target.
+    if (restoreIntent.requestedIndex === undefined) {
+      restoreIntent.requestedIndex = index;
+      virtualizer.scrollToIndex({
         index,
         align: 'start',
         behavior: options?.behavior ?? 'auto',
       });
     }
-  }, [completePendingAnchor, scrollerRef, virtuosoRef]);
+  }, [completePendingAnchor, rememberTrustedAnchor, scrollerRef, virtuosoRef]);
 
   const restoreAnchorAfterNextCommit = useCallback((anchor: ScrollAnchorSnapshot, options?: RestoreAnchorOptions) => {
     if (!isCurrentViewportAdmitted()) return;
-    if (pendingAnchorRef.current?.source === 'continuity') return;
+    if (pendingAnchorRef.current && pendingAnchorRef.current.source !== 'layout') return;
     pendingAnchorRef.current = {
       id: ++continuitySequenceRef.current,
       anchor,
       options,
       pending: true,
       source: 'layout',
-      mountRequested: false,
       presentationGeneration: presentationGenerationRef.current,
     };
     setAnchorRestoreTick(tick => tick + 1);
@@ -452,7 +480,6 @@ export function useChatScrollController({
       options: { behavior: 'auto' },
       pending: true,
       source: 'continuity',
-      mountRequested: false,
       presentationGeneration: snapshot.presentationGeneration,
     };
     setAnchorRestoreTick(tick => tick + 1);
@@ -494,13 +521,35 @@ export function useChatScrollController({
 
   const onItemsRendered = useCallback(() => {
     const pending = pendingAnchorRef.current;
-    if (!pending || pending.source !== 'continuity' || !pending.mountRequested) return;
+    if (!pending || pending.source === 'layout' || pending.requestedIndex === undefined) return;
     if (
       !isCurrentViewportAdmitted()
       || pending.presentationGeneration !== presentationGenerationRef.current
     ) return;
     restoreAnchor(pending.anchor, pending.options, pending);
   }, [isCurrentViewportAdmitted, restoreAnchor]);
+
+  useLayoutEffect(() => {
+    const pending = pendingAnchorRef.current;
+    if (pending?.source === 'query' && pending.requestedIndex !== messageIndexById.get(pending.anchor.messageId)) {
+      restoreAnchor(pending.anchor, pending.options, pending);
+    }
+  }, [messageIndexById, restoreAnchor]);
+
+  const scrollToQuery = useCallback((messageId: string) => {
+    if (!isActiveRef.current || !isCurrentViewportAdmitted() || !scrollerRef.current ||
+        !virtuosoRef.current || !messageIndexByIdRef.current.has(messageId)) return;
+    pauseAutoScroll();
+    const intent: PendingAnchorRestore = {
+      id: ++continuitySequenceRef.current,
+      anchor: { messageId, offsetFromViewportTop: 0, label: 'query-navigation' },
+      pending: false,
+      source: 'query',
+      presentationGeneration: presentationGenerationRef.current,
+    };
+    pendingAnchorRef.current = intent;
+    restoreAnchor(intent.anchor, undefined, intent);
+  }, [isCurrentViewportAdmitted, pauseAutoScroll, restoreAnchor, scrollerRef, virtuosoRef]);
 
   const scrollToMessage = useCallback((messageId: string, options: ScrollToMessageOptions = {}) => {
     const index = messageIndexByIdRef.current.get(messageId);
@@ -529,18 +578,24 @@ export function useChatScrollController({
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (!isCurrentNavigation?.()) return;
-        const root = rootRefRef.current?.current ?? scrollerRef.current;
-        if (!root) return;
+        const scroller = scrollerRef.current;
+        const root = rootRefRef.current?.current ?? scroller;
+        if (!root || !scroller) return;
         const el = root.querySelector<HTMLElement>(`[data-tool-id="${escapeCssIdentifier(toolId)}"]`);
-        if (!el) return;
+        if (!el || !scroller.contains(el)) return;
         // The mounted tool now owns precise placement; retire its index stage.
         pauseAutoScroll();
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const target = el.getBoundingClientRect();
+        const viewport = scroller.getBoundingClientRect();
+        virtuosoRef.current?.scrollTo({
+          top: scroller.scrollTop + target.top - viewport.top + (target.height - viewport.height) / 2,
+          behavior: 'smooth',
+        });
         el.classList.add('agent-status-flash');
         window.setTimeout(() => el.classList.remove('agent-status-flash'), 1500);
       });
     });
-  }, [pauseAutoScroll, scrollerRef, scrollToMessage]);
+  }, [pauseAutoScroll, scrollerRef, scrollToMessage, virtuosoRef]);
 
   const onRowLayoutChanged = useCallback((messageId: string, reason: RowLayoutChangeReason) => {
     if (!isActiveRef.current || !isCurrentViewportAdmitted()) return;
@@ -622,6 +677,7 @@ export function useChatScrollController({
     onItemsRendered,
     isViewportRecoveryFenced: recoveryFenceId !== null,
     scrollToMessage,
+    scrollToQuery,
     scrollToTool,
     captureAnchor,
     restoreAnchorAfterNextCommit,

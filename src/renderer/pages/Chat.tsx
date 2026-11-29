@@ -4133,6 +4133,7 @@ export default function Chat({
     onItemsRendered,
     isViewportRecoveryFenced,
     scrollToMessage,
+    scrollToQuery,
     scrollToTool,
     captureAnchor,
     restoreAnchorAfterNextCommit,
@@ -5594,15 +5595,6 @@ export default function Chat({
     [],
   );
 
-  // Navigate to a specific query message (used by QueryNavigator).
-  // ChatScrollController owns virtualized message navigation.
-  const handleNavigateToQuery = useCallback(
-    (messageId: string) => {
-      scrollToMessage(messageId, { behavior: 'smooth', align: 'start' });
-    },
-    [scrollToMessage],
-  );
-
   // PRD 0.2.17 Agent Status Panel — 点击 SubAgent 行跳转到对话流中对应 TaskTool。
   // ChatScrollController owns host-message resolution and the two-stage
   // virtual-row mount + precise DOM scroll.
@@ -6610,7 +6602,7 @@ export default function Chat({
                 scrollerRef as React.RefObject<HTMLDivElement | null>
               }
               pauseAutoScroll={pauseAutoScroll}
-              onNavigateToQuery={handleNavigateToQuery}
+              onNavigateToQuery={scrollToQuery}
             />
 
             {/* Message list with max-width */}
