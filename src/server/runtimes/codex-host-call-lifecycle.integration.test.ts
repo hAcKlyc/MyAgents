@@ -85,8 +85,8 @@ describe('Codex native item and Host call lifetime', () => {
     });
   }
 
-  it('expires approval at cell completion while the root turn continues', async () => {
-    const process = await start();
+  it.each(['auto-edit', 'full-auto'])('requires Host approval in %s and expires it when the cell completes', async mode => {
+    const process = await start(mode);
     expect(events).toContainEqual(expect.objectContaining({ kind: 'permission_request', requestId: '41' }));
     complete();
     expect(events).toContainEqual({ kind: 'interactive_request_resolved', requestId: '41' });

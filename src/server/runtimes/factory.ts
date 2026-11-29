@@ -2,38 +2,22 @@
 
 import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 import type { AgentRuntime } from './types';
-import { ClaudeCodeRuntime } from './claude-code';
-import { AntigravityRuntime } from './antigravity';
-import { CodexRuntime } from './codex';
-import { DshRuntime } from '../integrated-runtimes/dsh/runtime';
-
 // ─── Runtime registry ───
 
-const runtimes: Partial<Record<RuntimeType, AgentRuntime>> = {};
+const runtimes: Partial<Record<RuntimeType, Promise<AgentRuntime>>> = {};
 
 // Runtime types that have actual implementations
 const SUPPORTED_AGENT_RUNTIMES = new Set<RuntimeType>(['dsh', 'claude-code', 'codex', 'antigravity']);
 
-function ensureRuntime(type: RuntimeType): AgentRuntime {
-  if (!runtimes[type]) {
-    switch (type) {
-      case 'dsh':
-        runtimes[type] = new DshRuntime();
-        break;
-      case 'claude-code':
-        runtimes[type] = new ClaudeCodeRuntime();
-        break;
-      case 'antigravity':
-        runtimes[type] = new AntigravityRuntime();
-        break;
-      case 'codex':
-        runtimes[type] = new CodexRuntime();
-        break;
-      default:
-        throw new Error(`Runtime "${type}" is not yet supported. Available: ${[...SUPPORTED_AGENT_RUNTIMES].join(', ')}`);
-    }
+/** A title request owns its own adapter. Session callers use the cached instance below. */
+export async function createExternalRuntime(type: RuntimeType): Promise<AgentRuntime> {
+  switch (type) {
+    case 'dsh': return new (await import('../integrated-runtimes/dsh/runtime')).DshRuntime();
+    case 'claude-code': return new (await import('./claude-code')).ClaudeCodeRuntime();
+    case 'antigravity': return new (await import('./antigravity')).AntigravityRuntime();
+    case 'codex': return new (await import('./codex')).CodexRuntime();
+    default: throw new Error('builtin runtime uses the SessionEngine SDK adapter');
   }
-  return runtimes[type]!;
 }
 
 /**
@@ -47,11 +31,8 @@ export function isRuntimeSupported(type: RuntimeType): boolean {
  * Get a runtime instance by type.
  * 'builtin' is not handled here — it uses the existing agent-session.ts path.
  */
-export function getExternalRuntime(type: RuntimeType): AgentRuntime {
-  if (type === 'builtin') {
-    throw new Error('builtin runtime does not use AgentRuntime interface — use existing agent-session.ts path');
-  }
-  return ensureRuntime(type);
+export function getExternalRuntime(type: RuntimeType): Promise<AgentRuntime> {
+  return runtimes[type] ??= createExternalRuntime(type);
 }
 
 /**

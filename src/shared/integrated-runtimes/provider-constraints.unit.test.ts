@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import presetOwners from "./preset-provider-owners.json";
 
 import {
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
@@ -22,6 +23,12 @@ function preset(id: string): Provider {
 }
 
 describe("Provider execution constraints", () => {
+  it("keeps Rust Task admission in parity with the full effective preset catalog", () => {
+    expect(presetOwners).toEqual(Object.fromEntries(PRESET_PROVIDERS.map(provider => [
+      provider.id, getProviderExecutionConstraint(provider).kind === "portable" ? "portable" : "builtin",
+    ])));
+  });
+
   it("reserves Claude and Managed Codex for their execution owners", () => {
     expect(
       getProviderExecutionConstraint(preset(SUBSCRIPTION_PROVIDER_ID)),

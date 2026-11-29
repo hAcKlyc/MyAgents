@@ -1,4 +1,6 @@
 import { broadcast } from "../sse";
+import { bindWorkspaceBirth, resolveWorkspaceBirthForReset } from '../utils/session-workspace-directories';
+import { getPendingProductWorkspace } from './product-session-binding';
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
 import { retryDesktopRequest } from './retry';
@@ -71,6 +73,7 @@ import {
   switchToSession,
   waitForSessionIdle,
   hasBuiltinBackgroundWork,
+  tryReserveIdleBuiltinRuntime,
 } from '../agent-session';
 import type { MessageWire, PermissionMode } from '../agent-session';
 import type { ProviderEnv } from '../provider-types';
@@ -266,6 +269,7 @@ function messageWireToReplayMessage(message: MessageWire | SessionMessage): Sess
 export function createBuiltinSessionEngine(): SessionEngine {
   return {
     kind: 'builtin',
+    tryReserveIdleRuntime() { return tryReserveIdleBuiltinRuntime(); },
 
     isBusy() {
       return isSessionBusy();
@@ -1017,7 +1021,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
       return { success: true };
     },
 
-    async transitionDesktopSession(_workspacePath, options) {
+    async transitionDesktopSession(workspacePath, options) {
       // Source validation, freeze and reset share the existing Runtime mutation
       // owner. A queued request cannot mutate a subsequently adopted identity.
       return runSerializedSessionMutation(async () => {
@@ -1027,6 +1031,13 @@ export function createBuiltinSessionEngine(): SessionEngine {
         if (isSessionBusy()) {
           return { success: false, sourceUnchanged: true as const, errorCode: 'session_busy' as const };
         }
+        let workspaceBirth;
+        try {
+          const source = getSessionMetadata(options.sourceSessionId) ?? getPendingProductWorkspace(workspacePath);
+          workspaceBirth = resolveWorkspaceBirthForReset(workspacePath, source.projectId);
+        } catch (error) {
+          return { success: false, sourceUnchanged: true as const, error: String(error) };
+        }
         if (options.channelBound) {
           const freeze = await freezeCurrentSessionMetadataForImDetach(undefined, {
             allowMissingMetadata: options.metadataBirthPending === true || options.metadataIndexed === false,
@@ -1035,6 +1046,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
             return { success: false, sourceUnchanged: true as const, error: freeze.error ?? 'Failed to freeze current Session before migration' };
           }
         }
+        if (workspaceBirth) bindWorkspaceBirth(options.targetSessionId, workspaceBirth);
         await resetSession({ sessionId: options.targetSessionId });
         // Rust publishes the new binding only after this durable write. On any
         // failure it retires this writer before recovering the source identity.

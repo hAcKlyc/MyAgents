@@ -1,12 +1,11 @@
 import { getSessionEngine } from '../session-engine';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { peerProfileFromSession, resolvePeerProfileBirth, type PeerProfile } from '../utils/peer-profile';
-import { agentContext, birthForSelection, modelContext, imSnapshotObservation, sameSelection, sessionEffortChoices, type ImModelSelection } from './im-model-selection';
+import { agentContext, birthForSelection, effortForModelSelection, modelContext, imSnapshotObservation, sameSelection, sessionEffortChoices, type ImModelSelection } from './im-model-selection';
 import { getAllMcpServers, getEnabledMcpServerIds, resolveWorkspaceConfig } from '../utils/admin-config';
 import { buildSessionSnapshotPatchUpdates } from '../utils/session-snapshot-patch';
 import { snapshotForImRuntimeSwitch, snapshotForImSession } from '../utils/session-snapshot';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
-import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import type { SessionMetadata } from '../types/session';
 import { OFFICIAL_TOOLS, normalizeOfficialToolIds } from '../../shared/official-tools';
 import { listInstalledPlugins } from '../plugins/store';
@@ -18,7 +17,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 
 type Context = Pick<Awaited<ReturnType<typeof modelContext>>, 'config' | 'agent' | 'workspacePath'>;
 type ToolsChange = { mcpEnabledServers?: string[]; enabledPluginIds?: string[]; enabledOfficialToolIds?: string[] };
-type PeerConfigChange = { runtime?: string; selection?: ImModelSelection; effort?: string; tools?: ToolsChange };
+type PeerConfigChange = { runtime?: string; runtimeSource?: import('../../shared/types/runtime').RuntimeSource; selection?: ImModelSelection; effort?: string; tools?: ToolsChange };
 type PeerConfigBody = { agentId?: unknown; profile?: unknown; sessionId?: unknown; change?: PeerConfigChange };
 
 /** The complete config a peer's new Sessions use: its valid profile, else the Agent template. */
@@ -85,7 +84,10 @@ async function handlePeerConfig(path: string, body: PeerConfigBody): Promise<Res
   if (change.runtime !== undefined) {
     if (!(VALID_RUNTIMES as readonly string[]).includes(change.runtime)) return json({ success: false, error: 'Invalid Runtime' }, 400);
     // Runtime is a birth choice: carry portable choices, never touch the current Session.
-    const switched = snapshotForImRuntimeSwitch(config, change.runtime as RuntimeType);
+    if (change.runtimeSource === 'managed-provider' && (change.runtime !== 'codex' || !isManagedCodexProviderReady(owner.config))) {
+      return json({ success: false, error: 'Managed Codex is unavailable' }, 409);
+    }
+    const switched = snapshotForImRuntimeSwitch(config, change.runtime as RuntimeType, change.runtimeSource);
     next = peerProfileFromSession(switched);
   } else if (change.selection) {
     const option = configContext.options.find(o => sameSelection(o.selection, change.selection!));
@@ -98,7 +100,7 @@ async function handlePeerConfig(path: string, body: PeerConfigBody): Promise<Res
       providerExecutionIdentity: birth.providerExecutionIdentity,
       providerId: birth.providerExecutionIdentity ? undefined : birth.providerId,
       model: birth.model,
-      reasoningEffort: coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(config.reasoningEffort, option.capabilities), birth.runtime ?? 'builtin') ?? 'default',
+      reasoningEffort: effortForModelSelection(config.reasoningEffort, birth.runtime ?? 'builtin', option, configContext.config) ?? 'default',
     };
     if (observed && appliesNow(option.selection)) apply = { path: '/api/im/session-model-selection', body: { ...observed, selection: option.selection, allowNewSession: false } };
   } else if (change.effort !== undefined) {

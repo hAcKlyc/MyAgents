@@ -26,7 +26,7 @@ import {
   type RuntimePermissionMode,
   type RuntimeType,
 } from '../../../shared/types/runtime';
-import { isConcreteProviderRoute } from '../../../shared/providerRoute';
+import { resolveDshSessionProvider } from './session-provider';
 import { INTERNAL_CLI_TOKEN_ENV } from '../../../shared/externalCliCapabilities';
 import { getSessionMetadata } from '../../SessionStore';
 import { withLogContext } from '../../logger-context';
@@ -36,7 +36,6 @@ import {
   findEffectiveProvider,
   loadConfig,
   resolveProviderEnv,
-  resolveWorkspaceConfig,
 } from '../../utils/admin-config';
 import { getHomeDir } from '../../utils/platform';
 import { getBundledNodePath } from '../../utils/runtime';
@@ -51,6 +50,7 @@ import type {
   RuntimeConfigCapabilities,
   RuntimeProcess,
   SessionStartOptions,
+  UnboundRuntime,
   UnifiedEvent,
   UnifiedEventCallback,
 } from '../../runtimes/types';
@@ -82,7 +82,7 @@ import { buildDshQuestionAnswer, reconcileExpiredDshInteractionResponse } from '
 import { dshPermissionReview } from './permission-display';
 import { resolveDshProviderApiKey } from './provider-credential';
 import { releaseLargeValueRef } from '../../utils/large-value-store';
-import { DshMutationController } from './mutations';
+import { DshMutationController, dshJobIdleSince } from './mutations';
 import {
   parseDshPermissionRuleMutation,
   parseDshPermissionRulesSnapshot,
@@ -405,44 +405,17 @@ async function installedRuntime() {
   });
 }
 
-function providerForSession(options: SessionStartOptions, requestedOverride?: string): {
-  provider: Provider;
-  modelId: string;
-} {
-  const config = loadConfig();
-  const metadata = getSessionMetadata(options.sessionId);
-  // A fresh desktop turn carries its selection before native admission creates
-  // Product metadata. Existing Sessions resolve through their owned snapshot,
-  // including the shared legacy policy, rather than current Agent defaults.
-  const route = isConcreteProviderRoute(metadata?.providerRoute)
-    ? metadata.providerRoute
-    : !metadata && isConcreteProviderRoute(options.providerRoute)
-      ? options.providerRoute
-      : resolveWorkspaceConfig(options.workspacePath, metadata, { includeMcp: false }).providerRoute;
-  if (!isConcreteProviderRoute(route)) {
-    throw new Error('DSH Session has no concrete Provider authority');
-  }
-  const providerId = route.providerId;
-  const provider = findEffectiveProvider(providerId, config) as Provider | null;
-  if (!provider) throw new Error(`DSH Provider ${providerId} is unavailable`);
-  const modelId = requestedOverride || route.model;
-  return { provider: resolveProviderForModel(provider, modelId), modelId };
-}
-
 export async function compileConfiguration(
   options: SessionStartOptions,
   overrides?: { model?: string; permissionMode?: string; reasoningEffort?: string },
   previous?: DshConfiguration,
   onManagedDrain?: () => void,
 ): Promise<DshConfiguration> {
-  const selected = providerForSession(options, overrides?.model);
+  const config = loadConfig();
+  const selected = resolveDshSessionProvider(options, config, overrides?.model);
+  const { credential, constraint } = selected;
   const productMode = productPermissionMode(overrides?.permissionMode ?? options.permissionMode);
   const effort = reasoningSelection(overrides?.reasoningEffort ?? options.reasoningEffort);
-  const config = loadConfig();
-  const credential = resolveProviderEnv(selected.provider.id, config, selected.modelId);
-  if (!credential) throw new Error(`DSH Provider ${selected.provider.id} has no Host-owned credential`);
-  const constraint = getProviderExecutionConstraint(selected.provider);
-  if (constraint.kind !== 'portable') throw new Error(`DSH Provider ${selected.provider.id} belongs to another Runtime`);
   const reusable = credential.endpointSource && previous?.profile.provider === selected.provider.id
     && previous.profile.modelId === selected.modelId ? previous.preparedProvider : undefined;
   const preparedProvider = credential.endpointSource
@@ -540,19 +513,23 @@ function executionEnvironment(
   workspaceIdentity: string,
   attachmentRoot: string,
   allowedEnvironmentKeys: readonly string[],
+  additionalRoots: readonly string[] = [],
 ): Omit<DshExecutionEnvironment, 'digest'> {
   const windows = process.platform === 'win32';
+  const workspace = {
+    identity: workspaceIdentity,
+    canonicalRoot: workspacePath,
+    ...(additionalRoots.length > 0 ? { additionalRoots } : {}),
+  };
   return {
     revision: `myagents-dsh-execution-v2:${hash(
       resolveDshPlatformTarget(process.platform, process.arch),
       workspaceIdentity,
       workspacePath,
       attachmentRoot,
+      ...additionalRoots,
     )}`,
-    workspace: {
-      identity: workspaceIdentity,
-      canonicalRoot: workspacePath,
-    },
+    workspace,
     executables: {
       bundledNodeRef: 'bundled-node',
       shellRef: 'runtime-shell',
@@ -576,12 +553,19 @@ function executionEnvironment(
 }
 
 /** Process bootstrap is shared by execution and offline storage management. */
-async function prepareDshProcess(sessionId: string, requestedWorkspace: string, allowSessionTools: boolean) {
+async function prepareDshProcess(sessionId: string, requestedWorkspace: string, allowSessionTools: boolean,
+  relatedPaths: readonly string[] = []) {
   const installation = await installedRuntime();
   const workspacePath = await realpath(requestedWorkspace);
   if (normalize(workspacePath) !== workspacePath) throw new Error('DSH workspace path is not canonical');
   const roots = await createOwnedRoots(sessionId);
   const workspaceIdentity = `myagents-workspace-v1:${hash(workspacePath)}`;
+  const [protocolMajor = 0, protocolMinor = 0] = dshLock.protocol.version.split('.').map(Number);
+  const supportsAdditionalRoots = process.platform !== 'win32'
+    && (protocolMajor > 6 || (protocolMajor === 6 && protocolMinor >= 3));
+  if (relatedPaths.length > 0 && !supportsAdditionalRoots) {
+    console.warn('[dsh] Additional workspace directory grants are unavailable for this platform or installed protocol');
+  }
   const commandDirectories = (await ensureShellPath()).split(delimiter)
     .filter(entry => entry.length > 0 && isAbsolute(entry));
   const childEnvironment = buildDshChildEnvironment({
@@ -595,7 +579,8 @@ async function prepareDshProcess(sessionId: string, requestedWorkspace: string, 
     } : null,
   });
   return { installation, workspacePath, roots, workspaceIdentity, childEnvironment,
-    environmentWithoutDigest: executionEnvironment(workspacePath, workspaceIdentity, roots.attachmentRoot, childEnvironment.allowedKeys) };
+    environmentWithoutDigest: executionEnvironment(workspacePath, workspaceIdentity, roots.attachmentRoot,
+      childEnvironment.allowedKeys, supportsAdditionalRoots ? relatedPaths : []) };
 }
 
 /** No Provider, extension inventory, Agent or Product history is admitted here. */
@@ -702,6 +687,7 @@ class DshProcess implements RuntimeProcess {
     readonly executionEnvironment: DshExecutionEnvironment,
     configuration: DshConfiguration,
     readonly runtimeSessionId: string,
+    readonly initialHistoryLength: number,
     extensionDigest: string,
     tools: readonly string[],
     readonly productTranscriptChangedAtStartup: boolean,
@@ -926,26 +912,18 @@ export class DshRuntime implements AgentRuntime {
     return DSH_PERMISSION_MODES;
   }
 
-  async startSession(
-    options: SessionStartOptions,
-    onEvent: UnifiedEventCallback,
-  ): Promise<RuntimeProcess> {
+  async startSession(options: SessionStartOptions, onEvent: UnifiedEventCallback): Promise<RuntimeProcess> {
+    const ready = await this.prewarmUnbound(options);
+    return ready.bind(options, onEvent);
+  }
+
+  async prewarmUnbound(options: SessionStartOptions): Promise<UnboundRuntime> {
     if (options.runtimeSource && options.runtimeSource !== 'integrated') {
       throw new Error('DSH Runtime source must be integrated');
     }
-    const { installation, workspacePath, roots, workspaceIdentity, childEnvironment, environmentWithoutDigest } =
-      await prepareDshProcess(options.sessionId, options.workspacePath, true);
-    const attachments = new DshAttachmentRegistry(roots.attachmentRoot);
-    await attachments.initialize();
-    let processValue: DshProcess | undefined;
-    let drainRequested = false;
-    const onManagedDrain = () => {
-      if (drainRequested) return;
-      drainRequested = true;
-      if (processValue) void this.stopSession(processValue).catch(() => undefined);
-    };
-    const configuration = await compileConfiguration(options, undefined, undefined, onManagedDrain);
-    try {
+    const setup = await prepareDshProcess(options.sessionId, options.workspacePath, true, options.relatedWorkspacePaths);
+    const { installation, workspacePath, roots, workspaceIdentity, childEnvironment, environmentWithoutDigest } = setup;
+    let receive: UnifiedEventCallback | undefined;
     const initialize = createDshInitializeParams({
       productSessionId: options.sessionId,
       productVersion: packageJson.version,
@@ -955,6 +933,84 @@ export class DshRuntime implements AgentRuntime {
       interaction: scenarioCapability(options),
       webSearchAdapters: [DSH_CANONICAL_WEB_ADAPTER_ID],
     });
+    let admissionPhase = 'handshake';
+    const phase = (next: string): void => {
+      admissionPhase = next;
+      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.log(`[dsh] phase=${admissionPhase}`);
+      });
+    };
+    const host = new DshRuntimeProcessHost({
+      installation,
+      initialize,
+      childEnvironment,
+      // Process diagnostics belong to this captured Session even when admission
+      // fails or the shared product event receiver has retired its generation.
+      // console uses the existing UnifiedLogger persistence and UI log sink.
+      onStderrLine: line => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.warn(`[dsh] phase=${admissionPhase} ${line}`);
+      }),
+      redactStderrLine: redactDshDiagnosticLine,
+      onExit: exit => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.warn(`[dsh] phase=${admissionPhase} Process exited ${JSON.stringify({ ...exit, pid: host.pid, runtimeGeneration: host.identity?.runtimeGeneration })}`);
+      }),
+      onFailure: error => {
+        withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+          console.error(`[dsh] phase=${admissionPhase} ${redactDshDiagnosticLine(error.message)}`);
+        });
+        // Transport failure or native recovery-required fencing ends this
+        // generation. The shared lifecycle owner releases running state so
+        // later input can resume through native receipt reconciliation.
+        receive?.({ kind: 'session_complete', subtype: 'error', result: redactDshDiagnosticLine(error.message) });
+      },
+    });
+
+    const failAdmission = async (error: unknown): Promise<never> => {
+      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
+        console.error(`[dsh] phase=${admissionPhase} admission failed: ${redactDshDiagnosticLine(error instanceof Error ? error.message : String(error))}`);
+      });
+      await host.stop('session_admission_failed');
+      throw error;
+    };
+    const identity = await host.start().catch(failAdmission);
+    return {
+      accepts: next => host.state === 'protocol-ready' && scenarioCapability(next) === scenarioCapability(options)
+        && JSON.stringify(next.relatedWorkspacePaths ?? []) === JSON.stringify(options.relatedWorkspacePaths ?? []),
+      stop: () => host.stop('unbound_retired'),
+      bind: async (next, onEvent) => {
+        try {
+          const process = await this.bindDshSession(next, onEvent, setup, host, phase, identity.runtimeGeneration, initialize.executionEnvironment);
+          receive = onEvent;
+          return process;
+        } catch (error) {
+          return failAdmission(error);
+        }
+      },
+    };
+  }
+
+  private async bindDshSession(
+    options: SessionStartOptions,
+    onEvent: UnifiedEventCallback,
+    setup: Awaited<ReturnType<typeof prepareDshProcess>>,
+    host: DshRuntimeProcessHost,
+    phase: (next: string) => void,
+    runtimeGeneration: string,
+    environment: DshExecutionEnvironment,
+  ): Promise<RuntimeProcess> {
+    const { workspacePath, roots } = setup;
+    const attachments = new DshAttachmentRegistry(roots.attachmentRoot);
+    await attachments.initialize();
+    let processValue: DshProcess | undefined;
+    let drainRequested = false;
+    const onManagedDrain = () => {
+      if (drainRequested) return;
+      drainRequested = true;
+      if (processValue) void this.stopSession(processValue).catch(() => undefined);
+    };
+    phase('provider-configuration');
+    const configuration = await compileConfiguration(options, undefined, undefined, onManagedDrain);
+    try {
     const extensionPlane: DshCompiledExtensionPlane = options.dshExtensions
       ? compileDshProductExtensionPlane(await projectDshManagedBrowser(options.dshExtensions, options.sessionId))
       : Object.freeze({
@@ -1128,46 +1184,11 @@ export class DshRuntime implements AgentRuntime {
         emitProductEvent({ kind: 'interactive_request_resolved', requestId: interactionId, status: 'cancelled' });
       },
     });
-    let admissionPhase = 'handshake';
-    const phase = (next: string): void => {
-      admissionPhase = next;
-      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.log(`[dsh] phase=${admissionPhase}`);
-      });
-    };
-    const host = new DshRuntimeProcessHost({
-      installation,
-      initialize,
-      hostHandlers,
-      notificationHandlers,
-      childEnvironment,
-      // Process diagnostics belong to this captured Session even when admission
-      // fails or the shared product event receiver has retired its generation.
-      // console uses the existing UnifiedLogger persistence and UI log sink.
-      onStderrLine: line => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.warn(`[dsh] phase=${admissionPhase} ${line}`);
-      }),
-      redactStderrLine: redactDshDiagnosticLine,
-      onExit: exit => withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.warn(`[dsh] phase=${admissionPhase} Process exited ${JSON.stringify({ ...exit, pid: host.pid, runtimeGeneration: host.identity?.runtimeGeneration })}`);
-      }),
-      onFailure: error => {
-        withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-          console.error(`[dsh] phase=${admissionPhase} ${redactDshDiagnosticLine(error.message)}`);
-        });
-        // Transport failure or native recovery-required fencing ends this
-        // generation. The shared lifecycle owner releases running state so
-        // later input can resume through native receipt reconciliation.
-        emitProductEvent({ kind: 'session_complete', subtype: 'error', result: redactDshDiagnosticLine(error.message) });
-      },
-    });
-
+    host.bindSessionPorts(hostHandlers, notificationHandlers);
     try {
-      phase('handshake');
-      const identity = await host.start();
       projector = new DshRuntimeEventProjector({
         productSessionId: options.sessionId,
-        runtimeGeneration: identity.runtimeGeneration,
+        runtimeGeneration,
         onEvent: emitProductEvent,
         clientUserMessageIdForOperation: operationId => processValue?.operationUserMessages.get(operationId),
         clientUserMessageIdForInjection: messageId => processValue?.injectedUserMessages.has(messageId) || recoveringInputIds.has(messageId) ? messageId : undefined,
@@ -1344,9 +1365,10 @@ export class DshRuntime implements AgentRuntime {
         canonicalWeb,
         options,
         onEvent,
-        initialize.executionEnvironment,
+        environment,
         configuration,
         runtimeSessionId,
+        binding.durableHead.sequence,
         extensionDigest,
         tools,
         recovery.recovered || turnReconciliation.transcriptChanged,
@@ -1418,15 +1440,11 @@ export class DshRuntime implements AgentRuntime {
       }
       return processValue;
     } catch (error) {
-      withLogContext({ sessionId: options.sessionId, runtime: 'dsh' }, () => {
-        console.error(`[dsh] phase=${admissionPhase} admission failed: ${redactDshDiagnosticLine(error instanceof Error ? error.message : String(error))}`);
-      });
       if (processValue) processValue.closeOwnedResources('session_admission_failed');
       else await configuration.preparedProvider?.release().catch(() => undefined);
       attachments.close();
       await canonicalWeb.close().catch(() => undefined);
       extensionPlane.hostToolDispatcher?.dispose('session_admission_failed');
-      await host.stop('session_admission_failed').catch(() => undefined);
       throw error;
     }
     } finally {
@@ -1555,6 +1573,26 @@ export class DshRuntime implements AgentRuntime {
     process.permissionRules = snapshot;
     if (emitDiagnostics) this.emitExtensionDiagnostics(process);
     return snapshot;
+  }
+
+  async hibernationIdleSince(runtimeProcess: RuntimeProcess, signal: AbortSignal): Promise<number | null> {
+    const process = dshProcess(runtimeProcess);
+    const status = await process.host.request('runtime/status', {}, { signal });
+    if (status.primarySessionState !== 'ready' || Object.values(status.active).some(value => value !== 0)) return null;
+    if (process.host.supportsNativeSubagents()) {
+      // Inactive catalog records belong to released child scopes. A resident child,
+      // including one that is settling its owned Jobs, is reported as running.
+      const children = await process.host.requestNativeSubagent('subagent/list', {}, { signal });
+      if (children.items.length >= 256 || children.items.some(child => child.activity !== 'inactive')) return null;
+    } else {
+      const work = await this.listAgentWork(runtimeProcess);
+      if (work.items.some(item => item.status === 'running' || item.handleState === 'stopping')) return null;
+    }
+    // Shell Jobs run after their tool calls have returned. Their owner appends
+    // these events to the native Session, independently of root/child turn state.
+    const history = await new DshMutationController(process.host, process.runtimeSessionId).readHistory(signal);
+    return !process.activeOperationId && process.pendingInteractions.size === 0
+      ? dshJobIdleSince(history, process.initialHistoryLength) : null;
   }
 
   async listAgentWork(runtimeProcess: RuntimeProcess, tasksFor?: string) {

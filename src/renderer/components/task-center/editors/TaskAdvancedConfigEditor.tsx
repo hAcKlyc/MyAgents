@@ -16,7 +16,7 @@ import { Popover } from '@/components/ui/Popover';
 // (see `src/server/index.ts` `/cron/execute-sync`); the field surfaced here is
 // the user-facing escape hatch when they want a stricter mode.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -29,21 +29,15 @@ import { useToast } from '@/components/Toast';
 import { isProviderAvailable } from '@/config/services/providerService';
 import {
   CC_MODELS,
-  RUNTIME_DISPLAY_NAMES,
-  VALID_RUNTIMES,
   getRuntimePermissionModes,
   buildRuntimeChangePatch,
   isAgentRuntimeSelectorAvailable,
-  RUNTIME_CONFIG_PER_RUNTIME_FIELDS,
   type RuntimeModelInfo,
-  type RuntimeSource,
   type RuntimeType,
 } from '@/../shared/types/runtime';
-import { isPermissionModeForRuntimeIdentity, managedCodexProviderPermissionToRuntimePermission } from '@/../shared/providerExecution';
-import {
-  AGENT_RUNTIME_DISTRIBUTION_POLICY,
-  isRuntimeAllowedByDistribution,
-} from '@/../shared/integrated-runtimes/distribution-policy';
+import RuntimeSelector from '@/components/RuntimeSelector';
+import { runtimeOption, RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
+import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import type { McpServerDefinition } from '@/config/types';
 import type { RuntimeConfig } from '@/../shared/types/runtime';
 import { getAllMcpServersFromConfig } from '@/config/services/mcpService';
@@ -52,14 +46,13 @@ import {
   applyBuiltinBrowserExecutionToolToggle,
   MANAGED_BROWSER_MCP_ID,
 } from '@/../shared/browserTools';
-import { apiGetJson } from '@/api/apiFetch';
+import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import {
   clearRuntimeModelOverride,
   resolveAgentRuntimeModelCatalogIdentity,
   resolveRuntimeModelCatalogIdentity,
-  runtimeModelCatalogPath,
 } from '@/utils/runtimeModelCatalog';
-import { projectProvidersForRuntime } from '@/utils/runtimeProviderProjection';
+import { ordinaryProviderDefaults, projectProvidersForRuntime } from '@/utils/runtimeProviderProjection';
 
 // "跟随" sentinel: an empty-string value selected from <CustomSelect>
 // translates back to `undefined` on the wrapper level. Using `''` rather
@@ -101,6 +94,7 @@ interface Props {
 
 export function TaskAdvancedConfigEditor(props: Props) {
   const { t } = useTranslation('task');
+  const { t: tChat } = useTranslation('chat');
   const { t: tSettings } = useTranslation('settings');
   const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
@@ -168,16 +162,15 @@ export function TaskAdvancedConfigEditor(props: Props) {
     runtimeConfig,
     agentRuntimeCatalogIdentity,
   );
-  const rawEffectiveRuntime = runtimeCatalogIdentity.runtime;
+  const effectiveRuntime = runtimeCatalogIdentity.runtime;
   const effectiveRuntimeSource = runtimeCatalogIdentity.source;
-  const effectiveRuntime: RuntimeType = rawEffectiveRuntime;
   const usesProductConfiguration = effectiveRuntime === 'builtin' || effectiveRuntime === 'dsh';
-  const availableProviders = useMemo(
-    () => projectProvidersForRuntime(credentialedProviders, effectiveRuntime),
-    [credentialedProviders, effectiveRuntime],
-  );
-  const agentRuntimeLabel = RUNTIME_DISPLAY_NAMES[agentRuntime] ?? agentRuntime;
-  const effectiveRuntimeLabel = RUNTIME_DISPLAY_NAMES[effectiveRuntime] ?? effectiveRuntime;
+  const availableProviders = projectProvidersForRuntime(credentialedProviders, effectiveRuntime);
+  const detection = useRuntimeDetections();
+  const agentRuntimeLabel = RUNTIME_PRESENTATION[runtimeOption(agentRuntime, agentRuntimeCatalogIdentity.source)].name;
+  const effectiveOption = runtimeOption(effectiveRuntime, effectiveRuntimeSource);
+  const effectiveRuntimeLabel = RUNTIME_PRESENTATION[effectiveOption].name;
+  const supportsMcp = usesProductConfiguration || effectiveOption === 'managed-codex';
 
   // Wrap `setRuntime` to clear runtime-specific stale fields on switch.
   //
@@ -204,40 +197,28 @@ export function TaskAdvancedConfigEditor(props: Props) {
   // so returning to an Agent with the other source must still scrub stale
   // per-runtime fields.
   const setRuntime = useCallback(
-    (next: RuntimeType | undefined) => {
+    (choice: RuntimeOption | undefined) => {
+      const next = choice === 'managed-codex' ? 'codex' : choice;
+      const nextEffective = next ?? agentRuntime;
+      const source = choice === 'managed-codex' ? 'managed-provider' : undefined;
+      const nextIdentity = resolveRuntimeModelCatalogIdentity(next, { source }, agentRuntimeCatalogIdentity);
       setRuntimeRaw(next);
-      const nextEffective: RuntimeType = next ?? agentRuntime;
-      const nextIdentity = resolveRuntimeModelCatalogIdentity(
-        next,
-        next === runtime ? runtimeConfig : undefined,
-        agentRuntimeCatalogIdentity,
-      );
-      if (
-        nextIdentity.runtime === rawEffectiveRuntime
-        && nextIdentity.source === effectiveRuntimeSource
-      ) return;
-
+      const changed = nextIdentity.runtime !== effectiveRuntime || nextIdentity.source !== effectiveRuntimeSource;
+      if (!changed) {
+        // Follow and explicit managed selections can share an effective identity but differ in storage.
+        if (runtime !== next) setRuntimeConfig(next ? { ...runtimeConfig, source } : clearRuntimeModelOverride({ ...runtimeConfig, source: undefined }));
+        return;
+      }
       // Task-level permissionMode (independent of runtimeConfig).
       if (permissionMode !== undefined) setPermissionMode(undefined);
 
-      // Per-task runtimeConfig scrub — same policy as agent-level.
-      // Only call setter when there's actually something to remove, so a
-      // runtimeConfig containing ONLY envPolicy doesn't get pointlessly
-      // re-allocated on every runtime toggle.
-      const hasScrubbableFields = RUNTIME_CONFIG_PER_RUNTIME_FIELDS.some((k) => {
-        const v = runtimeConfig?.[k];
-        return Array.isArray(v) ? v.length > 0 : v !== undefined;
-      });
-      if (hasScrubbableFields) {
-        const scrubbed = buildRuntimeChangePatch(runtimeConfig, nextEffective).runtimeConfig;
-        setRuntimeConfig(scrubbed);
-      }
+      setRuntimeConfig(buildRuntimeChangePatch(runtimeConfig, nextEffective, source).runtimeConfig);
 
       // Product provider/model/MCP fields remain valid for Builtin and DSH.
       if (nextEffective !== 'builtin' && nextEffective !== 'dsh') {
         if (providerId !== undefined) setProviderId(undefined);
         if (model !== undefined) setModel(undefined);
-        if (mcpEnabledServers !== undefined) setMcpEnabledServers(undefined);
+        if (nextIdentity.source !== 'managed-provider' && mcpEnabledServers !== undefined) setMcpEnabledServers(undefined);
       }
     },
     [
@@ -254,7 +235,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
       runtimeConfig,
       runtime,
       agentRuntime,
-      rawEffectiveRuntime,
+      effectiveRuntime,
       effectiveRuntimeSource,
       agentRuntimeCatalogIdentity,
     ],
@@ -283,7 +264,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
   const workspaceProvider = useMemo(() => {
     const wsProviderId =
       workspaceAgent?.providerId
-      ?? workspaceProject?.providerId
+      ?? ordinaryProviderDefaults(workspaceProject)?.providerId
       ?? null;
     if (!wsProviderId) return null;
     return providers.find((p) => p.id === wsProviderId) ?? null;
@@ -305,7 +286,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
   // "Current model" display label for the "跟随 Agent" sentinel, so the
   // user always knows what "follow" actually resolves to.
   const workspaceEffectiveModelId =
-    workspaceAgent?.model || workspaceProject?.model || '';
+    workspaceAgent?.model || ordinaryProviderDefaults(workspaceProject)?.model || '';
   const workspaceDefaultModelLabel = (() => {
     if (workspaceEffectiveModelId) {
       const hit = workspaceProvider?.models?.find(
@@ -328,51 +309,29 @@ export function TaskAdvancedConfigEditor(props: Props) {
   // Static for CC; dynamic for Codex (queried from the CLI). Mirrors
   // Chat.tsx:721-738. Empty list while the fetch is in flight is fine —
   // the picker just shows "跟随 Agent 当前模型" alone.
-  const [codexCatalog, setCodexCatalog] = useState<{
-    runtime: RuntimeType;
-    source: RuntimeSource;
-    models: RuntimeModelInfo[];
-  } | null>(null);
-  useEffect(() => {
-    if (effectiveRuntime !== 'codex' && effectiveRuntime !== 'antigravity') return;
-    let cancelled = false;
-    const source = effectiveRuntimeSource ?? 'system-cli';
-    apiGetJson<{ models?: RuntimeModelInfo[] }>(
-      runtimeModelCatalogPath(effectiveRuntime, source),
-    )
-      .then((res) => {
-        if (!cancelled) setCodexCatalog({ runtime: effectiveRuntime, source, models: res?.models ?? [] });
-      })
-      .catch(() => {
-        if (!cancelled) setCodexCatalog({ runtime: effectiveRuntime, source, models: [] });
-      });
-    return () => { cancelled = true; };
-  }, [effectiveRuntime, effectiveRuntimeSource]);
-  const externalRuntimeModels: RuntimeModelInfo[] = useMemo(() => {
-    if (effectiveRuntime === 'claude-code') return CC_MODELS;
-    if (effectiveRuntime === 'codex' || effectiveRuntime === 'antigravity') {
-      return codexCatalog?.runtime === effectiveRuntime && codexCatalog.source === (effectiveRuntimeSource ?? 'system-cli')
-        ? codexCatalog.models
-        : [];
-    }
-    return [];
-  }, [effectiveRuntime, effectiveRuntimeSource, codexCatalog]);
+  const systemCatalogRuntime = effectiveOption === 'codex' || effectiveOption === 'antigravity' ? effectiveOption : undefined;
+  const systemCatalog = useRuntimeModelCatalog(systemCatalogRuntime, modelPickerOpen === 'external',
+    'system-cli', systemCatalogRuntime ? detection.detections[systemCatalogRuntime].revision : undefined);
+  const externalRuntimeModels = effectiveOption === 'managed-codex'
+    ? (providers.find(provider => provider.id === 'codex-sub')?.models ?? []).map(model => ({
+        value: model.model, displayName: model.modelName || model.model, ...model,
+      }))
+    : effectiveOption === 'claude-code' ? CC_MODELS : systemCatalog.models;
 
   // PRD 0.2.9 — Pair-write helpers. Selecting a provider's model writes
   // BOTH `providerId` and `model` atomically; selecting "跟随 Agent" uses
   // the explicit clear flag (handled at the caller level via
   // `setProviderId(undefined) + setModel(undefined)`) so nothing stays
   // half-set.
-  const selectBuiltinFollow = useCallback(() => {
-    setProviderId(undefined);
-    setModel(undefined);
+  const selectProductModel = useCallback((provider?: string, model?: string) => {
+    setProviderId(provider);
+    setModel(model);
+    if (effectiveRuntime === 'dsh' && runtimeConfig?.model) {
+      // A repeat selection still repairs the historical model carrier.
+      setRuntimeConfig(clearRuntimeModelOverride(runtimeConfig) ?? {});
+    }
     setModelPickerOpen(null);
-  }, [setProviderId, setModel]);
-  const selectBuiltinModel = useCallback((pid: string, mid: string) => {
-    setProviderId(pid);
-    setModel(mid);
-    setModelPickerOpen(null);
-  }, [setProviderId, setModel]);
+  }, [effectiveRuntime, runtimeConfig, setProviderId, setModel, setRuntimeConfig]);
   const selectExternalFollow = useCallback(() => {
     if (runtimeConfig?.model) {
       setRuntimeConfig(clearRuntimeModelOverride(runtimeConfig));
@@ -398,74 +357,20 @@ export function TaskAdvancedConfigEditor(props: Props) {
     );
   }, [config]);
 
-  const runtimeOptions = useMemo(
-    () => [
-      {
-        value: FOLLOW_VALUE,
-        // Inline the Agent's actual current runtime in the option label
-        // (consistent with the model picker's "跟随 Agent（当前 X）" shape)
-        // so the user can see what "follow" resolves to without scanning a
-        // separate hint line. `agentRuntimeLabel` is always truthy because
-        // the fallback chain (`RUNTIME_DISPLAY_NAMES[r] ?? r`) covers every
-        // possible RuntimeType.
-        label: t('advanced.followAgentWorkspaceCurrent', { value: agentRuntimeLabel }),
-      },
-      ...VALID_RUNTIMES.filter(runtime =>
-        isRuntimeAllowedByDistribution(AGENT_RUNTIME_DISTRIBUTION_POLICY, runtime),
-      ).map((r) => ({
-        value: r,
-        label: RUNTIME_DISPLAY_NAMES[r],
-      })),
-    ],
-    [agentRuntimeLabel, t],
-  );
-
-  // Permission-mode options — runtime-specific. Each runtime defines its
-  // own set of permission strings (builtin: auto/plan/fullAgency/custom;
-  // CC: default/acceptEdits/bypassPermissions/plan/dontAsk/auto;
-  // Codex: auto-edit/full-auto/no-restrictions (managed uses product projection).
-  // Sourcing from the canonical
-  // `getRuntimePermissionModes` registry means adding a new runtime's
-  // perm modes only requires updating that one switch — the picker here
-  // surfaces them automatically.
-  const permissionOptions = useMemo(
-    () => [
-      { value: FOLLOW_VALUE, label: t('advanced.permissionFollow') },
-      ...(effectiveRuntime === 'codex' && effectiveRuntimeSource === 'managed-provider'
-        ? getRuntimePermissionModes('builtin').flatMap((m) => {
-          const value = managedCodexProviderPermissionToRuntimePermission(m.value);
-          return value ? [{
-            ...m, value,
-            label: t(`chat:input.permissionModes.${m.value}.label`, { defaultValue: m.label }),
-            description: m.value === 'auto'
-              ? t('chat:input.permissionModes.full-auto.description')
-              : t(`chat:input.permissionModes.${m.value}.description`, { defaultValue: m.description }),
-          }] : [];
-        })
-        : getRuntimePermissionModes(effectiveRuntime))
-        .filter((m) => !m.hidden && isPermissionModeForRuntimeIdentity(
-          m.value,
-          effectiveRuntime,
-          effectiveRuntimeSource,
-        ))
-        .map((m) => {
-          if (effectiveRuntime === 'antigravity') {
-            const key = `chat:input.antigravityPermissionModes.${m.value}`;
-            return { value: m.value, label: `${t(`${key}.label`)} · ${t(`${key}.description`)}` };
-          }
-          const label = effectiveRuntimeSource === 'managed-provider'
-            ? m.label
-            : t(`chat:input.permissionModes.${m.value}.label`, { defaultValue: m.label });
-          return {
-            value: m.value,
-            label: m.description
-              ? `${label} · ${effectiveRuntimeSource === 'managed-provider' ? m.description : t(`advanced.permissionModes.${effectiveRuntime}.${m.value}`, { defaultValue: m.description })}`
-              : label,
-          };
-        }),
-    ],
-    [effectiveRuntime, effectiveRuntimeSource, t],
-  );
+  const permissionOptions = useMemo(() => {
+    const follow = { value: FOLLOW_VALUE, label: t('advanced.permissionFollow') };
+    return [follow, ...getRuntimePermissionModes(effectiveRuntime)
+      .filter(m => !m.hidden)
+      .map(m => {
+        if (effectiveRuntime === 'antigravity') {
+          const key = `input.antigravityPermissionModes.${m.value}`;
+          return { value: m.value, label: `${tChat(`${key}.label`)} · ${tChat(`${key}.description`)}` };
+        }
+        const label = tChat(`input.permissionModes.${m.value}.label`, { defaultValue: m.label });
+        const description = t(`advanced.permissionModes.${effectiveRuntime}.${m.value}`, { defaultValue: m.description });
+        return { value: m.value, label: m.description ? `${label} · ${description}` : label };
+      })];
+  }, [effectiveRuntime, t, tChat]);
 
   const toggleMcp = (id: string) => {
     const current = mcpEnabledServers ?? [];
@@ -514,13 +419,11 @@ export function TaskAdvancedConfigEditor(props: Props) {
                   : t('advanced.runtimeHintDefault')
               }
             >
-              <CustomSelect
-                value={runtime ?? FOLLOW_VALUE}
-                options={runtimeOptions}
-                onChange={(v) => setRuntime(v ? (v as RuntimeType) : undefined)}
-                placeholder={t('advanced.runtimePlaceholder')}
-                size="md"
-              />
+              <RuntimeSelector value={effectiveOption} variant="panel" managedCodexConfig={config}
+                detections={detection.detections} detecting={detection.detecting} detectionFailed={detection.detectionFailed}
+                onDetectAgain={detection.retry} onChange={setRuntime}
+                follow={{ label: t('advanced.followAgentWorkspaceCurrent', { value: agentRuntimeLabel }),
+                  selected: runtime === undefined, onSelect: () => setRuntime(undefined) }} />
             </FieldRow>
           )}
 
@@ -528,7 +431,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
               runtime itself (Claude Code / Codex); only model and
               permission can be overridden per-task. Mirrors
               WorkspaceBasicsSection's treatment of the same situation. */}
-          {!usesProductConfiguration && (
+          {!usesProductConfiguration && effectiveOption !== 'managed-codex' && (
             <p className="rounded-[var(--radius-md)] bg-[var(--accent-warm-subtle)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-muted)]">
               {t('advanced.externalNotice', { runtime: effectiveRuntimeLabel })}
             </p>
@@ -584,8 +487,8 @@ export function TaskAdvancedConfigEditor(props: Props) {
               pickedProvider={pickedProvider}
               pickedProviderAvailable={pickedProviderAvailable}
               pickedModelLabel={pickedModelLabel}
-              onSelectBuiltinFollow={selectBuiltinFollow}
-              onSelectBuiltinModel={selectBuiltinModel}
+              onSelectBuiltinFollow={() => selectProductModel()}
+              onSelectBuiltinModel={selectProductModel}
               // External
               effectiveRuntime={effectiveRuntime}
               effectiveRuntimeLabel={effectiveRuntimeLabel}
@@ -597,7 +500,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
           </FieldRow>
 
 
-          {usesProductConfiguration && (
+          {supportsMcp && (
             <FieldRow label={t('advanced.mcpTools')}>
               <TaskMcpPicker catalogue={mcpCatalogue} selected={mcpEnabledServers}
                 onToggle={toggleMcp} onFollow={() => setMcpEnabledServers(undefined)} />

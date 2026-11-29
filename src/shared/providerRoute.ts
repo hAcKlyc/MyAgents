@@ -2,6 +2,7 @@ import type { Provider, ProviderVerifyStatus } from './config-types';
 import {
   isBuiltinSubscriptionProviderId,
   isProviderEnabled,
+  isProviderSuspended,
   XAI_SUBSCRIPTION_PROVIDER_ID,
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   type BuiltinSubscriptionProviderId,
@@ -57,6 +58,7 @@ export function hasProviderRouteCredential(
   provider: ProviderForRoute,
   credentials: ProviderRouteCredentialState,
 ): boolean {
+  if (isProviderSuspended(provider.id)) return false;
   if (provider.type === 'subscription') {
     if (!isBuiltinSubscriptionProviderId(provider.id)) return false;
     const status = credentials.verifyStatus?.[provider.id];

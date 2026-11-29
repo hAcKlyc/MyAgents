@@ -1,4 +1,4 @@
-import { ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID, CODEX_SUBSCRIPTION_PROVIDER_ID, type Provider } from './config-types';
+import { ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID, CODEX_SUBSCRIPTION_PROVIDER_ID, isProviderSuspended, type Provider } from './config-types';
 import {
   getProviderExecutionConstraint,
   isDshModelSelectable,
@@ -12,7 +12,8 @@ import { AGENT_RUNTIME_DISTRIBUTION_POLICY, resolveDefaultIntegratedRuntime } fr
 
 const LINUX_HIDDEN_PROVIDER_IDS = [CODEX_SUBSCRIPTION_PROVIDER_ID, ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID];
 export function platformHiddenProviderIds(platform: string): readonly string[] {
-  return platform === 'linux' || platform.startsWith('linux-') ? LINUX_HIDDEN_PROVIDER_IDS : [];
+  if (platform === 'linux' || platform.startsWith('linux-')) return LINUX_HIDDEN_PROVIDER_IDS;
+  return isProviderSuspended(ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) ? [ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID] : [];
 }
 
 /** Project Product Provider choices through the selected Runtime's execution owners. */
@@ -21,12 +22,13 @@ export function projectProvidersForRuntime(
   runtime: RuntimeType,
   selectedProviderId?: string | null,
 ): Provider[] {
-  if (runtime !== 'dsh') return [...providers];
-  return providers.filter((provider) => {
+  const available = providers.filter(provider => !isProviderSuspended(provider.id));
+  if (runtime === 'builtin') return available.filter(provider => !isRuntimeBackedProvider(provider));
+  if (runtime !== 'dsh') return available;
+  return available.filter((provider) => {
     // Keep a selected fixed-owner model across a base change. It runs with its own executor.
-    return isRuntimeBackedProvider(provider)
-      || (provider.id === selectedProviderId && providerRequiresClaudeSdk(provider.id))
-      || isDshProviderEligible(provider);
+    return !isRuntimeBackedProvider(provider) && ((provider.id === selectedProviderId && providerRequiresClaudeSdk(provider.id))
+      || isDshProviderEligible(provider));
   });
 }
 
@@ -35,8 +37,9 @@ export function isProviderModelCompatibleWithRuntime(
   provider: Provider | undefined,
   model: string | undefined,
 ): boolean {
+  if (isProviderSuspended(provider?.id)) return false;
+  if ((runtime === 'builtin' || runtime === 'dsh') && isRuntimeBackedProviderId(provider?.id)) return false;
   if (runtime !== 'dsh') return true;
-  if (isRuntimeBackedProviderId(provider?.id)) return !!model;
   return !!provider && isDshModelSelectable(provider, model);
 }
 

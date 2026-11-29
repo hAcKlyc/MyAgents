@@ -17,15 +17,33 @@ pub mod types;
 
 use manager::CliProxyManager;
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 use types::{Error, Result};
 
 // Construction failure is a completed result, not an indefinitely pending boot.
 static MANAGER: OnceLock<Result<Arc<CliProxyManager>>> = OnceLock::new();
+static AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/shared/managed-cliproxy-available.json"))
+        .expect("bundled CLIProxy availability")
+});
 
 pub(crate) fn initialize(app: tauri::AppHandle, had_prior_instance: bool) {
     if manifest::platform().is_none() {
+        return;
+    }
+    if !*AVAILABLE {
+        if let Some(data) = crate::app_dirs::myagents_data_dir() {
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = retire_stale_processes([
+                    component::ComponentStore::installed_root(&data),
+                    store::Store::for_data_dir(&data).account_root().join("run"),
+                ]).await {
+                    crate::ulog_warn!("[cliproxy] suspended component cleanup failed code={}", error.code);
+                }
+            });
+        }
         return;
     }
     if MANAGER.set(CliProxyManager::new(app)).is_err() {
@@ -56,7 +74,23 @@ pub(crate) fn initialize(app: tauri::AppHandle, had_prior_instance: bool) {
     });
 }
 
+/// Only the App holding the existing single-instance/data lock may retire these writers.
+async fn retire_stale_processes(roots: [PathBuf; 2]) -> Result<()> {
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crate::process_cleanup::kill_stale_processes_with_roots(&[], &roots)
+    })
+    .await
+    .map_err(|_| Error::new("stale_writer", "无法确认上次组件已退出"))?;
+    if report.residual > 0 {
+        return Err(Error::new("stale_writer", "上次组件尚未退出，暂时无法使用"));
+    }
+    Ok(())
+}
+
 fn manager() -> Result<&'static Arc<CliProxyManager>> {
+    if !*AVAILABLE {
+        return Err(Error::new("provider_disabled", "Antigravity 订阅暂不可用"));
+    }
     initialized_manager(&MANAGER)
 }
 
@@ -136,6 +170,47 @@ pub async fn cmd_cliproxy_check_update() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_provider_cannot_enter_component_commands() {
+        assert_eq!(manager().err().unwrap().code, "provider_disabled");
+    }
+
+    // The `/bin/sleep` fixture exercises a Unix CLIProxy host. Linux never
+    // admits the component; the macOS lifecycle job runs this test.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn retires_only_previous_managed_writers_without_reading_account_files() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let installed = component::ComponentStore::installed_root(&data);
+        let account = store::Store::for_data_dir(&data).account_root();
+        let run = account.join("run");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        let account_state = account.join("account-state.json");
+        std::fs::write(&account_state, "fixture account").unwrap();
+        let managed = installed.join("fixture");
+        let independent = data.join("independent-fixture");
+        std::fs::copy("/bin/sleep", &managed).unwrap();
+        std::fs::copy("/bin/sleep", &independent).unwrap();
+        let mut managed_child = crate::process_cmd::new(&managed).arg("15").spawn().unwrap();
+        // The test owns this child, so reap it concurrently as the OS would
+        // for a writer left behind by an exited App.
+        let reaper = std::thread::spawn(move || managed_child.wait().unwrap());
+        let mut independent_child = crate::process_cmd::new(&independent).arg("30").spawn().unwrap();
+        let result = retire_stale_processes([installed, run]).await;
+        let independent_running = independent_child.try_wait().unwrap().is_none();
+        let _ = independent_child.kill();
+        let _ = independent_child.wait();
+        let managed_exit = reaper.join().unwrap();
+        result.unwrap();
+        assert_eq!(managed_exit.signal(), Some(libc::SIGKILL));
+        assert!(independent_running, "cleanup stopped the independent fixture");
+        assert_eq!(std::fs::read_to_string(account_state).unwrap(), "fixture account");
+    }
 
     #[test]
     fn construction_failure_is_not_reported_as_pending_initialization() {

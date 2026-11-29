@@ -161,7 +161,7 @@ where
     }
     let transition = match prepared {
         Some((id, _)) => router_guard.stage_materialized_session_binding(session_key, id),
-        None => router_guard.stage_new_session_binding(session_key),
+        None => router_guard.stage_new_session_binding(session_key)?,
     };
     let new_session_id = transition.target_session_id().to_string();
     let old_session_id = transition.old_session_id().map(str::to_string);

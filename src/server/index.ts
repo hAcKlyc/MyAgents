@@ -343,6 +343,7 @@ import {
   type BackgroundAgentPermissionMode,
 } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
+import { assertSessionPrimaryDirectory, resolveWorkspaceBirthForProject, type SessionWorkspaceBirth } from './utils/session-workspace-directories';
 import { ensureDirSync, ensureDir, isDirEntry } from './utils/fs-utils';
 import {
   buildMemoryUpdateReminder,
@@ -719,6 +720,7 @@ import { goalOrchestrator } from './session-engine';
 import { createTaskDispatchGuard } from './session-engine/task-turn-orchestrator';
 import { handleSessionEngineQueueRoute } from './routes/session-engine-queue';
 import { handleSessionEngineRuntimeRoute } from './routes/session-engine-runtime';
+import { sessionHibernation } from './session-engine/hibernation';
 import { handleSessionReadRoute } from './routes/session-read';
 import { handleChatStreamRoute } from './routes/chat-stream';
 import { handleSessionConfigRoute } from './routes/session-config';
@@ -734,6 +736,7 @@ import type { ImagePayload } from './runtimes/types';
 import { rehomeImagePayloadsForSession } from './runtimes/image-payload';
 import {
   VALID_RUNTIMES,
+  isRuntimePermissionMode,
   getMaxPermissionForRuntime,
 } from '../shared/types/runtime';
 import { runtimeTypeForBinding } from '../shared/integrated-runtimes/identity';
@@ -744,7 +747,7 @@ import type {
   RuntimeType,
 } from '../shared/types/runtime';
 import {
-  isPermissionModeForRuntimeIdentity,
+  managedCodexSessionIdentity,
   type RuntimeBackedProviderIdentity,
 } from '../shared/providerExecution';
 import {
@@ -2346,7 +2349,24 @@ async function main() {
     `args parsed, port=${port}, role=${sidecarRoleLabel}, agentDir=${dirDisplay}`,
   );
 
-  let currentAgentDir = await ensureAgentDir(agentDir);
+  const restoredAtBoot = initialSessionId ? getSessionMetadata(initialSessionId) : null;
+  const rawWorkspaceBirth = process.env.MYAGENTS_SESSION_WORKSPACE_BIRTH;
+  delete process.env.MYAGENTS_SESSION_WORKSPACE_BIRTH;
+  const workspaceBirth = !restoredAtBoot && rawWorkspaceBirth
+    ? JSON.parse(rawWorkspaceBirth) as SessionWorkspaceBirth : undefined;
+  let currentAgentDir = restoredAtBoot || workspaceBirth ? resolve(expandTilde(agentDir)) : await ensureAgentDir(agentDir);
+  if (workspaceBirth) {
+    if (!workspacePathsEqual(workspaceBirth.agentDir, currentAgentDir)) throw new Error('Workspace birth path mismatch');
+    assertSessionPrimaryDirectory(currentAgentDir);
+  }
+  let primaryUnavailableAtBoot = false;
+  if (restoredAtBoot) {
+    try {
+      assertSessionPrimaryDirectory(currentAgentDir);
+    } catch {
+      primaryUnavailableAtBoot = true;
+    }
+  }
   startupBeacon('ensureAgentDir done');
 
   // Initialize unified logging system (intercepts console.log and sends to SSE)
@@ -2537,7 +2557,9 @@ async function main() {
         ?? undefined;
       const tabId = request.headers.get('x-myagents-tab-id') ?? undefined;
       return withLogContext({ requestId, sessionId, tabId }, () =>
-        dispatchRequest(request),
+        sidecarRole === 'session'
+          ? sessionHibernation.dispatch(request, () => dispatchRequest(request))
+          : dispatchRequest(request),
       );
     },
   } as Parameters<typeof honoServe>[0]);
@@ -2647,6 +2669,9 @@ async function main() {
         // meaningful gateway-forwarding check.
         const { status, body } = buildReadyResponseBody();
         return jsonResponse(body, status);
+      }
+      if (pathname === '/api/process/hibernate' && request.method === 'POST') {
+        return sessionHibernation.handle(request, getSessionEngine());
       }
       // Rust owns process-tree retirement. This bounded handshake lets the
       // Global Sidecar checkpoint Browser identity before Windows closes its
@@ -3055,13 +3080,7 @@ async function main() {
         if (!permissionMeta && payload.permissionMode !== undefined) {
           const birthPermissionMode = payload.permissionMode.trim();
           const runtimeIdentity = engine.getRuntimeIdentity();
-          if (
-            !isPermissionModeForRuntimeIdentity(
-              birthPermissionMode,
-              runtimeIdentity.runtime,
-              runtimeIdentity.runtimeSource,
-            )
-          ) {
+          if (!isRuntimePermissionMode(birthPermissionMode, runtimeIdentity.runtime)) {
             return jsonResponse(
               {
                 success: false,
@@ -3180,6 +3199,7 @@ async function main() {
             success: true,
             queued: result.queued,
             ...(result.queueId ? { queueId: result.queueId } : {}),
+            ...(result.queueRevision !== undefined ? { queueRevision: result.queueRevision } : {}),
             ...(result.isInFlight !== undefined ? { isInFlight: result.isInFlight } : {}),
             ...(result.deliveryMode ? { deliveryMode: result.deliveryMode } : {}),
             ...(result.canCancel !== undefined ? { canCancel: result.canCancel } : {}),
@@ -3355,7 +3375,9 @@ async function main() {
             {
               runtimeSource,
               signal: request.signal,
-              throwOnError: type === 'antigravity',
+              throwOnError: type === 'codex' || type === 'antigravity',
+              inventoryRevision: url.searchParams.get('inventoryRevision') ?? undefined,
+              desktopInventory: true,
             },
           );
           return jsonResponse({ models });
@@ -3374,7 +3396,7 @@ async function main() {
         const type = url.searchParams.get('type');
         if (!type)
           return jsonResponse({ error: 'Missing type parameter' }, 400);
-        const modes = getRuntimePermissionModes(
+        const modes = await getRuntimePermissionModes(
           type as import('../shared/types/runtime').RuntimeType,
         );
         return jsonResponse({ modes });
@@ -3409,21 +3431,12 @@ async function main() {
       if (pathname === '/hook/session-start' && request.method === 'POST') {
         try {
           const hookData = (await request.json()) as Record<string, unknown>;
-          const ccSessionId =
-            (hookData.session_id as string) ||
-            (hookData.sessionId as string) ||
-            '';
-          if (ccSessionId) {
-            console.log(
-              `[hook] CC SessionStart: session_id=${ccSessionId}, source=${hookData.source}`,
-            );
-            // Import and update the external session's CC session ID
-            const { setRuntimeSessionId } = await import(
-              './runtimes/external-session'
-            );
-            setRuntimeSessionId(ccSessionId);
-          }
-          return jsonResponse({ ok: true });
+          const { acceptClaudeSessionStart } = await import('./runtimes/claude-code');
+          const accepted = acceptClaudeSessionStart(
+            request.headers.get('X-MyAgents-Spawn'),
+            hookData.session_id ?? hookData.sessionId,
+          );
+          return jsonResponse({ ok: accepted }, accepted ? 200 : 409);
         } catch {
           return jsonResponse({ ok: false }, 500);
         }
@@ -3808,6 +3821,24 @@ async function main() {
         });
       }
 
+      if (pathname === '/api/workspace/directories' && request.method === 'GET') {
+        const { unavailableWorkspaceDirectories } = await import('./routes/workspace-directories');
+        return jsonResponse({ unavailable: unavailableWorkspaceDirectories(url.searchParams.get('projectId') ?? '') });
+      }
+      if (pathname === '/api/workspace/directories' && request.method === 'POST') {
+        const { updateWorkspaceDirectories } = await import('./routes/workspace-directories');
+        const { WorkspaceAgentRegistrationError } = await import('./utils/agent-workspace-identity');
+        try {
+          const { status, ...result } = await updateWorkspaceDirectories(await request.json().catch(() => null));
+          return jsonResponse(result, status);
+        } catch (error) {
+          if (error instanceof WorkspaceAgentRegistrationError) {
+            return jsonResponse({ success: false, code: error.code, error: error.message }, 409);
+          }
+          throw error;
+        }
+      }
+
       // GET /sessions - List all sessions or filter by agentDir
       if (pathname === '/sessions' && request.method === 'GET') {
         try {
@@ -3842,12 +3873,13 @@ async function main() {
       if ((pathname === '/sessions' || pathname === '/api/session/birth') && request.method === 'POST') {
         type CreateSessionPayload = {
           agentDir: string;
+          projectId?: string;
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
           providerId?: string;
-          model?: string;
+          model?: string | null;
           permissionMode?: string;
           reasoningEffort?: string;
           mcpEnabledServers?: string[];
@@ -3869,7 +3901,12 @@ async function main() {
           );
         }
 
-        const agentDirValue = payload?.agentDir?.trim();
+        const selectedWorkspace = pathname === '/sessions' && typeof payload?.projectId === 'string'
+          ? resolveWorkspaceBirthForProject(payload.projectId) : undefined;
+        if (pathname === '/sessions' && payload?.projectId !== undefined && !selectedWorkspace) {
+          return jsonResponse({ success: false, error: 'Agent workspace is unavailable' }, 409);
+        }
+        const agentDirValue = selectedWorkspace?.agentDir ?? payload?.agentDir?.trim();
         if (!agentDirValue) {
           return jsonResponse(
             { success: false, error: 'agentDir is required.' },
@@ -3975,25 +4012,14 @@ async function main() {
               400,
             );
           }
-          if (
-            runtimeSourceValue === 'managed-provider' &&
-            !payloadProviderExecutionIdentity
-          ) {
-            return jsonResponse(
-              {
-                success: false,
-                error:
-                  'Managed Codex session creation requires providerExecutionIdentity.',
-              },
-              400,
-            );
-          }
         }
         // v0.1.69 Desktop session = owned snapshot. Capture model/permission/mcp/provider
         // from AgentConfig so the session is self-contained from creation onward.
         // The frontend's runtime override (payload.runtime) wins over agent.runtime — Tab UI
         // can pin a session to a specific runtime independent of the Agent's default.
-        const agent = findProjectAgentByWorkspacePath(agentDirValue) as
+        if (selectedWorkspace) assertSessionPrimaryDirectory(agentDirValue);
+        const agent = findProjectAgentByWorkspacePath(agentDirValue,
+          pathname === '/api/session/birth' ? workspaceBirth?.projectId : selectedWorkspace?.projectId) as
           | AgentConfig
           | undefined;
         const baseSnapshot: Partial<SessionMetadata> = agent
@@ -4010,16 +4036,6 @@ async function main() {
           kind: 'desktop',
           surface: 'unknown',
         };
-        // PRD 0.2.34 §14 D14/D15 — 桌面渠道（悬浮球）创建 owned session 时把权限
-        // 种成该 runtime 的「最宽松」档（发完就走渠道默认无脑执行）。原子地在快照
-        // 构造期种入（复用既有 getMaxPermissionForRuntime），而非"创建后再 PATCH"
-        // ——后者 PATCH 失败会被吞、UI 与磁盘快照不一致（cross-review）。opt-in：
-        // 只有悬浮球传 seedMaxPermission，Tab/其它 createSession 行为不变。
-        if (payload?.seedMaxPermission === true) {
-          baseSnapshot.permissionMode = getMaxPermissionForRuntime(
-            (baseSnapshot.runtime ?? 'builtin') as RuntimeType,
-          );
-        }
         if (
           runtimeSourceValue &&
           (baseSnapshot.runtime ?? runtimeValue) !== 'builtin'
@@ -4046,7 +4062,7 @@ async function main() {
             baseSnapshot.providerRoute = undefined;
           }
           if (payload.model !== undefined) {
-            baseSnapshot.model = payload.model;
+            baseSnapshot.model = payload.model ?? undefined;
           }
           if (
             (baseSnapshot.runtime ?? runtimeValue ?? 'builtin') === 'builtin' &&
@@ -4059,9 +4075,15 @@ async function main() {
             );
           }
         }
+        if (baseSnapshot.runtime === 'codex' && baseSnapshot.runtimeSource === 'managed-provider') {
+          Object.assign(baseSnapshot, managedCodexSessionIdentity(baseSnapshot.model), { providerRoute: undefined, providerEnvJson: undefined });
+        }
         const snapshotRuntime = (baseSnapshot.runtime ??
           runtimeValue ??
           'builtin') as RuntimeType;
+        if (payload?.seedMaxPermission === true) {
+          baseSnapshot.permissionMode = getMaxPermissionForRuntime(snapshotRuntime);
+        }
         if (payload.permissionMode !== undefined) {
           if (typeof payload.permissionMode !== 'string') {
             return jsonResponse(
@@ -4074,13 +4096,7 @@ async function main() {
             baseSnapshot.runtimeSource ??
             payloadProviderExecutionIdentity?.runtimeSource ??
             runtimeSourceValue;
-          if (
-            !isPermissionModeForRuntimeIdentity(
-              payloadPermissionMode,
-              snapshotRuntime,
-              snapshotRuntimeSource,
-            )
-          ) {
+          if (!isRuntimePermissionMode(payloadPermissionMode, snapshotRuntime)) {
             return jsonResponse(
               {
                 success: false,
@@ -4091,9 +4107,13 @@ async function main() {
           }
           baseSnapshot.permissionMode = payloadPermissionMode;
         }
+        const effortProviderEnv = payload.reasoningEffort && snapshotRuntime === 'builtin' && baseSnapshot.providerId
+          ? resolveProviderEnv(baseSnapshot.providerId, birthConfig, baseSnapshot.model) : undefined;
         const payloadReasoningEffort = coerceRuntimeBirthReasoningEffort(
-          payload.reasoningEffort,
-          snapshotRuntime,
+          payload.reasoningEffort, snapshotRuntime, {
+            providerId: baseSnapshot.providerId, model: baseSnapshot.model,
+            apiProtocol: effortProviderEnv?.apiProtocol, providerBaseUrl: effortProviderEnv?.baseUrl,
+          },
         );
         if (payloadReasoningEffort !== undefined)
           baseSnapshot.reasoningEffort = payloadReasoningEffort;
@@ -4117,12 +4137,12 @@ async function main() {
               400,
             );
           }
-          if (!baseSnapshot.providerExecutionIdentity) {
+          if (baseSnapshot.runtime !== 'codex' || baseSnapshot.runtimeSource !== 'managed-provider') {
             return jsonResponse(
               {
                 success: false,
                 error:
-                  'Prepared session birth requires providerExecutionIdentity.',
+                  'Prepared session birth requires Managed Codex.',
               },
               400,
             );
@@ -4155,7 +4175,13 @@ async function main() {
         }
         // This endpoint's unbound form creates an explicit unopened fork target.
         // Ordinary desktop births use their own Sidecar above and never wait here.
-        const session = await createSession(agentDirValue, baseSnapshot);
+        const session = await createSession(agentDirValue, {
+          ...baseSnapshot,
+          ...(selectedWorkspace ? {
+            projectId: selectedWorkspace.projectId,
+            relatedWorkspacePaths: selectedWorkspace.relatedWorkspacePaths,
+          } : {}),
+        });
         if (!(await publishSessionForHandoff(session.id))) {
           void deleteSession(session.id, { kind: 'user-delete' });
           return jsonResponse({ success: false, error: 'Unable to publish the new Session target.' }, 503);
@@ -4488,26 +4514,26 @@ async function main() {
                     })
                   : undefined;
               })();
+          const snapshotRuntime = existingMeta.runtimeBinding
+            ? runtimeTypeForBinding(existingMeta.runtimeBinding)
+            : (existingMeta.runtime ?? baseSnapshot?.runtime ?? 'builtin') as RuntimeType;
+          if (snapshotRuntime === 'antigravity' && payload.mcpEnabledServers !== undefined) {
+            return jsonResponse(
+              { success: false, error: 'Antigravity tool selection is fixed for an existing chat.' },
+              409,
+            );
+          }
           if (typeof payload.permissionMode === 'string') {
             const requestedPermissionMode = payload.permissionMode.trim();
-            const permissionRuntime = (existingMeta.runtime ??
-              baseSnapshot?.runtime ??
-              'builtin') as RuntimeType;
             const permissionRuntimeSource =
               existingMeta.runtimeSource ??
               existingMeta.providerExecutionIdentity?.runtimeSource ??
               baseSnapshot?.runtimeSource;
-            if (
-              !isPermissionModeForRuntimeIdentity(
-                requestedPermissionMode,
-                permissionRuntime,
-                permissionRuntimeSource,
-              )
-            ) {
+            if (!isRuntimePermissionMode(requestedPermissionMode, snapshotRuntime)) {
               return jsonResponse(
                 {
                   success: false,
-                  error: `Invalid permissionMode '${payload.permissionMode}' for ${permissionRuntimeSource ?? permissionRuntime}.`,
+                  error: `Invalid permissionMode '${payload.permissionMode}' for ${permissionRuntimeSource ?? snapshotRuntime}.`,
                 },
                 400,
               );
@@ -11677,7 +11703,10 @@ description: >
           if (
             currentSessionContext.sessionId !== message.toSessionId ||
             !currentWorkspacePath ||
-            !workspacePathsEqual(currentWorkspacePath, identity.workspacePath)
+            (workspaceBirth
+              ? identity.project?.id !== workspaceBirth.projectId
+                || !workspacePathsEqual(currentWorkspacePath, workspaceBirth.agentDir)
+              : !workspacePathsEqual(currentWorkspacePath, identity.workspacePath))
           ) {
             return jsonResponse(
               { accepted: false, reason: 'target Sidecar identity mismatch' },
@@ -11692,7 +11721,7 @@ description: >
             message,
             {
               sessionId: message.toSessionId,
-              workspacePath: identity.workspacePath,
+              workspacePath: currentWorkspacePath,
               agent: identity.agent as unknown as AgentConfig,
               project: identity.project,
               config: registry.config,
@@ -12026,7 +12055,7 @@ description: >
             const agentResult = await migrateAgentRuntimePreferences();
             const sessionResult = await migrateSessionRuntimeBindings();
             console.log(
-              `[migration] Runtime bindings: agents=${agentResult.migratedAgents} channels=${agentResult.migratedChannels} incompatibleAgents=${agentResult.incompatibleAgentIds.length} incompatibleChannels=${agentResult.incompatibleChannelIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,
+              `[migration] Runtime bindings: agents=${agentResult.migratedAgents} incompatibleAgents=${agentResult.incompatibleAgentIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,
             );
             emitDeferredPhaseDone('cleanup');
           },
@@ -12081,7 +12110,7 @@ description: >
               currentAgentDir,
               initialPrompt,
               initialSessionId,
-              { preWarmDisabled: noPreWarm },
+              { preWarmDisabled: noPreWarm || primaryUnavailableAtBoot, primaryUnavailable: primaryUnavailableAtBoot, workspaceBirth },
             );
             console.log('[startup] initializeAgent done');
             emitDeferredPhaseDone('sdk-init');

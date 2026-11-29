@@ -56,24 +56,11 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
   const [loading, setLoading] = useState(true);
   const [visibleCount, setVisibleCount] = useState(MAX_VISIBLE);
 
-  // Fetch all sessions for the task's workspace once, then filter to the
-  // task's sessionIds[]. Cheaper than N-round trips; session metadata is
-  // small and the workspace-scoped endpoint already exists. We DON'T reset
-  // `loading` to true when task changes — the existing list stays visible
-  // briefly until the new fetch lands, which is less disruptive than a
-  // full loading flash. The initial useState(true) covers first mount.
-  //
-  // Dep on the joined id string (stable primitive) instead of the raw
-  // `task.sessionIds` array: the array reference churns every time the
-  // parent `TaskDetailOverlay` calls `setTask(fresh)` (status-changed SSE,
-  // reloadToken bumps, etc.) even when the ids themselves haven't changed,
-  // and would otherwise re-fire the REST fetch on every overlay refresh.
-  // Per specs/tech_docs/react_stability_rules.md rule 2 (no array refs as
-  // effect deps).
+  // An existing Task can span multiple primary directories. Match by its saved Session IDs.
   const sessionIdsKey = task.sessionIds.join(',');
   useEffect(() => {
     let cancelled = false;
-    void getSessions(task.workspacePath)
+    void getSessions()
       .then((all) => {
         if (cancelled) return;
         const idSet = new Set(sessionIdsKey.split(',').filter(Boolean));
@@ -101,18 +88,18 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [task.workspacePath, sessionIdsKey]);
+  }, [sessionIdsKey]);
 
   const visible = useMemo(
     () => sessions.slice(0, visibleCount),
     [sessions, visibleCount],
   );
 
-  const handleOpen = (sessionId: string) => {
+  const handleOpen = (session: SessionMetadata) => {
     onBeforeOpen?.();
     window.dispatchEvent(
       new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
-        detail: { sessionId, workspacePath: task.workspacePath, historyEntrySource: 'task_run_history' },
+        detail: { sessionId: session.id, workspacePath: session.agentDir, historyEntrySource: 'task_run_history' },
       }),
     );
   };
@@ -141,7 +128,7 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
             <button
               key={session.id}
               type="button"
-              onClick={() => handleOpen(session.id)}
+              onClick={() => handleOpen(session)}
               title={t('sessions.openTitle', { id: session.id })}
               className="group flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-bg)]"
             >

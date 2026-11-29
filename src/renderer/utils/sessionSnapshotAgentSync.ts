@@ -3,7 +3,6 @@ import { buildRuntimeChangePatch, type RuntimeSource } from '../../shared/types/
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import {
   agentDefaultsForRuntimeBackedProvider,
-  createRuntimeBackedProviderIdentity,
   type RuntimeBackedProviderIdentity,
 } from '../../shared/providerExecution';
 
@@ -18,29 +17,13 @@ export type AgentSyncSessionSnapshot = {
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
 };
 
-function runtimeBackedIdentityFromSessionSnapshot(
-  session: AgentSyncSessionSnapshot,
-): RuntimeBackedProviderIdentity | undefined {
-  if (session.providerExecutionIdentity) return session.providerExecutionIdentity;
-  if (
-    session.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID
-    && session.runtimeSource === 'managed-provider'
-    && typeof session.model === 'string'
-    && session.model.trim().length > 0
-  ) {
-    return createRuntimeBackedProviderIdentity({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: session.model,
-    });
-  }
-  return undefined;
-}
-
 export function buildAgentPatchFromSessionSnapshot(
   session: AgentSyncSessionSnapshot,
   currentAgent?: Pick<AgentConfig, 'providerId' | 'runtimeConfig'> | null,
 ): Partial<Omit<AgentConfig, 'id'>> {
-  const runtimeBackedIdentity = runtimeBackedIdentityFromSessionSnapshot(session);
+  const runtimeBackedIdentity = session.providerExecutionIdentity ?? (session.runtimeSource === 'managed-provider'
+    ? { runtimeSource: session.runtimeSource, model: session.model }
+    : undefined);
   if (runtimeBackedIdentity) {
     return {
       ...agentDefaultsForRuntimeBackedProvider(

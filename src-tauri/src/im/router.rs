@@ -83,6 +83,7 @@ pub enum EnsureSidecarPrep {
     Healthy(u16),
     /// Need to create/restart sidecar — extracted info for Phase 2.
     NeedCreate(EnsureSidecarInfo),
+    WorkspaceUnavailable(String),
 }
 
 /// Info extracted from router state needed to create a sidecar (Phase 2).
@@ -92,6 +93,7 @@ pub struct EnsureSidecarInfo {
     pub session_key: String,
     pub session_id: String,
     pub workspace: PathBuf,
+    pub(crate) workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
     pub prev_count: u32,
     pub metadata_birth_pending: bool,
     pub metadata_indexed: bool,
@@ -396,6 +398,7 @@ impl SessionRouter {
     {
         match prep {
             EnsureSidecarPrep::Healthy(port) => Ok((port, false)),
+            EnsureSidecarPrep::WorkspaceUnavailable(error) => Err(error),
             EnsureSidecarPrep::NeedCreate(info) => {
                 let (port, is_new) = create(info.clone()).await?;
                 router
@@ -468,10 +471,16 @@ impl SessionRouter {
             .unwrap_or(true);
         let metadata_indexed = peer_session.map(|ps| ps.metadata_indexed).unwrap_or(false);
 
-        let workspace = self
-            .peer_sessions
-            .get(session_key)
-            .map(|ps| ps.workspace_path.clone())
+        let workspace_snapshot = if !metadata_indexed {
+            match self.workspace_snapshot_for_new_session() {
+                Ok(snapshot) => snapshot,
+                Err(error) => return EnsureSidecarPrep::WorkspaceUnavailable(error),
+            }
+        } else {
+            None
+        };
+        let workspace = workspace_snapshot.as_ref().map(|snapshot| PathBuf::from(&snapshot.agent_dir))
+            .or_else(|| peer_session.map(|peer| peer.workspace_path.clone()))
             .unwrap_or_else(|| self.default_workspace.clone());
 
         let session_id = self
@@ -484,6 +493,7 @@ impl SessionRouter {
             session_key: session_key.to_string(),
             session_id,
             workspace,
+            workspace_snapshot,
             prev_count,
             metadata_birth_pending,
             metadata_indexed,
@@ -605,6 +615,7 @@ impl SessionRouter {
             owner,
             runtime_override,
             runtime_source_override,
+            info.workspace_snapshot.clone(),
         )
         .await
         .map_err(|e| format!("Failed to ensure Sidecar: {}", e))?;
@@ -925,7 +936,23 @@ impl SessionRouter {
     /// Stage the owner-scoped `/new` binding. The old Sidecar identity is not
     /// touched; its Agent owner is released only after the caller durably
     /// projects this pending peer state.
-    pub fn stage_new_session_binding(&mut self, session_key: &str) -> PeerBindingTransition {
+    fn workspace_snapshot_for_new_session(&self) -> Result<Option<crate::session_metadata::SessionWorkspace>, String> {
+        let project_id = self.agent_id.as_deref().and_then(super::config_store::project_id_for_agent);
+        match project_id {
+            Some(id) => crate::session_metadata::current_project_workspace(&id)?
+                .map(Some).ok_or_else(|| "Agent workspace no longer exists".to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn stage_new_session_binding(&mut self, session_key: &str) -> Result<PeerBindingTransition, String> {
+        let workspace = self.workspace_snapshot_for_new_session()?
+            .map(|snapshot| PathBuf::from(snapshot.agent_dir))
+            .unwrap_or_else(|| self.default_workspace.clone());
+        Ok(self.stage_binding_for_workspace(session_key, workspace))
+    }
+
+    fn stage_binding_for_workspace(&mut self, session_key: &str, workspace: PathBuf) -> PeerBindingTransition {
         self.remember_current_peers();
         let prior = self.peer_sessions.get(session_key).cloned();
         let target_session_id = uuid::Uuid::new_v4().to_string();
@@ -933,6 +960,7 @@ impl SessionRouter {
             Some(peer) => PeerSession {
                 session_id: target_session_id.clone(),
                 sidecar_port: 0,
+                workspace_path: workspace,
                 message_count: 0,
                 metadata_birth_pending: true,
                 metadata_indexed: false,
@@ -945,7 +973,7 @@ impl SessionRouter {
                     session_key: session_key.to_string(),
                     session_id: target_session_id.clone(),
                     sidecar_port: 0,
-                    workspace_path: self.default_workspace.clone(),
+                    workspace_path: workspace,
                     source_type,
                     source_id,
                     source_display_name: None,
@@ -971,7 +999,10 @@ impl SessionRouter {
         session_key: &str,
         session_id: &str,
     ) -> PeerBindingTransition {
-        let mut transition = self.stage_new_session_binding(session_key);
+        let workspace = crate::session_metadata::persisted_session_workspace(session_id)
+            .map(|metadata| PathBuf::from(metadata.agent_dir))
+            .unwrap_or_else(|| self.default_workspace.clone());
+        let mut transition = self.stage_binding_for_workspace(session_key, workspace);
         transition.target_session_id = session_id.to_string();
         if let Some(peer) = self.peer_sessions.get_mut(session_key) {
             peer.session_id = session_id.to_string();
@@ -1140,8 +1171,7 @@ impl SessionRouter {
     /// Session IDs are restored from persisted state so Bun can resume the conversation
     /// via --session-id → SDK resume. This preserves IM conversation history across app restarts.
     ///
-    /// Workspace is always set to the current `default_workspace` (from settings),
-    /// NOT the persisted value. This ensures workspace changes take effect on restart.
+    /// Existing indexed Sessions keep their execution directory across restart.
     pub async fn restore_sessions(&mut self, sessions: &[super::types::ImActiveSession]) {
         let session_ids = sessions
             .iter()
@@ -1232,9 +1262,11 @@ impl SessionRouter {
                 session_key.clone(),
                 PeerSession {
                     session_key: session_key.clone(),
-                    session_id,
                     sidecar_port: 0, // Sidecar not running yet; ensure_sidecar will start it
-                    workspace_path: self.default_workspace.clone(),
+                    workspace_path: crate::session_metadata::persisted_session_workspace(&session_id)
+                        .map(|metadata| PathBuf::from(metadata.agent_dir))
+                        .unwrap_or_else(|| self.default_workspace.clone()),
+                    session_id,
                     source_type,
                     source_id,
                     source_display_name: s.source_display_name.clone(),
@@ -1682,6 +1714,7 @@ mod tests {
             session_key: group.into(),
             session_id: "group-session".into(),
             workspace: PathBuf::from("/tmp/workspace"),
+            workspace_snapshot: None,
             prev_count: 7,
             metadata_birth_pending: false,
             metadata_indexed: true,
@@ -1862,7 +1895,7 @@ mod tests {
         original.message_count = 7;
         router.upsert_peer_session(original.clone());
 
-        let transition = router.stage_new_session_binding(session_key);
+        let transition = router.stage_new_session_binding(session_key).unwrap();
         let pending = router
             .peer_session_snapshot(session_key)
             .expect("pending binding");
@@ -1886,7 +1919,7 @@ mod tests {
         let session_key = "agent:a:feishu:private:user";
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
 
-        let transition = router.stage_new_session_binding(session_key);
+        let transition = router.stage_new_session_binding(session_key).unwrap();
         let pending = router
             .peer_session_snapshot(session_key)
             .expect("new pending binding");
@@ -1904,7 +1937,7 @@ mod tests {
         let session_key = "agent:a:feishu:private:user";
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
         router.upsert_peer_session(peer(session_key, "session-a"));
-        let transition = router.stage_new_session_binding(session_key);
+        let transition = router.stage_new_session_binding(session_key).unwrap();
         router.upsert_peer_session(peer(session_key, "session-c"));
 
         assert!(!router.rollback_peer_binding_transition(&transition));
@@ -1923,7 +1956,7 @@ mod tests {
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
         router.upsert_peer_session(peer(session_key, "session-a"));
 
-        let transition = router.stage_new_session_binding(session_key);
+        let transition = router.stage_new_session_binding(session_key).unwrap();
         let target = transition.target_session_id().to_string();
 
         assert!(!router.record_response_if_bound(session_key, "session-a"));
@@ -2041,6 +2074,7 @@ mod tests {
             session_key: session_key.to_string(),
             session_id: "new-session".to_string(),
             workspace: PathBuf::from("/tmp/workspace"),
+            workspace_snapshot: None,
             prev_count: 0,
             metadata_birth_pending: true,
             metadata_indexed: false,
@@ -2075,6 +2109,7 @@ mod tests {
             session_key: session_key.to_string(),
             session_id: "session-a".to_string(),
             workspace: PathBuf::from("/tmp/workspace"),
+            workspace_snapshot: None,
             prev_count: 0,
             metadata_birth_pending: true,
             metadata_indexed: false,

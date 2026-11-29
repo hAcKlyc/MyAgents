@@ -519,7 +519,7 @@ describe('Task Center UX refinements', () => {
       expectedTaskSessionTimestamp(session.lastActiveAt),
     );
     expect(timestamp).toHaveClass('whitespace-nowrap', 'tabular-nums');
-    expect(taskApiMocks.getSessions).toHaveBeenCalledWith('/Users/me/mino');
+    expect(taskApiMocks.getSessions).toHaveBeenCalledWith();
   });
 
   it('reveals Task execution sessions five at a time with compact row typography', async () => {

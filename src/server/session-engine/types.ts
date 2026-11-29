@@ -30,6 +30,7 @@ import type {
   DispatchGuard,
   DesktopDeliveryMode,
   QueueCancelResult,
+  QueueStatusItem,
   TurnIdentity,
   ManualTurnContract,
   TurnOwner,
@@ -79,6 +80,7 @@ export type DesktopAdmissionResult = {
   success: boolean;
   queued?: boolean;
   queueId?: string;
+  queueRevision?: number;
   isInFlight?: boolean;
   deliveryMode?: DesktopDeliveryMode;
   canCancel?: boolean;
@@ -233,8 +235,6 @@ export type ScheduledTurnPreparationResult = {
   code?: 'session_bind_failed' | 'configuration_failed' | 'scenario_failed';
   status?: number;
 };
-
-export type QueueStatusItem = { id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply; agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext; canCancel?: boolean; canForceExecute?: boolean };
 
 export type SessionEngineRuntimeIdentity = {
   kind: SessionEngineKind;
@@ -397,10 +397,19 @@ export type ConversationOperationErrorCode =
   | 'storage_consistency_error'
   | 'restore_failed';
 
+/** The Runtime's existing mutation/admission barrier, held until rollback or removal. */
+export interface IdleRuntimeLease {
+  /** null while busy, otherwise last observed background completion in Unix ms (0 when none). */
+  idleSince(signal: AbortSignal): Promise<number | null>;
+  release(): void;
+  retire(): Promise<void>;
+}
+
 export interface SessionEngine {
   publishTranscriptSaveStatus(status: import('../../shared/sessionTranscript').TranscriptSaveStatus): void;
   kind: SessionEngineKind;
   isBusy(): boolean;
+  tryReserveIdleRuntime(): IdleRuntimeLease | null;
   getRuntimeIdentity(): SessionEngineRuntimeIdentity;
   getLiveSessionState(): SessionEngineLiveState;
   getLatestAssistantResult(): Promise<SessionEngineLatestResult>;

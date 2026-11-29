@@ -1,5 +1,6 @@
 import type { UnifiedEvent } from './types';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -115,6 +116,7 @@ class FakeRuntimeProcess implements RuntimeProcess {
 }
 
 class FakeRuntime implements AgentRuntime {
+  prewarmUnbound?: AgentRuntime['prewarmUnbound'];
   type: RuntimeType = 'codex';
   readonly sentMessages: string[] = [];
   readonly sentModels: string[] = [];
@@ -358,7 +360,7 @@ class FakeRuntime implements AgentRuntime {
     return { installed: true, version: 'fake-runtime' };
   }
 
-  async queryModels(): Promise<RuntimeModelInfo[]> {
+  async queryModels(_options?: Parameters<AgentRuntime['queryModels']>[0]): Promise<RuntimeModelInfo[]> {
     return [];
   }
 
@@ -875,6 +877,8 @@ async function createHarness(
     deferMessagePersistOnCall?: number;
     rejectMessagePersist?: boolean;
     runtimeSource?: 'integrated' | 'system-cli' | 'managed-provider';
+    managedCodexReady?: boolean;
+    dshPlatform?: { os: NodeJS.Platform; arch: NodeJS.Architecture };
     withManagedHostDispatcher?: boolean;
     omittedLoadedSkillNames?: readonly string[];
     recoveredActiveRoot?: Readonly<{
@@ -886,9 +890,26 @@ async function createHarness(
   } = {},
 ): Promise<Harness> {
   vi.resetModules();
+  const dshPlatform = options.dshPlatform;
+  if (dshPlatform) {
+    vi.doMock('../../shared/integrated-runtimes/identity', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../shared/integrated-runtimes/identity')>();
+      return {
+        ...actual,
+        resolveDshPlatformTarget: () => actual.resolveDshPlatformTarget(dshPlatform.os, dshPlatform.arch),
+      };
+    });
+  }
+  if (options.managedCodexReady) {
+    vi.doMock('../utils/managed-codex-readiness', async (importOriginal) => ({
+      ...await importOriginal<typeof import('../utils/managed-codex-readiness')>(),
+      isManagedCodexProviderReady: () => true,
+    }));
+  }
   ({ createSessionMetadata } = await import('../types/session'));
   const home = mkdtempSync(join(tmpdir(), 'myagents-external-mock-'));
   mkdirSync(join(home, '.myagents'), { recursive: true });
+  mkdirSync(join(home, 'workspace'));
   for (const name of REQUIRED_SYSTEM_SKILLS) {
     const skillDir = join(home, '.myagents', 'skills', name);
     mkdirSync(skillDir, { recursive: true });
@@ -1148,6 +1169,8 @@ afterEach(async () => {
   }
   restoreEnv();
   vi.restoreAllMocks();
+  vi.doUnmock('../../shared/integrated-runtimes/identity');
+  vi.doUnmock('../utils/managed-codex-readiness');
   vi.doUnmock('../tools/channel-messaging');
   vi.doUnmock('./factory');
   vi.doUnmock('../utils/im-mirror');
@@ -1182,10 +1205,9 @@ describe('Runtime turn analytics', () => {
       { kind: 'success', text: 'resumed Intel answer' },
     ], {
       runtimeType: 'dsh', runtimeSource: 'integrated',
+      dshPlatform: { os: 'darwin', arch: 'x64' },
       config: { defaultProviderId: 'deepseek', providerApiKeys: { deepseek: 'synthetic-test-key' } },
     });
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
     const sessionId = `dsh-intel-${birthState}`;
     const workspacePath = join(harness.home, 'workspace');
     if (birthState === 'orphaned-native') {
@@ -1202,6 +1224,7 @@ describe('Runtime turn analytics', () => {
       model: 'deepseek-flash', permissionMode: 'full-autonomous',
     });
     const first = await harness.engine.sendDesktopMessage(request('first Intel question'));
+    expect(first.success, first.error).toBe(true);
     await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
     const metadata = harness.sessionStore.getSessionMetadata(sessionId);
@@ -1387,6 +1410,62 @@ function runInjectedTurn(harness: Harness, request: TestInjectedTurnRequest) {
 }
 
 describe('external SessionEngine with fake runtime', () => {
+  it.each(['settled', 'interrupted'] as const)('keeps a %s DSH session readable without recreating its missing workspace during restore', async (state) => {
+    const harness = await createHarness([{ kind: 'success', text: 'recovered turn' }], { runtimeType: 'dsh' });
+    const sessionId = '39783cbd-727f-4e43-8a93-372f5699db39';
+    const runtimeSessionId = `runtime-${sessionId}`;
+    const workspacePath = join(harness.home, 'workspace');
+    const movedPath = join(harness.home, 'moved-workspace');
+    const previous = { id: `user-${sessionId}`, role: 'user' as const, content: 'existing DSH turn', timestamp: '2026-09-05T00:00:00.000Z' };
+    await harness.sessionStore.saveSessionMetadata(createSessionMetadata(workspacePath, {
+      id: sessionId, runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId,
+      configSnapshotAt: '2026-09-05T00:00:00.000Z',
+    }));
+    const transcript = await harness.sessionStore.loadSessionTranscript(sessionId);
+    const pending = state === 'interrupted' ? await harness.sessionStore.beginDshRootOperation({
+      sessionId, cursor: transcript.cursor, runtimeSessionId, clientOperationId: previous.id,
+      userMessage: previous, productImageSha256: [],
+    }) : undefined;
+    if (pending) expect(pending).toMatchObject({ success: true });
+    await expect(harness.sessionStore.appendSessionMessages(sessionId, transcript.cursor, [previous]))
+      .resolves.toMatchObject({ ok: true });
+    renameSync(workspacePath, movedPath);
+
+    const scenario = { type: 'desktop' as const };
+    await expect(harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
+      .resolves.toEqual({ success: true });
+    await harness.engine.updateAgents({});
+    expect(existsSync(workspacePath)).toBe(false);
+    await expect(harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario }))
+      .rejects.toThrow('primary directory is unavailable');
+    const send = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'must not start'),
+      permissionMode: 'workspace-autonomous',
+      images: [{ kind: 'inline_base64', name: 'test.png', mimeType: 'image/png', data: 'AA==' }],
+    });
+    expect(send).toMatchObject({ success: false, status: 409, error: expect.stringContaining('primary directory is unavailable') });
+    expect(broadcastEvents.some(event => event.event === 'chat:message-replay')).toBe(false);
+    if (!pending) {
+      await expect(harness.engine.rewindToUserMessage(previous.id))
+        .resolves.toMatchObject({ success: false, error: expect.stringContaining('primary directory is unavailable') });
+    }
+    expect((await harness.sessionStore.getSessionData(sessionId))?.messages.map(message => message.content))
+      .toEqual(['existing DSH turn']);
+    expect(harness.runtime.sentMessages).toEqual([]);
+    expect(harness.runtime.startSessionInitialMessages).toEqual([]);
+    expect(existsSync(join(harness.home, '.myagents', 'attachments', sessionId))).toBe(false);
+    expect(existsSync(workspacePath)).toBe(false);
+    if (pending?.success) {
+      expect(harness.sessionStore.getSessionMetadata(sessionId)?.pendingDshRootOperation)
+        .toMatchObject(pending.value);
+      renameSync(movedPath, workspacePath);
+      await expect(harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario }))
+        .resolves.toMatchObject({ prewarmed: true });
+      await waitFor(() => harness.runtime.sentMessages.includes(previous.content), 'recovered the pending DSH turn');
+      expect(harness.runtime.startSessionResumeIds).toEqual([runtimeSessionId]);
+    }
+  });
+
   it('settles a 45-minute media-only Codex turn with 94 tools and drains a queued IM follow-up', async () => {
     // Exercise watchdog ticks and wall-clock duration without waiting 45 minutes.
     // Keep file IO and the fake Runtime's setTimeout callbacks on real timers.
@@ -1702,6 +1781,37 @@ describe('external SessionEngine with fake runtime', () => {
     },
   );
 
+
+  it('scopes Desktop Global discovery to the Rust launch target and leaves Session discovery on its own environment', async () => {
+    const harness = await createHarness([], { runtimeType: 'antigravity' });
+    const host = await import('../utils/management-api-client');
+    const first = { executable: '/install-a/agy', searchPath: '/install-a', revision: 'a' };
+    const next = { executable: '/install-b/agy', searchPath: '/install-b', revision: 'b' };
+    const read = vi.spyOn(host, 'managementApi')
+      .mockResolvedValueOnce({ ok: true, target: first })
+      .mockResolvedValue({ ok: true, target: next });
+    const discovery = vi.spyOn(harness.runtime, 'queryModels')
+      .mockResolvedValueOnce([{ value: 'a', displayName: 'A' }])
+      .mockResolvedValueOnce([{ value: 'b', displayName: 'B' }])
+      .mockResolvedValueOnce([{ value: 'session', displayName: 'Session' }]);
+    const query = () => harness.externalSession.queryRuntimeModels('antigravity', {
+      desktopInventory: true, inventoryRevision: 'unchanged-view', throwOnError: true,
+    });
+    try {
+      vi.stubEnv('MYAGENTS_SIDECAR_ROLE', 'global');
+      await expect(query()).resolves.toEqual([{ value: 'a', displayName: 'A' }]);
+      await expect(query()).resolves.toEqual([{ value: 'b', displayName: 'B' }]);
+      expect(discovery.mock.calls[0][0]).toMatchObject({ catalogTarget: first });
+      expect(discovery.mock.calls[1][0]).toMatchObject({ catalogTarget: next });
+      vi.stubEnv('MYAGENTS_SIDECAR_ROLE', 'session');
+      await expect(query()).resolves.toEqual([{ value: 'session', displayName: 'Session' }]);
+      expect(discovery.mock.calls[2][0]?.catalogTarget).toBeUndefined();
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllEnvs();
+      read.mockRestore();
+    }
+  });
 
   it.each(['system-cli', 'managed-provider'] as const)('discards installed model discovery when prewarm publishes the %s Session process', async (runtimeSource) => {
     const harness = await createHarness([], {
@@ -2554,7 +2664,7 @@ describe('external SessionEngine with fake runtime', () => {
   it('prewarms and sends with historical project copies of required Skills', async () => {
     const harness = await createHarness(
       [{ kind: 'success', text: 'required project winners admitted' }],
-      { runtimeSource: 'managed-provider' },
+      { runtimeSource: 'managed-provider', managedCodexReady: true },
     );
     const sessionId = 'session-required-project-winners';
     const workspacePath = join(harness.home, 'workspace');
@@ -2562,6 +2672,9 @@ describe('external SessionEngine with fake runtime', () => {
     writeFileSync(
       join(harness.home, '.myagents', 'config.json'),
       JSON.stringify({
+        managedCodexProviderDevGate: true,
+        managedCodexRuntimeInstall: { usable: true },
+        managedCodexAuth: { status: 'valid', authMethod: 'chatgpt' },
         agents: [
           {
             id: 'agent-required-project-winners',
@@ -3491,7 +3604,7 @@ describe('external SessionEngine with fake runtime', () => {
     ['failed', 'concurrent-prewarm'],
   ] as const)('recovers %s Managed Codex MCP with startup failure %s without replay or config writes', async (state, failStartup) => {
     const harness = await createHarness([{ kind: 'success', text: 'interrupted reply', completeDelayMs: 60_000 }], {
-      runtimeSource: 'managed-provider',
+      runtimeSource: 'managed-provider', managedCodexReady: true,
     });
     const sessionId = 'session-mcp-retry';
     const workspacePath = join(harness.home, 'workspace');
@@ -3499,6 +3612,9 @@ describe('external SessionEngine with fake runtime', () => {
     writeFileSync(
       join(harness.home, '.myagents', 'config.json'),
       JSON.stringify({
+        managedCodexProviderDevGate: true,
+        managedCodexRuntimeInstall: { usable: true },
+        managedCodexAuth: { status: 'valid', authMethod: 'chatgpt' },
         mcpEnabledServers: ['playwright'],
         agents: [
           {
@@ -3633,11 +3749,20 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('does not pretend an unmanaged external Runtime supports MCP retry', async () => {
-    const harness = await createHarness([]);
+    const harness = await createHarness([], { runtimeType: 'claude-code' });
     expect(await harness.engine.retryMcpServer('playwright')).toEqual({
       success: false,
       status: 400,
       errorCode: 'unsupported_runtime',
+    });
+  });
+
+  it('accepts system Codex MCP retries only for a failed or stopped session addition', async () => {
+    const harness = await createHarness([], { runtimeType: 'codex' });
+    expect(await harness.engine.retryMcpServer('unselected')).toEqual({
+      success: false,
+      status: 409,
+      errorCode: 'server_not_failed',
     });
   });
 
@@ -4522,6 +4647,30 @@ describe('external SessionEngine with fake runtime', () => {
     expect(
       (await harness.sessionStore.getSessionData(sessionId))?.messages ?? [],
     ).toEqual([]);
+  });
+
+  it('keeps queued desktop input retryable when a CLI config update is rejected at the turn boundary', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'first answer', completeDelayMs: 250 }], {
+      rejectPermissionConfig: true,
+    });
+    const sessionId = 'session-queued-cli-config-reject';
+    const workspacePath = join(harness.home, 'workspace');
+    const first = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'first turn'), permissionMode: 'no-restrictions',
+    });
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.externalSession.updateExternalRuntimeConfig({ permissionMode: 'full-auto' }))
+      .resolves.toMatchObject({ success: true, status: 'queued' });
+    const next = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'keep this queued draft'), permissionMode: 'full-auto',
+    });
+    expect(next).toMatchObject({ success: true, queued: true });
+    await expect.poll(() => broadcastEvents.filter(event => event.event === 'queue:cancelled'))
+      .toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ failedUserMessage: expect.objectContaining({ content: 'keep this queued draft' }) }),
+      }));
+    expect(harness.runtime.sentMessages).toEqual(['first turn']);
+    expect(harness.runtime.effectivePermissionMode).toBe('no-restrictions');
   });
 
 
@@ -10714,6 +10863,70 @@ describe('external SessionEngine with fake runtime', () => {
       broadcastEvents.some((event) => event.event === 'chat:agent-error'),
     ).toBe(false);
   });
+  it.each(['dsh', 'antigravity'] as const)('binds a %s unbound handshake only when a real message is admitted', async runtimeType => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }], { runtimeType });
+    const runtime = harness.runtime;
+    const bind = vi.fn(runtime.startSession.bind(runtime));
+    const stop = vi.fn(async () => {});
+    const handshake = Promise.withResolvers<void>();
+    const open = vi.fn(async () => {
+      await handshake.promise;
+      return { accepts: () => true, bind, stop };
+    });
+    runtime.prewarmUnbound = open;
+    const sessionId = runtimeType === 'dsh' ? 'f413af1c-5d08-475e-87be-95121261b5fc' : 'pending-acyclic';
+    const workspacePath = join(harness.home, 'workspace');
+    const warm = harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario: { type: 'desktop' } });
+    await waitFor(() => open.mock.calls.length === 1, 'transport handshake');
+    expect(harness.engine.isBusy()).toBe(false);
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(false);
+    expect(harness.externalSession.getExternalNativeSessionId()).toBe('');
+    expect(harness.sessionStore.getSessionMetadata(sessionId)).toBeNull();
+    const pendingSend = harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'bind now'), permissionMode: getMaxPermissionForRuntime(runtimeType),
+    });
+    expect(bind).not.toHaveBeenCalled();
+    handshake.resolve();
+    expect(await warm).toEqual({ prewarmed: true });
+    const sent = await pendingSend;
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    expect(bind).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+  });
+
+  it.each(['close', 'permission'] as const)('retires an in-flight unbound Antigravity handshake on %s', async action => {
+    const harness = await createHarness([], { runtimeType: 'antigravity' });
+    const first = Promise.withResolvers<void>();
+    const bind = vi.fn(harness.runtime.startSession.bind(harness.runtime));
+    const stop = vi.fn(async () => {});
+    const open = vi.fn(async (options: SessionStartOptions) => {
+      await first.promise;
+      return { accepts: (next: SessionStartOptions) => next.permissionMode === options.permissionMode, bind, stop };
+    });
+    harness.runtime.prewarmUnbound = open;
+    const sessionId = 'pending-acp-reconfigure';
+    const warm = harness.externalSession.prewarmExternalSession({
+      sessionId, workspacePath: join(harness.home, 'workspace'), scenario: { type: 'desktop' },
+    });
+    await waitFor(() => open.mock.calls.length === 1, 'first ACP handshake');
+    const permissionMode = 'dangerously-skip-permissions';
+    const changed = action === 'close' ? harness.externalSession.stopExternalSession()
+      : harness.externalSession.updateExternalRuntimeConfig({ permissionMode });
+    first.resolve();
+    await Promise.all([warm, changed]);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(bind).not.toHaveBeenCalled();
+    expect(harness.externalSession.getExternalNativeSessionId()).toBe('');
+    expect(harness.engine.isBusy()).toBe(false);
+    if (action === 'permission') {
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(open.mock.calls[1][0]).toMatchObject({ permissionMode, sessionId: open.mock.calls[0][0].sessionId });
+      await harness.externalSession.stopExternalSession();
+    } else expect(open).toHaveBeenCalledTimes(1);
+  });
+
   it('returns the current Antigravity catalog when a temporary query races the first prompt', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     let resolveInstalled!: (models: RuntimeModelInfo[]) => void;
@@ -10912,17 +11125,141 @@ describe('external SessionEngine with fake runtime', () => {
       expect(harness.runtime.startSessionResumeIds).toEqual([undefined, native]);
     }
   });
-  it('retains raw Antigravity MCP selection across a globally filtered desktop push', async () => {
+  it.each(['codex', 'antigravity'] as const)('dispatches the committed %s Launcher settings and names the Session from its first admission', async runtime => {
+    const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource: 'system-cli' });
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    await resetProductSessionBinding({ sessionId: 'pending-cli-birth' });
+    const snapshot = {
+      runtime, runtimeSource: 'system-cli' as const, model: 'workspace-model',
+      permissionMode: runtime === 'codex' ? 'auto-edit' : 'accept-edits',
+      reasoningEffort: 'high', mcpEnabledServers: [],
+      configSnapshotAt: new Date().toISOString(),
+    };
+    const prepared = await harness.engine.materializePendingDesktopSession({
+      workspacePath, phase: 'prepare', birthSnapshot: snapshot,
+    });
+    expect(prepared).toMatchObject({ success: true, metadata: snapshot });
+    const committed = await harness.engine.materializePendingDesktopSession({
+      workspacePath, phase: 'commit', preparedSessionId: prepared.sessionId,
+    });
+    expect(committed).toMatchObject({ success: true, metadata: snapshot });
+
+    const request = desktopRequest(committed.sessionId!, workspacePath, 'First Launcher message');
+    const admitted = await harness.engine.sendDesktopMessage({
+      ...request, permissionMode: snapshot.permissionMode, model: undefined, reasoningEffort: undefined,
+    });
+    await expect(admitted.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(harness.runtime.effectivePermissionMode).toBe(snapshot.permissionMode);
+    expect(harness.runtime.effectiveModel).toBe(snapshot.model);
+    expect(harness.runtime.effectiveEffort).toBe(snapshot.reasoningEffort);
+    expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual([]);
+    expect(harness.sessionStore.getSessionMetadata(committed.sessionId!)).toMatchObject({
+      ...snapshot, title: 'First Launcher message',
+    });
+  });
+
+  it('retains the owned Antigravity MCP selection across globally filtered and stale desktop pushes', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     await harness.engine.sendDesktopMessage({
       ...desktopRequest('agy-mcp-raw', join(harness.home, 'workspace'), 'hello'), permissionMode: 'default',
     });
     expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+    await harness.sessionStore.updateSessionMetadata('agy-mcp-raw', {
+      mcpEnabledServers: ['temporarily-disabled'],
+    });
     expect((await harness.engine.updateMcpServers([], ['temporarily-disabled'])).success).toBe(true);
     expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual(['temporarily-disabled']);
     expect((await harness.engine.updateMcpServers([], [])).success).toBe(true);
+    expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual(['temporarily-disabled']);
+    await harness.sessionStore.updateSessionMetadata('agy-mcp-raw', { mcpEnabledServers: [] });
+    expect((await harness.engine.updateMcpServers([], ['temporarily-disabled'])).success).toBe(true);
     expect(harness.externalSession.getProductExtensionConfigSnapshot().mcpServerIds).toEqual([]);
   });
+  it('restores an unconfirmed Antigravity steer and reuses its queue id after an explicit late rejection', async () => {
+    const harness = await createHarness([
+      { kind: 'silent' }, { kind: 'success', text: 'B done' },
+    ], { runtimeType: 'antigravity', realtimeSteering: true, config: { chatQueueResponseMode: 'realtime' } });
+    const sessionId = 'agy-steer-deferred';
+    const workspacePath = join(harness.home, 'workspace');
+    const send = (text: string) => harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default', clientRequestId: text,
+    });
+    const first = await send('A');
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    const second = await send('B');
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', isInFlight: true, deliveryMode: 'realtime',
+      canCancel: false, canForceExecute: false,
+    })]);
+    await waitFor(() => harness.runtime.steeredMessages.length === 1, 'Antigravity steer submitted');
+    await second.dispatchAcceptance;
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({ id: second.queueId, isInFlight: true })]);
+    harness.runtime.emitForTest({
+      kind: 'user_message_deferred', clientUserMessageId: harness.runtime.steeredMessages[0].clientUserMessageId!,
+    });
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', deliveryMode: 'turn',
+    })]);
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+    expect(harness.runtime.sentMessages).toEqual(['A', 'B']);
+    expect(broadcastEvents.filter(({ event }) => event === 'queue:started')).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ queueId: second.queueId, clientRequestId: 'B' }) }),
+    ]);
+    expect(harness.engine.getQueueStatus()).toEqual([]);
+  });
+
+  it.each(['failure', 'success'] as const)('orders an Antigravity queued write relative to early native events (%s)', async outcome => {
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity' });
+    const sessionId = 'agy-queued-write-failure';
+    const workspacePath = join(harness.home, 'workspace');
+    const send = (text: string) => harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default', clientRequestId: text,
+    });
+    const first = await send('A');
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    const write = Promise.withResolvers<void>();
+    const sendMessage = vi.spyOn(harness.runtime, 'sendMessage').mockReturnValueOnce(write.promise);
+    const second = await send('B');
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
+    expect(harness.engine.getQueueStatus()).toEqual([expect.objectContaining({
+      id: second.queueId, clientRequestId: 'B', isInFlight: true, canCancel: false,
+    })]);
+    expect(broadcastEvents).toContainEqual({
+      event: 'queue:added', data: expect.objectContaining({ queueId: second.queueId, isInFlight: true, canCancel: false }),
+    });
+    await expect(harness.engine.cancelQueuedMessage(second.queueId!)).resolves.toEqual({ status: 'not_cancelled' });
+    if (outcome === 'success') {
+      harness.runtime.emitForTest({ kind: 'text_delta', text: 'B answer' });
+      harness.runtime.emitForTest({ kind: 'text_stop' });
+      harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed', result: 'B answer' });
+      expect(broadcastEvents.some(({ event }) => event === 'queue:started')).toBe(false);
+      write.resolve();
+      await expect(second.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      const messages = (await harness.sessionStore.getSessionData(sessionId))?.messages ?? [];
+      const user = messages.findIndex(message => message.role === 'user' && message.content === 'B');
+      const assistant = messages.findIndex(message => message.role === 'assistant' && JSON.stringify(message.content).includes('B answer'));
+      expect(user).toBeGreaterThanOrEqual(0);
+      expect(assistant).toBeGreaterThan(user);
+      return;
+    }
+    write.reject(new Error('CLI pipe unavailable'));
+    await expect(second.dispatchAcceptance).resolves.toMatchObject({ accepted: false });
+    expect(harness.engine.getQueueStatus()).toEqual([]);
+    expect(broadcastEvents).toContainEqual({
+      event: 'queue:cancelled', data: expect.objectContaining({
+        queueId: second.queueId, clientRequestId: 'B', failedUserMessage: expect.objectContaining({ content: 'B' }),
+      }),
+    });
+    expect(broadcastEvents.some(({ event }) => event === 'queue:started')).toBe(false);
+    const data = await harness.sessionStore.getSessionData(sessionId);
+    expect(data?.messages.filter(message => message.role === 'user').map(message => message.content)).toEqual(['A']);
+  });
+
   it.each(['stop', 'force'] as const)('applies the desktop %s queue contract to Antigravity', async action => {
     const harness = await createHarness([
       { kind: 'silent' }, { kind: 'success', text: 'C done' }, { kind: 'success', text: 'B done' },

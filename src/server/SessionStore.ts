@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import type { DshProjectionCursor, MessageUsage, PendingConversationMutation, PendingDshMutation, PendingDshRootOperation, SessionMetadata, SessionData, SessionMessage, SessionStats } from './types/session';
 import type { PendingDshInput } from './types/session';
 import { createSessionMetadata, generateSessionTitle, ownsSessionMetadataBirth } from './types/session';
+import { loadProjects } from './utils/admin-config';
 import { isValidProductSessionId, resolveTranscriptFormat } from '../shared/transcriptFormat';
 import { createTranscriptProjection, fromStoredTranscriptMessage, transcriptMessages, type TranscriptProjection, type TranscriptSaveStatus, type TranscriptObject } from '../shared/sessionTranscript';
 import { copyForkAttachments, discardForkAttachments } from './session-transcript/fork-attachments';
@@ -112,6 +113,7 @@ async function sessionTranscriptFormat(metadata: SessionMetadata | null, session
 
 async function publishV2Metadata(
     metadata: SessionMetadata, patch: Partial<SessionMetadata>, birth: boolean, committed?: TranscriptCommitTarget,
+    forkSourceSessionId?: string,
 ): Promise<SessionMetadata> {
     return withSessionsLock(async () => {
         let all: SessionMetadata[];
@@ -139,7 +141,13 @@ async function publishV2Metadata(
             } : safePatch;
         }
         // V2 never writes a cached full row over another owner's unrelated fields.
-        const updated = existing ? { ...existing, ...patch } : metadata;
+        const forkSource = !existing && forkSourceSessionId
+            ? all.find(row => row.id === forkSourceSessionId) : undefined;
+        const updated = existing ? {
+            ...existing, ...patch,
+            projectId: existing.projectId,
+            relatedWorkspacePaths: existing.relatedWorkspacePaths,
+        } : forkSource ? inheritForkWorkspace(metadata, forkSource) : metadata;
         if (index < 0) all.push(updated); else all[index] = updated;
         await asyncFs.mkdir(MYAGENTS_DIR, { recursive: true });
         const file = await asyncFs.open(SESSIONS_TMP_FILE, 'w');
@@ -149,6 +157,14 @@ async function publishV2Metadata(
         await syncTranscriptDirectory(MYAGENTS_DIR);
         return updated;
     });
+}
+
+function inheritForkWorkspace(target: SessionMetadata, source: SessionMetadata): SessionMetadata {
+    return {
+        ...target,
+        projectId: source.origin?.kind === 'registered-agent' ? null : source.projectId,
+        relatedWorkspacePaths: source.relatedWorkspacePaths,
+    };
 }
 
 function createActiveTranscript(metadata: SessionMetadata, birth: boolean, decoded?: DecodedTranscript, incompleteSource = false): SessionTranscript {
@@ -1190,13 +1206,29 @@ export async function mutateGlobalSessionUserTag(
  */
 export function getSessionsByAgentDir(agentDir: string): SessionMetadata[] {
     const all = getAllSessionMetadata();
+    const projects = new Map(loadProjects().map(project => [project.id, project.path]));
     return all
         // #320 family: session agentDir and the caller's path come from
         // different stores (sessions.json vs projects.json/config) — on
         // Windows they disagree on separators/drive case, so raw === drops
         // every session. Compare on the canonical identity.
-        .filter(s => workspacePathsEqual(s.agentDir, agentDir))
+        .filter(s => s.origin?.kind !== 'registered-agent'
+            && workspacePathsEqual(s.projectId === undefined ? s.agentDir : projects.get(s.projectId ?? ''), agentDir))
         .sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime());
+}
+
+/** Pin legacy history before the Project releases its exclusive path claim. */
+export async function bindLegacyWorkspaceSessions(projectId: string | null, agentDir: string): Promise<void> {
+    ensureStorageDir();
+    await withSessionsLock(async () => {
+        const all = readSessionsIndexForWrite();
+        const eligible = all.filter(session => session.projectId === undefined
+            && workspacePathsEqual(session.agentDir, agentDir)
+            && session.origin?.kind !== 'registered-agent');
+        if (eligible.length === 0) return;
+        for (const session of eligible) session.projectId = projectId;
+        atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+    });
 }
 
 /**
@@ -1204,9 +1236,14 @@ export function getSessionsByAgentDir(agentDir: string): SessionMetadata[] {
  */
 export function getSessionMetadata(sessionId: string): SessionMetadata | null {
     const active = activeTranscripts.get(sessionId);
-    if (active) return active.isRevoked ? null : active.metadata;
+    if (active?.isRevoked) return null;
+    if (active && active.metadata.projectId !== undefined) return active.metadata;
     const all = getAllSessionMetadata();
-    return all.find(s => s.id === sessionId) ?? null;
+    const persisted = all.find(s => s.id === sessionId);
+    if (!active) return persisted ?? null;
+    return persisted?.projectId === undefined
+        ? active.metadata
+        : { ...active.metadata, projectId: persisted.projectId };
 }
 
 export function getPersistedSessionOrigin(sessionId: string): SessionOrigin | undefined {
@@ -1298,6 +1335,7 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             pendingDshRootOperation: _root, pendingDshRootInputs: _roots, pendingDshInputs: _inputs,
             pendingDshMutation: _mutation, dshProjectionCursor: _cursor,
             id: _id, transcriptFormat: _format, createdAt: _createdAt, agentDir: _agentDir,
+            projectId: _project, relatedWorkspacePaths: _directories,
             materializationState: _prepared, materializationSourceSessionId: _source,
             ...patch
         } = session;
@@ -1323,7 +1361,10 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             }
             // Full metadata callers do not own input settlement. A stale
             // snapshot must neither erase a pending intent nor resurrect one.
-            all[index] = { ...session, pendingDshInputs: current.pendingDshInputs };
+            all[index] = {
+                ...session, projectId: current.projectId, relatedWorkspacePaths: current.relatedWorkspacePaths,
+                pendingDshInputs: current.pendingDshInputs,
+            };
         } else {
             all.push(session);
         }
@@ -3092,7 +3133,7 @@ export async function stageDshForkProduct(input: {
                 const source = all.find(session => session.id === input.sourceSessionId);
                 const pending = source && exactPendingDshMutation(source, input.clientMutationId);
                 if (
-                    pending?.kind !== 'dsh-fork'
+                    !source || pending?.kind !== 'dsh-fork'
                     || pending.targetProductSessionId !== targetSessionId
                     || input.targetMetadata.materializationState !== 'prepared'
                     || input.targetMetadata.materializationSourceSessionId !== input.sourceSessionId
@@ -3111,9 +3152,10 @@ export async function stageDshForkProduct(input: {
                     }
                     return { success: true, value: existing };
                 }
-                all.push(input.targetMetadata);
+                const target = inheritForkWorkspace(input.targetMetadata, source);
+                all.push(target);
                 writeDshSessionsIndex(all, input.sourceSessionId);
-                return { success: true, value: input.targetMetadata };
+                return { success: true, value: target };
             });
             if (!staged.success) return staged;
             const targetPath = staged.value.transcriptFormat === 2 ? getV2SessionFilePath(targetSessionId) : getSessionFilePath(targetSessionId);
@@ -4282,6 +4324,7 @@ export async function updateSessionMetadata(
         | 'reasoningEffort'
         | 'permissionMode'
         | 'mcpEnabledServers'
+        | 'systemCodexMcpSelectionVersion'
         | 'enabledPluginIds'
         | 'enabledOfficialToolIds'
         | 'providerId'
@@ -4592,7 +4635,9 @@ export async function removeMcpServerFromSessionSnapshots(serverId: string): Pro
  * snapshot capture (PRD §6.2 pit-of-success).
  */
 export async function createSession(agentDir: string, snapshot?: Partial<SessionMetadata>): Promise<SessionMetadata> {
-    const session = createSessionMetadata(agentDir, snapshot);
+    const workspace = snapshot?.origin?.kind === 'registered-agent' || snapshot?.projectId !== undefined
+        ? {} : (await import('./utils/session-workspace-directories')).snapshotSessionWorkspace(agentDir);
+    const session = createSessionMetadata(agentDir, { ...workspace, ...snapshot });
     await saveSessionMetadata(session);
     console.log(`[SessionStore] Created session ${session.id} for ${agentDir} runtime=${session.runtime} configSnapshot=${session.configSnapshotAt ? 'yes' : 'no'}`);
     return session;
@@ -4628,7 +4673,7 @@ export async function publishForkSession(
     const prepared: SessionMetadata = { ...metadata, materializationState: 'prepared', materializationSourceSessionId: sourceSessionId };
     let candidate: TranscriptFile | undefined;
     try {
-        await publishV2Metadata(prepared, {}, true);
+        await publishV2Metadata(prepared, {}, true, undefined, sourceSessionId);
         const copied = await copyForkAttachments(messages, metadata.id);
         const projection = createTranscriptProjection();
         for (const message of copied) {

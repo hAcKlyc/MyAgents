@@ -1,5 +1,5 @@
 import type { ProviderExecutionIntent } from '../../shared/providerExecution';
-import { runtimeBackedProviderPermissionMode } from '../../shared/providerExecution';
+import { isRuntimeBackedProviderId, projectManagedCodexPermissionToRuntime } from '../../shared/providerExecution';
 import {
   coerceRuntimeBirthReasoningEffort,
 } from '../../shared/runtimeBirthFields';
@@ -15,7 +15,7 @@ export type ProviderSwitchSessionBirth = {
     runtimeSource?: RuntimeSource;
     providerExecutionIdentity?: Extract<ProviderExecutionIntent, { kind: 'runtime-backed-provider' }>;
     providerId?: string;
-    model?: string;
+    model?: string | null;
     permissionMode?: string;
     reasoningEffort?: string;
     mcpEnabledServers?: string[];
@@ -27,7 +27,6 @@ export type ProviderSwitchSessionBirth = {
 export { resolveProviderSwitchIntegratedRuntime } from '../../shared/runtimeProviderProjection';
 
 export function buildProviderSwitchSessionBirth(args: {
-  targetIntent: ProviderExecutionIntent;
   providerId: string;
   model: string;
   permissionMode: string;
@@ -37,6 +36,9 @@ export function buildProviderSwitchSessionBirth(args: {
   enabledOfficialToolIds?: OfficialToolId[];
   targetIntegratedRuntime: 'builtin' | 'dsh';
 }): ProviderSwitchSessionBirth {
+  if (isRuntimeBackedProviderId(args.providerId)) {
+    throw new Error('Select MyAgents (Codex) from the Runtime menu to start a managed session.');
+  }
   const common = {
     permissionMode: args.permissionMode,
     reasoningEffort: args.reasoningEffort,
@@ -44,25 +46,6 @@ export function buildProviderSwitchSessionBirth(args: {
     enabledPluginIds: args.enabledPluginIds,
     ...(args.enabledOfficialToolIds !== undefined ? { enabledOfficialToolIds: args.enabledOfficialToolIds } : {}),
   };
-
-  if (args.targetIntent.kind === 'runtime-backed-provider') {
-    const permissionMode =
-      runtimeBackedProviderPermissionMode(args.targetIntent, args.permissionMode);
-    const reasoningEffort =
-      coerceRuntimeBirthReasoningEffort(args.reasoningEffort, args.targetIntent.runtime);
-    return {
-      runtime: args.targetIntent.runtime,
-      opts: {
-        ...common,
-        permissionMode,
-        reasoningEffort,
-        runtimeSource: args.targetIntent.runtimeSource,
-        providerExecutionIdentity: args.targetIntent,
-        providerId: args.targetIntent.providerId,
-        model: args.targetIntent.model,
-      },
-    };
-  }
 
   return {
     runtime: args.targetIntegratedRuntime,
@@ -75,7 +58,8 @@ export function buildProviderSwitchSessionBirth(args: {
 }
 
 export function buildRuntimeBackedInitialSessionBirth(args: {
-  identity: Extract<ProviderExecutionIntent, { kind: 'runtime-backed-provider' }>;
+  identity?: Extract<ProviderExecutionIntent, { kind: 'runtime-backed-provider' }>;
+  model?: string | null;
   permissionMode?: string;
   reasoningEffort?: string;
   mcpEnabledServers?: string[];
@@ -84,19 +68,20 @@ export function buildRuntimeBackedInitialSessionBirth(args: {
 }): ProviderSwitchSessionBirth {
   const permissionMode =
     args.permissionMode !== undefined
-      ? runtimeBackedProviderPermissionMode(args.identity, args.permissionMode)
+      ? projectManagedCodexPermissionToRuntime(args.permissionMode)
       : undefined;
   const reasoningEffort =
     args.reasoningEffort !== undefined
-      ? coerceRuntimeBirthReasoningEffort(args.reasoningEffort, args.identity.runtime)
+      ? coerceRuntimeBirthReasoningEffort(args.reasoningEffort, 'codex')
       : undefined;
+  const model = args.identity?.model ?? args.model;
   return {
-    runtime: args.identity.runtime,
+    runtime: 'codex',
     opts: {
-      runtimeSource: args.identity.runtimeSource,
-      providerExecutionIdentity: args.identity,
-      providerId: args.identity.providerId,
-      model: args.identity.model,
+      runtimeSource: 'managed-provider',
+      providerId: 'codex-sub',
+      ...(args.identity ? { providerExecutionIdentity: args.identity } : {}),
+      ...(model !== undefined ? { model } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(args.mcpEnabledServers !== undefined ? { mcpEnabledServers: args.mcpEnabledServers } : {}),

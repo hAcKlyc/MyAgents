@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { BuiltinTurnLifecycleDeps, BuiltinTurnLifecycle } from '../builtin-session/turn-lifecycle';
 
@@ -29,7 +32,7 @@ vi.mock('../sse', async importOriginal => ({
   broadcastLive: vi.fn(),
 }));
 
-import { cancelImRequest, cancelQueueItem, forceExecuteQueueItem, getAgentState, interruptCurrentResponse } from '../agent-session';
+import { cancelImRequest, cancelQueueItem, forceExecuteQueueItem, getAgentState, initializeAgent, interruptCurrentResponse } from '../agent-session';
 import { broadcast } from '../sse';
 import { getQuerySession, resetLifecycleForTest, setQuerySession, waitForMessage } from '../builtin-session/lifecycle';
 import { beginPromotedItem, getInFlightQueueId, getMessageQueue, getPendingMidTurnQueue, getTurnAdmissionTicket, getTurnBoundaryQueue, isPromotedItemCanceled, pushMessage, pushPendingMidTurn, pushTurnBoundary, resetQueueForTest, setInFlightQueueItem, setTurnAdmissionTicket } from '../builtin-session/queue';
@@ -135,7 +138,10 @@ describe('builtin local input cancellation and force ownership (#648)', () => {
     captured.deps!.setStreamingMessage(false); captured.deps!.setSessionState('idle');
     vi.clearAllMocks();
   });
-  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
 
   it('settles Stop only after local cancellation observers, retaining the idle Query', async () => {
     const query = retainedQuery();
@@ -231,14 +237,20 @@ describe('builtin local input cancellation and force ownership (#648)', () => {
   });
 
   it('force promotes a pending local target through the existing lockstep owner', async () => {
-    retainedQuery(); const target = localInput('pending', { wasQueued: true }); const received = vi.fn();
-    waitForMessage(() => undefined).then(received);
-    pushPendingMidTurn({ queueId: target.id, userMessage: { id: 'synthetic', role: 'user', content: 'synthetic', timestamp: '' }, sourceItem: target });
-    await expect(forceExecuteQueueItem(target.id)).resolves.toBe(true);
-    await Promise.resolve();
-    expect(received).toHaveBeenCalledWith(target);
-    expect(getPendingMidTurnQueue()).toHaveLength(0);
-    expect(getInFlightQueueId()).toBe(target.id);
+    const workspace = mkdtempSync(join(tmpdir(), 'myagents-builtin-interrupt-'));
+    try {
+      await initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+      retainedQuery(); const target = localInput('pending', { wasQueued: true }); const received = vi.fn();
+      waitForMessage(() => undefined).then(received);
+      pushPendingMidTurn({ queueId: target.id, userMessage: { id: 'synthetic', role: 'user', content: 'synthetic', timestamp: '' }, sourceItem: target });
+      await expect(forceExecuteQueueItem(target.id)).resolves.toBe(true);
+      await Promise.resolve();
+      expect(received).toHaveBeenCalledWith(target);
+      expect(getPendingMidTurnQueue()).toHaveLength(0);
+      expect(getInFlightQueueId()).toBe(target.id);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
   it.each(['pending', 'boundary'] as const)('settles final IM %s input through its exact cancellation owner', async location => {
     retainedQuery(); const source = localInput('local', { requestId: 'im-local' });

@@ -21,6 +21,7 @@
 - `sidecar/health.rs`：`wait_for_health`、`wait_for_readiness`、`check_sidecar_http_health`
 - `sidecar/spawn.rs`：Node/script 定位、路径 normalize、spawn diagnostic
 
+- TCP 成功后，HTTP readiness 首次立即探测；其后按 20、40、80、150、250ms 轮询。每次 HTTP 与 sleep 共用同一截止时间。
 - TCP health check 指数退避 50→500ms（前 5 次累计 1.25s 覆盖常见冷启动窗口），代替固定 500ms 轮询
 - `try_wait()` 非阻塞，crash 检测由 health loop 的 alive check 承担，不另加固定 guard sleep。
 - TCP 可连接只表示存活。Global 初次启动与 monitor replacement 均在 manager 锁外等待 `/health/ready`，完成后由 manager 校验当前 generation / desired owner，再发布 `healthy` 与 CLI port。Session 也在自己的生命周期入口等待 readiness；不得将 TCP 成功直接当作路由可用，否则启动期一次性模型查询会收到 503。
@@ -46,7 +47,7 @@ SDK `schedulePreWarm` 只接受 `builtin` Runtime，不能用“不是 external 
 
 `DeferredInitState` 是路由级就绪权威：`sidecar-composition.ts` 会在调用 handler 或解析请求体前拒绝未知路由和角色不匹配的路由；其余允许的路由除 `/health`、`/refs/:id` 外，由 route gate 读取状态机，未就绪时返回结构化 503。`/health/live`、`/health/ready`、`/health/functional` 分别表达存活、就绪和功能状态；初始化失败只写入这一状态机，不再维护第二条 Promise 失败通道。稳定运行后，这些检查都只是内存判断。Browser/Vite 的单进程开发模式由 `start_dev.sh --dev-union` 显式启用；生产环境只有 Rust 传入的 `global|session` 两种角色。详见 `pit_of_success.md` 的「DeferredInitState」节。
 
-`warmupShellPath()` 用异步 `execFile` 发现 interactive login Shell 的 PATH，不阻塞 Sidecar TCP accept；真正依赖 CLI 定位的入口等待同一次发现结果。
+Rust 在 App 启动时异步探测登录 Shell 的 PATH 与终端代理；新 Sidecar 直接消费已发布快照。首个 Sidecar 比探测更早启动时，`warmupShellPath()` 使用一次异步探测；CLI 定位等待同一次结果。手动重新检测会先刷新 Shell，再扫描 Runtime。已有 Sidecar 的出生环境随当前进程保留。
 
 ## Tab fast-path
 
@@ -89,6 +90,8 @@ observer 每次异步完成都核对原 Query/map revision。读取失败只标�
 pre-warm 创建后续直接复用的真实 Query，builtin 的 Query-scoped 配置和资源始终服从既有 lifecycle owner；不能假设首条消息一定经过非 pre-warm 初始化分支。
 
 ## Tier 2 懒加载
+
+Admin、OpenAI bridge、ZIP 解析和具体 Runtime 实现均在首次使用时动态加载；标题生成复用同一加载入口并独立创建 adapter。DSH 的 SessionEngine 可同步选择，原生 Runtime 与存储管理只在实际操作时加载。生产采用单文件 bundle，验收检查这些模块的初始化调用是否发生在启动期。`.dependency-cruiser.cjs` 检查回流到重模块的静态依赖。
 
 ### 大模块改为 `await import()`
 

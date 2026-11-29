@@ -5,7 +5,7 @@ import { createRef } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ImagePreviewProvider } from '@/context/ImagePreviewContext';
-import type { PermissionMode, Provider } from '@/config/types';
+import type { Provider } from '@/config/types';
 import { i18n } from '@/i18n';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import { MANAGED_BROWSER_MCP_ID } from '../../shared/browserTools';
@@ -22,7 +22,6 @@ import type { SimpleChatInputProps } from './chat-input/types';
 import { ToastProvider } from './Toast';
 
 const workspaceMocks = vi.hoisted(() => ({
-  modelCatalogStatus: 'ready' as 'ready' | 'loading' | 'error',
   discovery: vi.fn(),
   service: {
     isAvailable: true,
@@ -63,7 +62,7 @@ function deferred<T>() {
 vi.mock('@tauri-apps/api/core', () => ({ invoke: workspaceMocks.discovery }));
 
 vi.mock('@/config/useConfigData', () => ({
-  useConfigData: () => ({ config: { chatSendShortcut: 'enter' }, projects: [], managedCodexModelCatalogStatus: workspaceMocks.modelCatalogStatus }),
+  useConfigData: () => ({ config: { chatSendShortcut: 'enter' }, projects: [] }),
 }));
 
 vi.mock('@/hooks/useWorkspaceFileService', () => ({
@@ -104,22 +103,45 @@ describe('SimpleChatInput send paths', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
   });
 
-  it('requires a concrete model for a new managed selection even when the provider is ready', () => {
+  it('can send with the native default while the managed catalog is empty', async () => {
     const onSend = renderInput({
       runtime: 'codex', usesExternalRuntimeControls: false, providerAvailable: true,
       provider: { ...MANAGED_CODEX_PROVIDER, runtimeReady: true },
     });
     const textbox = screen.getByRole('textbox');
-    fireEvent.change(textbox, { target: { value: 'keep this draft until a model is chosen' } });
-    expect(screen.getAllByRole('button').at(-1)).toBeDisabled();
+    fireEvent.change(textbox, { target: { value: 'use native defaults' } });
+    expect(screen.getByTitle('切换模型')).toHaveTextContent('默认');
+    expect(screen.getAllByRole('button').at(-1)).not.toBeDisabled();
     fireEvent.keyDown(textbox, { key: 'Enter', code: 'Enter' });
-    expect(onSend).not.toHaveBeenCalled();
-    expect(textbox).toHaveValue('keep this draft until a model is chosen');
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+  });
+
+  it('shows the managed default and its reasoning options and tools on the launcher', async () => {
+    const server = { id: 'test-mcp', name: 'Test MCP', type: 'stdio' as const, isBuiltin: false };
+    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true };
+    renderInput({
+      mode: 'launcher', runtime: 'codex', usesExternalRuntimeControls: false,
+      provider, providers: [provider],
+      runtimeModels: [{
+        value: 'native-codex', displayName: 'Native Codex', isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      }],
+      onReasoningEffortChange: vi.fn(),
+      mcpServers: [server], workspaceMcpEnabled: [server.id], globalMcpEnabled: [server.id],
+    });
+    const modelTrigger = screen.getByTitle('切换模型');
+    expect(modelTrigger).toHaveTextContent('默认模型（Native Codex）');
+    fireEvent.click(modelTrigger);
+    expect(screen.getByTitle('Native Codex')).not.toHaveAttribute('aria-current');
+    const effort = screen.getByRole('button', { name: /推理强度.*默认/ });
+    fireEvent.mouseEnter(effort);
+    expect(await screen.findByRole('button', { name: 'high' })).toBeVisible();
+    fireEvent.click(screen.getByTitle(/使用工具/));
+    expect(await screen.findByText(server.name)).toBeVisible();
   });
 
   beforeEach(() => {
     vi.clearAllMocks();
-    workspaceMocks.modelCatalogStatus = 'ready';
     workspaceMocks.discovery.mockResolvedValue({ items: [], complete: true, networkStatus: 'connecting', authGeneration: 0, principalId: null, networkId: null });
     workspaceMocks.service.searchFilesPage.mockResolvedValue({ items: [], complete: true, hasMore: false, scanLimitReached: false, nextCursor: null });
     workspaceMocks.service.importBase64Files.mockResolvedValue({
@@ -137,11 +159,11 @@ describe('SimpleChatInput send paths', () => {
 
   it('shows a catalogue error and offers reload without discarding the selected model or draft', async () => {
     await i18n.changeLanguage('zh-CN');
-    workspaceMocks.modelCatalogStatus = 'error';
-    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true };
+    const provider = { ...MANAGED_CODEX_PROVIDER, runtimeReady: true,
+      models: [{ model: 'saved-model', modelName: 'Installed catalog name', modelSeries: 'codex' }] };
     const refresh = vi.fn();
     renderInput({ runtime: 'codex', usesExternalRuntimeControls: false, provider,
-      providers: [provider], selectedModel: 'saved-model', onRefreshProviders: refresh });
+      providers: [provider], selectedModel: 'saved-model', runtimeModels: [], runtimeModelsError: true, onRuntimeModelsRetry: refresh });
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'my draft' } });
     fireEvent.click(screen.getByTitle('切换模型'));
     expect(screen.getByRole('status')).toHaveTextContent('模型列表加载失败');
@@ -375,7 +397,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const onReasoningEffortChange = vi.fn();
     const provider = { id: 'codex-sub', name: 'Codex', primaryModel: 'sol', models: [{ model: 'sol', modelName: 'Sol', defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'new-only-tier' }] }] } as Provider;
-    renderInput({ runtime: 'builtin', provider, providers: [provider], selectedModel: 'sol', reasoningEffort: 'high', managedReasoningModel: null, onReasoningEffortChange });
+    renderInput({ runtime: 'builtin', provider, providers: [provider], selectedModel: 'sol', reasoningEffort: 'high', runtimeModels: [], onReasoningEffortChange });
     fireEvent.click(screen.getByTitle('切换模型'));
     fireEvent.mouseEnter(screen.getByText('推理强度').parentElement!);
     expect(screen.queryByText('new-only-tier')).not.toBeInTheDocument();
@@ -435,7 +457,7 @@ describe('SimpleChatInput send paths', () => {
   ])('maps $name permission boundaries to the shared line icon vocabulary', async ({ runtime, modes, expectedIcons }) => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
-    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: modes.find(m => !m.hidden)!.value as PermissionMode });
+    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: modes.find(m => !m.hidden)!.value });
 
     await user.click(screen.getByTitle('切换执行模式'));
 
@@ -453,7 +475,7 @@ describe('SimpleChatInput send paths', () => {
 
   it('cycles Claude Code choices without returning to hidden modes', () => {
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime: 'claude-code', runtimePermissionModes: CC_PERMISSION_MODES, permissionMode: 'dontAsk' as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime: 'claude-code', runtimePermissionModes: CC_PERMISSION_MODES, permissionMode: 'dontAsk', onPermissionModeChange });
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true });
     expect(onPermissionModeChange).toHaveBeenCalledWith('acceptEdits');
   });
@@ -465,20 +487,25 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: initial as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime, runtimePermissionModes: modes, permissionMode: initial, onPermissionModeChange });
     await user.click(screen.getByTitle('切换执行模式'));
     await user.click(screen.getByText('完全自主'));
     expect(onPermissionModeChange).toHaveBeenCalledWith(key);
   });
 
-  it('uses product mode names and the native automatic-review description for managed Codex', async () => {
+  it.each(['builtin', 'codex'] as const)('uses the same native Codex approval presets in the %s composer', async runtime => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
-    renderInput({ runtime: 'builtin', provider: { id: 'codex-sub', name: 'Codex' } as Provider, permissionMode: 'auto' });
-    await user.click(screen.getByTitle('切换执行模式'));
-    expect(screen.getByText('由 Codex 自动审查审批请求，仅潜在不安全操作需确认')).toBeInTheDocument();
-    expect(screen.getByText('规划')).toBeInTheDocument();
-    expect(screen.getByText('完全自主')).toBeInTheDocument();
+    const onPermissionModeChange = vi.fn();
+    renderInput({ runtime, runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest', onPermissionModeChange });
+    const trigger = screen.getByTitle('切换执行模式');
+    expect(trigger).toHaveTextContent('Suggest');
+    await user.click(trigger);
+    expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^帮我批准/ }));
+    expect(onPermissionModeChange).toHaveBeenCalledWith('full-auto');
   });
 
   it('shows only the three Antigravity choices and sends their own permission values', async () => {
@@ -486,7 +513,7 @@ describe('SimpleChatInput send paths', () => {
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
     renderInput({ runtime: 'antigravity', runtimePermissionModes: ANTIGRAVITY_PERMISSION_MODES,
-      permissionMode: 'plan' as PermissionMode, onPermissionModeChange });
+      permissionMode: 'plan', onPermissionModeChange });
     expect(screen.getByTitle('切换执行模式')).toHaveTextContent('规划');
     for (const choice of ANTIGRAVITY_PERMISSION_MODES.filter(mode => !mode.hidden)) {
       await user.click(screen.getByTitle('切换执行模式'));
@@ -502,7 +529,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();
     const onPermissionModeChange = vi.fn();
-    renderInput({ runtime: 'codex', runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest' as PermissionMode, onPermissionModeChange });
+    renderInput({ runtime: 'codex', runtimePermissionModes: CODEX_PERMISSION_MODES, permissionMode: 'suggest', onPermissionModeChange });
     expect(screen.getByTitle('切换执行模式')).toHaveTextContent('Suggest');
     await user.click(screen.getByTitle('切换执行模式'));
     expect(screen.getByText('请求批准')).toBeInTheDocument();
@@ -818,6 +845,7 @@ describe('SimpleChatInput send paths', () => {
     await i18n.changeLanguage('en-US');
     const user = userEvent.setup();
     renderInput({
+      runtime: 'claude-code',
       runtimeMcpTools: [
         'mcp__playwright__browser_click',
         'mcp__playwright__browser_navigate',
@@ -836,6 +864,63 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('tavily-search')).toBeInTheDocument();
     expect(toolsButton).toHaveTextContent('2');
     expect(screen.queryByText('browser_click')).not.toBeInTheDocument();
+  });
+
+  it('keeps a native Codex MCP service read-only alongside the skipped MyAgents selection', async () => {
+    await i18n.changeLanguage('en-US');
+    const user = userEvent.setup();
+    renderInput({
+      runtime: 'codex',
+      runtimeMcpTools: ['mcp__native_search__lookup'],
+      mcpServers: [{ id: 'native.search', name: 'MyAgents Search' }],
+      globalMcpEnabled: ['native.search'],
+      workspaceMcpEnabled: ['native.search'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'codex', runtimeSource: 'system-cli',
+        runtimeGeneration: 1, configGeneration: 1, configFingerprint: 'fixture',
+        catalogGeneration: 1, revision: 1, observedAt: 1, dispatch: { state: 'settled' },
+        servers: [{
+          id: 'native.search', nativeName: 'native_search', desired: true, state: 'failed',
+          errorCode: 'MCP_NATIVE_NAME_CONFLICT', toolCount: 0, attemptGeneration: 1, updatedAt: 1,
+        }],
+        tools: ['mcp__native_search__lookup'],
+      },
+    });
+    await user.click(screen.getByTitle('Use tools'));
+    expect(screen.getByText('Native CLI MCP')).toBeVisible();
+    expect(screen.getByText('native_search')).toBeVisible();
+    expect(screen.getByText('MyAgents Search')).toBeVisible();
+    expect(screen.getByText('Skipped because the CLI already has a server with this name')).toBeVisible();
+  });
+
+  it.each([
+    { runtime: 'antigravity', mode: 'chat', readOnly: true },
+    { runtime: 'antigravity', mode: 'launcher', readOnly: false },
+    { runtime: 'codex', mode: 'chat', readOnly: false },
+  ] as const)('uses the Tools label with $runtime $mode selection', async ({ runtime, mode, readOnly }) => {
+    await i18n.changeLanguage('zh-CN');
+    const user = userEvent.setup();
+    const onWorkspaceMcpToggle = vi.fn();
+    renderInput({
+      mode, runtime, usesExternalRuntimeControls: true,
+      mcpServers: [{ id: 'receipt', name: 'Receipt' }],
+      globalMcpEnabled: ['receipt'], workspaceMcpEnabled: ['receipt'], onWorkspaceMcpToggle,
+    });
+    const toolsButton = screen.getByTitle('使用工具');
+    expect(toolsButton).toHaveTextContent('工具');
+    await user.click(toolsButton);
+
+    const tool = screen.getByRole('switch', { name: 'Receipt', checked: true });
+    if (readOnly) {
+      expect(tool).toBeDisabled();
+      expect(screen.getByText('此会话的 MCP 服务已固定。可在新会话开始前调整。')).toBeVisible();
+      await user.click(tool);
+      expect(onWorkspaceMcpToggle).not.toHaveBeenCalled();
+    } else {
+      expect(tool).toBeEnabled();
+      await user.click(tool);
+      expect(onWorkspaceMcpToggle).toHaveBeenCalledWith('receipt', false);
+    }
   });
 
   it('counts Managed Runtime MCP rows and only shows error status details', async () => {
@@ -1242,7 +1327,7 @@ describe('SimpleChatInput send paths', () => {
     const refresh = vi.fn();
     const input = (models: { value: string; displayName: string }[], loading = false) => (
       <ToastProvider><ImagePreviewProvider>
-        <SimpleChatInput runtime={runtime} isLoading={false} onSend={vi.fn()} runtimeModels={models} runtimeModelsLoading={loading} onRefreshProviders={refresh} />
+        <SimpleChatInput runtime={runtime} isLoading={false} onSend={vi.fn()} runtimeModels={models} runtimeModelsLoading={loading} onRuntimeModelsRetry={refresh} />
       </ImagePreviewProvider></ToastProvider>
     );
     const view = render(input([], true));
@@ -1328,6 +1413,22 @@ describe('SimpleChatInput send paths', () => {
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab', shiftKey: true });
     expect(onPermissionModeChange).toHaveBeenCalledWith('dangerously-skip-permissions');
     expect(screen.getByText(/完全访问权限允许 Antigravity/)).toBeInTheDocument();
+  });
+
+  it('lets the Managed Codex Launcher return to the native default', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onModelChange = vi.fn();
+    const provider = { id: 'codex-sub', name: 'MyAgents (Codex)', models: [] } as unknown as Provider;
+    renderInput({
+      mode: 'launcher', runtime: 'codex', usesExternalRuntimeControls: false,
+      provider, providers: [provider], availableProviderIds: [provider.id],
+      runtimeModels: [{ value: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', isDefault: true }],
+      selectedModel: 'gpt-5.6-sol', onModelChange,
+    });
+
+    fireEvent.click(screen.getByTitle('切换模型'));
+    fireEvent.click(screen.getByRole('button', { name: /^默认$/ }));
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith();
   });
 
   it('does not show the custom model service row for user-managed CLI runtimes', async () => {

@@ -205,52 +205,16 @@ describe('sessionPermissionCeiling', () => {
     }
   });
 
-  it('enforces Managed Codex (codex/managed-provider) permission rules excluding full-auto', () => {
-    expect(canonicalPermissionModeForTier('codex', 1, 'managed-provider')).toBeNull();
-    expect(canonicalPermissionModeForTier('codex', 2, 'managed-provider')).toBe('auto-edit');
-    expect(
-      resolveSessionStartPermissionMode({
-        targetRuntime: 'codex',
-        targetRuntimeSource: 'system-cli',
-        targetEffectivePermissionMode: 'full-auto',
-        requestedRuntime: 'codex',
-        requestedRuntimeSource: 'managed-provider',
-      }),
-    ).toEqual({
-      ok: true,
-      permissionMode: 'auto-edit',
-      ceilingTier: 2,
-      effectiveTier: 2,
-    });
-    // Tier 3 unrestricted still aligns 1-to-1 to no-restrictions
-    expect(
-      resolveSessionStartPermissionMode({
-        targetRuntime: 'antigravity',
-        targetRuntimeSource: 'system-cli',
-        targetEffectivePermissionMode: 'dangerously-skip-permissions',
-        requestedRuntime: 'codex',
-        requestedRuntimeSource: 'managed-provider',
-      }),
-    ).toEqual({
-      ok: true,
-      permissionMode: 'no-restrictions',
-      ceilingTier: 3,
-      effectiveTier: 3,
-    });
-    // Explicit full-auto on Managed Codex fails closed
-    expect(
-      resolveSessionStartPermissionMode({
-        targetRuntime: 'builtin',
-        targetEffectivePermissionMode: 'fullAgency',
-        requestedRuntime: 'codex',
-        requestedRuntimeSource: 'managed-provider',
-        requestedPermissionMode: 'full-auto',
-      }),
-    ).toMatchObject({
-      ok: false,
-      code: 'INVALID_PERMISSION_MODE',
-      ceilingTier: 3,
-    });
+  it.each(['suggest', 'auto-edit', 'full-auto', 'no-restrictions'])('preserves %s across managed and system Codex', mode => {
+    const tier = permissionTierForMode('codex', mode)!;
+    expect(canonicalPermissionModeForTier('codex', tier)).toBe(mode);
+    for (const source of ['system-cli', 'managed-provider'] as const) {
+      expect(resolveSessionStartPermissionMode({
+        targetRuntime: 'codex', targetRuntimeSource: source,
+        targetEffectivePermissionMode: mode, requestedRuntime: 'codex',
+        requestedRuntimeSource: source === 'system-cli' ? 'managed-provider' : 'system-cli',
+      })).toEqual({ ok: true, permissionMode: mode, ceilingTier: tier, effectiveTier: tier });
+    }
   });
   it('keeps automatic review and auto-approved edits above a human approval ceiling', () => {
     const source = {
@@ -261,11 +225,11 @@ describe('sessionPermissionCeiling', () => {
     const managed = { requestedRuntime: 'codex', requestedRuntimeSource: 'managed-provider' } as const;
     expect(resolveSessionStartPermissionMode({ ...source, ...managed })).toMatchObject({
       ok: true,
-      permissionMode: 'suggest',
-      effectiveTier: 0,
+      permissionMode: 'auto-edit',
+      effectiveTier: 1,
     });
     expect(resolveSessionStartPermissionMode({
-      ...source, ...managed, requestedPermissionMode: 'auto-edit',
+      ...source, ...managed, requestedPermissionMode: 'full-auto',
     })).toMatchObject({ ok: false, code: 'PERMISSION_ESCALATION_FORBIDDEN' });
     expect(resolveSessionStartPermissionMode({ ...source, requestedRuntime: 'claude-code' })).toMatchObject({
       ok: true,

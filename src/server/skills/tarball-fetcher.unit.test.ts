@@ -142,18 +142,18 @@ describe('skill tarball SSRF guard', () => {
 });
 
 describe('skill zip extraction boundaries', () => {
-  it('extracts an ordinary wrapper-root package', () => {
+  it('extracts an ordinary wrapper-root package', async () => {
     const zip = new AdmZip();
     zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
     zip.addFile('repo-main/scripts/run.js', Buffer.from('run'));
 
-    expect([...extractZipInMemory(zip.toBuffer()).keys()].sort()).toEqual([
+    expect([...(await extractZipInMemory(zip.toBuffer())).keys()].sort()).toEqual([
       'SKILL.md',
       'scripts/run.js',
     ]);
   });
 
-  it('rejects traversal before a malicious root can be stripped', () => {
+  it('rejects traversal before a malicious root can be stripped', async () => {
     const zip = new AdmZip();
     zip.addFile('aaa/evil', Buffer.from('evil'));
     const buffer = zip.toBuffer();
@@ -163,33 +163,33 @@ describe('skill zip extraction boundaries', () => {
       }
     }
 
-    expect(() => extractZipInMemory(buffer)).toThrow(/非法路径/);
+    await expect(extractZipInMemory(buffer)).rejects.toThrow(/非法路径/);
   });
 
-  it('rejects Unix symlink entries instead of materializing their target text', () => {
+  it('rejects Unix symlink entries instead of materializing their target text', async () => {
     const zip = new AdmZip();
     const entry = zip.addFile('repo-main/link', Buffer.from('../outside'));
     entry.attr = (0o120777 << 16) >>> 0;
 
-    expect(() => extractZipInMemory(zip.toBuffer())).toThrow(/symlink/);
+    await expect(extractZipInMemory(zip.toBuffer())).rejects.toThrow(/symlink/);
   });
 
-  it('rejects a symlink mode even when adm-zip also classifies it as a directory', () => {
+  it('rejects a symlink mode even when adm-zip also classifies it as a directory', async () => {
     const zip = new AdmZip();
     zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
     const entry = zip.addFile('repo-main/link/', Buffer.alloc(0));
     entry.attr = (0o120777 << 16) >>> 0;
 
-    expect(() => extractZipInMemory(zip.toBuffer())).toThrow(/symlink/);
+    await expect(extractZipInMemory(zip.toBuffer())).rejects.toThrow(/symlink/);
   });
 
-  it('enforces total uncompressed bytes across individually valid files', () => {
+  it('enforces total uncompressed bytes across individually valid files', async () => {
     const zip = new AdmZip();
     const chunk = Buffer.alloc(5 * 1024 * 1024);
     for (let index = 0; index < 11; index += 1) {
       zip.addFile(`repo-main/file-${index}.bin`, chunk);
     }
 
-    expect(() => extractZipInMemory(zip.toBuffer())).toThrow(/总体积超限/);
+    await expect(extractZipInMemory(zip.toBuffer())).rejects.toThrow(/总体积超限/);
   });
 });

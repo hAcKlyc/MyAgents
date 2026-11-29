@@ -258,7 +258,7 @@ pub(super) async fn select_model<R: Runtime>(
             prior.session_id
         } else {
             let mut router = context.router.lock().await;
-            let transition = router.stage_new_session_binding(context.session_key);
+            let transition = router.stage_new_session_binding(context.session_key)?;
             transition.target_session_id().to_string()
         };
         let (handover, returned_fence, _, _) = handover::handover_session_to_channel(

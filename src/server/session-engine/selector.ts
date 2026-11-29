@@ -15,14 +15,13 @@ import {
 import { prepareDesktopQuery } from './query-reminder';
 import { createBuiltinSessionEngine } from './builtin-adapter';
 import { createExternalSessionEngine } from './external-adapter';
-import { createDshSessionEngine } from '../integrated-runtimes/dsh/adapter';
 import { getCurrentRuntimeType, isDshRuntime } from '../runtimes/factory';
 import type { ExternalRuntimeConfigPatch } from '../runtimes/types';
 import type {
   ExternalConfigSource,
   ExternalConfigUpdateResult,
 } from '../runtimes/external-session';
-import { isPermissionModeForRuntimeIdentity } from '../../shared/providerExecution';
+import { isRuntimePermissionMode } from '../../shared/types/runtime';
 import type { CapabilityOperationResult, SessionEngine, SessionEngineKind } from './types';
 import type { TurnOwner } from '../session-core/turn-queue';
 import { managementApi } from '../utils/management-api-client';
@@ -37,7 +36,7 @@ function queryFacade(engine:SessionEngine):SessionEngine {
     }};
 }
 const builtinEngine = queryFacade(createBuiltinSessionEngine());
-const dshEngine = queryFacade(createDshSessionEngine());
+const dshEngine = queryFacade(createExternalSessionEngine('integrated'));
 const externalEngine = queryFacade(createExternalSessionEngine());
 
 function selectedNonBuiltinEngine(): SessionEngine {
@@ -98,7 +97,7 @@ export async function updateExternalRuntimeConfigAtSelector(request: {
   }
   if (typeof requestedPermissionMode === 'string' && requestedPermissionMode.trim()) {
     const runtimeSource = getActiveRuntimeSource();
-    if (!isPermissionModeForRuntimeIdentity(requestedPermissionMode, activeRuntime, runtimeSource)) {
+    if (!isRuntimePermissionMode(requestedPermissionMode, activeRuntime)) {
       return {
         httpStatus: 400,
         body: {

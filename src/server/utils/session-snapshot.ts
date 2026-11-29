@@ -3,6 +3,7 @@ import {
   buildRuntimeChangePatch,
   coerceModelForRuntime,
   getMaxPermissionForRuntime,
+  getDefaultRuntimePermissionMode,
   resolveEffectiveRuntime,
   projectPermissionModeForRuntime,
   type RuntimeSource,
@@ -14,11 +15,13 @@ import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import { createConcreteProviderRoute, type ProviderRoute } from '../../shared/providerRoute';
 import {
   agentUsesManagedCodexProvider,
-  createRuntimeBackedProviderIdentity,
-  managedCodexProviderPermissionToRuntimePermission,
+  managedCodexSessionIdentity,
+  managedCodexAgentModel,
+  managedCodexAgentPermission,
 } from '../../shared/providerExecution';
-import { createDshBinding, resolveDshPlatformTarget } from '../../shared/integrated-runtimes/identity';
+import { createManagedCodexBinding, createDshBinding, resolveDshPlatformTarget } from '../../shared/integrated-runtimes/identity';
 import type { SessionBirthOverrides } from '../../shared/sessionPermissionCeiling';
+import { hasLegacySystemCodexMcpSelection } from '../../shared/mcpSelection';
 
 /** Complete Product Session execution snapshots. Desktop, Task and IM share
  * the owned snapshot compiler; IM changes only its birth permission policy.
@@ -47,7 +50,7 @@ export type OwnedSessionSnapshot = Pick<
 export function snapshotForForkedSession(
   source: SessionMetadata,
   legacyFallback?: OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt'>,
-): OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt'> {
+): OwnedSessionSnapshot & Pick<SessionMetadata, 'configSnapshotAt' | 'projectId' | 'relatedWorkspacePaths'> {
   const fallback = source.configSnapshotAt ? undefined : legacyFallback;
   const runtimeIdentity = source.runtimeBinding
     ? { runtimeBinding: source.runtimeBinding }
@@ -59,13 +62,18 @@ export function snapshotForForkedSession(
           ? { runtimeBindingCompatibility: fallback.runtimeBindingCompatibility }
           : {};
   return {
+    projectId: source.projectId,
+    relatedWorkspacePaths: source.relatedWorkspacePaths && [...source.relatedWorkspacePaths],
     runtime: source.runtime ?? fallback?.runtime ?? 'builtin',
     runtimeSource: source.runtimeSource ?? fallback?.runtimeSource,
     ...runtimeIdentity,
     model: source.model ?? fallback?.model,
     reasoningEffort: source.reasoningEffort ?? fallback?.reasoningEffort,
     permissionMode: source.permissionMode ?? fallback?.permissionMode,
-    mcpEnabledServers: source.mcpEnabledServers
+    mcpEnabledServers: hasLegacySystemCodexMcpSelection({
+      ...source,
+      runtimeSource: source.runtimeSource ?? source.providerExecutionIdentity?.runtimeSource,
+    }) ? [] : source.mcpEnabledServers
       ? [...source.mcpEnabledServers]
       : fallback?.mcpEnabledServers ? [...fallback.mcpEnabledServers] : undefined,
     enabledPluginIds: source.enabledPluginIds
@@ -112,7 +120,10 @@ interface SessionSnapshotRuntimeOptions {
 export function snapshotRuntimeIdentity(
   runtime: RuntimeType,
   runtimeSource?: RuntimeSource,
-): Pick<SessionMetadata, 'runtime' | 'runtimeSource' | 'runtimeBinding'> {
+): Pick<SessionMetadata, 'runtime' | 'runtimeSource' | 'runtimeBinding' | 'providerId'> {
+  if (runtime === 'codex' && runtimeSource === 'managed-provider') {
+    return { runtime, runtimeSource, runtimeBinding: createManagedCodexBinding(), providerId: CODEX_SUBSCRIPTION_PROVIDER_ID };
+  }
   if (runtime === 'dsh') {
     return {
       runtime,
@@ -133,10 +144,15 @@ function agentForSnapshotRuntime(
   options?: SessionSnapshotRuntimeOptions,
 ): AgentConfig {
   const currentRuntime = agent.runtime ?? 'builtin';
-  const targetRuntime = options?.runtimeOverride ?? currentRuntime;
-  if (targetRuntime === currentRuntime) return agent;
+  const targetRuntime = options?.runtimeOverride ?? (options?.runtimePolicy || agent.runtimePreference
+    ? resolveEffectiveRuntime(agent.runtime, agent.runtimePreference, agent.runtimeConfig?.source, agent.providerId,
+      undefined, options?.runtimePolicy?.defaultIntegratedRuntime)
+    : currentRuntime);
+  const sourceChanged = targetRuntime === 'codex'
+    && (options?.runtimeSourceOverride ?? 'system-cli') !== (agent.runtimeConfig?.source ?? 'system-cli');
+  if (targetRuntime === currentRuntime && !sourceChanged) return agent;
 
-  const runtimePatch = buildRuntimeChangePatch(agent.runtimeConfig, targetRuntime);
+  const runtimePatch = buildRuntimeChangePatch(agent.runtimeConfig, targetRuntime, options?.runtimeSourceOverride);
   return {
     ...agent,
     runtime: runtimePatch.runtime,
@@ -147,10 +163,7 @@ function agentForSnapshotRuntime(
 function shouldSnapshotManagedCodexProvider(
   agent: AgentConfig,
   options?: SessionSnapshotRuntimeOptions,
-): agent is AgentConfig & {
-  providerId: typeof CODEX_SUBSCRIPTION_PROVIDER_ID;
-  model: string;
-} {
+): boolean {
   // runtimeOverride alone is an explicit runtime operation (runtime switch,
   // prepared runtime birth, etc.). Do not let a stale Agent.providerId=codex-sub
   // turn that operation back into a provider-owned managed Codex session. When
@@ -162,12 +175,9 @@ function shouldSnapshotManagedCodexProvider(
     && options?.runtimeSourceOverride === 'managed-provider';
   const managedProviderSelected = isExplicitManagedCodexRuntime
     || agentUsesManagedCodexProvider(agent);
-  return (isImplicitAgentRuntime || isExplicitManagedCodexRuntime)
-    && managedProviderSelected
-    && options?.managedCodexProviderReady === true
-    && agent.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID
-    && typeof agent.model === 'string'
-    && agent.model.trim().length > 0;
+  if (!(isImplicitAgentRuntime || isExplicitManagedCodexRuntime) || !managedProviderSelected) return false;
+  if (options?.managedCodexProviderReady !== true) throw new Error('Managed Codex is not ready for Session birth');
+  return true;
 }
 
 /** Cloud registered Agents retain Runtime-only identity and their own live-follow policy. */
@@ -186,7 +196,7 @@ export function snapshotForRegisteredAgentSession(
   return {
     ...snapshotRuntimeIdentity(
       runtime,
-      options?.runtimeSourceOverride ?? snapshotAgent.runtimeConfig?.source,
+      options?.runtimeSourceOverride,
     ),
   };
 }
@@ -200,7 +210,7 @@ export function snapshotForImSession(
   if (options?.runtimePolicy && options.runtimeOverride === undefined) {
     const preferred = resolveEffectiveRuntime(agent.runtime, agent.runtimePreference, agent.runtimeConfig?.source, agent.providerId, undefined,
       options.runtimePolicy.defaultIntegratedRuntime);
-    const managed = preferred === 'builtin' && agentUsesManagedCodexProvider(agent);
+    const managed = agentUsesManagedCodexProvider(agent);
     if (managed && options.managedCodexProviderReady !== true) {
       throw new Error('Managed Codex is not ready for IM Session birth');
     }
@@ -221,6 +231,7 @@ export function snapshotForImSession(
 export function snapshotForImRuntimeSwitch(
   source: Pick<SessionMetadata, 'runtime' | 'runtimeSource' | 'permissionMode' | 'providerId' | 'model' | 'reasoningEffort' | 'providerEnvJson' | 'mcpEnabledServers' | 'enabledPluginIds' | 'enabledOfficialToolIds'>,
   runtime: RuntimeType,
+  runtimeSource?: RuntimeSource,
 ): OwnedSessionSnapshot {
   const integrated = source.runtime === 'builtin' || source.runtime === 'dsh';
   const agent: AgentConfig = {
@@ -237,7 +248,8 @@ export function snapshotForImRuntimeSwitch(
     enabledOfficialToolIds: source.enabledOfficialToolIds ?? [],
   };
   return snapshotForImSession(agent, { runtimeOverride: runtime,
-    runtimeSourceOverride: runtime === 'codex' || runtime === 'claude-code' || runtime === 'antigravity' ? 'system-cli' : undefined });
+    runtimeSourceOverride: runtimeSource ?? (runtime === 'codex' || runtime === 'claude-code' || runtime === 'antigravity' ? 'system-cli' : undefined),
+    managedCodexProviderReady: runtimeSource === 'managed-provider' });
 }
 
 /**
@@ -302,7 +314,7 @@ export function snapshotForOwnedSession(
       ? undefined
       : agentEffectiveRuntime === 'dsh'
         ? 'integrated'
-        : (agent.runtimeConfig?.source ?? 'system-cli'));
+        : 'system-cli');
   const birthSwitchedRuntime = Boolean(
     birthOverrides?.runtime !== undefined
     && (birthOverrides.runtime !== agentEffectiveRuntime
@@ -310,31 +322,25 @@ export function snapshotForOwnedSession(
         && birthOverrides.runtimeSource !== agentEffectiveSource)),
   );
   if (shouldSnapshotManagedCodexProvider(managedCodexAgent, effectiveOptions)) {
-    const providerExecutionIdentity = createRuntimeBackedProviderIdentity({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: managedCodexAgent.model,
-    });
+    const identity = managedCodexSessionIdentity(birthOverrides?.model
+      ?? (agentUsesManagedCodexProvider(agent) ? managedCodexAgentModel(agent) : undefined));
     const rawEffort = birthOverrides
       ? (birthOverrides.reasoningEffort ?? (birthSwitchedRuntime ? undefined : agent.runtimeConfig?.reasoningEffort))
       : agent.runtimeConfig?.reasoningEffort;
     const effectivePermissionMode = birthOverrides?.permissionMode
-      ?? managedCodexProviderPermissionToRuntimePermission(agent.permissionMode)
-      ?? 'auto-edit';
+      ?? (agentUsesManagedCodexProvider(agent) ? managedCodexAgentPermission(agent) : undefined)
+      ?? getDefaultRuntimePermissionMode('codex');
     return {
-      runtime: providerExecutionIdentity.runtime,
-      runtimeSource: providerExecutionIdentity.runtimeSource,
-      model: providerExecutionIdentity.model,
+      ...identity,
       reasoningEffort: coerceReasoningEffortSettingForRuntime(
         rawEffort,
-        providerExecutionIdentity.runtime,
+        'codex',
       ),
       permissionMode: effectivePermissionMode,
       mcpEnabledServers: agent.mcpEnabledServers ? [...agent.mcpEnabledServers] : undefined,
       enabledPluginIds: agent.enabledPluginIds ? [...agent.enabledPluginIds] : undefined,
       enabledOfficialToolIds: agent.enabledOfficialToolIds ? [...agent.enabledOfficialToolIds] : undefined,
-      providerId: providerExecutionIdentity.providerId,
       providerRoute: undefined,
-      providerExecutionIdentity,
       providerEnvJson: undefined,
       configSnapshotAt: new Date().toISOString(),
     };
@@ -388,7 +394,7 @@ export function snapshotForOwnedSession(
   return {
     ...snapshotRuntimeIdentity(
       runtime,
-      effectiveOptions?.runtimeSourceOverride ?? snapshotAgent.runtimeConfig?.source,
+      effectiveOptions?.runtimeSourceOverride,
     ),
     model,
     // #324 — same runtime-aware dispatch as model (issue #224 rationale).

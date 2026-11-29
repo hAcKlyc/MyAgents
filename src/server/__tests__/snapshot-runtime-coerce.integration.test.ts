@@ -193,8 +193,8 @@ describe('resolveSessionConfig — runtime-aware coercion (issue #224)', () => {
     expect(r.providerEnvJson).toBeUndefined();
   });
 
-  it('legacy managed Codex provider fallback is ignored when provider is not ready', () => {
-    const r = resolveSessionConfig(meta({
+  it('rejects managed Agent birth when the provider is not ready', () => {
+    expect(() => resolveSessionConfig(meta({
       runtime: undefined,
       runtimeSource: undefined,
       model: undefined,
@@ -202,12 +202,7 @@ describe('resolveSessionConfig — runtime-aware coercion (issue #224)', () => {
       providerId: 'codex-sub',
       model: 'gpt-5.4-codex',
       runtimeConfig: { model: 'stale-system-cli-model' },
-    }), undefined, 'owned');
-
-    expect(r.runtime).toBe('builtin');
-    expect(r.runtimeSource).toBeUndefined();
-    expect(r.model).toBe('gpt-5.4-codex');
-    expect(r.providerId).toBe('codex-sub');
+    }), undefined, 'owned')).toThrow(/not ready/);
   });
 
   it('im managed Codex channel uses the effective Channel permission default', () => {

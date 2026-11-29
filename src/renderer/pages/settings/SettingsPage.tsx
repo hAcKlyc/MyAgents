@@ -1,3 +1,4 @@
+import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import AgentFunctionSettings from './sections/AgentFunctionSettings';
@@ -72,6 +73,7 @@ import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+  isProviderSuspended,
   normalizeDisabledProviderIds,
   normalizeProviderOrder,
   type AppConfig,
@@ -346,6 +348,7 @@ function SettingsPage({
   onOpenToolMarket,
   initialSection,
   navigationNonce,
+  targetProviderId,
   initialMcpId,
   initialOfficialToolId,
   initialSelect,
@@ -534,7 +537,7 @@ function SettingsPage({
     defaultSection: mode === 'capabilities' ? 'skills' : 'providers',
     navigationNonce,
     floatingBallDevGate: linuxDesktop ? false : config.floatingBallDevGate,
-    onSectionChange,
+    onSectionChange: targetProviderId ? undefined : onSectionChange,
   });
   useEffect(() => {
     if (mode !== 'capabilities') return;
@@ -3282,7 +3285,8 @@ function SettingsPage({
   // providers from useConfig includes both preset and custom providers
   const showCliProxy = shouldShowCliProxyProvider(cliProxy.status);
   const allProviders = useMemo(() => providers.filter(provider =>
-    provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy), [providers, showCliProxy]);
+    !isProviderSuspended(provider.id)
+    && (provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy)), [providers, showCliProxy]);
   const managedCodexProviderGateEnabled =
     !linuxDesktop && isManagedCodexProviderGateEnabled(config);
   const managedCodexReadiness = useMemo(
@@ -3299,22 +3303,25 @@ function SettingsPage({
     () => normalizeProxyScope(config.proxySettings?.scope),
     [config.proxySettings?.scope],
   );
+  const visibleProxyScope = useMemo(() => proxyScope.mode === 'custom'
+    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isProviderSuspended(id)) }
+    : proxyScope, [proxyScope]);
   const proxyScopeSelectedProviderNames = useMemo(
-    () => proxyScope.mode === 'custom'
-      ? (proxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
-      : providers.map(provider => provider.name),
-    [providers, proxyScope],
+    () => visibleProxyScope.mode === 'custom'
+      ? (visibleProxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
+      : providers.filter(provider => !isProviderSuspended(provider.id)).map(provider => provider.name),
+    [providers, visibleProxyScope],
   );
   const proxyScopeSummary = useMemo(() => {
     const parts = describeProxyScopeSummary({
       enabled: config.proxySettings?.enabled === true,
-      scope: proxyScope,
+      scope: visibleProxyScope,
       selectedProviderNames: proxyScopeSelectedProviderNames,
     });
     return parts.map(part => tSettings(part.key, part.values)).join(' · ');
   }, [
     config.proxySettings?.enabled,
-    proxyScope,
+    visibleProxyScope,
     proxyScopeSelectedProviderNames,
     tSettings,
   ]);
@@ -3335,6 +3342,25 @@ function SettingsPage({
     );
     setShowProviderOrderDialog(true);
   }, [allProviders]);
+
+  const providerGridRef = useRef<HTMLDivElement>(null);
+  const handledProviderNavigation = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!isActive || activeSection !== 'providers' || !targetProviderId || navigationNonce === undefined ||
+        handledProviderNavigation.current === navigationNonce) return;
+    const provider = allProviders.find(row => row.id === targetProviderId);
+    if (!provider) return;
+    const card = Array.from(providerGridRef.current?.querySelectorAll<HTMLElement>('[data-provider-id]') ?? []).find(element => element.dataset.providerId === targetProviderId);
+    if (provider.enabled === false) openProviderOrderDialog();
+    else if (card) {
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      card.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
+      card.animate?.([{ outline: '2px solid var(--accent)' }, { outline: '2px solid transparent' }],
+        { duration: reducedMotion ? 0 : 1600 });
+    } else return;
+    handledProviderNavigation.current = navigationNonce;
+    onSectionChange?.();
+  }, [isActive, activeSection, targetProviderId, navigationNonce, allProviders, openProviderOrderDialog, onSectionChange]);
 
   const refreshManagedCodexStatus = useCallback(async () => {
     if (!isTauriEnvironment()) return;
@@ -4001,6 +4027,7 @@ function SettingsPage({
     return (
       <div
         key={provider.id}
+        data-provider-id={provider.id}
         className="min-w-0 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5"
       >
         <div className="mb-4 flex min-w-0 items-start justify-between gap-3">
@@ -4899,15 +4926,13 @@ function SettingsPage({
         {/* Providers section uses wider layout */}
         {activeSection === 'providers' && (
           <div className="mx-auto max-w-4xl px-8 py-8">
-            {showAiInstallButton && (
+            {(showAiInstallButton || isAgentRuntimeSelectorAvailable()) && (
               <SettingsHelperInbox
                 providers={providers}
                 apiKeys={apiKeys}
                 providerVerifyStatus={providerVerifyStatus}
                 appVersion={appVersion}
-                initialProviderId={helperAgentDefaults.initialProviderId}
-                initialModel={helperAgentDefaults.initialModel}
-                onModelChange={helperAgentDefaults.onModelChange}
+                {...helperAgentDefaults}
               />
             )}
             <div className="mb-8 flex items-center justify-between">
@@ -4937,7 +4962,7 @@ function SettingsPage({
             </p>
 
             {/* Provider list */}
-            <div className="grid grid-cols-2 gap-4">
+            <div ref={providerGridRef} className="grid grid-cols-2 gap-4">
               {visibleProviders.map((provider) =>
                 provider.id === CODEX_SUBSCRIPTION_PROVIDER_ID ? (
                   renderManagedCodexProviderCard(provider)
@@ -5514,7 +5539,7 @@ function SettingsPage({
                       variant="panel"
                       onSelect={async (project) => {
                         try {
-                          await updateConfig({ defaultWorkspacePath: project.path });
+                          await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
                           toast.success(tSettings('general.defaultWorkspaceSaved'));
                         } catch (error) {
                           console.error('[Settings] Failed to set default workspace:', error);
@@ -9871,9 +9896,7 @@ function SettingsPage({
           providers={providers}
           apiKeys={apiKeys}
           providerVerifyStatus={providerVerifyStatus}
-          initialProviderId={helperAgentDefaults.initialProviderId}
-          initialModel={helperAgentDefaults.initialModel}
-          onModelChange={helperAgentDefaults.onModelChange}
+          {...helperAgentDefaults}
           assistantEntry="settings"
         />
       )}

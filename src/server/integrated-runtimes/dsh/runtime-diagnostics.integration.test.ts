@@ -29,6 +29,7 @@ vi.mock('./process-host', async original => ({
   ...await original<typeof import('./process-host')>(),
   DshRuntimeProcessHost: class {
     constructor(options: DshRuntimeProcessHostOptions) { fixture.host = options; }
+    bindSessionPorts() {}
     start = async () => {
       fixture.host!.onStderrLine?.('before admission');
       if (fixture.phase === 'handshake') throw new Error('handshake failed');
@@ -72,7 +73,7 @@ describe('DSH failed admission diagnostics', () => {
     vi.stubEnv('MYAGENTS_INTERNAL_CLI_TOKEN', 'must-not-be-forwarded');
     const host = await startDshStorageManagement({ sessionId: 'storage-only', workspacePath });
     expect(fixture.host?.childEnvironment.env.MYAGENTS_INTERNAL_CLI_TOKEN).toBeUndefined();
-    expect(() => fixture.host?.hostHandlers['host/credential/resolve']({} as never, {} as never)).toThrow('cannot execute');
+    expect(() => fixture.host?.hostHandlers?.['host/credential/resolve']({} as never, {} as never)).toThrow('cannot execute');
     await host.stop();
   });
 

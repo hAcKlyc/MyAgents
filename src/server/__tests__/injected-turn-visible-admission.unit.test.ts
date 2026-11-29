@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 vi.mock('../sse', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../sse')>();
@@ -47,12 +50,14 @@ function visibleEvents(): string[] {
 }
 
 describe('injected-turn invisible admission reservation', () => {
+  let workspace: string;
   beforeEach(async () => {
     vi.useFakeTimers();
     resetLifecycleForTest();
     resetQueueForTest();
     resetConfigForTest();
-    await initializeAgent('/tmp/myagents-mcp-invisible-admission', null, undefined, {
+    workspace = mkdtempSync(join(tmpdir(), 'myagents-mcp-invisible-'));
+    await initializeAgent(workspace, null, undefined, {
       preWarmDisabled: true,
     });
     vi.clearAllMocks();
@@ -61,6 +66,7 @@ describe('injected-turn invisible admission reservation', () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+    rmSync(workspace, { recursive: true, force: true });
   });
 
   it('does not emit status or queue UI before a direct infrastructure turn commits', async () => {

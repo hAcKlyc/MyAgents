@@ -1,7 +1,5 @@
 import {
-  isPermissionModeForRuntimeIdentity,
-} from './providerExecution';
-import {
+  isRuntimePermissionMode,
   type RuntimeSource,
   type RuntimeType,
 } from './types/runtime';
@@ -108,14 +106,8 @@ const CANONICAL_MODE_BY_TIER: Readonly<Record<RuntimeType, Readonly<Record<Permi
 export function permissionTierForMode(
   runtime: RuntimeType,
   mode: string | null | undefined,
-  runtimeSource?: RuntimeSource,
 ): PermissionCeilingTier | null {
   const trimmed = typeof mode === 'string' ? mode.trim() : '';
-  if (runtime === 'codex' && runtimeSource === 'managed-provider') {
-    // Managed auto-edit uses the automatic reviewer, like system full-auto.
-    if (trimmed === 'auto-edit') return 2;
-    if (trimmed === 'full-auto') return null;
-  }
   const modes = RUNTIME_MODE_TIERS[runtime];
   return Object.hasOwn(modes, trimmed) ? modes[trimmed] ?? null : null;
 }
@@ -123,12 +115,7 @@ export function permissionTierForMode(
 export function canonicalPermissionModeForTier(
   runtime: RuntimeType,
   tier: PermissionCeilingTier,
-  runtimeSource?: RuntimeSource,
 ): string | null {
-  if (runtime === 'codex' && runtimeSource === 'managed-provider') {
-    if (tier === 1) return null;
-    if (tier === 2) return 'auto-edit';
-  }
   return CANONICAL_MODE_BY_TIER[runtime]?.[tier] ?? null;
 }
 
@@ -169,7 +156,7 @@ export function resolveSessionStartPermissionMode(params: {
   requestedPermissionMode?: string;
 }): SessionStartPermissionResolution {
   const targetMode = params.targetEffectivePermissionMode.trim();
-  const ceilingTier = permissionTierForMode(params.targetRuntime, targetMode, params.targetRuntimeSource);
+  const ceilingTier = permissionTierForMode(params.targetRuntime, targetMode);
   if (ceilingTier === null) {
     return {
       ok: false,
@@ -180,13 +167,7 @@ export function resolveSessionStartPermissionMode(params: {
 
   const explicit = params.requestedPermissionMode?.trim();
   if (explicit) {
-    if (
-      !isPermissionModeForRuntimeIdentity(
-        explicit,
-        params.requestedRuntime,
-        params.requestedRuntimeSource,
-      )
-    ) {
+    if (!isRuntimePermissionMode(explicit, params.requestedRuntime)) {
       return {
         ok: false,
         code: 'INVALID_PERMISSION_MODE',
@@ -194,7 +175,7 @@ export function resolveSessionStartPermissionMode(params: {
         ceilingTier,
       };
     }
-    const requestedTier = permissionTierForMode(params.requestedRuntime, explicit, params.requestedRuntimeSource);
+    const requestedTier = permissionTierForMode(params.requestedRuntime, explicit);
     if (requestedTier === null) {
       return {
         ok: false,
@@ -229,12 +210,8 @@ export function resolveSessionStartPermissionMode(params: {
       || params.requestedRuntimeSource === params.targetRuntimeSource);
   if (
     sameIdentity
-    && permissionTierForMode(params.requestedRuntime, targetMode, params.requestedRuntimeSource) === ceilingTier
-    && isPermissionModeForRuntimeIdentity(
-      targetMode,
-      params.requestedRuntime,
-      params.requestedRuntimeSource,
-    )
+    && permissionTierForMode(params.requestedRuntime, targetMode) === ceilingTier
+    && isRuntimePermissionMode(targetMode, params.requestedRuntime)
   ) {
     return {
       ok: true,
@@ -248,7 +225,6 @@ export function resolveSessionStartPermissionMode(params: {
     const candidate = canonicalPermissionModeForTier(
       params.requestedRuntime,
       tier as PermissionCeilingTier,
-      params.requestedRuntimeSource,
     );
     if (candidate !== null) {
       return {

@@ -31,6 +31,7 @@ import {
   getExternalPendingInteractiveRequests,
   getExternalQueueStatus,
   getExternalSessionId,
+  getExternalRuntimeDesiredModel,
   getExternalSessionModel,
   getExternalSessionPermissionMode,
   getExternalSessionReasoningEffort,
@@ -51,6 +52,7 @@ import {
   hasExternalRuntimeProcess,
   isExternalSessionActive,
   isExternalSessionBusy,
+  tryReserveIdleExternalRuntime,
   tryAcquireExternalSessionMutationLease,
   isExternalSessionStateRestoredFor,
   isExternalTurnCurrent,
@@ -99,11 +101,7 @@ import {
   updateSessionMetadata,
 } from '../SessionStore';
 import { getLatestAssistantResultFromMessages, NO_TEXT_RESPONSE } from '../inbox/latest-result';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
-import {
-  isPermissionModeForRuntimeIdentity,
-  type RuntimeBackedProviderIdentity,
-} from '../../shared/providerExecution';
+import { managedCodexSessionIdentity } from '../../shared/providerExecution';
 import type { SessionMessage, SessionMetadata } from '../types/session';
 import { shrinkReplayContentForClient } from '../utils/session-message-preview';
 import {
@@ -116,6 +114,7 @@ import type { AgentConfig } from '../../shared/types/agent';
 import { createMaterializedSessionMetadata, isLiveFollowScenario } from '../utils/session-materialization';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { managedCodexNotReadyMessage } from '../utils/managed-codex-readiness';
+import { bindWorkspaceBirth, resolveWorkspaceBirthForReset, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   commitPendingProductSession,
   freezeCurrentProductSessionMetadata,
@@ -127,7 +126,7 @@ import {
   rollbackPendingProductSession,
 } from './product-session-binding';
 import { resolveSessionConfig } from '../utils/resolve-session-config';
-import { resolveScheduledTurnPermissionMode } from '../../shared/types/runtime';
+import { isRuntimePermissionMode, resolveScheduledTurnPermissionMode } from '../../shared/types/runtime';
 import { runtimeConfigModel, runtimeConfigSource } from './scheduled-turn-preparation';
 
 function waitForDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
@@ -218,7 +217,8 @@ type ExternalFreezeSnapshotPatch = Partial<SessionMetadata> & Pick<SessionMetada
 function buildExternalFreezeSnapshotPatch(): ExternalFreezeSnapshotPatch {
   const runtime = getActiveRuntimeType();
   const runtimeSource = getActiveRuntimeSource();
-  const model = getExternalSessionModel() ?? undefined;
+  const managed = runtime === 'codex' && runtimeSource === 'managed-provider';
+  const model = managed ? getExternalRuntimeDesiredModel() || undefined : getExternalSessionModel() ?? undefined;
   const permissionMode = getExternalSessionPermissionMode() ?? undefined;
   const reasoningEffort = getExternalSessionReasoningEffort() ?? undefined;
   const patch: ExternalFreezeSnapshotPatch = {
@@ -232,15 +232,7 @@ function buildExternalFreezeSnapshotPatch(): ExternalFreezeSnapshotPatch {
   const extensions = getProductExtensionConfigSnapshot();
   if (extensions.enabledPluginIds) patch.enabledPluginIds = extensions.enabledPluginIds;
   if (extensions.mcpServerIds) patch.mcpEnabledServers = extensions.mcpServerIds;
-  if (runtime === 'codex' && runtimeSource === 'managed-provider' && model) {
-    patch.providerExecutionIdentity = {
-      kind: 'runtime-backed-provider',
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID as RuntimeBackedProviderIdentity['providerId'],
-      runtime: 'codex',
-      runtimeSource: 'managed-provider',
-      model,
-    };
-  }
+  if (managed) Object.assign(patch, managedCodexSessionIdentity(model));
   return patch;
 }
 
@@ -250,7 +242,8 @@ function createExternalProductSessionMetadata(
   scenario: 'desktop' | 'agent-channel',
   origin?: import('../../shared/session-origin').SessionOrigin,
 ): { metadata: SessionMetadata; snapshotKind: string } {
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as AgentConfig | undefined;
+  const workspaceSnapshot = snapshotSessionWorkspace(workspacePath, sessionId);
+  const agent = findProjectAgentByWorkspacePath(workspacePath, workspaceSnapshot.projectId) as AgentConfig | undefined;
   const runtime = getActiveRuntimeType();
   const runtimeSource = getActiveRuntimeSource();
   const metadata = createMaterializedSessionMetadata({
@@ -264,6 +257,7 @@ function createExternalProductSessionMetadata(
     fallbackRuntime: runtime,
     title: 'New Chat',
     origin,
+    workspaceSnapshot,
   });
   return {
     metadata,
@@ -273,10 +267,11 @@ function createExternalProductSessionMetadata(
   };
 }
 
-export function createExternalSessionEngine(): SessionEngine {
+export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'external'): SessionEngine {
   return {
-    kind: 'external',
+    kind,
 
+    tryReserveIdleRuntime() { return tryReserveIdleExternalRuntime(); },
     isBusy() {
       return isExternalSessionBusy();
     },
@@ -284,7 +279,7 @@ export function createExternalSessionEngine(): SessionEngine {
     getRuntimeIdentity() {
       const boundSessionId = getCurrentBoundSessionId();
       return {
-        kind: 'external',
+        kind,
         runtime: getActiveRuntimeType(),
         runtimeSource: getActiveRuntimeSource(),
         sessionId: getRuntimeSessionId(),
@@ -434,11 +429,7 @@ export function createExternalSessionEngine(): SessionEngine {
     },
 
     async sendDesktopMessage(request: DesktopMessageRequest): Promise<DesktopAdmissionResult> {
-      if (request.permissionMode !== undefined && !isPermissionModeForRuntimeIdentity(
-        request.permissionMode,
-        getActiveRuntimeType(),
-        getActiveRuntimeSource(),
-      )) {
+      if (request.permissionMode !== undefined && !isRuntimePermissionMode(request.permissionMode, getActiveRuntimeType())) {
         return {
           success: false,
           status: 400,
@@ -477,6 +468,9 @@ export function createExternalSessionEngine(): SessionEngine {
           channelDelivery: DESKTOP_CHANNEL_DELIVERY,
         },
       );
+      if (sent.admissionError) {
+        return { success: false, status: 409, error: sent.admissionError };
+      }
       const dispatchAcceptance = observeExternalDispatch(
         sent.dispatch,
         request.queueId,
@@ -486,6 +480,7 @@ export function createExternalSessionEngine(): SessionEngine {
         success: true,
         queued: sent.queued,
         queueId: sent.queueId,
+        queueRevision: sent.queueRevision,
         isInFlight: sent.isInFlight,
         deliveryMode: sent.deliveryMode,
         canCancel: sent.canCancel,
@@ -661,9 +656,10 @@ export function createExternalSessionEngine(): SessionEngine {
       }
 
       const operation = request.operation;
-      const managedCodexReady = isManagedCodexProviderReady(loadAdminConfig());
+      const config = loadAdminConfig();
+      const managedCodexReady = isManagedCodexProviderReady(config);
       const agent = findProjectAgentByWorkspacePath(request.workspacePath) as AgentConfig | undefined;
-      let runtimeConfig = operation.runtimeConfig;
+      let runtimeConfig = operation.runtimeConfig && { ...operation.runtimeConfig };
       if (metadata) {
         const resolved = resolveSessionConfig(metadata, agent, undefined, 'owned', {
           managedCodexProviderReady: managedCodexReady,
@@ -678,6 +674,13 @@ export function createExternalSessionEngine(): SessionEngine {
       }
       if (operation.permissionMode) {
         runtimeConfig = { ...(runtimeConfig ?? {}), permissionMode: operation.permissionMode };
+      }
+      if (runtime === 'dsh') {
+        const { getDshTaskConfigurationError } = await import('../integrated-runtimes/dsh/session-provider');
+        // DSH starts from the owned Provider route on every turn, including birth.
+        if (runtimeConfig) delete runtimeConfig.model;
+        const error = getDshTaskConfigurationError(request, config);
+        if (error) return { success: false, code: 'configuration_failed', status: 400, error };
       }
       if (runtimeConfigSource(runtimeConfig) === 'managed-provider' && !managedCodexReady) {
         return {
@@ -867,7 +870,10 @@ export function createExternalSessionEngine(): SessionEngine {
 
     async cancelQueuedMessage(queueId) {
       const cancellation = await cancelExternalQueueItem(queueId);
-      if (!cancellation) return { status: 'not_found' as const };
+      if (!cancellation) {
+        const pending = getExternalQueueStatus().some(item => item.id === queueId && item.isInFlight);
+        return { status: pending ? 'not_cancelled' as const : 'not_found' as const };
+      }
       const settlement = await cancellation.promotion?.settled;
       if (
         settlement
@@ -1075,6 +1081,14 @@ export function createExternalSessionEngine(): SessionEngine {
         if (getCurrentProductSessionId() !== options.sourceSessionId) {
           return { success: false, sourceUnchanged: true, error: 'Session identity changed before new conversation' };
         }
+        let workspaceBirth;
+        try {
+          const source = getSessionMetadata(options.sourceSessionId)
+            ?? snapshotSessionWorkspace(workspacePath, options.sourceSessionId);
+          workspaceBirth = resolveWorkspaceBirthForReset(workspacePath, source.projectId);
+        } catch (error) {
+          return { success: false, sourceUnchanged: true, error: String(error) };
+        }
         if (options.channelBound) {
           const freeze = await freezeCurrentProductSessionMetadata({
             workspacePath,
@@ -1091,6 +1105,7 @@ export function createExternalSessionEngine(): SessionEngine {
             return { success: false, error: 'External runtime process did not stop' };
           }
         }
+        if (workspaceBirth) bindWorkspaceBirth(options.targetSessionId, workspaceBirth);
         await resetProductSessionBinding({
           sessionId: options.targetSessionId,
           workspacePath,

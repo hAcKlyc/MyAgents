@@ -27,6 +27,18 @@ describe('task provider projection', () => {
     });
   });
 
+  it('keeps a native-default managed task and a system Codex task separate from dormant product fields', () => {
+    for (const source of ['managed-provider', 'system-cli'] as const) {
+      expect(projectTaskExecutionOverrides({
+        providers: [MANAGED_CODEX_PROVIDER], runtime: 'codex', runtimeConfig: { source },
+        providerId: 'openrouter', model: 'dormant-product-model',
+      })).toEqual({ runtime: 'codex', runtimeConfig: { source } });
+    }
+    expect(projectTaskExecutionOverrides({ providers: [], providerId: 'codex-sub' })).toEqual({
+      runtime: 'codex', runtimeConfig: { source: 'managed-provider' },
+    });
+  });
+
   it('keeps an API provider as provider identity without credential material', () => {
     expect(projectTaskExecutionOverrides({
       providers: [apiProvider('openrouter')],

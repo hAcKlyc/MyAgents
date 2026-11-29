@@ -12,7 +12,7 @@ const output = await mkdtemp(resolve(tmpdir(), 'myagents-startup-verification-')
 const engine = process.argv[2] ?? 'webkit';
 assert.ok(['webkit', 'chrome', 'chromium'].includes(engine));
 const entryId = repo + '/src/renderer/__startup_audit.tsx';
-const entry = `import React,{useState,useRef,useLayoutEffect} from 'react';
+const entry = `import React,{useState,useLayoutEffect} from 'react';
 import {createRoot} from 'react-dom/client';
 import {i18n} from './i18n';
 import {ThemeRuntimeProvider} from './theme/ThemeRuntime';
@@ -30,13 +30,12 @@ const old=mode==='fork'?Array.from({length:30},(_,i)=>mk('old-'+i,'Copied histor
 const query=mode==='long'?'Long startup query paragraph. '.repeat(120):mode==='image'?'':'Submitted startup query';
 function Fixture(){
  const [rows,setRows]=useState(old);
- const rootRef=useRef(null);
  const boot=useChatStartupOverlay({hasInitialMessage:true,isConnected:true,isSessionLoading:false,agentError:null,hasPendingInteraction:false});
  const model=useChatScrollModel({historyMessages:rows,streamingMessage:null,sessionId:'audit'});
- const ctrl=useChatScrollController({messages:model.data,isActive:true,sessionId:'audit',rootRef});
+ const ctrl=useChatScrollController({messages:model.data,isActive:true,sessionId:'audit'});
  const next=()=>({...mk('accepted-query',query,boot.startupClientRequestId),...(mode==='image'?{attachments:[{id:'image',name:'query.svg',size:1,mimeType:'image/svg+xml',isImage:true,previewUrl:'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="180" height="100"%3E%3Crect width="180" height="100" fill="teal"/%3E%3C/svg%3E'}]}:{})});
  useLayoutEffect(()=>{window.audit={optimistic:()=>setRows([...old,{...next(),id:'pending-query',deliveryStatus:'sending'}]),accept:()=>setRows([...old,next()]),show:boot.showStartupOverlay};});
- return <div ref={rootRef} style={{height:640,width:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
+ return <div style={{height:640,width:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
  <MessageList messages={model.data} streamingMessage={null} isLoading sessionState="idle" isActive sessionId="audit"
  firstItemIndex={model.firstItemIndex} heightEstimateSeed={model.heightEstimateSeed} layoutByMessageId={model.layoutByMessageId}
  virtuosoRef={ctrl.virtuosoRef} onScrollerRef={ctrl.attachScroller} followEnabledRef={ctrl.followEnabledRef}

@@ -1,6 +1,7 @@
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
-import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
+import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
@@ -221,7 +222,7 @@ import {
 import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeBackedProvider,
-  managedCodexRuntimePermissionToProviderPermission,
+  managedCodexAgentModel, managedCodexAgentPermission,
   projectManagedCodexPermissionToRuntime,
   runtimeBackedProviderPermissionMode,
   toProviderExecutionIntent,
@@ -245,6 +246,7 @@ import {
 } from '../../shared/types/runtime';
 import type {
   RuntimeType,
+  RuntimeModelInfo,
   RuntimeSource,
   RuntimeDetections,
   RuntimeConfig,
@@ -284,7 +286,7 @@ import {
 } from '@/utils/runtimeUiProjection';
 import {
   isProviderModelCompatibleWithRuntime,
-  projectProvidersForRuntime,
+  ordinaryProviderDefaults, projectProvidersForRuntime,
 } from '@/utils/runtimeProviderProjection';
 import {
   createWorkspacePanelDisclosureState,
@@ -462,10 +464,10 @@ function buildProviderSwitchDialogCopy(
 }
 
 function coerceExternalRuntimeModelForUi(
-  model: string | undefined,
+  model: string | null | undefined,
   runtime: RuntimeType,
 ): string | undefined {
-  return runtime === 'builtin' ? model : coerceModelForRuntime(model, runtime);
+  return runtime === 'builtin' ? model ?? undefined : coerceModelForRuntime(model, runtime);
 }
 
 function coerceExternalRuntimePermissionForUi(
@@ -481,6 +483,7 @@ function coerceInitialMessageRuntimePermission(
   initialMessage: InitialMessage,
   runtime: RuntimeType,
 ): string | undefined {
+  if (initialMessage.managedCodex) return projectManagedCodexPermissionToRuntime(initialMessage.permissionMode);
   const identity = initialMessage.providerExecutionIdentity;
   if (identity) {
     return runtimeBackedProviderPermissionMode(
@@ -580,7 +583,7 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onNewSession?: (sourceSessionId: string) => Promise<boolean>;
+  onNewSession?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
     sessionId: string,
@@ -748,32 +751,43 @@ export default function Chat({
     apiKeys,
     providerVerifyStatus,
     refreshProviderData,
-    refreshProviders,
     refreshConfig,
   } = useConfig();
-  const currentProject = projects.find((p) =>
-    workspacePathsEqual(p.path, agentDir),
-  );
+  const sessionProjectId = projectedSessionMeta?.projectId === undefined
+    ? sessionMeta?.projectId : projectedSessionMeta.projectId;
+  const currentProject = projects.find(p => sessionProjectId === undefined
+    ? workspacePathsEqual(p.path, agentDir) : p.id === sessionProjectId);
   // AgentConfig is source of truth for AI settings, Project is fallback for non-agent workspaces
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
     : undefined;
+  const projectDefaults = ordinaryProviderDefaults(currentProject);
   const agentRuntime = resolveEffectiveRuntime(
     currentAgent?.runtime, currentAgent?.runtimePreference, currentAgent?.runtimeConfig?.source,
     currentAgent?.providerId, undefined, config.defaultIntegratedRuntime,
   );
   const currentRuntime = (sessionRuntime as RuntimeType | null) ?? agentRuntime;
+  const agentCatalogIdentity = resolveAgentRuntimeModelCatalogIdentity(currentAgent, config.defaultIntegratedRuntime);
+  const currentRuntimeSource = runtimeSourceForRuntimeType(
+    currentRuntime,
+    sessionMeta?.runtimeSource ?? sessionMeta?.providerExecutionIdentity?.runtimeSource ??
+      sessionRuntimeSource ?? (initialMessage?.managedCodex ? 'managed-provider' : initialMessage?.systemCliRuntime === currentRuntime ? 'system-cli' :
+        currentRuntime === agentCatalogIdentity.runtime ? agentCatalogIdentity.source : undefined),
+  );
+  const managedProviderRuntimeActive =
+    currentRuntimeSource === 'managed-provider';
   const providerUiProviders = useMemo(
-    () => projectProvidersForRuntime(providers, currentRuntime),
-    [providers, currentRuntime],
+    () => managedProviderRuntimeActive ? providers.filter(isRuntimeBackedProvider)
+      : currentRuntime === 'builtin' || currentRuntime === 'dsh' ? projectProvidersForRuntime(providers, currentRuntime) : [],
+    [providers, currentRuntime, managedProviderRuntimeActive],
   );
   // Local provider state: snapshot from AgentConfig (priority) or Project at creation.
   // Prevents cross-tab pollution when another tab patches the shared project.
   const [selectedProviderId, setSelectedProviderId] = useState<
     string | undefined
   >(
-    currentAgent?.providerId ??
-      currentProject?.providerId ??
+    managedProviderRuntimeActive ? 'codex-sub' : currentAgent?.providerId ??
+      projectDefaults?.providerId ??
       config.defaultProviderId ??
       undefined,
   );
@@ -1410,8 +1424,11 @@ export default function Chat({
     }),
   );
   const [selectedModel, setSelectedModel] = useState<string | undefined>(
-    currentAgent?.model ??
-      currentProject?.model ??
+    managedProviderRuntimeActive
+      ? (initialMessage?.managedCodex ? initialMessage.runtimeModel ?? undefined
+        : initialMessage?.runtimeModel ?? managedCodexAgentModel(currentAgent))
+      : currentAgent?.model ??
+      projectDefaults?.model ??
       currentProvider?.primaryModel,
   );
   // The UI shows effort options for the same model transport that the
@@ -1438,15 +1455,6 @@ export default function Chat({
       selectedModel,
     ],
   );
-  const agentCatalogIdentity = resolveAgentRuntimeModelCatalogIdentity(currentAgent, config.defaultIntegratedRuntime);
-  const currentRuntimeSource = runtimeSourceForRuntimeType(
-    currentRuntime,
-    sessionMeta?.runtimeSource ?? sessionMeta?.providerExecutionIdentity?.runtimeSource ??
-      sessionRuntimeSource ?? (initialMessage?.systemCliRuntime === currentRuntime ? 'system-cli' :
-        currentRuntime === agentCatalogIdentity.runtime ? agentCatalogIdentity.source : undefined),
-  );
-  const managedProviderRuntimeActive =
-    currentRuntimeSource === 'managed-provider';
   // #324 — 推理强度 setting ('default' | level). ONE state for both runtimes
   // (the storage location splits on isExternalRuntime at persist time, like
   // model). Lifecycle mirrors selectedModel: seeded from agent, restored from
@@ -1457,7 +1465,7 @@ export default function Chat({
       | undefined;
     const fromAgent =
       managedProviderRuntimeActive ||
-      (currentAgent?.runtime && currentAgent.runtime !== 'builtin')
+      (currentRuntime !== 'builtin' && currentRuntime !== 'dsh')
         ? rc?.reasoningEffort
         : currentAgent?.reasoningEffort;
     return fromAgent ?? 'default';
@@ -1534,7 +1542,9 @@ export default function Chat({
   // push while this is true so the two pushers can't race and stomp the launcher
   // choice; autoSend clears it after its MCP block, handing later config-change
   // re-pushes back to the mount effect. (codex review: dual MCP-push race.)
-  const launcherOwnsInitialMcpRef = useRef(hadInitialMessage.current);
+  const launchRuntime = initialMessage?.systemCliRuntime;
+  const systemCliBirth = launchRuntime === 'codex' || launchRuntime === 'antigravity';
+  const launcherOwnsInitialMcpRef = useRef(hadInitialMessage.current && !systemCliBirth);
   const launcherOwnsInitialOfficialToolsRef = useRef(hadInitialMessage.current);
   const [launcherMcpFallbackRevision, setLauncherMcpFallbackRevision] =
     useState(0);
@@ -1849,15 +1859,13 @@ export default function Chat({
   const [runtimeModel, setRuntimeModel] = useState<string | undefined>(
     (currentAgent?.runtimeConfig as { model?: string } | undefined)?.model,
   );
-  const [runtimePermissionMode, setRuntimePermissionMode] = useState<string>(
-    coerceExternalRuntimePermissionForUi(
-      (currentAgent?.runtimeConfig as { permissionMode?: string } | undefined)
-        ?.permissionMode,
-      currentRuntime,
-    ) ||
-      getDefaultRuntimePermissionMode(currentRuntime) ||
-      'default',
-  );
+  const configuredRuntimePermission = (managedProviderRuntimeActive
+    ? managedCodexAgentPermission(currentAgent)
+    : coerceExternalRuntimePermissionForUi(
+        currentRuntime === 'dsh' ? currentAgent?.permissionMode : currentAgent?.runtimeConfig?.permissionMode,
+        currentRuntime,
+      )) ?? getDefaultRuntimePermissionMode(currentRuntime);
+  const [runtimePermissionMode, setRuntimePermissionMode] = useState(configuredRuntimePermission);
 
   // Sync runtimePermissionMode + runtimeModel when currentRuntime transitions.
   //
@@ -1878,17 +1886,7 @@ export default function Chat({
     const cfg = currentAgent?.runtimeConfig as
       | { permissionMode?: string; model?: string }
       | undefined;
-    const saved =
-      currentRuntime === 'dsh'
-        ? currentAgent?.permissionMode
-        : managedProviderRuntimeActive
-          ? currentAgent?.permissionMode
-          : cfg?.permissionMode;
-    const effective = managedProviderRuntimeActive
-      ? (projectManagedCodexPermissionToRuntime(saved) ?? 'auto-edit')
-      : (coerceExternalRuntimePermissionForUi(saved, currentRuntime) ??
-        (getDefaultRuntimePermissionMode(currentRuntime) || 'default'));
-    setRuntimePermissionMode(effective);
+    setRuntimePermissionMode(configuredRuntimePermission);
     setRuntimeModel(
       currentRuntime === 'dsh'
         ? undefined
@@ -1920,6 +1918,8 @@ export default function Chat({
 
   // Codex models are dynamic (fetched from the CLI); CC models are static
   const [codexModels, setCodexModels] = useState<typeof CC_MODELS>([]);
+  const catalogInventoryRevision = !managedProviderRuntimeActive && (currentRuntime === 'antigravity' || currentRuntime === 'codex')
+    ? runtimeDetections[currentRuntime]?.revision : undefined;
   const agyCatalogSession = currentRuntime === 'antigravity' ? sessionRuntimeSessionId : null;
   const agyCatalogModel = currentRuntime === 'antigravity' ? runtimeModel : null;
   const agyCatalogInit = currentRuntime === 'antigravity' ? systemInitInfo : null;
@@ -1928,22 +1928,30 @@ export default function Chat({
   const [runtimeModelsRequest, setRuntimeModelsRequest] = useState(0);
   const retryRuntimeModels = useCallback(() => setRuntimeModelsRequest(request => request + 1), []);
   const [antigravityModels, setAntigravityModels] = useState<typeof CC_MODELS>([]);
+  const [catalogAfterPrewarm, setCatalogAfterPrewarm] = useState<string | null>(null);
+  const prewarmKey = sessionId && runtimeSupportsPrewarm(currentRuntime)
+    && (sessionRuntime === null || sessionRuntime === currentRuntime)
+    ? `${sessionId}::${currentRuntime}` : null;
+  // A launcher begins prewarming on adopt → push. Joining an existing Session
+  // should not schedule another prewarm just because its config read finished.
+  const prewarmConfigPending = configPending || (isAdopt && hadInitialMessage.current);
+  // A launcher handoff can adopt a freshly prepared Sidecar before it owns a Codex process.
+  // An existing Chat joining without a handoff can read its adopted catalog immediately.
+  const catalogReady = !configPending && (!managedProviderRuntimeActive || !prewarmKey
+    || catalogAfterPrewarm === prewarmKey
+    || (isAdopt ? !initialMessage : !hadInitialMessage.current && adoptedSessionRef.current === sessionId));
   useEffect(() => {
+    if (!catalogReady) return;
     if ((currentRuntime !== 'codex' && currentRuntime !== 'antigravity') || !isConnected) return;
     setRuntimeModelsLoading(true);
     setRuntimeModelsError(false);
     const setModels = currentRuntime === 'antigravity' ? setAntigravityModels : setCodexModels;
-    // AbortController so a tab-close (effect cleanup) silences the
-    // proxyFetch "Sidecar gone" warning that would otherwise fire when
-    // this in-flight request lands on a sidecar port that just got
-    // released. Tauri invoke can't be cancelled mid-flight, but the
-    // post-hoc filter in proxyFetch turns the rejection into a silent
-    // AbortError instead of a noisy lifecycle log line.
     const controller = new AbortController();
     apiGet(
       runtimeModelCatalogPath(
         currentRuntime,
         managedProviderRuntimeActive ? 'managed-provider' : 'system-cli',
+        catalogInventoryRevision,
       ),
       { signal: controller.signal },
     )
@@ -1963,53 +1971,25 @@ export default function Chat({
     currentRuntime,
     apiGet,
     isConnected,
-    configPending,
-    workspaceRefreshTrigger,
+    catalogReady,
+    sessionId,
+    catalogInventoryRevision,
     agyCatalogSession,
     agyCatalogModel,
     agyCatalogInit,
     runtimeModelsRequest,
   ]);
-  // ─── External runtime pre-warm (v0.1.68) ───
-  //
-  // DSH and Codex run as persistent protocol processes. On a cold
-  // start their first message otherwise pays process spawn + initialize /
-  // Session creation before the Provider request begins. DSH only uses this
-  // path to resume an existing native Session; a fresh DSH Session is created
-  // with the first admitted Product turn after Product identity is stable.
-  // Firing
-  // /api/runtime/prewarm as soon as the tab is ready
-  // overlaps that cost with the user still typing — by the time they hit
-  // send, the process is already alive and the message goes straight to
-  // stdin via sendExternalMessage Case 3.
-  //
-  // Only fires for persistent runtimes (backend no-ops for CC since `-p` mode exits
-  // per turn) and only once per (tab, session, runtime) combo — a ref keyed
-  // by sessionId+runtime guards against re-firing on model/permission changes
-  // or mid-session SSE reconnects. If the user sends a message before the
-  // pre-warm finishes, sendExternalMessage's `startingPromise` await safely
-  // serializes the two calls.
+  // One advisory prewarm per Session/runtime. The Session owner chooses
+  // whether to open a thread, resume history or keep only an idle handshake.
   const prewarmedKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!runtimeSupportsPrewarm(currentRuntime)) return;
-    if (!isActive || !isConnected || !sessionId) return;
-    // Only a 'push' tab prewarms the sidecar with ITS config (model/permission).
-    // 'pending' waits for the post-ensure resolver; 'adopt' must not override the
-    // live sidecar's config. (External-runtime sibling of the MCP/model push gates.)
-    if (configDispositionRef.current !== 'push') return;
-    // Prewarm only the frozen Session runtime after its identity is known.
-    if (sessionRuntime !== null && sessionRuntime !== currentRuntime) return;
-    // Do not gate on runtime-model list readiness. Codex model discovery can
-    // start its own app-server process; serializing it with pre-warm delays
-    // the first turn. An undefined model lets Codex use its default.
-    const key = `${sessionId}::${currentRuntime}`;
-    if (prewarmedKeyRef.current === key) return;
-    prewarmedKeyRef.current = key;
-    // AbortController so tab close (effect cleanup) silences the proxyFetch
-    // lifecycle warning when this request lands on a just-released sidecar
-    // port. The actual prewarm subprocess startup is fire-and-forget — if
-    // the tab closes mid-prewarm we don't care about the result anyway.
+    if (!isActive || !isConnected || !prewarmKey || configDispositionRef.current !== 'push') return;
+    if (prewarmedKeyRef.current === prewarmKey) return;
+    prewarmedKeyRef.current = prewarmKey;
+    // Release an unfinished attempt synchronously on hide or rebind. The next
+    // effect can run before the old transport delivers its abort rejection.
     const controller = new AbortController();
+    let settled = false;
     apiPost(
       '/api/runtime/prewarm',
       {
@@ -2025,33 +2005,24 @@ export default function Chat({
         // clear the ref to allow a retry when conditions change (e.g., sessionRuntime
         // populates later and matches currentRuntime).
         const data = res as { prewarmed?: boolean } | undefined;
-        if (managedProviderRuntimeActive && !controller.signal.aborted) {
-          void apiGet(runtimeModelCatalogPath('codex', 'managed-provider'), {
-            signal: controller.signal,
-          })
-            .then((result: unknown) => {
-              const models = (result as { models?: typeof CC_MODELS })?.models;
-              if (!controller.signal.aborted && models?.length)
-                setCodexModels(models);
-            })
-            .catch(() => {});
-        }
+        if (controller.signal.aborted) return;
+        settled = true;
+        if (managedProviderRuntimeActive) setCatalogAfterPrewarm(prewarmKey);
         if (data && data.prewarmed === false) {
           prewarmedKeyRef.current = null;
         }
       })
       .catch((err: unknown) => {
-        // Aborted (tab close, dep change) is the expected silent path.
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          prewarmedKeyRef.current = null; // allow re-fire if effect re-runs
-          return;
-        }
+        if (controller.signal.aborted) return;
+        settled = true;
         // Pre-warm failure is non-fatal — the first user message path still
         // starts the runtime normally (just without the latency optimization).
+        if (managedProviderRuntimeActive) setCatalogAfterPrewarm(prewarmKey);
         console.debug('[prewarm] request failed (non-fatal):', err);
         prewarmedKeyRef.current = null; // allow a later retry
       });
     return () => {
+      if (!settled) prewarmedKeyRef.current = null;
       controller.abort();
     };
     // Intentionally omit effectiveModel from deps —
@@ -2062,23 +2033,24 @@ export default function Chat({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     managedProviderRuntimeActive,
-    currentRuntime,
     isActive,
     isConnected,
     sessionId,
-    sessionRuntime,
+    prewarmKey,
     apiPost,
-    configPending,
+    prewarmConfigPending,
   ]);
 
-  const runtimeModels =
+  const runtimeModels = useMemo(() =>
     currentRuntime === 'claude-code'
       ? CC_MODELS
       : currentRuntime === 'antigravity' ? antigravityModels : currentRuntime === 'codex'
         ? managedProviderRuntimeActive
           ? []
           : codexModels
-        : undefined;
+        : undefined, [currentRuntime, managedProviderRuntimeActive, antigravityModels, codexModels]);
+  const cliSessionSettings = currentRuntime === 'antigravity'
+    || (currentRuntime === 'codex' && !managedProviderRuntimeActive);
 
   // Effective model/permission based on runtime.
   // For external runtimes: if user hasn't explicitly selected a model (runtimeModel=undefined),
@@ -2087,7 +2059,9 @@ export default function Chat({
     ? coerceExternalRuntimeModelForUi(runtimeModel, currentRuntime)
     : undefined;
   const effectiveModel = inputUsesExternalRuntimeControls
-    ? (effectiveRuntimeModel ?? (currentRuntime === 'antigravity' ? undefined : runtimeModels?.find((m) => m.isDefault)?.value))
+    ? (effectiveRuntimeModel ?? (currentRuntime === 'antigravity' ||
+        (currentRuntime === 'codex' && !managedProviderRuntimeActive)
+      ? undefined : runtimeModels?.find((m) => m.isDefault)?.value))
     : selectedModel;
   const runtimeProviderSelectionIncomplete =
     !isProviderModelCompatibleWithRuntime(
@@ -2099,7 +2073,9 @@ export default function Chat({
     currentRuntime === 'dsh' &&
     runtimeDetections.dsh.readiness !== 'ready' &&
     runtimeDetections.dsh.readiness !== 'unverified-dev-runtime';
-  const effectiveRuntimePermissionMode = isExternalRuntime
+  const effectiveRuntimePermissionMode = managedProviderRuntimeActive
+    ? projectManagedCodexPermissionToRuntime(runtimePermissionMode) ?? getDefaultRuntimePermissionMode('codex')
+    : isExternalRuntime
     ? (coerceExternalRuntimePermissionForUi(
         runtimePermissionMode,
         currentRuntime,
@@ -2229,6 +2205,7 @@ export default function Chat({
   onInitialMessageConsumedRef.current = onInitialMessageConsumed;
   const initialMessageRuntimeReady = useMemo(() => {
     const identity = initialMessage?.providerExecutionIdentity;
+    if (initialMessage?.managedCodex) return managedProviderRuntimeActive;
     if (initialMessage?.systemCliRuntime) {
       return currentRuntime === initialMessage.systemCliRuntime && currentRuntimeSource === 'system-cli';
     }
@@ -2238,12 +2215,16 @@ export default function Chat({
   }, [
     initialMessage?.providerExecutionIdentity,
     initialMessage?.systemCliRuntime,
+    initialMessage?.managedCodex,
+    managedProviderRuntimeActive,
     currentRuntime,
     currentRuntimeSource,
   ]);
 
   useEffect(() => {
-    if (!initialMessage) return;
+    // A prepared Session can connect before its initial history restore finishes.
+    // TabProvider admits sends only after that restore has published its snapshot.
+    if (!initialMessage || isSessionLoading) return;
     // Wait for SSE connection (sidecar reachable) instead of non-pending sessionId.
     // The sessionId upgrades from pending only after the first message is processed,
     // but the first message IS the auto-send — so checking isPendingSessionId would deadlock.
@@ -2261,6 +2242,7 @@ export default function Chat({
 
     const launchMessage = initialMessage;
     initialMessageConsumedRef.current = true;
+    const cliBirthSnapshot = systemCliBirth && sessionMeta?.configSnapshotAt ? sessionMeta : undefined;
 
     // Resolved values hoisted out of `try` so the `catch` failure-recovery path
     // (PRD 0.2.7 §4.5) can reference them when restoring the launcher draft.
@@ -2280,7 +2262,9 @@ export default function Chat({
     // forces the agent→project→global fallback (there's no explicit choice to
     // honor on this auto-send).
     const initialRuntimePermission = isExternalRuntime
-      ? coerceInitialMessageRuntimePermission(launchMessage, currentRuntime)
+      ? (cliBirthSnapshot
+        ? coerceExternalRuntimePermissionForUi(cliBirthSnapshot.permissionMode, currentRuntime)
+        : coerceInitialMessageRuntimePermission(launchMessage, currentRuntime))
       : undefined;
     const effectivePermission = (
       isExternalRuntime
@@ -2300,12 +2284,14 @@ export default function Chat({
     ) as PermissionMode;
     const launchModel = launchProviderSelection
       ? launchProviderSelection.model
+      : launchMessage.managedCodex
+        ? (launchMessage.runtimeModel === undefined ? sessionMeta?.model : launchMessage.runtimeModel ?? undefined)
       : inputUsesExternalRuntimeControls
         ? (coerceExternalRuntimeModelForUi(
-            launchMessage.runtimeModel,
+            cliBirthSnapshot ? cliBirthSnapshot.model : launchMessage.runtimeModel,
             currentRuntime,
           ) ??
-          (launchMessage.systemCliRuntime ? undefined : effectiveModel))
+          (launchMessage.systemCliRuntime || launchMessage.managedCodex ? undefined : effectiveModel))
         : selectedModel;
     const provider = launchProviderSelection
       ? (providers.find((p) => p.id === launchProviderSelection.providerId) ??
@@ -2313,35 +2299,30 @@ export default function Chat({
       : currentProvider;
     const providerRoute = buildBuiltinProviderRoute(provider, launchModel);
     const providerEnv = providerRoute ? undefined : buildProviderEnv(provider);
+    const launchTurnEffort = inputUsesExternalRuntimeControls
+      ? (systemCliBirth ? (cliBirthSnapshot ? cliBirthSnapshot.reasoningEffort : launchMessage.reasoningEffort) : undefined)
+      : (launchMessage.reasoningEffort ?? reasoningEffort);
 
     const autoSend = async () => {
       try {
-        // 1. Sync MCP configuration. autoSend is the authoritative INITIAL MCP
-        // pusher for launcher-handoff tabs (the mount MCP effect skips its initial
-        // push for these — see launcherOwnsInitialMcpRef). Push only when the
-        // launcher enabled ≥1 server; disable-all (`[]`) / undefined need no push:
-        // the sidecar has no config-file fallback (`currentMcpServers ?? []` in
-        // agent-session.ts), so an absent push already yields no MCP — and pushing
-        // `[]` after the sidecar pre-warmed with `null` could trip a fingerprint
-        // diff → abort/restart for no benefit.
-        if (launchMessage.mcpEnabledServers?.length) {
+        const launcherMcp = launchMessage.mcpEnabledServers;
+        // System CLIs read their tool selection from the Session created by App.
+        if (!systemCliBirth && launcherMcp?.length) {
           const allServers = await getAllMcpServers();
           syncMcpServerNames(allServers);
           const globalEnabled = await getEnabledMcpServerIds();
           const effective = allServers.filter(
             (s) =>
               globalEnabled.includes(s.id) &&
-              launchMessage.mcpEnabledServers!.includes(s.id),
+              launcherMcp.includes(s.id),
           );
           await pushSessionConfig(
             'mcp',
             '/api/mcp/set',
-            { servers: effective, selectedIds: launchMessage.mcpEnabledServers },
+            { servers: effective, selectedIds: launcherMcp },
             'explicit',
           );
         }
-        // Hand later config-change MCP pushes back to the mount effect now that
-        // autoSend has applied the launcher's initial selection.
         launcherOwnsInitialMcpRef.current = false;
 
         // 1b. PRD 0.2.17 — Sync plugin selection (Launcher → new Tab handoff).
@@ -2355,7 +2336,7 @@ export default function Chat({
           });
         }
 
-        if (launchMessage.enabledOfficialToolIds !== undefined) {
+        if (!cliBirthSnapshot && launchMessage.enabledOfficialToolIds !== undefined) {
           setWorkspaceOfficialToolEnabled(
             normalizeOfficialToolIds(launchMessage.enabledOfficialToolIds),
           );
@@ -2366,7 +2347,7 @@ export default function Chat({
         launcherOwnsInitialOfficialToolsRef.current = false;
 
         // 3. Update local UI state to reflect Launcher choices
-        if (launchMessage.permissionMode) {
+        if (!cliBirthSnapshot && launchMessage.permissionMode) {
           // External runtime has its own permission mode state (runtimePermissionMode),
           // while builtin uses permissionMode. Set the correct one based on runtime.
           if (isExternalRuntime) {
@@ -2375,14 +2356,6 @@ export default function Chat({
                 getDefaultRuntimePermissionMode(currentRuntime) ??
                 'default',
             );
-            const providerPermission = launchMessage.providerExecutionIdentity
-              ? managedCodexRuntimePermissionToProviderPermission(
-                  launchMessage.permissionMode,
-                )
-              : undefined;
-            if (providerPermission) {
-              setPermissionMode(providerPermission);
-            }
           } else {
             setPermissionMode(effectivePermission);
             // #244: the launcher choice is now the authoritative builtin mode —
@@ -2397,7 +2370,11 @@ export default function Chat({
           setSelectedProviderId(launchProviderSelection.providerId);
           setSelectedModel(launchProviderSelection.model);
           providerInitRef.current = true;
-        } else if (inputUsesExternalRuntimeControls) {
+        } else if (launchMessage.managedCodex) {
+          setSelectedProviderId('codex-sub');
+          setSelectedModel(launchModel);
+          providerInitRef.current = true;
+        } else if (!cliBirthSnapshot && inputUsesExternalRuntimeControls) {
           if (launchMessage.systemCliRuntime || launchMessage.runtimeModel) {
             setRuntimeModel(
               coerceExternalRuntimeModelForUi(
@@ -2411,7 +2388,7 @@ export default function Chat({
         // write having landed before this tab seeded from currentAgent).
         // Set BEFORE the sends below so the builtin send payload carries it;
         // for external runtimes push it explicitly (no payload channel).
-        if (launchMessage.reasoningEffort) {
+        if (!cliBirthSnapshot && launchMessage.reasoningEffort) {
           const launchReasoningEffort = inputUsesExternalRuntimeControls
             ? (coerceReasoningEffortForUi(
                 launchMessage.reasoningEffort,
@@ -2419,9 +2396,9 @@ export default function Chat({
               ) ?? 'default')
             : launchMessage.reasoningEffort;
           setReasoningEffort(launchReasoningEffort);
-          if (configDispositionRef.current === 'pending') {
+          if (!systemCliBirth && configDispositionRef.current === 'pending') {
             deferredEffortPushRef.current = launchReasoningEffort;
-          } else {
+          } else if (!systemCliBirth) {
             pushReasoningEffort(launchReasoningEffort);
           }
         }
@@ -2482,7 +2459,7 @@ export default function Chat({
                 ? undefined
                 : providerEnv,
               undefined,
-              inputUsesExternalRuntimeControls ? undefined : (launchMessage.reasoningEffort ?? reasoningEffort),
+              launchTurnEffort,
               inputUsesExternalRuntimeControls ? undefined : providerRoute, undefined, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
               undefined, startupClientRequestId,
             );
@@ -2505,7 +2482,7 @@ export default function Chat({
             // launch value directly — the setReasoningEffort above isn't
             // visible in this closure (same-render state), and the first
             // message must already carry the launcher's choice.
-            inputUsesExternalRuntimeControls ? undefined : (launchMessage.reasoningEffort ?? reasoningEffort),
+            launchTurnEffort,
             inputUsesExternalRuntimeControls ? undefined : providerRoute,
             launchMessage.requiredSystemSkill, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
             undefined, startupClientRequestId,
@@ -2581,6 +2558,7 @@ export default function Chat({
     sessionId,
     isConnected,
     initialMessageRuntimeReady,
+    isSessionLoading,
   ]);
 
   const materializeScheduledOwner = useCallback(async () => {
@@ -2860,9 +2838,11 @@ export default function Chat({
   const hasMcpDefaultAgent = currentAgent !== undefined;
   const agentMcpDefaults = currentAgent?.mcpEnabledServers;
   const projectMcpDefaults = currentProject?.mcpEnabledServers;
-  const [workspaceMcpEnabled, setWorkspaceMcpEnabled] = useState<string[]>(
+  const [workspaceMcpSelection, setWorkspaceMcpEnabled] = useState<string[]>(
     resolveDefaultMcpSelection(currentAgent, currentProject),
   );
+  const antigravityMcpSnapshot = currentRuntime === 'antigravity' ? sessionMeta?.mcpEnabledServers : undefined;
+  const workspaceMcpEnabled = antigravityMcpSnapshot ?? workspaceMcpSelection;
   const runtimeMcpTools = useMemo(
     () =>
       mcpEffectiveSnapshot?.tools ??
@@ -2977,11 +2957,6 @@ export default function Chat({
         if (!isConnected) return;
         if (isSessionLoading) return;
 
-        // Launcher-handoff tabs: autoSend owns the INITIAL push (the user's
-        // per-session launcher MCP selection, which may differ from the workspace
-        // default computed below). Skip here so the two pushers don't race and
-        // stomp the launcher choice; autoSend clears the ref after its MCP block,
-        // so later config-change re-runs of this effect push normally.
         if (launcherOwnsInitialMcpRef.current) return;
 
         // CRITICAL: Always sync effective MCP servers to backend on initial load
@@ -3153,12 +3128,12 @@ export default function Chat({
 
   // Future defaults follow their Agent owner until the Session freezes them.
   useEffect(() => {
-    if (sessionMeta?.configSnapshotAt) return;
+    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined) return;
     setWorkspaceMcpEnabled(resolveDefaultMcpSelection(
       hasMcpDefaultAgent ? { mcpEnabledServers: agentMcpDefaults } : undefined,
       { mcpEnabledServers: projectMcpDefaults },
     ));
-  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionMeta?.configSnapshotAt]);
+  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot]);
 
   useEffect(() => {
     if (sessionMeta?.configSnapshotAt) return;
@@ -3268,12 +3243,12 @@ export default function Chat({
       builtinSelection?: BuiltinModelSelection;
       builtinProviderEnvPolicy?: BuiltinProviderEnvPolicy;
       runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity;
-      runtimeBackedProviderContext?: RuntimeBackedProviderIdentity;
       providerId?: string;
       /** Builtin model. Use `runtimeModel` instead for external runtimes. */
       model?: string | null;
       /** External runtime model. Routed to `agent.runtimeConfig.model`. */
       runtimeModel?: string | null;
+      runtimeModelCatalog?: readonly RuntimeModelInfo[];
       permissionMode?: PermissionMode | string;
       /** #324 — 推理强度 setting ('default' | level). The helper routes it to
        *  `agent.reasoningEffort` (builtin) / `agent.runtimeConfig.reasoningEffort`
@@ -3287,6 +3262,10 @@ export default function Chat({
       // Team AI Agents are shared: a conversation never edits the Agent
       // defaults. A peer's current Session instead carries its peer profile.
       const teamAiWorkspace = currentProject.purpose === 'team-ai';
+      const cliSessionEdit = cliSessionSettings && (
+        patch.runtimeModel !== undefined || patch.reasoningEffort !== undefined ||
+        patch.permissionMode !== undefined || patch.mcpEnabledServers !== undefined
+      );
       const nextManagedModel = patch.runtimeBackedProviderSelection?.model;
       const nextEffort = nextManagedModel
         ? reasoningEffortAfterModelChange(
@@ -3319,11 +3298,12 @@ export default function Chat({
         agentId: currentProject.agentId ?? null,
         isExternalRuntime,
         usesProductConfiguration: currentRuntime === 'dsh',
+        runtimePreference: agentRuntimePreferenceForRuntime(currentRuntime, currentRuntimeSource),
+        runtimeModelCatalog: nextManagedModel ? codexModels : patch.runtimeModelCatalog,
         fields: {
           builtinSelection: patch.builtinSelection,
           builtinProviderEnvPolicy: patch.builtinProviderEnvPolicy,
           runtimeBackedProviderSelection: patch.runtimeBackedProviderSelection,
-          runtimeBackedProviderContext: patch.runtimeBackedProviderContext,
           providerId: patch.providerId,
           builtinModel: patch.model,
           runtimeModel: patch.runtimeModel,
@@ -3340,7 +3320,7 @@ export default function Chat({
         // still wired with a policy hook so future non-Tab surfaces cannot drift.
         patchSnapshot: skipSnapshotWrite ? undefined : patchSnapshot,
         snapshotWriteMode: skipSnapshotWrite ? 'disabled' : 'required',
-        defaultsWriteMode: teamAiWorkspace ? 'disabled' : 'enabled',
+        defaultsWriteMode: teamAiWorkspace || cliSessionEdit ? 'disabled' : 'enabled',
         // Cross-review: Chat's MCP toggle previously did its own
         // `apiPost('/api/mcp/set')` AFTER the helper, leaving the helper's
         // `pushMcpToSidecar` plumbing dead-code. Wire it through so the
@@ -3380,15 +3360,20 @@ export default function Chat({
         },
         pushRuntimeConfigToSidecar: async (runtimeConfig) => {
           if (configDispositionRef.current === 'pending') return; // defer while unresolved; disk write still happens
-          await apiPost('/api/runtime/config', {
-            runtime: currentRuntime,
-            runtimeConfig,
-          });
+          try {
+            await apiPost('/api/runtime/config', { runtime: currentRuntime, runtimeConfig });
+          } catch (error) {
+            if (cliSessionSettings && error instanceof Error) toastRef.current.warning(error.message);
+            throw error;
+          }
         },
       });
       if (!result.ok) {
         console.error('[chat] tab config dual-write failed:', result.errors);
-        toastRef.current.warning(t('shell.toasts.configPartiallySaved'));
+        if (result.snapshotWriteFailed || !cliSessionSettings ||
+            result.errors.some(error => !error.startsWith('sidecar runtime config push:'))) {
+          toastRef.current.warning(t('shell.toasts.configPartiallySaved'));
+        }
       }
       if (teamAiWorkspace && !result.snapshotWriteFailed && !skipSnapshotWrite
         && currentProject.agentId && sessionId && !isPendingSessionId(sessionId)) {
@@ -3414,6 +3399,8 @@ export default function Chat({
       sessionId,
       isExternalRuntime,
       currentRuntime,
+      currentRuntimeSource,
+      cliSessionSettings,
       currentAgent?.runtimeConfig,
       patchSnapshot,
       patchProject,
@@ -3599,24 +3586,25 @@ export default function Chat({
     // Sync provider (useState initializer runs when currentProject is still undefined).
     // Re-arm providerInitRef to suppress the deferred provider-change effect (fires next render)
     // that would otherwise override the project-stored model with provider's primaryModel.
-    const effectiveProvider =
-      currentAgent?.providerId ?? currentProject.providerId;
+    const effectiveProvider = managedProviderRuntimeActive ? 'codex-sub' :
+      currentAgent?.providerId ?? projectDefaults?.providerId;
     if (effectiveProvider) {
       setSelectedProviderId(effectiveProvider);
       providerInitRef.current = true;
     }
     // Skip model override when joining existing sidecar — adoption effect will set the correct model
-    const effectiveModel = currentAgent?.model ?? currentProject.model;
-    if (effectiveModel && configDispositionRef.current === 'push') {
-      setSelectedModel(effectiveModel);
+    const effectiveModel = managedProviderRuntimeActive ? managedCodexAgentModel(currentAgent) : currentAgent?.model ?? projectDefaults?.model;
+    if ((effectiveModel || managedProviderRuntimeActive) && configDispositionRef.current === 'push') {
+      setSelectedModel(effectiveModel ?? undefined);
     }
     // #324 — same gating as model: builtin effort seeds from the agent default.
     // (External runtime seeding lives in the runtime-transition effect above.)
-    if (
-      !inputUsesExternalRuntimeControls &&
-      configDispositionRef.current === 'push'
-    ) {
-      setReasoningEffort(currentAgent?.reasoningEffort ?? 'default');
+    if (cliSessionSettings && configDispositionRef.current === 'push') {
+      setReasoningEffort(coerceReasoningEffortForUi(currentAgent?.runtimeConfig?.reasoningEffort, currentRuntime) ?? 'default');
+    } else if (!inputUsesExternalRuntimeControls && configDispositionRef.current === 'push') {
+      setReasoningEffort((managedProviderRuntimeActive
+        ? currentAgent?.runtimeConfig?.reasoningEffort
+        : currentAgent?.reasoningEffort) ?? 'default');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-time sync when project first loads
   }, [
@@ -3659,7 +3647,7 @@ export default function Chat({
     });
     const snapshotUsesExternalRuntimeControls = !snapshotUsesProviderPicker;
     const snapshotOwnsConfig = Boolean(sessionMeta.configSnapshotAt);
-    const fallbackModel = snapshotUsesProviderPicker
+    const fallbackModel = snapshotIsManagedProvider ? managedCodexAgentModel(currentAgent) : snapshotUsesProviderPicker
       ? currentAgent?.model
       : (currentAgent?.runtimeConfig as RuntimeConfig | undefined)?.model;
     const rawModel = snapshotOwnsConfig
@@ -3671,23 +3659,17 @@ export default function Chat({
     const providerModelValue = snapshotIsManagedProvider
       ? managedProviderSnapshotModel(sessionMeta, rawModel)
       : rawModel;
-    const fallbackMode = currentAgent?.permissionMode as string | undefined;
+    const fallbackMode = snapshotIsManagedProvider ? managedCodexAgentPermission(currentAgent) : currentAgent?.permissionMode;
     const rawMode = snapshotUsesProviderPicker
       ? snapshotOwnsConfig
         ? sessionMeta.permissionMode
         : (sessionMeta.permissionMode ?? fallbackMode)
       : sessionMeta.permissionMode;
     const runtimePermissionValue = snapshotIsManagedProvider
-      ? (projectManagedCodexPermissionToRuntime(rawMode) ?? 'auto-edit')
+      ? (projectManagedCodexPermissionToRuntime(rawMode) ?? getDefaultRuntimePermissionMode('codex'))
       : snapshotIsExternal
         ? coerceExternalRuntimePermissionForUi(rawMode, snapshotRuntime)
         : rawMode;
-    const providerPermissionValue = snapshotIsManagedProvider
-      ? managedCodexRuntimePermissionToProviderPermission(
-          runtimePermissionValue ??
-            getDefaultRuntimePermissionMode(snapshotRuntime),
-        )
-      : rawMode;
     const providerId = snapshotOwnsConfig
       ? snapshotIsManagedProvider
         ? managedProviderSnapshotProviderId(sessionMeta)
@@ -3702,7 +3684,11 @@ export default function Chat({
               providerVerifyStatus,
             })
       : (sessionMeta.providerId ?? currentAgent?.providerId);
-    const mcp = snapshotOwnsConfig
+    const legacyCodexMcp = hasLegacySystemCodexMcpSelection({
+      ...sessionMeta,
+      runtimeSource: sessionMeta.runtimeSource ?? sessionMeta.providerExecutionIdentity?.runtimeSource,
+    });
+    const mcp = legacyCodexMcp ? [] : snapshotOwnsConfig
       ? sessionMeta.mcpEnabledServers
       : (sessionMeta.mcpEnabledServers ?? resolveDefaultMcpSelection(currentAgent, currentProject));
     const plugins = snapshotOwnsConfig
@@ -3725,7 +3711,7 @@ export default function Chat({
     // undefined has a defined meaning (= default), so a session without the
     // field must reset the picker — keeping the previous session's value here
     // is a cross-session leak (cross-review Critical).
-    const fallbackEffort = snapshotUsesProviderPicker
+    const fallbackEffort = snapshotUsesProviderPicker && !snapshotIsManagedProvider
       ? currentAgent?.reasoningEffort
       : (currentAgent?.runtimeConfig as RuntimeConfig | undefined)
           ?.reasoningEffort;
@@ -3757,11 +3743,11 @@ export default function Chat({
       );
     }
     if (
-      snapshotUsesProviderPicker &&
-      (snapshotOwnsConfig || providerPermissionValue)
+      snapshotUsesProviderPicker && !snapshotIsManagedProvider &&
+      (snapshotOwnsConfig || rawMode)
     ) {
       setPermissionMode(
-        (providerPermissionValue as PermissionMode | undefined) ?? 'auto',
+        (rawMode as PermissionMode | undefined) ?? 'auto',
       );
     }
     if (snapshotUsesProviderPicker && providerId) {
@@ -3795,11 +3781,8 @@ export default function Chat({
     // primaryModel AND persist it to project/agent, permanently corrupting the
     // user's choice. Leave it; the send guard surfaces the unavailability instead.
     if (pinnedProviderUnavailable) return;
-    if (
-      currentProvider.type === 'subscription' &&
-      !isRuntimeBackedProvider(currentProvider)
-    )
-      return;
+    // Subscription catalogs are discovery, including the account-scoped Codex list.
+    if (currentProvider.type === 'subscription') return;
     if (
       !Array.isArray(currentProvider.models) ||
       currentProvider.models.length === 0
@@ -4001,9 +3984,11 @@ export default function Chat({
           const sidecarRuntime = config.runtime ?? currentRuntime;
           const sidecarIsManagedProvider =
             isManagedProviderSessionSnapshot(config);
+          const sidecarUsesCliSettings = sidecarRuntime === 'antigravity' ||
+            (sidecarRuntime === 'codex' && !sidecarIsManagedProvider);
           const latestSnapshot = sessionMetaRef.current;
           const latestOwnedSnapshot =
-            sidecarIsManagedProvider &&
+            (sidecarIsManagedProvider || sidecarUsesCliSettings) &&
             latestSnapshot?.id === adoptingSessionId &&
             latestSnapshot.configSnapshotAt
               ? latestSnapshot
@@ -4029,20 +4014,26 @@ export default function Chat({
             ),
             managedProviderSnapshotModel(config, config.model ?? undefined),
           );
+          const ownedCliConfig = sidecarUsesCliSettings ? latestOwnedSnapshot : undefined;
           const adoptedPermission = sidecarIsManagedProvider
             ? preferChangedSnapshotValue(
                 projectManagedCodexPermissionToRuntime(adoptingSnapshot?.permissionMode),
                 projectManagedCodexPermissionToRuntime(latestOwnedSnapshot?.permissionMode),
                 projectManagedCodexPermissionToRuntime(config.permissionMode),
               )
-            : config.permissionMode;
-          const adoptedEffort = preferChangedSnapshotValue(
-            adoptingSnapshot?.reasoningEffort ?? 'default',
-            latestOwnedSnapshot?.reasoningEffort ?? 'default',
-            config.reasoningEffort,
-          );
+            : (ownedCliConfig?.permissionMode ?? config.permissionMode);
+          const adoptedEffort = ownedCliConfig
+            ? (ownedCliConfig.reasoningEffort ?? 'default')
+            : preferChangedSnapshotValue(
+                adoptingSnapshot?.reasoningEffort ?? 'default',
+                latestOwnedSnapshot?.reasoningEffort ?? 'default',
+                config.reasoningEffort,
+              );
 
-          if (adoptedModel) {
+          if (sidecarUsesCliSettings) {
+            const selectedModel = ownedCliConfig ? ownedCliConfig.model : adoptedModel;
+            setRuntimeModel(coerceExternalRuntimeModelForUi(selectedModel, sidecarRuntime));
+          } else if (adoptedModel) {
             if (sidecarUsesProviderPicker) {
               setSelectedModel(adoptedModel);
             } else {
@@ -4050,16 +4041,11 @@ export default function Chat({
             }
           }
           if (adoptedPermission) {
-            const providerPermission = sidecarIsManagedProvider
-              ? managedCodexRuntimePermissionToProviderPermission(
-                  adoptedPermission,
-                )
-              : adoptedPermission;
             if (!sidecarUsesProviderPicker || sidecarIsManagedProvider) {
               setRuntimePermissionMode(adoptedPermission);
             }
-            if (sidecarUsesProviderPicker && providerPermission) {
-              setPermissionMode(providerPermission as PermissionMode);
+            if (sidecarUsesProviderPicker && !sidecarIsManagedProvider) {
+              setPermissionMode(adoptedPermission as PermissionMode);
             }
           }
           const adoptedProviderId = sidecarIsManagedProvider
@@ -4071,7 +4057,10 @@ export default function Chat({
           if (adoptedProviderId !== undefined) {
             setSelectedProviderId(adoptedProviderId);
           }
-          if (Array.isArray(config.mcpServerIds)) {
+          if (ownedCliConfig) {
+            setWorkspaceMcpEnabled(hasLegacySystemCodexMcpSelection(ownedCliConfig)
+              ? [] : ownedCliConfig.mcpEnabledServers ?? []);
+          } else if (Array.isArray(config.mcpServerIds)) {
             setWorkspaceMcpEnabled(config.mcpServerIds);
           }
           if (Array.isArray(config.enabledOfficialToolIds)) {
@@ -4130,7 +4119,6 @@ export default function Chat({
     isActive,
     windowPresentation,
     sessionId,
-    rootRef: chatContentRef,
   });
   const {
     virtuosoRef,
@@ -4144,6 +4132,7 @@ export default function Chat({
     onItemsRendered,
     isViewportRecoveryFenced,
     scrollToMessage,
+    scrollToQuery,
     scrollToTool,
     captureAnchor,
     restoreAnchorAfterNextCommit,
@@ -4173,7 +4162,7 @@ export default function Chat({
       beforePrepend: () => {
         const anchor = captureAnchor('prepend-older');
         if (anchor) {
-          restoreAnchorAfterNextCommit(anchor, { behavior: 'auto' });
+          restoreAnchorAfterNextCommit(anchor);
         }
       },
     });
@@ -4295,6 +4284,7 @@ export default function Chat({
   const handleProviderChange = useCallback(
     async (providerId: string, targetModel?: string) => {
       if (guardCronConfigMutation()) return;
+      if (!providerUiProviders.some(provider => provider.id === providerId)) return;
       // Skip if selecting the same provider (compare against local state, not shared project)
       if (effectiveSelectedProviderId === providerId) {
         // Provider unchanged but caller passed a specific model — treat as model change.
@@ -4332,8 +4322,8 @@ export default function Chat({
               : {
                   builtinSelection: { providerId, model: targetModel },
                   builtinProviderEnvPolicy: 'preserve-provider-env' as const,
+                  permissionMode: effectivePermissionMode,
                 }),
-            permissionMode: effectivePermissionMode,
           });
           if (!persisted) return;
           setSelectedModel(targetModel);
@@ -4390,8 +4380,8 @@ export default function Chat({
           : {
               builtinSelection: { providerId, model },
               builtinProviderEnvPolicy: 'clear-stale-provider-env' as const,
+              permissionMode: effectivePermissionMode,
             }),
-        permissionMode: effectivePermissionMode,
       });
       if (!persisted) return;
 
@@ -4411,6 +4401,7 @@ export default function Chat({
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed deps; messagesRef avoids dep on messages array
     [
+      providerUiProviders,
       tabId,
       currentRuntime,
       currentRuntimeSource,
@@ -4442,7 +4433,8 @@ export default function Chat({
   // snapshot the new model locally so this session persists the choice; project + agent
   // also get written so FUTURE new sessions / Bots / Crons inherit the latest preference.
   const handleModelChange = useCallback(
-    async (model: string) => {
+    async (model?: string) => {
+      if (!model) return;
       if (guardCronConfigMutation()) return;
       // Skip if selecting the same model
       if (selectedModel === model) {
@@ -4494,8 +4486,8 @@ export default function Chat({
           : {
               builtinSelection: { providerId: currentProviderId, model },
               builtinProviderEnvPolicy: 'preserve-provider-env' as const,
+              permissionMode: effectivePermissionMode,
             }),
-        permissionMode: effectivePermissionMode,
       });
       if (!persisted) return;
       setSelectedModel(model);
@@ -4524,26 +4516,29 @@ export default function Chat({
     ],
   );
 
-  // External-runtime model change. Same dual-write policy as builtin
-  // `handleModelChange`, routed through `runtimeModel` so the helper writes
-  // to `agent.runtimeConfig.model` rather than `agent.model`. Pre-PRD-0.2.7
-  // chat would only call `setRuntimeModel` (UI state), so the user's choice
-  // was lost on next session — matching launcher's persist behavior closes
-  // that gap.
+  // Persist the model and its resulting effort together at the turn boundary.
   const handleRuntimeModelChange = useCallback(
-    async (model: string) => {
+    async (model?: string) => {
       if (guardCronConfigMutation()) return;
       if (runtimeModel === model) return;
-      const resetsEffort = currentRuntime === 'antigravity';
+      const usesNativeEffort = currentRuntime === 'antigravity' || currentRuntime === 'codex';
+      const nextEffort = usesNativeEffort
+        ? reasoningEffortAfterModelChange(reasoningEffort, runtimeModels?.find(option =>
+          model ? option.value === model : option.isDefault))
+        : undefined;
       const persisted = await persistTabConfigChange({
-        runtimeModel: model,
-        ...(resetsEffort ? { reasoningEffort: 'default' } : {}),
+        runtimeModel: model ?? null,
+        runtimeModelCatalog: usesNativeEffort ? (runtimeModels ?? []) : undefined,
+        ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
       });
       if (!persisted) return;
       setRuntimeModel(model);
-      if (resetsEffort) setReasoningEffort('default');
+      if (nextEffort !== undefined && nextEffort !== reasoningEffort) {
+        setReasoningEffort(nextEffort);
+        toastRef.current.info(t('input.reasoningModelReset'));
+      }
     },
-    [currentRuntime, runtimeModel, persistTabConfigChange, guardCronConfigMutation],
+    [currentRuntime, runtimeModel, runtimeModels, reasoningEffort, persistTabConfigChange, guardCronConfigMutation, t],
   );
 
   // #324 — reasoning effort change. Same dual-write policy as handleModelChange
@@ -4563,13 +4558,14 @@ export default function Chat({
           if (currentRuntime === 'antigravity' && result?.success) retryRuntimeModels();
         })
         .catch((err) => {
+          if (cliSessionSettings && err instanceof Error) toastRef.current.warning(err.message);
           console.error(
             '[Chat] push reasoning effort failed (send payload will correct at next message):',
             err,
           );
         });
     },
-    [apiPost, currentRuntime, retryRuntimeModels],
+    [apiPost, currentRuntime, cliSessionSettings, retryRuntimeModels],
   );
   useEffect(() => {
     if (configPending) return;
@@ -4663,7 +4659,8 @@ export default function Chat({
 
   // Handle permission mode change — same dual-write policy as handleModelChange.
   const handlePermissionModeChange = useCallback(
-    async (mode: PermissionMode) => {
+    async (mode: string) => {
+      if (guardCronConfigMutation()) return;
       // Lock in the user's explicit choice: mark the project as synced so
       // `effectivePermissionMode` (#244) trusts `permissionMode` from here on
       // instead of re-deriving from config — even if the one-time project-sync
@@ -4674,48 +4671,11 @@ export default function Chat({
       if (isExternalRuntime) {
         setRuntimePermissionMode(mode);
       } else {
-        setPermissionMode(mode);
+        setPermissionMode(mode as PermissionMode);
       }
     },
-    [isExternalRuntime, persistTabConfigChange],
+    [guardCronConfigMutation, isExternalRuntime, persistTabConfigChange],
   );
-
-  const handleInputPermissionModeChange = useCallback(
-    async (mode: PermissionMode) => {
-      if (guardCronConfigMutation()) return;
-      if (!managedProviderRuntimeActive) {
-        await handlePermissionModeChange(mode);
-        return;
-      }
-
-      if (currentProviderExecutionIntent?.kind !== 'runtime-backed-provider')
-        return;
-      const runtimeMode =
-        runtimeBackedProviderPermissionMode(
-          currentProviderExecutionIntent,
-          mode,
-        ) ?? 'auto-edit';
-      const persisted = await persistTabConfigChange({
-        runtimeBackedProviderContext: currentProviderExecutionIntent,
-        permissionMode: mode,
-      });
-      if (!persisted) return;
-      projectSyncedRef.current = true;
-      setPermissionMode(mode);
-      setRuntimePermissionMode(runtimeMode);
-    },
-    [
-      managedProviderRuntimeActive,
-      handlePermissionModeChange,
-      currentProviderExecutionIntent,
-      persistTabConfigChange,
-      guardCronConfigMutation,
-    ],
-  );
-
-  const inputChromePermissionMode = managedProviderRuntimeActive
-    ? permissionMode
-    : effectivePermissionMode;
 
   const {
     target: questionTarget,
@@ -4885,7 +4845,7 @@ export default function Chat({
           inputUsesExternalRuntimeControls ? undefined : providerEnv,
           undefined,
           // Product-configured runtimes carry provider effort through the Host path.
-          inputUsesExternalRuntimeControls ? undefined : reasoningEffort,
+          inputUsesExternalRuntimeControls && !cliSessionSettings ? undefined : reasoningEffort,
           inputUsesExternalRuntimeControls ? undefined : providerRoute,
           context?.requiredSystemSkill,
           reply,
@@ -4927,6 +4887,7 @@ export default function Chat({
       effectiveModel,
       reasoningEffort,
       inputUsesExternalRuntimeControls,
+      cliSessionSettings,
       scrollToBottom,
       pinnedProviderUnavailable,
       runtimeExecutionUnavailable,
@@ -5141,7 +5102,7 @@ export default function Chat({
     const boundChannel = channelSurfaceRef.current;
 
     let forkTabOpened = false;
-    const newProvider = providers.find((p) => p.id === pending.providerId);
+    const newProvider = providerUiProviders.find((p) => p.id === pending.providerId);
     const targetModel = pending.model ?? newProvider?.primaryModel;
     const targetIntent = buildProviderExecutionIntent(newProvider, targetModel);
 
@@ -5171,9 +5132,7 @@ export default function Chat({
           currentProject,
           {
             providerExecutionIdentity: targetIntent,
-            // LaunchSessionBirthHint carries product-facing values. App is the
-            // sole birth owner and converts them to runtime vocabulary once.
-            permissionMode: inputChromePermissionMode,
+            permissionMode: effectivePermissionMode,
             reasoningEffort: targetEffort,
             mcpEnabledServers: workspaceMcpEnabled,
             enabledPluginIds: workspaceEnabledPlugins,
@@ -5191,10 +5150,9 @@ export default function Chat({
           throw new Error('App fork owner is unavailable');
         }
         const birth = buildProviderSwitchSessionBirth({
-          targetIntent,
           providerId: pending.providerId,
           model: targetModel,
-          permissionMode: inputChromePermissionMode,
+          permissionMode: effectivePermissionMode,
           reasoningEffort,
           mcpEnabledServers: workspaceMcpEnabled,
           enabledPluginIds: workspaceEnabledPlugins,
@@ -5241,7 +5199,7 @@ export default function Chat({
                     model: targetModel,
                   },
                 }),
-            permissionMode: inputChromePermissionMode,
+            permissionMode: effectivePermissionMode,
           },
           snapshotWriteMode: 'disabled',
           patchProject,
@@ -5289,9 +5247,9 @@ export default function Chat({
     agentDir,
     onForkSession,
     onLaunchRuntimeBackedProviderSession,
-    providers,
+    providerUiProviders,
     transferBindingToForkedSession,
-    inputChromePermissionMode,
+    effectivePermissionMode,
     reasoningEffort,
     workspaceMcpEnabled,
     workspaceEnabledPlugins,
@@ -5634,15 +5592,6 @@ export default function Chat({
       chatInputRef.current?.appendReferenceToken(`@${posix}#${range}`);
     },
     [],
-  );
-
-  // Navigate to a specific query message (used by QueryNavigator).
-  // ChatScrollController owns virtualized message navigation.
-  const handleNavigateToQuery = useCallback(
-    (messageId: string) => {
-      scrollToMessage(messageId, { behavior: 'smooth', align: 'start' });
-    },
-    [scrollToMessage],
   );
 
   // PRD 0.2.17 Agent Status Panel — 点击 SubAgent 行跳转到对话流中对应 TaskTool。
@@ -6417,7 +6366,7 @@ export default function Chat({
                           )}
                   </button>
                   <SessionHistoryDropdown
-                    agentDir={agentDir}
+                    agentDir={currentProject?.path ?? agentDir}
                     currentSessionId={sessionId}
                     onSelectSession={(id, title) =>
                       handleSelectSession(id, title, 'chat_dropdown')
@@ -6652,7 +6601,7 @@ export default function Chat({
                 scrollerRef as React.RefObject<HTMLDivElement | null>
               }
               pauseAutoScroll={pauseAutoScroll}
-              onNavigateToQuery={handleNavigateToQuery}
+              onNavigateToQuery={scrollToQuery}
             />
 
             {/* Message list with max-width */}
@@ -6837,8 +6786,8 @@ export default function Chat({
               reasoningEffort={reasoningEffort}
               onReasoningEffortChange={handleReasoningEffortChange}
               contextIndicator={contextIndicatorSlot}
-              permissionMode={inputChromePermissionMode}
-              onPermissionModeChange={handleInputPermissionModeChange}
+              permissionMode={effectivePermissionMode}
+              onPermissionModeChange={handlePermissionModeChange}
               apiKeys={apiKeys}
               providerVerifyStatus={providerVerifyStatus}
               inputRef={inputRef}
@@ -6849,7 +6798,7 @@ export default function Chat({
               mcpEffectiveSnapshot={mcpEffectiveSnapshot}
               onWorkspaceMcpToggle={handleWorkspaceMcpToggle}
                     onMcpRetry={
-                      !isExternalRuntime || managedProviderRuntimeActive || currentRuntime === 'antigravity'
+                      !isExternalRuntime || currentRuntime === 'codex' || currentRuntime === 'antigravity'
                         ? handleMcpRetry
                         : undefined
                     }
@@ -6866,10 +6815,6 @@ export default function Chat({
               globallyVisiblePlugins={globallyVisiblePlugins}
               workspaceEnabledPlugins={workspaceEnabledPlugins}
               onWorkspacePluginToggle={handleWorkspacePluginToggle}
-                    onRefreshProviders={async () => {
-                      await refreshProviders();
-                      setWorkspaceRefreshTrigger((value) => value + 1);
-                    }}
               onOpenAgentSettings={handleOpenAgentSettings}
               onWorkspaceRefresh={triggerWorkspaceRefresh}
               // Cron task props - the non-blocking status bar is rendered inside SimpleChatInput.
@@ -6900,27 +6845,15 @@ export default function Chat({
               onSlashAction={handleSlashAction}
               runtime={inputChromeRuntime}
               usesExternalRuntimeControls={inputUsesExternalRuntimeControls}
-                    managedReasoningModel={
-                      managedProviderRuntimeActive
-                        ? (codexModels.find(
-                            (model) => model.value === selectedModel,
-                          ) ?? null)
-                        : undefined
-              }
               runtimeModels={
-                      inputUsesExternalRuntimeControls
-                        ? runtimeModels
-                        : undefined
+                managedProviderRuntimeActive ? codexModels
+                  : inputUsesExternalRuntimeControls ? runtimeModels : undefined
               }
               runtimeModelsLoading={isConnected && runtimeModelsLoading && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
               runtimeModelsError={isConnected && runtimeModelsError && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
               onRuntimeModelsRetry={retryRuntimeModels}
               runtimeSupportsImageInput={currentRuntime === 'antigravity' ? systemInitInfo?.supportsImageInput : undefined}
-              runtimePermissionModes={
-                currentRuntime === 'dsh' || inputUsesExternalRuntimeControls
-                  ? runtimePermissionModes
-                  : undefined
-              }
+              runtimePermissionModes={runtimePermissionModes}
               queuedMessages={queuedMessages}
               onCancelQueued={handleCancelQueuedVoid}
               onForceExecuteQueued={handleForceExecuteQueuedVoid}
@@ -7429,9 +7362,10 @@ export default function Chat({
       )}
 
       {/* Workspace Config Panel */}
-      {showWorkspaceConfig && (
+      {showWorkspaceConfig && sessionProjectId !== null && (
         <WorkspaceConfigPanel
           agentDir={agentDir}
+          projectId={sessionProjectId ?? undefined}
           onClose={() => {
             setShowWorkspaceConfig(false);
             setWorkspaceConfigInitialTab(undefined);

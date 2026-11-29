@@ -1,5 +1,4 @@
 import type { ImageAttachment } from '@/components/chat-input/types';
-import type { PermissionMode } from '@/config/types';
 import type { TabBase } from '@/tab-workspace/contracts';
 import type { CronDelivery, CronEndConditions, CronSchedule, ScheduledTaskKind } from '@/types/cronTask';
 import type { OfficialToolId } from '@/../shared/official-tools';
@@ -29,13 +28,15 @@ export interface InitialMessage {
   text: string;
   agentMentions?: import("../../../shared/agentMentions").AgentMentionSnapshot[];
   images?: ImageAttachment[];
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   mcpEnabledServers?: string[];
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];
   builtinSelection?: { providerId: string; model: string };
   systemCliRuntime?: import('@/../shared/integrated-runtimes/identity').ExternalRuntimeId;
-  runtimeModel?: string;
+  managedCodex?: boolean;
+  /** An explicit null selects the runtime default. Omit to inherit the Agent. */
+  runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
   requiredSystemSkill?: ProductSystemSkillRequirement;
@@ -44,12 +45,14 @@ export interface InitialMessage {
 
 /** Execution identity carried into Session birth even without a first message. */
 export interface LaunchSessionBirthHint {
-  permissionMode?: PermissionMode;
+  permissionMode?: string;
   mcpEnabledServers?: string[];
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];
   builtinSelection?: { providerId: string; model: string };
-  runtimeModel?: string;
+  managedCodex?: boolean;
+  /** An explicit null selects the runtime default. Omit to inherit the Agent. */
+  runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
   origin?: SessionOrigin;
@@ -66,6 +69,9 @@ export interface FilePreviewIntent {
 export interface ChatTab extends TabBase<'chat'> {
   agentDir: string;
   sessionId: string | null;
+  /** Transient Tab projection. The persistence codec omits these fields. */
+  idleForParking?: boolean;
+  parking?: { phase: 'parking' | 'parked' | 'waking'; ownerReady?: boolean; failed?: boolean };
   isGenerating?: boolean;
   hasUnread?: boolean;
   initialMessage?: InitialMessage;

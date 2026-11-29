@@ -30,9 +30,12 @@ import type { IntroductionPanelRef } from './IntroductionPanel';
 import { WorkspaceGeneralTab } from './AgentSettings';
 import type { CapabilityInitialSelect } from '../../shared/skillsTypes';
 import type { ChannelType } from '../../shared/types/agent';
+import { useConfig } from '@/hooks/useConfig';
+import { workspacePathsEqual } from '../../shared/workspacePath';
 
 interface WorkspaceConfigPanelProps {
     agentDir: string;
+    projectId?: string;
     onClose: () => void;
     /** External refresh key from parent - when changed, triggers list refresh */
     refreshKey?: number;
@@ -81,10 +84,16 @@ const TAB_ITEMS: { key: Tab; labelKey: string }[] = [
     { key: 'skills', labelKey: 'agentSettings.panel.tabs.skills' },
 ];
 
-export default function WorkspaceConfigPanel({ agentDir, onClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
+export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId, onClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('settings');
     const toast = useToast();
+    const { projects } = useConfig();
+    const matchingProject = projects.find(project => workspacePathsEqual(project.path, openingPath));
+    const [openingProjectId, setOpeningProjectId] = useState(matchingProject?.id);
+    if (!openingProjectId && matchingProject) setOpeningProjectId(matchingProject.id);
+    const stableProjectId = projectId ?? openingProjectId;
+    const agentDir = projects.find(project => project.id === stableProjectId)?.path ?? openingPath;
     // Stabilize toast reference to avoid unnecessary effect re-runs
     const toastRef = useRef(toast);
 
@@ -300,12 +309,13 @@ export default function WorkspaceConfigPanel({ agentDir, onClose, refreshKey: ex
                             {activeTab === 'general' && (
                                 <WorkspaceGeneralTab
                                     agentDir={agentDir}
+                                    projectId={stableProjectId}
                                     initialAddChannelPlatform={initialAddChannelPlatform}
                                     onInitialAddChannelPlatformConsumed={onInitialAddChannelPlatformConsumed}
                                 />
                             )}
                             {activeTab === 'system-prompts' && (
-                                <SystemPromptsPanel ref={systemPromptsRef} agentDir={agentDir} onRequestInit={onRequestInit} />
+                                <SystemPromptsPanel ref={systemPromptsRef} agentDir={agentDir} onRequestInit={workspacePathsEqual(agentDir, openingPath) ? onRequestInit : undefined} />
                             )}
                             {activeTab === 'introduction' && (
                                 <IntroductionPanel ref={introductionRef} agentDir={agentDir} />

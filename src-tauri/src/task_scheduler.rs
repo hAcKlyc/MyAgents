@@ -902,7 +902,7 @@ impl TaskSchedulerController {
                 "test requires a command Detector",
             ));
         }
-        let state = match store.read_trigger_state(task_id).await {
+        let mut state = match store.read_trigger_state(task_id).await {
             Ok(state) => state,
             Err(error) => {
                 return Err(crate::task_trigger::DetectorRunFailure::from_message(
@@ -917,11 +917,23 @@ impl TaskSchedulerController {
                 "task scheduler app handle is unavailable",
             ));
         };
+        let workspace_path = if detector_uses_workspace(&task) {
+            let workspace = crate::task_execution::task_execution_workspace(
+                &task,
+                Some(&crate::task_execution::select_execution_session(&task)),
+            ).map_err(|error| crate::task_trigger::DetectorRunFailure::from_message(
+                "workspace_unavailable", error,
+            ))?;
+            state.select_checkpoint_workspace(&workspace.agent_dir, &task.workspace_path);
+            workspace.agent_dir
+        } else {
+            task.workspace_path.clone()
+        };
         let (checkpoint_revision, checkpoint, checkpoint_updated_at) =
             detector_test_checkpoint_snapshot(&state, checkpoint_override);
         let request = DetectorRunRequest {
             task_id: task.id.clone(),
-            workspace_path: task.workspace_path.clone(),
+            workspace_path,
             trigger: task.effective_trigger(),
             cause: DetectorInvocationCause::Test,
             scheduled_at: None,
@@ -1608,6 +1620,7 @@ async fn execute_task_with_reservation(
     executions: &ActiveExecutions,
     reservation: Option<ReservedExecutionSession>,
     activation: Option<TaskActivationPayload>,
+    activation_workspace: Option<crate::session_metadata::SessionWorkspace>,
 ) -> Result<crate::task_execution::TaskExecutionOutcome, crate::task_execution::TaskExecutionFailure>
 {
     let Some(reservation) = reservation else {
@@ -1626,6 +1639,7 @@ async fn execute_task_with_reservation(
         initialize_session,
         birth_lifecycle,
         activation,
+        activation_workspace,
     )
     .await;
     if !result
@@ -2245,6 +2259,11 @@ async fn run_one(
         .map_err(|error| format!("task execution worker failed: {error}"))?
 }
 
+fn detector_uses_workspace(task: &Task) -> bool {
+    matches!(task.effective_trigger().detector,
+        crate::task_trigger::TaskTriggerDetector::Command { command, .. } if command.cwd.is_none())
+}
+
 async fn run_command_check_claimed(
     task_id: &str,
     queue_id: &str,
@@ -2266,13 +2285,32 @@ async fn run_command_check_claimed(
         detector_lifecycle.finish();
         return Ok(CommandCheckResult::settled(RunDisposition::Stop));
     };
-    let state = match store.read_trigger_state(task_id).await {
+    let mut state = match store.read_trigger_state(task_id).await {
         Ok(state) => state,
         Err(error) => {
             detector_lifecycle.finish();
             return Err(error);
         }
     };
+    let workspace = if detector_uses_workspace(&task) {
+        match crate::task_execution::task_execution_workspace(
+            &task,
+            Some(&crate::task_execution::select_execution_session(&task)),
+        ) {
+            Ok(workspace) => Some(workspace),
+            Err(error) => {
+                detector_lifecycle.finish();
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(workspace) = &workspace {
+        state.select_checkpoint_workspace(&workspace.agent_dir, &task.workspace_path);
+    }
+    let detector_workspace_path = workspace.as_ref().map(|selection| &selection.agent_dir)
+        .unwrap_or(&task.workspace_path);
     #[cfg(test)]
     let run = if let Some(result) = detector_result_override {
         result
@@ -2288,7 +2326,7 @@ async fn run_command_check_claimed(
             &handle,
             DetectorRunRequest {
                 task_id: task.id.clone(),
-                workspace_path: task.workspace_path.clone(),
+                workspace_path: detector_workspace_path.clone(),
                 trigger: task.effective_trigger(),
                 cause,
                 scheduled_at,
@@ -2313,7 +2351,7 @@ async fn run_command_check_claimed(
             &handle,
             DetectorRunRequest {
                 task_id: task.id.clone(),
-                workspace_path: task.workspace_path.clone(),
+                workspace_path: detector_workspace_path.clone(),
                 trigger: task.effective_trigger(),
                 cause,
                 scheduled_at,
@@ -2344,7 +2382,10 @@ async fn run_command_check_claimed(
 
     match run {
         Ok(success) => {
-            let committed = match store.commit_detector_success(&task, &success, cause).await {
+            let use_workspace_checkpoint = workspace.is_some();
+            let committed = match store.commit_detector_success_with_workspace(
+                &task, &success, cause, workspace, use_workspace_checkpoint,
+            ).await {
                 Ok(committed) => committed,
                 Err(error) => {
                     if cause == DetectorInvocationCause::Scheduled {
@@ -2746,6 +2787,7 @@ async fn run_one_claimed(
                 executions,
                 reserved_session,
                 activation.as_ref().map(TaskActivationPayload::from),
+                activation.as_ref().and_then(|pending| pending.workspace_snapshot.clone()),
             )
             .await
         }
@@ -4693,6 +4735,7 @@ mod tests {
             invocation_cause: cause,
             detected_at: 1,
             task_updated_at: 1,
+            workspace_snapshot: None,
             delivery_state: crate::task_trigger::TaskActivationDeliveryState::Pending,
             queue_id: None,
         }

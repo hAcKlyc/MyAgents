@@ -60,6 +60,8 @@ describe('Sidecar production composition', () => {
     ['GET', '/api/session-tags', 'global'],
     ['POST', '/api/session-tags/assign', 'global'],
     ['POST', '/api/session-tags/manage', 'global'],
+    ['GET', '/api/workspace/directories', 'global'],
+    ['POST', '/api/workspace/directories', 'global'],
     ['GET', '/sessions/session-1', 'common'],
     ['PATCH', '/sessions/session-1', 'common'],
     ['POST', '/chat/send', 'session'],

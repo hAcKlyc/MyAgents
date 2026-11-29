@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   DshMutationController,
+  dshJobIdleSince,
   rewindBoundaryBeforeRuntimeTurn,
   stableBoundaryForRuntimeTurn,
   type DshMutationTransport,
@@ -289,4 +290,14 @@ describe('history snapshot restart', () => {
     await expect(new DshMutationController({ request }, 'runtime-session-1').readHistory(abort.signal)).rejects.toBe(cancelled);
     expect(request).toHaveBeenCalledTimes(1);
   });
+});
+
+it('counts native Jobs from this resident root across independent starts and settlements', () => {
+  const job = (sequence: number, eventType: string, jobId: string) => ({ sequence, eventType, data: { jobId, finishedAt: sequence * 1000 }, eventSha256: '' });
+  const events = [job(0, 'job/registered', 'previous-process'), job(1, 'job/registered', 'one'),
+    job(2, 'job/registered', 'two'), job(3, 'job/settled', 'one')];
+  expect(dshJobIdleSince({ events }, 1)).toBeNull();
+  events.push(job(4, 'job/settled', 'two'));
+  expect(dshJobIdleSince({ events }, 1)).toBe(4000);
+  expect(dshJobIdleSince({ events }, 0)).toBeNull();
 });

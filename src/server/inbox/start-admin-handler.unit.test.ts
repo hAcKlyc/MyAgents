@@ -380,6 +380,25 @@ describe('handleAdminSessionStart', () => {
     expect(mocks.cancellableFetch).not.toHaveBeenCalled();
   });
 
+  it('uses native defaults and enforces the managed permission ceiling when only dormant Provider fields exist', async () => {
+    mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
+      agent: {
+        runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+        runtimeConfig: { source: 'managed-provider' }, providerId: 'codex-sub', model: 'dormant-model', permissionMode: 'fullAgency',
+      },
+    }));
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(false));
+    const request = { agentId: 'agent-1', prompt: 'use native model' };
+    const result = await handleAdminSessionStart('', request, 'external-cli');
+    expect(result.status).toBe(200);
+    expect(result.response.effectiveConfig).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider', permissionMode: 'full-auto' });
+    expect(result.response.effectiveConfig).not.toHaveProperty('model');
+
+    const denied = await handleAdminSessionStart('source-session', { ...request, permissionMode: 'no-restrictions' }, 'internal-session');
+    expect(denied.status).toBe(400);
+    expect(denied.response.error?.code).toBe('PERMISSION_ESCALATION_FORBIDDEN');
+  });
+
   it('honors project.permissionMode ceiling, rejects external-CLI --providerId without --runtime, validates external models, and accepts valid DSH/OpenAI reasoningEffort', async () => {
     // 1. project.permissionMode='plan' wins over config.defaultPermissionMode='fullAgency' when agent.permissionMode is unset
     mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
@@ -426,37 +445,35 @@ describe('handleAdminSessionStart', () => {
       response: { error: { code: 'INVALID_MODEL' } },
     });
 
-    // 4. Managed Codex rejects full-auto and maps Tier 2 down to auto-edit
+    // 4. Managed Codex accepts explicit and inherited Tier 2 automatic review
     mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
       agent: {
         runtime: 'codex',
         runtimeConfig: { source: 'system-cli', permissionMode: 'full-auto' },
       },
     }));
-    const badManagedPerm = await handleAdminSessionStart('source-session', {
+    mocks.cancellableFetch.mockImplementation(async () => acceptedFetchResponse(true));
+    const explicitManaged = await handleAdminSessionStart('source-session', {
       agentId: 'agent-1',
-      prompt: 'Managed codex invalid perm',
+      prompt: 'Managed codex automatic review',
       providerId: 'codex-sub',
       model: 'gpt-5.5',
       permissionMode: 'full-auto',
     }, 'internal-session');
-    expect(badManagedPerm).toMatchObject({
-      status: 400,
-      response: { error: { code: 'INVALID_PERMISSION_MODE' } },
-    });
+    expect(explicitManaged.status).toBe(200);
+    expect(explicitManaged.response.effectiveConfig?.permissionMode).toBe('full-auto');
 
-    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
     const tier2Managed = await handleAdminSessionStart('source-session', {
       agentId: 'agent-1',
-      prompt: 'Managed codex tier2',
+      prompt: 'Managed codex default',
       providerId: 'codex-sub',
-      model: 'gpt-5.5',
     }, 'internal-session');
     expect(tier2Managed.status).toBe(200);
+    expect(tier2Managed.response.effectiveConfig?.model).toBeUndefined();
     expect(tier2Managed.response.effectiveConfig).toMatchObject({
       runtime: 'codex',
       runtimeSource: 'managed-provider',
-      permissionMode: 'auto-edit',
+      permissionMode: 'full-auto',
     });
 
     // 5. Official DeepSeek on DSH accepts --reasoningEffort high, and OpenAI-protocol on builtin accepts minimal

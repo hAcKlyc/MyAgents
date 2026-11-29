@@ -5,6 +5,7 @@ import { originFromMaterializationScenario } from '../../shared/session-origin';
 import type { SessionOrigin } from '../../shared/session-origin';
 import { createSessionMetadata, type SessionMetadata } from '../types/session';
 import { snapshotForImSession, snapshotForOwnedSession, snapshotForRegisteredAgentSession, snapshotRuntimeIdentity } from './session-snapshot';
+import { snapshotSessionWorkspace, type SessionWorkspaceSnapshot } from './session-workspace-directories';
 
 export type SessionMaterializationScenario = 'desktop' | 'cron' | 'im' | 'agent-channel' | 'registeredAgent';
 
@@ -51,6 +52,7 @@ export function createMaterializedSessionMetadata(params: {
   fallbackRuntime?: RuntimeType;
   title?: string;
   origin?: SessionOrigin;
+  workspaceSnapshot?: SessionWorkspaceSnapshot;
 }): SessionMetadata {
   const snapshot = params.agent
     ? snapshotForMaterializedSession(params.agent, params.scenario, {
@@ -65,7 +67,10 @@ export function createMaterializedSessionMetadata(params: {
   const fallbackSnapshot = !params.agent && fallbackRuntime
     ? snapshotRuntimeIdentity(fallbackRuntime, params.runtimeSourceOverride)
     : undefined;
-  const meta = createSessionMetadata(params.agentDir, snapshot ?? fallbackSnapshot);
+  const meta = createSessionMetadata(params.agentDir, {
+    ...(params.scenario === 'registeredAgent' ? {} : params.workspaceSnapshot ?? snapshotSessionWorkspace(params.agentDir, params.sessionId)),
+    ...(snapshot ?? fallbackSnapshot),
+  });
   meta.id = params.sessionId;
   meta.title = params.scenario === 'registeredAgent'
     ? (params.agent?.name.trim() || 'New Chat')

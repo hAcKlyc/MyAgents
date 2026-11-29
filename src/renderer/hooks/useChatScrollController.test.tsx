@@ -13,11 +13,16 @@ const RESTORED_PRESENTATION: MainWindowPresentation = { surfaceAvailable: true, 
 const controls = vi.hoisted(() => ({
   scrollToIndex: vi.fn(),
   scrollBy: vi.fn(),
+  scrollTo: vi.fn(),
   scrollToBottom: vi.fn(),
   pauseAutoScroll: vi.fn(),
   handleAtBottomChange: vi.fn(),
   attachScroller: vi.fn(),
-  virtuosoRef: { current: null as null | { scrollToIndex: ReturnType<typeof vi.fn>; scrollBy: ReturnType<typeof vi.fn> } },
+  virtuosoRef: { current: null as null | {
+    scrollToIndex: ReturnType<typeof vi.fn>;
+    scrollBy: ReturnType<typeof vi.fn>;
+    scrollTo: ReturnType<typeof vi.fn>;
+  } },
   scrollerRef: { current: null as HTMLElement | null },
   followEnabledRef: { current: true as boolean | 'force' },
   onUserScrollIntent: undefined as (() => void) | undefined,
@@ -66,6 +71,7 @@ describe('useChatScrollController', () => {
   beforeEach(() => {
     controls.scrollToIndex.mockReset();
     controls.scrollBy.mockReset();
+    controls.scrollTo.mockReset();
     controls.scrollToBottom.mockReset();
     controls.pauseAutoScroll.mockReset();
     controls.handleAtBottomChange.mockReset();
@@ -73,6 +79,7 @@ describe('useChatScrollController', () => {
     controls.virtuosoRef.current = {
       scrollToIndex: controls.scrollToIndex,
       scrollBy: controls.scrollBy,
+      scrollTo: controls.scrollTo,
     };
     controls.scrollerRef.current = null;
     controls.followEnabledRef.current = true;
@@ -95,7 +102,7 @@ describe('useChatScrollController', () => {
       initialProps: { sessionId: 'one' },
     });
     const replacementScrollBy = vi.fn();
-    controls.virtuosoRef.current = { scrollToIndex: vi.fn(), scrollBy: replacementScrollBy };
+    controls.virtuosoRef.current = { scrollToIndex: vi.fn(), scrollBy: replacementScrollBy, scrollTo: vi.fn() };
     rerender({ sessionId: 'two' });
     expect(controls.scrollBy).toHaveBeenCalledExactlyOnceWith({ top: 0, behavior: 'auto' });
     expect(replacementScrollBy).not.toHaveBeenCalled();
@@ -134,11 +141,138 @@ describe('useChatScrollController', () => {
     expect(isCurrent?.()).toBe(false);
   });
 
+  it('positions only the requested query after measurement settles under its latest index', () => {
+    const scroller = document.createElement('div');
+    Object.defineProperties(scroller, { scrollHeight: { value: 1200 }, clientHeight: { value: 270 } });
+    controls.scrollerRef.current = scroller;
+    setRect(scroller, { top: 30, bottom: 300 });
+    const row = document.createElement('div');
+    row.dataset.chatSearchScope = '';
+    row.dataset.messageId = 'query';
+    setRect(row, { top: 95, bottom: 160 });
+
+    const { result, rerender } = renderHook(({ messages }) => useChatScrollController({ messages, isActive: true }), {
+      initialProps: { messages: [msg('before'), msg('query')] },
+    });
+    act(() => result.current.onViewportAdmissionChanged(true, 0));
+    act(() => result.current.scrollToQuery('query'));
+    expect(controls.scrollToIndex).toHaveBeenLastCalledWith({ index: 1, align: 'start', behavior: 'auto', onIndexSettled: expect.any(Function) });
+    const originalRequest = controls.scrollToIndex.mock.lastCall?.[0];
+
+    scroller.append(row);
+    act(() => result.current.onItemsRendered());
+    act(() => result.current.onRowLayoutChanged('before', 'attachment-settle'));
+    expect(controls.scrollBy).not.toHaveBeenCalled();
+
+    const handle = controls.virtuosoRef.current;
+    controls.virtuosoRef.current = null;
+    rerender({ messages: [msg('older'), msg('before'), msg('query')] });
+    expect(controls.scrollToIndex).toHaveBeenCalledTimes(1);
+    controls.virtuosoRef.current = handle;
+    act(() => result.current.onItemsRendered());
+    expect(controls.scrollToIndex).toHaveBeenLastCalledWith({ index: 2, align: 'start', behavior: 'auto', onIndexSettled: expect.any(Function) });
+    act(() => originalRequest.onIndexSettled(true));
+    expect(controls.scrollBy).not.toHaveBeenCalled();
+    const currentRequest = controls.scrollToIndex.mock.lastCall?.[0];
+    act(() => currentRequest.onIndexSettled(true));
+    expect(controls.scrollBy).toHaveBeenCalledExactlyOnceWith({ top: 65, behavior: 'auto' });
+  });
+
+  it('lets input or a newer query supersede an unmeasured query without a late correction', () => {
+    const scroller = document.createElement('div');
+    controls.scrollerRef.current = scroller;
+    setRect(scroller, { top: 30, bottom: 300 });
+    const { result } = renderHook(() => useChatScrollController({ messages: [msg('a'), msg('b')], isActive: true }));
+    act(() => result.current.onViewportAdmissionChanged(true, 0));
+    act(() => result.current.scrollToQuery('a'));
+    const olderRequest = controls.scrollToIndex.mock.lastCall?.[0];
+    act(() => result.current.scrollToQuery('b'));
+    const latestRequest = controls.scrollToIndex.mock.lastCall?.[0];
+    for (const id of ['a', 'b']) {
+      const row = document.createElement('div');
+      row.dataset.messageId = id;
+      row.dataset.chatSearchScope = '';
+      setRect(row, { top: 85, bottom: 160 });
+      scroller.append(row);
+    }
+    act(() => olderRequest.onIndexSettled(true));
+    act(() => controls.onUserScrollIntent?.());
+    act(() => latestRequest.onIndexSettled(true));
+    expect(controls.scrollBy).not.toHaveBeenCalled();
+  });
+
+  it.each([{ top: 500, rowTop: 30.5 }, { top: 930, rowTop: 95 }])(
+    'skips an ineffective query correction at scrollTop $top and row top $rowTop', ({ top, rowTop }) => {
+      const scroller = document.createElement('div');
+      Object.defineProperties(scroller, { scrollHeight: { value: 1200 }, clientHeight: { value: 270 } });
+      scroller.scrollTop = top;
+      setRect(scroller, { top: 30, bottom: 300 });
+      controls.scrollerRef.current = scroller;
+      const { result } = renderHook(() => useChatScrollController({ messages: [msg('query')], isActive: true }));
+      act(() => result.current.onViewportAdmissionChanged(true, 0));
+      act(() => result.current.scrollToQuery('query'));
+
+      const row = document.createElement('div');
+      row.dataset.chatSearchScope = '';
+      row.dataset.messageId = 'query';
+      setRect(row, { top: rowTop, bottom: rowTop + 50 });
+      scroller.append(row);
+      act(() => controls.scrollToIndex.mock.lastCall?.[0].onIndexSettled(true));
+      expect(controls.scrollBy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { top: 170, reduced: false, animate: true },
+    { top: 650, reduced: false, animate: false },
+    { top: 170, reduced: true, animate: false },
+  ])('animation $animate for a mounted query at $top with reduced motion $reduced', ({ top, reduced, animate }) => {
+    const matchMedia = vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: reduced } as MediaQueryList);
+    const now = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      frames.push(callback);
+      return frames.length;
+    });
+    try {
+      const scroller = document.createElement('div');
+      Object.defineProperties(scroller, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } });
+      const row = document.createElement('div');
+      row.dataset.chatSearchScope = '';
+      row.dataset.messageId = 'query';
+      setRect(scroller, { top: 30, bottom: 430 });
+      setRect(row, { top, bottom: top + 60 });
+      scroller.append(row);
+      controls.scrollerRef.current = scroller;
+
+      const { result, rerender } = renderHook(({ messages }) => useChatScrollController({ messages, isActive: true }), {
+        initialProps: { messages: [msg('query')] },
+      });
+      act(() => result.current.onViewportAdmissionChanged(true, 0));
+      act(() => result.current.scrollToQuery('query'));
+      if (animate) {
+        expect(controls.scrollToIndex).not.toHaveBeenCalled();
+        act(() => frames.shift()?.(150));
+        expect(controls.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: expect.any(Number), behavior: 'auto' });
+      } else {
+        expect(frames).toHaveLength(0);
+        expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 0, behavior: 'auto' }));
+      }
+      rerender({ messages: [msg('older'), msg('query')] });
+      act(() => frames.shift()?.(180));
+      expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 1, behavior: 'auto' }));
+      expect(controls.scrollTo).toHaveBeenCalledTimes(animate ? 1 : 0);
+    } finally {
+      raf.mockRestore();
+      now.mockRestore();
+      matchMedia.mockRestore();
+    }
+  });
+
   it('does not run a queued tool refinement after newer user input', () => {
     const scroller = document.createElement('div');
     const tool = document.createElement('div');
     tool.dataset.toolId = 't1';
-    tool.scrollIntoView = vi.fn();
     scroller.appendChild(tool);
     controls.scrollerRef.current = scroller;
     const { result } = renderHook(() => useChatScrollController({ messages: [msg('m1')], isActive: true }));
@@ -153,7 +287,7 @@ describe('useChatScrollController', () => {
       act(() => frames.shift()?.(0));
       act(() => controls.onUserScrollIntent?.());
       act(() => frames.shift()?.(0));
-      expect(tool.scrollIntoView).not.toHaveBeenCalled();
+      expect(controls.scrollTo).not.toHaveBeenCalled();
     } finally { raf.mockRestore(); }
   });
 
@@ -186,7 +320,9 @@ describe('useChatScrollController', () => {
     const scroller = document.createElement('div');
     const tool = document.createElement('div');
     tool.dataset.toolId = 't1';
-    tool.scrollIntoView = vi.fn(() => expect(controls.pauseAutoScroll).toHaveBeenCalledTimes(2));
+    controls.scrollTo.mockImplementation(() => expect(controls.pauseAutoScroll).toHaveBeenCalledTimes(1));
+    setRect(scroller, { top: 10, bottom: 310 });
+    setRect(tool, { top: 200, bottom: 240 });
     scroller.appendChild(tool);
     controls.scrollerRef.current = scroller;
     const frames: FrameRequestCallback[] = [];
@@ -196,7 +332,7 @@ describe('useChatScrollController', () => {
     act(() => result.current.scrollToTool('t1', 'm1'));
     expect(controls.scrollToIndex).toHaveBeenCalledTimes(1);
     act(() => { frames.shift()?.(0); frames.shift()?.(16); });
-    expect(tool.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+    expect(controls.scrollTo).toHaveBeenCalledWith({ behavior: 'smooth', top: 60 });
     raf.mockRestore();
   });
 

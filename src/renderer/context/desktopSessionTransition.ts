@@ -5,7 +5,7 @@ interface DesktopSessionTransitionOptions {
   sessionId: string;
   tabId: string;
   newDesktopSession: (args: { oldSessionId: string; tabId: string }) => Promise<NewDesktopSessionResult>;
-  onNewSidecar?: (sourceSessionId: string) => Promise<boolean>;
+  onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
   adoptMigratedSession: (newSessionId: string, options: { sidecarAlreadyMigrated: true; newConversation: true }) => Promise<boolean>;
   releaseMigratedTabOwner: (sessionId: string, tabId: string) => Promise<unknown>;
   reportError: (message: string) => void;
@@ -32,7 +32,12 @@ export async function transitionDesktopSession(
 
   try {
     const result = await newDesktopSession({ oldSessionId: sessionId, tabId });
-    if (result.createNewSidecar) return await onNewSidecar?.(sessionId) ?? false;
+    if (result.createNewSidecar) {
+      const opened = result.workspacePath
+        ? await onNewSidecar?.(sessionId, result.workspacePath, result.workspaceProjectId)
+        : await onNewSidecar?.(sessionId);
+      return opened ?? false;
+    }
     migratedSessionId = result.newSessionId;
 
     if (!migratedSessionId) {

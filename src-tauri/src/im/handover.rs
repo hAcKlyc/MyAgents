@@ -784,24 +784,22 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
     };
     ulog_info!("[handover] step1 channel resolved");
 
-    let req_workspace = PathBuf::from(&workspacePath);
-    // #320 family: use the canonical workspace-path identity (drive-letter case
-    // fold + trailing-slash trim), not a separator-only fold — a Windows agent
-    // workspace `C:\Users\...` vs request `c:/users/.../` must still match.
-    if crate::cron_task::normalize_path(&agent_workspace)
-        != crate::cron_task::normalize_path(&req_workspace.to_string_lossy())
-    {
-        ulog_warn!(
-            "[handover] workspace mismatch: agent={} request={}",
-            agent_workspace,
-            req_workspace.display()
-        );
-        return Err(format!(
-            "Workspace mismatch: agent workspace = {}, session workspace = {}",
-            agent_workspace,
-            req_workspace.display(),
-        ));
-    }
+    let req_workspace = if let Some(session) = crate::session_metadata::persisted_session_workspace(&sessionId) {
+        let belongs = match crate::session_metadata::local_session_project_binding(&sessionId) {
+            Some(Some(owner)) => super::config_store::project_id_for_agent(&agentId).as_deref() == Some(owner.as_str()),
+            Some(None) => false,
+            None => crate::cron_task::normalize_path(&agent_workspace)
+                == crate::cron_task::normalize_path(&session.agent_dir),
+        };
+        if !belongs { return Err("Session workspace does not match Agent".to_string()); }
+        PathBuf::from(session.agent_dir)
+    } else {
+        if crate::cron_task::normalize_path(&agent_workspace)
+            != crate::cron_task::normalize_path(&workspacePath) {
+            return Err("Pending Session workspace does not match Agent".to_string());
+        }
+        PathBuf::from(workspacePath)
+    };
 
     // ----- 2. Pick the chat to take over. The desktop UI now passes an
     // explicit peer `sessionKey`, so a Feishu bot with both private and group

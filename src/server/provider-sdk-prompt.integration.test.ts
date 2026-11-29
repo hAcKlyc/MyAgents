@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
+
+vi.mock('../shared/managed-cliproxy-available.json', () => ({ default: true }));
 import type { ProviderEnv } from './provider-types';
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), query: vi.fn() }));

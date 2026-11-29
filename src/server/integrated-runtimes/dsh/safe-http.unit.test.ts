@@ -125,7 +125,10 @@ describe('DshSafeHttpClient', () => {
           socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           tunneled.emit('connection', socket);
         });
-        await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve));
+        await new Promise<void>((resolve, reject) => {
+          proxy.once('error', reject);
+          proxy.listen(0, '127.0.0.1', resolve);
+        });
         const address = proxy.address();
         if (!address || typeof address === 'string') throw new Error('Missing proxy fixture address');
         routes.push(`http://127.0.0.1:${address.port}`);

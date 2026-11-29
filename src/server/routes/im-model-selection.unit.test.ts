@@ -1,7 +1,7 @@
+import { createRuntimeBackedProviderIdentity } from '../../shared/providerExecution';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMetadata } from '../types/session';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
-import { createRuntimeBackedProviderIdentity } from '../../shared/providerExecution';
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(), loadProjects: vi.fn(), agent: vi.fn(), providers: vi.fn(), env: vi.fn(),
@@ -66,11 +66,10 @@ beforeEach(() => {
 });
 
 describe('private IM Session model owner', () => {
-  it('groups actual product options and mixes Managed Codex with incompatible marker', async () => {
+  it('only lists ordinary providers in an integrated session', async () => {
     const menu = await options();
-    expect(menu.options.map((option: { group: string }) => option.group)).toEqual(['Alpha', 'Alpha', 'Beta', 'Codex subscription']);
-    expect(menu.options.at(-1)).toMatchObject({ selection: selection('codex-sub', 'codex-live'), requiresNewSession: true });
-    expect(mocks.models).toHaveBeenCalledWith('codex', { runtimeSource: 'managed-provider' });
+    expect(menu.options.map((option: { group: string }) => option.group)).toEqual(['Alpha', 'Alpha', 'Beta']);
+    expect(mocks.models).not.toHaveBeenCalled();
     expect(mocks.apply).not.toHaveBeenCalled();
     expect(mocks.commit).not.toHaveBeenCalled();
   });
@@ -96,6 +95,20 @@ describe('private IM Session model owner', () => {
     expect(await response!.json()).toMatchObject({ success: true });
     expect(metadata).toMatchObject({ reasoningEffort: 'default', permissionMode: 'plan', mcpEnabledServers: ['mcp-a'] });
   });
+  it.each([['xai-sub', 'grok-4.3', 'none'], ['alpha', 'two', 'minimal']])(
+    'preserves %s per-model effort during IM model selection', async (providerId, model, effort) => {
+      const provider = { id: providerId, name: providerId, type: 'api', apiProtocol: 'openai', models: [{ model, modelName: model }] };
+      const currentEnv = { ...env, providerId, apiProtocol: 'openai' };
+      mocks.providers.mockReturnValue([provider]);
+      mocks.resolve.mockReturnValue({ providerEnv: currentEnv });
+      mocks.env.mockReturnValue(currentEnv);
+      metadata = { ...metadata, providerId, model, providerRoute: createConcreteProviderRoute(providerId, model), reasoningEffort: effort };
+      const response = await choose(selection(providerId, model));
+      expect(await response!.json()).toMatchObject({ success: true });
+      expect(mocks.env).toHaveBeenCalledWith(providerId, expect.anything(), model);
+      expect(metadata.reasoningEffort).toBe(effort);
+    },
+  );
   it('keeps low permission, MCP and plugins while canonical routes materialize current credentials', async () => {
     const response = await choose();
     expect(response!.status).toBe(200);
@@ -105,24 +118,21 @@ describe('private IM Session model owner', () => {
     expect(mocks.commit).toHaveBeenCalledWith('a', selection(), 'high');
     expect(mocks.broadcast).toHaveBeenCalledWith('chat:session-config-changed', { sessionId: 's' });
   });
-  it('plans a complete new-session birth without changing the source or defaults', async () => {
+  it('rejects crossing into managed Codex with the IM model command', async () => {
     const response = await choose(selection('codex-sub', 'codex-live'));
     expect(response!.status).toBe(409);
-    expect(await response!.json()).toMatchObject({ requiresNewSession: true, birth: { agentDir: '/workspace', runtime: 'codex', runtimeSource: 'managed-provider', seedMaxPermission: true, model: 'codex-live' } });
-    expect(mocks.update).not.toHaveBeenCalled(); expect(mocks.commit).not.toHaveBeenCalled();
+    expect(await response!.json()).toMatchObject({ success: false });
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
   });
-  it('projects a Managed-to-subscription birth through the desktop runtime policy', async () => {
+  it('only lists managed models even for a native-default thread with no concrete identity', async () => {
     metadata.runtime = 'codex'; metadata.runtimeSource = 'managed-provider';
     metadata.providerId = 'codex-sub'; metadata.providerRoute = undefined;
-    metadata.providerExecutionIdentity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'old' });
-    mocks.agent.mockReturnValue({ id: 'a', name: 'Agent', enabled: true, runtime: 'builtin',
-      providerId: 'codex-sub', model: 'old', runtimePreference: { family: 'integrated', id: 'dsh' } });
-    mocks.providers.mockReturnValue([{ id: 'anthropic-sub', name: 'Claude', type: 'subscription', models: [{ model: 'claude-sonnet-4-6', modelName: 'Sonnet' }] }]);
-    mocks.env.mockReturnValue(undefined);
-    const response = await choose(selection('anthropic-sub', 'claude-sonnet-4-6'));
-    expect(await response!.json()).toMatchObject({ requiresNewSession: true, birth: {
-      runtime: 'builtin', providerId: 'anthropic-sub', model: 'claude-sonnet-4-6', seedMaxPermission: true,
-    } });
+    metadata.model = undefined;
+    const menu = await options();
+    expect(menu.options).toEqual([expect.objectContaining({ selection: selection('codex-sub', 'codex-live'), requiresNewSession: false })]);
+    expect(mocks.models).toHaveBeenCalledWith('codex', { runtimeSource: 'managed-provider' });
+    expect((await choose(selection('alpha', 'two')))!.status).toBe(409);
   });
   it('rejects same-millisecond Session edits using execution observation', async () => {
     const observation = imSnapshotObservation(metadata);
@@ -130,20 +140,13 @@ describe('private IM Session model owner', () => {
     const response = await choose(selection(), observation);
     expect(response!.status).toBe(409); expect(mocks.update).not.toHaveBeenCalled();
   });
-  it('uses the selected Product model when Agent defaults have since moved to a native CLI', async () => {
+  it('keeps a managed Session menu local to that runtime after its Agent changes to system Codex', async () => {
     metadata.runtime = 'codex'; metadata.runtimeSource = 'managed-provider'; metadata.providerId = 'codex-sub';
     metadata.providerRoute = undefined;
-    metadata.providerExecutionIdentity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'old' });
     mocks.agent.mockReturnValue({ id: 'a', name: 'Agent', enabled: true, runtime: 'codex',
       runtimePreference: { family: 'external', id: 'codex' }, runtimeConfig: { source: 'system-cli', model: 'native-default' } });
-    expect(await (await choose(selection()))!.json()).toMatchObject({ requiresNewSession: true,
-      birth: { runtime: 'builtin', providerId: 'alpha', model: 'two', seedMaxPermission: true } });
-  });
-  it('refuses an unannounced incompatible transition without creating or editing a Session', async () => {
-    const response = await choose(selection('codex-sub', 'codex-live'), imSnapshotObservation(metadata), false);
-    expect(response!.status).toBe(409);
-    expect(await response!.json()).toMatchObject({ success: false, error: '模型兼容性已变化，请重新发送 /model 查看列表' });
-    expect(mocks.update).not.toHaveBeenCalled(); expect(mocks.commit).not.toHaveBeenCalled();
+    expect((await choose(selection()))!.status).toBe(409);
+    expect(mocks.update).not.toHaveBeenCalled();
   });
   it('does not reject transcript/activity-only changes or JSON property order', () => {
     const observation = imSnapshotObservation(metadata);
@@ -181,7 +184,9 @@ describe('private IM Session model owner', () => {
     metadata.providerExecutionIdentity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'old' });
     await choose(selection('codex-sub', 'codex-live'));
     expect(metadata.reasoningEffort).toBe('default');
-    expect(mocks.commit).toHaveBeenCalledWith('a', selection('codex-sub', 'codex-live'), 'default');
+    expect(mocks.commit).toHaveBeenCalledWith('a', {
+      kind: 'external-cli', runtime: 'codex', runtimeSource: 'managed-provider', model: 'codex-live',
+    }, undefined, [expect.objectContaining({ value: 'codex-live', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })]);
   });
   it('refuses unproven legacy metadata without promoting it from current defaults', async () => {
     metadata.configSnapshotAt = undefined;
@@ -201,11 +206,12 @@ describe('Team AI Session-only model surface', () => {
     expect(mocks.apply).toHaveBeenCalled();
     expect(mocks.commit).not.toHaveBeenCalled();
   });
-  it('preserves Session tool choices in an incompatible target birth', async () => {
+  it('rejects a cross-runtime model change without writing tools or defaults', async () => {
     const response = await handleImModelRoute('/api/im/session-model-selection', new Request('http://localhost/api/im/session-model-selection', {
       method: 'POST', body: JSON.stringify({ agentId: 'a', sessionId: 's', snapshotObservation: imSnapshotObservation(metadata), selection: selection('codex-sub', 'codex-live'), allowNewSession: true }),
     }));
-    expect(await response!.json()).toMatchObject({ requiresNewSession: true, birth: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'] } });
+    expect(response!.status).toBe(409);
+    expect(await response!.json()).toMatchObject({ success: false });
     expect(mocks.update).not.toHaveBeenCalled(); expect(mocks.commit).not.toHaveBeenCalled();
   });
 });
@@ -228,7 +234,7 @@ describe('Team AI peer-config base', () => {
 
   it('resolves the Provider endpoint of the peer config, not the Agent default', async () => {
     const context = await modelContext('a', undefined, { runtime: 'builtin', providerId: 'beta', model: 'two' });
-    expect(mocks.env).toHaveBeenCalledWith('beta', expect.anything());
+    expect(mocks.env).toHaveBeenCalledWith('beta', expect.anything(), 'two');
     expect(context.currentEnv).toMatchObject({ providerId: 'beta' });
     expect(context.options.find(option => option.isCurrent)?.selection).toEqual(selection('beta', 'two'));
   });

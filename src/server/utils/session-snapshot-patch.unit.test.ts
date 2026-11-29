@@ -15,6 +15,17 @@ function metadata(partial: Partial<SessionMetadata> = {}): SessionMetadata {
 }
 
 describe('buildSessionSnapshotPatchUpdates', () => {
+  it('activates historical system Codex MCP intent only on an explicit session MCP edit', () => {
+    const existing = metadata({ runtime: 'codex', runtimeSource: 'system-cli',
+      mcpEnabledServers: ['legacy'], configSnapshotAt: '2026-06-24T00:00:00.000Z' });
+    const nowIso = '2026-06-24T01:00:00.000Z';
+    expect(buildSessionSnapshotPatchUpdates({
+      existing, nowIso, payload: { model: 'gpt-5.4' },
+    })).not.toHaveProperty('systemCodexMcpSelectionVersion');
+    expect(buildSessionSnapshotPatchUpdates({
+      existing, nowIso, payload: { mcpEnabledServers: [] },
+    })).toMatchObject({ mcpEnabledServers: [], systemCodexMcpSelectionVersion: 1 });
+  });
   it('promotes a legacy model-only patch with a complete snapshot baseline', () => {
     const updates = buildSessionSnapshotPatchUpdates({
       existing: metadata({ runtime: 'builtin' }),

@@ -1,8 +1,8 @@
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
-import type { RuntimeBackedProviderIdentity } from '../../shared/providerExecution';
+import { managedCodexSessionIdentity } from '../../shared/providerExecution';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import type { SessionOrigin } from '../../shared/session-origin';
-import type { RuntimeConfig, RuntimeSource, RuntimeType } from '../../shared/types/runtime';
+import { resolveDshTaskModel } from '../../shared/types/task';
+import type { RuntimeConfig, RuntimeType } from '../../shared/types/runtime';
 import type { RequiredSystemSkill } from '../../shared/systemSkills';
 import type { AgentConfig } from '../../shared/types/agent';
 import {
@@ -44,6 +44,7 @@ export type TaskExecutePayload = {
   prompt: string;
   managedKind?: string;
   initializeSession?: boolean;
+  workspaceSnapshot?: { agentDir: string; projectId: string | null; relatedWorkspacePaths: string[] };
   sessionId: string;
   aiCanExit?: boolean;
   permissionMode?: string;
@@ -114,22 +115,6 @@ function requiredMemorySystemSkill(managedKind: string | undefined): RequiredSys
   }
 }
 
-function runtimeBackedProviderIdentity(
-  runtime: RuntimeType,
-  runtimeSource: RuntimeSource | undefined,
-  modelValue: string | null | undefined,
-): RuntimeBackedProviderIdentity | undefined {
-  const model = modelValue?.trim();
-  if (runtime !== 'codex' || runtimeSource !== 'managed-provider' || !model) return undefined;
-  return {
-    kind: 'runtime-backed-provider',
-    providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-    runtime: 'codex',
-    runtimeSource: 'managed-provider',
-    model,
-  };
-}
-
 async function initializeTaskSession(
   engine: SessionEngine,
   payload: TaskExecutePayload,
@@ -138,13 +123,18 @@ async function initializeTaskSession(
   guard: DispatchGuard,
   lease: NonNullable<ReturnType<typeof beginTaskSessionBirth>>,
 ): Promise<{ accepted: true; sessionId: string } | { accepted: false; error: string; code?: string }> {
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as AgentConfig | undefined;
+  const agent = findProjectAgentByWorkspacePath(workspacePath, payload.workspaceSnapshot?.projectId ?? undefined) as AgentConfig | undefined;
   const runtimeIdentity = engine.getRuntimeIdentity();
-  const liveConfig = engine.getSessionConfigSnapshot();
   const runtime = runtimeIdentity.runtime;
   const runtimeSource = runtime === 'builtin'
     ? undefined
     : (runtimeIdentity.runtimeSource ?? 'system-cli');
+  let taskModel = payload.model;
+  if (runtime === 'dsh') {
+    const selection = resolveDshTaskModel(taskModel, payload.runtimeConfig?.model);
+    if (selection.error) return { accepted: false, code: 'configuration_failed', error: selection.error };
+    taskModel = selection.model;
+  }
   const agentSnapshot: Partial<SessionMetadata> = agent
     ? snapshotForOwnedSession(agent, {
         runtimeOverride: runtime,
@@ -158,35 +148,32 @@ async function initializeTaskSession(
   taskSnapshot.id = payload.sessionId;
   taskSnapshot.origin = origin;
   taskSnapshot.cronTaskId = payload.taskId;
+  if (payload.workspaceSnapshot) {
+    taskSnapshot.projectId = payload.workspaceSnapshot.projectId ?? undefined;
+    taskSnapshot.relatedWorkspacePaths = payload.workspaceSnapshot.relatedWorkspacePaths;
+  }
   const maintenanceKind = normalizeSystemMaintenanceKind(payload.managedKind);
   if (maintenanceKind) taskSnapshot.systemMaintenanceKind = maintenanceKind;
 
-  const runtimeIdentitySnapshot = runtimeBackedProviderIdentity(
-    runtime,
-    runtimeSource,
-    payload.runtimeConfig?.model ?? liveConfig.model,
-  );
-  if (runtimeIdentitySnapshot) {
-    taskSnapshot.providerExecutionIdentity = runtimeIdentitySnapshot;
-    taskSnapshot.providerId = runtimeIdentitySnapshot.providerId;
-    taskSnapshot.providerRoute = undefined;
-    taskSnapshot.providerEnvJson = undefined;
-    taskSnapshot.model = runtimeIdentitySnapshot.model;
-  }
-  if (payload.providerId && !runtimeIdentitySnapshot) {
+  if (runtime === 'codex' && runtimeSource === 'managed-provider') {
+    Object.assign(taskSnapshot, managedCodexSessionIdentity(payload.runtimeConfig?.model ?? taskSnapshot.model), {
+      providerRoute: undefined,
+      providerEnvJson: undefined,
+    });
+  } else if (payload.providerId) {
     taskSnapshot.providerId = payload.providerId;
     taskSnapshot.providerEnvJson = undefined;
-    if (payload.model) {
-      taskSnapshot.model = payload.model;
-      taskSnapshot.providerRoute = createConcreteProviderRoute(payload.providerId, payload.model);
+    if (taskModel) {
+      taskSnapshot.model = taskModel;
+      taskSnapshot.providerRoute = createConcreteProviderRoute(payload.providerId, taskModel);
     } else {
       taskSnapshot.model = undefined;
       taskSnapshot.providerRoute = undefined;
     }
-  } else if (payload.model && !runtimeIdentitySnapshot) {
-    taskSnapshot.model = payload.model;
+  } else if (taskModel) {
+    taskSnapshot.model = taskModel;
     if (taskSnapshot.providerId) {
-      taskSnapshot.providerRoute = createConcreteProviderRoute(taskSnapshot.providerId, payload.model);
+      taskSnapshot.providerRoute = createConcreteProviderRoute(taskSnapshot.providerId, taskModel);
     }
   }
   if (payload.mcpEnabledServers !== undefined) {
@@ -245,7 +232,7 @@ export function createTaskTurnOrchestrator() {
                 success: false,
                 error: initialized.error,
                 ...(initialized.code ? { code: initialized.code } : {}),
-                status: 409,
+                status: initialized.code === 'configuration_failed' ? 400 : 409,
               };
             }
             effectiveSessionId = initialized.sessionId;

@@ -125,17 +125,17 @@ describe('handleSessionEngineRuntimeRoute', () => {
     });
   });
 
-  it('rejects system-only full-auto at the managed Codex runtime boundary', async () => {
+  it('returns the invalid-permission error from the runtime owner', async () => {
     mocks.updateExternalRuntimeConfigAtSelector.mockResolvedValueOnce({
       httpStatus: 400,
-      body: { success: false, error: "Invalid permissionMode 'full-auto' for managed-provider" },
+      body: { success: false, error: "Invalid permissionMode 'unknown-mode' for managed-provider" },
     });
 
     const response = await handleSessionEngineRuntimeRoute(
       '/api/runtime/config',
       new Request('http://local/api/runtime/config', {
         method: 'POST',
-        body: JSON.stringify({ runtime: 'codex', runtimeConfig: { permissionMode: 'full-auto' } }),
+        body: JSON.stringify({ runtime: 'codex', runtimeConfig: { permissionMode: 'unknown-mode' } }),
       }),
       deps,
     );
@@ -143,7 +143,7 @@ describe('handleSessionEngineRuntimeRoute', () => {
     expect(response?.status).toBe(400);
     expect(await readJson(response!)).toEqual({
       success: false,
-      error: "Invalid permissionMode 'full-auto' for managed-provider",
+      error: "Invalid permissionMode 'unknown-mode' for managed-provider",
     });
   });
 

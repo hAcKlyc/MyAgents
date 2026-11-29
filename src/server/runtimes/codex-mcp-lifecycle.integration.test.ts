@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -34,12 +34,21 @@ describe('Codex process MCP lifecycle', () => {
     runtime = new CodexRuntime();
     vi.spyOn(JsonRpcClient.prototype, 'startReading').mockResolvedValue();
     vi.spyOn(JsonRpcClient.prototype, 'setNotificationHandler').mockImplementation(handler => { notify = handler; });
-    rpcCall = vi.spyOn(JsonRpcClient.prototype, 'call').mockImplementation(async (method) => {
+    rpcCall = vi.spyOn(JsonRpcClient.prototype, 'call').mockImplementation(async (method, params) => {
       if (method === 'thread/start' || method === 'thread/resume') {
         notify('mcpServer/startupStatus/updated', { name: 'fixture', status: 'ready', threadId: null });
-        return { thread: { id: 'native-thread' }, model: 'fixture-model', approvalsReviewer: 'auto_review' };
+        const requested = params as { approvalsReviewer: string; approvalPolicy: string; sandbox: string };
+        return {
+          thread: { id: 'native-thread' }, model: 'fixture-model',
+          approvalsReviewer: requested.approvalsReviewer, approvalPolicy: requested.approvalPolicy,
+          sandbox: {
+            type: requested.sandbox === 'danger-full-access' ? 'dangerFullAccess' : requested.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite',
+            writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+          },
+        };
       }
       if (method === 'mcpServerStatus/list') return { data: [{ name: 'fixture', tools: { lookup: {} }, authStatus: 'unsupported' }] };
+      if (method === 'turn/start') return { turn: { id: 'fixture-turn' } };
       if (method === 'getAuthStatus') return { authMethod: 'apikey' };
       if (method === 'config/read') return { config: {} };
       return { data: [] };
@@ -70,6 +79,156 @@ describe('Codex process MCP lifecycle', () => {
   function latest() {
     return events.filter(event => event.kind === 'mcp_effective_update').at(-1);
   }
+
+  it('preserves native MCP settings and their reserved credential names', async () => {
+    const { buildCodexAppServerLaunchConfig } = await import('./codex');
+    const codexEnv = { NO_PROXY: 'native.example' };
+    const server = (id: string, env?: Record<string, string>) => ({
+      id, name: id, type: 'stdio' as const, isBuiltin: false, command: 'node', env,
+    });
+    const launch = buildCodexAppServerLaunchConfig({
+      commandPath: '/fixture/codex', runtimeSource: 'system-cli', codexEnv,
+      nativeMcp: { names: new Set(['native_tool']), environmentKeys: new Set(['NATIVE_MCP_TOKEN']) },
+      mcpServers: [
+        server('native.tool'),
+        server('unsafe_env', { NATIVE_MCP_TOKEN: 'fixture-only' }),
+        server('extra'),
+      ],
+    });
+    expect(launch.mcpServerNames).toEqual(['extra']);
+    expect(launch.skippedMcpServers).toEqual(new Map([
+      ['native.tool', 'MCP_NATIVE_NAME_CONFLICT'],
+      ['unsafe_env', 'MCP_CONFIG_INVALID'],
+    ]));
+    expect(codexEnv).toEqual({ NO_PROXY: 'native.example' });
+    expect(launch.args.join(' ')).not.toContain('fixture-only');
+  });
+
+  it.each([['managed-provider', 'myagents'], ['system-cli', 'terminal']] as const)(
+    'reports the effective proxy policy for %s with a saved terminal preference', async (runtimeSource, proxyPolicy) => {
+      const proc = await runtime.startSession({
+        sessionId: 'proxy-policy', workspacePath: fixture.home, scenario: { type: 'desktop' },
+        runtimeSource, envPolicy: { proxy: 'terminal' },
+      }, event => { events.push(event); });
+      await vi.waitFor(() => expect(events.find(event => event.kind === 'runtime_diagnostics')).toMatchObject({
+        diagnostics: { effectiveEnv: { proxyPolicy } },
+      }));
+      await runtime.stopSession(proc);
+    },
+  );
+
+  describe.each(['system-cli', 'managed-provider'] as const)('%s native permissions', runtimeSource => {
+    it.each(['thread/start', 'thread/resume'])('keeps all confirmed workspace roots through %s and turn launch', async method => {
+      const related = join(fixture.home, 'related');
+      const native = join(fixture.home, 'native');
+      const roots = [fixture.home, related, native];
+      const dispatch = rpcCall.getMockImplementation()!;
+      let experimentalApi = false;
+      rpcCall.mockImplementation(async (name, ...args) => {
+        const params = args[0] as { capabilities?: { experimentalApi?: boolean }; runtimeWorkspaceRoots?: string[] } | undefined;
+        if (name === 'initialize') experimentalApi = params?.capabilities?.experimentalApi === true;
+        if (params?.runtimeWorkspaceRoots && !experimentalApi) {
+          throw new Error(`${name}.runtimeWorkspaceRoots requires experimentalApi capability`);
+        }
+        if (name === 'config/read') return { config: { sandbox_workspace_write: { writable_roots: [native], exclude_slash_tmp: true } } };
+        const result = await dispatch(name, ...args);
+        return name === method ? {
+          ...result as object,
+          runtimeWorkspaceRoots: roots,
+          sandbox: { type: 'workspaceWrite', writableRoots: [related, native], networkAccess: false,
+            excludeTmpdirEnvVar: false, excludeSlashTmp: true },
+        } : result;
+      });
+      const process = await runtime.startSession({
+        sessionId: 'multi-root', workspacePath: fixture.home, relatedWorkspacePaths: [related],
+        scenario: { type: 'desktop' }, runtimeSource, permissionMode: 'auto-edit', reasoningEffort: 'medium',
+        ...(method === 'thread/resume' ? { resumeSessionId: 'native-thread' } : {}),
+      }, () => {});
+      expect(rpcCall).toHaveBeenCalledWith(method, expect.objectContaining({ runtimeWorkspaceRoots: roots }), expect.any(Number));
+      const threadParams = rpcCall.mock.calls.find(([name]) => name === method)?.[1];
+      if (runtimeSource === 'managed-provider' && method === 'thread/start') {
+        expect(threadParams).toHaveProperty('experimentalRawEvents', true);
+      } else {
+        expect(threadParams).not.toHaveProperty('experimentalRawEvents');
+      }
+      await runtime.sendMessage(process, 'test', undefined, { clientUserMessageId: 'message-id' });
+      expect(rpcCall).toHaveBeenCalledWith('turn/start', expect.objectContaining({
+        runtimeWorkspaceRoots: roots,
+        sandboxPolicy: expect.objectContaining({ writableRoots: [related, native], excludeSlashTmp: true }),
+      }), null);
+      await runtime.stopSession(process);
+    });
+
+    it.each(['thread/start', 'thread/resume'])('passes manual approval on %s and automatic review on the next turn', async method => {
+      const proc = await runtime.startSession({
+        sessionId: 'product-session', workspacePath: fixture.home, scenario: { type: 'desktop' },
+        runtimeSource, permissionMode: 'auto-edit', reasoningEffort: 'medium',
+        ...(method === 'thread/resume' ? { resumeSessionId: 'native-thread' } : {}),
+      }, () => {});
+      expect(rpcCall).toHaveBeenCalledWith('initialize', expect.objectContaining({
+        capabilities: expect.objectContaining({ experimentalApi: runtimeSource === 'managed-provider' && method === 'thread/start' }),
+      }), expect.any(Number));
+      expect(rpcCall).toHaveBeenCalledWith(method, expect.objectContaining({
+        sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user',
+      }), expect.any(Number));
+
+      await runtime.setPermissionMode(proc, 'full-auto');
+      if (runtimeSource === 'system-cli') {
+        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'auto-edit' });
+      }
+      await runtime.sendMessage(proc, 'test', undefined, { clientUserMessageId: 'message-id' });
+      expect(rpcCall).toHaveBeenCalledWith('turn/start', expect.objectContaining({
+        sandboxPolicy: expect.objectContaining({ type: 'workspaceWrite', networkAccess: false }),
+        approvalPolicy: 'on-request', approvalsReviewer: 'auto_review',
+      }), null);
+      if (runtimeSource === 'system-cli') {
+        expect(proc.confirmedCliConfig).toMatchObject({ permissionMode: 'auto-edit', reasoningEffort: undefined });
+      }
+      await runtime.stopSession(proc);
+    });
+  });
+
+  it('rejects a reported system Codex sandbox that differs from the requested permission', async () => {
+    const dispatch = rpcCall.getMockImplementation()!;
+    rpcCall.mockImplementation(async (method, ...args) => {
+      const response = await dispatch(method, ...args);
+      return method === 'thread/start'
+        ? { ...(response as object), sandbox: { type: 'readOnly', networkAccess: false } }
+        : response;
+    });
+    await expect(runtime.startSession({
+      sessionId: 'system-native-permission', workspacePath: fixture.home, scenario: { type: 'desktop' },
+      runtimeSource: 'system-cli', permissionMode: 'auto-edit',
+    }, () => {})).rejects.toThrow(/did not apply permissionMode 'auto-edit'/);
+  });
+
+  it('starts independent bootstrap RPCs together and admits the thread after required configuration', async () => {
+    await mkdir(join(fixture.home, '.claude', 'skills'), { recursive: true });
+    const roots = Promise.withResolvers<void>();
+    const config = Promise.withResolvers<void>();
+    const call = rpcCall.getMockImplementation()!;
+    rpcCall.mockImplementation(async (method, ...rest) => {
+      if (method === 'skills/extraRoots/set') await roots.promise;
+      if (method === 'config/read') await config.promise;
+      if (method === 'model/list') throw new Error('fixture catalog unavailable');
+      return call(method, ...rest);
+    });
+    const starting = runtime.startSession({
+      sessionId: 'bootstrap', workspacePath: fixture.home, scenario: { type: 'desktop' }, runtimeSource: 'managed-provider',
+    }, () => {});
+    const methods = () => rpcCall.mock.calls.map(([method]) => method);
+    try {
+      await vi.waitFor(() => expect(methods()).toEqual(expect.arrayContaining(['skills/extraRoots/set', 'config/read', 'model/list'])));
+      expect(methods()).not.toContain('skills/list');
+      roots.resolve();
+      await vi.waitFor(() => expect(methods()).toContain('skills/list'));
+      expect(methods()).not.toContain('thread/start');
+      config.resolve();
+      const handle = await starting;
+      expect(methods()).toContain('thread/start');
+      await runtime.stopSession(handle);
+    } finally { roots.resolve(); config.resolve(); }
+  });
 
   it('invalidates callable catalogs on deliberate stop and rejects late ready events', async () => {
     const process = await start();

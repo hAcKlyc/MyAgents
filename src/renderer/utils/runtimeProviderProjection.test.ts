@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { MANAGED_CODEX_PROVIDER, PRESET_PROVIDERS, type Provider } from '@/config/types';
+import { platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
 import {
   isProviderModelCompatibleWithRuntime,
   projectProvidersForRuntime,
@@ -30,13 +31,19 @@ describe('runtime Provider projection', () => {
     expect(projectProvidersForRuntime([official], 'dsh', official.id)).toEqual([official]);
     expect(projectProvidersForRuntime([official], 'dsh', 'deepseek')).toEqual([]);
   });
-  it('shows API transports in DSH while keeping both official Claude choices on the SDK', () => {
+  it('shows active API transports in DSH while keeping both official Claude choices on the SDK', () => {
     const ids = ['anthropic-sub', 'anthropic-api', 'xai-sub', 'antigravity-sub', 'deepseek'];
     const presets = PRESET_PROVIDERS.filter(candidate => ids.includes(candidate.id));
     expect(projectProvidersForRuntime(presets, 'dsh').map(candidate => candidate.id))
-      .toEqual(['xai-sub', 'antigravity-sub', 'deepseek']);
+      .toEqual(['xai-sub', 'deepseek']);
     expect(projectProvidersForRuntime(presets, 'builtin').map(candidate => candidate.id))
-      .toEqual(presets.map(candidate => candidate.id));
+      .toEqual(presets.filter(candidate => candidate.id !== 'antigravity-sub').map(candidate => candidate.id));
+  });
+  it.each(['darwin-aarch64', 'windows-x86_64', 'linux-x86_64'])('hides Antigravity subscription on %s', platform => {
+    expect(platformHiddenProviderIds(platform)).toContain('antigravity-sub');
+    const saved = PRESET_PROVIDERS.find(provider => provider.id === 'antigravity-sub')!;
+    expect(projectProvidersForRuntime([saved], 'dsh', saved.id)).toEqual([]);
+    expect(isProviderModelCompatibleWithRuntime('builtin', saved, 'saved-model')).toBe(false);
   });
   it('keeps every ordinary API Provider and all of its configured models', () => {
     const projected = projectProvidersForRuntime([
@@ -59,7 +66,7 @@ describe('runtime Provider projection', () => {
     expect(isProviderModelCompatibleWithRuntime('builtin', openrouter, 'missing')).toBe(true);
   });
 
-  it('keeps Managed Codex as a runtime-backed choice without admitting it as a DSH cell', () => {
+  it.each(['builtin', 'dsh'] as const)('excludes Managed Codex from ordinary providers on %s', runtime => {
     const managedCodex = {
       ...MANAGED_CODEX_PROVIDER,
       primaryModel: 'gpt-5.4-codex',
@@ -70,7 +77,7 @@ describe('runtime Provider projection', () => {
       }],
     };
 
-    expect(projectProvidersForRuntime([managedCodex], 'dsh')).toEqual([managedCodex]);
-    expect(isProviderModelCompatibleWithRuntime('dsh', managedCodex, 'gpt-5.4-codex')).toBe(true);
+    expect(projectProvidersForRuntime([managedCodex], runtime)).toEqual([]);
+    expect(isProviderModelCompatibleWithRuntime(runtime, managedCodex, 'gpt-5.4-codex')).toBe(false);
   });
 });

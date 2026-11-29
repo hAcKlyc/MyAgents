@@ -1,4 +1,3 @@
-import { GENERATED_PROTOCOL_VERSION } from '../../../../contracts/myagents-dsh/public-contract.generated';
 import { createHash } from "node:crypto";
 import { isAbsolute, normalize } from "node:path";
 
@@ -97,8 +96,8 @@ export function createDshInitializeParams(options: {
     .digest("hex");
   return deepFreeze({
     protocol: {
-      minVersion: GENERATED_PROTOCOL_VERSION,
-      maxVersion: GENERATED_PROTOCOL_VERSION,
+      minVersion: dshLock.protocol.version,
+      maxVersion: dshLock.protocol.version,
     },
     host: {
       name: "MyAgents",

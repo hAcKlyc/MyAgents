@@ -2882,7 +2882,14 @@ mod tests {
                     .unwrap(),
                 "r"
             );
-            assert_eq!(self.replies.lock().await.slot_count(), 0);
+            // Dispatch invokes the callback before releasing its reply slot.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while self.replies.lock().await.slot_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("reply slot was not released after its terminal callback");
             assert!(self.terminal.try_recv().is_err());
         }
 

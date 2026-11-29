@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import { snapshotForImRuntimeSwitch, snapshotForForkedSession, snapshotForOwnedSession, snapshotForImSession } from './session-snapshot';
-import type { SessionMetadata } from '../types/session';
+import { createSessionMetadata, type SessionMetadata } from '../types/session';
 import type { AgentConfig } from '../../shared/types/agent';
 
 // #324 regression (cross-review Critical): owned desktop/cron sessions must
@@ -20,6 +20,17 @@ function makeAgent(overrides: Partial<AgentConfig>): AgentConfig {
 }
 
 describe('snapshotForOwnedSession — reasoning effort capture (#324)', () => {
+  it('activates a new system Codex MCP snapshot and drops copied legacy intent on fork', () => {
+    const agent = makeAgent({ runtime: 'codex', mcpEnabledServers: ['fixture'],
+      runtimeConfig: { source: 'system-cli', model: 'gpt-5.4', permissionMode: 'auto-edit', reasoningEffort: 'high' } });
+    const session = createSessionMetadata('/workspace', snapshotForOwnedSession(agent));
+    expect(session).toMatchObject({
+      runtime: 'codex', runtimeSource: 'system-cli', systemCodexMcpSelectionVersion: 1,
+      mcpEnabledServers: ['fixture'], permissionMode: 'auto-edit', model: 'gpt-5.4', reasoningEffort: 'high',
+    });
+    expect(snapshotForForkedSession(session).mcpEnabledServers).toEqual(['fixture']);
+    expect(snapshotForForkedSession({ ...session, systemCodexMcpSelectionVersion: undefined }).mcpEnabledServers).toEqual([]);
+  });
   it('DSH freezes an authoritative integrated binding and ordinary Provider route', () => {
     const snap = snapshotForOwnedSession(makeAgent({
       runtime: 'dsh',
@@ -188,24 +199,15 @@ describe('snapshotForOwnedSession — reasoning effort capture (#324)', () => {
     expect(snap.providerEnvJson).toBeUndefined();
   });
 
-  it('Managed Codex provider defaults are ignored until readiness is explicit', () => {
-    const snap = snapshotForOwnedSession(makeAgent({
-      providerId: 'codex-sub',
-      model: 'gpt-5.4-codex',
-      runtimeConfig: {
-        model: 'gpt-5.5-codex',
-        source: 'managed-provider',
-      },
-      providerEnvJson: '{"apiKey":"stale"}',
-    }));
-
-    expect(snap.runtime).toBe('builtin');
-    expect(snap.runtimeSource).toBeUndefined();
-    expect(snap.providerId).toBeUndefined();
-    expect(snap.providerRoute).toBeUndefined();
-    expect(snap.providerExecutionIdentity).toBeUndefined();
-    expect(snap.model).toBeUndefined();
-    expect(snap.providerEnvJson).toBeUndefined();
+  it('declines unavailable managed births and allows a ready runtime with no catalog', () => {
+    const agent = makeAgent({ runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      providerId: 'deepseek', model: 'ordinary-model', runtimeConfig: { source: 'managed-provider' } });
+    expect(() => snapshotForOwnedSession(agent)).toThrow('not ready');
+    const snapshot = snapshotForOwnedSession(agent, { managedCodexProviderReady: true });
+    expect(snapshot).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub',
+      runtimeBinding: { family: 'managed-provider', id: 'managed-codex' } });
+    expect(snapshot.model).toBeUndefined();
+    expect(snapshot.providerExecutionIdentity).toBeUndefined();
   });
 
   it('explicit runtime override is not hijacked by stale Managed Codex provider defaults', () => {

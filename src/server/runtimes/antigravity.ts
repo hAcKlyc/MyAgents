@@ -2,6 +2,7 @@ import {
   ClientApp,
   ndJsonStream,
   RequestError,
+  type AgentCapabilities,
   type ClientConnection,
   type CreateElicitationResponse,
   type ElicitationSchema,
@@ -39,8 +40,9 @@ import { supportsHostAskUserQuestion } from "../host-interaction";
 import { classifyMcpFailure } from "../../shared/mcpFailure";
 import type { McpEffectiveServerSnapshot } from "../../shared/mcpEffectiveState";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { homedir, userInfo } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 import type { McpServerDefinition } from "../../shared/config-types";
 import { INTERNAL_CLI_TOKEN_ENV } from "../../shared/externalCliCapabilities";
 import {
@@ -59,6 +61,7 @@ import { getSidecarPort } from "../session-core/sidecar-port";
 import { ensureShellPath } from "../utils/shell";
 import { maybeSpill, releaseLargeValueRef } from "../utils/large-value-store";
 import { spawn, type SubprocessHandle } from "../utils/subprocess";
+import { NATIVE_CUSTOMIZATION_DIRS, resolveNativeDiscoveryScope } from "./antigravity-skills";
 import { antigravityForm } from "./antigravity-form";
 import { readAntigravityFileResult } from "./antigravity-native-result";
 import { readAntigravityParentAcknowledgements, readAntigravityParentTailStep } from "./antigravity-parent-ack";
@@ -72,7 +75,9 @@ import {
   type RuntimeDetectionOptions,
   type RuntimeProcess,
   type RuntimeWatchdogState,
+  type SystemCliCatalogTarget,
   type SessionStartOptions,
+  type UnboundRuntime,
   type SubAgentScope,
   type UnifiedEvent,
   type UnifiedEventCallback,
@@ -90,10 +95,10 @@ const rpcDeadline = (ms = 30_000) => ({
   stopWaitingOnCancel: true,
 });
 
-async function executable(policy?: RuntimeEnvPolicy) {
+async function executable(policy?: RuntimeEnvPolicy, catalogTarget?: SystemCliCatalogTarget) {
   await ensureShellPath();
-  const env = augmentedProcessEnv('antigravity', policy);
-  return { env, path: resolveCommand("agy", env) };
+  const env = augmentedProcessEnv('antigravity', policy, catalogTarget?.searchPath);
+  return { env, path: catalogTarget?.executable ?? resolveCommand("agy", env) };
 }
 
 function prependMyAgentsBinToPath(env: Record<string, string | undefined>): void {
@@ -136,8 +141,9 @@ async function queryCli(
   arg: string | string[],
   policy?: RuntimeEnvPolicy,
   signal?: AbortSignal,
+  sessionContext?: { path: string; env: NodeJS.ProcessEnv; cwd?: string },
 ) {
-  const { path, env } = await executable(policy);
+  const { path, env } = sessionContext ?? await executable(policy);
   const abort = AbortSignal.any([
     AbortSignal.timeout(arg === "models" ? 30_000 : 15_000),
     ...(signal ? [signal] : []),
@@ -148,6 +154,7 @@ async function queryCli(
   const captureStderr = help || arg === "models";
   const child = spawn([path, ...args], {
     env,
+    cwd: sessionContext?.cwd,
     stdin: "ignore",
     stdout: "pipe",
     stderr: captureStderr ? "pipe" : "ignore",
@@ -170,6 +177,112 @@ async function queryCli(
     return { path, output: (output || (help ? stderr : "")).trim() };
   } finally {
     abort.removeEventListener("abort", stop);
+  }
+}
+
+const MAX_AGY_CONFIG_BYTES = 1024 * 1024;
+
+async function readAntigravityConfig(file: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  signal.throwIfAborted();
+  const info = await stat(file).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!info) return undefined;
+  if (!info.isFile() || info.size > MAX_AGY_CONFIG_BYTES) throw new Error("Invalid native configuration file");
+  const config: unknown = JSON.parse(await readFile(file, { encoding: "utf-8", signal }));
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid native configuration");
+  return config as Record<string, unknown>;
+}
+
+function nativeMcpKeys(config: Record<string, unknown> | undefined): string[] {
+  const servers = config?.mcpServers;
+  if (servers === undefined) return [];
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) throw new Error("Invalid native MCP definitions");
+  return Object.keys(servers);
+}
+
+function hasPluginDiscoveryEntries(manifest: Record<string, unknown> | undefined): boolean {
+  // The three supported fields are entries, inherits and exclude. Exclusions
+  // cannot introduce a name. The CLI owns resolution of entries and inherits.
+  return [manifest?.entries, manifest?.inherits].some(value =>
+    value !== undefined && (!Array.isArray(value) || value.length > 0));
+}
+
+/** Collect names from sources omitted by the CLI's global and installed-plugin lists. */
+async function readAntigravityProjectMcp(cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const { searchDirs, containmentRoot, complete } = resolveNativeDiscoveryScope(await realpath(cwd));
+  if (!complete) return undefined;
+  const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+  if (hasPluginDiscoveryEntries(await readAntigravityConfig(join(home, ".gemini", "config", "plugins.json"), signal))) {
+    return undefined;
+  }
+  const repoConfig = await readAntigravityConfig(join(containmentRoot, ".gemini", "config.json"), signal);
+  const personal = repoConfig?.personal_customization_dir;
+  if (typeof personal === "string" && personal) {
+    const username = (process.platform === "win32" ? env.USERNAME : env.USER) || userInfo().username;
+    searchDirs.push(resolve(containmentRoot, personal.replaceAll("{user}", username)));
+  }
+  const directories = new Set(searchDirs.flatMap(parent => NATIVE_CUSTOMIZATION_DIRS.map(name => join(parent, name))));
+  const names = new Set<string>();
+  for (const directory of directories) {
+    const config = await readAntigravityConfig(join(directory, "mcp_config.json"), signal);
+    for (const name of nativeMcpKeys(config)) names.add(name);
+    if (hasPluginDiscoveryEntries(await readAntigravityConfig(join(directory, "plugins.json"), signal))) return undefined;
+    const plugins = await readdir(join(directory, "plugins"), { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    for (const entry of plugins) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const root = join(directory, "plugins", entry.name);
+      const keys = nativeMcpKeys(await readAntigravityConfig(join(root, "mcp_config.json"), signal));
+      if (keys.length === 0) continue;
+      const plugin = await readAntigravityConfig(join(root, ".antigravity-plugin", "plugin.json"), signal)
+        ?? await readAntigravityConfig(join(root, ".gemini-plugin", "plugin.json"), signal)
+        ?? await readAntigravityConfig(join(root, "plugin.json"), signal);
+      if (!plugin) return undefined;
+      const pluginName = plugin.name === undefined ? entry.name : plugin.name;
+      if (typeof pluginName !== "string" || !pluginName) return undefined;
+      for (const key of keys) names.add(`${pluginName}_${key}`);
+    }
+  }
+  return names;
+}
+
+/** ACP accepts injected definitions directly, so reserve native names before binding. */
+async function readAntigravityMcpNames(path: string, env: NodeJS.ProcessEnv, cwd: string, signal: AbortSignal) {
+  const context = { path, env, cwd };
+  try {
+    const [global, plugins, project] = await Promise.all([
+      queryCli(["mcp", "list"], undefined, signal, context),
+      queryCli(["plugin", "list", "--json"], undefined, signal, context),
+      readAntigravityProjectMcp(cwd, env, signal),
+    ]);
+    const names = new Set<string>();
+    if (global.output !== "No MCP servers configured.") {
+      const [header, ...rows] = global.output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (!/^NAME\s+TYPE\s+STATUS\s+COMMAND\/URL$/.test(header ?? "")) return undefined;
+      for (const row of rows) {
+        const match = /^(\S+)\s+\S+\s+\S+\s+/.exec(row);
+        if (!match) return undefined;
+        names.add(match[1]);
+      }
+    }
+    const nativePlugins: unknown = JSON.parse(plugins.output);
+    if (!Array.isArray(nativePlugins)) return undefined;
+    for (const plugin of nativePlugins) {
+      if (typeof plugin?.name !== "string" || typeof plugin.enabled !== "boolean") return undefined;
+      if (!plugin.enabled || plugin.mcpServers == null) continue;
+      if (!Array.isArray(plugin.mcpServers) || !plugin.mcpServers.every((name: unknown) => typeof name === "string")) {
+        return undefined;
+      }
+      for (const name of plugin.mcpServers) names.add(`${plugin.name}_${name}`);
+    }
+    const reserved = project && new Set([...names, ...project]);
+    return { configured: [...names].sort(), reserved };
+  } catch {
+    return undefined;
   }
 }
 
@@ -303,10 +416,11 @@ interface PromptRun {
   readonly settle: (outcome: PromptSettlement) => void;
   readonly clientUserMessageId?: string;
   readonly steered: boolean;
-  accepted: boolean;
+  userMessageResolved: boolean;
   outcome?: PromptSettlement;
   supersededBy?: PromptRun;
   predecessorAwaitedAuth?: boolean;
+  predecessorCompleted?: boolean;
 }
 
 class AntigravitySession implements RuntimeProcess {
@@ -367,8 +481,8 @@ class AntigravitySession implements RuntimeProcess {
   readonly pending = new Map<string, Pending>();
   constructor(
     private readonly child: SubprocessHandle,
-    readonly emit: UnifiedEventCallback,
-    readonly sessionMcpFingerprint: string,
+    public emit: UnifiedEventCallback,
+    public sessionMcpFingerprint: string,
     readonly scenario: SessionStartOptions["scenario"],
     readonly productSessionId: string,
     readonly skipPermissions: boolean,
@@ -838,7 +952,7 @@ class AntigravitySession implements RuntimeProcess {
     }
     if (
       this.activePrompt?.steered &&
-      !this.activePrompt.accepted &&
+      !this.activePrompt.userMessageResolved &&
       !this.promptCancellationRequested &&
       !(kind === "agent_message_chunk" && update.content.type === "text" &&
         isAntigravityTransientAuthWarning(update.content.text)) &&
@@ -1154,7 +1268,7 @@ class AntigravitySession implements RuntimeProcess {
       settle,
       clientUserMessageId: options?.clientUserMessageId,
       steered: options?.steered === true,
-      accepted: options?.steered !== true,
+      userMessageResolved: options?.steered !== true,
     };
   }
   private buildPromptBlocks(message: string, images: ResolvedImagePayload[] = []) {
@@ -1178,8 +1292,8 @@ class AntigravitySession implements RuntimeProcess {
     }
   }
   private confirmSteeredPrompt(run: PromptRun) {
-    if (!run.steered || run.accepted) return;
-    run.accepted = true;
+    if (!run.steered || run.userMessageResolved) return;
+    run.userMessageResolved = true;
     this.publishReadResults();
     this.closeBlock();
     this.emit({
@@ -1191,12 +1305,19 @@ class AntigravitySession implements RuntimeProcess {
     if (this.activePrompt && !this.promptCancellationRequested) this.confirmSteeredPrompt(this.activePrompt);
   }
   private cancelUnconfirmedSteeredPrompt(run: PromptRun) {
-    if (!run.steered || run.accepted || !run.clientUserMessageId) return;
-    run.accepted = true;
+    if (!run.steered || run.userMessageResolved || !run.clientUserMessageId) return;
+    run.userMessageResolved = true;
     this.emit({
       kind: "user_message_cancelled",
       clientUserMessageId: run.clientUserMessageId,
     });
+  }
+  private deferRejectedSteer(run: PromptRun, error: unknown): boolean {
+    if (!run.predecessorCompleted || run.userMessageResolved || !run.clientUserMessageId ||
+        this.promptCancellationRequested || !isAntigravitySteerUnavailableError(error, this.sessionId)) return false;
+    run.userMessageResolved = true;
+    this.emit({ kind: "user_message_deferred", clientUserMessageId: run.clientUserMessageId });
+    return true;
   }
   private cancelPendingSteers() {
     const run = this.activePrompt;
@@ -1222,14 +1343,16 @@ class AntigravitySession implements RuntimeProcess {
       this.finishPromptResult(outcome.result);
       return;
     }
-    const retryPredecessor = run.predecessorAwaitedAuth && !run.accepted;
-    this.cancelUnconfirmedSteeredPrompt(run);
+    const retryPredecessor = run.predecessorAwaitedAuth && !run.userMessageResolved;
+    const deferred = this.deferRejectedSteer(run, outcome.error);
+    if (!deferred) this.cancelUnconfirmedSteeredPrompt(run);
     if (retryPredecessor && !this.connection.signal.aborted && !this.exited) {
       this.retryAfterAuthWarning();
       return;
     }
     if (!this.exited) {
-      this.finishTurn("failed", nativeError(outcome.error, "session/prompt").message);
+      if (deferred) this.finishTurn("completed");
+      else this.finishTurn("failed", nativeError(outcome.error, "session/prompt").message);
     }
   }
   private handoffSteeredPrompt(next: PromptRun, yieldedCleanly: boolean) {
@@ -1242,6 +1365,7 @@ class AntigravitySession implements RuntimeProcess {
     } else if (!this.promptCancellationRequested) {
       this.flushHeldTransientAuthWarning();
     }
+    next.predecessorCompleted = yieldedCleanly;
     this.activePrompt = next;
     if (next.outcome) {
       if (
@@ -1362,7 +1486,7 @@ class AntigravitySession implements RuntimeProcess {
             if (run.supersededBy && !this.exited && !this.connection.signal.aborted) {
               const next = run.supersededBy;
               run.supersededBy = undefined;
-              this.cancelUnconfirmedSteeredPrompt(run);
+              if (!this.deferRejectedSteer(run, e)) this.cancelUnconfirmedSteeredPrompt(run);
               this.handoffSteeredPrompt(next, false);
               run.settle(outcome);
               return;
@@ -1422,12 +1546,17 @@ class AntigravitySession implements RuntimeProcess {
       ]);
       if (winner.source === "next") {
         if (winner.outcome.kind === "rejected") {
-          if (isAntigravitySteerUnavailableError(winner.outcome.error))
+          if (isAntigravitySteerUnavailableError(winner.outcome.error, this.sessionId)) {
+            if (this.promptCancellationRequested) {
+              this.cancelUnconfirmedSteeredPrompt(next);
+              return;
+            }
             throw new RuntimeSteerUnavailableError(
               winner.outcome.error instanceof Error
                 ? winner.outcome.error.message
                 : String(winner.outcome.error),
             );
+          }
           throw nativeError(winner.outcome.error, "session/prompt");
         }
         // `next` resolved before `previous` settled; wait for `previous` so
@@ -1508,6 +1637,14 @@ class AntigravitySession implements RuntimeProcess {
   requiresPermissionModeRestart(mode: string | undefined) {
     return this.skipPermissions !== (mode === ANTIGRAVITY_FULL_ACCESS);
   }
+  get confirmedCliConfig(): RuntimeProcess['confirmedCliConfig'] {
+    if (!this.initialized) return undefined;
+    return {
+      model: this.getCurrentModel(),
+      permissionMode: this.skipPermissions ? ANTIGRAVITY_FULL_ACCESS : this.selectedOption("mode"),
+      reasoningEffort: this.selectedOption("thought_level"),
+    };
+  }
   async setOption(configId: string, value: string) {
     const result = await this.connection.agent
       .request(
@@ -1539,11 +1676,9 @@ class AntigravitySession implements RuntimeProcess {
   }
 }
 
-function isAntigravitySteerUnavailableError(error: unknown): boolean {
-  return (
-    error instanceof RequestError &&
-    /waiting for a permission or question answer/i.test(error.message)
-  );
+function isAntigravitySteerUnavailableError(error: unknown, sessionId: string): boolean {
+  return error instanceof RequestError && error.code === -32603 &&
+    error.message === `Can't add this prompt to session ${sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`;
 }
 function nativeError(error: unknown, method: string) {
   if (error instanceof RequestError) {
@@ -1623,6 +1758,7 @@ export class AntigravityRuntime implements AgentRuntime {
       "models",
       options?.envPolicy,
       options?.signal,
+      options?.catalogTarget ? await executable(options.envPolicy, options.catalogTarget) : undefined,
     );
     const rawEntries = output.split(/\r?\n/).flatMap((line) => {
       const [value, displayName] = line.split("\t").map((part) => part.trim());
@@ -1631,6 +1767,10 @@ export class AntigravityRuntime implements AgentRuntime {
     return normalizeAntigravityFlatModels(rawEntries);
   }
   async startSession(options: SessionStartOptions, emit: UnifiedEventCallback) {
+    const ready = await this.prewarmUnbound(options);
+    return ready.bind(options, emit);
+  }
+  async prewarmUnbound(options: SessionStartOptions): Promise<UnboundRuntime<AntigravitySession>> {
     const { path, env: resolvedEnv } = await executable(options.envPolicy);
     const env = buildAntigravitySessionEnv(resolvedEnv, options);
     const skipPermissions = options.permissionMode === ANTIGRAVITY_FULL_ACCESS;
@@ -1647,8 +1787,8 @@ export class AntigravityRuntime implements AgentRuntime {
     });
     const s = new AntigravitySession(
       child,
-      emit,
-      fingerprintSessionMcp(options.mcpServers ?? []),
+      () => {},
+      "",
       options.scenario,
       options.sessionId,
       skipPermissions,
@@ -1656,7 +1796,6 @@ export class AntigravityRuntime implements AgentRuntime {
       this.authRetryDelaysMs,
     );
     const agent = s.connection.agent;
-    let phase = "initialize";
     try {
       const hello = await agent.request(
         "initialize",
@@ -1675,6 +1814,32 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("Antigravity 需要 ACP v1");
       const caps = hello.agentCapabilities ?? {};
       s.image = caps.promptCapabilities?.image === true;
+      return {
+        accepts: next => !s.exited && !s.connection.signal.aborted &&
+          !s.requiresPermissionModeRestart(next.permissionMode) &&
+          next.envPolicy?.proxy === options.envPolicy?.proxy &&
+          next.scenario.type === options.scenario.type,
+        stop: () => this.stopSession(s),
+        bind: (next, emit) => this.bindSession(s, caps, path, env, next, emit),
+      };
+    } catch (error) {
+      await this.stopSession(s);
+      throw error instanceof RequestError ? nativeError(error, "initialize") : error;
+    }
+  }
+  private async bindSession(
+    s: AntigravitySession,
+    caps: AgentCapabilities,
+    path: string,
+    env: Record<string, string | undefined>,
+    options: SessionStartOptions,
+    emit: UnifiedEventCallback,
+  ): Promise<AntigravitySession> {
+    const agent = s.connection.agent;
+    s.emit = emit;
+    s.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
+    let phase = "initialize";
+    try {
       if (options.resumeSessionId && !caps.sessionCapabilities?.resume)
         throw new Error("当前 Antigravity CLI 不支持恢复会话");
       if (
@@ -1688,6 +1853,9 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("当前 Antigravity CLI 不支持 MyAgents 场景指令");
       const servers: McpServer[] = [];
       const projected: McpEffectiveServerSnapshot[] = [];
+      const nativeNames = options.mcpServers?.length
+        ? await readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal)
+        : undefined;
       for (const definition of options.mcpServers ?? []) {
         const status = {
           id: definition.id,
@@ -1696,6 +1864,13 @@ export class AntigravityRuntime implements AgentRuntime {
           attemptGeneration: 1,
           updatedAt: Date.now(),
         };
+        const nameTaken = nativeNames?.reserved?.has(definition.id) || nativeNames?.configured.includes(definition.id);
+        const skipReason = nameTaken ? "MCP_NATIVE_NAME_CONFLICT"
+          : !nativeNames?.reserved ? "MCP_NATIVE_INVENTORY_UNAVAILABLE" : undefined;
+        if (skipReason) {
+          projected.push({ ...status, state: "failed", errorCode: skipReason });
+          continue;
+        }
         try {
           let server = definition;
           if (
@@ -1729,8 +1904,15 @@ export class AntigravityRuntime implements AgentRuntime {
           });
         }
       }
+      const additionalDirectories = (caps.sessionCapabilities as { additionalDirectories?: unknown } | undefined)?.additionalDirectories;
+      const relatedPaths = options.relatedWorkspacePaths ?? [];
+      const supportsDirectories = additionalDirectories !== undefined && additionalDirectories !== null && additionalDirectories !== false;
+      if (relatedPaths.length > 0 && !supportsDirectories) {
+        console.warn('[antigravity] ACP did not advertise additional workspace directories');
+      }
       const params = {
         cwd: options.workspacePath,
+        ...(supportsDirectories && relatedPaths.length > 0 ? { additionalDirectories: [...relatedPaths] } : {}),
         mcpServers: servers,
         _meta: {
           antigravity: {
@@ -1767,7 +1949,7 @@ export class AntigravityRuntime implements AgentRuntime {
         const effort = options.reasoningEffort;
         if (!(await this.applyReasoningEffort(s, effort))) {
           const offered = s.selectOptions("thought_level").map((option) => option.value);
-          if (options.requireReasoningEffort) {
+          if (options.requireReasoningEffort || options.scenario.type === "desktop") {
             throw unsupportedConfigOptionError("thought_level", effort, offered);
           }
           console.warn(
@@ -1793,15 +1975,22 @@ export class AntigravityRuntime implements AgentRuntime {
           : projected.some((server) => server.state === "unreported")
             ? ({ state: "released", releaseReason: "status_unreported" } as const)
             : ({ state: "released", releaseReason: "terminal_status" } as const);
-      emit({
+      const publishMcp = (configured?: string[]) => emit({
         kind: "mcp_effective_update",
         configGeneration: 1,
         catalogGeneration: 1,
         configFingerprint: s.sessionMcpFingerprint,
         dispatch: mcpDispatch,
         servers: projected,
+        nativeServerNames: configured,
         tools: [],
       });
+      publishMcp(nativeNames?.configured);
+      if (!options.mcpServers?.length) {
+        void readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal).then(result => {
+          if (result && !s.exited && !s.connection.signal.aborted) publishMcp(result.configured);
+        });
+      }
       const remote = new Set(
         options.mcpServers
           ?.filter(

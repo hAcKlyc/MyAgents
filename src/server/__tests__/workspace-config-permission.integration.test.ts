@@ -220,7 +220,7 @@ describe('resolveWorkspaceConfig permissionMode (#295)', () => {
     expect(resolved.permissionMode).toBe('no-restrictions');
   });
 
-  it('projects historical managed full-auto to auto-edit without writing it back', async () => {
+  it('preserves the managed session’s native automatic reviewer across reads', async () => {
     const workspacePath = join(scratch, 'workspace');
     writeConfig({
       agents: [{
@@ -249,9 +249,9 @@ describe('resolveWorkspaceConfig permissionMode (#295)', () => {
     } as SessionMetadata;
     const resolved = resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false });
 
-    expect(resolved.permissionMode).toBe('auto-edit');
+    expect(resolved.permissionMode).toBe('full-auto');
     expect(resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }).permissionMode)
-      .toBe('auto-edit');
+      .toBe('full-auto');
     expect(resolveWorkspaceConfig(
       workspacePath,
       { ...metadata, permissionMode: 'no-restrictions' },
@@ -285,7 +285,7 @@ describe('resolveWorkspaceConfig permissionMode (#295)', () => {
 
     const { resolveWorkspaceConfig } = await import('../utils/admin-config');
     expect(resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }).permissionMode)
-      .toBe('auto-edit');
+      .toBe('full-auto');
   });
 
   it('preserves system Codex full-auto even when a dormant managed provider id remains', async () => {

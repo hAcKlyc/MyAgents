@@ -1,6 +1,6 @@
-import { writeFile } from 'fs/promises';
+import { mkdir, stat, writeFile } from 'fs/promises';
 import { basename, extname, join, relative } from 'path';
-import { ensureDir } from './fs-utils';
+import { assertSessionPrimaryDirectory } from './session-workspace-directories';
 
 export interface Base64FileEntry {
   name: string;
@@ -25,24 +25,24 @@ const MAX_COLLISION_SUFFIX = 9999;
  * - Returns relative paths from `agentDir` so callers can build `@reference`
  *   strings without re-doing the relativization.
  *
- * Caller is responsible for ensuring `targetDir` is already validated as
- * being within `agentDir` (use `resolveAgentPath` at the route edge).
+ * Creates the image fallback directory beneath an existing workspace.
  *
  * Concurrency: uses the `wx` write flag (O_CREAT | O_EXCL) so two callers
  * racing for the same name can never silently overwrite each other. On
  * EEXIST we bump the suffix and retry, mirroring the pre-existing
- * `existsSync` loop semantics but without the TOCTOU window. This matters
- * because as of v0.2.3 both the HTTP route (`/api/files/import-base64`) and
- * the sidecar's `enqueueUserMessage` modality fallback share this writer —
- * concurrent IM Bot + Tab UI uploads with the same filename were
- * theoretically possible.
+ * `existsSync` loop semantics but without the TOCTOU window for concurrent turns.
  */
 export async function writeBase64FilesToAgentDir(
   files: Base64FileEntry[],
-  targetDir: string,
   agentDir: string,
 ): Promise<WrittenFile[]> {
-  await ensureDir(targetDir);
+  assertSessionPrimaryDirectory(agentDir);
+  const targetDir = join(agentDir, 'myagents_files');
+  try {
+    await mkdir(targetDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await stat(targetDir)).isDirectory()) throw error;
+  }
 
   const results: WrittenFile[] = [];
 

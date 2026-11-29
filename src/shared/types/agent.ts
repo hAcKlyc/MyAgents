@@ -217,10 +217,7 @@ export function agentChannelUsesManagedCodexProvider(
   agent: AgentConfig,
   channel: ChannelConfig,
 ): boolean {
-  if (resolveAgentChannelProviderId(agent, channel) !== CODEX_SUBSCRIPTION_PROVIDER_ID) {
-    return false;
-  }
-  return resolveAgentChannelPreference(agent, channel)?.family === 'integrated';
+  return resolveAgentChannelPreference(agent, channel)?.family === 'managed-provider';
 }
 
 /**
@@ -233,7 +230,7 @@ export function resolveAgentChannelRuntime(agent: AgentConfig, channel: ChannelC
   const preference = resolveAgentChannelPreference(agent, channel);
   if (!preference) return 'builtin';
   const preferredRuntime = runtimeTypeForAgentRuntimePreference(preference);
-  if (preference.family === 'external') return preferredRuntime;
+  if (preference.family === 'external' || preference.family === 'managed-provider') return preferredRuntime;
   const providerId = resolveAgentChannelProviderId(agent, channel);
   if (providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) return 'codex';
   if (providerRequiresClaudeSdk(providerId)) {

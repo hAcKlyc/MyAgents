@@ -218,6 +218,7 @@ import {
   resetProductSessionMaterializationState as resetSessionMaterializationState,
   rollbackPendingProductSession,
   setCurrentProductSessionId,
+  getPendingProductWorkspace,
   setCurrentProductSessionContext,
   setLazySessionMaterializationAllowed,
   type ProductSessionSnapshotPatch,
@@ -274,7 +275,7 @@ import {
   SESSION_BOUND_CHANNEL_DELIVERY,
   type TurnChannelDelivery,
 } from './session-core/channel-delivery';
-import { normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
+import { isProviderSuspended, normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
 import {
   LOCAL_COMMAND_OUTPUT_TAG,
   SYSTEM_REMINDER_CLOSE,
@@ -794,6 +795,7 @@ function stripUnsupportedModalityBlocks(
 }
 
 let agentDir = '';
+let appliedBuiltinWorkspaceRoots: readonly string[] = [];
 let hasInitialPrompt = false;
 let sessionState: SessionState = 'idle';
 
@@ -1894,6 +1896,7 @@ export function startOneShotBridge(
 // 仅由非 pre-warm 的 system_init 设为 true，仅由 sessionId 变更设为 false。
 // Pre-warm 永不修改此标志 — 从结构上消除超时/重试导致的状态错误。
 let sessionRegistered = false;
+let deferredBuiltinResumeSessionId: string | undefined;
 
 // Explicit rewind boundaries live in Session metadata. Native UUID sets remain
 // file-checkpoint observations; they never authorize dropping a history boundary.
@@ -2038,6 +2041,7 @@ function promoteNextFromPending(): void {
     console.log('[agent] Promote skipped — generator not parked; pending stays for recovery generator');
     return;
   }
+  if (!admitBuiltinQueuedWorkspace(getPendingMidTurnQueue()[0].queueId)) return;
   const pending = shiftPendingMidTurn()!;
   const promotedText = typeof pending.userMessage.content === 'string'
     ? pending.userMessage.content
@@ -2089,6 +2093,7 @@ function startNextTurnQueuedItem(
   if (!queuedItem?.ready || !queuedItem.sourceItem) {
     return false;
   }
+  if (!admitBuiltinQueuedWorkspace(queuedItem.queueId)) return false;
   if (!shouldStartTurnBoundaryItem({
     hasTurnInFlight: isTurnInFlight(),
     hasCompetingAdmissionTicket: getTurnAdmissionTicket() !== null
@@ -2172,6 +2177,28 @@ function schedulePostTerminalQueueDrain(reason: 'complete' | 'stopped' | 'error'
     promoteNextFromPending();
     startNextTurnQueuedItem(reason);
   }, 0);
+}
+
+function builtinQueryWorkspaceChanged(): boolean {
+  if (!lifecycleState.query) return false;
+  const workspace = getCurrentProductSessionMetadata()
+    ?? (currentScenario.type === 'registeredAgent' ? {} : getPendingProductWorkspace(agentDir));
+  return !sameWorkspaceDirectories(appliedBuiltinWorkspaceRoots,
+    resolveSessionWorkspaceDirectories(agentDir, workspace).relatedPaths);
+}
+
+function admitBuiltinQueuedWorkspace(queueId: string): boolean {
+  try {
+    assertSessionPrimaryDirectory(agentDir);
+  } catch (error) {
+    void cancelQueueItem(queueId);
+    broadcast('chat:agent-error', { message: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+  if (!builtinQueryWorkspaceChanged()) return true;
+  scheduleDeferredRestart('capabilities');
+  applyDeferredRestartIfNeeded();
+  return lifecycleState.query === null;
 }
 
 /**
@@ -2308,6 +2335,7 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
 
 // ===== Interaction Scenario (unified system prompt) =====
 import { buildSystemPromptAppend, type InteractionScenario } from './system-prompt';
+import { assertSessionPrimaryDirectory, bindWorkspaceBirth, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, type SessionWorkspaceBirth } from './utils/session-workspace-directories';
 import {
   channelInteractionDenyReason,
   getChannelInteractionDisallowedTools,
@@ -5439,7 +5467,8 @@ function createMetadataForSessionId(
   scenario: SessionMaterializationScenario,
   origin?: SessionOrigin,
 ) {
-  const agent = findProjectAgentByWorkspacePath(agentDir) as AgentConfig | undefined;
+  const workspaceSnapshot = scenario === 'registeredAgent' ? undefined : getPendingProductWorkspace(agentDir);
+  const agent = findProjectAgentByWorkspacePath(agentDir, workspaceSnapshot?.projectId) as AgentConfig | undefined;
   const meta = createMaterializedSessionMetadata({
     agentDir,
     sessionId: targetSessionId,
@@ -5450,6 +5479,7 @@ function createMetadataForSessionId(
     fallbackRuntime: getCurrentRuntimeType(),
     title,
     origin,
+    workspaceSnapshot,
   });
   return {
     meta,
@@ -8210,7 +8240,7 @@ export async function initializeAgent(
   nextAgentDir: string,
   initialPrompt?: string | null,
   initialSessionId?: string,
-  options?: { preWarmDisabled?: boolean },
+  options?: { preWarmDisabled?: boolean; primaryUnavailable?: boolean; workspaceBirth?: SessionWorkspaceBirth },
 ): Promise<void> {
   if (options?.preWarmDisabled) {
     setPreWarmDisabled(true);
@@ -8237,6 +8267,8 @@ export async function initializeAgent(
     initMeta = resolved.metadata;
   }
   resetSessionMaterializationState({ allowLazySessionMaterialization: !initialSessionId });
+  deferredBuiltinResumeSessionId = initMeta && options?.primaryUnavailable && getCurrentRuntimeType() === 'builtin'
+    ? initialSessionId : undefined;
 
   if (initialSessionId) {
     // Use caller-specified session_id (IM / Tab opening existing session / CronTask)
@@ -8249,7 +8281,7 @@ export async function initializeAgent(
     // sdkSessionId is missing, only recover the rare crash-before-metadata-update
     // case when the SDK transcript probe finds real persisted transcriptState.messages.
     const meta = initMeta;
-    if (meta) {
+    if (meta && !options?.primaryUnavailable) {
       const currentRuntimeType = getCurrentRuntimeType();
       const resumeDecision = await decideBuiltinSessionResume({
         meta,
@@ -8281,6 +8313,10 @@ export async function initializeAgent(
     // No specified ID → auto-generate (standard Tab new conversation flow)
     await setCurrentSessionId(randomUUID());
     sessionRegistered = false; // Fresh session, no SDK data to resume
+  }
+
+  if (!initMeta && options?.workspaceBirth) {
+    bindWorkspaceBirth(sessionId, options.workspaceBirth);
   }
 
   // Clear message state (shared with resetSession)
@@ -8999,7 +9035,9 @@ export async function enqueueUserMessage(
   }
   const channelDelivery = options.channelDelivery;
 
+  let workspaceDirectoriesChanged = false;
   try {
+    assertSessionPrimaryDirectory(agentDir);
     const globalSkillInventory = createGlobalSkillInventorySnapshot();
     const desiredCapabilities = resolveEffectiveProjectCapabilities(agentDir, { globalSkillInventory });
     const disabledCapability = findDisabledCapabilityForSlashInput(trimmed, desiredCapabilities);
@@ -9010,6 +9048,11 @@ export async function enqueueUserMessage(
       };
     }
     const currentCapabilities = configState.currentCapabilitySnapshot;
+    workspaceDirectoriesChanged = builtinQueryWorkspaceChanged();
+    if (workspaceDirectoriesChanged && hasQueryBackgroundWork(lifecycleState.query)) {
+      scheduleDeferredRestart('capabilities');
+      return { queued: false, error: 'Workspace directories changed. Wait for the background commands to finish and retry.' };
+    }
     let projectionChanged = false;
     if (
       lifecycleState.query
@@ -9028,7 +9071,8 @@ export async function enqueueUserMessage(
     }
     if (
       lifecycleState.query
-      && (currentCapabilities?.revision !== desiredCapabilities.revision || projectionChanged)
+      && (currentCapabilities?.revision !== desiredCapabilities.revision || projectionChanged
+        || workspaceDirectoriesChanged)
     ) {
       scheduleDeferredRestart('capabilities');
       // Quiescent/pre-warmed Queries are replaced immediately. During a turn,
@@ -9052,7 +9096,7 @@ export async function enqueueUserMessage(
       })
     : undefined;
   const effectiveQueueSource = metadata?.source ?? currentScenario.type;
-  const queueResponseMode = options?.queueResponseModeOverride ?? resolveChatQueueResponseMode(
+  const queueResponseMode = workspaceDirectoriesChanged ? 'turn' : options?.queueResponseModeOverride ?? resolveChatQueueResponseMode(
     loadAdminConfig().chatQueueResponseMode,
     options?.fromDesktopChatSend,
   );
@@ -9121,6 +9165,31 @@ export async function enqueueUserMessage(
   }
 
   await resolvePendingBuiltinConversationMutationForActiveSession();
+  if (sessionId === deferredBuiltinResumeSessionId) {
+    const resumeSessionId = sessionId;
+    const resumeDir = agentDir;
+    assertSessionPrimaryDirectory(resumeDir);
+    const meta = getCurrentProductSessionMetadata();
+    if (meta) {
+      const decision = await decideBuiltinSessionResume({
+        meta, currentRuntime: getCurrentRuntimeType(), agentDir: resumeDir, probeSdkTranscript: sdkGetSessionMessages,
+      });
+      const activeMutation = getSessionMutationBarrier();
+      if (activeMutation) await activeMutation;
+      if (sessionId !== resumeSessionId || agentDir !== resumeDir) {
+        throw new Error('Session changed while checking the restored workspace');
+      }
+      assertSessionPrimaryDirectory(resumeDir);
+      const currentMeta = getCurrentProductSessionMetadata();
+      if (currentMeta && deferredBuiltinResumeSessionId === resumeSessionId
+        && resolveBuiltinSdkSessionId(currentMeta) === resolveBuiltinSdkSessionId(meta)
+        && currentMeta.sdkResumeSessionAt === meta.sdkResumeSessionAt) {
+        if (!decision.shouldResume && decision.reason === 'probe-error') throw decision.error;
+        sessionRegistered = decision.shouldResume;
+      }
+    }
+    deferredBuiltinResumeSessionId = undefined;
+  }
   if (admissionTicket?.canceled) {
     return { queued: false, error: 'Queue item was cancelled before dispatch' };
   }
@@ -9635,7 +9704,6 @@ export async function enqueueUserMessage(
       try {
         const written = await writeBase64FilesToAgentDir(
           resolvedImages!.map((img) => ({ name: img.name, content: img.data })),
-          targetDir,
           agentDir,
         );
         fallbackPaths = written.map((w) => w.relativePath);
@@ -10027,6 +10095,26 @@ function isSessionIdle(): boolean {
 
 export function hasBuiltinBackgroundWork(): boolean {
   return hasQueryBackgroundWork();
+}
+
+let lastBuiltinBackgroundCompletion = 0;
+
+/** Hold the same mutation barrier consulted by autonomous SDK startup and admission. */
+export function tryReserveIdleBuiltinRuntime(): import('./session-engine/types').IdleRuntimeLease | null {
+  const quiet = () => !isSessionBusy() && !hasBuiltinBackgroundWork()
+    && !hasPendingInteractiveRequest() && !scheduledWatchdogAutoResumeSessions.has(sessionId);
+  if (!quiet() || getSessionMutationBarrier()) return null;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  void runSerializedSessionMutation(() => held);
+  return {
+    idleSince: async () => quiet() ? lastBuiltinBackgroundCompletion : null,
+    release,
+    retire: async () => {
+      abortPersistentSession({ notifyPendingRequests: false });
+      await awaitSessionTermination(3000, 'hibernate');
+    },
+  };
 }
 
 export async function waitForSessionIdle(
@@ -10554,6 +10642,11 @@ export function retryBuiltinUserMessage(
   replay: (result: Awaited<ReturnType<typeof rewindSession>>) => Promise<import('./session-engine/types').CapabilityOperationResult>,
 ): Promise<import('./session-engine/types').CapabilityOperationResult> {
   return runSerializedSessionMutation(async () => {
+    const meta = getCurrentProductSessionMetadata();
+    const providerId = isConcreteProviderRoute(meta?.providerRoute) ? meta.providerRoute.providerId : meta?.providerId;
+    if (isProviderSuspended(providerId ?? configState.currentProviderEnv?.providerId)) {
+      return { success: false, status: 409, error: 'Antigravity 订阅暂不可用，请选择其他模型供应商。' };
+    }
     const result = await rewindSession(userMessageId);
     return result.success ? replay(result) : result;
   });
@@ -10572,6 +10665,7 @@ export async function rewindSession(userMessageId: string): Promise<{
   let fileOutcome: { fileRewindStatus?: FileRewindStatus; skippedLinks?: number } = {};
   const doRewind = async () => {
     const productSessionId = sessionId;
+    assertSessionPrimaryDirectory(agentDir);
     const observedHistory = getBuiltinMessages();
     // 1. 找到目标 user message
     const targetIndex = observedHistory.findIndex(m => m.id === userMessageId && m.role === 'user');
@@ -10666,6 +10760,7 @@ export async function rewindSession(userMessageId: string): Promise<{
       });
     }
     sessionRegistered = Boolean(resumeSessionAt);
+    if (deferredBuiltinResumeSessionId === productSessionId) deferredBuiltinResumeSessionId = undefined;
     setPendingReloadAnchor(undefined);
     if (!resumeSessionAt) {
       clearCurrentSessionUuids();
@@ -10783,6 +10878,7 @@ export async function forkSession(assistantMessageId: string, targetSessionId?: 
           return { success: true, newSessionId: prior.id, agentDir: prior.agentDir, title: prior.title };
         }
       }
+      assertSessionPrimaryDirectory(source.agentDir);
       await assertCompleteSessionForkSource(sourceId);
       const messages = getBuiltinMessages();
       const index = messages.findIndex(message => message.id === assistantMessageId && message.role === 'assistant');
@@ -10928,6 +11024,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let launchCapabilitySnapshot: EffectiveProjectCapabilitySnapshot;
   let unavailableBuiltinSkillNames: string[] = [];
   try {
+    assertSessionPrimaryDirectory(agentDir);
     const globalSkillInventory = createGlobalSkillInventorySnapshot({ cliToolRegistryEnabled });
     launchCapabilitySnapshot = resolveEffectiveProjectCapabilities(agentDir, { globalSkillInventory });
     unavailableBuiltinSkillNames = trySyncProjectUserConfigFiles(agentDir, {
@@ -11331,7 +11428,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       // tool can build live-resolve cron tasks. The agent lookup is local
       // and synchronous; failure (e.g. no agent for this workspace) just
       // leaves providerId undefined and the legacy providerEnv path runs.
-      const agentForProvider = findProjectAgentByWorkspacePath(agentDir);
+      const agentForProvider = findProjectAgentByWorkspacePath(agentDir,
+        (getCurrentProductSessionMetadata() ?? getPendingProductWorkspace(agentDir)).projectId);
       const sessionProviderId = (agentForProvider?.providerId as string | undefined) ?? undefined;
       setSessionCronContext({
         sessionId: sessionId,
@@ -11409,6 +11507,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       console.warn(`[skills] Skipping SDK-incompatible Skill ${JSON.stringify(rejected.name)}: ${rejected.reason}`);
     }
 
+    const workspaceDirectories = resolveSessionWorkspaceDirectories(agentDir,
+      getCurrentProductSessionMetadata() ?? (currentScenario.type === 'registeredAgent' ? {} : getPendingProductWorkspace(agentDir)));
+    appliedBuiltinWorkspaceRoots = workspaceDirectories.relatedPaths;
     const commonQueryOptions = {
       ...(configState.currentProviderEnv?.endpointSource ? { abortController: bindingController } : {}),
       enableFileCheckpointing: true,
@@ -11422,6 +11523,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       // Skills. Disk projection remains the compatibility bridge for Commands.
       skills: [...new Set(enabledSkillAllowlist)].sort(),
       settings: {
+        ...(workspaceDirectories.relatedPaths.length > 0 ? { permissions: {
+          additionalDirectories: workspaceDirectories.relatedPaths,
+          workingDirectoriesAsGiven: workspaceDirectories.relatedPaths,
+        } } : {}),
         cleanupPeriodDays: claudeTranscriptCleanupPeriodDays,
         // MyAgents does not expose Anthropic feedback submission. Keep the
         // upstream draft feature off explicitly instead of inheriting a CLI
@@ -11509,6 +11614,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           ...await readChannelPromptOptions(),
           userCliToolsEnabled: cliToolRegistryEnabled,
           enabledOfficialToolIds,
+          workspaceDirectories,
         }),
       },
       cwd: agentDir,
@@ -12636,6 +12742,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           const wasWorking = hasQueryBackgroundWork(activeQuery);
           replaceQueryBackgroundActivity(activeQuery, sdkMessage.tasks);
           if (wasWorking && !hasQueryBackgroundWork(activeQuery)) {
+            lastBuiltinBackgroundCompletion = Date.now();
+            if (builtinQueryWorkspaceChanged()) schedulePostTerminalQueueDrain('complete');
             if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
             else applyDeferredRestartIfNeeded();
           }
@@ -12684,6 +12792,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
             // Liveness settlement belongs to the task run, not to whether this
             // event added display information to an existing notification.
             if (completion.becameQuiescent && lifecycleState.query === activeQuery) {
+              if (builtinQueryWorkspaceChanged()) schedulePostTerminalQueueDrain('complete');
               if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
               else applyDeferredRestartIfNeeded();
             }

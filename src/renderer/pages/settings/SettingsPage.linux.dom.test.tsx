@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
 
 import { ToastProvider } from "@/components/Toast";
-import { DEFAULT_CONFIG, PROXY_DEFAULTS, type AppConfig, type Provider, type Project } from "@/config/types";
+import { DEFAULT_CONFIG, PROXY_DEFAULTS, MANAGED_CODEX_PROVIDER, type AppConfig, type Provider, type Project } from "@/config/types";
 import Settings from "./SettingsPage";
 
 const settingsMocks = vi.hoisted(() => ({
@@ -187,7 +187,7 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText('Hidden Agent')).not.toBeInTheDocument();
     expect(screen.queryByText('Archived Agent')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Agent Beta/ }));
-    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith({ defaultWorkspacePath: '/agents/beta' }));
+    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ defaultWorkspacePath: '/agents/beta' })));
   });
 
   it('redirects a saved desktop-pet route and removes unsupported/update controls without changing config', async () => {
@@ -213,6 +213,31 @@ describe('Ubuntu settings availability', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: String(i18n.t('about.checkUpdates', { ns: 'settings' })) })).toBeInTheDocument());
     expect(screen.getByRole('button', { name: String(i18n.t('sidebar.nav.floatingBall', { ns: 'settings' })) })).toBeInTheDocument();
     expect(screen.queryByText(String(i18n.t('about.manualLinuxUpdate', { ns: 'settings' })))).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])('opens the managed provider deep link when enabled is %s', async enabled => {
+    settingsMocks.linux = false;
+    stableProviders.push({ ...MANAGED_CODEX_PROVIDER, enabled });
+    const scrolled = vi.fn();
+    const previousScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scrolled });
+    vi.stubGlobal('matchMedia', (query: string) => ({ media: query, matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    const reached = vi.fn();
+    try {
+      render(<ToastProvider><Settings mode="settings" initialSection="providers" targetProviderId="codex-sub"
+        navigationNonce={1} isActive onSectionChange={reached} /></ToastProvider>);
+      await waitFor(() => expect(reached).toHaveBeenCalled());
+      if (enabled) {
+        expect(scrolled.mock.instances.some(target => (target as unknown as HTMLElement).dataset.providerId === 'codex-sub')).toBe(true);
+      } else {
+        expect(document.querySelector('[data-provider-order-row="codex-sub"]')).toHaveTextContent(MANAGED_CODEX_PROVIDER.name);
+      }
+    } finally {
+      stableProviders.pop();
+      vi.unstubAllGlobals();
+      if (previousScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previousScroll);
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    }
   });
 
   it('redirects a Developer deep link to About until the gesture unlocks it', async () => {

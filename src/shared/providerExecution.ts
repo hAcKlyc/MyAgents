@@ -1,5 +1,5 @@
-import { resolveAgentRuntimePreference } from './integrated-runtimes/identity';
-import type { PermissionMode, Provider, ProviderExecution } from './config-types';
+import { createManagedCodexBinding, parseAgentRuntimePreference, resolveAgentRuntimePreference } from './integrated-runtimes/identity';
+import type { Provider, ProviderExecution } from './config-types';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, SUBSCRIPTION_PROVIDER_ID } from './config-types';
 import {
   canResumeAcrossProviderBoundary,
@@ -12,11 +12,9 @@ import {
   type ProviderRoute,
 } from './providerRoute';
 import {
-  isRuntimePermissionMode,
+  projectPermissionModeForRuntime,
   RUNTIME_CONFIG_PER_RUNTIME_FIELDS,
   type RuntimeConfig,
-  type RuntimeSource,
-  type RuntimeType,
 } from './types/runtime';
 
 export { getProviderExecutionConstraint } from './integrated-runtimes/provider-constraints';
@@ -51,40 +49,78 @@ function nonEmpty(value: string | null | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-const MANAGED_CODEX_PROVIDER_PERMISSION_TO_RUNTIME: Partial<Record<PermissionMode, string>> = {
-  auto: 'auto-edit',
-  plan: 'suggest',
-  fullAgency: 'no-restrictions',
-};
-
-const MANAGED_CODEX_RUNTIME_PERMISSION_TO_PROVIDER: Record<string, PermissionMode> = {
-  suggest: 'plan',
-  'auto-edit': 'auto',
-  'no-restrictions': 'fullAgency',
-};
-
 type ManagedCodexAgentIdentity = {
   providerId?: string | null;
   runtime?: string | null;
   runtimePreference?: unknown;
-  runtimeConfig?: { source?: string | null } | null;
+  model?: string | null;
+  permissionMode?: string | null;
+  runtimeConfig?: { source?: string | null; model?: string | null; permissionMode?: string | null } | null;
 };
 
-/**
- * Current Agent defaults keep managed Codex in the builtin/provider shape;
- * the former codex + managed-provider shape remains readable. Any other
- * explicit external runtime wins over a dormant providerId/source.
- */
+/** Read both current managed preferences and legal historical carrier records. */
 export function agentUsesManagedCodexProvider(
   agent: ManagedCodexAgentIdentity | null | undefined,
 ): boolean {
-  if (agent?.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID) return false;
+  if (!agent) return false;
   return resolveAgentRuntimePreference({
     runtimePreference: agent.runtimePreference,
     runtime: agent.runtime,
     runtimeSource: agent.runtimeConfig?.source,
     providerId: agent.providerId,
-  })?.family === 'integrated';
+  })?.family === 'managed-provider';
+}
+
+/** Read pre-migration carrier records without treating a dormant provider model as a Codex model. */
+export function managedCodexAgentModel(agent: ManagedCodexAgentIdentity | undefined | null): string | undefined {
+  if (!agent) return undefined;
+  if (parseAgentRuntimePreference(agent.runtimePreference)?.family === 'managed-provider') return nonEmpty(agent.runtimeConfig?.model);
+  const legacyModel = agent.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID ? nonEmpty(agent.model) : undefined;
+  return agent.runtime === 'codex' && agent.runtimeConfig?.source === 'managed-provider'
+    ? nonEmpty(agent.runtimeConfig.model) ?? legacyModel
+    : legacyModel;
+}
+
+/** Only historical carrier records used the Product permission vocabulary. */
+export function managedCodexAgentPermission(agent: ManagedCodexAgentIdentity | null | undefined): string | undefined {
+  if (!agent) return undefined;
+  if (parseAgentRuntimePreference(agent.runtimePreference)?.family === 'managed-provider') {
+    return projectManagedCodexPermissionToRuntime(agent.runtimeConfig?.permissionMode);
+  }
+  const historical = agent.runtime === 'codex' && agent.runtimeConfig?.source === 'managed-provider';
+  return projectManagedCodexPermissionToRuntime(historical
+    ? nonEmpty(agent.runtimeConfig?.permissionMode) ?? agent.permissionMode : agent.permissionMode);
+}
+
+/** Project a historical carrier onto the fields owned by Managed Codex. */
+export function migrateManagedCodexAgentRuntimeConfig(
+  agent: ManagedCodexAgentIdentity & { runtimeConfig?: RuntimeConfig },
+): RuntimeConfig {
+  const model = managedCodexAgentModel(agent);
+  const permissionMode = managedCodexAgentPermission(agent);
+  const { reasoningEffort, envPolicy } = agent.runtimeConfig ?? {};
+  return {
+    source: 'managed-provider',
+    ...(model ? { model } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(envPolicy ? { envPolicy } : {}),
+  };
+}
+
+/** A managed thread can let Codex choose its model; only concrete models have a model identity. */
+export function managedCodexSessionIdentity(model?: string | null) {
+  const concreteModel = nonEmpty(model);
+  return {
+    runtime: 'codex' as const,
+    runtimeSource: 'managed-provider' as const,
+    runtimeBinding: createManagedCodexBinding(),
+    providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+    model: concreteModel,
+    providerExecutionIdentity: concreteModel
+      ? createRuntimeBackedProviderIdentity({ providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: concreteModel })
+      : undefined,
+  };
 }
 
 export function isRuntimeBackedProvider(
@@ -144,52 +180,16 @@ export function createRuntimeBackedProviderIdentity(args: {
   };
 }
 
-export function managedCodexProviderPermissionToRuntimePermission(
-  permissionMode: string | null | undefined,
-): string | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  return MANAGED_CODEX_PROVIDER_PERMISSION_TO_RUNTIME[mode as PermissionMode];
-}
-
-/** Read-time projection for historical/session values. Never accepts the
- * system-Codex-only `full-auto` value. */
+/** Agent defaults may still use the historical product aliases. New selections use native Codex modes. */
 export function projectManagedCodexPermissionToRuntime(
   permissionMode: string | null | undefined,
 ): string | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  return managedCodexProviderPermissionToRuntimePermission(mode)
-    ?? (mode === 'suggest' || mode === 'auto-edit' || mode === 'no-restrictions'
-      ? mode
-      : undefined);
-}
-
-export function isManagedCodexRuntimePermissionMode(
-  permissionMode: string | null | undefined,
-): boolean {
-  const mode = nonEmpty(permissionMode);
-  return mode === 'suggest' || mode === 'auto-edit' || mode === 'no-restrictions';
-}
-
-/** Exact new-input validator for the complete execution identity. */
-export function isPermissionModeForRuntimeIdentity(
-  permissionMode: string | null | undefined,
-  runtime: RuntimeType,
-  runtimeSource?: RuntimeSource,
-): boolean {
-  return runtime === 'codex' && runtimeSource === 'managed-provider'
-    ? isManagedCodexRuntimePermissionMode(permissionMode)
-    : isRuntimePermissionMode(permissionMode, runtime);
-}
-
-export function managedCodexRuntimePermissionToProviderPermission(
-  permissionMode: string | null | undefined,
-): PermissionMode | undefined {
-  const mode = nonEmpty(permissionMode);
-  if (!mode) return undefined;
-  if (mode === 'auto' || mode === 'plan' || mode === 'fullAgency') return mode;
-  return MANAGED_CODEX_RUNTIME_PERMISSION_TO_PROVIDER[mode];
+  switch (permissionMode?.trim()) {
+    case 'auto': return 'auto-edit';
+    case 'plan': return 'suggest';
+    case 'fullAgency': return 'no-restrictions';
+    default: return projectPermissionModeForRuntime(permissionMode, 'codex');
+  }
 }
 
 export function runtimeBackedProviderPermissionMode(
@@ -197,7 +197,7 @@ export function runtimeBackedProviderPermissionMode(
   permissionMode: string | null | undefined,
 ): string | undefined {
   if (identity.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
-    return managedCodexProviderPermissionToRuntimePermission(permissionMode);
+    return projectManagedCodexPermissionToRuntime(permissionMode);
   }
   return nonEmpty(permissionMode);
 }
@@ -207,7 +207,7 @@ export function runtimeBackedProviderPermissionMode(
  * intentionally include source/model so the sidecar can spawn managed Codex.
  */
 export function runtimeConfigForRuntimeBackedProvider(
-  identity: RuntimeBackedProviderIdentity,
+  identity: { runtimeSource: 'managed-provider'; model?: string },
   current?: RuntimeConfig,
 ): RuntimeConfig {
   const next: RuntimeConfig = { ...(current ?? {}) };
@@ -217,52 +217,27 @@ export function runtimeConfigForRuntimeBackedProvider(
   return {
     ...next,
     source: identity.runtimeSource,
-    model: identity.model,
+    ...(identity.model ? { model: identity.model } : {}),
   };
 }
 
-/**
- * Agent/Channel defaults store the user's Provider choice. They must not store
- * the managed runtime/source projection, otherwise Codex subscription becomes
- * indistinguishable from the legacy user-managed Codex CLI runtime.
- */
-export function runtimeConfigForRuntimeBackedProviderDefault(
-  current?: RuntimeConfig,
-  overrides?: Pick<RuntimeConfig, 'reasoningEffort'>,
-): RuntimeConfig | undefined {
-  const next: RuntimeConfig = { ...(current ?? {}) };
-  delete next.source;
-  delete next.model;
-  delete next.permissionMode;
-  delete next.additionalArgs;
-  if (overrides?.reasoningEffort !== undefined) {
-    next.reasoningEffort = overrides.reasoningEffort;
-  }
-  return Object.keys(next).length > 0 ? next : undefined;
-}
-
+/** Persist the managed execution choice while keeping ordinary provider defaults dormant. */
 export function agentDefaultsForRuntimeBackedProvider(
-  identity: RuntimeBackedProviderIdentity,
+  identity: { runtimeSource: 'managed-provider'; model?: string },
   current?: RuntimeConfig,
   overrides?: Pick<RuntimeConfig, 'permissionMode' | 'reasoningEffort'>,
-): {
-  providerId: RuntimeBackedProviderIdentity['providerId'];
-  model: string;
-  runtime: 'builtin';
-  permissionMode?: PermissionMode;
-  runtimeConfig: RuntimeConfig | undefined;
-} {
-  const permissionMode = overrides?.permissionMode === undefined
-    ? undefined
-    : (managedCodexRuntimePermissionToProviderPermission(overrides.permissionMode) ?? 'auto');
+) {
+  const sameSource = current?.source === 'managed-provider';
+  const permissionMode = projectManagedCodexPermissionToRuntime(overrides?.permissionMode ?? (sameSource ? current.permissionMode : undefined));
+  const reasoningEffort = overrides?.reasoningEffort ?? (sameSource ? current.reasoningEffort : undefined);
   return {
-    providerId: identity.providerId,
-    model: identity.model,
-    runtime: 'builtin',
-    ...(permissionMode ? { permissionMode } : {}),
-    runtimeConfig: runtimeConfigForRuntimeBackedProviderDefault(current, {
-      ...(overrides?.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
-    }),
+    runtime: 'codex' as const,
+    runtimePreference: { family: 'managed-provider', id: 'managed-codex' } as const,
+    runtimeConfig: {
+      ...runtimeConfigForRuntimeBackedProvider(identity, current),
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    },
   };
 }
 

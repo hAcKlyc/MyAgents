@@ -16,6 +16,11 @@ describe('runtimeModelCatalogPath', () => {
       .toBe('/api/runtime/models?type=codex&source=system-cli');
   });
 
+  it('forwards an opaque installation revision for system inventory discovery', () => {
+    expect(runtimeModelCatalogPath('codex', 'system-cli', 'f27e'))
+      .toBe('/api/runtime/models?type=codex&source=system-cli&inventoryRevision=f27e');
+  });
+
   it('does not add a Codex source to other runtimes', () => {
     expect(runtimeModelCatalogPath('claude-code', 'managed-provider'))
       .toBe('/api/runtime/models?type=claude-code');

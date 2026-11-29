@@ -1,3 +1,4 @@
+import { workspacePathsEqual } from '../../shared/workspacePath';
 import type { SessionEngine } from '../session-engine';
 import type { SessionGoal } from '../session-engine/goal-orchestrator';
 import { goalOrchestrator } from '../session-engine/goal-orchestrator';
@@ -203,6 +204,12 @@ export async function handleTaskExecuteSyncRoute(
     || !payload.queueId
     || !payload.prompt
     || !payload.sessionId
+    || (payload.workspaceSnapshot !== undefined && (payload.workspaceSnapshot === null
+      || typeof payload.workspaceSnapshot.agentDir !== 'string'
+      || !workspacePathsEqual(payload.workspaceSnapshot.agentDir, dependencies.getWorkspacePath())
+      || (payload.workspaceSnapshot.projectId !== null && typeof payload.workspaceSnapshot.projectId !== 'string')
+      || !Array.isArray(payload.workspaceSnapshot.relatedWorkspacePaths)
+      || !payload.workspaceSnapshot.relatedWorkspacePaths.every(path => typeof path === 'string')))
     || !validTaskActivationPayload(payload.activationEvent)) {
     return jsonResponse({
       success: false,

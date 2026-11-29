@@ -263,6 +263,18 @@ describe('ConfigProvider Managed Codex startup update lifecycle', () => {
     });
 
 
+    it('omits the suspended Antigravity provider from the macOS catalog even with saved settings', async () => {
+        mocks.loadAppConfig.mockResolvedValue({ ...DEFAULT_CONFIG, providerOrder: ['antigravity-sub'],
+            providerVerifyStatus: { 'antigravity-sub': { status: 'valid', verifiedAt: '2026-11-28' } } });
+        function ProviderProbe() {
+            const { providers } = useConfigData();
+            return <ul>{providers.map(provider => <li key={provider.id}>{provider.id}</li>)}</ul>;
+        }
+        render(<ConfigProvider><ProviderProbe /></ConfigProvider>);
+        expect(await screen.findByText('deepseek')).toBeInTheDocument();
+        expect(screen.queryByText('antigravity-sub')).not.toBeInTheDocument();
+    });
+
     it('keeps managed execution available after catalogue failure and refreshes without changing auth', async () => {
         const { isProviderAvailable } = await vi.importActual<typeof import('./services/providerService')>('./services/providerService');
         const disk: AppConfig = { ...DEFAULT_CONFIG, agents: [], managedCodexProviderDevGate: true,

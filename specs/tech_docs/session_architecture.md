@@ -33,6 +33,8 @@ Session 不是单一对象，而是同一产品会话在不同生命周期阶段
 
 ### 2.1 新建、恢复与 SDK probe
 
+已有 Session 的主目录不可用时，Sidecar 仍服务已保存的历史。运行时启动、执行和使用原生历史的操作会校验持久的主目录。全局技能与命令投影只在已存在的主目录下创建子目录。主目录恢复后，首次启动 builtin 重新执行原有的 SDK transcript probe，保留该 Session 的原生身份。
+
 builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcript 是否存在：
 
 1. probe 成功且 transcript 存在时，以 `resume` 恢复；
@@ -43,7 +45,7 @@ builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcri
 
 ### 2.2 pending materialization
 
-`pending-{tabId}` 是尚未实体化的新 Tab identity。普通惰性出生在首个被 Runtime 接纳的 turn 时实体化；显式桌面出生可在首轮前完成 prepare → owner rekey → commit，绑定真实 Product Session。已提交的空 V2 Session 仍是有效会话，不能按 legacy 空草稿规则隐藏。
+`pending-{tabId}` 是尚未实体化的新 Tab identity。普通惰性出生在首个被 Runtime 接纳的 turn 时实体化；显式桌面出生可在首轮前完成 prepare → owner rekey → commit，绑定真实 Product Session。起始页发送到系统 Codex 或 Antigravity 时，在打开 Chat 前沿用此事务，把模型、推理强度、权限和工具选择提交到快照。首轮与重试使用同一份配置。已提交的空 V2 Session 仍是有效会话，不能按 legacy 空草稿规则隐藏。
 
 Chat 菜单在 pending 阶段展示本次启动已解析的 Runtime 意图；这只是 UI 投影，不伪造持久 metadata。`chat:system-init` 的 pending→real 升级经 App 接纳后，`TabProvider` 从当前 Session Sidecar 读取 metadata，菜单优先使用 birth snapshot；metadata 尚未写入时，可使用同一 Session 的 live Runtime 报告。SSE-native 新生会话不走历史 REST restore，因此这次 metadata 读取不能依赖恢复流程；请求结果和 live Runtime 都必须按当前 Session id 防止迟到写回。已有真实 Session 在自己的 metadata 或 live Runtime 到达前不借用当前 Agent 默认值或其它 Session 的 Runtime。
 
@@ -72,6 +74,8 @@ DSH 原生会话使用官方 JSONL persistence，Runtime 自己的 coordination 
 
 ### 3.1 配置快照
 
+Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspacePaths`。目录变更在 Project 锁内提交。更换主目录前，SessionStore 为可确认归属的旧记录补写 `projectId`，保留原 `agentDir`。新会话保存 `projectId`、主目录 `agentDir` 和关联目录快照。继续、恢复、重试和 fork 沿用原会话的目录，新会话读取 Project 当前值。侧栏与搜索按 Project 归属显示，打开历史时按 `agentDir` 执行。
+
 已打开 Chat 的配置快照修改通过 `sessionSidecarFetch` 携带 Tab owner 调用 `PATCH /sessions/:id`，由对应 Session Sidecar 的 `SessionStore` 同时发布磁盘 metadata 并更新活动 V2 binding。不能经 Global Sidecar 保存后仅推送 runtime config：下一轮的 Session 快照会仍读到旧 binding，覆盖刚选的新配置。生产 Session Sidecar 只接受自身 Session ID 的 PATCH；未打开会话的标题、收藏等管理修改保留 Global 入口。
 
 `configSnapshotAt` 存在表示 Session 拥有自己的执行配置快照。此后缺失字段代表产品默认或未固定，不能重新回落到 Agent/Project 当前值。Agent/Project 配置只用于：
@@ -93,6 +97,8 @@ session selected IDs
 ```
 
 同 ID definition 变化需要更新 Runtime MCP surface；Project 默认变化不能改写已有 Session 的选择。 新会话与无 snapshot 的兼容解析统一读取 Agent 的选择；Agent 存在时其缺省/空选择不会回落到旧 Project 镜像，只有无 Agent 才使用 Project。桌面 pending、reset、Companion、Task 的默认解析遵循相同规则。MCP 在进入 SDK 前构建失败时，由该 Query/map owner 保存有界失败码并进入现有 effective snapshot 与 pre-warm 裁决，不能从 desired 集合中消失。
+
+系统 Codex CLI 与 Antigravity CLI 的桌面聊天菜单将模型、推理强度与权限保存至当前 Session 快照。Agent 默认变化由后续新 Session 采纳。系统 Codex 聊天可修改工具选择，既有外部 Session 代次替换在下一轮前应用。新建系统 Codex Session 的 `systemCodexMcpSelectionVersion` 确认其 MCP ID 可执行。未带该字段的旧会话保留历史，直到会话菜单明确修改 MCP 选择才启用追加。Antigravity 已有聊天的工具选择只读，恢复继续使用自己的快照。
 
 ### 3.2 活跃时间、置顶与 Tag
 
@@ -296,6 +302,14 @@ Renderer replacement 停止主窗口 Tab 的旧 SSE transport，并由 BrowserMa
 
 主窗口可包含 BrowserPanel 原生子 WebView。Tauri `WebviewWindow` 的 command argument 与 `get_webview_window("main")` 只接受单 WebView 拓扑，不能用来判断原生主窗口是否存在。窗口显示、焦点、badge 使用 `get_window("main")`；renderer attach 从真实调用 `Webview` 验证其自身及所属 Window 的 label，防止子预览调用主界面恢复接口。
 
+### 后台 Chat Tab 休眠
+
+已发布的 Chat Tab 连续后台空闲满一小时后可释放 Session Sidecar。Renderer 保留已挂载的 Chat、草稿与滚动状态，每次前台切换发布递增的焦点版本。Rust 在 Session lifecycle 内核验代次、焦点版本和独占 Tab owner，根据 DispatchGate 中的在途请求数决定是否暂停新的准入。
+
+SDK 后台活动整表转为空、外部 Runtime 报告的子 Agent 终态、Antigravity 结算以及 DSH root Job 的原生结算时间都能补齐后台空闲起点。已知完成时间从该时刻起计满一小时，仍在运行而没有完成时间时从最后一次忙碌观察重新计时。
+
+Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和当前 Renderer attachment 的前台序号。收到退休确认后，Rust 回收精确进程代次、对应 SSE 和浏览器资源。退休请求结果不明时，只有 Node 明确确认该代次仍可接收工作，Rust 才重新开放准入；否则沿相同回收路径完成进程树退出。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。
+
 ## 7. 配置写入方向
 
 ### 7.1 `sidecarConfigDisposition`
@@ -312,7 +326,7 @@ Chat mount 必须明确当前 Tab 对 Sidecar 配置的方向：
 
 mount 期配置同步必须受 disposition 门控；用户主动修改配置可以先持久化 intent，但在 `pending` 期间延后 Runtime push。打开已有 Session 的所有入口都复用 App 的 materialization/reconcile 流程，以 exact Tab owner ensure 并在 replacement 时保持 Owner 集合。
 
-Managed Provider 的启动消息以 `providerExecutionIdentity` 中的 Provider/model 对决定首发参数及输入框初始化，不依赖异步 metadata 到达，也不能按输入框外观回落到工作区旧模型。adopt 与 metadata hydration 复用 `sessionSnapshotProviderProjection`，依据 `runtimeSource` / execution identity 选择投影；Managed Codex 的 Provider 权限词汇与 Runtime 权限词汇仍通过既有转换函数分别更新。Managed adopt 请求期间，owned Session 快照中实际改变的 model、permission、reasoningEffort 各自保留新值，其余字段正常采纳响应；metadata 对象重建或标签更新不应丢弃整个 adopt。`configSnapshotAt` 只标识快照归属，不充当更新版本。启动消息消费后，用户主动切换继续经过原 Session snapshot writer，不重新应用启动选择。
+Managed Provider 的启动消息以 `providerExecutionIdentity` 中的 Provider/model 对决定首发参数及输入框初始化，不依赖异步 metadata 到达，也不能按输入框外观回落到工作区旧模型。adopt 与 metadata hydration 复用 `sessionSnapshotProviderProjection`，依据 `runtimeSource` / execution identity 选择投影；内置 Codex 使用原生权限值回显并保存；旧产品权限字段只在读取历史配置时转换。Managed adopt 请求期间，owned Session 快照中实际改变的 model、permission、reasoningEffort 各自保留新值，其余字段正常采纳响应；metadata 对象重建或标签更新不应丢弃整个 adopt。`configSnapshotAt` 只标识快照归属，不充当更新版本。启动消息消费后，用户主动切换继续经过原 Session snapshot writer，不重新应用启动选择。
 
 Sidecar ready 而 External/DSH Product Session 尚未绑定 workspace owner 时，Agent/MCP setter 返回 `pending_next_start / awaiting_product_session_owner`；birth 从落盘 authority 编译扩展，不能伪造 live apply。DSH replacement resume 先恢复当前 Session 实际 permission/config，再校验持久 permission revision chain；mutation journal 只协调 fork/rewind/delete。
 

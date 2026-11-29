@@ -1,3 +1,5 @@
+import type { RuntimeOption } from '@/components/runtimePresentation';
+import type { AppConfig } from '@/config/types';
 // LauncherInputContextRow — small chip row below the launcher input.
 // Hosts a workspace chip and, when the distribution permits, a runtime chip
 // in the same screen slot the thought-mode
@@ -17,7 +19,7 @@ import { memo } from 'react';
 
 import RuntimeSelector from '@/components/RuntimeSelector';
 import type { Project } from '@/config/types';
-import type { RuntimeType, RuntimeDetections } from '../../../shared/types/runtime';
+import type { RuntimeDetections } from '../../../shared/types/runtime';
 
 import WorkspaceSelector from './WorkspaceSelector';
 
@@ -35,12 +37,13 @@ interface LauncherInputContextRowProps {
   // Runtime (only rendered when distribution permits selection AND callers
   // supply onRuntimeChange).
   showRuntime: boolean;
-  runtime?: RuntimeType;
+  runtime?: RuntimeOption;
+  managedCodexConfig?: AppConfig;
   runtimeDetections?: RuntimeDetections;
   runtimeDetecting?: boolean;
   runtimeDetectionFailed?: boolean;
   onRuntimeDetectAgain?: () => void;
-  onRuntimeChange?: (runtime: RuntimeType) => void;
+  onRuntimeChange?: (runtime: RuntimeOption) => void;
 }
 
 // Resting → hover → focus contract: the resting surface matches
@@ -65,6 +68,7 @@ export default memo(function LauncherInputContextRow({
   onSetDefaultWorkspace,
   showRuntime,
   runtime,
+  managedCodexConfig,
   runtimeDetections,
   runtimeDetecting,
   runtimeDetectionFailed,
@@ -87,6 +91,7 @@ export default memo(function LauncherInputContextRow({
         <div className={CHIP_WRAPPER_CLASS}>
           <RuntimeSelector
             value={runtime}
+            managedCodexConfig={managedCodexConfig}
             detections={runtimeDetections}
             detecting={runtimeDetecting}
             detectionFailed={runtimeDetectionFailed}

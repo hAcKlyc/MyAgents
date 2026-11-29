@@ -12,13 +12,8 @@ import {
   isProjectArchived,
   isProjectVisibleToUser,
 } from "../../shared/config-types";
-import { workspacePathsEqual } from "../../shared/workspacePath";
 import { getSessionMetadata, isHistoryVisibleSession } from "../SessionStore";
-import {
-  handleAgentShow,
-  handleSessionGet,
-  handleSessionList,
-} from "../admin-api";
+import { sessionBelongsToWorkspace } from "../utils/session-workspace-directories";
 import { resolvePersistedAgentWorkspaceRegistry } from "../utils/agent-workspace-identity";
 import { readSessionActivity, readLatestSessionResult } from '../session-observation';
 import { deriveSessionLabel } from '../inbox/derive-label';
@@ -58,10 +53,11 @@ async function resolveTarget(input: z.infer<typeof precheckSchema>) {
     if (
       !metadata ||
       !isHistoryVisibleSession(metadata) ||
-      !workspacePathsEqual(metadata.agentDir, identity.workspacePath)
+      !sessionBelongsToWorkspace(metadata, identity.project.id, identity.workspacePath)
     ) {
       throw new Error("SESSION_NOT_FOUND");
     }
+    return { ...identity, workspacePath: metadata.agentDir };
   }
   return identity;
 }
@@ -135,6 +131,7 @@ export async function handleNetworkTargetRead(
     });
     let result: unknown;
     if (operation.method === "agent.show") {
+      const { handleAgentShow } = await import("../admin-api");
       const response = await handleAgentShow({
         agentId: operation.params.localAgentId,
       });
@@ -162,6 +159,7 @@ export async function handleNetworkTargetRead(
         },
       };
     } else if (operation.method === "session.list") {
+      const { handleSessionList } = await import("../admin-api");
       const response = await handleSessionList({
         agentId: operation.params.localAgentId,
         limit: operation.params.limit,
@@ -176,6 +174,7 @@ export async function handleNetworkTargetRead(
     } else if (operation.method === 'session.state') {
       result = await readSessionActivity(operation.params.localSessionId);
     } else {
+      const { handleSessionGet } = await import("../admin-api");
       const response = await handleSessionGet({
         sessionId: operation.params.localSessionId,
         limit: operation.params.limit,

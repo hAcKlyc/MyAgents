@@ -71,11 +71,11 @@ export interface SimpleChatInputProps {
   onProviderChange?: (providerId: string, targetModel?: string) => void;
   selectedModel?: string;
   onBuiltinModelSelect?: (selection: { providerId: string; model: string }) => void;
-  onModelChange?: (modelId: string) => void;
+  onModelChange?: (modelId?: string) => void;
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;
-  permissionMode?: PermissionMode;
-  onPermissionModeChange?: (mode: PermissionMode) => void;
+  permissionMode?: string;
+  onPermissionModeChange?: (mode: string) => void;
   apiKeys?: Record<string, string>;
   providerVerifyStatus?: Record<string, ProviderVerifyStatus>;
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -101,7 +101,6 @@ export interface SimpleChatInputProps {
   }>;
   workspaceEnabledPlugins?: string[];
   onWorkspacePluginToggle?: (pluginId: string, enabled: boolean) => void;
-  onRefreshProviders?: () => void;
   onOpenAgentSettings?: () => void;
   /** Open the active Runtime's authoritative exact permission-rule inspector. */
   onWorkspaceRefresh?: () => void;
@@ -149,10 +148,9 @@ export interface SimpleChatInputProps {
   runtimeModels?: RuntimeModelInfo[];
   runtimeModelsLoading?: boolean;
   runtimeModelsError?: boolean;
+  onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimeSupportsImageInput?: boolean;
-  /** Session-scoped capability; null means still unknown (do not use Global catalog). */
-  managedReasoningModel?: Pick<RuntimeModelInfo, 'supportedReasoningEfforts' | 'defaultReasoningEffort'> | null;
   runtimePermissionModes?: RuntimePermissionMode[];
   queuedMessages?: QueuedMessageInfo[];
   onCancelQueued?: (queueId: string) => void;

@@ -1,3 +1,4 @@
+import type { SystemCliCatalogTarget } from './types';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { isAbsolute, join, relative, resolve } from 'path';
@@ -350,6 +351,7 @@ function buildManagedCodexEnv(): Record<string, string | undefined> {
 export async function resolveCodexCommandContext(args: {
   source?: RuntimeSource;
   envPolicy?: RuntimeEnvPolicy;
+  catalogTarget?: SystemCliCatalogTarget;
 } = {}): Promise<CodexCommandContext> {
   await ensureShellPath();
   const source = args.source ?? 'system-cli';
@@ -366,10 +368,10 @@ export async function resolveCodexCommandContext(args: {
     };
   }
 
-  const env = augmentedProcessEnv('codex', args.envPolicy);
+  const env = augmentedProcessEnv('codex', args.envPolicy, args.catalogTarget?.searchPath);
   return {
     source: 'system-cli',
-    commandPath: resolveCommand('codex', env),
+    commandPath: args.catalogTarget?.executable ?? resolveCommand('codex', env),
     env,
   };
 }

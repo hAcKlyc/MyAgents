@@ -22,7 +22,7 @@ import { useTranslation } from 'react-i18next';
 import type { Provider, ProviderVerifyStatus } from '@/config/types';
 import { useImagePreview } from '@/context/ImagePreviewContext';
 import { useImageAttachments } from '@/hooks/useImageAttachments';
-import { HelperModelPicker, resolveInitialHelperModel } from '@/components/HelperModelPicker';
+import { HelperModelPicker, type HelperModelPickerProps, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
 import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
 import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import { track } from '@/analytics';
@@ -39,10 +39,11 @@ interface SettingsHelperInboxProps {
     providerVerifyStatus: Record<string, ProviderVerifyStatus>;
     appVersion: string;
     /** Helper Agent's persisted default — initial picker selection. */
+    runtimeSelection?: HelperRuntimeSelection;
     initialProviderId?: string;
     initialModel?: string;
     /** Persist user's picker change back to the helper Agent. */
-    onModelChange?: (providerId: string, model: string) => void;
+    onModelChange?: HelperModelPickerProps['onChange'];
 }
 
 export default function SettingsHelperInbox({
@@ -50,7 +51,7 @@ export default function SettingsHelperInbox({
     apiKeys,
     providerVerifyStatus,
     appVersion,
-    initialProviderId,
+    runtimeSelection, initialProviderId,
     initialModel,
     onModelChange,
 }: SettingsHelperInboxProps) {
@@ -123,26 +124,9 @@ export default function SettingsHelperInbox({
         pasteHandler,
     } = useImageAttachments();
 
-    // Picker selection is a pure view of the helper Agent's persisted
-    // (providerId, model). User picks → onModelChange → patchAgentConfig
-    // writes disk → useConfigData refresh flows back through
-    // initialProviderId/initialModel props → this useMemo re-derives.
-    //
-    // Deriving instead of useState + useEffect avoids React's
-    // set-state-in-effect rule (per react_stability_rules) and removes the
-    // "two sources of truth" hazard — disk is canonical, which matches
-    // BugReportOverlay's existing single-source semantics. Trade-off: a
-    // small (~one-frame) optimistic UI gap during the disk round-trip,
-    // which is acceptable since model picks are not high-frequency.
-    const picked = useMemo(
-        () =>
-            resolveInitialHelperModel(providers, apiKeys, providerVerifyStatus, {
-                providerId: initialProviderId,
-                model: initialModel,
-            }),
-        [providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel],
-    );
-
+    const option = runtimeSelection?.option ?? 'builtin';
+    const native = option !== 'builtin' && option !== 'dsh';
+    const picked = resolveHelperSelection(option, providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel);
     // Synchronous send guard. `isSending` (state) is fine for visuals but
     // can't block a same-frame double Cmd+Enter — the disabled prop and
     // canSend closure both trail one render. sendingRef trips immediately.
@@ -158,7 +142,7 @@ export default function SettingsHelperInbox({
     }, []);
 
     const hasContent = text.trim().length > 0 || images.length > 0;
-    const hasValidModel = !!picked.providerId && !!picked.model;
+    const hasValidModel = native || !!picked.providerId && !!picked.model;
     const canSend = hasContent && hasValidModel && !isSending;
 
     const isMac = useMemo(() => navigator.platform.toLowerCase().includes('mac'), []);
@@ -171,8 +155,10 @@ export default function SettingsHelperInbox({
         track('bug_report_submit', { has_screenshot: images.length > 0 });
         dispatchHelperRequest({
             description: text,
-            providerId: picked.providerId,
-            model: picked.model,
+            providerId: picked.providerId || undefined,
+            model: picked.model || undefined,
+            ...(runtimeSelection ? { runtime: option === 'managed-codex' ? 'codex' : option,
+                runtimeSource: option === 'managed-codex' ? 'managed-provider' as const : native ? 'system-cli' as const : undefined } : {}),
             appVersion,
             images,
             assistantEntry: 'settings',
@@ -190,7 +176,7 @@ export default function SettingsHelperInbox({
             sendingRef.current = false;
             if (mountedRef.current) setIsSending(false);
         }, 400);
-    }, [canSend, text, picked, appVersion, images, clearImages]);
+    }, [canSend, text, picked, option, native, runtimeSelection, appVersion, images, clearImages]);
 
     // Send-key behavior follows the user's chatSendShortcut preference (shared
     // with the main chat box). The hook also supplies the IME composition
@@ -321,18 +307,13 @@ export default function SettingsHelperInbox({
 
                     <div className="flex items-center gap-1">
                         <HelperModelPicker
+                            runtimeSelection={runtimeSelection}
                             providers={providers}
                             apiKeys={apiKeys}
                             verifyStatus={providerVerifyStatus}
                             value={picked}
                             placement="top-end"
-                            onChange={(providerId, model) => {
-                                // Persist to helper agent — disk state is the
-                                // single source of truth; the useMemo above
-                                // re-derives `picked` once useConfigData
-                                // surfaces the change.
-                                onModelChange?.(providerId, model);
-                            }}
+                            onChange={onModelChange}
                         />
                         <Tip label={submitTip.label} shortcut={submitTip.shortcut} position="top" align="end">
                             <button

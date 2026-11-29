@@ -1603,6 +1603,7 @@ mod tests {
                 session_id: session_id.to_string(),
                 management_id: session_id.to_string(),
                 workspace_path: PathBuf::from("/tmp/workspace"),
+                workspace_birth: None,
                 state: SidecarState::Healthy,
                 owners: HashSet::from([SidecarOwner::Goal(goal_id.to_string())]),
                 completion_claims: HashSet::new(),

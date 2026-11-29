@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -51,6 +51,34 @@ describe('project-user-config-sync', () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, `${name}.md`), `# ${name}\n`);
   }
+
+  it('does not recreate a missing workspace when refreshing global skills and commands', () => {
+    const { home, workspace } = makeEnv();
+    writeUserSkill(home, 'review-helper');
+    writeUserCommand(home, 'review');
+    const movedWorkspace = `${workspace}-moved`;
+    renameSync(workspace, movedWorkspace);
+
+    expect(trySyncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(false);
+    expect(existsSync(workspace)).toBe(false);
+    expect(existsSync(join(movedWorkspace, '.claude'))).toBe(false);
+
+    renameSync(movedWorkspace, workspace);
+    expect(syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(true);
+    expect(lstatSync(join(workspace, '.claude', 'skills', 'review-helper')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(workspace, '.claude', 'commands', 'review.md')).isSymbolicLink()).toBe(true);
+  });
+
+  itNonWindows('leaves a replacement workspace symlink target untouched', () => {
+    const { home, workspace } = makeEnv();
+    writeUserCommand(home, 'review');
+    const replacement = `${workspace}-replacement`;
+    renameSync(workspace, replacement);
+    symlinkSync(replacement, workspace, 'dir');
+
+    expect(trySyncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(false);
+    expect(existsSync(join(replacement, '.claude'))).toBe(false);
+  });
 
   it('links enabled MyAgents user skills into the project .claude/skills directory', () => {
     const { home, workspace } = makeEnv();

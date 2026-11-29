@@ -141,6 +141,9 @@ pub(super) async fn birth_for_peer(
 ) -> Result<String, String> {
     let profile = owner.and_then(|(agent, channel)| stored_peer_profile(agent, channel, session_key));
     let mut birth = json!({"agentDir":workspace,"seedMaxPermission":true,"origin":{"kind":"agent-channel","surface":"channel_message"}});
+    if let Some(project_id) = owner.and_then(|(agent, _)| super::config_store::project_id_for_agent(agent)) {
+        birth["projectId"] = json!(project_id);
+    }
     if let Some(profile) = &profile {
         birth["peerProfile"] = profile.clone();
     }

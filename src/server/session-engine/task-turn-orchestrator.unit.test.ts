@@ -67,7 +67,8 @@ vi.mock('../tools/cron-tools', async (importOriginal) => {
 });
 
 function fakeEngine(options: {
-  runtime?: 'builtin' | 'codex';
+  runtime?: 'builtin' | 'codex' | 'dsh';
+  runtimeSource?: 'system-cli' | 'managed-provider';
   prepareResult?: Record<string, unknown>;
   turnResult?: Record<string, unknown>;
 } = {}) {
@@ -99,7 +100,7 @@ function fakeEngine(options: {
     getRuntimeIdentity: () => ({
       kind: runtime === 'builtin' ? 'builtin' : 'external',
       runtime,
-      ...(runtime === 'codex' ? { runtimeSource: 'system-cli' as const } : {}),
+      ...(runtime === 'codex' ? { runtimeSource: options.runtimeSource ?? 'system-cli' } : {}),
       sessionId: 'live-session',
     }),
     getSessionConfigSnapshot: () => ({
@@ -233,6 +234,32 @@ describe('Task turn orchestrator', () => {
     expect(prompt).not.toContain('myagents task comment');
   });
 
+  it('normalizes a historical DSH model when creating the frozen Session route', async () => {
+    const { engine } = fakeEngine({ runtime: 'dsh' });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine,
+      payload({ initializeSession: true, providerId: 'deepseek', runtimeConfig: { model: 'deepseek-flash' } }),
+      '/workspace',
+    );
+    expect(result).toMatchObject({ success: true });
+    expect(mocks.createSession).toHaveBeenCalledWith('/workspace', expect.objectContaining({
+      model: 'deepseek-flash',
+      providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' },
+    }));
+  });
+
+  it('rejects conflicting historical DSH fields only when materializing a new Session', async () => {
+    const { engine, prepareScheduledTurn } = fakeEngine({ runtime: 'dsh' });
+    const options = { providerId: 'deepseek', model: 'deepseek-flash', runtimeConfig: { model: 'deepseek-pro' } };
+    const orchestrator = createTaskTurnOrchestrator();
+    const result = await orchestrator.runScheduledTurn(engine, payload({ ...options, initializeSession: true }), '/workspace');
+    expect(result).toMatchObject({ success: false, status: 400, code: 'configuration_failed' });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(prepareScheduledTurn).not.toHaveBeenCalled();
+    mocks.metadata.set('session-1', { id: 'session-1', model: 'deepseek-flash' });
+    expect(await orchestrator.runScheduledTurn(engine, payload(options), '/workspace')).toMatchObject({ success: true });
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
   it('materializes one exact external Session before runtime-native preparation', async () => {
     const { engine, prepareScheduledTurn } = fakeEngine({ runtime: 'codex' });
 
@@ -259,6 +286,16 @@ describe('Task turn orchestrator', () => {
       sessionId: 'session-1',
       operation: expect.objectContaining({ kind: 'task', initializeSession: true }),
     }));
+  });
+
+  it('freezes a managed Task without adopting the model reported by a previous generation', async () => {
+    const { findProjectAgentByWorkspacePath } = await import('../utils/admin-config');
+    vi.mocked(findProjectAgentByWorkspacePath).mockReturnValueOnce(undefined);
+    const { engine } = fakeEngine({ runtime: 'codex', runtimeSource: 'managed-provider' });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload({ initializeSession: true }), '/empty');
+    expect(result.success).toBe(true);
+    expect(mocks.createSession.mock.calls[0][1]).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider',
+      runtimeBinding: { family: 'managed-provider' }, providerId: 'codex-sub', model: undefined, providerExecutionIdentity: undefined });
   });
 
   it('fails closed when an existing Task Session cannot be bound', async () => {

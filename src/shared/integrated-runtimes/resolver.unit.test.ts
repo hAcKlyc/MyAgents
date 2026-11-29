@@ -188,6 +188,16 @@ describe("central Runtime resolver", () => {
     });
   });
 
+  it("applies managed readiness and distribution before dormant Provider constraints", () => {
+    const args = input({
+      agentPreference: {family: "managed-provider", id: "managed-codex"},
+      providerConstraint: {kind: "requires-integrated-runtime", runtimeId: "claude-agent-sdk", providerId: "anthropic-sub"},
+    });
+    expect(resolveEffectiveRuntimeBinding(args)).toMatchObject({ status: "resolved", decision: "explicit-managed", binding: createManagedCodexBinding() });
+    expect(resolveEffectiveRuntimeBinding({ ...args, readiness: { ...args.readiness, managedCodex: { state: "unavailable", reason: "artifact-missing" } } })).toMatchObject({ status: "failed", code: "provider-runtime-not-ready" });
+    expect(resolveEffectiveRuntimeBinding({ ...args, policy: {...args.policy, allowedIntegratedRuntimes: ["dsh"]}, existingBinding: createManagedCodexBinding() })).toMatchObject({ status: "failed", code: "runtime-not-allowed" });
+  });
+
   it("selects DSH only when exact readiness admits its target", () => {
     expect(
       resolveEffectiveRuntimeBinding(

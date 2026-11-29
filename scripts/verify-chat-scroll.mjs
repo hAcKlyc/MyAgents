@@ -9,6 +9,7 @@ import { resolve } from 'node:path';
 import { createServer } from 'vite';
 import { chromium, webkit } from 'playwright';
 import { verifyScrollOwnership } from './chat-scroll-ownership-cases.mjs';
+import { verifyHistoryScroll } from './chat-history-scroll-cases.mjs';
 import { patchReactVirtuoso } from './patch-react-virtuoso.mjs';
 
 const repo = resolve(import.meta.dirname, '..');
@@ -18,14 +19,16 @@ const engine = process.argv[2] ?? 'webkit';
 const readingOnly = process.argv.includes('--reading-only');
 const ownershipOnly = process.argv.includes('--ownership-only');
 const followOnly = process.argv.includes('--follow-only');
+const historyOnly = process.argv.includes('--history-only');
 assert.ok(['webkit', 'chrome', 'chromium'].includes(engine), 'Choose webkit, chrome or chromium');
 const entryId = repo + '/src/renderer/__scroll_audit.tsx';
-const entry=`import React,{useState,useRef,useLayoutEffect} from 'react';
+const entry=`import React,{useState,useLayoutEffect} from 'react';
 import {createRoot} from 'react-dom/client';
 import {i18n} from './i18n';
 import {ThemeRuntimeProvider} from './theme/ThemeRuntime';
 import './index.css';
 import MessageList from './components/MessageList';
+import QueryNavigator from './components/chat/QueryNavigator';
 import {ImagePreviewProvider} from './context/ImagePreviewContext';
 import {useChatScrollModel} from './hooks/useChatScrollModel';
 import {useChatScrollController} from './hooks/useChatScrollController';
@@ -34,6 +37,7 @@ import {readingAnchorDelta} from './utils/chatReadingAnchor';
 await i18n.changeLanguage('zh-CN');
 const mk=(id,content,role='assistant')=>({id,content,role,timestamp:new Date(),streamingTextActive:true});
 const seedMode=new URLSearchParams(location.search).get('seed');
+const historyScenario=seedMode==='history';
 const nl=String.fromCharCode(10),fence=String.fromCharCode(96).repeat(3);
 const mixedHistory=Array.from({length:300},(_,i)=>mk('h'+i,i%20!==1?'Short user message '+i:[
  '## Report '+i,'| Column A | Column B |','| --- | --- |',
@@ -46,17 +50,24 @@ function Fixture(){
  const [session,setSession]=useState('audit');
  const [loaded,setLoaded]=useState(seedMode!=='deferred');
  const [sm,setSm]=useState(mk('stream','Streaming start.'));
- const [loading,setLoading]=useState(true);
+ const [loading,setLoading]=useState(!historyScenario);
  const [permission,setPermission]=useState(false);
  const [searchOpen,setSearchOpen]=useState(false);
+ const [olderPage,setOlderPage]=useState([]);
+ const [addedHistory,setAddedHistory]=useState([]);
  const [height,setHeight]=useState(640);
  const [spacer,setSpacer]=useState(176);
- const rootRef=useRef(null);
- const model=useChatScrollModel({historyMessages:loaded?history:[],streamingMessage:loaded?sm:null,sessionId:session});
- const ctrl=useChatScrollController({messages:model.data,isActive:active,sessionId:session,rootRef});
+ const model=useChatScrollModel({historyMessages:loaded?(olderPage.length||addedHistory.length?[...olderPage,...history,...addedHistory]:history):[],streamingMessage:loaded?sm:null,sessionId:session});
+ const ctrl=useChatScrollController({messages:model.data,messageIndices:model.messageIndices,isActive:active,sessionId:session});
  const search=useChatSearch({active:searchOpen,messages:model.data,scrollerRef:ctrl.scrollerRef,scrollToMessage:ctrl.scrollToMessage,pauseAutoScroll:ctrl.pauseAutoScroll});
  useLayoutEffect(()=>{window.audit={ctrl,search,readingAnchorDelta,setActive,setSession,setLoaded,load:()=>setLoaded(true),seed:model.heightEstimateSeed,
  readState:()=>new Promise(resolve=>ctrl.virtuosoRef.current.getState(resolve)),setSearchOpen,setLoading,setHeight,setSpacer,setPermission,
+ appendHistory:()=>setAddedHistory([mk('added-query','Appended query','user')]),
+ prependOlder:()=>{
+  const anchor=ctrl.captureAnchor('prepend-older');
+  if(anchor) ctrl.restoreAnchorAfterNextCommit(anchor);
+  setOlderPage(mixedHistory.slice(0,80).map(row=>({...row,id:'old-'+row.id})));
+ },
  showDisclosure:()=>setSm(prev=>({...prev,content:[{type:'thinking',thinking:'Expanded thinking content with many lines. '.repeat(100),isComplete:true},{type:'text',text:'Disclosure tail.'}]})),
  growDisclosure:()=>setSm(prev=>({...prev,content:prev.content.map(block=>block.type==='text'?{...block,text:block.text+' Later output below the open content. '.repeat(20)}:block)})),append:text=>setSm(prev=>({...prev,content:prev.content+text})),replace:text=>setSm(prev=>({...prev,content:text})),snapshot:()=>{
   const el=ctrl.scrollerRef.current; const status=document.querySelector('[data-chat-status-row]');
@@ -65,8 +76,11 @@ function Fixture(){
   const anchor=rows.find(row=>row.getBoundingClientRect().bottom>(er?.top??0));
   return {top:el?.scrollTop,height:el?.scrollHeight,viewport:el?.clientHeight,gap:el?el.scrollHeight-el.scrollTop-el.clientHeight:null,follow:ctrl.followEnabledRef.current,statusY:status?.getBoundingClientRect().top,statusH:status?.getBoundingClientRect().height,anchor:anchor?.dataset.messageId,anchorY:anchor?anchor.getBoundingClientRect().top-er.top:null};
  }}});
- return <div ref={rootRef} style={{height,width:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
- <MessageList firstItemIndex={100000} messages={model.data} streamingMessage={loaded?sm:null} isLoading={loading} sessionState={loading?'running':'idle'} isStreaming={loading} sessionId={session} isActive={active}
+ return <div style={{height,width:historyScenario?950:760,display:'flex',flexDirection:'column',position:'relative',overflow:'hidden'}}>
+ {historyScenario && <QueryNavigator messages={model.visibleHistory} scrollContainerRef={ctrl.scrollerRef} pauseAutoScroll={ctrl.pauseAutoScroll}
+ onNavigateToQuery={ctrl.scrollToQuery} />}
+ <MessageList firstItemIndex={100000-olderPage.length} messages={model.data} streamingMessage={loaded?sm:null} isLoading={loading} sessionState={loading?'running':'idle'} isStreaming={loading} sessionId={session} isActive={active}
+ visibleHistory={historyScenario?model.visibleHistory:undefined}
  heightEstimateSeed={model.heightEstimateSeed} layoutByMessageId={model.layoutByMessageId} virtuosoRef={ctrl.virtuosoRef}
  onScrollerRef={ctrl.attachScroller} followEnabledRef={ctrl.followEnabledRef} scrollToBottom={ctrl.scrollToBottom} handleAtBottomChange={ctrl.handleAtBottomChange}
  onViewportAdmissionChanged={ctrl.onViewportAdmissionChanged} onItemsRendered={ctrl.onItemsRendered} isViewportRecoveryFenced={ctrl.isViewportRecoveryFenced}
@@ -182,8 +196,9 @@ try {
     console.log(JSON.stringify({engine,origin,offsets,afterImage,remounted}));
     await writeFile(resolve(output,'reading.json'),JSON.stringify({origin,offsets,afterImage,remounted}));
     assert.ok(offsets.every(d => Math.abs(d) <= 1), 'Reading position moved after reflow: '+offsets);
-  } else await verifyScrollOwnership(page, fixtureUrl, output);
-  if (!ownershipOnly && !readingOnly) {
+  } else if (!historyOnly) await verifyScrollOwnership(page, fixtureUrl, output);
+  if (historyOnly || (!ownershipOnly && !readingOnly && !followOnly)) await verifyHistoryScroll(page, fixtureUrl, output);
+  if (!ownershipOnly && !readingOnly && !historyOnly) {
   const seedEvidence = {};
   for (const mode of followOnly ? [] : ['immediate', 'deferred']) {
     await page.goto(`${fixtureUrl}?seed=${mode}`);

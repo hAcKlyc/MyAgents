@@ -29,6 +29,9 @@ const CHILD_PROCESS_ALLOWLIST = new Set([
   // Composes that same short-lived local child with a temp-HOME SessionStore
   // bootstrap. The child exits immediately and cannot perform network I/O.
   'src/server/__tests__/session-lock-bootstrap.integration.test.ts',
+  // The synthetic Codex app-server spawns a local Node child with an inherited
+  // stdout pipe to verify cancellation of the full process group. No provider runs.
+  'src/server/runtimes/codex-admission.integration.test.ts',
   // Boots the real Sidecar against temp HOME/workspace directories and a
   // loopback-only HTTP port to verify the required-system-skill API contract.
   'src/server/__tests__/skills-required.integration.test.ts',

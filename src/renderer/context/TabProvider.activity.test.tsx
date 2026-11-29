@@ -1267,6 +1267,51 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('question-replies')).toHaveTextContent('[]');
   });
 
+  it.each(['cancelled', 'demoted'] as const)(
+    'keeps the %s Antigravity queue state when the original HTTP receipt arrives late',
+    async outcome => {
+      let respond!: (response: Response) => void;
+      let clientRequestId!: string;
+      tauriHarness.proxyFetch.mockImplementation((url: string, request: RequestInit) => {
+        if (!url.endsWith('/chat/send')) throw new Error(`Unexpected proxyFetch call: ${url}`);
+        clientRequestId = JSON.parse(String(request.body)).clientRequestId;
+        return new Promise<Response>(resolve => { respond = resolve; });
+      });
+      render(<TabProvider tabId="agy-queue-receipt" agentDir="/tmp/workspace" sessionId="pending-agy-queue-receipt" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+      emit('chat:status', { sessionState: 'running' });
+      fireEvent.click(screen.getByText('send message'));
+      await waitFor(() => expect(respond).toBeDefined());
+      expect(readQueueIds()).toEqual([expect.stringMatching(/^opt-/)]);
+      const [optimisticId] = readQueueIds();
+      emit('queue:added', { queueId: 'other-ingress', clientRequestId: null, messageText: 'IM input' });
+      expect(readQueueIds()).toEqual([optimisticId, 'other-ingress']);
+      emit('queue:started', { queueId: 'other-ingress', clientRequestId: null, sessionId: 'pending-agy-queue-receipt' });
+      // A duplicate start must not fall back to the unrelated optimistic pill.
+      emit('queue:started', { queueId: 'other-ingress', clientRequestId: null, sessionId: 'pending-agy-queue-receipt' });
+      expect(readQueueIds()).toEqual([optimisticId]);
+      const identity = { queueId: 'agy-q', clientRequestId };
+      emit('queue:added', {
+        ...identity, messageText: 'hello', isInFlight: true, deliveryMode: 'realtime',
+        canCancel: false, canForceExecute: false,
+      });
+      expect(readQueueIds()).toEqual(['agy-q']);
+      if (outcome === 'cancelled') emit('queue:cancelled', identity);
+      else emit('queue:added', {
+        ...identity, messageText: 'hello', isInFlight: false, deliveryMode: 'turn',
+        canCancel: true, canForceExecute: true,
+      });
+      await act(async () => { respond(new Response(JSON.stringify({
+        success: true, queued: true, queueId: 'agy-q', isInFlight: true,
+        deliveryMode: 'realtime', canCancel: false, canForceExecute: false,
+      }))); });
+      const queue = JSON.parse(screen.getByTestId('question-queue').textContent!);
+      expect(queue).toEqual(outcome === 'cancelled' ? [] : [
+        expect.objectContaining({ queueId: 'agy-q', deliveryMode: 'turn', isInFlight: false, canCancel: true, canForceExecute: true }),
+      ]);
+    },
+  );
+
   it('does not resurrect an async queue item cancelled before the HTTP receipt', async () => {
     let respond!: (response: Response) => void;
     tauriHarness.proxyFetch.mockImplementation(() => new Promise<Response>(resolve => { respond = resolve; }));
@@ -1872,6 +1917,20 @@ describe('TabProvider session activity ownership', () => {
       sessionState: 'starting',
     });
 
+    const mcpSnapshot = {
+      runtime: 'antigravity', runtimeGeneration: 1, configGeneration: 1,
+      configFingerprint: 'fixture', catalogGeneration: 1, revision: 1,
+      observedAt: Date.now(), dispatch: { state: 'settled' }, servers: [], tools: [],
+    };
+    emit('chat:mcp-effective-snapshot', {
+      ...mcpSnapshot, sessionId: 'pending-upgrade', runtimeGeneration: 2,
+    });
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: 'session-upgrade' });
+    emit('chat:mcp-effective-snapshot', {
+      ...mcpSnapshot, sessionId: 'pending-upgrade', runtimeGeneration: 3,
+    });
+    expect(screen.getByTestId('mcp-runtime-generation')).toHaveTextContent('1');
+
     sseHarness.connection.disconnect.mockClear();
     tauriHarness.proxyFetch.mockClear();
     view.rerender(
@@ -1894,6 +1953,9 @@ describe('TabProvider session activity ownership', () => {
     });
     expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
     expect(tauriHarness.proxyFetch).not.toHaveBeenCalled();
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: null, runtimeGeneration: 4 });
+    emit('chat:mcp-effective-snapshot', { ...mcpSnapshot, sessionId: 'other-session', runtimeGeneration: 4 });
+    expect(screen.getByTestId('mcp-runtime-generation')).toHaveTextContent('1');
   });
 
   it('keeps history and identity when reset is rejected', async () => {
@@ -2930,6 +2992,69 @@ describe('TabProvider session activity ownership', () => {
     expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['absent', 'demoted', 'failed'] as const)(
+    'keeps the %s Antigravity queue after reconnect and a delayed HTTP receipt',
+    async outcome => {
+      const sessionId = 'session-agy-queue-recovery';
+      const identity = { queueId: 'agy-q', clientRequestId: '' };
+      const snapshot = (snapshotRevision: number) => Response.json({
+        success: true,
+        session: {
+          id: sessionId, runtime: 'antigravity', agentDir: '/tmp/workspace', transcriptFormat: 2,
+          snapshotRevision, liveSessionState: 'idle', hasMoreBefore: false,
+          messages: [{ id: 'prior', role: 'user', content: 'previous turn', timestamp: new Date(0).toISOString() }],
+          queuedMessages: outcome === 'demoted' && snapshotRevision > 1 ? [{
+            id: identity.queueId, clientRequestId: identity.clientRequestId, messagePreview: 'hello',
+            deliveryMode: 'turn', canCancel: true, canForceExecute: true,
+          }] : [],
+        },
+      });
+      const receipt = Promise.withResolvers<Response>();
+      const restore = Promise.withResolvers<Response>();
+      let reads = 0;
+      tauriHarness.proxyFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/chat/send')) {
+          identity.clientRequestId = JSON.parse(String(init?.body)).clientRequestId;
+          return receipt.promise;
+        }
+        expect(url).toContain(`/sessions/${sessionId}?`);
+        return ++reads === 1 ? snapshot(1) : restore.promise;
+      });
+      render(<TabProvider tabId="agy-restore" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(readActivity().historyCount).toBe(1));
+      fireEvent.click(screen.getByText('send message'));
+      await waitFor(() => expect(identity.clientRequestId).not.toBe(''));
+      expect(readQueueIds()).toEqual([]);
+      act(() => { sseHarness.state.generation = 2; sseHarness.state.statusHandler?.('connected'); });
+      emit('chat:init', { sessionId, snapshotRevision: 5, sessionState: 'idle', transcriptFormat: 2 });
+      await waitFor(() => expect(reads).toBe(2));
+      if (outcome === 'failed') {
+        emit('queue:cancelled', {
+          ...identity, sessionId,
+          failedUserMessage: {
+            id: 'agy-failed', role: 'user', content: 'hello', timestamp: new Date(1).toISOString(),
+            metadata: { source: 'desktop', clientRequestId: identity.clientRequestId },
+          },
+        }, { sessionId, liveRevision: 4 });
+      }
+      await act(async () => { restore.resolve(snapshot(5)); });
+      await act(async () => {
+        receipt.resolve(Response.json({
+          success: true, queued: true, queueId: identity.queueId, queueRevision: 3,
+          deliveryMode: 'realtime', isInFlight: true, canCancel: false, canForceExecute: false,
+        }));
+      });
+      expect(JSON.parse(screen.getByTestId('question-queue').textContent!)).toEqual(
+        outcome === 'demoted' ? [expect.objectContaining({
+          queueId: identity.queueId, deliveryMode: 'turn', canCancel: true, canForceExecute: true,
+        })] : [],
+      );
+      expect(JSON.parse(screen.getByTestId('history-delivery').textContent!)).toEqual(
+        outcome === 'failed' ? [null, 'failed'] : [null],
+      );
+    },
+  );
+
   it.each([1, 2])('recovers an idle reconnect gap through the paginated snapshot (V%s)', async format => {
     let reads = 0;
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => {
@@ -2953,6 +3078,76 @@ describe('TabProvider session activity ownership', () => {
     expect(reads).toBe(2);
     expect(screen.getByTestId('history-content')).toHaveTextContent('answer completed while disconnected');
     expect(screen.getByTestId('session-loading')).toHaveTextContent('false');
+  });
+
+  it.each([true, false])('only unresolved plan requests block parking (exit approved=%s)', async approved => {
+    const sessionId = 'session-plan-parking';
+    const idle = vi.fn();
+    let tab!: ReturnType<typeof useTabState>;
+    function PlanProbe() {
+      const value = useTabState();
+      useEffect(() => { tab = value; }, [value]);
+      return null;
+    }
+    tauriHarness.proxyFetch.mockImplementation(async (_url: string, init?: RequestInit) => Response.json(
+      init?.method === 'POST' ? { success: true } : { success: true, session: {
+        id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', liveSessionState: 'idle', messages: [],
+      } },
+    ));
+    render(<TabProvider tabId="plans" agentDir="/tmp/workspace" sessionId={sessionId}
+      claimSessionOpeningTransition={allowSessionOpening} onParkingIdle={idle}><PlanProbe /></TabProvider>);
+    await waitFor(() => expect(idle).toHaveBeenLastCalledWith('plans', true));
+    emit('chat:status', { sessionState: 'running' });
+    emit('enter-plan-mode:request', { sessionId, requestId: 'enter', autoApproved: true });
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-complete', {});
+    expect(idle).toHaveBeenLastCalledWith('plans', true);
+    emit('exit-plan-mode:request', { sessionId, requestId: 'exit' });
+    expect(idle).toHaveBeenLastCalledWith('plans', false);
+    await act(async () => { expect(await tab.respondExitPlanMode(approved)).toBe(true); });
+    expect(tab.pendingExitPlanMode?.resolved).toBe(approved ? 'approved' : 'rejected');
+    expect(idle).toHaveBeenLastCalledWith('plans', true);
+  });
+
+  it.each(['transport', 'snapshot'] as const)('retains the mounted Chat across a %s wake failure and manual retry', async failure => {
+    const sessionId = 'parked-session';
+    const settled = vi.fn();
+    const original = { id: 'm1', role: 'user', content: 'existing message', timestamp: new Date(0).toISOString() };
+    const reply = { ...original, id: 'm2', role: 'assistant', content: 'arrived while parked' };
+    let messages = [original];
+    const snapshot = () => new Response(JSON.stringify({ success: true, session: {
+      id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', transcriptFormat: 2,
+      liveSessionState: 'idle', snapshotRevision: messages.length, messages,
+    } }));
+    tauriHarness.proxyFetch.mockImplementation(async () => snapshot());
+    function chat(parking?: import('@/features/chat/tabContract').ChatTab['parking']) {
+      return <TabProvider tabId="parked-tab" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening} parking={parking} onTabWakeSettled={settled}>
+        <input aria-label="draft" defaultValue="unsent draft" /><Probe />
+      </TabProvider>;
+    }
+    const { rerender } = render(chat());
+    await waitFor(() => expect(readActivity().historyCount).toBe(1));
+    const draft = screen.getByRole('textbox', { name: 'draft' });
+    const history = screen.getByTestId('history-content');
+    rerender(chat({ phase: 'parked' }));
+    await waitFor(() => expect(sseHarness.state.connected).toBe(false));
+
+    if (failure === 'transport') sseHarness.connection.connect.mockRejectedValueOnce(new Error('attach failed'));
+    else tauriHarness.proxyFetch.mockRejectedValueOnce(new Error('snapshot failed'));
+    sseHarness.state.generation++;
+    rerender(chat({ phase: 'waking', ownerReady: true }));
+    await waitFor(() => expect(settled).toHaveBeenCalledWith('parked-tab', sessionId, false));
+    rerender(chat({ phase: 'parked', failed: true }));
+    expect(history).toHaveTextContent('existing message');
+    expect(draft).toHaveValue('unsent draft');
+    messages = [original, reply];
+    sseHarness.state.generation++;
+    rerender(chat({ phase: 'waking', ownerReady: true }));
+    await waitFor(() => expect(settled).toHaveBeenCalledWith('parked-tab', sessionId, true));
+    expect(screen.getByRole('textbox', { name: 'draft' })).toBe(draft);
+    expect(screen.getByTestId('history-content')).toBe(history);
+    expect(JSON.parse(history.textContent!)).toEqual(['existing message', 'arrived while parked']);
   });
 
   it('continues a stable reconnect without REST reload or loading chrome', async () => {

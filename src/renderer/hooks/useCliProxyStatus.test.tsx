@@ -4,14 +4,24 @@ import type { CliProxyStatus } from '../../shared/cliproxy';
 import { useCliProxyStatus } from './useCliProxyStatus';
 
 const native = vi.hoisted(() => ({ status: vi.fn(), listen: vi.fn() }));
-const platform = vi.hoisted(() => ({ value: 'darwin-aarch64' }));
-vi.mock('@/identity/deviceIdentity', () => ({ getPlatform: () => platform.value }));
+const environment = vi.hoisted(() => ({ platform: 'darwin-aarch64', available: true }));
+vi.mock('../../shared/managed-cliproxy-available.json', () => ({ get default() { return environment.available; } }));
+vi.mock('@/identity/deviceIdentity', () => ({ getPlatform: () => environment.platform }));
 vi.mock('@/config/services/cliproxyService', () => ({ getCliProxyStatus: native.status }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: native.listen }));
-afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); platform.value = 'darwin-aarch64'; });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.clearAllMocks();
+  environment.platform = 'darwin-aarch64';
+  environment.available = true;
+});
 
-it('does not poll or subscribe to CLIProxy on Linux', async () => {
-  platform.value = 'linux-x86_64';
+it.each([
+  { name: 'Linux', platform: 'linux-x86_64', available: true },
+  { name: 'a build with subscriptions suspended', platform: 'darwin-aarch64', available: false },
+])('does not poll or subscribe to CLIProxy on $name', async ({ platform, available }) => {
+  environment.platform = platform;
+  environment.available = available;
   vi.useFakeTimers();
   const { result, unmount } = renderHook(() => useCliProxyStatus());
   await act(async () => { await result.current.refresh(); vi.advanceTimersByTime(60_000); });

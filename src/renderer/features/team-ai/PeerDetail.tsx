@@ -4,8 +4,10 @@ import { useTranslation } from 'react-i18next';
 import type { SessionMetadata } from '@/api/sessionClient';
 import { ChannelPlatformIcon } from '@/components/AgentSettings/channelPlatform';
 import ContextMenu, { type ContextMenuItem } from '@/components/ContextMenu';
-import RuntimeIcon from '@/components/RuntimeIcon';
-import { sessionRuntimePresentation } from '@/components/runtimePresentation';
+import RuntimeSelector from '@/components/RuntimeSelector';
+import { useConfigData } from '@/config/useConfigData';
+import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
+import { runtimeOption, sessionRuntimePresentation } from '@/components/runtimePresentation';
 import { Toggle } from '@/components/task-center/editors/PanelChrome';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Popover } from '@/components/ui/Popover';
@@ -23,7 +25,6 @@ import { formatPastRelativeTime } from '@/i18n/format';
 import { getSessionDisplayText } from '@/utils/sessionDisplay';
 import { copyPlainText } from '@/utils/clipboard';
 import type { TeamAction, TeamActionResult, TeamPeerConfig, TeamPeerProfile, TeamSessionState } from '@/../shared/teamAi';
-import type { RuntimeType } from '@/../shared/types/runtime';
 import { teamPeerConfig } from './client';
 import { channelOffline, isBusyActivity, peerHistory, peerLabel, peerStats, sessionActivity, type PeerRow } from './model';
 import { PeerAvatar } from './PeerList';
@@ -46,7 +47,6 @@ export type TeamPending = { key: string; kind: TeamAction['kind'] | 'approveGrou
 export type RunTeamAction = (action: TeamAction, done: string) => Promise<TeamActionResult | null>;
 export type ConfirmRequest = { title: string; message: string; confirmText: string; onConfirm: () => void };
 
-const RUNTIMES: RuntimeType[] = ['builtin', 'dsh', 'codex', 'claude-code', 'antigravity'];
 const toolTotal = (config: TeamPeerProfile) =>
   (config.mcpEnabledServers?.length ?? 0) + (config.enabledPluginIds?.length ?? 0) + (config.enabledOfficialToolIds?.length ?? 0);
 
@@ -174,6 +174,8 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
     return result;
   };
 
+  const { config: appConfig } = useConfigData();
+  const detection = useRuntimeDetections();
   const config = view?.config;
   const runtimeName = config ? sessionRuntimePresentation(config.runtime, config.runtimeSource).name : '';
   const model = view?.models.find(option => option.isCurrent);
@@ -208,25 +210,18 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
             <div className="m-2 h-28 animate-pulse rounded-[var(--radius-md)] bg-[var(--paper-inset)]" />
           ) : (
             <>
-              <PropRow label={t('teamAi.runtime')} disabled={!editable} value={<><RuntimeIcon type={config.runtime} size={16} />{runtimeName}</>}>
-                {close => (
-                  <>
-                    {RUNTIMES.map(option => (
-                      <button key={option} className={menuOption} onClick={() => {
-                        close();
-                        if (option !== config.runtime || config.runtimeSource === 'managed-provider') {
-                          void edit({ kind: 'updateConfig', change: { runtime: option } }, t('teamAi.done.updated', { what: t('teamAi.runtime') }));
-                        }
-                      }}>
-                        <RuntimeIcon type={option} size={16} />
-                        <span className="min-w-0 flex-1 truncate">{sessionRuntimePresentation(option).name}</span>
-                        {option === config.runtime && config.runtimeSource !== 'managed-provider' && <CheckIcon className="h-4 w-4 text-[var(--accent)]" />}
-                      </button>
-                    ))}
-                    <p className="mt-1 border-t border-[var(--line-subtle)] px-2.5 pt-2 pb-1 text-xs text-[var(--ink-muted)]">{t('teamAi.config.runtimeHint')}</p>
-                  </>
-                )}
-              </PropRow>
+              <div role="group" aria-label={t('teamAi.runtime')} className="flex min-h-10 items-center gap-3 px-2">
+                <span className="w-[84px] shrink-0 text-sm text-[var(--ink-muted)]">{t('teamAi.runtime')}</span>
+                <RuntimeSelector variant="panel" disabled={!editable} value={runtimeOption(config.runtime, config.runtimeSource)}
+                  managedCodexConfig={appConfig} detections={detection.detections} detecting={detection.detecting}
+                  detectionFailed={detection.detectionFailed} onDetectAgain={detection.retry}
+                  onChange={option => {
+                    if (option === runtimeOption(config.runtime, config.runtimeSource)) return;
+                    const change = option === 'managed-codex' ? { runtime: 'codex' as const, runtimeSource: 'managed-provider' as const }
+                      : { runtime: option };
+                    void edit({ kind: 'updateConfig', change }, t('teamAi.done.updated', { what: t('teamAi.runtime') }));
+                  }} />
+              </div>
               <PropRow
                 menuClassName="flex flex-col"
                 label={t('teamAi.model')}

@@ -30,6 +30,8 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 900 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_CAPTURED_OUTPUT_CHARS: usize = 1000;
+const RETAINED_RUNTIME_VERSIONS: usize = 3;
+const RETIRED_RUNTIME_PREFIX: &str = ".retired-";
 const PREFERRED_DOWNLOAD_ATTEMPT_TIMEOUT: Duration = crate::resource_download::RESOURCE_DOWNLOAD_TIMEOUT;
 const DIRECT_DOWNLOAD_ATTEMPT_TIMEOUT: Duration = crate::resource_download::RESOURCE_DOWNLOAD_TIMEOUT;
 // Manifest and archive can each use the configured path then the direct path.
@@ -1449,6 +1451,216 @@ fn cleanup_abandoned_download_dirs(root: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
+fn is_runtime_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn is_real_runtime_directory(path: &Path) -> std::io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.is_dir() && !is_runtime_link(&metadata))
+}
+
+fn is_runtime_platform_package(
+    path: &Path,
+    version: &str,
+    platform: &str,
+) -> std::io::Result<bool> {
+    let windows = match platform {
+        "darwin-arm64" | "darwin-x64" => false,
+        "win32-x64" => true,
+        _ => return Ok(false),
+    };
+    if !is_real_runtime_directory(path)? {
+        return Ok(false);
+    }
+
+    let manifest = path.join("package.json");
+    let metadata = match fs::symlink_metadata(&manifest) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || is_runtime_link(&metadata) || metadata.len() > MAX_MANIFEST_BYTES {
+        return Ok(false);
+    }
+    // The installer unpacks the complete npm platform package. Use its
+    // existing identity to recognize historical packages without a new index.
+    let expected_version = format!("{version}-{platform}");
+    let package = serde_json::from_slice::<Value>(&fs::read(manifest)?).ok();
+    if !package.is_some_and(|package| {
+        package["name"].as_str() == Some("@openai/codex")
+            && package["version"].as_str() == Some(expected_version.as_str())
+    }) {
+        return Ok(false);
+    }
+
+    let mut has_executable = false;
+    let mut directories = vec![path.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if is_runtime_link(&metadata) {
+                return Ok(false);
+            }
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            } else if metadata.is_file() {
+                has_executable |= match entry.file_name().to_str() {
+                    Some("codex") => !windows,
+                    Some("codex.exe" | "codex.cmd") => windows,
+                    _ => false,
+                };
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(has_executable)
+}
+
+fn is_runtime_version_directory(path: &Path, version: &str) -> std::io::Result<bool> {
+    if !is_real_runtime_directory(path)? {
+        return Ok(false);
+    }
+    let mut has_platform = false;
+    for package in fs::read_dir(path)? {
+        let package = package?;
+        let name = package.file_name();
+        let Some(platform) = name.to_str() else {
+            return Ok(false);
+        };
+        if !is_runtime_platform_package(&package.path(), version, platform)? {
+            return Ok(false);
+        }
+        has_platform = true;
+    }
+    Ok(has_platform)
+}
+
+/// Called with the installer lock held and a verified active installation.
+fn prune_runtime_versions(
+    root: &Path,
+    active_version: &str,
+    previous_version: Option<&str>,
+    find_live_processes: impl FnOnce(&[PathBuf]) -> Vec<crate::process_cleanup::ProcessMatch>,
+) -> std::io::Result<()> {
+    if !is_real_runtime_directory(root)? {
+        return Ok(());
+    }
+    let canonical_root = fs::canonicalize(root)?;
+    // A linked active or retiring package can resolve to a different
+    // version's directory. Leave the cache alone if that ownership is unclear.
+    for version in std::iter::once(active_version).chain(previous_version) {
+        if !is_canonical_runtime_version(version) {
+            continue;
+        }
+        match is_runtime_version_directory(&canonical_root.join(version), version) {
+            Ok(true) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound && version != active_version => {}
+            Ok(false) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut inactive_versions = Vec::new();
+    for entry in fs::read_dir(&canonical_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == active_version {
+            continue;
+        }
+        let path = entry.path();
+        if name
+            .strip_prefix(RETIRED_RUNTIME_PREFIX)
+            .and_then(|id| uuid::Uuid::try_parse(id).ok())
+            .is_some()
+        {
+            if is_real_runtime_directory(&path)? {
+                if let Err(error) = remove_path_entry(&path) {
+                    ulog_warn!("{}", error);
+                }
+            }
+            continue;
+        }
+        let Ok(version) = semver::Version::parse(name) else {
+            continue;
+        };
+        if version.build.is_empty() && is_runtime_version_directory(&path, name)? {
+            inactive_versions.push((version, name.to_owned()));
+        }
+    }
+    inactive_versions.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+    let obsolete: Vec<_> = inactive_versions
+        .into_iter()
+        .skip(RETAINED_RUNTIME_VERSIONS - 1)
+        // A caller may have resolved the old pointer and still be preparing
+        // to spawn, so a live process snapshot alone cannot protect it.
+        .map(|(_, name)| name)
+        .filter(|name| Some(name.as_str()) != previous_version)
+        .collect();
+    if obsolete.is_empty() {
+        return Ok(());
+    }
+    // The OS can report either the launch spelling or the resolved path.
+    let live_processes = find_live_processes(&[root.to_path_buf(), canonical_root.clone()]);
+    for version in obsolete {
+        let path = canonical_root.join(&version);
+        let launch_path = root.join(&version);
+        if live_processes.iter().any(|process| {
+            process.references_root(&path)
+                || (launch_path != path && process.references_root(&launch_path))
+        }) {
+            continue;
+        }
+        // Retire the whole directory before unlinking its files so a partial
+        // removal remains identifiable when the next sweep retries.
+        let retired =
+            canonical_root.join(format!("{RETIRED_RUNTIME_PREFIX}{}", uuid::Uuid::new_v4()));
+        if let Err(error) = fs::rename(&path, &retired) {
+            ulog_warn!(
+                "[managed-codex] could not retire runtime version {}: {}",
+                path.display(),
+                error
+            );
+            continue;
+        }
+        match remove_path_entry(&retired) {
+            Ok(()) => ulog_info!(
+                "[managed-codex] removed old runtime version {}",
+                path.display()
+            ),
+            Err(error) => ulog_warn!("{}", error),
+        }
+    }
+    Ok(())
+}
+
+fn prune_runtime_versions_best_effort(
+    root: &Path,
+    active_version: &str,
+    previous_version: Option<&str>,
+) {
+    if let Err(error) = prune_runtime_versions(root, active_version, previous_version, |paths| {
+        crate::process_cleanup::find_matching_processes_with_roots(&[], paths)
+    }) {
+        ulog_warn!(
+            "[managed-codex] could not inspect runtime versions for cleanup: {}",
+            error
+        );
+    }
+}
+
 fn install_verified_artifact(
     platform: &str,
     artifact: &ManagedCodexArtifact,
@@ -1584,13 +1796,13 @@ fn install_verified_artifact(
     Ok(())
 }
 
-fn with_runtime_install_lock<F, T>(f: F) -> Result<T, String>
+fn with_runtime_install_lock<F, T>(root: &Path, timeout: Duration, f: F) -> Result<T, FileLockError>
 where
     F: FnOnce() -> Result<T, String>,
 {
-    let lock_path = runtime_root()?.join("install.lock");
+    let lock_path = root.join("install.lock");
     let options = FileLockOptions {
-        timeout: Duration::from_secs(30),
+        timeout,
         // The owner token includes pid + process start time, so a live installer
         // remains protected regardless of lock age. A short grace lets the next
         // App launch recover promptly when the previous process died mid-download.
@@ -1600,7 +1812,39 @@ where
     with_file_lock_blocking(&lock_path, options, || {
         f().map_err(|e| FileLockError::Io(std::io::Error::other(e)))
     })
-    .map_err(String::from)
+}
+
+pub(crate) fn start_runtime_version_retention() {
+    let (Some(platform), Ok(root)) = (platform_key(), runtime_root()) else {
+        return;
+    };
+    if !matches!(is_real_runtime_directory(&root), Ok(true)) {
+        return;
+    }
+    let Some(startup_install) = read_installed_json() else {
+        return;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = with_runtime_install_lock(&root, Duration::ZERO, || {
+            // A concurrent publication owns its own sweep and protects the
+            // version that was usable before the pointer changed.
+            if let Some(active) = read_installed_json().filter(|active| {
+                active.version == startup_install.version
+                    && active.installed_at == startup_install.installed_at
+                    && installed_meta_has_required_security(active, platform)
+                    && binary_path_for_installed_meta(active, platform).is_some()
+            }) {
+                prune_runtime_versions_best_effort(&root, &active.version, None);
+            }
+            Ok(())
+        });
+        if let Err(FileLockError::Io(error)) = result {
+            ulog_warn!(
+                "[managed-codex] startup runtime cleanup could not acquire install lock: {}",
+                error
+            );
+        }
+    });
 }
 
 fn installed_meta_has_required_security(meta: &InstalledJson, platform: &str) -> bool {
@@ -2412,7 +2656,8 @@ pub async fn cmd_managed_codex_check_update() -> Result<ManagedCodexStatus, Stri
 pub async fn cmd_managed_codex_download() -> Result<ManagedCodexStatus, String> {
     let runtime_handle = tokio::runtime::Handle::current();
     tauri::async_runtime::spawn_blocking(move || -> Result<ManagedCodexStatus, String> {
-        with_runtime_install_lock(|| {
+        let root = runtime_root()?;
+        with_runtime_install_lock(&root, Duration::from_secs(30), || {
             let platform = platform_key().ok_or_else(|| {
                 format!(
                     "Managed Codex does not support {}-{}",
@@ -2427,7 +2672,6 @@ pub async fn cmd_managed_codex_download() -> Result<ManagedCodexStatus, String> 
                 manifest_url_for_platform(platform)
             );
 
-            let root = runtime_root()?;
             fs::create_dir_all(&root)
                 .map_err(|e| format!("[managed-codex] Failed to create runtime root: {}", e))?;
             cleanup_abandoned_download_dirs(&root)?;
@@ -2543,6 +2787,11 @@ pub async fn cmd_managed_codex_download() -> Result<ManagedCodexStatus, String> 
                         &actual_sha,
                         &manifest_signature,
                     )?;
+                    prune_runtime_versions_best_effort(
+                        &root,
+                        REQUIRED_VERSION,
+                        installed.installed_version.as_deref(),
+                    );
                     ulog_info!(
                         "[managed-codex] download installed runtime=codex runtimeSource=managed-provider version={} platform={} bytes={} sha256={}",
                         REQUIRED_VERSION,
@@ -2605,6 +2854,7 @@ pub async fn cmd_managed_codex_download() -> Result<ManagedCodexStatus, String> 
                 }
             }
         })
+        .map_err(String::from)
     })
     .await
     .map_err(|e| format!("[managed-codex] download task failed: {}", e))?
@@ -3493,5 +3743,187 @@ On a remote or headless machine? Use `codex login --device-auth` instead.";
         assert_eq!(cleanup_abandoned_download_dirs(root.path()).unwrap(), 1);
         assert!(!has_path_entry(&abandoned).unwrap());
         assert!(has_path_entry(&retained).unwrap());
+    }
+
+    fn make_runtime_version(root: &Path, version: &str, platform: &str) -> PathBuf {
+        let path = root.join(version);
+        let package = path.join(platform);
+        let executable = match platform {
+            "darwin-arm64" => "vendor/aarch64-apple-darwin/bin/codex",
+            "darwin-x64" => "bin/codex",
+            "win32-x64" => "vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+            _ => panic!("unsupported fixture platform"),
+        };
+        let binary = package.join(executable);
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"package").unwrap();
+        fs::write(
+            package.join("package.json"),
+            json!({"name": "@openai/codex", "version": format!("{version}-{platform}")})
+                .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn runtime_retention_keeps_active_and_two_highest_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let active = make_runtime_version(root, "0.3.0", "darwin-arm64");
+        let newest = make_runtime_version(root, "0.10.0", "win32-x64");
+        let second = make_runtime_version(root, "0.10.0-rc.10", "darwin-x64");
+        let obsolete = make_runtime_version(root, "0.10.0-rc.2", "darwin-arm64");
+        make_runtime_version(root, "0.10.0-rc.2", "darwin-x64");
+        let older = make_runtime_version(root, "0.9.0", "darwin-arm64");
+        let foreign = root.join("0.1.0").join("darwin-arm64");
+        fs::create_dir_all(&foreign).unwrap();
+        let notes = foreign.join("notes.txt");
+        fs::write(&notes, b"user data").unwrap();
+        let incomplete = make_runtime_version(root, "0.99.0", "darwin-x64");
+        fs::remove_file(incomplete.join("darwin-x64/bin/codex")).unwrap();
+        let staging = make_runtime_version(root, ".staging-0.12.0", "darwin-arm64");
+        let retired = root.join(format!("{RETIRED_RUNTIME_PREFIX}{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&retired).unwrap();
+        fs::write(retired.join("remaining.txt"), b"partial removal").unwrap();
+        let pointer = root.join("installed.json");
+        fs::write(&pointer, b"active metadata").unwrap();
+
+        prune_runtime_versions(root, "0.3.0", None, |_| Vec::new()).unwrap();
+        for path in [active, newest, second, notes, incomplete, staging, pointer] {
+            assert!(path.exists(), "{} should be retained", path.display());
+        }
+        assert!(!obsolete.exists());
+        assert!(!older.exists());
+        assert!(!retired.exists());
+    }
+
+    #[test]
+    fn runtime_retention_defers_only_live_and_prepublication_versions() {
+        use crate::process_cleanup::ProcessMatch;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for version in ["0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0", "0.0.9"] {
+            make_runtime_version(root, version, "darwin-arm64");
+        }
+        let live = root.join("0.1.0");
+        let previous = root.join("0.2.0");
+        let inactive = root.join("0.0.9");
+        prune_runtime_versions(root, "0.5.0", Some("0.2.0"), |_| {
+            vec![ProcessMatch {
+                pid: 1,
+                name: "codex".to_string(),
+                reason: String::new(),
+                exe: Some(
+                    live.canonicalize()
+                        .unwrap()
+                        .join("darwin-arm64/vendor/aarch64-apple-darwin/bin/codex")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                cmd: String::new(),
+            }]
+        })
+        .unwrap();
+        assert!(previous.exists());
+        assert!(live.exists());
+        assert!(!inactive.exists());
+
+        prune_runtime_versions(root, "0.5.0", None, |_| Vec::new()).unwrap();
+        assert!(!previous.exists());
+        assert!(!live.exists());
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            RETAINED_RUNTIME_VERSIONS
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_retention_skips_linked_version_and_platform_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for version in ["0.5.0", "0.4.0", "0.3.0", "0.1.0"] {
+            make_runtime_version(root, version, "darwin-arm64");
+        }
+        let external = tempfile::tempdir().unwrap();
+        let linked_version = root.join("0.2.0");
+        symlink(external.path(), &linked_version).unwrap();
+        let linked_platform = root.join("0.2.1").join("darwin-arm64");
+        fs::create_dir(linked_platform.parent().unwrap()).unwrap();
+        symlink(external.path(), &linked_platform).unwrap();
+        let linked_resource = make_runtime_version(root, "0.2.2", "darwin-arm64")
+            .join("darwin-arm64")
+            .join("resources");
+        symlink(external.path(), &linked_resource).unwrap();
+
+        prune_runtime_versions(root, "0.5.0", None, |_| Vec::new()).unwrap();
+        assert!(linked_version.is_symlink());
+        assert!(linked_platform.is_symlink());
+        assert!(linked_resource.is_symlink());
+        assert!(!root.join("0.1.0").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_retention_preserves_the_backing_package_of_an_aliased_pointer() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for version in ["0.5.0", "0.4.0", "0.3.0", "0.1.0"] {
+            make_runtime_version(root, version, "darwin-arm64");
+        }
+        let backing = root.join("0.1.0");
+        let alias = root.join("0.2.0");
+        fs::create_dir(&alias).unwrap();
+        symlink(backing.join("darwin-arm64"), alias.join("darwin-arm64")).unwrap();
+
+        for (active, previous) in [("0.2.0", None), ("0.5.0", Some("0.2.0"))] {
+            prune_runtime_versions(root, active, previous, |_| Vec::new()).unwrap();
+            assert!(backing.join("darwin-arm64/package.json").is_file());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_retention_defers_a_running_executable_until_the_next_sweep() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let physical = sandbox.path().join("physical");
+        fs::create_dir(&physical).unwrap();
+        let alias = sandbox.path().join("alias");
+        std::os::unix::fs::symlink(&physical, &alias).unwrap();
+        let root = alias.join("codex");
+        for version in ["0.5.0", "0.4.0", "0.3.0", "0.1.0"] {
+            make_runtime_version(&root, version, "darwin-x64");
+        }
+        let old = root.join("0.1.0");
+        let executable = old.join("darwin-x64/bin/codex");
+        fs::copy("/bin/sleep", &executable).unwrap();
+        // The platform signature on /bin/sleep does not authorize running
+        // the copied binary from a temporary package directory.
+        let signature = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(signature.status.success(), "{:?}", signature);
+        let mut child = std::process::Command::new(&executable)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+
+        prune_runtime_versions_best_effort(&root, "0.5.0", None);
+        let retained = executable.exists();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(retained);
+
+        prune_runtime_versions_best_effort(&root, "0.5.0", None);
+        assert!(!old.exists());
     }
 }

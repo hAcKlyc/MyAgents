@@ -14,8 +14,23 @@
 // Run:  npx depcruise --config .dependency-cruiser.cjs src
 // Or via npm script: `npm run lint:deps`
 
+// Heavy entrypoints stay in the same production bundle. A static edge from
+// the always-loaded router would still execute their initializers at startup.
+const tier2Rule = (name, target, internal) => ({
+  name: `sidecar-lazy-${name}`,
+  severity: 'error',
+  comment: 'Static imports initialize optional modules on every Sidecar launch. Await import() at the operation that owns first use, or share a lightweight contract (specs/tech_docs/sidecar_cold_start.md).',
+  from: { path: '^src/server/', pathNot: ['\\.(?:test|spec)\\.[cm]?[jt]sx?$', ...(internal ? [internal] : [])] },
+  to: { path: target, dynamic: false },
+});
+
 module.exports = {
   forbidden: [
+    tier2Rule('admin', '^src/server/admin-api\\.ts$'),
+    tier2Rule('bridge', '^src/server/openai-bridge/(?:index|handler)\\.ts$', '^src/server/openai-bridge/'),
+    tier2Rule('zip', '(^|/)node_modules/adm-zip/'),
+    tier2Rule('runtime', '^src/server/runtimes/(?:claude-code|codex|antigravity)\\.ts$'),
+    tier2Rule('dsh', '^src/server/integrated-runtimes/dsh/(?:adapter|runtime|process-host)\\.ts$', '^src/server/integrated-runtimes/dsh/'),
     {
       name: 'no-circular',
       severity: 'error',

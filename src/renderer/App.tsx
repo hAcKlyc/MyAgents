@@ -17,6 +17,7 @@ import {
   hashAgentName,
   hashAgentNameSync,
 } from '@/analytics';
+import { desktopSessionBirthProperties } from '@/analytics/pendingSurface';
 import {
   forwardRecordAnalyticsMilestone,
   type RecordAnalyticsMilestone,
@@ -160,6 +161,7 @@ import {
   type NotificationBadgeItem,
   type NotificationBadgeTarget,
 } from '@/utils/notificationBadgeRegistry';
+import { useChatTabHibernation } from '@/features/chat/useChatTabHibernation';
 import { resetTabToLauncher } from '@/utils/sessionTermination';
 import {
   createSessionResourceTransitionState,
@@ -182,14 +184,8 @@ import type {
   TaskCreateRequest,
   TaskDiscussionRequest,
 } from '../shared/taskDiscussion';
-import {
-  normalizeOfficialToolIds,
-  type OfficialToolId,
-} from '../shared/official-tools';
-import {
-  CODEX_SUBSCRIPTION_PROVIDER_ID,
-  getManagedCodexProviderReadiness,
-} from '../shared/config-types';
+import type { OfficialToolId } from '../shared/official-tools';
+import { getManagedCodexProviderReadiness } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import type { CapabilityInitialSelect } from '../shared/skillsTypes';
 import {
@@ -204,6 +200,7 @@ import {
 } from '@/config/services/agentConfigService';
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
+  projectPermissionModeForRuntime,
   runtimeSourceForRuntimeType,
   type RuntimeSource,
   type RuntimeType,
@@ -215,7 +212,7 @@ import type {
 } from '../shared/types/record';
 import {
   agentUsesManagedCodexProvider,
-  createRuntimeBackedProviderIdentity,
+  managedCodexAgentPermission,
   isRuntimeBackedProvider,
   toProviderExecutionIntent,
   type RuntimeBackedProviderIdentity,
@@ -272,25 +269,21 @@ function isRendererForegrounded(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
 
+type ManagedAgentPermission = Pick<import('../shared/types/agent').AgentConfig, 'providerId' | 'runtime' | 'permissionMode' | 'runtimePreference' | 'runtimeConfig'>;
+
 function resolveInitialPermissionMode(args: {
   project: Pick<Project, 'permissionMode'>;
-  agent?: { permissionMode?: unknown };
+  agent?: ManagedAgentPermission;
   defaultPermissionMode?: unknown;
 }): InitialMessage['permissionMode'] | undefined {
+  if (agentUsesManagedCodexProvider(args.agent)) {
+    return managedCodexAgentPermission(args.agent);
+  }
   return (
     normalizeInitialPermissionMode(args.agent?.permissionMode) ??
     normalizeInitialPermissionMode(args.project.permissionMode) ??
     normalizeInitialPermissionMode(args.defaultPermissionMode)
   );
-}
-
-function normalizeStringSetting(value: unknown): string | undefined {
-  const trimmed = typeof value === 'string' ? value.trim() : '';
-  return trimmed || undefined;
-}
-
-function cloneStringArray(value: string[] | undefined): string[] | undefined {
-  return value ? [...value] : undefined;
 }
 
 interface SessionRuntimeOpenIdentity {
@@ -464,6 +457,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const tab = createNewTab();
     return { tabs: [tab] as Tab[], activeTabId: tab.id };
   });
+  const focusRevision = useRef(0);
+  const rendererId = rendererAttachment.rendererId;
+  const publishTabFocus = useCallback((tabId: string) => {
+    const revision = ++focusRevision.current;
+    if (rendererId) void tauriInvoke('cmd_publish_tab_focus', { rendererId, tabId, focusRevision: revision })
+      .catch(error => console.warn('[App] Failed to publish Tab focus', error));
+  }, [rendererId]);
+  useEffect(() => { publishTabFocus(initialWorkspace.activeTabId); }, [initialWorkspace, publishTabFocus]);
   const { state: tabWorkspace, controller: tabWorkspaceController } =
     useTabWorkspaceController<Tab, typeof builtinTabModules>({
       modules: builtinTabModules,
@@ -471,6 +472,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       initialActiveTabId: initialWorkspace.activeTabId,
       maxTabs: MAX_TABS,
       onCapacityRejected: handleTabCapacityRejected,
+      onFocusChanged: publishTabFocus,
       createId: generateTabId,
       isLastTabProtected: builtinTabWorkspacePolicy.isLastTabProtected,
     });
@@ -1396,7 +1398,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 .getSnapshot()
                 .tabs.filter(
                   (tab): tab is ChatTab =>
-                    tab.view === 'chat' && tab.sessionId === sessionId,
+                    tab.view === 'chat' && !tab.parking && tab.sessionId === sessionId,
                 )
                 .map((tab) => ({
                   captured: tabWorkspaceController.capture(tab.id)!,
@@ -1486,7 +1488,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   (tab): tab is ChatTab =>
                     tab.view === 'chat' &&
                     !!tab.sessionId &&
-                    stableGone.has(tab.sessionId),
+                    !tab.parking && stableGone.has(tab.sessionId),
                 )
                 .map((tab) => ({
                   captured: tabWorkspaceController.capture(tab.id)!,
@@ -1735,6 +1737,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               tabWorkspaceController.update(tabId, 'chat', (tab) => ({
                 ...tab,
                 sessionId: newSessionId,
+                ...(identityChanges ? { parking: undefined, idleForParking: false } : {}),
                 ...(options?.newConversation || (oldSessionId && !isPendingSessionId(oldSessionId) && identityChanges) ? { discussionId: undefined, initialMessage: undefined } : {}),
               }));
             });
@@ -1973,131 +1976,73 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           await releaseTabSession(oldSessionForLaunch, targetTabId);
         }
 
+        const launchOrigin = sessionBirthHint?.origin ?? originFromDesktopSurface(pendingSurfaceForLaunch.surface);
         const configForLaunchBirth = configRef.current;
         const agentForLaunchBirth = configForLaunchBirth
           ? getProjectAgent(configForLaunchBirth, configProjects, project.path)
           : undefined;
-        const initialMessageHasExecutionSelection = Boolean(
-          initialMessage?.systemCliRuntime ||
-            initialMessage?.providerExecutionIdentity ||
-            initialMessage?.builtinSelection ||
-            initialMessage?.runtimeModel ||
-            sessionBirthHint?.providerExecutionIdentity ||
-            sessionBirthHint?.builtinSelection ||
-            sessionBirthHint?.runtimeModel,
-        );
-        const runtimeBackedProviderIdentityFromConfig = (() => {
-          if (initialMessageHasExecutionSelection || !configForLaunchBirth) {
-            return undefined;
-          }
-          if (
-            !agentUsesManagedCodexProvider(agentForLaunchBirth) ||
-            !getManagedCodexProviderReadiness(configForLaunchBirth).selectable
-          ) {
-            return undefined;
-          }
-          const model =
-            normalizeStringSetting(agentForLaunchBirth?.model) ??
-            normalizeStringSetting(project.model);
-          if (!model) {
-            return undefined;
-          }
-          return createRuntimeBackedProviderIdentity({
-            providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-            model,
-          });
-        })();
-        const runtimeBackedProviderIdentity =
-          initialMessage?.providerExecutionIdentity ??
-          sessionBirthHint?.providerExecutionIdentity ??
-          runtimeBackedProviderIdentityFromConfig;
+        const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity;
+        const runtimeModel = initialMessage?.runtimeModel !== undefined
+          ? initialMessage.runtimeModel : sessionBirthHint?.runtimeModel;
+        const systemCli = initialMessage?.systemCliRuntime;
+        const systemCliBirth = systemCli === 'codex' || systemCli === 'antigravity';
+        const managedBirth = !systemCliBirth && Boolean(identity ||
+          initialMessage?.managedCodex || sessionBirthHint?.managedCodex ||
+          (!systemCli && !initialMessage?.builtinSelection && !sessionBirthHint?.builtinSelection &&
+            runtimeModel === undefined && agentUsesManagedCodexProvider(agentForLaunchBirth)));
 
-        // For ordinary new sessions (no sessionId), generate a temporary session ID;
-        // the sidecar materializes it later. Runtime-backed providers are different:
-        // Rust must read runtime/runtimeSource/providerExecutionIdentity from
-        // sessions.json before spawning, so create a real session metadata row before
-        // ensureSessionSidecar. This covers both explicit initial-message launches
-        // and empty workspace opens whose Agent template uses Codex (订阅).
+        // Managed Codex binds its execution identity before opening Chat. A
+        // Launcher send to a configurable system CLI uses the same birth path
+        // so the Session already owns the selected settings when Chat opens.
         let effectiveSessionId = createPendingSessionId(targetTabId);
-        if (runtimeBackedProviderIdentity) {
+        if (managedBirth || systemCliBirth) {
           try {
-            const identity = runtimeBackedProviderIdentity;
-            const identityResolvedFromCurrentConfig =
-              !initialMessage?.providerExecutionIdentity &&
-              !sessionBirthHint?.providerExecutionIdentity;
-            const birth = buildRuntimeBackedInitialSessionBirth({
+            if (managedBirth && !getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
+              throw new Error('MyAgents (Codex) is not ready.');
+            }
+            const birth = systemCliBirth ? {
+              runtime: systemCli,
+              opts: {
+                runtimeSource: 'system-cli' as const,
+                model: runtimeModel,
+                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, systemCli),
+                reasoningEffort: initialMessage?.reasoningEffort,
+                mcpEnabledServers: initialMessage?.mcpEnabledServers,
+                enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds,
+              },
+            } : buildRuntimeBackedInitialSessionBirth({
               identity,
-              permissionMode:
-                initialMessage?.permissionMode ??
-                sessionBirthHint?.permissionMode ??
-                (identityResolvedFromCurrentConfig
-                  ? resolveInitialPermissionMode({
-                      project,
-                      agent: agentForLaunchBirth,
-                      defaultPermissionMode:
-                        configForLaunchBirth?.defaultPermissionMode,
-                    })
-                  : undefined),
-              reasoningEffort:
-                initialMessage?.reasoningEffort ??
-                sessionBirthHint?.reasoningEffort ??
-                (identityResolvedFromCurrentConfig
-                  ? (normalizeStringSetting(
-                      agentForLaunchBirth?.runtimeConfig?.reasoningEffort,
-                    ) ??
-                    normalizeStringSetting(
-                      agentForLaunchBirth?.reasoningEffort,
-                    ))
-                  : undefined),
-              mcpEnabledServers:
-                initialMessage?.mcpEnabledServers ??
-                sessionBirthHint?.mcpEnabledServers ??
-                (identityResolvedFromCurrentConfig
-                  ? cloneStringArray(
-                      agentForLaunchBirth?.mcpEnabledServers ??
-                        project.mcpEnabledServers,
-                    )
-                  : undefined),
-              enabledPluginIds:
-                initialMessage?.enabledPluginIds ??
-                sessionBirthHint?.enabledPluginIds ??
-                (identityResolvedFromCurrentConfig
-                  ? cloneStringArray(
-                      agentForLaunchBirth?.enabledPluginIds ??
-                        project.enabledPluginIds,
-                    )
-                  : undefined),
-              enabledOfficialToolIds:
-                initialMessage?.enabledOfficialToolIds ??
-                sessionBirthHint?.enabledOfficialToolIds ??
-                (identityResolvedFromCurrentConfig
-                  ? normalizeOfficialToolIds(
-                      agentForLaunchBirth?.enabledOfficialToolIds ??
-                        project.enabledOfficialToolIds ??
-                        [],
-                    )
-                  : undefined),
+              model: runtimeModel,
+              permissionMode: initialMessage?.permissionMode ?? sessionBirthHint?.permissionMode,
+              reasoningEffort: initialMessage?.reasoningEffort ?? sessionBirthHint?.reasoningEffort,
+              mcpEnabledServers: initialMessage?.mcpEnabledServers ?? sessionBirthHint?.mcpEnabledServers,
+              enabledPluginIds: initialMessage?.enabledPluginIds ?? sessionBirthHint?.enabledPluginIds,
+              enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds ?? sessionBirthHint?.enabledOfficialToolIds,
             });
-            console.log(
-              `[App] Runtime-backed provider launch birth: provider=${identity.providerId} runtime=${birth.runtime} source=${birth.opts.runtimeSource ?? 'none'} model=${identity.model}`,
-            );
             const prepared = await createSession(project.path, birth.runtime, {
               ...birth.opts,
-              origin:
-                sessionBirthHint?.origin ??
-                originFromDesktopSurface(pendingSurfaceForLaunch?.surface),
-              prepareForFirstUserMessage: true,
-              materializationSourceSessionId: effectiveSessionId,
+              origin: launchOrigin,
+              ...(project.agentId && isProjectVisibleToUser(project) ? { projectId: project.id } : {}),
+              ...(managedBirth ? {
+                prepareForFirstUserMessage: true,
+                materializationSourceSessionId: effectiveSessionId,
+              } : {}),
             }, { type: 'tab', id: targetTabId, pendingSessionId: effectiveSessionId });
+            if (!tabWorkspaceController.capture(targetTabId)) {
+              await releaseTabSession(prepared.id, targetTabId);
+              return false;
+            }
             effectiveSessionId = prepared.id;
           } catch (err) {
             console.error(
-              '[App] Failed to create runtime-backed provider session:',
+              '[App] Failed to create desktop session:',
               err,
             );
             setTabErrors((prev) => ({
               ...prev,
-              [targetTabId]: t('appChrome.codexSessionCreateFailed'),
+              [targetTabId]: systemCliBirth
+                ? t('appChrome.launchFailed', { message: err instanceof Error ? err.message : String(err) })
+                : t('appChrome.codexSessionCreateFailed'),
             }));
             setLoadingTabs((prev) => ({ ...prev, [targetTabId]: false }));
             launchingTabRef.current = null;
@@ -2114,16 +2059,24 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // string, which we surface via `setTabErrors` → Launcher.startError.
         // For finer-grained UX (inline phase banner during the brief
         // pending → ready window) callers can use `useSessionReady`.
-        // Apply the pending surface to the final target tab (persistent ownership
-        // may have rerouted `targetTabId` to a freshly-created tab).
-        // Set BEFORE ensureSessionSidecar — the backend may emit chat:system-init
-        // synchronously once readiness lands, and the target TabProvider needs to
-        // consume the surface from this tabId at that moment.
+        // Explicit CLI births already have a committed ID. For lazy births,
+        // make the surface available to the target Tab before system-init.
         track('workspace_open', {
           ...workspaceOpenAnalytics,
           tab_id: targetTabId,
         });
-        setPendingSessionBirth(targetTabId, pendingSurfaceForLaunch);
+        if (systemCliBirth) {
+          clearPendingSessionBirth(targetTabId);
+          track('session_new', desktopSessionBirthProperties(pendingSurfaceForLaunch, {
+            session_id: effectiveSessionId,
+            tab_id: targetTabId,
+            runtime: systemCli,
+            runtime_source: 'system-cli',
+            agent_hash: workspaceOpenAnalytics.agent_hash,
+          }, launchOrigin));
+        } else {
+          setPendingSessionBirth(targetTabId, pendingSurfaceForLaunch);
+        }
 
         // INSTANT-NAV: flip to the chat shell BEFORE awaiting the sidecar boot, so the
         // user lands in Chat instantly (the boot runs under the "AI 启动中" overlay).
@@ -2175,6 +2128,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           project.path,
           'tab',
           targetTabId,
+          ...(isPendingSessionId(effectiveSessionId) && project.agentId && isProjectVisibleToUser(project)
+            ? [{ projectId: project.id }] as const
+            : [] as const),
         );
         perfMark('launch_ensured', { tabId: targetTabId });
         console.log(`[App] Session Sidecar ensured: isNew=${result.isNew}`);
@@ -2590,7 +2546,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           tab.sessionId === sessionId
             ? {
                 ...tab,
-                sidecarConfigDisposition: result.isNew
+                sidecarConfigDisposition: tab.parking ? 'adopt' : result.isNew
                   ? 'push'
                   : tab.sidecarConfigDisposition === 'pending'
                     ? 'adopt'
@@ -2614,6 +2570,25 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     },
     [reconcileExistingSessionTabOwner, tabWorkspaceController],
   );
+
+  const setTabParking = useCallback((target: ChatTab & { sessionId: string }, parking?: ChatTab['parking']) => {
+    tabWorkspaceController.update(target.id, 'chat', tab => tab.sessionId === target.sessionId
+      ? { ...tab, parking } : tab);
+  }, [tabWorkspaceController]);
+  const updateParkingIdle = useCallback((tabId: string, idle: boolean) => {
+    tabWorkspaceController.update(tabId, 'chat', tab => tab.idleForParking === idle
+      ? tab : { ...tab, idleForParking: idle });
+  }, [tabWorkspaceController]);
+  const finishTabWake = useCallback((tabId: string, sessionId: string, restored: boolean) => {
+    tabWorkspaceController.update(tabId, 'chat', tab => tab.parking?.ownerReady && tab.sessionId === sessionId
+      ? { ...tab, parking: restored ? undefined : { phase: 'parked', failed: true } } : tab);
+  }, [tabWorkspaceController]);
+  const wakeParkedTab = useChatTabHibernation({
+    tabs, activeId: activeTabId, rendererId, focusRevision,
+    getTabs: () => tabWorkspaceController.getSnapshot().tabs,
+    transitioning: tab => !!loadingTabs[tab.id] || sessionResourceTransitionsRef.current.claims.has(tab.sessionId),
+    setParking: setTabParking, ensure: materializeExistingSessionTab,
+  });
 
   /**
    * Spawn a fresh Tab bound to an EXISTING session and reconcile its owner.
@@ -2718,6 +2693,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           // synchronously, then reconcile its process owner without yanking focus
           // back if the user moves elsewhere during a slow revive.
           setActiveTabId(targetTabId);
+          const existing = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === targetTabId);
+          if (existing?.view === 'chat' && existing.parking) {
+            if (existing.parking.phase === 'parked') await wakeParkedTab(targetTabId);
+            return true;
+          }
           const materialized = await materializeExistingSessionTab(
             targetTabId,
             sessionId,
@@ -2769,6 +2749,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [
       materializeExistingSessionTab,
       setActiveTabId,
+      wakeParkedTab,
       spawnTabForExistingSession,
       tabWorkspaceController,
       trackHistorySessionOpenAsync,
@@ -3052,9 +3033,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return;
       }
+      const target = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
       await handleOpenTargetSession(
         sessionId,
-        sourceTab.agentDir,
+        target?.agentDir ?? sourceTab.agentDir,
         title,
         historyEntrySource,
       );
@@ -3067,7 +3049,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
    * Prepare a distinct conversation before releasing this Tab's source owner.
    */
   const handleNewSession = useCallback(
-    async (tabId: string, sourceSessionId: string): Promise<boolean> => {
+    async (tabId: string, sourceSessionId: string, newWorkspacePath?: string, workspaceProjectId?: string): Promise<boolean> => {
       const currentTab = tabWorkspaceController
         .getSnapshot()
         .tabs.find((t) => t.id === tabId);
@@ -3080,15 +3062,17 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
 
       const oldSessionId = currentTab.sessionId;
+      const workspacePath = newWorkspacePath ?? currentTab.agentDir;
 
       // Each birth needs its own slot, including when the source is pending.
       const pendingSessionId = createPendingSessionId(`${tabId}-${crypto.randomUUID()}`);
       try {
         await ensureSessionSidecar(
           pendingSessionId,
-          currentTab.agentDir,
+          workspacePath,
           'tab',
           tabId,
+          ...(workspaceProjectId ? [{ projectId: workspaceProjectId }] as const : [] as const),
         );
         if (!(await reconcileSessionTabActivation(pendingSessionId, tabId))) {
           throw new Error(
@@ -3117,6 +3101,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // on the new session (e.g. user clicks "New Session" while still in IM Bot adoption window)
         tabWorkspaceController.update(tabId, 'chat', (tab) => ({
           ...tab,
+          agentDir: workspacePath,
           sessionId: pendingSessionId,
           discussionId: undefined,
           initialMessage: undefined,
@@ -3290,7 +3275,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // Optional initialSection parameter to open a specific section (e.g., 'providers')
   // Optional initialSelect to open a specific item's detail (skill/command/agent)
   const handleOpenSettings = useCallback(
-    async (initialSection?: string) => {
+    async (initialSection?: string, providerId?: string) => {
       // Track settings_open event
       track('settings_open', { section: initialSection ?? null });
       tabWorkspaceController.open('settings', {
@@ -3298,6 +3283,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         navigationIntent: {
           generation: tabWorkspaceController.nextIntentGeneration(),
           section: initialSection,
+          providerId,
         },
       });
     },
@@ -3632,6 +3618,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const handleOpenSettingsEvent = (
       event: CustomEvent<{
         section?: string;
+        providerId?: string;
         mcpServerId?: string;
         officialToolId?: OfficialToolId;
         selectItem?: CapabilityInitialSelect;
@@ -3652,7 +3639,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return;
       }
-      handleOpenSettings(section);
+      handleOpenSettings(section, event.detail?.providerId);
     };
     window.addEventListener(
       CUSTOM_EVENTS.OPEN_SETTINGS,
@@ -4240,6 +4227,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       const { sessionId, workspacePath, preview, historyEntrySource } =
         event.detail ?? {};
       if (!sessionId || !workspacePath) return;
+      const metadata = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
+      const sessionWorkspace = metadata?.agentDir ?? workspacePath;
       const pendingFilePreview: FilePreviewIntent | undefined = preview?.path
         ? {
             id: `fp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -4251,7 +4240,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         : undefined;
 
       const workspace = configProjectsRef.current.find((p) =>
-        workspacePathsEqual(p.path, workspacePath),
+        metadata?.projectId ? p.id === metadata.projectId : workspacePathsEqual(p.path, sessionWorkspace),
       );
       if (!workspace) {
         console.warn(
@@ -4261,9 +4250,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
       await handleOpenTargetSession(
         sessionId,
-        workspace?.path ?? workspacePath,
-        workspace?.displayName ||
-          getFolderName(workspace?.path ?? workspacePath),
+        sessionWorkspace,
+        metadata ? getSessionDisplayText(metadata) : workspace?.displayName || getFolderName(sessionWorkspace),
         historyEntrySource,
         { pendingFilePreview },
       );
@@ -4402,73 +4390,27 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           project.agentId && configRef.current
             ? getAgentById(configRef.current, project.agentId)
             : undefined;
-        const helperRuntime = resolveEffectiveRuntime(
-          helperAgent?.runtime,
-          helperAgent?.runtimePreference,
-          helperAgent?.runtimeConfig?.source,
-          helperAgent?.providerId,
-          undefined,
-          configRef.current?.defaultIntegratedRuntime,
+        const helperRuntime = event.detail.runtime ?? resolveEffectiveRuntime(
+          helperAgent?.runtime, helperAgent?.runtimePreference, helperAgent?.runtimeConfig?.source,
+          helperAgent?.providerId, undefined, configRef.current?.defaultIntegratedRuntime,
         );
-        const helperUsesProductProvider =
-          helperRuntime === 'builtin' || helperRuntime === 'dsh';
-        const helperProviders = projectProvidersForRuntime(
-          appProvidersRef.current,
-          helperRuntime,
-        );
+        const managedHelper = helperRuntime === 'codex' && (event.detail.runtime !== undefined
+          ? event.detail.runtimeSource === 'managed-provider' : agentUsesManagedCodexProvider(helperAgent));
+        const helperUsesProductProvider = helperRuntime === 'builtin' || helperRuntime === 'dsh';
         let builtinSelection: { providerId: string; model: string } | undefined;
-        let providerExecutionIdentity:
-          | RuntimeBackedProviderIdentity
-          | undefined;
-        if (providerId && helperUsesProductProvider) {
-          const provider = helperProviders.find((p) => p.id === providerId);
-          if (
-            provider &&
-            isProviderAvailable(
-              provider,
-              appApiKeysRef.current,
-              appProviderVerifyStatusRef.current,
-            )
-          ) {
-            const targetModel = model ?? provider.primaryModel;
-            if (isRuntimeBackedProvider(provider)) {
-              const intent = toProviderExecutionIntent(provider, targetModel);
-              if (intent.kind === 'runtime-backed-provider') {
-                providerExecutionIdentity = intent;
-              }
-            } else {
-              builtinSelection = pairBuiltinSelection(provider, model);
-            }
+        if (helperUsesProductProvider) {
+          const choices = projectProvidersForRuntime(appProvidersRef.current, helperRuntime, providerId ?? helperAgent?.providerId);
+          const chosen = choices.find(provider => provider.id === providerId);
+          if (chosen && isProviderAvailable(chosen, appApiKeysRef.current, appProviderVerifyStatusRef.current)) {
+            builtinSelection = pairBuiltinSelection(chosen, model);
+          } else {
+            const fallback = resolveBuiltinSelection({ agent: helperAgent, workspace: project }, configRef.current!,
+              choices, appApiKeysRef.current, appProviderVerifyStatusRef.current);
+            if (fallback) builtinSelection = { providerId: fallback.provider.id, model: fallback.model };
           }
         }
-        if (
-          helperUsesProductProvider &&
-          !builtinSelection &&
-          !providerExecutionIdentity
-        ) {
-          const sel = resolveBuiltinSelection(
-            { agent: helperAgent, workspace: project },
-            configRef.current!,
-            helperProviders,
-            appApiKeysRef.current,
-            appProviderVerifyStatusRef.current,
-          );
-          if (sel) {
-            if (isRuntimeBackedProvider(sel.provider)) {
-              const intent = toProviderExecutionIntent(sel.provider, sel.model);
-              if (intent.kind === 'runtime-backed-provider') {
-                providerExecutionIdentity = intent;
-              }
-            } else {
-              builtinSelection = {
-                providerId: sel.provider.id,
-                model: sel.model,
-              };
-            }
-          }
-          // else: no provider available system-wide — let Chat tab show its
-          // empty-state guidance ("请先设置模型服务").
-        }
+        const nativeModel = event.detail.runtime ? model ?? null
+          : managedHelper ? undefined : helperAgent?.runtimeConfig?.model;
         const helperPermissionMode = resolveInitialPermissionMode({
           project,
           agent: helperAgent,
@@ -4480,16 +4422,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             scenario === 'space_tool_install'
               ? description
               : buildSupportPrompt(description, appVersion ?? ''),
-          ...(helperPermissionMode
+          ...(!managedHelper && helperPermissionMode
             ? { permissionMode: helperPermissionMode }
             : {}),
           ...(builtinSelection ? { builtinSelection } : {}),
-          ...(providerExecutionIdentity
-            ? {
-                providerExecutionIdentity,
-                runtimeModel: providerExecutionIdentity.model,
-              }
-            : {}),
+          ...(managedHelper ? { managedCodex: true }
+            : !helperUsesProductProvider ? { systemCliRuntime: helperRuntime } : {}),
+          ...(!helperUsesProductProvider && nativeModel !== undefined ? { runtimeModel: nativeModel } : {}),
           images: event.detail.images,
         };
 
@@ -4603,10 +4542,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const handleOpenBugReport = useCallback(() => setShowBugReport(true), []);
 
   const handleOpenSidebarSession = useCallback(
-    (session: SessionMetadata, project: Project) =>
+    (session: SessionMetadata) =>
       handleOpenTargetSession(
         session.id,
-        project.path,
+        session.agentDir,
         getSessionDisplayText(session),
         'global_sidebar',
       ),
@@ -4849,6 +4788,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       windowPresentation,
       startupError: (tabId) => tabErrors[tabId] ?? null,
       onRetryStartup: retryDiscussionStartup,
+      onParkingIdle: updateParkingIdle,
+      onTabWakeSettled: finishTabWake,
+      onRetryWake: wakeParkedTab,
       onOpenHistorySession: handleOpenChatHistorySession,
       onOpenHistoryTag: handleOpenHistoryTag,
       onNewSession: handleNewSession,
@@ -4869,6 +4811,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [
       registerFileEditSubmitter,
       retryDiscussionStartup,
+      updateParkingIdle, finishTabWake, wakeParkedTab,
       tabErrors,
       claimSessionOpeningTransition,
       clearInitialMessage,
@@ -5167,9 +5110,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               providers={appProviders}
               apiKeys={appApiKeys}
               providerVerifyStatus={appProviderVerifyStatus}
-              initialProviderId={helperAgentDefaults.initialProviderId}
-              initialModel={helperAgentDefaults.initialModel}
-              onModelChange={helperAgentDefaults.onModelChange}
+              {...helperAgentDefaults}
               assistantEntry="tab_top"
             />
           )}

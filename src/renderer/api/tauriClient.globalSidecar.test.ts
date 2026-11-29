@@ -2,9 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLI_SESSION_HEADER, cliSessionScopeError } from '../../shared/cli-session-scope';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
 
-const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
+const mocks = vi.hoisted(() => ({ invoke: vi.fn(), close: vi.fn() }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
+vi.mock('@tauri-apps/api/core', () => ({
+    invoke: mocks.invoke,
+    Channel: class { constructor(public onmessage: (rid: number) => void) {} },
+    Resource: class { constructor(public rid: number) {} close() { return mocks.close(this.rid); } },
+}));
 vi.mock('@/utils/browserMock', () => ({ isTauriEnvironment: () => true }));
 
 async function loadClient() {
@@ -144,5 +148,41 @@ describe('tauriClient owner-addressed control dispatch', () => {
                 },
             },
         });
+    });
+});
+
+
+describe('native HTTP cancellation', () => {
+    it.each(['before', 'after'] as const)('cancels %s the resource id arrives', async timing => {
+        mocks.close.mockReset().mockResolvedValue(undefined);
+        const controller = new AbortController();
+        let reply!: (rid: number) => void;
+        let finish!: () => void;
+        mocks.invoke.mockImplementationOnce((_cmd, { cancellation }) => {
+            reply = cancellation.onmessage;
+            return new Promise<void>(resolve => { finish = resolve; });
+        });
+        const { globalSidecarFetch } = await loadClient();
+        const result = globalSidecarFetch('/api/runtime/models', { signal: controller.signal });
+        if (timing === 'before') controller.abort();
+        reply(91);
+        if (timing === 'after') controller.abort();
+        expect(mocks.close).toHaveBeenCalledExactlyOnceWith(91);
+        finish();
+        await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('removes its cancellation listener after a successful request', async () => {
+        const controller = new AbortController();
+        mocks.close.mockReset().mockResolvedValue(undefined);
+        mocks.invoke.mockImplementationOnce(async (_cmd, { cancellation }) => {
+            cancellation.onmessage(78);
+            return { status: 200, body: '[]', headers: {}, is_base64: false };
+        });
+        const { sessionSidecarFetch } = await loadClient();
+        const response = await sessionSidecarFetch('session-a', { type: 'tab', id: 'a' }, '/api/runtime/models', { signal: controller.signal });
+        controller.abort();
+        expect(response.ok).toBe(true);
+        expect(mocks.close).not.toHaveBeenCalled();
     });
 });

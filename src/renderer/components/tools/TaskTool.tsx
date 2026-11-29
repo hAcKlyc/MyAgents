@@ -680,7 +680,7 @@ export default function TaskTool({ tool }: TaskToolProps) {
   const noopApiPost = useCallback(async <T,>(_path: string, _body?: unknown): Promise<T> => { throw new Error('no apiPost'); }, []);
   const { stats: bgStats } = useBackgroundTaskPolling({
     outputFile,
-    isActive: !tool.subagentLifecycle && isBackgroundTask && !!outputFile && !isRunning && !bgComplete,
+    isActive: !tabApi?.transportPaused && !tool.subagentLifecycle && isBackgroundTask && !!outputFile && !isRunning && !bgComplete,
     apiPost: tabApi?.apiPost ?? noopApiPost
   });
 

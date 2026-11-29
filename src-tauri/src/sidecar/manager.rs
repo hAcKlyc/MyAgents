@@ -42,6 +42,7 @@ pub(super) struct RecoveryRestartIdentity {
     pub(super) prior_candidate_generation: Option<u64>,
     pub(super) owner: SidecarOwner,
     pub(super) workspace_path: PathBuf,
+    pub(super) workspace_birth: Option<crate::session_metadata::SessionWorkspace>,
     pub(super) runtime: Option<String>,
     pub(super) runtime_source: Option<String>,
 }
@@ -1204,6 +1205,7 @@ impl SidecarManager {
                 session_id: session_id.to_string(),
                 management_id: session_id.to_string(),
                 workspace_path: PathBuf::from("/tmp/sse-supervisor-test"),
+                workspace_birth: None,
                 state: SidecarState::Healthy,
                 owners: std::iter::once(owner).collect(),
                 completion_claims: HashSet::new(),
@@ -1472,6 +1474,7 @@ impl SidecarManager {
             prior_candidate_generation: recovery.candidate_generation,
             owner,
             workspace_path: recovery.workspace_path.clone(),
+            workspace_birth: recovery.workspace_birth.clone(),
             runtime: recovery.runtime.clone(),
             runtime_source: recovery.runtime_source.clone(),
         })
@@ -1861,6 +1864,19 @@ impl SidecarManager {
             active,
             recovering,
         })
+    }
+
+    pub(super) fn owns_session_generation_drain(&self, drain: &SessionGenerationDrain) -> bool {
+        drain
+            .active
+            .as_ref()
+            .zip(self.sidecars.get(&drain.session_id))
+            .is_some_and(|(expected, active)| expected.matches(&active.dispatch_gate))
+            || drain
+                .recovering
+                .as_ref()
+                .zip(self.recovering_sidecars.get(&drain.session_id))
+                .is_some_and(|(expected, recovering)| expected.matches(&recovering.dispatch_gate))
     }
 
     /// Remove only the exact closed process entries named by the completed

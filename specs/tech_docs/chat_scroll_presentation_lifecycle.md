@@ -89,9 +89,11 @@ Virtuoso 的 Footer 必须使用模块级稳定组件类型，动态内容通过
 
 主动展开消息/工具详情也是阅读意图，`onRowLayoutChanged` 在 direct-toggle 分支暂停跟随；不能再依赖展开后的几何离底来推断用户意图。搜索已挂载命中的快速路径也先调用控制器的 `pauseAutoScroll()`，再定位文字范围。
 
-`scrollToMessage()` 返回本次导航是否仍有效的只读判断，供搜索的延迟 Range 定位和工具的延迟细定位共用。控制器的一份 navigation version 只在新输入/导航或生命周期失效时更新；Session、presentation generation 和 admission 也必须仍匹配。搜索 Range / 工具 DOM 细定位在目标已挂载且 navigation 仍有效后，再调用既有 pauseAutoScroll 结束自己的索引挂载阶段，随后才执行细定位；仅在导航开始前取消前任不足以完成这次交接。它与 continuity transaction 的序号分开，因为自动的行布局补偿不能取代用户导航意图。旧回调不得在用户滚动、切换 Session 或不可呈现之后重新发起滚动。
+`scrollToMessage()` 返回本次导航是否仍有效的只读判断，供搜索的延迟 Range 定位和工具的延迟细定位共用。控制器的一份 navigation version 只在新输入、导航或生命周期失效时更新，Session、presentation generation 和 admission 也必须仍匹配。搜索在目标挂载后通过 `pauseAutoScroll()` 结束索引挂载，再定位文字范围。工具直接在聊天滚动容器内查找目标，清理控制器的待处理锚点后由 Virtuoso 的像素命令取消索引挂载。导航序号与 continuity transaction 的序号独立。旧回调不得在用户滚动、切换 Session 或不可呈现之后重新发起滚动。
 
-搜索、工具/Query 定位与 rewind/retry 调用 `pauseAutoScroll()` 后保持阅读模式，直到用户回到底部；不以固定500/2000ms定时器恢复过去的跟随决定。新的阅读输入还通过 Virtuoso 的 `scrollBy({top:0, behavior:'auto'})` 取消进行中的原生平滑滚动。react-virtuoso 4.18.3 原版的 index 定位会在动画停止后继续响应尺寸变化并重试旧目标；`scripts/patch-react-virtuoso.mjs` 在库的 scrollToIndex owner 内让新的 scrollBy，以及 imperative handle 的外部 scrollTo，清除旧的测量/动画订阅及超时。索引 owner 自身也发布 scrollTo，因此取消必须在外部命令入口完成，不能订阅公共输出而把当前索引事务自身取消。原生运动 adapter 在新 scrollTo/scrollBy 时同时撤销旧 smooth 完成计时器；新像素目标等于当前位置也必须停止旧动画，不能当作无操作跳过。两个模块格式一起校验并修复。版本固定为4.18.3，安装时应用，开发/构建/typecheck前验证；升级时必须重跑真实浏览器取消定位回归并评估移除补丁。
+右侧历史节点通过 `scrollToQuery()` 按消息 ID 定位。目标已经挂载且距对齐位置不超过一屏时，控制器通过 Virtuoso 的像素入口执行 180ms 过渡。每帧确认本次导航仍然有效，滚轮可立即接管。远处、尚未挂载或启用系统减少动态效果时直接定位。最终按索引完成测量，只补偿至少 1px 的有效偏移。控制器在结算前保留导航前的可信阅读锚点。呈现结束时取消导航，由既有恢复事务恢复该锚点。旧页前插改动目标索引时重新解析消息 ID，在 Virtuoso 的前插偏移结算后直接定位。会话末尾追加消息且目标索引保持原位时，过渡继续执行。
+
+`pauseAutoScroll()` 持续保留阅读意图，直到用户回到底部。`scripts/patch-react-virtuoso.mjs` 将显式 `scrollTo` 和 `scrollBy` 的取消放在 imperative handle 入口，库内行高补偿可以继续使用这两个通道完成测量。`scrollBy({top:0, behavior:'auto'})` 会清除未结算的索引请求，且只在已有原生动画时写入 DOM。零位移不更新 Virtuoso 的程序滚动标记，正常滚轮因此能更新方向并触发向上测量补偿。外部 `scrollTo` 即使目标像素等于当前位置也会取消旧运动。索引 owner 核对当前请求后才能重试、清理或发布结算，已排队的旧回调因此不能覆盖新请求。两个模块格式在安装时修补，开发、构建和 typecheck 前校验。版本固定为 4.18.3，升级时重新验证真实浏览器的导航结算和滚动取消。
 
 同一补丁还修正 element viewport 的垂直滚动范围投影。React 替换可见行时会先移除旧行、再更新 list padding；WebKit 可按中间状态缩小的 scrollHeight 钳制位置，即使最终总高度没有变化。Viewport 中一个绝对定位、无交互且对辅助技术隐藏的节点直接投影库已有的 `totalListHeight + deviation`，在提交期间维持模型声明的滚动范围。它位于测量列表之外，不持有高度缓存，不参与行/header/footer 测量，不改变 viewport 自身尺寸；自然内容可以超出它，行缩短也仍触发列表 ResizeObserver 并更新模型。禁止给测量列表设置固定高度或 min-height，否则可能屏蔽缩小通知、留下空白。Window/custom scroll parent 已有库级模型高度投影，horizontal 路径保持原行为。不能用原生 scroll 事件无限追底补偿中间状态回退，那会使可见范围在两段历史间持续震荡。
 
@@ -141,3 +143,5 @@ MessageList 的呈现准入与 recovery fence 继续由现有 owner 裁决；不
 连续输出回归：`npm run verify:chat-scroll -- webkit` 和 `npm run verify:chat-scroll -- chrome` 使用真实 Message/Markdown/controller/Virtuoso、合成对话及离线本地 Vite；覆盖立即/延迟历史加载后的稳定到底、多帧中间位置、快速输出的有界落后、进行中动画的输入取消、reduced-motion，以及阅读、搜索、footer 与 viewport 变化、长尾缩短后的高度回收与零多余空白；测试会输出临时录像、截图与几何快照目录。Node 补丁测试覆盖两个模块格式、幂等、从旧补丁升级与版本/字节不匹配。
 
 滚动所有权回归：`node scripts/verify-chat-scroll.mjs chrome --ownership-only`（或 `webkit`）记录真实库索引指令和原生滚动指令，验证 auto/smooth 索引向像素跟随交接后无旧索引重放、suspension / Session 撤销和同位置接管仍停止原生动画。完整 scroll 验证默认包含这些用例。该回归确认旧命令越权问题，不等于已复现用户现场的持续白屏闪烁。
+
+长会话历史导航回归 `node scripts/verify-chat-scroll.mjs chrome --history-only`（或 `webkit`）使用包含 300 条历史的真实对话列表和右侧导航。断言点击后目标行在同一位置持续呈现，向上滚动跟踪同一个可见行的实际像素位移，并检查空闲取消未发出零位移 DOM 请求。完整回归默认包含这些用例。

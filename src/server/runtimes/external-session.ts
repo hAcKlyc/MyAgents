@@ -1,3 +1,6 @@
+import { managementApi } from '../utils/management-api-client';
+import type { SystemCliCatalogTarget } from './types';
+import { raceWithAbortSignal } from '../utils/cancellation';
 import { antigravityToolTelemetryName } from '../../shared/antigravityToolTelemetry';
 import { projectMessagePage, type MessagePageRequest } from '../session-transcript/message-page';
 import { fingerprintSessionMcp } from '../session-core/mcp-sync-policy';
@@ -19,6 +22,7 @@ import {
   type AsyncQuestionSet,
   type AsyncQuestionReply,
 } from '../../shared/asyncUserQuestions';
+import type { QueueStatusItem } from '../session-core/turn-queue';
 import { getExternalPendingMessageOperations } from './external-session/operation-queue';
 // External Runtime Session Handler (v0.1.59)
 //
@@ -28,7 +32,7 @@ import { getExternalPendingMessageOperations } from './external-session/operatio
 // We only need to: spawn process, relay events, and handle permission delegation.
 
 import { createHash } from 'node:crypto';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, isProviderSuspended } from '../../shared/config-types';
 import { getProcessProxyEnvKey, getProviderProxyScopeKey, getRuntimeProxyEnvironment, setProcessProxyConfig } from '../proxy-state';
 import { isConcreteProviderRoute } from '../../shared/providerRoute';
 
@@ -61,6 +65,7 @@ import type {
   RuntimeConfigApplyMode,
   RuntimeConfigCapabilities,
   RuntimeInitialTurn,
+  SessionStartOptions,
   RuntimeProcess,
   UnifiedEvent,
   ImagePayload,
@@ -125,6 +130,7 @@ import {
   type SessionCompletionTerminal,
 } from '../../shared/sessionCompletion';
 import { isPendingSessionId } from '../../shared/constants';
+import { assertSessionPrimaryDirectory, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, SessionPrimaryDirectoryError, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   resolveManualInputResponseMode,
   type TurnOwner,
@@ -348,12 +354,17 @@ import {
 import {
   awaitExternalLifecycleStarting,
   beginExternalLifecycleStart,
+  getExternalUnbound,
+  setExternalUnbound,
+  takeExternalUnbound,
+  retireExternalUnbound,
   bindExternalSessionContext as bindExternalLifecycleSessionContext,
   buildExternalSystemInitPayload,
   clearExternalActiveRuntimeProcess,
   clearExternalPrewarmingSession,
   clearExternalRuntimeSessionId,
   getCurrentExternalBoundSessionId,
+  matchesCurrentExternalProduct,
   getExternalActivePair,
   getExternalActiveOfficialToolIds,
   getExternalActiveCapabilityRevision,
@@ -643,7 +654,8 @@ let currentTurnTraceId = '';
 let currentTurnTraceSessionId = '';
 let currentTurnAnalyticsSource: TurnAnalyticsSource | null = null;
 let currentTurnAnalyticsOrigin: SessionOrigin | null = null;
-let externalSessionMutationInFlight = false;
+let lastExternalBackgroundCompletion = 0;
+let externalSessionMutationInFlight: false | 'conversation' | 'hibernate' = false;
 /** Queue item whose force-send owns the current intentional turn interruption. */
 let externalForceTransferQueueId: string | null = null;
 let queuedDshRootRecovery: Readonly<{
@@ -762,14 +774,15 @@ let firstThinkingDeltaTraceEmitted = false;
 let firstTextDeltaTraceEmitted = false;
 const activeToolTraceStarts = new Map<string, number>();
 let activeExternalEnvPolicy: RuntimeEnvPolicy | undefined;
+const runtimeProcessWorkspaceRoots = new WeakMap<RuntimeProcess, readonly string[]>();
 let pendingExternalProxyRestart = false;
 let pendingExternalProxyRestartOriginalKey: string | null = null;
 let pendingExternalOfficialToolsRestart = false;
 let pendingExternalCapabilityRestart = false;
 // Store only selection intent. Resolve definitions and credentials from the
 // current Product catalog when creating or replacing the native session.
-let antigravityMcpIds: string[] | null = null;
-let pendingAntigravityMcpRestart = false;
+let cliSessionMcpIds: string[] | null = null;
+let pendingCliSessionMcpRestart = false;
 let externalProcessConfigInvalidationInFlight: Promise<void> | null = null;
 let dshDesiredExtensionSnapshot: ManagedCodexExtensionSnapshot | null = null;
 let dshExtensionStatus: RuntimeExtensionDiagnostics | null = null;
@@ -780,7 +793,7 @@ function clearPendingExternalProcessConfigRestarts(): void {
   pendingExternalProxyRestartOriginalKey = null;
   pendingExternalOfficialToolsRestart = false;
   pendingExternalCapabilityRestart = false;
-  pendingAntigravityMcpRestart = false;
+  pendingCliSessionMcpRestart = false;
   setManagedCodexExtensionRestartPending(false);
 }
 
@@ -789,11 +802,24 @@ function pendingExternalProcessConfigRestartReasons(): string[] {
     ...(pendingExternalProxyRestart ? ['proxy'] : []),
     ...(pendingExternalOfficialToolsRestart ? ['official-tools'] : []),
     ...(pendingExternalCapabilityRestart ? ['capabilities'] : []),
-    ...(pendingAntigravityMcpRestart ? ['antigravity-mcp'] : []),
+    ...(pendingCliSessionMcpRestart ? ['cli-session-mcp'] : []),
     ...(isManagedCodexExtensionRestartPending()
       ? ['managed-codex-extensions']
       : []),
   ];
+}
+
+function externalWorkspaceDirectoriesChanged(
+  process: RuntimeProcess | null | undefined,
+  context: Pick<ExternalSendContext, 'sessionId' | 'workspacePath' | 'scenario'>,
+): boolean {
+  const applied = process && runtimeProcessWorkspaceRoots.get(process);
+  if (!applied) return false;
+  const workspacePath = context.workspacePath ?? getExternalLifecycleWorkspacePath();
+  const snapshot = getExternalSessionMetadata(context.sessionId)
+    ?? (context.scenario.type === 'registeredAgent' ? {}
+      : pendingBirthForSession(context.sessionId)?.workspaceSnapshot ?? snapshotSessionWorkspace(workspacePath, context.sessionId));
+  return !sameWorkspaceDirectories(applied, resolveSessionWorkspaceDirectories(workspacePath, snapshot).relatedPaths);
 }
 
 function invalidateExternalMcpProjection(): void {
@@ -804,6 +830,7 @@ function invalidateExternalMcpProjection(): void {
 function applyPendingExternalProcessConfigInvalidation(
   preservePromotion?: ExternalTurnPromotionToken | null,
   restartForPermissionMode = false,
+  restartForWorkspaceDirectories = false,
 ): Promise<void> {
   if (externalProcessConfigInvalidationInFlight) {
     return externalProcessConfigInvalidationInFlight;
@@ -813,6 +840,7 @@ function applyPendingExternalProcessConfigInvalidation(
 
   const reasons = pendingExternalProcessConfigRestartReasons();
   if (restartForPermissionMode) reasons.push('permission-mode');
+  if (restartForWorkspaceDirectories) reasons.push('workspace-directories');
   if (reasons.length === 0) return Promise.resolve();
   const proxyOriginalKey = pendingExternalProxyRestartOriginalKey;
 
@@ -864,7 +892,7 @@ function applyPendingExternalProcessConfigInvalidation(
       if (reasons.includes('official-tools')) {
         pendingExternalOfficialToolsRestart = true;
       }
-      if (reasons.includes('antigravity-mcp')) pendingAntigravityMcpRestart = true;
+      if (reasons.includes('cli-session-mcp')) pendingCliSessionMcpRestart = true;
       if (reasons.includes('capabilities')) {
         pendingExternalCapabilityRestart = true;
       }
@@ -1032,6 +1060,7 @@ interface PendingRealtimeSteeredUserMessage {
   channelDelivery: TurnChannelDelivery;
   userChannelProjection: ExternalUserChannelProjection;
   admission?: Promise<void>;
+  originalUserContent?: SessionMessage['content'];
   steerAcknowledged: boolean;
   executionTurnId?: string;
 }
@@ -1113,7 +1142,13 @@ function notifyExternalMessageDispatchAccepted(
   onDispatchAccepted?.();
 }
 
-async function admitExternalAsyncQuestionReply(
+function projectsUserMessageAfterDispatch(runtimeType: RuntimeType, operation: ExternalMessageOperation): boolean {
+  return Boolean(operation.context.asyncQuestionReply) ||
+    (runtimeType === 'antigravity' && operation.inputSource === 'desktop' &&
+      operation.userProjection.surfaceMode === 'queue-started');
+}
+
+async function admitExternalUserMessageAfterDispatch(
   operation: ExternalMessageOperation,
   generation: number,
   onDispatchAccepted: (() => void) | undefined,
@@ -1138,7 +1173,7 @@ async function admitExternalAsyncQuestionReply(
     // Native admission already succeeded. Keep the accepted live projection;
     // the existing transcript append path can persist its tail at turn end.
     console.error(
-      '[external-session] Failed to persist accepted async question answer:',
+      '[external-session] Failed to persist accepted user message:',
       error,
     );
   }
@@ -1235,12 +1270,54 @@ function finalizeRejectedExternalOperation(
 function clearExternalQueueWithCancellation(
   terminal: 'cancelled' | 'failed' = 'cancelled',
   reason = 'External queued turn was cancelled',
+  retainDesktopInput = false,
 ): void {
   for (const item of clearExternalQueueOperationsWithCancellation()) {
-    broadcast('queue:cancelled', { queueId: item.queueId });
+    publishQueuedExternalCancellation(item, retainDesktopInput);
     finalizeRejectedExternalOperation(item, terminal, reason);
   }
   clearPendingRealtimeSteeredUserMessagesWithCancellation();
+}
+
+function externalQueueIdentity(context: ExternalSendContext): { clientRequestId?: string | null } {
+  return getCurrentRuntimeType() === 'antigravity'
+    ? { clientRequestId: context.clientRequestId ?? null }
+    : {};
+}
+
+function publishExternalQueueAdded(
+  { queueId, text, context, deliveryMode }: Pick<ExternalMessageOperation, 'queueId' | 'text' | 'context' | 'deliveryMode'>,
+  isInFlight: boolean,
+): void {
+  broadcast('queue:added', {
+    queueId,
+    ...externalQueueIdentity(context),
+    messageText: visibleDesktopMirrorText(text).slice(0, 100),
+    agentMentions: context.desktopQuery?.agentMentions,
+    primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
+    asyncQuestionReply: context.asyncQuestionReply,
+    isInFlight,
+    deliveryMode,
+    canCancel: !isInFlight,
+    canForceExecute: !isInFlight,
+  });
+}
+
+function publishQueuedExternalCancellation(item: ExternalMessageOperation, retainInput = false): void {
+  const { message, surfaced } = item.userProjection;
+  const retain = retainInput && usesCliSessionMcp() && item.inputSource === 'desktop' && !surfaced;
+  broadcast('queue:cancelled', {
+    queueId: item.queueId,
+    ...externalQueueIdentity(item.context),
+    ...(retain ? {
+      sessionId: item.context.sessionId,
+      failedUserMessage: {
+        id: message.id, role: 'user', timestamp: message.timestamp, content: item.text,
+        attachments: message.attachments, metadata: message.metadata,
+        desktopQuery: message.desktopQuery, asyncQuestionReply: message.asyncQuestionReply,
+      },
+    } : {}),
+  });
 }
 
 function clearPendingRealtimeSteeredUserMessagesWithCancellation(): void {
@@ -1263,7 +1340,7 @@ function clearPendingRealtimeSteeredUserMessagesWithCancellation(): void {
         continue;
       }
       markExternalUserMessageRetracted(pending.operation);
-      broadcast('queue:cancelled', { queueId: pending.queueId });
+      publishQueuedExternalCancellation(pending.operation);
       finalizeRejectedExternalOperation(pending.operation, 'cancelled', 'Session stopped before input consumption was confirmed');
     }
   }
@@ -1378,6 +1455,7 @@ function surfaceRealtimeSteeredUserMessage(
   markExternalUserMessageSurfaced(entry.operation);
   broadcast('queue:started', {
     queueId: entry.queueId,
+    ...externalQueueIdentity(entry.operation.context),
     sessionId: entry.sessionId,
     midTurnBreak: true,
     userMessage: {
@@ -1563,7 +1641,9 @@ function publishExternalUiEvent(event: string, data: unknown): void {
       ? (data as { sessionId: string }).sessionId
       : '';
   const sessionId = payloadSessionId || getExternalLifecycleSessionId();
-  if (sessionId && participatesInLiveRestore(event, data)) {
+  const antigravityQueueEvent = getCurrentRuntimeType() === 'antigravity' &&
+    (event === 'queue:added' || event === 'queue:cancelled');
+  if (sessionId && (participatesInLiveRestore(event, data) || antigravityQueueEvent)) {
     broadcastLive(event, data, {
       sessionId,
       nextRevision: nextExternalLiveRevision,
@@ -1692,7 +1772,7 @@ function resetModuleState(): void {
   pendingExternalToolInputTransports.clear();
   activeExternalEnvPolicy = undefined;
   clearPendingExternalProcessConfigRestarts();
-  antigravityMcpIds = null;
+  cliSessionMcpIds = null;
   cancelPendingBackgroundTurnSettlement();
   resetManagedCodexExtensionState();
   dshDesiredExtensionSnapshot = null;
@@ -1722,6 +1802,7 @@ export function __resetExternalSessionForTests(): void {
   }
   resetModuleState();
   externalSessionMutationInFlight = false;
+  lastExternalBackgroundCompletion = 0;
   commitCodexConversationRewindForTests = null;
 }
 
@@ -2220,7 +2301,7 @@ function pendingBirthForSession(
  * resume and generic allow-missing requests still require their cold identity. */
 function getExternalSessionMetadata(sessionId: string): SessionMetadata | null {
   const active = getActiveSessionTranscript(sessionId);
-  if (active) return active.metadata;
+  if (active) return getSessionMetadata(sessionId);
   return pendingBirthForSession(sessionId)
     ? null
     : getSessionMetadata(sessionId);
@@ -2300,7 +2381,7 @@ async function persistExternalUserMessageAdmission(params: {
   );
   markExternalUserMessagePersisted(params.operation);
 
-  if (metadataResult.preparedExisting) {
+  if (metadataResult.preparedExisting || metadataResult.seedDefaultTitle) {
     try {
       const updated = await commitPreparedSessionForFirstUserTurn(
         params.sessionId,
@@ -2380,6 +2461,7 @@ async function resumePendingDshRootOperation(
   setExternalSessionMessages(sessionId, transcript.messages, transcript.cursor);
   const images = resolveImagePayloads(sessionId, replay.images);
   assertDshResolvedImagesMatch(pending, images);
+  assertSessionPrimaryDirectory(getExternalLifecycleWorkspacePath());
 
   clearExternalPrewarmingSession();
   setExternalTurnCompleted(false);
@@ -2465,6 +2547,7 @@ async function resumePendingDshInputs(
           clientUserMessageId: input.clientUserMessageId,
         });
       } else {
+        assertSessionPrimaryDirectory(context.workspacePath ?? getExternalLifecycleWorkspacePath());
         await runtime.steerMessage(process, replay.message, images, {
           clientOperationId: input.clientOperationId,
           clientUserMessageId: input.clientUserMessageId,
@@ -2494,7 +2577,7 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
   metadataBirthPending?: boolean;
   birthOrigin?: SessionOrigin;
   runtimeConfig: ExternalRuntimeConfigSnapshot;
-}): Promise<{ preparedExisting: boolean; runtimeSessionId?: string }> {
+}): Promise<{ preparedExisting: boolean; runtimeSessionId?: string; seedDefaultTitle?: boolean }> {
   const { sessionId, workspacePath, messageText, origin, scenario, turnPath } =
     params;
   if (!sessionId) {
@@ -2528,7 +2611,13 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
       }
     }
     clearPendingExternalSessionBirth(sessionId);
-    return { preparedExisting: false };
+    // The just-admitted user message is already in the active transcript.
+    return {
+      preparedExisting: false,
+      seedDefaultTitle: scenario.type === 'desktop' && usesCliSessionMcp() &&
+        existing.title === 'New Chat' && existing.titleSource !== 'user' &&
+        (existing.stats?.messageCount ?? 0) <= 1,
+    };
   }
 
   const hasOwnedFreshStartAuthority =
@@ -2564,7 +2653,9 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     );
   }
 
-  const agent = findProjectAgentByWorkspacePath(workspacePath) as
+  const workspaceSnapshot = scenario.type === 'registeredAgent' ? undefined
+    : pendingBirth?.workspaceSnapshot ?? snapshotSessionWorkspace(workspacePath, sessionId);
+  const agent = findProjectAgentByWorkspacePath(workspacePath, workspaceSnapshot?.projectId) as
     | AgentConfig
     | undefined;
   const title = deriveSessionTitle(messageText.trim(), 40) || 'New Chat';
@@ -2579,8 +2670,16 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     fallbackRuntime: getCurrentRuntimeType(),
     title,
     origin: params.birthOrigin,
+    workspaceSnapshot,
   });
   const birthRoute = params.runtimeConfig.providerRoute;
+  if (scenario.type === 'desktop' && usesCliSessionMcp()) {
+    // An ordinary pending Chat can still materialize on its first turn.
+    meta.model = params.runtimeConfig.model;
+    meta.permissionMode = params.runtimeConfig.permissionMode ?? meta.permissionMode;
+    meta.reasoningEffort = params.runtimeConfig.reasoningEffort || 'default';
+    meta.configSnapshotAt ??= new Date().toISOString();
+  }
   if (getCurrentRuntimeType() === 'dsh' && isConcreteProviderRoute(birthRoute)) {
     meta.providerRoute = { ...birthRoute };
     meta.providerId = birthRoute.providerId;
@@ -3262,6 +3361,9 @@ export async function restoreExternalSessionState(
   }
   // If switching to a different session, reset all accumulated state to prevent contamination
   if (sessionId !== getExternalLifecycleSessionId()) {
+    const unbound = getExternalUnbound();
+    if (unbound?.target === sessionId) await awaitExternalLifecycleStarting();
+    else if (unbound) await retireExternalUnbound();
     resetModuleState();
   }
   bindExternalSessionContext({
@@ -3377,10 +3479,13 @@ export async function restoreExternalSessionState(
   console.log(
     `[external-session] Restored state for session ${sessionId}, runtimeSessionId=${JSON.stringify(summarizeSensitiveValueForLog(getExternalRuntimeSessionId()))} (${getExternalSessionMessageCount()} messages), permissionMode=${getExternalRuntimeDesiredPermissionMode() || '(default)'}, model=${getExternalRuntimeDesiredModel() || '(default)'}, effort=${getExternalRuntimeDesiredReasoningEffort() || '(default)'}`,
   );
-  if (currentRuntimeType === 'dsh' && meta?.pendingDshRootOperation) {
+  if (currentRuntimeType === 'dsh' && meta?.pendingDshRootOperation
+      && !isProviderSuspended(isConcreteProviderRoute(meta.providerRoute) ? meta.providerRoute.providerId : meta.providerId)) {
     try {
       await prewarmExternalSession({ sessionId, workspacePath, scenario });
     } catch (error) {
+      // A missing primary delays native recovery. Product history is already restored.
+      if (error instanceof SessionPrimaryDirectoryError) return { success: true };
       return {
         success: false,
         error: `DSH root operation recovery failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -3473,8 +3578,9 @@ async function applyRuntimeConfigFieldAtBoundary(
     );
     // Both native RPC and next-turn setters can reject unsupported policy.
     // Never dispatch under the previous (possibly broader) permissions.
-    if (key === 'model' || key === 'permissionMode' || active.runtime.type === 'antigravity') {
-      return `${key} ${mode} failed: ${message}`;
+    if (key === 'model' || key === 'permissionMode' || usesCliSessionMcp()) {
+      const confirmed = active.process.confirmedCliConfig?.[key];
+      return `${key} ${mode} failed: ${message}${confirmed ? ` Last confirmed value was ${confirmed}.` : ''}`;
     }
     warnings.push(`${key} ${mode} failed: ${message}`);
   }
@@ -3510,6 +3616,13 @@ async function applyExternalRuntimeConfigAtBoundary(
   source: ExternalConfigSource,
 ): Promise<ExternalConfigApplyResult> {
   applyDesiredExternalRuntimeConfigPatch(patch);
+  const warm = getExternalUnbound();
+  if (warm?.runtime === 'antigravity' && patch.permissionMode !== undefined) {
+    const next = { ...warm.options, permissionMode: patch.permissionMode };
+    if (!(await warm.ready).accepts(next) && getExternalUnbound() === warm && !isExternalLifecycleStarting()) {
+      await openUnboundTransport(warm.target, warm.runtime, next);
+    }
+  }
   if (patch.permissionMode !== undefined && getExternalActiveProcess()?.requiresPermissionModeRestart?.(patch.permissionMode)) {
     try {
       await applyPendingExternalProcessConfigInvalidation(undefined, true);
@@ -3787,6 +3900,8 @@ export function getCurrentBoundSessionId(): string {
   return getCurrentExternalBoundSessionId();
 }
 
+export { getExternalRuntimeDesiredModel };
+
 export function getExternalSessionModel(): string | null {
   return getExternalRuntimeDisplayModel();
 }
@@ -3935,6 +4050,22 @@ function isManagedCodexProductRuntime(): boolean {
     getCurrentRuntimeType() === 'codex' &&
     getCurrentRuntimeSource() === 'managed-provider'
   );
+}
+
+function usesCliSessionMcp(runtime = getCurrentRuntimeType(), source = getCurrentRuntimeSource()): boolean {
+  return runtime === 'antigravity' || (runtime === 'codex' && source === 'system-cli');
+}
+
+function cliMcpSelectionOverride(
+  metadata: SessionMetadata | null,
+  requestedIds: readonly string[] | null,
+  scenario: InteractionScenario,
+  runtime = getCurrentRuntimeType(),
+): readonly string[] | undefined {
+  // The desktop PATCH is the selection owner even if the live update is
+  // delayed while a Tab adopts its existing Sidecar.
+  return metadata && (runtime === 'codex' || scenario.type === 'desktop')
+    ? undefined : requestedIds ?? undefined;
 }
 
 function isDshProductRuntime(): boolean {
@@ -4296,17 +4427,17 @@ export async function handleExternalMcpServersChange(
   servers: readonly import('../../shared/config-types').McpServerDefinition[],
   selectedIds?: readonly string[],
 ): Promise<ProductExtensionUpdateResult & { servers?: string[] }> {
-  const antigravity = getCurrentRuntimeType() === 'antigravity';
-  if (!antigravity && !isManagedCodexProductRuntime() && !isDshProductRuntime()) {
+  const cliMcp = usesCliSessionMcp();
+  if (!cliMcp && !isManagedCodexProductRuntime() && !isDshProductRuntime()) {
     const result = notApplicableProductExtensionResult('mcp');
     return { ...result, servers: servers.map((server) => server.id) };
   }
-  const requestedIds = [...new Set(antigravity && selectedIds ? selectedIds : servers.map((server) => server.id))];
+  const requestedIds = [...new Set(cliMcp && selectedIds ? selectedIds : servers.map((server) => server.id))];
   await awaitExternalLifecycleStarting();
   const workspacePath = getExternalLifecycleWorkspacePath();
   const sessionId = getExternalLifecycleSessionId();
   if (!workspacePath) {
-    if (antigravity) antigravityMcpIds = requestedIds;
+    if (cliMcp) cliSessionMcpIds = requestedIds;
     return {
       ...pendingProductExtensionOwnerResult('mcp'),
       servers: requestedIds,
@@ -4314,23 +4445,24 @@ export async function handleExternalMcpServersChange(
   }
   try {
     const metadata = sessionId ? getExternalSessionMetadata(sessionId) : null;
-    const authoritative = resolveWorkspaceConfig(workspacePath, metadata, {
+    const resolved = resolveWorkspaceConfig(workspacePath, metadata, {
       includeMcp: true,
-      ...(antigravity ? { mcpServerIds: requestedIds } : {}),
-    }).mcpServers;
-    if (antigravity) {
-      antigravityMcpIds = requestedIds;
+      mcpServerIds: cliMcp ? cliMcpSelectionOverride(metadata, requestedIds, getExternalLifecycleScenario()) : undefined,
+    });
+    const authoritative = resolved.mcpServers;
+    if (cliMcp) {
+      cliSessionMcpIds = [...(resolved.selectedMcpServerIds ?? [])];
       const process = getExternalActiveProcess();
       const desiredRevision = fingerprintSessionMcp(authoritative);
       const effectiveRevision = process && !process.exited ? process.sessionMcpFingerprint ?? null : null;
       const busy = isExternalSessionBusy();
-      pendingAntigravityMcpRestart = effectiveRevision !== null && effectiveRevision !== desiredRevision;
-      if (pendingAntigravityMcpRestart && !busy) {
+      pendingCliSessionMcpRestart = effectiveRevision !== null && effectiveRevision !== desiredRevision;
+      if (pendingCliSessionMcpRestart && !busy) {
         await applyPendingExternalProcessConfigInvalidation();
       }
       return {
         success: true,
-        servers: requestedIds,
+        servers: cliSessionMcpIds,
         extensionStatus: {
           desiredRevision,
           effectiveRevision: hasExternalRuntimeProcess() ? effectiveRevision : null,
@@ -4354,7 +4486,7 @@ export async function handleExternalMcpServersChange(
     return { ...result, servers: requestedIds };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (antigravity) return {
+    if (cliMcp) return {
       success: false, error: message, servers: requestedIds,
       extensionStatus: { desiredRevision: '', effectiveRevision: null, state: 'failed',
         components: [{ component: 'mcp', state: 'failed', code: 'mcp_selection_rejected', message }] },
@@ -4455,7 +4587,7 @@ export function getProductExtensionConfigSnapshot(): {
   }
   if (!isManagedCodexProductRuntime()) {
     return {
-      mcpServerIds: getCurrentRuntimeType() === 'antigravity' ? antigravityMcpIds : null,
+      mcpServerIds: usesCliSessionMcp() ? cliSessionMcpIds : null,
       agentNames: null,
       enabledPluginIds: null,
     };
@@ -4720,9 +4852,10 @@ export function getLastExternalAssistantText(): string {
  */
 async function resolveAgentEnvPolicy(
   workspacePath: string,
+  projectId?: string | null,
 ): Promise<import('../../shared/types/runtime').RuntimeEnvPolicy | undefined> {
   const { resolveAgentEnvPolicy: shared } = await import('./env-utils');
-  return shared(workspacePath);
+  return shared(workspacePath, projectId);
 }
 
 /**
@@ -4762,8 +4895,9 @@ export async function startExternalSession(options: {
   skillAdmission?: ExternalSkillAdmission;
   requiredSystemSkill?: SystemSkillAdmissionRequirement;
 }): Promise<void> {
-  // Concurrency guard — wait for any in-flight start to finish
-  await awaitExternalLifecycleStarting();
+  // Several callers can wake on the same handshake. Only the first claims
+  // the next start; the others must wait for that generation as well.
+  while (isExternalLifecycleStarting()) await awaitExternalLifecycleStarting();
   if (isExternalLifecycleRunning()) {
     console.warn(
       '[external-session] Session already running, ignoring start request',
@@ -4811,17 +4945,21 @@ async function _doStartExternalSession(options: {
   skillAdmission?: ExternalSkillAdmission;
   requiredSystemSkill?: SystemSkillAdmissionRequirement;
 }): Promise<void> {
+  assertSessionPrimaryDirectory(options.workspacePath);
   const runtimeType = getCurrentRuntimeType();
   const runtimeSource = getCurrentRuntimeSource();
-  const runtime = getExternalRuntime(runtimeType);
-  setExternalActiveRuntime(runtime);
   resetExternalUserRequestedStop();
+  const runtime = await getExternalRuntime(runtimeType);
+  setExternalActiveRuntime(runtime);
+  const existingMetadataAtStart = getExternalSessionMetadata(options.sessionId);
+  const workspaceSnapshot = existingMetadataAtStart ?? (options.scenario.type === 'registeredAgent'
+    ? {} : pendingBirthForSession(options.sessionId)?.workspaceSnapshot ?? snapshotSessionWorkspace(options.workspacePath, options.sessionId));
 
   // Issue #194 — resolve agent envPolicy from disk if caller didn't pass it
   // explicitly. Most call sites (sendExternalMessage, prewarm) don't have
   // access to the agent config, so doing it here avoids N copies of the lookup.
   const resolvedEnvPolicy =
-    options.envPolicy ?? (await resolveAgentEnvPolicy(options.workspacePath));
+    options.envPolicy ?? (await resolveAgentEnvPolicy(options.workspacePath, workspaceSnapshot.projectId));
   activeExternalEnvPolicy = resolvedEnvPolicy;
 
   // Build system prompt using MyAgents' three-layer architecture.
@@ -4838,7 +4976,7 @@ async function _doStartExternalSession(options: {
   //
   // Generative-UI widget guidance is universal (no MCP equivalent) and is
   // selected for desktop scenarios without a Channel binding.
-  const existingMetadataAtStart = getExternalSessionMetadata(options.sessionId);
+  const workspaceDirectories = resolveSessionWorkspaceDirectories(options.workspacePath, workspaceSnapshot);
   if (runtimeType === 'antigravity' && !options.resumeSessionId && existingMetadataAtStart
     && (existingMetadataAtStart.runtimeBinding?.id === 'antigravity' || existingMetadataAtStart.runtime === 'antigravity')
     && ((existingMetadataAtStart.stats?.messageCount ?? 0) > 0 ||
@@ -4855,6 +4993,7 @@ async function _doStartExternalSession(options: {
     ...await readChannelPromptOptions(),
     userCliToolsEnabled: isCliToolRegistryEnabled(),
     enabledOfficialToolIds,
+    workspaceDirectories,
   } as const;
   const baseSystemPrompt =
     runtimeType === 'dsh'
@@ -4901,7 +5040,8 @@ async function _doStartExternalSession(options: {
   // with "pending-". Fix: mint a real UUID here on the first start (not resume).
   const originalSessionId = options.sessionId;
   if (isPendingSessionId(options.sessionId) && !options.resumeSessionId) {
-    const realId = crypto.randomUUID();
+    const warm = getExternalUnbound();
+    const realId = warm?.target === originalSessionId ? warm.options.sessionId : crypto.randomUUID();
     console.log(
       `[external-session] Upgrading pending session ID: ${options.sessionId} → ${realId}`,
     );
@@ -4938,16 +5078,19 @@ async function _doStartExternalSession(options: {
       : 'auto'
     : startPermissionMode;
 
-  const acpConfig = runtimeType === 'antigravity'
-    ? resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, { includeMcp: true, mcpServerIds: antigravityMcpIds ?? undefined })
+  const cliMcpConfig = usesCliSessionMcp(runtimeType, runtimeSource)
+    ? resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, {
+        includeMcp: true,
+        mcpServerIds: cliMcpSelectionOverride(existingMetadataAtStart, cliSessionMcpIds, options.scenario, runtimeType),
+      })
     : undefined;
-  const sessionMcpServers = acpConfig ? acpConfig.mcpServers : runtimeType === 'codex' && runtimeSource === 'managed-provider'
+  const sessionMcpServers = cliMcpConfig ? cliMcpConfig.mcpServers : runtimeType === 'codex' && runtimeSource === 'managed-provider'
       ? (getProductExtensionSessionMcpServers() ??
         resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, {
           includeMcp: true,
         }).mcpServers)
       : undefined;
-  if (acpConfig?.selectedMcpServerIds) antigravityMcpIds = [...acpConfig.selectedMcpServerIds];
+  if (cliMcpConfig?.selectedMcpServerIds) cliSessionMcpIds = [...cliMcpConfig.selectedMcpServerIds];
   const dshMcpServers =
     runtimeType === 'dsh'
       ? (getProductExtensionSessionMcpServers() ??
@@ -5026,6 +5169,7 @@ async function _doStartExternalSession(options: {
     pendingExternalSessionBirth = {
       sessionId: options.sessionId,
       workspacePath: options.workspacePath,
+      workspaceSnapshot,
       scenario: options.scenario,
       runtimeSessionId: pendingBirthForSession(options.sessionId)
         ?.runtimeSessionId,
@@ -5071,7 +5215,7 @@ async function _doStartExternalSession(options: {
 
   let turnAdmissionActivated = false;
   const initialOperationGeneration = getExternalOperationGeneration();
-  let persistInitialQuestionReply: (() => Promise<void>) | undefined;
+  let persistInitialAfterDispatch: (() => Promise<void>) | undefined;
   const admitInitialMessage = async (): Promise<string | undefined> => {
     if (!options.initialMessage || turnAdmissionActivated) return;
     const messageOperation = options.messageOperation;
@@ -5115,9 +5259,10 @@ async function _doStartExternalSession(options: {
       : undefined;
     const userMsg = messageOperation.userProjection.message;
     userMsg.content = decoratePreparedExternalChannelInput(String(userMsg.content), messageOperation.context);
-    if (!messageOperation.context.asyncQuestionReply) {
-    pushExternalSessionMessage(userMsg);
-    markExternalUserMessageInTranscript(messageOperation);
+    const projectAfterDispatch = projectsUserMessageAfterDispatch(runtimeType, messageOperation);
+    if (!projectAfterDispatch) {
+      pushExternalSessionMessage(userMsg);
+      markExternalUserMessageInTranscript(messageOperation);
     }
     resetTurnAccumulators();
     seedTurnWatchdogEstimate();
@@ -5131,7 +5276,7 @@ async function _doStartExternalSession(options: {
         options.turnBinding.onTerminal,
       );
     }
-    if (runtimeType !== 'antigravity' && !messageOperation.context.asyncQuestionReply) {
+    if (runtimeType !== 'antigravity' && !projectAfterDispatch) {
     notifyExternalMessageDispatchAccepted(
       messageOperation,
       options.sessionId,
@@ -5166,8 +5311,8 @@ async function _doStartExternalSession(options: {
       userChannelProjection,
       runtimeImages: options.initialImages,
     });
-    if (messageOperation.context.asyncQuestionReply) {
-      persistInitialQuestionReply = persistInitialMessage;
+    if (projectAfterDispatch) {
+      persistInitialAfterDispatch = persistInitialMessage;
     } else {
       await persistInitialMessage();
     }
@@ -5282,7 +5427,7 @@ async function _doStartExternalSession(options: {
   };
   let currentEventReceiver: ((event: UnifiedEvent) => void) | undefined;
   const nativeGeneration = getExternalRuntimeGeneration();
-  const startOnce = (resumeId: string | undefined): Promise<RuntimeProcess> => {
+  const startOnce = async (resumeId: string | undefined): Promise<RuntimeProcess> => {
     let writer = getActiveSessionTranscript(options.sessionId)?.writer;
     const receive = (event: UnifiedEvent): void => {
       writer ??= getActiveSessionTranscript(options.sessionId)?.writer;
@@ -5305,37 +5450,51 @@ async function _doStartExternalSession(options: {
       receiveRuntimeEvent(event);
     };
     currentEventReceiver = receive;
-    return runtime.startSession(
-      {
-        sessionId: options.sessionId,
-        workspacePath: options.workspacePath,
-        // Guarded turns split process startup from prompt transport. This lets
-        // Stop invalidate the promotion while initialize/resume is still
-        // awaiting and before any runtime can consume the prompt.
-        initialTurn: runtimeInitialTurn,
-        systemPromptAppend,
-        ...(dshSystemContext === undefined
-          ? {}
-          : { systemContext: dshSystemContext }),
-        model: startModel,
-        providerRoute: runtimeType === 'dsh'
-          ? options.messageOperation?.runtimeConfig.providerRoute
-          : undefined,
-        permissionMode: runtimePermissionMode,
-        reasoningEffort: startReasoningEffort,
-        requireReasoningEffort: existingMetadataAtStart?.materializationState === 'prepared' &&
-          existingMetadataAtStart.origin?.kind === 'session-inbox',
-        scenario: options.scenario,
-        resumeSessionId: resumeId,
-        disallowedTools,
-        envPolicy: resolvedEnvPolicy,
-        runtimeSource,
-        mcpServers: sessionMcpServers,
-        managedCodexExtensions: managedCodexExtensionSnapshot,
-        dshExtensions: dshExtensionSnapshot,
-      },
-      receive,
-    );
+    const startOptions: SessionStartOptions = {
+      sessionId: options.sessionId,
+      workspacePath: options.workspacePath,
+      relatedWorkspacePaths: workspaceDirectories.relatedPaths,
+      // Guarded turns split process startup from prompt transport. This lets
+      // Stop invalidate the promotion while initialize/resume is still
+      // awaiting and before any runtime can consume the prompt.
+      initialTurn: runtimeInitialTurn,
+      ...(runtimeType === 'claude-code' ? { onNativeSessionId: (id: string) => {
+        if (currentEventReceiver === receive && getExternalRuntimeGeneration() === nativeGeneration) setRuntimeSessionId(id);
+      } } : {}),
+      systemPromptAppend,
+      ...(dshSystemContext === undefined
+        ? {}
+        : { systemContext: dshSystemContext }),
+      model: startModel ?? (runtimeType === 'codex' && runtimeSource === 'system-cli'
+        && existingMetadataAtStart?.configSnapshotAt ? '' : undefined),
+      providerRoute: runtimeType === 'dsh'
+        ? options.messageOperation?.runtimeConfig.providerRoute
+        : undefined,
+      permissionMode: runtimePermissionMode,
+      reasoningEffort: runtimeType === 'codex' && runtimeSource === 'system-cli' &&
+        existingMetadataAtStart?.reasoningEffort === 'default' && !startReasoningEffort
+        ? 'default' : startReasoningEffort,
+      requireReasoningEffort: existingMetadataAtStart?.materializationState === 'prepared' &&
+        existingMetadataAtStart.origin?.kind === 'session-inbox',
+      scenario: options.scenario,
+      resumeSessionId: resumeId,
+      disallowedTools,
+      envPolicy: resolvedEnvPolicy,
+      runtimeSource,
+      mcpServers: sessionMcpServers,
+      managedCodexExtensions: managedCodexExtensionSnapshot,
+      dshExtensions: dshExtensionSnapshot,
+    };
+    const warm = takeExternalUnbound();
+    if (warm) {
+      const transport = await warm.ready;
+      if (warm.runtime === runtimeType && warm.options.sessionId === options.sessionId &&
+          warm.options.workspacePath === options.workspacePath && transport.accepts(startOptions)) {
+        return transport.bind(startOptions, receive);
+      }
+      await transport.stop();
+    }
+    return runtime.startSession(startOptions, receive);
   };
 
   let startedProcess: RuntimeProcess | null = null;
@@ -5452,6 +5611,7 @@ async function _doStartExternalSession(options: {
       enabledOfficialToolIds,
       externalSkillAdmission.revision,
     );
+    runtimeProcessWorkspaceRoots.set(process, workspaceDirectories.relatedPaths);
     if (managedCodexExtensionSnapshot) {
       markManagedCodexExtensionEffective(
         managedCodexExtensionSnapshot,
@@ -5519,6 +5679,10 @@ async function _doStartExternalSession(options: {
             status: 'dispatched',
           });
         }
+        if (runtimeType === 'antigravity' && persistInitialAfterDispatch &&
+          (process.exited || getExternalActiveProcess() !== process)) {
+          throw new Error('Antigravity CLI exited before queued input could be sent');
+        }
         await runtime.sendMessage(
           process,
           options.initialRuntimeMessage ?? options.initialMessage!,
@@ -5529,8 +5693,8 @@ async function _doStartExternalSession(options: {
           },
         );
         if (runtimeType === 'antigravity' && options.messageOperation) {
-          if (options.messageOperation.context.asyncQuestionReply && persistInitialQuestionReply) {
-            await admitExternalAsyncQuestionReply(options.messageOperation, initialOperationGeneration, options.onDispatchAccepted, persistInitialQuestionReply);
+          if (persistInitialAfterDispatch) {
+            await admitExternalUserMessageAfterDispatch(options.messageOperation, initialOperationGeneration, options.onDispatchAccepted, persistInitialAfterDispatch);
           } else {
             notifyExternalMessageDispatchAccepted(options.messageOperation, options.sessionId, options.onDispatchAccepted);
           }
@@ -5558,12 +5722,12 @@ async function _doStartExternalSession(options: {
           clientOperationId: options.messageOperation?.dshClientOperationId,
         },
       );
-      if (options.messageOperation && persistInitialQuestionReply) {
-        await admitExternalAsyncQuestionReply(
+      if (options.messageOperation && persistInitialAfterDispatch) {
+        await admitExternalUserMessageAfterDispatch(
           options.messageOperation,
           initialOperationGeneration,
           options.onDispatchAccepted,
-          persistInitialQuestionReply,
+          persistInitialAfterDispatch,
         );
       }
     }
@@ -5916,6 +6080,11 @@ async function dispatchExternalMessageOperation(
   }
   let resolvedImages: ResolvedImagePayload[] | undefined;
   try {
+    assertSessionPrimaryDirectory(operation.context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch (error) {
+    return { queued: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
     resolvedImages = context?.sessionId
       ? resolveImagePayloads(context.sessionId, images)
       : undefined;
@@ -6152,24 +6321,34 @@ async function dispatchExternalMessageOperation(
     }
   }
 
-  const acpProcess = getCurrentRuntimeType() === 'antigravity' && getExternalActiveProcess();
-  if (acpProcess && !acpProcess.exited && acpProcess.sessionMcpFingerprint) {
+  const cliProcess = usesCliSessionMcp() && getExternalActiveProcess();
+  if (cliProcess && !cliProcess.exited && cliProcess.sessionMcpFingerprint) {
     const workspacePath = operation.context.workspacePath ?? getExternalLifecycleWorkspacePath();
-    const config = resolveWorkspaceConfig(workspacePath, getExternalSessionMetadata(operation.context.sessionId), { includeMcp: true, mcpServerIds: antigravityMcpIds ?? undefined });
-    pendingAntigravityMcpRestart = fingerprintSessionMcp(config.mcpServers) !== acpProcess.sessionMcpFingerprint;
+    const metadata = getExternalSessionMetadata(operation.context.sessionId);
+    const config = resolveWorkspaceConfig(workspacePath, metadata, {
+      includeMcp: true,
+      mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, getExternalLifecycleScenario()),
+    });
+    pendingCliSessionMcpRestart = fingerprintSessionMcp(config.mcpServers) !== cliProcess.sessionMcpFingerprint;
   }
   // A previous config change may have reached a terminal boundary while the
   // old process could not be stopped. Never let a later send silently reuse
   // that invalid prompt/env owner: retry invalidation before selecting Case 3.
   const turnPermissionMode = _permissionMode ?? context?.permissionMode ?? getExternalRuntimeDesiredPermissionMode();
-  const restartForPermissionMode = getExternalActiveProcess()?.requiresPermissionModeRestart?.(turnPermissionMode);
+  const currentProcess = getExternalActiveProcess();
+  const restartForPermissionMode = currentProcess?.requiresPermissionModeRestart?.(turnPermissionMode);
+  const restartForWorkspaceDirectories = externalWorkspaceDirectoriesChanged(currentProcess, operation.context);
   if (
     restartForPermissionMode ||
+    restartForWorkspaceDirectories ||
     externalProcessConfigInvalidationInFlight ||
     pendingExternalProcessConfigRestartReasons().length > 0
   ) {
     try {
-      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode);
+      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode, restartForWorkspaceDirectories);
+      if (restartForWorkspaceDirectories && currentProcess === getExternalActiveProcess()) {
+        throw new Error('Workspace directories changed. Wait for the background commands to finish and retry.');
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6314,8 +6493,7 @@ async function dispatchExternalMessageOperation(
       });
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) || operation.userProjection.surfaced,
       };
     } catch (err) {
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6399,8 +6577,7 @@ async function dispatchExternalMessageOperation(
       });
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) || operation.userProjection.surfaced,
       };
     } catch (err) {
       if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
@@ -6437,6 +6614,7 @@ async function dispatchExternalMessageOperation(
     return { queued: false, error: 'No active runtime' };
   }
   let runtimeDispatchStarted = false;
+  const projectAfterDispatch = projectsUserMessageAfterDispatch(activeRuntime.type, operation);
   let turnAdmissionActivated = false;
   const operationGeneration = getExternalOperationGeneration();
   try {
@@ -6475,9 +6653,9 @@ async function dispatchExternalMessageOperation(
     const admissionActivityAt = shouldRecordAdmissionActivity(activityFacts)
       ? new Date().toISOString()
       : undefined;
-    if (!operation.context.asyncQuestionReply) {
-    pushExternalSessionMessage(userMsg);
-    markExternalUserMessageInTranscript(operation);
+    if (!projectAfterDispatch) {
+      pushExternalSessionMessage(userMsg);
+      markExternalUserMessageInTranscript(operation);
     }
     setExternalTurnCompleted(false);
     setExternalLastTurnSucceeded(false); // Reset for this turn (prevents stale text on failure)
@@ -6505,7 +6683,7 @@ async function dispatchExternalMessageOperation(
     if (dispatchPromotion) {
       finishExternalTurnPromotion(dispatchPromotion, { status: 'dispatched' });
     }
-    if (activeRuntime.type !== 'antigravity' && !operation.context.asyncQuestionReply) {
+    if (activeRuntime.type !== 'antigravity' && !projectAfterDispatch) {
     notifyExternalMessageDispatchAccepted(
       operation,
       getExternalLifecycleSessionId(),
@@ -6542,9 +6720,14 @@ async function dispatchExternalMessageOperation(
       userChannelProjection,
       runtimeImages: resolvedImages,
     });
-    if (!operation.context.asyncQuestionReply) await persistUserMessage();
+    if (!projectAfterDispatch) await persistUserMessage();
     if (activeProcess.exited || getExternalActiveProcess() !== activeProcess) {
-      return { queued: !operation.context.asyncQuestionReply };
+      return {
+        queued: !projectAfterDispatch,
+        ...(projectAfterDispatch && activeRuntime.type === 'antigravity' && !getExternalUserRequestedStop()
+          ? { error: 'Antigravity CLI exited before queued input could be sent' }
+          : {}),
+      };
     }
     runtimeDispatchStarted = true;
     await activeRuntime.sendMessage(
@@ -6556,11 +6739,11 @@ async function dispatchExternalMessageOperation(
         clientOperationId: operation.dshClientOperationId,
       },
     );
-    if (activeRuntime.type === 'antigravity' && !operation.context.asyncQuestionReply) {
+    if (activeRuntime.type === 'antigravity' && !projectAfterDispatch) {
       notifyExternalMessageDispatchAccepted(operation, getExternalLifecycleSessionId(), onDispatchAccepted);
     }
-    if (operation.context.asyncQuestionReply) {
-      await admitExternalAsyncQuestionReply(
+    if (projectAfterDispatch) {
+      await admitExternalUserMessageAfterDispatch(
         operation,
         operationGeneration,
         onDispatchAccepted,
@@ -6569,8 +6752,7 @@ async function dispatchExternalMessageOperation(
     }
     return {
       queued:
-        !operation.context.asyncQuestionReply ||
-        operation.userProjection.surfaced,
+        !projectAfterDispatch || operation.userProjection.surfaced,
     };
   } catch (err) {
     if (
@@ -6581,8 +6763,7 @@ async function dispatchExternalMessageOperation(
     ) {
       return {
         queued:
-          !operation.context.asyncQuestionReply ||
-          operation.userProjection.surfaced,
+          !projectAfterDispatch || operation.userProjection.surfaced,
       };
     }
     if (err instanceof ExternalTurnPromotionCanceledError) {
@@ -6648,8 +6829,13 @@ async function steerExternalMessage(input: {
   const userMsg = input.operation.userProjection.message;
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   const active = getExternalActiveSteerPair();
-  if (!active) {
-    return deferRealtimeOperationToTurnBoundary(input);
+  if (!active || externalWorkspaceDirectoriesChanged(active.process, input.context)) {
+    return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
+  }
+  try {
+    assertSessionPrimaryDirectory(input.context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch {
+    return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
   }
 
   let resolvedImages: ResolvedImagePayload[] | undefined;
@@ -6664,7 +6850,8 @@ async function steerExternalMessage(input: {
       '[external-session] failed to resolve realtime steer image attachments:',
       err,
     );
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    markExternalUserMessageRetracted(input.operation);
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: message } };
   }
 
@@ -6673,7 +6860,8 @@ async function steerExternalMessage(input: {
   );
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   if (!guarded.accepted) {
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    markExternalUserMessageRetracted(input.operation);
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: guarded.error } };
   }
 
@@ -6731,6 +6919,7 @@ async function steerExternalMessage(input: {
       resolvedImages,
     ),
     admission: admission.promise,
+    originalUserContent,
     steerAcknowledged: false,
     executionTurnId: getExternalExecutionTurnId() ?? undefined,
   });
@@ -6777,7 +6966,7 @@ async function steerExternalMessage(input: {
     );
     admission.resolve();
     if (
-      getCurrentRuntimeType() !== 'dsh' &&
+      active.runtime.type !== 'dsh' && active.runtime.type !== 'antigravity' &&
       acknowledgePendingRealtimeSteeredUserMessage(userMsg.id) &&
       isExternalTurnCompleted()
     ) {
@@ -6801,11 +6990,18 @@ async function steerExternalMessage(input: {
         }
       }
       forgetPendingRealtimeSteeredUserMessage(userMsg.id);
+      if (active.runtime.type === 'antigravity' && getExternalUserRequestedStop()) {
+        if (!input.operation.userProjection.retracted) {
+          markExternalUserMessageRetracted(input.operation);
+          publishQueuedExternalCancellation(input.operation);
+        }
+        return { result: { queued: false } };
+      }
       // This input was not admitted. Rebuild its context at the next actual
       // turn boundary rather than nesting the rejected steer projection.
       userMsg.content = originalUserContent;
       input.context.channelSnapshot = undefined;
-      return deferRealtimeOperationToTurnBoundary(input);
+      return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
     }
     const message = err instanceof Error ? err.message : String(err);
     if (dshIntentPersisted) {
@@ -6823,32 +7019,18 @@ async function steerExternalMessage(input: {
     );
     forgetPendingRealtimeSteeredUserMessage(userMsg.id);
     markExternalUserMessageRetracted(input.operation);
-    broadcast('queue:cancelled', { queueId: input.queueId });
+    publishQueuedExternalCancellation(input.operation);
     return { result: { queued: false, error: message } };
   }
 }
 
-function deferRealtimeOperationToTurnBoundary(input: {
-  queueId: string;
-  text: string;
-  operation: ExternalMessageOperation;
-  generation: number;
-}): ExternalRealtimeSteerDispatch {
-  input.operation.deliveryMode = 'turn';
-  const queued = enqueueExistingExternalMessageOperation(
-    input.operation,
-    input.generation,
-  );
-  broadcast('queue:added', {
-    queueId: input.queueId,
-    messageText: visibleDesktopMirrorText(input.text).slice(0, 100),
-    agentMentions: input.operation.context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(input.operation.context.desktopQuery?.primaryContext),
-    asyncQuestionReply: input.operation.context.asyncQuestionReply,
-    isInFlight: false,
-    deliveryMode: 'turn',
-    canCancel: true,
-    canForceExecute: true,
-  });
+function deferRealtimeOperationToTurnBoundary(
+  operation: ExternalMessageOperation,
+  generation: number,
+): ExternalRealtimeSteerDispatch {
+  operation.deliveryMode = 'turn';
+  const queued = enqueueExistingExternalMessageOperation(operation, generation);
+  publishExternalQueueAdded(operation, false);
   return {
     result: { queued: true },
     deferredDispatchAcceptance: queued.dispatchAcceptance,
@@ -6927,16 +7109,7 @@ function enqueueExternalQueuedMessage(
       dispatch: Promise.resolve({ queued: false, error: queued.error }),
     };
   }
-  broadcast('queue:added', {
-    queueId: queued.queueId,
-    messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-    asyncQuestionReply: context.asyncQuestionReply,
-    isInFlight: false,
-    deliveryMode,
-    canCancel: true,
-    canForceExecute: true,
-  });
+  publishExternalQueueAdded({ queueId: queued.queueId, text, context, deliveryMode }, false);
   void ensureQueuedDshRootRecovery().catch(() => undefined);
   scheduleExternalQueueDrainAfterDirectAdmission();
   return {
@@ -6958,7 +7131,7 @@ function pendingQueuedDshRootRecoveryContext(): Readonly<{
   const workspacePath = getExternalLifecycleWorkspacePath();
   if (!sessionId || !workspacePath) return null;
   const metadata = getSessionMetadata(sessionId);
-  if (!metadata?.pendingDshRootOperation && !metadata?.pendingDshInputs?.length)
+  if (!metadata?.pendingDshRootOperation && !metadata?.pendingDshMutation && !metadata?.pendingDshInputs?.length)
     return null;
   return { sessionId, workspacePath, scenario: getExternalLifecycleScenario() };
 }
@@ -6980,7 +7153,7 @@ function ensureQueuedDshRootRecovery(): Promise<void> {
       scheduleExternalQueueDrainAfterTurnBoundary();
       return;
     }
-    const result = await prewarmExternalSession(current);
+    const result = await prewarmExternalSession({ ...current, bindExistingDsh: true });
     if (
       !result.prewarmed &&
       pendingQueuedDshRootRecoveryContext()?.sessionId === context.sessionId
@@ -6995,8 +7168,8 @@ function ensureQueuedDshRootRecovery(): Promise<void> {
     }
   })()
     .catch((error) => {
-      const message =
-        'DSH root operation recovery failed before queued dispatch';
+      const message = error instanceof SessionPrimaryDirectoryError
+        ? error.message : 'DSH root operation recovery failed before queued dispatch';
       console.error(
         `[external-session] ${message}:`,
         summarizeExternalRuntimeMessageForLog(error),
@@ -7094,6 +7267,7 @@ function enqueueExternalInput(
   queueResponseMode: 'realtime' | 'turn',
 ): {
   queued: boolean;
+  admissionError?: string;
   queueId?: string;
   isInFlight?: boolean;
   deliveryMode?: 'realtime' | 'turn';
@@ -7102,6 +7276,17 @@ function enqueueExternalInput(
   userMessageId: string;
   dispatch: Promise<ExternalSendResult>;
 } {
+  try {
+    assertSessionPrimaryDirectory(context.workspacePath ?? getExternalLifecycleWorkspacePath());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      queued: false,
+      admissionError: message,
+      userMessageId: nextExternalUserMessageId(),
+      dispatch: Promise.resolve({ queued: false, error: message }),
+    };
+  }
   if (context.asyncQuestionReply) {
     const reply = context.asyncQuestionReply;
     const sessionId = context.sessionId;
@@ -7125,7 +7310,8 @@ function enqueueExternalInput(
     context = { ...context, queueId, beforeDispatch: guard };
   }
   const lifecycleState = getExternalLifecycleState();
-  const canSteerActiveTurn = getExternalActiveSteerPair() !== null;
+  const steerPair = getExternalActiveSteerPair();
+  const canSteerActiveTurn = steerPair !== null && !externalWorkspaceDirectoriesChanged(steerPair.process, context);
   const pendingDshRootBlocksAdmission =
     Boolean(getPendingDshRootOperation()) && !canSteerActiveTurn;
   // Mid-turn defer: turn-level external runtimes hold this as a queue pill
@@ -7193,16 +7379,7 @@ function enqueueExternalInput(
       inputSource,
       queueId,
     });
-    broadcast('queue:added', {
-      queueId,
-      messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-      asyncQuestionReply: context.asyncQuestionReply,
-      isInFlight: true,
-      deliveryMode: 'realtime',
-      canCancel: false,
-      canForceExecute: false,
-    });
+    publishExternalQueueAdded(operation, true);
     const generation = getExternalOperationGeneration();
     const dispatch = withExternalMessageOperation(operation, () =>
       chainExternalSend(
@@ -7273,11 +7450,7 @@ function enqueueExternalInput(
     userMessage: createExternalUserMessage(text, images, context.sessionId),
     surfaceMode: context.asyncQuestionReply ? 'queue-started' : 'chat-replay',
   });
-  if (context.asyncQuestionReply) {
-    broadcast('queue:added', { queueId: operation.queueId, messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
-      asyncQuestionReply: context.asyncQuestionReply, isInFlight: true, deliveryMode: 'turn', canCancel: false, canForceExecute: false });
-  }
+  if (context.asyncQuestionReply) publishExternalQueueAdded(operation, true);
   const generation = getExternalOperationGeneration();
   const dispatch = runExternalMessageOperation(
     text,
@@ -7290,6 +7463,7 @@ function enqueueExternalInput(
       ? () =>
           broadcast('queue:started', {
             queueId: operation.queueId,
+            ...externalQueueIdentity(operation.context),
             sessionId: context.sessionId,
             userMessage: operation.userProjection.message,
           })
@@ -7298,12 +7472,12 @@ function enqueueExternalInput(
   )
     .then((result) => {
       if (!result.queued && context.asyncQuestionReply)
-        broadcast('queue:cancelled', { queueId: operation.queueId });
+        publishQueuedExternalCancellation(operation);
       return result;
     })
     .catch((err) => {
       if (context.asyncQuestionReply)
-        broadcast('queue:cancelled', { queueId: operation.queueId });
+        publishQueuedExternalCancellation(operation);
       if (isExternalQueueGenerationStaleError(err)) {
         return { queued: false };
       }
@@ -7360,8 +7534,12 @@ export function enqueueExternalSendForDesktop(
   text: string, images: ImagePayload[] | undefined,
   permissionMode: string | undefined, model: string | undefined,
   context: ExternalSendContext,
-): ReturnType<typeof enqueueExternalManualInput> {
-  return enqueueExternalManualInput(text, images, permissionMode, model, context, 'desktop');
+) {
+  const queued = enqueueExternalManualInput(text, images, permissionMode, model, context, 'desktop');
+  return {
+    ...queued,
+    queueRevision: getCurrentRuntimeType() === 'antigravity' && queued.queueId ? getExternalLiveRevision() : undefined,
+  };
 }
 
 export function enqueueExternalSendForIm(
@@ -7415,7 +7593,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
         const message = `External runtime config apply failed: ${applyResult.error}`;
         console.error(`[external-session] ${message}`);
         broadcast('chat:agent-error', { message });
-        clearExternalQueueWithCancellation('failed', message);
+        clearExternalQueueWithCancellation('failed', message, true);
         setExternalSessionState('idle');
         return;
       }
@@ -7435,6 +7613,9 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
       return;
     }
 
+    if (getCurrentRuntimeType() === 'antigravity' && item.inputSource === 'desktop') {
+      publishExternalQueueAdded(item, true);
+    }
     if (realtimeOnly) {
       try {
         const dispatched = await withExternalMessageOperation(item, () => chainExternalSend(
@@ -7474,6 +7655,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
           setExternalOperationDrainInFlight(false);
           broadcast('queue:started', {
             queueId: item.queueId,
+            ...externalQueueIdentity(item.context),
             sessionId: item.context.sessionId,
             userMessage: {
               id: userMsg.id,
@@ -7498,7 +7680,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
       );
       if (result && !result.queued && !result.terminationUnconfirmed) {
         rollbackReservedExternalTurnAfterDrainFailure();
-        broadcast('queue:cancelled', { queueId: item.queueId });
+        publishQueuedExternalCancellation(item, !cancelledBeforeDispatch && Boolean(result.error));
         finalizeRejectedExternalOperation(
           item,
           cancelledBeforeDispatch || !result.error ? 'cancelled' : 'failed',
@@ -7514,7 +7696,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
         const message = err instanceof Error ? err.message : String(err);
         settleExternalMessageOperation(item, { queued: false, error: message });
         rollbackReservedExternalTurnAfterDrainFailure();
-        broadcast('queue:cancelled', { queueId: item.queueId });
+        publishQueuedExternalCancellation(item, true);
         finalizeRejectedExternalOperation(item, 'failed', message);
       }
     }
@@ -7683,7 +7865,7 @@ export async function cancelExternalQueueItem(
     broadcast('queue:cancelled', { queueId });
     return { cancelledText: '', promotion };
   }
-  broadcast('queue:cancelled', { queueId });
+  publishQueuedExternalCancellation(item);
   finalizeRejectedExternalOperation(
     item,
     'cancelled',
@@ -7700,7 +7882,7 @@ export function cancelExternalQueuedTurnsByOwner(
     preserveQueue: true,
   });
   for (const item of items) {
-    broadcast('queue:cancelled', { queueId: item.queueId });
+    publishQueuedExternalCancellation(item);
     finalizeRejectedExternalOperation(
       item,
       'cancelled',
@@ -7720,16 +7902,30 @@ export function hasExternalQueuedTurnByOwner(
 }
 
 /** Current external queue (for /chat/queue/status). Mirrors builtin getQueueStatus shape. */
-export function getExternalQueueStatus(): Array<{ id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply; agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext; canCancel?: boolean; canForceExecute?: boolean }> {
-  const queued = getExternalQueueStatusSnapshot();
-  const waiting = [
+export function getExternalQueueStatus(): QueueStatusItem[] {
+  const isAntigravity = getCurrentRuntimeType() === 'antigravity';
+  const queued = getExternalQueueStatusSnapshot(isAntigravity);
+  const pending = new Set([
     ...getExternalPendingMessageOperations(),
     ...pendingRealtimeSteeredUserMessages.map((entry) => entry.operation),
-  ];
-  for (const operation of waiting) {
-    if (!operation.context.asyncQuestionReply || operation.userProjection.surfaced || operation.userProjection.retracted) continue;
-    if (queued.some(item => item.id === operation.queueId)) continue;
-    queued.push({ id: operation.queueId, messagePreview: visibleDesktopMirrorText(operation.text).slice(0, 100), agentMentions: operation.context.desktopQuery?.agentMentions, primaryContext: desktopContextOf(operation.context.desktopQuery?.primaryContext), asyncQuestionReply: operation.context.asyncQuestionReply, canCancel: false, canForceExecute: false });
+  ]);
+  const queuedIds = new Set(queued.map((item) => item.id));
+  for (const operation of pending) {
+    const { context, userProjection } = operation;
+    const antigravityDesktopInput = isAntigravity &&
+      operation.inputSource === 'desktop' && userProjection.surfaceMode === 'queue-started';
+    if ((!context.asyncQuestionReply && !antigravityDesktopInput) ||
+      userProjection.surfaced || userProjection.retracted || queuedIds.has(operation.queueId)) continue;
+    queued.push({
+      id: operation.queueId,
+      messagePreview: visibleDesktopMirrorText(operation.text).slice(0, 100),
+      agentMentions: context.desktopQuery?.agentMentions,
+      primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
+      asyncQuestionReply: context.asyncQuestionReply,
+      ...(isAntigravity ? { clientRequestId: context.clientRequestId, isInFlight: true, deliveryMode: operation.deliveryMode } : {}),
+      canCancel: false,
+      canForceExecute: false,
+    });
   }
   if (getCurrentRuntimeType() !== 'dsh') return queued;
   const ids = new Set(queued.map((item) => item.id));
@@ -8125,13 +8321,14 @@ export async function stopExternalSession(options?: {
   const canceledPromotion = preserveCurrentPromotion
     ? null
     : cancelExternalTurnPromotion({ preserveQueue });
+  const retiredWarm = getExternalUnbound() ? await retireExternalUnbound() : false;
   const active = getExternalActivePair();
   const reason = options?.reason ?? 'user';
   const isConfigRestart = reason === 'config-restart' || reason === 'conversation-mutation';
   if (!active) {
     if (!canceledPromotion) {
       clearPendingExternalProcessConfigRestarts();
-      return false;
+      return retiredWarm;
     }
     const settlement = await canceledPromotion.settled;
     if (settlement.status === 'termination-unconfirmed') return false;
@@ -8359,23 +8556,44 @@ export function isExternalSessionActive(): boolean {
 
 /** External turn admission includes work accepted into the serialized queue. */
 export function isExternalSessionBusy(): boolean {
-  return (
-    externalSessionMutationInFlight ||
-    hasPendingDshNativeWork() ||
-    hasPendingAntigravityWork() ||
-    isExternalTurnBusy() ||
-    hasExternalSendInFlight() ||
-    hasExternalQueuedOperations() ||
-    isExternalOperationDrainInFlight()
-  );
+  return Boolean(externalSessionMutationInFlight) || externalWorkIsPending();
+}
+
+function externalWorkIsPending(): boolean {
+  return hasPendingDshNativeWork() || hasPendingAntigravityWork()
+    || isExternalTurnBusy() || hasExternalSendInFlight() || hasExternalQueuedOperations()
+    || isExternalOperationDrainInFlight();
+}
+
+export function tryReserveIdleExternalRuntime(): import('../session-engine/types').IdleRuntimeLease | null {
+  const quiet = () => !externalWorkIsPending() && !isExternalLifecycleStarting()
+    && !externalProcessConfigInvalidationInFlight && !getExternalPendingInteractiveRequests().length
+    && pendingBackgroundTurnSettlement === null && !getExternalActiveProcess()?.hasPendingBackgroundWork?.();
+  if (!quiet()) return null;
+  const lease = tryAcquireExternalSessionMutationLease('hibernate');
+  if (!lease) return null;
+  return {
+    release: lease.release,
+    idleSince: async signal => {
+      const active = getExternalActivePair();
+      const native = active?.runtime.hibernationIdleSince
+        ? await active.runtime.hibernationIdleSince(active.process, signal) : 0;
+      return native !== null && quiet() ? Math.max(native, lastExternalBackgroundCompletion) : null;
+    },
+    retire: async () => {
+      if (hasExternalRuntimeProcess() && !await stopExternalSession({ reason: 'conversation-mutation' })) {
+        throw new Error('Runtime retirement was not confirmed');
+      }
+    },
+  };
 }
 
 /** Retry through the Session's existing idle replacement and startup admission. */
 export async function retryExternalMcpServer(
   serverId: string,
 ): Promise<McpRetryResult> {
-  const antigravity = getCurrentRuntimeType() === 'antigravity';
-  if (!antigravity && !isManagedCodexProductRuntime()) {
+  const cliMcp = usesCliSessionMcp();
+  if (!cliMcp && !isManagedCodexProductRuntime()) {
     return { success: false, status: 400, errorCode: 'unsupported_runtime' };
   }
   if (
@@ -8392,12 +8610,13 @@ export async function retryExternalMcpServer(
   const sessionId = getExternalLifecycleSessionId();
   const workspacePath = getExternalLifecycleWorkspacePath();
   const scenario = getExternalLifecycleScenario();
-  const getDesiredServers = () => antigravity
-    ? resolveWorkspaceConfig(workspacePath, getExternalSessionMetadata(sessionId), {
-        includeMcp: true,
-        mcpServerIds: antigravityMcpIds ?? undefined,
-      }).mcpServers
-    : getManagedCodexDesiredSnapshot()?.mcpServers ?? [];
+  const getDesiredServers = () => {
+    if (!cliMcp) return getManagedCodexDesiredSnapshot()?.mcpServers ?? [];
+    const metadata = getExternalSessionMetadata(sessionId);
+    return resolveWorkspaceConfig(workspacePath, metadata, {
+      includeMcp: true, mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, scenario),
+    }).mcpServers;
+  };
   if (
     !failed?.desired ||
     (failed.state !== 'failed' && failed.state !== 'stopped') ||
@@ -8418,7 +8637,7 @@ export async function retryExternalMcpServer(
       const now = Date.now();
       const snapshot = setExternalMcpEffectiveSnapshot({
         configGeneration: previousSnapshot.configGeneration,
-        configFingerprint: antigravity
+        configFingerprint: cliMcp
           ? fingerprintSessionMcp(servers)
           : getManagedCodexDesiredSnapshot()?.revision ?? previousSnapshot.configFingerprint,
         catalogGeneration: (current?.catalogGeneration ?? 0) + 1,
@@ -8439,7 +8658,7 @@ export async function retryExternalMcpServer(
   try {
     pendingExternalCapabilityRestart = true;
     await applyPendingExternalProcessConfigInvalidation();
-    if (antigravity) {
+    if (cliMcp) {
       await startExternalSession({
         sessionId,
         workspacePath,
@@ -8504,6 +8723,8 @@ export async function compactExternalContext(): Promise<{
 
   let started = false;
   try {
+    const unavailable = externalConversationWorkspaceFailure(getExternalLifecycleWorkspacePath());
+    if (unavailable) return unavailable;
     const active = await getCodexConversationBranchPair();
     if (!active || active.process.exited || !active.runtime.compactContext) {
       return {
@@ -8555,11 +8776,11 @@ export async function compactExternalContext(): Promise<{
 }
 
 /** Single atomic owner for reset, rewind, and fork Session-boundary mutations. */
-export function tryAcquireExternalSessionMutationLease(): {
+export function tryAcquireExternalSessionMutationLease(kind: 'conversation' | 'hibernate' = 'conversation'): {
   release: () => void;
 } | null {
   if (externalSessionMutationInFlight) return null;
-  externalSessionMutationInFlight = true;
+  externalSessionMutationInFlight = kind;
   return {
     release: () => {
       externalSessionMutationInFlight = false;
@@ -8575,7 +8796,7 @@ export function tryAcquireExternalSessionMutationLease(): {
  */
 export function hasExternalRuntimeProcess(): boolean {
   const process = getExternalActiveProcess();
-  return Boolean(process && !process.exited);
+  return Boolean(getExternalUnbound() || (process && !process.exited));
 }
 
 export type ExternalConversationOperationResult = {
@@ -8602,6 +8823,14 @@ export type ExternalConversationOperationResult = {
   agentDir?: string;
   title?: string;
 };
+
+function externalConversationWorkspaceFailure(workspacePath: string): ExternalConversationOperationResult | undefined {
+  try {
+    assertSessionPrimaryDirectory(workspacePath);
+  } catch (error) {
+    return { success: false, status: 409, error: error instanceof Error ? error.message : String(error) };
+  }
+}
 
 function externalConversationBranchFailure(
   error: unknown,
@@ -8698,6 +8927,7 @@ async function recoverPendingDshConversationMutationAfterLease(): Promise<void> 
     restartSidecarForConversationMutation('source-stop-unconfirmed');
     return;
   }
+  if (externalConversationWorkspaceFailure(workspacePath)) return;
   const recovery = await prewarmExternalSession({
     sessionId,
     workspacePath,
@@ -8741,6 +8971,7 @@ async function getDshConversationMutationPair(): Promise<
     sessionId,
     workspacePath,
     scenario: getExternalLifecycleScenario(),
+    bindExistingDsh: true,
   });
   if (!prewarm.prewarmed && !hasExternalRuntimeProcess()) return null;
   active = getExternalActivePair();
@@ -8808,6 +9039,8 @@ async function forkDshConversation(
         error: 'The DSH Session binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(source.agentDir);
+    if (unavailable) return unavailable;
     const active = await getDshConversationMutationPair();
     if (!active) {
       return {
@@ -8967,6 +9200,8 @@ async function rewindDshConversation(
         error: 'The DSH Session binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(metadata.agentDir);
+    if (unavailable) return unavailable;
     const active = await getDshConversationMutationPair();
     if (!active) {
       return {
@@ -9167,6 +9402,8 @@ export async function rewindExternalConversation(
     if (!metadata || !data || !metadata.runtimeSessionId) {
       return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'The Codex conversation binding is unavailable' };
     }
+    const unavailable = externalConversationWorkspaceFailure(metadata.agentDir);
+    if (unavailable) return unavailable;
     const targetUserIndex = data.messages.findIndex(message => message.id === userMessageId && message.role === 'user');
     const anchoredAssistants = data.messages.filter(message => (
       message.role === 'assistant'
@@ -9347,6 +9584,8 @@ export async function forkExternalConversation(
         error: 'The Codex conversation binding is unavailable',
       };
     }
+    const unavailable = externalConversationWorkspaceFailure(source.agentDir);
+    if (unavailable) return unavailable;
     const targetIndex = source.messages.findIndex(
       (message) =>
         message.id === assistantMessageId && message.role === 'assistant',
@@ -9389,7 +9628,7 @@ export async function forkExternalConversation(
 
     const legacyAgent = source.configSnapshotAt
       ? undefined
-      : (findProjectAgentByWorkspacePath(source.agentDir) as
+      : (findProjectAgentByWorkspacePath(source.agentDir, source.projectId) as
           | AgentConfig
           | undefined);
     const legacyFallback = legacyAgent
@@ -9504,31 +9743,6 @@ export async function retryLastExternalUserMessage(
   return rewindDshConversation(userMessageId, undefined, true);
 }
 
-/**
- * Pre-warm an external runtime process so the first user message skips the
- * cold-start cost (spawn + `initialize` + native Session open/resume +
- * prompt-file write). Integrated DSH is intentionally resume-only here: a fresh DSH
- * native Session is born with the first admitted Product turn, after Product
- * Session identity is stable.
- *
- * Called from the `/api/runtime/prewarm` HTTP endpoint when the frontend opens
- * a Chat tab backed by a persistent protocol runtime (Integrated DSH or Codex).
- * Claude Code's `-p` mode exits after every turn, so pre-warming it is wasted
- * work — the endpoint gates that out before reaching this path.
- *
- * Flow:
- *   1. Bail out if a session is already active (pre-warm is idempotent).
- *   2. Call startExternalSession with NO initialMessage — the runtime spawns
- *      the CLI, does its handshake, opens or resumes a session, and then sits
- *      idle. Fresh DSH Sessions skip this path.
- *   3. First real user message hits sendExternalMessage Case 3 (process alive)
- *      and writes directly to stdin via activeRuntime.sendMessage — no cold
- *      boot.
- *
- * The startExternalSession `startingPromise` guard serializes pre-warm against
- * any concurrent send, so a user who sends a message before pre-warm finishes
- * spawning is safely queued behind it.
- */
 export function resolvePrewarmModel(
   metaModel: string | undefined,
   callerModel: string | undefined,
@@ -9536,13 +9750,35 @@ export function resolvePrewarmModel(
   return metaModel ?? callerModel;
 }
 
+async function openUnboundTransport(target: string, runtimeType: RuntimeType, initial: SessionStartOptions): Promise<void> {
+  assertSessionPrimaryDirectory(initial.workspacePath);
+  const finish = beginExternalLifecycleStart(target);
+  const retiring = retireExternalUnbound();
+  const ready = (async () => {
+    await retiring;
+    const runtime = await getExternalRuntime(runtimeType);
+    if (!runtime.prewarmUnbound) throw new Error(`Runtime ${runtimeType} cannot prewarm an unbound transport`);
+    initial.envPolicy = await resolveAgentEnvPolicy(initial.workspacePath, getExternalSessionMetadata(target)?.projectId);
+    return runtime.prewarmUnbound(initial);
+  })();
+  setExternalUnbound({ target, runtime: runtimeType, options: initial, ready });
+  try { await ready; }
+  catch (error) {
+    if (getExternalUnbound()?.ready === ready) takeExternalUnbound();
+    throw error;
+  } finally { finish(); }
+}
+
 export async function prewarmExternalSession(options: {
   sessionId: string;
   workspacePath: string;
   scenario: InteractionScenario;
   model?: string;
+  /** Native recovery / mutation needs the persisted DSH session before a user turn. */
+  bindExistingDsh?: boolean;
 }): Promise<{ prewarmed: boolean; reason?: string }> {
   const runtimeType = getCurrentRuntimeType();
+  if (externalSessionMutationInFlight === 'hibernate') return { prewarmed: false, reason: 'Session is hibernating' };
   const start = nowMs();
   emitPerfTrace({
     trace: 'runtime',
@@ -9665,20 +9901,14 @@ export async function prewarmExternalSession(options: {
       ? getExternalRuntimeSessionId()
       : undefined;
 
-  if (runtimeType === 'dsh' && !resumeSessionId) {
-    emitPerfTrace({
-      trace: 'runtime',
-      phase: 'prewarm_skipped',
-      runtime: runtimeType,
-      sessionId: options.sessionId,
-      durationMs: elapsedMs(start),
-      status: 'skipped',
-      detail: { reason: 'awaiting_first_turn' },
-    });
-    return {
-      prewarmed: false,
-      reason: 'Fresh DSH Session starts with the first Product turn',
-    };
+  const canonicalDshTarget = runtimeType === 'dsh' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(options.sessionId);
+  const resumeDshWork = runtimeType === 'dsh' && (options.bindExistingDsh || meta?.pendingDshRootOperation ||
+    meta?.pendingDshMutation || Boolean(meta?.pendingDshInputs?.length));
+  if (resumeDshWork && !resumeSessionId) {
+    return { prewarmed: false, reason: 'No native DSH Session to resume' };
+  }
+  if (runtimeType === 'dsh' && !canonicalDshTarget && !resumeSessionId) {
+    return { prewarmed: false, reason: 'Fresh DSH Session starts with the first Product turn' };
   }
 
   // Permission always comes from the persisted Session/Agent authority. A Tab
@@ -9696,15 +9926,32 @@ export async function prewarmExternalSession(options: {
   );
 
   try {
-    await startExternalSession({
-      sessionId: options.sessionId,
-      workspacePath: options.workspacePath,
-      // initialMessage intentionally omitted — this is the pre-warm signal
-      model: effectiveModel,
-      permissionMode: effectivePermissionMode,
-      scenario: options.scenario,
-      resumeSessionId,
-    });
+    const idleDshTarget = canonicalDshTarget && !resumeDshWork;
+    if (idleDshTarget || (runtimeType === 'antigravity' && !resumeSessionId)) {
+      const current = getExternalUnbound();
+      if (current?.target === options.sessionId && current.runtime === runtimeType) {
+        return { prewarmed: false, reason: 'Session already warm' };
+      }
+      const initial: SessionStartOptions = {
+        ...options,
+        sessionId: isPendingSessionId(options.sessionId) ? crypto.randomUUID() : options.sessionId,
+        runtimeSource: getCurrentRuntimeSource(),
+        permissionMode: effectivePermissionMode,
+        relatedWorkspacePaths: resolveSessionWorkspaceDirectories(options.workspacePath,
+          meta ?? (options.scenario.type === 'registeredAgent' ? {} : snapshotSessionWorkspace(options.workspacePath, options.sessionId))).relatedPaths,
+      };
+      await openUnboundTransport(options.sessionId, runtimeType, initial);
+    } else {
+      await startExternalSession({
+        sessionId: options.sessionId,
+        workspacePath: options.workspacePath,
+        // initialMessage intentionally omitted — this is the pre-warm signal
+        model: effectiveModel,
+        permissionMode: effectivePermissionMode,
+        scenario: options.scenario,
+        resumeSessionId,
+      });
+    }
   } catch (error) {
     emitPerfTrace({
       trace: 'runtime',
@@ -9738,64 +9985,73 @@ export async function queryRuntimeModels(
     runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
     signal?: AbortSignal;
     throwOnError?: boolean;
+    inventoryRevision?: string;
+    desktopInventory?: boolean;
   } = {},
 ): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
   const runtimeSource =
     runtimeType === 'antigravity' ? 'system-cli' : runtimeType === 'codex' ? options.runtimeSource ?? 'system-cli' : undefined;
-  const catalogSessionId = getCurrentBoundSessionId();
-  const sessionCatalog = runtimeType === 'codex' || runtimeType === 'antigravity';
+  const sessionCatalog = (runtimeType === 'codex' || runtimeType === 'antigravity') &&
+    getCurrentRuntimeType() === runtimeType && getCurrentRuntimeSource() === runtimeSource;
+  const sessionRole = process.env.MYAGENTS_SIDECAR_ROLE === 'session';
+  const productId = getCurrentBoundSessionId();
+  const changed = () => new Error('Runtime Session changed during model discovery');
+  const readOwner = () => {
+    const pair = sessionCatalog ? getExternalActivePair() : null;
+    return pair?.runtime.type === runtimeType && !pair.process.exited ? pair : null;
+  };
+  const verifyProduct = () => {
+    options.signal?.throwIfAborted();
+    if (sessionCatalog && productId && !matchesCurrentExternalProduct(productId)) throw changed();
+  };
+  const waitForLifecycle = () => {
+    const starting = awaitExternalLifecycleStarting();
+    return options.signal ? raceWithAbortSignal(starting, options.signal) : starting;
+  };
   try {
-    if (sessionCatalog && getCurrentRuntimeType() === runtimeType && getCurrentRuntimeSource() === runtimeSource) {
-      await awaitExternalLifecycleStarting();
-    }
-    const runtime = sessionCatalog ? getExternalActiveRuntime() : null;
-    const process = runtime?.type === runtimeType && runtimeSource === getCurrentRuntimeSource()
-      ? getExternalActiveProcess()
-      : null;
-    const readAntigravitySessionCatalog = async () => {
-      if (runtimeType !== 'antigravity' || getCurrentRuntimeType() !== runtimeType) return null;
-      await awaitExternalLifecycleStarting();
+    if (sessionCatalog) await waitForLifecycle();
+    verifyProduct();
+    const generation = getExternalRuntimeGeneration();
+    const bound = readOwner();
+    let catalogTarget: SystemCliCatalogTarget | undefined;
+    if (options.desktopInventory && process.env.MYAGENTS_SIDECAR_ROLE === 'global'
+        && runtimeSource === 'system-cli' && (runtimeType === 'codex' || runtimeType === 'antigravity')) {
+      const result = await managementApi(`/api/runtime/model-catalog-target?runtime=${runtimeType}`, 'GET', undefined,
+        { parentSignal: options.signal });
       options.signal?.throwIfAborted();
-      const current = getExternalActivePair();
-      const currentSessionId = getCurrentBoundSessionId();
-      if (current?.runtime.type !== runtimeType || current.process.exited) return null;
-      if (catalogSessionId && !isPendingSessionId(catalogSessionId) && catalogSessionId !== currentSessionId) {
-        throw new Error('Runtime Session changed during model discovery');
-      }
-      return current.runtime.queryModels({ process: current.process, runtimeSource, signal: options.signal });
-    };
-    let models: unknown[];
-    try {
-      models = runtime && process && !process.exited
-        ? await runtime.queryModels({ runtimeSource, process, signal: options.signal })
-        : await queryRuntimeModelsSingleFlight(
-            runtimeType,
-            (signal) => getExternalRuntime(runtimeType).queryModels({ runtimeSource, signal }),
-            runtimeSource,
-            options.signal,
-          );
-    } catch (error) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
-      throw error;
+      if (result.ok !== true) throw new Error(String(result.error ?? 'System CLI installation unavailable'));
+      catalogTarget = result.target as SystemCliCatalogTarget;
     }
+    const discoveryScope = catalogTarget?.revision
+      ?? (sessionRole && sessionCatalog && runtimeType === 'antigravity' && !bound
+        ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
+        : sessionRole ? undefined : options.inventoryRevision);
+    const query = bound
+      ? bound.runtime.queryModels({ runtimeSource, process: bound.process, signal: options.signal })
+      : queryRuntimeModelsSingleFlight(
+          runtimeType,
+          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal, catalogTarget }),
+          runtimeSource, options.signal, discoveryScope,
+        );
+    let result: unknown[];
+    let failure: { error: unknown } | undefined;
+    try { result = await query; }
+    catch (error) { failure = { error }; result = []; }
 
-    // A temporary Antigravity catalog can race a pending Tab's first prompt
-    // or a configuration restart. Use the ready process's native catalog.
-    if (runtimeType === 'antigravity' && !process && isExternalLifecycleStarting()) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
+    if (sessionCatalog && isExternalLifecycleStarting()) await waitForLifecycle();
+    verifyProduct();
+    const latest = readOwner();
+    if (sessionCatalog && (latest?.process !== bound?.process || generation !== getExternalRuntimeGeneration())) {
+      if (runtimeType !== 'antigravity' || !latest) throw changed();
+      // Even an empty directory published by this bound ACP worker is authoritative.
+      const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
+      verifyProduct();
+      if (readOwner()?.process !== latest.process) throw changed();
+      return models;
     }
-    const currentProcess = getExternalActiveRuntime()?.type === runtimeType && runtimeSource === getCurrentRuntimeSource()
-      ? getExternalActiveProcess()
-      : null;
-    if (sessionCatalog && currentProcess !== process) {
-      const sessionModels = await readAntigravitySessionCatalog();
-      if (sessionModels) return sessionModels;
-      throw new Error('Runtime Session changed during model discovery');
-    }
-    return models;
+    if (failure) throw failure.error;
+    return result;
   } catch (err) {
     if (!options.signal?.aborted) {
       console.error(`[external-session] Failed to query models for ${runtimeType}:`,
@@ -9809,10 +10065,10 @@ export async function queryRuntimeModels(
 /**
  * Get permission modes for a given runtime type
  */
-export function getRuntimePermissionModes(runtimeType: RuntimeType): unknown[] {
+export async function getRuntimePermissionModes(runtimeType: RuntimeType): Promise<unknown[]> {
   if (runtimeType === 'builtin') return [];
   try {
-    const runtime = getExternalRuntime(runtimeType);
+    const runtime = await getExternalRuntime(runtimeType);
     return runtime.getPermissionModes();
   } catch {
     return [];
@@ -10826,11 +11082,11 @@ function handleUnifiedEvent(event: UnifiedEvent): void {
     // Native terminal notifications can precede the turn/start response. Keep
     // accepted user -> assistant content ordered using the queue owner's native
     // admission promise. This never waits for product persistence. Early native
-    // output cannot be assigned to the preceding user while the answer's actual
+    // output cannot be assigned to the preceding user while the current input's
     // admission is still being resolved.
     const pending = getExternalPendingMessageOperations().find((operation) =>
       Boolean(
-        operation.context.asyncQuestionReply &&
+        projectsUserMessageAfterDispatch(getCurrentRuntimeType(), operation) &&
           isExternalTurnCurrent(operation.queueId) &&
           !operation.userProjection.retracted,
       ),
@@ -11028,6 +11284,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       break;
 
     case 'background_work_settled':
+      lastExternalBackgroundCompletion = Date.now();
       if (isExternalTurnCompleted() && !isExternalTurnFinalizationInFlight()) {
         if (!settlePendingBackgroundTurn()) {
           setExternalSessionState('idle');
@@ -11386,6 +11643,9 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'subagent_lifecycle': {
+      if (event.status !== 'running') {
+        lastExternalBackgroundCompletion = Math.max(lastExternalBackgroundCompletion, event.observedAt);
+      }
       const product = presentation?.content;
       const target = product?.tool(event.parentToolUseId);
       const lifecycle = product
@@ -11758,7 +12018,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'mcp_runtime_replacement_required': {
-      if (getCurrentRuntimeType() === 'antigravity') {
+      if (usesCliSessionMcp()) {
         pendingExternalCapabilityRestart = true;
         if (!isExternalSessionBusy()) void applyPendingExternalProcessConfigInvalidation().catch(() => {});
         break;
@@ -11826,13 +12086,18 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       break;
     }
 
+    case 'user_message_deferred':
     case 'user_message_cancelled': {
-      const entry = takePendingRealtimeSteeredUserMessage(
-        event.clientUserMessageId,
-      );
-      if (entry) {
+      const entry = takePendingRealtimeSteeredUserMessage(event.clientUserMessageId);
+      if (!entry) break;
+      if (event.kind === 'user_message_deferred' && entry.operation.inputSource === 'desktop' &&
+        entry.originalUserContent !== undefined) {
+        entry.operation.userProjection.message.content = entry.originalUserContent;
+        entry.operation.context.channelSnapshot = undefined;
+        deferRealtimeOperationToTurnBoundary(entry.operation, getExternalOperationGeneration());
+      } else {
         markExternalUserMessageRetracted(entry.operation);
-        broadcast('queue:cancelled', { queueId: entry.queueId });
+        publishQueuedExternalCancellation(entry.operation);
         finalizeRejectedExternalOperation(entry.operation, 'cancelled', 'Runtime cancelled queued input before consumption');
       }
       break;
@@ -11865,7 +12130,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       // RPC-acknowledged pill at the turn boundary. An unresolved RPC is not
       // acceptance: it may still return the exact no-active rejection and must
       // remain available for turn-boundary demotion without transcript writes.
-      if (getCurrentRuntimeType() !== 'dsh')
+      if (getCurrentRuntimeType() !== 'dsh' && getCurrentRuntimeType() !== 'antigravity')
         surfaceAcknowledgedPendingRealtimeSteeredUserMessages();
       if (getCurrentRuntimeType() !== 'antigravity') {
         finalizeExternalSubagentLifecycleProjection(

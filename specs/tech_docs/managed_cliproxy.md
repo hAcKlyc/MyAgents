@@ -1,5 +1,7 @@
 # 托管 CLIProxy 组件
 
+当前构建通过 `src/shared/managed-cliproxy-available.json` 暂停 Antigravity 订阅供应商。设置、模型目录和执行准入共用此构建值，Rust 跳过 CLIProxy 初始化与预热，已有账号和会话保留。下文说明该供应商启用时的行为。独立的 Antigravity CLI Runtime 使用自己的执行和登录入口。
+
 `antigravity-sub` 使用 Rust 管理的原版 CLIProxy Anthropic 接口，可由 Claude Agent SDK 或 Integrated DSH 执行，不经过 OpenAI Bridge。随包基线由 `src/shared/managed-cliproxy-source.json` 锁定；线上资源按最低 MyAgents 版本选择，独立于客户端发版。组件完整性、资源策略与模型目录分开裁决。MyAgents 不维护模型白名单，不以模型请求验证登录。
 
 ## Owner 与数据流

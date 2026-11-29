@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getAllMcpServers, getEffectiveMcpServers, resolveWorkspaceConfig } from './admin-config';
+import { getAllEffectiveProviders, getAllMcpServers, getEffectiveMcpServers, resolveWorkspaceConfig } from './admin-config';
 
 const scratchDirs: string[] = [];
 
@@ -13,6 +13,31 @@ afterEach(() => {
   for (const scratch of scratchDirs.splice(0)) {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+it('uses the selected primary model to construct a DSH workspace route before materializing credentials', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'myagents-primary-route-'));
+  scratchDirs.push(scratch);
+  vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', scratch);
+  const configDir = join(scratch, '.myagents');
+  mkdirSync(configDir);
+  const config = {
+    defaultIntegratedRuntime: 'dsh',
+    agents: [{ id: 'owner', providerId: 'fake', workspacePath: '/workspace' }],
+    providerPrimaryModels: { fake: 'second' }, providerApiKeys: { fake: 'synthetic-test-key' },
+  };
+  mkdirSync(join(configDir, 'providers'));
+  writeFileSync(join(configDir, 'providers', 'fake.json'), JSON.stringify({
+    id: 'fake', type: 'api', primaryModel: 'first', models: [{ model: 'first' }, { model: 'second' }], config: {},
+  }));
+  writeFileSync(join(configDir, 'config.json'), JSON.stringify(config));
+  writeFileSync(join(configDir, 'projects.json'), JSON.stringify([{ id: 'p', path: '/workspace', agentId: 'owner' }]));
+  expect(getAllEffectiveProviders().find(provider => provider.id === 'fake')?.primaryModel).toBe('second');
+  const owned = { id: 'legacy-dsh', runtime: 'dsh', providerId: 'fake', configSnapshotAt: new Date().toISOString() } as Parameters<typeof resolveWorkspaceConfig>[1];
+  expect(resolveWorkspaceConfig('/workspace', owned)).toMatchObject({ model: 'second', providerRoute: { providerId: 'fake', model: 'second' } });
+  expect(resolveWorkspaceConfig('/workspace')).toMatchObject({
+    permissionMode: 'approval-required', model: 'second', providerRoute: { providerId: 'fake', model: 'second' },
+  });
 });
 
 describe('server MCP catalogue merge', () => {

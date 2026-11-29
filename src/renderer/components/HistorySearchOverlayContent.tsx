@@ -62,7 +62,7 @@ import {
 
 interface HistorySearchOverlayContentProps {
     projects: Project[];
-    onOpenSession: (session: SessionMetadata, project: Project) => void;
+    onOpenSession: (session: SessionMetadata, project?: Project) => void;
     onRenameSession: (sessionId: string, title: string) => Promise<SessionMetadata | null>;
     onClose: () => void;
     taskCenterData: TaskCenterData;
@@ -79,7 +79,7 @@ const BROWSE_FILTER_OPTIONS: { key: BrowseFilter; labelKey: string }[] = [
 
 interface HistorySessionRowProps {
     session: SessionMetadata;
-    project: Project;
+    project?: Project;
     tags: SessionTag[];
     deleteProtected: boolean;
     onOpen: () => void;
@@ -135,9 +135,9 @@ const HistorySessionRow = memo(function HistorySessionRow({
                     )}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45">
-                    <WorkspaceIcon icon={project.icon} size={14} />
+                    <WorkspaceIcon icon={project?.icon} size={14} />
                     <span className="max-w-[80px] truncate">
-                        {getFolderName(project.path)}
+                        {getFolderName(project?.path ?? session.agentDir)}
                     </span>
                 </div>
 
@@ -190,9 +190,9 @@ const HistorySearchResultRow = memo(function HistorySearchResultRow({
 }: {
     hit: SessionSearchHit;
     session: SessionMetadata;
-    project: Project;
+    project?: Project;
     deleteProtected: boolean;
-    onOpen: (session: SessionMetadata, project: Project) => void;
+    onOpen: (session: SessionMetadata, project?: Project) => void;
     onContextMenu: (event: React.MouseEvent<HTMLDivElement>, session: SessionMetadata) => void;
     onShowStats: (event: React.MouseEvent, session: SessionMetadata) => void;
     onDelete: (event: React.MouseEvent, session: SessionMetadata) => void;
@@ -238,7 +238,9 @@ export default memo(function HistorySearchOverlayContent({
     const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all');
     const [workspaceFilter, setWorkspaceFilter] = useState<string>('all');
     const [selectedUserTag, setSelectedUserTag] = useState<string | null>(() => tagIntent?.tag ?? null);
-    const searchWorkspaces = useMemo(() => projects.map(project => project.path), [projects]);
+    const searchWorkspaces = useMemo(() => [...new Set([
+        ...projects.map(project => project.path), ...sessions.map(session => session.agentDir),
+    ])], [projects, sessions]);
     const search = useHistorySearch({ query: searchQuery, tag: selectedUserTag,
         workspaces: searchWorkspaces, composing,
         enabled: isSearchMode && !parseSessionIdQuery(searchQuery),
@@ -290,23 +292,29 @@ export default memo(function HistorySearchOverlayContent({
         setSearchQuery('');
     }, []);
 
-    const projectsByWorkspace = useMemo(() => {
+    const { projectsById, projectsByWorkspace } = useMemo(() => {
+        const byId = new Map<string, Project>();
         const byWorkspace = new Map<string, Project>();
         for (const project of projects) {
+            if (!byId.has(project.id)) byId.set(project.id, project);
             byWorkspace.set(normalizeWorkspacePathIdentity(project.path), project);
         }
-        return byWorkspace;
+        return { projectsById: byId, projectsByWorkspace: byWorkspace };
     }, [projects]);
 
     const getProjectForSession = useCallback(
-        (session: SessionMetadata): Project | undefined =>
-            projectsByWorkspace.get(normalizeWorkspacePathIdentity(session.agentDir)),
-        [projectsByWorkspace],
+        (session: SessionMetadata): Project | undefined => {
+            if (session.origin?.kind === 'registered-agent' || session.projectId === null) return undefined;
+            return session.projectId === undefined
+                ? projectsByWorkspace.get(normalizeWorkspacePathIdentity(session.agentDir))
+                : projectsById.get(session.projectId);
+        },
+        [projectsById, projectsByWorkspace],
     );
 
     const userTagSummaries = useMemo(
-        () => deriveSessionUserTagSummaries(sessions.filter((session) => !!getProjectForSession(session))),
-        [getProjectForSession, sessions],
+        () => deriveSessionUserTagSummaries(sessions),
+        [sessions],
     );
     if (selectedUserTag && !isSessionsLoading
         && !userTagSummaries.some(tag => tag.name.toLowerCase() === selectedUserTag.toLowerCase())) {
@@ -358,26 +366,17 @@ export default memo(function HistorySearchOverlayContent({
         })),
     ], [workspaceOptions, t]);
 
-    // Filter sessions
-    const filteredSessions = useMemo(() => {
-        return sessions.filter(session => {
-            if (browseFilter === 'favorite' && !session.favorite) return false;
-            if (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag)) return false;
-
-            // Workspace filter
-            if (workspaceFilter !== 'all') {
-                const proj = getProjectForSession(session);
-                if (!proj || getFolderName(proj.path) !== workspaceFilter) return false;
-            }
-
-            return true;
-        });
+    const browseRows = useMemo(() => {
+        const rows: Array<{ session: SessionMetadata; project?: Project }> = [];
+        for (const session of sessions) {
+            if (browseFilter === 'favorite' && !session.favorite) continue;
+            if (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag)) continue;
+            const project = getProjectForSession(session);
+            if (workspaceFilter !== 'all' && (!project || getFolderName(project.path) !== workspaceFilter)) continue;
+            rows.push({ session, project });
+        }
+        return rows;
     }, [sessions, browseFilter, selectedUserTag, workspaceFilter, getProjectForSession]);
-
-    const browseRows = useMemo(() => filteredSessions.flatMap((session) => {
-        const project = getProjectForSession(session);
-        return project ? [{ session, project }] : [];
-    }), [filteredSessions, getProjectForSession]);
 
     // Paste-to-jump (Issue #260): if the query is a pasted session id (bare or
     // the `SessionID: <uuid>` copy-button format), resolve it directly against
@@ -393,7 +392,7 @@ export default memo(function HistorySearchOverlayContent({
             && (!selectedUserTag || sessionHasUserTag(s.userTags, selectedUserTag))
         ));
         const project = session ? getProjectForSession(session) : undefined;
-        if (session && project) return { kind: 'found' as const, session, project };
+        if (session) return { kind: 'found' as const, session, project };
         return { kind: 'notFound' as const };
     }, [searchQuery, selectedUserTag, sessions, getProjectForSession]);
 
@@ -415,7 +414,7 @@ export default memo(function HistorySearchOverlayContent({
         if (isSessionDeleted(hit.sessionId)) return [];
         const session = hit.session;
         const project = getProjectForSession(session);
-        if (!project || (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag))) return [];
+        if (selectedUserTag && !sessionHasUserTag(session.userTags, selectedUserTag)) return [];
         return [{ hit, session, project }];
     });
 
@@ -703,9 +702,9 @@ export default memo(function HistorySearchOverlayContent({
                                                 {getSessionDisplayText(directSessionMatch.session)}
                                             </span>
                                             <div className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45">
-                                                <WorkspaceIcon icon={directSessionMatch.project.icon} size={14} />
+                                                <WorkspaceIcon icon={directSessionMatch.project?.icon} size={14} />
                                                 <span className="max-w-[80px] truncate">
-                                                    {getFolderName(directSessionMatch.project.path)}
+                                                    {getFolderName(directSessionMatch.project?.path ?? directSessionMatch.session.agentDir)}
                                                 </span>
                                             </div>
                                         </div>

@@ -12,33 +12,28 @@ import { useTranslation } from 'react-i18next';
 
 import { Popover } from '@/components/ui/Popover';
 import Tip from '@/components/Tip';
-import { RUNTIME_PRESENTATION } from '@/components/runtimePresentation';
+import { RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
+import { CUSTOM_EVENTS } from '../../shared/constants';
+import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
 import { openExternal } from '@/utils/openExternal';
-import type { RuntimeType, RuntimeDetections } from '../../shared/types/runtime';
+import type { RuntimeDetections } from '../../shared/types/runtime';
 import {
   AGENT_RUNTIME_DISTRIBUTION_POLICY,
   isRuntimeAllowedByDistribution,
   type AgentRuntimeDistributionPolicy,
 } from '../../shared/integrated-runtimes/distribution-policy';
 
-// Runtime types that have backend implementations (not just type definitions)
-const IMPLEMENTED_RUNTIMES = new Set<RuntimeType>(['builtin', 'dsh', 'claude-code', 'codex', 'antigravity']);
-
-// ─── Runtime display metadata ───
-
-const RUNTIME_OPTIONS: {
-  type: RuntimeType;
-  name: string;
-  group: 'integrated' | 'external';
-}[] = [
-    { type: 'builtin', name: RUNTIME_PRESENTATION.builtin.name, group: 'integrated' },
-    { type: 'dsh', name: RUNTIME_PRESENTATION.dsh.name, group: 'integrated' },
-    { type: 'claude-code', name: RUNTIME_PRESENTATION['claude-code'].name, group: 'external' },
-    { type: 'antigravity', name: RUNTIME_PRESENTATION.antigravity.name, group: 'external' },
-    { type: 'codex', name: RUNTIME_PRESENTATION.codex.name, group: 'external' },
-  ];
+const RUNTIME_OPTIONS: { type: RuntimeOption; group: 'integrated' | 'external' }[] = [
+  { type: 'builtin', group: 'integrated' },
+  { type: 'dsh', group: 'integrated' },
+  { type: 'managed-codex', group: 'integrated' },
+  { type: 'claude-code', group: 'external' },
+  { type: 'antigravity', group: 'external' },
+  { type: 'codex', group: 'external' },
+];
 
 function RuntimeGroupHeading({ group }: { group: 'integrated' | 'external' }) {
   const { t } = useTranslation('chat');
@@ -64,14 +59,18 @@ function RuntimeGroupHeading({ group }: { group: 'integrated' | 'external' }) {
 // ─── Component ───
 
 interface RuntimeSelectorProps {
-  value: RuntimeType;
+  value: RuntimeOption;
+  managedCodexConfig?: Parameters<typeof getManagedCodexProviderReadiness>[0];
+  follow?: { label: string; selected: boolean; onSelect: () => void };
   detections: RuntimeDetections;
   detecting?: boolean;
   detectionFailed?: boolean;
   onDetectAgain?: () => void;
-  onChange: (runtime: RuntimeType) => void;
+  onChange: (runtime: RuntimeOption) => void;
   variant?: 'launcher' | 'panel';
   onOpenSettings?: () => void;
+  onOpenChange?: (open: boolean) => void;
+  onNavigateToProvider?: () => void;
   disabled?: boolean;
   disabledReason?: string;
   onDisabledClick?: () => void;
@@ -81,13 +80,15 @@ interface RuntimeSelectorProps {
 
 export default memo(function RuntimeSelector({
   value,
+  managedCodexConfig,
+  follow,
   detections,
   detecting = false,
   detectionFailed = false,
   onDetectAgain,
   onChange,
   variant = 'launcher',
-  onOpenSettings,
+  onOpenSettings, onOpenChange, onNavigateToProvider,
   disabled = false,
   disabledReason,
   onDisabledClick,
@@ -95,14 +96,18 @@ export default memo(function RuntimeSelector({
   integratedOnly = false,
 }: RuntimeSelectorProps) {
   const { t } = useTranslation('chat');
-  const [open, setOpen] = useState(false);
+  const [open, setMenuOpen] = useState(false);
+  const setOpen = useCallback((next: boolean) => {
+    setMenuOpen(next);
+    onOpenChange?.(next);
+  }, [onOpenChange]);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!disabled || !open) return;
     const timer = window.setTimeout(() => setOpen(false), 0);
     return () => window.clearTimeout(timer);
-  }, [disabled, open]);
+  }, [disabled, open, setOpen]);
 
   const menuOpen = open && !disabled;
 
@@ -112,21 +117,14 @@ export default memo(function RuntimeSelector({
     return false;
   }, menuOpen ? 10 : -1);
 
-  const handleSelect = useCallback((type: RuntimeType) => {
-    if (disabled) return;
-    const detection = detections[type];
-    if (!detection?.installed) return; // Can't select uninstalled runtime
-    setOpen(false);
-    onChange(type);
-  }, [detections, onChange, disabled]);
-
-  const availableOptions = RUNTIME_OPTIONS.filter(option =>
-    (!integratedOnly || option.group === 'integrated') &&
-    isRuntimeAllowedByDistribution(distributionPolicy, option.type),
-  );
-  const currentOption = availableOptions.find(o => o.type === value) ?? availableOptions[0];
-  if (!currentOption) return null;
-
+  const managed = getManagedCodexProviderReadiness(managedCodexConfig ?? {});
+  const availableOptions = RUNTIME_OPTIONS.filter(({ type, group }) => {
+    if (type === 'managed-codex') return !integratedOnly && managed.visible &&
+      !getPlatformHiddenProviderIds().includes(CODEX_SUBSCRIPTION_PROVIDER_ID) &&
+      isRuntimeAllowedByDistribution(distributionPolicy, 'codex', 'managed-provider');
+    return (!integratedOnly || group === 'integrated') && isRuntimeAllowedByDistribution(distributionPolicy, type);
+  });
+  const currentName = follow?.selected ? follow.label : RUNTIME_PRESENTATION[value].name;
   return (
     <>
       <button
@@ -149,11 +147,11 @@ export default memo(function RuntimeSelector({
           ? 'cursor-not-allowed opacity-50'
           : 'hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] hover:[--runtime-icon-surface:var(--hover-bg)]'
         }`}
-        title={disabled ? disabledReason : `Runtime: ${currentOption.name}`}
+        title={disabled ? disabledReason : `Runtime: ${currentName}`}
       >
         <span className="flex min-w-0 items-center gap-3">
           <RuntimeIcon type={value} size={16} />
-          {variant === 'panel' && <span className="truncate">{currentOption.name}</span>}
+          {variant === 'panel' && <span className="truncate">{currentName}</span>}
         </span>
         <ChevronUpIcon className={`h-3 w-3 shrink-0 text-[var(--ink-muted)] transition-transform ${menuOpen ? '' : 'rotate-180'}`} />
       </button>
@@ -178,61 +176,64 @@ export default memo(function RuntimeSelector({
             </button>
           )}
         </div>
-        {availableOptions.map((opt, index) => {
-          const detection = detections[opt.type];
-          const installed = opt.type === 'builtin' || (detection?.installed && detection.reason !== 'protocol-mismatch' && IMPLEMENTED_RUNTIMES.has(opt.type));
-          const selected = opt.type === value;
-          const help = opt.type === 'antigravity' && !installed && !detecting && !detectionFailed;
-          const groupStart = index === 0 || availableOptions[index - 1].group !== opt.group;
+        {follow && (
+          <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]"
+            aria-pressed={follow.selected} onClick={() => { setOpen(false); follow.onSelect(); }}>
+            {follow.label}
+          </button>
+        )}
+        {availableOptions.map(({ type, group }, index) => {
+          const isManaged = type === 'managed-codex';
+          const detection = isManaged ? undefined : detections[type];
+          const available = isManaged ? managed.selectable : type === 'builtin' ||
+            !!(detection?.installed && detection.reason !== 'protocol-mismatch');
+          const selected = !follow?.selected && type === value;
+          const name = RUNTIME_PRESENTATION[type].name;
+          const agyGuide = type === 'antigravity' && !available && !detecting && !detectionFailed;
+          const action = isManaged && !available
+            ? t(managed.reason === 'provider-disabled' ? 'runtime.enable' :
+                managed.reason === 'runtime-downloading' ? 'runtime.downloading' :
+                managed.reason === 'auth-logging-in' ? 'runtime.loggingIn' :
+                managed.reason.startsWith('auth-') ? 'runtime.login' : 'runtime.download')
+            : agyGuide ? t('runtime.agyInstallGuide') : undefined;
+          const content = <>
+            <span className="flex w-9 shrink-0 items-center"><RuntimeIcon type={type} size={20} /></span>
+            <span className="min-w-0 flex-1 truncate text-sm font-medium">{name}</span>
+          </>;
           return (
-            <div key={opt.type}>
-              {groupStart && (
-                <>
-                  {index > 0 && <div className="mx-3 my-2 h-px bg-[var(--line-subtle)]" />}
-                  <RuntimeGroupHeading group={opt.group} />
-                </>
-              )}
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (installed) handleSelect(opt.type);
-                }}
-                disabled={!installed}
-                aria-pressed={selected}
-                title={opt.name}
-                className={`flex w-full items-center gap-3 px-3 py-3 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${selected && installed
-                  ? 'bg-[var(--accent-warm-subtle)] [--runtime-icon-surface:var(--accent-warm-subtle)]'
-                  : '[--runtime-icon-surface:var(--paper-elevated)]'
-                } ${installed
-                  ? selected ? '' : 'hover:bg-[var(--hover-bg)] hover:[--runtime-icon-surface:var(--hover-bg)]'
-                  : 'cursor-not-allowed opacity-40'
-                }`}
-              >
-                <span className="flex w-9 shrink-0 items-center">
-                  <RuntimeIcon type={opt.type} size={20} />
-                </span>
-                <span className={`min-w-0 flex-1 truncate text-sm font-medium ${selected ? 'text-[var(--accent)]' : 'text-[var(--ink)]'}`}>
-                  {opt.name}
-                </span>
-                {installed ? (
-                  <CheckIcon className={`h-3.5 w-3.5 shrink-0 text-[var(--accent)] ${selected ? '' : 'invisible'}`} aria-hidden="true" />
-                ) : (
-                  <span className="shrink-0 text-xs text-[var(--ink-subtle)]">
-                    {detecting ? t('runtime.detecting') : detectionFailed ? t('runtime.detectFailed') : opt.type === 'antigravity' ? t(detection?.installed ? 'runtime.upgradeAgy' : 'runtime.installAgy') : detection?.installed && !IMPLEMENTED_RUNTIMES.has(opt.type)
-                      ? t('runtime.comingSoon')
-                      : t('runtime.notInstalled')}
-                  </span>
-                )}
-              </button>
-              {help && (
-                <button
-                  type="button"
-                  className="ml-[60px] mb-1 rounded px-1.5 py-0.5 text-xs text-[var(--accent)] hover:underline"
-                  onClick={() => { void openExternal('https://antigravity.google/docs/cli/tutorial'); }}
-                >
-                  {t('runtime.agyInstallGuide')}
+            <div key={type}>
+              {(index === 0 || availableOptions[index - 1].group !== group) && <>
+                {index > 0 && <div className="mx-3 my-2 h-px bg-[var(--line-subtle)]" />}
+                <RuntimeGroupHeading group={group} />
+              </>}
+              {available ? (
+                <button type="button" title={name} aria-pressed={selected}
+                  className={`flex w-full items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${selected
+                    ? 'bg-[var(--accent-warm-subtle)] text-[var(--accent)] [--runtime-icon-surface:var(--accent-warm-subtle)]'
+                    : 'hover:bg-[var(--hover-bg)] hover:[--runtime-icon-surface:var(--hover-bg)]'}`}
+                  onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
+                  {content}
+                  {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
                 </button>
+              ) : (
+                <div className="flex w-full items-center gap-2 px-3 py-3">
+                  <button type="button" disabled title={name} className="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 text-left opacity-40">
+                    {content}
+                    {!action && <span className="shrink-0 text-xs">{t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}</span>}
+                  </button>
+                  {action && <button type="button" className="shrink-0 rounded px-1 py-0.5 text-xs font-medium text-[var(--accent)] hover:underline"
+                    onClick={event => {
+                      event.stopPropagation();
+                      setOpen(false);
+                      if (agyGuide) void openExternal('https://antigravity.google/docs/cli/tutorial');
+                      else {
+                        onNavigateToProvider?.();
+                        window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, {
+                          detail: { section: 'providers', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID },
+                        }));
+                      }
+                    }}>{action}</button>}
+                </div>
               )}
             </div>
           );

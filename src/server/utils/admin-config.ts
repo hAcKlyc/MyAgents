@@ -21,20 +21,22 @@ import {
 } from 'fs';
 import { resolve } from 'path';
 import { getHomeDirOrNull } from './platform';
-import { normalizeConfigMcpSelections, normalizeProjectMcpSelections, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
+import { hasLegacySystemCodexMcpSelection, normalizeConfigMcpSelections, normalizeProjectMcpSelections, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { promoteAgentMcpJsonToGlobal } from '../../shared/mcpConfig';
-import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, PermissionMode, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
+import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
 import {
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   applyManagedCodexProviderReadiness,
   applyProviderEnablementAndOrder,
+  applyProviderPrimaryModels,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   completeModelAliases,
   getManagedCodexProviderReadiness,
   isProviderEnabled,
+  isProviderSuspended,
   mergePresetCustomModels,
   PRESET_MCP_SERVERS,
   PRESET_PROVIDERS,
@@ -44,6 +46,7 @@ import {
 } from '../../shared/config-types';
 import {
   agentUsesManagedCodexProvider,
+  managedCodexAgentModel, managedCodexAgentPermission,
   isRuntimeBackedProvider,
   projectManagedCodexPermissionToRuntime,
 } from '../../shared/providerExecution';
@@ -66,7 +69,9 @@ import {
   coerceModelForRuntime,
   getDefaultRuntimePermissionMode,
   normalizeRuntime,
+  resolveEffectiveRuntime,
   projectPermissionModeForRuntime,
+  type RuntimeSource,
   type RuntimeType,
 } from '../../shared/types/runtime';
 import type { SessionMetadata } from '../types/session';
@@ -109,10 +114,6 @@ function getProjectsPath(): string {
 
 const CONFIG_LOCK_TIMEOUT_MS = 5000;
 const CONFIG_LOCK_STALE_MS = 30000;
-
-function isProductPermissionMode(value: unknown): value is PermissionMode {
-  return value === 'auto' || value === 'plan' || value === 'fullAgency';
-}
 
 export class ConfigBusyError extends Error {
   readonly code = 'CONFIG_BUSY';
@@ -162,6 +163,12 @@ export class ProviderBusyError extends Error {
 
 /** Lightweight AppConfig subset used by admin operations */
 export interface AdminAppConfig {
+  defaultWorkspacePath?: string;
+  defaultWorkspaceProjectId?: string;
+  floatingBallWorkspaceOverride?: string | null;
+  floatingBallWorkspaceOverrideProjectId?: string;
+  floatingBallSessionWorkspace?: string;
+  floatingBallSessionProjectId?: string;
   themeId?: string;
   themeSelectionExplicit?: boolean;
   appearanceMode?: 'system' | 'light' | 'dark';
@@ -186,6 +193,7 @@ export interface AdminAppConfig {
   providerOrder?: string[];
   disabledProviderIds?: string[];
   // Agent
+  agentRuntimePreferenceSchemaVersion?: number;
   agents?: AgentConfigSlim[];
   defaultPermissionMode?: string;
   claudeTranscriptCleanupPeriodDays?: number;
@@ -233,6 +241,7 @@ export interface ProjectSlim {
   id: string;
   name: string;
   path: string;
+  relatedWorkspacePaths?: string[];
   agentId?: string;
   archivedAt?: string;
   hidden?: boolean;
@@ -430,14 +439,17 @@ function fsyncDir(dir: string): void {
 // Projects read/write
 // ---------------------------------------------------------------------------
 
-export function loadProjects(): ProjectSlim[] {
+function readProjects(): ProjectSlim[] {
   const path = getProjectsPath();
   if (!existsSync(path)) return [];
+  const projects = JSON.parse(readFileSync(path, 'utf-8')) as ProjectSlim[];
+  normalizeProjectMcpSelections(projects);
+  return projects;
+}
+
+export function loadProjects(): ProjectSlim[] {
   try {
-    const raw = readFileSync(path, 'utf-8');
-    const projects = JSON.parse(raw) as ProjectSlim[];
-    normalizeProjectMcpSelections(projects);
-    return projects;
+    return readProjects();
   } catch {
     return [];
   }
@@ -487,7 +499,7 @@ export async function atomicModifyProjects(
         staleMs: CONFIG_LOCK_STALE_MS,
       },
       async () => {
-        const projects = loadProjects();
+        const projects = readProjects();
         const before = JSON.stringify(projects);
         const modified = await modifier(projects);
         normalizeProjectMcpSelections(modified);
@@ -1077,7 +1089,7 @@ export function getAllEffectiveProviders(
   // the in-app picker accepts it.
   const providerConfig = c as unknown as AppConfig;
   const providersWithManagedCodex = withManagedCodexProviderCatalog(
-    [...presetProviders, ...customProviders] as unknown as Provider[],
+    [...presetProviders, ...customProviders].filter(provider => !isProviderSuspended(provider.id)) as unknown as Provider[],
     providerConfig,
     runtimeModels,
   );
@@ -1087,7 +1099,7 @@ export function getAllEffectiveProviders(
     providerConfig.presetRemovedModels,
   );
   return applyManagedCodexProviderReadiness(
-    applyProviderEnablementAndOrder(providersWithUserModels, providerConfig),
+    applyProviderEnablementAndOrder(applyProviderPrimaryModels(providersWithUserModels, providerConfig.providerPrimaryModels), providerConfig),
     providerConfig,
   ) as unknown as ProviderRecord[];
 }
@@ -1155,12 +1167,14 @@ export function isProviderDisabled(
   providerId: string,
   config?: AdminAppConfig,
 ): boolean {
+  if (isProviderSuspended(providerId)) return true;
   const provider = findEffectiveProvider(providerId, config);
   return !!provider && !isProviderEnabled(provider);
 }
 
 function providersForRouteResolution(config: AdminAppConfig): Array<{
   id: string;
+  primaryModel?: string;
   type: 'api' | 'subscription';
   enabled?: boolean;
   models: Array<{ model: string; modelName: string; modelSeries: string }>;
@@ -1171,6 +1185,7 @@ function providersForRouteResolution(config: AdminAppConfig): Array<{
       id: provider.id,
       type: provider.type === 'subscription' ? 'subscription' : 'api',
       enabled: provider.enabled === false ? false : true,
+      primaryModel: typeof provider.primaryModel === 'string' ? provider.primaryModel : undefined,
       models: models
         .map((model) => {
           if (!model || typeof model !== 'object') return undefined;
@@ -1364,6 +1379,9 @@ export function materializeProviderRouteEnv(
 export function canonicalizeManagedProviderEnv(
   providerEnv: ResolvedProviderEnv,
 ): ResolvedProviderEnv {
+  if (isProviderSuspended(providerEnv.providerId) || isProviderSuspended(providerEnv.endpointSource?.providerId)) {
+    throw new Error('Antigravity 订阅暂不可用，请选择其他模型供应商。');
+  }
   const source = providerEnv.credentialSource;
   if (providerEnv.endpointSource || providerEnv.providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
     if (source || providerEnv.providerId !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
@@ -1402,6 +1420,13 @@ export function canonicalizeManagedProviderEnv(
   };
 }
 
+function resolveWorkspaceProviderRoute(
+  providerId: string, model: string | undefined, providers: ReturnType<typeof providersForRouteResolution>,
+): ProviderRoute {
+  const primaryModel = model?.trim() || providers.find(entry => entry.id === providerId && entry.enabled)?.primaryModel;
+  return resolveExplicitProviderRoute({ providerId, model: primaryModel, providers });
+}
+
 function resolveOwnedBuiltinProviderRoute(args: {
   sessionMeta?: SessionMetadata | null;
   config: AdminAppConfig;
@@ -1413,11 +1438,7 @@ function resolveOwnedBuiltinProviderRoute(args: {
   }
   const providers = providersForRouteResolution(config);
   if (sessionMeta.providerId) {
-    return resolveExplicitProviderRoute({
-      providerId: sessionMeta.providerId,
-      model: sessionMeta.model,
-      providers,
-    });
+    return resolveWorkspaceProviderRoute(sessionMeta.providerId, sessionMeta.model, providers);
   }
   if (sessionMeta.configSnapshotAt) {
     return resolveLegacyModelOnlyProviderRoute({
@@ -1448,9 +1469,10 @@ function findRuntimeAgentForWorkspace(
   config: AdminAppConfig,
   projects: ProjectSlim[],
   agentDir: string,
+  projectId?: string | null,
 ): AgentConfigSlim | undefined {
   const matchingProjects = projects.filter((project) =>
-    workspacePathsEqual(project.path, agentDir),
+    projectId === undefined ? workspacePathsEqual(project.path, agentDir) : project.id === projectId,
   );
   if (matchingProjects.length === 1) {
     const project = matchingProjects[0];
@@ -1465,7 +1487,7 @@ function findRuntimeAgentForWorkspace(
     ).agentProjections.find((projection) => projection.projectId === project.id)
       ?.agent;
   }
-  if (matchingProjects.length > 1) return undefined;
+  if (matchingProjects.length > 1 || projectId !== undefined) return undefined;
   return resolveAgentWorkspaceProjections(
     projects,
     config.agents ?? [],
@@ -1483,8 +1505,9 @@ function findRuntimeAgentForWorkspace(
  */
 export function findProjectAgentByWorkspacePath(
   agentDir: string,
+  projectId?: string | null,
 ): AgentConfigSlim | undefined {
-  return findRuntimeAgentForWorkspace(loadConfig(), loadProjects(), agentDir);
+  return findRuntimeAgentForWorkspace(loadConfig(), loadProjects(), agentDir, projectId);
 }
 
 export type ImProviderRoutingResult =
@@ -1722,6 +1745,7 @@ export function decodeProviderEnvSnapshot(
   if (providerId && isProviderDisabled(providerId, config)) return undefined;
   try {
     const parsed = JSON.parse(snapshotJson) as ResolvedProviderEnv;
+    if (isProviderSuspended(parsed.providerId) || isProviderSuspended(parsed.endpointSource?.providerId)) return undefined;
     if (!parsed.providerName && providerId) {
       const provider = findEffectiveProvider(providerId, config);
       if (typeof provider?.name === 'string')
@@ -1793,36 +1817,13 @@ export function resolveWorkspaceConfig(
 
   const projects = loadProjects();
   const matchingProjects = projects.filter((p) =>
-    workspacePathsEqual(p.path, agentDir),
+    sessionMeta?.projectId === undefined ? workspacePathsEqual(p.path, agentDir) : p.id === sessionMeta.projectId,
   );
   const project =
     matchingProjects.length === 1 ? matchingProjects[0] : undefined;
-  const agent = findRuntimeAgentForWorkspace(config, projects, agentDir);
+  const agent = findRuntimeAgentForWorkspace(config, projects, agentDir, sessionMeta?.projectId);
 
-  // --- Resolve MCP ---
-  // Session snapshot first (PRD §6 D2/D9): if the session captured its own enabled
-  // server list, intersect with the global-enabled set so users disabling a server
-  // globally still wins (security stays at the global lever, locked sessions just
-  // pin their feature surface).
-  let mcpServers: McpServerDefinition[] = [];
   const snapshotOwnsConfig = Boolean(sessionMeta?.configSnapshotAt);
-
-  const selectedMcpServerIds = includeMcp
-    ? options?.mcpServerIds ?? sessionMeta?.mcpEnabledServers ?? (snapshotOwnsConfig ? [] : resolveDefaultMcpSelection(agent, project))
-    : undefined;
-  if (selectedMcpServerIds) {
-      const allServers = getAllMcpServers(config);
-      const globalEnabled = new Set(getEnabledMcpServerIds(config));
-      const sessionEnabled = new Set(selectedMcpServerIds);
-      mcpServers = allServers.filter(
-        (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
-      );
-  }
-  console.log(
-    includeMcp
-      ? `[config] mcpResolution=resolved mcpCount=${mcpServers.length}`
-      : '[config] mcpResolution=skipped reason=caller-excluded-mcp',
-  );
 
   // --- Resolve MyAgents official CLI tools ---
   const globalOfficialTools = new Set(
@@ -1850,27 +1851,23 @@ export function resolveWorkspaceConfig(
   const boundRuntime = sessionMeta?.runtimeBinding
     ? runtimeTypeForBinding(sessionMeta.runtimeBinding)
     : undefined;
-  const resolvedRuntime: RuntimeType =
-    boundRuntime ??
-    (agentUsesRuntimeBackedProvider && !sessionMeta?.runtime
-      ? 'codex'
-      : normalizeRuntime(
-          (sessionMeta?.runtime as string | undefined) ??
-            (agent?.runtime as string | undefined),
-        ));
   const agentRuntimeConfig = agent?.runtimeConfig as
     | {
-        source?: string;
+        source?: RuntimeSource;
         model?: string;
         permissionMode?: string;
         reasoningEffort?: string;
       }
     | undefined;
-  const agentProductPermissionMode = isProductPermissionMode(
-    agent?.permissionMode,
-  )
-    ? agent.permissionMode
-    : undefined;
+  const resolvedRuntime: RuntimeType = boundRuntime ?? (sessionMeta?.runtime || snapshotOwnsConfig
+    ? normalizeRuntime(sessionMeta?.runtime)
+    : resolveEffectiveRuntime(
+        typeof agent?.runtime === 'string' ? agent.runtime : undefined, agent?.runtimePreference,
+        agentRuntimeConfig?.source, agentProviderId, undefined, config.defaultIntegratedRuntime,
+      ));
+  const managedAgentFields = { runtimePreference: agent?.runtimePreference, providerId: agentProviderId,
+    model: agent?.model, permissionMode: agent?.permissionMode,
+    runtime: typeof agent?.runtime === 'string' ? agent.runtime : undefined, runtimeConfig: agentRuntimeConfig };
   const resolvedRuntimeSource = sessionMeta?.runtimeBinding
     ? runtimeSourceForBinding(sessionMeta.runtimeBinding)
     : resolvedRuntime === 'builtin'
@@ -1883,9 +1880,41 @@ export function resolveWorkspaceConfig(
             'system-cli')
           : agentUsesRuntimeBackedProvider
             ? 'managed-provider'
-            : (agentRuntimeConfig?.source ?? 'system-cli');
+            : 'system-cli';
   const usesManagedCodexExecution =
     resolvedRuntime === 'codex' && resolvedRuntimeSource === 'managed-provider';
+
+  // --- Resolve MCP ---
+  // Session snapshot first (PRD §6 D2/D9): if the session captured its own enabled
+  // server list, intersect with the global-enabled set so users disabling a server
+  // globally still wins (security stays at the global lever, locked sessions just
+  // pin their feature surface).
+  let mcpServers: McpServerDefinition[] = [];
+
+  const legacyCodexMcp = sessionMeta && hasLegacySystemCodexMcpSelection({
+    runtime: resolvedRuntime,
+    runtimeSource: resolvedRuntimeSource,
+    systemCodexMcpSelectionVersion: sessionMeta.systemCodexMcpSelectionVersion,
+  });
+  const selectedMcpServerIds = !includeMcp
+    ? undefined
+    : legacyCodexMcp
+      ? []
+      : options?.mcpServerIds ?? sessionMeta?.mcpEnabledServers
+        ?? (snapshotOwnsConfig ? [] : resolveDefaultMcpSelection(agent, project));
+  if (selectedMcpServerIds) {
+      const allServers = getAllMcpServers(config);
+      const globalEnabled = new Set(getEnabledMcpServerIds(config));
+      const sessionEnabled = new Set(selectedMcpServerIds);
+      mcpServers = allServers.filter(
+        (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
+      );
+  }
+  console.log(
+    includeMcp
+      ? `[config] mcpResolution=resolved mcpCount=${mcpServers.length}`
+      : '[config] mcpResolution=skipped reason=caller-excluded-mcp',
+  );
 
   // --- Resolve Provider ---
   // Priority: session.providerId → agent.providerId → config.defaultProviderId → persisted snapshot
@@ -1910,11 +1939,9 @@ export function resolveWorkspaceConfig(
       (agent?.providerId as string | undefined) ||
       (config.defaultProviderId as string | undefined);
     if (providerId) {
-      const route = resolveExplicitProviderRoute({
-        providerId,
-        model: sessionMeta?.model ?? (agent?.model as string | undefined),
-        providers: providersForRouteResolution(config),
-      });
+      const route = resolveWorkspaceProviderRoute(
+        providerId, sessionMeta?.model ?? (agent?.model as string | undefined), providersForRouteResolution(config),
+      );
       providerRoute = isConcreteProviderRoute(route) ? route : undefined;
       providerEnv = resolveProviderEnv(
         providerId,
@@ -1934,7 +1961,7 @@ export function resolveWorkspaceConfig(
       config,
     );
     if (decoded) providerEnv = decoded;
-  } else if (!snapshotOwnsConfig && !providerEnv && agent?.providerEnvJson) {
+  } else if (usesIntegratedProvider && !snapshotOwnsConfig && !providerEnv && agent?.providerEnvJson) {
     // Backward-compat: legacy sessions without a snapshot fall back to agent's persisted env
     const decoded = decodeProviderEnvSnapshot(
       agent.providerEnvJson as string,
@@ -1943,26 +1970,26 @@ export function resolveWorkspaceConfig(
     );
     if (decoded) providerEnv = decoded;
   }
+  if (isProviderSuspended(providerId)) {
+    // Retain the selected identity so a headless builtin session cannot fall
+    // through to native Anthropic authentication after a release suspension.
+    providerEnv = { providerId };
+  }
 
   // --- Resolve Model ---
   // Runtime-aware priority:
   // - builtin: session.model → agent.model → provider primary model
   // - external: session.model → agent.runtimeConfig.model → runtime default
   const rawModel = usesIntegratedProvider
-    ? snapshotOwnsConfig
-      ? isConcreteProviderRoute(providerRoute)
-        ? providerRoute.model
-        : sessionMeta?.model
-      : (sessionMeta?.model ??
-        (agent?.model as string | undefined) ??
-        undefined)
+    ? isConcreteProviderRoute(providerRoute) ? providerRoute.model
+      : sessionMeta?.model ?? (snapshotOwnsConfig ? undefined : agent?.model as string | undefined)
     : snapshotOwnsConfig
       ? sessionMeta?.model
       : (sessionMeta?.model ??
         (agentUsesRuntimeBackedProvider
-          ? (agent?.model as string | undefined)
+          ? managedCodexAgentModel(managedAgentFields)
           : agentRuntimeConfig?.model));
-  let model = coerceModelForRuntime(rawModel, resolvedRuntime);
+  const model = coerceModelForRuntime(rawModel, resolvedRuntime);
   if (
     resolvedRuntime !== 'builtin' &&
     typeof rawModel === 'string' &&
@@ -1973,15 +2000,6 @@ export function resolveWorkspaceConfig(
       `[runtime-coerce] dropping stale workspace model='${rawModel}' on runtime='${resolvedRuntime}'; falling back to runtime default. sessionId=${sessionMeta?.id ?? '<none>'} agentDir=${agentDir}`,
     );
   }
-  if (!model && providerId && usesIntegratedProvider) {
-    const provider = findEffectiveProvider(providerId, config);
-    if (provider && isProviderEnabled(provider)) {
-      model = (provider as Record<string, unknown>).primaryModel as
-        | string
-        | undefined;
-    }
-  }
-
   // --- Resolve Reasoning Effort (#324) ---
   // Priority: session.reasoningEffort → agent.reasoningEffort (builtin) /
   // agent.runtimeConfig.reasoningEffort (external runtime). The snapshot may
@@ -2046,8 +2064,7 @@ export function resolveWorkspaceConfig(
   } else {
     const rawPermissionMode = sessionMeta
       ? sessionMeta.permissionMode
-      : ((usesManagedCodexExecution ? agentProductPermissionMode : undefined) ??
-        agentRuntimeConfig?.permissionMode);
+      : (usesManagedCodexExecution ? managedCodexAgentPermission(managedAgentFields) : agentRuntimeConfig?.permissionMode);
     const coercedPermissionMode = usesManagedCodexExecution
       ? projectManagedCodexPermissionToRuntime(rawPermissionMode)
       : projectPermissionModeForRuntime(rawPermissionMode, resolvedRuntime);
@@ -2060,12 +2077,7 @@ export function resolveWorkspaceConfig(
         `[runtime-coerce] dropping stale workspace permissionMode='${rawPermissionMode}' on runtime='${resolvedRuntime}'; falling back to runtime default. sessionId=${sessionMeta?.id ?? '<none>'} agentDir=${agentDir}`,
       );
     }
-    permissionMode =
-      coercedPermissionMode ??
-      (usesManagedCodexExecution
-        ? 'auto-edit'
-        : getDefaultRuntimePermissionMode(resolvedRuntime)) ??
-      'default';
+    permissionMode = coercedPermissionMode ?? getDefaultRuntimePermissionMode(resolvedRuntime);
   }
 
   // Gate on the signals that indicate a real workspace match — NOT permissionMode,

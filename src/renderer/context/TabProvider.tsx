@@ -48,6 +48,7 @@ import {
   birthContextForSurface,
 } from '@/analytics';
 import type { PendingSessionBirthContext } from '@/analytics';
+import { desktopSessionBirthProperties } from '@/analytics/pendingSurface';
 import { useConfigData } from '@/config/useConfigData';
 import { getProjectAgent } from '@/config/services/agentConfigService';
 import { notifyConfigChanged } from '@/config/services/appConfigService';
@@ -64,7 +65,6 @@ import {
 import { updateSession } from '@/api/sessionClient';
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
-  originAnalyticsFields,
   originFromDesktopSurface,
 } from '../../shared/session-origin';
 import {
@@ -258,6 +258,26 @@ function appText(key: string, options?: Record<string, unknown>): string {
 function queueDisplayText(raw: string): string {
   const visible = stripLeadingSystemReminder(raw).trim();
   return visible || appText('tabProvider.hiddenSystemMessage');
+}
+
+type QueueSnapshotItem = Pick<QueuedMessageInfo,
+  'clientRequestId' | 'isInFlight' | 'deliveryMode' | 'asyncQuestionReply' |
+  'agentMentions' | 'primaryContext' | 'canCancel' | 'canForceExecute'
+> & { id: string; messagePreview: string };
+
+function restoreQueueSnapshot(previous: QueuedMessageInfo[], snapshot: QueueSnapshotItem[]): QueuedMessageInfo[] {
+  return snapshot.map(item => {
+    const local = item.clientRequestId
+      ? previous.find(row => row.clientRequestId === item.clientRequestId)
+      : undefined;
+    return {
+      ...item,
+      queueId: item.id,
+      text: local?.text ?? item.messagePreview,
+      timestamp: local?.timestamp ?? Date.now(),
+      images: local?.images,
+    };
+  });
 }
 
 function analyticsRuntimeSource(
@@ -717,6 +737,9 @@ interface TabProviderProps {
   /** Whether this Tab is currently visible — fed into TabActiveContext for useTabActive() consumers */
   isActive?: boolean;
   /** Callback when generating state changes (for close confirmation) */
+  parking?: import('@/features/chat/tabContract').ChatTab['parking'];
+  onParkingIdle?: (tabId: string, idle: boolean) => void;
+  onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
   onGeneratingChange?: (isGenerating: boolean) => void;
   /** Callback when sessionId changes (e.g., backend creates real session from pending-xxx) */
   onSessionIdChange?: (
@@ -958,12 +981,18 @@ export default function TabProvider({
   sessionTitle,
   sidecarConfigDisposition = 'push',
   isActive,
+  parking, onParkingIdle, onTabWakeSettled,
   onGeneratingChange,
   onSessionIdChange,
   onTitleChange,
   onUnreadChange,
   claimSessionOpeningTransition,
 }: TabProviderProps) {
+  const wakingOwnerReady = parking?.ownerReady === true;
+  const transportPaused = !!parking && !wakingOwnerReady;
+  const pausedRef = useRef(transportPaused);
+  useLayoutEffect(() => { pausedRef.current = transportPaused; }, [transportPaused]);
+  const needsParkReconcile = useRef(false);
   const toast = useToastOptional();
   const initialPersistedSessionId =
     sessionId && !isPendingSessionId(sessionId) ? sessionId : null;
@@ -1367,6 +1396,8 @@ export default function TabProvider({
 
   // Track started queueIds to prevent sendMessage .then() from re-adding them
   const startedQueueIdsRef = useRef(new Set<string>());
+  // An exact queue event outranks its earlier HTTP receipt, even during live restore.
+  const queueReceiptsRef = useRef(new Map<string, boolean>());
   const previousSessionPropRef = useRef<string | null>(sessionId);
 
   // Sync currentSessionId when prop changes (e.g., from parent re-initializing)
@@ -1396,12 +1427,12 @@ export default function TabProvider({
     // lastContextUsage; new-session paths (reset/adopt) also clear explicitly for immediacy.
     liveContextUsageSessionIdRef.current = null;
     setContextUsage(null);
+    setMcpEffectiveSnapshot((previous) => previous?.sessionId === sessionId ? previous : null);
     if (!shouldPreservePendingBirthSnapshots) {
       if (previousSessionId !== sessionId) { setPendingDesktopMessages([]); setQueuedMessages([]); }
       setAgentPlanTodos(null);
       setSdkSlashCommands([]);
       setSystemInitInfo(null);
-      setMcpEffectiveSnapshot(null);
     }
   }, [sessionId, setPendingDesktopMessages]);
 
@@ -1469,6 +1500,14 @@ export default function TabProvider({
   useEffect(() => {
     onGeneratingChangeRef.current?.(isLoading);
   }, [isLoading]);
+
+  const idleForParking = isConnected && sessionState === 'idle' && !isLoading && !isSessionLoading
+    && !queuedMessages.length && !pendingPermission && !pendingAskUserQuestion
+    && !(pendingExitPlanMode && !pendingExitPlanMode.resolved)
+    && !(pendingEnterPlanMode && !pendingEnterPlanMode.resolved);
+  useEffect(() => {
+    if (!parking) onParkingIdle?.(tabId, idleForParking);
+  }, [parking, tabId, onParkingIdle, idleForParking]);
 
   // Refs for SSE handling
   const sseRef = useRef<SseConnection | null>(null);
@@ -1605,8 +1644,6 @@ export default function TabProvider({
     setPendingAskUserQuestion(null);
     setPendingExitPlanMode(null);
     setPendingEnterPlanMode(null);
-    setQueuedMessages([]);
-    startedQueueIdsRef.current.clear();
     clearAllBackgroundTaskStatuses(currentSessionIdRef.current);
   }, []);
 
@@ -1688,6 +1725,9 @@ export default function TabProvider({
     setSessionMeta(null);
     firstUserTitleProjectionRef.current = null;
     setSessionRuntimeSource(null);
+    setQueuedMessages([]);
+    startedQueueIdsRef.current.clear();
+    queueReceiptsRef.current.clear();
     clearInteractiveState();
 
     // Reset tab title so SortableTabItem falls back to folder name.
@@ -1837,7 +1877,7 @@ export default function TabProvider({
     ],
   );
 
-  const resetSession = useCallback(async (options?: { onNewSidecar?: (sourceSessionId: string) => Promise<boolean> }): Promise<boolean> => {
+  const resetSession = useCallback(async (options?: { onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean> }): Promise<boolean> => {
     const sourceId = currentSessionIdRef.current;
     if (!sourceId) return false;
     const success = await transitionDesktopSession({
@@ -1868,20 +1908,13 @@ export default function TabProvider({
           ? analyticsRuntimeSource(runtime, runtimeSourceOverride)
           : meta.runtimeSource;
       const origin = originFromDesktopSurface(birth.surface);
-      const originFields = originAnalyticsFields(origin);
-      track('session_new', {
+      track('session_new', desktopSessionBirthProperties(birth, {
         session_id: newSessionId,
         tab_id: tabId,
-        source: 'desktop',
-        triggered_by: birth.surface,
-        ...originFields,
-        entry_intent: birth.entryIntent,
         runtime,
         runtime_source: runtimeSource,
-        has_initial_message: birth.hasInitialMessage,
-        assistant_entry: birth.assistantEntry,
         agent_hash: meta.agentHash,
-      });
+      }, origin));
       void updateSession(newSessionId, { origin }).catch((error) => {
         console.warn(
           `[TabProvider] Failed to persist origin for session ${newSessionId}:`,
@@ -2476,6 +2509,16 @@ export default function TabProvider({
   }, [updateDisplayedMessages]);
 
   // Handle SSE events
+  const retainFailedQueuedMessage = useCallback((message: WireSessionMessage) => {
+    const failed = { ...wireSessionMessageToMessage(message), deliveryStatus: 'failed' as const };
+    const clientRequestId = failed.metadata?.clientRequestId;
+    setPendingDesktopMessages(rows => [
+      ...rows.filter(row => row.id !== failed.id &&
+        (!clientRequestId || row.metadata?.clientRequestId !== clientRequestId)),
+      failed,
+    ]);
+  }, [setPendingDesktopMessages]);
+
   const applySseEvent = useCallback(
     (eventName: string, data: unknown) => {
       if (eventName.startsWith('chat:') && eventName !== 'chat:log') executionObservationRef.current += 1;
@@ -2616,15 +2659,7 @@ export default function TabProvider({
             sessionId?: string | null;
             sessionState?: SessionState;
             liveStreamingMessage?: WireSessionMessage | null;
-            queuedMessages?: Array<{
-              id: string;
-              messagePreview: string;
-              asyncQuestionReply?: AsyncQuestionReply;
-              agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
-              primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
-              canCancel?: boolean;
-              canForceExecute?: boolean;
-            }>;
+            queuedMessages?: QueueSnapshotItem[];
           } | null;
           const payloadSessionId = initPayload?.sessionId ?? null;
           if (
@@ -2694,6 +2729,7 @@ export default function TabProvider({
             setSystemNotice(null);
             setAgentPlanTodos(null);
             clearInteractiveState();
+            if (!initPayload?.queuedMessages) setQueuedMessages([]);
           }
 
           // Sync isLoading with backend state on SSE connect/reconnect
@@ -2715,15 +2751,8 @@ export default function TabProvider({
             }
           }
 
-          if (initPayload?.queuedMessages)
-            setQueuedMessages(
-              initPayload.queuedMessages.map((q) => ({
-                ...q,
-                queueId: q.id,
-                text: q.messagePreview,
-                timestamp: Date.now(),
-              })),
-            );
+          const queueSnapshot = initPayload?.queuedMessages;
+          if (queueSnapshot) setQueuedMessages(prev => restoreQueueSnapshot(prev, queueSnapshot));
           if (
             initPayload &&
             Object.hasOwn(initPayload, 'liveStreamingMessage')
@@ -4321,6 +4350,7 @@ export default function TabProvider({
           const connectedId = attachedSseSessionIdRef.current;
           if (
             !payload ||
+            !payloadSessionId ||
             !shouldAcceptSessionScopedSseSnapshot({
               connectedSessionId: connectedId,
               currentSessionId: currentId,
@@ -4338,9 +4368,16 @@ export default function TabProvider({
             );
             break;
           }
-          setMcpEffectiveSnapshot((previous) =>
-            reduceMcpEffectiveSnapshot(previous, payload),
-          );
+          setMcpEffectiveSnapshot((previous) => {
+            if (
+              previous && previous.sessionId !== payloadSessionId &&
+              !isPendingSessionId(payloadSessionId) &&
+              (payloadSessionId === currentId || isPendingSessionId(previous.sessionId))
+            ) {
+              return payload;
+            }
+            return reduceMcpEffectiveSnapshot(previous, payload);
+          });
           break;
         }
 
@@ -5029,6 +5066,7 @@ export default function TabProvider({
           // SDK control plane until replay/dequeue confirmation arrives.
           const payload = data as {
             queueId: string;
+            clientRequestId?: string | null;
             messageText: string;
             agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
             primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
@@ -5043,86 +5081,32 @@ export default function TabProvider({
             console.log(
               `[TabProvider] queue:added queueId=${payload.queueId} isInFlight=${!!payload.isInFlight}`,
             );
-            setQueuedMessages((prev) => {
-              // Correlate async replies before HTTP settles, so a following
-              // cancellation/acceptance removes the real entry immediately.
-              const reply = payload.asyncQuestionReply;
-              const optimisticReplyIndex = reply
-                ? prev.findIndex(
-                    (q) =>
-                      q.queueId.startsWith('opt-') &&
-                      sameAsyncQuestionReply(q.asyncQuestionReply, reply),
-                  )
-                : -1;
-              if (optimisticReplyIndex !== -1)
-                return prev.map((q, index) =>
-                  index === optimisticReplyIndex
-                    ? {
-                        ...q,
-                        queueId: payload.queueId,
-                        isInFlight: !!payload.isInFlight,
-                        deliveryMode: payload.deliveryMode,
-                        canCancel: payload.canCancel,
-                        canForceExecute: payload.canForceExecute,
-                      }
-                    : q,
-                );
-              // Exact queueId match — already added by .then(); update isInFlight if it changed.
-              const existingIdx = prev.findIndex(
-                (q) => q.queueId === payload.queueId,
-              );
-              if (existingIdx !== -1) {
-                const nextDeliveryMode =
-                  payload.deliveryMode ?? prev[existingIdx].deliveryMode;
-                const nextCanCancel =
-                  payload.canCancel ?? prev[existingIdx].canCancel;
-                const nextCanForceExecute =
-                  payload.canForceExecute ?? prev[existingIdx].canForceExecute;
-                if (
-                  prev[existingIdx].isInFlight === !!payload.isInFlight &&
-                  prev[existingIdx].deliveryMode === nextDeliveryMode &&
-                  prev[existingIdx].canCancel === nextCanCancel &&
-                  prev[existingIdx].canForceExecute === nextCanForceExecute &&
-                  (!reply ||
-                    sameAsyncQuestionReply(
-                      prev[existingIdx].asyncQuestionReply,
-                      reply,
-                    )) &&
-                  (!payload.agentMentions || payload.agentMentions === prev[existingIdx].agentMentions) &&
-                  (!payload.primaryContext || payload.primaryContext === prev[existingIdx].primaryContext)
-                )
-                  return prev;
-                const next = [...prev];
-                next[existingIdx] = {
-                  ...prev[existingIdx],
-                  text: visibleMessageText,
-                  asyncQuestionReply: payload.asyncQuestionReply,
-                  agentMentions: payload.agentMentions ?? prev[existingIdx].agentMentions,
-                  primaryContext: payload.primaryContext ?? prev[existingIdx].primaryContext,
-                  isInFlight: !!payload.isInFlight,
-                  deliveryMode: nextDeliveryMode,
-                  canCancel: nextCanCancel,
-                  canForceExecute: nextCanForceExecute,
-                };
-                return next;
-              }
-              // Optimistic entry exists — .then() will reconcile with real queueId
-              if (prev.some((q) => q.queueId.startsWith('opt-'))) return prev;
-              return [
-                ...prev,
-                {
-                  queueId: payload.queueId,
-                  text: visibleMessageText,
-                  asyncQuestionReply: payload.asyncQuestionReply,
-                  agentMentions: payload.agentMentions,
-                  primaryContext: payload.primaryContext,
-                  timestamp: Date.now(),
-                  isInFlight: !!payload.isInFlight,
-                  deliveryMode: payload.deliveryMode,
-                  canCancel: payload.canCancel,
-                  canForceExecute: payload.canForceExecute,
-                },
-              ];
+            setQueuedMessages(prev => {
+              const exact = payload.clientRequestId !== undefined;
+              const receiptId = payload.clientRequestId ?? undefined;
+              const existing = prev.find(q => q.queueId === payload.queueId ||
+                (receiptId !== undefined && q.clientRequestId === receiptId) ||
+                (!exact && payload.asyncQuestionReply && q.queueId.startsWith('opt-') &&
+                  sameAsyncQuestionReply(q.asyncQuestionReply, payload.asyncQuestionReply)));
+              if (!exact && !existing && prev.some(q => q.queueId.startsWith('opt-'))) return prev;
+
+              const entry: QueuedMessageInfo = {
+                ...existing,
+                queueId: payload.queueId,
+                clientRequestId: receiptId ?? existing?.clientRequestId,
+                text: exact || existing?.queueId.startsWith('opt-')
+                  ? existing?.text ?? visibleMessageText
+                  : visibleMessageText,
+                timestamp: existing?.timestamp ?? Date.now(),
+                asyncQuestionReply: payload.asyncQuestionReply ?? existing?.asyncQuestionReply,
+                agentMentions: payload.agentMentions ?? existing?.agentMentions,
+                primaryContext: payload.primaryContext ?? existing?.primaryContext,
+                isInFlight: !!payload.isInFlight,
+                deliveryMode: payload.deliveryMode ?? existing?.deliveryMode,
+                canCancel: payload.canCancel ?? existing?.canCancel,
+                canForceExecute: payload.canForceExecute ?? existing?.canForceExecute,
+              };
+              return existing ? prev.map(q => q === existing ? entry : q) : [...prev, entry];
             });
           }
           break;
@@ -5136,6 +5120,7 @@ export default function TabProvider({
           // injection point so the user message appears at the correct chronological position.
           const payload = data as {
             queueId: string;
+            clientRequestId?: string | null;
             sessionId?: string;
             midTurnBreak?: boolean;
             userMessage?: {
@@ -5184,6 +5169,9 @@ export default function TabProvider({
               `[TabProvider] queue:started queueId=${payload.queueId} midTurnBreak=${!!payload.midTurnBreak} streaming=${isStreamingRef.current}`,
             );
 
+            const matchesQueuedMessage = (q: QueuedMessageInfo) => q.queueId === payload.queueId ||
+              (payload.clientRequestId !== undefined && q.clientRequestId === payload.clientRequestId);
+
             // Build the user message
             if (payload.userMessage) {
               const msgId = payload.userMessage.id;
@@ -5202,12 +5190,10 @@ export default function TabProvider({
                 // fall back to first opt-* entry when queue:started arrives
                 // before .then() replaces the optimistic ID (known race).
                 const queuedMsg =
-                  queuedMessagesRef.current?.find(
-                    (q) => q.queueId === payload.queueId,
-                  ) ??
-                  queuedMessagesRef.current?.find(
+                  queuedMessagesRef.current.find(matchesQueuedMessage) ??
+                  (payload.clientRequestId === undefined ? queuedMessagesRef.current.find(
                     (q) => q.queueId.startsWith('opt-') && q.images?.length,
-                  );
+                  ) : undefined);
                 if (attachments?.length && queuedMsg?.images?.length) {
                   // Merge: prefer frontend's local blob/data URL, fall back to
                   // the Tauri custom-protocol URL resolved from relativePath.
@@ -5318,12 +5304,10 @@ export default function TabProvider({
             pendingAttachmentsRef.current = null;
 
             setQueuedMessages((prev) => {
-              const filtered = prev.filter(
-                (q) => q.queueId !== payload.queueId,
-              );
+              const filtered = prev.filter(q => !matchesQueuedMessage(q));
               // If exact match didn't remove anything, try first optimistic entry (FIFO).
               // This happens when queue:started fires before .then() replaces opt- with real queueId.
-              if (filtered.length === prev.length) {
+              if (payload.clientRequestId === undefined && filtered.length === prev.length) {
                 const optIdx = filtered.findIndex((q) =>
                   q.queueId.startsWith('opt-'),
                 );
@@ -5350,13 +5334,25 @@ export default function TabProvider({
 
         case 'queue:cancelled': {
           // A queued message was cancelled — remove from frontend queue
-          const payload = data as { queueId: string } | null;
+          const payload = data as {
+            queueId: string;
+            clientRequestId?: string | null;
+            sessionId?: string;
+            failedUserMessage?: WireSessionMessage;
+          } | null;
           if (payload?.queueId) {
+            if (payload.sessionId && !shouldAcceptInteractiveEvent(payload.sessionId)) break;
             console.log(
               `[TabProvider] queue:cancelled queueId=${payload.queueId}`,
             );
+            if (payload.failedUserMessage) {
+              retainFailedQueuedMessage(payload.failedUserMessage);
+              startedQueueIdsRef.current.add(payload.queueId);
+              setTimeout(() => startedQueueIdsRef.current.delete(payload.queueId), 5000);
+            }
             setQueuedMessages((prev) =>
-              prev.filter((q) => q.queueId !== payload.queueId),
+              prev.filter(q => q.queueId !== payload.queueId &&
+                (!payload.clientRequestId || q.clientRequestId !== payload.clientRequestId)),
             );
             setIsLoading(isSessionActiveRef.current || isStreamingRef.current);
           }
@@ -5464,11 +5460,13 @@ export default function TabProvider({
       setHistoryMessages,
       updateDisplayedMessages,
       flushTranscriptToolEvents,
+      retainFailedQueuedMessage,
     ],
   );
 
   const handleSseEvent = useCallback(
     (eventName: string, data: unknown, metadata: SseEventMetadata) => {
+      if (pausedRef.current) return;
       const eventSessionId = metadata.sessionId;
       const liveRevision = metadata.liveRevision;
       if (eventSessionId && liveRevision !== undefined) {
@@ -5532,6 +5530,12 @@ export default function TabProvider({
           }
         }
       }
+      if ((eventName === 'queue:added' || eventName === 'queue:started' || eventName === 'queue:cancelled') &&
+        (!eventSessionId || shouldAcceptInteractiveEvent(eventSessionId))) {
+        const receipt = data as { clientRequestId?: string } | null;
+        if (receipt?.clientRequestId && queueReceiptsRef.current.has(receipt.clientRequestId))
+          queueReceiptsRef.current.set(receipt.clientRequestId, true);
+      }
       if (!eventSessionId || liveRevision === undefined) {
         applySseEvent(eventName, data);
         return;
@@ -5573,6 +5577,12 @@ export default function TabProvider({
         connectionGeneration: metadata.connectionGeneration,
       });
       liveRevisionFenceRef.current = decision.fence;
+      if (eventName === 'queue:cancelled' && (decision.action === 'buffer' || decision.action === 'resync')) {
+        // The snapshot covers queue membership. A delivered retry row is local
+        // presentation and must survive even when the snapshot covers this revision.
+        const cancellation = data as { failedUserMessage?: WireSessionMessage } | null;
+        if (cancellation?.failedUserMessage) retainFailedQueuedMessage(cancellation.failedUserMessage);
+      }
       if (decision.action === 'apply') {
         applySseEvent(eventName, data);
       } else if (decision.action === 'resync') {
@@ -5582,7 +5592,7 @@ export default function TabProvider({
         );
       }
     },
-    [applySseEvent, beginPersistedRestore, discardOlderRequest],
+    [applySseEvent, beginPersistedRestore, discardOlderRequest, retainFailedQueuedMessage, shouldAcceptInteractiveEvent],
   );
 
   // Connect serializer: each caller's task chains onto the *previous*
@@ -5604,7 +5614,7 @@ export default function TabProvider({
   // projection convergence. Browser development mode retains EventSource.
   const connectSseImpl = useCallback(async () => {
     const connectingSessionId = currentSessionIdRef.current;
-    if (!connectingSessionId) return;
+    if (!connectingSessionId || pausedRef.current) return;
 
     if (sseRef.current?.isActive()) {
       if (attachedSseSessionIdRef.current === connectingSessionId) return;
@@ -5627,10 +5637,12 @@ export default function TabProvider({
       }
     }
 
+    if (pausedRef.current) return;
     const sse = createSseConnection(tabId, currentSessionIdRef);
     sse.setEventHandler(handleSseEvent);
     sse.setStatusHandler((status) => {
-      if (sseRef.current !== sse) return;
+      if (sseRef.current !== sse || pausedRef.current) return;
+      if (status === 'failed' && wakingOwnerReady) onTabWakeSettled?.(tabId, connectingSessionId, false);
       if (
         status === 'disconnected' ||
         status === 'reconnecting' ||
@@ -5649,6 +5661,13 @@ export default function TabProvider({
         const targetSessionId = currentSessionIdRef.current;
         const restore = persistedRestoreLifecycleRef.current;
         const connectionGeneration = sse.getConnectionGeneration();
+        if (needsParkReconcile.current && targetSessionId) {
+          needsParkReconcile.current = false;
+          const fence = beginPersistedRestore(targetSessionId, connectionGeneration, 'live-recovery');
+          requestLiveRestoreRef.current(targetSessionId, fence.restoreToken, 'live-recovery');
+          updateConnection(true);
+          return;
+        }
         if (olderRequest.current && olderRequest.current.generation !== connectionGeneration) {
           discardOlderRequest();
         }
@@ -5690,11 +5709,12 @@ export default function TabProvider({
         sseRef.current = null;
         attachedSseSessionIdRef.current = null;
         updateConnection(false);
+        if (wakingOwnerReady) onTabWakeSettled?.(tabId, connectingSessionId, false);
       }
       console.error(`[TabProvider ${tabId}] SSE connect failed:`, error);
       throw error;
     }
-  }, [tabId, handleSseEvent, beginPersistedRestore, updateConnection, discardOlderRequest]);
+  }, [tabId, handleSseEvent, beginPersistedRestore, updateConnection, discardOlderRequest, wakingOwnerReady, onTabWakeSettled]);
 
   // Public connectSse — every caller chains its own task onto the
   // previous task's tail, giving true serial execution. Without chaining,
@@ -5737,6 +5757,22 @@ export default function TabProvider({
   // path opens a chat tab without setting sessionId, SSE will silently
   // never connect — keep that invariant intact.
   useEffect(() => {
+    if (transportPaused) {
+      needsParkReconcile.current = true;
+      abortActiveRestoreRequest();
+      discardOlderRequest();
+      resetTabServerUrlCache(tabId);
+      const old = sseRef.current;
+      sseRef.current = null;
+      attachedSseSessionIdRef.current = null;
+      updateConnection(false);
+      if (old) {
+        const stopping = old.disconnect();
+        const previous = connectSseTailRef.current;
+        connectSseTailRef.current = Promise.allSettled([previous, stopping]).then(() => {});
+      }
+      return;
+    }
     // Rust must finish Session birth/owner reconciliation before attachment.
     // A managed-provider discussion may still await its real metadata row.
     if (!agentDir || !sessionId || (isPendingSessionId(sessionId) && sidecarConfigDisposition === 'pending')) return;
@@ -5801,7 +5837,7 @@ export default function TabProvider({
     return () => {
       cancelled = true;
     };
-  }, [agentDir, sessionId, tabId, connectSse, sidecarConfigDisposition, updateConnection]);
+  }, [agentDir, sessionId, tabId, connectSse, sidecarConfigDisposition, updateConnection, transportPaused, abortActiveRestoreRequest, discardOlderRequest]);
 
   // Cleanup on unmount - disconnect SSE and clear pending timers
   // NOTE: Sidecar lifecycle is now managed by App.tsx performCloseTab(),
@@ -5832,7 +5868,7 @@ export default function TabProvider({
       'session-sidecar:restarted',
       (event) => {
         const { sessionId: restartedSid, port } = event.payload;
-        if (restartedSid === currentSessionIdRef.current) {
+        if (!pausedRef.current && restartedSid === currentSessionIdRef.current) {
           console.log(
             `[TabProvider ${tabId}] Session Sidecar restarted on port ${port}; invalidating tab URL cache`,
           );
@@ -5972,15 +6008,17 @@ export default function TabProvider({
       // Optimistic queue: immediately show badge when AI is streaming.
       // We don't know the real queueId yet (backend assigns it), so use a local ID.
       // .then() will reconcile: replace opt- with real queueId, or clean up if already started.
+      const clientRequestId = suppliedClientRequestId ?? crypto.randomUUID();
       const localQueueId =
         isStreamingRef.current || isSessionActiveRef.current || asyncQuestionReply
-        ? `opt-${crypto.randomUUID()}`
+        ? `opt-${clientRequestId}`
         : null;
       if (localQueueId) {
         setQueuedMessages((prev) => [
           ...prev,
           {
             queueId: localQueueId,
+            clientRequestId,
             text: visibleQueueText,
             asyncQuestionReply,
             agentMentions,
@@ -5992,7 +6030,6 @@ export default function TabProvider({
           },
         ]);
       }
-      const clientRequestId = suppliedClientRequestId ?? crypto.randomUUID();
       // A local failure has no native history anchor. Its explicit resend is
       // an ordinary send; replace only that failed presentation after admission.
       if (retryFailedMessageId) {
@@ -6015,6 +6052,8 @@ export default function TabProvider({
       const retainFailedSend = (deliveryUnconfirmed = false) => {
         if (hasCanonicalRow()) return;
         setPendingDesktopMessages(rows => {
+          if (rows.some(row => row.id !== pendingMessage.id &&
+              row.metadata?.clientRequestId === clientRequestId)) return rows;
           const failed = { ...pendingMessage, deliveryStatus: 'failed' as const, deliveryUnconfirmed };
           return rows.some(row => row.id === pendingMessage.id)
             ? rows.map(row => row.id === pendingMessage.id ? failed : row)
@@ -6057,12 +6096,14 @@ export default function TabProvider({
           : { providerEnv: providerEnv ?? 'subscription' }),
       };
 
+      queueReceiptsRef.current.set(clientRequestId, false);
       const admission = postJson<{
         success: boolean;
         agentMentionsNeedReselect?: boolean;
         error?: string;
         queued?: boolean;
         queueId?: string;
+        queueRevision?: number;
         isInFlight?: boolean;
         deliveryMode?: 'realtime' | 'turn';
         canCancel?: boolean;
@@ -6084,7 +6125,8 @@ export default function TabProvider({
             });
 
             if (response.queued && response.queueId) {
-              setPendingDesktopMessages(rows => rows.filter(row => row.metadata?.clientRequestId !== clientRequestId));
+              setPendingDesktopMessages(rows => rows.filter(row =>
+                row.deliveryStatus === 'failed' || row.metadata?.clientRequestId !== clientRequestId));
               pendingAttachmentsRef.current = null;
               const realQueueId = response.queueId;
               if (!response.isInFlight) {
@@ -6096,7 +6138,30 @@ export default function TabProvider({
                   isSessionActiveRef.current || isStreamingRef.current,
                 );
               }
-              if (startedQueueIdsRef.current.has(realQueueId)) {
+              const receivedEntry: QueuedMessageInfo = {
+                queueId: realQueueId, clientRequestId, text: visibleQueueText,
+                images: images?.map(queuedImageInfo), agentMentions, primaryContext,
+                asyncQuestionReply, timestamp: Date.now(), isInFlight: !!response.isInFlight,
+                deliveryMode: response.deliveryMode,
+                canCancel: response.canCancel, canForceExecute: response.canForceExecute,
+              };
+              if (response.queueRevision !== undefined || queueReceiptsRef.current.get(clientRequestId)) {
+                const fence = liveRevisionFenceRef.current;
+                const coveredBySnapshot = response.queueRevision !== undefined &&
+                  fence.sessionId === currentSessionIdRef.current &&
+                  (fence.lastAppliedRevision ?? -1) >= response.queueRevision;
+                const queueEventSeen = queueReceiptsRef.current.get(clientRequestId);
+                setQueuedMessages(prev => {
+                  const existing = prev.find(q => q.queueId === realQueueId);
+                  if (existing) {
+                    return receivedEntry.images?.length
+                      ? prev.map(q => q === existing ? { ...q, images: receivedEntry.images } : q)
+                      : prev;
+                  }
+                  const remaining = prev.filter(q => q.queueId !== localQueueId);
+                  return coveredBySnapshot || queueEventSeen ? remaining : [...remaining, receivedEntry];
+                });
+              } else if (startedQueueIdsRef.current.has(realQueueId)) {
                 // Already started (mid-turn injection) — clean up optimistic entry
                 startedQueueIdsRef.current.delete(realQueueId);
                 if (localQueueId) {
@@ -6146,21 +6211,7 @@ export default function TabProvider({
                         : q,
                     );
                   }
-                  return [
-                    ...prev,
-                    {
-                      queueId: realQueueId,
-                      text: visibleQueueText,
-                      images: images?.map(queuedImageInfo),
-                      agentMentions,
-                      primaryContext,
-                      timestamp: Date.now(),
-                      isInFlight: !!response.isInFlight,
-                      deliveryMode: response.deliveryMode,
-                      canCancel: response.canCancel,
-                      canForceExecute: response.canForceExecute,
-                    },
-                  ];
+                  return [...prev, receivedEntry];
                 });
               }
             } else if (localQueueId) {
@@ -6210,6 +6261,7 @@ export default function TabProvider({
           return false;
         })
         .finally(() => {
+          queueReceiptsRef.current.delete(clientRequestId);
           releaseSendTransition?.();
         });
 
@@ -6390,15 +6442,7 @@ export default function TabProvider({
             snapshotRevision?: number;
             liveSessionState?: SessionState;
             liveStreamingMessage?: WireSessionMessage | null;
-            queuedMessages?: Array<{
-              id: string;
-              messagePreview: string;
-              asyncQuestionReply?: AsyncQuestionReply;
-              agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
-              primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
-              canCancel?: boolean;
-              canForceExecute?: boolean;
-            }>;
+            queuedMessages?: QueueSnapshotItem[];
             pendingInteractiveRequests?: Array<{ type: string; data: unknown }>;
             messages: WireSessionMessage[];
             totalCount?: number;
@@ -6583,14 +6627,8 @@ export default function TabProvider({
         }
 
         setIsLoading(isLiveActive);
-        setQueuedMessages(
-          (response.session.queuedMessages ?? []).map((q) => ({
-            ...q,
-            queueId: q.id,
-            text: q.messagePreview,
-            timestamp: Date.now(),
-          })),
-        );
+        const queueSnapshot = response.session.queuedMessages ?? [];
+        setQueuedMessages(prev => restoreQueueSnapshot(prev, queueSnapshot));
         setSessionState(liveSessionState);
 
         clearInteractiveState();
@@ -6820,6 +6858,7 @@ export default function TabProvider({
     }>(
       'cron:execution-complete',
       async (event) => {
+        if (pausedRef.current) return;
         const { internalSessionId } = event.payload;
         const currentSid = currentSessionIdRef.current;
         if (
@@ -6904,6 +6943,10 @@ export default function TabProvider({
   useEffect(() => clearSseAttachFallback, [clearSseAttachFallback]);
 
   useEffect(() => {
+    if (transportPaused) {
+      clearSseAttachFallback();
+      return;
+    }
     const prevSessionId = prevSessionIdRef.current;
     const isPendingSession = isPendingSessionId(sessionId);
     const wasPendingSession = isPendingSessionId(prevSessionId);
@@ -6968,7 +7011,16 @@ export default function TabProvider({
     restorePersistedSession,
     armSseAttachFallback,
     clearSseAttachFallback,
+    transportPaused,
   ]);
+
+  useEffect(() => {
+    if (!wakingOwnerReady || !isConnected || needsParkReconcile.current
+      || !sessionId || persistedRestoreLifecycle.sessionId !== sessionId) return;
+    if (persistedRestoreLifecycle.phase === 'ready' || persistedRestoreLifecycle.phase === 'failed') {
+      onTabWakeSettled?.(tabId, sessionId, persistedRestoreLifecycle.phase === 'ready');
+    }
+  }, [wakingOwnerReady, isConnected, sessionId, persistedRestoreLifecycle, tabId, onTabWakeSettled]);
 
   const retryCurrentSessionRestore = useCallback(
     async (targetMessageId?: string): Promise<CurrentSessionRestoreResult> => {
@@ -7399,13 +7451,14 @@ export default function TabProvider({
   const apiContextValue: TabApiContextValue = useMemo(
     () => ({
       tabId,
+      transportPaused,
       agentDir,
       apiGet: apiGetJson,
       apiPost: postJson,
       apiPut: apiPutJson,
       apiDelete: apiDeleteJson,
     }),
-    [tabId, agentDir, apiGetJson, postJson, apiPutJson, apiDeleteJson],
+    [tabId, agentDir, transportPaused, apiGetJson, postJson, apiPutJson, apiDeleteJson],
   );
 
   const isActiveValue = isActive ?? false;

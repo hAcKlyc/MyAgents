@@ -30,6 +30,7 @@ const configOptions = () => [
 ];
 let turn;
 let settleAuthCancelledPrompt;
+let rejectSteerOnCancel;
 let recoverAfterFramedQuote = false;
 lines.on('line', line => {
   const f = JSON.parse(line);
@@ -68,6 +69,8 @@ lines.on('line', line => {
   }
   if (f.method === 'session/close') return reply({});
   if (f.method === 'session/cancel') {
+    rejectSteerOnCancel?.();
+    rejectSteerOnCancel = undefined;
     if (turn !== undefined) {
       const cancelled = turn;
       turn = undefined;
@@ -79,14 +82,16 @@ lines.on('line', line => {
     const promptText = f.params.prompt[0]?.text ?? '';
     const update = (data, sessionId = 'native') => send({method:'session/update',params:{sessionId,update:data}});
     const content = text => ({type:'content',content:{type:'text',text}});
-    if (turn !== undefined && promptText === 'steer-permission-race') {
-      return send({
+    if (turn !== undefined && ['steer-permission-race', 'steer-stop-race', 'steer-near-permission'].includes(promptText)) {
+      const reject = () => send({
         id:f.id,
         error:{
           code:-32603,
-          message:"Can't add this prompt to session native: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+          message:(promptText === 'steer-near-permission' ? 'Unrelated error: ' : '') + "Can't add this prompt to session native: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
         },
       });
+      if (promptText === 'steer-stop-race') { rejectSteerOnCancel = reject; return; }
+      return reject();
     }
     if (turn !== undefined && promptText === 'steer-invalid') {
       return send({id:f.id,error:{code:-32602,message:'Empty prompt'}});
@@ -402,11 +407,15 @@ let directory: string;
 let processHandle: Awaited<ReturnType<typeof runtime.startSession>> | undefined;
 async function setup() {
   directory = await mkdtemp(join(tmpdir(), "MyAgents 测试 "));
+  vi.stubEnv(process.platform === "win32" ? "USERPROFILE" : "HOME", directory);
   const spawn = vi
     .spyOn(subprocess, "spawn")
-    .mockImplementation((_argv, options) =>
-      originalSpawn([process.execPath, "-e", fixture], options),
-    );
+    .mockImplementation((argv, options) => {
+      const command = argv[1];
+      const script = command === "mcp" ? "console.log('No MCP servers configured.')"
+        : command === "plugin" ? "console.log('[]')" : fixture;
+      return originalSpawn([process.execPath, "-e", script], options);
+    });
   const options = {
     workspacePath: directory,
     sessionId: "product",
@@ -426,8 +435,29 @@ afterEach(async () => {
   if (processHandle) await runtime.stopSession(processHandle);
   processHandle = undefined;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (directory) await rm(directory, { recursive: true, force: true });
 });
+
+it.each([['session/new', true], ['session/resume', true], ['session/new', false]] as const)(
+  'gates the full workspace list for %s on the advertised ACP capability (%s)', async (method, advertised) => {
+    const { options, receive, spawn } = await setup();
+    const related = [join(directory, 'shared'), join(directory, 'docs')];
+    const source = fixture.replace("sessionCapabilities:{resume:{}}", `sessionCapabilities:{resume:{}${advertised ? ',additionalDirectories:{}' : ''}}`)
+      .replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+        if (JSON.stringify(f.params.additionalDirectories ?? null) !== ${JSON.stringify(JSON.stringify(advertised ? related : null))}) {
+          return send({id:f.id,error:{code:-32602,message:'wrong additional directories'}});
+        }
+        return reply({sessionId:'native',configOptions:configOptions()});
+      }
+      if (f.method === 'session/new')`);
+    spawn.mockImplementation((_argv, config) => originalSpawn([process.execPath, '-e', source], config));
+    processHandle = await runtime.startSession({ ...options, relatedWorkspacePaths: related,
+      ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+    }, receive);
+    expect(processHandle).toBeDefined();
+  },
+);
 
 it("gives native model discovery 30 seconds", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
@@ -435,6 +465,32 @@ it("gives native model discovery 30 seconds", async () => {
     originalSpawn([process.execPath, "-e", "console.log('model-id\\tNative Model')"], options));
   expect(await runtime.queryModels()).toEqual([{ value: "model-id", displayName: "Native Model" }]);
   expect(timeout).toHaveBeenCalledWith(30_000);
+});
+
+it("spawns the catalog target with its matching PATH without changing the Sidecar environment", async () => {
+  const executable = join(tmpdir(), "fresh-cli", "agy");
+  const searchPath = join(tmpdir(), "fresh-cli");
+  const originalPath = process.env.PATH;
+  const spawn = vi.spyOn(subprocess, "spawn").mockImplementation((_argv, options) =>
+    originalSpawn([process.execPath, "-e", "console.log('fresh\\tFresh')"], options));
+  const models = await runtime.queryModels({ catalogTarget: { executable, searchPath, revision: "fresh" } });
+  expect(models).toEqual([{ value: "fresh", displayName: "Fresh" }]);
+  expect(spawn).toHaveBeenCalledWith([executable, "models"], expect.objectContaining({
+    env: expect.objectContaining({ [process.platform === "win32" ? "Path" : "PATH"]: searchPath }),
+  }));
+  expect(process.env.PATH).toBe(originalPath);
+});
+
+it("handshakes an unbound process and applies the latest model on first binding", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const ready = await runtime.prewarmUnbound(options);
+  try {
+    expect(ready.accepts({ ...options, permissionMode: 'dangerously-skip-permissions' })).toBe(false);
+    expect(events).toEqual([]);
+    processHandle = await ready.bind({ ...options, model: 'model-b' }, receive);
+    expect(spawn.mock.calls.filter(([argv]) => argv[1] === "acp")).toHaveLength(1);
+    expect(events.filter(event => event.kind === 'session_init')).toMatchObject([{ sessionId: 'native', model: 'model-b' }]);
+  } finally { if (!processHandle) await ready.stop(); }
 });
 
 it("projects real ACP command fields and replaces cumulative output without splitting root text", async () => {
@@ -1015,12 +1071,10 @@ lines.on('line', line => {
   expect(warn).toHaveBeenCalledWith(expect.stringContaining("configId=mode value=auto"));
 });
 
-it("reconciles unsupported persisted reasoningEffort at startup while rejecting unsupported live switches", async () => {
+it("applies the native default when cleared and rejects unsupported live switches", async () => {
   const { options, receive } = await setup();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-  // Persisted 'max' is not in model-a's offered ['medium', 'high']: startup keeps native 'high' instead of crashing.
-  processHandle = await runtime.startSession({ ...options, model: "model-a", reasoningEffort: "max" }, receive);
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining("Ignoring unsupported persisted reasoningEffort='max'"));
+  processHandle = await runtime.startSession({ ...options, model: "model-a", reasoningEffort: "medium" }, receive);
+  await runtime.setReasoningEffort(processHandle, undefined);
   const catalog = await runtime.queryModels({ process: processHandle });
   expect(catalog[0]).toMatchObject({ value: "model-a", isCurrent: true, currentReasoningEffort: "high" });
 
@@ -1031,7 +1085,7 @@ it("reconciles unsupported persisted reasoningEffort at startup while rejecting 
 it("rejects a fresh guarded configuration whose effort cannot be applied", async () => {
   const { options, receive, events } = await setup();
   await expect(runtime.startSession({
-    ...options, model: "model-a", reasoningEffort: "max", requireReasoningEffort: true,
+    ...options, model: "model-a", reasoningEffort: "max",
   }, receive)).rejects.toThrow(/推理强度 "max".*medium、high/);
   expect(events.some((event) => event.kind === "session_init")).toBe(false);
 });
@@ -1264,6 +1318,82 @@ it("emits accurate MCP dispatch semantics instead of status_read_failed", async 
   });
 });
 
+it("keeps global, workspace and enabled plugin names out of the session MCP additions", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const fallback = spawn.getMockImplementation()!;
+  spawn.mockImplementation((argv, spawnOptions) => {
+    if (argv[1] === "mcp") {
+      return originalSpawn([process.execPath, "-e",
+        "console.log('NAME  TYPE  STATUS  COMMAND/URL\\nbase  stdio  Enabled  node')"], spawnOptions);
+    }
+    if (argv[1] === "plugin") {
+      return originalSpawn([process.execPath, "-e",
+        "console.log(JSON.stringify([{name:'plugin',enabled:true,mcpServers:['extra']}]))"], spawnOptions);
+    }
+    return fallback(argv, spawnOptions);
+  });
+  const folder = join(directory, ".agents");
+  await mkdir(folder);
+  await writeFile(join(folder, "mcp_config.json"), JSON.stringify({ mcpServers: { project: {} } }));
+  await mkdir(join(directory, ".git"));
+  await writeFile(join(folder, "plugins.json"), JSON.stringify({ entries: [], inherits: [] }));
+  const personalConfig = join(directory, ".gemini", "config");
+  await mkdir(personalConfig, { recursive: true });
+  await writeFile(join(personalConfig, "plugins.json"), JSON.stringify({ exclude: ["example"] }));
+  const localPlugin = join(folder, "plugins", "mcp-plugin");
+  const skillPlugin = join(folder, "plugins", "skill-plugin");
+  const implicitNamePlugin = join(folder, "plugins", "directory-name");
+  await mkdir(join(localPlugin, ".gemini-plugin"), { recursive: true });
+  await mkdir(implicitNamePlugin);
+  await mkdir(skillPlugin);
+  await writeFile(join(localPlugin, "plugin.json"), JSON.stringify({ name: "shadowed" }));
+  await writeFile(join(localPlugin, ".gemini-plugin", "plugin.json"), JSON.stringify({ name: "local" }));
+  await writeFile(join(implicitNamePlugin, "plugin.json"), JSON.stringify({ version: "1.0.0" }));
+  await writeFile(join(implicitNamePlugin, "mcp_config.json"), JSON.stringify({ mcpServers: { tool: {} } }));
+  await writeFile(join(localPlugin, "mcp_config.json"), JSON.stringify({ mcpServers: { tool: {} } }));
+  await writeFile(join(skillPlugin, "plugin.json"), JSON.stringify({ name: "skill-only" }));
+  const child = join(directory, "nested");
+  await mkdir(child);
+  await mkdir(join(directory, "_agent"));
+  await writeFile(join(directory, "_agent", "mcp_config.json"), JSON.stringify({ mcpServers: { legacy_folder: {} } }));
+  processHandle = await runtime.startSession({
+    ...options,
+    workspacePath: child,
+    mcpServers: ["base", "project", "legacy_folder", "plugin_extra", "local_tool", "directory-name_tool", "addition"].map(id => ({
+      id, name: id, type: "stdio", isBuiltin: false, command: process.execPath, args: ["-v"],
+    })),
+  }, receive);
+  expect(events.find(event => event.kind === "mcp_effective_update")?.servers).toMatchObject([
+    { id: "base", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "project", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "legacy_folder", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "plugin_extra", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "local_tool", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "directory-name_tool", state: "failed", errorCode: "MCP_NATIVE_NAME_CONFLICT" },
+    { id: "addition", state: "unreported" },
+  ]);
+  await runtime.stopSession(processHandle);
+  processHandle = undefined;
+  events.length = 0;
+  processHandle = await runtime.startSession({ ...options, workspacePath: child }, receive);
+  await expect.poll(() => events.filter(event => event.kind === "mcp_effective_update").at(-1)?.nativeServerNames)
+    .toEqual(["base", "plugin_extra"]);
+});
+
+it("leaves native MCP in charge when a plugin manifest references opaque sources", async () => {
+  const { options, receive, events } = await setup();
+  const folder = join(directory, ".agents");
+  await mkdir(folder);
+  await writeFile(join(folder, "plugins.json"), JSON.stringify({ inherits: [{ path: "/external/plugins.json" }] }));
+  processHandle = await runtime.startSession({
+    ...options,
+    mcpServers: [{ id: "addition", name: "addition", type: "stdio", isBuiltin: false, command: process.execPath }],
+  }, receive);
+  expect(events.find(event => event.kind === "mcp_effective_update")?.servers).toMatchObject([
+    { id: "addition", state: "failed", errorCode: "MCP_NATIVE_INVENTORY_UNAVAILABLE" },
+  ]);
+});
+
 it("steers an active prompt in-place via concurrent session/prompt, preserves in-flight tools, and accumulates delta usage", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);
@@ -1344,6 +1474,19 @@ it("falls back to RuntimeSteerUnavailableError when a permission is pending or r
   await expect.poll(() => events.slice(startIdx).find((event) => event.kind === "turn_complete")?.status).toBe("completed");
 });
 
+it("cancels a pending steer when an exact permission refusal races with Stop", async () => {
+  const { options, receive, events } = await setup();
+  processHandle = await runtime.startSession(options, receive);
+  await runtime.sendMessage(processHandle, "steer-root");
+  await expect.poll(() => events.some(event => event.kind === "text_delta")).toBe(true);
+  const steer = runtime.steerMessage(processHandle, "steer-stop-race", undefined, { clientUserMessageId: "u-stop-race" });
+  await runtime.interruptTurn(processHandle);
+  await expect(steer).resolves.toBeUndefined();
+  await expect.poll(() => events.find(event => event.kind === "turn_complete")?.status).toBe("cancelled");
+  expect(events.filter(event => "clientUserMessageId" in event && event.clientUserMessageId === "u-stop-race"))
+    .toEqual([{ kind: "user_message_cancelled", clientUserMessageId: "u-stop-race" }]);
+});
+
 it("preserves the active turn on non-retryable steer errors and cancels a steered turn cleanly", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);
@@ -1355,6 +1498,8 @@ it("preserves the active turn on non-retryable steer errors and cancels a steere
     .then(() => null, (error: unknown) => error);
   expect(invalidError).toBeInstanceOf(Error);
   expect(isRuntimeSteerUnavailableError(invalidError)).toBe(false);
+  await expect(runtime.steerMessage(processHandle, "steer-near-permission", undefined, { clientUserMessageId: "u-near-match" }))
+    .rejects.toSatisfy((error: unknown) => !isRuntimeSteerUnavailableError(error));
   expect(events.some((event) => event.kind === "turn_complete")).toBe(false);
   expect(runtime.canSteerMessage(processHandle)).toBe(true);
 
@@ -1395,7 +1540,7 @@ it("preserves the successor terminal when out-of-order responses settle the stee
   expect(completeIdx).toBeGreaterThan(earlyTextIdx);
 });
 
-it("does not confirm consumption from predecessor tail text or delayed usage_update before a late steer rejection", async () => {
+it("defers a late permission rejection without treating predecessor tail text as consumption", async () => {
   const { options, receive, events } = await setup();
   processHandle = await runtime.startSession(options, receive);
   await runtime.sendMessage(processHandle, "steer-root");
@@ -1408,12 +1553,15 @@ it("does not confirm consumption from predecessor tail text or delayed usage_upd
   expect(events).toContainEqual({ kind: "text_delta", text: "Tail from predecessor." });
   expect(events.some((event) => event.kind === "context_update")).toBe(true);
   expect(events.some((event) => event.kind === "user_message_accepted")).toBe(false);
-  const cancelledIdx = events.findIndex(
-    (event) => event.kind === "user_message_cancelled" && event.clientUserMessageId === "u-late-reject",
+  const deferredIdx = events.findIndex(
+    (event) => event.kind === "user_message_deferred" && event.clientUserMessageId === "u-late-reject",
   );
   const completeIdx = events.findIndex((event) => event.kind === "turn_complete");
-  expect(cancelledIdx).toBeGreaterThanOrEqual(0);
-  expect(completeIdx).toBeGreaterThan(cancelledIdx);
+  expect(deferredIdx).toBeGreaterThanOrEqual(0);
+  expect(events.filter(event => "clientUserMessageId" in event && event.clientUserMessageId === "u-late-reject"))
+    .toEqual([{ kind: "user_message_deferred", clientUserMessageId: "u-late-reject" }]);
+  expect(completeIdx).toBeGreaterThan(deferredIdx);
+  expect(events[completeIdx]).toMatchObject({ status: "completed" });
 });
 
 it("confirms a steered prompt when an unanswered permission stays open across handoff", async () => {

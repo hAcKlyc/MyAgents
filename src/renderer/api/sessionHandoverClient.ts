@@ -29,6 +29,8 @@ async function getInvoke() {
 export interface NewDesktopSessionResult {
     newSessionId: string | null;
     createNewSidecar: boolean;
+    workspacePath?: string;
+    workspaceProjectId?: string;
 }
 
 /** Rust resolves the binding and admits the exact Tab before any Runtime reset. */

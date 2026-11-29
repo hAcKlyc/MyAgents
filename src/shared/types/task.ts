@@ -5,6 +5,21 @@
 
 import type { RuntimeType } from './runtime';
 
+/** DSH uses the Product route's model. Accept the historical field at Task birth. */
+export function resolveDshTaskModel(model: unknown, historical: unknown):
+  | { model: string | undefined; error?: never }
+  | { error: string; model?: never } {
+  if (historical != null && typeof historical !== 'string') {
+    return { error: 'runtimeConfig.model must be a string' };
+  }
+  const current = typeof model === 'string' ? model.trim() : undefined;
+  const legacy = historical?.trim();
+  if (current && legacy && current !== legacy) {
+    return { error: 'DSH Task model conflicts with runtimeConfig.model. Select the Task model again.' };
+  }
+  return { model: current || legacy || undefined };
+}
+
 /**
  * Task status — see PRD §9.1 state machine.
  *

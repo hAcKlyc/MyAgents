@@ -236,7 +236,7 @@ export function resolveManagedWorkspaceCreationPath(rawName: string): {
   return { displayName, sanitizedDirName, workspacePath, projectsRoot };
 }
 
-function validateWorkspaceForRegistration(rawPath: string): string {
+export function validateWorkspaceForRegistration(rawPath: string, options?: { additionalDirectory?: boolean }): string {
   const workspacePath = rawPath.trim();
   if (!workspacePath || !isAbsolute(workspacePath)) {
     throw new WorkspaceAgentRegistrationError(
@@ -278,6 +278,7 @@ function validateWorkspaceForRegistration(rawPath: string): string {
   if (
     !identity ||
     identity === rootIdentity ||
+    (options?.additionalDirectory && privateDataIdentity.startsWith(`${identity}/`)) ||
     (isInsidePrivateData && !isDirectChildOfManagedProjects(identity))
   ) {
     throw new WorkspaceAgentRegistrationError(

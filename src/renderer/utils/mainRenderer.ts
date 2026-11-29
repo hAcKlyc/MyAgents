@@ -1,11 +1,13 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export interface RendererAttachment {
+  rendererId: string | null;
   replacement: boolean;
   previousTabOwners: { sessionId: string; tabId: string }[];
 }
 
 export const COLD_RENDERER_ATTACHMENT: RendererAttachment = {
+  rendererId: null,
   replacement: false,
   previousTabOwners: [],
 };

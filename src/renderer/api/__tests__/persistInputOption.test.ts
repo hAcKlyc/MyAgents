@@ -266,10 +266,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
       pushRuntimeConfigToSidecar: m.pushRuntimeConfigToSidecar,
     });
 
-    expect(m.patchProject).toHaveBeenCalledWith('ws-1', {
-      providerId: 'codex-sub',
-      model: 'gpt-5.4-codex',
-    });
+    expect(m.patchProject).not.toHaveBeenCalled();
     expect(m.patchAgentConfig).toHaveBeenCalledWith('agent-1', {
       runtimeBackedProviderSelection: identity,
       permissionMode: 'fullAgency',
@@ -438,6 +435,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
       workspaceId: 'ws-1',
       agentId: 'agent-1',
       isExternalRuntime: true,
+      runtimePreference: { family: 'external', id: 'codex' },
       fields: { permissionMode: 'plan' },
       patchProject: m.patchProject,
       patchAgentConfig: m.patchAgentConfig,
@@ -448,7 +446,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
     expect(m.patchProject).not.toHaveBeenCalled();
     // Agent gets it nested in runtimeConfig, with existing keys preserved.
     expect(m.patchAgentConfig).toHaveBeenCalledWith('agent-1', {
-      runtimeConfigPatch: { permissionMode: 'plan' },
+      runtimeConfigPatch: { preference: { family: 'external', id: 'codex' }, fields: { permissionMode: 'plan' } },
     });
   });
 
@@ -474,6 +472,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
       workspaceId: 'ws-1',
       agentId: 'agent-1',
       isExternalRuntime: true,
+      runtimePreference: { family: 'external', id: 'claude-code' },
       fields: { runtimeModel: 'sonnet' },
       patchProject: m.patchProject,
       patchAgentConfig: m.patchAgentConfig,
@@ -482,7 +481,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
     // Project doesn't track runtimeModel — only the agent does.
     expect(m.patchProject).not.toHaveBeenCalled();
     expect(m.patchAgentConfig).toHaveBeenCalledWith('agent-1', {
-      runtimeConfigPatch: { model: 'sonnet' },
+      runtimeConfigPatch: { preference: { family: 'external', id: 'claude-code' }, fields: { model: 'sonnet' } },
     });
   });
 
@@ -496,6 +495,7 @@ describe('persistInputOptionChange — disk write fanout', () => {
       workspaceId: 'ws-1',
       agentId: 'agent-1',
       isExternalRuntime: true,
+      runtimePreference: { family: 'external', id: 'claude-code' },
       fields: { runtimeModel: 'sonnet' },
       patchProject: m.patchProject,
       patchAgentConfig: m.patchAgentConfig,
@@ -778,6 +778,7 @@ describe('persistInputOptionChange — reasoning effort routing (#324)', () => {
       workspaceId: 'ws-1',
       agentId: 'agent-1',
       isExternalRuntime: true,
+      runtimePreference: { family: 'external', id: 'codex' },
       fields: { reasoningEffort: effort },
       patchProject: m.patchProject,
       patchAgentConfig: m.patchAgentConfig,
@@ -785,7 +786,7 @@ describe('persistInputOptionChange — reasoning effort routing (#324)', () => {
       patchSnapshot: m.patchSnapshot,
     });
     expect(m.patchAgentConfig).toHaveBeenCalledWith('agent-1', {
-      runtimeConfigPatch: { reasoningEffort: effort },
+      runtimeConfigPatch: { preference: { family: 'external', id: 'codex' }, fields: { reasoningEffort: effort } },
     });
     expect(m.patchSnapshot).toHaveBeenCalledWith({ reasoningEffort: effort });
   });

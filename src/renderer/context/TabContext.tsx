@@ -218,7 +218,7 @@ export interface TabContextValue extends TabState {
     retryCurrentSessionRestore: (targetMessageId?: string) => Promise<CurrentSessionRestoreResult>;
     /** Prepend the next page of older messages. Safe to call repeatedly — guarded internally. */
     loadOlderMessages: (options?: LoadOlderMessagesOptions) => Promise<void>;
-    resetSession: (options?: { onNewSidecar?: (sourceSessionId: string) => Promise<boolean> }) => Promise<boolean>;
+    resetSession: (options?: { onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean> }) => Promise<boolean>;
     /** Adopt the identity already committed by Rust's desktop-new lifecycle.
      * No backend reset or owner rekey is performed by this projection helper. */
     adoptMigratedSession: (newSessionId: string, options?: AdoptMigratedSessionOptions) => Promise<boolean>;
@@ -330,6 +330,7 @@ export const TabContext = createContext<TabContextValue>(defaultContextValue);
  * so consumers subscribed to it won't re-render on every SSE chunk.
  */
 export interface TabApiContextValue {
+    transportPaused?: boolean;
     tabId: string;
     agentDir: string;
     apiGet: <T>(path: string, opts?: { signal?: AbortSignal }) => Promise<T>;

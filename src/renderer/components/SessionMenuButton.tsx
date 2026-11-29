@@ -45,7 +45,7 @@ import type { ChannelSurface } from '@/hooks/useSessionSurfaces';
 import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 
 import ConfirmDialog from './ConfirmDialog';
-import { sessionRuntimePresentation } from './runtimePresentation';
+import { runtimeOption, sessionRuntimePresentation } from './runtimePresentation';
 import RuntimeIcon from './RuntimeIcon';
 import SessionStatsModal from './SessionStatsModal';
 import Tip from './Tip';
@@ -342,7 +342,7 @@ export default function SessionMenuButton({
                 closeOnEscape={!submenuOpen && !tagLayerOpen}
             >
                 <div className="flex min-w-0 items-center gap-2 border-b border-[var(--line-subtle)] px-3 py-2.5">
-                    {runtime && <RuntimeIcon type={runtime} size={20} />}
+                    {runtime && <RuntimeIcon type={runtimeOption(runtime, runtimeSource)} size={20} />}
                     <span className="min-w-0 truncate text-sm font-medium text-[var(--ink)]" title={runtimePresentation?.name}>
                         {runtimePresentation?.name ?? t('shell.sessionMenu.runtimeLoading')}
                     </span>

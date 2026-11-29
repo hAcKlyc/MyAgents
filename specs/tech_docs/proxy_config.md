@@ -130,6 +130,8 @@ Claude Code CLI、Codex CLI 和 Antigravity CLI 还可在 Agent 配置选择：
 
 `src/server/runtimes/env-utils.ts::resolveAgentEnvPolicy()` 是磁盘读取与字面量校验入口。未知值 fail-safe 到 `myagents` 并记录 warning；调用方不得裸 cast。`terminal` 没检测到 shell proxy 时形成无显式 proxy env，但仍可能通过 TUN/VPN 路由。
 
+Rust 登录 Shell 探测只捕获 PATH 和大小写的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY；使用带随机标识和 NUL 分隔的字段保留空串、多行与未设置的差异。Global / Session Sidecar 启动时消费私有环境快照，随即删除传输变量；代理值不进入日志。Windows 使用继承的 PATH，跳过登录 Shell。
+
 已打开的 PTY 拥有自己的出生 env，配置变化不会重写它；新 Terminal 使用新策略。
 
 Integrated DSH 不使用 external CLI 的 `envPolicy`；Agent 从外部 Runtime 切换到 DSH 后，即使磁盘仍保存 `terminal`，Shell 也按 general scope 创建和更新。

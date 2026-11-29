@@ -50,6 +50,7 @@ import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useConfig } from '@/hooks/useConfig';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { isBrowserDevMode, pickFolderForDialog } from '@/utils/browserMock';
+import { pickLocalFolder as openLocalFolder } from '@/utils/pickLocalFolder';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { shortenPathForDisplay } from '@/utils/pathDetection';
 import WorkspaceIcon from './WorkspaceIcon';
@@ -226,8 +227,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         setPathDialog(info);
       });
     }
-    const selected = await openDialog({ directory: true, multiple: false, title });
-    return typeof selected === 'string' ? selected : null;
+    return openLocalFolder(title);
   }, []);
 
   const settlePathDialog = useCallback((path: string | null) => {

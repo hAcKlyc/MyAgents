@@ -3,6 +3,8 @@ import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../../shared/managed-cliproxy-available.json', () => ({ default: true }));
+
 import { SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import { randomUUID } from 'node:crypto';
 import * as managementClient from '../utils/management-api-client';

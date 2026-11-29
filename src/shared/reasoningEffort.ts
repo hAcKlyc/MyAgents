@@ -130,39 +130,37 @@ export function reasoningEffortChoices(
   }
 }
 
+export type ReasoningEffortRoute = {
+  providerId?: string;
+  model?: string;
+  apiProtocol?: 'anthropic' | 'openai';
+  providerBaseUrl?: string;
+};
+
 export function coerceReasoningEffortForRuntime(
   value: string | null | undefined,
   runtime: string,
-  apiProtocol?: 'anthropic' | 'openai',
+  route?: ReasoningEffortRoute,
 ): string | undefined {
-  const normalized = normalizeReasoningEffort(value);
-  if (!normalized) return undefined;
-  // Persist intent before a process/catalog exists. Codex owns model-specific
-  // validation at execution; a closed vocabulary here destroys future values.
-  if (runtime === 'codex' || runtime === 'antigravity') return normalized;
-  const choices = reasoningEffortChoices(runtime, apiProtocol);
-  if (!choices) return undefined;
-  return choices.includes(normalized) ? normalized : undefined;
+  const effort = normalizeReasoningEffort(value);
+  if (!effort) return undefined;
+  if (runtime === 'codex' || runtime === 'antigravity') return effort;
+  if (runtime === 'dsh') return effort === 'off' || isSdkEffortLevel(effort) ? effort : undefined;
+  if (runtime === 'claude-code') return isSdkEffortLevel(effort) ? effort : undefined;
+  if (runtime !== 'builtin') return undefined;
+  const choices = reasoningEffortChoices(runtime, route?.apiProtocol, route?.providerId, route?.model, route?.providerBaseUrl);
+  return choices?.includes(effort) ? effort : undefined;
 }
 
-/**
- * Coerce a persisted/user-facing effort setting while preserving the literal
- * `default` sentinel. Storage needs the sentinel to override an inherited
- * non-default value; wire/runtime callers should use
- * `coerceReasoningEffortForRuntime()` instead.
- */
+/** The stored sentinel overrides an inherited non-default choice. */
 export function coerceReasoningEffortSettingForRuntime(
   value: string | null | undefined,
   runtime: string,
-  apiProtocol?: 'anthropic' | 'openai',
+  route?: ReasoningEffortRoute,
 ): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) return undefined;
-  if (trimmed === REASONING_EFFORT_DEFAULT) return REASONING_EFFORT_DEFAULT;
-  if (runtime === 'codex' || runtime === 'antigravity') return trimmed;
-  const choices = reasoningEffortChoices(runtime, apiProtocol);
-  if (!choices) return undefined;
-  return choices.includes(trimmed) ? trimmed : undefined;
+  return value?.trim() === REASONING_EFFORT_DEFAULT
+    ? REASONING_EFFORT_DEFAULT
+    : coerceReasoningEffortForRuntime(value, runtime, route);
 }
 
 /** Short UI annotation per level (uniform menu typography; see DESIGN.md §5.5). */

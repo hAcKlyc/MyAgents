@@ -18,6 +18,13 @@ import type { DshProductExtensionSource } from '../integrated-runtimes/dsh/exten
 import type { PermissionOperationDisplay, PermissionReview } from '../../shared/types/runtime';
 import type { ToolPermissionOption } from '../../shared/types/toolPermission';
 
+/** Rust's launch target for one disposable Desktop inventory query. */
+export interface SystemCliCatalogTarget {
+  executable: string;
+  searchPath: string;
+  revision: string;
+}
+
 export interface InlineImagePayload {
   kind?: 'inline_base64';
   /** Stable logical attachment identity supplied by renderer surfaces. */
@@ -77,7 +84,10 @@ export function isInlineImagePayload(img: ImagePayload): img is InlineImagePaylo
 export interface SessionStartOptions {
   sessionId: string;
   workspacePath: string;
+  relatedWorkspacePaths?: readonly string[];
   initialTurn?: RuntimeInitialTurn;
+  /** Session owner receiving the native continuation ID from a CLI lifecycle hook. */
+  onNativeSessionId?: (id: string) => void;
   systemPromptAppend?: string;
   /** Declarative Host context used only by the Integrated DSH Runtime. */
   systemContext?: DshSystemContextSnapshot;
@@ -150,6 +160,8 @@ export interface RuntimeWatchdogState {
 export interface RuntimeProcess {
   readonly pid: number;
   readonly sessionMcpFingerprint?: string;
+  /** Native settings confirmed by this CLI generation. */
+  readonly confirmedCliConfig?: { model?: string; permissionMode?: string; reasoningEffort?: string };
   /** Adapter-observed work that continues between foreground turns. */
   hasPendingBackgroundWork?(): boolean;
   /** Optional probe for runtime-owned async work during watchdog evaluation. */
@@ -468,6 +480,7 @@ export type UnifiedEvent = (
     browserHostGeneration?: number;
     dispatch: import('../../shared/mcpEffectiveState').McpEffectiveSnapshot['dispatch'];
     servers: import('../../shared/mcpEffectiveState').McpEffectiveServerSnapshot[];
+    nativeServerNames?: string[];
     tools: string[];
     observationStale?: boolean;
   }
@@ -493,6 +506,7 @@ export type UnifiedEvent = (
   // a visible user bubble; the turn/steer RPC response alone is only transport
   // acknowledgement.
   | { kind: 'user_message_accepted'; clientUserMessageId?: string }
+  | { kind: 'user_message_deferred'; clientUserMessageId: string }
   | { kind: 'user_message_cancelled'; clientUserMessageId: string }
 
   // === Passthrough for unrecognized events ===
@@ -533,11 +547,20 @@ export interface RuntimeDetectionOptions {
   includeVersion?: boolean;
 }
 
+/** A handshaken transport. Native session creation and turn configuration belong to bind(). */
+export interface UnboundRuntime<P extends RuntimeProcess = RuntimeProcess> {
+  accepts(options: SessionStartOptions): boolean;
+  bind(options: SessionStartOptions, onEvent: UnifiedEventCallback): Promise<P>;
+  stop(): Promise<void>;
+}
+
 /**
  * AgentRuntime interface — one implementation per CLI type
  */
 export interface AgentRuntime {
   readonly type: RuntimeType;
+
+  prewarmUnbound?(options: SessionStartOptions): Promise<UnboundRuntime>;
 
   /** How this runtime applies turn-scoped config changes at a safe boundary. */
   getConfigCapabilities?(): RuntimeConfigCapabilities;
@@ -557,6 +580,7 @@ export interface AgentRuntime {
     process?: RuntimeProcess;
     runtimeSource?: RuntimeSource;
     envPolicy?: RuntimeEnvPolicy;
+    catalogTarget?: SystemCliCatalogTarget;
     signal?: AbortSignal;
   }): Promise<RuntimeModelInfo[]>;
 
@@ -589,6 +613,7 @@ export interface AgentRuntime {
   ): Promise<RuntimeExtensionDiagnostics | null>;
 
   /** Inspect the authoritative Runtime permission policy for this Session. */
+  hibernationIdleSince?(process: RuntimeProcess, signal: AbortSignal): Promise<number | null>;
   listAgentWork?(process: RuntimeProcess, tasksFor?: string): Promise<RuntimeAgentWorkTree>;
   controlAgentWork?(process: RuntimeProcess, input: RuntimeAgentWorkControl): Promise<void>;
   listPermissionRules?(process: RuntimeProcess): Promise<RuntimePermissionRulesSnapshot>;

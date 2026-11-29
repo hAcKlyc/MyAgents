@@ -1,5 +1,9 @@
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
+import { runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
+import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
 /**
  * Launcher - Main entry page for MyAgents
@@ -51,7 +55,6 @@ import {
 import { persistInputOptionChange } from '@/api/persistInputOption';
 import { createCronTask, startCronTask } from '@/api/cronTaskClient';
 import type {
-  RuntimeType,
   RuntimePermissionMode,
 } from '../../shared/types/runtime';
 import {
@@ -67,9 +70,11 @@ import {
   resolveEffectiveRuntime,
 } from '../../shared/types/runtime';
 import {
-  isRuntimeBackedProvider,
+  agentUsesManagedCodexProvider,
+  managedCodexAgentModel,
+  managedCodexAgentPermission,
+  projectManagedCodexPermissionToRuntime,
   isRuntimeBackedProviderId,
-  toProviderExecutionIntent,
 } from '../../shared/providerExecution';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -82,7 +87,7 @@ import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { resolveBuiltinPermissionMode, resolveLauncherProvider } from '@/utils/optionResolve';
 import {
   isProviderModelCompatibleWithRuntime,
-  projectProvidersForRuntime,
+  ordinaryProviderDefaults, projectProvidersForRuntime,
 } from '@/utils/runtimeProviderProjection';
 import type { InitialMessage, LaunchSessionBirthHint } from '@/types/tab';
 import { speechModelPackStatus } from '@/api/recording';
@@ -137,6 +142,8 @@ export default function Launcher({
     apiKeys,
     providerVerifyStatus,
     refreshProviders,
+    managedCodexRuntimeModels,
+    managedCodexModelCatalogStatus,
     updateConfig,
   } = useConfig();
 
@@ -223,7 +230,7 @@ export default function Launcher({
   }, [isActive]);
 
   const [launcherPermissionMode, setLauncherPermissionMode] =
-    useState<PermissionMode>(config.defaultPermissionMode);
+    useState<string>(config.defaultPermissionMode);
   const [launcherProviderId, setLauncherProviderId] = useState<
     string | undefined
   >();
@@ -275,7 +282,8 @@ export default function Launcher({
 
   const selectedRuntime = resolveAgentRuntimeSelection(selectedAgent, config.defaultIntegratedRuntime);
   const isExternalRuntime = selectedRuntime !== 'builtin' && selectedRuntime !== 'dsh';
-  const workspaceProviderId = selectedAgent?.providerId ?? selectedWorkspace?.providerId ?? config.defaultProviderId;
+  const projectDefaults = ordinaryProviderDefaults(selectedWorkspace);
+  const workspaceProviderId = selectedAgent?.providerId ?? projectDefaults?.providerId ?? (isRuntimeBackedProviderId(config.defaultProviderId) ? undefined : config.defaultProviderId);
   const providerId = launcherProviderId ?? workspaceProviderId;
   const launcherProviders = useMemo(
     () => projectProvidersForRuntime(providers, selectedRuntime, providerId),
@@ -285,22 +293,30 @@ export default function Launcher({
     () => resolveProvider(providerId, launcherProviders, apiKeys, providerVerifyStatus),
     [providerId, launcherProviders, apiKeys, providerVerifyStatus],
   );
-  const usesManagedCodexProvider = !isExternalRuntime && isRuntimeBackedProvider(launcherProvider);
+  const usesManagedCodexProvider = agentUsesManagedCodexProvider(selectedAgent);
+  const managedProvider = usesManagedCodexProvider ? providers.find(p => p.id === CODEX_SUBSCRIPTION_PROVIDER_ID) : undefined;
   const launcherRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, launcherProvider?.id);
   // The same runtime-scoped value drives the menu and the new Session handoff.
   // Cached/configured permissions from another runtime are not portable.
-  const effectiveLauncherPermissionMode = (
+  const launcherPreference = useMemo(() => agentRuntimePreferenceForRuntime(
+    launcherRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined,
+  ), [launcherRuntime, usesManagedCodexProvider]);
+  const effectiveLauncherPermissionMode = (usesManagedCodexProvider ? projectManagedCodexPermissionToRuntime(launcherPermissionMode) ?? getDefaultRuntimePermissionMode('codex') :
     projectPermissionModeForRuntime(launcherPermissionMode, launcherRuntime)
       ?? getDefaultRuntimePermissionMode(launcherRuntime)
   ) as PermissionMode;
-  const runtimeExecutionUnavailable =
+  const runtimeExecutionUnavailable = (usesManagedCodexProvider && !getManagedCodexProviderReadiness(config).selectable) ||
     launcherRuntime === 'dsh' &&
     runtimeDetections.dsh.readiness !== 'ready' &&
     runtimeDetections.dsh.readiness !== 'unverified-dev-runtime';
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const runtimeModelCatalog = useRuntimeModelCatalog(
-    launcherRuntime === 'codex' || launcherRuntime === 'antigravity' ? launcherRuntime : undefined,
+    !usesManagedCodexProvider && (launcherRuntime === 'codex' || launcherRuntime === 'antigravity') ? launcherRuntime : undefined,
+    modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision,
   );
-  const launcherRuntimeModels = launcherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
+  const launcherRuntimeModels = usesManagedCodexProvider
+    ? managedCodexRuntimeModels
+    : launcherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
   const launcherRuntimePermissionModes: RuntimePermissionMode[] | undefined =
     launcherRuntime === 'antigravity' ? ANTIGRAVITY_PERMISSION_MODES : launcherRuntime === 'dsh'
       ? DSH_PERMISSION_MODES
@@ -311,8 +327,6 @@ export default function Launcher({
           : undefined;
 
   const launcherProviderModelIncomplete =
-    (!isExternalRuntime && isRuntimeBackedProvider(launcherProvider) &&
-      !(launcherSelectedModel ?? launcherProvider?.primaryModel)?.trim()) ||
     (launcherRuntime === 'dsh' &&
       !isProviderModelCompatibleWithRuntime(
         launcherRuntime,
@@ -334,36 +348,9 @@ export default function Launcher({
     [imageUnderstandingConfiguredForInput],
   );
 
-  // Load MCP servers when workspace changes
+  // MCP definitions and global availability are shared across workspaces.
   useEffect(() => {
-    const load = async () => {
-      try {
-        const servers = await getAllMcpServers();
-        const enabled = await getEnabledMcpServerIds();
-        setLauncherMcpServers(servers);
-        setLauncherGlobalMcpEnabled(enabled);
-        setLauncherWorkspaceMcpEnabled(
-          selectedAgent?.mcpEnabledServers ??
-            selectedWorkspace?.mcpEnabledServers ??
-            [],
-        );
-      } catch (err) {
-        console.warn('[Launcher] Failed to load MCP servers:', err);
-      }
-    };
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedWorkspace?.id]);
-
-  // Refresh MCP local state when tab becomes active (inactive → active transition).
-  // Config/projects/providers/apiKeys are shared via ConfigProvider and auto-sync.
-  // MCP servers are local state, so we reload them from disk on tab activation.
-  const prevIsActiveRef = useRef(isActive);
-  useEffect(() => {
-    const wasInactive = !prevIsActiveRef.current;
-    prevIsActiveRef.current = isActive;
-    if (!wasInactive || !isActive) return;
-
+    if (!isActive) return;
     void (async () => {
       try {
         const servers = await getAllMcpServers();
@@ -371,13 +358,10 @@ export default function Launcher({
         setLauncherMcpServers(servers);
         setLauncherGlobalMcpEnabled(enabled);
       } catch (err) {
-        console.warn(
-          '[Launcher] Failed to reload MCP servers on activation:',
-          err,
-        );
+        console.warn('[Launcher] Failed to load MCP servers:', err);
       }
     })();
-  }, [isActive]);
+  }, [isActive, selectedWorkspace?.id]);
 
   // PRD 0.2.17 — Launcher plugin toggle (local state only; persisted via
   // launcherLastUsed at send time and carried to the new Tab via
@@ -488,8 +472,8 @@ export default function Launcher({
       lastUsedModel: lastUsed.model,
       agentProviderId: selectedAgent?.providerId,
       agentModel: selectedAgent?.model,
-      workspaceProviderId: selectedWorkspace?.providerId,
-      workspaceModel: selectedWorkspace?.model,
+      workspaceProviderId: projectDefaults?.providerId,
+      workspaceModel: projectDefaults?.model,
       defaultProviderId: config.defaultProviderId,
     });
     if (resolved.providerId) setLauncherProviderId(resolved.providerId);
@@ -506,7 +490,7 @@ export default function Launcher({
   }, [isLoading, config.launcherLastUsed]);
 
   // Extract runtimeConfig primitives for stable useEffect deps (avoid object reference)
-  const agentRuntimeModel = (
+  const agentRuntimeModel = usesManagedCodexProvider ? managedCodexAgentModel(selectedAgent) : (
     selectedAgent?.runtimeConfig as { model?: string } | undefined
   )?.model;
   const agentRuntimePermMode = (
@@ -529,14 +513,14 @@ export default function Launcher({
   useEffect(() => {
     if (isLoading || !selectedWorkspace) return;
     // Seed only from committed workspace settings while a picker change is being saved.
-    const workspaceRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, workspaceProviderId);
+    const workspaceRuntime = resolveEffectiveRuntime(selectedRuntime, selectedAgent?.runtimePreference, selectedAgent?.runtimeConfig?.source, workspaceProviderId);
     // For external runtimes, model and permission come from runtimeConfig.
     // Branch on isExternalRuntime alone — empty runtimeConfig is valid (uses runtime defaults).
     if (isExternalRuntime) {
       setLauncherSelectedModel(agentRuntimeModel ?? undefined);
       setLauncherPermissionMode(
-        (projectPermissionModeForRuntime(agentRuntimePermMode, workspaceRuntime)
-          ?? getDefaultRuntimePermissionMode(workspaceRuntime)) as PermissionMode,
+        (usesManagedCodexProvider ? managedCodexAgentPermission(selectedAgent) ?? getDefaultRuntimePermissionMode('codex') : projectPermissionModeForRuntime(agentRuntimePermMode, workspaceRuntime)
+          ?? getDefaultRuntimePermissionMode(workspaceRuntime)),
       );
       setLauncherReasoningEffort(agentRuntimeReasoningEffort ?? 'default');
     } else {
@@ -552,21 +536,17 @@ export default function Launcher({
           : (projectPermissionModeForRuntime(selectedAgent?.permissionMode, workspaceRuntime)
             ?? projectPermissionModeForRuntime(selectedWorkspace.permissionMode, workspaceRuntime)
             ?? projectPermissionModeForRuntime(config.defaultPermissionMode, workspaceRuntime)
-            ?? getDefaultRuntimePermissionMode(workspaceRuntime)) as PermissionMode,
+            ?? getDefaultRuntimePermissionMode(workspaceRuntime)),
       );
       setLauncherSelectedModel(
-        selectedAgent?.model ?? selectedWorkspace.model ?? undefined,
+        selectedAgent?.model ?? projectDefaults?.model ?? undefined,
       );
-      setLauncherReasoningEffort((isRuntimeBackedProviderId(workspaceProviderId) ? agentRuntimeReasoningEffort : selectedAgent?.reasoningEffort) ?? 'default');
+      setLauncherReasoningEffort(selectedAgent?.reasoningEffort ?? 'default');
     }
     setLauncherProviderId(
-      selectedAgent?.providerId ?? selectedWorkspace.providerId ?? undefined,
+      selectedAgent?.providerId ?? projectDefaults?.providerId ?? undefined,
     );
-    setLauncherWorkspaceMcpEnabled(
-      selectedAgent?.mcpEnabledServers ??
-        selectedWorkspace.mcpEnabledServers ??
-        [],
-    );
+    setLauncherWorkspaceMcpEnabled(resolveDefaultMcpSelection(selectedAgent, selectedWorkspace));
     setLauncherOfficialToolEnabled(
       normalizeOfficialToolIds(
         selectedAgent?.enabledOfficialToolIds ??
@@ -596,28 +576,22 @@ export default function Launcher({
     config.defaultIntegratedRuntime,
     isExternalRuntime,
     workspaceProviderId,
+    usesManagedCodexProvider,
     selectedRuntime,
   ]);
 
   // Write-back handlers: persist Launcher setting changes to the selected project
 
   const handleLauncherPermissionModeChange = useCallback(
-    (mode: PermissionMode) => {
+    (mode: string) => {
       setLauncherPermissionMode(mode);
       if (selectedWorkspace) {
-        const model = launcherSelectedModel ?? launcherProvider?.primaryModel;
-        const intent =
-          usesManagedCodexProvider && launcherProvider && model
-            ? toProviderExecutionIntent(launcherProvider, model)
-            : undefined;
         void persistInputOptionChange({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
-          fields:
-            intent?.kind === 'runtime-backed-provider'
-              ? { runtimeBackedProviderContext: intent, permissionMode: mode }
-              : { permissionMode: mode },
+          runtimePreference: launcherPreference,
+          fields: { permissionMode: mode },
           patchProject,
           patchAgentConfig,
           patchAgentProjectConfig,
@@ -628,36 +602,30 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
-      launcherSelectedModel,
-      launcherProvider,
-      usesManagedCodexProvider,
+      launcherPreference,
     ],
   );
 
   const handleLauncherModelChange = useCallback(
     (model: string | undefined) => {
       setLauncherSelectedModel(model);
-      const nextEffort = launcherRuntime === 'antigravity'
-        ? 'default'
-        : usesManagedCodexProvider
-        ? reasoningEffortAfterModelChange(launcherReasoningEffort, launcherProvider?.models?.find(item => item.model === model))
+      const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
+      const modelCapabilities = launcherRuntimeModels.find(item => model ? item.value === model : item.isDefault);
+      const nextEffort = usesNativeEffort
+        ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities)
         : launcherReasoningEffort;
       setLauncherReasoningEffort(nextEffort);
       if (nextEffort !== launcherReasoningEffort) toastRef.current.info(t('chat:input.reasoningModelReset'));
       if (selectedWorkspace) {
-        const providerExecutionIntent =
-          !isExternalRuntime && launcherProvider && model
-            ? toProviderExecutionIntent(launcherProvider, model)
-            : undefined;
         void persistInputOptionChange({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
+          runtimePreference: launcherPreference,
+          runtimeModelCatalog: usesNativeEffort ? launcherRuntimeModels : undefined,
           fields: isExternalRuntime
-            ? { runtimeModel: model ?? null, ...(launcherRuntime === 'antigravity' ? { reasoningEffort: nextEffort } : {}) }
-            : providerExecutionIntent?.kind === 'runtime-backed-provider'
-              ? { runtimeBackedProviderSelection: providerExecutionIntent, reasoningEffort: nextEffort }
-              : { builtinModel: model ?? null },
+            ? { runtimeModel: model ?? null }
+            : { builtinModel: model ?? null },
           patchProject,
           patchAgentConfig,
           patchAgentProjectConfig,
@@ -668,10 +636,10 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
-      launcherProvider,
+      launcherPreference,
       launcherReasoningEffort,
+      launcherRuntimeModels,
       launcherRuntime,
-      usesManagedCodexProvider,
       t,
     ],
   );
@@ -689,18 +657,15 @@ export default function Launcher({
         : undefined;
       if (normalizedModel) setLauncherSelectedModel(normalizedModel);
       setLauncherReasoningEffort(effort);
-      const model = launcherSelectedModel ?? launcherProvider?.primaryModel;
-      const intent = usesManagedCodexProvider && launcherProvider && model
-        ? toProviderExecutionIntent(launcherProvider, model) : undefined;
       if (selectedWorkspace) {
         void persistInputOptionChange({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
+          runtimePreference: launcherPreference,
           fields: {
             reasoningEffort: effort,
             ...(normalizedModel ? { runtimeModel: normalizedModel } : {}),
-            ...(intent?.kind === 'runtime-backed-provider' ? { runtimeBackedProviderContext: intent } : {}),
           },
           patchProject,
           patchAgentConfig,
@@ -712,7 +677,8 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
-      launcherSelectedModel, launcherProvider, usesManagedCodexProvider,
+      launcherPreference,
+      launcherSelectedModel,
       launcherRuntime, launcherRuntimeModels,
     ],
   );
@@ -721,7 +687,7 @@ export default function Launcher({
   // next Chat session boots in the chosen runtime. No live sidecar to fork —
   // the next handoff creates a fresh sidecar with the persisted runtime.
   const handleLauncherRuntimeChange = useCallback(
-    async (runtime: RuntimeType) => {
+    async (option: RuntimeOption) => {
       if (!selectedWorkspace?.agentId) {
         toastRef.current.warning(t('toasts.runtimeNeedsAgent'));
         return;
@@ -733,7 +699,7 @@ export default function Launcher({
         // shared/types/runtime.ts.
         await patchAgentConfig(
           selectedWorkspace.agentId,
-          { runtime },
+          runtimeChoicePatch(option),
         );
       } catch (err) {
         console.error('[Launcher] runtime change failed:', err);
@@ -745,6 +711,7 @@ export default function Launcher({
 
   const handleLauncherProviderChange = useCallback(
     (providerId: string | undefined, targetModel?: string) => {
+      if (isRuntimeBackedProviderId(providerId)) return;
       setLauncherProviderId(providerId);
       const newProvider = providerId
         ? providers.find((p) => p.id === providerId)
@@ -753,28 +720,12 @@ export default function Launcher({
       if (model) {
         setLauncherSelectedModel(model);
       }
-      const nextEffort = newProvider && isRuntimeBackedProvider(newProvider)
-        ? reasoningEffortAfterModelChange(launcherReasoningEffort, newProvider.models?.find(item => item.model === model))
-        : launcherReasoningEffort;
-      setLauncherReasoningEffort(nextEffort);
-      if (nextEffort !== launcherReasoningEffort) toastRef.current.info(t('chat:input.reasoningModelReset'));
       if (selectedWorkspace) {
-        const providerExecutionIntent =
-          newProvider && model
-            ? toProviderExecutionIntent(newProvider, model)
-            : undefined;
         void persistInputOptionChange({
           workspaceId: selectedWorkspace.id,
           agentId: selectedWorkspace.agentId ?? null,
           isExternalRuntime,
-          fields: {
-            ...(providerExecutionIntent?.kind === 'runtime-backed-provider'
-              ? { runtimeBackedProviderSelection: providerExecutionIntent, reasoningEffort: nextEffort }
-              : {
-                  providerId: providerId ?? undefined,
-                  builtinModel: model ?? undefined,
-                }),
-          },
+          fields: { providerId, builtinModel: model },
           patchProject,
           patchAgentConfig,
           patchAgentProjectConfig,
@@ -785,8 +736,6 @@ export default function Launcher({
       selectedWorkspace,
       patchProject,
       providers,
-      launcherReasoningEffort,
-      t,
       isExternalRuntime,
     ],
   );
@@ -879,7 +828,7 @@ export default function Launcher({
   const handleSetDefault = useCallback(
     async (project: Project) => {
       try {
-        await updateConfig({ defaultWorkspacePath: project.path });
+        await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
       } catch (err) {
         console.error('[Launcher] failed to set default workspace:', err);
         toastRef.current.warning(t('toasts.setDefaultFailed'));
@@ -915,28 +864,10 @@ export default function Launcher({
       // pairBuiltinSelection enforces model ∈ provider.models — closing the
       // "stale agent.model paired with first-available fallback provider" hole when the
       // primary provider's key was deleted between agent setup and send.
-      const launcherModelForProvider =
-        launcherSelectedModel ?? launcherProvider?.primaryModel;
-      const providerExecutionIntent =
-        !isExternalRuntime && launcherProvider && launcherModelForProvider
-          ? toProviderExecutionIntent(
-              launcherProvider,
-              launcherModelForProvider,
-            )
-          : undefined;
-      const runtimeBackedProviderIdentity =
-        providerExecutionIntent?.kind === 'runtime-backed-provider'
-          ? providerExecutionIntent
-          : undefined;
-      const builtinSelection =
-        !isExternalRuntime &&
-        launcherProvider &&
-        !isRuntimeBackedProvider(launcherProvider)
-          ? pairBuiltinSelection(launcherProvider, launcherSelectedModel)
-          : undefined;
-      const runtimeModel = isExternalRuntime
-        ? launcherSelectedModel
-        : runtimeBackedProviderIdentity?.model;
+      const builtinSelection = !isExternalRuntime && launcherProvider
+        ? pairBuiltinSelection(launcherProvider, launcherSelectedModel)
+        : undefined;
+      const runtimeModel = isExternalRuntime ? launcherSelectedModel : undefined;
       // PRD 0.2.17 — only carry plugins that are still globally visible
       // (Settings 开关 ON) to avoid silently re-enabling hidden plugins
       // when Launcher's last-used list is older than the current visibility
@@ -961,22 +892,22 @@ export default function Launcher({
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
-        mcpEnabledServers: launcherWorkspaceMcpEnabled.filter((id) =>
-          launcherGlobalMcpEnabled.includes(id),
-        ),
+        mcpEnabledServers: !usesManagedCodexProvider && (selectedRuntime === 'codex' || selectedRuntime === 'antigravity')
+          ? [...launcherWorkspaceMcpEnabled]
+          : launcherWorkspaceMcpEnabled.filter((id) => launcherGlobalMcpEnabled.includes(id)),
         ...(carriedEnabledPlugins.length > 0
           ? { enabledPluginIds: carriedEnabledPlugins }
           : {}),
         enabledOfficialToolIds: carriedOfficialTools,
         ...(builtinSelection ? { builtinSelection } : {}),
-        ...(isExternalRuntime ? { systemCliRuntime: selectedRuntime } : {}),
-        ...(runtimeModel ? { runtimeModel } : {}),
-        ...(runtimeBackedProviderIdentity
-          ? { providerExecutionIdentity: runtimeBackedProviderIdentity }
-          : {}),
+        ...(usesManagedCodexProvider ? { managedCodex: true } : isExternalRuntime ? { systemCliRuntime: selectedRuntime } : {}),
+        ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity'
+          ? { runtimeModel: runtimeModel ?? null }
+          : runtimeModel ? { runtimeModel } : {}),
         // #324 — hand-carry: don't bet the async agent-config write wins
         // the race against the new tab's mount/seed.
-        ...(launcherReasoningEffort !== 'default'
+        ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity' ||
+          launcherReasoningEffort !== 'default'
           ? { reasoningEffort: launcherReasoningEffort }
           : {}),
         ...(cron ? { cron } : {}),
@@ -1035,7 +966,7 @@ export default function Launcher({
             providerId: launcherProviderId,
             model: builtinSelection?.model ?? runtimeModel,
             runtimeConfig: isExternalRuntime
-              ? runtimeConfigRef.current
+              ? { ...runtimeConfigRef.current, ...(usesManagedCodexProvider ? { source: 'managed-provider' as const } : {}), model: runtimeModel }
               : undefined,
           });
           const cronPermissionMode = coerceRuntimeBirthPermissionMode(
@@ -1092,6 +1023,7 @@ export default function Launcher({
       });
     },
     [
+      usesManagedCodexProvider,
       selectedWorkspace,
       launcherProvider,
       effectiveLauncherPermissionMode,
@@ -1151,8 +1083,8 @@ export default function Launcher({
           isStarting={
             launchingProjectId === selectedWorkspace?.id && isStarting
           }
-          provider={launcherProvider}
-          providers={launcherProviders}
+          provider={usesManagedCodexProvider ? managedProvider : launcherProvider}
+          providers={usesManagedCodexProvider ? (managedProvider ? [managedProvider] : []) : launcherProviders}
           selectedModel={launcherSelectedModel}
           onProviderChange={handleLauncherProviderChange}
           onModelChange={handleLauncherModelChange}
@@ -1184,18 +1116,18 @@ export default function Launcher({
             }))}
           workspaceEnabledPlugins={launcherEnabledPlugins}
           onWorkspacePluginToggle={handleLauncherPluginToggle}
-          onRefreshProviders={refreshProviders}
           onGoToSettings={handleGoToSettings}
           runtime={
             launcherRuntime !== 'builtin' ? launcherRuntime : undefined
           }
-          usesExternalRuntimeControls={isExternalRuntime}
+          usesExternalRuntimeControls={isExternalRuntime && !usesManagedCodexProvider}
           runtimeModels={
             isExternalRuntime ? launcherRuntimeModels : undefined
           }
-          runtimeModelsLoading={runtimeModelCatalog.loading}
-          runtimeModelsError={runtimeModelCatalog.error}
-          onRuntimeModelsRetry={runtimeModelCatalog.retry}
+          runtimeModelsLoading={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'loading' : runtimeModelCatalog.loading}
+          runtimeModelsError={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'error' : runtimeModelCatalog.error}
+          onModelMenuOpenChange={setModelMenuOpen}
+          onRuntimeModelsRetry={usesManagedCodexProvider ? refreshProviders : runtimeModelCatalog.retry}
           runtimePermissionModes={
             launcherRuntime !== 'builtin'
               ? launcherRuntimePermissionModes
@@ -1208,7 +1140,8 @@ export default function Launcher({
           runtimeDetectionFailed={runtimeDetection.detectionFailed}
           onRuntimeDetectAgain={runtimeDetection.retry}
           onRuntimeChange={handleLauncherRuntimeChange}
-          activeRuntime={selectedRuntime}
+          activeRuntime={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
+          managedCodexConfig={config}
           isActive={isActive}
         />
       </main>

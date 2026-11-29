@@ -176,6 +176,8 @@ pub struct PendingTaskActivation {
     pub invocation_cause: DetectorInvocationCause,
     pub detected_at: i64,
     pub task_updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
     pub delivery_state: TaskActivationDeliveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_id: Option<String>,
@@ -254,6 +256,8 @@ pub struct TaskTriggerRuntimeState {
     pub checkpoint: Option<Map<String, Value>>,
     pub checkpoint_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) checkpoint_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_updated_at: Option<i64>,
     pub check_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,12 +278,26 @@ pub struct TaskTriggerRuntimeState {
     pub recent_event_ids: Vec<RecentTaskActivation>,
 }
 
+impl TaskTriggerRuntimeState {
+    pub(crate) fn select_checkpoint_workspace(&mut self, path: &str, legacy_path: &str) {
+        let prior = self.checkpoint_workspace.as_deref().unwrap_or(legacy_path);
+        if crate::cron_task::normalize_path(prior) != crate::cron_task::normalize_path(path) {
+            self.checkpoint = None;
+            self.checkpoint_revision = 0;
+            self.checkpoint_updated_at = None;
+            self.recent_event_ids.clear();
+        }
+        self.checkpoint_workspace = Some(path.to_string());
+    }
+}
+
 impl Default for TaskTriggerRuntimeState {
     fn default() -> Self {
         Self {
             protocol_version: DETECTOR_PROTOCOL_VERSION,
             checkpoint: None,
             checkpoint_revision: 0,
+            checkpoint_workspace: None,
             checkpoint_updated_at: None,
             check_count: 0,
             last_checked_at: None,
@@ -1308,12 +1326,28 @@ impl crate::task::TaskStore {
         success: &DetectorRunSuccess,
         invocation_cause: DetectorInvocationCause,
     ) -> Result<TriggerCommitResult, String> {
+        self.commit_detector_success_with_workspace(task, success, invocation_cause, None, false).await
+    }
+
+    pub(crate) async fn commit_detector_success_with_workspace(
+        &self,
+        task: &crate::task::Task,
+        success: &DetectorRunSuccess,
+        invocation_cause: DetectorInvocationCause,
+        workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
+        use_workspace_checkpoint: bool,
+    ) -> Result<TriggerCommitResult, String> {
         self.ensure_writable()?;
         if invocation_cause == DetectorInvocationCause::Test {
             return Err("test Detector invocation cannot commit runtime state".to_string());
         }
         let mut state = self.read_trigger_state(&task.id).await?;
         let now = Utc::now().timestamp_millis();
+        if use_workspace_checkpoint {
+            if let Some(workspace) = &workspace_snapshot {
+                state.select_checkpoint_workspace(&workspace.agent_dir, &task.workspace_path);
+            }
+        }
         state.check_count = state.check_count.saturating_add(1);
         state.last_checked_at = Some(now);
         state.last_reason = Some(success.reason.clone());
@@ -1363,6 +1397,7 @@ impl crate::task::TaskStore {
                         invocation_cause,
                         detected_at: now,
                         task_updated_at: task.updated_at,
+                        workspace_snapshot,
                         delivery_state: TaskActivationDeliveryState::Pending,
                         queue_id: None,
                     };
@@ -1484,6 +1519,22 @@ impl crate::task::TaskStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn detector_checkpoint_resets_when_the_workspace_changes() {
+        let mut state = TaskTriggerRuntimeState {
+            checkpoint: Some(Map::new()),
+            checkpoint_revision: 7,
+            checkpoint_updated_at: Some(5),
+            ..Default::default()
+        };
+        state.select_checkpoint_workspace("/work/a", "/work/a");
+        assert_eq!(state.checkpoint_revision, 7);
+        state.select_checkpoint_workspace("/work/b", "/work/a");
+        assert!(state.checkpoint.is_none());
+        assert_eq!(state.checkpoint_revision, 0);
+        assert_eq!(state.checkpoint_workspace.as_deref(), Some("/work/b"));
+    }
 
     fn command_task() -> crate::task::Task {
         serde_json::from_value(serde_json::json!({

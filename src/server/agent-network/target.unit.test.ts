@@ -59,6 +59,26 @@ describe("network reads use original identity/history owners and closed projecti
     ).toMatchObject({ success: false, code: "AGENT_NOT_AVAILABLE" });
     expect(mocks.show).not.toHaveBeenCalled();
   });
+  it("uses the persisted Project owner and recorded cwd after the old primary is reused", async () => {
+    mocks.registry.mockResolvedValue({
+      diagnostics: [],
+      agentProjections: [
+        { agentId: "agent", workspacePath: "/new", project: { id: "project", name: "Agent", path: "/new" } },
+        { agentId: "other", workspacePath: "/owned", project: { id: "other-project", name: "Other", path: "/owned" } },
+      ],
+    });
+    mocks.metadata.mockReturnValue({ id: "session", projectId: "project", agentDir: "/owned" });
+    await expect(handleNetworkTargetPrecheck({ localAgentId: "agent", localSessionId: "session" }))
+      .resolves.toMatchObject({ success: true, data: { workspacePath: "/owned" } });
+    await expect(handleNetworkTargetPrecheck({ localAgentId: "other", localSessionId: "session" }))
+      .resolves.toMatchObject({ success: false, code: "SESSION_NOT_FOUND" });
+    mocks.metadata.mockReturnValue({
+      id: "session", agentDir: "/owned",
+      origin: { kind: "registered-agent", surface: "space_issue_delivery" },
+    });
+    await expect(handleNetworkTargetPrecheck({ localAgentId: "other", localSessionId: "session" }))
+      .resolves.toMatchObject({ success: false, code: "SESSION_NOT_FOUND" });
+  });
   it("show projects documented defaults and excludes local paths and arbitrary runtime credentials", async () => {
     mocks.show.mockResolvedValue({
       success: true,

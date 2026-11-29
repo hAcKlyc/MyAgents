@@ -5,7 +5,7 @@ import { createRuntimeBackedProviderIdentity } from '../../shared/providerExecut
 import { buildAgentPatchFromSessionSnapshot } from './sessionSnapshotAgentSync';
 
 describe('buildAgentPatchFromSessionSnapshot', () => {
-  it('syncs Managed Codex snapshots back as provider defaults, not legacy Codex CLI defaults', () => {
+  it('syncs managed execution fields into the managed Agent runtime', () => {
     const identity = createRuntimeBackedProviderIdentity({
       providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
       model: 'gpt-5.5-codex',
@@ -27,12 +27,13 @@ describe('buildAgentPatchFromSessionSnapshot', () => {
         permissionMode: 'suggest',
       },
     })).toEqual({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'gpt-5.5-codex',
-      runtime: 'builtin',
-      permissionMode: 'auto',
+      runtime: 'codex',
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
       runtimeConfig: {
+        source: 'managed-provider',
+        model: 'gpt-5.5-codex',
         envPolicy: { proxy: 'terminal' },
+        permissionMode: 'full-auto',
         reasoningEffort: 'high',
       },
       mcpEnabledServers: ['filesystem'],
@@ -52,14 +53,22 @@ describe('buildAgentPatchFromSessionSnapshot', () => {
         model: 'stale-runtime-model',
       },
     })).toEqual({
-      providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-      model: 'gpt-5.4-codex',
-      runtime: 'builtin',
-      permissionMode: 'auto',
-      runtimeConfig: undefined,
+      runtime: 'codex',
+      runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-5.4-codex', permissionMode: 'auto-edit' },
       mcpEnabledServers: undefined,
       enabledOfficialToolIds: undefined,
     });
+  });
+
+  it('syncs the native-default managed Session without replacing a dormant provider or pinning a model', () => {
+    const patch = buildAgentPatchFromSessionSnapshot({ runtimeSource: 'managed-provider', providerId: 'codex-sub' }, {
+      providerId: 'ordinary-provider', runtimeConfig: { source: 'managed-provider', model: 'previous-pin' },
+    });
+    expect(patch.runtimePreference).toEqual({ family: 'managed-provider', id: 'managed-codex' });
+    expect(patch.runtimeConfig).toEqual({ source: 'managed-provider' });
+    expect(patch).not.toHaveProperty('providerId');
+    expect(patch).not.toHaveProperty('model');
   });
 
   it('keeps the existing builtin snapshot sync shape for ordinary providers', () => {

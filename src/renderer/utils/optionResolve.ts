@@ -57,7 +57,7 @@ function providerHasModel(provider: ProviderWithModels, model: string): boolean 
  */
 export function resolveBuiltinPermissionMode(args: {
   projectSynced: boolean;
-  statePermissionMode: PermissionMode;
+  statePermissionMode: string;
   agentPermissionMode?: string | null;
   projectPermissionMode?: string | null;
   defaultPermissionMode?: string | null;

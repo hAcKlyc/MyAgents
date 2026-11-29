@@ -19,13 +19,19 @@ pub struct TabOwnerBinding {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererAttachment {
+    renderer_id: String,
     replacement: bool,
     previous_tab_owners: Vec<TabOwnerBinding>,
 }
 
+struct AttachedRenderer {
+    receipt: RendererAttachment,
+    foreground_tab: Option<(String, u64)>,
+}
+
 #[derive(Default)]
 pub struct MainRendererState {
-    attachment: Mutex<Option<(String, RendererAttachment)>>,
+    attachment: Mutex<Option<AttachedRenderer>>,
 }
 
 impl MainRendererState {
@@ -38,9 +44,9 @@ impl MainRendererState {
         app: &tauri::AppHandle<R>,
     ) -> Result<RendererAttachment, String> {
         let mut current = self.attachment.lock().await;
-        if let Some((id, receipt)) = current.as_ref() {
-            if id == &renderer_id {
-                return Ok(receipt.clone());
+        if let Some(attached) = current.as_ref() {
+            if attached.receipt.renderer_id == renderer_id {
+                return Ok(attached.receipt.clone());
             }
         }
         let replacement = current.is_some();
@@ -60,11 +66,52 @@ impl MainRendererState {
             browsers.retire_renderer_resources(app).await?;
         }
         let receipt = RendererAttachment {
+            renderer_id,
             replacement,
             previous_tab_owners,
         };
-        *current = Some((renderer_id, receipt.clone()));
+        *current = Some(AttachedRenderer {
+            receipt: receipt.clone(),
+            foreground_tab: None,
+        });
         Ok(receipt)
+    }
+
+    pub(crate) async fn publish_tab_focus(&self, renderer_id: &str, tab_id: String, revision: u64) {
+        let mut current = self.attachment.lock().await;
+        if let Some(attached) = current
+            .as_mut()
+            .filter(|state| state.receipt.renderer_id == renderer_id)
+        {
+            if attached
+                .foreground_tab
+                .as_ref()
+                .is_none_or(|(_, previous)| revision > *previous)
+            {
+                attached.foreground_tab = Some((tab_id, revision));
+            }
+        }
+    }
+
+    /// Hold attachment and focus authority through one synchronous park decision.
+    pub(crate) async fn with_background_tab<T>(
+        &self,
+        renderer_id: &str,
+        tab_id: &str,
+        revision: u64,
+        decide: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let current = self.attachment.lock().await;
+        current
+            .as_ref()
+            .filter(|attached| {
+                attached.receipt.renderer_id == renderer_id
+                    && attached
+                        .foreground_tab
+                        .as_ref()
+                        .is_some_and(|(active, latest)| active != tab_id && *latest == revision)
+            })
+            .map(|_| decide())
     }
 }
 
@@ -160,6 +207,52 @@ mod tests {
         assert_eq!(
             attach(main.as_ref(), "replacement").unwrap()["replacement"],
             true
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_revisions_are_scoped_to_the_attached_renderer() {
+        let state = MainRendererState::default();
+        let manager = create_sidecar_manager();
+        let sse = SseProxyState::default();
+        let browsers = BrowserManager::new();
+        let app = tauri::test::mock_app();
+        state
+            .attach("first".into(), &manager, &sse, &browsers, app.handle())
+            .await
+            .unwrap();
+        state.publish_tab_focus("first", "active".into(), 100).await;
+        assert_eq!(
+            state
+                .with_background_tab("first", "background", 100, || ())
+                .await,
+            Some(())
+        );
+        state
+            .attach("second".into(), &manager, &sse, &browsers, app.handle())
+            .await
+            .unwrap();
+        state.publish_tab_focus("second", "active".into(), 1).await;
+        state
+            .publish_tab_focus("first", "background".into(), 101)
+            .await;
+        assert_eq!(
+            state
+                .with_background_tab("second", "background", 1, || ())
+                .await,
+            Some(())
+        );
+        assert_eq!(
+            state
+                .with_background_tab("second", "active", 1, || ())
+                .await,
+            None
+        );
+        assert_eq!(
+            state
+                .with_background_tab("first", "background", 100, || ())
+                .await,
+            None
         );
     }
 

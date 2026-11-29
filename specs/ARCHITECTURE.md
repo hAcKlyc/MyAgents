@@ -63,7 +63,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React Renderer 提供
 
 ### 2. Session、Sidecar 与 Owner
 
-`Session : Session Sidecar = 1 : 0..1`。Sidecar 是 Session 的执行容器，不是 Tab 的私有后端；Tab 只是 owner 之一。
+`Session : Session Sidecar = 1 : 0..1`。Sidecar 是 Session 的执行容器，不是 Tab 的私有后端；Tab 只是 owner 之一。 独占 Sidecar 的已发布 Chat Tab 连续后台空闲满一小时后可休眠。Tab 与会话继续存在，聚焦时经同一 ensure/reconcile 入口重新取得当前 Runtime，详见 Session 架构的“后台 Chat Tab 休眠”。
 
 ```rust
 pub enum SidecarOwner {
@@ -173,6 +173,8 @@ Task、Goal 与 Agent Channel 都复用 Product Session 和同一 Runtime queue�
 详见 [任务中心](./tech_docs/task_center.md)、[Session 架构](./tech_docs/session_architecture.md) 和 [IM 集成](./tech_docs/im_integration_architecture.md)。
 
 ### 工作区、附件与本地计算
+
+Agent 与 Project 通过稳定 ID 关联。Project 持有当前主目录和关联目录，Session 出生时保存自己的目录快照。切换主目录后，新会话采用 Project 当前值，恢复、重试和 fork 沿用原快照。目录快照和历史归属见 [Session 架构](./tech_docs/session_architecture.md#31-配置快照)。
 
 工作区文件 IO 属于 Rust/Tauri，不依赖 Sidecar。Runtime 产出的富媒体统一归一为 Tool Attachment 引用；用户附件、Tool Attachment 与 Record media 都通过受控资源协议投影给 WebView，二进制不进入普通控制面 JSON。
 

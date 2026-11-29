@@ -24,9 +24,7 @@ it.each(['managed-provider', 'system-cli'] as const)('publishes every %s permiss
   });
   sessionId = metadata.id;
   const { buildSessionSnapshotPatchUpdates } = await import('../utils/session-snapshot-patch');
-  const modes = runtimeSource === 'managed-provider'
-    ? ['suggest', 'no-restrictions', 'auto-edit']
-    : ['full-auto', 'no-restrictions', 'auto-edit'];
+  const modes = ['suggest', 'full-auto', 'no-restrictions', 'auto-edit'];
   for (const [index, permissionMode] of modes.entries()) {
     const existing = store.getSessionMetadata(sessionId)!;
     const updates = buildSessionSnapshotPatchUpdates({ existing, payload: { permissionMode }, nowIso: `2026-09-13T00:00:0${index + 1}.000Z` });

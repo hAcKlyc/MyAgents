@@ -195,6 +195,7 @@ const mocks = vi.hoisted(() => {
     getExternalPendingInteractiveRequests: vi.fn<() => Array<{ type: string; data: Record<string, unknown> }>>(() => []),
     getExternalSessionId: vi.fn(() => 'external-session'),
     getExternalNativeSessionId: vi.fn(() => 'runtime-thread-id'),
+    getExternalRuntimeDesiredModel: vi.fn(() => ''),
     getExternalSessionModel: vi.fn(() => 'gpt-5'),
     getExternalSessionPermissionMode: vi.fn(() => 'no-restrictions'),
     getExternalSessionReasoningEffort: vi.fn(() => 'medium'),
@@ -329,6 +330,7 @@ const mocks = vi.hoisted(() => {
     getAllMcpServers: vi.fn(() => [{ id: 'fs' }, { id: 'browser' }]),
     getEffectiveMcpServers: vi.fn(() => [{ id: 'fs' }]),
     getEnabledMcpServerIds: vi.fn(() => ['fs', 'browser']),
+    findEffectiveProvider: vi.fn<(id: string) => Record<string, unknown> | null>(),
     findProvider: vi.fn((providerId: string) => ({ id: providerId, type: 'api_key' })),
     isProviderDisabled: vi.fn(() => state.providerDisabled),
     materializeProviderRouteEnv: vi.fn<() => unknown>(() => undefined),
@@ -439,6 +441,7 @@ vi.mock('../runtimes/external-session', () => ({
   getExternalQueueStatus: mocks.getExternalQueueStatus,
   getExternalSessionId: mocks.getExternalSessionId,
   getExternalNativeSessionId: mocks.getExternalNativeSessionId,
+  getExternalRuntimeDesiredModel: mocks.getExternalRuntimeDesiredModel,
   getExternalSessionModel: mocks.getExternalSessionModel,
   getExternalSessionPermissionMode: mocks.getExternalSessionPermissionMode,
   getExternalSessionReasoningEffort: mocks.getExternalSessionReasoningEffort,
@@ -482,12 +485,14 @@ vi.mock('../runtimes/external-session', () => ({
 }));
 
 vi.mock('../utils/admin-config', () => ({
+  loadProjects: () => [],
   findProjectAgentByWorkspacePath: mocks.findProjectAgentByWorkspacePath,
   getAllMcpServers: mocks.getAllMcpServers,
   getEffectiveMcpServers: mocks.getEffectiveMcpServers,
   getEnabledMcpServerIds: mocks.getEnabledMcpServerIds,
   getEffectiveOfficialToolIdsForSession: mocks.getEffectiveOfficialToolIdsForSession,
   findProvider: mocks.findProvider,
+  findEffectiveProvider: mocks.findEffectiveProvider,
   isProviderDisabled: mocks.isProviderDisabled,
   loadConfig: mocks.loadConfig,
   materializeProviderRouteEnv: mocks.materializeProviderRouteEnv,
@@ -1199,10 +1204,10 @@ describe('session-engine selector and adapters', () => {
     });
     await expect(updateExternalRuntimeConfigAtSelector({
       runtime: 'codex',
-      runtimeConfig: { permissionMode: 'full-auto' },
+      runtimeConfig: { permissionMode: 'unknown-mode' },
     })).resolves.toEqual({
       httpStatus: 400,
-      body: { success: false, error: "Invalid permissionMode 'full-auto' for managed-provider" },
+      body: { success: false, error: "Invalid permissionMode 'unknown-mode' for managed-provider" },
     });
     expect(mocks.updateExternalRuntimeConfig).not.toHaveBeenCalled();
 
@@ -2274,6 +2279,68 @@ describe('session-engine selector and adapters', () => {
     expect(mocks.resetInteractionScenario).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['disabled Provider', { id: 'xai-sub', enabled: false }, 'grok-test', 'network', false],
+    ['deleted model', undefined, 'missing', 'network', false],
+    ['invalid OAuth grant', undefined, 'grok-test', 'auth_required', false],
+    ['missing API key', { id: 'deepseek', type: 'api', models: [{ model: 'grok-test' }] }, 'grok-test', 'missing-key', false],
+    ['transient OAuth verification failure', undefined, 'grok-test', 'network', true],
+  ] as const)('checks DSH Task configuration before dispatch: %s', async (_label, provider, model, reason, admitted) => {
+    mocks.state.useExternal = true;
+    mocks.getActiveRuntimeType.mockReturnValue('dsh');
+    mocks.getActiveRuntimeSource.mockReturnValue('integrated');
+    const providerId = provider?.id ?? 'xai-sub';
+    mocks.state.sessionMetadata.set('external-session', {
+      ...mocks.state.sessionMetadata.get('external-session'), runtime: 'dsh', model,
+      providerRoute: { kind: providerId === 'deepseek' ? 'provider' : 'subscription', providerId, model },
+    });
+    if (reason === 'missing-key') mocks.resolveProviderEnv.mockReturnValueOnce({
+      providerId, baseUrl: 'https://provider.example', apiKey: '', apiProtocol: 'anthropic',
+    });
+    mocks.findEffectiveProvider.mockReturnValueOnce(provider ?? {
+      id: 'xai-sub', type: 'subscription', subscriptionAuth: { kind: 'host-managed-oauth' },
+      apiProtocol: 'openai', upstreamFormat: 'responses', models: [{ model: 'grok-test' }],
+    });
+    const config = { chatQueueResponseMode: 'realtime', providerVerifyStatus: { 'xai-sub': { status: 'invalid', invalidReason: reason } } };
+    mocks.loadConfig.mockReturnValue(config);
+    try {
+      const result = await getSessionEngine().prepareScheduledTurn({
+        sessionId: 'external-session', workspacePath: '/workspace',
+        scenario: { type: 'cron', taskId: 't', intervalMinutes: 15, aiCanExit: false },
+        operation: { kind: 'task', initializeSession: false, beforeDispatch: async () => ({ accepted: true }) },
+      });
+      expect(result).toMatchObject(admitted ? { success: true } : { success: false, code: 'configuration_failed' });
+      expect(mocks.enqueueExternalIndependentTurn).not.toHaveBeenCalled();
+    } finally {
+      mocks.loadConfig.mockReturnValue({ chatQueueResponseMode: 'realtime' });
+    }
+  });
+
+  it('uses the frozen DSH route on first and subsequent Task turns despite a native model field', async () => {
+    mocks.state.useExternal = true;
+    mocks.getActiveRuntimeType.mockReturnValue('dsh');
+    mocks.getActiveRuntimeSource.mockReturnValue('integrated');
+    mocks.state.sessionMetadata.set('external-session', {
+      ...mocks.state.sessionMetadata.get('external-session'),
+      runtime: 'dsh', configSnapshotAt: '2026-11-01T00:00:00.000Z', model: 'deepseek-flash',
+      providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' },
+    });
+    for (const initializeSession of [true, false]) {
+      mocks.findEffectiveProvider.mockReturnValueOnce({
+        id: 'deepseek', type: 'api', apiProtocol: 'anthropic', models: [{ model: 'deepseek-flash' }],
+      });
+      const result = await getSessionEngine().prepareScheduledTurn({
+        sessionId: 'external-session', workspacePath: '/workspace',
+        scenario: { type: 'cron', taskId: 't', intervalMinutes: 15, aiCanExit: false },
+        operation: { kind: 'task', initializeSession, runtimeConfig: { model: 'deepseek-pro' },
+          beforeDispatch: async () => ({ accepted: true }) },
+      });
+      expect(result).toMatchObject({ success: true, runtimeConfig: { source: 'integrated' } });
+      expect(result).not.toHaveProperty('runtimeConfig.model');
+      expect(mocks.resolveProviderEnv).toHaveBeenLastCalledWith('deepseek', expect.anything(), 'deepseek-flash');
+    }
+  });
+
   it('binds and prepares an external Task with runtime-native config', async () => {
     mocks.state.useExternal = true;
     mocks.isExternalSessionStateRestoredFor.mockReturnValue(false);
@@ -3250,33 +3317,21 @@ describe('session-engine selector and adapters', () => {
     expect(mocks.stopExternalSession).not.toHaveBeenCalled();
   });
 
-  it('freezes the current external IM session through the engine facade', async () => {
+  it.each(['chosen-model', ''])('freezes the managed IM desired model %j independently of the native report', async desired => {
     mocks.state.useExternal = true;
     mocks.getActiveRuntimeSource.mockReturnValueOnce('managed-provider');
-
-    const result = await getSessionEngine().freezeCurrentSessionForImDetach({
-      metadataBirthPending: true,
-    });
-
-    expect(result).toEqual(expect.objectContaining({ success: true, sessionId: 'external-session' }));
-    expect(mocks.updateSessionMetadata).toHaveBeenCalledWith(
-      'external-session',
-      expect.objectContaining({
-        runtime: 'codex',
-        runtimeSource: 'managed-provider',
-        model: 'gpt-5',
-        permissionMode: 'no-restrictions',
-        reasoningEffort: 'medium',
-        providerExecutionIdentity: {
-          kind: 'runtime-backed-provider',
-          providerId: 'codex-sub',
-          runtime: 'codex',
-          runtimeSource: 'managed-provider',
-          model: 'gpt-5',
-        },
-        configSnapshotAt: expect.any(String),
-      }),
-    );
+    mocks.getExternalRuntimeDesiredModel.mockReturnValueOnce(desired);
+    const result = await getSessionEngine().freezeCurrentSessionForImDetach({ metadataBirthPending: true });
+    expect(result).toMatchObject({ success: true, sessionId: 'external-session' });
+    expect(mocks.updateSessionMetadata).toHaveBeenCalledWith('external-session', expect.objectContaining({
+      runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub',
+      model: desired || undefined, permissionMode: 'no-restrictions', reasoningEffort: 'medium',
+      providerExecutionIdentity: desired ? {
+        kind: 'runtime-backed-provider', runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub', model: desired,
+      } : undefined,
+      runtimeBinding: expect.objectContaining({ family: 'managed-provider', id: 'managed-codex' }),
+      configSnapshotAt: expect.any(String),
+    }));
   });
 
   it('allows freezing explicit unindexed IM sessions with missing metadata', async () => {
@@ -3330,6 +3385,7 @@ describe('session-engine selector and adapters', () => {
 
     try {
       expect(getPermissionResponseEngine().kind).toBe('integrated');
+      expect(getPermissionResponseEngine().getRuntimeIdentity().kind).toBe('integrated');
       expect(getAskUserQuestionResponseEngine('stale-ask').kind).toBe('integrated');
       expect(getPlanApprovalResponseEngine('stale-plan').kind).toBe('integrated');
     } finally {

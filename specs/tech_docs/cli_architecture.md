@@ -180,9 +180,8 @@ myagents session list --agent <agent-id>          # 看最近可复用的 persis
 `provider` / `permission` 不作为第二套 alias；未知字段应明确提示 canonical
 `providerId` / `permissionMode`。providerId/model/reasoningEffort/permissionMode 属于配置 intent，
 必须在 Admin API 边界按目标最终配置态统一校验，并同步 Agent 权威记录、Project 兼容镜像和运行中的
-Agent/IM Channel。Managed Codex 的 Agent 配置只接受产品 permission
-（`auto | plan | fullAgency`）；`agent show` 再精确投影为 effective Codex
-runtime permission（对 `system-cli` 运行时，`agent show` 返回 `providerId: null` 并在文本输出显示 `(managed by runtime)`，不泄漏残留 Provider）。Native 值属于 Session 执行快照，不能写入 Agent 的产品字段。
+Agent/IM Channel。Managed Codex 在 Agent 的 `runtimeConfig.permissionMode` 保存原生权限，和系统 Codex 同样接受三档 `auto-edit | full-auto | no-restrictions`，历史只读值 `suggest` 仍然有效。旧产品别名 `auto | plan | fullAgency` 分别映射到 `auto-edit | suggest | no-restrictions`。
+`agent show` 返回实际的 Codex 权限（对 `system-cli` 运行时，`agent show` 返回 `providerId: null` 并在文本输出显示 `(managed by runtime)`，不泄漏残留 Provider）。Native 值属于 Session 执行快照，不能写入 Agent 的产品字段。
 `full-auto` 保留 workspace-write sandbox，不能当作 `fullAgency` 或升级为
 `no-restrictions`。任何单字段更新不得重置未涉及的 provider/model/permission 字段。
 Provider 目录、credential/readiness 与 model 校验必须在 `agent-config-intent.lock`
@@ -448,7 +447,7 @@ ACK 丢失返回 unconfirmed receipt 并保留 ID、不自动重试。Rust 复�
 本地 `session start` 允许调用方提交 `agentId + prompt + replyBack` 以及可选的一次性出生覆盖 `overrides`（仅限 `runtime`/`providerId`/`model`/`reasoningEffort`/`permissionMode`）。内部调用显式携带 `sourceKind=internal-session`
 和真实 sourceSessionId，保留默认回投；外部 Host 注入 `sourceKind=external-cli`，不接受来源伪造、
 不携带 sourceSessionId 且强制 one-way。一次性覆盖仅写入新 Session 的 birth snapshot，绝不写回目标 Agent/Project 配置；
-跨 5-runtime 统一由 `src/shared/sessionPermissionCeiling.ts` 的 4-tier 天花板策略裁决（默认不高于目标 Agent 权限档位，Tier 3 无限制互相对齐，Tier 0 切到 DSH fail closed，Managed Codex 排除系统独有的 `full-auto`），并由目标 Sidecar 在写 metadata 前再次按当前持久化状态校验。
+跨 5-runtime 统一由 `src/shared/sessionPermissionCeiling.ts` 的 4-tier 天花板策略裁决（默认不高于目标 Agent 权限档位，Tier 3 无限制互相对齐，Tier 0 切到 DSH fail closed，内置和系统 Codex 在同一档位继承相同权限），并由目标 Sidecar 在写 metadata 前再次按当前持久化状态校验。
 远端网络 Agent 与能力字段（`mcpEnabledServers`/`enabledPluginIds`/`enabledOfficialToolIds`/`runtimeConfig`/`runtimeSource`）仍由 Admin API fail closed 拒绝。默认 terminal 结果复用既有 `send.result` 回投，
 receipt 的 `messageId` 对应后续 `requestEventId`。
 

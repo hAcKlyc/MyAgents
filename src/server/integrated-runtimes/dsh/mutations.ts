@@ -418,6 +418,23 @@ export function rewindBoundaryBeforeRuntimeTurn(
   return history.genesisBoundary;
 }
 
+/** Native Jobs are owned by this resident root. Entries from before bind belonged to its predecessor. */
+export function dshJobIdleSince(history: Pick<DshNativeHistory, 'events'>, initialHistoryLength: number): number | null {
+  let idleSince = 0;
+  const live = new Set<string>();
+  for (const event of history.events.slice(initialHistoryLength)) {
+    if (event.eventType !== 'job/registered' && event.eventType !== 'job/settled') continue;
+    const data = object(event.data, 'DSH Job event');
+    const jobId = string(data.jobId, 'DSH Job id');
+    if (event.eventType === 'job/registered') live.add(jobId);
+    else {
+      live.delete(jobId);
+      idleSince = Math.max(idleSince, safeInteger(data.finishedAt, 'DSH Job completion time'));
+    }
+  }
+  return live.size ? null : idleSince;
+}
+
 export class DshMutationController {
   constructor(
     private readonly transport: DshMutationTransport,

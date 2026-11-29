@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
     providerId: undefined as string | undefined,
     model: undefined as string | undefined,
     runtime: 'builtin',
+    runtimePreference: undefined as { family: string; id: string } | undefined,
     permissionMode: 'auto',
     reasoningEffort: undefined as string | undefined,
     runtimeConfig: undefined as { source?: string; permissionMode?: string; reasoningEffort?: string } | undefined,
@@ -575,6 +576,7 @@ describe('App helper launch', () => {
     tauriCoreMocks.invoke.mockImplementation(async () => undefined);
     mocks.sessionSidecarFetch.mockReset();
     mocks.agent.runtime = 'builtin';
+    mocks.agent.runtimePreference = undefined;
     mocks.agent.providerId = undefined;
     mocks.agent.model = undefined;
     mocks.agent.permissionMode = 'auto';
@@ -764,6 +766,7 @@ describe('App helper launch', () => {
       tabs: Array<{ id: string; title: string; sessionId?: string | null; view?: string; recordId?: string }>;
       activeTabId: string | null;
       onSelectTab: (tabId: string) => void;
+      onCloseTab: (tabId: string) => void;
       onNewTab: () => void;
     };
   }
@@ -815,114 +818,104 @@ describe('App helper launch', () => {
     expect(current.tabs.find((tab) => tab.id === current.activeTabId)?.view).toBe('launcher');
   });
 
-  it('prepares managed Codex from the Agent product permission, not stale runtime permission', async () => {
-    mocks.agent.providerId = CODEX_SUBSCRIPTION_PROVIDER_ID;
-    mocks.agent.model = 'gpt-5.5';
-    mocks.agent.runtimeConfig = {
-      permissionMode: 'suggest',
-      reasoningEffort: 'xhigh',
-    };
-    mocks.resolveBuiltinSelection.mockReturnValue({
-      provider: managedCodexProvider(),
-      model: 'gpt-5.5',
+  it('binds Managed Codex and leaves Agent defaults to the Session birth owner', async () => {
+    Object.assign(mocks.agent, {
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-5.6-sol', permissionMode: 'auto-edit', reasoningEffort: 'high' },
+      mcpEnabledServers: ['filesystem'],
     });
-
-    render(<App />);
-
-    await act(async () => {
-      latestLauncherProps().onLaunchProject(mocks.project);
-    });
-
-    await waitFor(() => {
-      expect(mocks.createSession).toHaveBeenCalledWith(
-        mocks.project.path,
-        'codex',
-        expect.objectContaining({
-          runtimeSource: 'managed-provider',
-          providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-          model: 'gpt-5.5',
-          permissionMode: 'auto-edit',
-          reasoningEffort: 'xhigh',
-          providerExecutionIdentity: expect.objectContaining({
-            kind: 'runtime-backed-provider',
-            providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-            runtime: 'codex',
-            runtimeSource: 'managed-provider',
-            model: 'gpt-5.5',
-          }),
-          prepareForFirstUserMessage: true,
-          materializationSourceSessionId: expect.stringMatching(/^pending-/),
-        }),
-        expect.objectContaining({ type: 'tab', id: expect.any(String), pendingSessionId: expect.stringMatching(/^pending-/) }),
-      );
-    });
-    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
-      'prepared-managed-session',
-      mocks.project.path,
-      'tab',
-      expect.stringMatching(/^tab-/),
-    );
-  });
-
-  it('keeps the readable legacy codex/managed-provider Agent identity on empty launch', async () => {
-    mocks.agent.providerId = CODEX_SUBSCRIPTION_PROVIDER_ID;
-    mocks.agent.model = 'gpt-5.5';
-    mocks.agent.runtime = 'codex';
-    mocks.agent.runtimeConfig = { source: 'managed-provider' };
-    mocks.resolveBuiltinSelection.mockReturnValue({
-      provider: managedCodexProvider(),
-      model: 'gpt-5.5',
-    });
-
-    render(<App />);
-    await act(async () => {
-      latestLauncherProps().onLaunchProject(mocks.project);
-    });
-
-    await waitFor(() => {
-      expect(mocks.createSession).toHaveBeenCalledWith(
-        mocks.project.path,
-        'codex',
-        expect.objectContaining({
-          runtimeSource: 'managed-provider',
-          permissionMode: 'auto-edit',
-          prepareForFirstUserMessage: true,
-        }),
-        expect.objectContaining({ type: 'tab', id: expect.any(String), pendingSessionId: expect.stringMatching(/^pending-/) }),
-      );
-    });
-  });
-
-  it('prepares managed Codex from the Agent template before its runtime model catalog loads', async () => {
-    mocks.agent.providerId = CODEX_SUBSCRIPTION_PROVIDER_ID;
-    mocks.agent.model = 'gpt-5.6-sol';
     mocks.resolveBuiltinSelection.mockReturnValue(undefined);
 
     render(<App />);
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+
+    expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, 'codex', {
+      runtimeSource: 'managed-provider', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+      projectId: mocks.project.id,
+      origin: { kind: 'desktop', surface: 'agent_card' }, prepareForFirstUserMessage: true,
+      materializationSourceSessionId: expect.stringMatching(/^pending-/),
+    }, expect.objectContaining({ type: 'tab', pendingSessionId: expect.stringMatching(/^pending-/) }));
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
+      'prepared-managed-session', mocks.project.path, 'tab', expect.stringMatching(/^tab-/),
+    );
+  });
+
+  it.each([undefined, null, 'gpt-5.6-sol'])('carries the Managed Codex model override %s into birth', async (model) => {
+    render(<App />);
     await act(async () => {
-      latestLauncherProps().onLaunchProject(mocks.project);
+      await latestLauncherProps().onLaunchProject(mocks.project, {
+        text: 'launch', managedCodex: true, runtimeModel: model,
+      });
     });
 
-    await waitFor(() => {
-      expect(mocks.createSession).toHaveBeenCalledWith(
-        mocks.project.path,
-        'codex',
-        expect.objectContaining({
-          runtimeSource: 'managed-provider',
-          providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-          model: 'gpt-5.6-sol',
-          providerExecutionIdentity: expect.objectContaining({
-            kind: 'runtime-backed-provider',
-            providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-            runtime: 'codex',
-            runtimeSource: 'managed-provider',
-            model: 'gpt-5.6-sol',
-          }),
-          prepareForFirstUserMessage: true,
-        }),
-        expect.objectContaining({ type: 'tab', id: expect.any(String), pendingSessionId: expect.stringMatching(/^pending-/) }),
-      );
+    const opts = mocks.createSession.mock.calls[0] as unknown as [string, string, Record<string, unknown>];
+    expect(opts.slice(0, 2)).toEqual([mocks.project.path, 'codex']);
+    if (model === undefined) expect(opts[2]).not.toHaveProperty('model');
+    else expect(opts[2]).toHaveProperty('model', model);
+    expect(opts[2]).not.toHaveProperty('providerExecutionIdentity');
+  });
+
+  it.each([
+    { runtime: 'codex', model: null, permissionMode: 'auto-edit', tools: ['filesystem'] },
+    { runtime: 'antigravity', model: 'native-model', permissionMode: 'auto', tools: [] },
+  ])('commits the $runtime launch selection before opening Chat', async ({ runtime, model, permissionMode, tools }) => {
+    render(<App />);
+    await waitFor(() => expect(mocks.launcherProps.length).toBeGreaterThan(0));
+    await act(async () => {
+      await latestLauncherProps().onLaunchProject(mocks.project, {
+        text: 'launch', systemCliRuntime: runtime, runtimeModel: model, permissionMode,
+        reasoningEffort: 'high', mcpEnabledServers: tools,
+      });
     });
+
+    expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, runtime,
+      expect.objectContaining({
+        runtimeSource: 'system-cli', model, permissionMode, reasoningEffort: 'high',
+        mcpEnabledServers: tools,
+      }), expect.objectContaining({ type: 'tab', pendingSessionId: expect.stringMatching(/^pending-/) }));
+    expect(mocks.createSession.mock.invocationCallOrder[0]).toBeLessThan(mocks.ensureSessionSidecar.mock.invocationCallOrder[0]);
+    expect(mocks.track.mock.calls.filter(([event]) => event === 'session_new')).toEqual([
+      ['session_new', expect.objectContaining({
+        session_id: 'prepared-managed-session', runtime, runtime_source: 'system-cli',
+        triggered_by: 'launcher_input', has_initial_message: true,
+      })],
+    ]);
+  });
+
+  it('releases the newly bound Sidecar if the Launcher closes during CLI birth', async () => {
+    let finishBirth!: (session: Awaited<ReturnType<typeof mocks.createSession>>) => void;
+    mocks.createSession.mockImplementationOnce(() => new Promise(resolve => { finishBirth = resolve; }));
+    render(<App />);
+    act(() => latestTabbarProps().onNewTab());
+    const tabId = latestTabbarProps().activeTabId!;
+    let launch!: Promise<boolean>;
+    await act(async () => {
+      launch = latestLauncherProps().onLaunchProject(mocks.project, {
+        text: 'launch', systemCliRuntime: 'codex',
+      });
+    });
+    await waitFor(() => expect(finishBirth).toBeDefined());
+    act(() => latestTabbarProps().onCloseTab(tabId));
+    expect(latestTabbarProps().tabs.some(tab => tab.id === tabId)).toBe(false);
+    await act(async () => {
+      finishBirth({ id: 'born-cli-session', agentDir: mocks.project.path, title: 'Prepared',
+        createdAt: '2026-11-28T00:00:00Z', lastActiveAt: '2026-11-28T00:00:00Z' });
+      await expect(launch).resolves.toBe(false);
+    });
+    expect(mocks.releaseTabSession).toHaveBeenCalledWith('born-cli-session', tabId);
+    expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
+  });
+
+  it.each(['codex', 'antigravity'])('omits a product-only permission when the helper explicitly selects %s', async runtime => {
+    mocks.agent.permissionMode = runtime === 'codex' ? 'auto' : 'fullAgency';
+    render(<App />);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.LAUNCH_BUG_REPORT, {
+        detail: { description: 'test helper', runtime, runtimeSource: 'system-cli' },
+      }));
+    });
+    await waitFor(() => expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, runtime,
+      expect.objectContaining({ runtimeSource: 'system-cli', permissionMode: undefined }), expect.anything()));
   });
 
   it('uses a Launcher birth hint before stale config when opening an empty workspace', async () => {
@@ -1632,7 +1625,7 @@ describe('App helper launch', () => {
         activeTabId: 'offer-0',
       },
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.recordGet).toHaveBeenCalledTimes(12));
     await act(async () => latestSidebarProps().onOpenSettings());
     await act(async () => completeValidation());
@@ -1656,7 +1649,7 @@ describe('App helper launch', () => {
       tabs: kind === 'failed-live' ? [persistedTab] : [], activeTabId: kind === 'failed-live' ? 'same-tab' : null,
       ...(kind === 'pending' ? { pendingRestore: { version: 1, tabs: [persistedTab], activeTabId: 'same-tab' } } : {}),
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [{ sessionId, tabId: 'same-tab' }] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [{ sessionId, tabId: 'same-tab' }] }} />);
     await waitFor(() => expect(mocks.startBackgroundCompletion).toHaveBeenCalledWith(sessionId));
     expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
     // Even a previously captured callback cannot reattach during retirement.
@@ -1676,7 +1669,7 @@ describe('App helper launch', () => {
       view: 'chat', id: 'failed-tab', agentDir: mocks.project.path,
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Failed',
     }], activeTabId: 'failed-tab' }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await screen.findByTestId('restore-session');
     await waitFor(() => expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore.tabs[0].id).toBe('failed-tab'));
     fireEvent.click(screen.getByTestId('restore-session'));
@@ -1693,7 +1686,7 @@ describe('App helper launch', () => {
         sessionId: '11111111-2222-4333-8444-555555555555', title: 'Pending',
       }], activeTabId: 'pending-tab' },
     }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(latestTabbarProps().tabs).toEqual([
       expect.objectContaining({ id: 'live-tab', view: 'record' }),
     ]));
@@ -1709,10 +1702,10 @@ describe('App helper launch', () => {
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Recovering',
     }], activeTabId: 'recovering-tab' }));
     mocks.canRestoreSession.mockReturnValueOnce(new Promise(() => {}));
-    const first = render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    const first = render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.canRestoreSession).toHaveBeenCalled());
     first.unmount();
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [] }} />);
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [] }} />);
     await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
       '11111111-2222-4333-8444-555555555555', mocks.project.path, 'tab', 'recovering-tab',
     ));
@@ -1724,7 +1717,7 @@ describe('App helper launch', () => {
       view: 'chat', id: 'surviving-tab', agentDir: mocks.project.path,
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Surviving',
     }], activeTabId: 'surviving-tab' }));
-    render(<App rendererAttachment={{ replacement: true, previousTabOwners: [
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement: true, previousTabOwners: [
       { tabId: 'surviving-tab', sessionId: '11111111-2222-4333-8444-555555555555' },
       { tabId: 'orphan-tab', sessionId: '11111111-2222-4333-8444-555555555556' },
     ] }} />);
@@ -2303,6 +2296,7 @@ describe('App helper launch', () => {
         mocks.project.path,
         'tab',
         expect.stringMatching(/^tab-/),
+        { projectId: mocks.project.id },
       );
       expect(mocks.chatProps.length).toBeGreaterThan(0);
     });
@@ -2641,6 +2635,7 @@ describe('App helper launch', () => {
       mocks.project.path,
       'tab',
       expect.stringMatching(/^tab-/),
+      { projectId: mocks.project.id },
     );
   });
 
@@ -2679,6 +2674,7 @@ describe('App helper launch', () => {
       mocks.project.path,
       'tab',
       expect.stringMatching(/^tab-/),
+      { projectId: mocks.project.id },
     );
     expect(mocks.toast.error).not.toHaveBeenCalledWith(
       expect.stringContaining('provider'),

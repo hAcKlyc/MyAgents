@@ -23,11 +23,13 @@ export type RuntimeModelCatalogIdentity = {
 export function runtimeModelCatalogPath(
   runtime: RuntimeType,
   source?: RuntimeSource,
+  inventoryRevision?: string,
 ): string {
   const params = new URLSearchParams({ type: runtime });
   if (runtime === 'codex') {
     params.set('source', source ?? 'system-cli');
   }
+  if (inventoryRevision) params.set('inventoryRevision', inventoryRevision);
   return `/api/runtime/models?${params.toString()}`;
 }
 
@@ -56,7 +58,7 @@ export function resolveAgentRuntimeModelCatalogIdentity(
     undefined,
     configuredDefaultIntegratedRuntime,
   );
-  if (runtime === 'builtin' && agentUsesManagedCodexProvider(agent)) {
+  if (agentUsesManagedCodexProvider(agent)) {
     return { runtime: 'codex', source: 'managed-provider' };
   }
   const source = runtimeSourceForRuntimeType(runtime, agent?.runtimeConfig?.source);

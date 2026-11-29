@@ -61,7 +61,7 @@ import {
 } from '../../shared/types/runtime';
 import { runtimeTypeForBinding, runtimeSourceForBinding, type EffectiveRuntimeBinding } from '../../shared/integrated-runtimes/identity';
 import type { FbPendingKind } from './petStateMapper';
-import { resolveBoundWorkspace, type FbProject } from './workspaceBinding';
+import { resolveBoundWorkspace, sameWorkspaceBinding, type FbProject } from './workspaceBinding';
 import { SESSION_MIGRATED_EVENT, type FloatingBallSessionMigratedPayload } from './sessionBinding';
 import type { ContentBlock, Message, ProviderToolUsePayload, ToolAttachment, ToolInput, ToolUseSimple } from '@/types/chat';
 import type { ToolUse } from '@/types/stream';
@@ -133,6 +133,17 @@ export interface FbSendOpts {
     appName?: string | null;
     windowTitle?: string | null;
     screenshotAttached?: boolean;
+}
+
+function resolveConfiguredWorkspace(config: AppConfig, projects: Project[]) {
+    return resolveBoundWorkspace(config.floatingBallWorkspaceOverride, config.defaultWorkspacePath, projects, {
+        override: config.floatingBallWorkspaceOverrideProjectId, default: config.defaultWorkspaceProjectId,
+    });
+}
+
+function displayWorkspaceOverride(config: AppConfig, projects: Project[]) {
+    return projects.find(project => project.id === config.floatingBallWorkspaceOverrideProjectId)?.path
+        ?? config.floatingBallWorkspaceOverride ?? null;
 }
 
 const OWNER_ID = 'floating-ball';
@@ -441,15 +452,16 @@ async function syncFloatingSidecarConfig(
     workspacePath: string,
     config: AppConfig,
     projects: Project[],
+    projectId?: string,
 ): Promise<void> {
     const startedAt = Date.now();
     let stage = 'dispatch';
     console.info(`[fb-session] sync config start session=${sessionId} workspace=${workspacePath}`);
 
     try {
-        const project = projects.find((p) => workspacePathsEqual(p.path, workspacePath));
+        const project = projects.find(p => projectId ? p.id === projectId : workspacePathsEqual(p.path, workspacePath));
         const globalEnabled = new Set(Array.isArray(config.mcpEnabledServers) ? config.mcpEnabledServers : []);
-        const workspaceEnabled = resolveDefaultMcpSelection(getProjectAgent(config, projects, workspacePath), project);
+        const workspaceEnabled = resolveDefaultMcpSelection(getProjectAgent(config, projects, project?.path ?? workspacePath), project);
         const allServers = getAllMcpServersFromConfig(config);
         const effectiveServers = allServers.filter((s) =>
             globalEnabled.has(s.id) && workspaceEnabled.includes(s.id),
@@ -573,7 +585,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
         pendingFormRef.current = !!(permReq || askReq || planReq);
     }, [permReq, askReq, planReq]);
     const sessionDateRef = useRef<string | null>(null);
-    const workspaceRef = useRef<{ path: string } | null>(null);
+    const workspaceRef = useRef<{ path: string; projectId?: string } | null>(null);
     // SSE handler 里要触发轮换（会话失效自愈），但 rotateTo 声明在其后——
     // 经 ref 解耦（effect 同步，见 rotateTo 定义处）。
     const rotateToRef = useRef<(today: string, ws: { path: string; name?: string }) => Promise<void>>(
@@ -1338,7 +1350,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
      *  创建时把 permissionMode 种成该 runtime 的最宽松档（D14：发完就走）。
      *  Workspace 绑定是 load-bearing：SDK 对话树按工作区落盘，跨工作区 resume
      *  必然 "No conversation found"。 */
-    const mintSession = useCallback(async (today: string, workspace: string): Promise<string> => {
+    const mintSession = useCallback(async (today: string, workspace: string, projectId?: string): Promise<string> => {
         const startedAt = Date.now();
         let createdSessionId: string | undefined;
         console.info(`[fb-session] mint start workspace=${workspace} date=${today}`);
@@ -1349,7 +1361,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
         // chat:permission-mode-changed）。created.permissionMode 即服务端种好的值。
         try {
             const origin = { kind: 'desktop' as const, surface: 'floating_ball' as const };
-            const created = await createSession(workspace, undefined, { seedMaxPermission: true, origin },
+            const created = await createSession(workspace, undefined, { seedMaxPermission: true, origin, projectId },
                 { type: 'companion', id: OWNER_ID });
             const sid = created.id;
             createdSessionId = sid;
@@ -1363,6 +1375,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
                 floatingBallSessionId: sid,
                 floatingBallSessionDate: today,
                 floatingBallSessionWorkspace: workspace,
+                floatingBallSessionProjectId: created.projectId ?? projectId,
             }));
             console.info(`[fb-session] mint config saved session=${sid} elapsed=${elapsedMs(startedAt)}`);
             sessionDateRef.current = today;
@@ -1423,7 +1436,9 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
             stage = 'sync-config';
             // A shared/prewarmed Session already owns its effective config.
             // Match Chat: only the locked ensure result can authorize adoption.
-            if (ensured.isNew) await syncFloatingSidecarConfig(sid, workspace, configSnapshot, projectSnapshot);
+            if (ensured.isNew) {
+                await syncFloatingSidecarConfig(sid, workspace, configSnapshot, projectSnapshot, workspaceRef.current?.projectId);
+            }
             console.info(`[fb-session] sync config ok session=${sid} elapsed=${elapsedMs(startedAt)}`);
             stage = 'connect-sse';
             // SSE（事件名/payload 与 Tab 完全同构，白名单已覆盖）。
@@ -1472,7 +1487,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
                     if (!workspace) continue;
 
                     const oldHadPendingForm = pendingFormRef.current;
-                    workspaceRef.current = { path: workspace };
+                    workspaceRef.current = { ...workspaceRef.current, path: workspace };
                     setWorkspacePath(workspace);
                     setMessages([]);
                     setQueuedMessages([]);
@@ -1547,21 +1562,16 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
                 );
                 setSendShortcut(cfg.chatSendShortcut ?? 'enter');
                 // 设置面板（D17）：工作区选择器的候选 + 当前绑定覆盖。
-                setProjects(projects.map((p) => ({ path: p.path, name: p.name })));
-                setWorkspaceOverride(cfg.floatingBallWorkspaceOverride ?? null);
+                setProjects(projects.map(p => ({ id: p.id, path: p.path, name: p.name })));
+                setWorkspaceOverride(displayWorkspaceOverride(cfg, projects));
 
                 // 渠道路由（D17）：override（钉死）→ 默认工作区 → /mino → 第一个项目。
                 // 默认 override=null 时与 Launcher 一致（跟随主端默认工作区）。
-                const boundWs = resolveBoundWorkspace(
-                    cfg.floatingBallWorkspaceOverride,
-                    cfg.defaultWorkspacePath,
-                    projects,
-                );
+                const boundWs = resolveConfiguredWorkspace(cfg, projects);
                 if (!boundWs) {
                     throw new Error(fbText('noWorkspace'));
                 }
                 console.info(`[fb-session] boot workspace resolved path=${boundWs.path} name=${boundWs.name ?? 'Mino'}`);
-                workspaceRef.current = { path: boundWs.path };
 
                 // Session 轮换（PRD §6.2）：身份三元组 (id, workspace, date)。
                 // 日期翻篇 **或** 绑定工作区变更都轮换——后者是硬约束（SDK 对话
@@ -1573,13 +1583,13 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
                     !sid
                     || cfg.floatingBallSessionDate !== today
                     || !cfg.floatingBallSessionWorkspace
-                    || !workspacePathsEqual(cfg.floatingBallSessionWorkspace, boundWs.path);
+                    || !sameWorkspaceBinding({ path: cfg.floatingBallSessionWorkspace, projectId: cfg.floatingBallSessionProjectId }, boundWs);
                 console.info(
                     `[fb-session] boot session decision rotated=${rotated} session=${sid ?? 'none'} today=${today}`,
                 );
                 if (rotated) {
                     stage = 'mint-session';
-                    sid = await mintSession(today, boundWs.path);
+                    sid = await mintSession(today, boundWs.path, boundWs.id);
                 } else {
                     sessionDateRef.current = cfg.floatingBallSessionDate ?? today;
                 }
@@ -1588,10 +1598,12 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
                     return;
                 }
 
-                setWorkspacePath(boundWs.path);
+                const executionPath = rotated ? boundWs.path : cfg.floatingBallSessionWorkspace ?? boundWs.path;
+                workspaceRef.current = { path: executionPath, projectId: boundWs.id };
+                setWorkspacePath(executionPath);
                 setWorkspaceName(boundWs.name || 'Mino');
                 stage = 'connect-session';
-                await connectSession(sid, boundWs.path, cfg, projects);
+                await connectSession(sid, executionPath, cfg, projects);
                 if (cancelled) return;
 
                 if (!cancelled) {
@@ -1628,13 +1640,13 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
      *    - 然后释放旧 tab owner：闲则 sidecar 停（并 drain 残留 pending），忙则由
      *      BackgroundCompletion owner 续命到 turn 完成后自动释放。 */
     const rotateTo = useCallback(
-        async (today: string, workspace: { path: string; name?: string }) => {
+        async (today: string, workspace: { id?: string; path: string; name?: string }) => {
             const rotateStartedAt = Date.now();
             const oldSid = sessionIdRef.current;
             const oldHadPendingForm = pendingFormRef.current;
             console.info(`[fb-session] rotate start old=${oldSid ?? 'none'} workspace=${workspace.path} date=${today}`);
-            const sid = await mintSession(today, workspace.path);
-            workspaceRef.current = { path: workspace.path };
+            const sid = await mintSession(today, workspace.path, workspace.id);
+            workspaceRef.current = { path: workspace.path, projectId: workspace.id };
             setWorkspacePath(workspace.path);
             if (workspace.name) setWorkspaceName(workspace.name);
             setMessages([]);
@@ -1679,19 +1691,15 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
             const today = localDate();
             const [cfg, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
             // 同步设置面板的候选 + 当前绑定（用户可能在别处改了默认工作区 / 加删项目）。
-            setProjects(projects.map((p) => ({ path: p.path, name: p.name })));
-            setWorkspaceOverride(cfg.floatingBallWorkspaceOverride ?? null);
-            const target = resolveBoundWorkspace(
-                cfg.floatingBallWorkspaceOverride,
-                cfg.defaultWorkspacePath,
-                projects,
-            );
+            setProjects(projects.map(p => ({ id: p.id, path: p.path, name: p.name })));
+            setWorkspaceOverride(displayWorkspaceOverride(cfg, projects));
+            const target = resolveConfiguredWorkspace(cfg, projects);
             if (!target) return;
             const current = workspaceRef.current;
             const dateStale = sessionDateRef.current !== today;
-            const wsStale = !current || !workspacePathsEqual(current.path, target.path);
+            const wsStale = !current || !sameWorkspaceBinding(current, target);
             if (!dateStale && !wsStale) return;
-            await rotateTo(today, { path: target.path, name: target.name });
+            await rotateTo(today, target);
         } catch (err) {
             console.warn('[fb] summon-time rotation failed:', err);
         }
@@ -1701,16 +1709,21 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
      *  写盘后重新解析目标——目标变了就铸新 session（绑定即身份的一部分）。 */
     const setWorkspaceBinding = useCallback(
         async (override: string | null) => {
-            await atomicModifyConfig((c) => ({ ...c, floatingBallWorkspaceOverride: override }));
-            setWorkspaceOverride(override);
             try {
-                const [cfg, projs] = await Promise.all([loadAppConfig(), loadProjects()]);
-                setProjects(projs.map((p) => ({ path: p.path, name: p.name })));
-                const target = resolveBoundWorkspace(override, cfg.defaultWorkspacePath, projs);
+                const projs = await loadProjects();
+                const selectedProjectId = projs.find(project => workspacePathsEqual(project.path, override))?.id;
+                const cfg = await atomicModifyConfig(c => ({
+                    ...c,
+                    floatingBallWorkspaceOverride: override,
+                    floatingBallWorkspaceOverrideProjectId: selectedProjectId,
+                }));
+                setWorkspaceOverride(displayWorkspaceOverride(cfg, projs));
+                setProjects(projs.map(p => ({ id: p.id, path: p.path, name: p.name })));
+                const target = resolveConfiguredWorkspace(cfg, projs);
                 if (!target) return;
                 const current = workspaceRef.current;
-                if (current && workspacePathsEqual(current.path, target.path)) return; // 已在该工作区
-                await rotateTo(localDate(), { path: target.path, name: target.name });
+                if (current && sameWorkspaceBinding(current, target)) return;
+                await rotateTo(localDate(), target);
             } catch (err) {
                 console.warn('[fb] setWorkspaceBinding failed:', err);
                 setError(fbText('switchWorkspaceFailed'));
@@ -1725,13 +1738,9 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
     const newConversation = useCallback(async () => {
         try {
             const [cfg, projs] = await Promise.all([loadAppConfig(), loadProjects()]);
-            const target = resolveBoundWorkspace(
-                cfg.floatingBallWorkspaceOverride,
-                cfg.defaultWorkspacePath,
-                projs,
-            );
+            const target = resolveConfiguredWorkspace(cfg, projs);
             if (!target) return;
-            await rotateTo(localDate(), { path: target.path, name: target.name });
+            await rotateTo(localDate(), target);
         } catch (err) {
             console.warn('[fb] newConversation failed:', err);
             setError(fbText('newConversationFailed'));

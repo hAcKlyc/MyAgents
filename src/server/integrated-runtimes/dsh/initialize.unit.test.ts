@@ -1,5 +1,5 @@
 import { GENERATED_PROTOCOL_VERSION } from '../../../../contracts/myagents-dsh/public-contract.generated';
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { DshExecutionEnvironment } from "./protocol-types";
 import { createDshInitializeParams } from "./initialize";
@@ -43,8 +43,8 @@ function executionEnvironment(): Omit<DshExecutionEnvironment, "digest"> {
   };
 }
 
-function create(environment = executionEnvironment()) {
-  return createDshInitializeParams({
+function create(environment = executionEnvironment(), initialize = createDshInitializeParams) {
+  return initialize({
     productSessionId: "product-session-1",
     productVersion: "0.4.11",
     runtimeHome: "/fixture/runtime-home",
@@ -57,6 +57,24 @@ function create(environment = executionEnvironment()) {
 }
 
 describe("DSH initialize authority compiler", () => {
+  it("offers the selected handoff version in a prepared build", async () => {
+    vi.resetModules();
+    vi.doMock("../../../shared/integrated-runtimes/effective-dsh-lock", async importOriginal => {
+      const original = await importOriginal<typeof import("../../../shared/integrated-runtimes/effective-dsh-lock")>();
+      return {
+        ...original,
+        default: { ...original.default, protocol: { ...original.default.protocol, version: "6.3.0" } },
+      };
+    });
+    try {
+      const { createDshInitializeParams: initialize } = await import("./initialize");
+      expect(create(executionEnvironment(), initialize).protocol).toEqual({ minVersion: "6.3.0", maxVersion: "6.3.0" });
+    } finally {
+      vi.doUnmock("../../../shared/integrated-runtimes/effective-dsh-lock");
+      vi.resetModules();
+    }
+  });
+
   it("produces a stable, deeply frozen secret-free authority", () => {
     const source = executionEnvironment();
     const first = create(source);

@@ -37,6 +37,17 @@ describe('runtime model query single-flight', () => {
     expect(queryer).toHaveBeenCalledTimes(4);
   });
 
+  it('expires the unbound catalog when the installation or owning generation changes', async () => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ROLE', 'session');
+    const query = vi.fn().mockResolvedValueOnce(['old']).mockResolvedValueOnce(['updated']).mockResolvedValueOnce(['new session']);
+    const discover = (scope: string) => queryRuntimeModelsSingleFlight('antigravity', query, 'system-cli', undefined, scope);
+    await expect(discover('session-a:1:binary-a')).resolves.toEqual(['old']);
+    await expect(discover('session-a:1:binary-a')).resolves.toEqual(['old']);
+    await expect(discover('session-a:1:binary-b')).resolves.toEqual(['updated']);
+    await expect(discover('session-b:2:binary-b')).resolves.toEqual(['new session']);
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
   it('deduplicates concurrent queries for the same runtime', async () => {
     let release!: (value: unknown[]) => void;
     const queryer = vi.fn(() => new Promise<unknown[]>((resolve) => { release = resolve; }));
@@ -111,4 +122,15 @@ describe('runtime model query single-flight', () => {
     expect(ownerSignal.aborted).toBe(true);
     expect(queryer).toHaveBeenCalledTimes(1);
   });
+});
+
+it('starts a fresh query when the last subscriber cancelled before the old RPC settled', async () => {
+  const controller = new AbortController();
+  let finish!: (value: unknown[]) => void;
+  const first = queryRuntimeModelsSingleFlight('codex', () => new Promise(resolve => { finish = resolve; }), undefined, controller.signal);
+  controller.abort(new Error('closed'));
+  const retry = queryRuntimeModelsSingleFlight('codex', async () => ['new']);
+  await expect(first).rejects.toThrow('closed');
+  await expect(retry).resolves.toEqual(['new']);
+  finish(['stale']);
 });

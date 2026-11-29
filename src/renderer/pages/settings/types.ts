@@ -31,6 +31,7 @@ export interface SettingsProps {
   onOpenToolMarket?: () => void;
   initialSection?: string;
   navigationNonce?: number;
+  targetProviderId?: string;
   initialMcpId?: string;
   initialOfficialToolId?: OfficialToolId;
   initialSelect?: CapabilityInitialSelect;

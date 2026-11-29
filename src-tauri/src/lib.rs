@@ -586,6 +586,8 @@ pub fn run() {
             cron_task::commands::cmd_update_cron_task_fields,
             // Session owner reconciliation
             sidecar::commands::cmd_reconcile_session_tab_activation,
+            sidecar::hibernate::cmd_publish_tab_focus,
+            sidecar::hibernate::cmd_hibernate_tab_sidecar,
             // Session Inbox cross-sidecar delivery (PRD 0.2.18)
             crate::inbox::deliver::cmd_inbox_deliver,
             // Session-centric Sidecar API (v0.1.11)
@@ -920,6 +922,8 @@ pub fn run() {
 
             // Initialize global AppHandle for unified logging (IM module etc.)
             logger::init_app_handle(app.handle().clone());
+            #[cfg(unix)]
+            std::thread::spawn(|| system_binary::refresh_shell_environment(false));
 
             // Pattern 6: spawn the buffered writer task so subsequent
             // ulog_*! calls go through the bounded mpsc → BufWriter path
@@ -1005,6 +1009,7 @@ pub fn run() {
             // into Browser resources. Future app-locked revisions maintain
             // themselves in the background; a never-installed app stays idle.
             browser_resource::start_automatic_maintenance();
+            managed_codex::start_runtime_version_retention();
             #[cfg(target_os = "macos")]
             if let Err(error) =
                 notification::install_macos_notification_delegate(app.handle())

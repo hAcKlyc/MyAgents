@@ -1,8 +1,7 @@
-import type { RuntimeType } from '../../shared/types/runtime';
-import { RUNTIME_PRESENTATION } from './runtimePresentation';
+import { RUNTIME_PRESENTATION, type RuntimeOption } from './runtimePresentation';
 
 /** Integrated runtimes pair MyAgents with their engine; external CLIs use their own mark. */
-export default function RuntimeIcon({ type, size = 20 }: { type: RuntimeType; size?: number }) {
+export default function RuntimeIcon({ type, size = 20 }: { type: RuntimeOption; size?: number }) {
   const { icon, engineIcon } = RUNTIME_PRESENTATION[type];
   if (!engineIcon) {
     return <img src={icon} alt="" className="shrink-0 rounded-[23%]" style={{ width: size, height: size }} draggable={false} />;

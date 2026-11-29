@@ -76,8 +76,10 @@ function which(command: string, pathStr: string): string | null {
 export function augmentedProcessEnv(
   runtime: ExternalRuntimeId,
   policy?: RuntimeEnvPolicy,
+  searchPath?: string,
 ): Record<string, string | undefined> {
   const env = getShellEnv();
+  if (searchPath !== undefined) env[process.platform === 'win32' ? 'Path' : 'PATH'] = searchPath;
 
   if (policy?.proxy !== 'terminal') return getRuntimeProxyEnvironment(runtime, env);
 
@@ -123,10 +125,11 @@ export function augmentedProcessEnv(
  */
 export async function resolveAgentEnvPolicy(
   workspacePath: string,
+  projectId?: string | null,
 ): Promise<RuntimeEnvPolicy | undefined> {
   try {
     const { findProjectAgentByWorkspacePath } = await import('../utils/admin-config');
-    const agent = findProjectAgentByWorkspacePath(workspacePath);
+    const agent = findProjectAgentByWorkspacePath(workspacePath, projectId);
     const raw = (agent?.runtimeConfig as Record<string, unknown> | undefined)?.envPolicy;
     if (!raw || typeof raw !== 'object') return undefined;
     const policyObj = raw as Record<string, unknown>;

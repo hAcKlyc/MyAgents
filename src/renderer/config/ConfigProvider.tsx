@@ -20,12 +20,12 @@ import {
     MANAGED_CODEX_REQUIRED_RUNTIME,
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
+    applyProviderPrimaryModels,
     getManagedCodexProviderReadiness,
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
 } from './types';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
-import { isRuntimeBackedProvider } from '../../shared/providerExecution';
 import type { TokenDanceAuthView } from '../../shared/tokendance';
 import type { AgentConfig } from '../../shared/types/agent';
 import { apiGetJson } from '@/api/apiFetch';
@@ -234,6 +234,7 @@ export interface ConfigDataValue {
     isLoading: boolean;
     error: string | null;
     managedCodexRuntimeUpdateInFlight: boolean;
+    managedCodexRuntimeModels: RuntimeModelInfo[];
     managedCodexModelCatalogStatus: 'loading' | 'ready' | 'error';
 }
 
@@ -345,20 +346,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             providerOrder: config.providerOrder,
             disabledProviderIds: config.disabledProviderIds,
         };
-        const overrides = config.providerPrimaryModels;
-        if (!overrides || Object.keys(overrides).length === 0) {
-            return applyManagedCodexProviderReadiness(
-                applyProviderEnablementAndOrder(merged, providerOrderSettings),
-                readinessConfig,
-            );
-        }
-        // Apply user's primaryModel override directly on the Provider object
-        // so ALL consumers see the correct value without needing getEffectivePrimaryModel()
-        const withPrimaryOverrides = merged.map(p => {
-            const userPrimary = overrides[p.id];
-            if (!userPrimary || (!isRuntimeBackedProvider(p) && !p.models?.some(m => m.model === userPrimary))) return p;
-            return { ...p, primaryModel: userPrimary };
-        });
+        const withPrimaryOverrides = applyProviderPrimaryModels(merged, config.providerPrimaryModels);
         return applyManagedCodexProviderReadiness(
             applyProviderEnablementAndOrder(withPrimaryOverrides, providerOrderSettings),
             readinessConfig,
@@ -540,7 +528,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             loadedConfig.defaultWorkspacePath = undefined;
             await atomicModifyConfig(c => (
                 workspacePathsEqual(c.defaultWorkspacePath, hiddenDefaultProject.path)
-                    ? { ...c, defaultWorkspacePath: undefined }
+                    ? { ...c, defaultWorkspacePath: undefined, defaultWorkspaceProjectId: undefined }
                     : c
             ));
             console.log('[ConfigProvider] Cleared defaultWorkspacePath pointing at hidden workspace');
@@ -637,27 +625,27 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             return;
         }
 
-        let cancelled = false;
+        const controller = new AbortController();
         setManagedCodexCatalog(previous => ({
             key: managedCodexModelListKey,
             models: previous.key === managedCodexModelListKey ? previous.models : [],
             status: 'loading',
         }));
-        apiGetJson<{ models?: RuntimeModelInfo[] }>('/api/runtime/models?type=codex&source=managed-provider')
+        apiGetJson<{ models?: RuntimeModelInfo[] }>('/api/runtime/models?type=codex&source=managed-provider', { signal: controller.signal })
             .then((result) => {
-                if (cancelled) return;
+                if (controller.signal.aborted) return;
                 setManagedCodexCatalog({ key: managedCodexModelListKey,
                     models: Array.isArray(result.models) ? result.models : [], status: 'ready' });
             })
             .catch((err) => {
-                if (cancelled) return;
+                if (controller.signal.aborted) return;
                 console.warn('[managed-codex] failed to load provider model list', err);
                 // A failed refresh is not evidence that the installed runtime
                 // lost its models. Only an identity change discards its snapshot.
                 setManagedCodexCatalog(previous => ({ ...previous, status: 'error' }));
             });
 
-        return () => { cancelled = true; };
+        return () => controller.abort();
     }, [
         managedCodexReadiness.reason,
         managedCodexModelListKey,
@@ -1062,7 +1050,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
 
         const newConfig = await atomicModifyConfig(c => (
             workspacePathsEqual(c.defaultWorkspacePath, result.project.path)
-                ? { ...c, defaultWorkspacePath: undefined }
+                ? { ...c, defaultWorkspacePath: undefined, defaultWorkspaceProjectId: undefined }
                 : c
         ));
         if (acceptLocalDiskWrite()) setConfig(newConfig);
@@ -1254,6 +1242,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         error,
         managedCodexRuntimeUpdateInFlight,
+        managedCodexRuntimeModels,
         managedCodexModelCatalogStatus,
     }), [
         config,
@@ -1264,6 +1253,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         error,
         managedCodexRuntimeUpdateInFlight,
+        managedCodexRuntimeModels,
         managedCodexModelCatalogStatus,
     ]);
 

@@ -49,7 +49,7 @@ Rust `validate_task_execution_routing()` 在所有 create/update/migration 入�
 |---|---|
 | `providerId` 存在但 `model` 缺失 | 拒绝 |
 | external runtime 与 builtin `providerId` 同时存在 | 拒绝 |
-| `providerId` 存在、runtime 缺失 | pin 为 `builtin` |
+| `providerId` 存在、runtime 缺失 | Rust 保存时按任务目标供应商钉选。Anthropic 官方 API/Sub 使用 SDK，便携供应商跟随工作区内置偏好。工作区选择外部或托管运行环境时，使用配置中的默认内置引擎。未知、禁用或协议不兼容的供应商返回校验错误。 |
 | `runtimeConfig.source=managed-provider` 且 runtime 不是 `codex` | 拒绝 |
 | DSH 显式 source 不是 `integrated`，或其他 runtime 声明 `integrated` | 拒绝 |
 | legacy credential env | 不复制；迁移 Task 标为 Blocked 并要求重选 |
@@ -109,6 +109,10 @@ Task 显式 override 指向 canonical `task update`，新 Session 继承值指�
 已有 Session 指向其冻结快照。该来源只用于当前错误渲染，不新增持久化字段；Provider disabled
 也不自动迁移 durable intent 或 fallback 到其它 Provider。恢复文案会随既有 prepare 结果保留到
 最终 dispatch materialization，覆盖 admission 后 Provider 状态变化的并发窗口。
+
+DSH Task 准入与首次原生启动共用已冻结的 Provider 路由和本地凭据解析。路由、模型、本地 API key 或受管订阅授权确定无效时返回 `configuration_failed`。代理 lease、OAuth 刷新及模型请求仍在原生执行阶段处理，网络错误沿用调度器原有重试策略。无具体模型的普通 Provider 模板先在有效目录中取用户首选模型，再创建具体路由。
+
+DSH Task 在 TaskStore 保存时把模型归到 Product 路由字段。历史记录仅有 `runtimeConfig.model` 时，在新建会话时并入同一路由。若历史两处值冲突，新会话返回配置错误，可在 Task 里重新选择模型；已经冻结的会话继续使用自身路由。
 
 从这一刻开始，Agent 或 Task 配置的后续修改不会隐式改写该 Session。若用户编辑专属 single-session Task 配置，调用方应通过既有 Session 配置路径显式更新其基线；不能在每个 tick 重放 Task snapshot。
 

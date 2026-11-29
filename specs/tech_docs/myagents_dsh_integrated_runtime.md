@@ -52,9 +52,9 @@ DSH 使用应用内置的单一 Node，不回退系统 Node。Node/npm 组合由
 
 1. 解析受信安装目录、canonical workspace 与 Session-owned roots；
 2. 冻结 executionEnvironment、进程环境和 generation identity；
-3. 注册 reverse handlers，完成 `initialize` 的精确版本、格式、profile 与 capability 检查；
-4. 发送 `initialized`，读取状态并 create/resume 原生 Session；
-5. 准入成功后才允许用户 turn。
+3. 完成 `initialize` 的精确版本、格式、profile 与 capability 检查，发送 `initialized` 并读取 `runtime/status`。
+4. 规范 UUID 的空闲目标可停在此处，包含有历史的 Session。普通 `pending-*` 在首次用户输入接纳时进入上述流程。此时还没有绑定凭据、扩展或原生 Session。
+5. 首轮准入时读取最新 Provider 选择、编译配置、注册当前 generation 的 reverse handlers，安装 Session 扩展并 create/resume。已有待对账 operation、input 或 mutation 的恢复按原 journal 主动 resume。
 
 进程状态与 turn activity 分开。pre-warm 可建立真实 idle Runtime，但不能制造 running turn。transport/process failure 必须通过 `session_complete` 交给共享 lifecycle owner 释放该 generation；仅发 error status 会留下无法恢复的 running/process 状态。
 
@@ -121,6 +121,8 @@ DSH wire revision 在最终编译边界根据实际声明内容（含 Host tool 
 
 DSH 使用 `approval-required`、`workspace-autonomous`、`full-autonomous` 三种产品模式，不复用 Claude SDK 的传参字面量。前两项采用原生 workspace-write sandbox，最后一项为 danger-full-access；受限 Shell 无可用 sandbox 时拒绝执行。权限模式先成为 Session desired state，当前 turn 使用 admission snapshot，下一条 query 前由 `config/apply` 确认 approval/sandbox 的 effective state，失败则不发送该 query。
 
+支持协议 6.3 的 DSH Runtime 在 `initialize.executionEnvironment.workspace.additionalRoots` 中接收当前 Session 已验证的关联目录。原生 Runtime 按 Session 注册写根，恢复和 fork 用原快照。Windows 路径使用该 Session 的受限进程能力验证写入和隔离。
+
 冷恢复沿用 DSH 原生权限与持久化机制。历史操作均已结束且原生 Inbox 没有待处理输入时，原生 Runtime 可以接纳下一轮的新权限配置，但不能改写历史 operation 的执行身份；策略未变化时保留已有授权。存在未完成操作或原生 Inbox 待处理输入时，必须继续使用其持久化权限配置，不能借恢复过程替换。Host 负责提供 Session 的目标配置和处理结构化失败，不增加另一份权限状态或直接修改原生历史。
 
 Root/child 共享 Session-tree 的精确 grant 与产品交互，但每次调用必须绑定原 generation、operation、Agent 和 tool call。approval 不自动覆盖其他工具或未来无关调用。用户等待不套普通执行 timeout；执行 deadline 从审批完成后开始计算。
@@ -133,6 +135,8 @@ Plan 是独立状态，不等同于 permission mode。Host 显式退出与 Agent
 
 ## 8. Turn、队列与输出
 
+DSH 的 SessionEngine 与运行时身份均使用 `integrated`。Task 准入和原生启动共用 Session 的具体路由与本地凭据校验。无效模型、已禁用供应商、缺失 API key 或已失效的订阅返回 `configuration_failed`。代理连接与 OAuth 刷新由首次实际运行处理。
+
 所有 desktop、IM、Inbox、Task、Goal 和后台 turn 都经过 SessionEngine。Root admission 在 `turn/start` 前保存准确 Product input 与 operation identity；原生 receipt 才证明输入消费。RPC 返回、HTTP queued、进程 idle 都不能代替真实 terminal。
 
 普通消息由共享 operation queue 排序。Desktop 与 IM 手动输入使用同一响应偏好与实际 steer 能力；实时 IM 的请求结算由既有 interactive/ReplyRouter owner 在原生消费确认后关联。realtime 只有在当前 generation 有明确 steer target 且原生确认输入接纳后成立；明确未接收可降级为 turn-boundary，transport uncertainty 不自动重发。冷恢复取得的 operation 不具备 same-turn steer 资格。force-start 先停止并结算旧 turn 的 partial output，再提升目标项，不能丢弃无关排队消息。
@@ -140,6 +144,8 @@ Plan 是独立状态，不等同于 permission mode。Host 显式退出与 Agent
 Live event inbox 按 generation、sequence 与 identity 串行处理。精确重复可幂等消费；gap、冲突或 replacement 触发既有恢复。空 delta 仍推进协议位置但不制造产品正文。工具输入中的非 object JSON 只包装展示，不改原生执行参数。
 
 DSH 原生 Agent 目录投影到产品 Agent 树；个人任务按 Agent Session 读取，共享任务单独读取。中断只停止当前轮次，可延续子 Agent 可继续收消息。Shell Jobs 的创建、状态和停止归官方 Jobs/Shell 组件，不由 Host 重建调度器。
+
+后台 Tab 休眠时，DSH adapter 检查当前 Runtime 的 activity、原生子 Agent 与 root Session 中尚未结算的 Jobs。job/registered 和 job/settled 是 Jobs owner 记录的事实，检查从本次绑定的 durable head 开始，避免此前进程的历史 Job 阻塞当前代次。读取异常时保留进程。
 
 图片输出通过 Runtime image registry 与 generation-bound lease 进入共享 Tool Attachment 管道；图片字节不放入普通 event JSON。工具发布和模型随后读图各自取得有效 request scope。输入与 native history 的 image content reference 保留，由当前模型请求按能力消费，不通过永久改写历史移除图片。
 

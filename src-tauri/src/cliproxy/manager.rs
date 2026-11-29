@@ -93,9 +93,7 @@ impl<R: tauri::Runtime> Drop for UnclaimedBinding<R> {
 impl<R: tauri::Runtime> CliProxyManager<R> {
     pub fn new(app: tauri::AppHandle<R>) -> Result<Arc<Self>> {
         let data = crate::app_dirs::myagents_data_dir().ok_or_else(Error::storage)?;
-        let store = Store {
-            root: data.join("providers/cliproxy"),
-        };
+        let store = Store::for_data_dir(&data);
         let accounts = store.read_accounts()?;
         let bundled = if cfg!(debug_assertions) {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/cliproxy")
@@ -177,21 +175,10 @@ impl<R: tauri::Runtime> CliProxyManager<R> {
     }
 
     async fn initialize(self: &Arc<Self>, _had_prior_instance: bool) -> Result<()> {
-        let roots = vec![
+        super::retire_stale_processes([
             self.components.root.clone(),
             self.store.account_root().join("run"),
-        ];
-        // Called only after App acquired its existing single-instance/data lock.
-        {
-            let report = tauri::async_runtime::spawn_blocking(move || {
-                crate::process_cleanup::kill_stale_processes_with_roots(&[], &roots)
-            })
-            .await
-            .map_err(|_| Error::new("stale_writer", "无法确认上次组件已退出"))?;
-            if report.residual > 0 {
-                return Err(Error::new("stale_writer", "上次组件尚未退出，暂时无法使用"));
-            }
-        }
+        ]).await?;
         let run = self.store.account_root().join("run");
         if run.exists() {
             std::fs::remove_dir_all(run).map_err(|_| Error::storage())?;

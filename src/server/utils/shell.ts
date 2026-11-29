@@ -1,4 +1,6 @@
 import { execFile } from 'child_process';
+import { randomUUID } from 'node:crypto';
+import terminalShellProbe from '../../shared/terminal-shell-probe.json';
 import { posix as pathPosix, win32 as pathWin32 } from 'path';
 import { readdirSync, existsSync } from 'fs';
 import { getMyAgentsNpmGlobalBinDir } from './npm-prefix-env';
@@ -196,17 +198,6 @@ let detectedUserPath: string | null = null;
 // Promise guard — ensures exactly one concurrent execFile to the shell.
 let warmupInFlight: Promise<void> | null = null;
 
-/**
- * Proxy env vars captured from the user's interactive shell during warmup
- * (issue #194). When the user runs `codex` / `claude` directly in terminal,
- * THESE are the values their CLI subprocess inherits. RuntimeEnvPolicy
- * `proxy: 'terminal'` will substitute these into the external-runtime spawn
- * env so MyAgents behaves consistently with terminal invocations.
- *
- * Each key's value is `null` while warmup hasn't completed, an empty string
- * `''` if the user's shell has the var explicitly unset, or the value otherwise.
- * `''` is intentionally distinct from null: it means "we asked, user said no".
- */
 const TERMINAL_PROXY_KEYS = [
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
@@ -214,27 +205,38 @@ const TERMINAL_PROXY_KEYS = [
 type TerminalProxyEnv = Partial<Record<typeof TERMINAL_PROXY_KEYS[number], string>>;
 let detectedTerminalProxyEnv: TerminalProxyEnv | null = null;
 
-/**
- * Synchronous PATH getter. Non-blocking by design:
- *   - First call returns the fallback PATH immediately
- *   - After warmup, preserves detected user PATH before fallback directories
- *   - Never calls execSync (which would block the Node event loop and starve
- *     TCP accept during sidecar startup — measured 4-5s hang on slow .zshrc)
- *
- * Call `warmupShellPath()` once at process startup to kick off the async
- * interactive-shell detection. Callers that need the *detected* PATH (not just
- * fallback) and can wait should use `ensureShellPath()`.
- */
+function applyShellEnvironment(path: string, proxy: TerminalProxyEnv): void {
+    detectedUserPath = path;
+    detectedTerminalProxyEnv = proxy;
+    cachedPath = null;
+}
+
+// Consume at module load. The private launch envelope, which may contain proxy
+// credentials, must not propagate to SDK, MCP, or Runtime child processes.
+const shellSnapshotKey = 'MYAGENTS_SHELL_SNAPSHOT_V1';
+function consumeHostShellEnvironment(): void {
+    const json = process.env[shellSnapshotKey];
+    delete process.env[shellSnapshotKey];
+    if (!json || isWindows) return;
+    try {
+        const { path, proxy } = JSON.parse(json);
+        if (typeof path !== 'string' || !proxy || typeof proxy !== 'object') return;
+        const selected: TerminalProxyEnv = {};
+        for (const key of TERMINAL_PROXY_KEYS) {
+            if (typeof proxy[key] === 'string') selected[key] = proxy[key];
+        }
+        applyShellEnvironment(path, selected);
+    } catch { /* Standalone or incompatible launch: use the normal shell probe. */ }
+}
+consumeHostShellEnvironment();
+
 export function getShellPath(): string {
-    if (cachedPath && detectedUserPath === null) {
-        // Fallback-only cache. Return it; warmup may still be pending.
-        return cachedPath;
-    }
-    if (cachedPath && detectedUserPath) {
-        return cachedPath;
-    }
-    cachedPath = buildFallbackPath();
-    return cachedPath;
+    return cachedPath ??= mergeSearchPaths({
+        platform: process.platform,
+        shellPath: detectedUserPath,
+        inheritedPath: buildFallbackPath(),
+        fallbackPaths: [],
+    });
 }
 
 /**
@@ -296,76 +298,29 @@ export function warmupShellPath(): Promise<void> {
     }
 
     warmupInFlight = new Promise<void>((resolve) => {
-        const shell = process.env.SHELL || '/bin/zsh';
-        const pathMarker = `__MYAGENTS_PATH_${process.pid}__`;
-        const proxyMarker = `__MYAGENTS_PROXY_${process.pid}__`;
-        // Compose one shell invocation that captures BOTH the user's PATH and
-        // their proxy-related env vars (issue #194). Cheaper than two shell
-        // spawns; each var emitted between dedicated markers so we can parse
-        // them out regardless of MOTD / p10k banner noise. `${VAR:-}` ensures
-        // unset vars still produce empty output rather than aborting the echo.
-        //
-        // CRITICAL: each proxy line MUST be wrapped in `echo "..."` — without
-        // it, `__MARKER__KEY=VALUE__MARKER__` parses as a shell *assignment*,
-        // not output, so the entire proxy capture silently produces nothing
-        // (Codex review #1 catch — would have made `proxy: 'terminal'` behave
-        // identically to `direct` for everyone).
-        const proxyEcho = TERMINAL_PROXY_KEYS
-            .map(k => `echo "${proxyMarker}${k}=\${${k}:-}${proxyMarker}"`)
-            .join(';');
-        const cmd = `echo "${pathMarker}\${PATH}${pathMarker}";${proxyEcho}`;
-
-        // -i interactive + -l login → sources both .zprofile and .zshrc (where
-        // NVM/fnm/pnpm typically live). Marker isolates $PATH from noisy output
-        // (MOTD, p10k banners, conda activation msgs).
+        const shell = process.env.SHELL && existsSync(process.env.SHELL) ? process.env.SHELL : '/bin/sh';
+        const marker = randomUUID();
         execFile(
             shell,
-            ['-i', '-l', '-c', cmd],
-            {
-                encoding: 'utf-8',
-                timeout: 5000,
-                maxBuffer: 1024 * 1024,
-            },
+            ['-i', '-l', '-c', `${terminalShellProbe} ${marker}`],
+            { encoding: 'utf-8', timeout: 5000, maxBuffer: 1024 * 1024 },
             (error, stdout) => {
                 try {
                     if (error) {
-                        console.warn(
-                            '[shell] Interactive PATH detection failed, staying on fallback:',
-                            error.message,
-                        );
+                        console.warn('[shell] Interactive PATH discovery failed:', error.code);
                         return;
                     }
-                    const pathMatch = stdout.match(new RegExp(`${pathMarker}(.+?)${pathMarker}`));
-                    if (pathMatch && pathMatch[1].length > 10) {
-                        detectedUserPath = pathMatch[1];
-                        cachedPath = mergeSearchPaths({
-                            platform: process.platform,
-                            shellPath: detectedUserPath,
-                            inheritedPath: buildFallbackPath(),
-                            fallbackPaths: [],
-                        });
-                        console.log('[shell] Detected user PATH via interactive shell');
+                    const fields = stdout.split('\0');
+                    const begin = fields.indexOf(marker);
+                    const end = fields.indexOf(marker, begin + 1);
+                    if (begin < 0 || end < begin + 2 || !fields[begin + 1].startsWith('PATH=')) return;
+                    const proxy: TerminalProxyEnv = {};
+                    for (const field of fields.slice(begin + 2, end)) {
+                        const separator = field.indexOf('=');
+                        const key = field.slice(0, separator) as keyof TerminalProxyEnv;
+                        if (TERMINAL_PROXY_KEYS.includes(key)) proxy[key] = field.slice(separator + 1);
                     }
-                    // Parse proxy env vars — each `${proxyMarker}KEY=VALUE${proxyMarker}`.
-                    // Capture both case spellings; both can coexist in user rc files.
-                    const captured: TerminalProxyEnv = {};
-                    const proxyRe = new RegExp(`${proxyMarker}([A-Z_a-z]+)=([^]*?)${proxyMarker}`, 'g');
-                    let m: RegExpExecArray | null;
-                    while ((m = proxyRe.exec(stdout)) !== null) {
-                        const key = m[1] as typeof TERMINAL_PROXY_KEYS[number];
-                        if (TERMINAL_PROXY_KEYS.includes(key)) {
-                            captured[key] = m[2]; // empty string means "user has no value set"
-                        }
-                    }
-                    detectedTerminalProxyEnv = captured;
-                    const present = (Object.entries(captured) as Array<[string, string]>)
-                        .filter(([_, v]) => v.length > 0)
-                        .map(([k]) => k);
-                    if (present.length > 0) {
-                        console.log(`[shell] Detected terminal proxy env: ${present.join(', ')}`);
-                    } else {
-                        console.log('[shell] No terminal-shell proxy env detected (user has none)');
-                    }
+                    applyShellEnvironment(fields[begin + 1].slice(5), proxy);
                 } finally {
                     // Make sure we don't leave warmupInFlight dangling; future
                     // sync callers still work off the fallback even if detection

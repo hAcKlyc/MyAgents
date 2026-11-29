@@ -13,6 +13,7 @@ export const EXTERNAL_RUNTIME_IDS = ["claude-code", "codex", "antigravity"] as c
 export type ExternalRuntimeId = (typeof EXTERNAL_RUNTIME_IDS)[number];
 
 export type AgentRuntimePreference =
+  | { family: "managed-provider"; id: "managed-codex" }
   | { family: "integrated"; id: IntegratedRuntimeId }
   | { family: "external"; id: ExternalRuntimeId };
 
@@ -125,6 +126,7 @@ export function parseAgentRuntimePreference(
   ) {
     return { family: "integrated", id: value.id as IntegratedRuntimeId };
   }
+  if (value.family === "managed-provider" && value.id === "managed-codex") return { family: "managed-provider", id: "managed-codex" };
   if (value.family === "external" && isExternalRuntimeId(value.id)) {
     return { family: "external", id: value.id };
   }
@@ -132,17 +134,15 @@ export function parseAgentRuntimePreference(
 }
 
 /**
- * Convert only legal historical Agent shapes. Managed Codex was a Provider
- * constraint, not an External Codex preference, so its legacy projection maps
- * back to the default Integrated preference and is constrained again by the
- * Provider resolver. Unknown combinations remain invalid instead of silently
- * becoming Claude SDK.
+ * Decode the former managed Provider carrier before the Integrated or CLI identity.
+ * A system CLI keeps its authority when it has dormant Provider fields.
  */
 export function preferenceFromLegacyAgentFacts(
   facts: LegacyAgentRuntimePreferenceFacts,
 ): AgentRuntimePreference | undefined {
   const runtime = facts.runtime ?? (facts.defaultIntegratedRuntime === "dsh" ? "dsh" : "builtin");
   const source = facts.runtimeSource;
+  if (facts.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID && (runtime === "builtin" || runtime === "dsh" || (runtime === "codex" && source === "managed-provider"))) return { family: "managed-provider", id: "managed-codex" };
   if (runtime === "builtin") {
     return source === undefined
       ? { family: "integrated", id: "claude-agent-sdk" }
@@ -154,13 +154,6 @@ export function preferenceFromLegacyAgentFacts(
       : undefined;
   }
   if (!isExternalRuntimeId(runtime)) return undefined;
-  if (
-    runtime === "codex" &&
-    source === "managed-provider" &&
-    facts.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID
-  ) {
-    return { family: "integrated", id: "claude-agent-sdk" };
-  }
   return { family: "external", id: runtime };
 }
 
@@ -172,7 +165,9 @@ export function resolveAgentRuntimePreference(facts: {
   defaultIntegratedRuntime?: IntegratedRuntimeId;
 }): AgentRuntimePreference | undefined {
   if (facts.runtimePreference !== undefined) {
-    return parseAgentRuntimePreference(facts.runtimePreference);
+    const preference = parseAgentRuntimePreference(facts.runtimePreference);
+    return preference?.family === "integrated" && facts.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID
+      ? { family: "managed-provider", id: "managed-codex" } : preference;
   }
   return preferenceFromLegacyAgentFacts(facts);
 }
@@ -185,7 +180,9 @@ export function resolveAgentRuntimePreference(facts: {
  */
 export function agentRuntimePreferenceForRuntime(
   runtime: RuntimeType,
+  source?: RuntimeSource,
 ): AgentRuntimePreference {
+  if (runtime === "codex" && source === "managed-provider") return { family: "managed-provider", id: "managed-codex" };
   if (runtime === "builtin") {
     return { family: "integrated", id: "claude-agent-sdk" };
   }
@@ -198,6 +195,7 @@ export function agentRuntimePreferenceForRuntime(
 export function runtimeTypeForAgentRuntimePreference(
   preference: AgentRuntimePreference,
 ): RuntimeType {
+  if (preference.family === "managed-provider") return "codex";
   if (preference.family === "external") return preference.id;
   return preference.id === "dsh" ? "dsh" : "builtin";
 }

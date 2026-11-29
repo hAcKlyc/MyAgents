@@ -82,6 +82,10 @@ pub(crate) async fn has_persisted_session_owner(session_id: &str) -> Result<bool
 pub struct NewDesktopSessionResult {
     new_session_id: Option<String>,
     create_new_sidecar: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_project_id: Option<String>,
 }
 
 impl NewDesktopSessionResult {
@@ -89,6 +93,8 @@ impl NewDesktopSessionResult {
         Self {
             new_session_id: Some(session_id),
             create_new_sidecar: false,
+            workspace_path: None,
+            workspace_project_id: None,
         }
     }
 }
@@ -130,6 +136,7 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
     {
         return Err("The Tab no longer owns this Session".to_string());
     }
+    let workspace = desktop_workspace_selection(manager, source)?;
     let app = app.clone();
     let manager = manager.clone();
     let source = source.to_string();
@@ -143,7 +150,33 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
     Ok(NewDesktopSessionResult {
         new_session_id: None,
         create_new_sidecar: true,
+        workspace_path: workspace.as_ref().map(|(current, _)| current.agent_dir.clone()),
+        workspace_project_id: workspace.and_then(|(current, _)| current.project_id),
     })
+}
+
+fn desktop_workspace_selection(
+    manager: &ManagedSidecarManager,
+    session_id: &str,
+) -> Result<Option<(crate::session_metadata::SessionWorkspace, String)>, String> {
+    let source = if session_id.starts_with("pending-") {
+        let manager = manager.lock().map_err(|error| error.to_string())?;
+        manager.sidecars.get(session_id).and_then(|sidecar| sidecar.workspace_birth.clone())
+            .or_else(|| manager.recovering_sidecars.get(session_id).and_then(|sidecar| sidecar.workspace_birth.clone()))
+    } else {
+        crate::session_metadata::persisted_session_workspace(session_id)
+    };
+    let Some(source) = source else { return Ok(None); };
+    let Some(project_id) = source.project_id.as_deref() else {
+        if !session_id.starts_with("pending-")
+            && matches!(crate::session_metadata::local_session_project_binding(session_id), Some(None)) {
+            return Err("Open a new conversation from the Agent settings or Launcher".to_string());
+        }
+        return Ok(None);
+    };
+    let current = crate::session_metadata::current_project_workspace(project_id)?
+        .ok_or_else(|| "Agent workspace no longer exists".to_string())?;
+    Ok(Some((current, source.agent_dir)))
 }
 
 /// New conversation authority is shared by every desktop entry, independently
@@ -157,6 +190,11 @@ pub async fn cmd_new_desktop_session<R: Runtime>(
     oldSessionId: String,
     tabId: String,
 ) -> Result<NewDesktopSessionResult, String> {
+    if let Some((current, source)) = desktop_workspace_selection(state.inner(), &oldSessionId)? {
+        if crate::cron_task::normalize_path(&current.agent_dir) != crate::cron_task::normalize_path(&source) {
+            return preserve_desktop_session(&app, state.inner(), &oldSessionId, &tabId).await;
+        }
+    }
     if let Some(result) =
         crate::im::handover::new_channel_desktop_session(&app, state.inner(), &oldSessionId, &tabId)
             .await?
@@ -535,6 +573,7 @@ pub(crate) fn ensure_session_sidecar_with_runtime_identity_override<R: Runtime>(
     runtime_override: Option<String>,
     runtime_source_override: Option<String>,
     expected_recovery_epoch: Option<u64>,
+    workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
 ) -> Result<EnsureSidecarResult, String> {
     let _lifecycle_spawn_permit = begin_lifecycle_spawn_permit()?;
     let attempt_result = ensure_session_sidecar_attempt(
@@ -547,6 +586,7 @@ pub(crate) fn ensure_session_sidecar_with_runtime_identity_override<R: Runtime>(
         runtime_source_override,
         0,
         expected_recovery_epoch,
+        workspace_snapshot.as_ref(),
     );
     let mut result = match attempt_result {
         Ok(result) => result,
@@ -634,6 +674,7 @@ pub(crate) async fn ensure_session_sidecar_with_lifecycle<R: Runtime>(
         owner,
         None,
         None,
+        None,
     )
     .await
 }
@@ -646,6 +687,7 @@ pub(crate) async fn ensure_session_sidecar_with_runtime_identity_override_lifecy
     owner: SidecarOwner,
     runtime_override: Option<String>,
     runtime_source_override: Option<String>,
+    workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
 ) -> Result<EnsureSidecarResult, String> {
     let lifecycle = Arc::new(acquire_session_lifecycle(&[&session_id]).await);
     ensure_session_sidecar_with_runtime_identity_override_lifecycle_held(
@@ -657,6 +699,7 @@ pub(crate) async fn ensure_session_sidecar_with_runtime_identity_override_lifecy
         owner,
         runtime_override,
         runtime_source_override,
+        workspace_snapshot,
     )
     .await
 }
@@ -680,6 +723,7 @@ pub(crate) async fn ensure_session_sidecar_with_runtime_identity_override_lifecy
     owner: SidecarOwner,
     runtime_override: Option<String>,
     runtime_source_override: Option<String>,
+    workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
 ) -> Result<EnsureSidecarResult, String> {
     // Keep the caller's authority alive until the blocking ensure and its
     // readiness wait finish. This is intentionally not a fresh acquisition.
@@ -696,6 +740,7 @@ pub(crate) async fn ensure_session_sidecar_with_runtime_identity_override_lifecy
             runtime_override,
             runtime_source_override,
             None,
+            workspace_snapshot,
         )
     })
     .await
@@ -754,10 +799,15 @@ fn resolve_expected_runtime_identity(
     owner: &SidecarOwner,
     runtime_override: Option<&str>,
     runtime_source_override: Option<&str>,
+    workspace_snapshot: Option<&crate::session_metadata::SessionWorkspace>,
 ) -> RuntimeIdentity {
     // Every existing Product Session owns its execution identity, including IM.
     let session_runtime_identity = resolve_session_runtime_identity_full(session_id);
-    let agent_runtime_identity = resolve_agent_runtime_identity_from_config(workspace_path);
+    let agent_runtime_identity = match workspace_snapshot.and_then(|snapshot| snapshot.project_id.as_deref()) {
+        Some(id) => crate::im::agent_id_for_project(id)
+            .and_then(|id| resolve_agent_runtime_identity_by_id_from_config(&id)),
+        None => resolve_agent_runtime_identity_from_config(workspace_path),
+    };
     resolve_runtime_identity_for_owner(
         owner,
         runtime_override,
@@ -795,6 +845,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
     runtime_source_override: Option<String>,
     attempt: u32,
     expected_recovery_epoch: Option<u64>,
+    workspace_snapshot: Option<&crate::session_metadata::SessionWorkspace>,
 ) -> Result<EnsureSidecarResult, String> {
     if attempt >= MAX_ENSURE_ATTEMPTS {
         return Err(format!(
@@ -822,6 +873,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
         &owner,
         runtime_override.as_deref(),
         runtime_source_override.as_deref(),
+        workspace_snapshot,
     );
     if let Some(error) = &expected_runtime_identity.compatibility_error {
         return Err(format!("RUNTIME_BINDING_INCOMPATIBLE: {error}"));
@@ -1015,6 +1067,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
                     runtime_source_override,
                     attempt + 1,
                     expected_recovery_epoch,
+                    workspace_snapshot,
                 );
             }
         };
@@ -1098,6 +1151,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
                             runtime_source_override,
                             attempt + 1,
                             expected_recovery_epoch,
+                            workspace_snapshot,
                         );
                     }
                 }
@@ -1260,6 +1314,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
             &expected_runtime_identity,
             attempt,
             expected_recovery_epoch,
+            workspace_snapshot,
         );
         if let Ok(ensure_result) = &result {
             emit_perf_trace(
@@ -1288,6 +1343,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
         &expected_runtime_identity,
         attempt,
         expected_recovery_epoch,
+        workspace_snapshot,
     );
     if let Ok(ensure_result) = &result {
         emit_perf_trace(
@@ -1317,6 +1373,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     resolved_identity: &RuntimeIdentity,
     attempt: u32,
     expected_recovery_epoch: Option<u64>,
+    workspace_snapshot: Option<&crate::session_metadata::SessionWorkspace>,
 ) -> Result<EnsureSidecarResult, String> {
     let boot_started = trace_start();
 
@@ -1340,6 +1397,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
                 runtime_source_override.map(str::to_string),
                 attempt + 1,
                 expected_recovery_epoch,
+                workspace_snapshot,
             );
         }
         // Exists but process dead — remove before creating fresh
@@ -1380,6 +1438,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
             runtime_source_override.map(str::to_string),
             attempt + 1,
             expected_recovery_epoch,
+            workspace_snapshot,
         );
     }
 
@@ -1394,6 +1453,10 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     let mut cmd = crate::process_cmd::new(&node_path);
     append_sidecar_entrypoint_args(&mut cmd, &script_path, port, SidecarProcessRole::Session);
     cmd.arg("--agent-dir").arg(workspace_path);
+    if let Some(snapshot) = workspace_snapshot {
+        let serialized = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
+        cmd.env("MYAGENTS_SESSION_WORKSPACE_BIRTH", serialized);
+    }
 
     // Pass session_id to Bun for real sessions (not pending-xxx)
     // so Bun uses the same UUID as Rust/SDK, enabling resume on crash recovery
@@ -1549,6 +1612,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
         session_id: session_id.to_string(),
         management_id: session_id.to_string(),
         workspace_path: workspace_path.to_path_buf(),
+        workspace_birth: workspace_snapshot.cloned(),
         state: SidecarState::Starting,
         owners,
         completion_claims: HashSet::new(),
@@ -1701,6 +1765,44 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     }
 }
 
+pub(super) fn retire_session_browser(manager: &ManagedSidecarManager, session_id: &str) {
+    let browser_host = {
+        let mut manager_guard = manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        manager_guard.global_process_binding()
+    };
+    if let Some((port, generation)) = browser_host {
+        let retirement = crate::local_http::blocking_builder()
+            .timeout(std::time::Duration::from_millis(5_500))
+            .build()
+            .and_then(|client| {
+                client
+                    .post(format!(
+                        "http://127.0.0.1:{port}/api/browser/session/retire"
+                    ))
+                    .header("x-myagents-sidecar-generation", generation.to_string())
+                    .json(&serde_json::json!({
+                        "productSessionId": session_id,
+                    }))
+                    .send()
+            });
+        match retirement {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => ulog_warn!(
+                "[browser-profile] action=session-retire status=rejected session={} http_status={}",
+                session_id,
+                response.status()
+            ),
+            Err(error) => ulog_warn!(
+                "[browser-profile] action=session-retire status=unavailable session={} error={}",
+                session_id,
+                error
+            ),
+        }
+    }
+}
+
 /// Release an owner from a Session's Sidecar.
 /// If this was the last owner, the Sidecar is stopped.
 ///
@@ -1718,40 +1820,12 @@ pub(crate) fn finish_session_owner_release(
         // The exact generation remains manager-authoritative with admission
         // closed while this waits. No global manager mutex is held here.
         drain.wait();
-        let browser_host = {
-            let mut manager_guard = manager
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            manager_guard.global_process_binding()
+        let owns_generation = {
+            let state = manager.lock().unwrap_or_else(|error| error.into_inner());
+            state.owns_session_generation_drain(&drain)
         };
-        if let Some((port, generation)) = browser_host {
-            let retirement = crate::local_http::blocking_builder()
-                .timeout(std::time::Duration::from_millis(5_500))
-                .build()
-                .and_then(|client| {
-                    client
-                        .post(format!(
-                            "http://127.0.0.1:{port}/api/browser/session/retire"
-                        ))
-                        .header("x-myagents-sidecar-generation", generation.to_string())
-                        .json(&serde_json::json!({
-                            "productSessionId": &drain.session_id,
-                        }))
-                        .send()
-                });
-            match retirement {
-                Ok(response) if response.status().is_success() => {}
-                Ok(response) => ulog_warn!(
-                    "[browser-profile] action=session-retire status=rejected session={} http_status={}",
-                    drain.session_id,
-                    response.status()
-                ),
-                Err(error) => ulog_warn!(
-                    "[browser-profile] action=session-retire status=unavailable session={} error={}",
-                    drain.session_id,
-                    error
-                ),
-            }
+        if owns_generation {
+            retire_session_browser(manager, &drain.session_id);
         }
         let retired = {
             // Owner removal already committed before the drain. Recovering a
@@ -1925,7 +1999,7 @@ pub fn get_session_generation(
 
 // ============= Session-Centric Tauri Commands =============
 
-fn is_canonical_session_id(session_id: &str) -> bool {
+pub(super) fn is_canonical_session_id(session_id: &str) -> bool {
     let len = session_id.len();
     (1..=99).contains(&len)
         && session_id
@@ -1945,6 +2019,7 @@ pub async fn cmd_ensure_session_sidecar(
     ownerId: String,
     birthRuntime: Option<String>,
     birthRuntimeSource: Option<String>,
+    birthProjectId: Option<String>,
 ) -> Result<EnsureSidecarResult, String> {
     if birthRuntime.is_some() || birthRuntimeSource.is_some() {
         if !sessionId.starts_with("pending-")
@@ -1977,6 +2052,20 @@ pub async fn cmd_ensure_session_sidecar(
         return Err("Desktop pet Companion owner admission is closed".to_string());
     }
 
+    let workspace_snapshot = if let Some(id) = birthProjectId.as_deref() {
+        if !matches!(&owner, SidecarOwner::Tab(_) | SidecarOwner::Companion(_)) || !sessionId.starts_with("pending-") {
+            return Err("Workspace selection requires a pending desktop Session".to_string());
+        }
+        let snapshot = crate::session_metadata::current_project_workspace(id)?
+            .ok_or_else(|| "Agent workspace no longer exists".to_string())?;
+        if crate::cron_task::normalize_path(&snapshot.agent_dir)
+            != crate::cron_task::normalize_path(&workspacePath) {
+            return Err("Agent primary directory changed. Open a new conversation again.".to_string());
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
     let workspace_path = PathBuf::from(&workspacePath);
     // The async lifecycle entrypoint owns both the per-session deletion fence
     // and the blocking-thread handoff for the full cold boot/readiness wait.
@@ -1989,6 +2078,7 @@ pub async fn cmd_ensure_session_sidecar(
         owner.clone(),
         birthRuntime,
         birthRuntimeSource,
+        workspace_snapshot,
     )
     .await?;
     if !crate::floating_ball::sidecar_owner_admitted(&owner) {
@@ -2041,10 +2131,13 @@ pub fn cmd_has_session_sidecar(
 /// Get the current sidecar generation for a Session, if any.
 #[tauri::command]
 #[allow(non_snake_case)]
-pub fn cmd_get_session_generation(
+pub async fn cmd_get_session_generation(
     state: tauri::State<'_, ManagedSidecarManager>,
     sessionId: String,
 ) -> Result<Option<u64>, String> {
+    // A lost park acknowledgement must observe the settled generation, even
+    // while Rust is waiting for the old process to confirm native retirement.
+    let _lifecycle = acquire_session_lifecycle(&[&sessionId]).await;
     get_session_generation(&state, &sessionId)
 }
 

@@ -4,11 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Project, Provider } from '@/config/types';
 import type { AgentConfig } from '@/../shared/types/agent';
+import type { RuntimeModelInfo } from '@/../shared/types/runtime';
 import WorkspaceBasicsSection from './WorkspaceBasicsSection';
 
 const mocks = vi.hoisted(() => ({
   patch: vi.fn(),
+  patchAgent: vi.fn(),
   refresh: vi.fn(),
+  managedCodexRuntimeModels: [] as RuntimeModelInfo[],
   providers: [{
     id: 'test-provider', name: 'Test Provider', vendor: 'Test', cloudProvider: 'Test',
     type: 'api', primaryModel: 'test-model', isBuiltin: false, config: {},
@@ -21,6 +24,7 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
   providers: mocks.providers,
   apiKeys: { 'test-provider': 'test-only-placeholder' },
   providerVerifyStatus: {},
+  managedCodexRuntimeModels: mocks.managedCodexRuntimeModels,
   patchProject: vi.fn(),
   refreshConfig: mocks.refresh,
 }) }));
@@ -29,9 +33,13 @@ vi.mock('@/config/configService', () => ({
   getEnabledMcpServerIds: async () => ['test-tool'],
 }));
 vi.mock('@/config/services/agentConfigService', () => ({
-  patchAgentConfig: vi.fn(), patchAgentProjectConfig: mocks.patch,
+  patchAgentConfig: mocks.patchAgent, patchAgentProjectConfig: mocks.patch,
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => ({ builtin: { installed: true } }) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: async () => ({
+  builtin: { installed: true },
+  codex: { installed: true },
+  antigravity: { installed: true },
+}) }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ success: vi.fn(), info: vi.fn(), warning: vi.fn() }) }));
 
@@ -45,9 +53,17 @@ const agent: AgentConfig = {
   runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' },
 };
 
+const managedAgent: AgentConfig = {
+  ...agent,
+  runtime: 'codex',
+  runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+  runtimeConfig: { source: 'managed-provider', permissionMode: 'auto-edit', reasoningEffort: 'high' },
+};
+
 describe('Workspace basics menus', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.managedCodexRuntimeModels = [];
     // jsdom has no layout. Supply a viewport and distinct row positions while
     // exercising the real shared Popover and Floating UI positioning code.
     vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(1024);
@@ -66,6 +82,35 @@ describe('Workspace basics menus', () => {
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { family: 'integrated', id: 'claude-agent-sdk' },
+    { family: 'integrated', id: 'dsh' },
+    { family: 'managed-provider', id: 'managed-codex' },
+  ] as const)('orders model, reasoning effort, permissions and tools for $id', async runtimePreference => {
+    render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} agentDir={project.path} />);
+    const labels = ['模型', '推理强度', '权限', '工具'];
+    const rows = await Promise.all(labels.map(async label =>
+      (await screen.findByText(label, { selector: 'label' })).parentElement,
+    ));
+    for (let i = 1; i < rows.length; i++) {
+      expect(rows[i - 1]?.nextElementSibling).toBe(rows[i]);
+    }
+  });
+
+  it.each(['codex', 'antigravity'] as const)('shows model, effort, permissions and editable MCP for system %s', async runtime => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={project} agent={{
+      ...agent, runtime, runtimePreference: { family: 'external', id: runtime },
+    }} agentDir={project.path} />);
+    for (const label of ['模型', '推理强度', '权限', '工具']) {
+      expect(await screen.findByText(label, { selector: 'label' })).toBeVisible();
+    }
+    await user.click(screen.getByRole('button', { name: '未启用工具' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Test Tool' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith(agent.id,
+      { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
+  });
 
   it.each([
     ['Test Provider / Test Model', 'Test Model', 136],
@@ -101,6 +146,81 @@ describe('Workspace basics menus', () => {
     await user.click(await screen.findByRole('button', { name: 'Test Model' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('test-agent',
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
+  });
+
+  it('shows the native Codex default and saves a selected model with compatible effort', async () => {
+    const user = userEvent.setup();
+    mocks.managedCodexRuntimeModels = [
+      { value: 'codex-other', displayName: 'Other Codex', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      { value: 'codex-default', displayName: 'Native Codex', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+    ];
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: '默认模型（Native Codex）' }));
+    expect(mocks.patchAgent).not.toHaveBeenCalled();
+    expect(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: true })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Other Codex' }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { model: 'codex-other' }, modelCatalog: mocks.managedCodexRuntimeModels },
+    }));
+    rerender(<WorkspaceBasicsSection project={project} agent={{
+      ...managedAgent, runtimeConfig: { ...managedAgent.runtimeConfig, model: 'codex-other' },
+    }} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: 'Other Codex' }));
+    await user.click(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: false }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenLastCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { model: undefined }, modelCatalog: mocks.managedCodexRuntimeModels },
+    }));
+  });
+
+  it('uses the managed Agent tool selection when the old Project mirror still has tools', async () => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={{ ...project, mcpEnabledServers: ['test-tool'] }}
+      agent={managedAgent} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: '未启用工具' }));
+    const tool = await screen.findByRole('checkbox', { name: 'Test Tool' });
+    expect(tool).not.toBeChecked();
+    await user.click(tool);
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith(managedAgent.id,
+      { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
+  });
+
+  it('exposes the proxy row only for system Codex when switching sources', async () => {
+    const codexAgent: AgentConfig = {
+      ...agent, runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
+      runtimeConfig: { source: 'system-cli', envPolicy: { proxy: 'terminal' } },
+    };
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    expect(await screen.findByRole('radio', { name: /^跟随终端/ })).toBeChecked();
+
+    const managedAgent: AgentConfig = {
+      ...codexAgent, runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { ...codexAgent.runtimeConfig, source: 'managed-provider' },
+    };
+    rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: /^跟随终端/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio', { name: /^MyAgents 代理/ })).not.toBeInTheDocument();
+  });
+
+  it.each(['managed-provider', 'system-cli'] as const)('uses native Codex permissions for %s', async source => {
+    const user = userEvent.setup();
+    const codexAgent: AgentConfig = {
+      ...agent,
+      runtime: 'codex',
+      runtimePreference: source === 'managed-provider'
+        ? { family: 'managed-provider', id: 'managed-codex' }
+        : { family: 'external', id: 'codex' },
+      runtimeConfig: { source, permissionMode: 'suggest' },
+    };
+    render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    await user.click(screen.getByRole('button', { name: 'Suggest' }));
+    expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^帮我批准/ }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(codexAgent.id, {
+      runtimeConfigPatch: { preference: codexAgent.runtimePreference, fields: { permissionMode: 'full-auto' } },
+    }));
   });
 
   it('switches between rows and keeps tools open for multiple selections until an outside click', async () => {

@@ -1,10 +1,10 @@
-import { existsSync, lstatSync, readdirSync, readlinkSync, symlinkSync, unlinkSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, symlinkSync, unlinkSync } from 'fs';
 import type { Stats } from 'fs';
 import { isAbsolute, join, relative, resolve } from 'path';
 
 import { isCliToolRegistryEnabled, loadConfig as loadAdminConfig } from './admin-config';
-import { ensureDirSync } from './fs-utils';
 import { getCrossPlatformEnv } from './platform';
+import { assertSessionPrimaryDirectory } from './session-workspace-directories';
 import type { EffectiveProjectCapabilitySnapshot } from '../../shared/projectCapabilities';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import {
@@ -89,6 +89,16 @@ function isMissingPathError(error: unknown): boolean {
     && (error as { code?: unknown }).code === 'ENOENT';
 }
 
+function ensureProjectionDirectory(path: string): void {
+  try {
+    mkdirSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !statSync(path).isDirectory()) {
+      throw error;
+    }
+  }
+}
+
 export function trySyncProjectUserConfigFiles(
   projectDir: string,
   options: ProjectUserConfigSyncOptions = {},
@@ -124,13 +134,15 @@ export function syncProjectUserConfigFiles(
   projectDir: string,
   options: ProjectUserConfigSyncOptions = {},
 ): ProjectUserConfigSyncResult {
+  assertSessionPrimaryDirectory(projectDir);
   const myagentsDir = getMyAgentsUserDir();
   const isWin = process.platform === 'win32';
   let changed = false;
   const unavailableSkillNames = new Set<string>();
 
   const userSkillsDir = join(myagentsDir, 'skills');
-  const projectSkillsDir = join(projectDir, '.claude', 'skills');
+  const projectConfigDir = join(projectDir, '.claude');
+  const projectSkillsDir = join(projectConfigDir, 'skills');
   const cliToolRegistryEnabled = options.cliToolRegistryEnabled ?? isCliToolRegistryEnabled(loadAdminConfig());
   const globalSkillInventory = options.globalSkillInventory
     ?? createGlobalSkillInventorySnapshot({ rootPath: userSkillsDir, cliToolRegistryEnabled });
@@ -150,7 +162,10 @@ export function syncProjectUserConfigFiles(
   );
 
   if (existsSync(userSkillsDir) || existsSync(projectSkillsDir)) {
-    ensureDirSync(projectSkillsDir);
+    // The workspace is user-owned. Creating one level at a time also prevents
+    // recreating its root if it is moved after the initial validation.
+    ensureProjectionDirectory(projectConfigDir);
+    ensureProjectionDirectory(projectSkillsDir);
     const managedSkillNames = new Set(
       projectableGlobalSkills.map(entry => entry.folderName),
     );
@@ -224,11 +239,12 @@ export function syncProjectUserConfigFiles(
   }
 
   const userCommandsDir = join(myagentsDir, 'commands');
-  const projectCommandsDir = join(projectDir, '.claude', 'commands');
+  const projectCommandsDir = join(projectConfigDir, 'commands');
 
   if (existsSync(userCommandsDir)) {
     try {
-      ensureDirSync(projectCommandsDir);
+      ensureProjectionDirectory(projectConfigDir);
+      ensureProjectionDirectory(projectCommandsDir);
       const managedCommandFiles = new Set<string>();
 
       for (const entry of readdirSync(userCommandsDir, { withFileTypes: true })) {

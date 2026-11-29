@@ -79,8 +79,8 @@ const nativeSubagentClientMethods = {
 export type DshRuntimeProcessHostOptions = Readonly<{
   installation: DshRuntimeInstallation;
   initialize: DshInitializeParams;
-  hostHandlers: DshHostRequestHandlers;
-  notificationHandlers: DshRuntimeNotificationHandlers;
+  hostHandlers?: DshHostRequestHandlers;
+  notificationHandlers?: DshRuntimeNotificationHandlers;
   childEnvironment: DshChildEnvironment;
   handshakeTimeoutMs?: number;
   shutdownGraceMs?: number;
@@ -194,6 +194,7 @@ export class DshRuntimeProcessHost {
   private exitPromise: Promise<RuntimeExit> | undefined;
   private client: DshGeneratedHostClient | undefined;
   private identityValue: DshRuntimeProcessIdentity | undefined;
+  private portFence?: Parameters<typeof createFencedDshHostHandlers>[1];
   private handlerDisposers: Array<() => void> = [];
   private startPromise: Promise<DshRuntimeProcessIdentity> | undefined;
   private stopPromise: Promise<void> | undefined;
@@ -249,13 +250,13 @@ export class DshRuntimeProcessHost {
   }
 
   async requestNativeSubagent<Name extends keyof NativeSubagentMethods>(
-    method: Name, params: NativeSubagentMethods[Name]['params'],
+    method: Name, params: NativeSubagentMethods[Name]['params'], options?: { signal?: AbortSignal },
   ): Promise<NativeSubagentMethods[Name]['result']> {
     if (this.stateValue !== 'protocol-ready' || !this.client) throw new Error('DSH Runtime protocol is not ready');
     const call = (this.client as unknown as Record<string, unknown>)[nativeSubagentClientMethods[method]];
     if (typeof call !== 'function') throw new Error('DSH Runtime has no native subagent Host method');
     try {
-      return await Reflect.apply(call, this.client, [params]) as NativeSubagentMethods[Name]['result'];
+      return await Reflect.apply(call, this.client, options ? [params, options] : [params]) as NativeSubagentMethods[Name]['result'];
     } catch (error) {
       this.handleRequestFailure(error);
     }
@@ -401,20 +402,9 @@ export class DshRuntimeProcessHost {
       runtimeGeneration: result.runtimeGeneration,
       ProtocolError: protocolRuntime.ProtocolError,
     } as const;
-    const disposeHostHandlers = client.registerHostHandlers(
-      createFencedDshHostHandlers(this.options.hostHandlers, fence),
-    );
-    try {
-      const disposeNotifications = client.registerRuntimeNotificationHandlers(
-        createFencedDshNotificationHandlers(
-          this.options.notificationHandlers,
-          fence,
-        ),
-      );
-      this.handlerDisposers.push(disposeHostHandlers, disposeNotifications);
-    } catch (error) {
-      disposeHostHandlers();
-      throw error;
+    this.portFence = fence;
+    if (this.options.hostHandlers && this.options.notificationHandlers) {
+      this.bindSessionPorts(this.options.hostHandlers, this.options.notificationHandlers);
     }
     await withTimeout(timeoutMs, async () => client.initialized({}));
     const status = (await withTimeout(timeoutMs, async (signal) =>
@@ -431,6 +421,27 @@ export class DshRuntimeProcessHost {
       runtimeVersion: result.runtimeVersion,
       dshVersion: result.runtimeEngine.version,
     });
+  }
+
+  bindSessionPorts(hostHandlers: DshHostRequestHandlers, notificationHandlers: DshRuntimeNotificationHandlers): void {
+    const client = this.client;
+    const fence = this.portFence;
+    if (!client || !fence || this.handlerDisposers.length) throw new Error('DSH transport is not available for Session binding');
+    const disposeHostHandlers = client.registerHostHandlers(
+      createFencedDshHostHandlers(hostHandlers, fence),
+    );
+    try {
+      const disposeNotifications = client.registerRuntimeNotificationHandlers(
+        createFencedDshNotificationHandlers(
+          notificationHandlers,
+          fence,
+        ),
+      );
+      this.handlerDisposers.push(disposeHostHandlers, disposeNotifications);
+    } catch (error) {
+      disposeHostHandlers();
+      throw error;
+    }
   }
 
   async request<Name extends Exclude<DshHostMethodName, "initialize" | "runtime/shutdown">>(

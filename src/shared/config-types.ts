@@ -17,6 +17,7 @@ import type { UiLanguage } from './i18n';
 import type { OfficialToolId, OfficialToolSettings } from './official-tools';
 import type { SubscriptionVerifyFailureKind } from './subscription';
 import managedCodexRuntimeLock from './managed-codex-runtime.json';
+import managedCliProxyAvailable from './managed-cliproxy-available.json';
 import {
   MANAGED_BROWSER_MCP_ID,
   STANDARD_PLAYWRIGHT_MCP_ID,
@@ -255,6 +256,10 @@ export const XAI_SUBSCRIPTION_PRIMARY_MODEL = 'grok-4.6';
 /** OAuth and protocol translation are owned by the managed CLIProxy process. */
 export const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID = 'antigravity-sub';
 
+export function isProviderSuspended(providerId: string | null | undefined): boolean {
+  return providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !managedCliProxyAvailable;
+}
+
 export type BuiltinSubscriptionProviderId =
   | typeof SUBSCRIPTION_PROVIDER_ID
   | typeof XAI_SUBSCRIPTION_PROVIDER_ID
@@ -369,9 +374,9 @@ export function applyProviderEnablementAndOrder<T extends ProviderOrderable>(
 }
 
 export function isProviderEnabled(
-  provider: { enabled?: unknown } | null | undefined,
+  provider: { id?: string; enabled?: unknown } | null | undefined,
 ): boolean {
-  return provider?.enabled !== false;
+  return !isProviderSuspended(provider?.id) && provider?.enabled !== false;
 }
 
 /**
@@ -400,10 +405,19 @@ export function getEffectivePrimaryModel(
   providerPrimaryModels?: Record<string, string>,
 ): string {
   const userOverride = providerPrimaryModels?.[provider.id];
-  if (userOverride && provider.models?.some((m) => m.model === userOverride)) {
+  if (userOverride && (provider.execution?.kind === "runtime-backed" || provider.models?.some((m) => m.model === userOverride))) {
     return userOverride;
   }
   return provider.primaryModel;
+}
+
+/** Apply user primary choices after merging the model catalog, on every surface. */
+export function applyProviderPrimaryModels(providers: Provider[], overrides?: Record<string, string>): Provider[] {
+  if (!overrides) return providers;
+  return providers.map(provider => {
+    const primaryModel = getEffectivePrimaryModel(provider, overrides);
+    return primaryModel === provider.primaryModel ? provider : { ...provider, primaryModel };
+  });
 }
 
 /**
@@ -553,6 +567,8 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  /** Additional canonical directories available to new Sessions of this Project. */
+  relatedWorkspacePaths?: string[];
   lastOpened?: string;
   /** Launcher right rail pin time. Pinned workspaces sort newest-first. */
   pinnedAt?: string | undefined;
@@ -1031,10 +1047,12 @@ export interface AppConfig {
    *  SDK 的对话树按工作区落盘，跨工作区 resume 必然 "No conversation found"；
    *  默认工作区变更时必须轮换新 session（验收实战教训）。 */
   floatingBallSessionWorkspace?: string;
+  floatingBallSessionProjectId?: string;
   /** 悬浮球工作区绑定覆盖（PRD 0.2.34 §14 D17）。null / 缺省 = 跟随主端默认
    *  工作区（config.defaultWorkspacePath）；设为具体工作区路径 = 钉死在该工作区
    *  （不再跟随默认）。切换它触发 session 轮换（铸新 owned session）。 */
   floatingBallWorkspaceOverride?: string | null;
+  floatingBallWorkspaceOverrideProjectId?: string;
   /** 鼠标悬停悬浮球时自动展开半透明伴侣窗。缺省视同 true；关闭后点击
    *  悬浮球仍会打开 pin 态窗口。 */
   floatingBallHoverPeekEnabled?: boolean;
@@ -1131,6 +1149,7 @@ export interface AppConfig {
   // ===== Default Workspace =====
   // Path to the default workspace shown on Launcher
   defaultWorkspacePath?: string;
+  defaultWorkspaceProjectId?: string;
 
   // ===== Launcher Last-Used Settings =====
   // Persisted on send from Launcher, restored on next app launch

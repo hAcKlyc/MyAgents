@@ -6,6 +6,7 @@ use super::*;
 #[derive(Default)]
 struct DispatchGateState {
     accepting: bool,
+    parking: bool,
     in_flight: usize,
 }
 
@@ -25,6 +26,7 @@ impl DispatchGate {
         Arc::new(Self {
             state: Mutex::new(DispatchGateState {
                 accepting: true,
+                parking: false,
                 in_flight: 0,
             }),
             drained: Condvar::new(),
@@ -61,7 +63,35 @@ impl DispatchGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.accepting = false;
+        state.parking = false;
         DispatchDrain { gate: gate.clone() }
+    }
+
+    /// Unlike a permanent close, a park attempt may relinquish its fence. A
+    /// concurrent permanent close supersedes it and can never be reopened.
+    pub(super) fn try_park(gate: &Arc<Self>) -> Option<DispatchLease> {
+        let mut state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !state.accepting || state.in_flight != 0 {
+            return None;
+        }
+        state.accepting = false;
+        state.parking = true;
+        // Keep last-owner teardown from detaching this generation while the
+        // two admission gates are being settled.
+        state.in_flight = 1;
+        Some(DispatchLease { gate: gate.clone() })
+    }
+
+    pub(super) fn is_parking(&self) -> bool {
+        self.state.lock().unwrap_or_else(|err| err.into_inner()).parking
+    }
+
+    pub(super) fn cancel_park(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.parking {
+            state.parking = false;
+            state.accepting = true;
+        }
     }
 
     fn wait_until_in_flight_at_most(&self, maximum: usize) {
@@ -1047,6 +1077,7 @@ pub(super) mod lifecycle_contract_tests {
                 session_id: session_id.to_string(),
                 management_id: session_id.to_string(),
                 workspace_path: PathBuf::from("/tmp/workspace"),
+                workspace_birth: None,
                 state,
                 owners: owners(vec![SidecarOwner::Tab("tab-a".to_string())]),
                 completion_claims: HashSet::new(),
@@ -1615,6 +1646,7 @@ pub struct SessionSidecar {
     /// Reserved for future use (e.g., workspace-aware operations)
     #[allow(dead_code)]
     pub workspace_path: PathBuf,
+    pub(crate) workspace_birth: Option<crate::session_metadata::SessionWorkspace>,
     /// Lifecycle state: Starting → Healthy → Dead
     pub state: SidecarState,
     /// Set of owners currently using this Sidecar

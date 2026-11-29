@@ -183,6 +183,7 @@ fn runtime_identity_from_preference(
     match (family, id) {
         ("integrated", "claude-agent-sdk") => Ok(RuntimeIdentity::new(Some("builtin"), None)),
         ("integrated", "dsh") => Ok(RuntimeIdentity::new(Some("dsh"), Some("integrated"))),
+        ("managed-provider", "managed-codex") => Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider"))),
         ("external", runtime @ ("claude-code" | "codex" | "antigravity")) => {
             Ok(RuntimeIdentity::new(Some(runtime), Some("system-cli")))
         }
@@ -210,9 +211,7 @@ fn runtime_identity_from_legacy_agent(
             if runtime_source == Some("managed-provider")
                 && provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) =>
         {
-            // This is the historical projection of the Provider constraint,
-            // not an explicit user-managed Codex preference.
-            Ok(RuntimeIdentity::new(Some("builtin"), None))
+            Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider")))
         }
         runtime @ ("claude-code" | "codex" | "antigravity") => {
             Ok(RuntimeIdentity::new(Some(runtime), Some("system-cli")))
@@ -241,6 +240,24 @@ pub(crate) fn resolve_agent_runtime_identity_from_config(
     resolve_agent_runtime_identity_from_values(&cfg, &projects, workspace_path)
 }
 
+/// Read the same inherited Runtime a new Session in this workspace will use.
+pub(crate) fn inherited_workspace_runtime(
+    data_dir: &std::path::Path,
+    workspace_path: &std::path::Path,
+) -> RuntimeIdentity {
+    let cfg = crate::config_io::read_config_json(&data_dir.join("config.json")).unwrap_or_default();
+    let projects =
+        crate::config_io::read_config_json(&data_dir.join("projects.json")).unwrap_or_default();
+    resolve_agent_runtime_identity_from_values(&cfg, &projects, workspace_path).unwrap_or_else(
+        || {
+            configured_distribution_default_runtime_identity_for(
+                &cfg,
+                crate::runtime_distribution_policy::policy(),
+            )
+        },
+    )
+}
+
 pub(crate) fn resolve_agent_runtime_identity_by_id_from_config(
     agent_id: &str,
 ) -> Option<RuntimeIdentity> {
@@ -255,6 +272,13 @@ fn resolve_agent_runtime_identity_from_values(
     projects: &serde_json::Value,
     workspace_path: &std::path::Path,
 ) -> Option<RuntimeIdentity> {
+    resolve_agent_runtime_identity_by_id_from_value(cfg, workspace_agent_id(projects, workspace_path)?)
+}
+
+fn workspace_agent_id<'a>(
+    projects: &'a serde_json::Value,
+    workspace_path: &std::path::Path,
+) -> Option<&'a str> {
     let matching_projects = projects
         .as_array()?
         .iter()
@@ -280,7 +304,40 @@ fn resolve_agent_runtime_identity_from_values(
         return None;
     }
 
-    resolve_agent_runtime_identity_by_id_from_value(cfg, agent_id)
+    Some(agent_id)
+}
+
+/// The Task selects its own Provider. Only take the workspace's integrated preference;
+/// the Agent's ordinary Provider and external/managed execution choice do not own this Task.
+pub(crate) fn task_integrated_runtime(
+    cfg: &serde_json::Value,
+    projects: &serde_json::Value,
+    workspace_path: &std::path::Path,
+) -> Result<String, String> {
+    let policy = crate::runtime_distribution_policy::policy();
+    let default = configured_distribution_default_runtime_identity_for(cfg, policy);
+    let agent = workspace_agent_id(projects, workspace_path).and_then(|id| {
+        cfg["agents"].as_array()?.iter().find(|agent| agent["id"].as_str() == Some(id))
+    });
+    let preference = match agent.filter(|_| policy.selector_available()) {
+        Some(agent) if agent.get("runtimePreference").is_some() => {
+            runtime_identity_from_preference(&agent["runtimePreference"])?
+        }
+        Some(agent) if agent.get("runtime").is_some_and(|rt| !rt.is_null()) => {
+            runtime_identity_from_legacy_agent(agent)?
+        }
+        _ => default.clone(),
+    };
+    let integrated = if matches!(preference.runtime.as_str(), "builtin" | "dsh") {
+        preference
+    } else {
+        default
+    };
+    let admitted = admit_runtime_identity_for(integrated, policy);
+    match admitted.compatibility_error {
+        Some(error) => Err(error),
+        None => Ok(admitted.runtime),
+    }
 }
 
 fn resolve_agent_runtime_identity_by_id_from_value(
@@ -304,86 +361,43 @@ fn resolve_agent_runtime_identity_by_id_with_policy(
         .as_array()?
         .iter()
         .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(agent_id))?;
-    let runtime = agent
-        .get("runtime")
-        .and_then(|value| value.as_str())
-        .unwrap_or("builtin");
-    let runtime_source = agent
-        .get("runtimeConfig")
-        .and_then(|value| value.as_object())
-        .and_then(|config| config.get("source"))
-        .and_then(|value| value.as_str());
-    let selection_available = policy.selector_available();
-    let preference = if selection_available {
+    let preference = if policy.selector_available() {
         match agent.get("runtimePreference") {
-            Some(preference) => runtime_identity_from_preference(preference).map(Some),
-            None if agent.get("runtime").is_none_or(serde_json::Value::is_null) => {
-                Ok(Some(configured_distribution_default_runtime_identity_for(
-                    cfg, policy,
-                )))
+            Some(preference) => runtime_identity_from_preference(preference),
+            None if agent["providerId"] == CODEX_SUBSCRIPTION_PROVIDER_ID
+                && matches!(agent["runtime"].as_str(), Some("builtin" | "dsh")) => {
+                Ok(RuntimeIdentity::new(Some("codex"), Some("managed-provider")))
             }
-            None => runtime_identity_from_legacy_agent(agent).map(Some),
+            None if agent.get("runtime").is_none_or(serde_json::Value::is_null) => {
+                Ok(configured_distribution_default_runtime_identity_for(cfg, policy))
+            }
+            None => runtime_identity_from_legacy_agent(agent),
         }
     } else {
-        Ok(Some(configured_distribution_default_runtime_identity_for(
-            cfg, policy,
-        )))
+        Ok(configured_distribution_default_runtime_identity_for(cfg, policy))
     };
-    let preference = match preference {
-        Ok(preference) => preference,
+    let preferred = match preference {
+        Ok(preferred) => preferred,
         Err(error) => return Some(RuntimeIdentity::incompatible(error)),
     };
-
-    // An explicitly selected External Runtime wins over dormant integrated or
-    // managed Provider template fields.
-    if let Some(preference) = preference.as_ref().filter(|identity| {
-        matches!(
-            identity.runtime.as_str(),
-            "claude-code" | "codex" | "antigravity"
-        )
-    }) {
-        return Some(admit_runtime_identity_for(preference.clone(), policy));
+    if preferred.runtime_source_label() == "system-cli" {
+        return Some(admit_runtime_identity_for(preferred, policy));
     }
-
     let provider_id = agent.get("providerId").and_then(|value| value.as_str());
-    if provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) {
-        return Some(if managed_codex_provider_ready(cfg) {
-            admit_runtime_identity_for(
-                RuntimeIdentity::new(Some("codex"), Some("managed-provider")),
-                policy,
-            )
-        } else {
-            RuntimeIdentity::incompatible("codex-sub requires a ready managed Codex Runtime")
-        });
-    }
-    if matches!(
-        provider_id,
-        Some(
-            ANTHROPIC_SUBSCRIPTION_PROVIDER_ID | "anthropic-api"
-        )
-    ) {
+    if preferred.runtime_source_label() == "managed-provider" || provider_id == Some(CODEX_SUBSCRIPTION_PROVIDER_ID) {
+        if !managed_codex_provider_ready(cfg) {
+            return Some(RuntimeIdentity::incompatible("codex-sub requires a ready managed Codex Runtime"));
+        }
         return Some(admit_runtime_identity_for(
-            RuntimeIdentity::new(Some("builtin"), None),
-            policy,
+            RuntimeIdentity::new(Some("codex"), Some("managed-provider")), policy,
         ));
     }
-    if let Some(preference) = preference {
-        return Some(admit_runtime_identity_for(preference, policy));
-    }
-    if runtime != "builtin" {
-        // Only the readable legacy Managed Codex shape may retain this source.
-        // Other explicit runtimes win over dormant provider/source fields,
-        // matching the renderer/server Agent-template projection.
-        let explicit_runtime_source = runtime_source.filter(|source| *source != "managed-provider");
-        return Some(admit_runtime_identity_for(
-            RuntimeIdentity::new(Some(runtime), explicit_runtime_source),
-            policy,
-        ));
-    }
-    Some(admit_runtime_identity_for(
-        configured_distribution_default_runtime_identity_for(cfg, policy),
-        policy,
-    ))
+    let identity = if matches!(provider_id, Some(ANTHROPIC_SUBSCRIPTION_PROVIDER_ID | "anthropic-api")) {
+        RuntimeIdentity::new(Some("builtin"), None)
+    } else {
+        preferred
+    };
+    Some(admit_runtime_identity_for(identity, policy))
 }
 
 fn managed_codex_provider_ready(cfg: &serde_json::Value) -> bool {
@@ -594,26 +608,11 @@ pub(super) fn resolve_session_runtime_identity_full_from_json(
 
 /// Lazy validation for tab restore (Issue #232 / PRD 0.2.25).
 ///
-/// A restored "cold" chat tab is only activatable if (a) its session still
-/// exists in `~/.myagents/sessions.json` and (b) its workspace directory still
-/// exists on disk. This is read-only and reads the disk directly — it does NOT
-/// depend on the global sidecar being up (which is async + flaky on startup),
-/// matching the PRD's "validate lazily at first activation, decoupled from
-/// global sidecar readiness" decision.
-///
-/// Returns false (drop the tab) on any miss: deleted session, moved/deleted
-/// workspace, or unreadable index.
+/// A persisted tab can read its Session history even if its recorded primary
+/// is gone. Filesystem execution is admitted separately at the turn boundary.
 #[tauri::command]
 #[allow(non_snake_case)]
 pub fn cmd_can_restore_session(sessionId: String, agentDir: String) -> bool {
-    // Validate the workspace through the project's canonical chokepoint
-    // (system blacklist + must be an existing directory), same as every other
-    // workspace command — NOT a bare `is_dir()`, which would accept relative /
-    // credential / system paths. Catches moved/deleted workspaces that would
-    // otherwise become a cold-start sidecar-spawn failure on click.
-    if crate::workspace_files::path_safety::validate_workspace_root(&agentDir).is_err() {
-        return false;
-    }
     let Some(sessions_path) = dirs::home_dir().map(|h| h.join(".myagents").join("sessions.json"))
     else {
         return false;
@@ -630,12 +629,12 @@ pub fn cmd_can_restore_session(sessionId: String, agentDir: String) -> bool {
     // The session must exist AND belong to this workspace. Cross-checking
     // agentDir prevents a corrupted/stale localStorage entry from restoring
     // session A under workspace B (which would apply the wrong workspace / MCP /
-    // model config to an existing conversation). Both agentDir values originate
-    // from the same launch path (persisted tab vs session metadata), so a raw
-    // string compare is correct.
+    // model config to an existing conversation).
     arr.iter().any(|s| {
         s.get("id").and_then(|v| v.as_str()) == Some(&sessionId)
-            && s.get("agentDir").and_then(|v| v.as_str()) == Some(&agentDir)
+            && s.get("agentDir").and_then(|v| v.as_str()).is_some_and(|path| {
+                crate::cron_task::normalize_path(path) == crate::cron_task::normalize_path(&agentDir)
+            })
     })
 }
 
@@ -886,6 +885,7 @@ mod tests {
             },
             "agents": [
                 { "id": "current", "runtime": "builtin", "providerId": CODEX_SUBSCRIPTION_PROVIDER_ID },
+                { "id": "explicit", "runtimePreference": {"family": "managed-provider", "id":"managed-codex"}, "providerId":"anthropic-sub" },
                 {
                     "id": "legacy",
                     "runtime": "codex",
@@ -904,7 +904,7 @@ mod tests {
             ]
         });
 
-        for agent_id in ["current", "legacy"] {
+        for agent_id in ["current", "legacy", "explicit"] {
             let identity = resolve_agent_runtime_identity_by_id_from_value(&config, agent_id)
                 .expect("managed Agent identity");
             assert_eq!(identity.runtime, "codex");

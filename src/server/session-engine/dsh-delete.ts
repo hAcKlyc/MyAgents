@@ -10,10 +10,8 @@ import {
   recordPreparedDshDelete,
   type SessionDeleteResult,
 } from '../SessionStore';
-import { startDshStorageManagement } from '../integrated-runtimes/dsh/runtime';
 import { DshMutationController } from '../integrated-runtimes/dsh/mutations';
 import type { DshRuntimeProcessHost } from '../integrated-runtimes/dsh/process-host';
-import { redactDshDiagnosticLine } from '../integrated-runtimes/dsh/process-host';
 import { withLogContext } from '../logger-context';
 
 function failedDelete(reason: Exclude<SessionDeleteResult, { deleted: true }>['reason']): SessionDeleteResult {
@@ -49,6 +47,7 @@ export async function deleteDshProductSession(sessionId: string): Promise<Sessio
       sessionId,
       clientMutationId,
     }));
+    const { startDshStorageManagement } = await import('../integrated-runtimes/dsh/runtime');
     host = await startDshStorageManagement({ sessionId, workspacePath: metadata.agentDir });
     const controller = new DshMutationController(host, intent.sourceRuntimeSessionId);
     // Replaying prepare also reserves this new process for the exact stored
@@ -92,6 +91,7 @@ export async function deleteDshProductSession(sessionId: string): Promise<Sessio
     }));
     return { deleted: true };
   } catch (error) {
+    const { redactDshDiagnosticLine } = await import('../integrated-runtimes/dsh/process-host');
     withLogContext({ sessionId, runtime: 'dsh' }, () => {
       console.error(`[dsh] phase=storage-delete failed: ${redactDshDiagnosticLine(error instanceof Error ? error.message : String(error))}`);
     });

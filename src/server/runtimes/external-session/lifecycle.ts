@@ -5,7 +5,7 @@ import type { SystemInitInfo } from '../../../shared/types/system';
 import type { SessionOrigin } from '../../../shared/session-origin';
 import type { OfficialToolId } from '../../../shared/official-tools';
 import { invalidateMcpEffectiveSnapshot, type McpEffectiveSnapshot } from '../../../shared/mcpEffectiveState';
-import type { AgentRuntime, RuntimeProcess } from '../types';
+import type { AgentRuntime, RuntimeProcess, SessionStartOptions, UnboundRuntime } from '../types';
 import type { ExternalSessionState, ExternalSystemInitPayload } from './types';
 
 let activeProcess: RuntimeProcess | null = null;
@@ -15,6 +15,7 @@ let activeCapabilityRevision: string | null = null;
 let isRunning = false;
 let startingPromise: Promise<void> | null = null;
 let startingSessionId: string | null = null;
+let promotedSession: { pending: string; product: string } | null = null;
 let userRequestedExternalStop = false;
 
 let lastSessionId = '';
@@ -32,6 +33,34 @@ let externalRuntimeGeneration = 0;
 let isPrewarmingSession = false;
 let liveRevision = 0;
 
+// While the handshake promise is pending it owns unbound_starting; its resolved
+// transport remains unbound_ready until a real Session start consumes it.
+type UnboundStart = {
+  target: string;
+  runtime: RuntimeType;
+  options: SessionStartOptions;
+  ready: Promise<UnboundRuntime>;
+};
+let unbound: UnboundStart | null = null;
+
+export function getExternalUnbound(): UnboundStart | null { return unbound; }
+
+export function setExternalUnbound(start: UnboundStart): void { unbound = start; }
+
+export function takeExternalUnbound(): UnboundStart | null {
+  const current = unbound;
+  unbound = null;
+  return current;
+}
+
+export async function retireExternalUnbound(): Promise<boolean> {
+  const start = takeExternalUnbound();
+  if (!start) return false;
+  const transport = await start.ready.catch(() => undefined);
+  if (transport) await transport.stop();
+  return true;
+}
+
 export function resetExternalLifecycleState(): void {
   activeProcess = null;
   activeRuntime = null;
@@ -40,6 +69,7 @@ export function resetExternalLifecycleState(): void {
   isRunning = false;
   startingPromise = null;
   startingSessionId = null;
+  promotedSession = null;
   userRequestedExternalStop = false;
   lastRuntimeSessionId = '';
   lastAnalyticsSource = 'desktop';
@@ -95,6 +125,7 @@ export function beginExternalLifecycleStart(sessionId: string): () => void {
 
 export function updateExternalLifecycleStartingSessionId(expected: string, next: string): void {
   if (startingSessionId === expected) {
+    promotedSession = { pending: expected, product: next };
     startingSessionId = next;
   }
 }
@@ -217,8 +248,13 @@ export function getExternalRuntimeSessionId(): string {
   return lastRuntimeSessionId;
 }
 
+export function matchesCurrentExternalProduct(expected: string): boolean {
+  const current = getCurrentExternalBoundSessionId();
+  return current === expected || (promotedSession?.pending === expected && promotedSession.product === current);
+}
+
 export function getCurrentExternalBoundSessionId(): string {
-  return startingSessionId || lastSessionId;
+  return startingSessionId || unbound?.target || lastSessionId;
 }
 
 export function setExternalLifecycleState(state: ExternalSessionState): void {

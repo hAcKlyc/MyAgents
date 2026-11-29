@@ -23,8 +23,7 @@ import { applyContextWindowSuffixForContextLength } from './utils/model-capabili
 import { SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { isLikelyErrorTitle } from '../shared/titleFilters';
 import { capTitleAtBoundary } from '../shared/sessionTitle';
-import { ClaudeCodeRuntime } from './runtimes/claude-code';
-import { CodexRuntime } from './runtimes/codex';
+import { createExternalRuntime } from './runtimes/factory';
 import type { AgentRuntime, RuntimeProcess, SessionStartOptions } from './runtimes/types';
 import type { RuntimeSource, RuntimeType } from '../shared/types/runtime';
 import { ensureDirSync } from './utils/fs-utils';
@@ -346,22 +345,6 @@ async function generateTitleInner(
 // ─── External runtime title generation ───
 
 /**
- * Create a FRESH runtime instance (not the cached factory singleton) for title
- * generation. This isolates title-gen's process lifecycle from the main
- * session's runtime — CC's singleton keeps block-index maps on the instance,
- * and a concurrent title-gen startSession would clear those maps and corrupt
- * the main session's tool-tracking state.
- */
-function createFreshRuntime(type: RuntimeType): AgentRuntime {
-  switch (type) {
-    case 'claude-code': return new ClaudeCodeRuntime();
-    case 'codex': return new CodexRuntime();
-    default:
-      throw new Error(`Unsupported external runtime for title generation: ${type}`);
-  }
-}
-
-/**
  * Pick the LEAST-capable per-runtime mode that still lets a pure-text turn
  * complete without blocking. Title generation is text-only; the previous code
  * forced the MOST permissive mode (fullAgency/full-auto) "to be safe",
@@ -449,6 +432,8 @@ export async function generateTitleExternal(
   workspacePath: string,
   runtimeSource?: RuntimeSource,
 ): Promise<string | null> {
+  // Only these adapters support the isolated text-only title turn.
+  if (runtimeType !== 'claude-code' && runtimeType !== 'codex') return null;
   const startTime = Date.now();
   // Plain UUID — Claude Code CLI rejects `--session-id <non-uuid>` with
   // "Invalid session ID. Must be a valid UUID." A `title-` prefix would tank
@@ -462,7 +447,7 @@ export async function generateTitleExternal(
 
   let runtime: AgentRuntime;
   try {
-    runtime = createFreshRuntime(runtimeType);
+    runtime = await createExternalRuntime(runtimeType);
   } catch (err) {
     console.warn('[title-generator] external runtime unavailable:', err);
     return null;

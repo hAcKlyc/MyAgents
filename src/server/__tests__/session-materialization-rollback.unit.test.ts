@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const sdkMocks = vi.hoisted(() => ({
@@ -18,6 +21,7 @@ vi.mock('../SessionStore', async (importOriginal) => {
   return {
     ...actual,
     claimPreparedSessionForTurnAdmission: vi.fn(),
+    commitPreparedSessionForFirstUserTurn: vi.fn(),
     appendSessionMessages: vi.fn(),
     commitBuiltinConversationRewind: vi.fn(),
     prepareSessionTranscriptMutation: vi.fn(async () => undefined),
@@ -54,7 +58,10 @@ const mockedSaveSessionMetadata = vi.mocked(saveSessionMetadata);
 const mockedUpdateSessionMetadata = vi.mocked(updateSessionMetadata);
 
 describe('materializePendingDesktopSession rollback guard', () => {
+  let workspace: string;
+
   beforeEach(() => {
+    workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'myagents-materialization-rollback-')));
     resetSessionMaterializationState();
     vi.clearAllMocks();
     sdkMocks.dispatchedPrompts.length = 0;
@@ -76,6 +83,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
 
   afterEach(() => {
     resetSessionMaterializationState();
+    rmSync(workspace, { recursive: true, force: true });
   });
 
   it('refuses caller-supplied rollback ids when no pending materialization exists', async () => {
@@ -100,7 +108,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     mockedGetSessionMetadata.mockReturnValue({
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -129,7 +137,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     mockedGetSessionMetadata.mockReturnValue({
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -150,7 +158,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
   });
 
   it('claims the prepared target identity rather than the still-active pending identity', async () => {
-    await initializeAgent('/tmp/workspace', null, 'pending-source', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'pending-source', { preWarmDisabled: true });
     setPendingDesktopMaterialization({
       priorSessionId: 'pending-source',
       targetSessionId: 'prepared-target',
@@ -161,7 +169,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       status: 'claimed',
       metadata: {
         id: 'prepared-target',
-        agentDir: '/tmp/workspace',
+        agentDir: workspace,
         title: 'hello',
         createdAt: '2026-06-23T00:00:00.000Z',
         lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -177,7 +185,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
   });
 
   it('fails closed when rollback removed a renderer-prepared target before admission', async () => {
-    await initializeAgent('/tmp/workspace', null, 'pending-source', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'pending-source', { preWarmDisabled: true });
     setPendingDesktopMaterialization({
       priorSessionId: 'pending-source',
       targetSessionId: 'prepared-target',
@@ -190,7 +198,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
   });
 
   it('refuses to patch a prepared row not owned by the pending transaction', async () => {
-    await initializeAgent('/tmp/workspace', null, 'pending-source', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'pending-source', { preWarmDisabled: true });
     setPendingDesktopMaterialization({
       priorSessionId: 'pending-source',
       targetSessionId: 'prepared-target',
@@ -199,7 +207,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     mockedGetSessionMetadata.mockReturnValue({
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -220,7 +228,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
   });
 
   it('patches an existing prepared row through an in-lock ownership guard', async () => {
-    await initializeAgent('/tmp/workspace', null, 'pending-source', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'pending-source', { preWarmDisabled: true });
     setPendingDesktopMaterialization({
       priorSessionId: 'pending-source',
       targetSessionId: 'prepared-target',
@@ -229,7 +237,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     const preparedMeta = {
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -277,7 +285,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       return savedMetadata.get(id) ?? null;
     });
 
-    await initializeAgent('/tmp/workspace', null, undefined, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
 
     const result = await materializePendingDesktopSession({
       phase: 'prepare',
@@ -298,7 +306,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     const savedMetadata = new Map<string, SessionMetadata>();
     const pendingMeta: SessionMetadata = {
       id: 'pending-tab-1',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'New Chat',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -325,7 +333,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       };
     });
 
-    await initializeAgent('/tmp/workspace', null, 'pending-tab-1', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'pending-tab-1', { preWarmDisabled: true });
 
     const concreteSessionId = '11111111-2222-4333-8444-555555555555';
     setQuerySessionWithAuthority({} as Query, {
@@ -362,7 +370,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     mockedGetSessionMetadata.mockReturnValue(null);
 
     const concreteSessionId = '22222222-3333-4444-8555-666666666666';
-    await initializeAgent('/tmp/workspace', null, concreteSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, concreteSessionId, { preWarmDisabled: true });
     setQuerySessionWithAuthority({} as Query, {
       productSessionId: concreteSessionId,
       expectedSdkSessionId: concreteSessionId,
@@ -385,14 +393,14 @@ describe('materializePendingDesktopSession rollback guard', () => {
       sdkSessionId,
       unifiedSession: false,
       runtime: 'builtin',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Legacy',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
     mockedUpdateSessionMetadata.mockResolvedValue(metadata);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySessionWithAuthority({} as Query, { productSessionId, expectedSdkSessionId: sdkSessionId });
 
     await expect(ensureSessionMetadataForSdkSystemInit({
@@ -415,7 +423,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     const metadata: SessionMetadata = {
       id: productSessionId,
       runtime: 'builtin',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Legacy cron',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -426,7 +434,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       sdkSessionId,
       unifiedSession: false,
     });
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySessionWithAuthority({} as Query, { productSessionId, expectedSdkSessionId: sdkSessionId });
 
     await expect(ensureSessionMetadataForSdkSystemInit({
@@ -450,13 +458,13 @@ describe('materializePendingDesktopSession rollback guard', () => {
     const metadata: SessionMetadata = {
       id: productSessionId,
       runtime: 'builtin',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Delayed init',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySession(null);
     const oldAuthority = setQuerySessionWithAuthority({} as Query, {
       productSessionId,
@@ -490,13 +498,13 @@ describe('materializePendingDesktopSession rollback guard', () => {
       runtime: 'builtin',
       sdkSessionId: staleSdkSessionId,
       unifiedSession: false,
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Authority race',
       createdAt: '2026-08-14T00:00:00.000Z',
       lastActiveAt: '2026-08-14T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     const staleAuthority = setQuerySessionWithAuthority({} as Query, {
       productSessionId,
       expectedSdkSessionId: staleSdkSessionId,
@@ -524,13 +532,13 @@ describe('materializePendingDesktopSession rollback guard', () => {
     const metadata: SessionMetadata = {
       id: productSessionId,
       runtime: 'builtin',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Identity fence',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySessionWithAuthority({} as Query, { productSessionId, expectedSdkSessionId });
 
     await expect(ensureSessionMetadataForSdkSystemInit({
@@ -550,13 +558,13 @@ describe('materializePendingDesktopSession rollback guard', () => {
       runtime: 'builtin',
       sdkSessionId: 'abababab-abab-4aba-8aba-abababababab',
       unifiedSession: false,
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Stable Product Session',
       createdAt: '2026-08-14T00:00:00.000Z',
       lastActiveAt: '2026-08-14T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySession(null);
     loadTranscriptFromSessionMessages([
       { id: 'user-1', role: 'user', content: 'retry me', timestamp: '2026-08-14T00:00:00.000Z' },
@@ -656,13 +664,13 @@ describe('materializePendingDesktopSession rollback guard', () => {
       id: productSessionId,
       runtime: 'builtin',
       unifiedSession: false,
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Pending rewind',
       createdAt: '2026-08-14T00:00:00.000Z',
       lastActiveAt: '2026-08-14T00:00:00.000Z',
     };
     mockedGetSessionMetadata.mockImplementation(id => id === productSessionId ? metadata : null);
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
     setQuerySession(null);
     const pending: SessionMetadata = {
       ...metadata,
@@ -701,7 +709,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       runtime: 'builtin',
       sdkSessionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
       unifiedSession: false,
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Recovering session',
       createdAt: '2026-08-14T00:00:00.000Z',
       lastActiveAt: '2026-08-14T00:00:00.000Z',
@@ -727,14 +735,14 @@ describe('materializePendingDesktopSession rollback guard', () => {
       cursor: { persistedMessageCount: 0 } as TranscriptWriteCursor,
     });
 
-    await initializeAgent('/tmp/workspace', null, productSessionId, { preWarmDisabled: true });
+    await initializeAgent(workspace, null, productSessionId, { preWarmDisabled: true });
 
     expect(mockedResolvePendingConversationMutation).toHaveBeenCalledWith(productSessionId);
     expect(getSessionId()).toBe(productSessionId);
   });
 
   it('commits a prepared row even when the active session id is already the prepared id', async () => {
-    await initializeAgent('/tmp/workspace', null, 'prepared-target', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'prepared-target', { preWarmDisabled: true });
     setPendingDesktopMaterialization({
       priorSessionId: 'pending-source',
       targetSessionId: 'prepared-target',
@@ -743,7 +751,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     const preparedMeta = {
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',
@@ -779,10 +787,10 @@ describe('materializePendingDesktopSession rollback guard', () => {
   });
 
   it('treats duplicate commit after a completed materialization as idempotent', async () => {
-    await initializeAgent('/tmp/workspace', null, 'prepared-target', { preWarmDisabled: true });
+    await initializeAgent(workspace, null, 'prepared-target', { preWarmDisabled: true });
     const committedMeta = {
       id: 'prepared-target',
-      agentDir: '/tmp/workspace',
+      agentDir: workspace,
       title: 'Prepared',
       createdAt: '2026-06-23T00:00:00.000Z',
       lastActiveAt: '2026-06-23T00:00:00.000Z',

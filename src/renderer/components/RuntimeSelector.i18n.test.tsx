@@ -2,9 +2,17 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { CUSTOM_EVENTS } from '../../shared/constants';
+import type { AppConfig } from '@/config/types';
+import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
 import { i18n } from '@/i18n';
 import type { RuntimeDetections } from '@/../shared/types/runtime';
 import RuntimeSelector from './RuntimeSelector';
+
+vi.mock('@/utils/desktopPlatform', () => ({ getPlatformHiddenProviderIds: vi.fn(() => []) }));
+const usable = { status: 'installed', usable: true } as const;
+const signedIn = { status: 'valid', authMethod: 'chatgpt' } as const;
+const ready = { managedCodexProviderDevGate: true, managedCodexRuntimeInstall: usable, managedCodexAuth: signedIn };
 
 const detections: RuntimeDetections = {
   antigravity: { installed: true },
@@ -126,6 +134,53 @@ describe('RuntimeSelector i18n', () => {
     expect(screen.getByText('Built-in Agent runtimes')).toBeInTheDocument();
     expect(screen.queryByText('MyAgents (Claude Agent SDK)')).not.toBeInTheDocument();
     expect(screen.queryByText('Codex CLI')).not.toBeInTheDocument();
+  });
+
+  it('selects a usable managed install during an update independently of the system CLI', async () => {
+    const user = userEvent.setup();
+    const change = vi.fn();
+    render(<RuntimeSelector value="codex" managedCodexConfig={{ ...ready, managedCodexRuntimeInstall: { status: 'downloading', usable: true } }}
+      detections={detections} onChange={change} />);
+    await user.click(screen.getByTitle('Runtime: Codex CLI'));
+    expect(screen.getByRole('button', { name: 'Codex CLI' })).toHaveAttribute('aria-pressed', 'true');
+    const managed = screen.getByRole('button', { name: 'MyAgents (Codex)' });
+    expect(managed).toHaveAttribute('aria-pressed', 'false');
+    await user.click(managed);
+    expect(change).toHaveBeenCalledExactlyOnceWith('managed-codex');
+  });
+
+  it.each([
+    ['Download', {}],
+    ['Downloading', { managedCodexRuntimeInstall: { status: 'downloading' } }],
+    ['Sign in', { managedCodexRuntimeInstall: usable }],
+    ['Signing in', { managedCodexRuntimeInstall: usable, managedCodexAuth: { status: 'logging-in' } }],
+    ['Enable', { ...ready, disabledProviderIds: ['codex-sub'] }],
+  ] satisfies Array<[string, Partial<AppConfig>]>)('offers %s on the disabled row and opens the subscription card', async (action, config) => {
+    const user = userEvent.setup();
+    const change = vi.fn();
+    const open = vi.fn();
+    window.addEventListener(CUSTOM_EVENTS.OPEN_SETTINGS, open, { once: true });
+    render(<RuntimeSelector value="builtin" managedCodexConfig={{ managedCodexProviderDevGate: true, ...config }}
+      detections={detections} onChange={change} />);
+    await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
+    const managed = screen.getByRole('button', { name: 'MyAgents (Codex)' });
+    expect(managed).toBeDisabled();
+    const cta = screen.getByRole('button', { name: action });
+    expect(cta.parentElement).toBe(managed.parentElement);
+    await user.click(cta);
+    expect(change).not.toHaveBeenCalled();
+    expect(open.mock.calls[0][0].detail).toEqual({ section: 'providers', providerId: 'codex-sub' });
+  });
+
+  it('hides the managed entry on an unsupported platform or the integrated-default picker', async () => {
+    const user = userEvent.setup();
+    vi.mocked(getPlatformHiddenProviderIds).mockReturnValue(['codex-sub']);
+    const view = render(<RuntimeSelector value="builtin" managedCodexConfig={ready} detections={detections} onChange={vi.fn()} />);
+    await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
+    expect(screen.queryByText('MyAgents (Codex)')).not.toBeInTheDocument();
+    vi.mocked(getPlatformHiddenProviderIds).mockReturnValue([]);
+    view.rerender(<RuntimeSelector value="builtin" managedCodexConfig={ready} detections={detections} integratedOnly onChange={vi.fn()} />);
+    expect(screen.queryByText('MyAgents (Codex)')).not.toBeInTheDocument();
   });
 
   it('records an explicit choice even when it matches the displayed default', async () => {

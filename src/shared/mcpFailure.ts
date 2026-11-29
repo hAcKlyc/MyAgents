@@ -7,7 +7,9 @@ export type McpFailureCode =
   | 'MCP_CONFIG_INVALID'
   | 'MCP_CONNECTION_FAILED'
   | 'MCP_NEEDS_AUTH'
-  | 'MCP_RUNTIME_EXITED';
+  | 'MCP_RUNTIME_EXITED'
+  | 'MCP_NATIVE_NAME_CONFLICT'
+  | 'MCP_NATIVE_INVENTORY_UNAVAILABLE';
 
 /** Classify locally; never return the original message (it may contain credentials). */
 export function classifyMcpFailure(error: unknown, failureReason?: unknown): McpFailureCode {

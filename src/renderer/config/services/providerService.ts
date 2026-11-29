@@ -8,6 +8,7 @@ import {
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
     isProviderEnabled,
+    isProviderSuspended,
     withManagedCodexProviderCatalog,
 } from '../types';
 import type { AgentConfig } from '../../../shared/types/agent';
@@ -154,12 +155,9 @@ export async function loadCustomProviders(): Promise<Provider[]> {
 
 export async function getAllProviders(config?: AppConfig): Promise<Provider[]> {
     const effectiveConfig = config ?? await loadAppConfig();
-    if (isBrowserDevMode()) {
-        return withManagedCodexProviderCatalog(PRESET_PROVIDERS, effectiveConfig);
-    }
-
-    const customProviders = await loadCustomProviders();
-    return withManagedCodexProviderCatalog([...PRESET_PROVIDERS, ...customProviders], effectiveConfig);
+    const customProviders = isBrowserDevMode() ? [] : await loadCustomProviders();
+    const availableProviders = [...PRESET_PROVIDERS, ...customProviders].filter(provider => !isProviderSuspended(provider.id));
+    return withManagedCodexProviderCatalog(availableProviders, effectiveConfig);
 }
 
 export async function saveCustomProvider(provider: Provider): Promise<void> {
@@ -440,7 +438,7 @@ export function resolveBuiltinSelection(
     const modelSet = new Set(provider.models?.map(m => m.model) ?? []);
     const modelCandidates = [
         ctx.agent?.model,
-        ctx.workspace?.model,
+        isRuntimeBackedProviderId(ctx.workspace?.providerId) ? undefined : ctx.workspace?.model,
         provider.primaryModel,
     ].filter((m): m is string => !!m);
     const model = modelCandidates.find(m => modelSet.has(m)) ?? provider.primaryModel;

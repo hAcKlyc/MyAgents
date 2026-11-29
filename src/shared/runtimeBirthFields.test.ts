@@ -17,6 +17,10 @@ describe('runtime birth field coercion', () => {
     expect(coerceRuntimeBirthReasoningEffort('xhigh', 'codex')).toBe('xhigh');
   });
 
+  it.each(['high', 'max', 'off', 'default'])('keeps DSH effort %s in the birth snapshot', effort => {
+    expect(coerceRuntimeBirthReasoningEffort(effort, 'dsh')).toBe(effort);
+  });
+
   it('does not invent snapshot fields when the birth payload omits them', () => {
     expect(coerceRuntimeBirthPermissionMode(undefined, 'codex')).toBeUndefined();
     expect(coerceRuntimeBirthReasoningEffort(undefined, 'codex')).toBeUndefined();

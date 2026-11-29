@@ -27,11 +27,11 @@ vi.mock('./installation', () => ({ resolveDshRuntimeInstallation: async (options
 vi.mock('./process-host', async original => ({
   ...await original<typeof import('./process-host')>(),
   DshRuntimeProcessHost: class {
-    constructor(options: { notificationHandlers: Record<string, (params: DshRpcObject) => unknown> }) {
-      fixture.notify = options.notificationHandlers['runtime/event'];
+    bindSessionPorts(_host: unknown, notifications: Record<string, (params: DshRpcObject) => unknown>) {
+      fixture.notify = notifications['runtime/event'];
     }
     identity = { runtimeGeneration: 'generation-1' };
-    state = 'running';
+    state = 'protocol-ready';
     pid = 1;
     start = async () => this.identity;
     request = (method: string, params: DshRpcObject) => fixture.request(method, params);
@@ -78,7 +78,7 @@ describe('DSH product Browser capability lifecycle', () => {
         }
         case 'extension/catalog': return { digest: 'a'.repeat(64), revision: fixture.extensionRevision, skills: [{ name: 'fixture' }], tools: [] };
         case 'session/resume':
-        case 'session/create': return { runtimeSessionId: 'native-browser', state: 'ready', toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
+        case 'session/create': return { runtimeSessionId: 'native-browser', state: 'ready', durableHead: { sequence: 0 }, toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
         case 'config/apply': return { state: 'applied', effectiveRevision: params.revision };
         case 'permission/rules/list': return { permissionMode: 'full-autonomous', revision: 'policy-1', autoAllowTools: [], rules: [] };
         case 'turn/start': return { state: 'accepted' };
