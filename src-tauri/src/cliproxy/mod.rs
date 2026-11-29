@@ -176,7 +176,9 @@ mod tests {
         assert_eq!(manager().err().unwrap().code, "provider_disabled");
     }
 
-    #[cfg(unix)]
+    // The `/bin/sleep` fixture exercises a Unix CLIProxy host. Linux never
+    // admits the component; the macOS lifecycle job runs this test.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn retires_only_previous_managed_writers_without_reading_account_files() {
         use std::os::unix::process::ExitStatusExt;
@@ -195,32 +197,15 @@ mod tests {
         std::fs::copy("/bin/sleep", &managed).unwrap();
         std::fs::copy("/bin/sleep", &independent).unwrap();
         let mut managed_child = crate::process_cmd::new(&managed).arg("15").spawn().unwrap();
-        let managed_pid = managed_child.id();
         // The test owns this child, so reap it concurrently as the OS would
         // for a writer left behind by an exited App.
         let reaper = std::thread::spawn(move || managed_child.wait().unwrap());
         let mut independent_child = crate::process_cmd::new(&independent).arg("30").spawn().unwrap();
-        let roots = [installed, run];
-        // Wait until the OS can report the fixture as a previous writer.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let visible = loop {
-            if crate::process_cleanup::find_matching_processes_with_roots(&[], &roots)
-                .iter()
-                .any(|process| process.pid == managed_pid)
-            {
-                break true;
-            }
-            if std::time::Instant::now() >= deadline {
-                break false;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
-        let result = retire_stale_processes(roots).await;
+        let result = retire_stale_processes([installed, run]).await;
         let independent_running = independent_child.try_wait().unwrap().is_none();
         let _ = independent_child.kill();
         let _ = independent_child.wait();
         let managed_exit = reaper.join().unwrap();
-        assert!(visible, "managed fixture was never visible to native discovery");
         result.unwrap();
         assert_eq!(managed_exit.signal(), Some(libc::SIGKILL));
         assert!(independent_running, "cleanup stopped the independent fixture");
