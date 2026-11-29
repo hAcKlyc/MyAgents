@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const sdkMocks = vi.hoisted(() => ({
@@ -101,9 +104,12 @@ function createPromptDrainingQuery(options: { prompt: AsyncIterable<unknown> }) 
 }
 
 describe('injected-turn cancellation before user persistence', () => {
+  let workspace: string;
+
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+    rmSync(workspace, { recursive: true, force: true });
   });
 
   beforeEach(async () => {
@@ -127,7 +133,8 @@ describe('injected-turn cancellation before user persistence', () => {
       cursor: storeMocks.cursor,
     });
     resetQueueForTest();
-    await initializeAgent('/tmp/myagents-mcp-readiness-cancel', null, undefined, {
+    workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'myagents-mcp-readiness-cancel-')));
+    await initializeAgent(workspace, null, undefined, {
       preWarmDisabled: true,
     });
   });
