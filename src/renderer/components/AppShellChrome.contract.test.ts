@@ -89,19 +89,23 @@ describe('App Shell chrome contract', () => {
       '<Suspense fallback={<ChatBootOverlay />}>',
     );
     expect(app).not.toContain(') : isLoading ? (\n        <ChatBootOverlay />');
-    expect(chat).toContain('show={showStartupOverlay || isSessionLoading}');
+    expect(chat).toContain("resolveSessionRestorePresentation({");
+    expect(chat).toContain("show={restorePresentation === 'boot-overlay'}");
     // The launch query belongs only to MessageList, underneath the boot shell.
     expect(chat).not.toContain('initialMessage={showStartupOverlay');
     expect(chat).toContain('onItemsRendered={handleStartupItemsRendered}');
-    expect(chat).toContain('error={sessionRestoreError}');
-    expect(chat).not.toContain(
-      "isSessionLoading && sessionRestoreMode === 'live-recovery'",
+    expect(chat).toContain(
+      "error={restorePresentation === 'boot-overlay' && !parkingOwned ? sessionRestoreError : null}",
     );
-    expect(chat).toMatch(/if\s*\(\s*isSessionLoading\s*\|\|\s*\(!text/);
-    expect(chat).toContain('sendBlocked={isSessionLoading}');
+    expect(chat).toContain("restorePresentation === 'inline-failure'");
+    expect(chat).toContain('const sendBlocked = isSessionLoading || transportPaused;');
+    expect(chat).toMatch(/if\s*\(\s*sendBlocked\s*\|\|\s*\(!text/);
+    expect(chat).toContain('sendBlocked={sendBlocked}');
     expect(
-      tabProvider.match(/isRestoreActionBlocked/g)?.length ?? 0,
-    ).toBeGreaterThanOrEqual(6);
+      tabProvider.match(
+        /isRestoreActionBlocked\([^)]*pausedRef\.current\s*\|\|\s*needsParkReconcile\.current/g,
+      )?.length ?? 0,
+    ).toBeGreaterThanOrEqual(7);
     const replacementHandler = tabProvider.slice(
       tabProvider.indexOf(
         "listenWithCleanup<{ sessionId: string; port: number }>('session-sidecar:restarted'",
