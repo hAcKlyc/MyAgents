@@ -5723,6 +5723,7 @@ export default function Chat({
     async (feedback?: string) => {
       const ok = await respondExitPlanMode(false, feedback);
       if (!ok) toastRef.current.error(t('shell.toasts.submitFailedRetry'));
+      return ok;
     },
     [respondExitPlanMode, t],
   );
@@ -6036,6 +6037,7 @@ export default function Chat({
     await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
   }, []);
   const handleRetryLastUserMessage = useCallback(() => {
+    if (sendBlocked) return;
     const msgs = messagesRef.current;
     let userMsg: (typeof msgs)[number] | null = agentErrorUserMessageId
       ? (msgs.find(
@@ -6062,7 +6064,7 @@ export default function Chat({
     }
     setAgentError(null);
     performRetryFromUserMessage(userMsg);
-  }, [agentErrorUserMessageId, performRetryFromUserMessage, setAgentError, resendFailedMessage]);
+  }, [sendBlocked, agentErrorUserMessageId, performRetryFromUserMessage, setAgentError, resendFailedMessage]);
 
   // Fork = create a new independent session branch at a specific assistant message
   const handleFork = useCallback((assistantMessageId: string) => {
@@ -6197,6 +6199,17 @@ export default function Chat({
     sessionState,
     showStartupOverlay,
   });
+
+  const canBranchConversation = !sendBlocked && (
+    !isExternalRuntime || (
+      runtimeConversationBranchSupported &&
+      !isLoading &&
+      sessionState === 'idle' &&
+      queuedMessages.length === 0 &&
+      !forkPending &&
+      !rewindStatus
+    )
+  );
 
   // Channel discovery and idle/reset admission belong to Rust. A display
   // snapshot may lag migration or startup and cannot select a mutation path.
@@ -6580,11 +6593,12 @@ export default function Chat({
                               </span>
                               <button
                                 type="button"
+                                disabled={sendBlocked}
                                 onClick={() => {
                                   setAgentError(null);
                                   handleRewind(lastUserMsg!.id);
                                 }}
-                                className="text-[var(--accent)] underline underline-offset-2 hover:text-[var(--accent-hover)]"
+                                className="text-[var(--accent)] underline underline-offset-2 enabled:hover:text-[var(--accent-hover)] disabled:opacity-50"
                               >
                                 {t('shell.agentError.rewindAction')}
                               </button>
@@ -6606,8 +6620,9 @@ export default function Chat({
                         {canRetry && (
                           <button
                             type="button"
+                            disabled={sendBlocked}
                             onClick={handleRetryLastUserMessage}
-                            className="flex items-center gap-1 rounded-md px-2 py-0.5 text-sm font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent-warm-subtle)]"
+                            className="flex items-center gap-1 rounded-md px-2 py-0.5 text-sm font-medium text-[var(--accent)] transition-colors enabled:hover:bg-[var(--accent-warm-subtle)] disabled:opacity-50"
                           >
                             <UndoIcon className="h-3 w-3" />
                             {t('shell.agentError.resend')}
@@ -6676,6 +6691,7 @@ export default function Chat({
                   onAskUserQuestionSubmit={handleAskUserQuestionSubmit}
                   onAskUserQuestionCancel={handleAskUserQuestionCancel}
                   pendingExitPlanMode={pendingExitPlanMode}
+                  exitPlanResponseBlocked={sendBlocked}
                   onExitPlanModeApprove={handleExitPlanModeApprove}
                   onExitPlanModeReject={handleExitPlanModeReject}
                   systemStatus={rewindStatus || systemStatus}
@@ -6687,31 +6703,9 @@ export default function Chat({
                     sessionState === 'starting'
                   }
                   sessionState={sessionState}
-                  onRewind={
-                    isExternalRuntime
-                      ? runtimeConversationBranchSupported &&
-                        !isLoading &&
-                        sessionState === 'idle' &&
-                        queuedMessages.length === 0 &&
-                        !forkPending &&
-                        !rewindStatus
-                        ? handleRewind
-                        : undefined
-                      : handleRewind
-                  }
-                  onRetry={currentRuntime === 'antigravity' ? undefined : handleRetry}
-                  onFork={
-                    isExternalRuntime
-                      ? runtimeConversationBranchSupported &&
-                        !isLoading &&
-                        sessionState === 'idle' &&
-                        queuedMessages.length === 0 &&
-                        !forkPending &&
-                        !rewindStatus
-                        ? handleFork
-                        : undefined
-                      : handleFork
-                  }
+                  onRewind={canBranchConversation ? handleRewind : undefined}
+                  onRetry={!sendBlocked && currentRuntime !== 'antigravity' ? handleRetry : undefined}
+                  onFork={canBranchConversation ? handleFork : undefined}
                   conversationOperations={
                     currentRuntime === 'codex' || currentRuntime === 'dsh'
                       ? currentRuntime : 'builtin'
@@ -7422,7 +7416,7 @@ export default function Chat({
       )}
 
       {/* Provider / Model History-Boundary Confirm Dialog */}
-      {unconfirmedRetry && <ConfirmDialog title={t('discussionRecovery.resend')} message={t('discussionRecovery.resendConfirm')} disableEnterShortcut onCancel={() => setUnconfirmedRetry(null)} onConfirm={() => { const message = unconfirmedRetry; setUnconfirmedRetry(null); resendFailedMessage(message); }} />}
+      {!sendBlocked && unconfirmedRetry && <ConfirmDialog title={t('discussionRecovery.resend')} message={t('discussionRecovery.resendConfirm')} disableEnterShortcut onCancel={() => setUnconfirmedRetry(null)} onConfirm={() => { const message = unconfirmedRetry; setUnconfirmedRetry(null); resendFailedMessage(message); }} />}
       {pendingProviderSwitch && (
         <ConfirmDialog
           title={
@@ -7444,7 +7438,7 @@ export default function Chat({
       )}
 
       {/* Time Rewind Confirm Dialog */}
-      {rewindTarget && (
+      {!sendBlocked && rewindTarget && (
         <ConfirmDialog
           title={t(
             currentRuntime === 'codex'
@@ -7471,7 +7465,7 @@ export default function Chat({
       )}
 
       {/* Fork Session Confirm Dialog */}
-      {forkTarget && (
+      {!sendBlocked && forkTarget && (
         <ConfirmDialog
           title={t('shell.dialogs.fork.title')}
           message={t('shell.dialogs.fork.message')}

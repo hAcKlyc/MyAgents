@@ -421,6 +421,16 @@ describe('SimpleChatInput send paths', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it('disables Stop while Session restore owns admission', () => {
+    const onStop = vi.fn();
+    renderInput({ isLoading: true, sendBlocked: true, onStop });
+
+    const stopButton = screen.getByTitle(i18n.t('chat:input.stop'));
+    expect(stopButton).toBeDisabled();
+    fireEvent.click(stopButton);
+    expect(onStop).not.toHaveBeenCalled();
+  });
+
   it('uses stable line icons for the three builtin permission modes', async () => {
     await i18n.changeLanguage('zh-CN');
     const user = userEvent.setup();

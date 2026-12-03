@@ -14,13 +14,14 @@ import type { ExitPlanModeRequest } from '../../shared/types/planMode';
 
 interface ExitPlanModePromptProps {
     request: ExitPlanModeRequest;
+    responseBlocked?: boolean;
     onApprove: () => void;
     /**
      * Reject the plan, optionally with the user's 「修改意见」 (issue #182).
      * - feedback empty/undefined → AI stops (interrupt the turn)
      * - feedback present → AI revises the plan in the same turn
      */
-    onReject: (feedback?: string) => void;
+    onReject: (feedback?: string) => void | Promise<boolean>;
 }
 
 const TEXTAREA_MAX_HEIGHT = 128; // px — caps the auto-grow textarea
@@ -28,7 +29,7 @@ const TEXTAREA_MAX_HEIGHT = 128; // px — caps the auto-grow textarea
 /**
  * ExitPlanMode prompt - AI submits a plan for user review
  */
-export function ExitPlanModePrompt({ request, onApprove, onReject }: ExitPlanModePromptProps) {
+export function ExitPlanModePrompt({ request, responseBlocked = false, onApprove, onReject }: ExitPlanModePromptProps) {
     const { t } = useTranslation('chat');
     const isResolved = !!request.resolved;
     const isApproved = request.resolved === 'approved';
@@ -69,12 +70,19 @@ export function ExitPlanModePrompt({ request, onApprove, onReject }: ExitPlanMod
         el.style.height = `${next}px`;
     }, [feedback, resizeBump]);
 
-    const handleSubmit = useCallback(() => {
-        if (isResolved || submittedRef.current) return;
+    const handleSubmit = useCallback(async () => {
+        if (responseBlocked || isResolved || submittedRef.current) return;
         const trimmed = feedback.trim();
         submittedRef.current = true;
-        onReject(trimmed || undefined);
-    }, [feedback, isResolved, onReject]);
+        try {
+            if (await onReject(trimmed || undefined) === false) {
+                submittedRef.current = false;
+            }
+        } catch (error) {
+            submittedRef.current = false;
+            console.error('[ExitPlanModePrompt] Feedback submission failed:', error);
+        }
+    }, [feedback, isResolved, onReject, responseBlocked]);
 
     const handleKeyDown = useCallback((e: KeyboardEvent<HTMLTextAreaElement>) => {
         // Enter submits; Shift+Enter inserts newline (chat-input convention).
@@ -82,7 +90,7 @@ export function ExitPlanModePrompt({ request, onApprove, onReject }: ExitPlanMod
         // (legacy WebKit) — same pattern as SimpleChatInput.tsx.
         if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
-            handleSubmit();
+            void handleSubmit();
         }
     }, [handleSubmit]);
 
@@ -186,7 +194,8 @@ export function ExitPlanModePrompt({ request, onApprove, onReject }: ExitPlanMod
                     <div className="mt-3 space-y-2">
                         <button
                             onClick={onApprove}
-                            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--success)] px-3 py-2 text-sm font-medium text-[var(--on-success)] transition-colors hover:brightness-110"
+                            disabled={responseBlocked}
+                            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--success)] px-3 py-2 text-sm font-medium text-[var(--on-success)] transition-colors enabled:hover:brightness-110 disabled:opacity-50"
                         >
                             <CheckIcon className="h-4 w-4" />
                             {t('shell.planPrompt.approve')}
@@ -206,12 +215,13 @@ export function ExitPlanModePrompt({ request, onApprove, onReject }: ExitPlanMod
                             <button
                                 type="button"
                                 onClick={handleSubmit}
+                                disabled={responseBlocked}
                                 title={submitTitle}
                                 aria-label={submitTitle}
-                                className={`flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md transition-colors ${
+                                className={`flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-md transition-colors disabled:opacity-50 ${
                                     trimmed
-                                        ? 'bg-[var(--success)] text-[var(--on-success)] hover:brightness-110'
-                                        : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]'
+                                        ? 'bg-[var(--success)] text-[var(--on-success)] enabled:hover:brightness-110'
+                                        : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] enabled:hover:bg-[var(--hover-bg)]'
                                 }`}
                             >
                                 <ArrowUpIcon className="h-3.5 w-3.5" />

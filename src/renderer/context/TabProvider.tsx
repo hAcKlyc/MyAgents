@@ -992,16 +992,23 @@ export default function TabProvider({
   const parkingOwned = Boolean(parking);
   const wakeFailed = parking?.failed === true;
   const wakingOwnerReady = parking?.ownerReady === true;
-  const sseTransportPaused = parkingOwned && !wakingOwnerReady;
+  const parkingPausesMutations = parkingOwned && !wakingOwnerReady;
+  // A parking reservation can be declined. Keep receiving from the current
+  // Session until Rust confirms retirement, so a decline needs no reattach.
+  const sseTransportPaused = parkingPausesMutations && parking?.phase !== 'parking';
   const pausedRef = useRef(sseTransportPaused);
-  useLayoutEffect(() => { pausedRef.current = sseTransportPaused; }, [sseTransportPaused]);
+  const parkingPausesMutationsRef = useRef(parkingPausesMutations);
+  useLayoutEffect(() => {
+    pausedRef.current = sseTransportPaused;
+    parkingPausesMutationsRef.current = parkingPausesMutations;
+  }, [sseTransportPaused, parkingPausesMutations]);
   const needsParkReconcile = useRef(false);
   const [parkReconcilePending, setParkReconcilePending] = useState(false);
   const setNeedsParkReconcile = useCallback((pending: boolean) => {
     needsParkReconcile.current = pending;
     setParkReconcilePending(pending);
   }, []);
-  const transportPaused = sseTransportPaused || parkReconcilePending;
+  const transportPaused = parkingPausesMutations || parkReconcilePending;
   const toast = useToastOptional();
   const initialPersistedSessionId =
     sessionId && !isPendingSessionId(sessionId) ? sessionId : null;
@@ -5973,7 +5980,7 @@ export default function TabProvider({
       const trimmed = text.trim();
       if (sidecarConfigDisposition === 'pending' && (!currentSessionIdRef.current || isPendingSessionId(currentSessionIdRef.current))) return false;
       if (!trimmed && (!images || images.length === 0)) return false;
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current))
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return false;
       const visibleQueueText = queueDisplayText(trimmed);
 
@@ -6298,7 +6305,7 @@ export default function TabProvider({
 
     // Stop receipt/transport timing never decides the turn outcome.
     const stopResponse = useCallback(async (): Promise<{ success: boolean; alreadyStopped: boolean }> => {
-        if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current)) {
+        if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current)) {
             return { success: false, alreadyStopped: false };
         }
         if (stopTimeoutRef.current) clearTimeout(stopTimeoutRef.current);
@@ -7052,7 +7059,7 @@ export default function TabProvider({
 
   const retryCurrentSessionRestore = useCallback(
     async (targetMessageId?: string): Promise<CurrentSessionRestoreResult> => {
-      if (pausedRef.current || needsParkReconcile.current) {
+      if (parkingPausesMutationsRef.current || needsParkReconcile.current) {
         return { restored: false, targetMessagePresent: null };
       }
       const targetSessionId = currentSessionIdRef.current;
@@ -7131,7 +7138,7 @@ export default function TabProvider({
   // Cancel a queued message — returns the original text (for restoring to input)
   const cancelQueuedMessage = useCallback(
     async (queueId: string): Promise<string | null> => {
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current))
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return null;
       try {
         const response = await postJson<{
@@ -7173,7 +7180,7 @@ export default function TabProvider({
   // Does NOT optimistically remove from queue — queue:started SSE is the single source of truth
   const forceExecuteQueuedMessage = useCallback(
     async (queueId: string): Promise<boolean> => {
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current))
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return false;
       const sid = currentSessionIdRef.current ?? sessionId;
       const releaseSendTransition = sid
@@ -7215,7 +7222,7 @@ export default function TabProvider({
       requestIdOverride?: string,
       optionId?: string,
     ) => {
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current)) {
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current)) {
         throw new Error(
           'Permission response is unavailable while Session restore is unresolved',
         );
@@ -7274,7 +7281,7 @@ export default function TabProvider({
   // Respond to AskUserQuestion request
   const respondAskUserQuestion = useCallback(
     async (requestId: string, answers: AskUserQuestionAnswers | null) => {
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current)) {
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current)) {
         throw new Error(
           'Question response is unavailable while Session restore is unresolved',
         );
@@ -7320,7 +7327,7 @@ export default function TabProvider({
   // hung waiting for a response that never arrives.
   const respondExitPlanMode = useCallback(
     async (approved: boolean, feedback?: string): Promise<boolean> => {
-      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, pausedRef.current || needsParkReconcile.current))
+      if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return false;
       if (!pendingExitPlanMode) return false;
       const snapshot = pendingExitPlanMode;

@@ -16,6 +16,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UseConfigResult } from "@/hooks/useConfig";
 import type SimpleChatInput from "@/components/SimpleChatInput";
+import type MessageList from "@/components/MessageList";
 import type { SessionMetadata } from "@/api/sessionClient";
 import type { TabContextValue } from "@/context/TabContext";
 import type { InitialMessage } from "@/types/tab";
@@ -26,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   realPicker: false,
   renderPermission: vi.fn(),
   input: null as ComponentProps<typeof SimpleChatInput> | null,
+  messageList: null as ComponentProps<typeof MessageList> | null,
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
   get: vi.fn(),
@@ -36,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   patchProject: vi.fn(async () => undefined),
   toast: { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() },
   noop: vi.fn(),
+  setAgentError: vi.fn<TabContextValue["setAgentError"]>(),
   capabilities: {
     enabledSkills: [],
     enabledCommands: [],
@@ -129,7 +132,12 @@ vi.mock("@/components/SimpleChatInput", async (importOriginal) => {
   };
 });
 vi.mock("@/components/DirectoryPanel", () => ({ default: () => null }));
-vi.mock("@/components/MessageList", () => ({ default: () => null }));
+vi.mock("@/components/MessageList", () => ({
+  default: (props: ComponentProps<typeof MessageList>) => {
+    mocks.messageList = props;
+    return null;
+  },
+}));
 vi.mock("@/components/SessionHistoryDropdown", () => ({ default: () => null }));
 vi.mock("@/components/SessionSurfaceTags", () => ({ default: () => null }));
 vi.mock("@/components/SessionMenuButton", () => ({ default: () => null }));
@@ -178,6 +186,7 @@ vi.mock("@/components/CronTaskDetailPanel", () => ({ default: () => null }));
 import Chat from "./Chat";
 import { ImagePreviewProvider } from "@/context/ImagePreviewContext";
 import { TabActiveContext, TabContext } from "@/context/TabContext";
+import { i18n } from "@/i18n";
 import {
   DEFAULT_CONFIG,
   MANAGED_CODEX_PROVIDER,
@@ -249,6 +258,8 @@ function Harness({
   transportPaused = false,
   parkingOwned = false,
   wakeFailed = false,
+  agentError = null,
+  historyMessages,
   retryCurrentSessionRestore,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
@@ -264,6 +275,8 @@ function Harness({
   transportPaused?: boolean;
   parkingOwned?: boolean;
   wakeFailed?: boolean;
+  agentError?: TabContextValue["agentError"];
+  historyMessages?: TabContextValue["historyMessages"];
   retryCurrentSessionRestore?: TabContextValue["retryCurrentSessionRestore"];
 }) {
   const defaults = useContext(TabContext);
@@ -290,6 +303,9 @@ function Harness({
           transportPaused,
           parkingOwned,
           wakeFailed,
+          agentError,
+          setAgentError: mocks.setAgentError,
+          ...(historyMessages ? { historyMessages, messages: historyMessages } : {}),
           ...(retryCurrentSessionRestore ? { retryCurrentSessionRestore } : {}),
           sendMessage: mocks.send,
           apiGet: mocks.get,
@@ -317,6 +333,7 @@ function launchMessage(): InitialMessage {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.input = null;
+  mocks.messageList = null;
   mocks.realPicker = false;
   mocks.publishMetadata = null;
   mocks.config = {
@@ -1309,6 +1326,51 @@ describe("Chat execution selection (#685)", () => {
     expect(retryButton).not.toBeNull();
     fireEvent.click(retryButton!);
     expect(retryRestore).toHaveBeenCalledOnce();
+  });
+
+  it("keeps recovery reachable and preserves the turn error while history writes are blocked", () => {
+    const historyMessages: TabContextValue["historyMessages"] = [
+      { id: "user-turn", role: "user", content: "question", timestamp: new Date(0) },
+      { id: "assistant-turn", role: "assistant", content: "partial reply", timestamp: new Date(1) },
+    ];
+    const retryRestore = vi.fn(async () => ({ restored: true, targetMessagePresent: null }));
+    const chat = (restoring = false) => (
+      <Harness
+        historyMessages={historyMessages}
+        agentError="original turn failure"
+        restoring={restoring}
+        restoreMode="live-recovery"
+        restoreError={restoring ? "snapshot failed" : null}
+        retryCurrentSessionRestore={retryRestore}
+      />
+    );
+    const { rerender } = render(chat());
+    const resend = screen.getByRole("button", { name: i18n.t("chat:shell.agentError.resend") });
+    const forkConfirm = i18n.t("chat:shell.dialogs.fork.confirm");
+    expect(resend).toBeEnabled();
+    expect(mocks.messageList?.onRewind).toBeTypeOf("function");
+    expect(mocks.messageList?.onRetry).toBeTypeOf("function");
+    expect(mocks.messageList?.onFork).toBeTypeOf("function");
+    act(() => { mocks.messageList?.onFork?.("assistant-turn"); });
+    expect(screen.getByRole("button", { name: forkConfirm })).toBeVisible();
+
+    rerender(chat(true));
+    expect(resend).toBeDisabled();
+    fireEvent.click(resend);
+    expect(screen.getByText("original turn failure")).toBeVisible();
+    expect(mocks.setAgentError).not.toHaveBeenCalled();
+    expect(mocks.messageList?.onRewind).toBeUndefined();
+    expect(mocks.messageList?.onRetry).toBeUndefined();
+    expect(mocks.messageList?.onFork).toBeUndefined();
+    expect(mocks.messageList?.exitPlanResponseBlocked).toBe(true);
+    expect(screen.queryByRole("button", { name: forkConfirm })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.boot.retry") }));
+    expect(retryRestore).toHaveBeenCalledOnce();
+
+    rerender(chat());
+    expect(resend).toBeEnabled();
+    expect(mocks.messageList?.onFork).toBeTypeOf("function");
+    expect(mocks.messageList?.exitPlanResponseBlocked).toBe(false);
   });
 
   it("dismisses startup overlay and hides dead retry when a deferred-then-parked tab wake fails", () => {

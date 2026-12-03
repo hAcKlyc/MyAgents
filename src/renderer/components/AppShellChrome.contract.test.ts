@@ -103,7 +103,7 @@ describe('App Shell chrome contract', () => {
     expect(chat).toContain('sendBlocked={sendBlocked}');
     expect(
       tabProvider.match(
-        /isRestoreActionBlocked\([^)]*pausedRef\.current\s*\|\|\s*needsParkReconcile\.current/g,
+        /isRestoreActionBlocked\([^)]*parkingPausesMutationsRef\.current\s*\|\|\s*needsParkReconcile\.current/g,
       )?.length ?? 0,
     ).toBeGreaterThanOrEqual(7);
     const replacementHandler = tabProvider.slice(

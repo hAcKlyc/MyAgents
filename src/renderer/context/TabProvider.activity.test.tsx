@@ -3115,6 +3115,41 @@ describe('TabProvider session activity ownership', () => {
     expect(idle).toHaveBeenLastCalledWith('plans', true);
   });
 
+  it('keeps the existing SSE attachment when a parking reservation is declined', async () => {
+    const sessionId = 'declined-park-session';
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => Response.json(
+      url.endsWith('/chat/send') ? { success: true } : { success: true, session: {
+        id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', liveSessionState: 'idle',
+        messages: [{ id: 'm1', role: 'user', content: 'existing message', timestamp: new Date(0).toISOString() }],
+      } },
+    ));
+    const chat = (parking?: import('@/features/chat/tabContract').ChatTab['parking']) => (
+      <TabProvider tabId="declined-park-tab" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening} parking={parking}>
+        <Probe />
+      </TabProvider>
+    );
+    const { rerender } = render(chat());
+    await waitFor(() => expect(readActivity().historyCount).toBe(1));
+    const connects = sseHarness.connection.connect.mock.calls.length;
+    const disconnects = sseHarness.connection.disconnect.mock.calls.length;
+    const requests = tauriHarness.proxyFetch.mock.calls.length;
+
+    rerender(chat({ phase: 'parking' }));
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('true');
+    expect(sseHarness.state.connected).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('false'));
+    expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(requests);
+
+    rerender(chat());
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('false');
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('true'));
+    expect(sseHarness.connection.connect).toHaveBeenCalledTimes(connects);
+    expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(disconnects);
+  });
+
   it.each(['transport', 'snapshot'] as const)('retains the mounted Chat across a %s wake failure and manual retry', async failure => {
     const sessionId = 'parked-session';
     const settled = vi.fn();

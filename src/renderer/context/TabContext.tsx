@@ -100,7 +100,7 @@ export interface TabState {
     sessionRestoreError: string | null;
     /** Initial restore blocks first reveal; live recovery preserves the trusted projection. */
     sessionRestoreMode: 'initial' | 'live-recovery';
-    /** True while tab hibernation pauses transport or awaits post-park SSE reconcile. */
+    /** True while hibernation reserves the Tab, pauses transport, or awaits post-park SSE reconcile. */
     transportPaused: boolean;
     /** True whenever tab hibernation owns wake/failure presentation (`tab.parking !== undefined`). */
     parkingOwned: boolean;

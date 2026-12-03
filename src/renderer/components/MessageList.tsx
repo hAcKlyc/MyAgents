@@ -119,8 +119,9 @@ interface MessageListProps {
   ) => void | Promise<void>;
   onAskUserQuestionCancel?: (requestId: string) => void | Promise<void>;
   pendingExitPlanMode?: ExitPlanModeRequest | null;
+  exitPlanResponseBlocked?: boolean;
   onExitPlanModeApprove?: () => void;
-  onExitPlanModeReject?: (feedback?: string) => void;
+  onExitPlanModeReject?: (feedback?: string) => void | Promise<boolean>;
   systemStatus?: string | null;
   systemNotice?: SystemNotice | null;
   onDismissSystemNotice?: () => void;
@@ -447,6 +448,7 @@ const MessageList = memo(function MessageList({
   onAskUserQuestionSubmit,
   onAskUserQuestionCancel,
   pendingExitPlanMode,
+  exitPlanResponseBlocked,
   onExitPlanModeApprove,
   onExitPlanModeReject,
   systemStatus,
@@ -542,12 +544,13 @@ const MessageList = memo(function MessageList({
         <ExitPlanModePrompt
           key={pendingExitPlanMode.requestId}
           request={pendingExitPlanMode}
+          responseBlocked={exitPlanResponseBlocked}
           onApprove={onExitPlanModeApprove}
           onReject={onExitPlanModeReject}
         />
       </div>
     );
-  }, [pendingExitPlanMode, onExitPlanModeApprove, onExitPlanModeReject]);
+  }, [pendingExitPlanMode, exitPlanResponseBlocked, onExitPlanModeApprove, onExitPlanModeReject]);
 
   const waitingForInteraction = Boolean(
     pendingPermission ||
