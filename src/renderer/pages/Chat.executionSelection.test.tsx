@@ -140,7 +140,21 @@ vi.mock("@/components/agent-status/AgentStatusPanel", () => ({
   default: () => null,
 }));
 vi.mock("@/components/ContextUsageIndicator", () => ({ default: () => null }));
-vi.mock("@/components/ChatBootOverlay", () => ({ default: () => null }));
+vi.mock("@/components/ChatBootOverlay", () => ({
+  default: ({
+    show,
+    error,
+  }: {
+    show?: boolean;
+    error?: string | null;
+  }) => (
+    <div
+      data-testid="chat-boot-overlay"
+      data-show={String(Boolean(show))}
+      data-error={error ?? ""}
+    />
+  ),
+}));
 vi.mock("@/components/chat/QueryNavigator", () => ({ default: () => null }));
 vi.mock("@/components/ChatSearchPanel", () => ({ default: () => null }));
 vi.mock("@/components/SelectionCommentMenu", () => ({ default: () => null }));
@@ -230,6 +244,12 @@ function Harness({
   connected = true,
   active = true,
   restoring = false,
+  restoreMode = "initial",
+  restoreError = null,
+  transportPaused = false,
+  parkingOwned = false,
+  wakeFailed = false,
+  retryCurrentSessionRestore,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
   runtime?: RuntimeType | null;
@@ -239,6 +259,12 @@ function Harness({
   connected?: boolean;
   active?: boolean;
   restoring?: boolean;
+  restoreMode?: "initial" | "live-recovery";
+  restoreError?: string | null;
+  transportPaused?: boolean;
+  parkingOwned?: boolean;
+  wakeFailed?: boolean;
+  retryCurrentSessionRestore?: TabContextValue["retryCurrentSessionRestore"];
 }) {
   const defaults = useContext(TabContext);
   const [sessionMeta, setSessionMeta] = useState(metadata);
@@ -259,6 +285,12 @@ function Harness({
           setSessionMeta,
           isConnected: connected,
           isSessionLoading: restoring,
+          sessionRestoreMode: restoreMode,
+          sessionRestoreError: restoreError,
+          transportPaused,
+          parkingOwned,
+          wakeFailed,
+          ...(retryCurrentSessionRestore ? { retryCurrentSessionRestore } : {}),
           sendMessage: mocks.send,
           apiGet: mocks.get,
           apiPost: mocks.post as TabContextValue["apiPost"],
@@ -1183,4 +1215,138 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send.mock.calls[1]?.[3]).toBe(chosenModel);
     },
   );
+
+  it("keeps ChatBootOverlay hidden during live-recovery wake while still blocking sends and surfacing non-parking failure inline", async () => {
+    const retryRestore = vi.fn(async () => ({
+      restored: true,
+      targetMessagePresent: null,
+    }));
+    const view = render(
+      <Harness
+        connected
+        restoring
+        restoreMode="initial"
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "true");
+
+    // Initial load settles → boot overlay dismisses.
+    view.rerender(
+      <Harness
+        connected
+        restoring={false}
+        restoreMode="initial"
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+
+    // Hibernated tab wake phase 1 (transport paused while sidecar respawns):
+    // boot overlay stays hidden and sends stay blocked.
+    view.rerender(
+      <Harness
+        connected={false}
+        restoring={false}
+        restoreMode="live-recovery"
+        transportPaused
+        parkingOwned
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+    expect(mocks.input?.sendBlocked).toBe(true);
+    fireEvent.click(screen.getByText("Send"));
+    expect(mocks.send).not.toHaveBeenCalled();
+
+    // Hibernated tab wake phase 2 (live-recovery REST reconcile in flight):
+    // boot overlay MUST stay hidden (no blank/300ms fade flash) while sends stay blocked.
+    view.rerender(
+      <Harness
+        connected
+        restoring
+        restoreMode="live-recovery"
+        transportPaused={false}
+        parkingOwned
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(mocks.input?.sendBlocked).toBe(true);
+
+    // Wake REST failure owned by parking yields to tabModule's wake-failure banner.
+    view.rerender(
+      <Harness
+        connected={false}
+        restoring
+        restoreMode="live-recovery"
+        restoreError="snapshot failed"
+        transportPaused
+        parkingOwned
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Non-hibernation live-recovery failure surfaces one non-blocking inline alert with retry.
+    view.rerender(
+      <Harness
+        connected
+        restoring
+        restoreMode="live-recovery"
+        restoreError="snapshot failed"
+        transportPaused={false}
+        parkingOwned={false}
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("snapshot failed");
+    const retryButton = alert.querySelector("button");
+    expect(retryButton).not.toBeNull();
+    fireEvent.click(retryButton!);
+    expect(retryRestore).toHaveBeenCalledOnce();
+  });
+
+  it("dismisses startup overlay and hides dead retry when a deferred-then-parked tab wake fails", () => {
+    const retryRestore = vi.fn(async () => ({
+      restored: false,
+      targetMessagePresent: null,
+    }));
+    const view = render(
+      <Harness
+        connected={false}
+        restoring={false}
+        restoreMode="live-recovery"
+        transportPaused
+        parkingOwned
+        wakeFailed={false}
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    // Deferred first mount while waking: boot overlay stays up with no error.
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "true");
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-error", "");
+
+    // Wake REST fails -> parking marks wakeFailed: true -> boot overlay dismisses
+    // so tabModule's wake-failure banner is immediately unobstructed.
+    view.rerender(
+      <Harness
+        connected={false}
+        restoring
+        restoreMode="live-recovery"
+        restoreError="snapshot failed"
+        transportPaused
+        parkingOwned
+        wakeFailed
+        retryCurrentSessionRestore={retryRestore}
+      />,
+    );
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-show", "false");
+    expect(screen.getByTestId("chat-boot-overlay")).toHaveAttribute("data-error", "");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

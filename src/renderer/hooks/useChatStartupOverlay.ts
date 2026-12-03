@@ -9,6 +9,7 @@ export function useChatStartupOverlay({
   isSessionLoading,
   agentError,
   startupError,
+  wakeFailed,
   hasPendingInteraction,
 }: {
   hasInitialMessage: boolean;
@@ -17,6 +18,7 @@ export function useChatStartupOverlay({
   isSessionLoading: boolean;
   agentError: string | null;
   startupError?: string | null;
+  wakeFailed?: boolean;
   hasPendingInteraction: boolean;
 }) {
   const [showStartupOverlay, setShowStartupOverlay] = useState(true);
@@ -36,7 +38,7 @@ export function useChatStartupOverlay({
   // rather than committing a stale shell and then correcting it in an effect.
   // Errors/human decisions must be reachable even without a query row; empty
   // entries have no launch request to wait for.
-  if (showStartupOverlay && (agentError || startupError || hasPendingInteraction ||
+  if (showStartupOverlay && (agentError || startupError || wakeFailed || hasPendingInteraction ||
     (!hasInitialMessage && isConnected && !isSessionLoading))) {
     setShowStartupOverlay(false);
   }

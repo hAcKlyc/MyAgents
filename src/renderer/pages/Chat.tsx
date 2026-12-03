@@ -111,6 +111,7 @@ import CronTaskSettingsModal, {
   type CronSettingsResult,
 } from '@/components/cron/CronTaskSettingsModal';
 import { useTabState, useTabActive } from '@/context/TabContext';
+import { resolveSessionRestorePresentation } from '@/context/sessionRestoreGuards';
 import { useChatScrollController } from '@/hooks/useChatScrollController';
 import { useChatScrollModel } from '@/hooks/useChatScrollModel';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
@@ -673,6 +674,10 @@ export default function Chat({
     getQueryElapsedSeconds,
     isSessionLoading,
     sessionRestoreError,
+    sessionRestoreMode,
+    transportPaused,
+    parkingOwned,
+    wakeFailed,
     sessionState,
     sessionRuntime,
     sessionRuntimeSource,
@@ -1506,6 +1511,7 @@ export default function Chat({
     hasInitialMessage: hadInitialMessage.current,
     initialClientRequestId: initialMessage?.clientRequestId,
     startupError,
+    wakeFailed,
     isConnected,
     isSessionLoading,
     agentError,
@@ -1514,6 +1520,18 @@ export default function Chat({
       (pendingExitPlanMode && pendingExitPlanMode.resolved === undefined),
     ),
   });
+
+  const sendBlocked = isSessionLoading || transportPaused;
+  const restorePresentation = resolveSessionRestorePresentation({
+    showStartupOverlay,
+    isSessionLoading,
+    sessionRestoreError,
+    sessionRestoreMode,
+    parkingOwned,
+    wakeFailed,
+  });
+  const isInitialSessionLoading =
+    isSessionLoading && sessionRestoreMode === 'initial';
 
   // Time rewind state
   const [rewindTarget, setRewindTarget] = useState<{
@@ -4703,9 +4721,9 @@ export default function Chat({
       }
       const draft = captureQuestionDraft(explicitReply, retryFailedMessageId);
       const reply = explicitReply ?? draft?.reply;
-      // Must have content and not be in stopping state
+      // Must have content and not be in stopping / restore / paused-transport state
       if (
-        isSessionLoading ||
+        sendBlocked ||
         (!text && (!images || images.length === 0)) ||
         sessionState === 'stopping'
       ) {
@@ -4876,7 +4894,7 @@ export default function Chat({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- toastRef/currentProviderRef/apiKeysRef/cronStateRef are refs (stable); scrollToBottom/setMessages/setIsLoading/setSessionState are stable
     [
       sessionState,
-      isSessionLoading,
+      sendBlocked,
       isLoading,
       queuedMessages.length,
       startScheduledTask,
@@ -4907,13 +4925,13 @@ export default function Chat({
   const questionActions = useMemo<AsyncQuestionActions>(() => ({
     answered: acceptedAsyncQuestionReplies(historyMessages),
     queued: queuedMessages.flatMap(message => message.asyncQuestionReply ? [message.asyncQuestionReply] : []),
-    disabled: isSessionLoading || !isConnected || sessionState === 'stopping',
+    disabled: sendBlocked || !isConnected || sessionState === 'stopping',
     onReply: async (reply, text) => (await handleSendMessageRef.current(text, undefined, undefined, undefined, undefined, reply)) === true,
     onCompose: (reply, title) => {
       setQuestionDraft({ sessionId, reply, title });
       inputRef.current?.focus();
     },
-  }), [historyMessages, queuedMessages, isSessionLoading, isConnected, sessionState, sessionId, setQuestionDraft]);
+  }), [historyMessages, queuedMessages, sendBlocked, isConnected, sessionState, sessionId, setQuestionDraft]);
 
   // Triggered from the SystemPromptsPanel empty state ("智能生成" card). Closes the
   // workspace settings overlay and dispatches `/init` to the current Tab so the user
@@ -5780,7 +5798,7 @@ export default function Chat({
   }, []); // [] — 通过 ref 读取 messages，引用永远稳定
 
   const handleRewindConfirm = useCallback(() => {
-    if (!rewindTarget || conversationOperationPendingRef.current) return;
+    if (!rewindTarget || sendBlocked || conversationOperationPendingRef.current) return;
     conversationOperationPendingRef.current = true;
     const { messageId, content, attachments } = rewindTarget;
 
@@ -5917,6 +5935,7 @@ export default function Chat({
   }, [
     tabId,
     rewindTarget,
+    sendBlocked,
     apiPost,
     setMessages,
     setIsLoading,
@@ -5930,7 +5949,7 @@ export default function Chat({
 
   // SessionEngine owns rewind + replay admission as one operation.
   const performRetryFromUserMessage = useCallback((userMsg: typeof messagesRef.current[number]) => {
-    if (conversationOperationPendingRef.current) return;
+    if (sendBlocked || conversationOperationPendingRef.current) return;
     conversationOperationPendingRef.current = true;
     const retrySessionId = sessionIdRef.current;
     pauseAutoScroll();
@@ -5974,7 +5993,7 @@ export default function Chat({
           if (!queued) setIsLoading(false);
         }
       });
-  }, [apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, reasoningEffort, currentRuntime, currentRuntimeSource, tabId]);
+  }, [sendBlocked, apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, reasoningEffort, currentRuntime, currentRuntimeSource, tabId]);
 
   // Uses refs for messagesRef/toastRef/handleSendMessageRef — deps are all stable → reference stable
   const handleRetry = useCallback(
@@ -6051,7 +6070,7 @@ export default function Chat({
   }, []);
 
   const handleForkConfirm = useCallback(() => {
-    if (!forkTarget || forkPending || conversationOperationPendingRef.current) return;
+    if (!forkTarget || forkPending || sendBlocked || conversationOperationPendingRef.current) return;
     conversationOperationPendingRef.current = true;
     const messageId = forkTarget;
     const sourceId = sessionIdRef.current;
@@ -6106,7 +6125,7 @@ export default function Chat({
         conversationOperationPendingRef.current = false;
         setForkPending(false);
       });
-  }, [forkTarget, forkPending, apiPost, apiGet, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
+  }, [forkTarget, forkPending, sendBlocked, apiPost, apiGet, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
 
   const handleSelectSession = useCallback(
     (
@@ -6173,7 +6192,7 @@ export default function Chat({
     content: introductionContent,
     historyMessageCount: historyMessages.length,
     hasStreamingMessage: !!streamingMessage,
-    isSessionLoading,
+    isSessionLoading: isInitialSessionLoading,
     isLoading,
     sessionState,
     showStartupOverlay,
@@ -6445,19 +6464,40 @@ export default function Chat({
             {/* Unified boot overlay — same component App renders as the lazy-Chat
               Suspense fallback, so the chunk-load → mount handoff is seamless: ONE
               continuous "AI 启动中" state from the Launcher→Chat flip through the
-              sidecar boot. Persisted history keeps the same shell until its REST
-              projection commits, so cold SSE replay is never a visible phase. */}
+              sidecar boot. Initial persisted history keeps the same shell until its
+              REST projection commits; post-projection live-recovery reconciles
+              silently so already-visible tabs never flash the boot curtain. */}
             <ChatBootOverlay
-              show={showStartupOverlay || isSessionLoading}
-              error={sessionRestoreError}
+              show={restorePresentation === 'boot-overlay'}
+              error={restorePresentation === 'boot-overlay' && !parkingOwned ? sessionRestoreError : null}
               onRetry={
-                sessionRestoreError && sessionId
+                restorePresentation === 'boot-overlay' && !parkingOwned && sessionRestoreError && sessionId
                   ? () => {
                       void retryCurrentSessionRestore();
                     }
                   : undefined
               }
             />
+
+            {restorePresentation === 'inline-failure' && sessionRestoreError && (
+              <div
+                role="alert"
+                className="absolute inset-x-0 top-2 z-20 mx-auto flex w-fit items-center gap-3 rounded-md border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink)] shadow"
+              >
+                <span>{sessionRestoreError}</span>
+                {sessionId && (
+                  <button
+                    type="button"
+                    className="font-medium text-[var(--accent)] hover:underline"
+                    onClick={() => {
+                      void retryCurrentSessionRestore();
+                    }}
+                  >
+                    {t('shell.boot.retry')}
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* SDK 0.2.91+ terminal_reason banner. For error-severity reasons that
               already surface via agentError (image_error / model_error), suppress
@@ -6735,7 +6775,7 @@ export default function Chat({
               onSend={handleSendMessage}
               onStop={handleStop}
               active={isActive}
-              sendBlocked={isSessionLoading}
+              sendBlocked={sendBlocked}
               isLoading={
                 isLoading ||
                 sessionState === 'running' ||
