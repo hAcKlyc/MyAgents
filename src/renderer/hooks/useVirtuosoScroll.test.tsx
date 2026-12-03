@@ -1,4 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
+import type { VirtuosoHandle } from 'react-virtuoso';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { useVirtuosoScroll } from './useVirtuosoScroll';
@@ -71,12 +72,45 @@ describe('useVirtuosoScroll user intent projection', () => {
     scroller.scrollTop = 300;
     scroller.dispatchEvent(new Event('scroll'));
     expect(result.current.followEnabledRef.current).toBe(false);
+    const nested = scroller.appendChild(document.createElement('div'));
     scroller.scrollTop = 500;
+    nested.dispatchEvent(new Event('scroll'));
+    expect(result.current.followEnabledRef.current).toBe(false);
     scroller.dispatchEvent(new Event('scroll'));
     expect(result.current.followEnabledRef.current).toBe(true);
     window.dispatchEvent(new PointerEvent('pointerup'));
     act(() => result.current.handleAtBottomChange(false));
     expect(result.current.followEnabledRef.current).toBe(true);
+  });
+
+  it('resumes at the chat footer without waiting for the synthetic extent', () => {
+    const { result } = renderHook(() => useVirtuosoScroll());
+    const scroller = document.createElement('div');
+    const footer = document.createElement('div');
+    Object.defineProperties(scroller, { scrollHeight: { value: 1800 }, clientHeight: { value: 500 } });
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 620, 500));
+    vi.spyOn(footer, 'getBoundingClientRect').mockImplementation(() =>
+      new DOMRect(0, 1060 + 20 - scroller.scrollTop - 48, 620, 48),
+    );
+    const scrollTo = vi.fn(({ top }: { top: number }) => { scroller.scrollTop = top; });
+    result.current.virtuosoRef.current = { scrollTo, scrollBy: vi.fn() } as unknown as VirtuosoHandle;
+    result.current.footerRef.current = footer;
+    act(() => result.current.attachScroller(scroller));
+    scroller.scrollTop = 560;
+    act(() => result.current.pauseAutoScroll());
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 140 }));
+    expect(result.current.followEnabledRef.current).toBe(true);
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    scroller.dispatchEvent(new PointerEvent('pointerdown'));
+    scroller.scrollTop = 700;
+    scroller.dispatchEvent(new Event('scroll'));
+    scroller.scrollTop = 560;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(result.current.followEnabledRef.current).toBe(true);
+    scroller.scrollTop = 500;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(result.current.followEnabledRef.current).toBe(false);
   });
 
   it('handles touch direction reversals and ignores editable navigation keys', () => {

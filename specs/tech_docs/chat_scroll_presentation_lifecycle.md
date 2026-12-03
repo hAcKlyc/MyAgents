@@ -105,11 +105,13 @@ Virtuoso 的 Footer 必须使用模块级稳定组件类型，动态内容通过
 
 真实浏览器回归同时检查每个已挂载行的模型尺寸严格等于 DOM 尺寸、自然内容末端严格等于 extent 投影及原生 scrollHeight；初始定位、连续输出、收缩及小数 Footer 均覆盖。状态栏位置的严格相等断言保留，不能用扩大容差替代一致的几何模型。
 
-MessageList 将 `followOutput` 固定为 `false`，因为 react-virtuoso 4.18.3 的同数量尺寸增长/viewport缩小路径只检查原始prop是否为false，并不会调用function形式的策略。自动跟随由 MessageList 的 `useChatFollowMotion` / `alignFollowingViewport` 统一处理：React layout commit、Virtuoso `totalListHeightChanged` 和 scroller resize 都更新同一运动循环；每帧读取当前 scrollHeight，通过 Virtuoso `scrollTo({top, behavior:"auto"})` 的像素 API 移动，不直接写 scrollTop，也不为每次更新重新启动原生 smooth。
+MessageList 将 `followOutput` 固定为 `false`，因为 react-virtuoso 4.18.3 的同数量尺寸增长/viewport缩小路径只检查原始prop是否为false，并不会调用function形式的策略。自动跟随由 MessageList 的 `useChatFollowMotion` / `alignFollowingViewport` 统一处理。React layout commit、Virtuoso `totalListHeightChanged` 和 scroller resize 都更新同一运动循环。目标取已提交 Footer 末端，并限制在原生滚动范围内。冷打开后，行高实测可能先收缩，而用于防止 WebKit 钳制的虚拟范围仍含估算余量。直接跟随该范围会把最后一行滚出屏幕。跟随只通过 Virtuoso `scrollTo({top, behavior:"auto"})` 移动。
 
 该 hook 只持有当前 viewport 生命周期内的帧句柄、位置和速度，不持有第二份 follow / reading 意图。连续增长采用按实际帧间隔计算的临界阻尼（无回弹），重复尺寸通知只更新目标，保留当前速度。尺寸通知可能早于虚拟列表 padding / Footer 的 DOM 提交，因此通知即使暂时读到离底为零，也合并为下一帧的一次几何结算；已结算后不空转轮询。小于等于 1px 的尾差直接结算，停止后不再调度帧。初次可布局、Session / presentation generation 改变、恢复 fence 解除、显式 force 定位、内容收缩和 reduced-motion 使用即时对齐；离底超过 max(480px, viewport height) 的突增也立即追上，避免长距离动画积压。缩放或卡顿后的单帧积分最多使用 50ms。
 
 每帧写入前读取现有 followEnabledRef；手动阅读输入同步关闭跟随，下一帧不再写入。未 admitted、恢复 fence、Session / generation 变化、scroller 更换和卸载均清理旧 RAF 与观察器；reduced-motion 偏好变化时立即取消动画并服从当前阅读意图。已到底、阅读中、未 admitted 或恢复 fence 内均不发跟随命令。逐 token 与 terminal 不拥有独立 pin 逻辑。
+
+向下输入恢复跟随时使用同一个 Footer 位置。如果原生滚动落在 Footer 之后，使用同一像素 API 回到会话末端。Virtuoso 的向上行高补偿在提交时读取 `followEnabledRef`，仅在阅读模式允许。冷打开带多张附件的历史时，行高估算和实测尺寸差距可能很大，浏览器钳制 `scrollTop` 会被库识别为向上滚动。如果补偿此时也写入，就会与底部跟随反复争抢位置，把已挂载的行移出视口。补偿门禁只管这一条尺寸修正，历史前插、显式导航和阅读时保持位置继续沿用既有路径。
 
 输入浮层中的 `AgentStatusPanel` 可见性归面板自身拥有，Footer 只投影 `SimpleChatInput` 实测高度。非空的已完成 TodoWrite / Task / runtime plan 数据不代表新活动；冷历史不展示完成提示，实时回合通过现有 `armedSessionId` 允许一次 terminal-first 展示，淡出后消费该资格。真正的新活动可以取消淡出并恢复显示。不得以 `!mounted && hasDisplayContent` 重新触发展示，否则永久保留的完成记录会让面板按 linger/fade 周期反复挂卸，改变输入浮层与 Footer 高度并造成静止会话回弹。入场与退出 effect 分开，`mounted` 仅驱动退出计时，不能作为重新入场的依据或取消入场第二帧。
 

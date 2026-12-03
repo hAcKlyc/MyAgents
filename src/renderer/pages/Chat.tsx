@@ -4141,6 +4141,7 @@ export default function Chat({
   const {
     virtuosoRef,
     scrollerRef,
+    footerRef,
     followEnabledRef,
     scrollToBottom,
     pauseAutoScroll,
@@ -6682,6 +6683,7 @@ export default function Chat({
                   virtuosoRef={virtuosoRef}
                   onScrollerRef={attachScroller}
                   followEnabledRef={followEnabledRef}
+                  footerRef={footerRef}
                   scrollToBottom={scrollToBottom}
                   handleAtBottomChange={handleAtBottomChange}
                   onRowLayoutChanged={onRowLayoutChanged}

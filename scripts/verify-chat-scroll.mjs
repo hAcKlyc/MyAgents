@@ -82,7 +82,7 @@ function Fixture(){
  <MessageList firstItemIndex={100000-olderPage.length} messages={model.data} streamingMessage={loaded?sm:null} isLoading={loading} sessionState={loading?'running':'idle'} isStreaming={loading} sessionId={session} isActive={active}
  visibleHistory={historyScenario?model.visibleHistory:undefined}
  heightEstimateSeed={model.heightEstimateSeed} layoutByMessageId={model.layoutByMessageId} virtuosoRef={ctrl.virtuosoRef}
- onScrollerRef={ctrl.attachScroller} followEnabledRef={ctrl.followEnabledRef} scrollToBottom={ctrl.scrollToBottom} handleAtBottomChange={ctrl.handleAtBottomChange}
+ onScrollerRef={ctrl.attachScroller} footerRef={ctrl.footerRef} followEnabledRef={ctrl.followEnabledRef} scrollToBottom={ctrl.scrollToBottom} handleAtBottomChange={ctrl.handleAtBottomChange}
  onViewportAdmissionChanged={ctrl.onViewportAdmissionChanged} onItemsRendered={ctrl.onItemsRendered} isViewportRecoveryFenced={ctrl.isViewportRecoveryFenced}
  onRowLayoutChanged={ctrl.onRowLayoutChanged} bottomSpacerPx={spacer}
  pendingPermission={permission?{requestId:'fixture-permission',toolName:'Bash',input:'{"command":"pwd"}'}:null}
@@ -122,7 +122,10 @@ try {
   page = await browser.newPage({ viewport: { width: 1000, height: 800 },
     recordVideo: { dir: output, size: { width: 1000, height: 800 } } });
   const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('pageerror', error => {
+    errors.push(error.message);
+    console.error('Chat scroll fixture:', error.message);
+  });
   const address = server.httpServer.address();
   const fixtureUrl = `http://127.0.0.1:${address.port}/__scroll_audit`;
   if (readingOnly) {

@@ -6,10 +6,24 @@ import { test } from 'node:test';
 import { patchReactVirtuoso } from './patch-react-virtuoso.mjs';
 
 const installed = resolve(import.meta.dirname, '../node_modules/react-virtuoso');
-const names = ['index.mjs', 'index.cjs'];
+const names = ['index.mjs', 'index.cjs', 'index.d.ts'];
 const sources = names.map(name => readFileSync(resolve(installed, 'dist', name), 'utf8'));
 // Reconstruct each previously shipped byte contract, independently of the installer.
-const withoutIndexSettlement = source => source
+const withoutResizeIntent = source => source
+  .replace('{ scrollToIndex: y, cancelScrollToIndex },\n    { shouldCompensateUpwardResize },', '{ scrollToIndex: y, cancelScrollToIndex },\n    k,')
+  .replace('      shouldCompensateUpwardResize,\n', '')
+  .replace('{scrollToIndex:y,cancelScrollToIndex},{shouldCompensateUpwardResize},', '{scrollToIndex:y,cancelScrollToIndex},k,')
+  .replace('minOverscanItemCount:O,shouldCompensateUpwardResize,', 'minOverscanItemCount:O,')
+  .replace('    const shouldCompensateUpwardResize = v(null);\n', '')
+  .replace('shouldCompensateUpwardResize=v(null),E=vt(x(c,D(i),', 'E=vt(x(c,D(i),')
+  .replaceAll(' && it(shouldCompensateUpwardResize)?.() !== false', '')
+  .replaceAll('&&it(shouldCompensateUpwardResize)?.()!==false', '')
+  .replace('{ deviation: t, shouldCompensateUpwardResize }', '{ deviation: t }')
+  .replace('{deviation:t,shouldCompensateUpwardResize}', '{deviation:t}')
+  .replace('      shouldCompensateUpwardResize: "shouldCompensateUpwardResize",\n', '')
+  .replace('    /** Return false to let an external scroll owner handle upward resizes. */\r\n    shouldCompensateUpwardResize?: () => boolean;\r\n', '')
+  .replace('shouldCompensateUpwardResize:"shouldCompensateUpwardResize",', '');
+const withoutIndexSettlement = source => withoutResizeIntent(source)
   .replace("  ot(Lt, It, Gt, De),\n  { singleton: !0 }\n);\nfunction Wo(t)", "  ot(Lt, It, Gt),\n  { singleton: !0 }\n);\nfunction Wo(t)")
   .replace("            return f = setTimeout(() => {\n              if (activeRequest !== request) return;\n              S();\n              E.onIndexSettled?.(false);\n            }, 1200), _(c, !0),", "            return f = setTimeout(() => {\n              S();\n            }, 1200), _(c, !0),")
   .replace("              if (activeRequest !== request) return;\n              clearIndexActivity();\n              if (activeRequest !== request) return;\n              activeRequest = null;\n              pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), E.onIndexSettled?.(true), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (q === \"smooth\") {", "              S(), pt ? (O(\"retrying to scroll to\", { location: E }, ft.DEBUG), _(T, E)) : (_(w, !0), O(\"list did not change, scroll successful\", {}, ft.DEBUG));\n            };\n            if (S(), q === \"smooth\") {")
@@ -84,7 +98,7 @@ function fixture(run) {
 }
 
 test('installed dependency is repaired before tests consume it', () => patchReactVirtuoso(installed, true));
-test('repairs both module formats and accepts exact idempotent reruns', () => fixture(directory => {
+test('repairs both module formats and the prop declaration with exact idempotent reruns', () => fixture(directory => {
   assert.throws(() => patchReactVirtuoso(directory, true), /npm run postinstall/);
   patchReactVirtuoso(directory);
   patchReactVirtuoso(directory);
@@ -119,7 +133,13 @@ test('upgrades the fractional geometry repair without cancelling index work on i
   patchReactVirtuoso(directory, true);
   names.forEach((name, index) => assert.equal(readFileSync(resolve(directory, 'dist', name), 'utf8'), sources[index]));
 }));
-test('rejects changed distribution bytes before modifying either module', () => fixture(directory => {
+test('upgrades the prior patch with the optional upward resize policy', () => fixture(directory => {
+  names.forEach((name, index) => writeFileSync(resolve(directory, 'dist', name), withoutResizeIntent(sources[index])));
+  patchReactVirtuoso(directory);
+  patchReactVirtuoso(directory, true);
+  names.forEach((name, index) => assert.equal(readFileSync(resolve(directory, 'dist', name), 'utf8'), sources[index]));
+}));
+test('rejects changed distribution bytes before modifying other outputs', () => fixture(directory => {
   writeFileSync(resolve(directory, 'dist/index.cjs'), 'unexpected source');
   assert.throws(() => patchReactVirtuoso(directory), /Unexpected react-virtuoso/);
   assert.equal(readFileSync(resolve(directory, 'dist/index.mjs'), 'utf8'), original(sources[0]));

@@ -22,6 +22,7 @@ export interface ScrollToMessageOptions {
 export interface ChatScrollController {
   virtuosoRef: ReturnType<typeof useVirtuosoScroll>['virtuosoRef'];
   scrollerRef: ReturnType<typeof useVirtuosoScroll>['scrollerRef'];
+  footerRef: ReturnType<typeof useVirtuosoScroll>['footerRef'];
   followEnabledRef: ReturnType<typeof useVirtuosoScroll>['followEnabledRef'];
   attachScroller: ReturnType<typeof useVirtuosoScroll>['attachScroller'];
   scrollToBottom: ReturnType<typeof useVirtuosoScroll>['scrollToBottom'];
@@ -151,6 +152,7 @@ export function useChatScrollController({
   const {
     virtuosoRef,
     scrollerRef,
+    footerRef,
     followEnabledRef,
     attachScroller: attachVirtuosoScroller,
     scrollToBottom: performScrollToBottom,
@@ -700,6 +702,7 @@ export function useChatScrollController({
   return {
     virtuosoRef,
     scrollerRef,
+    footerRef,
     followEnabledRef,
     attachScroller,
     scrollToBottom,

@@ -41,6 +41,7 @@ function fixture(round = false) {
   const scrollTo = vi.fn(({ top }: { top: number }) => { scroller.scrollTop = round ? Math.round(top) : top; });
   const props = {
     scroller,
+    footerRef: { current: null as HTMLElement | null },
     virtuosoRef: { current: { scrollTo } as unknown as VirtuosoHandle },
     followEnabledRef: { current: true as boolean | 'force' },
     admitted: true, recoveryFenced: false, sessionId: 'one', presentationGeneration: 0,
@@ -108,6 +109,44 @@ describe('chat follow motion', () => {
     for (let i = 0; i < 20; i++) advance();
     expect(f.scroller.scrollTop).toBe(700);
     expect(frames.size).toBe(0);
+  });
+
+  it('follows the measured footer when the synthetic extent extends below the chat', () => {
+    const f = fixture();
+    const footer = document.createElement('div');
+    let contentEnd = 1060;
+    f.geometry.height = 1800;
+    f.scroller.scrollTop = 1300;
+    vi.spyOn(f.scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 620, 500));
+    vi.spyOn(footer, 'getBoundingClientRect').mockImplementation(() =>
+      new DOMRect(0, contentEnd + 20 - f.scroller.scrollTop - 48, 620, 48),
+    );
+    f.props.footerRef.current = footer;
+    act(() => f.result.current());
+    for (let i = 0; i < 45; i++) advance();
+    expect(f.scroller.scrollTop).toBe(560);
+    expect(frames.size).toBe(0);
+
+    contentEnd = 1380;
+    act(() => f.result.current());
+    for (let i = 0; i < 45; i++) advance();
+    expect(f.scroller.scrollTop).toBe(880);
+    expect(frames.size).toBe(0);
+
+    f.scrollTo.mockClear();
+    f.scroller.dispatchEvent(new Event('scroll'));
+    expect(f.scrollTo).not.toHaveBeenCalled();
+    // One native gesture can reach the true tail, then keep moving through
+    // the synthetic extent without producing another explicit input event.
+    f.scroller.scrollTop = 1080;
+    f.scroller.dispatchEvent(new Event('scroll'));
+    expect(f.scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 880, behavior: 'auto' });
+
+    f.rerender({ ...f.props, admitted: false });
+    f.scrollTo.mockClear();
+    f.scroller.scrollTop = 1080;
+    f.scroller.dispatchEvent(new Event('scroll'));
+    expect(f.scrollTo).not.toHaveBeenCalled();
   });
 
   it('stops before the next write when user intent changes, even without a React commit', () => {
