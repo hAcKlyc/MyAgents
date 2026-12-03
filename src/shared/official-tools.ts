@@ -1,5 +1,6 @@
 export const IMAGE_UNDERSTANDING_TOOL_ID = 'image-understanding' as const;
 export const SPEECH_RECOGNITION_TOOL_ID = 'speech-recognition' as const;
+export const VISION_ANALYZE_TIMEOUT_MS = 120_000;
 
 export type OfficialToolId =
   | typeof IMAGE_UNDERSTANDING_TOOL_ID

@@ -29,6 +29,7 @@ import { networkAddress } from '../shared/agentNetworkRouting';
 import { REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
 import { INTERNAL_CLI_FLAGS } from './internalCliFlags';
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
+import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
 
 // Long loopback operations are bounded by callApi's AbortSignal, including
 // their response body. Do not let Undici's default five-minute timer win first.
@@ -788,6 +789,8 @@ export function cliRequestTimeoutMs(route: string, body: Record<string, unknown>
   // Verification may run a 15s OpenAI pre-probe followed by a 30s SDK
   // probe, then persist its verdict. Let that owner report the real result.
   if (route === 'model/verify') return 60_000;
+  // Allow time for local request preparation and response delivery around the vision budget.
+  if (route === 'vision/analyze') return VISION_ANALYZE_TIMEOUT_MS + 15_000;
   // Existing download/lifecycle owners already permit these longer operations.
   // skill/add and agent/archive each perform two sequential bounded requests.
   if (route === 'skill/add') return 2 * SKILL_INSTALL_TIMEOUT_MS + 15_000;
