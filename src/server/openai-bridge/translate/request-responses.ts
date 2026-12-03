@@ -1,7 +1,7 @@
 // Request translation: Anthropic → OpenAI Responses API
 
 import type { AnthropicRequest, AnthropicMessage, AnthropicToolResultBlock, AnthropicSystemBlock } from '../types/anthropic';
-import type { ResponsesRequest, ResponsesInputItem, ResponsesInputContentPart, ResponsesInputFunctionCall, ResponsesToolChoice } from '../types/openai-responses';
+import type { ResponsesRequest, ResponsesInputItem, ResponsesInputContentPart, ResponsesInputFunctionCall, ResponsesToolChoice, ResponsesFunctionOutputPart } from '../types/openai-responses';
 import type { BridgeConfig } from '../types/bridge';
 import type { ToolImageSaver } from './multimodal';
 import { resolveBridgeModel } from './model';
@@ -12,6 +12,8 @@ export interface TranslateRequestResponsesOptions {
   modelMapping?: BridgeConfig['modelMapping'];
   modelOverride?: string;
   imageSaver?: ToolImageSaver;
+  /** Known text-only models keep the existing path-based representation. */
+  toolResultImages?: boolean;
   /** #324 — user-selected reasoning effort (NORMALIZED level). Injected as
    *  `reasoning: { effort }`; absent = field omitted entirely. */
   reasoningEffort?: string;
@@ -60,7 +62,7 @@ export function translateRequestToResponses(
   // 3. Input messages
   const input = translateMessagesToResponses(
     req.messages,
-    options?.imageSaver,
+    (block) => translateToolResult(block, options?.toolResultImages !== false, options?.imageSaver),
     promptCacheBreakpoints,
   );
   if (developerSystemMessage) input.unshift(developerSystemMessage);
@@ -125,7 +127,7 @@ function translateToolChoiceToResponses(choice: NonNullable<AnthropicRequest['to
 
 function translateMessagesToResponses(
   messages: AnthropicMessage[],
-  imageSaver?: ToolImageSaver,
+  toolOutput: (block: AnthropicToolResultBlock) => string | ResponsesFunctionOutputPart[],
   promptCacheBreakpoints = false,
 ): ResponsesInputItem[] {
   const result: ResponsesInputItem[] = [];
@@ -148,7 +150,7 @@ function translateMessagesToResponses(
         msg,
         result,
         knownToolUseIds,
-        imageSaver,
+        toolOutput,
         promptCacheBreakpoints,
       );
     } else if (msg.role === 'assistant') {
@@ -163,7 +165,7 @@ function translateUserMessageToResponses(
   msg: AnthropicMessage,
   result: ResponsesInputItem[],
   knownToolUseIds: Set<string>,
-  imageSaver?: ToolImageSaver,
+  toolOutput: (block: AnthropicToolResultBlock) => string | ResponsesFunctionOutputPart[],
   promptCacheBreakpoints = false,
 ): void {
   if (typeof msg.content === 'string') {
@@ -172,7 +174,7 @@ function translateUserMessageToResponses(
   }
 
   const toolResults: AnthropicToolResultBlock[] = [];
-  const orphanTexts: string[] = [];
+  const orphanParts: ResponsesFunctionOutputPart[] = [];
   const otherParts: ResponsesInputContentPart[] = [];
 
   for (const block of msg.content) {
@@ -180,8 +182,12 @@ function translateUserMessageToResponses(
       if (knownToolUseIds.has(block.tool_use_id)) {
         toolResults.push(block);
       } else {
-        const content = extractToolResultText(block, imageSaver);
-        if (content) orphanTexts.push(`[Previous tool result]:\n${content}`);
+        const output = toolOutput(block);
+        if (Array.isArray(output)) {
+          orphanParts.push({ type: 'input_text', text: '[Previous tool result]:\n' }, ...output);
+        } else if (output) {
+          orphanParts.push({ type: 'input_text', text: `[Previous tool result]:\n${output}` });
+        }
       }
     } else if (block.type === 'text') {
       const breakpoint = projectPromptCacheBreakpoint(promptCacheBreakpoints, block.cache_control);
@@ -215,14 +221,11 @@ function translateUserMessageToResponses(
     result.push({
       type: 'function_call_output',
       call_id: tr.tool_use_id,
-      output: extractToolResultText(tr, imageSaver),
+      output: toolOutput(tr),
     });
   }
 
-  // Add orphan text to other parts
-  for (const text of orphanTexts) {
-    otherParts.push({ type: 'input_text', text });
-  }
+  otherParts.push(...orphanParts);
 
   // Emit user message for remaining content
   if (otherParts.length > 0) {
@@ -277,33 +280,46 @@ function translateAssistantMessageToResponses(msg: AnthropicMessage, result: Res
   }
 }
 
-function extractToolResultText(tr: AnthropicToolResultBlock, imageSaver?: ToolImageSaver): string {
+function translateToolResult(
+  tr: AnthropicToolResultBlock,
+  toolResultImages: boolean,
+  imageSaver?: ToolImageSaver,
+): string | ResponsesFunctionOutputPart[] {
   const isError = tr.is_error === true;
   if (!tr.content) return isError ? '<error></error>' : '';
+  if (typeof tr.content === 'string') return isError ? `<error>${tr.content}</error>` : tr.content;
 
-  let text: string;
-  if (typeof tr.content === 'string') {
-    text = tr.content;
-  } else {
-    const parts: string[] = [];
-    for (const c of tr.content) {
-      if (c.type === 'text') {
-        parts.push(c.text);
-      } else if (c.type === 'image') {
-        if (imageSaver && c.source?.data) {
-          try {
-            const relPath = imageSaver(c.source.data, c.source.media_type || 'image/png');
-            parts.push(`[Tool returned an image, saved to ${relPath}]`);
-          } catch {
-            parts.push('[Tool returned an image, failed to save]');
-          }
-        } else {
-          parts.push('[Image content omitted - tool returned an image]');
-        }
+  const parts: ResponsesFunctionOutputPart[] = [];
+  for (const part of tr.content) {
+    if (part.type === 'text') {
+      parts.push({ type: 'input_text', text: part.text });
+    } else if (part.type === 'image') {
+      const data = part.source?.data;
+      const mimeType = part.source?.media_type || 'image/png';
+      if (toolResultImages && data) {
+        parts.push({ type: 'input_image', image_url: `data:${mimeType};base64,${data}` });
+      } else {
+        parts.push({ type: 'input_text', text: describeToolImage(data, mimeType, imageSaver) });
       }
     }
-    text = parts.join('\n');
   }
-
+  // Keep the legacy string wire shape for text-only tool results.
+  if (parts.some(part => part.type === 'input_image')) {
+    if (isError) {
+      parts.unshift({ type: 'input_text', text: '<error>' });
+      parts.push({ type: 'input_text', text: '</error>' });
+    }
+    return parts;
+  }
+  const text = parts.map(part => part.type === 'input_text' ? part.text : '').join('\n');
   return isError ? `<error>${text}</error>` : text;
+}
+
+function describeToolImage(data: string | undefined, mimeType: string, imageSaver?: ToolImageSaver): string {
+  if (!data || !imageSaver) return '[Image content omitted - tool returned an image]';
+  try {
+    return `[Tool returned an image, saved to ${imageSaver(data, mimeType)}]`;
+  } catch {
+    return '[Tool returned an image, failed to save]';
+  }
 }

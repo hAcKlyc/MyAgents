@@ -155,7 +155,7 @@ Responses streaming 与 non-streaming 共用 terminal policy：completed 才允�
 
 ### Responses 转换契约
 
-SDK `disable_parallel_tool_use` 保持为 `parallel_tool_calls: false`。工具 schema 原样传入并显式设置 `strict: false`，避免 Responses 的 strict normalization 改写可选字段。请求显式 `store: false`，不使用 previous_response_id / conversation；SDK 每轮发送 Anthropic-shaped history。该桥接不回放原生 reasoning item 或 encrypted reasoning，因此不能声称完整推理连续性。工具返回图片仍经现有 image saver 转成本地路径提示，保存失败时省略；这是有损兼容，不保证模型可见图片。
+SDK `disable_parallel_tool_use` 保持为 `parallel_tool_calls: false`。工具 schema 原样传入并显式设置 `strict: false`，避免 Responses 的 strict normalization 改写可选字段。请求显式 `store: false`，不使用 previous_response_id / conversation；SDK 每轮发送 Anthropic-shaped history。该桥接不回放原生 reasoning item 或 encrypted reasoning，因此不能声称完整推理连续性。Responses 的工具返回图片作为 `function_call_output.output` 内容项发送，找不到原调用的历史结果沿用用户消息回放。纯文本工具结果保持字符串。已明确为纯文本的模型和 Chat Completions 沿用本地路径提示。
 
 ### Proxy
 
