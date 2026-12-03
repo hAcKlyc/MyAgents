@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DshAttachmentRegistry } from './attachments';
 
@@ -39,6 +39,21 @@ it('publishes a complete extension snapshot larger than a protocol frame as immu
 });
 
 describe('DSH attachment read-only leases', () => {
+  it('does not publish a lease if the scoped acquire was cancelled while reading', async () => {
+    const { registry } = await fixture();
+    await registry.publishDataUrl(`data:image/png;base64,${bytes.toString('base64')}`);
+    const caller = new AbortController();
+    const commit = vi.fn();
+    const reading = registry.acquire(request, { signal: caller.signal, commit });
+    caller.abort();
+    await expect(reading).rejects.toMatchObject({ name: 'AbortError' });
+    expect(commit).not.toHaveBeenCalled();
+
+    const lease = await registry.acquire(request, { signal: new AbortController().signal, commit });
+    expect(commit).toHaveBeenCalledOnce();
+    expect(registry.release({ leaseId: lease.leaseId })).toEqual({ ok: true });
+  });
+
   it.each(['Runtime tool', 'Host tool', 'user image'] as const)('seals %s bytes before Runtime consumption', async source => {
     const { root, registry } = await fixture();
     if (source === 'Runtime tool') {

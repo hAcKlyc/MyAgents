@@ -149,6 +149,8 @@ DSH 原生 Agent 目录投影到产品 Agent 树；个人任务按 Agent Session
 
 图片输出通过 Runtime image registry 与 generation-bound lease 进入共享 Tool Attachment 管道；图片字节不放入普通 event JSON。工具发布和模型随后读图各自取得有效 request scope。输入与 native history 的 image content reference 保留，由当前模型请求按能力消费，不通过永久改写历史移除图片。
 
+Host 只有在附件校验通过、请求仍有效并提交后才登记读取 lease。支持图片卸载的 Runtime 遇到模型图片预算上限时，可为较旧图片记录 `image/offload` 并在模型请求中使用占位文字。历史仍保留原图片引用。
+
 Provider `server_tool_use` 是独立、有界的内容投影，不进入 canonical Host permission，也不作为 root loading 状态。usage/latency 等可选统计缺失时省略，不填假零；统计异常不阻断有效正文或 terminal。工具执行成功与输出发布失败分开报告，不能因附件不可用把已经完成的副作用改写为未执行。
 
 ## 9. 冷恢复与 native history

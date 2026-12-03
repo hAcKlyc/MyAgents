@@ -1168,7 +1168,7 @@ export class DshRuntime implements AgentRuntime {
           })(),
       'host/hook/execute': () => ({ state: 'continue' }),
       'host/attachment/put': params => attachments.put(params),
-      'host/attachment/acquire': params => attachments.acquire(params),
+      'host/attachment/acquire': (params, context) => attachments.acquire(params, context),
       'host/attachment/release': params => attachments.release(params),
     });
     const notificationHandlers: DshRuntimeNotificationHandlers = Object.freeze({
