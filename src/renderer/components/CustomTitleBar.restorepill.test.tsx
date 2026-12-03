@@ -1,7 +1,5 @@
-// Behavior test for the "恢复标签页" pill (Issue #309). The pill is opt-in
-// tab restore surfaced in the title bar only after a non-clean exit. We
-// mock the Tauri-heavy deps (effects bail when isTauri() is false) and assert
-// the pill's visibility gate + click wiring.
+// Verify the title-bar restore offer follows the pending tab count and
+// routes restore and dismiss clicks to App.
 import { render, screen, fireEvent } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -46,7 +44,7 @@ describe('CustomTitleBar — 恢复标签页 pill (Issue #309)', () => {
         await i18n.changeLanguage('zh-CN');
     });
 
-    it('is hidden when restoreCount is 0 (clean quit → no nag)', () => {
+    it('is hidden when no tabs are offered for restore', () => {
         renderBar({ restoreCount: 0 });
         expect(screen.queryByText('恢复上次标签页')).toBeNull();
     });

@@ -1934,15 +1934,6 @@ pub fn run() {
                             );
                         }
                     }
-                    // Record a deliberate-quit marker so the next boot starts
-                    // fresh instead of restoring the session (Issue #309), UNLESS
-                    // this is an update-restart. Both update paths — plugin
-                    // `relaunch()` and `AppHandle::request_restart` — fire ExitRequested
-                    // with `code == RESTART_EXIT_CODE`; a deliberate quit carries
-                    // `None` (Cmd+Q / Dock) or `Some(0)` (tray "Exit"). Gating on
-                    // the code keeps "offer restore after an update" working on
-                    // every platform/path without a forgettable flag.
-                    app_dirs::record_clean_exit(code == Some(tauri::RESTART_EXIT_CODE));
                     im::signal_all_agents_shutdown(&agent_state_for_exit);
                     im::signal_all_bots_shutdown(&im_state_for_exit);
                     tauri::async_runtime::block_on(

@@ -218,31 +218,7 @@ export function pickDurableOverride(
   return durable;
 }
 
-/** Parse the Rust-written clean-exit marker (`~/.myagents/last-exit.json`).
- *  Returns true ONLY for a well-formed `{ "clean": true }`; anything else
- *  (absent → null, malformed, `clean:false`) is treated as NOT a clean quit so
- *  the boot offers to restore. See `lastExitMarker.ts`. */
-export function parseCleanMarker(raw: string | null): boolean {
-  if (!raw) return false;
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return typeof v === 'object' && v !== null && (v as { clean?: unknown }).clean === true;
-  } catch {
-    return false;
-  }
-}
-
-/** Decide whether to surface the "restore previous tabs" pill on boot (Issue
- *  #309). We offer restore ONLY when the last exit was NOT a deliberate user
- *  quit (i.e. a crash or an update-restart) AND there is a non-empty restorable
- *  snapshot. A clean quit means the user chose to end the window state → boot
- *  fresh, no nag. Pure + unit-tested; the title-bar pill and the App boot
- *  effect share this single predicate. */
-export function shouldOfferRestore(lastExitWasClean: boolean, restorableTabCount: number): boolean {
-  return !lastExitWasClean && restorableTabCount > 0;
-}
-
-function restoreResourceIdentity(tab: Tab): string | null {
+export function restoreResourceIdentity(tab: Tab): string | null {
   if (tab.view === 'chat' && tab.sessionId) return `chat:${tab.sessionId}`;
   if (tab.view === 'record' && tab.recordId) return `record:${tab.recordId}`;
   // App may replace a missing persisted Record with the existing Record-list
