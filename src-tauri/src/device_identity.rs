@@ -17,6 +17,10 @@ pub fn get_or_create_device_id() -> Result<String, String> {
     get_or_create_device_id_at(device_id_path()?)
 }
 
+pub(crate) fn existing_device_id() -> Option<String> {
+    read_existing_device_id(&device_id_path().ok()?)
+}
+
 fn get_or_create_device_id_at(device_id_file: PathBuf) -> Result<String, String> {
     if let Some(id) = read_existing_device_id(&device_id_file) {
         return Ok(id);

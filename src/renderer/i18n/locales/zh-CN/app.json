@@ -1318,6 +1318,7 @@
     "statAgents": "个 Agent 可协作",
     "joinedDevices": "网络中的设备",
     "pendingDevices": "同账号下未加入的设备",
+    "offlineDevices": "离线设备",
     "learnMore": "了解 Agent 组网（在浏览器中打开）",
     "guide": {
       "step1Title": "让设备加入网络",

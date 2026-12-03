@@ -130,6 +130,29 @@ beforeEach(() => {
   );
 });
 describe("Agent network account and device management", () => {
+  it("keeps the local and connected devices visible and folds remote offline records", async () => {
+    const remote = {
+      ...device, joined: true, deviceId: "44444444-4444-4444-8444-444444444444",
+      name: "Remote Mac", connectionState: "offline" as const,
+    };
+    mocks.devices.mockResolvedValue({ items: [
+      { ...device, connectionState: "offline" },
+      remote,
+      { ...remote, deviceId: "55555555-5555-4555-8555-555555555555", connectionState: "syncing" },
+    ], complete: true });
+
+    render(<AgentNetwork />);
+    const summary = (await screen.findByText("离线设备")).closest("summary")!;
+    const offline = summary.closest("details")!;
+    expect(offline).not.toHaveAttribute("open");
+    expect(within(offline).getAllByText("Remote Mac")).toHaveLength(1);
+    const local = screen.getByRole("button", { name: "查看 Fixture Mac 的设备详情" });
+    expect(offline).not.toContainElement(local);
+    fireEvent.click(summary);
+    expect(offline).toHaveAttribute("open");
+    expect(screen.getAllByRole("button", { name: "查看 Remote Mac 的设备详情" })).toHaveLength(2);
+  });
+
   it.each([false, true])(
     "renames an offline remote device from its card, joined=%s",
     async (joined) => {
@@ -159,6 +182,7 @@ describe("Agent network account and device management", () => {
         };
       });
       render(<AgentNetwork />);
+      fireEvent.click(await screen.findByText("离线设备"));
       const open = await screen.findByRole("button", {
         name: "查看 Fixture PC 的设备详情",
       });

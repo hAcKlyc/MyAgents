@@ -370,9 +370,13 @@ function AgentNetworkContent({
     );
   }
   const localId = getDeviceId();
-  const joinedDevices = devices.filter((device) => device.joined);
-  const pendingDevices = devices.filter((device) => !device.joined);
-  const joinedCatalogs = joinedDevices.map(
+  const isRemoteOffline = (device: NetworkDevice) =>
+    device.deviceId !== localId && device.connectionState === "offline";
+  const offlineDevices = devices.filter(isRemoteOffline);
+  const visibleDevices = devices.filter((device) => !isRemoteOffline(device));
+  const joinedDevices = visibleDevices.filter((device) => device.joined);
+  const pendingDevices = visibleDevices.filter((device) => !device.joined);
+  const joinedCatalogs = devices.filter((device) => device.joined).map(
     (device) => catalogs[device.deviceId],
   );
   const catalogsKnown = joinedCatalogs.every(
@@ -416,7 +420,7 @@ function AgentNetworkContent({
   return (
     <NetworkPage
       selector={selector}
-      deviceCount={directoryKnown ? joinedDevices.length : null}
+      deviceCount={directoryKnown ? joinedCatalogs.length : null}
       agentCount={directoryKnown && catalogsKnown ? openAgents : null}
     >
       <>
@@ -508,6 +512,19 @@ function AgentNetworkContent({
                   {pendingDevices.map(card)}
                 </div>
               </section>
+            )}
+            {offlineDevices.length > 0 && (
+              <details className="mt-7">
+                <summary className="mb-3 w-fit cursor-pointer rounded text-sm font-semibold text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]">
+                  <span>{t("agentNetwork.offlineDevices")}</span>
+                  <span className="ml-2 font-normal text-[var(--ink-subtle)]">
+                    {offlineDevices.length}
+                  </span>
+                </summary>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {offlineDevices.map(card)}
+                </div>
+              </details>
             )}
           </>
         )}

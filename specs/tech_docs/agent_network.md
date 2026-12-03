@@ -18,6 +18,8 @@
 
 设备入网与设备在线是两个事实。入网默认全部 Agent 关闭；退出清空启用设置，重入仍全部关闭。离线设备可以管理设置；目录仅提供当前可调用对象。没有入网的来源可以主动调用已开放目标并接收当前连接内关联回程。
 
+设备页默认收起远端离线记录，本机与已连接设备继续显示。展开可管理离线设备。设备名册沿用设备 ID，展示分组只依赖当前连接状态。
+
 设备卡片与详情菜单共用「设备重命名」。同账号任意设备可修改任意在线、离线或未入网设备的网络名称；默认沿原账号 roster 的系统主机名，用户昵称在原设备记录 `customName` 持久化，roster 更新不覆盖它。列表、可调用目录和 resolve 共用同一显示名投影；昵称不影响设备/Agent/Session selector、membership/enable revision 或已有路由权限。名称为首尾空白裁剪后的单行文本，最长 160 UTF-16 单元；TS schema、Rust 校验与共享 fixture 保持一致。
 
 改名沿原 metadata request / Rust proxy / DO mutation receipt 事务执行，按用户观察到的 `expectedName` 比较并发状态；冲突保留输入，查看最新名称后显式重试。不确定写仅查询原 receipt，不自动重放。保存沿原 `settings` invalidation 唤醒连接端读取；本机 `policy::hydrate` 从原设备列表把名称放入当前连接 snapshot，供快速本地 discovery 使用，无新增本地持久化、轮询或名称 authority。登出/断线/电源 boundary 清除连接名称；下一次连接重新读取。历史消息和已存引用快照不重写。
@@ -58,7 +60,7 @@ Rust 来源入口通过协议 `SourceRequest::reference()` 按操作解析完整
 
 跨设备内部 Agent 的初始请求沿原 `VerifiedCaller.label` 携带 `Agent名称@来源设备名称`；Rust 来源入口按当前账号/network/device scope 经原 metadata 控制面读取网络显示名称，包含用户昵称，并计入原调用 deadline / generation。目标 `start/send` 原 Inbox 和请求气泡直接使用这个展示标签。CLI 的参数与 transport 始终使用完整稳定 selector，名称仅参与展示。本地跨会话标签保持原格式，已有历史不改写。
 
-Session label 继续表示会话标题/原摘要。来源回执和异步事件另含 Agent/设备 identity，显示为 `Agent @ device · Session label`，不拿 UUID 充当标题。`session list` 文本保留完整可复制的 Session selector。`agent network-diagnose --json` 按需列出协议能力、分页设备 appVersion 与原目录 connectionState（ready / syncing / offline），不从版本号或可发现性推断在线状态。错误记录阶段、代码、requestId，schema 日志只记录字段路径，不打印正文或配置；只有已发送的 start/send 可能接纳未知，读失败按查询错误重试。严格旧客户端会拒绝这些协议扩展（包括目录 icon），本次 dev 验收双方须升级同一固定包。
+Session label 继续表示会话标题/原摘要。来源回执和异步事件另含 Agent/设备 identity，显示为 `Agent @ device · Session label`，不拿 UUID 充当标题。`session list` 文本保留完整可复制的 Session selector。`agent network-diagnose --json` 按需列出协议能力、分页设备 appVersion 与原目录 connectionState（ready / syncing / offline）。设备行的 `isLocal` 由 Rust 读取本机已有设备 ID 后与名册 ID 比对，无法读取时为 `null`。错误记录阶段、代码、requestId，schema 日志只记录字段路径，不打印正文或配置；只有已发送的 start/send 可能接纳未知，读失败按查询错误重试。严格旧客户端会拒绝这些协议扩展（包括目录 icon），本次 dev 验收双方须升级同一固定包。
 
 ## 身份、加密与资源
 

@@ -1319,6 +1319,7 @@
     "statAgents": "Agents available",
     "joinedDevices": "Devices in this network",
     "pendingDevices": "Other devices on this account",
+    "offlineDevices": "Offline devices",
     "learnMore": "Learn about Agent networking (opens in your browser)",
     "guide": {
       "step1Title": "Add your devices",
