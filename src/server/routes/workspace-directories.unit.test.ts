@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -52,6 +52,10 @@ describe('Agent workspace directories', () => {
     const mino = join(dataDir, 'projects', 'mino');
     await mkdir(mino, { recursive: true });
     expect(() => assertSessionPrimaryDirectory(mino)).not.toThrow();
+    const renamedProjects = join(dataDir, 'Projects', 'Mino');
+    if (process.platform === 'darwin' && await stat(renamedProjects).then(() => true, () => false)) {
+      expect(() => assertSessionPrimaryDirectory(renamedProjects)).not.toThrow();
+    }
     await rm(mino, { recursive: true });
     await symlink(related, mino, 'junction');
     expect(() => assertSessionPrimaryDirectory(mino)).toThrow('no longer resolves');
@@ -62,6 +66,32 @@ describe('Agent workspace directories', () => {
 
     await rm(primary, { recursive: true });
     expect(() => assertSessionPrimaryDirectory(dataDir)).toThrow('primary directory is unavailable');
+  });
+
+  it.runIf(process.platform === 'darwin')('accepts historical workspace spelling on a case-insensitive volume', async ({ skip }) => {
+    const savedPrimary = join(root, 'Primary');
+    if (!await stat(savedPrimary).then(() => true, () => false)) return skip();
+    const nested = join(primary, 'ΟΣ');
+    await mkdir(nested);
+    expect(() => assertSessionPrimaryDirectory(join(savedPrimary, 'οσ'))).not.toThrow();
+    expect(resolveSessionWorkspaceDirectories(savedPrimary, { relatedWorkspacePaths: [primary, join(root, 'Related')] }))
+      .toEqual({ primaryPath: savedPrimary, relatedPaths: [related], unavailablePaths: [] });
+  });
+
+  it.runIf(process.platform === 'darwin')('keeps separate roots with case-distinct names on a sensitive volume', async ({ skip }) => {
+    const another = join(root, 'Primary');
+    if (await stat(another).then(() => true, () => false)) return skip();
+    await mkdir(another);
+    expect(resolveSessionWorkspaceDirectories(primary, { relatedWorkspacePaths: [another] }).relatedPaths).toEqual([another]);
+  });
+
+  it.runIf(process.platform === 'darwin')('applies the private data boundary to the physical spelling', async ({ skip }) => {
+    vi.stubEnv('HOME', root);
+    await mkdir(join(root, '.myagents', 'private'), { recursive: true });
+    const persisted = join(root, '.MyAgents', 'private');
+    if (!await stat(persisted).then(() => true, () => false)) return skip();
+    expect(resolveSessionWorkspaceDirectories(primary, { relatedWorkspacePaths: [persisted] }).unavailablePaths)
+      .toEqual([persisted]);
   });
 
   it('switches roles with stable identity and keeps the previous Session snapshot', async () => {
