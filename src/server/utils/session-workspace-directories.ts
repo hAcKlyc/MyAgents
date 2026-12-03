@@ -1,9 +1,11 @@
 import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { isProjectArchived, isProjectVisibleToUser } from '../../shared/config-types';
 import type { SessionMetadata } from '../types/session';
 import { loadProjects } from './admin-config';
-import { validateWorkspaceForRegistration } from './agent-workspace-identity';
+import { stripWindowsVerbatimPrefix, validateWorkspaceForRegistration } from './agent-workspace-identity';
+import { getHomeDirOrNull } from './platform';
 
 export type SessionWorkspaceSnapshot = Pick<SessionMetadata, 'projectId' | 'relatedWorkspacePaths'>;
 export type SessionWorkspaceBirth = SessionWorkspaceSnapshot & { agentDir: string };
@@ -74,21 +76,41 @@ export function validateSavedWorkspacePath(path: string): string | undefined {
 
 export class SessionPrimaryDirectoryError extends Error {}
 
+function physicalDirectory(path: string): string {
+  const canonical = realpathSync.native(path);
+  if (!statSync(canonical).isDirectory()) throw new Error('Not a directory');
+  return process.platform === 'win32' ? stripWindowsVerbatimPrefix(canonical) : canonical;
+}
+
 export function assertSessionPrimaryDirectory(primaryPath: string): void {
+  const saved = process.platform === 'win32' ? stripWindowsVerbatimPrefix(primaryPath) : primaryPath;
   let canonical: string;
   try {
-    canonical = realpathSync.native(primaryPath);
-    if (!statSync(canonical).isDirectory()) throw new Error('Not a directory');
+    canonical = physicalDirectory(primaryPath);
   } catch {
     throw new SessionPrimaryDirectoryError(`Workspace primary directory is unavailable: ${primaryPath}`);
   }
   // Historical macOS Sessions could record system path aliases.
   const persisted = process.platform === 'darwin'
-    ? primaryPath.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1')
-    : primaryPath;
-  if (!workspacePathsEqual(canonical, persisted)) {
-    throw new SessionPrimaryDirectoryError(`Workspace primary directory no longer resolves to its saved location: ${primaryPath}`);
+    ? saved.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1')
+    : saved;
+  if (workspacePathsEqual(canonical, persisted)) return;
+  // The helper and older app-managed projects record paths within the app's
+  // data directory. Accept its redirection, while verifying managed projects
+  // still resolve to the same relative location beneath it.
+  const home = getHomeDirOrNull();
+  if (home) {
+    const appDataDir = resolve(home, '.myagents');
+    if (workspacePathsEqual(saved, appDataDir)) return;
+    if (workspacePathsEqual(dirname(saved), resolve(appDataDir, 'projects'))) {
+      try {
+        if (workspacePathsEqual(canonical, resolve(physicalDirectory(appDataDir), 'projects', basename(saved)))) return;
+      } catch {
+        // The app data directory is unavailable. Keep the saved root blocked.
+      }
+    }
   }
+  throw new SessionPrimaryDirectoryError(`Workspace primary directory no longer resolves to its saved location: ${primaryPath}`);
 }
 
 export function resolveSessionWorkspaceDirectories(primaryPath: string, snapshot: SessionWorkspaceSnapshot) {

@@ -35,6 +35,8 @@ Session 不是单一对象，而是同一产品会话在不同生命周期阶段
 
 已有 Session 的主目录不可用时，Sidecar 仍服务已保存的历史。运行时启动、执行和使用原生历史的操作会校验持久的主目录。全局技能与命令投影只在已存在的主目录下创建子目录。主目录恢复后，首次启动 builtin 重新执行原有的 SDK transcript probe，保留该 Session 的原生身份。
 
+小助理使用 App 数据目录 `~/.myagents` 作为主目录，允许操作系统目录重定向，目标仍须存在且为目录。旧版内置 Mino 等 App 受管工作区可沿同一个数据目录重定向访问，且必须仍解析到实际数据目录下的同名 `projects` 子目录。其它 Session 主目录和附加目录按各自保存的位置校验。
+
 builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcript 是否存在：
 
 1. probe 成功且 transcript 存在时，以 `resume` 恢复；

@@ -78,23 +78,49 @@ pub(crate) fn current_project_workspace(project_id: &str) -> Result<Option<Sessi
 }
 
 pub(crate) fn validate_session_primary_directory(path: &str) -> Result<(), String> {
+    validate_primary_directory(path, crate::app_dirs::myagents_data_dir().as_deref())
+}
+
+fn validate_primary_directory(path: &str, app_data_dir: Option<&Path>) -> Result<(), String> {
     let canonical = std::fs::canonicalize(path)
         .map(crate::commands::normalize_security_path)
         .map_err(|_| format!("Agent primary directory is unavailable: {path}"))?;
     if !canonical.is_dir() {
         return Err(format!("Agent primary directory is unavailable: {path}"));
     }
-    let expected = Path::new(path);
+    let expected = crate::commands::normalize_security_path(Path::new(path).to_path_buf());
+    let identity = |path: &Path| crate::cron_task::normalize_path(&path.to_string_lossy());
+    let saved_identity = identity(&expected);
     #[cfg(target_os = "macos")]
     let expected = ["tmp", "var"].into_iter()
         .find(|alias| expected.starts_with(Path::new("/").join(alias)))
         .map(|_| Path::new("/private").join(path.trim_start_matches('/')))
-        .unwrap_or_else(|| expected.to_path_buf());
-    if crate::cron_task::normalize_path(&canonical.to_string_lossy())
-        != crate::cron_task::normalize_path(&expected.to_string_lossy()) {
-        return Err(format!("Agent primary directory no longer resolves to its saved location: {path}"));
+        .unwrap_or(expected);
+    let canonical_identity = identity(&canonical);
+    if canonical_identity == identity(&expected) {
+        return Ok(());
     }
-    Ok(())
+    // Same admission policy as Node's assertSessionPrimaryDirectory.
+    if let Some(dir) = app_data_dir {
+        if saved_identity == identity(dir) {
+            return Ok(());
+        }
+        let saved = Path::new(path);
+        if let (Some(parent), Some(name)) = (saved.parent(), saved.file_name()) {
+            let parent = crate::commands::normalize_security_path(parent.to_path_buf());
+            if identity(&parent) == identity(&dir.join("projects")) {
+                if let Ok(physical) = std::fs::canonicalize(dir) {
+                    let resolved = crate::commands::normalize_security_path(physical).join("projects").join(name);
+                    if canonical_identity == identity(&resolved) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Agent primary directory no longer resolves to its saved location: {path}"
+    ))
 }
 
 pub(crate) fn redact_session_metadata(mut session: Value) -> Option<Value> {
@@ -417,6 +443,32 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_app_owned_logical_root_accepts_redirection() {
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().join("physical");
+        let data_dir = root.path().join(".myagents");
+        let other_alias = root.path().join("other-workspace");
+        std::fs::create_dir(&physical).unwrap();
+        std::fs::create_dir_all(physical.join("projects/mino")).unwrap();
+        std::os::unix::fs::symlink(&physical, &data_dir).unwrap();
+        std::os::unix::fs::symlink(&physical, &other_alias).unwrap();
+
+        assert!(super::validate_primary_directory(data_dir.to_str().unwrap(), Some(&data_dir)).is_ok());
+        let mino = data_dir.join("projects/mino");
+        assert!(super::validate_primary_directory(mino.to_str().unwrap(), Some(&data_dir)).is_ok());
+        std::fs::remove_dir(&mino).unwrap();
+        std::os::unix::fs::symlink(root.path(), &mino).unwrap();
+        assert!(super::validate_primary_directory(mino.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("no longer resolves"));
+        assert!(super::validate_primary_directory(other_alias.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("no longer resolves"));
+        std::fs::remove_dir_all(&physical).unwrap();
+        assert!(super::validate_primary_directory(data_dir.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("unavailable"));
+    }
 
     #[test]
     fn projects_legacy_mcp_selection_without_changing_snapshot_authority() {

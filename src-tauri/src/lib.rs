@@ -734,6 +734,7 @@ pub fn run() {
             workspace_files::files_b64::cmd_workspace_read_files_b64,
             workspace_files::user_attachments::cmd_prepare_user_image_attachments,
             workspace_files::check_paths::cmd_workspace_check_paths,
+            workspace_files::check_paths::cmd_workspace_resolve_primary_path,
             workspace_files::check_paths::cmd_check_local_paths,
             workspace_files::transfer::cmd_workspace_copy_paths,
             workspace_files::transfer::cmd_workspace_copy_internal,

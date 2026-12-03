@@ -40,7 +40,28 @@ describe('Agent workspace directories', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
+  });
+
+  it('admits the redirected app data directory used by new and existing helper sessions', async () => {
+    const dataDir = join(root, '.myagents');
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', root);
+    await symlink(primary, dataDir, 'junction');
+    expect(() => assertSessionPrimaryDirectory(dataDir)).not.toThrow();
+    const mino = join(dataDir, 'projects', 'mino');
+    await mkdir(mino, { recursive: true });
+    expect(() => assertSessionPrimaryDirectory(mino)).not.toThrow();
+    await rm(mino, { recursive: true });
+    await symlink(related, mino, 'junction');
+    expect(() => assertSessionPrimaryDirectory(mino)).toThrow('no longer resolves');
+
+    const unrelatedAlias = join(root, 'another-workspace');
+    await symlink(primary, unrelatedAlias, 'junction');
+    expect(() => assertSessionPrimaryDirectory(unrelatedAlias)).toThrow('no longer resolves');
+
+    await rm(primary, { recursive: true });
+    expect(() => assertSessionPrimaryDirectory(dataDir)).toThrow('primary directory is unavailable');
   });
 
   it('switches roles with stable identity and keeps the previous Session snapshot', async () => {

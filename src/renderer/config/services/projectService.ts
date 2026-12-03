@@ -1,6 +1,7 @@
 import { nextAgentNetworkExposureRevision } from "../../../shared/config-types";
 import { normalizeProjectMcpSelections } from '../../../shared/mcpSelection';
 // Project management — CRUD, touch, sort
+import { invoke } from '@tauri-apps/api/core';
 import { join, basename } from '@tauri-apps/api/path';
 
 import type { Project } from '../types';
@@ -148,13 +149,19 @@ export async function addProject(
 
     return withProjectsLock(async () => {
         const projects = await loadProjects();
-        const blocking = options.onExisting === 'reject' ? findBlockingProject(projects, path) : undefined;
-        if (blocking) throw new ProjectAlreadyExistsError(blocking);
+        let savedPath = path;
+        if (options.onExisting === 'reject') {
+            const selected = findBlockingProject(projects, path);
+            if (selected) throw new ProjectAlreadyExistsError(selected);
+            savedPath = await invoke<string>('cmd_workspace_resolve_primary_path', { path });
+            const canonical = findBlockingProject(projects, savedPath);
+            if (canonical) throw new ProjectAlreadyExistsError(canonical);
+        }
 
         // #320: dedup by canonical workspace identity, not raw `===`, so a path
         // arriving in a different separator/case form doesn't create a duplicate
         // project pointing at the same directory.
-        const existing = projects.find((p) => workspacePathsEqual(p.path, path));
+        const existing = projects.find((p) => workspacePathsEqual(p.path, path) || workspacePathsEqual(p.path, savedPath));
         if (existing) {
             console.log('[configService] Project already exists, updating lastOpened');
             existing.lastOpened = new Date().toISOString();
@@ -182,7 +189,7 @@ export async function addProject(
         const newProject: Project = {
             id: crypto.randomUUID(),
             name,
-            path,
+            path: savedPath,
             lastOpened: new Date().toISOString(),
             providerId: null,
             permissionMode: null,
