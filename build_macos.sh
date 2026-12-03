@@ -512,7 +512,11 @@ for TARGET in "${BUILD_TARGETS[@]}"; do
     node "${PROJECT_DIR}/scripts/prepare-cuse-bundle.mjs" "$TARGET"
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "${PROJECT_DIR}/bundled-skills/cuse/scripts/cuse"
 
-    echo -e "  ${CYAN}Apple 公证上传：关闭 S3 加速${NC}"
+    if [[ "${APPLE_NOTARY_S3_ACCELERATION:-0}" == 1 ]]; then
+        echo -e "  ${CYAN}Apple 公证上传：开启 S3 加速${NC}"
+    else
+        echo -e "  ${CYAN}Apple 公证上传：关闭 S3 加速${NC}"
+    fi
     PATH="${PROJECT_DIR}/scripts/macos-notary-tools:$PATH" npm run tauri:build:prepared -- --target "$TARGET" --config "$BUILD_ASSETS_CONFIG"
 
     # Tauri 2.11.4 does not check stapler's exit status. Confirm the actual ticket

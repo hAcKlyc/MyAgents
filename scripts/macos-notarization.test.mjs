@@ -27,13 +27,19 @@ function fixture(t) {
   return { root, shimDir };
 }
 
-test('notarization disables acceleration without changing credentials, JSON output or wait', unix, t => {
+test('notarization selects the upload endpoint without changing credentials, JSON output or wait', unix, t => {
   const { shimDir } = fixture(t);
   const args = ['notarytool', 'submit', '/a path/MyAgents.zip', '--output-format', 'json', '--wait', '--key', '/key path/key.p8', '--key-id', 'test-key', '--issuer', 'test-issuer'];
-  const r = spawnSync(join(shimDir, 'xcrun'), args, { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout), [...args, '--no-s3-acceleration']);
-  assert.equal(r.stderr, 'tool stderr');
+  const env = { ...process.env };
+  delete env.APPLE_NOTARY_S3_ACCELERATION;
+  for (const [value, flag] of [['', '--no-s3-acceleration'], ['0', '--no-s3-acceleration'], ['1', '--s3-acceleration']]) {
+    const r = spawnSync(join(shimDir, 'xcrun'), args, {
+      encoding: 'utf8', env: value ? { ...env, APPLE_NOTARY_S3_ACCELERATION: value } : env,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), [...args, flag]);
+    assert.equal(r.stderr, 'tool stderr');
+  }
 });
 
 test('other Apple tools and notarization queries keep their arguments and failure status', unix, t => {
@@ -60,10 +66,10 @@ test('release invocation scopes the dispatcher to Tauri for both architectures',
   assert.ok(invocation);
   for (const target of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
     const r = spawnSync('bash', ['-c', `${invocation}\n[[ "$PATH" == "$ORIGINAL_PATH" ]]`], {
-      encoding: 'utf8', env: { ...process.env, PATH: `${tools}:${process.env.PATH}`, ORIGINAL_PATH: `${tools}:${process.env.PATH}`, PROJECT_DIR: root, TARGET: target, BUILD_ASSETS_CONFIG: '{}' },
+      encoding: 'utf8', env: { ...process.env, PATH: `${tools}:${process.env.PATH}`, ORIGINAL_PATH: `${tools}:${process.env.PATH}`, PROJECT_DIR: root, TARGET: target, BUILD_ASSETS_CONFIG: '{}', APPLE_NOTARY_S3_ACCELERATION: '1' },
     });
     assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(JSON.parse(r.stdout), ['notarytool', 'submit', target, '--output-format', 'json', '--wait', '--no-s3-acceleration']);
+    assert.deepEqual(JSON.parse(r.stdout), ['notarytool', 'submit', target, '--output-format', 'json', '--wait', '--s3-acceleration']);
   }
 });
 

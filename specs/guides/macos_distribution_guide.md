@@ -182,7 +182,7 @@ curl --connect-timeout 10 --max-time 20 -I https://notary-submissions-prod.s3.us
 
 网络恢复后重新运行 `./build_macos.sh`，既有 Cargo 缓存可复用。若仅重试打包，必须确认源码、业务 bundle 和 staging 资源仍与失败的同一 target 对应；在仓库根目录加载原 `.env` 后，可用 `PATH="$PWD/scripts/macos-notary-tools:$PATH" npm exec tauri bundle -- --target aarch64-apple-darwin`（Intel 改用 `x86_64-apple-darwin`）。资源或代码已经变化时应重新完整构建，避免打包混合产物。
 
-如已有 submission ID，先用 `notarytool info` / `log` 和原认证方式查询结果。正式构建现已通过仅在本次 Tauri 调用生效的工具适配，给 `notarytool submit` 添加 `--no-s3-acceleration`；无需手动补交，也不改变全局代理。直接调用 Tauri 不会自动带上该适配。当前 Tauri CLI 没有此参数的原生配置，不能靠设置自造环境变量生效。`notarytool --timeout` 控制等待公证结果的时限，不能修复连接超时。不要用跳过签名、公证或 stapling 的方式让正式发布显示成功。
+如已有 submission ID，先用 `notarytool info` / `log` 和原认证方式查询结果。正式构建默认使用普通 S3 入口，可在本地 `.env` 中加 `APPLE_NOTARY_S3_ACCELERATION=1` 来改用加速入口。上面的单独打包命令也会读取此设置，前提是加载 `.env` 时导出变量。`notarytool --timeout` 只控制等待公证结果的时限。正式发布需要完成签名、公证和票据附加。
 
 参考：[Apple 公证工作流](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)、[Tauri CLI 2.11.4 公证实现](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.4/crates/tauri-macos-sign/src/lib.rs)。
 

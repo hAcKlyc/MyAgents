@@ -46,7 +46,7 @@ macOS 正式构建完成各目标打包后，收尾步骤使用同一准备入�
 
 ## macOS 公证上传
 
-`build_macos.sh` 在每个目标的 Tauri 调用中临时将 `scripts/macos-notary-tools` 放到 PATH 前端。该目录的 `xcrun` 适配仅对 `notarytool submit` 添加 `--no-s3-acceleration`，再 `exec /usr/bin/xcrun`；查询、公证票据附加、编译工具查找及其参数、输出、退出码均原样传递。当前 Tauri 2.11.4 没有此上传选项，适配范围限定为正式构建子进程，不修改系统工具、代理、全局 PATH 或凭据，也不接管 Tauri 的 ZIP 签名、公证等待、DMG 和 updater 打包顺序。
+`build_macos.sh` 在每个目标的 Tauri 调用中临时将 `scripts/macos-notary-tools` 放到 PATH 前端。该目录的 `xcrun` 适配仅为 `notarytool submit` 选择上传参数，再 `exec /usr/bin/xcrun`。默认传 `--no-s3-acceleration`，设置 `APPLE_NOTARY_S3_ACCELERATION=1` 时传 `--s3-acceleration`。可在本地 `.env` 中设置，构建日志会显示使用的模式。查询、公证票据附加、编译工具查找及其参数、输出、退出码均原样传递。当前 Tauri 2.11.4 没有此上传选项，适配范围限定为正式构建子进程，不修改系统工具、代理、全局 PATH 或凭据，也不接管 Tauri 的 ZIP 签名、公证等待、DMG 和 updater 打包顺序。
 
 正式构建默认绕过 S3 加速上传入口；这不保证所有网络故障都能消失，失败仍由原工具返回。Tauri 2.11.4 未检查 stapler 的退出码，因此每个目标返回后必须通过 `codesign --verify --deep --strict`、`stapler validate` 和 `spctl --assess` 才报告完成。升级 Tauri 时核对其 `xcrun notarytool submit` 调用形态；若上游提供正式选项，应使用该选项移除适配。`macos-notarization.test.mjs` 覆盖参数与退出码保真、两架构接线、PATH 隔离和未验证产物的失败短路。
 
