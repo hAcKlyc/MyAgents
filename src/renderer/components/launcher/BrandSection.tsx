@@ -1,3 +1,4 @@
+import type { SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import type { RuntimeOption } from '@/components/runtimePresentation';
 import type { AppConfig } from '@/config/types';
 /**
@@ -152,6 +153,7 @@ interface BrandSectionProps {
   runtimeDetecting?: boolean;
   runtimeDetectionFailed?: boolean;
   onRuntimeDetectAgain?: () => void;
+  systemCliUpdates?: SystemCliUpdates;
   onRuntimeChange?: (runtime: RuntimeOption) => void;
   /** All runtimes (builtin + external) so the row's chip shows the full picture.
    *  Distinct from `runtime` which is the *external* runtime when in external mode. */
@@ -213,6 +215,7 @@ export default memo(function BrandSection({
   runtimeDetecting,
   runtimeDetectionFailed,
   onRuntimeDetectAgain,
+  systemCliUpdates,
   onRuntimeChange,
   activeRuntime,
   managedCodexConfig,
@@ -805,6 +808,7 @@ export default memo(function BrandSection({
                   runtimeDetecting={runtimeDetecting}
                   runtimeDetectionFailed={runtimeDetectionFailed}
                   onRuntimeDetectAgain={onRuntimeDetectAgain}
+                  systemCliUpdates={systemCliUpdates}
                   onRuntimeChange={onRuntimeChange}
                 />
               </div>

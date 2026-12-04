@@ -127,7 +127,7 @@ impl ChildTree {
         self.kill()?;
         let started = std::time::Instant::now();
         loop {
-            if self.try_wait_tree(pid)? {
+            if self.has_exited()? {
                 return Ok(());
             }
             if started.elapsed() >= FORCE_TREE_SHUTDOWN_TIMEOUT {
@@ -140,13 +140,17 @@ impl ChildTree {
         }
     }
 
-    fn try_wait_tree(&mut self, _pid: u32) -> std::io::Result<bool> {
-        let root_exited = self.child.try_wait()?.is_some();
+    /// Check the entire owned group/job, including descendants that outlive the root.
+    pub(crate) fn has_exited(&mut self) -> std::io::Result<bool> {
+        if self.child.try_wait()?.is_none() {
+            return Ok(false);
+        }
         #[cfg(unix)]
-        let tree_exited = !unix_group_exists(-(_pid as i32));
-        #[cfg(not(unix))]
-        let tree_exited = root_exited;
-        Ok(root_exited && tree_exited)
+        return Ok(!unix_group_exists(-(self.child.id() as i32)));
+        #[cfg(windows)]
+        return self.job.is_empty();
+        #[cfg(not(any(unix, windows)))]
+        Ok(true)
     }
 }
 
@@ -158,13 +162,9 @@ pub(crate) fn settle_tree(
     child: &Arc<Mutex<ChildTree>>,
     natural_grace: Duration,
 ) -> std::io::Result<()> {
-    let pid = child.lock().map_err(|_| child_lock_error())?.child.id();
     let started = std::time::Instant::now();
     loop {
-        let exited = child
-            .lock()
-            .map_err(|_| child_lock_error())?
-            .try_wait_tree(pid)?;
+        let exited = child.lock().map_err(|_| child_lock_error())?.has_exited()?;
         if exited {
             return Ok(());
         }
@@ -356,22 +356,23 @@ fn unix_group_exists(pgid: i32) -> bool {
 
 #[cfg(target_os = "windows")]
 mod windows_job {
-    use super::{Child, Command, CREATE_NO_WINDOW};
+    use super::{CREATE_NO_WINDOW, Child, Command};
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
     };
 
     pub(super) struct Job {
@@ -403,6 +404,23 @@ mod windows_job {
 
         fn raw(&self) -> HANDLE {
             self.handle.as_raw_handle()
+        }
+
+        pub(super) fn is_empty(&self) -> std::io::Result<bool> {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+            let result = unsafe {
+                QueryInformationJobObject(
+                    self.raw(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses == 0)
         }
 
         pub(super) fn terminate(&self) -> std::io::Result<()> {

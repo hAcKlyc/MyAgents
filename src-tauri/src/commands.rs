@@ -3686,6 +3686,17 @@ struct RuntimeDetectionCache {
     results: HashMap<String, RuntimeDetectionResult>,
 }
 
+type SystemCodexVersionCache = (PathBuf, Instant, Option<String>);
+static SYSTEM_CODEX_VERSION: Mutex<Option<SystemCodexVersionCache>> = Mutex::new(None);
+static RUNTIME_DETECTIONS: Mutex<Option<RuntimeDetectionCache>> = Mutex::new(None);
+
+pub(crate) fn invalidate_runtime_detection(codex: bool) {
+    RUNTIME_DETECTIONS.lock().unwrap_or_else(|error| error.into_inner()).take();
+    if codex {
+        SYSTEM_CODEX_VERSION.lock().unwrap_or_else(|error| error.into_inner()).take();
+    }
+}
+
 const RUNTIME_DETECTION_CACHE_TTL: Duration = Duration::from_secs(30);
 const RUNTIME_DETECTION_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -3812,16 +3823,12 @@ pub async fn cmd_detect_runtimes<R: Runtime>(
 /// of the Launcher inventory and its other runtimes.
 #[tauri::command]
 pub async fn cmd_system_codex_version() -> Option<String> {
-    type VersionCache = (PathBuf, Instant, Option<String>);
-    static CACHE: OnceLock<Mutex<Option<VersionCache>>> = OnceLock::new();
-
     if !crate::runtime_distribution_policy::policy().allows_external("codex") {
         return None;
     }
     tauri::async_runtime::spawn_blocking(|| {
         let path = crate::system_binary::find("codex")?;
-        let mut cache = CACHE
-            .get_or_init(|| Mutex::new(None))
+        let mut cache = SYSTEM_CODEX_VERSION
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_path, checked_at, version)) = cache.as_ref() {
@@ -3842,8 +3849,7 @@ fn detect_runtimes_blocking(
     resource_dir: Option<PathBuf>,
     force: bool,
 ) -> HashMap<String, RuntimeDetectionResult> {
-    static CACHE: Mutex<Option<RuntimeDetectionCache>> = Mutex::new(None);
-    cached_runtime_detection(&CACHE, force, || {
+    cached_runtime_detection(&RUNTIME_DETECTIONS, force, || {
         if force {
             crate::system_binary::refresh_shell_environment(true);
         }
@@ -3880,9 +3886,9 @@ fn cli_catalog_revision(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SystemCliCatalogTarget {
-    executable: String,
-    search_path: String,
-    revision: String,
+    pub(crate) executable: String,
+    pub(crate) search_path: String,
+    pub(crate) revision: String,
 }
 
 pub(crate) fn system_cli_catalog_target(binary_name: &str) -> Option<SystemCliCatalogTarget> {

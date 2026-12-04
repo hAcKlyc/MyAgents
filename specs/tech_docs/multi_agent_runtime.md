@@ -102,6 +102,12 @@ Claude SDK 与 DSH 的权限展示名称可以相同，传参词汇仍各自独�
 
 Managed Runtime 的目标下载版本以 `src/shared/managed-codex-runtime.json` 为唯一锁定源；当前进程使用安装器已经原子发布并校验的 installed identity。更新下载期间不得因为目标锁变化而阻断现有健康版本或已有 Session。
 
+### Launcher 系统 CLI 更新
+
+Launcher 先用 `cmd_detect_runtimes` 发现安装，运行环境菜单打开后再用 `cmd_system_cli_versions` 异步读取外部 CLI 版本。版本读取失败不改变安装状态。Rust 的 `system_cli_update` 持有用户主动触发的原生更新进程，使用与发现一致的绝对入口和 PATH。更新请求校验实际安装身份，原生 Claude 验证入口经过安装器管理的启动器，npm Codex 验证 shim 与 `npm root -g` 属于同一安装，原生 Antigravity 由其 updater 替换实际入口。其他无法定位写入目标的安装由对应 CLI 的终端入口管理。
+
+结果以更新后的同一启动入口为准。Claude Code 和 Antigravity 明确返回已最新且版本一致时可显示该状态。Codex 更新的成功退出可能包含同版本的 npm 安装，使用版本对比判断结果。菜单关闭不取消更新。App 退出通过已有进程准入与终止流程处理，不改动既有聊天的 Runtime binding。
+
 ### Integrated DSH identity
 
 打包时的 DSH 来源由 [构建资源准备](build_resource_preparation.md#integrated-dsh-构建来源) 选定。Release lock 是正式包的 authority；显式本地 Dev 构建从已验证 handoff 派生一次性 effective lock。两种来源都在打包前冻结相同的 TypeScript/Rust 运行身份，不进入 Agent 设置或 Session 可变配置。

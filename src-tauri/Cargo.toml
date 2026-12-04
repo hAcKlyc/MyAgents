@@ -31,6 +31,7 @@ sha2 = "0.10"
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 semver = "1"
+tempfile = "3.10"
 url = "2"
 percent-encoding = "2"
 log = "0.4"
@@ -212,7 +213,6 @@ cpal = { version = "=0.18.2", features = ["pipewire"] }
 
 [dev-dependencies]
 tauri = { version = "=2.11.2", features = ["test"] }
-tempfile = "3.10"
 
 # Daily development needs actionable backtraces, not full variable/type DWARF.
 # Tests inherit this profile. Opt into full debugger data when needed with

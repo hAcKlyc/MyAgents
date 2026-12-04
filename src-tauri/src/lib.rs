@@ -12,6 +12,7 @@ pub mod browser_runtime_authority;
 pub mod cli;
 pub mod cliproxy;
 mod commands;
+mod system_cli_update;
 pub mod config_io;
 mod crash_artifact_retention;
 pub mod cron_task;
@@ -516,6 +517,8 @@ pub fn run() {
             // Agent Runtime detection (v0.1.59)
             commands::cmd_detect_runtimes,
             commands::cmd_system_codex_version,
+            system_cli_update::cmd_system_cli_versions,
+            system_cli_update::cmd_update_system_cli,
             managed_codex::cmd_managed_codex_status,
             managed_codex::cmd_managed_codex_download,
             managed_codex::cmd_managed_codex_check_update,
@@ -1953,6 +1956,7 @@ pub fn run() {
                             false
                         }
                     };
+                    system_cli_update::shutdown();
                     process_cmd::settle_pending_tree_terminations();
                     // Clean up terminal PTY sessions
                     let ts = terminal_state_for_exit.clone();

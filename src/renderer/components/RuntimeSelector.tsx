@@ -1,7 +1,7 @@
 // RuntimeSelector — dropdown to switch between Agent Runtime types (v0.1.59)
 // Used by the Launcher and Agent settings; a Chat Session's Runtime is read-only.
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   CheckIcon,
   ChevronUpIcon,
@@ -15,6 +15,7 @@ import Tip from '@/components/Tip';
 import { RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
+import type { SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
@@ -35,10 +36,11 @@ const RUNTIME_OPTIONS: { type: RuntimeOption; group: 'integrated' | 'external' }
   { type: 'codex', group: 'external' },
 ];
 
-function RuntimeGroupHeading({ group }: { group: 'integrated' | 'external' }) {
+function RuntimeGroupHeading({ group, showsCliUpdates }: { group: 'integrated' | 'external'; showsCliUpdates: boolean }) {
   const { t } = useTranslation('chat');
   const label = t(group === 'integrated' ? 'runtime.integrated' : 'runtime.externalCli');
-  const description = t(group === 'integrated' ? 'runtime.integratedHelp' : 'runtime.externalCliHelp');
+  const description = t(group === 'integrated' ? 'runtime.integratedHelp'
+    : showsCliUpdates ? 'runtime.externalCliLauncherHelp' : 'runtime.externalCliHelp');
 
   return (
     <div className="flex items-center gap-1.5 px-3 pb-1.5 pt-2 text-xs font-medium text-[var(--ink-muted)]">
@@ -66,6 +68,7 @@ interface RuntimeSelectorProps {
   detecting?: boolean;
   detectionFailed?: boolean;
   onDetectAgain?: () => void;
+  systemCliUpdates?: SystemCliUpdates;
   onChange: (runtime: RuntimeOption) => void;
   variant?: 'launcher' | 'panel';
   onOpenSettings?: () => void;
@@ -86,6 +89,7 @@ export default memo(function RuntimeSelector({
   detecting = false,
   detectionFailed = false,
   onDetectAgain,
+  systemCliUpdates,
   onChange,
   variant = 'launcher',
   onOpenSettings, onOpenChange, onNavigateToProvider,
@@ -97,11 +101,14 @@ export default memo(function RuntimeSelector({
 }: RuntimeSelectorProps) {
   const { t } = useTranslation('chat');
   const [open, setMenuOpen] = useState(false);
+  const onSystemCliMenuOpen = systemCliUpdates?.onOpenChange;
   const setOpen = useCallback((next: boolean) => {
     setMenuOpen(next);
     onOpenChange?.(next);
-  }, [onOpenChange]);
+    onSystemCliMenuOpen?.(next);
+  }, [onOpenChange, onSystemCliMenuOpen]);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const versionId = useId();
 
   useEffect(() => {
     if (!disabled || !open) return;
@@ -189,6 +196,21 @@ export default memo(function RuntimeSelector({
             !!(detection?.installed && detection.reason !== 'protocol-mismatch');
           const selected = !follow?.selected && type === value;
           const name = RUNTIME_PRESENTATION[type].name;
+          const cli = type === 'claude-code' || type === 'antigravity' || type === 'codex' ? type : undefined;
+          const installation = cli && systemCliUpdates?.versions?.[cli];
+          const updating = !!(cli && systemCliUpdates?.updating.has(cli));
+          const showUpdate = updating || (installation && installation.path === detection?.path);
+          const selectedStyle = selected
+            ? 'bg-[var(--accent-warm-subtle)] text-[var(--accent)] [--runtime-icon-surface:var(--accent-warm-subtle)]'
+            : 'hover:bg-[var(--hover-bg)] hover:[--runtime-icon-surface:var(--hover-bg)]';
+          const selectContent = (withUpdate: boolean) => (
+            <button type="button" title={name} aria-pressed={selected}
+              className={`flex min-w-0 items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${withUpdate ? 'flex-1' : `w-full ${selectedStyle}`}`}
+              onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
+              {content}
+              {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
+            </button>
+          );
           const agyGuide = type === 'antigravity' && !available && !detecting && !detectionFailed;
           const action = isManaged && !available
             ? t(managed.reason === 'provider-disabled' ? 'runtime.enable' :
@@ -204,17 +226,36 @@ export default memo(function RuntimeSelector({
             <div key={type}>
               {(index === 0 || availableOptions[index - 1].group !== group) && <>
                 {index > 0 && <div className="mx-3 my-2 h-px bg-[var(--line-subtle)]" />}
-                <RuntimeGroupHeading group={group} />
+                <RuntimeGroupHeading group={group} showsCliUpdates={!!systemCliUpdates} />
               </>}
               {available ? (
-                <button type="button" title={name} aria-pressed={selected}
-                  className={`flex w-full items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${selected
-                    ? 'bg-[var(--accent-warm-subtle)] text-[var(--accent)] [--runtime-icon-surface:var(--accent-warm-subtle)]'
-                    : 'hover:bg-[var(--hover-bg)] hover:[--runtime-icon-surface:var(--hover-bg)]'}`}
-                  onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
-                  {content}
-                  {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
-                </button>
+                cli && showUpdate ? (
+                  <div className={`flex items-center pr-3 ${selectedStyle}`}>
+                    {selectContent(true)}
+                    <button
+                      type="button"
+                      disabled={updating}
+                      aria-label={t('runtime.cliUpdate.accessible', { name })}
+                      aria-describedby={installation ? `${versionId}-${cli}` : undefined}
+                      title={t('runtime.cliUpdate.hint')}
+                      className="group grid shrink-0 justify-items-end whitespace-nowrap rounded px-1 py-1 text-xs focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                      onClick={event => {
+                        event.stopPropagation();
+                        if (installation) systemCliUpdates?.update(cli, installation.observation);
+                      }}
+                    >
+                      <span id={`${versionId}-${cli}`} className={`col-start-1 row-start-1 text-[var(--ink-muted)] ${updating ? 'invisible' : 'group-hover:invisible group-focus-visible:invisible'}`}>
+                        {installation?.version}
+                      </span>
+                      <span aria-hidden="true" className={`col-start-1 row-start-1 text-[var(--accent)] ${updating ? 'invisible' : 'invisible group-hover:visible group-focus-visible:visible'}`}>
+                        {t('runtime.cliUpdate.check')}
+                      </span>
+                      <span aria-hidden={!updating} role={updating ? 'status' : undefined} className={`col-start-1 row-start-1 text-[var(--ink-muted)] ${updating ? '' : 'invisible'}`}>
+                        {t('runtime.cliUpdate.checking')}
+                      </span>
+                    </button>
+                  </div>
+                ) : selectContent(false)
               ) : (
                 <div className="flex w-full items-center gap-2 px-3 py-3">
                   <button type="button" disabled title={name} className="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 text-left opacity-40">
