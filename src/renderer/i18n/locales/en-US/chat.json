@@ -524,7 +524,7 @@
     "comingSoon": "Coming soon",
     "integrated": "Built-in Agent runtimes",
     "integratedHelp": "Built-in Agent runtimes. You can manage all their settings in MyAgents.",
-    "externalCli": "External CLI",
+    "externalCli": "Locally installed Agent CLIs",
     "externalCliHelp": "Other Agent runtimes installed on this computer. Manage their settings and updates in the corresponding app."
   },
   "shell": {

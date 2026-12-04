@@ -64,7 +64,7 @@ describe('RuntimeSelector i18n', () => {
       ? screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)')
       : screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' }));
     expect(screen.getByText('Built-in Agent runtimes')).toBeInTheDocument();
-    expect(screen.getByText('External CLI')).toBeInTheDocument();
+    expect(screen.getByText('Locally installed Agent CLIs')).toBeInTheDocument();
     expect(screen.getAllByText('MyAgents (DeepSeek Harness)').length).toBeGreaterThan(0);
     expect(screen.queryByText('Experimental')).not.toBeInTheDocument();
 
@@ -88,12 +88,22 @@ describe('RuntimeSelector i18n', () => {
       : screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' }));
 
     const integratedHelp = screen.getByRole('button', { name: /Built-in Agent runtimes: Built-in Agent runtimes/ });
-    const externalHelp = screen.getByRole('button', { name: /External CLI: Other Agent runtimes/ });
+    const externalHelp = screen.getByRole('button', { name: /Locally installed Agent CLIs: Other Agent runtimes/ });
     await user.hover(integratedHelp);
     expect(screen.getByRole('tooltip')).toHaveTextContent('You can manage all their settings in MyAgents.');
     await user.unhover(integratedHelp);
     await user.hover(externalHelp);
     expect(screen.getByRole('tooltip')).toHaveTextContent('Manage their settings and updates in the corresponding app.');
+  });
+
+  it('names the external CLI group in the Chinese Launcher menu', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const user = userEvent.setup();
+    render(<RuntimeSelector value="builtin" detections={detections} onChange={vi.fn()} />);
+
+    await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
+
+    expect(screen.getByText('本机已安装的 Agent CLI')).toBeInTheDocument();
   });
 
   it('distinguishes Antigravity detection progress and allows re-detection after a failure', async () => {
