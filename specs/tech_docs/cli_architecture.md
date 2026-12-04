@@ -202,6 +202,8 @@ Project identity、重复 workspace 和多 Project claim 均返回局部 diagnos
 冲突目标不可被任意选中或重建，健康 discovery 继续可用。可读配置的 identity maintenance
 失败不覆盖为整个侧栏加载错误。
 
+桌面「移除 Agent 和工作区」与内部 CLI 的 `agent remove <id> --confirm` 由 Global Sidecar 提交。移除在既有 intent lock 内按精确 ID 验证归属，持久暂停 Agent 与渠道，交给 Rust 停止渠道和主动任务，再解除 Project 声明并移除配置。文件与会话保留，工作区路径释放前固定历史会话归属。缺少 Project 的旧记录走同一入口，`agent list --unlinked` 可查看其 ID。系统预置工作区沿用可恢复的隐藏动作。
+
 ### Goal Mode 命令
 
 `myagents goal --help` 是 Goal Mode 的内置 skill 文档。系统提示词只告诉模型在明确 User 要求“Goal Mode / Goal Loop / 目标模式 / 设立目标 / 持续执行直到完成”时先运行 help，再按 help 使用子命令；不要把 help 全量塞进主 system prompt。

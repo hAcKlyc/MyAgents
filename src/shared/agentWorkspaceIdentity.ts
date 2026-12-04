@@ -8,6 +8,17 @@ import type { AgentConfig } from './types/agent';
 import { readLegacyAgentWorkspacePath } from './legacyAgentWorkspace';
 import { normalizeWorkspacePathIdentity } from './workspacePath';
 
+/** Exact IDs without a Project claim, including pathless rows left by older removal. */
+export function unlinkedAgentRecords<A extends { id: string }>(
+  projects: readonly { agentId?: string }[],
+  agents: readonly A[],
+): A[] {
+  const linked = new Set(projects.map(project => project.agentId));
+  const counts = new Map<string, number>();
+  for (const agent of agents) counts.set(agent.id, (counts.get(agent.id) ?? 0) + 1);
+  return agents.filter(agent => !!agent.id && !linked.has(agent.id) && counts.get(agent.id) === 1);
+}
+
 /**
  * The persisted Project and Agent shapes intentionally remain independently
  * evolvable. This is the required product-domain projection used after the two

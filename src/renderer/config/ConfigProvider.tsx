@@ -58,7 +58,7 @@ import {
     addProject as addProjectService,
     updateProject as updateProjectService,
     patchProject as patchProjectService,
-    removeOrHideProject as removeOrHideProjectService,
+    hideSystemPresetProject,
     touchProject as touchProjectService,
     type AddProjectExistingPolicy,
 } from './services/projectService';
@@ -68,6 +68,7 @@ import {
     migrateImBotConfigsToAgents,
     reconcilePersistedAgentWorkspaceIdentities,
     reconcilePersistedAgentWorkspaceIdentitiesLocked,
+    removeAgentWorkspace,
 } from './services/agentConfigService';
 import { isLockBusyError, withAgentConfigIntentLock, withProjectsLock } from './services/configStore';
 import { isTauriEnvironment } from '@/utils/browserMock';
@@ -75,6 +76,7 @@ import { getPlatformHiddenProviderIds, isLinuxDesktop } from '@/utils/desktopPla
 import { preserveHiddenProviderSettings } from './platformProviderSettings';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import { workspacePathsEqual } from '../../shared/workspacePath';
+import { isSystemPresetProject } from '../../shared/config-types';
 import { shareEqualJson } from '../../shared/shareEqualJson';
 import { reconcileAgentWorkspaceIdentities, resolveAgentWorkspaceProjections } from '../../shared/agentWorkspaceIdentity';
 import { normalizeUiLanguage, type SupportedLocale, type UiLanguage } from '../../shared/i18n';
@@ -250,7 +252,7 @@ export interface ConfigActionsValue {
     addProject: (path: string, options?: AddProjectOptions) => Promise<Project>;
     updateProject: (project: Project) => Promise<void>;
     patchProject: (projectId: string, updates: Partial<Omit<Project, 'id'>>) => Promise<void>;
-    removeProject: (projectId: string) => Promise<void>;
+    removeProject: (projectId: string, expectedAgentId?: string) => Promise<void>;
     touchProject: (projectId: string) => Promise<void>;
     // Providers
     addCustomProvider: (provider: Provider) => Promise<void>;
@@ -1036,25 +1038,31 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         }
     }, [acceptLocalDiskWrite]);
 
-    const removeProject = useCallback(async (projectId: string) => {
-        const result = await removeOrHideProjectService(projectId);
-        if (!result) return;
-
-        if (acceptLocalDiskWrite()) {
-            if (result.action === 'hidden') {
-                setProjects((prev) => prev.map((p) => (p.id === projectId ? result.project : p)));
-            } else {
-                setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    const removeProject = useCallback(async (projectId: string, expectedAgentId?: string) => {
+        if (expectedAgentId) {
+            try {
+                await removeAgentWorkspace(expectedAgentId, projectId);
+            } finally {
+                await refreshConfigFromDisk('remove agent', { readOnly: true, syncNativeUiLanguage: false });
             }
+            return;
+        }
+        if (!isSystemPresetProject(projects.find(item => item.id === projectId))) {
+            throw new Error('The workspace Agent is unavailable. Refresh and try again.');
+        }
+        const hidden = await hideSystemPresetProject(projectId);
+        if (!hidden) return;
+        if (acceptLocalDiskWrite()) {
+            setProjects(prev => prev.map(project => project.id === projectId ? hidden : project));
         }
 
         const newConfig = await atomicModifyConfig(c => (
-            workspacePathsEqual(c.defaultWorkspacePath, result.project.path)
+            workspacePathsEqual(c.defaultWorkspacePath, hidden.path)
                 ? { ...c, defaultWorkspacePath: undefined, defaultWorkspaceProjectId: undefined }
                 : c
         ));
         if (acceptLocalDiskWrite()) setConfig(newConfig);
-    }, [acceptLocalDiskWrite]);
+    }, [acceptLocalDiskWrite, projects, refreshConfigFromDisk]);
 
     const touchProject = useCallback(async (projectId: string) => {
         const updated = await touchProjectService(projectId);

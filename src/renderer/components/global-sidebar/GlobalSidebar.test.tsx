@@ -1622,6 +1622,20 @@ describe('GlobalSidebar rail flyout', () => {
     expect(moreButton).toHaveFocus();
   });
 
+  it('removes the confirmed Agent and workspace with a single action', () => {
+    mocks.projects.push({ id: 'project-1', agentId: 'agent-1', name: 'Project one', path: '/work/project-one' });
+    renderSidebar();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
+    const row = screen.getByText('Project one').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    fireEvent.click(within(row).getByRole('button', { name: String(i18n.t('launcher:workspaceCard.more')) }));
+    fireEvent.click(screen.getByText(String(i18n.t('launcher:workspaceCard.remove'))));
+    expect(mocks.removeProject).not.toHaveBeenCalled();
+    expect(screen.getByText(/磁盘文件和会话历史会保留/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('launcher:dialogs.remove')) }));
+    expect(mocks.removeProject).toHaveBeenCalledExactlyOnceWith('project-1', 'agent-1');
+  });
+
   it('returns focus to a nested menu anchor when Escape dismisses the portal', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     renderSidebar();

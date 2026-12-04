@@ -39,6 +39,7 @@ import {
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
 import { buildProactiveAgentTogglePatch } from '../../../shared/proactiveAgentPolicy';
+import { apiPostJson } from '@/api/apiFetch';
 
 export {
   buildAgentForProject,
@@ -47,6 +48,10 @@ export {
 } from '../../../shared/agentWorkspaceIdentity';
 
 // ============= Query Helpers =============
+
+export async function removeAgentWorkspace(agentId: string, expectedProjectId: string | null): Promise<void> {
+  await apiPostJson('/api/admin/agent/remove', { id: agentId, expectedProjectId, confirmed: true });
+}
 
 export function getAgentById(config: AppConfig, agentId: string): AgentConfig | undefined {
   return config.agents?.find(a => a.id === agentId);
@@ -764,7 +769,7 @@ export async function patchAgentConfig(
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   if (!touchesProjectMirroredAgentField(patch)) {
-    const result = await persistAgentConfigPatch(agentId, patch);
+    const result = await withAgentConfigIntentLock(() => persistAgentConfigPatch(agentId, patch));
     await projectLiveAgentConfigPatch(agentId, patch, result, options);
     return result.updated;
   }
@@ -799,27 +804,28 @@ export async function setProactiveAgentEnabled(
   agentId: string,
   enabled: boolean,
 ): Promise<AgentConfig | undefined> {
-  if (enabled) await assertAgentWorkspaceNotArchived(agentId);
-
   let result: AgentConfigDiskPatchResult = {
     configChanged: false,
     effectivePatch: {},
   };
-  await atomicModifyConfig(config => {
-    const agents = [...(config.agents ?? [])];
-    const index = agents.findIndex(agent => agent.id === agentId);
-    if (index < 0) return config;
-    const previous = agents[index];
-    const patch = buildProactiveAgentTogglePatch(previous, enabled);
-    const updated = { ...previous, ...patch };
-    agents[index] = updated;
-    result = {
-      previous,
-      updated,
-      configChanged: JSON.stringify(updated) !== JSON.stringify(previous),
-      effectivePatch: patch,
-    };
-    return { ...config, agents };
+  await withAgentConfigIntentLock(async () => {
+    if (enabled) await assertAgentWorkspaceNotArchived(agentId);
+    await atomicModifyConfig(config => {
+      const agents = [...(config.agents ?? [])];
+      const index = agents.findIndex(agent => agent.id === agentId);
+      if (index < 0) return config;
+      const previous = agents[index];
+      const patch = buildProactiveAgentTogglePatch(previous, enabled);
+      const updated = { ...previous, ...patch };
+      agents[index] = updated;
+      result = {
+        previous,
+        updated,
+        configChanged: JSON.stringify(updated) !== JSON.stringify(previous),
+        effectivePatch: patch,
+      };
+      return { ...config, agents };
+    });
   });
 
   await projectLiveAgentConfigPatch(agentId, result.effectivePatch, result, {
@@ -862,7 +868,7 @@ export async function modifyAgentChannelConfig(
   }
   let updatedChannel: ChannelConfig | undefined;
   let authoritativeChannels: ChannelConfig[] | undefined;
-  await atomicModifyConfig(config => {
+  await withAgentConfigIntentLock(() => atomicModifyConfig(config => {
     const agents = [...(config.agents ?? [])];
     const agentIndex = agents.findIndex(agent => agent.id === agentId);
     if (agentIndex < 0) return config;
@@ -881,7 +887,7 @@ export async function modifyAgentChannelConfig(
     authoritativeChannels = channels;
     agents[agentIndex] = { ...agents[agentIndex], channels };
     return { ...config, agents };
-  });
+  }));
 
   if (!updatedChannel || !authoritativeChannels) {
     throw new Error(`Agent channel not found: agentId=${agentId} channelId=${channelId}`);

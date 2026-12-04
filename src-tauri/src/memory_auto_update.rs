@@ -635,6 +635,15 @@ async fn find_managed_tasks_for_agent(agent_id: &str) -> Vec<crate::task::Task> 
         .filter(|task| is_managed_memory_task_for_agent(task, agent_id))
         .collect()
 }
+
+pub(crate) async fn pause_tasks_for_removed_agent(agent_id: &str) -> Result<(), String> {
+    let _configure_lifecycle = CONFIGURE_LIFECYCLES.acquire(&[agent_id]).await;
+    let store = crate::task::get_task_store().ok_or_else(|| "task store not initialized".to_string())?;
+    for task in find_managed_tasks_for_agent(agent_id).await {
+        stop_managed_task(store, &task, "Agent removed").await?;
+    }
+    Ok(())
+}
 pub async fn run_managed_task_batch(
     handle: &AppHandle,
     task: &crate::task::Task,

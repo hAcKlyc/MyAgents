@@ -29,7 +29,7 @@ export interface UseConfigResult {
     updateProject: (project: Project) => Promise<void>;
     /** Partially update a project — only merges specified fields, safe against stale React state */
     patchProject: (projectId: string, updates: Partial<Omit<Project, 'id'>>) => Promise<void>;
-    removeProject: (projectId: string) => Promise<void>;
+    removeProject: (projectId: string, expectedAgentId?: string) => Promise<void>;
     touchProject: (projectId: string) => Promise<void>;
 
     // Providers (preset providers have custom models merged)

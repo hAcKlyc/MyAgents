@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 import { channelMessageSchema } from '../shared/channelMessage';
 /**
@@ -498,6 +500,7 @@ Examples:
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
   myagents session get <sessionId> --limit 5 --json
   myagents agent archive <agent-id>
+  myagents agent remove <agent-id> --confirm
   myagents agent unarchive <agent-id>
   myagents task list --query "review" --limit 20
   myagents task get <taskId>            # returns metadata + docs paths
@@ -630,6 +633,15 @@ export async function callApi(
   const internalToken = process.env.MYAGENTS_INTERNAL_CLI_TOKEN?.trim();
   const externalToken = process.env.MYAGENTS_API_TOKEN?.trim();
   try {
+    let base = BASE;
+    const removeAgent = route === 'agent/remove';
+    if (removeAgent) {
+      // Removal may release the calling Session's last owner. Keep the
+      // mutation on the app-wide owner used by the desktop action.
+      const globalPort = readFileSync(join(homedir(), '.myagents', 'sidecar.port'), 'utf8').trim();
+      if (validateCliRouting(globalPort, undefined)) throw new Error('The Global Sidecar port is invalid.');
+      base = `http://127.0.0.1:${globalPort}/api/admin`;
+    }
     // A business request is sent exactly once. Retrying after a transport
     // failure could duplicate mutations whose response was lost after commit.
     const timeoutMs = cliRequestTimeoutMs(route, body);
@@ -642,7 +654,7 @@ export async function callApi(
           : externalToken
             ? { Authorization: `Bearer ${externalToken}` }
             : {}),
-        ...(process.env.MYAGENTS_SESSION_ID === undefined ? {} : {
+        ...(removeAgent || process.env.MYAGENTS_SESSION_ID === undefined ? {} : {
           [CLI_SESSION_HEADER]: process.env.MYAGENTS_SESSION_ID,
         }),
       },
@@ -652,8 +664,8 @@ export async function callApi(
     };
     // Keep the fetch/dispatcher protocol on the same pinned library version.
     const resp = timeoutMs > 300_000
-      ? await undiciFetch(`${BASE}/${route}`, requestInit as UndiciRequestInit)
-      : await fetch(`${BASE}/${route}`, requestInit);
+      ? await undiciFetch(`${base}/${route}`, requestInit as UndiciRequestInit)
+      : await fetch(`${base}/${route}`, requestInit);
     // Non-JSON error bodies (e.g. axum 4xx returns plain text like
     // "Failed to deserialize query string: missing field `doc`") would
     // crash `resp.json()` with a SyntaxError — translate to an
@@ -797,7 +809,7 @@ export function cliRequestTimeoutMs(route: string, body: Record<string, unknown>
   if (route === 'cc-plugin/install') return SKILL_INSTALL_TIMEOUT_MS + 15_000;
   if (route === 'cc-plugin/uninstall') return 345_000;
   if (route === 'agent/archive') return 615_000;
-  if (route === 'agent/unarchive' || route === 'agent/resolve-conflict'
+  if (route === 'agent/unarchive' || route === 'agent/resolve-conflict' || route === 'agent/remove'
     || route === 'agent/channel/remove') return 315_000;
   if (route === 'task/trigger/test') return 315_000;
   return 10_000;
@@ -2209,7 +2221,8 @@ export function printAgentList(agents: Array<Record<string, unknown>>): void {
     const id = String(a.agentId);
     const separateId = id.length > idWidth - 2;
     const remote = a.isLocal === false;
-    const lifecycle = !remote && typeof a.archived === 'boolean' ? (a.archived ? 'archived' : 'active') : 'unknown';
+    const lifecycle = a.association === 'unlinked' ? 'unlinked'
+      : !remote && typeof a.archived === 'boolean' ? (a.archived ? 'archived' : 'active') : 'unknown';
     const proactive = !remote && typeof a.enabled === 'boolean' ? (a.enabled ? 'enabled' : 'disabled') : 'unknown';
     console.log(
       pad(current, 3)
@@ -3549,7 +3562,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'tool/list', 'tool/info', 'tool/add', 'tool/remove', 'tool/enable', 'tool/disable', 'tool/readme', 'tool/env',
   'vision/readme', 'vision/models', 'vision/analyze',
   'model/list', 'model/add', 'model/remove', 'model/set-key', 'model/set-default', 'model/verify',
-  'agent/list', 'agent/create', 'agent/templates', 'agent/current', 'agent/show', 'agent/enable', 'agent/disable', 'agent/archive', 'agent/unarchive',
+  'agent/list', 'agent/create', 'agent/templates', 'agent/current', 'agent/show', 'agent/enable', 'agent/disable', 'agent/archive', 'agent/unarchive', 'agent/remove',
   'agent/set', 'agent/channel/list', 'agent/channel/add', 'agent/channel/remove', 'agent/runtime-status',
   'runtime/list', 'runtime/describe', 'runtime/diagnose', 'diagnose/runtime',
   'cron/list', 'cron/add', 'cron/start', 'cron/run-now', 'cron/stop', 'cron/remove', 'cron/update', 'cron/runs',
@@ -5846,15 +5859,17 @@ export function buildRequestBody(
       };
     }
     if (action === 'list') {
-      if (flags.archived && flags.active) {
-        throw new Error('agent list accepts only one lifecycle filter: use --active or --archived, not both.');
+      if ((flags.archived && flags.active) || (flags.unlinked && (flags.active || flags.archived || flags.network))) {
+        throw new Error('Use --unlinked by itself, or choose one of --active and --archived.');
       }
       return {
         lifecycle: flags.archived ? 'archived' : 'active',
+        ...(flags.unlinked === true ? { unlinked: true } : {}),
         network: typeof flags.network === 'string' ? flags.network : undefined,
       };
     }
     if (action === 'enable' || action === 'disable' || action === 'archive' || action === 'unarchive') return { id: rest[0] || flags.id };
+    if (action === 'remove') return { id: rest[0] || flags.id, confirmed: flags.confirm === true };
     if (action === 'show') return {
       agentId: requirePositional(
         rest[0] ?? (flags.agentId as string | undefined) ?? (flags.id as string | undefined),

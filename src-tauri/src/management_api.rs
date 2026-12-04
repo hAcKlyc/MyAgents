@@ -3610,6 +3610,13 @@ async fn agent_reload_config_handler(
 #[serde(rename_all = "camelCase")]
 struct AgentStopChannelsRequest {
     agent_id: String,
+    retire: Option<AgentRetirementScope>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRetirementScope {
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3683,6 +3690,17 @@ async fn agent_stop_channels_handler(
 
     match im::stop_agent_channels_runtime(agents, sidecar_manager, &req.agent_id).await {
         Ok(stopped) => {
+            if let Some(scope) = req.retire {
+                let tasks = async {
+                    crate::memory_auto_update::pause_tasks_for_removed_agent(&req.agent_id).await?;
+                    crate::memory_evolution::pause_tasks_for_removed_agent(
+                        &req.agent_id, scope.project_id.as_deref(),
+                    ).await
+                }.await;
+                if let Err(error) = tasks {
+                    return Json(serde_json::json!({"ok": false, "error": error }));
+                }
+            }
             ulog_info!(
                 "[management] stopped {} channel(s) for agent {}",
                 stopped,

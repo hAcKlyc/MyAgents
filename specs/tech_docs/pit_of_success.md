@@ -707,7 +707,7 @@ Sidecar HTTP workspace IO endpoint 已全部下线，Renderer 唯一入口是 `u
 
 **Invariants enforced.** 有效 ID 优先于任何旧 path；缺失/失效 ID 才按 canonical path 选择持久化顺序中的第一个旧 Agent。新 birth 在 `agent-config-intent.lock` 内先写 Project ID、再创建同 ID 的 pathless Agent，重试复用 stale ID。已有 Session 不参与 live 修复。历史 extra/orphan 保留 exact-ID addressability 与 Rust auto-start；legacy Project association 没有 Project lifecycle mutation 权限。
 
-**Don't.** 不要恢复 `getAgentByWorkspacePath` / `findAgentByWorkspacePath`，不要在正常 `AgentConfig`、Tauri command payload 或 UI props 中重新加入 workspace 字段，不要把旧 path mismatch 当权限检查，也不要从 Agent 删除反推或级联删除 Project。源码护栏 `agentWorkspaceAuthority.guard.unit.test.ts` 固化这些边界。
+**Don't.** 不要恢复 `getAgentByWorkspacePath` / `findAgentByWorkspacePath`，不要在正常 `AgentConfig`、Tauri command payload 或 UI props 中重新加入 workspace 字段，也不要把旧 path mismatch 当权限检查。「移除 Agent 和工作区」是明确的双 owner intent，只有唯一的精确 `Project.agentId` 声明可以解除登记，历史路径关联不得参与。源码护栏 `agentWorkspaceAuthority.guard.unit.test.ts` 固化身份边界。
 
 ---
 

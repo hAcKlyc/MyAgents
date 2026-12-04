@@ -306,53 +306,29 @@ export async function unarchiveProject(projectId: string): Promise<Project | nul
     });
 }
 
-export interface RemoveOrHideProjectResult {
-    action: 'removed' | 'hidden';
-    project: Project;
-    projects: Project[];
-}
-
-export function applyProjectRemovalIntent(
+export function applySystemPresetHideIntent(
     projects: Project[],
     projectId: string,
-    hiddenAtIso: string = new Date().toISOString(),
-): RemoveOrHideProjectResult | null {
-    const index = projects.findIndex((p) => p.id === projectId);
-    if (index < 0) return null;
-
+    hiddenAt = new Date().toISOString(),
+): { project: Project; projects: Project[] } | null {
+    const index = projects.findIndex(project => project.id === projectId);
     const project = projects[index];
-    if (isSystemPresetProject(project)) {
-        const hiddenProject: Project = {
-            ...project,
-            hidden: true,
-            hiddenAt: hiddenAtIso,
-        };
-        const nextProjects = [...projects];
-        nextProjects[index] = hiddenProject;
-        return { action: 'hidden', project: hiddenProject, projects: nextProjects };
-    }
+    if (!project || !isSystemPresetProject(project)) return null;
 
-    return {
-        action: 'removed',
-        project,
-        projects: projects.filter((p) => p.id !== projectId),
-    };
+    const hiddenProject = { ...project, hidden: true, hiddenAt };
+    const nextProjects = [...projects];
+    nextProjects[index] = hiddenProject;
+    return { project: hiddenProject, projects: nextProjects };
 }
 
-/**
- * User-facing workspace removal.
- *
- * Ordinary workspaces are removed from projects.json. System preset workspaces
- * are soft-deleted instead, preserving the registry row so startup self-healing
- * can distinguish "user hid this preset" from "registration was corrupted".
- */
-export async function removeOrHideProject(projectId: string): Promise<RemoveOrHideProjectResult | null> {
+/** Preserve the built-in registration so startup can distinguish a user hide
+ * from missing preset registration. Ordinary Agent removal goes through Admin API. */
+export async function hideSystemPresetProject(projectId: string): Promise<Project | null> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
-        const result = applyProjectRemovalIntent(projects, projectId);
+        const result = applySystemPresetHideIntent(await loadProjects(), projectId);
         if (!result) return null;
         await saveProjects(result.projects);
-        return result;
+        return result.project;
     });
 }
 

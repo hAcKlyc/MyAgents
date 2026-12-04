@@ -1,9 +1,10 @@
 import { resolveDshTaskModel } from '../shared/types/task';
 import { readChannelIdentities, projectConfiguredChannel, projectScopedChannels } from './utils/channel-discovery';
-import { nextAgentNetworkExposureRevision } from "../shared/config-types";
+import { isSystemPresetProject, nextAgentNetworkExposureRevision } from "../shared/config-types";
 import { MODEL_ADD_OPTIONS_HELP } from '../shared/modelAddOptions';
 import { resolveAgentConfigMutation, mutationForAgentModelSelection, type AgentModelSelection } from '../shared/agentConfigMutation';
-import { resolveAgentWorkspaceProjections } from '../shared/agentWorkspaceIdentity';
+import { resolveAgentWorkspaceProjections, unlinkedAgentRecords } from '../shared/agentWorkspaceIdentity';
+import { readLegacyAgentWorkspacePath } from '../shared/legacyAgentWorkspace';
 import { APP_BUILD_IDENTITY, SIDECAR_BUILD_IDENTITY, SIDECAR_STARTED_AT } from './build-identity';
 import { CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION, resolveAgentRuntimePreference } from '../shared/integrated-runtimes/identity';
 /**
@@ -120,7 +121,7 @@ import {
   managementApi,
 } from './utils/management-api-client';
 import { getSessionEngine, inspectRuntime } from './session-engine';
-import { getSessionsByAgentDir, isHistoryVisibleSession } from './SessionStore';
+import { bindLegacyWorkspaceSessions, getSessionsByAgentDir, isHistoryVisibleSession } from './SessionStore';
 import {
   agentWorkspaceIdentityFailure,
   registerWorkspaceAgent,
@@ -1928,10 +1929,18 @@ function filterAgentIdentities(
 }
 
 export async function handleAgentList(
-  payload: { lifecycle?: string; network?: string } = {},
+  payload: { lifecycle?: string; network?: string; unlinked?: boolean } = {},
 ): Promise<AdminResponse> {
   try {
     const registry = await resolvePersistedAgentWorkspaceRegistry();
+    if (payload.unlinked === true) {
+      const agents = unlinkedAgentRecords(registry.projects, registry.config.agents ?? []);
+      return { success: true, data: agents.map(agent => ({
+        agentId: agent.id, name: agent.name, association: 'unlinked',
+        workspacePath: readLegacyAgentWorkspacePath(agent) ?? null,
+        enabled: agent.enabled === true, channelCount: agent.channels?.length ?? 0,
+      })) };
+    }
     const lifecycle = normalizeAgentLifecycleFilter(payload.lifecycle);
     const currentWorkspacePath = getCurrentWorkspacePath();
     const channelIdentities = await readChannelIdentities();
@@ -2153,6 +2162,114 @@ export async function handleAgentDisable(payload: {
     },
     'disable',
   );
+}
+
+export async function handleAgentRemove(payload: {
+  id?: string;
+  confirmed?: boolean;
+  expectedProjectId?: string | null;
+}): Promise<AdminResponse> {
+  const id = payload.id;
+  const expectedProjectId = payload.expectedProjectId;
+  if (typeof id !== 'string' || !id.trim() || payload.confirmed !== true
+    || (expectedProjectId != null && (typeof expectedProjectId !== 'string' || !expectedProjectId))) {
+    return { success: false, error: 'Provide an exact local Agent ID and confirm removal.' };
+  }
+
+  const findRemovalProject = (projects: ProjectSlim[], expectedId: string | null | undefined) => {
+    const claims = projects.filter(item => item.agentId === id);
+    const project = claims[0];
+    const expected = projects.find(item => item.id === expectedId);
+    if (claims.length > 1 || (project && (project.internal === true || isSystemPresetProject(project)
+      || projects.some(item => item !== project && (item.id === project.id || workspacePathsEqual(item.path, project.path)))))) {
+      throw new Error('Resolve the workspace ownership conflict or use the system workspace controls before removing this Agent.');
+    }
+    if ((expected && expected !== project) || (expectedId !== undefined && project && project.id !== expectedId)) {
+      throw new Error('The Agent workspace changed. Refresh and confirm the removal again.');
+    }
+    return project;
+  };
+  const clearsDefault = (config: AdminAppConfig, project: ProjectSlim) =>
+    config.defaultWorkspaceProjectId === project.id
+    || (!config.defaultWorkspaceProjectId && workspacePathsEqual(config.defaultWorkspacePath, project.path));
+  const assertStillPaused = (agents: AgentConfigSlim[]) => {
+    const matches = agents.filter(agent => agent.id === id);
+    if (matches.length > 1 || matches.some(agent => agent.enabled || agent.channels?.some(channel => channel.enabled))) {
+      throw new Error('The Agent configuration changed during removal.');
+    }
+  };
+
+  let paused = false;
+  try {
+    let originalProject: ProjectSlim | undefined;
+    await withAgentConfigIntentLock(() => atomicModifyProjects(async projects => {
+      const project = findRemovalProject(projects, expectedProjectId);
+      originalProject = project;
+      await atomicModifyConfig(config => {
+        const agents = config.agents ?? [];
+        const matches = agents.filter(agent => agent.id === id);
+        if (matches.length > 1) throw new Error('Multiple Agent records have the same ID. Resolve the conflict before removing them.');
+        paused = !!project || matches.length === 1;
+        const clearDefault = project && clearsDefault(config, project);
+        if (!matches.length && !clearDefault) return config;
+        return {
+          ...config,
+          agents: agents.map(agent => agent.id === id ? {
+            ...agent,
+            enabled: false,
+            channels: agent.channels?.map(channel => ({ ...channel, enabled: false })),
+          } : agent),
+          ...(clearDefault ? { defaultWorkspaceProjectId: undefined, defaultWorkspacePath: undefined } : {}),
+        };
+      });
+      return projects;
+    }));
+    if (!paused) return { success: true, data: { id, alreadyRemoved: true } };
+
+    // Native shutdown may drain several channels. File locks protect disk reads
+    // and writes only; revalidate the user intent after runtime settlement.
+    const stopped = await managementApi('/api/agent/stop-channels', 'POST', {
+      agentId: id, retire: { projectId: originalProject?.id },
+    }, { timeoutMs: AGENT_LIFECYCLE_LOOPBACK_TIMEOUT_MS });
+    if (stopped.ok !== true) throw new Error(String(stopped.error ?? 'Could not stop the Agent runtime.'));
+
+    await withAgentConfigIntentLock(async () => {
+      await atomicModifyProjects(async projects => {
+        const project = findRemovalProject(projects, originalProject?.id ?? null);
+        assertStillPaused(loadConfig().agents ?? []);
+        if (!project) return projects;
+        if (originalProject && !workspacePathsEqual(originalProject.path, project.path)) {
+          throw new Error('The Agent workspace path changed. Refresh and confirm the removal again.');
+        }
+        // Keep legacy history attached to its original identity if the path is
+        // registered again. Modern sessions already carry the Project ID.
+        await bindLegacyWorkspaceSessions(project.id, project.path);
+        return projects.filter(item => item !== project);
+      });
+
+      // Release the Project claim first. Reconciliation could otherwise recreate
+      // the removed Agent. A retry can finish the remaining exact Agent record.
+      await atomicModifyConfig(config => {
+        const agents = config.agents ?? [];
+        assertStillPaused(agents);
+        const remaining = agents.filter(agent => agent.id !== id);
+        const clearDefault = originalProject && clearsDefault(config, originalProject);
+        if (remaining.length === agents.length && !clearDefault) return config;
+        return {
+          ...config,
+          agents: remaining,
+          ...(clearDefault ? { defaultWorkspaceProjectId: undefined, defaultWorkspacePath: undefined } : {}),
+        };
+      });
+    });
+    return { success: true, data: { id, projectId: originalProject?.id ?? null } };
+  } catch (error) {
+    return { success: false, error: paused
+      ? `Agent removal did not complete. Retry removal for the same Agent ID. ${error instanceof Error ? error.message : String(error)}`
+      : (error instanceof Error ? error.message : String(error)) };
+  } finally {
+    if (paused) await broadcastAppConfigChanged({ section: 'agent', action: 'remove', id });
+  }
 }
 
 export async function handleAgentArchive(payload: {
@@ -5311,6 +5428,7 @@ Management:
   disable <id>                    Disable an agent
   archive <id>                    Archive an Agent workspace and pause proactive channels
   unarchive <id>                  Restore an archived Agent workspace
+  remove <id> --confirm           Remove an Agent and its workspace registration, keeping files and history
   set <id> (<key> <value> | --field <val> ...)
                                   Update name, enabled, runtime, runtimeConfig,
                                   providerId/model/permissionMode, reasoningEffort,
@@ -5330,7 +5448,7 @@ Options for 'channel add':
 Visibility: default list shows user-visible, non-archived Project-backed Agents
 plus compatible historical orphan Agents. A conflicting exact target fails
 without hiding healthy targets. Project lifecycle commands require an exact
-Project.agentId claim.
+Project.agentId claim. Use list --unlinked to find removable local legacy Agents.
 
 Collaboration flow:
   myagents agent list
@@ -5403,6 +5521,11 @@ to inspect archived identities; agent unarchive restores the workspace.`,
 Use an exact local Project-backed ID from agent list --archived (or --id).
 Restores its workspace visibility through the lifecycle owner. --json returns
 the result. Inspect agent show for the resulting configuration.`,
+  'agent/remove': `myagents agent remove <agentId> --confirm — Remove a local Agent and its workspace registration
+
+Stops its channels and proactive tasks, then removes its configuration and
+workspace registration. Keeps files and history. An unlinked Agent can be
+removed by its exact ID. --confirm is required.`,
   'agent/set': `myagents agent set <agentId> (<key> <value> | --field <val> ...) — Change local Agent configuration
 
 MODES
@@ -9799,20 +9922,18 @@ async function modifyAgent(
   modifier: (agent: AgentConfigSlim) => AgentConfigSlim,
   action: string,
 ): Promise<AdminResponse> {
-  // Pre-check existence (fast-fail before acquiring write)
-  const config = loadConfig();
-  if (!(config.agents ?? []).some((a) => a.id === id)) {
+  let found = false;
+  await withAgentConfigIntentLock(() => atomicModifyConfig(c => {
+    const updated = [...(c.agents ?? [])];
+    const index = updated.findIndex(a => a.id === id);
+    if (index < 0) return c;
+    found = true;
+    updated[index] = modifier(updated[index]);
+    return { ...c, agents: updated };
+  }));
+  if (!found) {
     return { success: false, error: `Agent '${id}' not found` };
   }
-
-  // Find by ID inside the modifier to avoid TOCTOU stale-index bugs
-  await atomicModifyConfig((c) => {
-    const updated = [...(c.agents ?? [])];
-    const freshIdx = updated.findIndex((a) => a.id === id);
-    if (freshIdx < 0) return c; // agent disappeared between reads — no-op
-    updated[freshIdx] = modifier(updated[freshIdx]);
-    return { ...c, agents: updated };
-  });
 
   await broadcastAppConfigChanged({ section: 'agent', action, id });
   return { success: true, data: { id } };

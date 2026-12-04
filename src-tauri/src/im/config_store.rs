@@ -3170,20 +3170,29 @@ pub(crate) fn read_agent_configs_from_disk() -> Vec<AgentConfigRust> {
     Vec::new()
 }
 
-pub(super) fn persist_agent_channel_enabled(
+pub(super) async fn persist_agent_channel_enabled(
     agent_id: &str,
     channel_id: &str,
     enabled: bool,
 ) -> Result<(), String> {
     let home = dirs::home_dir().ok_or("Home dir not found")?;
     let config_path = home.join(".myagents/config.json");
-    persist_agent_channel_enabled_at_path(
-        &config_path,
-        &read_archived_agent_workspaces_from_disk(),
-        agent_id,
-        channel_id,
-        enabled,
-    )
+    let intent_lock = config_path.with_file_name("agent-config-intent.lock");
+    let agent_id = agent_id.to_owned();
+    let channel_id = channel_id.to_owned();
+    use crate::utils::file_lock::{with_file_lock, FileLockError, FileLockOptions};
+    with_file_lock(&intent_lock, FileLockOptions::default(), move || {
+        persist_agent_channel_enabled_at_path(
+            &config_path,
+            &read_archived_agent_workspaces_from_disk(),
+            &agent_id,
+            &channel_id,
+            enabled,
+        )
+        .map_err(|error| FileLockError::Io(std::io::Error::other(error)))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn persist_agent_channel_enabled_at_path(

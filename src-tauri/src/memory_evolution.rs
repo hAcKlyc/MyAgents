@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +14,8 @@ use crate::task::{
 
 const GARDENER_INTERVAL_MINUTES: u32 = 72 * 60;
 const MOLT_INTERVAL_MINUTES: u32 = 14 * 24 * 60;
+static CONFIGURE_LIFECYCLES: LazyLock<crate::keyed_lifecycle::KeyedLifecycleRegistry> =
+    LazyLock::new(crate::keyed_lifecycle::KeyedLifecycleRegistry::new);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,6 +116,14 @@ pub async fn cmd_configure_memory_evolution_tasks(
 pub async fn configure_memory_evolution_tasks(
     request: ConfigureMemoryEvolutionTasksRequest,
 ) -> Result<ConfigureMemoryEvolutionTasksResult, String> {
+    let _lifecycle = CONFIGURE_LIFECYCLES.acquire(&[&request.agent_id]).await;
+    if request.enabled && !memory_evolution_enable_is_current(&request) {
+        return Ok(ConfigureMemoryEvolutionTasksResult {
+            enabled: false,
+            gardener_task_id: None,
+            molt_task_id: None,
+        });
+    }
     let Some(store) = task::get_task_store() else {
         return Err("task store not initialized".to_string());
     };
@@ -164,6 +175,18 @@ pub async fn configure_memory_evolution_tasks(
         enabled: true,
         gardener_task_id: Some(gardener_task_id),
         molt_task_id: Some(molt_task_id),
+    })
+}
+
+fn memory_evolution_enable_is_current(request: &ConfigureMemoryEvolutionTasksRequest) -> bool {
+    use crate::im::config_store::{is_agent_workspace_archived, project_id_for_agent, read_agent_configs_from_disk};
+    let workspace_id = project_id_for_agent(&request.agent_id).unwrap_or_else(|| request.agent_id.clone());
+    workspace_id == request.workspace_id && read_agent_configs_from_disk().into_iter().any(|agent| {
+        agent.id == request.agent_id
+            && agent.enabled
+            && agent.memory_evolution.as_ref().is_some_and(|config| config.enabled)
+            && crate::cron_task::normalize_path(&agent.resolved_workspace_path) == crate::cron_task::normalize_path(&request.workspace_path)
+            && !is_agent_workspace_archived(&agent)
     })
 }
 
@@ -316,6 +339,26 @@ async fn stop_job_for_update(
 ) -> Result<(), String> {
     let control = crate::task_scheduler::acquire_task_control(&task.id).await;
     stop_job_with_control(store, task, reason, &control).await
+}
+
+pub(crate) async fn pause_tasks_for_removed_agent(
+    agent_id: &str,
+    project_id: Option<&str>,
+) -> Result<(), String> {
+    let _lifecycle = CONFIGURE_LIFECYCLES.acquire(&[agent_id]).await;
+    let store = task::get_task_store().ok_or_else(|| "task store not initialized".to_string())?;
+    for task in store.list(TaskListFilter {
+        include_deleted: Some(false),
+        include_managed: Some(true),
+        ..Default::default()
+    }).await {
+        if matches!(task.managed_kind.as_deref(), Some(MANAGED_KIND_MEMORY_GARDENER | MANAGED_KIND_MEMORY_MOLT))
+            && (task.workspace_id == agent_id || project_id == Some(task.workspace_id.as_str()))
+        {
+            stop_job_for_update(store, &task, "Agent removed").await?;
+        }
+    }
+    Ok(())
 }
 
 async fn stop_job_with_control(

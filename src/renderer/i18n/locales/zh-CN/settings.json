@@ -683,6 +683,12 @@
     }
   },
   "agentSettings": {
+    "unlinked": {
+      "title": "未关联工作区的 Agent",
+      "remove": "移除 Agent",
+      "confirm": "移除「{{name}}」会停止其渠道和主动任务，并移除 Agent 配置。磁盘文件和会话历史会保留。",
+      "removeFailed": "移除失败，请重试"
+    },
     "identity": {
       "title": "Agent 工作区归属冲突",
       "description": "多个工作区关联了同一个 Agent，相关渠道暂时无法启动。请选择保留原 Agent 的工作区。",

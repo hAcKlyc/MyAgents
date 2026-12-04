@@ -26,7 +26,7 @@ import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { promoteAgentMcpJsonToGlobal } from '../../shared/mcpConfig';
-import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
+import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, Project, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
 import {
   ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   applyManagedCodexProviderReadiness,
@@ -237,6 +237,8 @@ export interface ChannelConfigSlim {
 
 /** Minimal Project shape */
 export interface ProjectSlim {
+  workspaceType?: Project['workspaceType'];
+  systemPresetId?: Project['systemPresetId'];
   agentNetworkExposureRevision?: number;
   id: string;
   name: string;

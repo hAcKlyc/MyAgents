@@ -80,6 +80,7 @@ describe('Sidecar production composition', () => {
     ['POST', '/api/inbox/drain', 'session'],
     ['POST', '/api/runtime/config', 'session'],
     ['POST', '/api/admin/session/send', 'common'],
+    ['POST', '/api/admin/agent/remove', 'global'],
     ['POST', '/api/admin/session/get', 'common'],
     ['POST', '/api/admin/session/state', 'common'],
     ['POST', '/api/admin/goal/update', 'session'],

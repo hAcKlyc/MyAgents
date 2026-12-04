@@ -60,7 +60,7 @@ export {
     addProject,
     updateProject,
     patchProject,
-    removeOrHideProject,
+    hideSystemPresetProject,
     touchProject,
 } from './services/projectService';
 
