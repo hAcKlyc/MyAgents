@@ -5,11 +5,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import type { AppConfig } from '@/config/types';
 import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
+import { openExternal } from '@/utils/openExternal';
 import { i18n } from '@/i18n';
 import type { RuntimeDetections } from '@/../shared/types/runtime';
 import RuntimeSelector from './RuntimeSelector';
 
 vi.mock('@/utils/desktopPlatform', () => ({ getPlatformHiddenProviderIds: vi.fn(() => []) }));
+vi.mock('@/utils/openExternal', () => ({ openExternal: vi.fn().mockResolvedValue(undefined) }));
 const usable = { status: 'installed', usable: true } as const;
 const signedIn = { status: 'valid', authMethod: 'chatgpt' } as const;
 const ready = { managedCodexProviderDevGate: true, managedCodexRuntimeInstall: usable, managedCodexAuth: signedIn };
@@ -104,6 +106,52 @@ describe('RuntimeSelector i18n', () => {
     await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
 
     expect(screen.getByText('本机已安装的 Agent CLI')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /安装指引/ })).not.toBeInTheDocument();
+  });
+
+  it('opens the correct official installation guide for each disabled local CLI', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<RuntimeSelector value="builtin" detections={{
+      ...detections,
+      'claude-code': { installed: false },
+      antigravity: { installed: false },
+      codex: { installed: false },
+    }} onChange={onChange} />);
+    const trigger = screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)');
+    const guides = [
+      ['Claude Code CLI', 'https://code.claude.com/docs/en/setup#install-claude-code'],
+      ['Antigravity CLI', 'https://antigravity.google/docs/getting-started?tab=cli'],
+      ['Codex CLI', 'https://learn.chatgpt.com/docs/codex/cli'],
+    ] as const;
+
+    await user.click(trigger);
+    expect(screen.getAllByText('安装指引')).toHaveLength(3);
+    for (const [name, url] of guides) {
+      const row = screen.getByTitle(name);
+      expect(row).toBeDisabled();
+      const link = screen.getByRole('link', { name: `${name} 安装指引` });
+      expect(row.parentElement).toContainElement(link);
+      expect(link).toHaveAttribute('href', url);
+      if (name === 'Codex CLI') {
+        for (let step = 0; step < 10 && document.activeElement !== link; step++) await user.tab();
+        expect(link).toHaveFocus();
+        await user.tab();
+        expect(link).not.toHaveFocus();
+        await user.tab({ shift: true });
+        expect(link).toHaveFocus();
+        await user.keyboard('{Enter}');
+        expect(trigger).toHaveFocus();
+      } else {
+        await user.click(link);
+      }
+      expect(openExternal).toHaveBeenLastCalledWith(url);
+      expect(trigger).toHaveAttribute('aria-expanded', 'false');
+      await user.click(trigger);
+    }
+    expect(openExternal).toHaveBeenCalledTimes(3);
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('distinguishes Antigravity detection progress and allows re-detection after a failure', async () => {
@@ -114,12 +162,26 @@ describe('RuntimeSelector i18n', () => {
     await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
     expect(screen.getByTitle('Antigravity CLI')).toBeDisabled();
     expect(screen.getByTitle('Antigravity CLI')).toHaveTextContent('Detecting…');
-    expect(screen.queryByText('Install agy')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Installation guide/ })).not.toBeInTheDocument();
     view.rerender(<RuntimeSelector value="builtin" detections={missing} onChange={vi.fn()} detectionFailed onDetectAgain={retry} />);
     expect(screen.getByTitle('Antigravity CLI')).toBeDisabled();
     expect(screen.getByTitle('Antigravity CLI')).toHaveTextContent('Detection failed');
+    expect(screen.queryByRole('link', { name: /Installation guide/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Detect again' }));
     expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it('only offers a guide for a missing CLI when another is installed but incompatible', async () => {
+    const user = userEvent.setup();
+    render(<RuntimeSelector value="builtin" detections={{
+      ...detections,
+      antigravity: { installed: true, reason: 'protocol-mismatch' },
+      codex: { installed: false },
+    }} onChange={vi.fn()} />);
+    await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));
+
+    expect(screen.getByTitle('Antigravity CLI')).toBeDisabled();
+    expect(screen.getAllByRole('link')).toEqual([screen.getByRole('link', { name: 'Installation guide for Codex CLI' })]);
   });
 
   it('does not expose Runtimes excluded by a custom distribution', async () => {

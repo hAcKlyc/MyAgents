@@ -15,7 +15,7 @@ import Tip from '@/components/Tip';
 import { RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
-import type { SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
+import type { SystemCli, SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
@@ -35,6 +35,12 @@ const RUNTIME_OPTIONS: { type: RuntimeOption; group: 'integrated' | 'external' }
   { type: 'antigravity', group: 'external' },
   { type: 'codex', group: 'external' },
 ];
+
+const CLI_INSTALL_GUIDES: Record<SystemCli, string> = {
+  'claude-code': 'https://code.claude.com/docs/en/setup#install-claude-code',
+  antigravity: 'https://antigravity.google/docs/getting-started?tab=cli',
+  codex: 'https://learn.chatgpt.com/docs/codex/cli',
+};
 
 function RuntimeGroupHeading({ group, showsCliUpdates }: { group: 'integrated' | 'external'; showsCliUpdates: boolean }) {
   const { t } = useTranslation('chat');
@@ -167,6 +173,7 @@ export default memo(function RuntimeSelector({
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
         placement="top-start"
+        preserveTabOrder={false}
         maxHeight="min(540px, 75dvh)"
         className="w-88 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2"
       >
@@ -211,13 +218,14 @@ export default memo(function RuntimeSelector({
               {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
             </button>
           );
-          const agyGuide = type === 'antigravity' && !available && !detecting && !detectionFailed;
-          const action = isManaged && !available
+          const installGuide = cli && !detecting && !detectionFailed && detection?.installed === false
+            ? CLI_INSTALL_GUIDES[cli] : undefined;
+          const managedAction = isManaged && !available
             ? t(managed.reason === 'provider-disabled' ? 'runtime.enable' :
                 managed.reason === 'runtime-downloading' ? 'runtime.downloading' :
                 managed.reason === 'auth-logging-in' ? 'runtime.loggingIn' :
                 managed.reason.startsWith('auth-') ? 'runtime.login' : 'runtime.download')
-            : agyGuide ? t('runtime.agyInstallGuide') : undefined;
+            : undefined;
           const content = <>
             <span className="flex w-9 shrink-0 items-center"><RuntimeIcon type={type} size={20} /></span>
             <span className="min-w-0 flex-1 truncate text-sm font-medium">{name}</span>
@@ -257,23 +265,38 @@ export default memo(function RuntimeSelector({
                   </div>
                 ) : selectContent(false)
               ) : (
-                <div className="flex w-full items-center gap-2 px-3 py-3">
-                  <button type="button" disabled title={name} className="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 text-left opacity-40">
+                <div className="flex w-full items-center gap-2 px-3">
+                  <button type="button" disabled title={name} className="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 py-3 text-left opacity-40">
                     {content}
-                    {!action && <span className="shrink-0 text-xs">{t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}</span>}
+                    {!installGuide && !managedAction && <span className="shrink-0 text-xs">{t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}</span>}
                   </button>
-                  {action && <button type="button" className="shrink-0 rounded px-1 py-0.5 text-xs font-medium text-[var(--accent)] hover:underline"
+                  {installGuide && (
+                    <a
+                      href={installGuide}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={t('runtime.installGuideFor', { name })}
+                      className="inline-flex min-h-8 shrink-0 items-center rounded px-1 text-xs font-medium text-[var(--accent)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                      onClick={event => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setOpen(false);
+                        triggerRef.current?.focus();
+                        void openExternal(installGuide);
+                      }}
+                    >
+                      {t('runtime.installGuide')}
+                    </a>
+                  )}
+                  {managedAction && <button type="button" className="shrink-0 rounded px-1 py-0.5 text-xs font-medium text-[var(--accent)] hover:underline"
                     onClick={event => {
                       event.stopPropagation();
                       setOpen(false);
-                      if (agyGuide) void openExternal('https://antigravity.google/docs/cli/tutorial');
-                      else {
-                        onNavigateToProvider?.();
-                        window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, {
-                          detail: { section: 'providers', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID },
-                        }));
-                      }
-                    }}>{action}</button>}
+                      onNavigateToProvider?.();
+                      window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, {
+                        detail: { section: 'providers', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID },
+                      }));
+                    }}>{managedAction}</button>}
                 </div>
               )}
             </div>
