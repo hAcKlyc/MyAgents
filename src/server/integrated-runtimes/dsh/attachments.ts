@@ -4,7 +4,7 @@ import { access, chmod, copyFile, mkdir, readFile, realpath, stat, writeFile } f
 import { join, resolve, sep } from 'node:path';
 
 import type { ResolvedImagePayload } from '../../runtimes/types';
-import type { DshRpcObject, MethodParams } from './protocol-types';
+import type { DshRequestContext, DshRpcObject, MethodParams } from './protocol-types';
 
 type StoredAttachment = Readonly<{
   attachmentId: string;
@@ -144,7 +144,8 @@ export class DshAttachmentRegistry {
     };
   }
 
-  async acquire(params: DshRpcObject): Promise<DshRpcObject> {
+  async acquire(params: DshRpcObject, context?: Pick<DshRequestContext, 'signal' | 'commit'>): Promise<DshRpcObject> {
+    context?.signal.throwIfAborted();
     const attachmentId = text(params.attachmentId, 'DSH attachment id');
     const match = /^sha256:([a-f0-9]{64})$/.exec(attachmentId);
     if (!match) throw new Error('DSH attachment id is not content addressed');
@@ -162,12 +163,15 @@ export class DshAttachmentRegistry {
     }
     // Also seal objects created by earlier Host versions before granting a lease.
     if ((details.mode & 0o222) !== 0) await chmod(path, 0o400);
+    const mimeType = text(params.expectedMimeType, 'DSH expected attachment MIME type');
     const leaseId = `lease-${randomUUID()}`;
+    context?.signal.throwIfAborted();
+    context?.commit();
     this.leases.set(leaseId, attachmentId);
     return {
       leaseId,
       readOnlyPath: path,
-      mimeType: text(params.expectedMimeType, 'DSH expected attachment MIME type'),
+      mimeType,
       sizeBytes: details.size,
       sha256,
     };

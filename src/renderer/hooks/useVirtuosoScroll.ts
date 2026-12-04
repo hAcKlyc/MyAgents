@@ -6,10 +6,12 @@
 
 import { useCallback, useEffect, useRef } from 'react';
 import type { VirtuosoHandle } from 'react-virtuoso';
+import { readChatBottom } from '@/utils/chatScrollGeometry';
 
 export interface VirtuosoScrollControls {
     virtuosoRef: React.RefObject<VirtuosoHandle | null>;
     scrollerRef: React.MutableRefObject<HTMLElement | null>;
+    footerRef: React.RefObject<HTMLDivElement | null>;
     followEnabledRef: React.MutableRefObject<boolean | 'force'>;
     scrollToBottom: (behavior?: 'smooth' | 'auto') => void;
     /** Enters reading mode until the user returns to the bottom. */
@@ -36,6 +38,7 @@ const FORCE_AUTO_DEGRADE_MS = 1500;
 export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptions = {}): VirtuosoScrollControls {
     const virtuosoRef = useRef<VirtuosoHandle>(null);
     const scrollerRef = useRef<HTMLElement | null>(null);
+    const footerRef = useRef<HTMLDivElement>(null);
     const followEnabledRef = useRef<boolean | 'force'>(true);
     const towardBottomRef = useRef(false);
     const scrollbarDragRef = useRef(false);
@@ -91,11 +94,12 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
 
     const resumeAtBottom = useCallback(() => {
         const el = scrollerRef.current;
-        if (followEnabledRef.current === false && towardBottomRef.current && el && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
-            followEnabledRef.current = true;
-            towardBottomRef.current = false;
-            clearForceDegradeTimer();
-        }
+        if (!el || followEnabledRef.current !== false || !towardBottomRef.current) return;
+        const bottom = readChatBottom(el, footerRef.current);
+        if (bottom - el.scrollTop > 1) return;
+        followEnabledRef.current = true;
+        towardBottomRef.current = false;
+        clearForceDegradeTimer();
     }, [clearForceDegradeTimer]);
 
     const moveTowardBottom = useCallback(() => {
@@ -108,12 +112,19 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
         resumeAtBottom();
     }, [pauseAutoScroll, resumeAtBottom]);
 
-    const onScroll = useCallback(() => {
+    const onScroll = useCallback((event: Event) => {
         const el = scrollerRef.current;
-        if (!el) return;
+        if (!el || event.target !== el) return;
         if (scrollbarDragRef.current) {
-            if (el.scrollTop < lastScrollTopRef.current) pauseAutoScroll();
-            else if (el.scrollTop > lastScrollTopRef.current) towardBottomRef.current = true;
+            if (el.scrollTop < lastScrollTopRef.current) {
+                // A following correction from the synthetic extent to the footer
+                // still leaves the user at the tail, even during a scrollbar drag.
+                if (followEnabledRef.current === false || el.scrollTop < readChatBottom(el, footerRef.current) - 1) {
+                    pauseAutoScroll();
+                }
+            } else if (el.scrollTop > lastScrollTopRef.current) {
+                towardBottomRef.current = true;
+            }
         }
         lastScrollTopRef.current = el.scrollTop;
         resumeAtBottom();
@@ -189,7 +200,7 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
     const attachScroller = useCallback((el: HTMLElement | Window | null) => {
         const prev = scrollerRef.current;
         if (prev) {
-            prev.removeEventListener('scroll', onScroll);
+            prev.removeEventListener('scroll', onScroll, true);
             prev.removeEventListener('wheel', onWheel);
             prev.removeEventListener('touchstart', onTouchStart);
             prev.removeEventListener('touchmove', onTouchMove);
@@ -200,7 +211,8 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
         scrollbarDragRef.current = false;
         lastScrollTopRef.current = next?.scrollTop ?? 0;
         if (next) {
-            next.addEventListener('scroll', onScroll, { passive: true });
+            // Resolve input intent before the motion listener handles this position.
+            next.addEventListener('scroll', onScroll, { capture: true, passive: true });
             next.addEventListener('wheel', onWheel, { passive: true });
             next.addEventListener('touchstart', onTouchStart, { passive: true });
             next.addEventListener('touchmove', onTouchMove, { passive: true });
@@ -219,7 +231,7 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
             clearForceDegradeTimer();
             const el = scrollerRef.current;
             if (el) {
-                el.removeEventListener('scroll', onScroll);
+                el.removeEventListener('scroll', onScroll, true);
                 el.removeEventListener('wheel', onWheel);
                 el.removeEventListener('touchstart', onTouchStart);
                 el.removeEventListener('touchmove', onTouchMove);
@@ -231,6 +243,7 @@ export function useVirtuosoScroll({ onUserScrollIntent }: UseVirtuosoScrollOptio
     return {
         virtuosoRef,
         scrollerRef,
+        footerRef,
         followEnabledRef,
         scrollToBottom,
         pauseAutoScroll,

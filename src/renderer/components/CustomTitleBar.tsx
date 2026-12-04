@@ -37,9 +37,7 @@ interface CustomTitleBarProps {
     updatePreparing?: boolean;
     /** Callback when user clicks "Restart to Update" */
     onRestartAndUpdate?: () => void;
-    /** Number of restorable conversations from the previous session (Issue
-     *  #309). `> 0` shows the "恢复对话" pill; surfaced by App only when the last
-     *  exit was NOT a deliberate quit (crash / update-restart). */
+    /** Number of tabs in App's pending restore offer. */
     restoreCount?: number;
     /** Click the pill body → restore the previous session. */
     onRestoreSession?: () => void;
@@ -182,12 +180,8 @@ export default function CustomTitleBar({
             {/* Right side actions. Buttons are non-drag; explicit gaps remain draggable. */}
             <div className="flex h-full flex-shrink-0 items-center" data-no-drag>
                 <TitlebarDragSpacer className="w-1" />
-                {/* "恢复对话" pill (Issue #309) — opt-in restore of the previous
-                    session, shown only when the last exit was NOT a deliberate
-                    quit (crash / update-restart; decided in App). A compound
-                    pill: the body restores, the trailing ✕ dismisses. Lower
-                    emphasis than the green update pill (a soft terracotta tint,
-                    not a call-to-action) since it's optional and dismissable. */}
+                {/* App supplies the pending restore count. The main button
+                    restores those tabs and the trailing button dismisses the offer. */}
                 {restoreCount > 0 && (
                     <>
                         <div

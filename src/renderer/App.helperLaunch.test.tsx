@@ -152,7 +152,6 @@ const mocks = vi.hoisted(() => {
       >;
       activeTabId: string | null;
     },
-    lastExitWasClean: true,
     restoreSessionAction: undefined as (() => void) | undefined,
     setAppActiveCorrelation: vi.fn(),
     setAppActiveTabId: vi.fn(),
@@ -515,10 +514,6 @@ vi.mock('@/utils/frontendLogger', () => ({
   setCurrentTabId: vi.fn(),
 }));
 
-vi.mock('@/utils/lastExitMarker', () => ({
-  consumeCleanExitMarker: vi.fn(async () => mocks.lastExitWasClean),
-}));
-
 vi.mock('@/utils/tabPersistenceDurable', () => ({
   persistOpenTabsDurable: vi.fn(async () => undefined),
   loadAndClearOpenTabsDurable: vi.fn(async () => mocks.durableTabs),
@@ -569,7 +564,6 @@ describe('App helper launch', () => {
     mocks.deleteTargetSessionId = null;
     mocks.deleteResults.length = 0;
     mocks.durableTabs = null;
-    mocks.lastExitWasClean = true;
     mocks.useRealTabProvider = false;
     mocks.tauriEnvironment = false;
     mocks.listeners.clear();
@@ -1461,7 +1455,6 @@ describe('App helper launch', () => {
 
   it('restores a persisted Record tab without creating a Session owner', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [
@@ -1500,7 +1493,6 @@ describe('App helper launch', () => {
 
   it('falls back to the Records list when a persisted Record was deleted', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     mocks.recordGet.mockResolvedValueOnce(null);
     mocks.durableTabs = {
       version: 1,
@@ -1539,7 +1531,6 @@ describe('App helper launch', () => {
 
   it('collapses multiple deleted Record restore fallbacks into one Task Center', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
       version: 1,
@@ -1563,7 +1554,6 @@ describe('App helper launch', () => {
 
   it('does not add a deleted Record fallback beside an already-open Task Center', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
       version: 1,
@@ -1580,9 +1570,38 @@ describe('App helper launch', () => {
     expect(latestTabbarProps().tabs.some((tab) => tab.id === 'missing-record')).toBe(false);
   });
 
+  it('offers the last open tabs on cold launch and restores their order and focus on click', async () => {
+    const tabIds = ['first-tab', 'closed-tab', 'focused-tab'];
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1,
+      tabs: tabIds.map((id, index) => ({
+        view: 'chat', id, title: id, agentDir: mocks.project.path,
+        sessionId: `11111111-2222-4333-8444-55555555555${index}`,
+      })),
+      activeTabId: 'focused-tab',
+    }));
+    const previous = render(<App rendererAttachment={{
+      rendererId: 'previous-renderer', replacement: true, previousTabOwners: [],
+    }} />);
+    await waitFor(() => expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(tabIds));
+    await act(async () => latestTabbarProps().onCloseTab('closed-tab'));
+    fireEvent(window, new Event('pagehide'));
+    previous.unmount();
+
+    render(<App />);
+    const restoreButton = await screen.findByTestId('restore-session');
+    expect(latestTabbarProps().tabs.map(tab => tab.view)).toEqual(['launcher']);
+    fireEvent.click(restoreButton);
+
+    await waitFor(() => {
+      expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(['first-tab', 'focused-tab']);
+      expect(latestTabbarProps().activeTabId).toBe('focused-tab');
+      expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+    });
+  });
+
   it('keeps an unaccepted restore candidate through another renderer mount', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     localStorage.setItem('myagents.openTabs.v1', JSON.stringify({ version: 1, tabs: [{
       view: 'chat', id: 'retained-tab', agentDir: mocks.project.path,
       sessionId: '11111111-2222-4333-8444-555555555555', title: 'Retained',
@@ -1597,9 +1616,34 @@ describe('App helper launch', () => {
     ));
   });
 
+  it('consumes a restored tab closed while another Session is still attaching', async () => {
+    const firstSessionId = '11111111-2222-4333-8444-555555555551';
+    const secondSessionId = '11111111-2222-4333-8444-555555555552';
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1,
+      tabs: [firstSessionId, secondSessionId].map((sessionId, index) => ({
+        view: 'chat', id: `restoring-${index}`, title: `Chat ${index}`,
+        agentDir: mocks.project.path, sessionId,
+      })),
+      activeTabId: 'restoring-0',
+    }));
+    const sidecar = { port: 31417, isNew: false };
+    let finishAttachment!: (value: typeof sidecar) => void;
+    const pendingAttachment = new Promise<typeof sidecar>(resolve => { finishAttachment = resolve; });
+    mocks.ensureSessionSidecar.mockResolvedValueOnce(sidecar).mockReturnValueOnce(pendingAttachment);
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('restore-session'));
+    await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalledTimes(2));
+    await act(async () => latestTabbarProps().onCloseTab('restoring-0'));
+    await act(async () => finishAttachment(sidecar));
+
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(['restoring-1']);
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+  });
+
   it('uses the update durable live layout before an older pending-only offer', async () => {
     localStorage.clear();
-    mocks.lastExitWasClean = false;
     localStorage.setItem('myagents.openTabs.v1', JSON.stringify({ version: 1, tabs: [], activeTabId: null,
       pendingRestore: { version: 1, tabs: [{ view: 'record', id: 'old-offer', recordId: 'old', title: 'Old' }], activeTabId: 'old-offer' },
     }));
@@ -1739,7 +1783,6 @@ describe('App helper launch', () => {
       resolveRestoreCheck = resolve;
     }));
     mocks.deleteTargetSessionId = sessionId;
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [{
@@ -1792,7 +1835,6 @@ describe('App helper launch', () => {
       const callbacks = frames.splice(0);
       callbacks.forEach((callback) => callback(timestamp));
     };
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [
@@ -1854,7 +1896,6 @@ describe('App helper launch', () => {
       resolveOwnerCheck = resolve;
     }));
     mocks.deleteTargetSessionId = sessionId;
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [{
@@ -1899,7 +1940,6 @@ describe('App helper launch', () => {
   it('materializes every restored Tab without requiring a Tab selection', async () => {
     const firstSessionId = '11111111-2222-4333-8444-555555555551';
     const secondSessionId = '11111111-2222-4333-8444-555555555552';
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [
@@ -1969,7 +2009,6 @@ describe('App helper launch', () => {
     const sessionId = '22222222-3333-4444-8555-666666666666';
     let resolveFirstGeneration!: (generation: number | null) => void;
     mocks.tauriEnvironment = true;
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [{
@@ -2028,7 +2067,6 @@ describe('App helper launch', () => {
     const firstSessionId = '33333333-2222-4333-8444-555555555551';
     const secondSessionId = '33333333-2222-4333-8444-555555555552';
     mocks.useRealTabProvider = true;
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [
@@ -2111,7 +2149,6 @@ describe('App helper launch', () => {
     const failedSessionId = '22222222-2222-4333-8444-555555555551';
     const successfulSessionId = '22222222-2222-4333-8444-555555555552';
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = {
       version: 1,
       tabs: [
@@ -2404,7 +2441,6 @@ describe('App helper launch', () => {
   });
 
   it.each([false, true])('reports a restore denied entirely by capacity (missing record: %s)', async (missingRecord) => {
-    mocks.lastExitWasClean = false;
     if (missingRecord) mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
       version: 1,
@@ -3372,7 +3408,6 @@ it('keeps discussion input at its source when durable saving fails', async () =>
 
   it('restores an unadmitted discussion even if Session validation or Sidecar startup fails, without auto-replay', async () => {
     mocks.tauriEnvironment = true;
-    mocks.lastExitWasClean = false;
     mocks.canRestoreSession.mockResolvedValue(false);
     mocks.durableTabs = { version: 1, activeTabId: 'discussion-recovery', tabs: [{ view: 'chat', id: 'discussion-recovery', agentDir: mocks.project.path, sessionId: 'pending-discussion-recovery', title: 'Discussion', discussionId: 'discussion-saved' }] };
     tauriCoreMocks.invoke.mockImplementation(async command => command === 'cmd_task_read_discussion_input' ? { text: 'original', primaryContext: { kind: 'task-discussion', input: { workspacePath: mocks.project.path } } } : undefined);
@@ -3434,7 +3469,6 @@ it('keeps discussion input at its source when durable saving fails', async () =>
 
   it('uses normal Session validation when the archived discussion input is temporarily unreadable', async () => {
     mocks.tauriEnvironment = true;
-    mocks.lastExitWasClean = false;
     mocks.durableTabs = { version: 1, activeTabId: 'read-failure', tabs: [{ view: 'chat', id: 'read-failure', agentDir: mocks.project.path, sessionId: 'saved-session', title: 'Discussion', discussionId: 'saved-discussion' }] };
     tauriCoreMocks.invoke.mockImplementation(async command => { if (command === 'cmd_task_read_discussion_input') throw new Error('temporarily unreadable'); return undefined; });
     render(<App />);

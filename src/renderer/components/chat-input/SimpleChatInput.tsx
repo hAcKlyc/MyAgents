@@ -2360,7 +2360,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 <button
                   type="button"
                   onClick={onStop}
-                  className="rounded-lg bg-[var(--error)] p-2 text-[var(--on-error)] transition-colors hover:brightness-110"
+                  disabled={sendBlocked}
+                  className="rounded-lg bg-[var(--error)] p-2 text-[var(--on-error)] transition-colors enabled:hover:brightness-110 disabled:opacity-50"
                   title={systemStatus?.startsWith('api_retry:') ? t('input.stopRetry') : t('input.stop')}
                 >
                   <StopIcon className="h-4 w-4" />

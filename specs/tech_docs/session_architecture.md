@@ -35,6 +35,10 @@ Session 不是单一对象，而是同一产品会话在不同生命周期阶段
 
 已有 Session 的主目录不可用时，Sidecar 仍服务已保存的历史。运行时启动、执行和使用原生历史的操作会校验持久的主目录。全局技能与命令投影只在已存在的主目录下创建子目录。主目录恢复后，首次启动 builtin 重新执行原有的 SDK transcript probe，保留该 Session 的原生身份。
 
+小助理使用 App 数据目录 `~/.myagents` 作为主目录，允许操作系统目录重定向，目标仍须存在且为目录。旧版内置 Mino 等 App 受管工作区可沿同一个数据目录重定向访问，且必须仍解析到实际数据目录下的同名 `projects` 子目录。其它 Session 主目录和附加目录按各自保存的位置校验。
+
+macOS 的目录准入接受文件系统实际解析成功的大小写差异，并逐组件确认保存的路径没有经过符号链接。保留 Session 原有 `agentDir` 供 SDK 查找历史。跨存储的路径标识比较仍使用原词法规则。
+
 builtin 启动先解析持久化的 SDK candidate，再确认对应 SDK transcript 是否存在：
 
 1. probe 成功且 transcript 存在时，以 `resume` 恢复；
@@ -294,9 +298,9 @@ Task、Goal、Agent Channel、Memory、Heartbeat 等领域使用自己的通知/
 
 ### 主窗口 WebContent replacement
 
-原生主窗口的 `MainRendererState` 识别本次进程内的新 Renderer 实例。主入口在挂载 App / TabProvider 前完成 attach：冷启动维持“主动退出后 Launcher、异常退出/更新后提供恢复入口”的策略；同一 App 内的 Renderer replacement 自动走既有 Tab 恢复、Session ensure/reconcile 流程，保留原 Tab 与 Session identity。
+原生主窗口的 `MainRendererState` 识别本次进程内的新 Renderer 实例。主入口在挂载 App / TabProvider 前完成 attach：冷启动先打开 Launcher，有可恢复布局时在标题栏提供「恢复上次标签页」，正常退出、异常退出和更新重启使用同一判定；同一 App 内的 Renderer replacement 自动走既有 Tab 恢复、Session ensure/reconcile 流程，保留原 Tab 与 Session identity。
 
-`myagents.openTabs.v1` 中的 live Tabs 与可选 `pendingRestore` 分别表示当前布局和尚未接受的上次会话候选；后者同样使用 v1 白名单 codec，直到接受或主动忽略才消费。候选不占 live Tab 槽位；自动恢复因并发导航达到容量上限或 attach 失败的剩余项合入候选，不以 live 数量上限裁掉待恢复项。启动判定/自动恢复结算前不允许初始 Launcher 覆盖快照；手动恢复部分受容量限制或 attach 失败时保留剩余候选。冷启动优先采用本地 live 布局，其次采用更新重启的 durable live handoff，二者均为空时保留原候选。
+`myagents.openTabs.v1` 中的 live Tabs 与可选 `pendingRestore` 分别表示当前布局和尚未接受的上次会话候选；后者同样使用 v1 白名单 codec，接受或主动忽略会消费候选，主动关闭已打开的对应标签页也会移除该候选。候选不占 live Tab 槽位；自动恢复因并发导航达到容量上限或 attach 失败的剩余项合入候选，不以 live 数量上限裁掉待恢复项。启动判定/自动恢复结算前不允许初始 Launcher 覆盖快照；手动恢复部分受容量限制或 attach 失败时保留剩余候选。冷启动优先采用本地 live 布局，其次采用更新重启的 durable live handoff，二者均为空时保留原候选。
 
 Renderer replacement 停止主窗口 Tab 的旧 SSE transport，并由 BrowserManager 按原有 exact generation close 转移退役旧 BrowserPanel 子窗口；已入册但尚未完成的 native birth 在完成时关闭，关闭失败的资源继续留在 registry，attach 不提交成功回执。不动 Companion 或任何 Session owner。Rust 从 SidecarManager 当前及 recovering 的 owner 集合提供旧 Tab token 清单；恢复完成后，未接回的 exact token 复用正常关闭的 BackgroundCompletion → stop SSE → release Tab 顺序交接。旧 token 交接完成后才能公布/接受原候选及新增剩余候选，避免同 ID 重新接入与旧 release 竞争；复用 App 的恢复结算边界，不增加 native owner generation。SSE 重新订阅获取新的初始状态，不能因稳定 connection key 相同而沿用旧 JS listener 的流。这个窗口恢复机制不诊断或修复导致 WebContent 终止的内存根因。
 
@@ -308,7 +312,7 @@ Renderer replacement 停止主窗口 Tab 的旧 SSE transport，并由 BrowserMa
 
 SDK 后台活动整表转为空、外部 Runtime 报告的子 Agent 终态、Antigravity 结算以及 DSH root Job 的原生结算时间都能补齐后台空闲起点。已知完成时间从该时刻起计满一小时，仍在运行而没有完成时间时从最后一次忙碌观察重新计时。
 
-Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和当前 Renderer attachment 的前台序号。收到退休确认后，Rust 回收精确进程代次、对应 SSE 和浏览器资源。退休请求结果不明时，只有 Node 明确确认该代次仍可接收工作，Rust 才重新开放准入；否则沿相同回收路径完成进程树退出。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。
+Node 通过 SessionEngine 占用既有 mutation lease，核验原生工作、待交互、Inbox watch 和通知回执，等待 transcript 写入完成。预留按 Sidecar generation 和 reservationId 绑定，可取消并自动到期。Rust 最终重新校验该预留、owner 和当前 Renderer attachment 的前台序号。收到退休确认后，Rust 回收精确进程代次、对应 SSE 和浏览器资源。退休请求结果不明时，只有 Node 明确确认该代次仍可接收工作，Rust 才重新开放准入；否则沿相同回收路径完成进程树退出。再次激活复用现有 ensure 和快照恢复流程，从当前权威代次恢复，也可接回已由其他 owner 唤醒的进程。休眠预留期间暂停写入，保留原 SSE 订阅供 Rust 拒绝休眠时继续使用。确认休眠后暂停传输，并在唤醒后的 `live-recovery` 对账完成前保持写入门禁，但不重新拉起全屏 `ChatBootOverlay`；唤醒失败由 Tab 唤醒 owner 的单一顶部提示重试，非休眠 `live-recovery` 失败由 Chat 顶部非阻塞提示重试。
 
 ## 7. 配置写入方向
 

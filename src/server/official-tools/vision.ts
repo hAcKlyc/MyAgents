@@ -9,7 +9,7 @@ import {
   ALLOWED_IMAGE_MIME_TYPES,
   USER_IMAGE_ATTACHMENT_MAX_BYTES,
 } from '../../shared/fileTypes';
-import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../shared/official-tools';
+import { IMAGE_UNDERSTANDING_TOOL_ID, VISION_ANALYZE_TIMEOUT_MS } from '../../shared/official-tools';
 import {
   buildClaudeSessionEnv,
   resolveClaudeCodeCli,
@@ -47,7 +47,6 @@ const SYSTEM_PROMPT = [
 const MAX_IMAGES = 6;
 const MAX_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024;
 const MAX_PROMPT_FILE_BYTES = 256 * 1024;
-const TIMEOUT_MS = 120_000;
 
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -144,7 +143,7 @@ export async function analyzeImages(input: VisionAnalyzeInput): Promise<VisionAn
     workspaceReal,
   });
   const providerEnv = materializeVisionProviderEnv(availability.providerId, availability.model, config);
-  const deadlineMs = Date.now() + TIMEOUT_MS;
+  const deadlineMs = Date.now() + VISION_ANALYZE_TIMEOUT_MS;
 
   const text = await runVisionQuery({
     workspacePath,

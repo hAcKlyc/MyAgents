@@ -5,7 +5,10 @@ import type { Project } from '../types';
 const state = vi.hoisted(() => ({
   projects: [] as Project[],
   writes: 0,
+  resolvePrimary: vi.fn(async (_name: string, { path }: { path: string }) => path),
 }));
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: state.resolvePrimary }));
 
 vi.mock('./configStore', () => ({
   isBrowserDevMode: () => false,
@@ -49,6 +52,19 @@ describe('addProject create-only policy', () => {
   beforeEach(() => {
     state.projects = [];
     state.writes = 0;
+    state.resolvePrimary.mockClear();
+  });
+
+  it('stores the physical target of a newly selected directory and deduplicates its aliases', async () => {
+    state.resolvePrimary.mockResolvedValueOnce('/actual/workspace');
+    const options = { notification: 'deferred', onExisting: 'reject' } as const;
+    const result = await addProject('/link/selected', options);
+    expect(result).toMatchObject({ path: '/actual/workspace', name: 'selected' });
+    expect(state.resolvePrimary).toHaveBeenCalledWith('cmd_workspace_resolve_primary_path', { path: '/link/selected' });
+
+    state.resolvePrimary.mockResolvedValueOnce('/actual/workspace');
+    await expect(addProject('/another/link', options)).rejects.toMatchObject({ project: { id: result.id } });
+    expect(state.writes).toBe(1);
   });
 
   it('rejects an active workspace without touching any field', async () => {

@@ -1,8 +1,10 @@
 import { useCallback, useLayoutEffect, useRef } from 'react';
 import type { VirtuosoHandle } from 'react-virtuoso';
+import { readChatBottom } from '@/utils/chatScrollGeometry';
 
 interface ChatFollowMotionOptions {
   scroller: HTMLElement | null;
+  footerRef: React.RefObject<HTMLElement | null>;
   virtuosoRef: React.RefObject<VirtuosoHandle | null>;
   followEnabledRef: React.MutableRefObject<boolean | 'force'>;
   admitted: boolean;
@@ -13,7 +15,7 @@ interface ChatFollowMotionOptions {
 
 /** Motion only: follow intent and restoration remain owned by the scroll controller. */
 export function useChatFollowMotion({
-  scroller, virtuosoRef, followEnabledRef, admitted, recoveryFenced,
+  scroller, footerRef, virtuosoRef, followEnabledRef, admitted, recoveryFenced,
   sessionId, presentationGeneration,
 }: ChatFollowMotionOptions) {
   const alignRef = useRef<() => void>(() => {});
@@ -34,7 +36,7 @@ export function useChatFollowMotion({
       velocity = 0;
     };
     const canFollow = () => !!followEnabledRef.current && scroller.clientHeight > 0;
-    const bottom = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const bottom = () => readChatBottom(scroller, footerRef.current);
     const write = (top: number) => virtuosoRef.current?.scrollTo({ top, behavior: 'auto' });
     const needsImmediate = (gap: number) => initial || motionPreference?.matches
       || followEnabledRef.current === 'force' || gap < 0
@@ -89,18 +91,26 @@ export function useChatFollowMotion({
       }
     };
 
+    const correctScrollOvershoot = () => {
+      if (frame !== null || !canFollow()) return;
+      const target = bottom();
+      if (scroller.scrollTop > target + 1) write(target);
+    };
+
     alignRef.current = align;
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(align);
     observer?.observe(scroller);
+    scroller.addEventListener('scroll', correctScrollOvershoot, { passive: true });
     motionPreference?.addEventListener('change', align);
     align();
     return () => {
       alignRef.current = () => {};
       cancel();
       observer?.disconnect();
+      scroller.removeEventListener('scroll', correctScrollOvershoot);
       motionPreference?.removeEventListener('change', align);
     };
-  }, [scroller, virtuosoRef, followEnabledRef, admitted, recoveryFenced, sessionId, presentationGeneration]);
+  }, [scroller, footerRef, virtuosoRef, followEnabledRef, admitted, recoveryFenced, sessionId, presentationGeneration]);
 
   // React commits can precede virtualizer size notifications. Both update the
   // same running animation; neither starts a separate browser smooth scroll.

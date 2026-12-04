@@ -90,15 +90,22 @@ export interface TabState {
     /** Live active-query time, excluding unresolved human interaction waits. */
     getQueryElapsedSeconds: () => number;
     /**
-     * True while a persisted Session is covered by its authoritative restore
-     * shell. It starts before REST/SSE effects run and intentionally remains
-     * true after failure until that target is recovered or abandoned.
+     * True while a persisted Session's authoritative REST restore is in flight
+     * or failed. Gates mutations across both `initial` and `live-recovery`;
+     * full-viewport boot-overlay visibility is decided separately via
+     * `sessionRestoreMode` and `resolveSessionRestorePresentation`.
      */
     isSessionLoading: boolean;
     /** Target-scoped persisted-restore failure; never reused for turn errors. */
     sessionRestoreError: string | null;
     /** Initial restore blocks first reveal; live recovery preserves the trusted projection. */
     sessionRestoreMode: 'initial' | 'live-recovery';
+    /** True while hibernation reserves the Tab, pauses transport, or awaits post-park SSE reconcile. */
+    transportPaused: boolean;
+    /** True whenever tab hibernation owns wake/failure presentation (`tab.parking !== undefined`). */
+    parkingOwned: boolean;
+    /** True when tab hibernation wake failed (`tab.parking?.failed === true`). */
+    wakeFailed: boolean;
     sessionState: SessionState;
     sessionRuntime: string | null;  // Runtime that created this session (null = builtin)
     sessionRuntimeSource: RuntimeSource | null;
@@ -269,6 +276,9 @@ const defaultContextValue: TabContextValue = {
     isSessionLoading: false,
     sessionRestoreError: null,
     sessionRestoreMode: 'initial',
+    transportPaused: false,
+    parkingOwned: false,
+    wakeFailed: false,
     sessionState: 'idle',
     sessionRuntime: null,
     sessionRuntimeSource: null,

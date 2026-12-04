@@ -14,6 +14,19 @@ use super::system_open::validate_external_open_path;
 /// in renderer code can't fan out an unbounded `stat()` storm.
 const MAX_BATCH_SIZE: usize = 200;
 
+/// Resolve a user-selected directory before desktop workspace registration.
+#[tauri::command]
+pub async fn cmd_workspace_resolve_primary_path(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_workspace_root(&path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Workspace path is not valid UTF-8".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathInfo {
@@ -165,6 +178,21 @@ mod tests {
     use super::*;
     use crate::workspace_files::test_support::make_test_workspace;
     use std::fs;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolves_selected_workspace_alias_to_its_physical_directory() {
+        let ws = make_test_workspace("check_primary_workspace");
+        let selected = ws.join("selected");
+        let physical = ws.join("physical");
+        fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &selected).unwrap();
+
+        let resolved = cmd_workspace_resolve_primary_path(selected.to_string_lossy().into_owned())
+            .await.unwrap();
+        assert_eq!(resolved, physical.canonicalize().unwrap().to_string_lossy());
+        fs::remove_dir_all(ws).unwrap();
+    }
 
     #[tokio::test]
     async fn returns_correct_kinds() {

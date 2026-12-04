@@ -150,6 +150,9 @@ function Probe({ onSubmitted }: { onSubmitted?: () => void }) {
     isLoading,
     isSessionLoading,
     sessionRestoreError,
+    sessionRestoreMode,
+    transportPaused,
+    parkingOwned,
     sessionState,
     historyMessages,
     streamingMessage,
@@ -196,6 +199,9 @@ function Probe({ onSubmitted }: { onSubmitted?: () => void }) {
       <output data-testid="streaming-content">{JSON.stringify(streamingMessage?.content ?? null)}</output>
       <output data-testid="session-loading">{String(isSessionLoading)}</output>
       <output data-testid="session-restore-error">{sessionRestoreError ?? ''}</output>
+      <output data-testid="session-restore-mode">{sessionRestoreMode}</output>
+      <output data-testid="transport-paused">{String(transportPaused)}</output>
+      <output data-testid="parking-owned">{String(parkingOwned)}</output>
       <output data-testid="history-content">{JSON.stringify(historyMessages.map(message => message.content))}</output>
       <output data-testid="history-unconfirmed">{JSON.stringify(historyMessages.map(message => !!message.deliveryUnconfirmed))}</output>
       <output data-testid="history-contracts">{JSON.stringify(historyMessages.map(message => message.desktopQuery))}</output>
@@ -3109,6 +3115,41 @@ describe('TabProvider session activity ownership', () => {
     expect(idle).toHaveBeenLastCalledWith('plans', true);
   });
 
+  it('keeps the existing SSE attachment when a parking reservation is declined', async () => {
+    const sessionId = 'declined-park-session';
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => Response.json(
+      url.endsWith('/chat/send') ? { success: true } : { success: true, session: {
+        id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', liveSessionState: 'idle',
+        messages: [{ id: 'm1', role: 'user', content: 'existing message', timestamp: new Date(0).toISOString() }],
+      } },
+    ));
+    const chat = (parking?: import('@/features/chat/tabContract').ChatTab['parking']) => (
+      <TabProvider tabId="declined-park-tab" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening} parking={parking}>
+        <Probe />
+      </TabProvider>
+    );
+    const { rerender } = render(chat());
+    await waitFor(() => expect(readActivity().historyCount).toBe(1));
+    const connects = sseHarness.connection.connect.mock.calls.length;
+    const disconnects = sseHarness.connection.disconnect.mock.calls.length;
+    const requests = tauriHarness.proxyFetch.mock.calls.length;
+
+    rerender(chat({ phase: 'parking' }));
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('true');
+    expect(sseHarness.state.connected).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('false'));
+    expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(requests);
+
+    rerender(chat());
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('false');
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('true'));
+    expect(sseHarness.connection.connect).toHaveBeenCalledTimes(connects);
+    expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(disconnects);
+  });
+
   it.each(['transport', 'snapshot'] as const)('retains the mounted Chat across a %s wake failure and manual retry', async failure => {
     const sessionId = 'parked-session';
     const settled = vi.fn();
@@ -3132,6 +3173,16 @@ describe('TabProvider session activity ownership', () => {
     const history = screen.getByTestId('history-content');
     rerender(chat({ phase: 'parked' }));
     await waitFor(() => expect(sseHarness.state.connected).toBe(false));
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('true');
+    expect(screen.getByTestId('parking-owned')).toHaveTextContent('true');
+
+    // While transport is paused (parked / waking pre-ownerReady / parked+failed),
+    // sends and raw REST retries must be rejected instead of racing or bypassing wake.
+    const callsBeforePausedActions = tauriHarness.proxyFetch.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    fireEvent.click(screen.getByRole('button', { name: 'retry restore' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('false'));
+    expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(callsBeforePausedActions);
 
     if (failure === 'transport') sseHarness.connection.connect.mockRejectedValueOnce(new Error('attach failed'));
     else tauriHarness.proxyFetch.mockRejectedValueOnce(new Error('snapshot failed'));
@@ -3141,13 +3192,139 @@ describe('TabProvider session activity ownership', () => {
     rerender(chat({ phase: 'parked', failed: true }));
     expect(history).toHaveTextContent('existing message');
     expect(draft).toHaveValue('unsent draft');
+    expect(screen.getByTestId('parking-owned')).toHaveTextContent('true');
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('true');
+    if (failure === 'snapshot') {
+      expect(screen.getByTestId('session-restore-mode')).toHaveTextContent('live-recovery');
+      // Raw retryCurrentSessionRestore must not bypass the parked wake owner.
+      const callsBeforeParkedRetry = tauriHarness.proxyFetch.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: 'retry restore' }));
+      expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(callsBeforeParkedRetry);
+    }
     messages = [original, reply];
     sseHarness.state.generation++;
     rerender(chat({ phase: 'waking', ownerReady: true }));
     await waitFor(() => expect(settled).toHaveBeenCalledWith('parked-tab', sessionId, true));
+    rerender(chat(undefined));
+    expect(screen.getByTestId('parking-owned')).toHaveTextContent('false');
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('false');
     expect(screen.getByRole('textbox', { name: 'draft' })).toBe(draft);
     expect(screen.getByTestId('history-content')).toBe(history);
     expect(JSON.parse(history.textContent!)).toEqual(['existing message', 'arrived while parked']);
+  });
+
+  it('keeps mutations blocked across the pre-SSE ownerReady wake window and during live-recovery stop attempts', async () => {
+    const sessionId = 'parked-gap-session';
+    const original = { id: 'm1', role: 'user', content: 'existing message', timestamp: new Date(0).toISOString() };
+    let resolveRestore: ((value: Response) => void) | null = null;
+    const makeSnapshot = () => new Response(JSON.stringify({
+      success: true,
+      session: {
+        id: sessionId, agentDir: '/tmp/workspace', runtime: 'builtin', transcriptFormat: 2,
+        liveSessionState: 'idle', snapshotRevision: 1, messages: [original],
+      },
+    }));
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => {
+      if (url.includes(`/sessions/${sessionId}?`)) return makeSnapshot();
+      return new Response(JSON.stringify({ success: true }));
+    });
+    const chat = (parking?: import('@/features/chat/tabContract').ChatTab['parking']) => (
+      <TabProvider tabId="parked-gap-tab" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening} parking={parking}>
+        <Probe />
+      </TabProvider>
+    );
+    const { rerender } = render(chat());
+    await waitFor(() => expect(readActivity().historyCount).toBe(1));
+
+    rerender(chat({ phase: 'parked' }));
+    await waitFor(() => expect(sseHarness.state.connected).toBe(false));
+
+    // Hold SSE connect before it delivers status='connected' so we observe the
+    // exact ownerReady:true -> pre-reconcile window.
+    let finishConnect: (() => void) | null = null;
+    sseHarness.connection.connect.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { finishConnect = resolve; });
+      sseHarness.state.connected = true;
+      sseHarness.state.statusHandler?.('connected');
+    });
+    sseHarness.state.generation++;
+    rerender(chat({ phase: 'waking', ownerReady: true }));
+    await waitFor(() => expect(finishConnect).not.toBeNull());
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('true');
+    const callsDuringOwnerReadyGap = tauriHarness.proxyFetch.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    fireEvent.click(screen.getByRole('button', { name: 'retry restore' }));
+    fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
+    await waitFor(() => expect(screen.getByTestId('send-receipt')).toHaveTextContent('false'));
+    expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(callsDuringOwnerReadyGap);
+
+    // Now release SSE connect while holding the live-recovery REST snapshot in flight:
+    // stopResponse must still be blocked during live-recovery restoring.
+    tauriHarness.proxyFetch.mockImplementationOnce(async () => new Promise<Response>(resolve => {
+      resolveRestore = resolve;
+    }));
+    await act(async () => { finishConnect?.(); });
+    await waitFor(() => expect(screen.getByTestId('session-loading')).toHaveTextContent('true'));
+    expect(screen.getByTestId('session-restore-mode')).toHaveTextContent('live-recovery');
+    const callsDuringLiveRecovery = tauriHarness.proxyFetch.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
+    expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(callsDuringLiveRecovery);
+
+    await act(async () => { resolveRestore?.(makeSnapshot()); });
+    await waitFor(() => expect(screen.getByTestId('session-loading')).toHaveTextContent('false'));
+    expect(screen.getByTestId('transport-paused')).toHaveTextContent('false');
+  });
+
+  it('classifies post-projection recovery on an SSE-native birth tab as live-recovery instead of initial', async () => {
+    tauriHarness.isTauri = true;
+    const realSessionId = 'sse-native-born-session';
+    let resolveRestore: ((value: Response) => void) | null = null;
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => {
+      if (url.includes(`/sessions/${realSessionId}?`)) {
+        return new Promise<Response>(resolve => { resolveRestore = resolve; });
+      }
+      return new Response(JSON.stringify({ success: true }));
+    });
+    const { rerender } = render(
+      <TabProvider tabId="sse-birth-tab" agentDir="/tmp/workspace" sessionId="pending-sse-birth-tab"
+        claimSessionOpeningTransition={allowSessionOpening}>
+        <Probe />
+      </TabProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('connected')).toHaveTextContent('true'));
+
+    // Pending -> real sessionId SSE-native birth leaves persistedRestoreLifecycle in phase:'inactive'.
+    rerender(
+      <TabProvider tabId="sse-birth-tab" agentDir="/tmp/workspace" sessionId={realSessionId}
+        claimSessionOpeningTransition={allowSessionOpening}>
+        <Probe />
+      </TabProvider>,
+    );
+    expect(screen.getByTestId('session-loading')).toHaveTextContent('false');
+
+    // Sidecar replacement on that already-live tab must recover in live-recovery mode, not initial.
+    const restartedListener = await waitFor(() => {
+      const listener = tauriHarness.listeners.get('session-sidecar:restarted');
+      expect(listener).toBeDefined();
+      return listener!;
+    });
+    act(() => {
+      restartedListener({ payload: { sessionId: realSessionId, port: 31999 } });
+    });
+    await waitFor(() => expect(screen.getByTestId('session-loading')).toHaveTextContent('true'));
+    expect(screen.getByTestId('session-restore-mode')).toHaveTextContent('live-recovery');
+
+    await act(async () => {
+      resolveRestore?.(new Response(JSON.stringify({
+        success: true,
+        session: {
+          id: realSessionId, agentDir: '/tmp/workspace', runtime: 'builtin', transcriptFormat: 2,
+          liveSessionState: 'idle', snapshotRevision: 0, messages: [],
+        },
+      })));
+    });
+    await waitFor(() => expect(screen.getByTestId('session-loading')).toHaveTextContent('false'));
   });
 
   it('continues a stable reconnect without REST reload or loading chrome', async () => {

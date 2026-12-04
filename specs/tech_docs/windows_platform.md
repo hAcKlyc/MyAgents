@@ -13,6 +13,8 @@
 
 Windows normalization处理盘符大小写、`/` / `\` 和 trailing separator；Unix仍保持 case-sensitive。不要把 display path、canonical filesystem path和持久化 identity混为同一个字段。
 
+桌面新建普通工作区时，文件夹选择结果可包含 junction 路径。登记时保存经过 Rust 工作区校验的实际目录，并以实际目录检查重复登记。已有历史仍使用其已保存的主目录。
+
 ### 文件系统、URL 与 archive
 
 - Node filesystem path ↔ `file://` 使用 `pathToFileURL` / `fileURLToPath`；

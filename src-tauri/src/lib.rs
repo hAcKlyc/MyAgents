@@ -12,6 +12,7 @@ pub mod browser_runtime_authority;
 pub mod cli;
 pub mod cliproxy;
 mod commands;
+mod system_cli_update;
 pub mod config_io;
 mod crash_artifact_retention;
 pub mod cron_task;
@@ -516,6 +517,8 @@ pub fn run() {
             // Agent Runtime detection (v0.1.59)
             commands::cmd_detect_runtimes,
             commands::cmd_system_codex_version,
+            system_cli_update::cmd_system_cli_versions,
+            system_cli_update::cmd_update_system_cli,
             managed_codex::cmd_managed_codex_status,
             managed_codex::cmd_managed_codex_download,
             managed_codex::cmd_managed_codex_check_update,
@@ -734,6 +737,7 @@ pub fn run() {
             workspace_files::files_b64::cmd_workspace_read_files_b64,
             workspace_files::user_attachments::cmd_prepare_user_image_attachments,
             workspace_files::check_paths::cmd_workspace_check_paths,
+            workspace_files::check_paths::cmd_workspace_resolve_primary_path,
             workspace_files::check_paths::cmd_check_local_paths,
             workspace_files::transfer::cmd_workspace_copy_paths,
             workspace_files::transfer::cmd_workspace_copy_internal,
@@ -1933,15 +1937,6 @@ pub fn run() {
                             );
                         }
                     }
-                    // Record a deliberate-quit marker so the next boot starts
-                    // fresh instead of restoring the session (Issue #309), UNLESS
-                    // this is an update-restart. Both update paths — plugin
-                    // `relaunch()` and `AppHandle::request_restart` — fire ExitRequested
-                    // with `code == RESTART_EXIT_CODE`; a deliberate quit carries
-                    // `None` (Cmd+Q / Dock) or `Some(0)` (tray "Exit"). Gating on
-                    // the code keeps "offer restore after an update" working on
-                    // every platform/path without a forgettable flag.
-                    app_dirs::record_clean_exit(code == Some(tauri::RESTART_EXIT_CODE));
                     im::signal_all_agents_shutdown(&agent_state_for_exit);
                     im::signal_all_bots_shutdown(&im_state_for_exit);
                     tauri::async_runtime::block_on(
@@ -1961,6 +1956,7 @@ pub fn run() {
                             false
                         }
                     };
+                    system_cli_update::shutdown();
                     process_cmd::settle_pending_tree_terminations();
                     // Clean up terminal PTY sessions
                     let ts = terminal_state_for_exit.clone();

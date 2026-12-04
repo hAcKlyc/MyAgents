@@ -3,6 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentReference, sessionReference, REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
+import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
 
 import {
   formatCronInstantForDisplay,
@@ -237,6 +238,9 @@ describe('public external CLI declaration', () => {
     expect(cliRequestTimeoutMs('task/trigger/test')).toBeGreaterThan(310_000);
     expect(cliRequestTimeoutMs('status')).toBe(10_000);
     expect(cliRequestTimeoutMs('session/watch')).toBeGreaterThan(30_000);
+  });
+  it('waits for the vision analyze owner to finish', () => {
+    expect(cliRequestTimeoutMs('vision/analyze')).toBeGreaterThan(VISION_ANALYZE_TIMEOUT_MS);
   });
   it('distinguishes a response timeout from a refused connection without retrying', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch');

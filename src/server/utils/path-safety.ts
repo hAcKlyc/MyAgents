@@ -22,6 +22,10 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 const HOME = homedir() || '';
+const PHYSICAL_HOME = (() => {
+  if (platform() !== 'darwin' || !HOME) return HOME;
+  try { return realpathSync.native(HOME); } catch { return HOME; }
+})();
 
 const POSIX_SYSTEM_DIRS = ['/etc', '/var', '/usr', '/bin', '/sbin', '/boot', '/root', '/sys', '/proc', '/dev'];
 // macOS symlinks /etc → /private/etc and /var → /private/var. With
@@ -140,39 +144,39 @@ export function validateExternalReadPathNode(
     // realpath. This catches `~/.codex/sessions/evil_link/file.png` where
     // `evil_link` → `/etc/passwd` parent.
     try {
-      canonical = realpathSync(canonical);
+      canonical = platform() === 'darwin' ? realpathSync.native(canonical) : realpathSync(canonical);
     } catch {
       // Path doesn't exist — fine for read-side existence check by caller.
     }
-    const recheck = checkBlacklist(canonical);
+    const recheck = checkBlacklist(canonical, PHYSICAL_HOME);
     if (!recheck.ok) return recheck;
   }
 
   return { ok: true, canonical };
 }
 
-function checkBlacklist(canonical: string): PathSafetyResult {
+function checkBlacklist(canonical: string, home = HOME): PathSafetyResult {
   for (const dir of SYSTEM_BLACKLIST) {
     if (startsWithPath(canonical, dir)) {
       return { ok: false, reason: 'Access denied: protected system directory' };
     }
   }
 
-  if (HOME) {
+  if (home) {
     for (const name of CREDENTIAL_PATHS) {
-      if (startsWithPath(canonical, path.join(HOME, ...name.split('/')))) {
+      if (startsWithPath(canonical, path.join(home, ...name.split('/')))) {
         return { ok: false, reason: 'Access denied: protected credential path' };
       }
     }
     if (platform() === 'darwin') {
       for (const name of MAC_SENSITIVE_SUBDIRS) {
-        if (startsWithPath(canonical, path.join(HOME, ...name.split('/')))) {
+        if (startsWithPath(canonical, path.join(home, ...name.split('/')))) {
           return { ok: false, reason: 'Access denied: protected system directory' };
         }
       }
     } else if (platform() === 'win32') {
       for (const name of WIN_SENSITIVE_SUBDIRS) {
-        if (startsWithPath(canonical, path.join(HOME, ...name.split('\\')))) {
+        if (startsWithPath(canonical, path.join(home, ...name.split('\\')))) {
           return { ok: false, reason: 'Access denied: protected system directory' };
         }
       }

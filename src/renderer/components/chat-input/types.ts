@@ -54,7 +54,7 @@ export interface SimpleChatInputProps {
     onSubmitted?: () => void,
   ) => boolean | void | Promise<boolean | void>;
   active?: boolean;
-  /** Blocks both keyboard and button send while the owning Session is not authoritative. */
+  /** Blocks send and stop controls while the owning Session is not authoritative. */
   sendBlocked?: boolean;
   onStop?: () => void;
   isLoading: boolean;

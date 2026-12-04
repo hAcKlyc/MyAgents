@@ -75,6 +75,15 @@ describe('Chat startup handoff', () => {
     expect(result.current.showStartupOverlay).toBe(false);
   });
 
+  it('dismisses immediately when a deferred-then-parked tab wake fails', () => {
+    const { result, rerender } = renderHook(useChatStartupOverlay, {
+      initialProps: { ...base, hasInitialMessage: false, wakeFailed: false },
+    });
+    expect(result.current.showStartupOverlay).toBe(true);
+    rerender({ ...base, hasInitialMessage: false, wakeFailed: true });
+    expect(result.current.showStartupOverlay).toBe(false);
+  });
+
   it('can finish a cron handoff which creates no desktop query', () => {
     const { result } = renderHook(() => useChatStartupOverlay(base));
     act(() => result.current.dismissStartupOverlay());

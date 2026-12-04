@@ -109,15 +109,14 @@ import {
   saveOpenTabs,
   hydratePersistedState,
   pickDurableOverride,
-  shouldOfferRestore,
   planRestoreTabs,
+  restoreResourceIdentity,
 } from '@/utils/tabPersistence';
 import {
   persistOpenTabsDurable,
   loadAndClearOpenTabsDurable,
   clearOpenTabsDurable,
 } from '@/utils/tabPersistenceDurable';
-import { consumeCleanExitMarker } from '@/utils/lastExitMarker';
 import { perfMark } from '@/utils/perfMark';
 import { RENDERER_PERF_PHASE } from '../shared/perfTrace';
 import {
@@ -623,7 +622,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     };
   }, [flushOpenTabsNow]);
 
-  // Only cold application launches consume the exit/update handoff. A
+  // Only cold application launches consume the update handoff. A
   // replacement Renderer already has its cause from the native window owner.
   const bootDecisionRef = useRef(false);
   useEffect(() => {
@@ -637,8 +636,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       const durable = await loadAndClearOpenTabsDurable();
       const override = pickDurableOverride(restoreCandidate != null, durable);
       const candidate = override ? hydratePersistedState(override) : restoreCandidate ?? pendingRestoreCandidate;
-      const lastExitWasClean = await consumeCleanExitMarker();
-      if (candidate && shouldOfferRestore(lastExitWasClean, candidate.tabs.length)) {
+      if (candidate?.tabs.length) {
         restoreCandidateRef.current = candidate;
         setRestorePillCount(candidate.tabs.length);
       }
@@ -960,11 +958,26 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     defaultReason: builtinTabWorkspacePolicy.defaultCloseReason,
     createFallback: builtinTabWorkspacePolicy.createFallback,
     onBeforeDetach: (tab) => clearPendingSessionBirth(tab.id),
-    onDetached: (result) =>
+    onDetached: (result) => {
+      // A tab explicitly closed during restore must never become a retry.
+      const pending = restoreCandidateRef.current;
+      if (pending) {
+        const closed = result.tab;
+        const identity = restoreResourceIdentity(closed);
+        const remaining = pending.tabs.filter(tab =>
+          tab.id !== closed.id && (identity === null || restoreResourceIdentity(tab) !== identity),
+        );
+        if (remaining.length !== pending.tabs.length) {
+          restoreCandidateRef.current = remaining.length ? { ...pending, tabs: remaining } : null;
+          setRestorePillCount(remaining.length);
+          flushOpenTabsNow();
+        }
+      }
       track('tab_close', {
         view: result.tab.view,
         tab_count: result.tabCount,
-      }),
+      });
+    },
     onCleanupError: (tab, error) =>
       console.error(`[App] Tab cleanup failed for ${tab.id}`, error),
   });

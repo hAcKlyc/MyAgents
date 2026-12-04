@@ -43,9 +43,12 @@ export interface ResponsesInputFunctionCall {
   status?: string;
 }
 
+export type ResponsesFunctionOutputPart =
+  | { type: 'input_text'; text: string }
+  | { type: 'input_image'; image_url: string; detail?: string };
+
 export type ResponsesInputContentPart =
-  | { type: 'input_text'; text: string; prompt_cache_breakpoint?: ResponsesPromptCacheBreakpoint }
-  | { type: 'input_image'; image_url: string; detail?: string; prompt_cache_breakpoint?: ResponsesPromptCacheBreakpoint }
+  | (ResponsesFunctionOutputPart & { prompt_cache_breakpoint?: ResponsesPromptCacheBreakpoint })
   | { type: 'output_text'; text: string }
   | { type: 'refusal'; refusal: string };
 
@@ -54,7 +57,7 @@ export type ResponsesPromptCacheBreakpoint = { mode: 'explicit' };
 export interface ResponsesInputFunctionCallOutput {
   type: 'function_call_output';
   call_id: string;
-  output: string;
+  output: string | ResponsesFunctionOutputPart[];
 }
 
 export interface ResponsesTool {

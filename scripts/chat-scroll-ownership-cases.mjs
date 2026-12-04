@@ -20,6 +20,11 @@ export async function verifyScrollOwnership(page, fixtureUrl, output) {
       window.scrollOwnershipTrace.push({ kind: 'native', at: performance.now(), args, before: this.scrollTop });
       return scrollTo.apply(this, args);
     };
+    const scrollBy = Element.prototype.scrollBy;
+    Element.prototype.scrollBy = function (...args) {
+      window.scrollOwnershipTrace.push({ kind: 'relative', at: performance.now(), args, before: this.scrollTop });
+      return scrollBy.apply(this, args);
+    };
   });
   const evidence = {};
   const failures = [];
@@ -92,6 +97,43 @@ export async function verifyScrollOwnership(page, fixtureUrl, output) {
   });
   check(evidence.sameOffset.frames.every(top => Math.abs(top - evidence.sameOffset.top) <= 1),
     'same-offset pixel takeover left the older native smooth animation running');
+
+  for (const reading of [false, true]) {
+    await open();
+    const result = await page.evaluate(async reading => {
+      const { ctrl, snapshot } = window.audit;
+      const scroller = ctrl.scrollerRef.current;
+      const message = scroller.querySelector('[data-message-id="stream"]');
+      if (!message || scroller.scrollTop < 350) throw Error('Expected a mounted tail in a scrollable fixture');
+      if (reading) ctrl.pauseAutoScroll();
+      const spacer = document.createElement('div');
+      message.append(spacer);
+      const before = snapshot();
+      window.scrollOwnershipTrace = [];
+      await new Promise(resolve => {
+        scroller.addEventListener('scroll', () => {
+          spacer.style.height = '480px';
+          resolve();
+        }, { once: true });
+        // A native decrease in scrollTop can come from a browser clamp.
+        // It must not become a reading gesture when no input has changed intent.
+        scroller.scrollTop -= 350;
+      });
+      await new Promise(resolve => setTimeout(resolve, 650));
+      return { before, after: snapshot(), trace: window.scrollOwnershipTrace };
+    }, reading);
+    evidence[reading ? 'resizeWhileReading' : 'resizeWhileFollowing'] = result;
+    const corrections = result.trace.filter(item => item.kind === 'relative' && item.args[0]?.top);
+    check(result.after.height > result.before.height, 'the tail resize was not measured');
+    if (reading) {
+      check(corrections.length > 0, 'reading lost its existing upward resize compensation');
+      check(Math.abs(result.after.gap - 350) <= 1, 'reading moved after its upward resize compensation');
+    } else {
+      check(corrections.length === 0, 'upward resize compensation took control away from bottom following');
+      check(result.after.gap <= 1, 'a native upward clamp left the following viewport above the tail');
+    }
+  }
+
   await writeFile(resolve(output, 'scroll-ownership.json'), JSON.stringify(evidence, null, 2));
   assert.deepEqual(failures, [], `Scroll ownership regression. Evidence: ${output}`);
   console.log(`Scroll ownership: pixel handoff, lifecycle revocation and same-offset cancellation passed. Evidence: ${output}`);

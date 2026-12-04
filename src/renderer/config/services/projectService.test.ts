@@ -7,7 +7,7 @@ import {
   isProjectActiveForUser,
   isSystemPresetProject,
 } from '../types';
-import { projectCatalogChanged, applyProjectArchiveIntent, applyProjectPatch, applyProjectRemovalIntent, applyProjectUnarchiveIntent } from './projectService';
+import { projectCatalogChanged, applyProjectArchiveIntent, applyProjectPatch, applySystemPresetHideIntent, applyProjectUnarchiveIntent } from './projectService';
 
 function project(overrides: Partial<Project> = {}): Project {
   return {
@@ -60,16 +60,14 @@ describe('system preset workspace helpers', () => {
   });
 });
 
-describe('applyProjectRemovalIntent', () => {
-  it('removes ordinary workspaces from the project registry', () => {
+describe('applySystemPresetHideIntent', () => {
+  it('reserves hiding for system preset workspaces', () => {
     const ordinary = project({ id: 'ordinary' });
     const other = project({ id: 'other', path: '/tmp/other' });
 
-    const result = applyProjectRemovalIntent([ordinary, other], ordinary.id, '2026-06-11T00:00:00.000Z');
+    const result = applySystemPresetHideIntent([ordinary, other], ordinary.id, '2026-06-11T00:00:00.000Z');
 
-    expect(result?.action).toBe('removed');
-    expect(result?.project).toEqual(ordinary);
-    expect(result?.projects).toEqual([other]);
+    expect(result).toBeNull();
   });
 
   it('soft-deletes system preset workspaces', () => {
@@ -81,9 +79,8 @@ describe('applyProjectRemovalIntent', () => {
     });
     const other = project({ id: 'other', path: '/tmp/other' });
 
-    const result = applyProjectRemovalIntent([mino, other], mino.id, '2026-06-11T00:00:00.000Z');
+    const result = applySystemPresetHideIntent([mino, other], mino.id, '2026-06-11T00:00:00.000Z');
 
-    expect(result?.action).toBe('hidden');
     expect(result?.projects).toHaveLength(2);
     expect(result?.project).toMatchObject({
       id: 'mino-project',

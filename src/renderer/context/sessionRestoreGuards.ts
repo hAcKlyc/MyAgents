@@ -8,8 +8,55 @@ import type { ContentBlock } from '@/types/chat';
 
 export function isRestoreActionBlocked(
     phase: 'inactive' | 'restoring' | 'ready' | 'failed',
+    transportPaused = false,
 ): boolean {
-    return phase === 'restoring' || phase === 'failed';
+    return transportPaused || phase === 'restoring' || phase === 'failed';
+}
+
+export function resolvePersistedRestoreMode(p: {
+    phase: 'inactive' | 'restoring' | 'ready' | 'failed';
+    mode: 'initial' | 'live-recovery';
+    hasProjectedHistory: boolean;
+    isActiveSessionLiveProjected?: boolean;
+}): 'initial' | 'live-recovery' {
+    if (p.phase === 'ready' || p.hasProjectedHistory || p.isActiveSessionLiveProjected) {
+        return 'live-recovery';
+    }
+    return p.mode;
+}
+
+export type SessionRestorePresentation =
+    | 'none'
+    | 'boot-overlay'
+    | 'inline-failure';
+
+/**
+ * Decide which restore surface (if any) Chat should render.
+ * - A wake failure (`wakeFailed`) always yields to the tab wake owner's banner
+ *   so `ChatBootOverlay` can never hide it or expose a paused retry button.
+ * - Initial boot/restore owns the full-viewport `ChatBootOverlay` until the
+ *   first authoritative projection commits.
+ * - `live-recovery` reconciles an already-projected Tab silently so waking a
+ *   hibernated tab or reconnecting SSE never flashes the frosted boot curtain
+ *   over visible messages. Only an unresolved `live-recovery` failure surfaces
+ *   an inline retry banner — and yields to the tab wake owner whenever the
+ *   hibernation lifecycle owns the tab (`parkingOwned`).
+ */
+export function resolveSessionRestorePresentation(p: {
+    showStartupOverlay: boolean;
+    isSessionLoading: boolean;
+    sessionRestoreError: string | null;
+    sessionRestoreMode: 'initial' | 'live-recovery';
+    parkingOwned: boolean;
+    wakeFailed?: boolean;
+}): SessionRestorePresentation {
+    if (p.wakeFailed) return 'none';
+    if (p.showStartupOverlay) return 'boot-overlay';
+    if (!p.isSessionLoading) return 'none';
+    if (p.sessionRestoreMode === 'initial') return 'boot-overlay';
+    return p.sessionRestoreError && !p.parkingOwned
+        ? 'inline-failure'
+        : 'none';
 }
 
 /**

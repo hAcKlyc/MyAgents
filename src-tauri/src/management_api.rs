@@ -1035,13 +1035,14 @@ struct NetworkDiagnoseRequest {
     cursor: Option<String>,
     limit: usize,
 }
-fn network_diagnostic_device(device: &serde_json::Value) -> serde_json::Value {
+fn network_diagnostic_device(device: &serde_json::Value, local_device_id: Option<&str>) -> serde_json::Value {
     serde_json::json!({
         "deviceId": device["deviceId"],
         "deviceName": device["name"],
         "platform": device["platform"],
         "appVersion": device["appVersion"],
         "connectionState": device["connectionState"],
+        "isLocal": local_device_id.map(|id| device["deviceId"].as_str() == Some(id)),
     })
 }
 
@@ -1080,17 +1081,19 @@ async fn agent_network_diagnose_handler(
     } else if request.cursor.is_some() {
         return failure("NETWORK_ARGUMENT_INVALID");
     }
+    let local_device_id = crate::device_identity::existing_device_id();
     let mut reads = FuturesUnordered::new();
     for view in views {
         let connection = owner.connection(&view.id);
         let cursor = request.cursor.clone();
         let limit = request.limit;
+        let local_device_id = local_device_id.as_deref();
         reads.push(async move{
             let data=match connection{
                 Ok(connection)=>{
                     let (network,devices)=tokio::join!(connection.request(MetadataRequest::Network),connection.request(MetadataRequest::Devices{cursor,limit}));
                     match (network,devices){
-                        (Ok(network),Ok(devices))=>{let items:Vec<_>=devices["items"].as_array().into_iter().flatten().map(network_diagnostic_device).collect();
+                        (Ok(network),Ok(devices))=>{let items:Vec<_>=devices["items"].as_array().into_iter().flatten().map(|device| network_diagnostic_device(device, local_device_id)).collect();
                             serde_json::json!({"protocol":network["protocol"],"capabilities":network["capabilities"],"devices":items,"nextCursor":devices["nextCursor"],"complete":devices["complete"]})},
                         _=>serde_json::json!({"complete":false,"error":{"code":"NETWORK_DIAGNOSTIC_UNAVAILABLE"}}),
                     }
@@ -3607,6 +3610,13 @@ async fn agent_reload_config_handler(
 #[serde(rename_all = "camelCase")]
 struct AgentStopChannelsRequest {
     agent_id: String,
+    retire: Option<AgentRetirementScope>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRetirementScope {
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3680,6 +3690,17 @@ async fn agent_stop_channels_handler(
 
     match im::stop_agent_channels_runtime(agents, sidecar_manager, &req.agent_id).await {
         Ok(stopped) => {
+            if let Some(scope) = req.retire {
+                let tasks = async {
+                    crate::memory_auto_update::pause_tasks_for_removed_agent(&req.agent_id).await?;
+                    crate::memory_evolution::pause_tasks_for_removed_agent(
+                        &req.agent_id, scope.project_id.as_deref(),
+                    ).await
+                }.await;
+                if let Err(error) = tasks {
+                    return Json(serde_json::json!({"ok": false, "error": error }));
+                }
+            }
             ulog_info!(
                 "[management] stopped {} channel(s) for agent {}",
                 stopped,
@@ -6026,12 +6047,14 @@ mod tests {
                 "privateMetadata": { "credential": "not-for-diagnostics" },
             });
             assert_eq!(
-                network_diagnostic_device(&device),
+                network_diagnostic_device(&device, Some("device-1")),
                 serde_json::json!({
                     "deviceId": "device-1", "deviceName": "Windows", "platform": "windows",
-                    "appVersion": "0.4.25", "connectionState": state,
+                    "appVersion": "0.4.25", "connectionState": state, "isLocal": true,
                 })
             );
+            assert_eq!(network_diagnostic_device(&device, Some("another-device"))["isLocal"], false);
+            assert!(network_diagnostic_device(&device, None)["isLocal"].is_null());
         }
     }
 

@@ -78,23 +78,89 @@ pub(crate) fn current_project_workspace(project_id: &str) -> Result<Option<Sessi
 }
 
 pub(crate) fn validate_session_primary_directory(path: &str) -> Result<(), String> {
+    validate_primary_directory(path, crate::app_dirs::myagents_data_dir().as_deref())
+}
+
+fn matches_saved_directory(canonical: &Path, saved: &Path) -> bool {
+    let identity = |path: &Path| crate::cron_task::normalize_path(&path.to_string_lossy());
+    let saved_identity = identity(saved);
+    if identity(canonical) == saved_identity {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut expected = Path::new(&saved_identity);
+        let clean: std::path::PathBuf = expected.components().collect();
+        if !expected.is_absolute() || clean.as_os_str() != expected.as_os_str() {
+            return false;
+        }
+        let mut actual = canonical;
+        while expected != actual {
+            let (Some(expected_parent), Some(actual_parent)) = (expected.parent(), actual.parent()) else {
+                return false;
+            };
+            let (Ok(saved_entry), Ok(actual_entry)) =
+                (std::fs::symlink_metadata(expected), std::fs::symlink_metadata(actual))
+            else {
+                return false;
+            };
+            if !saved_entry.is_dir() || (saved_entry.dev(), saved_entry.ino()) != (actual_entry.dev(), actual_entry.ino()) {
+                return false;
+            }
+            expected = expected_parent;
+            actual = actual_parent;
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+fn validate_primary_directory(path: &str, app_data_dir: Option<&Path>) -> Result<(), String> {
     let canonical = std::fs::canonicalize(path)
         .map(crate::commands::normalize_security_path)
         .map_err(|_| format!("Agent primary directory is unavailable: {path}"))?;
     if !canonical.is_dir() {
         return Err(format!("Agent primary directory is unavailable: {path}"));
     }
-    let expected = Path::new(path);
+    let expected = crate::commands::normalize_security_path(Path::new(path).to_path_buf());
+    let identity = |path: &Path| crate::cron_task::normalize_path(&path.to_string_lossy());
+    let saved_identity = identity(&expected);
     #[cfg(target_os = "macos")]
     let expected = ["tmp", "var"].into_iter()
         .find(|alias| expected.starts_with(Path::new("/").join(alias)))
         .map(|_| Path::new("/private").join(path.trim_start_matches('/')))
-        .unwrap_or_else(|| expected.to_path_buf());
-    if crate::cron_task::normalize_path(&canonical.to_string_lossy())
-        != crate::cron_task::normalize_path(&expected.to_string_lossy()) {
-        return Err(format!("Agent primary directory no longer resolves to its saved location: {path}"));
+        .unwrap_or(expected);
+    if matches_saved_directory(&canonical, &expected) {
+        return Ok(());
     }
-    Ok(())
+    // Same admission policy as Node's assertSessionPrimaryDirectory.
+    if let Some(dir) = app_data_dir {
+        if saved_identity == identity(dir) {
+            return Ok(());
+        }
+        let saved = Path::new(path);
+        if let (Some(parent), Some(name)) = (saved.parent(), saved.file_name()) {
+            let parent = crate::commands::normalize_security_path(parent.to_path_buf());
+            if parent.parent().is_some_and(|root| identity(root) == identity(dir)) {
+                if let Ok(physical) = std::fs::canonicalize(dir) {
+                    let physical = crate::commands::normalize_security_path(physical);
+                    if let Some(parent_name) = parent.file_name() {
+                        if matches_saved_directory(&canonical, &physical.join("projects").join(name))
+                            && matches_saved_directory(&canonical, &physical.join(parent_name).join(name))
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Agent primary directory no longer resolves to its saved location: {path}"
+    ))
 }
 
 pub(crate) fn redact_session_metadata(mut session: Value) -> Option<Value> {
@@ -417,6 +483,59 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::path::Path;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accepts_saved_spelling_on_a_case_insensitive_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(root.path()).unwrap();
+        let directory = canonical.join("Workspace/ΟΣ");
+        std::fs::create_dir_all(&directory).unwrap();
+        let saved = canonical.join("workspace/οσ");
+        if std::fs::canonicalize(&saved).is_ok() {
+            assert!(super::validate_primary_directory(saved.to_str().unwrap(), None).is_ok());
+        } else {
+            std::fs::create_dir_all(&saved).unwrap();
+            assert!(!super::matches_saved_directory(&directory, &saved));
+        }
+
+        let alias = canonical.join("Alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+        assert!(!super::matches_saved_directory(&canonical.join("alias"), &alias));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_app_owned_logical_root_accepts_redirection() {
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().join("physical");
+        let data_dir = root.path().join(".myagents");
+        let other_alias = root.path().join("other-workspace");
+        std::fs::create_dir(&physical).unwrap();
+        std::fs::create_dir_all(physical.join("projects/mino")).unwrap();
+        std::os::unix::fs::symlink(&physical, &data_dir).unwrap();
+        std::os::unix::fs::symlink(&physical, &other_alias).unwrap();
+
+        assert!(super::validate_primary_directory(data_dir.to_str().unwrap(), Some(&data_dir)).is_ok());
+        let mino = data_dir.join("projects/mino");
+        assert!(super::validate_primary_directory(mino.to_str().unwrap(), Some(&data_dir)).is_ok());
+        #[cfg(target_os = "macos")]
+        {
+            let mixed_case = data_dir.join("Projects/Mino");
+            if mixed_case.is_dir() {
+                assert!(super::validate_primary_directory(mixed_case.to_str().unwrap(), Some(&data_dir)).is_ok());
+            }
+        }
+        std::fs::remove_dir(&mino).unwrap();
+        std::os::unix::fs::symlink(root.path(), &mino).unwrap();
+        assert!(super::validate_primary_directory(mino.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("no longer resolves"));
+        assert!(super::validate_primary_directory(other_alias.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("no longer resolves"));
+        std::fs::remove_dir_all(&physical).unwrap();
+        assert!(super::validate_primary_directory(data_dir.to_str().unwrap(), Some(&data_dir))
+            .unwrap_err().contains("unavailable"));
+    }
 
     #[test]
     fn projects_legacy_mcp_selection_without_changing_snapshot_authority() {

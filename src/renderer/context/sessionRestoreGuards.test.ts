@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
     isRestoredSession,
     isRestoreActionBlocked,
+    resolvePersistedRestoreMode,
+    resolveSessionRestorePresentation,
     shouldAcceptLiveTurnEvent,
     shouldSkipHistoryReplay,
     shouldClearHistoryOnInit,
@@ -68,11 +70,128 @@ describe('isRestoredSession', () => {
 });
 
 describe('isRestoreActionBlocked', () => {
-    it('blocks every mutation surface while history authority is restoring or failed', () => {
+    it('blocks every mutation surface while history authority is restoring, failed, or transport-paused', () => {
         expect(isRestoreActionBlocked('restoring')).toBe(true);
         expect(isRestoreActionBlocked('failed')).toBe(true);
         expect(isRestoreActionBlocked('inactive')).toBe(false);
         expect(isRestoreActionBlocked('ready')).toBe(false);
+        expect(isRestoreActionBlocked('ready', true)).toBe(true);
+        expect(isRestoreActionBlocked('inactive', true)).toBe(true);
+        expect(isRestoreActionBlocked('ready', false)).toBe(false);
+    });
+});
+
+describe('resolvePersistedRestoreMode', () => {
+    it('preserves initial mode only for unprojected initial opens and retries', () => {
+        expect(resolvePersistedRestoreMode({
+            phase: 'restoring',
+            mode: 'initial',
+            hasProjectedHistory: false,
+            isActiveSessionLiveProjected: false,
+        })).toBe('initial');
+
+        expect(resolvePersistedRestoreMode({
+            phase: 'failed',
+            mode: 'initial',
+            hasProjectedHistory: false,
+            isActiveSessionLiveProjected: false,
+        })).toBe('initial');
+    });
+
+    it('promotes ready, projected-history, and SSE-native-birth sessions to live-recovery', () => {
+        expect(resolvePersistedRestoreMode({
+            phase: 'ready',
+            mode: 'initial',
+            hasProjectedHistory: false,
+        })).toBe('live-recovery');
+
+        expect(resolvePersistedRestoreMode({
+            phase: 'inactive',
+            mode: 'initial',
+            hasProjectedHistory: true,
+        })).toBe('live-recovery');
+
+        expect(resolvePersistedRestoreMode({
+            phase: 'inactive',
+            mode: 'initial',
+            hasProjectedHistory: false,
+            isActiveSessionLiveProjected: true,
+        })).toBe('live-recovery');
+    });
+});
+
+describe('resolveSessionRestorePresentation', () => {
+    it('shows the full-viewport boot overlay during startup and initial restore/failure', () => {
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: true,
+            isSessionLoading: false,
+            sessionRestoreError: null,
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: false,
+        })).toBe('boot-overlay');
+
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: null,
+            sessionRestoreMode: 'initial',
+            parkingOwned: false,
+        })).toBe('boot-overlay');
+
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: 'restore failed',
+            sessionRestoreMode: 'initial',
+            parkingOwned: false,
+        })).toBe('boot-overlay');
+    });
+
+    it('keeps live-recovery silent while reconciling an already-rendered tab', () => {
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: null,
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: false,
+        })).toBe('none');
+
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: null,
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: true,
+        })).toBe('none');
+    });
+
+    it('uses an inline failure banner for non-hibernation live-recovery errors and yields when parking owns wake', () => {
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: 'snapshot failed',
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: false,
+        })).toBe('inline-failure');
+
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: false,
+            isSessionLoading: true,
+            sessionRestoreError: 'snapshot failed',
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: true,
+        })).toBe('none');
+
+        // A deferred-then-parked tab whose first wake fails must yield to the
+        // tab wake-failure banner even before startup overlay settles.
+        expect(resolveSessionRestorePresentation({
+            showStartupOverlay: true,
+            isSessionLoading: true,
+            sessionRestoreError: 'snapshot failed',
+            sessionRestoreMode: 'live-recovery',
+            parkingOwned: true,
+            wakeFailed: true,
+        })).toBe('none');
     });
 });
 

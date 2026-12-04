@@ -140,7 +140,7 @@ MCP 的 global scope 只控制目录可用性；`mcp enable/disable --scope proj
 
 CLI 统一向 loopback `/api/admin/<canonical-route>` 发送 JSON POST；route 经 CLI 路由解析，不能假设用户输入的 group/action 可直接拼接。公共请求入口优先使用继承的 App 内部 capability，否则使用 `MYAGENTS_API_TOKEN` 的 Bearer header；无有效凭据的业务请求由 admission 拒绝。命令 handler 不单独构造另一套鉴权方式，具体实现以 `src/cli/myagents.ts` 的 `callApi()` 为准。
 
-CLI 的外层等待预算必须覆盖命令 owner 的完整顺序执行链；Provider verification 包括 OpenAI 前置探针、SDK 校验和结果持久化。请求超时返回 `MYAGENTS_REQUEST_TIMEOUT`，已连接但未取得可读响应返回 `MYAGENTS_REQUEST_FAILED`；只有连接被拒绝才提示 `MYAGENTS_UNAVAILABLE`。超时不证明业务未执行，CLI 不自动重发；Session admission 仍使用原有 `admission_unconfirmed` 协议。
+CLI 的外层等待预算必须覆盖命令 owner 的完整顺序执行链；Provider verification 包括 OpenAI 前置探针、SDK 校验和结果持久化。`vision analyze` 的 CLI 预算在共享的视觉执行预算上预留本地准备与返回结果的时间。请求超时返回 `MYAGENTS_REQUEST_TIMEOUT`，已连接但未取得可读响应返回 `MYAGENTS_REQUEST_FAILED`；只有连接被拒绝才提示 `MYAGENTS_UNAVAILABLE`。超时不证明业务未执行，CLI 不自动重发；Session admission 仍使用原有 `admission_unconfirmed` 协议。
 
 Admin API 的响应格式统一：
 ```jsonc
@@ -201,6 +201,8 @@ canonical path match。历史 extra/orphan Agent 仍可用 exact ID discovery/co
 Project identity、重复 workspace 和多 Project claim 均返回局部 diagnostics；原始行保留，
 冲突目标不可被任意选中或重建，健康 discovery 继续可用。可读配置的 identity maintenance
 失败不覆盖为整个侧栏加载错误。
+
+桌面「移除 Agent 和工作区」与内部 CLI 的 `agent remove <id> --confirm` 由 Global Sidecar 提交。移除在既有 intent lock 内按精确 ID 验证归属，持久暂停 Agent 与渠道，交给 Rust 停止渠道和主动任务，再解除 Project 声明并移除配置。文件与会话保留，工作区路径释放前固定历史会话归属。缺少 Project 的旧记录走同一入口，`agent list --unlinked` 可查看其 ID。系统预置工作区沿用可恢复的隐藏动作。
 
 ### Goal Mode 命令
 

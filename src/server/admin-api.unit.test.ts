@@ -4878,6 +4878,138 @@ describe('admin-api Agent / Session discovery', () => {
   });
 });
 
+describe('admin-api Agent workspace removal', () => {
+  it('stops the exact Agent before removing the registrations and retains files and conversations', async () => {
+    const workspace = join(scratch, 'workspace');
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, 'keep.txt'), 'keep');
+    const root = join(scratch, '.myagents');
+    const session = { id: 'old-session', agentDir: workspace, title: 'Old chat', createdAt: '2026-08-01T00:00:00Z', lastActiveAt: '2026-08-01T00:00:00Z' };
+    writeJson(join(root, 'sessions.json'), [session]);
+    writeJson(join(root, 'projects.json'), [{ id: 'project-1', name: 'Work', path: workspace, agentId: 'agent-1' }]);
+    writeJson(join(root, 'config.json'), {
+      defaultWorkspacePath: workspace,
+      defaultWorkspaceProjectId: 'project-1',
+      agents: [
+        { id: 'agent-1', name: 'Duplicate name', enabled: true, channels: [{ id: 'bot', type: 'telegram', enabled: true }] },
+        { id: 'legacy-extra', name: 'Duplicate name', workspacePath: workspace, enabled: true },
+      ],
+    });
+    managementApiMocks.managementApi.mockImplementation(async (path) => {
+      if (path === '/api/agent/stop-channels') {
+        expect(readConfig().agents).toEqual([
+          expect.objectContaining({ id: 'agent-1', enabled: false, channels: [expect.objectContaining({ enabled: false })] }),
+          expect.objectContaining({ id: 'legacy-extra', enabled: true }),
+        ]);
+        expect(readJson(join(root, 'projects.json'))).toHaveLength(1);
+      }
+      return { ok: true };
+    });
+    const { handleAgentRemove } = await import('./admin-api');
+
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true, expectedProjectId: 'project-1' })).toMatchObject({ success: true });
+    expect(managementApiMocks.managementApi).toHaveBeenCalledWith('/api/agent/stop-channels', 'POST', {
+      agentId: 'agent-1', retire: { projectId: 'project-1' },
+    }, expect.any(Object));
+    expect(readJson(join(root, 'projects.json'))).toEqual([]);
+    expect(readConfig()).not.toHaveProperty('defaultWorkspaceProjectId');
+    expect(readConfig().agents).toEqual([expect.objectContaining({ id: 'legacy-extra' })]);
+    expect(readJson(join(root, 'sessions.json'))).toEqual([expect.objectContaining({ ...session, projectId: 'project-1' })]);
+    expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it('removes a legacy Agent without mutating another Project at the same path', async () => {
+    const root = join(scratch, '.myagents');
+    const project = { id: 'project-new', name: 'Work', path: '/tmp/same', agentId: 'agent-new' };
+    writeJson(join(root, 'projects.json'), [project]);
+    writeJson(join(root, 'config.json'), { agents: [
+      { id: 'agent-old', name: 'Work', workspacePath: project.path, enabled: true },
+      { id: 'agent-new', name: 'Work', enabled: true },
+    ] });
+    const { handleAgentRemove } = await import('./admin-api');
+    expect(await handleAgentRemove({ id: 'agent-old', confirmed: true, expectedProjectId: null })).toMatchObject({ success: true });
+    expect(readJson(join(root, 'projects.json'))).toEqual([project]);
+    expect(readConfig().agents).toEqual([{ id: 'agent-new', name: 'Work', enabled: true }]);
+  });
+
+  it('lists and removes a pathless Agent left by the old workspace removal', async () => {
+    const root = join(scratch, '.myagents');
+    writeJson(join(root, 'config.json'), { agents: [{ id: 'pathless', name: 'Unlinked', enabled: true }] });
+    const { handleAgentList, handleAgentRemove } = await import('./admin-api');
+    expect(await handleAgentList({ unlinked: true })).toMatchObject({ success: true, data: [{
+      agentId: 'pathless', workspacePath: null, association: 'unlinked',
+    }] });
+    expect(await handleAgentRemove({ id: 'pathless', confirmed: true, expectedProjectId: null })).toMatchObject({ success: true });
+    expect(readConfig().agents).toEqual([]);
+  });
+
+  it('keeps the default pointer cleared when final Agent write must be retried', async () => {
+    const root = join(scratch, '.myagents');
+    const project = { id: 'project-1', name: 'Work', path: '/tmp/work', agentId: 'agent-1', archivedAt: '2026-08-01T00:00:00Z' };
+    writeJson(join(root, 'projects.json'), [project]);
+    writeJson(join(root, 'config.json'), { defaultWorkspaceProjectId: project.id, defaultWorkspacePath: project.path,
+      agents: [{ id: 'agent-1', name: 'Work', enabled: false }] });
+    managementApiMocks.managementApi.mockImplementationOnce(async () => {
+      adminConfigBehavior.failNextConfigWrite = true;
+      return { ok: true };
+    });
+    const { handleAgentRemove } = await import('./admin-api');
+    const request = { id: 'agent-1', confirmed: true, expectedProjectId: project.id };
+    expect(await handleAgentRemove(request)).toMatchObject({ success: false });
+    expect(readJson(join(root, 'projects.json'))).toEqual([]);
+    expect(readConfig()).not.toHaveProperty('defaultWorkspaceProjectId');
+    expect(await handleAgentRemove(request)).toMatchObject({ success: true });
+    expect(readConfig().agents).toEqual([]);
+  });
+
+  it('keeps the paused Agent and its Project for retry when runtime cleanup fails', async () => {
+    const root = join(scratch, '.myagents');
+    const project = { id: 'project-1', name: 'Work', path: '/tmp/work', agentId: 'agent-1' };
+    writeJson(join(root, 'projects.json'), [project]);
+    writeJson(join(root, 'config.json'), { agents: [{ id: 'agent-1', name: 'Work', enabled: true }] });
+    const { handleAgentRemove } = await import('./admin-api');
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: false, error: 'cleanup unavailable' });
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true })).toMatchObject({ success: false, error: expect.stringContaining('cleanup unavailable') });
+    expect(readJson(join(root, 'projects.json'))).toEqual([project]);
+    expect(readConfig().agents).toEqual([{ id: 'agent-1', name: 'Work', enabled: false }]);
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true })).toMatchObject({ success: true });
+    expect(readConfig().agents).toEqual([]);
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true })).toMatchObject({ success: true, data: { alreadyRemoved: true } });
+  });
+
+  it('rejects unconfirmed removal and stale workspace selection before pausing anything', async () => {
+    const root = join(scratch, '.myagents');
+    writeJson(join(root, 'projects.json'), [{ id: 'project-1', name: 'Work', path: '/tmp/work', agentId: 'agent-1' }]);
+    const agents = [{ id: 'agent-1', name: 'Work', enabled: true }];
+    writeJson(join(root, 'config.json'), { agents });
+    const { handleAgentRemove } = await import('./admin-api');
+    expect(await handleAgentRemove({ id: 'agent-1' })).toMatchObject({ success: false });
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true, expectedProjectId: null })).toMatchObject({ success: false });
+    expect(readConfig().agents).toEqual(agents);
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the durable intent after shutdown and preserves concurrent Project edits', async () => {
+    const root = join(scratch, '.myagents');
+    const project = { id: 'project-1', name: 'Work', path: '/tmp/work', agentId: 'agent-1' };
+    const other = { id: 'project-2', name: 'Other', path: '/tmp/other', agentId: 'agent-2' };
+    writeJson(join(root, 'projects.json'), [project, other]);
+    writeJson(join(root, 'config.json'), { agents: [{ id: 'agent-1', name: 'Work', enabled: false }] });
+    const { handleAgentRemove } = await import('./admin-api');
+    const { atomicModifyConfig, atomicModifyProjects } = await import('./utils/admin-config');
+    const edited = { ...other, name: 'Edited during shutdown' };
+    managementApiMocks.managementApi.mockImplementationOnce(async () => {
+      await atomicModifyProjects(projects => projects.map(item => item.id === other.id ? edited : item));
+      await atomicModifyConfig(config => ({ ...config, agents: [{ id: 'agent-1', name: 'Work', enabled: true }] }));
+      return { ok: true };
+    });
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true })).toMatchObject({ success: false });
+    expect(readJson(join(root, 'projects.json'))).toEqual([project, edited]);
+    expect(await handleAgentRemove({ id: 'agent-1', confirmed: true })).toMatchObject({ success: true });
+    expect(readJson(join(root, 'projects.json'))).toEqual([edited]);
+  });
+});
+
 describe('admin-api Agent workspace archive', () => {
   it('archives a linked agent workspace and pauses proactive agent state', async () => {
     const { handleAgentArchive, handleAgentList } = await import('./admin-api');

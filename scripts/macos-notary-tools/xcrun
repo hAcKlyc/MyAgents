@@ -4,7 +4,11 @@
 # This directory is on PATH only for the formal macOS build invocation.
 # See specs/tech_docs/build_resource_preparation.md#macos-公证上传
 if [[ "${1:-}" == "notarytool" && "${2:-}" == "submit" ]]; then
-    set -- "$@" --no-s3-acceleration
+    if [[ "${APPLE_NOTARY_S3_ACCELERATION:-0}" == 1 ]]; then
+        set -- "$@" --s3-acceleration
+    else
+        set -- "$@" --no-s3-acceleration
+    fi
 fi
 
 # Use the system executable directly: resolving xcrun through PATH recurses.

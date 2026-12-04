@@ -141,7 +141,8 @@ function normalizeContainedPathIdentity(rawPath: string): string {
 
 function resolveCanonicalIfExists(targetPath: string): string {
   try {
-    return stripWindowsVerbatimPrefix(realpathSync(targetPath));
+    const canonical = process.platform === 'darwin' ? realpathSync.native(targetPath) : realpathSync(targetPath);
+    return stripWindowsVerbatimPrefix(canonical);
   } catch {
     return stripWindowsVerbatimPrefix(resolve(targetPath));
   }

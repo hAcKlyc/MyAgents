@@ -60,6 +60,7 @@ import { BotPlatformRegistry } from '@/components/ImSettings';
 import ProxyScopeDialog from '@/components/ProxyScopeDialog';
 import WorkspaceConfigPanel from '@/components/WorkspaceConfigPanel';
 import AgentIdentityConflicts from '@/components/AgentSettings/AgentIdentityConflicts';
+import UnlinkedAgents from '@/components/AgentSettings/UnlinkedAgents';
 import ModelManagementPanel from '@/components/ModelManagementPanel';
 import GrokSubscriptionProvider from '@/components/GrokSubscriptionProvider';
 import CliProxySubscriptionProvider from '@/components/CliProxySubscriptionProvider';
@@ -4903,6 +4904,7 @@ function SettingsPage({
         {activeSection === 'agent' && (
           <div className="mx-auto max-w-4xl px-8 py-8">
             <AgentIdentityConflicts />
+            <UnlinkedAgents />
             <BotPlatformRegistry
               projects={projects}
               defaultWorkspacePath={config.defaultWorkspacePath}

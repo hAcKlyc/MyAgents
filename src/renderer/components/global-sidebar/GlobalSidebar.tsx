@@ -546,6 +546,7 @@ export default memo(function GlobalSidebar({
 
   const [recentlyCreatedWorkspaceKey, setRecentlyCreatedWorkspaceKey] = useState<string | null>(null);
   const [projectToRemove, setProjectToRemove] = useState<Project | null>(null);
+  const [removingProject, setRemovingProject] = useState(false);
   const [agentWorkspacePath, setAgentWorkspacePath] = useState<string | null>(null);
   const [pendingDeleteSession, setPendingDeleteSession] = useState<SessionMetadata | null>(null);
   const [statsSession, setStatsSession] = useState<SessionMetadata | null>(null);
@@ -948,11 +949,18 @@ export default memo(function GlobalSidebar({
   }, [openPathExternal, tLauncher]);
 
   const handleConfirmRemoveProject = useCallback(async () => {
-    if (!projectToRemove) return;
-    await removeProject(projectToRemove.id);
-    setProjectToRemove(null);
-    restoreChildLayerFocus();
-  }, [projectToRemove, removeProject, restoreChildLayerFocus]);
+    if (!projectToRemove || removingProject) return;
+    setRemovingProject(true);
+    try {
+      await removeProject(projectToRemove.id, isSystemPresetProject(projectToRemove) ? undefined : projectToRemove.agentId);
+      setProjectToRemove(null);
+      restoreChildLayerFocus();
+    } catch (error) {
+      toastRef.current.error(error instanceof Error ? error.message : tLauncher('toasts.removeWorkspaceFailed'));
+    } finally {
+      setRemovingProject(false);
+    }
+  }, [projectToRemove, removingProject, removeProject, restoreChildLayerFocus, tLauncher]);
 
   const handleOpenWorkspace = useCallback(async (
     project: Project,
@@ -1494,9 +1502,10 @@ export default memo(function GlobalSidebar({
             : tLauncher('dialogs.removeWorkspace')}
           message={isSystemPresetProject(projectToRemove)
             ? tLauncher('dialogs.hideWorkspaceMessage', { name: projectToRemove.displayName || projectToRemove.name })
-            : tLauncher('dialogs.removeWorkspaceMessage', { name: projectToRemove.name })}
+            : tLauncher('dialogs.removeWorkspaceMessage', { name: projectToRemove.displayName || projectToRemove.name })}
           confirmText={isSystemPresetProject(projectToRemove) ? tLauncher('dialogs.hide') : tLauncher('dialogs.remove')}
           confirmVariant="danger"
+          loading={removingProject}
           onConfirm={handleConfirmRemoveProject}
           onCancel={() => {
             setProjectToRemove(null);

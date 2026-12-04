@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -486,7 +486,7 @@ describe('OpenAI bridge Responses prompt_cache_key', () => {
     expect(fake.seen[1].body.instructions).toBe('stable system');
   });
 
-  it('reuses tool-result image materialization across source retranslations', async () => {
+  it('keeps tool-result image bytes across cache fallback retranslations', async () => {
     fake = await startFakeUpstream((_body, seen) => {
       if (seen.length === 1) {
         return { status: 400, body: { error: { message: 'Unknown parameter: prompt_cache_key' } } };
@@ -531,8 +531,29 @@ describe('OpenAI bridge Responses prompt_cache_key', () => {
       const input = body.input as Array<Record<string, unknown>>;
       return input.find(item => item.type === 'function_call_output')?.output;
     });
-    expect(new Set(outputs).size).toBe(1);
-    expect(readdirSync(join(workspace, 'myagents_files', 'temp'))).toHaveLength(1);
+    expect(outputs).toHaveLength(3);
+    for (const output of outputs) {
+      expect(output).toEqual([{ type: 'input_image', image_url: `data:image/png;base64,${Buffer.from('same-image').toString('base64')}` }]);
+    }
+    expect(existsSync(join(workspace, 'myagents_files', 'temp'))).toBe(false);
+  });
+
+  it('redacts a single rejected tool image from upstream diagnostics', async () => {
+    const image = `data:image/png;base64,${Buffer.from('same-image').toString('base64')}`;
+    const cacheKey = `myagents:responses:${'f'.repeat(32)}`;
+    fake = await startFakeUpstream(() => ({ status: 400, body: { error: {
+      message: `Invalid image ${image}`, param: 'input[1].output[0].image_url',
+      details: { [image]: 'invalid', [cacheKey]: 'invalid' },
+    } } }));
+    const logs: string[] = [];
+    const res = await callBridge({ providerId: 'strict-provider', baseUrl: fake.baseUrl,
+      apiKey: 'sk-test', model: 'gpt-5.5', upstreamFormat: 'responses' },
+    (line) => logs.push(line), toolImageAnthropicReq);
+    expect(res.status).toBe(400);
+    const diagnostics = `${await res.text()}\n${logs.join('\n')}`;
+    expect(diagnostics).not.toContain(image);
+    expect(diagnostics).not.toContain(cacheKey);
+    expect(diagnostics).toContain('Invalid image [redacted-image]');
   });
 
   it('redacts echoed requests after prompt_cache_key has been removed', async () => {

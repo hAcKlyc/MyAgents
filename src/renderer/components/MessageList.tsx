@@ -99,6 +99,7 @@ interface MessageListProps {
   virtuosoRef: React.RefObject<VirtuosoHandle | null>;
   onScrollerRef?: (el: HTMLElement | Window | null) => void;
   followEnabledRef: React.MutableRefObject<boolean | 'force'>;
+  footerRef?: React.RefObject<HTMLDivElement | null>;
   /** Drives the session-switch scroll pin — goes through the hook so grace/degrade state stays consistent. */
   scrollToBottom: (behavior?: 'smooth' | 'auto') => void;
   handleAtBottomChange: (atBottom: boolean) => void;
@@ -119,8 +120,9 @@ interface MessageListProps {
   ) => void | Promise<void>;
   onAskUserQuestionCancel?: (requestId: string) => void | Promise<void>;
   pendingExitPlanMode?: ExitPlanModeRequest | null;
+  exitPlanResponseBlocked?: boolean;
   onExitPlanModeApprove?: () => void;
-  onExitPlanModeReject?: (feedback?: string) => void;
+  onExitPlanModeReject?: (feedback?: string) => void | Promise<boolean>;
   systemStatus?: string | null;
   systemNotice?: SystemNotice | null;
   onDismissSystemNotice?: () => void;
@@ -313,6 +315,7 @@ function hasExitPlanModeTool(message: MessageType): boolean {
 // Must NOT be recreated on every render (inline arrow in `components` causes Virtuoso
 // to remount the footer, resetting StatusTimer and forcing extra remeasurement).
 type FooterProps = {
+  footerRef: React.Ref<HTMLDivElement>;
   pendingPermission?: PermissionRequest | null;
   onPermissionDecision?: (
     requestId: string,
@@ -339,6 +342,7 @@ interface MessageListContext extends MessageActionContext {
 }
 
 const VirtuosoFooter = memo(function VirtuosoFooter({
+  footerRef,
   pendingPermission,
   onPermissionDecision,
   pendingAskUserQuestion,
@@ -354,7 +358,7 @@ const VirtuosoFooter = memo(function VirtuosoFooter({
 }: FooterProps) {
   const spacerHeight = resolveChatBottomSpacerPx(bottomSpacerPx);
   return (
-    <div className="mx-auto max-w-3xl px-3">
+    <div ref={footerRef} className="mx-auto max-w-3xl px-3">
       {pendingPermission && onPermissionDecision && (
         <div className="py-2">
           <PermissionPrompt
@@ -438,6 +442,7 @@ const MessageList = memo(function MessageList({
   virtuosoRef,
   onScrollerRef,
   followEnabledRef,
+  footerRef: sharedFooterRef,
   scrollToBottom,
   handleAtBottomChange,
   onRowLayoutChanged,
@@ -447,6 +452,7 @@ const MessageList = memo(function MessageList({
   onAskUserQuestionSubmit,
   onAskUserQuestionCancel,
   pendingExitPlanMode,
+  exitPlanResponseBlocked,
   onExitPlanModeApprove,
   onExitPlanModeReject,
   systemStatus,
@@ -542,12 +548,13 @@ const MessageList = memo(function MessageList({
         <ExitPlanModePrompt
           key={pendingExitPlanMode.requestId}
           request={pendingExitPlanMode}
+          responseBlocked={exitPlanResponseBlocked}
           onApprove={onExitPlanModeApprove}
           onReject={onExitPlanModeReject}
         />
       </div>
     );
-  }, [pendingExitPlanMode, onExitPlanModeApprove, onExitPlanModeReject]);
+  }, [pendingExitPlanMode, exitPlanResponseBlocked, onExitPlanModeApprove, onExitPlanModeReject]);
 
   const waitingForInteraction = Boolean(
     pendingPermission ||
@@ -598,8 +605,15 @@ const MessageList = memo(function MessageList({
   );
 
   const [debugScroller, setDebugScroller] = useState<HTMLElement | null>(null);
+  const localFooterRef = useRef<HTMLDivElement>(null);
+  const footerRef = sharedFooterRef ?? localFooterRef;
+  const shouldCompensateUpwardResize = useCallback(
+    () => followEnabledRef.current === false,
+    [followEnabledRef],
+  );
   const alignFollowingViewport = useChatFollowMotion({
     scroller: debugScroller,
+    footerRef,
     virtuosoRef,
     followEnabledRef,
     admitted: canLayoutVirtualList,
@@ -842,6 +856,7 @@ const MessageList = memo(function MessageList({
     () => ({
       ...messageActionContext,
       footer: {
+        footerRef,
         pendingPermission,
         onPermissionDecision,
         pendingAskUserQuestion,
@@ -858,6 +873,7 @@ const MessageList = memo(function MessageList({
     }),
     [
       messageActionContext,
+      footerRef,
       pendingPermission,
       onPermissionDecision,
       pendingAskUserQuestion,
@@ -1015,6 +1031,7 @@ const MessageList = memo(function MessageList({
           // The built-in size/viewport paths bypass function-valued followOutput.
           // Literal false leaves all following to the existing chat intent owner.
           followOutput={false}
+          shouldCompensateUpwardResize={shouldCompensateUpwardResize}
           totalListHeightChanged={alignFollowingViewport}
         atBottomStateChange={guardedAtBottomChange}
         rangeChanged={debugProbe?.handleRangeChanged}

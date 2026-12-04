@@ -3,6 +3,7 @@ import { ResponsesStreamTranslator } from './stream-responses';
 import { translateResponsesResponse } from './response-responses';
 import { translateRequestToResponses } from './request-responses';
 import type { ResponsesResponse } from '../types/openai-responses';
+import type { AnthropicRequest } from '../types/anthropic';
 
 const response = (status: ResponsesResponse['status'], reason?: string): ResponsesResponse => ({
   id: 'r', object: 'response', model: 'target', status, output: [],
@@ -66,5 +67,43 @@ describe('Responses request semantics (#654)', () => {
     }, { promptCacheBreakpoints: true });
     expect(out.instructions).toBe('instructions');
     expect(out.input).toEqual([]);
+  });
+});
+
+describe('Responses tool-result images', () => {
+  const request: AnthropicRequest = {
+    model: 'vision-model', max_tokens: 10,
+    messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read', content: [
+        { type: 'text', text: 'screenshot' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+        { type: 'text', text: 'caption' },
+      ] }] },
+    ],
+  };
+  const parts = [
+    { type: 'input_text', text: 'screenshot' },
+    { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
+    { type: 'input_text', text: 'caption' },
+  ];
+
+  it('preserves mixed content and uses normal image parts for an unmatched historical result', () => {
+    expect(translateRequestToResponses(request).input.at(-1)).toEqual({
+      type: 'function_call_output', call_id: 'read', output: parts,
+    });
+    expect(translateRequestToResponses({ ...request, messages: request.messages.slice(1) }).input).toEqual([{
+      role: 'user', content: [{ type: 'input_text', text: '[Previous tool result]:\n' }, ...parts],
+    }]);
+  });
+
+  it('preserves the path hint for a known text-only route', () => {
+    const out = translateRequestToResponses(request, {
+      toolResultImages: false,
+      imageSaver: () => 'myagents_files/temp/read.png',
+    });
+    expect(out.input.at(-1)).toEqual({ type: 'function_call_output', call_id: 'read',
+      output: 'screenshot\n[Tool returned an image, saved to myagents_files/temp/read.png]\ncaption',
+    });
   });
 });

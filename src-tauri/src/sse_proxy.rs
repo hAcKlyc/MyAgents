@@ -62,6 +62,9 @@ const CONTROL_DISPATCH_RETRY_DELAYS_MS: &[u64] = &[
 /// Endpoints that need the long-timeout budget. Keep this list short — most
 /// sidecar work should finish in seconds, not minutes.
 fn proxy_timeout_for(url_path: &str) -> u64 {
+    if url_path == "/api/admin/agent/remove" {
+        return 315;
+    }
     if ["/api/skill/install-from-url", "/api/cc-plugin/inspect", "/api/cc-plugin/install"]
         .iter().any(|path| url_path.ends_with(path)) {
         HTTP_PROXY_LONG_TIMEOUT_SECS

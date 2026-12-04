@@ -84,6 +84,7 @@ import {
 } from '../../shared/official-tools';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
+import { useSystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import { resolveBuiltinPermissionMode, resolveLauncherProvider } from '@/utils/optionResolve';
 import {
   isProviderModelCompatibleWithRuntime,
@@ -247,6 +248,7 @@ export default function Launcher({
 
   const runtimeDetection = useRuntimeDetections();
   const runtimeDetections = runtimeDetection.detections;
+  const systemCliUpdates = useSystemCliUpdates(runtimeDetections, runtimeDetection.detecting, runtimeDetection.retry);
 
   // MCP state
   const [launcherMcpServers, setLauncherMcpServers] = useState<
@@ -1139,6 +1141,7 @@ export default function Launcher({
           runtimeDetecting={runtimeDetection.detecting}
           runtimeDetectionFailed={runtimeDetection.detectionFailed}
           onRuntimeDetectAgain={runtimeDetection.retry}
+          systemCliUpdates={systemCliUpdates}
           onRuntimeChange={handleLauncherRuntimeChange}
           activeRuntime={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
           managedCodexConfig={config}

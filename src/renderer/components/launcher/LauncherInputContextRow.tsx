@@ -1,3 +1,4 @@
+import type { SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import type { RuntimeOption } from '@/components/runtimePresentation';
 import type { AppConfig } from '@/config/types';
 // LauncherInputContextRow — small chip row below the launcher input.
@@ -43,6 +44,7 @@ interface LauncherInputContextRowProps {
   runtimeDetecting?: boolean;
   runtimeDetectionFailed?: boolean;
   onRuntimeDetectAgain?: () => void;
+  systemCliUpdates?: SystemCliUpdates;
   onRuntimeChange?: (runtime: RuntimeOption) => void;
 }
 
@@ -73,6 +75,7 @@ export default memo(function LauncherInputContextRow({
   runtimeDetecting,
   runtimeDetectionFailed,
   onRuntimeDetectAgain,
+  systemCliUpdates,
   onRuntimeChange,
 }: LauncherInputContextRowProps) {
   return (
@@ -96,6 +99,7 @@ export default memo(function LauncherInputContextRow({
             detecting={runtimeDetecting}
             detectionFailed={runtimeDetectionFailed}
             onDetectAgain={onRuntimeDetectAgain}
+            systemCliUpdates={systemCliUpdates}
             onChange={onRuntimeChange}
             variant="launcher"
           />

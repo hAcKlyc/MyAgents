@@ -725,11 +725,14 @@ pub(super) async fn shutdown_bot_instance(
     }
 
     // Kill bridge process and unregister sender (OpenClaw only)
-    if let Some(bp_mutex) = instance.bridge_process {
+    let bridge_stop = if let Some(bp_mutex) = instance.bridge_process {
         let mut bp = bp_mutex.lock().await;
-        bp.kill().await?;
+        let result = bp.kill().await;
         bridge::unregister_bridge_sender(bot_id).await;
-    }
+        result
+    } else {
+        Ok(())
+    };
 
     // Persist active sessions in health state before releasing Sidecars
     let _ = health::persist_router_active_sessions(
@@ -740,12 +743,17 @@ pub(super) async fn shutdown_bot_instance(
     .await;
 
     // Release all Sidecar sessions
-    instance
+    let release = instance
         .router
         .lock()
         .await
         .release_all(sidecar_manager)
-        .await?;
+        .await;
+    if let (Err(bridge), Err(sidecars)) = (&bridge_stop, &release) {
+        return Err(format!("{bridge}; {sidecars}"));
+    }
+    bridge_stop?;
+    release?;
 
     // Final health state: mark as Stopped and persist
     instance.health.set_status(ImStatus::Stopped).await;

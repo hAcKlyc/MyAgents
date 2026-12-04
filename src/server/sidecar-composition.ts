@@ -254,6 +254,7 @@ export function classifySidecarRequest(request: Request): SidecarCapability | nu
 
   if (pathname.startsWith('/api/admin/')) {
     const route = pathname.slice('/api/admin/'.length);
+    if (route === 'agent/remove') return 'global';
     if (COMMON_ADMIN_ROUTES.has(route)) {
       return 'common';
     }

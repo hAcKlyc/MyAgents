@@ -20,6 +20,7 @@
     "workspaceArchived": "Workspace archived.",
     "workspaceUnarchived": "Workspace unarchived.",
     "archiveFailed": "Archive failed. Please try again.",
+    "removeWorkspaceFailed": "Could not remove the Agent. Try again.",
     "unarchiveFailed": "Unarchive failed. Please try again.",
     "openFolderFailed": "Failed to open containing folder.",
     "noProvider": "No available provider. Configure one in Settings first."
@@ -27,9 +28,9 @@
   "dialogs": {
     "pickProjectFolder": "Choose project folder",
     "hideDefaultWorkspace": "Hide default workspace",
-    "removeWorkspace": "Remove workspace",
+    "removeWorkspace": "Remove Agent and workspace",
     "hideWorkspaceMessage": "Hide \"{{name}}\"? Local files will not be deleted, and you can restore it later.",
-    "removeWorkspaceMessage": "Remove \"{{name}}\" from the list? Project files will not be deleted.",
+    "removeWorkspaceMessage": "Removing “{{name}}” stops its channels and proactive tasks and removes the Agent configuration and workspace registration. Files and conversation history are kept.",
     "hide": "Hide",
     "remove": "Remove"
   },

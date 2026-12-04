@@ -20,6 +20,7 @@
     "workspaceArchived": "已归档工作区",
     "workspaceUnarchived": "已取消归档",
     "archiveFailed": "归档失败，请重试",
+    "removeWorkspaceFailed": "移除失败，请重试",
     "unarchiveFailed": "取消归档失败，请重试",
     "openFolderFailed": "打开所在文件夹失败",
     "noProvider": "没有可用的 Provider，请先在设置中配置"
@@ -27,9 +28,9 @@
   "dialogs": {
     "pickProjectFolder": "选择项目文件夹",
     "hideDefaultWorkspace": "隐藏默认工作区",
-    "removeWorkspace": "移除工作区",
+    "removeWorkspace": "移除 Agent 和工作区",
     "hideWorkspaceMessage": "确定要隐藏「{{name}}」吗？此操作不会删除本地文件，后续可通过恢复入口重新显示。",
-    "removeWorkspaceMessage": "确定要从列表中移除「{{name}}」吗？此操作不会删除项目文件。",
+    "removeWorkspaceMessage": "移除「{{name}}」会停止其渠道和主动任务，并移除 Agent 配置及工作区登记。磁盘文件和会话历史会保留。",
     "hide": "隐藏",
     "remove": "移除"
   },

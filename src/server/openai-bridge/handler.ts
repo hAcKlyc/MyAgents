@@ -31,6 +31,7 @@ import { TOKENDANCE_APP_URL, TOKENDANCE_PROVIDER_ID } from '../../shared/tokenda
 import { resolveProviderPromptCacheCapabilities } from '../../shared/provider-prompt-cache';
 import { resolveBridgeModel } from './translate/model';
 import { opencodeGoHeaders } from '../opencode-go-request';
+import { modelSupportsModality } from '../utils/model-capabilities';
 
 const DEFAULT_TIMEOUT = 300_000; // 5 minutes
 const THOUGHT_SIG_CACHE_MAX = 500; // Max cached thought_signatures to prevent unbounded growth
@@ -280,8 +281,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const PROMPT_CACHE_KEY_VALUE_RE = /myagents:(?:chat_completions|responses):[a-f0-9]{32}/g;
+const IMAGE_DATA_URL_RE = /data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=_-]+/gi;
 const ERROR_REQUEST_ECHO_KEYS = new Set([
   'content',
+  'image_url',
   'input',
   'instructions',
   'messages',
@@ -291,11 +294,11 @@ const ERROR_REQUEST_ECHO_KEYS = new Set([
 const ERROR_SECRET_KEY_RE = /(?:api[_-]?key|authorization|bearer|secret|token)/i;
 
 function sanitizeUpstreamErrorBody(body: string): string {
-  const redactedBody = redactPromptCacheKeyValues(body);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(redactedBody);
+    parsed = JSON.parse(body);
   } catch {
+    const redactedBody = redactUpstreamErrorValues(body);
     if (looksLikeEchoedRequestText(redactedBody)) {
       return '[redacted upstream error body containing echoed request]';
     }
@@ -305,13 +308,14 @@ function sanitizeUpstreamErrorBody(body: string): string {
   return JSON.stringify(sanitizeErrorValue(parsed, true));
 }
 
-function redactPromptCacheKeyValues(value: string): string {
-  return value.replace(PROMPT_CACHE_KEY_VALUE_RE, '[redacted-prompt-cache-key]');
+function redactUpstreamErrorValues(value: string): string {
+  return value.replace(PROMPT_CACHE_KEY_VALUE_RE, '[redacted-prompt-cache-key]')
+    .replace(IMAGE_DATA_URL_RE, '[redacted-image]');
 }
 
 function sanitizeErrorValue(value: unknown, redactingRequestEcho: boolean): unknown {
   if (typeof value === 'string') {
-    const redacted = redactPromptCacheKeyValues(value);
+    const redacted = redactUpstreamErrorValues(value);
     if (redactingRequestEcho && looksLikeEchoedRequestText(redacted)) {
       return '[redacted upstream error text containing echoed request]';
     }
@@ -324,14 +328,15 @@ function sanitizeErrorValue(value: unknown, redactingRequestEcho: boolean): unkn
     const out: Record<string, unknown> = {};
     for (const [key, nested] of Object.entries(value)) {
       const normalizedKey = key.toLowerCase();
+      const safeKey = redactUpstreamErrorValues(key);
       if (normalizedKey === 'prompt_cache_key') {
-        out[key] = '[redacted-prompt-cache-key]';
+        out[safeKey] = '[redacted-prompt-cache-key]';
       } else if (ERROR_SECRET_KEY_RE.test(normalizedKey)) {
-        out[key] = '[redacted-secret]';
+        out[safeKey] = '[redacted-secret]';
       } else if (redactingRequestEcho && ERROR_REQUEST_ECHO_KEYS.has(normalizedKey)) {
-        out[key] = `[redacted-${normalizedKey}]`;
+        out[safeKey] = `[redacted-${normalizedKey}]`;
       } else {
-        out[key] = sanitizeErrorValue(nested, redactingRequestEcho);
+        out[safeKey] = sanitizeErrorValue(nested, redactingRequestEcho);
       }
     }
     return out;
@@ -418,6 +423,7 @@ export function createBridgeHandler(config: BridgeConfig): BridgeHandler {
     const effectiveModelMapping = upstream.modelMapping ?? config.modelMapping;
     const upstreamFormat = isResponses ? 'responses' : 'chat_completions';
     const targetModel = resolveBridgeModel(anthropicReq.model, upstream.model, effectiveModelMapping);
+    const toolResultImages = isResponses && modelSupportsModality(targetModel, 'image', upstream.providerId);
     const cacheTarget = promptCacheTarget(upstream.providerId, baseUrl, targetModel, upstreamFormat);
     const capabilities = resolveProviderPromptCacheCapabilities(baseUrl, targetModel);
     const affinity = upstream.cacheAffinity;
@@ -454,6 +460,7 @@ export function createBridgeHandler(config: BridgeConfig): BridgeHandler {
             modelOverride: targetModel,
             modelMapping: effectiveModelMapping,
             imageSaver: attemptImageSaver,
+            toolResultImages,
             reasoningEffort: upstream.reasoningEffort,
             promptCacheKey: effectivePromptCacheKey,
             promptCacheBreakpoints: promptCacheBreakpointsEnabled,

@@ -1326,9 +1326,9 @@ pub async fn cmd_set_agent_channel_enabled(
     channel_id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    config_store::persist_agent_channel_enabled(&agent_id, &channel_id, enabled).await?;
     let lifecycle_lock = agent_channel_lifecycle_lock(&agent_id, &channel_id);
     let _guard = lifecycle_lock.lock().await;
-    config_store::persist_agent_channel_enabled(&agent_id, &channel_id, enabled)?;
     if enabled {
         start_agent_channel_with_lock_held(
             &app_handle,
@@ -1339,7 +1339,7 @@ pub async fn cmd_set_agent_channel_enabled(
             None,
         )
         .await?;
-    } else {
+    } else if config_store::current_agent_channel_start_config(&agent_id, &channel_id).is_err() {
         agent_channel::stop_agent_channel_with_lock_held(
             &app_handle,
             agent_state.inner(),
