@@ -17,10 +17,16 @@ import AgentMemoryEvolutionSection from './sections/AgentMemoryEvolutionSection'
 import PrimaryImBindingsSection from './sections/PrimaryImBindingsSection';
 import { resolveAgentWorkspaceMode, type AgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import AgentTasksSection from './sections/AgentTasksSection';
-import { SlidersIcon, HeartPulseIcon } from '@/components/icons';
+import { CapabilitiesIcon, FolderIcon, HeartPulseIcon, SlidersIcon, TeamIcon } from '@/components/icons';
 import type { ChannelType } from '../../../shared/types/agent';
 import AgentIdentityConflicts from './AgentIdentityConflicts';
 import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
+
+const workspaceModes = [
+  { mode: 'standard', Icon: FolderIcon },
+  { mode: 'personal-proactive', Icon: CapabilitiesIcon },
+  { mode: 'team-ai', Icon: TeamIcon },
+] as const;
 
 interface WorkspaceGeneralTabProps {
   agentDir: string;
@@ -143,11 +149,11 @@ export default function WorkspaceGeneralTab({
               <HeartPulseIcon className="h-[18px] w-[18px] text-[var(--heartbeat)]" />
               {t('agentSettings.general.modeTitle')}
             </legend>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {(['standard', 'personal-proactive', 'team-ai'] as const)
-                .filter(item => item !== 'team-ai' || project.purpose === 'team-ai')
-                .map(item => (
-                  <label key={item} className="relative cursor-pointer">
+            <div className="mt-3 inline-flex max-w-full flex-wrap gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
+              {workspaceModes
+                .filter(({ mode: item }) => item !== 'team-ai' || project.purpose === 'team-ai')
+                .map(({ mode: item, Icon }) => (
+                  <label key={item} className="relative">
                     <input
                       className="peer sr-only"
                       type="radio"
@@ -159,9 +165,8 @@ export default function WorkspaceGeneralTab({
                         else void changeMode(item);
                       }}
                     />
-                    <span className={`block rounded-md border px-3 py-1.5 text-sm peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--accent)] peer-disabled:opacity-50 ${mode === item
-                      ? 'border-[var(--accent)] bg-[var(--paper-inset)] font-medium text-[var(--ink)]'
-                      : 'border-[var(--line)] text-[var(--ink-muted)] hover:text-[var(--ink)]'}`}>
+                    <span className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] px-2.5 py-1 text-sm text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent)] peer-disabled:cursor-wait peer-disabled:opacity-50">
+                      <Icon className={`h-3.5 w-3.5 shrink-0 ${mode === item ? 'text-[var(--accent)]' : ''}`} />
                       {t(`agentSettings.general.modes.${item}`)}
                     </span>
                   </label>
