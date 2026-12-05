@@ -1,6 +1,14 @@
+use super::adapter::{ImAdapter, ImStreamAdapter};
+use futures::future::join_all;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::{adapter, types::ImSourceType, AnyAdapter, ManagedAgents, ManagedImBots};
+use super::{
+    adapter,
+    types::{ChannelDeliveryMode, ImSourceType, PrimaryImBinding},
+    AnyAdapter, ManagedAgents, ManagedImBots,
+};
 
 #[derive(Clone)]
 pub(crate) struct SessionChannelTarget {
@@ -56,6 +64,7 @@ pub(crate) async fn exact_live_bindings(
     agents: Option<&ManagedAgents>,
     im_bots: Option<&ManagedImBots>,
     session_id: &str,
+    online_only: bool,
 ) -> (
     Vec<SessionChannelTarget>,
     std::collections::HashMap<String, Arc<AnyAdapter>>,
@@ -69,6 +78,7 @@ pub(crate) async fn exact_live_bindings(
                     id.clone(),
                     Arc::clone(&channel.bot_instance.adapter),
                     Arc::clone(&channel.bot_instance.router),
+                    Arc::clone(&channel.bot_instance.health),
                 ));
             }
         }
@@ -76,21 +86,23 @@ pub(crate) async fn exact_live_bindings(
     if let Some(bots) = im_bots {
         let bots = bots.lock().await;
         for (id, bot) in bots.iter() {
-            if !snapshots.iter().any(|(existing, _, _)| existing == id) {
+            if !snapshots.iter().any(|(existing, _, _, _)| existing == id) {
                 snapshots.push((
                     id.clone(),
                     Arc::clone(&bot.adapter),
                     Arc::clone(&bot.router),
+                    Arc::clone(&bot.health),
                 ));
             }
         }
     }
-    let live_channels = snapshots
-        .iter()
-        .map(|(id, adapter, _)| (id.clone(), Arc::clone(adapter)))
-        .collect();
+    let mut live_channels = std::collections::HashMap::new();
     let mut bindings = Vec::new();
-    for (channel_id, adapter, router) in snapshots {
+    for (channel_id, adapter, router, health) in snapshots {
+        if online_only && health.get_state().await.status != super::types::ImStatus::Online {
+            continue;
+        }
+        live_channels.insert(channel_id.clone(), adapter.clone());
         for peer in router
             .lock()
             .await
@@ -108,6 +120,38 @@ pub(crate) async fn exact_live_bindings(
         }
     }
     (bindings, live_channels)
+}
+
+pub(crate) fn ordered_primary_targets<'a>(
+    live: &'a [SessionChannelTarget],
+    bindings: &[PrimaryImBinding],
+) -> Vec<&'a SessionChannelTarget> {
+    bindings
+        .iter()
+        .filter_map(|binding| {
+            live.iter().find(|target| {
+                target.source_type == ImSourceType::Private
+                    && target.channel_id == binding.channel_id
+                    && target.session_key == binding.session_key
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn primary_live_targets(
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+    session_id: &str,
+    bindings: &[PrimaryImBinding],
+) -> Vec<SessionChannelTarget> {
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let (live, _) = exact_live_bindings(agents, bots, session_id, true).await;
+    ordered_primary_targets(&live, bindings)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 async fn bound_ids_in_snapshots(snapshots: Vec<ChannelSnapshot>) -> Vec<String> {
@@ -255,6 +299,231 @@ pub(crate) async fn bound_session_ids(
     session_ids
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MirrorRole<'a> {
+    User(&'a str),
+    Assistant,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MirrorImage {
+    pub mime_type: String,
+    #[serde(alias = "data")]
+    pub data_base64: String,
+}
+
+impl MirrorImage {
+    fn decode(&self) -> Option<(&'static str, Vec<u8>)> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        const MAX_BYTES: usize = 5 * 1024 * 1024;
+        // Same encoded bound as resolvedImagesToMirrorImages in im-mirror.ts.
+        let ext = match self.mime_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            _ => return None,
+        };
+        if self.data_base64.len() > MAX_BYTES.div_ceil(3) * 4 + 64 {
+            return None;
+        }
+        let bytes = STANDARD.decode(self.data_base64.trim()).ok()?;
+        (bytes.len() <= MAX_BYTES).then_some((ext, bytes))
+    }
+}
+
+#[derive(Default)]
+struct MirrorReceipt {
+    text_sent: bool,
+    text_failed: bool,
+    images_sent: usize,
+    images_skipped: usize,
+}
+
+async fn mirror_to_target(
+    target: &SessionChannelTarget,
+    prefix: Option<&str>,
+    text: &str,
+    images: &[Option<(&str, Vec<u8>)>],
+) -> MirrorReceipt {
+    let mut receipt = MirrorReceipt::default();
+    if !text.is_empty() {
+        let result = match prefix {
+            Some(prefix) => {
+                target
+                    .adapter
+                    .send_message(&target.chat_id, &format!("{prefix}\n{text}"))
+                    .await
+            }
+            None => push_assistant_text(target, text).await,
+        };
+        match result {
+            Ok(()) => receipt.text_sent = true,
+            Err(error) => {
+                crate::ulog_warn!(
+                    "[mirror] text failed channel={}: {}",
+                    target.channel_id,
+                    error
+                );
+                receipt.text_failed = true;
+            }
+        }
+    }
+    for (index, image) in images.iter().enumerate() {
+        let Some((ext, bytes)) = image else {
+            receipt.images_skipped += 1;
+            continue;
+        };
+        let filename = format!("desktop-mirror-{index}.{ext}");
+        let caption = prefix.filter(|_| index == 0 && !receipt.text_sent);
+        match target
+            .adapter
+            .send_photo(&target.chat_id, bytes.clone(), &filename, caption)
+            .await
+        {
+            Ok(_) => receipt.images_sent += 1,
+            Err(error) => {
+                crate::ulog_warn!(
+                    "[mirror] image {} failed channel={}: {}",
+                    index,
+                    target.channel_id,
+                    error
+                );
+                receipt.images_skipped += images.len() - index;
+                break;
+            }
+        }
+    }
+    receipt
+}
+
+fn automatic_bindings(
+    bindings: &[PrimaryImBinding],
+    channels: &[super::channel_messaging::ChannelCapability],
+    exclude: Option<(&str, &str)>,
+) -> Vec<PrimaryImBinding> {
+    bindings
+        .iter()
+        .filter(|binding| {
+            exclude != Some((&binding.channel_id, &binding.session_key))
+                && channels.iter().any(|channel| {
+                    channel.id == binding.channel_id && channel.mode.allows_automatic()
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+pub(crate) async fn deliver_mirror_to_bindings(
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+    session_id: &str,
+    role: MirrorRole<'_>,
+    text: &str,
+    images: &[MirrorImage],
+    exclude_origin: Option<(&str, &str)>,
+    channel_delivery_mode: ChannelDeliveryMode,
+) -> Value {
+    let targets = match super::primary_session::primary_im_bindings_for_session(session_id) {
+        Some(bindings) => {
+            if exclude_origin.is_some_and(|origin| {
+                !bindings
+                    .iter()
+                    .any(|b| (b.channel_id.as_str(), b.session_key.as_str()) == origin)
+            }) {
+                return json!({"mirrored":false});
+            }
+            let eligible = automatic_bindings(
+                &bindings,
+                &super::channel_messaging::configured_channels(),
+                exclude_origin,
+            );
+            primary_live_targets(agents, bots, session_id, &eligible).await
+        }
+        None if exclude_origin.is_some() => return json!({"mirrored":false}),
+        None if !channel_delivery_mode.allows_automatic() => {
+            return json!({"mirrored":false, "reason":"tool_only"})
+        }
+        None => find_channel_for_session(agents, bots, session_id)
+            .await
+            .into_iter()
+            .collect(),
+    };
+    if targets.is_empty() {
+        return json!({"mirrored":false});
+    }
+    mirror_to_targets(targets, role, text, images).await
+}
+
+async fn mirror_to_targets(
+    targets: Vec<SessionChannelTarget>,
+    role: MirrorRole<'_>,
+    text: &str,
+    images: &[MirrorImage],
+) -> Value {
+    let images = Arc::new(images.iter().map(MirrorImage::decode).collect::<Vec<_>>());
+    let text: Arc<str> = Arc::from(text);
+    let user_prefix = match role {
+        MirrorRole::User(prefix) => Some(prefix),
+        MirrorRole::Assistant => None,
+    };
+    // Separate tasks also finish pending legs if the management caller times out.
+    let tasks = targets.into_iter().map(|target| {
+        let images = images.clone();
+        let text = text.clone();
+        let prefix = user_prefix.map(str::to_owned);
+        tauri::async_runtime::spawn(async move {
+            mirror_to_target(&target, prefix.as_deref(), &text, &images).await
+        })
+    });
+    let mut receipts = Vec::new();
+    for result in join_all(tasks).await {
+        match result {
+            Ok(receipt) => receipts.push(receipt),
+            Err(error) => crate::ulog_warn!("[mirror] destination task failed: {}", error),
+        }
+    }
+    let text_sent = receipts.iter().any(|r| r.text_sent);
+    let images_sent = receipts.iter().map(|r| r.images_sent).sum::<usize>();
+    json!({
+        "mirrored": text_sent || images_sent > 0,
+        "textSent": text_sent,
+        "textFailed": receipts.iter().any(|r| r.text_failed),
+        "imagesSent": images_sent,
+        "imagesSkipped": receipts.iter().map(|r| r.images_skipped).sum::<usize>(),
+    })
+}
+
+/// Automatic primary broadcasts settle independently on each configured route.
+pub(crate) async fn push_assistant_text_to_targets(
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+    session_id: &str,
+    text: &str,
+    bindings: &[PrimaryImBinding],
+) {
+    let eligible = automatic_bindings(
+        bindings,
+        &super::channel_messaging::configured_channels(),
+        None,
+    );
+    let targets = primary_live_targets(agents, bots, session_id, &eligible).await;
+    if targets.len() < eligible.len() {
+        crate::ulog_info!("[im-delivery] primary Session {} skipped {} unavailable route(s)",
+            session_id, eligible.len() - targets.len());
+    }
+    let receipts = join_all(
+        targets
+            .iter()
+            .map(|target| push_assistant_text(target, text)),
+    )
+    .await;
+    let failures: Vec<_> = receipts.into_iter().filter_map(Result::err).collect();
+    if !failures.is_empty() {
+        let error = failures.join(", ");
+        crate::ulog_warn!("[im-delivery] primary Session {session_id}: {error}");
+    }
+}
+
 /// Push one completed assistant response through the original session's IM
 /// channel. Returns false for desktop-only sessions.
 pub(crate) async fn push_assistant_text_for_session(
@@ -297,6 +566,95 @@ fn should_suppress_silent_reply(source_type: &ImSourceType, text: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mirror_excludes_exact_origin_and_tool_only_but_delivers_past_a_failed_route() {
+        use super::super::{
+            bridge::BridgeAdapter, channel_messaging::ChannelCapability, types::ImPlatform,
+        };
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let concurrent = Arc::new(tokio::sync::Barrier::new(2));
+        let service = Router::new().route(
+            "/send-text",
+            post(move |Json(value): Json<Value>| {
+                let sent = sent.clone();
+                let concurrent = concurrent.clone();
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(3), concurrent.wait())
+                        .await
+                        .expect("both destinations start independently");
+                    let failed = value["chatId"] == "failed";
+                    sent.send(value).unwrap();
+                    if failed {
+                        StatusCode::TOO_MANY_REQUESTS
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = Arc::new(AnyAdapter::Bridge(Arc::new(BridgeAdapter::new(
+            "test".into(),
+            listener.local_addr().unwrap().port(),
+        ))));
+        let server =
+            tauri::async_runtime::spawn(
+                async move { axum::serve(listener, service).await.unwrap() },
+            );
+        let bindings: Vec<_> = [
+            ("bot", "origin"),
+            ("bot", "another"),
+            ("muted", "peer"),
+            ("another-bot", "failed"),
+        ]
+        .into_iter()
+        .map(|(channel, key)| PrimaryImBinding {
+            channel_id: channel.into(),
+            session_key: key.into(),
+            source_id: None,
+        })
+        .collect();
+        let channels: Vec<_> = ["bot", "muted", "another-bot"]
+            .iter()
+            .map(|id| ChannelCapability {
+                id: id.to_string(),
+                platform: ImPlatform::Telegram,
+                name: None,
+                mode: if *id == "muted" {
+                    ChannelDeliveryMode::ToolOnly
+                } else {
+                    ChannelDeliveryMode::Auto
+                },
+                group_activation: None,
+                agent_id: None,
+                health_path: Default::default(),
+            })
+            .collect();
+        let eligible = automatic_bindings(&bindings, &channels, Some(("bot", "origin")));
+        let targets: Vec<_> = eligible
+            .into_iter()
+            .map(|binding| SessionChannelTarget {
+                adapter: adapter.clone(),
+                channel_id: binding.channel_id,
+                chat_id: binding.session_key.clone(),
+                session_key: binding.session_key,
+                source_type: ImSourceType::Private,
+                name: None,
+            })
+            .collect();
+        let summary =
+            mirror_to_targets(targets, MirrorRole::User("[From: 微信]"), "hello", &[]).await;
+        assert_eq!(summary["textSent"], true);
+        assert_eq!(summary["textFailed"], true);
+        let calls = [received.try_recv().unwrap(), received.try_recv().unwrap()];
+        assert!(received.try_recv().is_err());
+        assert!(calls.iter().all(|v| v["text"] == "[From: 微信]\nhello"));
+        assert!(calls.iter().any(|v| v["chatId"] == "another"));
+        assert!(calls.iter().any(|v| v["chatId"] == "failed"));
+        server.abort();
+    }
 
     #[test]
     fn group_silent_reply_is_not_delivered() {

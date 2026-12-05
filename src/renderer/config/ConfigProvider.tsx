@@ -33,7 +33,6 @@ import {
     notifyConfigChanged,
     loadAppConfig,
     atomicModifyConfig,
-    ensureBundledWorkspace,
     ensureManagedCodexProviderDevGateDefault,
     mergePresetCustomModels,
 } from './services/appConfigService';
@@ -52,12 +51,15 @@ import {
     type DiscoveredModel,
 } from './services/modelDiscoveryService';
 import {
+    ensureBundledWorkspace,
     loadProjects,
     projectCatalogChanged,
     saveProjects,
     addProject as addProjectService,
     updateProject as updateProjectService,
     patchProject as patchProjectService,
+    patchProjectInIntent,
+    reconcileProjectAgentMode,
     hideSystemPresetProject,
     touchProject as touchProjectService,
     type AddProjectExistingPolicy,
@@ -962,6 +964,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         let project!: Project;
         let identityResult!: Awaited<ReturnType<typeof reconcilePersistedAgentWorkspaceIdentitiesLocked>>;
         let catalogChanged = false;
+        let reconcileMode = false;
         await withAgentConfigIntentLock(async () => {
             const before = await loadProjects();
             project = await addProjectService(path, { notification: 'deferred', onExisting: options.onExisting });
@@ -977,7 +980,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
                 metadataPatch.hiddenAt = undefined;
             }
             if (Object.keys(metadataPatch).length > 0) {
-                project = await patchProjectService(project.id, metadataPatch, { notification: 'deferred' }) ?? project;
+                const change = await patchProjectInIntent(project.id, metadataPatch, { notification: 'deferred' });
+                project = change.project ?? project;
+                reconcileMode = change.reconcileMode;
             }
 
             identityResult = await reconcilePersistedAgentWorkspaceIdentitiesLocked({
@@ -992,6 +997,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Otherwise only a real Project catalog change (e.g. unhiding) needs fanout.
         if (catalogChanged && !identityResult.changed) notifyConfigChanged('addProject');
 
+        const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled).map(agent => agent.id));
+        if (reconcileMode && project.agentId) modeAgentIds.add(project.agentId);
+        for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId);
         for (const createdAgent of identityResult.createdAgents) {
             if (createdAgent.memoryAutoUpdate?.enabled) {
                 try {
@@ -1012,8 +1020,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             }
         }
 
+        const finalConfig = modeAgentIds.size ? await loadAppConfig() : identityResult.config;
         if (acceptLocalDiskWrite()) {
-            setConfig(identityResult.config);
+            setConfig(finalConfig);
             setProjects([
                 project,
                 ...identityResult.projects.filter((item) => item.id !== project.id),

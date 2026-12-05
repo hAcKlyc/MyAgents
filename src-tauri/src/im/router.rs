@@ -91,6 +91,7 @@ pub enum EnsureSidecarPrep {
 #[derive(Clone)]
 pub struct EnsureSidecarInfo {
     pub session_key: String,
+    pub(crate) channel_id: Option<String>,
     pub session_id: String,
     pub workspace: PathBuf,
     pub(crate) workspace_snapshot: Option<crate::session_metadata::SessionWorkspace>,
@@ -208,6 +209,10 @@ impl SessionRouter {
     }
 
     /// Attach the Agent Channel this router serves.
+    pub(crate) fn sidecar_owner(&self, key: &str) -> SidecarOwner {
+        super::channel_sidecar_owner(self.channel_id.as_deref(), key)
+    }
+
     pub fn with_channel_id(mut self, channel_id: String) -> Self {
         self.channel_id = Some(channel_id);
         self
@@ -491,6 +496,7 @@ impl SessionRouter {
 
         EnsureSidecarPrep::NeedCreate(EnsureSidecarInfo {
             session_key: session_key.to_string(),
+            channel_id: self.channel_id.clone(),
             session_id,
             workspace,
             workspace_snapshot,
@@ -560,7 +566,7 @@ impl SessionRouter {
             PeerMetadataDisposition::RotateStale => {
                 let old_session_id = snapshot.session_id.clone();
                 let new_session_id = uuid::Uuid::new_v4().to_string();
-                let owner = SidecarOwner::Agent(session_key.to_string());
+                let owner = self.sidecar_owner(session_key);
                 if let Err(e) = release_session_sidecar(manager, &old_session_id, &owner).await {
                     ulog_warn!(
                         "[im-router] Failed to release stale unindexed peer session {} for {}: {}",
@@ -599,7 +605,7 @@ impl SessionRouter {
         app_handle: &AppHandle<R>,
         manager: &ManagedSidecarManager,
     ) -> Result<(u16, bool), String> {
-        let owner = SidecarOwner::Agent(info.session_key.clone());
+        let owner = super::channel_sidecar_owner(info.channel_id.as_deref(), &info.session_key);
         let app_clone = app_handle.clone();
         let manager_clone = Arc::clone(manager);
         let sid = info.session_id.clone();
@@ -1012,6 +1018,26 @@ impl SessionRouter {
         transition
     }
 
+    pub(super) fn stage_primary_session_binding(
+        &mut self,
+        session_key: &str,
+        session_id: &str,
+        persisted_activity: Option<&str>,
+    ) -> PeerBindingTransition {
+        let previous_activity = self.get_peer_session(session_key).map(|peer| peer.last_active);
+        let restored = persisted_activity
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+            .and_then(|timestamp| chrono::Utc::now().signed_duration_since(timestamp).to_std().ok())
+            .and_then(|age| Instant::now().checked_sub(age));
+        let transition = self.stage_materialized_session_binding(session_key, session_id);
+        if let (Some(activity), Some(peer)) = (
+            restored.or(previous_activity), self.peer_sessions.get_mut(session_key),
+        ) {
+            peer.last_active = activity;
+        }
+        transition
+    }
+
     /// Stage desktop surface migration after binding and live-owner admission.
     /// Cache only the Manager-proven Channel lease port. Dormant bindings keep
     /// port 0 for the next ensure; attached leases remain eligible for idle release.
@@ -1068,6 +1094,13 @@ impl SessionRouter {
             self.peer_sessions.remove(&transition.session_key);
         }
         true
+    }
+
+    pub(super) fn remove_exact_peer_session(&mut self, key: &str, session_id: &str) {
+        if self.peer_sessions.get(key).is_some_and(|peer| peer.session_id == session_id) {
+            self.remember_current_peers();
+            self.peer_sessions.remove(key);
+        }
     }
 
     /// Remove every peer_session bound to `session_id` except `keep_session_key`.
@@ -1330,7 +1363,7 @@ impl SessionRouter {
         let mut failures = Vec::new();
         for key in keys {
             if let Some(ps) = self.peer_sessions.get(&key) {
-                let owner = SidecarOwner::Agent(key.clone());
+                let owner = super::channel_sidecar_owner(self.channel_id.as_deref(), &key);
                 match release_session_sidecar(manager, &ps.session_id, &owner).await {
                     Ok(_) => {
                         self.peer_sessions.remove(&key);
@@ -1375,7 +1408,7 @@ impl SessionRouter {
         let keys: Vec<String> = self.peer_sessions.keys().cloned().collect();
         for key in keys {
             if let Some(ps) = self.peer_sessions.get_mut(&key) {
-                let owner = SidecarOwner::Agent(key.clone());
+                let owner = super::channel_sidecar_owner(self.channel_id.as_deref(), &key);
                 let _ = release_session_sidecar(manager, &ps.session_id, &owner).await;
                 ps.sidecar_port = 0;
                 released += 1;
@@ -1711,6 +1744,7 @@ mod tests {
         initial.upsert_peer_session(peer(private, "private-session"));
         let router = Arc::new(tokio::sync::Mutex::new(initial));
         let info = EnsureSidecarInfo {
+            channel_id: None,
             session_key: group.into(),
             session_id: "group-session".into(),
             workspace: PathBuf::from("/tmp/workspace"),
@@ -2071,6 +2105,7 @@ mod tests {
         let session_key = "agent:a:feishu:private:user";
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
         let info = EnsureSidecarInfo {
+            channel_id: None,
             session_key: session_key.to_string(),
             session_id: "new-session".to_string(),
             workspace: PathBuf::from("/tmp/workspace"),
@@ -2106,6 +2141,7 @@ mod tests {
         let session_key = "agent:a:feishu:private:user";
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
         let old_info = EnsureSidecarInfo {
+            channel_id: None,
             session_key: session_key.to_string(),
             session_id: "session-a".to_string(),
             workspace: PathBuf::from("/tmp/workspace"),
@@ -2117,6 +2153,7 @@ mod tests {
             runtime_source_override: None,
         };
         let new_info = EnsureSidecarInfo {
+            channel_id: None,
             session_id: "session-b".to_string(),
             ..old_info.clone()
         };

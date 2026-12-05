@@ -526,6 +526,9 @@ export function buildAgentForProject(
     name: project.displayName || project.name,
     icon: project.icon,
     enabled: agentDefaults?.enabled ?? false,
+    ...(agentDefaults?.enabled && project.purpose !== 'team-ai'
+      ? { primaryImAutoBindState: 'armed' as const }
+      : {}),
     channels: [],
     providerId: project.providerId ?? undefined,
     model: project.model ?? undefined,

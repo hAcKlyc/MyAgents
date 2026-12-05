@@ -155,6 +155,9 @@ pub(crate) fn binding_target(
 pub(crate) struct ResolvedChannelScope {
     pub channels: Vec<ChannelCapability>,
     pub binding: Option<ChannelTarget>,
+    pub primary_bindings: Option<Vec<PrimaryImBinding>>,
+    pub primary_live_targets: Vec<ChannelTarget>,
+    pub live_adapters: std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
     pub session_key: Option<String>,
     pub source_type: Option<ImSourceType>,
     pub binding_name: Option<String>,
@@ -165,10 +168,22 @@ pub(crate) async fn resolve_scope(
     bots: Option<&ManagedImBots>,
     session: &str,
     workspace: &Path,
+    origin: Option<(&str, &str)>,
 ) -> Result<ResolvedChannelScope, String> {
     let channels = configured_channels();
-    let (live, live_channels) = session_delivery::exact_live_bindings(agents, bots, session).await;
-    resolve_scope_from_channels(channels, &live, &live_channels, session, workspace)
+    let primary_bindings = super::primary_session::primary_im_bindings_for_session(session);
+    let (live, live_channels) =
+        session_delivery::exact_live_bindings(agents, bots, session, primary_bindings.is_some())
+            .await;
+    resolve_scope_from_channels(
+        channels,
+        &live,
+        &live_channels,
+        session,
+        workspace,
+        primary_bindings,
+        origin,
+    )
 }
 
 /// Resolve one coherent live snapshot against configured connection metadata.
@@ -180,6 +195,8 @@ pub(crate) fn resolve_scope_from_channels(
     live_channels: &std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
     session: &str,
     workspace: &Path,
+    primary_bindings: Option<Vec<PrimaryImBinding>>,
+    origin: Option<(&str, &str)>,
 ) -> Result<ResolvedChannelScope, String> {
     let mut unique_ids = std::collections::HashSet::new();
     if channels
@@ -195,51 +212,69 @@ pub(crate) fn resolve_scope_from_channels(
             channel.platform = adapter.routing_platform()?;
         }
     }
+    let live_targets = match &primary_bindings {
+        Some(primary) => session_delivery::ordered_primary_targets(live, primary),
+        None => live.iter().collect(),
+    };
     let mut bindings = Vec::new();
-    for channel in &channels {
-        let matches: Vec<_> = live
+    for target in live_targets {
+        if let Some(channel) = channels
             .iter()
-            .filter(|target| target.channel_id == channel.id)
-            .collect();
-        if !matches.is_empty() {
-            for target in matches {
-                bindings.push((
-                    binding_target(channel, &target.chat_id, &target.source_type)?,
-                    target.source_type.clone(),
-                    target.name.clone(),
-                    target.session_key.clone(),
-                ));
-            }
-        } else if !live_channels.contains_key(&channel.id) {
-            if let Ok(bytes) = std::fs::read(&channel.health_path) {
-                if let Ok(state) = serde_json::from_slice::<ImHealthState>(&bytes) {
-                    for peer in state
-                        .active_sessions
-                        .into_iter()
-                        .filter(|peer| peer.session_id == session)
-                    {
-                        let id = peer
-                            .source_id
-                            .ok_or("Binding has no exact destination; reconnect the channel.")?;
-                        bindings.push((
-                            binding_target(channel, &id, &peer.source_type)?,
-                            peer.source_type,
-                            peer.source_display_name,
-                            peer.session_key,
-                        ));
-                    }
-                }
-            }
+            .find(|channel| channel.id == target.channel_id)
+        {
+            bindings.push((
+                binding_target(channel, &target.chat_id, &target.source_type)?,
+                target.source_type.clone(),
+                target.name.clone(),
+                target.session_key.clone(),
+            ));
         }
     }
-    if bindings.len() > 1 {
-        return Err(
-            "Ambiguous Session channel binding; resolve the duplicate binding before sending."
-                .into(),
-        );
+    if primary_bindings.is_none() {
+        for channel in channels.iter().filter(|channel| {
+            !live_channels.contains_key(&channel.id)
+                && !live.iter().any(|t| t.channel_id == channel.id)
+        }) {
+            let state = std::fs::read(&channel.health_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ImHealthState>(&bytes).ok());
+            let Some(state) = state else {
+                continue;
+            };
+            for peer in state
+                .active_sessions
+                .into_iter()
+                .filter(|peer| peer.session_id == session)
+            {
+                let id = peer
+                    .source_id
+                    .ok_or("Binding has no exact destination; reconnect the channel.")?;
+                bindings.push((
+                    binding_target(channel, &id, &peer.source_type)?,
+                    peer.source_type,
+                    peer.source_display_name,
+                    peer.session_key,
+                ));
+            }
+        }
+        if bindings.len() > 1 {
+            return Err(
+                "Ambiguous Session channel binding; resolve the duplicate binding before sending."
+                    .into(),
+            );
+        }
     }
+    let primary_live_targets = if primary_bindings.is_some() {
+        bindings.iter().map(|(target, ..)| target.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let (binding, source_type, binding_name, session_key) = bindings
-        .pop()
+        .into_iter()
+        .find(|(target, _, _, key)| {
+            primary_bindings.is_none()
+                || origin.is_none_or(|(channel, peer)| channel == target.channel_id && peer == key)
+        })
         .map(|(target, source, name, key)| {
             let name = name.filter(|n| !n.trim().is_empty() && n != &target.id);
             (Some(target), Some(source), name, Some(key))
@@ -247,6 +282,7 @@ pub(crate) fn resolve_scope_from_channels(
         .unwrap_or_default();
     let bound_agent = binding
         .as_ref()
+        .or_else(|| primary_live_targets.first())
         .and_then(|target| {
             channels
                 .iter()
@@ -255,10 +291,12 @@ pub(crate) fn resolve_scope_from_channels(
         .and_then(|channel| channel.agent_id.clone());
     let agent_id = match bound_agent {
         Some(agent) => Some(agent),
-        None if binding.is_none() => config_store::project_agent_for_workspace(workspace)?,
+        None if binding.is_none() && !channels.is_empty() => {
+            config_store::project_agent_for_workspace(workspace)?
+        }
         None => None,
     };
-    let channels = channels
+    let channels: Vec<_> = channels
         .into_iter()
         .filter(|channel| {
             binding
@@ -267,8 +305,19 @@ pub(crate) fn resolve_scope_from_channels(
                 || (agent_id.is_some() && channel.agent_id == agent_id)
         })
         .collect();
+    let live_adapters = channels
+        .iter()
+        .filter_map(|channel| {
+            live_channels
+                .get(&channel.id)
+                .map(|adapter| (channel.id.clone(), adapter.clone()))
+        })
+        .collect();
     Ok(ResolvedChannelScope {
         channels,
+        live_adapters,
+        primary_live_targets,
+        primary_bindings,
         binding,
         source_type,
         binding_name,
@@ -278,7 +327,7 @@ pub(crate) fn resolve_scope_from_channels(
 
 impl ResolvedChannelScope {
     pub fn projection(&self) -> Value {
-        json!({"ok":true,"defaultTarget": self.binding,"conversationRef":self.binding.as_ref().zip(self.session_key.as_ref()).map(|(b,k)| json!({"channelId":b.channel_id,"sessionKey":k})),"sourceType":self.source_type,"bindingName":self.binding_name,"channels":self.channels.iter().map(|channel| json!({
+        json!({"ok":true,"isPrimarySession":self.primary_bindings.is_some(),"primaryBindings":self.primary_bindings.as_deref().unwrap_or_default(),"defaultTarget": self.binding,"conversationRef":self.binding.as_ref().zip(self.session_key.as_ref()).map(|(b,k)| json!({"channelId":b.channel_id,"sessionKey":k})),"sourceType":self.source_type,"bindingName":self.binding_name,"channels":self.channels.iter().map(|channel| json!({
             "channelId":channel.id,"platform":channel.platform.to_string(),"name":channel.name,"mode":channel.mode,
             "groupActivation":channel.group_activation.as_deref().unwrap_or("mention"),"targetTypes":target_types(&channel.platform),"mediaTypes":media_types(&channel.platform)
         })).collect::<Vec<_>>()})
@@ -324,4 +373,87 @@ pub(crate) fn pending_delivery_mode(channel_id: &str) -> ChannelDeliveryMode {
         .find(|channel| channel.id == channel_id)
         .map(|channel| channel.mode)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod primary_tests {
+    use super::super::session_delivery::SessionChannelTarget;
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn desktop_only_primary_projects_identity_without_a_default_conversation() {
+        let scope = resolve_scope_from_channels(
+            Vec::new(),
+            &[],
+            &Default::default(),
+            "s",
+            Path::new("/synthetic"),
+            Some(Vec::new()),
+            None,
+        )
+        .unwrap()
+        .projection();
+        assert_eq!(scope["isPrimarySession"], true);
+        assert_eq!(scope["primaryBindings"], json!([]));
+        assert_eq!(scope["defaultTarget"], Value::Null);
+        assert_eq!(scope["conversationRef"], Value::Null);
+    }
+
+    #[test]
+    fn primary_scope_uses_exact_origin_and_config_order_ordinary_remains_unambiguous() {
+        let adapter = Arc::new(super::super::AnyAdapter::Bridge(Arc::new(
+            super::super::bridge::BridgeAdapter::new("test".into(), 0),
+        )));
+        let live: Vec<_> = ["a", "b", "other"]
+            .iter()
+            .map(|key| SessionChannelTarget {
+                adapter: adapter.clone(),
+                chat_id: format!("chat-{key}"),
+                session_key: key.to_string(),
+                channel_id: "bot".into(),
+                source_type: ImSourceType::Private,
+                name: None,
+            })
+            .collect();
+        let primary: Vec<_> = ["b", "a", "absent"]
+            .iter()
+            .map(|key| PrimaryImBinding {
+                channel_id: "bot".into(),
+                session_key: key.to_string(),
+                source_id: None,
+            })
+            .collect();
+        let resolve = |bindings, origin| {
+            resolve_scope_from_channels(
+                vec![ChannelCapability {
+                    id: "bot".into(),
+                    platform: ImPlatform::Telegram,
+                    name: None,
+                    mode: ChannelDeliveryMode::Auto,
+                    group_activation: None,
+                    agent_id: Some("a".into()),
+                    health_path: PathBuf::new(),
+                }],
+                &live,
+                &Default::default(),
+                "s",
+                Path::new("/synthetic"),
+                bindings,
+                origin,
+            )
+        };
+        let desktop = resolve(Some(primary.clone()), None).unwrap();
+        assert_eq!(desktop.projection()["isPrimarySession"], true);
+        assert_eq!(desktop.primary_live_targets.len(), 2);
+        assert_eq!(desktop.session_key.as_deref(), Some("b"));
+        let expired = resolve(Some(primary.clone()), Some(("bot", "other"))).unwrap();
+        assert!(expired.binding.is_none());
+        let inbound = resolve(Some(primary), Some(("bot", "a"))).unwrap();
+        assert_eq!(inbound.binding.unwrap().id, "chat-a");
+        assert!(resolve(None, None)
+            .err()
+            .unwrap()
+            .contains("Ambiguous Session channel binding"));
+    }
 }

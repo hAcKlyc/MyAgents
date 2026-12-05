@@ -253,6 +253,16 @@ pub(super) async fn select_model<R: Runtime>(
         json!({ "requiresNewSession": true, "birth": plan["birth"] })
     };
     let result = if result["requiresNewSession"].as_bool().unwrap_or(false) {
+        if let Some(source) = current_id.filter(|_| super::primary_session::is_primary_im_binding(
+            context.agent_id, context.channel_id, context.session_key,
+        )) {
+            drop(fence);
+            let change = super::primary_session::rotate_from_peer(
+                context.app, context.agent_id, context.channel_id, context.session_key,
+                (source, &result["birth"]),
+            ).await?.ok_or("Primary binding changed; refresh /model")?;
+            return Ok(format!("已创建并接管新会话 ({})", super::agent_channel::short_session_id(&change.session_id)));
+        }
         let target_id = create_birth(&client, context.manager, &result["birth"]).await?;
         let expected_source = if let Some(prior) = prior {
             prior.session_id
@@ -586,15 +596,12 @@ pub(super) async fn ensure_peer_snapshot(
         router.rollback_peer_binding_transition(&transition);
         return Err(format!("会话绑定保存失败：{error}"));
     }
+    let owner = router.sidecar_owner(session_key);
     drop(router);
     drop(_projection);
     if let Some(peer) = prior {
         // An unmaterialized legacy binding cannot keep an invisible Sidecar owner.
-        crate::sidecar::release_session_sidecar(
-            manager,
-            &peer.session_id,
-            &crate::sidecar::SidecarOwner::Agent(session_key.to_string()),
-        )
+        crate::sidecar::release_session_sidecar(manager, &peer.session_id, &owner)
         .await?;
     }
     Ok(())

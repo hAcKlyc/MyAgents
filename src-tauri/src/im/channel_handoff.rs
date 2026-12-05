@@ -611,6 +611,8 @@ mod tests {
                 &std::collections::HashMap::from([("bot".into(), owner.adapter.clone())]),
                 "new-session",
                 std::path::Path::new("/synthetic"),
+                None,
+                None,
             )
             .unwrap()
             .projection();

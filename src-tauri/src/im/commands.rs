@@ -1162,29 +1162,7 @@ async fn start_agent_channel_with_lock_held(
     let mut agents_guard = agentState.lock().await;
     let agent_instance = agents_guard
         .entry(agentId.clone())
-        .or_insert_with(|| AgentInstance {
-            agent_id: agentId.clone(),
-            config: agentConfig.clone(),
-            channels: HashMap::new(),
-            last_active_channel: Arc::new(RwLock::new(agentConfig.last_active_channel.clone())),
-            last_active_private_target: Arc::new(RwLock::new(
-                agentConfig.last_active_private_target.clone(),
-            )),
-            heartbeat_handle: None,
-            heartbeat_wake_tx: None,
-            heartbeat_config: None,
-            current_model: Arc::new(RwLock::new(agentConfig.model.clone())),
-            current_provider_env: Arc::new(RwLock::new(
-                agentConfig
-                    .provider_env_json
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str(s).ok()),
-            )),
-            permission_mode: Arc::new(RwLock::new(agent_channel_permission_mode.clone())),
-            mcp_servers_json: Arc::new(RwLock::new(agentConfig.mcp_servers_json.clone())),
-            runtime_config: Arc::new(RwLock::new(agentConfig.runtime_config.clone())),
-            memory_evolution_config: None,
-        });
+        .or_insert_with(|| AgentInstance::new(&agentConfig, agent_channel_permission_mode));
 
     // Set agent_link so the processing loop can update lastActiveChannel
     let link = AgentChannelLink {
@@ -1203,93 +1181,9 @@ async fn start_agent_channel_with_lock_held(
         },
     );
 
-    // Start agent-level heartbeat if not already running
-    let needs_heartbeat =
-        agent_instance.heartbeat_handle.is_none() && !agent_instance.channels.is_empty();
-    if needs_heartbeat {
-        let hb_config = agentConfig.effective_heartbeat();
-        let agent_id_hb = agentId.clone();
-        let agent_label = agentConfig.name.clone();
-        let agent_state_for_hb = Arc::clone(&*agentState);
-        let (wake_tx, mut wake_rx) = mpsc::channel::<types::WakeReason>(64);
-        let hb_config_arc = Arc::new(RwLock::new(hb_config));
-        let hb_config_for_loop = Arc::clone(&hb_config_arc);
-
-        let hb_handle = tauri::async_runtime::spawn(async move {
-            use heartbeat::is_in_active_hours;
-
-            let initial_interval = {
-                let cfg = hb_config_for_loop.read().await;
-                Duration::from_secs(cfg.interval_minutes.max(5) as u64 * 60)
-            };
-            let mut interval = tokio::time::interval(initial_interval);
-            interval.tick().await; // skip first immediate tick
-
-            ulog_info!(
-                "[agent-heartbeat] Runner started for agent {} (interval={}min)",
-                agent_label,
-                initial_interval.as_secs() / 60
-            );
-
-            loop {
-                {
-                    let cfg = hb_config_for_loop.read().await;
-                    let desired = Duration::from_secs(cfg.interval_minutes.max(5) as u64 * 60);
-                    if desired != interval.period() {
-                        interval = tokio::time::interval(desired);
-                        interval.tick().await;
-                    }
-                }
-
-                let reason = tokio::select! {
-                    _ = interval.tick() => types::WakeReason::Interval,
-                    Some(reason) = wake_rx.recv() => {
-                        let mut reasons = vec![reason];
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        while let Ok(r) = wake_rx.try_recv() {
-                            reasons.push(r);
-                        }
-                        reasons.into_iter()
-                            .max_by_key(|r| if r.is_high_priority() { 1 } else { 0 })
-                            .unwrap_or(types::WakeReason::Interval)
-                    }
-                };
-
-                let is_high_priority = reason.is_high_priority();
-
-                let config = hb_config_for_loop.read().await.clone();
-                if !config.enabled {
-                    continue;
-                }
-
-                if !is_high_priority {
-                    if let Some(ref active_hours) = config.active_hours {
-                        if !is_in_active_hours(active_hours) {
-                            continue;
-                        }
-                    }
-                }
-
-                if !route_agent_heartbeat_once(&agent_state_for_hb, &agent_id_hb, reason.clone())
-                    .await
-                {
-                    break;
-                }
-
-                if is_high_priority {
-                    interval.reset();
-                }
-            }
-
-            ulog_info!("[agent-heartbeat] Runner stopped for agent {}", agent_label);
-        });
-
-        agent_instance.heartbeat_handle = Some(hb_handle);
-        agent_instance.heartbeat_wake_tx = Some(wake_tx);
-        agent_instance.heartbeat_config = Some(hb_config_arc);
-    }
-
     drop(agents_guard);
+    super::primary_session::sync_started_channel(app_handle, &agentId, &channelId).await;
+    config_store::reconcile_agent_heartbeat_runner(app_handle, &agentId).await;
 
     // Convert ImBotStatus to ChannelStatus
     let channel_status = ChannelStatus {
@@ -2047,18 +1941,6 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
         if patch.enabled.is_some() {
             agent.config.enabled = updated_agent.enabled;
         }
-        // Hot-reload the effective heartbeat gate whenever either the master
-        // or child config changes. Disk remains authoritative for both fields.
-        if patch.heartbeat_config_json.is_some() || patch.enabled.is_some() {
-            agent.config.heartbeat = updated_agent.heartbeat.clone();
-            if let Some(ref hb_arc) = agent.heartbeat_config {
-                *hb_arc.write().await = updated_agent.effective_heartbeat();
-            }
-            // Wake the heartbeat runner so it adopts the new gate/interval now.
-            if let Some(ref tx) = agent.heartbeat_wake_tx {
-                let _ = tx.try_send(types::WakeReason::Interval);
-            }
-        }
         // Hot-reload memory auto-update config (v0.1.43)
         if let Some(ref mau_json) = patch.memory_auto_update_config_json {
             agent.config.memory_auto_update = if mau_json.is_empty() || mau_json == "null" {
@@ -2107,6 +1989,14 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
     }
     drop(agents_guard);
     drop(_lifecycle_guards);
+    let mode_result = if patch.enabled.is_some() || patch.channels.is_some() || patch.reconcile_primary_mode {
+        super::primary_session::reconcile_agent_mode(app_handle, &agent_id).await
+    } else {
+        Ok(())
+    };
+    if patch.heartbeat_config_json.is_some() || patch.enabled.is_some() || patch.reconcile_primary_mode {
+        config_store::reconcile_agent_heartbeat_runner(app_handle, &agent_id).await;
+    }
     // Platform delivery owns no lifecycle, peer, Router or ManagedAgents lock.
     for (adapter, router) in notifications {
         // Team AI peers with their own profile do not follow Agent defaults.
@@ -2197,7 +2087,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
     }
 
     let _ = app_handle.emit("agent:config-changed", json!({}));
-    Ok(())
+    mode_result
 }
 
 // HOME isolates config IO on Unix; Windows resolves the profile through Known Folders.

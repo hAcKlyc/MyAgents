@@ -9,7 +9,6 @@ export {
     loadAppConfig,
     saveAppConfig,
     atomicModifyConfig,
-    ensureBundledWorkspace,
     ensureSelfAwarenessWorkspace,
     mergePresetCustomModels,
 } from './services/appConfigService';
@@ -55,6 +54,7 @@ export {
 
 // projectService
 export {
+    ensureBundledWorkspace,
     loadProjects,
     saveProjects,
     addProject,

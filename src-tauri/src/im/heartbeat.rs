@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::Timelike;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
 use crate::sidecar::ManagedSidecarManager;
@@ -74,6 +74,8 @@ pub(super) fn wake_for_pending_cron_event(event: &PendingCronEvent) -> Heartbeat
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HeartbeatRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surface: Option<&'static str>,
     prompt: String,
     source: String,
     source_id: String,
@@ -91,6 +93,249 @@ struct HeartbeatRequest {
     /// Always sent (possibly empty) so the sidecar can detect "no body events,
     /// fall back to queue" by checking length, no `Option` wrapper needed.
     pending_cron_events: Vec<PendingCronEvent>,
+}
+
+fn heartbeat_prompt() -> String {
+    let now_text = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M (%Z)")
+        .to_string();
+    format!(
+        "This is a heartbeat from the system.\n\
+             Read HEARTBEAT.md if it exists (workspace context). Follow it strictly.\n\
+             Do not infer or repeat old tasks from prior chats.\n\
+             If there is nothing that needs attention, reply exactly: HEARTBEAT_OK\n\
+             If something needs attention, do NOT include \"HEARTBEAT_OK\"\n\
+             \n\
+             Current time: {}",
+        now_text
+    )
+}
+
+/// The runner owns interval and manual wakes for both Agent modes. Per-channel
+/// runners still carry Team AI's explicit private-peer wake to its Sidecar.
+pub(super) async fn run_agent_heartbeat<R: Runtime>(
+    app: AppHandle<R>,
+    agent_id: String,
+    mode: super::types::AgentWorkspaceMode,
+    mut config_rx: watch::Receiver<HeartbeatConfig>,
+    mut wake_rx: mpsc::Receiver<Option<String>>,
+) {
+    let period =
+        |cfg: &HeartbeatConfig| Duration::from_secs(u64::from(cfg.interval_minutes.max(5)) * 60);
+    let mut interval = tokio::time::interval(period(&config_rx.borrow()));
+    interval.tick().await;
+    let client = crate::local_http::json_client(Duration::from_secs(330));
+    loop {
+        let mut manual_texts = Vec::new();
+        let manual = tokio::select! {
+            _ = interval.tick() => false,
+            changed = config_rx.changed() => {
+                if changed.is_err() { break; }
+                let next_period = period(&config_rx.borrow_and_update());
+                if next_period != interval.period() {
+                    interval = tokio::time::interval(next_period);
+                    interval.tick().await;
+                }
+                // The previous runner treated a settings change as an ordinary
+                // wake. Preserve its active-hours gate and check the new config now.
+                false
+            }
+            wake = wake_rx.recv() => {
+                let Some(text) = wake else { break };
+                manual_texts.extend(text);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                while let Ok(text) = wake_rx.try_recv() { manual_texts.extend(text); }
+                true
+            }
+        };
+        let config = config_rx.borrow().clone();
+        if !config.enabled
+            || (!manual
+                && config
+                    .active_hours
+                    .as_ref()
+                    .is_some_and(|hours| !is_in_active_hours(hours)))
+        {
+            continue;
+        }
+        match mode {
+            super::types::AgentWorkspaceMode::PersonalProactive => {
+                if let Err(error) =
+                    run_primary_heartbeat(&app, &agent_id, &client, &config, manual, manual_texts)
+                        .await
+                {
+                    ulog_warn!(
+                        "[agent-heartbeat] Primary tick failed for {}: {}",
+                        agent_id,
+                        error
+                    );
+                }
+            }
+            super::types::AgentWorkspaceMode::TeamAi => {
+                let reason = if manual {
+                    WakeReason::Manual
+                } else {
+                    WakeReason::Interval
+                };
+                if !super::route_agent_heartbeat_once(
+                    &app.state::<super::ManagedAgents>(),
+                    &agent_id,
+                    reason,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            super::types::AgentWorkspaceMode::Standard => break,
+        }
+        if manual {
+            interval.reset();
+        }
+    }
+}
+
+/// Keep the fixed primary-hb owner unique even if disable/re-enable replaces a
+/// runner while its blocking ensure or its final release is still settling.
+static PRIMARY_EXECUTING: std::sync::LazyLock<crate::keyed_lifecycle::KeyedLifecycleRegistry> =
+    std::sync::LazyLock::new(crate::keyed_lifecycle::KeyedLifecycleRegistry::new);
+
+async fn run_primary_heartbeat<R: Runtime>(
+    app: &AppHandle<R>,
+    agent_id: &str,
+    client: &reqwest::Client,
+    config: &HeartbeatConfig,
+    manual: bool,
+    manual_texts: Vec<String>,
+) -> Result<(), String> {
+    use crate::sidecar::{
+        ensure_session_sidecar_with_lifecycle, release_session_sidecar, SidecarOwner,
+    };
+    let session_id = super::primary_session::ensure_primary_session(app, agent_id).await?;
+    let workspace = crate::session_metadata::persisted_session_workspace(&session_id)
+        .ok_or_else(|| "Primary session workspace is unavailable".to_string())?;
+    let app_for_lease = app.clone();
+    let sidecars = app.state::<ManagedSidecarManager>().inner().clone();
+    let session_for_lease = session_id.clone();
+    let agent_for_lease = agent_id.to_owned();
+    let (ready, port_rx) = tokio::sync::oneshot::channel();
+    // The sender is the RAII lease. Cancellation drops it even during ensure.
+    // The custodian finishes the non-cancellable blocking ensure before cleanup
+    // and holds the Agent's mutex through the exact session/owner release.
+    let (lease, released) = tokio::sync::oneshot::channel::<()>();
+    let custody = tauri::async_runtime::spawn(async move {
+        let _executing = PRIMARY_EXECUTING.acquire(&[&agent_for_lease]).await;
+        if ready.is_closed() {
+            return;
+        }
+        let owner = SidecarOwner::Agent(format!("primary-hb:{agent_for_lease}"));
+        let result = ensure_session_sidecar_with_lifecycle(
+            app_for_lease,
+            sidecars.clone(),
+            session_for_lease.clone(),
+            workspace.agent_dir.into(),
+            owner.clone(),
+        )
+        .await;
+        let _ = ready.send(result.map(|sidecar| sidecar.port));
+        let _ = released.await;
+        if let Err(error) = release_session_sidecar(&sidecars, &session_for_lease, &owner).await {
+            ulog_warn!(
+                "[agent-heartbeat] Could not release primary Sidecar for {}: {}",
+                session_for_lease,
+                error
+            );
+        }
+    });
+    let result = match port_rx.await {
+        Ok(Ok(port)) => {
+            dispatch_primary_heartbeat(app, &session_id, client, port, config, manual, manual_texts)
+                .await
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("Primary heartbeat Sidecar ensure interrupted".to_owned()),
+    };
+    drop(lease);
+    custody.await.map_err(|error| error.to_string())?;
+    result
+}
+
+async fn dispatch_primary_heartbeat<R: Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+    client: &reqwest::Client,
+    port: u16,
+    config: &HeartbeatConfig,
+    manual: bool,
+    manual_texts: Vec<String>,
+) -> Result<(), String> {
+    use super::primary_session::primary_im_bindings_for_session;
+    use super::session_delivery::{primary_live_targets, push_assistant_text_to_targets};
+    let Some(bindings) = primary_im_bindings_for_session(session_id) else {
+        return Ok(());
+    };
+    let agents = app.state::<super::ManagedAgents>();
+    let targets = primary_live_targets(Some(agents.inner()), None, session_id, &bindings).await;
+    let mut request = HeartbeatRequest {
+        surface: Some("primary-desktop"),
+        prompt: heartbeat_prompt(),
+        source: "desktop".to_owned(),
+        source_id: String::new(),
+        ack_max_chars: config.ack_max_chars.unwrap_or(300),
+        is_high_priority: manual,
+        host_interaction: HostInteractionCapability::none(),
+        metadata_birth_pending: false,
+        pending_cron_events: Vec::new(),
+    };
+    if let Some(first) = targets.first() {
+        let platform = first.adapter.routing_platform()?;
+        request.surface = Some("primary-im");
+        request.source = format!("{platform}_private");
+        request.source_id = first.chat_id.clone();
+        request.host_interaction = HostInteractionCapability::for_platform(&platform);
+    }
+    for text in manual_texts {
+        client
+            .post(format!("http://127.0.0.1:{port}/api/im/system-event"))
+            .json(&serde_json::json!({"event": "manual_wake", "content": text}))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+    }
+    let reply: HeartbeatResponse = client
+        .post(format!("http://127.0.0.1:{port}/api/im/heartbeat"))
+        .json(&request)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| error.to_string())?
+        .json()
+        .await
+        .map_err(|error| error.to_string())?;
+    match reply.status.as_str() {
+        "silent" | "suppressed" => Ok(()),
+        "content" => {
+            if let (Some(text), Some(current)) = (
+                reply
+                    .text
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty() && text.trim() != "HEARTBEAT_OK"),
+                primary_im_bindings_for_session(session_id),
+            ) {
+                push_assistant_text_to_targets(
+                    Some(agents.inner()),
+                    None,
+                    session_id,
+                    text,
+                    &current,
+                )
+                .await;
+            }
+            Ok(())
+        }
+        _ => Err(reply.text.or(reply.reason).unwrap_or(reply.status)),
+    }
 }
 
 /// HeartbeatRunner manages the periodic heartbeat loop for an IM Bot.
@@ -495,19 +740,7 @@ impl HeartbeatRunner {
         // field (Rust-side truth source, see PendingCronEvent doc); legacy
         // non-cron system events still flow through the sidecar's in-memory
         // `systemEventQueue` and get drained server-side.
-        let now_text = chrono::Local::now()
-            .format("%Y-%m-%d %H:%M (%Z)")
-            .to_string();
-        let prompt = format!(
-            "This is a heartbeat from the system.\n\
-             Read HEARTBEAT.md if it exists (workspace context). Follow it strictly.\n\
-             Do not infer or repeat old tasks from prior chats.\n\
-             If there is nothing that needs attention, reply exactly: HEARTBEAT_OK\n\
-             If something needs attention, do NOT include \"HEARTBEAT_OK\"\n\
-             \n\
-             Current time: {}",
-            now_text
-        );
+        let prompt = heartbeat_prompt();
 
         let ack_max_chars = config.ack_max_chars.unwrap_or(300);
 
@@ -566,6 +799,7 @@ impl HeartbeatRunner {
 
         // Call sidecar heartbeat endpoint (peer_lock is held — no concurrent IM chat possible)
         let request = HeartbeatRequest {
+            surface: None,
             prompt,
             source: source.clone(),
             source_id: source_id.clone(),
@@ -883,6 +1117,144 @@ mod tests {
         }
     }
 
+    // dirs::home_dir() follows HOME on Unix. Spawn an isolated child so other
+    // tests in the same process can never see these Agent/Project fixtures.
+    #[cfg(unix)]
+    #[test]
+    fn zero_im_primary_dispatch_and_archive() {
+        let home = tempfile::tempdir().unwrap();
+        let output = crate::process_cmd::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "im::heartbeat::tests::zero_im_primary_dispatch_and_archive_child",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("MYAGENTS_HEARTBEAT_TEST_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_im_primary_dispatch_and_archive_child() {
+        use super::super::{
+            config_store::{reconcile_agent_heartbeat_runner, wake_primary_agent},
+            ManagedAgents,
+        };
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        let Some(home) = std::env::var_os("MYAGENTS_HEARTBEAT_TEST_HOME") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(home);
+        assert_eq!(dirs::home_dir().unwrap(), dir);
+        let data = dir.join(".myagents");
+        std::fs::create_dir_all(&data).unwrap();
+        let config = json!({
+            "agentChannelIndependenceMigrationV1":true,
+            "agents":[{"id":"a","name":"Personal","enabled":true,"primarySessionId":"s","channels":[]}]
+        });
+        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+        let mut projects = json!([{"id":"p","agentId":"a","path":dir}]);
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(ManagedAgents::default());
+        app.manage(ManagedSidecarManager::default());
+        let state = app.state::<ManagedAgents>();
+        reconcile_agent_heartbeat_runner(app.handle(), "a").await;
+        let first = state.lock().await["a"].heartbeat_wake_tx.clone().unwrap();
+        reconcile_agent_heartbeat_runner(app.handle(), "a").await;
+        assert!(first.same_channel(state.lock().await["a"].heartbeat_wake_tx.as_ref().unwrap()));
+
+        std::fs::write(data.join("sessions.json"), json!([
+            {"id":"s", "agentDir": dir, "projectId":"p","runtime":"builtin","configSnapshotAt":"2026-01-01" }
+        ]).to_string()).unwrap();
+        let (sent, mut received) = mpsc::channel(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        use crate::sidecar::SidecarOwner;
+        let sidecars = app.state::<ManagedSidecarManager>();
+        let tab = SidecarOwner::Tab("desktop-tab".into());
+        let heartbeat_owner = SidecarOwner::Agent("primary-hb:a".into());
+        sidecars
+            .lock()
+            .unwrap()
+            .insert_test_ready_frontend_sidecar("s", port, tab.clone());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let finish_reply = finish.clone();
+        let server = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/api/im/system-event",
+                post(|Json(event): Json<Value>| async move {
+                    assert_eq!(event["content"], "manual");
+                    Json(json!({"ok":true}))
+                }),
+            )
+            .route(
+                "/api/im/heartbeat",
+                post(move |Json(payload): Json<Value>| {
+                    let sent = sent.clone();
+                    let finish = finish_reply.clone();
+                    async move {
+                        sent.send(payload).await.unwrap();
+                        finish.notified().await;
+                        Json(json!({"status":"silent", "reason":"heartbeat_ok"}))
+                    }
+                }),
+            );
+        let serving = tauri::async_runtime::spawn(async move {
+            axum::serve(listener, server).await.unwrap();
+        });
+        assert!(wake_primary_agent(&state, "a", Some("manual".into()))
+            .await
+            .unwrap()
+            .is_ok());
+        let body = tokio::time::timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["surface"], "primary-desktop");
+        assert_eq!(body["source"], "desktop");
+        assert_eq!(body["metadataBirthPending"], false);
+        assert!(sidecars
+            .lock()
+            .unwrap()
+            .session_has_exact_owner("s", &heartbeat_owner));
+        projects[0]["archivedAt"] = json!("2026-01-01");
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        reconcile_agent_heartbeat_runner(app.handle(), "a").await;
+        assert!(!state.lock().await.contains_key("a"));
+        tokio::time::timeout(Duration::from_secs(2), first.closed())
+            .await
+            .unwrap();
+        assert!(wake_primary_agent(&state, "a", None)
+            .await
+            .unwrap()
+            .is_err());
+        let _settled =
+            tokio::time::timeout(Duration::from_secs(3), PRIMARY_EXECUTING.acquire(&["a"]))
+                .await
+                .unwrap();
+        assert!(!sidecars
+            .lock()
+            .unwrap()
+            .session_has_exact_owner("s", &heartbeat_owner));
+        assert!(sidecars.lock().unwrap().session_has_exact_owner("s", &tab));
+        finish.notify_one();
+        serving.abort();
+    }
+
     #[test]
     fn snapshot_pending_cron_event_respects_target_session_key() {
         let pending = vec![
@@ -944,6 +1316,7 @@ mod tests {
     #[test]
     fn heartbeat_request_serializes_metadata_birth_authority() {
         let request = HeartbeatRequest {
+            surface: None,
             prompt: "heartbeat".to_string(),
             source: "feishu_private".to_string(),
             source_id: "peer-1".to_string(),

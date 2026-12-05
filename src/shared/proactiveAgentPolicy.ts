@@ -18,6 +18,7 @@ export function resolveAgentWorkspaceMode(input: { purpose?: 'team-ai'; enabled?
 
 export interface ProactiveAgentConfigSource {
   enabled: boolean;
+  primaryImAutoBindState?: AgentConfig['primaryImAutoBindState'];
   heartbeat?: HeartbeatConfig;
   memoryAutoUpdate?: MemoryAutoUpdateConfig;
   memoryEvolution?: MemoryEvolutionConfig;
@@ -25,8 +26,18 @@ export interface ProactiveAgentConfigSource {
 
 export type ProactiveAgentTogglePatch = Pick<
   AgentConfig,
-  'enabled' | 'heartbeat' | 'memoryAutoUpdate' | 'memoryEvolution'
+  'enabled' | 'heartbeat' | 'memoryAutoUpdate' | 'memoryEvolution' | 'primaryImAutoBindState'
 >;
+
+/** Persist a fresh entry before Rust observes the new mode. Missing state on an
+ * already enabled personal Agent remains the one-time upgrade signal. */
+export function freshPrimaryImAutoBindPatch(
+  agent: Pick<ProactiveAgentConfigSource, 'primaryImAutoBindState'>,
+): Pick<AgentConfig, 'primaryImAutoBindState'> {
+  return agent.primaryImAutoBindState === 'consumed' || agent.primaryImAutoBindState === 'armed'
+    ? {}
+    : { primaryImAutoBindState: 'armed' };
+}
 
 /**
  * Build the durable intent for an explicit user toggle of Proactive Agent mode.
@@ -41,6 +52,7 @@ export function buildProactiveAgentTogglePatch(
 ): ProactiveAgentTogglePatch {
   return {
     enabled,
+    ...(enabled && !agent.enabled ? freshPrimaryImAutoBindPatch(agent) : {}),
     heartbeat: {
       ...DEFAULT_HEARTBEAT_CONFIG,
       ...agent.heartbeat,

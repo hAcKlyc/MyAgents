@@ -523,12 +523,13 @@ async fn new_channel_desktop_session_with_binding<R: Runtime>(
         .await
         .map(Some);
     };
+    let owner_key = super::channel_sidecar_key(router.channel_owner().map(|(_, channel)| channel), &session_key);
     let retained_identity = crate::sidecar::has_persisted_session_owner(old_session_id).await?;
     let Some(port) = crate::sidecar::session_lifecycle::desktop_session_reset_port(
         manager,
         old_session_id,
         tab_id,
-        Some(&session_key),
+        Some(&owner_key),
         retained_identity,
     )?
     else {
@@ -565,7 +566,7 @@ async fn new_channel_desktop_session_with_binding<R: Runtime>(
     }
     let channel_port = {
         let state = manager.lock().map_err(|error| error.to_string())?;
-        if state.session_has_exact_owner(old_session_id, &SidecarOwner::Agent(session_key.clone()))
+        if state.session_has_exact_owner(old_session_id, &SidecarOwner::Agent(owner_key.clone()))
         {
             port
         } else {
@@ -629,7 +630,7 @@ async fn new_channel_desktop_session_with_binding<R: Runtime>(
         old_session_id,
         &target,
         tab_id,
-        Some(&session_key),
+        Some(&owner_key),
         dispatch,
     )
     .await?
@@ -846,6 +847,11 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
         Some(_) => return Err("Peer fence does not match handover target".to_string()),
         None => acquire_peer_operation_fence(&target_peer_locks, &target_session_key).await,
     };
+    if super::primary_session::primary_agent_for_session(&sessionId).is_some()
+        || super::primary_session::is_primary_im_binding(&agentId, &channelId, &target_session_key)
+    {
+        return Err("Manage Primary Session bindings in Agent settings".into());
+    }
     let prior_before_handover = {
         let router = router_arc.lock().await;
         router.peer_session_snapshot(&target_session_key)
@@ -892,7 +898,7 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
     //
     // The async lifecycle entrypoint performs the blocking-thread handoff and
     // holds the same per-session fence used by deletion.
-    let owner = SidecarOwner::Agent(target_session_key.clone());
+    let owner = super::channel_sidecar_owner(Some(&channelId), &target_session_key);
     let app_clone = app.clone();
     let mgr_clone = manager.inner().clone();
     let sid_clone = sessionId.clone();
@@ -1113,7 +1119,7 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
 
         for removed in removed_bindings {
             removed_count += 1;
-            let removed_owner = SidecarOwner::Agent(removed.session_key.clone());
+            let removed_owner = super::channel_sidecar_owner(Some(&runtime.channel_id), &removed.session_key);
             super::enqueue::retire_im_consumer(
                 &runtime.consumers,
                 manager.inner(),

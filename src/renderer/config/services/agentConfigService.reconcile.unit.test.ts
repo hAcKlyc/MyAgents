@@ -27,6 +27,7 @@ vi.mock('./appConfigService', () => ({
 }));
 
 vi.mock('./projectService', () => ({
+  reconcileProjectAgentMode: vi.fn(async () => { state.events.push('reconcile-mode'); }),
   loadProjects: vi.fn(async () => state.projects),
   saveProjects: vi.fn(async (projects: Project[]) => {
     state.events.push('projects');
@@ -96,6 +97,14 @@ describe('Renderer Project-first Agent reconciliation', () => {
     expect(result.projects[0].agentId).toBeTruthy();
     expect(result.config.agents?.map(agent => agent.id)).toEqual([result.projects[0].agentId]);
     expect(result.config.agents?.[0]).not.toHaveProperty('workspacePath');
+  });
+
+  it('starts the mode runner for a newly enabled template Agent after identity is committed', async () => {
+    const result = await reconcilePersistedAgentWorkspaceIdentities({
+      agentDefaultsByProjectId: new Map([['project-1', { enabled: true }]]),
+    });
+    expect(result.config.agents?.[0].primaryImAutoBindState).toBe('armed');
+    expect(state.events).toEqual(['projects', 'config', 'reconcile-mode']);
   });
 
   it('does not create an Agent when the Project write is interrupted', async () => {

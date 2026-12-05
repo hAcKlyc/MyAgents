@@ -32,7 +32,7 @@ vi.mock('./appConfigService', () => ({
 
 vi.mock('./projectService', () => ({
   loadProjects: vi.fn(async () => [state.project]),
-  patchProject: vi.fn(async (_projectId: string, patch: Partial<Project>) => {
+  patchProjectInIntent: vi.fn(async (_projectId: string, patch: Partial<Project>) => {
     state.events.push('project-disk');
     if (state.concurrentAgentName && state.config.agents?.[0]) {
       state.config = {
@@ -42,7 +42,7 @@ vi.mock('./projectService', () => ({
     }
     if (state.failProject) throw new Error('project disk full');
     state.project = { ...state.project, ...patch };
-    return state.project;
+    return { project: state.project, reconcileMode: false };
   }),
 }));
 
@@ -67,6 +67,7 @@ import {
   patchAgentConfig,
   patchAgentProjectConfig,
   setProactiveAgentEnabled,
+  setAgentEnabledForLifecycle,
   stopAgentChannelsForLifecycle,
   startAndEnableAgentChannel,
   stopAndDisableAgentChannel,
@@ -187,6 +188,13 @@ describe('Agent/Project configuration intent ownership', () => {
       agentId: 'agent-1',
       patch: expect.objectContaining({ enabled: true }),
     });
+  });
+
+  it('leaves an archived legacy Agent eligible for migration when its prior enabled state is restored', async () => {
+    await setAgentEnabledForLifecycle('agent-1', false);
+    await setAgentEnabledForLifecycle('agent-1', true);
+    expect(state.config.agents![0].primaryImAutoBindState).toBeUndefined();
+    expect(invokeMock).toHaveBeenLastCalledWith('cmd_update_agent_config', { agentId: 'agent-1', patch: { enabled: true } });
   });
 
   it('reports a proactive toggle failure when runtime or managed tasks do not converge', async () => {

@@ -44,6 +44,26 @@ fn terminal_text(data: Option<&Value>) -> Option<&str> {
     })
 }
 
+/// Only the producer's terminal has the complete, visible response for this
+/// request. Partial blocks can be retracted or attributed to a merged input.
+fn successful_terminal_text(event: &Value) -> Option<String> {
+    if event["type"] != "complete" || event["reconciled"] == true {
+        return None;
+    }
+    let data = &event["data"];
+    let text = match data.get("finalPayloads").and_then(Value::as_array) {
+        Some(payloads) => payloads
+            .iter()
+            .filter(|payload| payload["isError"] != true)
+            .filter_map(|payload| payload["text"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => data.as_str()?.to_owned(),
+    };
+    (!matches!(text.trim(), "" | "NO_REPLY" | "<NO_REPLY>")).then_some(text)
+}
+
 /// Each admission has a unique lease, so late cleanup can never release a
 /// newly registered request's owner (even in the same process generation).
 struct ReplyLease {
@@ -369,6 +389,7 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 return Some(TerminalOutcome {
+                    final_visible_text: successful_terminal_text(event),
                     session_id: event
                         .pointer("/data/sessionId")
                         .and_then(Value::as_str)
@@ -401,6 +422,7 @@ impl ReplyRouter {
                 adapter.post_stream_cleanup(&chat_id).await;
                 adapter::ImAdapter::ack_clear(adapter, &chat_id, &message_id).await;
                 return Some(TerminalOutcome {
+                    final_visible_text: None,
                     session_id: None,
                     silent: true,
                 });
@@ -652,6 +674,7 @@ impl ReplyRouter {
                     }
                     slot.is_done = true;
                     return Some(TerminalOutcome {
+                        final_visible_text: None,
                         session_id: None,
                         silent: true,
                     });
@@ -686,6 +709,7 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 Some(TerminalOutcome {
+                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -795,6 +819,7 @@ impl ReplyRouter {
                 let _ = adapter.send_message(&chat_id, &user_msg).await;
                 slot.is_done = true;
                 Some(TerminalOutcome {
+                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -976,6 +1001,7 @@ impl ReplyRouter {
                     })
                 }));
         Some(TerminalOutcome {
+            final_visible_text: successful_terminal_text(event),
             session_id: if automatic {
                 None
             } else {
@@ -1088,6 +1114,7 @@ impl ReplyRouter {
                     }
                     slot.is_done = true;
                     return Some(TerminalOutcome {
+                        final_visible_text: None,
                         session_id: None,
                         silent: true,
                     });
@@ -1123,6 +1150,7 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 Some(TerminalOutcome {
+                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -1208,6 +1236,7 @@ impl ReplyRouter {
                 let _ = adapter.send_message(&chat_id, &user_msg).await;
                 slot.is_done = true;
                 Some(TerminalOutcome {
+                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -1415,6 +1444,7 @@ impl ReplyRouter {
 /// Returned by `dispatch` when a slot reaches a terminal state.
 #[derive(Debug)]
 pub struct TerminalOutcome {
+    pub final_visible_text: Option<String>,
     /// Sidecar's session_id from the 'complete' event payload, if any.
     pub session_id: Option<String>,
     /// Group "always" mode NO_REPLY → don't surface to the user (silent close).
@@ -2112,7 +2142,7 @@ mod tests {
             )
             .await;
 
-        assert!(terminal.is_some());
+        assert_eq!(terminal.unwrap().final_visible_text.as_deref(), Some("canonical final"));
         assert_eq!(adapter.sent_messages(), Vec::<(String, String)>::new());
         assert_eq!(
             adapter.reply_operations(),
@@ -2301,6 +2331,8 @@ mod tests {
                 ConsumerLifetime {
                     cancel: cancel.clone(),
                     retire_when_idle: retired,
+                    retired_peer: None,
+                    release_owner_on_retire: Default::default(),
                     manager: manager.clone(),
                     generation,
                 },
@@ -2425,6 +2457,7 @@ mod tests {
                 port,
                 "session",
                 generation,
+                None,
                 "r".into(),
                 adapter.clone(),
                 Arc::new(Mutex::new(HashMap::new())),
@@ -2539,6 +2572,7 @@ mod tests {
             1,
             "session",
             generation,
+            None,
             "r1".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -2617,6 +2651,7 @@ mod tests {
             1,
             "session",
             old_generation,
+            None,
             "old".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -2648,6 +2683,7 @@ mod tests {
             1,
             "session",
             generation,
+            None,
             "new".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -2694,6 +2730,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_successful_live_request_carries_final_mirror_text() {
+        let mut replies = ReplyRouter::new(
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let adapter = RecordingAdapter::default();
+        let cases = [
+            (
+                "first",
+                "complete",
+                json!([{"text":"first block"},{"text":"final block"}]),
+                Some("first block\n\nfinal block"),
+            ),
+            ("merged", "complete", json!([]), None),
+            ("cancel", "cancelled", json!([{"text":"cancelled"}]), None),
+            ("error", "error", json!([{"text":"error"}]), None),
+            ("silent", "complete", json!([{"text":"<NO_REPLY>"}]), None),
+        ];
+        for (id, _, _, _) in &cases {
+            replies.register(
+                (*id).into(),
+                "chat".into(),
+                (*id).into(),
+                ImSourceType::Private,
+                None,
+                None,
+                None,
+            );
+            replies
+                .set_pending_delivery_mode(id, super::super::types::ChannelDeliveryMode::ToolOnly);
+        }
+        for (id, kind, payload, expected) in cases {
+            let receipt = replies
+                .dispatch(
+                    &json!({"requestId":id,"type":kind,"data":{"finalPayloads":payload}}),
+                    &adapter,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.final_visible_text.as_deref(), expected, "{id}");
+        }
+        assert!(adapter.sent_messages().is_empty());
+    }
+
+    #[tokio::test]
     async fn recovered_terminal_uses_canonical_text_instead_of_a_truncated_native_draft() {
         let mut replies = ReplyRouter::new(
             Arc::new(Mutex::new(HashMap::new())),
@@ -2716,7 +2798,7 @@ mod tests {
                 0,
             )
             .await;
-        assert!(replies.dispatch(&json!({"requestId":"r","type":"complete","reconciled":true,"data":{"finalPayloads":[{"text":"full canonical answer"}]}}), &adapter, 0).await.is_some());
+        assert!(replies.dispatch(&json!({"requestId":"r","type":"complete","reconciled":true,"data":{"finalPayloads":[{"text":"full canonical answer"}]}}), &adapter, 0).await.unwrap().final_visible_text.is_none());
         assert!(adapter
             .sent_messages()
             .iter()
@@ -2832,6 +2914,7 @@ mod tests {
                 port,
                 "session",
                 generation,
+                None,
                 "r".into(),
                 adapter,
                 Default::default(),

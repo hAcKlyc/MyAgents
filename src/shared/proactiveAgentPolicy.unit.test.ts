@@ -5,10 +5,17 @@ describe('buildProactiveAgentTogglePatch', () => {
   it('creates all child configs and enables them together', () => {
     expect(buildProactiveAgentTogglePatch({ enabled: false }, true)).toMatchObject({
       enabled: true,
+      primaryImAutoBindState: 'armed',
       heartbeat: { enabled: true, intervalMinutes: 240 },
       memoryAutoUpdate: { enabled: true, intervalHours: 24 },
       memoryEvolution: { enabled: true },
     });
+  });
+
+  it('preserves upgrade eligibility on an idempotent enable and never rearms a consumed binding', () => {
+    expect(buildProactiveAgentTogglePatch({ enabled: true }, true)).not.toHaveProperty('primaryImAutoBindState');
+    expect(buildProactiveAgentTogglePatch({ enabled: false, primaryImAutoBindState: 'consumed' }, true))
+      .not.toHaveProperty('primaryImAutoBindState');
   });
 
   it('disables every child without losing customized fields or run history', () => {

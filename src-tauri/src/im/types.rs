@@ -838,7 +838,7 @@ impl Default for ImHealthState {
 /// Heartbeat configuration for periodic autonomous checks.
 /// The actual checklist content lives in HEARTBEAT.md in the workspace root,
 /// not in this config — the config only controls timing and behavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatConfig {
     /// Enable/disable heartbeat (default: true)
@@ -1461,6 +1461,13 @@ fn runtime_from_preference(
     }
 }
 
+/// Discard process- and model-specific settings on a Runtime identity change.
+pub(crate) fn clear_runtime_specific_config(config: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["source", "model", "permissionMode", "reasoningEffort", "additionalArgs"] {
+        config.remove(key);
+    }
+}
+
 pub(crate) fn project_runtime_for_provider(
     preference: Option<&RuntimePreferenceRust>,
     provider_id: Option<&str>,
@@ -1500,15 +1507,7 @@ pub(crate) fn project_runtime_for_provider(
             let mut config = runtime_config
                 .and_then(|value| value.as_object().cloned())
                 .unwrap_or_default();
-            for key in [
-                "source",
-                "model",
-                "permissionMode",
-                "reasoningEffort",
-                "additionalArgs",
-            ] {
-                config.remove(key);
-            }
+            clear_runtime_specific_config(&mut config);
             return (
                 runtime,
                 (!config.is_empty()).then_some(serde_json::Value::Object(config)),
@@ -1519,15 +1518,7 @@ pub(crate) fn project_runtime_for_provider(
     let mut config = runtime_config
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    for key in [
-        "source",
-        "model",
-        "permissionMode",
-        "reasoningEffort",
-        "additionalArgs",
-    ] {
-        config.remove(key);
-    }
+    clear_runtime_specific_config(&mut config);
     config.insert(
         "source".to_string(),
         serde_json::Value::String("managed-provider".to_string()),
@@ -1804,6 +1795,8 @@ impl ChannelConfigRust {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigPatch {
+    #[serde(default)]
+    pub reconcile_primary_mode: bool,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     pub primary_session_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]

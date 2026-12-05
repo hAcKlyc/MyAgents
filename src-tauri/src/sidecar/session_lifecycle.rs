@@ -83,6 +83,8 @@ pub struct NewDesktopSessionResult {
     new_session_id: Option<String>,
     create_new_sidecar: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    open_published_target: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     workspace_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_project_id: Option<String>,
@@ -93,6 +95,7 @@ impl NewDesktopSessionResult {
         Self {
             new_session_id: Some(session_id),
             create_new_sidecar: false,
+            open_published_target: None,
             workspace_path: None,
             workspace_project_id: None,
         }
@@ -150,6 +153,7 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
     Ok(NewDesktopSessionResult {
         new_session_id: None,
         create_new_sidecar: true,
+        open_published_target: None,
         workspace_path: workspace.as_ref().map(|(current, _)| current.agent_dir.clone()),
         workspace_project_id: workspace.and_then(|(current, _)| current.project_id),
     })
@@ -190,6 +194,17 @@ pub async fn cmd_new_desktop_session<R: Runtime>(
     oldSessionId: String,
     tabId: String,
 ) -> Result<NewDesktopSessionResult, String> {
+    if let Some(agent_id) = crate::im::primary_session::primary_agent_for_session(&oldSessionId) {
+        if !state.lock().map_err(|error| error.to_string())?
+            .session_has_exact_owner(&oldSessionId, &SidecarOwner::Tab(tabId.clone())) {
+            return Err("The Tab no longer owns this Session".to_string());
+        }
+        let change = crate::im::primary_session::rotate_desktop(&app, &agent_id, &oldSessionId, None).await?;
+        return Ok(NewDesktopSessionResult {
+            open_published_target: Some(true),
+            ..NewDesktopSessionResult::migrated(change.session_id)
+        });
+    }
     if let Some((current, source)) = desktop_workspace_selection(state.inner(), &oldSessionId)? {
         if crate::cron_task::normalize_path(&current.agent_dir) != crate::cron_task::normalize_path(&source) {
             return preserve_desktop_session(&app, state.inner(), &oldSessionId, &tabId).await;
@@ -2308,6 +2323,9 @@ pub async fn cmd_delete_session_if_unowned(
         return Ok(SessionDeleteCommandResult::refused("in-use"));
     }
     let _lifecycle = acquire_session_lifecycle(&[&sessionId]).await;
+    if crate::im::primary_session::primary_agent_for_session(&sessionId).is_some() {
+        return Ok(SessionDeleteCommandResult::refused("primary-session"));
+    }
     // Do not lock IM routers while holding the Session lifecycle fence: IM
     // message/runtime paths take router → lifecycle. Configured dormant
     // bindings are disk-only and safe to repeat here. Any live binding that

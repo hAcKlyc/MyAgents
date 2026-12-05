@@ -53,6 +53,8 @@ pub(super) struct ConsumerLifetime {
     pub retire_when_idle: CancelFlag,
     pub manager: crate::sidecar::ManagedSidecarManager,
     pub generation: u64,
+    pub retired_peer: Option<super::enqueue::RetiredPeer>,
+    pub release_owner_on_retire: CancelFlag,
 }
 
 pub(super) fn spawn_consumer<A>(
@@ -74,6 +76,8 @@ where
             retire_when_idle,
             manager,
             generation,
+            retired_peer,
+            release_owner_on_retire,
         } = lifetime;
         let mut last_seq: u64 = 0;
         let mut backoff_ms = RECONNECT_INITIAL_MS;
@@ -297,9 +301,13 @@ where
                     TerminalOutcome {
                         session_id: None,
                         silent: false,
+                        final_visible_text: None,
                     },
                 )
             }));
+        }
+        if let Some(peer) = retired_peer.filter(|_| release_owner_on_retire.load(Ordering::SeqCst)) {
+            peer.release(&manager, &session_label).await;
         }
     })
 }
@@ -492,6 +500,7 @@ mod tests {
                         "chat".into(),
                         super::super::ImConsumerHandle {
                             retire_when_idle: Arc::new(AtomicBool::new(false)),
+                            release_owner_on_retire: Arc::new(AtomicBool::new(false)),
                             cancel: Arc::new(AtomicBool::new(false)),
                             reply_router: router.clone(),
                             sidecar_port: 0,

@@ -453,6 +453,22 @@ impl SidecarManager {
         Some((instance.port, instance.generation))
     }
 
+    pub(crate) fn live_workspace_sessions(
+        &self,
+        workspace: &std::path::Path,
+        project_id: Option<&str>,
+    ) -> Vec<String> {
+        let workspace = crate::cron_task::normalize_path(&workspace.to_string_lossy());
+        self.sidecars.iter().filter_map(|(id, sidecar)| {
+            let owner = sidecar.workspace_birth.as_ref().and_then(|row| row.project_id.as_deref());
+            (sidecar.is_reusable() && if let Some(owner) = owner {
+                Some(owner) == project_id
+            } else {
+                crate::cron_task::normalize_path(&sidecar.workspace_path.to_string_lossy()) == workspace
+            }).then(|| id.clone())
+        }).collect()
+    }
+
     /// Allocate the next instance ID and stash it as this session's current
     /// generation. The ID comes from the process-global atomic counter, so
     /// it is unique for the whole process lifetime — repeated sidecars under
@@ -1168,6 +1184,15 @@ impl SidecarManager {
             return None;
         }
         Some(SessionCompletionClaim::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_ready_global(&mut self, port: u16) {
+        let generation = self.next_instance_generation();
+        self.insert_instance(
+            GLOBAL_SIDECAR_ID.to_owned(),
+            super::types::lifecycle_contract_tests::test_global_instance(port, generation, true),
+        );
     }
 
     #[cfg(test)]

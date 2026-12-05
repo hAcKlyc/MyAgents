@@ -1254,18 +1254,31 @@ impl SessionGoalManager {
         let Some(item) = goal.delivery_outbox.first().cloned() else {
             return Ok(true);
         };
-        let delivery = if !item.channel_delivery_mode.allows_automatic() {
+        let primary = crate::im::primary_session::primary_im_bindings_for_session(&goal.session_id);
+        let delivery = if primary.is_none() && !item.channel_delivery_mode.allows_automatic() {
             Ok(true)
         } else if let Some(handle) = self.app_handle.read().await.clone() {
             let agents = handle.try_state::<crate::im::ManagedAgents>();
             let im_bots = handle.try_state::<crate::im::ManagedImBots>();
-            crate::im::session_delivery::push_assistant_text_for_session(
-                agents.as_deref(),
-                im_bots.as_deref(),
-                &goal.session_id,
-                &item.text,
-            )
-            .await
+            if let Some(bindings) = primary {
+                crate::im::session_delivery::push_assistant_text_to_targets(
+                    agents.as_deref(),
+                    im_bots.as_deref(),
+                    &goal.session_id,
+                    &item.text,
+                    &bindings,
+                )
+                .await;
+                Ok(true)
+            } else {
+                crate::im::session_delivery::push_assistant_text_for_session(
+                    agents.as_deref(),
+                    im_bots.as_deref(),
+                    &goal.session_id,
+                    &item.text,
+                )
+                .await
+            }
         } else {
             Err("App handle is unavailable for Goal channel delivery".to_string())
         };

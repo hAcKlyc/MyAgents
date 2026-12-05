@@ -27,6 +27,7 @@ pub(super) async fn creation_context(
         get_im_bots(),
         &source.product_session_id,
         &source.workspace_path,
+        None,
     )
     .await?;
     let allowed_channels: Vec<_> = scope.channels.iter().map(|c| c.id.clone()).collect();

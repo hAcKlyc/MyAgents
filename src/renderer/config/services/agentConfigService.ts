@@ -24,7 +24,8 @@ import {
 } from './appConfigService';
 import {
   loadProjects,
-  patchProject,
+  patchProjectInIntent,
+  reconcileProjectAgentMode,
   saveProjects,
 } from './projectService';
 import { withAgentConfigIntentLock, withProjectsLock } from './configStore';
@@ -38,7 +39,7 @@ import {
   type ResolvedAgentWorkspaceProjection,
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
-import { buildProactiveAgentTogglePatch } from '../../../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 
 export {
@@ -399,7 +400,11 @@ export async function reconcilePersistedAgentWorkspaceIdentitiesLocked(
 export async function reconcilePersistedAgentWorkspaceIdentities(
   options: PersistedAgentWorkspaceIdentityOptions = {},
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
-  return withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
+  const result = await withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
+  for (const agent of result.createdAgents) {
+    if (agent.enabled) await reconcileProjectAgentMode(agent.id);
+  }
+  return result;
 }
 
 // ============= Persistence Helpers =============
@@ -541,6 +546,7 @@ async function persistAgentConfigPatch(
   agentId: string,
   patch: AgentConfigMutation,
   notification: ConfigChangeNotification = 'immediate',
+  modeIntent: 'edit' | 'restore' = 'edit',
 ): Promise<AgentConfigDiskPatchResult> {
   if (patch.enabled === true) {
     const currentConfig = await loadAppConfig();
@@ -616,6 +622,7 @@ async function persistAgentConfigPatch(
     agents[idx] = {
       ...agents[idx],
       ...patch,
+      ...(modeIntent === 'edit' && patch.enabled === true && !previous.enabled ? freshPrimaryImAutoBindPatch(previous) : {}),
       id: agentId,
       // Persist resolved MCP JSON alongside mcpEnabledServers
       ...(resolvedMcpJson !== undefined || 'mcpEnabledServers' in patch
@@ -696,6 +703,7 @@ async function persistAgentProjectIntent(
 ): Promise<AgentConfig | undefined> {
   let result: AgentConfigDiskPatchResult | undefined;
   let projectCommitted = false;
+  let reconcileMode = false;
   try {
     await withAgentConfigIntentLock(async () => {
       const target = await resolveTarget();
@@ -706,9 +714,10 @@ async function persistAgentProjectIntent(
       );
       if (!result.updated || !target) return;
       try {
-        const updatedProject = await patchProject(target.projectId, { ...target.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
-        if (!updatedProject) throw new Error(`Project '${target.projectId}' not found`);
+        const change = await patchProjectInIntent(target.projectId, { ...target.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
+        if (!change.project) throw new Error(`Project '${target.projectId}' not found`);
         projectCommitted = true;
+        reconcileMode = change.reconcileMode;
       } catch (error) {
         let rolledBack = false;
         if (result.previous) {
@@ -753,6 +762,7 @@ async function persistAgentProjectIntent(
     // both disk authorities have reached their final state.
     notifyConfigChanged(notificationSource);
   }
+  if (reconcileMode && result.effectivePatch.enabled === undefined) await reconcileProjectAgentMode(agentId);
   await projectLiveAgentConfigPatch(agentId, agentPatch, result, options);
   return result.updated;
 }
@@ -1004,11 +1014,13 @@ export async function stopAgentChannelsForLifecycle(agent: AgentConfig): Promise
 }
 
 /** Archive/unarchive projection; deliberately bypasses the user batch policy. */
-export function setAgentEnabledForLifecycle(
+export async function setAgentEnabledForLifecycle(
   agentId: string,
   enabled: boolean,
 ): Promise<AgentConfig | undefined> {
-  return patchAgentConfig(agentId, { enabled });
+  const result = await withAgentConfigIntentLock(() => persistAgentConfigPatch(agentId, { enabled }, 'immediate', 'restore'));
+  await projectLiveAgentConfigPatch(agentId, { enabled }, result, {});
+  return result.updated;
 }
 
 /**

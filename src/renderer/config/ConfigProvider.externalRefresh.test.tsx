@@ -7,12 +7,12 @@ import { DEFAULT_CONFIG, type AppConfig, type Project, type Provider } from './t
 import { useConfigData } from './useConfigData';
 import { useConfigActions } from './useConfigActions';
 import { rebuildAndPersistAvailableProviders } from './services/providerService';
-import { addProject as addProjectService, patchProject as patchProjectService } from './services/projectService';
+import { addProject as addProjectService, patchProjectInIntent, reconcileProjectAgentMode } from './services/projectService';
 import { reconcilePersistedAgentWorkspaceIdentitiesLocked } from './services/agentConfigService';
 import { atomicModifyConfig } from './services/appConfigService';
 
 const mocks = vi.hoisted(() => ({
-  addProjectAction: null as null | ((path: string) => Promise<Project>),
+  addProjectAction: null as null | ReturnType<typeof useConfigActions>['addProject'],
   notifyConfigChanged: vi.fn(),
   config: {} as AppConfig,
   projects: [] as Project[],
@@ -50,7 +50,6 @@ vi.mock('./services/appConfigService', () => ({
     mocks.config = await modify(mocks.config);
     return mocks.config;
   }),
-  ensureBundledWorkspace: mocks.ensureBundledWorkspace,
   ensureManagedCodexProviderDevGateDefault: vi.fn(async () => {}),
   mergePresetCustomModels: vi.fn((providers: Provider[]) => providers),
 }));
@@ -70,11 +69,14 @@ vi.mock('./services/providerService', () => ({
 
 vi.mock('./services/projectService', async importOriginal => ({
   projectCatalogChanged: (await importOriginal<typeof import('./services/projectService')>()).projectCatalogChanged,
+  ensureBundledWorkspace: mocks.ensureBundledWorkspace,
   loadProjects: mocks.loadProjects,
   saveProjects: vi.fn(async () => {}),
   addProject: vi.fn(),
   updateProject: vi.fn(),
   patchProject: vi.fn(),
+  patchProjectInIntent: vi.fn(),
+  reconcileProjectAgentMode: vi.fn(),
   removeOrHideProject: vi.fn(),
   touchProject: vi.fn(),
 }));
@@ -557,19 +559,31 @@ describe('workspace composite catalog notification', () => {
     mocks.config = { ...DEFAULT_CONFIG, agents: [] }; mocks.providers = [];
     mocks.ensureBundledWorkspace.mockResolvedValue(false);
   });
-  it.each([false, true])('notifies only catalog changes when reselecting an existing workspace (hidden=%s)', async hidden => {
-    mocks.projects = [{ ...project('old-project', 'Old', '/old'), hidden }];
+  it.each([
+    { hidden: false, team: false }, { hidden: true, team: false }, { hidden: false, team: true },
+  ])('publishes committed catalog and mode changes (hidden=$hidden, team=$team)', async ({ hidden, team }) => {
+    let intentHeld = false;
+    mocks.projects = [{ ...project('old-project', 'Old', '/old'), agentId: 'agent', hidden }];
     mocks.loadProjects.mockImplementation(async () => mocks.projects);
     mocks.loadAppConfig.mockImplementation(async () => mocks.config);
     mocks.getAllProviders.mockImplementation(async () => mocks.providers);
-    mocks.withAgentConfigIntentLock.mockImplementation(async (run: () => Promise<unknown>) => run());
+    mocks.withAgentConfigIntentLock.mockImplementation(async (run: () => Promise<unknown>) => {
+      intentHeld = true;
+      try { return await run(); } finally { intentHeld = false; }
+    });
+    vi.mocked(reconcileProjectAgentMode).mockImplementation(async () => {
+      expect(intentHeld).toBe(false);
+      expect(mocks.projects[0].purpose).toBe('team-ai');
+    });
     mocks.reconcileIdentities.mockImplementation(async () => ({ config: mocks.config, projects: mocks.projects, changed: false, createdAgents: [], agentProjections: [], diagnostics: [] }));
     vi.mocked(addProjectService).mockImplementation(async () => {
       mocks.projects = [{ ...mocks.projects[0], lastOpened: '2026-10-02T00:00:00Z' }];
       return mocks.projects[0];
     });
-    vi.mocked(patchProjectService).mockImplementation(async (_id, patch) => {
-      mocks.projects = [{ ...mocks.projects[0], ...patch }]; return mocks.projects[0];
+    vi.mocked(patchProjectInIntent).mockImplementation(async (_id, patch) => {
+      expect(intentHeld).toBe(true);
+      mocks.projects = [{ ...mocks.projects[0], ...patch }];
+      return { project: mocks.projects[0], reconcileMode: 'purpose' in patch };
     });
     vi.mocked(reconcilePersistedAgentWorkspaceIdentitiesLocked).mockImplementation(async () => ({
       config: mocks.config, projects: mocks.projects, changed: false, createdAgents: [], agentProjections: [], diagnostics: [],
@@ -577,7 +591,8 @@ describe('workspace composite catalog notification', () => {
     render(<ConfigProvider><Probe /></ConfigProvider>);
     await waitFor(() => expect(mocks.addProjectAction).not.toBeNull());
     mocks.notifyConfigChanged.mockClear();
-    await act(async () => { await mocks.addProjectAction!('/old'); });
-    expect(mocks.notifyConfigChanged).toHaveBeenCalledTimes(hidden ? 1 : 0);
+    await act(async () => { await mocks.addProjectAction!('/old', team ? { purpose: 'team-ai' } : {}); });
+    expect(mocks.notifyConfigChanged).toHaveBeenCalledTimes(hidden || team ? 1 : 0);
+    expect(reconcileProjectAgentMode).toHaveBeenCalledTimes(team ? 1 : 0);
   });
 });
