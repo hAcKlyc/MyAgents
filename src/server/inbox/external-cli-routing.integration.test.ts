@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,12 +14,14 @@ import {
 const run = promisify(execFile);
 const internalToken = "fixture-internal-capability";
 const externalToken = "fixture-external-token";
+const startupOrphan = "old-startup-agent";
 const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
 const processes: ChildProcess[] = [];
 const hosts: Record<string, { port: number; home: string }> = {};
 let management: Server;
 let scratch: string;
 let cliBundle: string;
+let allowStartupNotification: () => void;
 
 // Launch only with explicit fixture inputs; never inherit user credentials or
 // connect these production processes to the user's App/data directories.
@@ -58,7 +60,10 @@ async function startHost(
   await writeFile(
     join(configDir, "config.json"),
     JSON.stringify({
-      agents: [{ id: "target-agent", name: "Target", enabled: false }],
+      agents: [
+        { id: "target-agent", name: "Target", enabled: false },
+        ...(role === "global" ? [{ id: startupOrphan, name: "Old Agent", enabled: false }] : []),
+      ],
     }),
   );
   await writeFile(
@@ -97,6 +102,7 @@ async function startHost(
         MYAGENTS_SIDECAR_ID:
           role === "global" ? "__global__" : "source-session",
         MYAGENTS_MANAGEMENT_PORT: String(managementPort),
+        ...(role === "global" ? { MYAGENTS_APP_VERSION: "0.5.19" } : {}),
         [INTERNAL_CLI_TOKEN_ENV]: internalToken,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -141,6 +147,9 @@ beforeAll(async () => {
   cliBundle = join(scratch, "myagents.cjs");
   await cp(resolve("src-tauri/resources/server-dist.js"), serverBundle);
   await cp(resolve("src-tauri/resources/cli/myagents.cjs"), cliBundle);
+  const startupNotification = new Promise<void>(resolveNotification => {
+    allowStartupNotification = resolveNotification;
+  });
   management = createServer(async (request, response) => {
     let text = "";
     for await (const chunk of request) text += String(chunk);
@@ -154,7 +163,10 @@ beforeAll(async () => {
     }
     const path = request.url ?? "";
     calls.push({ path, body });
-    if (path === "/api/external-cli/admit") {
+    if (path === "/api/app/config-changed") {
+      await startupNotification;
+      response.end(JSON.stringify({ ok: true }));
+    } else if (path === "/api/external-cli/admit") {
       response.end(
         JSON.stringify({ ok: true, allowed: body.token === externalToken }),
       );
@@ -199,6 +211,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  allowStartupNotification?.();
   await Promise.all(
     processes.map(async (child) => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -248,6 +261,20 @@ async function request(
 }
 
 describe("production external CLI Session collaboration routing", () => {
+  it("serves Global readiness while the one-time Agent cleanup notification is still pending", async () => {
+    const readConfig = async () => JSON.parse(await readFile(join(hosts.global.home, ".myagents", "config.json"), "utf8"));
+    try {
+      await expect.poll(() => calls.find(call => call.path === "/api/app/config-changed")).toBeDefined();
+      await expect.poll(async () => (await fetch(`http://127.0.0.1:${hosts.global.port}/health/ready`)).status).toBe(200);
+      expect(await readConfig()).toMatchObject({
+        unlinkedAgentCleanup0519: true,
+        agents: [expect.objectContaining({ id: "target-agent" })],
+      });
+    } finally {
+      allowStartupNotification();
+    }
+  });
+
   it.each([
     ["global", "send"],
     ["global", "start"],

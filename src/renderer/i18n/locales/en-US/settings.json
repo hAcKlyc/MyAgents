@@ -683,12 +683,6 @@
     }
   },
   "agentSettings": {
-    "unlinked": {
-      "title": "Agents without a workspace",
-      "remove": "Remove Agent",
-      "confirm": "Removing “{{name}}” stops its channels and proactive tasks and removes the Agent configuration. Files and conversation history are kept.",
-      "removeFailed": "Could not remove the Agent. Try again."
-    },
     "identity": {
       "title": "Agent workspace ownership conflict",
       "description": "Multiple workspaces claim this Agent, so its channels cannot start. Choose which workspace keeps the original Agent.",
