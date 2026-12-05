@@ -78,6 +78,17 @@ describe('SessionMenuButton', () => {
     expect(screen.getByRole('button', { name: '复制 SessionID' })).toBeInTheDocument();
   });
 
+  it('protects the current primary from deletion and single-channel handover', () => {
+    renderMenu({ isPrimarySession: true, availableChannels: [{
+      agentId: 'agent', agentName: 'Agent', channelId: 'one', channelType: 'telegram',
+      channelName: 'Bot', platformLabel: 'Telegram',
+    }] });
+    fireEvent.click(screen.getByRole('button', { name: '对话操作' }));
+    expect(screen.queryByRole('button', { name: '删除对话' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '在聊天机器人继续此对话' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制 SessionID' })).toBeInTheDocument();
+  });
+
   it('distinguishes a managed Codex Session from the external Codex CLI', () => {
     const view = renderMenu({ runtime: 'codex', runtimeSource: 'managed-provider' });
     fireEvent.click(screen.getByRole('button', { name: '对话操作' }));

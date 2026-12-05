@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
+import { MAX_TABS } from '@/types/tab';
 import type { SessionMetadata } from '@/api/sessionClient';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
@@ -25,10 +26,13 @@ const mocks = vi.hoisted(() => {
     path: '/Users/me/.myagents',
     displayName: 'MA Helper',
     agentId: 'helper-agent',
+    purpose: undefined as 'team-ai' | undefined,
   };
   const agent = {
     id: 'helper-agent',
     name: 'MA Helper',
+    enabled: true,
+    primarySessionId: undefined as string | undefined,
     workspacePath: project.path,
     providerId: undefined as string | undefined,
     model: undefined as string | undefined,
@@ -58,6 +62,7 @@ const mocks = vi.hoisted(() => {
       provider,
       model: 'mimo-v2.5-pro',
     })),
+    patchAgentConfig: vi.fn(async (_agent: string, _patch: unknown) => undefined),
     createSession: vi.fn(async () => ({
       id: 'prepared-managed-session',
       agentDir: project.path,
@@ -249,7 +254,10 @@ vi.mock('@/api/SseConnection', () => ({
 }));
 
 vi.mock('@/api/apiFetch', () => ({
-  apiGetJson: vi.fn(async () => ({ success: true })),
+  apiGetJson: vi.fn(async (path: string) => {
+    const id = /^\/sessions\/([^?]+)/.exec(path)?.[1];
+    return { success: true, session: id ? { id, title: 'Metadata', agentDir: '/published-workspace', projectId: 'published-project' } : undefined };
+  }),
 }));
 
 vi.mock('@/api/cronTaskClient', () => ({
@@ -538,6 +546,12 @@ vi.mock('@/config/configService', () => ({
 }));
 
 vi.mock('@/config/services/agentConfigService', () => ({
+  prepareRuntimeSessionLaunch: vi.fn(async (source: string, _project: string, _agent: string, primary: boolean, patch: unknown) => {
+    if (mocks.agent.primarySessionId === source) return { project: mocks.project, primaryAgentId: mocks.agent.id };
+    if (primary) throw new Error('Primary Session changed');
+    if (mocks.project.purpose !== 'team-ai') await mocks.patchAgentConfig(mocks.agent.id, patch);
+    return { project: mocks.project };
+  }),
   getProjectAgent: vi.fn(() => mocks.agent),
   getAgentById: vi.fn(() => mocks.agent),
 }));
@@ -569,6 +583,8 @@ describe('App helper launch', () => {
     mocks.listeners.clear();
     tauriCoreMocks.invoke.mockImplementation(async () => undefined);
     mocks.sessionSidecarFetch.mockReset();
+    mocks.project.purpose = undefined;
+    mocks.agent.primarySessionId = undefined;
     mocks.agent.runtime = 'builtin';
     mocks.agent.runtimePreference = undefined;
     mocks.agent.providerId = undefined;
@@ -648,7 +664,9 @@ describe('App helper launch', () => {
     const props = mocks.chatProps.at(-1);
     if (!props) throw new Error('Chat props were not captured');
     return props as {
-      onNewSession: (sourceSessionId: string) => Promise<boolean>;
+      onNewSession: (sourceSessionId: string, path?: string, projectId?: string, target?: string) => Promise<boolean>;
+      onStartRuntime: (sourceId: string, project: typeof mocks.project & { purpose?: 'team-ai' }, primary: boolean,
+        selection: Record<string, unknown>) => Promise<void>;
       onLaunchRuntimeBackedProviderSession: (
         project: typeof mocks.project,
         sessionBirthHint: {
@@ -680,6 +698,7 @@ describe('App helper launch', () => {
       onOpenTaskCenter: () => void;
       onOpenSpace: () => void;
       teamSpaceAvailable: boolean;
+      onOpenPrimarySession: (project: typeof mocks.project) => Promise<void>;
       onOpenWorkspace: (
         project: typeof mocks.project,
         initialMessage?: unknown,
@@ -708,6 +727,106 @@ describe('App helper launch', () => {
     expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
       target.sessionId, mocks.project.path, 'tab', source.id,
     );
+  });
+
+  it('opens an already published primary in the original Tab and leaves source release to its target SSE', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    await act(async () => {
+      expect(await latestChatProps().onNewSession(source.sessionId!, undefined, undefined, 'published')).toBe(true);
+    });
+    expect(latestTabbarProps().tabs.find(tab => tab.id === source.id)?.sessionId).toBe('published');
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('published', '/published-workspace', 'tab', source.id);
+    expect(mocks.releaseTabSession).not.toHaveBeenCalledWith(source.sessionId, source.id);
+  });
+
+  it.each(['ordinary', 'team-ai', 'primary'] as const)('opens a separate Runtime Tab and respects the %s default owner', async mode => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const selection = { runtime: 'codex', runtimeSource: 'system-cli' };
+    const clickedProject = { ...mocks.project };
+    if (mode === 'primary') mocks.agent.primarySessionId = source.sessionId!;
+    if (mode === 'team-ai') mocks.project.purpose = 'team-ai';
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_rotate_primary_session_with_runtime'
+      ? { sessionId: 'rotated-runtime-session' } : undefined);
+    await act(async () => {
+      await latestChatProps().onStartRuntime(source.sessionId!, clickedProject,
+        mode === 'primary', selection);
+    });
+    expect(latestTabbarProps().tabs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: source.id, sessionId: source.sessionId }),
+      expect.objectContaining({ view: 'chat', sessionId: mode === 'primary' ? 'rotated-runtime-session' : 'prepared-managed-session' }),
+    ]));
+    if (mode === 'primary') expect(tauriCoreMocks.invoke).toHaveBeenCalledWith('cmd_rotate_primary_session_with_runtime',
+      { agentId: mocks.agent.id, expectedSourceSessionId: source.sessionId, runtimeSelection: selection });
+    else expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith('cmd_rotate_primary_session_with_runtime', expect.anything());
+    if (mode === 'ordinary') expect(mocks.patchAgentConfig).toHaveBeenCalledWith(mocks.agent.id, { runtime: 'codex' });
+    else expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it('holds a non-interactive Chat slot through delayed Rust rotation and blocks stale Launcher submissions and close', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    const launch = latestLauncherProps().onLaunchProject;
+    await act(async () => { await launch(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    mocks.agent.primarySessionId = source.sessionId!;
+    let complete!: (value: unknown) => void;
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_rotate_primary_session_with_runtime'
+      ? new Promise(resolve => { complete = resolve; }) : undefined);
+    let started!: Promise<void>;
+    await act(async () => { started = latestChatProps().onStartRuntime(source.sessionId!, mocks.project, false,
+      { runtime: 'codex', runtimeSource: 'system-cli' }); });
+    const slot = latestTabbarProps().tabs.find(tab => tab.id !== source.id)!;
+    expect(slot).toMatchObject({ view: 'chat', sessionId: null });
+    expect(screen.queryByTestId('launcher-page')).not.toBeInTheDocument();
+    await act(async () => {
+      latestTabbarProps().onCloseTab(slot.id);
+      expect(await launch(mocks.project)).toBe(false);
+    });
+    expect(latestTabbarProps().tabs.some(tab => tab.id === slot.id)).toBe(true);
+    await act(async () => { complete({ sessionId: 'rotated-runtime-session' }); await started; });
+    expect(latestTabbarProps().tabs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: source.id, sessionId: source.sessionId }),
+      expect.objectContaining({ id: slot.id, sessionId: 'rotated-runtime-session' }),
+    ]));
+  });
+
+  it('lazily opens the published primary and focuses its existing Tab on repeated sidebar clicks', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_ensure_primary_session' ? { sessionId: 'shared-primary' } : undefined);
+    for (let click = 0; click < 2; click++) {
+      await act(async () => { await latestSidebarProps().onOpenPrimarySession(mocks.project); });
+    }
+    const primaryTabs = latestTabbarProps().tabs.filter(tab => tab.sessionId === 'shared-primary');
+    expect(primaryTabs).toHaveLength(1);
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('shared-primary', '/published-workspace', 'tab', primaryTabs[0].id);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it('declines stale primary and full-Tab Runtime switches before rotation', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const start = latestChatProps().onStartRuntime;
+    const selection = { runtime: 'codex', runtimeSource: 'system-cli' };
+    mocks.agent.primarySessionId = 'already-rotated';
+    await act(async () => { await start(source.sessionId!, mocks.project, true, selection); });
+    expect(latestTabbarProps().tabs).toHaveLength(1);
+    mocks.agent.primarySessionId = source.sessionId!;
+    for (let i = 1; i < MAX_TABS; i++) {
+      await act(async () => { await latestSidebarProps().onOpenSession({ id: `other-${i}`, agentDir: mocks.project.path, title: 'Other' }, mocks.project); });
+    }
+    await act(async () => { await start(source.sessionId!, mocks.project, true, selection); });
+    expect(latestTabbarProps().tabs).toHaveLength(MAX_TABS);
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith('cmd_rotate_primary_session_with_runtime', expect.anything());
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
   });
 
   it('keeps the source attached when preparing its replacement conversation fails', async () => {

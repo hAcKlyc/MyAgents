@@ -1,10 +1,11 @@
 // WorkspaceGeneralTab — the "通用" tab in WorkspaceConfigPanel
 // Flat layout: section titles + dividers, no outer card borders
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useId, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfig } from '@/hooks/useConfig';
 import { useToast } from '@/components/Toast';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
 import { getAgentById, setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
@@ -13,6 +14,8 @@ import AgentChannelsSection from './sections/AgentChannelsSection';
 import AgentHeartbeatSection from './sections/AgentHeartbeatSection';
 import AgentMemoryUpdateSection from './sections/AgentMemoryUpdateSection';
 import AgentMemoryEvolutionSection from './sections/AgentMemoryEvolutionSection';
+import PrimaryImBindingsSection from './sections/PrimaryImBindingsSection';
+import { resolveAgentWorkspaceMode, type AgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import AgentTasksSection from './sections/AgentTasksSection';
 import { SlidersIcon, HeartPulseIcon } from '@/components/icons';
 import type { ChannelType } from '../../../shared/types/agent';
@@ -36,7 +39,9 @@ export default function WorkspaceGeneralTab({
   const { config, projects, patchProject, refreshConfig } = useConfig();
   const project = projects.find(p => projectId ? p.id === projectId : workspacePathsEqual(p.path, agentDir));
   const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
-  const isProactive = agent?.enabled === true;
+  const mode = resolveAgentWorkspaceMode({ purpose: project?.purpose, enabled: agent?.enabled });
+  const modeGroup = useId();
+  const [pendingMode, setPendingMode] = useState<Exclude<AgentWorkspaceMode, 'team-ai'> | null>(null);
   const { statuses, refresh: refreshStatuses } = useAgentStatuses(!!agent);
   const toast = useToast();
   const toastRef = useRef(toast);
@@ -54,32 +59,28 @@ export default function WorkspaceGeneralTab({
     await refreshStatuses();
   }, [refreshConfig, refreshStatuses]);
 
-  // Toggle proactive agent mode
-  const handleToggleProactive = useCallback(async () => {
+  const changeMode = useCallback(async (next: Exclude<AgentWorkspaceMode, 'team-ai'>) => {
     if (!project || toggling) return;
     setToggling(true);
     try {
-      if (!agent) {
+      const enabled = next === 'personal-proactive';
+      if (!agent && enabled) {
         const identity = await reconcilePersistedAgentWorkspaceIdentities();
         const created = identity.agentProjections.find(item => item.projectId === project.id)?.agent;
         if (!created) throw new Error(`Could not create Agent for Project '${project.id}'.`);
         await setProactiveAgentEnabled(created.id, true);
         await patchProject(project.id, { isAgent: true });
-        toastRef.current.success(t('agentSettings.general.enabled'));
-      } else {
-        const nextEnabled = !agent.enabled;
-        await setProactiveAgentEnabled(agent.id, nextEnabled);
-        if (nextEnabled && !project.isAgent) {
+      } else if (agent) {
+        if (agent.enabled !== enabled) await setProactiveAgentEnabled(agent.id, enabled);
+        if (enabled && !project.isAgent) {
           await patchProject(project.id, { isAgent: true });
         }
-        toastRef.current.success(t(
-          nextEnabled ? 'agentSettings.general.enabled' : 'agentSettings.general.disabled',
-        ));
       }
+      if (project.purpose === 'team-ai') await patchProject(project.id, { purpose: undefined });
       await refreshConfig();
       if (isMountedRef.current) await refreshStatuses();
     } catch (e) {
-      console.error('[WorkspaceGeneralTab] Toggle proactive failed:', e);
+      console.error('[WorkspaceGeneralTab] Change workspace mode failed:', e);
       // The disk write may have committed before a runtime/managed-task
       // projection failed. Re-read authority before rendering the failure.
       try {
@@ -137,35 +138,44 @@ export default function WorkspaceGeneralTab({
 
         {/* Card 3: Proactive Agent mode */}
         <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex-1 pr-4">
-              <h3 className="flex items-center gap-2 text-base font-medium text-[var(--ink)]">
-                <HeartPulseIcon className="h-[18px] w-[18px] text-[var(--heartbeat)]" />
-                {t('agentSettings.general.proactiveTitle')}
-              </h3>
-              <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                {t('agentSettings.general.proactiveDescription')}
-              </p>
+          <fieldset disabled={toggling} className="min-w-0">
+            <legend className="flex items-center gap-2 text-base font-medium text-[var(--ink)]">
+              <HeartPulseIcon className="h-[18px] w-[18px] text-[var(--heartbeat)]" />
+              {t('agentSettings.general.modeTitle')}
+            </legend>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {(['standard', 'personal-proactive', 'team-ai'] as const)
+                .filter(item => item !== 'team-ai' || project.purpose === 'team-ai')
+                .map(item => (
+                  <label key={item} className="relative cursor-pointer">
+                    <input
+                      className="peer sr-only"
+                      type="radio"
+                      name={modeGroup}
+                      checked={mode === item}
+                      onChange={() => {
+                        if (item === 'team-ai' || item === mode) return;
+                        if (mode === 'team-ai') setPendingMode(item);
+                        else void changeMode(item);
+                      }}
+                    />
+                    <span className={`block rounded-md border px-3 py-1.5 text-sm peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--accent)] peer-disabled:opacity-50 ${mode === item
+                      ? 'border-[var(--accent)] bg-[var(--paper-inset)] font-medium text-[var(--ink)]'
+                      : 'border-[var(--line)] text-[var(--ink-muted)] hover:text-[var(--ink)]'}`}>
+                      {t(`agentSettings.general.modes.${item}`)}
+                    </span>
+                  </label>
+                ))}
             </div>
-            <button
-              className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
-                toggling ? 'cursor-wait opacity-50' : 'cursor-pointer'
-              } ${
-                isProactive ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-              }`}
-              onClick={handleToggleProactive}
-              disabled={toggling}
-            >
-              <span
-                className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                  isProactive ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
+          </fieldset>
 
-          {/* Proactive children stay folded while the master is off. */}
-          {isProactive && agent && (
+          {mode === 'personal-proactive' && agent && (
+            <div className="mt-6 border-t border-[var(--line)] pt-5">
+              <PrimaryImBindingsSection key={agent.id} agent={agent} onAgentChanged={handleAgentChanged} />
+            </div>
+          )}
+
+          {agent?.enabled && (
             <>
               <div className="mt-6 border-t border-[var(--line)] pt-5">
                 <AgentHeartbeatSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
@@ -192,6 +202,18 @@ export default function WorkspaceGeneralTab({
           <AgentTasksSection workspacePath={project.path} />
         </div>
       </div>
+      {pendingMode && (
+        <ConfirmDialog
+          title={t('agentSettings.general.leaveTeamTitle')}
+          message={t('agentSettings.general.leaveTeamMessage')}
+          onConfirm={() => {
+            const target = pendingMode;
+            setPendingMode(null);
+            void changeMode(target);
+          }}
+          onCancel={() => setPendingMode(null)}
+        />
+      )}
     </div>
   );
 }

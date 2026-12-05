@@ -239,6 +239,7 @@ export async function createSession(
 ): Promise<SessionMetadata> {
     const payload = {
             agentDir,
+            ...(!owner && opts?.projectId ? { projectId: opts.projectId } : {}),
             ...(runtime ? { runtime } : {}),
             ...(opts?.runtimeSource ? { runtimeSource: opts.runtimeSource } : {}),
             ...(opts?.providerExecutionIdentity ? { providerExecutionIdentity: opts.providerExecutionIdentity } : {}),

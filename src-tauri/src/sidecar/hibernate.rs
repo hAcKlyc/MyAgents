@@ -147,7 +147,7 @@ pub async fn cmd_hibernate_tab_sidecar(
     let Some((port, lease)) = reserved else {
         return Ok(ParkOutcome::Declined);
     };
-    let subscription = sse.tab_subscription(&tab_id).await;
+    let subscription = sse.tab_subscription(&tab_id, &session_id).await;
     let reservation_id = uuid::Uuid::new_v4().to_string();
     let client = crate::local_http::json_client(Duration::from_secs(4));
     let url = format!("http://127.0.0.1:{port}/api/process/hibernate");

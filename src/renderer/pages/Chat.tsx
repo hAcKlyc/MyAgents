@@ -1,3 +1,8 @@
+import type { OpenNewSidecar } from '@/context/desktopSessionTransition';
+import NewChatSplitButton from '@/components/NewChatSplitButton';
+import { runtimeOption } from '@/components/runtimePresentation';
+import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
+import { resolveAgentWorkspaceMode } from '../../shared/proactiveAgentPolicy';
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
@@ -26,7 +31,6 @@ import {
   GlobeIcon,
   HistoryIcon,
   LoaderIcon,
-  ComposeIcon,
   PanelRightIcon,
   UndoIcon,
   TerminalIcon,
@@ -584,7 +588,8 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onNewSession?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
+  onStartRuntime?: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection: PrimaryRuntimeSelection) => Promise<void>;
+  onNewSession?: OpenNewSidecar;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
     sessionId: string,
@@ -638,7 +643,7 @@ function isCurrentSessionGoal(
 export default function Chat({
   registerFileEditSubmitter,
   windowPresentation,
-  onNewSession,
+  onNewSession, onStartRuntime,
   onOpenSession,
   onOpenSessionInNewTab,
   initialMessage,
@@ -766,6 +771,8 @@ export default function Chat({
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
     : undefined;
+  const isPrimarySession = !!sessionId && sessionId === currentAgent?.primarySessionId &&
+    resolveAgentWorkspaceMode({ purpose: currentProject?.purpose, enabled: currentAgent?.enabled }) === 'personal-proactive';
   const projectDefaults = ordinaryProviderDefaults(currentProject);
   const agentRuntime = resolveEffectiveRuntime(
     currentAgent?.runtime, currentAgent?.runtimePreference, currentAgent?.runtimeConfig?.source,
@@ -6275,6 +6282,7 @@ export default function Chat({
                   {agentDir.split(/[/\\]/).filter(Boolean).pop()}
                 </span>
               )}
+              {isPrimarySession && <span className="shrink-0 rounded bg-[var(--accent-warm-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">{t('shell.header.primarySession')}</span>}
               {/* Session title — click to rename */}
               {sessionTitle &&
                 sessionTitle !== 'New Tab' &&
@@ -6298,6 +6306,7 @@ export default function Chat({
               {/* Surface tags (channel/cron/floating-ball pill) — display-only since the menu owns actions */}
               <SessionSurfaceTags
                 channel={surfaces.channel}
+                channels={surfaces.channels}
                 cron={surfaces.cron}
                 floatingBall={
                   !!sessionId &&
@@ -6317,6 +6326,7 @@ export default function Chat({
                   boundChannel={surfaces.channel}
                   availableChannels={availableHandoverChannels}
                   deleteProtected={sessionDeleteProtected}
+                  isPrimarySession={isPrimarySession}
                   favorite={!!sessionMeta?.favorite}
                   userTags={sessionMeta?.userTags}
                   // The inline editor only mounts once a session has a real
@@ -6367,17 +6377,11 @@ export default function Chat({
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {/* New Session button - before History */}
-              <button
-                type="button"
-                onClick={handleNewSession}
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                title={t('shell.header.newChat')}
-              >
-                <ComposeIcon className="h-3.5 w-3.5 flex-shrink-0" />
-                      {!splitFile && (
-                        <span>{t('shell.header.newChatShort')}</span>
-                      )}
-              </button>
+              <NewChatSplitButton compact={!!splitFile} project={currentProject} agent={currentAgent}
+                current={runtimeOption(currentRuntime, currentRuntimeSource)} onNew={handleNewSession}
+                onSelect={sessionId && onStartRuntime
+                  ? selection => void onStartRuntime(sessionId, currentProject, isPrimarySession, selection)
+                  : undefined} />
               {/* Developer setting keeps this legacy entry reversible while it is phased out. */}
               {isChatHistoryEntryVisible && (
                 <>

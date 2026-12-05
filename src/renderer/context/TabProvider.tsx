@@ -2,7 +2,7 @@ import { antigravityToolTelemetryName } from '../../shared/antigravityToolTeleme
 import { perfMark } from '@/utils/perfMark';
 import { newDesktopSession } from '@/api/sessionHandoverClient';
 import { releaseTabSession } from '@/api/tauriClient';
-import { transitionDesktopSession } from './desktopSessionTransition';
+import { transitionDesktopSession, type OpenNewSidecar } from './desktopSessionTransition';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
 import { messageCompletionParams } from '@/analytics/conversation';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
@@ -1533,6 +1533,35 @@ export default function TabProvider({
 
   // Refs for SSE handling
   const sseRef = useRef<SseConnection | null>(null);
+  // A published primary owns a separate process. Keep the predecessor Tab owner until this
+  // Tab applies its new Session's live baseline, including rapid rotations.
+  const publishedHandoffsRef = useRef(new Map<string, { target: string; transport?: SseConnection }>());
+  const releasePredecessors = useCallback((connectedTarget?: string) => {
+    const handoffs = publishedHandoffsRef.current;
+    if (!handoffs.size) return;
+    // Walk backwards so a queued successor cannot retire a still-active predecessor early.
+    const sources: string[] = [];
+    if (connectedTarget) {
+      let target = connectedTarget;
+      for (const [source, next] of [...handoffs].reverse()) {
+        if (next.target === target) { sources.push(source); target = source; }
+      }
+    } else {
+      sources.push(...handoffs.keys());
+    }
+    for (const source of sources) {
+      const previous = handoffs.get(source)?.transport;
+      handoffs.delete(source);
+      // Each retained transport retires its own exact key and generation.
+      void (async () => {
+        try {
+          await previous?.disconnect();
+        } finally {
+          await releaseTabSession(source, tabId);
+        }
+      })().catch(error => console.warn('[TabProvider] Failed to retire previous Tab attachment', error));
+    }
+  }, [tabId]);
   // The sessionId owned by the currently attached SSE subscription. App.tsx can
   // switch a tab to a new Session Sidecar without remounting this provider,
   // so attachment must be scoped to THIS session independently of transport liveness.
@@ -1682,12 +1711,12 @@ export default function TabProvider({
     discardOlderRequest();
   }, [discardOlderRequest]);
 
-  const clearNewConversationProjection = useCallback(() => {
+  const clearNewConversationProjection = useCallback((published = false) => {
     abortActiveRestoreRequest();
 
     // Both in-place migration and a separate pending birth start a fresh
     // projection. A reconnect within the same Session must keep its history.
-    isNewSessionRef.current = true;
+    isNewSessionRef.current = !published;
     resetBirthPendingRef.current = false;
     resetBirthSessionIdRef.current = null;
 
@@ -1771,6 +1800,10 @@ export default function TabProvider({
     const previousSessionId = previousSessionPropRef.current;
     if (previousSessionId === sessionId) return;
 
+    const published = previousSessionId && publishedHandoffsRef.current.get(previousSessionId)?.target === sessionId;
+    // A separate transition can leave the target before its baseline arrives.
+    // Retire the predecessors whose published target this Tab has abandoned.
+    if (previousSessionId && !published) releasePredecessors(previousSessionId);
     abortActiveRestoreRequest();
     if (sessionId && isPendingSessionId(sessionId)) {
       clearNewConversationProjection();
@@ -1811,9 +1844,10 @@ export default function TabProvider({
       return;
     }
 
+    if (published) clearNewConversationProjection(true);
     beginPersistedRestore(
       sessionId,
-      sseRef.current?.getConnectionGeneration() ?? 0,
+      published ? 0 : sseRef.current?.getConnectionGeneration() ?? 0,
       'initial',
     );
   }, [
@@ -1821,6 +1855,7 @@ export default function TabProvider({
     clearNewConversationProjection,
     abortActiveRestoreRequest,
     beginPersistedRestore,
+    releasePredecessors,
     setNeedsParkReconcile,
     publishPersistedRestoreLifecycle,
   ]);
@@ -1903,14 +1938,24 @@ export default function TabProvider({
     ],
   );
 
-  const resetSession = useCallback(async (options?: { onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean> }): Promise<boolean> => {
+  const resetSession = useCallback(async (options?: { onNewSidecar?: OpenNewSidecar }): Promise<boolean> => {
     const sourceId = currentSessionIdRef.current;
     if (!sourceId) return false;
     const success = await transitionDesktopSession({
       sessionId: sourceId,
       tabId,
       newDesktopSession,
-      onNewSidecar: options?.onNewSidecar,
+      onNewSidecar: options?.onNewSidecar && (async (source, path, projectId, target) => {
+        if (!target) return options.onNewSidecar!(source, path, projectId);
+        publishedHandoffsRef.current.set(source, { target });
+        let adopted = false;
+        try {
+          adopted = await options.onNewSidecar!(source, path, projectId, target);
+          return adopted;
+        } finally {
+          if (!adopted && publishedHandoffsRef.current.get(source)?.target === target) publishedHandoffsRef.current.delete(source);
+        }
+      }),
       adoptMigratedSession,
       releaseMigratedTabOwner: releaseTabSession,
       reportError: message => { setAgentError(message); toast?.error(message); },
@@ -2808,6 +2853,8 @@ export default function TabProvider({
               setStreamingMessage(null);
             }
           }
+          if (payloadSessionId && payloadSessionId === currentSessionIdRef.current &&
+              payloadSessionId === attachedSseSessionIdRef.current) releasePredecessors(payloadSessionId);
           break;
         }
 
@@ -5457,6 +5504,7 @@ export default function TabProvider({
       apiGetJson,
       tabId,
       appendUnifiedLog,
+      releasePredecessors,
       settleTurnActivity,
       resetQueryElapsedClock,
       moveStreamingToHistory,
@@ -5639,9 +5687,10 @@ export default function TabProvider({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      releasePredecessors();
       abortActiveRestoreRequest();
     };
-  }, [abortActiveRestoreRequest]);
+  }, [abortActiveRestoreRequest, releasePredecessors]);
 
   // Install one SSE subscription for the current Session. In Tauri mode
   // Rust owns transport lookup/retry; this layer owns only attachment and
@@ -5650,30 +5699,31 @@ export default function TabProvider({
     const connectingSessionId = currentSessionIdRef.current;
     if (!connectingSessionId || pausedRef.current) return;
 
-    if (sseRef.current?.isActive()) {
-      if (attachedSseSessionIdRef.current === connectingSessionId) return;
-      console.log(
-        `[TabProvider ${tabId}] Replacing SSE attachment ${attachedSseSessionIdRef.current ?? 'none'} -> ${connectingSessionId}`,
-      );
-      const oldSse = sseRef.current;
+    const previous = sseRef.current;
+    const previousId = attachedSseSessionIdRef.current;
+    if (previous?.isActive() && previousId === connectingSessionId) return;
+    const published = previousId ? publishedHandoffsRef.current.get(previousId) : undefined;
+    if (previous) {
       sseRef.current = null;
       attachedSseSessionIdRef.current = null;
       updateConnection(false);
       resetTabServerUrlCache(tabId);
-      await oldSse.disconnect();
-    } else {
-      attachedSseSessionIdRef.current = null;
-      updateConnection(false);
-      if (sseRef.current) {
-        const oldSse = sseRef.current;
-        sseRef.current = null;
-        await oldSse.disconnect();
-      }
+      if (published) published.transport = previous;
+      else await previous.disconnect();
     }
 
     if (pausedRef.current) return;
-    const sse = createSseConnection(tabId, currentSessionIdRef);
-    sse.setEventHandler(handleSseEvent);
+    // Replacement subscriptions overlap while the published target acquires its baseline.
+    // The transport namespace can differ while both sockets still use the same exact logical Tab owner.
+    const replacingPublished = [...publishedHandoffsRef.current.values()].some(handoff => handoff.target === connectingSessionId);
+    const sse = replacingPublished
+      ? createSseConnection(`${tabId}:${connectingSessionId}`, currentSessionIdRef, { type: 'tab', id: tabId })
+      : createSseConnection(tabId, currentSessionIdRef);
+    sse.setEventHandler((...args) => {
+      if (sseRef.current !== sse) return;
+      if (currentSessionIdRef.current !== connectingSessionId && publishedHandoffsRef.current.has(connectingSessionId)) return;
+      handleSseEvent(...args);
+    });
     sse.setStatusHandler((status) => {
       if (sseRef.current !== sse || pausedRef.current) return;
       if (status === 'failed' && wakingOwnerReady) onTabWakeSettled?.(tabId, connectingSessionId, false);
@@ -5838,7 +5888,7 @@ export default function TabProvider({
     let cancelled = false;
 
     void (async () => {
-      if (hasActiveSubscription) {
+      if (hasActiveSubscription && !(connectedSessionId && publishedHandoffsRef.current.has(connectedSessionId))) {
         console.log(
           `[TabProvider ${tabId}] SessionId changed from ${connectedSessionId ?? 'none'} to ${sessionId}, reconnecting SSE`,
         );
@@ -6691,6 +6741,10 @@ export default function TabProvider({
         for (const event of restoreCompletion.replay) {
           applySseEvent(event.eventName, event.data);
         }
+        if (connectionGeneration > 0 && attachedSseSessionIdRef.current === targetSessionId &&
+            sseRef.current?.getConnectionGeneration() === connectionGeneration) {
+          releasePredecessors(targetSessionId);
+        }
 
         console.log(
           `[TabProvider ${tabId}] Restored ${loadedMessages.length} persisted messages at revision ${response.session.snapshotRevision ?? 0}`,
@@ -6718,6 +6772,7 @@ export default function TabProvider({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- apiGetJson is stable
     [
       tabId,
+      releasePredecessors,
       clearInteractiveState,
       applySseEvent,
       clearSessionActive,

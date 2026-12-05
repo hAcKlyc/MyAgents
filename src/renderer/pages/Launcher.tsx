@@ -1,6 +1,6 @@
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
-import { runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
+import { isDshReadyForLaunch, runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
@@ -309,8 +309,7 @@ export default function Launcher({
   ) as PermissionMode;
   const runtimeExecutionUnavailable = (usesManagedCodexProvider && !getManagedCodexProviderReadiness(config).selectable) ||
     launcherRuntime === 'dsh' &&
-    runtimeDetections.dsh.readiness !== 'ready' &&
-    runtimeDetections.dsh.readiness !== 'unverified-dev-runtime';
+    !isDshReadyForLaunch(runtimeDetections.dsh.readiness);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const runtimeModelCatalog = useRuntimeModelCatalog(
     !usesManagedCodexProvider && (launcherRuntime === 'codex' || launcherRuntime === 'antigravity') ? launcherRuntime : undefined,

@@ -377,7 +377,7 @@ function SettingsPage({
     patchProxySettings,
     providers,
     projects,
-    updateProject,
+    patchProject,
     addCustomProvider,
     updateCustomProvider,
     deleteCustomProvider: deleteCustomProviderService,
@@ -3083,10 +3083,7 @@ function SettingsPage({
         if (alternativeProvider) {
           // 更新所有受影响的项目
           for (const project of affectedProjects) {
-            await updateProject({
-              ...project,
-              providerId: alternativeProvider.id,
-            });
+            await patchProject(project.id, { providerId: alternativeProvider.id });
           }
           console.log(
             `[Settings] Switched ${affectedProjects.length} project(s) to ${alternativeProvider.name}`,

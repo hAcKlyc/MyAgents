@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { track } from '@/analytics';
 import * as largeValueRefs from '@/api/largeValueRef';
+import { releaseTabSession } from '@/api/tauriClient';
 import type { SseEventMetadata } from '@/api/SseConnection';
 import {
   createSessionResourceTransitionState,
@@ -56,7 +57,7 @@ const sseHarness = vi.hoisted(() => {
     isActive: vi.fn(() => state.connected),
     getConnectionGeneration: vi.fn(() => state.generation),
   };
-  return { state, connection };
+  return { state, connection, create: vi.fn(() => connection) };
 });
 
 const tauriHarness = vi.hoisted(() => ({
@@ -75,7 +76,7 @@ const composerHarness = vi.hoisted(() => ({
 vi.mock('@/api/sessionHandoverClient', () => ({ newDesktopSession: tauriHarness.newDesktopSession }));
 
 vi.mock('@/api/SseConnection', () => ({
-  createSseConnection: () => sseHarness.connection,
+  createSseConnection: sseHarness.create,
 }));
 
 vi.mock('@/config/useConfigData', () => ({
@@ -494,6 +495,52 @@ describe('TabProvider sub-agent lifecycle projection', () => {
 });
 
 describe('TabProvider session activity ownership', () => {
+  it.each(['baseline', 'superseded'] as const)('retires the published predecessor when the target is %s', async outcome => {
+    tauriHarness.proxyFetch.mockImplementation(() => new Promise(() => {}));
+    let status: StatusHandler | undefined;
+    const targetConnection = {
+      ...sseHarness.connection,
+      setStatusHandler: vi.fn((handler: StatusHandler) => { status = handler; }),
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      isActive: vi.fn(() => true),
+    };
+    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'target-published', openPublishedTarget: true });
+    function NewPrimaryButton({ adopt }: { adopt: (target: string) => void }) {
+      const { resetSession } = useTabState();
+      return <button onClick={() => void resetSession({ onNewSidecar: async (_source, _path, _project, target) => {
+        adopt(target!); return true;
+      } })}>rotate primary</button>;
+    }
+    function Owner() {
+      const [session, setSession] = useState('old-primary');
+      return <TabProvider tabId="primary-tab" agentDir="/tmp/primary" sessionId={session} claimSessionOpeningTransition={allowSessionOpening}>
+        <NewPrimaryButton adopt={setSession} />
+        <button onClick={() => setSession('pending-unrelated')}>open unrelated</button>
+      </TabProvider>;
+    }
+    render(<Owner />);
+    await waitFor(() => expect(sseHarness.connection.connect).toHaveBeenCalledOnce());
+    sseHarness.create.mockReturnValueOnce(targetConnection);
+    fireEvent.click(screen.getByText('rotate primary'));
+    await waitFor(() => expect(targetConnection.connect).toHaveBeenCalledOnce());
+    expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
+    expect(releaseTabSession).not.toHaveBeenCalled();
+    expect(sseHarness.create).toHaveBeenCalledWith('primary-tab:target-published', expect.anything(), { type: 'tab', id: 'primary-tab' });
+    act(() => status?.('connected'));
+    act(() => sseHarness.state.eventHandler?.('chat:init', { sessionId: 'wrong-session' }, { connectionGeneration: 2 }));
+    expect(releaseTabSession).not.toHaveBeenCalled();
+    expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
+    if (outcome === 'baseline') {
+      act(() => sseHarness.state.eventHandler?.('chat:init', { sessionId: 'target-published', sessionState: 'idle' }, { connectionGeneration: 2 }));
+    } else {
+      fireEvent.click(screen.getByText('open unrelated'));
+    }
+    await waitFor(() => expect(releaseTabSession).toHaveBeenCalledWith('old-primary', 'primary-tab'));
+    expect(sseHarness.connection.disconnect).toHaveBeenCalledOnce();
+    if (outcome === 'baseline') expect(targetConnection.disconnect).not.toHaveBeenCalled();
+  });
+
   it('preserves structured operation error codes across the Tab API boundary', async () => {
     const response = new Response(JSON.stringify({
       success: false,

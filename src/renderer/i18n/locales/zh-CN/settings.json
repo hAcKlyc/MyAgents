@@ -972,9 +972,26 @@
       "probe": "解析并预览",
       "install": "安装"
     },
+    "primaryBindings": {
+      "title": "主对话 IM 绑定",
+      "add": "添加",
+      "empty": "暂无绑定的私聊",
+      "noCandidates": "暂无可添加的私聊",
+      "loading": "正在读取私聊…",
+      "failed": "无法读取或保存绑定，稍后可重试。",
+      "remove": "移除 {{name}}"
+    },
     "general": {
       "missingWorkspace": "未找到工作区配置",
       "basicsTitle": "基础设置",
+      "modeTitle": "工作区模式",
+      "modes": {
+        "standard": "普通工作区",
+        "personal-proactive": "个人主动 Agent",
+        "team-ai": "团队 Agent"
+      },
+      "leaveTeamTitle": "移出 Team AI",
+      "leaveTeamMessage": "切换模式会将此工作区移出 Team AI。",
       "proactiveTitle": "主动 Agent 模式",
       "proactiveDescription": "统一开启心跳感知、夜间记忆更新和长期记忆进化，让 AI 持续感知并维护工作区。",
       "enabled": "主动 Agent 模式已开启",

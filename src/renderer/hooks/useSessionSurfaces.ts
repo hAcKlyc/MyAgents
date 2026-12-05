@@ -43,6 +43,7 @@ export interface CronSurface {
 
 export interface SessionSurfaces {
     channel: ChannelSurface | null;
+    channels: ChannelSurface[];
     cron: CronSurface | null;
 }
 
@@ -63,15 +64,15 @@ export function useSessionSurfaces(
     cronTask: CronTask | null | undefined,
 ): SessionSurfaces {
     return useMemo(() => {
-        if (!sessionId) return { channel: null, cron: null };
+        if (!sessionId) return { channel: null, channels: [], cron: null };
 
-        let channel: ChannelSurface | null = null;
-        outer: for (const agent of Object.values(agentStatuses)) {
+        const channels: ChannelSurface[] = [];
+        for (const agent of Object.values(agentStatuses)) {
             for (const ch of agent.channels) {
                 if (ch.status !== 'online' && ch.status !== 'connecting') continue;
                 for (const sess of ch.activeSessions) {
                     if (sess.sessionId === sessionId) {
-                        channel = {
+                        channels.push({
                             agentId: agent.agentId,
                             agentName: agent.agentName,
                             channelId: ch.channelId,
@@ -83,8 +84,7 @@ export function useSessionSurfaces(
                             sourceDisplayName: sess.sourceDisplayName,
                             platformLabel: extractPlatformDisplay(sess.sessionKey),
                             status: ch.status,
-                        };
-                        break outer;
+                        });
                     }
                 }
             }
@@ -96,6 +96,6 @@ export function useSessionSurfaces(
             ? { taskId: cronTask.id, status: cronTask.status }
             : null;
 
-        return { channel, cron };
+        return { channel: channels[0] ?? null, channels, cron };
     }, [sessionId, agentStatuses, cronTask]);
 }

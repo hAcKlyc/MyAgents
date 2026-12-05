@@ -42,6 +42,15 @@ describe('transitionDesktopSession', () => {
     expect(mocks.releaseMigratedTabOwner).not.toHaveBeenCalled();
   });
 
+  it('attaches the exact published primary to the same Tab through the distinct Sidecar path', async () => {
+    const onNewSidecar = vi.fn(async () => true);
+    mocks.newDesktopSession.mockResolvedValue({ newSessionId: 'published', openPublishedTarget: true, createNewSidecar: false });
+    await expect(transitionDesktopSession({ sessionId: 'old', tabId: 'tab-1', ...mocks, onNewSidecar })).resolves.toBe(true);
+    expect(onNewSidecar).toHaveBeenCalledWith('old', undefined, undefined, 'published');
+    expect(mocks.adoptMigratedSession).not.toHaveBeenCalled();
+    expect(mocks.releaseMigratedTabOwner).not.toHaveBeenCalled();
+  });
+
   it('fails closed when migration returns no target', async () => {
     mocks.newDesktopSession.mockResolvedValue({ newSessionId: null, createNewSidecar: false });
 

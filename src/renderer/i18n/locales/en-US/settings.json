@@ -972,9 +972,26 @@
       "probe": "Parse and Preview",
       "install": "Install"
     },
+    "primaryBindings": {
+      "title": "Primary chat connections",
+      "add": "Add",
+      "empty": "No linked private chats",
+      "noCandidates": "No private chats available to add",
+      "loading": "Loading private chats…",
+      "failed": "Could not load or save connections. Try again.",
+      "remove": "Remove {{name}}"
+    },
     "general": {
       "missingWorkspace": "Workspace configuration not found",
       "basicsTitle": "Basic Settings",
+      "modeTitle": "Workspace mode",
+      "modes": {
+        "standard": "Standard workspace",
+        "personal-proactive": "Personal proactive agent",
+        "team-ai": "Team agent"
+      },
+      "leaveTeamTitle": "Remove from Team AI",
+      "leaveTeamMessage": "Changing the mode removes this workspace from Team AI.",
       "proactiveTitle": "Proactive Agent Mode",
       "proactiveDescription": "Enable heartbeat, nightly memory updates, and long-term memory evolution together so AI can continuously maintain this workspace.",
       "enabled": "Proactive Agent Mode enabled",

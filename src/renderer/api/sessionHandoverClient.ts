@@ -29,6 +29,7 @@ async function getInvoke() {
 export interface NewDesktopSessionResult {
     newSessionId: string | null;
     createNewSidecar: boolean;
+    openPublishedTarget?: boolean;
     workspacePath?: string;
     workspaceProjectId?: string;
 }

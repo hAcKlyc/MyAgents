@@ -1,11 +1,13 @@
 import type { NewDesktopSessionResult } from '@/api/sessionHandoverClient';
 import { i18n } from '@/i18n';
 
+export type OpenNewSidecar = (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string, publishedTargetId?: string) => Promise<boolean>;
+
 interface DesktopSessionTransitionOptions {
   sessionId: string;
   tabId: string;
   newDesktopSession: (args: { oldSessionId: string; tabId: string }) => Promise<NewDesktopSessionResult>;
-  onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
+  onNewSidecar?: OpenNewSidecar;
   adoptMigratedSession: (newSessionId: string, options: { sidecarAlreadyMigrated: true; newConversation: true }) => Promise<boolean>;
   releaseMigratedTabOwner: (sessionId: string, tabId: string) => Promise<unknown>;
   reportError: (message: string) => void;
@@ -32,6 +34,10 @@ export async function transitionDesktopSession(
 
   try {
     const result = await newDesktopSession({ oldSessionId: sessionId, tabId });
+    if (result.openPublishedTarget) {
+      if (!result.newSessionId || !onNewSidecar) throw new Error('Missing published Session target');
+      return await onNewSidecar(sessionId, result.workspacePath, result.workspaceProjectId, result.newSessionId);
+    }
     if (result.createNewSidecar) {
       const opened = result.workspacePath
         ? await onNewSidecar?.(sessionId, result.workspacePath, result.workspaceProjectId)

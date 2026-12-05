@@ -84,6 +84,7 @@ export interface SessionMenuButtonProps {
     availableChannels: BotChannelCandidate[];
     /** Snapshot hint that a non-Tab owner currently protects this Session. */
     deleteProtected: boolean;
+    isPrimarySession?: boolean;
     /** Current favorite state from sessionMeta. */
     favorite: boolean;
     userTags?: string[];
@@ -117,7 +118,7 @@ export default function SessionMenuButton({
     workspacePath,
     boundChannel,
     availableChannels,
-    deleteProtected,
+    deleteProtected, isPrimarySession,
     favorite,
     userTags,
     canRename,
@@ -141,7 +142,7 @@ export default function SessionMenuButton({
     // rotates `sessionId` (e.g. a "+新对话" elsewhere) while the modal is up.
     // Same defensive snapshot as SessionHistoryDropdown's `statsSession`.
     const [statsTarget, setStatsTarget] = useState<{ id: string; title: string } | null>(null);
-    const [pendingDelete, setPendingDelete] = useState(false);
+    const [pendingDelete, setPendingDelete] = useState<string | null>(null);
     const [exporting, setExporting] = useState(false);
     const [favoriteInFlight, setFavoriteInFlight] = useState(false);
     const [handoverPendingTargetKey, setHandoverPendingTargetKey] = useState<string | null>(null);
@@ -234,11 +235,11 @@ export default function SessionMenuButton({
 
     const handleDeleteClick = useCallback(() => {
         closeAll();
-        setPendingDelete(true);
-    }, [closeAll]);
+        setPendingDelete(sessionId);
+    }, [closeAll, sessionId]);
 
     const handleConfirmDelete = useCallback(async () => {
-        setPendingDelete(false);
+        setPendingDelete(null);
         try {
             const result = await deleteSession(sessionId);
             if (result.deleted) {
@@ -306,7 +307,7 @@ export default function SessionMenuButton({
     // session is already bound — otherwise a session bound to a transiently
     // offline channel loses the entire submenu (including "新会话") while the
     // bot is reconnecting, leaving the user no way to act on the binding.
-    const showBotItem = !!boundChannel || availableChannels.length > 0;
+    const showBotItem = !isPrimarySession && (!!boundChannel || availableChannels.length > 0);
     const otherChannels = boundChannel
         ? availableChannels.filter((c) => c.sessionKey !== boundChannel.sessionKey)
         : availableChannels;
@@ -424,6 +425,7 @@ export default function SessionMenuButton({
                         active={submenuOpen}
                     />
                 )}
+                {!isPrimarySession && <>
                 <div className="my-1 border-t border-[var(--line-subtle)]" />
                 {/* The snapshot only explains why deletion may be refused.
                  * The click still reaches the lock-held Rust authority after
@@ -435,6 +437,7 @@ export default function SessionMenuButton({
                     title={deleteProtected ? t('shell.sessionMenu.deleteBlockedByOwner') : undefined}
                     tone="danger"
                 />
+                </>}
             </Popover>
 
             {/* Bot submenu — anchored to the menu item so it floats to the side. */}
@@ -528,7 +531,7 @@ export default function SessionMenuButton({
             )}
 
             {/* Delete confirm */}
-            {pendingDelete && (
+            {!isPrimarySession && pendingDelete === sessionId && (
                 <ConfirmDialog
                     title={t('shell.sessionMenu.deleteDialog.title')}
                     message={t('shell.sessionMenu.deleteDialog.message', {
@@ -537,7 +540,7 @@ export default function SessionMenuButton({
                     confirmText={t('shell.sessionMenu.deleteDialog.confirm')}
                     confirmVariant="danger"
                     onConfirm={handleConfirmDelete}
-                    onCancel={() => setPendingDelete(false)}
+                    onCancel={() => setPendingDelete(null)}
                 />
             )}
         </>

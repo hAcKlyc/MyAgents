@@ -40,3 +40,7 @@ export function sessionRuntimePresentation(
 ): RuntimePresentation {
   return RUNTIME_PRESENTATION[runtimeOption(runtime, source)];
 }
+
+export function isDshReadyForLaunch(readiness: string | undefined) {
+  return readiness === 'ready' || readiness === 'unverified-dev-runtime';
+}

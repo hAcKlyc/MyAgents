@@ -28,7 +28,7 @@ interface SessionContextMenuProps {
     onTogglePin?: () => void | Promise<void>;
     onRenameSession: (sessionId: string, title: string) => Promise<SessionMetadata | null>;
     onShowStats: (origin?: HTMLElement | null) => void;
-    onDelete: (origin?: HTMLElement | null) => void;
+    onDelete?: (origin?: HTMLElement | null) => void;
     onSessionMutationStart: (sessionId: string, scope?: 'session' | 'global') => number;
     onSessionUpdated?: (session: SessionMetadata, mutationSequence: number) => boolean;
     onGlobalTagChange?: (change: GlobalUserTagChange) => void;
@@ -125,16 +125,18 @@ export default function SessionContextMenu({
                         onShowStats(anchorRef.current);
                     }}
                 />
-                <MenuItem
-                    icon={<TrashIcon className="h-3.5 w-3.5" />}
-                    label={t('rightRail.delete')}
-                    tone="danger"
-                    title={deleteProtected ? t('rightRail.deleteBlockedByOwner') : undefined}
-                    onClick={() => {
-                        onClose();
-                        onDelete(anchorRef.current);
-                    }}
-                />
+                {onDelete && (
+                    <MenuItem
+                        icon={<TrashIcon className="h-3.5 w-3.5" />}
+                        label={t('rightRail.delete')}
+                        tone="danger"
+                        title={deleteProtected ? t('rightRail.deleteBlockedByOwner') : undefined}
+                        onClick={() => {
+                            onClose();
+                            onDelete(anchorRef.current);
+                        }}
+                    />
+                )}
             </Popover>
             {renameOpen && (
                 <SessionRenameDialog

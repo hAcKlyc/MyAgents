@@ -381,6 +381,20 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  it("updates the primary badge in the current Chat when the workspace changes its primary", () => {
+    mocks.config.projects[0].agentId = "personal";
+    const personal = { id: "personal", name: "Agent", enabled: true, channels: [],
+      permissionMode: "auto" as const, primarySessionId: "session-selection" };
+    mocks.config.config.agents = [personal];
+    const view = render(<Harness metadata={ownedMetadata()} />);
+    const badge = screen.getByText(/^(Primary chat|主对话)$/);
+    const workspace = screen.getByText("workspace", { exact: true });
+    expect(workspace.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    mocks.config.config.agents = [{ ...personal, primarySessionId: "next" }];
+    view.rerender(<Harness metadata={ownedMetadata()} />);
+    expect(screen.queryByText(/^(Primary chat|主对话)$/)).not.toBeInTheDocument();
+  });
+
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
     const get = mocks.get.getMockImplementation()!;

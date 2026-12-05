@@ -1040,6 +1040,10 @@
     },
     "header": {
       "backToProjects": "返回项目",
+      "primarySession": "主对话",
+      "newWithRuntime": "选择 Runtime 并新开对话",
+      "runtimeProviderUnavailable": "需配置兼容的服务商与模型",
+      "runtimeNotReady": "运行环境未就绪",
       "newChat": "新建对话",
       "newChatShort": "新对话",
       "history": "历史",

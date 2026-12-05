@@ -39,7 +39,7 @@ import {
   type ResolvedAgentWorkspaceProjection,
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
-import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch } from '../../../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 
 export {
@@ -689,15 +689,14 @@ async function projectLiveAgentConfigPatch(
   }
 }
 
-interface AgentProjectMirrorTarget {
-  projectId: string;
-  projectPatch: Partial<Omit<Project, 'id'>>;
+interface AgentProjectIntentTarget {
+  agentId: string;
+  mirror?: { projectId: string; projectPatch: Partial<Omit<Project, 'id'>> };
 }
 
 async function persistAgentProjectIntent(
-  agentId: string,
   agentPatch: AgentConfigMutation,
-  resolveTarget: () => Promise<AgentProjectMirrorTarget | undefined>,
+  resolveTarget: () => Promise<AgentProjectIntentTarget | undefined>,
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' },
   notificationSource: 'patchAgentConfig' | 'patchAgentProjectConfig',
 ): Promise<AgentConfig | undefined> {
@@ -707,15 +706,17 @@ async function persistAgentProjectIntent(
   try {
     await withAgentConfigIntentLock(async () => {
       const target = await resolveTarget();
+      if (!target) return;
+      const { agentId, mirror } = target;
       result = await persistAgentConfigPatch(
         agentId,
         agentPatch,
-        target ? 'deferred' : 'immediate',
+        mirror ? 'deferred' : 'immediate',
       );
-      if (!result.updated || !target) return;
+      if (!result.updated || !mirror) return;
       try {
-        const change = await patchProjectInIntent(target.projectId, { ...target.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
-        if (!change.project) throw new Error(`Project '${target.projectId}' not found`);
+        const change = await patchProjectInIntent(mirror.projectId, { ...mirror.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
+        if (!change.project) throw new Error(`Project '${mirror.projectId}' not found`);
         projectCommitted = true;
         reconcileMode = change.reconcileMode;
       } catch (error) {
@@ -762,8 +763,8 @@ async function persistAgentProjectIntent(
     // both disk authorities have reached their final state.
     notifyConfigChanged(notificationSource);
   }
-  if (reconcileMode && result.effectivePatch.enabled === undefined) await reconcileProjectAgentMode(agentId);
-  await projectLiveAgentConfigPatch(agentId, agentPatch, result, options);
+  if (reconcileMode && result.effectivePatch.enabled === undefined) await reconcileProjectAgentMode(result.updated.id);
+  await projectLiveAgentConfigPatch(result.updated.id, agentPatch, result, options);
   return result.updated;
 }
 
@@ -785,24 +786,53 @@ export async function patchAgentConfig(
   }
 
   return persistAgentProjectIntent(
-    agentId,
     patch,
     async () => {
       // Resolve the association only after joining the cross-process intent
       // lock. Caller-held React state is a replica and may already be stale.
       const [config, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
       const agent = getAgentById(config, agentId);
-      if (!agent) return undefined;
+      if (!agent) return { agentId };
       const project = projects.find(candidate => candidate.agentId === agentId);
-      if (!project) return undefined;
-      return {
-        projectId: project.id,
-        projectPatch: projectMirrorPatchFromAgentPatch(patch),
-      };
+      if (!project) return { agentId };
+      return { agentId, mirror: { projectId: project.id, projectPatch: projectMirrorPatchFromAgentPatch(patch) } };
     },
     options,
     'patchAgentConfig',
   );
+}
+
+/** Classify the exact source and commit ordinary defaults at the same disk-latest
+ * Agent/Project boundary. A positive primary click can only rotate its original source. */
+export async function prepareRuntimeSessionLaunch(
+  sourceSessionId: string,
+  projectId: string | undefined,
+  expectedAgentId: string | undefined,
+  expectedPrimary: boolean,
+  patch: AgentConfigMutation,
+): Promise<{ project?: Project; primaryAgentId?: string }> {
+  const route: { project?: Project; primaryAgentId?: string } = {};
+  await persistAgentProjectIntent(patch, async () => {
+    const [config, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
+    const primary = config.agents?.find(agent => agent.primarySessionId === sourceSessionId);
+    const project = projectId ? projects.find(candidate => candidate.id === projectId)
+      : primary && projects.find(candidate => candidate.agentId === primary.id);
+    if ((projectId && !project) || (project && isProjectArchived(project)) || (expectedAgentId && project?.agentId !== expectedAgentId)) {
+      throw new Error('The source workspace changed.');
+    }
+    route.project = project;
+    if (primary && project?.agentId === primary.id &&
+      resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: primary.enabled }) === 'personal-proactive') {
+      route.primaryAgentId = primary.id;
+      return undefined;
+    }
+    if (expectedPrimary) throw new Error('The primary Session changed.');
+    if (!project?.agentId || project.purpose === 'team-ai' || !getAgentById(config, project.agentId)) return undefined;
+    const mirror = touchesProjectMirroredAgentField(patch)
+      ? { projectId: project.id, projectPatch: projectMirrorPatchFromAgentPatch(patch) } : undefined;
+    return { agentId: project.agentId, mirror };
+  }, {}, 'patchAgentConfig');
+  return route;
 }
 
 /**
@@ -858,9 +888,8 @@ export async function patchAgentProjectConfig(
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   return persistAgentProjectIntent(
-    agentId,
     agentPatch,
-    async () => ({ projectId, projectPatch }),
+    async () => ({ agentId, mirror: { projectId, projectPatch } }),
     options,
     'patchAgentProjectConfig',
   );

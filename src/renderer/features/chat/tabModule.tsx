@@ -1,3 +1,5 @@
+import type { OpenNewSidecar } from '@/context/desktopSessionTransition';
+import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
 import { lazy, memo, Suspense } from 'react';
 
 import { useTranslation } from 'react-i18next';
@@ -49,7 +51,8 @@ export interface ChatRenderBinding {
     historyEntrySource?: HistoryEntrySource,
   ) => Promise<void>;
   onOpenHistoryTag?: (tag: string) => void;
-  onNewSession: (tabId: string, sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
+  onStartRuntime?: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection: PrimaryRuntimeSelection) => Promise<void>;
+  onNewSession: (tabId: string, ...args: Parameters<OpenNewSidecar>) => Promise<boolean>;
   onLaunchRuntimeBackedProviderSession: (
     project: Project,
     sessionBirthHint: LaunchSessionBirthHint & {
@@ -89,6 +92,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
   binding: ChatRenderBinding;
 }) {
   const { t } = useTranslation('chat');
+  if (tab.awaitingRuntimeBirth) return <ChatBootOverlay />;
   return (
     <TabProvider
       tabId={tab.id}
@@ -123,7 +127,8 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onOpenSessionInNewTab={(sessionId, title) =>
               binding.onOpenHistorySession(tab.id, sessionId, title, 'chat_dropdown_new_tab')
             }
-            onNewSession={(sourceSessionId, workspacePath, workspaceProjectId) => binding.onNewSession(tab.id, sourceSessionId, workspacePath, workspaceProjectId)}
+            onStartRuntime={binding.onStartRuntime && ((...args) => binding.onStartRuntime!(tab.id, ...args))}
+            onNewSession={(...args) => binding.onNewSession(tab.id, ...args)}
             onLaunchRuntimeBackedProviderSession={binding.onLaunchRuntimeBackedProviderSession}
             startupError={binding.startupError?.(tab.id)}
             onRetryStartup={async () => { await binding.onRetryStartup?.(tab.id); }}
@@ -160,6 +165,7 @@ export const chatTabModule = {
       contextualSubtitle: hasSessionTitle,
       isGenerating: tab.isGenerating,
       hasUnread: tab.hasUnread,
+      closeDisabled: tab.awaitingRuntimeBirth,
     };
   },
   identity: (tab) => `${tab.sessionId ?? ''}\n${tab.agentDir}`,

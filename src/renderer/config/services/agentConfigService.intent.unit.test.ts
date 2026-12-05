@@ -64,6 +64,7 @@ vi.mock('@/utils/browserMock', () => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import {
+  prepareRuntimeSessionLaunch,
   patchAgentConfig,
   patchAgentProjectConfig,
   setProactiveAgentEnabled,
@@ -111,6 +112,29 @@ describe('Agent/Project configuration intent ownership', () => {
     state.concurrentAgentName = undefined;
     state.events = [];
     invokeMock.mockClear();
+  });
+
+  it('uses the persisted primary to classify a click before the Renderer receives its new role', async () => {
+    state.config.agents![0].primarySessionId = 'source';
+    expect(await prepareRuntimeSessionLaunch('source', undefined, undefined, false, { runtime: 'codex' }))
+      .toEqual({ project: state.project, primaryAgentId: 'agent-1' });
+    expect(state.events).toEqual(['intent:start', 'intent:end']);
+  });
+
+  it('rejects a demoted primary and skips all Team AI default writes under the shared intent lock', async () => {
+    state.project.purpose = 'team-ai';
+    await expect(prepareRuntimeSessionLaunch('source', 'project-1', 'agent-1', true, { runtime: 'codex' })).rejects.toThrow('primary Session changed');
+    await expect(prepareRuntimeSessionLaunch('source', 'project-1', 'agent-1', false, { runtime: 'codex' })).resolves.toEqual({ project: state.project });
+    expect(state.events).toEqual(['intent:start', 'intent:end', 'intent:start', 'intent:end']);
+  });
+
+  it('commits integrated Runtime, provider and model together, and preserves them on a system CLI switch', async () => {
+    await prepareRuntimeSessionLaunch('ordinary', 'project-1', 'agent-1', false,
+      { runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' });
+    expect(state.config.agents![0]).toMatchObject({ runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' });
+    expect(state.project).toMatchObject({ providerId: 'deepseek', model: 'deepseek-v4-pro' });
+    await prepareRuntimeSessionLaunch('ordinary', 'project-1', 'agent-1', false, { runtime: 'codex' });
+    expect(state.config.agents![0]).toMatchObject({ runtime: 'codex', providerId: 'deepseek', model: 'deepseek-v4-pro' });
   });
 
   it('keeps a newer model when a stale toolbar edits only effort', async () => {

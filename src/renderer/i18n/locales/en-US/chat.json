@@ -1040,6 +1040,10 @@
     },
     "header": {
       "backToProjects": "Back to projects",
+      "primarySession": "Primary chat",
+      "newWithRuntime": "Start a new chat with another runtime",
+      "runtimeProviderUnavailable": "Configure a compatible provider and model",
+      "runtimeNotReady": "Runtime is not ready",
       "newChat": "New chat",
       "newChatShort": "New chat",
       "history": "History",

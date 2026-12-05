@@ -96,8 +96,9 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
 
       {/* Close button — enlarged hit area (24×24) with visual icon (12×12) */}
       <button
+        disabled={chrome.closeDisabled}
         className={`
-                    -mr-1.5 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full
+                    disabled:invisible -mr-1.5 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full
                     transition-all duration-150
                     ${
                       isActive
