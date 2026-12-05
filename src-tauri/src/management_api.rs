@@ -5337,7 +5337,7 @@ struct TaskIdApiRequest {
 // Sidecar calls this AFTER persisting a desktop user message and AFTER each
 // AI text block completes. Rust looks up which IM channel currently binds
 // `sessionId` (via `peer_sessions[*].session_id == sessionId`) and forwards
-// the text (with `👤 桌面端用户消息` prefix for `role: user`, plain for
+// the text (with `[From: 桌面端用户消息]` prefix for `role: user`, plain for
 // `role: assistant`) plus any inline images.
 //
 // Tool calls / canUseTool / partial chunks are NOT mirrored (the Sidecar
@@ -5361,7 +5361,7 @@ struct MirrorRequest {
 async fn mirror_to_channel_handler(Json(req): Json<MirrorRequest>) -> Json<serde_json::Value> {
     use im::session_delivery::{deliver_mirror_to_bindings, MirrorRole};
     let role = if req.role == "user" {
-        MirrorRole::User("[From: 桌面端用户消息]")
+        MirrorRole::DesktopUser
     } else {
         MirrorRole::Assistant
     };

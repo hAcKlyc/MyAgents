@@ -8,7 +8,11 @@ use std::sync::Arc;
 
 use super::{
     adapter,
-    types::{AgentConfigRust, AgentWorkspaceMode, ChannelDeliveryMode, ImSourceType, PrimaryImBinding},
+    channel_messaging::ChannelCapability,
+    types::{
+        AgentConfigRust, AgentWorkspaceMode, ChannelConfigRust, ChannelDeliveryMode, ImPlatform,
+        ImSourceType, PrimaryImBinding,
+    },
     AnyAdapter, ManagedAgents, ManagedImBots,
 };
 
@@ -383,8 +387,34 @@ pub(crate) async fn bound_session_ids(
 
 #[derive(Clone, Copy)]
 pub(crate) enum MirrorRole<'a> {
-    User(&'a str),
+    DesktopUser,
+    ImUser(&'a ImPlatform),
     Assistant,
+}
+
+fn mirror_user_prefix(
+    role: MirrorRole<'_>,
+    channels: &[ChannelConfigRust],
+    origin_channel_id: Option<&str>,
+) -> Option<String> {
+    match role {
+        MirrorRole::DesktopUser => Some("[From: 桌面端用户消息]".into()),
+        MirrorRole::ImUser(platform) => {
+            let origin = origin_channel_id
+                .and_then(|id| channels.iter().find(|channel| channel.id == id));
+            let channel_name = origin
+                .and_then(|channel| channel.name.as_deref())
+                .filter(|name| !name.trim().is_empty());
+            Some(match channel_name {
+                Some(name) => format!("[From: {name}的用户消息]"),
+                None => {
+                    let platform = origin.map_or(platform, |channel| &channel.channel_type);
+                    format!("[From: {platform}的用户消息]")
+                }
+            })
+        }
+        MirrorRole::Assistant => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -480,7 +510,7 @@ async fn mirror_to_target(
 
 fn automatic_bindings(
     bindings: &[PrimaryImBinding],
-    channels: &[super::channel_messaging::ChannelCapability],
+    channels: &[ChannelCapability],
     exclude: Option<(&str, &str)>,
 ) -> Vec<PrimaryImBinding> {
     bindings
@@ -505,8 +535,12 @@ pub(crate) async fn deliver_mirror_to_bindings(
     exclude_origin: Option<(&str, &str)>,
     channel_delivery_mode: ChannelDeliveryMode,
 ) -> Value {
-    let targets = match super::primary_session::primary_im_bindings_for_session(session_id) {
-        Some(bindings) => {
+    let (targets, prefix) = match super::primary_session::primary_config(session_id) {
+        Some(primary) => {
+            let bindings = primary
+                .primary_session_im_bindings
+                .as_deref()
+                .unwrap_or_default();
             if exclude_origin.is_some_and(|origin| {
                 !bindings
                     .iter()
@@ -514,40 +548,44 @@ pub(crate) async fn deliver_mirror_to_bindings(
             }) {
                 return json!({"mirrored":false});
             }
+            let prefix =
+                mirror_user_prefix(role, &primary.channels, exclude_origin.map(|(id, _)| id));
             let eligible = automatic_bindings(
-                &bindings,
+                bindings,
                 &super::channel_messaging::configured_channels(),
                 exclude_origin,
             );
-            primary_live_targets(agents, bots, session_id, &eligible).await
+            (
+                primary_live_targets(agents, bots, session_id, &eligible).await,
+                prefix,
+            )
         }
         None if exclude_origin.is_some() => return json!({"mirrored":false}),
         None if !channel_delivery_mode.allows_automatic() => {
             return json!({"mirrored":false, "reason":"tool_only"})
         }
-        None => find_channel_for_session(agents, bots, session_id)
-            .await
-            .into_iter()
-            .collect(),
+        None => (
+            find_channel_for_session(agents, bots, session_id)
+                .await
+                .into_iter()
+                .collect(),
+            mirror_user_prefix(role, &[], None),
+        ),
     };
     if targets.is_empty() {
         return json!({"mirrored":false});
     }
-    mirror_to_targets(targets, role, text, images).await
+    mirror_to_targets(targets, prefix.as_deref(), text, images).await
 }
 
 async fn mirror_to_targets(
     targets: Vec<SessionChannelTarget>,
-    role: MirrorRole<'_>,
+    user_prefix: Option<&str>,
     text: &str,
     images: &[MirrorImage],
 ) -> Value {
     let images = Arc::new(images.iter().map(MirrorImage::decode).collect::<Vec<_>>());
     let text: Arc<str> = Arc::from(text);
-    let user_prefix = match role {
-        MirrorRole::User(prefix) => Some(prefix),
-        MirrorRole::Assistant => None,
-    };
     // Separate tasks also finish pending legs if the management caller times out.
     let tasks = targets.into_iter().map(|target| {
         let images = images.clone();
@@ -651,9 +689,7 @@ mod tests {
 
     #[tokio::test]
     async fn mirror_excludes_exact_origin_and_tool_only_but_delivers_past_a_failed_route() {
-        use super::super::{
-            bridge::BridgeAdapter, channel_messaging::ChannelCapability, types::ImPlatform,
-        };
+        use super::super::bridge::BridgeAdapter;
         use axum::{extract::Json, http::StatusCode, routing::post, Router};
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let concurrent = Arc::new(tokio::sync::Barrier::new(2));
@@ -726,13 +762,54 @@ mod tests {
                 name: None,
             })
             .collect();
-        let summary =
-            mirror_to_targets(targets, MirrorRole::User("[From: 微信]"), "hello", &[]).await;
+        let primary: AgentConfigRust = serde_json::from_value(json!({
+            "id": "agent",
+            "name": "MyAgents-Regression",
+            "enabled": true,
+            "channels": [
+                {"id": "another-bot", "type": "openclaw:wecom-openclaw-plugin", "name": "另一条企微", "enabled": true},
+                {"id": "bot", "type": "openclaw:wecom-openclaw-plugin", "name": "企业微信", "enabled": true},
+                {"id": "wechat", "type": "openclaw:openclaw-weixin", "name": "微信", "enabled": true},
+                {"id": "unnamed", "type": "openclaw:openclaw-weixin", "name": " ", "enabled": true}
+            ]
+        }))
+        .unwrap();
+        let prefix = mirror_user_prefix(
+            MirrorRole::ImUser(&ImPlatform::OpenClaw("wecom".into())),
+            &primary.channels,
+            Some("bot"),
+        );
+        assert_eq!(
+            mirror_user_prefix(
+                MirrorRole::ImUser(&ImPlatform::OpenClaw("weixin".into())),
+                &primary.channels,
+                Some("wechat"),
+            )
+            .as_deref(),
+            Some("[From: 微信的用户消息]")
+        );
+        assert_eq!(
+            mirror_user_prefix(
+                MirrorRole::ImUser(&ImPlatform::Telegram),
+                &primary.channels,
+                Some("unnamed"),
+            )
+            .as_deref(),
+            Some("[From: openclaw:openclaw-weixin的用户消息]")
+        );
+        assert_eq!(
+            mirror_user_prefix(MirrorRole::DesktopUser, &primary.channels, None).as_deref(),
+            Some("[From: 桌面端用户消息]")
+        );
+        assert!(mirror_user_prefix(MirrorRole::Assistant, &primary.channels, Some("bot")).is_none());
+        let summary = mirror_to_targets(targets, prefix.as_deref(), "hello", &[]).await;
         assert_eq!(summary["textSent"], true);
         assert_eq!(summary["textFailed"], true);
         let calls = [received.try_recv().unwrap(), received.try_recv().unwrap()];
         assert!(received.try_recv().is_err());
-        assert!(calls.iter().all(|v| v["text"] == "[From: 微信]\nhello"));
+        assert!(calls
+            .iter()
+            .all(|v| v["text"] == "[From: 企业微信的用户消息]\nhello"));
         assert!(calls.iter().any(|v| v["chatId"] == "another"));
         assert!(calls.iter().any(|v| v["chatId"] == "failed"));
         server.abort();

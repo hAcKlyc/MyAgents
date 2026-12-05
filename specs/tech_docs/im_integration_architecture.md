@@ -240,7 +240,7 @@ ReplySlot只服务产生它的Channel user request。一个request结束后，De
 
 builtin/external各自在真实turn owner中capture完整text block，成功terminal后交给`im-mirror.ts`transport。V1保留原有保存完成后的投递顺序；V2在SessionStore内存接纳、排队保存后即可投递，产品写盘失败不改变AI成功结果或阻止投递。失败、停止、被重试撤回、空文本、thinking/tool/subagent和`NO_REPLY`不投递。`SessionOrigin`与`InteractionScenario`只描述归因/prompt，不能推导delivery owner。
 
-在主对话中，桌面投递按在线绑定独立分发。IM 入站及成功回复镜像到其他在线绑定，原私聊的回复仍由自己的 ReplySlot 投递，镜像按精确渠道和私聊地址排除来源。自动分发按每条绑定的 `auto` / `tool_only` 判断，显式发送可以指定目标。单路失败由该目标结算，其他在线目标继续投递。
+在主对话中，桌面投递按在线绑定独立分发。IM 入站及成功回复镜像到其他在线绑定，原私聊的回复仍由自己的 ReplySlot 投递，镜像按精确渠道和私聊地址排除来源。IM 用户消息的前缀是 `[From: <来源渠道名>的用户消息]`，由当前主对话所属 Agent 的配置按来源 `channelId` 查找渠道名，未配置名称时使用平台标识。自动分发按每条绑定的 `auto` / `tool_only` 判断，显式发送可以指定目标。单路失败由该目标结算，其他在线目标继续投递。
 
 ### 5.3 渠道发送模式与显式发送
 

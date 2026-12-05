@@ -61,7 +61,7 @@ fn update_agent(
     .map(|_| ())
 }
 
-fn primary_config(session_id: &str) -> Option<AgentConfigRust> {
+pub(super) fn primary_config(session_id: &str) -> Option<AgentConfigRust> {
     let config = read_config_json(&config_path().ok()?).ok()?;
     let row = config["agents"]
         .as_array()?

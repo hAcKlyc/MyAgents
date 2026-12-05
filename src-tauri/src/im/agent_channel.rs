@@ -226,20 +226,20 @@ where
 
 fn mirror_primary_peer_input<R: Runtime>(
     app: &AppHandle<R>, session_id: &str, channel_id: &str, session_key: &str,
-    message: &ImMessage, channel_name: Option<&str>, images: &[serde_json::Value],
+    message: &ImMessage, images: &[serde_json::Value],
 ) {
     use super::session_delivery::{deliver_mirror_to_bindings, MirrorRole};
     let app = app.clone();
     let (session_id, channel_id, session_key) =
         (session_id.to_string(), channel_id.to_string(), session_key.to_string());
     let text = message.text.clone();
-    let label = channel_name.map_or_else(|| format!("[From: {}]", message.platform), |name| format!("[From: {name}]"));
+    let platform = message.platform.clone();
     let images: Vec<_> = images.iter().filter_map(|image| serde_json::from_value(image.clone()).ok()).collect();
     tauri::async_runtime::spawn(async move {
         let agents = app.try_state::<ManagedAgents>();
         let bots = app.try_state::<ManagedImBots>();
         let _ = deliver_mirror_to_bindings(
-            agents.as_deref(), bots.as_deref(), &session_id, MirrorRole::User(&label),
+            agents.as_deref(), bots.as_deref(), &session_id, MirrorRole::ImUser(&platform),
             &text, &images, Some((&channel_id, &session_key)), super::types::ChannelDeliveryMode::Auto,
         ).await;
     });
@@ -2726,7 +2726,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                         reply_router_arc.lock().await.finish_admission(&buf_request_id);
                                         if let Some(link) = primary_link.as_ref() {
                                             mirror_primary_peer_input(&task_app, &sidecar_session_id_initial, &link.channel_id,
-                                                &session_key, &buf_msg, task_bot_name.as_deref(), &[]);
+                                                &session_key, &buf_msg, &[]);
                                         }
                                         let birth_consumed = {
                                             let mut router_guard = task_router.lock().await;
@@ -2873,7 +2873,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                 reply_router_arc.lock().await.finish_admission(&request_id);
                                 if let Some(link) = primary_link.as_ref() {
                                     mirror_primary_peer_input(&task_app, &sidecar_session_id_initial, &link.channel_id,
-                                        &session_key, &msg, task_bot_name.as_deref(), &image_payloads);
+                                        &session_key, &msg, &image_payloads);
                                 }
                                 let birth_consumed = {
                                     let mut router_guard = task_router.lock().await;
