@@ -862,6 +862,9 @@ describe('GlobalSidebar rail flyout', () => {
     const { rerender } = renderSidebar({ onOpenPrimarySession, onOpenWorkspace });
     const titles = () => [...document.querySelectorAll('[data-global-sidebar-workspace-title]')].map(node => node.textContent);
     expect(titles().slice(0, 3)).toEqual(['Latest', 'Earlier', 'Empty']);
+    const groupOrder = [...screen.getByRole('tree').querySelectorAll('h3, [data-global-sidebar-workspace-title]')]
+      .map(node => node.textContent);
+    expect(groupOrder).toEqual(['Latest', 'Earlier', 'Empty', '项目工作区', ...titles().slice(3)]);
     const demand = vi.mocked(useGlobalSidebarTaskCenterData).mock.lastCall![0];
     expect([...demand].sort()).toEqual(['/work/Earlier', '/work/Empty', '/work/Latest']);
     expect(screen.getByText('Older conversation')).toBeInTheDocument();
@@ -892,6 +895,10 @@ describe('GlobalSidebar rail flyout', () => {
     expect(titles().slice(0, 3)).toEqual(['Earlier', 'Latest', 'Empty']);
     expect(screen.queryByText('Newest reply')).toBeNull();
     expect(within(card).getByText('开始主对话')).toBeInTheDocument();
+
+    mocks.projects = mocks.projects.slice(2);
+    rerender(sidebar({ onOpenPrimarySession, onOpenWorkspace }));
+    expect(screen.queryByRole('heading', { name: '项目工作区' })).not.toBeInTheDocument();
   });
 
   it('restores the retired main conversation to ordinary history and its deletion menu', () => {

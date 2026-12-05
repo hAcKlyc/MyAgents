@@ -1999,6 +1999,11 @@ function WorkspaceTree({
                     else workspaceRefs.current.delete(key);
                   }}
                 >
+                  {!isPersonal && index > 0 && primaryByProject.has(projects[index - 1].id) && (
+                    <h3 className="mt-2 flex h-6 items-center px-4 text-xs font-medium text-[var(--ink-muted)]">
+                      {t('globalSidebar.projectWorkspaces')}
+                    </h3>
+                  )}
                   <WorkspaceRow
                     project={project}
                     personal={isPersonal}
@@ -2276,7 +2281,7 @@ function WorkspaceRow({
           supplies 8px, and the local right padding keeps controls outside
           Fluent's 16px overlay hit region. */}
       <div
-        className={`global-sidebar-workspace-actions pointer-events-none absolute right-0 flex items-center gap-1 pl-6 transition-opacity ${personal ? 'top-0 h-8' : 'inset-y-0'} ${menuOpen ? 'opacity-100' : 'opacity-0 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100'}`}
+        className={`global-sidebar-workspace-actions pointer-events-none absolute inset-y-0 right-0 flex items-center gap-1 pl-6 transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-0 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100'}`}
         data-global-sidebar-workspace-actions
       >
         <Tip label={tLauncher('workspaceCard.more')} position={actionTipPosition} align="end" disabled={menuOpen}>
@@ -2297,7 +2302,7 @@ function WorkspaceRow({
             className={`global-sidebar-action-button flex items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] ${menuOpen ? 'pointer-events-auto' : 'pointer-events-none group-hover/workspace:pointer-events-auto group-focus-within/workspace:pointer-events-auto'}`}
             aria-label={t('globalSidebar.newChatHere')}
           >
-            {personal ? <PlusIcon className="h-3.5 w-3.5" /> : <ComposeIcon className="h-3.5 w-3.5" />}
+            <ComposeIcon className="h-3.5 w-3.5" />
           </button>
         </Tip>
       </div>

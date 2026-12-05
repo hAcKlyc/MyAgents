@@ -41,6 +41,7 @@
     "settings": "设置",
     "workspaces": "Agent 工作区",
     "workspaceSection": "Agent 工作区",
+    "projectWorkspaces": "项目工作区",
     "workspaceViewOptions": "工作区与会话显示选项",
     "allSessions": "全部会话",
     "favoriteSessions": "只看收藏",
