@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { SiblingBoardCursor } from './sibling-session-board';
 
 import { isPendingSessionId } from '../../shared/constants';
 import { originFromMaterializationScenario, type SessionOrigin } from '../../shared/session-origin';
@@ -47,6 +48,11 @@ export type ProductSessionMaterializationResult = {
 // Session bootstrap (initializeAgent) or an explicit adapter reset selects an
 // identity.
 export let currentProductSessionId = '';
+let primaryBoard = new SiblingBoardCursor();
+export function prepareSiblingBoardForBinding(sessionId: string, liveIds: readonly string[]) {
+  return primaryBoard.prepare(sessionId, liveIds);
+}
+
 let allowLazySessionMaterialization = true;
 let pendingDesktopMaterialization: PendingProductSessionMaterialization | null = null;
 let pendingWorkspace: { sessionId: string; path: string; snapshot: SessionWorkspaceSnapshot } | undefined;
@@ -83,6 +89,7 @@ export function getCurrentProductSessionMetadata(): SessionMetadata | null {
 
 export async function setCurrentProductSessionId(nextSessionId: string): Promise<void> {
   if (currentProductSessionId && currentProductSessionId !== nextSessionId) await releaseSessionTranscriptForBinding(currentProductSessionId);
+  if (currentProductSessionId !== nextSessionId) primaryBoard = new SiblingBoardCursor();
   currentProductSessionId = nextSessionId;
   publishCurrentProductSessionEnv();
 }

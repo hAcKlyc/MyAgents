@@ -31,19 +31,9 @@ function getQueryText(msg: Message): string {
 
 /** Extract the real user query from a mixed system-reminder + user message. */
 function getVisibleQueryText(text: string): string {
-  const trimmed = text.trim();
-  const reminder = parseLeadingSystemReminder(trimmed);
+  const reminder = parseLeadingSystemReminder(text);
   if (reminder.hasReminder) return reminder.visibleText;
   return text;
-}
-
-/** Match Message.tsx's non-bubble system render paths. */
-function isNonUserQueryMessage(text: string): boolean {
-  const trimmed = text.trim();
-  return (
-    trimmed.startsWith('<local-command-stdout>') ||
-    getVisibleQueryText(trimmed).trim() === ''
-  );
 }
 
 function createQuerySelector() {
@@ -52,7 +42,7 @@ function createQuerySelector() {
     const next = messages.flatMap(message => {
       if (message.role !== 'user') return [];
       const text = getVisibleQueryText(getQueryText(message));
-      return text.trim() && !isNonUserQueryMessage(text) ? [{ id: message.id, text }] : [];
+      return text.trim() && !text.trimStart().startsWith('<local-command-stdout>') ? [{ id: message.id, text }] : [];
     });
     if (previous.length !== next.length || next.some((row, i) =>
       row.id !== previous[i].id || row.text !== previous[i].text)) previous = next;

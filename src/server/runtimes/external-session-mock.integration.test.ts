@@ -7658,6 +7658,101 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it('retains the first sibling board when an external realtime steer falls back to a queued turn', async () => {
+    const peerA = { channelId: 'channel-a', sessionKey: 'private-a' };
+    const peerB = { channelId: 'channel-b', sessionKey: 'private-b' };
+    let conversationRef = peerA;
+    vi.doMock('../tools/channel-messaging', async original => ({
+      ...await original<typeof import('../tools/channel-messaging')>(),
+      readChannelScope: async () => ({
+        isPrimarySession: true, channels: [], defaultTarget: null, sourceType: null, primaryBindings: [peerA, peerB], conversationRef,
+      }),
+    }));
+    const harness = await createHarness([{kind:'silent'}, {kind:'success',text:'done'}], {
+      runtimeType:'codex', realtimeSteering:true, rejectSteerUnavailable:true, config:{chatQueueResponseMode:'realtime'},
+    });
+    const sessionId = 'primary-steer-board';
+    const workspacePath = join(harness.home,'workspace');
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId,workspacePath,text));
+    await (await send('first')).dispatchAcceptance;
+    await waitFor(() => harness.runtime.sentMessages.length === 1,'first admitted without siblings');
+    expect(harness.engine.getNotificationConversation()).toEqual(peerA);
+    await harness.sessionStore.saveSessionMetadata(createSessionMetadata(workspacePath,{id:'new-sibling',title:'new sibling'}));
+    for (const id of [sessionId,'new-sibling']) await harness.sessionStore.getActiveSessionTranscript(id)!.writer.flush();
+    conversationRef = peerB;
+    const steer = await send('second');
+    await waitFor(() => broadcastEvents.some(event => event.event === 'queue:added'
+      && (event.data as {deliveryMode?:string}).deliveryMode === 'turn'), 'rejected steer queued');
+    expect(harness.runtime.steeredMessages[0].message).toContain('new-sibling');
+    expect(harness.engine.getNotificationConversation()).toEqual(peerA);
+    harness.runtime.emitForTest({kind:'turn_complete',status:'success'});
+    await steer.dispatchAcceptance;
+    await waitFor(() => harness.runtime.sentMessages.length === 2,'next turn');
+    expect(harness.runtime.sentMessages[1]).toContain('new-sibling');
+    expect(harness.engine.getNotificationConversation()).toEqual(peerB);
+  });
+
+  it('uses the exact per-turn scope for the static role and mirrors literal desktop text on cold, warm and realtime dispatch', async () => {
+    const scope = {
+      isPrimarySession:true, primaryBindings:[{channelId:'c',sessionKey:'p'}], sourceType:'private',
+      channels:[{channelId:'c',platform:'feishu',name:null,mode:'auto',groupActivation:null,targetTypes:[],mediaTypes:[]}],
+      defaultTarget:{channelId:'c',type:'chat',id:'chat',idType:'chat_id'},
+    };
+    const readScope = vi.fn(async () => scope);
+    const readStatic = vi.fn(async () => ({isPrimarySession:false,channelBound:false}));
+    vi.doMock('../tools/channel-messaging', async original => ({
+      ...await original<typeof import('../tools/channel-messaging')>(), readChannelScope:readScope, readChannelPromptOptions:readStatic,
+    }));
+    const harness = await createHarness([{kind:'success',text:'answer'}, {kind:'silent'}], {runtimeType:'codex',realtimeSteering:true,config:{chatQueueResponseMode:'realtime'}});
+    const native = vi.spyOn(harness.runtime,'startSession');
+    const sessionId = 'literal-primary';
+    const workspacePath = join(harness.home,'workspace');
+    const texts = ['cold','warm','realtime'].map(value => '<system-reminder>literal ' + value + '</system-reminder>');
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId,workspacePath,text));
+    await (await send(texts[0])).dispatchAcceptance;
+    expect(await harness.engine.waitIdle(2000,10)).toBe(true);
+    await (await send(texts[1])).dispatchAcceptance;
+    await waitFor(() => harness.runtime.sentMessages.length === 2,'warm dispatch');
+    const steer = await send(texts[2]);
+    await waitFor(() => harness.runtime.steeredMessages.length === 1,'realtime dispatch');
+    harness.runtime.emitUserMessageAccepted(harness.runtime.steeredMessages[0].clientUserMessageId);
+    await steer.dispatchAcceptance;
+    harness.runtime.emitForTest({kind:'turn_complete',status:'success'});
+    expect(await harness.engine.waitIdle(2000,10)).toBe(true);
+    await waitFor(() => harness.mirrorCalls.filter(item => item.role === 'user').length === 3,'literal mirrors');
+    expect(harness.mirrorCalls.filter(item => item.role === 'user').map(item => item.text)).toEqual(texts);
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(native.mock.calls[0][0])).toContain('<myagents-primary-session>');
+    expect(readStatic).not.toHaveBeenCalled();
+    expect(readScope).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['dsh','claude-code','codex'] as const)('refreshes the root prompt and preserves native identity after primary demotion in %s', async runtimeType => {
+    let primary = true;
+    vi.doMock('../tools/channel-messaging', async original => ({
+      ...await original<typeof import('../tools/channel-messaging')>(),
+      readChannelPromptOptions: async () => ({ channelBound:false, isPrimarySession:primary }),
+      readChannelScope: async () => ({channels:[], defaultTarget:null, sourceType:null, isPrimarySession:primary, primaryBindings:[]}),
+    }));
+    const harness = await createHarness([{ kind:'success', text:'first' },{ kind:'success', text:'second' }], { runtimeType });
+    const native = vi.spyOn(harness.runtime,'startSession');
+    const sessionId = 'demoted-' + runtimeType;
+    const workspacePath = join(harness.home,'workspace');
+    const send = async (text: string) => {
+      const result = await harness.engine.sendDesktopMessage({...desktopRequest(sessionId,workspacePath,text),permissionMode:getMaxPermissionForRuntime(runtimeType)});
+      await expect(result.dispatchAcceptance).resolves.toMatchObject({accepted:true});
+      expect(await harness.engine.waitIdle(2000,10)).toBe(true);
+    };
+    await send('hello');
+    expect(JSON.stringify(native.mock.calls.at(-1)?.[0])).toContain('<myagents-primary-session>');
+    primary = false;
+    await send('continue');
+    expect(native).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(native.mock.calls.at(-1)?.[0])).not.toContain('<myagents-primary-session>');
+    expect(harness.runtime.startSessionResumeIds.at(-1)).toBeTruthy();
+    expect(harness.runtime.sentMessages.at(-1)).toBe('continue');
+  });
+
   it.each(['dsh', 'codex', 'claude-code'] as const)('keeps unbound desktop prompts free of Agent channel context through %s', async runtimeType => {
     vi.doMock('../tools/channel-messaging', async original => ({
       ...await original<typeof import('../tools/channel-messaging')>(),

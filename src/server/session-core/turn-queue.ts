@@ -13,6 +13,8 @@ export type QueueAdmissionAction =
 
 export type RealtimeHandoff = 'sdk-inflight' | 'local-queue';
 
+export type PreparedSiblingBoard = { text?: string; commit(): void };
+
 export type QueueLocation = 'message' | 'pending-mid-turn' | 'turn-boundary' | 'in-flight';
 
 export type DesktopDeliveryMode = 'realtime' | 'turn';

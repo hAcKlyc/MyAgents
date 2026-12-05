@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NO_CHANNEL_DELIVERY } from '../session-core/channel-delivery';
 import { parseLeadingSystemReminder } from '../../shared/systemReminder';
+import { heartbeatReminderOpen } from '../utils/heartbeat-response';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
@@ -370,6 +371,74 @@ describe('builtin V2 execution independent of product storage', () => {
     const servers = state.query.mock.calls[0][0].options.mcpServers ?? {};
     expect(Object.keys(servers)).toEqual(expected);
     expect(await engine.waitIdle(2_000, 10)).toBe(true);
+  });
+
+  it('persists a primary heartbeat acknowledgement without desktop presentation', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const { id: sessionId } = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    state.beforeFrame.mockImplementation(frame => {
+      if (frame.event?.delta?.type === 'text_delta') frame.event.delta.text = 'HEARTBEAT_OK';
+      if (frame.type === 'assistant' && frame.message.content[0]?.text?.startsWith('answer ')) {
+        frame.message.content[0].text = 'HEARTBEAT_OK';
+      }
+    });
+    const heartbeat = `<system-reminder>\n${heartbeatReminderOpen(300, true)}\nCheck progress\n</HEARTBEAT>\n</system-reminder>`;
+    expect(await engine.runInjectedTurn({
+      prompt: heartbeat, sessionId, workspacePath: workspace, scenario: { type: 'desktop' },
+      analyticsOrigin: { kind: 'agent-channel', surface: 'channel_heartbeat' },
+      assistantChannelDelivery: 'caller-owned', timeoutMs: 2_000, pollMs: 10,
+    })).toMatchObject({ success: true, text: expect.stringContaining('HEARTBEAT_OK') });
+    await vi.waitFor(() => expect(state.events).toContainEqual([
+      'chat:message-complete', expect.objectContaining({ silent_heartbeat: true }),
+    ]));
+    const { messages } = await store.loadSessionTranscript(sessionId);
+    expect(messages.at(-1)).toMatchObject({ role: 'assistant', silentHeartbeat: true });
+  });
+
+  it('keeps zero-IM primary commands native and refreshes a demoted live Query at idle', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const { id: sessionId } = await store.createSession(workspace, { runtime:'builtin', projectId:'work' });
+    const peer = await store.createSession(workspace, { runtime:'builtin', projectId:'work', title:'Peer proposal' });
+    const messaging = await import('../tools/channel-messaging');
+    let primary = true;
+    vi.spyOn(messaging, 'readChannelPromptOptions').mockImplementation(async () => ({ channelBound:false, isPrimarySession:primary }));
+    vi.spyOn(messaging, 'readChannelScope').mockImplementation(async () => ({ channels:[], defaultTarget:null, sourceType:null, isPrimarySession:primary, primaryBindings:[] }));
+    state.sdkCommands = [{ name:'compact', builtin:true },{ name:'context', builtin:true }];
+    await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled:true });
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const send = async (text: string) => {
+      const count = state.sdkInputs.length;
+      await engine.sendDesktopMessage({text, images:[], sessionId, workspacePath:workspace, scenario:{type:'desktop'}});
+      await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(count + 1), {timeout:4000});
+      expect(await engine.waitIdle(2000,10)).toBe(true);
+      return (state.sdkInputs.at(-1) as {message:{content:{text:string}[]}}).message.content.at(-1)?.text;
+    };
+    expect(await send('/context')).toBe('/context');
+    expect(await send('/compact keep arguments')).toBe('/compact keep arguments');
+    const rejected = vi.fn();
+    await agent.enqueueUserMessage('canceled before SDK admission', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, {
+        channelDelivery:NO_CHANNEL_DELIVERY, onTerminal:rejected,
+        beforeDispatch:async () => ({ accepted:true, validateAtCommit:() => ({ accepted:false, error:'canceled' }) }),
+      });
+    await vi.waitFor(() => expect(rejected).toHaveBeenCalledOnce());
+    expect(state.sdkInputs).toHaveLength(2);
+    const first = await send('check progress');
+    expect(first).toContain(peer.id);
+    expect(first).toContain('<SIBLING_SESSIONS version="1"');
+    expect(first).not.toContain('CHANNEL_CONTEXT');
+    expect(JSON.stringify(state.query.mock.calls.at(-1)?.[0].options.systemPrompt)).toContain('<myagents-primary-session>');
+    const literal = '<system-reminder>desktop literal</system-reminder>';
+    const throttled = await send(literal);
+    expect(throttled).not.toContain('SIBLING_SESSIONS');
+    expect(parseLeadingSystemReminder(throttled).visibleText).toBe(literal);
+    primary = false;
+    expect(await send('continue here')).toBe('continue here');
+    expect(JSON.stringify(state.query.mock.calls.at(-1)?.[0].options.systemPrompt)).not.toContain('<myagents-primary-session>');
   });
 
   it('preserves native Claude commands across bound desktop and IM admissions', async () => {

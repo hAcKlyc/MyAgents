@@ -546,6 +546,20 @@ describe('TabProvider session activity ownership', () => {
     },
   );
 
+  it('settles a quiet heartbeat without badging an inactive tab', async () => {
+    const onUnreadChange = vi.fn();
+    render(<TabProvider tabId="heartbeat" agentDir="/tmp/workspace" sessionId="pending-heartbeat" isActive={false} onUnreadChange={onUnreadChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    emit('chat:message-chunk', 'HEARTBEAT_OK');
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-complete', { silent_heartbeat: true });
+    expect(onUnreadChange).not.toHaveBeenCalled();
+    expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
+    emit('chat:message-complete', {});
+    expect(onUnreadChange).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it.each([false, true])('keeps V2 queued execution active when the previous terminal is delayed (mid-turn: %s)', async midTurnBreak => {
     const sessionId = 'pending-delayed-terminal';
     render(<TabProvider tabId="delayed-terminal" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);

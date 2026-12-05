@@ -1,7 +1,7 @@
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
 import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from './session-core/channel-context';
-import { readChannelPromptOptions } from './tools/channel-messaging';
+import { channelPromptOptionsFromScope, readChannelPromptOptions } from './tools/channel-messaging';
 import { desktopContextOf } from '../shared/agentMentions';
 import { buildTurnProviderAnalytics } from './session-core/turn-analytics';
 import { selectBuiltinRewindBoundary } from './session-core/builtin-rewind-boundary';
@@ -218,6 +218,7 @@ import {
   resetProductSessionMaterializationState as resetSessionMaterializationState,
   rollbackPendingProductSession,
   setCurrentProductSessionId,
+  prepareSiblingBoardForBinding,
   getPendingProductWorkspace,
   setCurrentProductSessionContext,
   setLazySessionMaterializationAllowed,
@@ -795,6 +796,7 @@ function stripUnsupportedModalityBlocks(
 }
 
 let agentDir = '';
+let appliedBuiltinChannelPrompt: string | undefined;
 let appliedBuiltinWorkspaceRoots: readonly string[] = [];
 let hasInitialPrompt = false;
 let sessionState: SessionState = 'idle';
@@ -2334,7 +2336,7 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
 }
 
 // ===== Interaction Scenario (unified system prompt) =====
-import { buildSystemPromptAppend, type InteractionScenario } from './system-prompt';
+import { buildSystemPromptAppend, channelPromptFingerprint, type InteractionScenario } from './system-prompt';
 import { assertSessionPrimaryDirectory, bindWorkspaceBirth, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, type SessionWorkspaceBirth } from './utils/session-workspace-directories';
 import {
   channelInteractionDenyReason,
@@ -11139,7 +11141,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let deferredRewindResult: BuiltinSdkResultMessage | null = null;
   let queryExitFailed = false;
   let preparedProvider: PreparedProvider | undefined;
-  let recoveredRejectedReloadAnchor = false;
+  let needsQueuedInputReplay = false;
 
   const recoverRejectedReloadAnchor = (rawError: string): boolean => {
     if (lifecycleState.abortRequested || sessionId !== queryProductSessionId
@@ -11156,7 +11158,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const source = getCurrentTurnSourceItem();
     abortPersistentSession({ notifyPendingRequests: false });
     if (source) unshiftMessage({ ...source, resolve: () => {} });
-    recoveredRejectedReloadAnchor = true;
+    needsQueuedInputReplay = true;
     console.warn(`[agent] inferred reload anchor ${rejected} rejected by SDK; retrying with native selected head`);
     schedulePreWarm();
     return true;
@@ -11411,7 +11413,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     );
     console.log(`[agent] starting query with model: ${configState.currentModel ?? 'default'}, permissionMode: ${configState.currentPermissionMode} -> SDK: ${sdkPermissionMode}, MCP: ${mcpStatus}, cleanupPeriodDays: ${claudeTranscriptCleanupPeriodDays}, ${resumeFrom ? `resume: ${resumeFrom}` : `sessionId: ${effectiveSdkSessionId}`}${effectiveResumeAt ? `, resumeSessionAt: ${effectiveResumeAt}` : ''}${forkMode ? `, FORK mode (forkPoint: ${forkResumeAt}${rewindResumeAt && rewindResumeAt !== forkResumeAt ? `, rewind→${rewindResumeAt}` : ''})` : ''}`);
 
-    const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace);
+    const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace, () => { needsQueuedInputReplay = true; });
 
     // Set session cron context so the im-cron tool can create tasks for non-IM sessions
     // IM sessions set imCronContext separately (in the IM message handler in index.ts)
@@ -11510,6 +11512,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const workspaceDirectories = resolveSessionWorkspaceDirectories(agentDir,
       getCurrentProductSessionMetadata() ?? (currentScenario.type === 'registeredAgent' ? {} : getPendingProductWorkspace(agentDir)));
     appliedBuiltinWorkspaceRoots = workspaceDirectories.relatedPaths;
+    const channelPrompt = await readChannelPromptOptions();
+    appliedBuiltinChannelPrompt = channelPromptFingerprint(channelPrompt);
     const commonQueryOptions = {
       ...(configState.currentProviderEnv?.endpointSource ? { abortController: bindingController } : {}),
       enableFileCheckpointing: true,
@@ -11611,7 +11615,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           // those got dropped in favour of `myagents` CLI calls so builtin needs the
           // same prompt now. Single CLI, single source of truth across all runtimes.
           cliToolsEnabled: true,
-          ...await readChannelPromptOptions(),
+          ...channelPrompt,
           userCliToolsEnabled: cliToolRegistryEnabled,
           enabledOfficialToolIds,
           workspaceDirectories,
@@ -14055,16 +14059,16 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const turnBoundaryQueueLength = getTurnBoundaryQueue().length;
     if ((messageQueueLength > 0 || turnBoundaryQueueLength > 0) && !lifecycleState.processing && lifecycleState.query === null) {
       const hasOnlyTurnBoundaryQueue = messageQueueLength === 0 && turnBoundaryQueueLength > 0;
-      if (recoveredRejectedReloadAnchor && (lifecycleState.preWarmDisabled
+      if (needsQueuedInputReplay && (lifecycleState.preWarmDisabled
         || lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES)) {
-        // No speculative pre-warm is available, but this rejected inferred
-        // anchor still has one admitted input to replay against the native head.
+        // The rejected inferred anchor or stale primary role retired a healthy
+        // Query before SDK dispatch. Its queued input still needs a real send.
         setTimeout(() => {
           if (sessionId !== queryProductSessionId || isSessionActive()
             || (getMessageQueue().length === 0 && getTurnBoundaryQueue().length === 0)) return;
           resetAbortFlag();
           startStreamingSession().catch(error => {
-            console.error('[agent] failed to restart after inferred anchor rejection', error);
+            console.error('[agent] failed to replay queued input on replacement Query', error);
           });
         }, 0);
       } else if (lifecycleState.preWarmDisabled || lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES) {
@@ -14159,6 +14163,7 @@ async function* messageGenerator(
   preparedProvider: PreparedProvider,
   rewindInputGate?: RewoundQueryInputGate,
   inputTrace?: BuiltinInputTrace,
+  requestInputReplay?: () => void,
 ): AsyncGenerator<SDKUserMessage> {
   // (v0.2.12) Mid-turn injection restored.
   //
@@ -14501,63 +14506,78 @@ async function* messageGenerator(
     }
     try {
       if (item.channelSnapshot === undefined) {
-        const activeSnapshot = item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;
-        item.channelSnapshot = activeSnapshot !== undefined ? activeSnapshot : await captureChannelTurn(
+        const inbound = item.requestId ? imRequestRegistry.get(item.requestId)?.channelInbound : undefined;
+        const activeSnapshot = !inbound && item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;
+        item.channelSnapshot = activeSnapshot !== undefined && !activeSnapshot?.scope.isPrimarySession ? activeSnapshot : await captureChannelTurn(
           currentScenario.type === 'im' || currentScenario.type === 'agent-channel'
-            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none',
+            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none', inbound,
         );
-        item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
-        if (item.channelSnapshot) {
-          const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
-          const inbound = item.requestId ? imRequestRegistry.get(item.requestId)?.channelInbound : undefined;
-          const context = channelContextForInput(item.channelSnapshot, item.channelDelivery, source, inbound);
-          const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder || item.inputSource === 'inbox';
-          const content = item.message.content;
-          const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
-          // An IM group or combined media message is not a direct session command.
-          const directInput = source === 'desktop' || (source === 'im'
-            && item.channelSnapshot.scope.sourceType === 'private'
-            && (inbound?.data?.parts.length ?? 0) <= 1 && !inbound?.data?.reply
-            && !inbound?.data?.attachments.length);
-          const commandName = directInput && !ownedEnvelope && Array.isArray(content) && content.length === 1
-            && !item.attachments?.length && textBlock?.type === 'text'
-            && textBlock.text === item.messageText
-            ? /^\/([^\s]+)/u.exec(textBlock.text)?.[1]
-            : undefined;
-          let preserveCommand = false;
-          if (promotedQuery && commandName) {
-            // This reads the SDK's initialized catalog and latest commands_changed push.
-            const commands = await Promise.race([
-              promotedQuery.supportedCommands().catch(() => []),
-              ...(promotionCancellation ? [promotionCancellation.then(() => [])] : []),
-            ]);
-            if (isPromotedItemCanceled(item.id) || lifecycleState.abortRequested) {
-              await rejectPromotedMessageBeforeDispatch(item, {
-                accepted: false,
-                code: 'dispatch_canceled',
-                error: 'Queue item was cancelled before Claude command dispatch',
-                rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
-              });
-              continue;
-            }
-            if (lifecycleState.query !== promotedQuery) {
-              item.channelSnapshot = undefined;
-              requeuePromotedItemBeforeSdkDispatch(item);
-              traceBuiltinInputProgress('input-retired', inputTrace);
-              return;
-            }
-            preserveCommand = isSdkBuiltinCommand(commandName, commands);
+        if (promotedQuery && appliedBuiltinChannelPrompt !== undefined &&
+          channelPromptFingerprint(channelPromptOptionsFromScope(item.channelSnapshot?.scope)) !== appliedBuiltinChannelPrompt) {
+          scheduleDeferredRestart('capabilities');
+          if (!isTurnInFlight() && !hasQueryBackgroundWork(promotedQuery)) {
+            requestInputReplay?.();
+            item.channelSnapshot = undefined;
+            requeuePromotedItemBeforeSdkDispatch(item);
+            applyDeferredRestartIfNeeded();
+            return;
           }
+        }
+        item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
+        const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
+        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder || item.inputSource === 'inbox';
+        const content = item.message.content;
+        const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
+        // An IM group or combined media message is not a direct session command.
+        const directInput = source === 'desktop' || (source === 'im'
+          && item.channelSnapshot?.scope.sourceType === 'private'
+          && (inbound?.data?.parts.length ?? 0) <= 1 && !inbound?.data?.reply
+          && !inbound?.data?.attachments.length);
+        const commandName = directInput && !ownedEnvelope && Array.isArray(content) && content.length === 1
+          && !item.attachments?.length && textBlock?.type === 'text'
+          && textBlock.text === item.messageText
+          ? /^\/([^\s]+)/u.exec(textBlock.text)?.[1]
+          : undefined;
+        let preserveCommand = false;
+        if (promotedQuery && commandName) {
+          // This reads the SDK's initialized catalog and latest commands_changed push.
+          const commands = await Promise.race([
+            promotedQuery.supportedCommands().catch(() => []),
+            ...(promotionCancellation ? [promotionCancellation.then(() => [])] : []),
+          ]);
+          if (isPromotedItemCanceled(item.id) || lifecycleState.abortRequested) {
+            await rejectPromotedMessageBeforeDispatch(item, {
+              accepted: false,
+              code: 'dispatch_canceled',
+              error: 'Queue item was cancelled before Claude command dispatch',
+              rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+            });
+            continue;
+          }
+          if (lifecycleState.query !== promotedQuery) {
+            item.channelSnapshot = undefined;
+            requeuePromotedItemBeforeSdkDispatch(item);
+            traceBuiltinInputProgress('input-retired', inputTrace);
+            return;
+          }
+          preserveCommand = isSdkBuiltinCommand(commandName, commands);
+        }
+        if (item.channelSnapshot) {
+          const context = channelContextForInput(item.channelSnapshot, item.channelDelivery, source, inbound);
+          item.siblingBoard = !preserveCommand && item.channelSnapshot.scope.isPrimarySession
+            ? await prepareSiblingBoardForBinding(getCurrentProductSessionId(), item.channelSnapshot.scope.liveSiblingSessionIds ?? [])
+            : undefined;
+          const board = item.siblingBoard?.text;
           if (preserveCommand && Array.isArray(content)) {
             // Claude parses the final text block as the command. Earlier blocks
             // accompany its expansion without becoming command arguments.
             const reminder = decorateChannelQuery('', context, false);
             if (reminder) content.unshift({ type: 'text', text: reminder });
           } else {
-            item.messageText = decorateChannelQuery(item.messageText, context, ownedEnvelope);
+            item.messageText = decorateChannelQuery(item.messageText, context, ownedEnvelope, board);
             if (Array.isArray(content)) {
-              if (textBlock?.type === 'text') textBlock.text = decorateChannelQuery(textBlock.text, context, ownedEnvelope);
-              else content.push({ type: 'text', text: decorateChannelQuery('', context, false) });
+              if (textBlock?.type === 'text') textBlock.text = decorateChannelQuery(textBlock.text, context, ownedEnvelope, board);
+              else content.push({ type: 'text', text: decorateChannelQuery('', context, false, board) });
             }
           }
           const inFlight = getInFlightMetadata();
@@ -14860,6 +14880,7 @@ async function* messageGenerator(
     console.log(`[messageGenerator] Yielding message, wasQueued=${item.wasQueued}, queueId=${item.id}, requestId=${item.requestId ?? '-'} summary=${JSON.stringify(summarizeSensitiveSdkMessage({ type: 'user', message: yieldedMessage }))}`);
     if (rewindInputGate) rewoundTurnYielded = true;
     traceBuiltinInputProgress('sdk-yield', inputTrace);
+    item.siblingBoard?.commit();
     yield {
       type: 'user' as const,
       message: yieldedMessage,

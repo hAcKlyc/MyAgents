@@ -213,6 +213,7 @@ export interface Message {
   desktopQuery?: import('../../shared/agentMentions').DesktopQueryDraft;
   turnId?: string;
   transcriptState?: import('../../shared/types/session-message').SessionMessage['transcriptState'];
+  silentHeartbeat?: true;
   asyncQuestionReply?: AsyncQuestionReply;
   id: string;
   role: 'user' | 'assistant';

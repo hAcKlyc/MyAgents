@@ -14,6 +14,7 @@ export interface CronRelayEvent {
 export interface CronRelayMessageOptions {
   now?: string;
   ackMaxChars?: number;
+  primaryHeartbeat?: boolean;
 }
 
 const VISIBLE_CRON_RELAY_NOTICE = '[System]收到来自系统投送的信息';
@@ -102,7 +103,7 @@ export function buildCronEventRelayMessage(
 
   return [
     SYSTEM_REMINDER_OPEN,
-    heartbeatReminderOpen(options.ackMaxChars),
+    heartbeatReminderOpen(options.ackMaxChars, options.primaryHeartbeat),
     '<instruction>',
     instruction,
     '</instruction>',

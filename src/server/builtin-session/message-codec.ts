@@ -45,6 +45,7 @@ export function messageWireToSessionMessage(msg: MessageWire): SessionMessage {
     toolCount: isAssistant ? msg.toolCount : undefined,
     durationMs: isAssistant ? msg.durationMs : undefined,
     completedAt: isAssistant ? msg.completedAt : undefined,
+    ...(isAssistant && msg.silentHeartbeat ? { silentHeartbeat: msg.silentHeartbeat } : {}),
   };
 }
 
@@ -83,5 +84,6 @@ export function sessionMessageToMessageWire(storedMsg: SessionMessage): MessageW
     toolCount: storedMsg.toolCount,
     durationMs: storedMsg.durationMs,
     completedAt: storedMsg.completedAt,
+    ...(storedMsg.silentHeartbeat ? { silentHeartbeat: storedMsg.silentHeartbeat } : {}),
   };
 }

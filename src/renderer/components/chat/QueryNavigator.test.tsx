@@ -34,6 +34,14 @@ describe('QueryNavigator', () => {
     vi.unstubAllGlobals();
   });
 
+  it('indexes only the visible query tail of a primary Session sibling board', () => {
+    const board = '<system-reminder>\n<SIBLING_SESSIONS version="1">private peer text</SIBLING_SESSIONS>\n</system-reminder>';
+    const {container} = render(<QueryNavigator messages={[userMessage('u1',board),userMessage('u2',board + '\n<system-reminder>literal question</system-reminder>'),userMessage('u3','Next question'),userMessage('u4','Another question')]}
+      scrollContainerRef={{current:document.createElement('div')}} pauseAutoScroll={vi.fn()} />);
+    expect(container.textContent).toContain('<system-reminder>literal question</system-reminder>');
+    expect(container.textContent).not.toContain('private peer text');
+  });
+
   it('bounds the number of mounted controls while scrolling through 5000 questions', () => {
     const navigate = vi.fn();
     const { container } = render(<QueryNavigator

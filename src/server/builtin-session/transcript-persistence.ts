@@ -167,6 +167,7 @@ export function stampTurnUsageOnPendingAssistant(options: {
   durationMs?: number;
   providerId?: string;
   completedAt?: string;
+  silentHeartbeat?: true;
 }): void {
   const product = getBuiltinProductContent();
   if (product) {
@@ -208,6 +209,7 @@ export function stampTurnUsageOnPendingAssistant(options: {
   completedAssistant.toolCount = options.toolCount;
   completedAssistant.durationMs = options.durationMs;
   if (options.completedAt) completedAssistant.completedAt = options.completedAt;
+  if (options.silentHeartbeat) completedAssistant.silentHeartbeat = options.silentHeartbeat;
 }
 
 export function resetTranscriptPersistenceForSession(sessionId: string): void {

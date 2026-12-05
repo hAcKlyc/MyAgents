@@ -5,7 +5,8 @@ import { antigravityToolTelemetryName } from '../../shared/antigravityToolTeleme
 import { projectMessagePage, type MessagePageRequest } from '../session-transcript/message-page';
 import { fingerprintSessionMcp } from '../session-core/mcp-sync-policy';
 import { CHANNEL_MANAGED_CODEX_LIMITS } from '../../shared/channelPrompt';
-import { readChannelPromptOptions } from '../tools/channel-messaging';
+import { prepareSiblingBoardForBinding } from '../session-engine/product-session-binding';
+import { channelPromptOptionsFromScope, readChannelPromptOptions } from '../tools/channel-messaging';
 import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from '../session-core/channel-context';
 import {
   getExternalChannelSnapshot,
@@ -49,6 +50,7 @@ import { InactivityWatchdog } from '../utils/inactivity-watchdog';
 import {
   buildDshSystemContext,
   buildSystemPromptAppend,
+  channelPromptFingerprint,
 } from '../system-prompt';
 import type { InteractionScenario } from '../system-prompt';
 import {
@@ -141,6 +143,7 @@ import {
   shouldRecordTerminalActivity,
   type SessionActivityTurnFacts,
 } from '../session-core/session-activity-policy';
+import { isSilentPrimaryHeartbeat } from '../utils/heartbeat-response';
 import {
   commitPreparedSessionForFirstUserTurn,
   commitCodexConversationRewind,
@@ -774,6 +777,7 @@ let firstThinkingDeltaTraceEmitted = false;
 let firstTextDeltaTraceEmitted = false;
 const activeToolTraceStarts = new Map<string, number>();
 let activeExternalEnvPolicy: RuntimeEnvPolicy | undefined;
+const runtimeChannelPrompts = new WeakMap<RuntimeProcess, string>();
 const runtimeProcessWorkspaceRoots = new WeakMap<RuntimeProcess, readonly string[]>();
 let pendingExternalProxyRestart = false;
 let pendingExternalProxyRestartOriginalKey: string | null = null;
@@ -831,6 +835,7 @@ function applyPendingExternalProcessConfigInvalidation(
   preservePromotion?: ExternalTurnPromotionToken | null,
   restartForPermissionMode = false,
   restartForWorkspaceDirectories = false,
+  restartForChannelPrompt = false,
 ): Promise<void> {
   if (externalProcessConfigInvalidationInFlight) {
     return externalProcessConfigInvalidationInFlight;
@@ -841,6 +846,7 @@ function applyPendingExternalProcessConfigInvalidation(
   const reasons = pendingExternalProcessConfigRestartReasons();
   if (restartForPermissionMode) reasons.push('permission-mode');
   if (restartForWorkspaceDirectories) reasons.push('workspace-directories');
+  if (restartForChannelPrompt) reasons.push('channel-prompt');
   if (reasons.length === 0) return Promise.resolve();
   const proxyOriginalKey = pendingExternalProxyRestartOriginalKey;
 
@@ -1406,6 +1412,8 @@ function surfaceRealtimeSteeredUserMessage(
   // Native consumption transfers reply/projection authority from queue to turn,
   // even if the steer RPC is still waiting for its transport response.
   releaseExternalDrainReservation(entry.operation);
+  commitExternalChannelInput(entry.operation.context);
+  entry.operation.context.siblingBoard?.commit();
   settleExternalMessageOperation(entry.operation, { queued: true });
   const admissionActivityAt = shouldRecordAdmissionActivity(entry.activityFacts)
     ? new Date().toISOString()
@@ -2172,13 +2180,23 @@ function completeSubagentTrace(
   return true;
 }
 
-async function prepareExternalChannelInput(text: string, context: ExternalSendContext, realtime = false): Promise<string> {
+async function captureExternalChannelSnapshot(context: ExternalSendContext, realtime = false) {
   const scenario = context.scenario;
   const ask = !isManagedCodexProductRuntime() && (scenario.type === 'im' || scenario.type === 'agent-channel')
     ? scenario.hostInteraction?.askUserQuestion ?? 'none' : 'none';
-  const snapshot = realtime ? getExternalChannelSnapshot() : await captureChannelTurn(ask);
-  context.channelSnapshot = snapshot;
-  context.channelDelivery = effectiveChannelDelivery(snapshot, context.channelDelivery);
+  const inbound = getExternalChannelInbound(context.requestId);
+  const activeSnapshot = realtime && !inbound ? getExternalChannelSnapshot() : undefined;
+  const current = await captureChannelTurn(ask, inbound);
+  return activeSnapshot !== undefined && !activeSnapshot?.scope.isPrimarySession && !current?.scope.isPrimarySession
+    ? activeSnapshot : current;
+}
+
+async function prepareExternalChannelInput(text: string, context: ExternalSendContext): Promise<string> {
+  const snapshot = context.channelSnapshot;
+  context.siblingBoard = snapshot?.scope.isPrimarySession
+    ? await prepareSiblingBoardForBinding(context.sessionId, snapshot.scope.liveSiblingSessionIds ?? [])
+    : undefined;
+  context.channelDelivery = effectiveChannelDelivery(snapshot ?? null, context.channelDelivery);
   return decoratePreparedExternalChannelInput(text, context);
 }
 
@@ -2187,7 +2205,7 @@ function decoratePreparedExternalChannelInput(text: string, context: ExternalSen
   const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner);
   const inbound = getExternalChannelInbound(context.requestId);
   return decorateChannelQuery(text, channelContextForInput(context.channelSnapshot, context.channelDelivery, source, inbound),
-    !!(context.desktopQuery?.primaryContext || context.desktopQuery?.agentMentions?.length) || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox' || context.analyticsOrigin?.surface === 'task_notification');
+    !!(context.desktopQuery?.primaryContext || context.desktopQuery?.agentMentions?.length) || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox' || context.analyticsOrigin?.surface === 'task_notification', context.siblingBoard?.text);
 }
 
 function commitExternalChannelInput(context: ExternalSendContext): void {
@@ -4990,7 +5008,9 @@ async function _doStartExternalSession(options: {
   const systemPromptOptions = {
     runtime: runtimeType,
     cliToolsEnabled: true,
-    ...await readChannelPromptOptions(),
+    ...(options.messageOperation
+      ? channelPromptOptionsFromScope(options.messageOperation.context.channelSnapshot?.scope)
+      : await readChannelPromptOptions()),
     userCliToolsEnabled: isCliToolRegistryEnabled(),
     enabledOfficialToolIds,
     workspaceDirectories,
@@ -5242,11 +5262,6 @@ async function _doStartExternalSession(options: {
     assertExternalTurnPromotionCurrent(options.dispatchPromotion ?? null);
     commitExternalChannelInput(messageOperation.context);
     const channelDelivery = options.channelDelivery ?? NO_CHANNEL_DELIVERY;
-    const userChannelProjection = projectExternalUserChannelAdmission(
-      channelDelivery,
-      options.initialMessage,
-      options.initialImages,
-    );
     const activityFacts = options.activityFacts ?? {
       origin: turnAnalyticsOrigin,
       inputText: options.initialMessage,
@@ -5259,6 +5274,7 @@ async function _doStartExternalSession(options: {
       : undefined;
     const userMsg = messageOperation.userProjection.message;
     userMsg.content = decoratePreparedExternalChannelInput(String(userMsg.content), messageOperation.context);
+    const userChannelProjection = projectExternalUserChannelAdmission(channelDelivery, userMsg.content, options.initialImages);
     const projectAfterDispatch = projectsUserMessageAfterDispatch(runtimeType, messageOperation);
     if (!projectAfterDispatch) {
       pushExternalSessionMessage(userMsg);
@@ -5584,6 +5600,7 @@ async function _doStartExternalSession(options: {
     if (process.exited) {
       throw new Error(`${runtimeType} process exited before startup completed`);
     }
+    if (runtimeInitialTurn) options.messageOperation?.context.siblingBoard?.commit();
     if (process.productTranscriptChangedAtStartup) {
       const recoveredTranscript = await loadSessionTranscript(
         options.sessionId,
@@ -5612,6 +5629,7 @@ async function _doStartExternalSession(options: {
       externalSkillAdmission.revision,
     );
     runtimeProcessWorkspaceRoots.set(process, workspaceDirectories.relatedPaths);
+    runtimeChannelPrompts.set(process, channelPromptFingerprint(systemPromptOptions));
     if (managedCodexExtensionSnapshot) {
       markManagedCodexExtensionEffective(
         managedCodexExtensionSnapshot,
@@ -5692,6 +5710,7 @@ async function _doStartExternalSession(options: {
             clientOperationId: options.messageOperation?.dshClientOperationId,
           },
         );
+        options.messageOperation?.context.siblingBoard?.commit();
         if (runtimeType === 'antigravity' && options.messageOperation) {
           if (persistInitialAfterDispatch) {
             await admitExternalUserMessageAfterDispatch(options.messageOperation, initialOperationGeneration, options.onDispatchAccepted, persistInitialAfterDispatch);
@@ -5722,6 +5741,7 @@ async function _doStartExternalSession(options: {
           clientOperationId: options.messageOperation?.dshClientOperationId,
         },
       );
+      options.messageOperation?.context.siblingBoard?.commit();
       if (options.messageOperation && persistInitialAfterDispatch) {
         await admitExternalUserMessageAfterDispatch(
           options.messageOperation,
@@ -6336,16 +6356,27 @@ async function dispatchExternalMessageOperation(
   // that invalid prompt/env owner: retry invalidation before selecting Case 3.
   const turnPermissionMode = _permissionMode ?? context?.permissionMode ?? getExternalRuntimeDesiredPermissionMode();
   const currentProcess = getExternalActiveProcess();
+  const appliedChannelPrompt = currentProcess && runtimeChannelPrompts.get(currentProcess);
+  let restartForChannelPrompt = false;
+  try {
+    operation.context.channelSnapshot = await captureExternalChannelSnapshot(operation.context);
+    restartForChannelPrompt = !!appliedChannelPrompt
+      && channelPromptFingerprint(channelPromptOptionsFromScope(operation.context.channelSnapshot?.scope)) !== appliedChannelPrompt;
+  } catch (error) {
+    if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
+    return { queued: false, error: error instanceof Error ? error.message : String(error) };
+  }
   const restartForPermissionMode = currentProcess?.requiresPermissionModeRestart?.(turnPermissionMode);
   const restartForWorkspaceDirectories = externalWorkspaceDirectoriesChanged(currentProcess, operation.context);
   if (
-    restartForPermissionMode ||
+    restartForPermissionMode || restartForChannelPrompt ||
     restartForWorkspaceDirectories ||
     externalProcessConfigInvalidationInFlight ||
     pendingExternalProcessConfigRestartReasons().length > 0
   ) {
     try {
-      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode, restartForWorkspaceDirectories);
+      await applyPendingExternalProcessConfigInvalidation(dispatchPromotion, restartForPermissionMode, restartForWorkspaceDirectories, restartForChannelPrompt);
+      if (restartForChannelPrompt && currentProcess === getExternalActiveProcess()) throw new Error('Session prompt changed. Wait for the background commands to finish and retry.');
       if (restartForWorkspaceDirectories && currentProcess === getExternalActiveProcess()) {
         throw new Error('Workspace directories changed. Wait for the background commands to finish and retry.');
       }
@@ -6663,7 +6694,7 @@ async function dispatchExternalMessageOperation(
     const channelDelivery = context?.channelDelivery ?? NO_CHANNEL_DELIVERY;
     const userChannelProjection = projectExternalUserChannelAdmission(
       channelDelivery,
-      text,
+      userMsg.content,
       resolvedImages,
     );
     currentTurnAnalyticsSource = turnAnalyticsSource;
@@ -6739,6 +6770,7 @@ async function dispatchExternalMessageOperation(
         clientOperationId: operation.dshClientOperationId,
       },
     );
+    operation.context.siblingBoard?.commit();
     if (activeRuntime.type === 'antigravity' && !projectAfterDispatch) {
       notifyExternalMessageDispatchAccepted(operation, getExternalLifecycleSessionId(), onDispatchAccepted);
     }
@@ -6895,7 +6927,8 @@ async function steerExternalMessage(input: {
     };
   }
   const originalUserContent = userMsg.content;
-  const channelRuntimeText = await prepareExternalChannelInput(input.text, input.context, true);
+  input.context.channelSnapshot = await captureExternalChannelSnapshot(input.context, true);
+  const channelRuntimeText = await prepareExternalChannelInput(input.text, input.context);
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   userMsg.content = decoratePreparedExternalChannelInput(String(userMsg.content), input.context);
   const admission = Promise.withResolvers<void>();
@@ -6905,7 +6938,7 @@ async function steerExternalMessage(input: {
     queueId: input.queueId,
     sessionId: input.context.sessionId,
     operation: input.operation,
-    text: input.text,
+    text: userMsg.content,
     activityFacts: {
       origin: steerOrigin,
       inputText: input.text,
@@ -6915,7 +6948,7 @@ async function steerExternalMessage(input: {
     channelDelivery: input.context.channelDelivery,
     userChannelProjection: projectExternalUserChannelAdmission(
       input.context.channelDelivery,
-      input.text,
+      userMsg.content,
       resolvedImages,
     ),
     admission: admission.promise,
@@ -6924,7 +6957,6 @@ async function steerExternalMessage(input: {
     executionTurnId: getExternalExecutionTurnId() ?? undefined,
   });
   try {
-    commitExternalChannelInput(input.context);
     await active.runtime.steerMessage(
       active.process,
       channelRuntimeText,
@@ -7388,7 +7420,7 @@ function enqueueExternalInput(
           queueId,
           text,
           images,
-          context: sendContext,
+          context: operation.context,
           operation,
           generation,
         }),
@@ -10165,6 +10197,7 @@ function settlePendingBackgroundTurn(): boolean {
           : {}),
         ...(durationMs ? { duration_ms: durationMs } : {}),
         completed_at: new Date().toISOString(),
+        ...(isSilentPrimaryHeartbeat(settlement.turnActivityFacts, settlement.latestText) ? { silent_heartbeat: true } : {}),
       },
       completionTerminal,
     ),
@@ -10433,6 +10466,10 @@ async function persistTurnResult(
     const persistedContent = productTranscript
       ? null
       : getExternalTurnContentSnapshotPersistedContent(turnContentSnapshot);
+    const silentHeartbeat = turnSucceededAtTerminal && isSilentPrimaryHeartbeat(
+      entryDeferredSettlement?.turnActivityFacts ?? turnActivityFacts,
+      capturedReplyText || entryDeferredSettlement?.latestText || '',
+    ) ? true : undefined;
     activityOwnedByTranscriptPersist = true;
     const persistResult = await appendAndPersistExternalAssistantTurn({
       sessionId: lifecycleSessionId,
@@ -10450,6 +10487,7 @@ async function persistTurnResult(
           ? (runtimeTurnAnchor ?? undefined)
           : undefined,
       terminalStatus: turnSucceededAtTerminal ? 'complete' : 'error',
+      silentHeartbeat,
     });
     if (persistResult.appendedAssistant) {
       resetIfStillOurs();
@@ -10564,6 +10602,7 @@ async function persistTurnResult(
             ...(turnToolCount > 0 ? { tool_count: turnToolCount } : {}),
             ...(turnDurationMs ? { duration_ms: turnDurationMs } : {}),
             ...(completedAt ? { completed_at: completedAt } : {}),
+            ...(silentHeartbeat ? { silent_heartbeat: silentHeartbeat } : {}),
             ...(runtimeTurnAnchor
               ? { runtime_turn_anchor: runtimeTurnAnchor }
               : {}),

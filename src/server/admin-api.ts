@@ -7406,22 +7406,28 @@ export function handleCronExit(payload: { reason?: string }): AdminResponse {
  * IM bot. Used by AI to nudge itself into the next reasoning cycle when it
  * needs another turn (e.g., long-running task that just produced new state).
  *
- * Only meaningful inside an IM session — there is no "current bot" outside
- * one, so we reject early instead of silently no-oping.
+ * A desktop primary can wake its owning Agent even without an IM connection.
  */
 export async function handleImWake(payload: {
   text?: string;
 }): Promise<AdminResponse> {
-  const ctx = getImMediaContext();
-  if (!ctx) {
-    return {
-      success: false,
-      error:
-        'No IM context in this session. `myagents im wake` only works inside an IM Bot / Agent Channel session.',
-    };
+  let botId = getImMediaContext()?.botId;
+  if (!botId && process.env.MYAGENTS_SIDECAR_ID) {
+    try {
+      const { readChannelScope } = await import('./tools/channel-messaging');
+      const scope = await readChannelScope();
+      if (scope?.isPrimarySession === true && typeof scope.primaryAgentId === 'string') {
+        botId = scope.primaryAgentId;
+      }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  if (!botId) {
+    return { success: false, error: 'Heartbeat wake requires an IM conversation or a personal Agent primary session.' };
   }
   const resp = await managementApi('/api/im/wake', 'POST', {
-    botId: ctx.botId,
+    botId,
     text: payload.text || undefined,
   });
   if (resp.ok) {

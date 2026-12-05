@@ -330,6 +330,7 @@ type WireSessionMessage = {
   desktopQuery?: Message['desktopQuery'];
   turnId?: string;
   transcriptState?: Message['transcriptState'];
+  silentHeartbeat?: true;
   asyncQuestionReply?: AsyncQuestionReply;
   id: string;
   role: 'user' | 'assistant';
@@ -363,6 +364,7 @@ type AssistantCompletionPatch = {
   toolCount?: number;
   durationMs?: number;
   completedAt?: string;
+  silentHeartbeat?: true;
   runtimeTurnAnchor?: Message['runtimeTurnAnchor'];
 };
 
@@ -389,7 +391,8 @@ function applyAssistantCompletionPatch(
     !needsToolCount &&
     !needsDuration &&
     !needsCompletedAt &&
-    !needsRuntimeTurnAnchor
+    !needsRuntimeTurnAnchor &&
+    (!patch.silentHeartbeat || message.silentHeartbeat)
   )
     return message;
   return {
@@ -400,6 +403,7 @@ function applyAssistantCompletionPatch(
     ...(patch.toolCount !== undefined ? { toolCount: patch.toolCount } : {}),
     ...(patch.durationMs !== undefined ? { durationMs: patch.durationMs } : {}),
     ...(patch.completedAt !== undefined ? { completedAt: patch.completedAt } : {}),
+    ...(patch.silentHeartbeat ? { silentHeartbeat: patch.silentHeartbeat } : {}),
     ...(patch.runtimeTurnAnchor
       ? { runtimeTurnAnchor: patch.runtimeTurnAnchor }
       : {}),
@@ -497,6 +501,7 @@ function wireAssistantToStreamingMessage(
     runtimeTurnAnchor: message.runtimeTurnAnchor,
     turnId: message.turnId,
     transcriptState: message.transcriptState,
+    ...(message.silentHeartbeat ? { silentHeartbeat: message.silentHeartbeat } : {}),
     ...getAssistantTurnMetrics(message),
   };
 }
@@ -531,6 +536,7 @@ function wireSessionMessageToMessage(message: WireSessionMessage): Message {
     runtimeTurnAnchor: message.runtimeTurnAnchor,
     turnId: message.turnId,
     transcriptState: message.transcriptState,
+    ...(message.silentHeartbeat ? { silentHeartbeat: message.silentHeartbeat } : {}),
     attachments: normalizeWireAttachments(message.attachments),
     metadata: message.metadata,
     desktopQuery: message.desktopQuery,
@@ -3853,6 +3859,7 @@ export default function TabProvider({
             assistant_message_id?: string;
             compact_result?: 'success';
             runtime_turn_anchor?: Message['runtimeTurnAnchor'];
+            silent_heartbeat?: true;
           } | null;
           const inputTokens = normalizeFiniteNumber(
             completePayload?.input_tokens,
@@ -3893,6 +3900,7 @@ export default function TabProvider({
             completedToolCount !== undefined ||
             completedDurationMs !== undefined ||
             completePayload?.completed_at ||
+            completePayload?.silent_heartbeat ||
             completePayload?.runtime_turn_anchor
               ? {
                   sdkUuid: completePayload?.assistant_sdk_uuid,
@@ -3902,6 +3910,7 @@ export default function TabProvider({
                   durationMs: completedDurationMs,
                   completedAt: completePayload?.completed_at,
                   runtimeTurnAnchor: completePayload?.runtime_turn_anchor,
+                  silentHeartbeat: completePayload?.silent_heartbeat,
                 }
               : undefined;
           // Pattern 3 §3.2.2 — drain all pending RAF-batched tool deltas
@@ -3942,7 +3951,7 @@ export default function TabProvider({
           // Mark tab as unread when the result is not immediately visible:
           // either the user is on another tab, or the app/window is not
           // focused even though this tab is logically active.
-          if (!isActiveRef.current || shouldNotifyUser()) {
+          if (!completePayload?.silent_heartbeat && (!isActiveRef.current || shouldNotifyUser())) {
             onUnreadChangeRef.current?.(true);
           }
 

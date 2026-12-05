@@ -364,6 +364,7 @@ export interface ExternalAssistantTurnPersistInput {
   runtimeTurnAnchor?: RuntimeTurnAnchor;
   completionState?: 'partial';
   terminalStatus?: 'complete' | 'stopped' | 'error';
+  silentHeartbeat?: true;
 }
 
 export interface ExternalAssistantTurnPersistResult {
@@ -386,6 +387,7 @@ export async function appendAndPersistExternalAssistantTurn(
       runtimeTurnAnchor: input.runtimeTurnAnchor,
       completionState: input.completionState,
       terminalStatus: input.terminalStatus === 'complete' ? undefined : input.terminalStatus,
+      ...(input.silentHeartbeat ? { silentHeartbeat: input.silentHeartbeat } : {}),
     }) ?? undefined;
     active.patchMetadata({
       runtimeUsageTotals: lastPersistedRuntimeUsageTotals ?? undefined,
@@ -410,6 +412,7 @@ export async function appendAndPersistExternalAssistantTurn(
       runtimeTurnAnchor: input.runtimeTurnAnchor,
       completionState: input.completionState,
       terminalStatus: input.terminalStatus === 'complete' ? undefined : input.terminalStatus,
+      ...(input.silentHeartbeat ? { silentHeartbeat: input.silentHeartbeat } : {}),
     });
     appendedAssistant = true;
   }

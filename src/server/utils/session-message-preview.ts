@@ -233,7 +233,7 @@ function assistantPreviewText(
 ): string | null {
   const message = messages[index];
   const turn = message.turnId ? projection?.turns.get(message.turnId) : undefined;
-  if (message.messageKind === 'diagnostic' || message.completionState === 'partial' || message.terminalStatus
+  if (message.silentHeartbeat || message.messageKind === 'diagnostic' || message.completionState === 'partial' || message.terminalStatus
     || (message.transcriptState && message.transcriptState !== 'complete')
     || (turn && turn.status !== 'complete')) return null;
   // Older rows without a terminal receipt can also contain interrupted output.

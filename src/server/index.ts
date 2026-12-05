@@ -768,7 +768,7 @@ import {
   buildCronEventRelayMessage,
   neutralizeSystemReminderStructuralTags,
 } from './utils/cron-event-relay';
-import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, heartbeatReminderOpen, stripHeartbeatToken } from './utils/heartbeat-response';
+import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, heartbeatReminderOpen, heartbeatScenario, heartbeatDeliveryResult } from './utils/heartbeat-response';
 
 type PermissionMode = 'auto' | 'plan' | 'fullAgency' | 'custom';
 
@@ -10410,6 +10410,7 @@ async function main() {
             // ID to route events.
             requestId: string;
             receivedAt?: string;
+            originSessionKey?: string;
             sourceMetadata?: Record<string, unknown>;
             sourceType?: 'group';
             groupName?: string;
@@ -10952,6 +10953,7 @@ async function main() {
 
         try {
           const payload = (await request.json()) as {
+            surface?: 'primary-desktop' | 'primary-im';
             prompt: string;
             source: string;
             sourceId: string;
@@ -11129,6 +11131,7 @@ description: >
           }
 
           const ackMaxChars = payload.ackMaxChars ?? DEFAULT_HEARTBEAT_ACK_MAX_CHARS;
+          const primaryHeartbeat = payload.surface === 'primary-desktop' || payload.surface === 'primary-im';
           let enrichedPrompt: string;
           let alreadyWrappedSystemReminder = false;
 
@@ -11136,7 +11139,7 @@ description: >
             // Cron event prompt: completely replaces standard heartbeat prompt.
             // It already contains the hidden <system-reminder><HEARTBEAT> payload
             // plus a user-visible tail for the chat bubble.
-            enrichedPrompt = buildCronEventRelayMessage(effectiveCronEvents, { ackMaxChars });
+            enrichedPrompt = buildCronEventRelayMessage(effectiveCronEvents, { ackMaxChars, primaryHeartbeat });
             alreadyWrappedSystemReminder = true;
             // Push back non-cron events so they aren't lost — next heartbeat cycle will pick them up
             for (const e of otherEvents) {
@@ -11160,7 +11163,7 @@ description: >
           // Cron relay messages already carry that envelope and keep the visible
           // bubble text outside it.
           if (!alreadyWrappedSystemReminder) {
-            enrichedPrompt = `<system-reminder>\n${heartbeatReminderOpen(ackMaxChars)}\n${enrichedPrompt}\n</HEARTBEAT>\n</system-reminder>`;
+            enrichedPrompt = `<system-reminder>\n${heartbeatReminderOpen(ackMaxChars, primaryHeartbeat)}\n${enrichedPrompt}\n</HEARTBEAT>\n</system-reminder>`;
           }
 
           // Inject heartbeat prompt as user message. Ordinary heartbeat turns are
@@ -11170,8 +11173,6 @@ description: >
           // Heartbeat is unattended — bypass all permissions so tool use doesn't block.
           // Pass current model + providerEnv for consistency (undefined is also safe —
           // enqueueUserMessage treats it as "keep current provider" via pit-of-success semantics).
-          let text = '';
-
           const engine = getSessionEngine();
           const heartbeatMeta = engine.getCurrentSessionContext().sessionMeta;
           if (!heartbeatMeta?.configSnapshotAt) return respondAfterDrain({ status: 'error', reason: 'session_snapshot_required' }, 409);
@@ -11181,16 +11182,7 @@ description: >
             prompt: enrichedPrompt,
             sessionId: getRuntimeSessionIdForRequest(),
             workspacePath: agentDir,
-            scenario: {
-              type: 'agent-channel',
-              platform: payload.source?.split('_')[0] ?? 'unknown',
-              sourceType: payload.source?.includes('group')
-                ? 'group'
-                : 'private',
-              hostInteraction: normalizeHostInteractionCapability(
-                payload.hostInteraction,
-              ),
-            },
+            scenario: heartbeatScenario(payload),
             metadataBirthPending: payload.metadataBirthPending === true,
             permissionMode: heartbeatConfig.permissionMode,
             model: heartbeatConfig.model,
@@ -11221,31 +11213,10 @@ description: >
                   : 'Heartbeat failed'),
             });
           }
-          if (turnResult.channelDeliveryMode === 'tool_only') {
-            return respondAfterDrain({ status: 'suppressed', reason: 'tool_only' });
-          }
-          if (
-            engine.kind === 'builtin' &&
-            turnResult.assistantMessagePresent === false
-          ) {
-            return respondAfterDrain({
-              status: 'silent',
-              reason: 'no_response',
-            });
-          }
-          text = turnResult.text ?? '';
-
-          // Guard: message was enqueued but assistant response is empty → AI failed to respond
-          // (SDK wraps API errors as synthetic assistant messages with empty content in messages[])
-          if (!text.trim()) {
-            return respondAfterDrain({
-              status: 'error',
-              text: 'AI did not respond',
-            });
-          }
-
-          // Check HEARTBEAT_OK
-          const result = stripHeartbeatToken(text, ackMaxChars);
+          const result = heartbeatDeliveryResult(
+            turnResult.text ?? '', ackMaxChars, payload.surface, turnResult.channelDeliveryMode,
+            engine.kind === 'builtin' && turnResult.assistantMessagePresent === false,
+          );
 
           // Note: when cron events were drained, a 'silent' result here means the AI
           // received the cron prompt but still replied with HEARTBEAT_OK (or empty

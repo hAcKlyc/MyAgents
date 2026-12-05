@@ -36,6 +36,7 @@ import {
   MARKDOWN_URL_TRANSFORM,
   convertFrontmatter,
   remarkDisableSetextHeadings,
+  remarkLiteralReminderTags,
 } from '@/utils/markdownPipeline';
 import { canonicalizeLegacyMyAgentsResourceUrl } from '@/utils/myagentsProtocol';
 import { fileUrlToPath, resolveAgainstWorkspace } from '@/utils/workspaceFileLinks';
@@ -315,6 +316,7 @@ interface MarkdownProps {
   preserveNewlines?: boolean;
   /** User prose requires explicit # headings; documents retain Setext headings. */
   allowSetextHeadings?: boolean;
+  literalReminderTail?: boolean;
   /** Skip preprocessing (for rendering complete documents like file preview) */
   raw?: boolean;
   /** Active streaming tail: softly fade the bottom edge + show a breathing caret
@@ -465,7 +467,7 @@ const MarkdownChunk = memo(function MarkdownChunk({ source, remarkPlugins, rehyp
   );
 });
 
-const Markdown = memo(function Markdown({ children, compact = false, preserveNewlines = false, allowSetextHeadings = true, raw = false, basePath = '', workspacePath, streaming = false, footnoteNumbers, citationSources }: MarkdownProps) {
+const Markdown = memo(function Markdown({ children, compact = false, preserveNewlines = false, allowSetextHeadings = true, literalReminderTail = false, raw = false, basePath = '', workspacePath, streaming = false, footnoteNumbers, citationSources }: MarkdownProps) {
   const { t } = useTranslation('app');
   const citationUnavailable = t('markdown.citationUnavailable');
   // Skip preprocessing for raw mode (file preview) - preprocessing is for streaming chat messages.
@@ -498,8 +500,10 @@ const Markdown = memo(function Markdown({ children, compact = false, preserveNew
     const base = preserveNewlines ? MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : MARKDOWN_REMARK_PLUGINS_DEFAULT;
     const plugins: NonNullable<ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = base.map(plugin =>
       plugin === remarkRuntimeCitations ? [remarkRuntimeCitations, { sources: citationSources, unavailableLabel: citationUnavailable }] : plugin);
-    return allowSetextHeadings ? plugins : [...plugins, remarkDisableSetextHeadings];
-  }, [preserveNewlines, allowSetextHeadings, citationSources, citationUnavailable]);
+    if (!allowSetextHeadings) plugins.push(remarkDisableSetextHeadings);
+    if (literalReminderTail) plugins.push(remarkLiteralReminderTags);
+    return plugins;
+  }, [preserveNewlines, allowSetextHeadings, literalReminderTail, citationSources, citationUnavailable]);
 
   // The document directory resolves relative references; it never becomes a
   // workspace grant. Rust separately validates the resulting local/workspace read.

@@ -1186,34 +1186,35 @@ fn index_single_session(
 /// We must extract just the `text` blocks, skipping `tool_use` / `tool_result`
 /// / `thinking` blocks so only user-facing text is searchable.
 fn extract_text_content(msg: &serde_json::Value) -> String {
+    if msg.get("silentHeartbeat").and_then(|value| value.as_bool()) == Some(true) {
+        return String::new();
+    }
     let content = match msg.get("content") {
         Some(c) => c,
         None => return String::new(),
     };
 
-    if let Some(s) = content.as_str() {
-        // Try to parse as a stringified JSON array first (assistant path).
-        if let Ok(blocks) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
-            return blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        // Plain user message string. Hidden system-reminder payload is model
-        // context, not user-visible/searchable history.
-        return strip_leading_system_reminder(s);
-    }
-
-    // Legacy / raw array content.
-    if let Some(arr) = content.as_array() {
-        return arr
+    let text_blocks = |blocks: &[serde_json::Value]| {
+        let text = blocks
             .iter()
             .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
             .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
+        if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
+            strip_leading_system_reminder(&text)
+        } else {
+            text
+        }
+    };
+    if let Some(s) = content.as_str() {
+        if let Ok(blocks) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
+            return text_blocks(&blocks);
+        }
+        return strip_leading_system_reminder(s);
+    }
+    if let Some(arr) = content.as_array() {
+        return text_blocks(arr);
     }
 
     String::new()
@@ -1495,6 +1496,16 @@ mod tests {
         });
 
         assert_eq!(extract_text_content(&msg), "Space issue delivered");
+    }
+
+    #[test]
+    fn sibling_board_leaves_only_the_literal_user_tail_in_each_history_shape() {
+        let tail = "<system-reminder>literal user text</system-reminder>";
+        let text = format!("<system-reminder>\n<SIBLING_SESSIONS version=\"1\">hidden</SIBLING_SESSIONS>\n</system-reminder>\n{tail}");
+        let blocks = json!([{"type":"text","text":text}]);
+        for content in [json!(text), blocks.clone(), json!(blocks.to_string())] {
+            assert_eq!(extract_text_content(&json!({"role":"user","content":content})), tail);
+        }
     }
 
     #[test]

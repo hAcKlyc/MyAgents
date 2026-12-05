@@ -109,3 +109,20 @@ describe('Session environment and desktop presentation', () => {
     expect(buildSystemPromptAppend({ type: 'desktop' }, { channelBound: false })).toContain('<myagents-generative-ui>');
   });
 });
+
+describe('primary Session system guidance', () => {
+  it.each(['builtin','dsh','codex','claude-code','antigravity'] as const)('projects the same role and heartbeat protocol in %s', runtime => {
+    for (const channelBound of [true,false]) {
+      const text = (isPrimarySession: boolean) => {
+        const options = { runtime, isPrimarySession, channelBound };
+        return runtime === 'dsh' ? buildDshSystemContext({type:'desktop'},options).sections[2].text : buildSystemPromptAppend({type:'desktop'},options);
+      };
+      expect(text(true)).toContain('<myagents-primary-session>');
+      expect(text(true)).toContain('<myagents-heartbeat-instructions>');
+      expect(text(true)).toContain('HEARTBEAT_OK');
+      expect(text(true).includes('<myagents-generative-ui')).toBe(!channelBound);
+      expect(text(false)).not.toContain('<myagents-primary-session>');
+      expect(text(false)).not.toContain('<myagents-heartbeat-instructions>');
+    }
+  });
+});

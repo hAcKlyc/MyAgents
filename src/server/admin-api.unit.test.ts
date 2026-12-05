@@ -4660,6 +4660,17 @@ describe('admin-api Agent / Session discovery', () => {
     expect(JSON.stringify(result)).not.toContain('do-not-expose');
     expect(JSON.stringify(result)).not.toContain('enabled');
   });
+  it('wakes only the exact Agent of the desktop primary when no IM conversation exists', async () => {
+    const { handleImWake } = await import('./admin-api');
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,isPrimarySession:true,primaryAgentId:'agent-id',channels:[],defaultTarget:null})
+      .mockResolvedValueOnce({ok:true});
+    expect(await handleImWake({text:'check progress'})).toMatchObject({success:true});
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/im/wake','POST',{botId:'agent-id',text:'check progress'});
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,isPrimarySession:false,primaryAgentId:'other',channels:[],defaultTarget:null});
+    expect(await handleImWake({})).toMatchObject({success:false});
+    expect(managementApiMocks.managementApi.mock.calls.filter(([path]) => path === '/api/im/wake')).toHaveLength(1);
+  });
+
   it('separates registered channel platforms from plugin installation types in discovery', async () => {
     const channel = { id: 'wecom-connection', type: 'openclaw:wecom-openclaw-plugin', name: 'WeCom', enabled: true, botToken: 'never-disclose' };
     writeJson(join(scratch, '.myagents', 'config.json'), { agents: [{ id: 'agent-one', name: 'One', channels: [channel] }] });
