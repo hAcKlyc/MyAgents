@@ -1,4 +1,6 @@
-import { ensurePrimarySession, rotatePrimarySession, type PrimaryRuntimeSelection } from '@/api/primarySessionClient';
+import { ensurePrimarySession, type PrimaryRuntimeSelection } from '@/api/primarySessionClient';
+import { newDesktopSession } from '@/api/sessionHandoverClient';
+import type { FinishDesktopBirth, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentation';
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
@@ -135,7 +137,7 @@ import {
   recordingStop,
 } from '@/api/recording';
 import { recordGet } from '@/api/taskCenter';
-import { createSession, getSessions, updateSession } from '@/api/sessionClient';
+import { createSession, deleteSession, getSessions, updateSession } from '@/api/sessionClient';
 import { dismissTopmost } from '@/utils/closeLayer';
 import { dispatchAppShortcut } from '@/utils/appShortcuts';
 import { handleSelectAllKeydown } from '@/utils/selectAllRouter';
@@ -1632,6 +1634,19 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     new Map(),
   );
 
+  const runTabIdentityTransition = useCallback(<T,>(tabId: string, run: () => Promise<T>): Promise<T> => {
+    const predecessor = tabSessionIdentityTransitionsRef.current.get(tabId) ?? Promise.resolve();
+    const operation = predecessor.then(run);
+    const settled = operation.then(() => undefined, () => undefined);
+    tabSessionIdentityTransitionsRef.current.set(tabId, settled);
+    void settled.then(() => {
+      if (tabSessionIdentityTransitionsRef.current.get(tabId) === settled) {
+        tabSessionIdentityTransitionsRef.current.delete(tabId);
+      }
+    });
+    return operation;
+  }, []);
+
   // Update tab sessionId when backend creates real session (called from TabProvider)
   // This ensures Session singleton constraint works correctly:
   // - Tab.sessionId syncs with the actual session ID
@@ -1643,12 +1658,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       newSessionId: string,
       options?: AdoptMigratedSessionOptions,
     ): Promise<boolean> => {
-      const predecessor =
-        tabSessionIdentityTransitionsRef.current.get(tabId) ??
-        Promise.resolve();
-      const operation = predecessor
-        .catch(() => undefined)
-        .then(async (): Promise<boolean> => {
+      return runTabIdentityTransition(tabId, async () => {
           // Find the current tab to get the old sessionId
           const currentTab = tabWorkspaceController
             .getSnapshot()
@@ -1666,6 +1676,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             return false;
           }
           const oldSessionId = currentTab.sessionId;
+          if (options?.expectedSourceSessionId && oldSessionId !== options.expectedSourceSessionId && oldSessionId !== newSessionId) {
+            return false;
+          }
           const identityChanges = oldSessionId !== newSessionId;
           const releaseTargetTransition = identityChanges
             ? tryClaimSessionResourceTransition(
@@ -1771,19 +1784,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             releaseTargetTransition?.();
           }
         });
-      const settled = operation.then(
-        () => undefined,
-        () => undefined,
-      );
-      tabSessionIdentityTransitionsRef.current.set(tabId, settled);
-      void settled.finally(() => {
-        if (tabSessionIdentityTransitionsRef.current.get(tabId) === settled) {
-          tabSessionIdentityTransitionsRef.current.delete(tabId);
-        }
-      });
-      return operation;
     },
-    [tabWorkspaceController],
+    [runTabIdentityTransition, tabWorkspaceController],
   );
 
   const performCloseTab = useCallback(
@@ -1866,8 +1868,6 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     ) => {
       const activeTabId = tabWorkspaceController.getSnapshot().activeTabId;
       if (!activeTabId) return false;
-      const launchTab = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === activeTabId);
-      if (launchTab?.view === 'chat' && launchTab.awaitingRuntimeBirth) return false;
 
       // Per-tab launch guard: prevent concurrent launches on the same tab
       // A second launch would overwrite the first's initialMessage and kill its sidecar
@@ -2627,17 +2627,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       sessionId: string,
       sessionAgentDir: string,
       title: string,
-      opts?: { pendingFilePreview?: FilePreviewIntent; reservedTabId?: string },
+      opts?: { pendingFilePreview?: FilePreviewIntent },
     ): Promise<boolean> => {
-      const reserved = opts?.reservedTabId ? tabWorkspaceController.capture(opts.reservedTabId) : undefined;
-      if (opts?.reservedTabId && !tabWorkspaceController.getSnapshot().tabs.some(tab =>
-        tab.id === opts.reservedTabId && tab.view === 'chat' && tab.awaitingRuntimeBirth)) return false;
-      if (!reserved && tabWorkspaceController.getSnapshot().tabs.length >= MAX_TABS) {
+      if (tabWorkspaceController.getSnapshot().tabs.length >= MAX_TABS) {
         toastRef.current.info(t('appChrome.maxTabsReached'));
         return false;
       }
       const newTab: ChatTab = {
-        id: reserved?.id ?? generateTabId(),
+        id: generateTabId(),
         agentDir: sessionAgentDir,
         sessionId,
         view: 'chat',
@@ -2657,10 +2654,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       // instant visual feedback, it commits the workspace snapshot before a
       // warm Sidecar can resolve ensure and reach the post-ensure liveness check.
       // The controller serializes lifecycle mutations against that same authority.
-      flushSync(() => {
-        if (reserved) tabWorkspaceController.replaceMany([{ captured: reserved, replacement: newTab, mount: 'immediate' }]);
-        else tabWorkspaceController.append(newTab, { mount: 'immediate' });
-      });
+      flushSync(() => tabWorkspaceController.append(newTab, { mount: 'immediate' }));
       const materialized = await materializeExistingSessionTab(
         newTab.id,
         sessionId,
@@ -2689,7 +2683,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       sessionAgentDir: string,
       title: string,
       historyEntrySource?: HistoryEntrySource,
-      options?: { pendingFilePreview?: FilePreviewIntent; reservedTabId?: string },
+      options?: { pendingFilePreview?: FilePreviewIntent },
     ): Promise<boolean> => {
       const releaseTransition = tryClaimSessionResourceTransition(
         sessionResourceTransitionsRef.current,
@@ -2803,56 +2797,59 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     }
   }, [handleOpenTargetSession, t, tabWorkspaceController]);
 
-  const handleStartRuntime = useCallback(async (tabId: string, sourceSessionId: string, project: Project | undefined,
-    primary: boolean, selection: PrimaryRuntimeSelection) => {
-    const tabs = tabWorkspaceController.getSnapshot().tabs;
-    const source = tabs.find(tab => tab.id === tabId);
-    if (source?.view !== 'chat' || source.sessionId !== sourceSessionId || !source.agentDir) return;
-    if (tabs.length >= MAX_TABS) {
-      toastRef.current.info(t('appChrome.maxTabsReached'));
-      return;
-    }
-    // A pending Chat has no composer or Sidecar owner. It holds the real slot through the
-    // irreversible Rust commit, including when the user changes focus or closes other Tabs.
-    const reserved: ChatTab = {
-      id: generateTabId(), view: 'chat', agentDir: source.agentDir, sessionId: null,
-      title: 'New Chat', sidecarConfigDisposition: 'pending', awaitingRuntimeBirth: true,
+  const prepareChatReplacement = useCallback(async (
+    tabId: string,
+    sourceSessionId: string,
+    project: Project | undefined,
+    expectedPrimary: boolean,
+    selection?: PrimaryRuntimeSelection,
+  ): Promise<PreparedDesktopSession> => {
+    const currentSource = () => tabWorkspaceController.getSnapshot().tabs.find(tab =>
+      tab.id === tabId && tab.view === 'chat' && tab.sessionId === sourceSessionId);
+    const source = currentSource();
+    if (source?.view !== 'chat' || !source.agentDir) throw new Error('The source Tab changed.');
+
+    const prepared = await newDesktopSession({
+      oldSessionId: sourceSessionId,
+      tabId,
+      newChat: { expectedPrimary, runtimeSelection: selection },
+    });
+    if (!prepared.createNewSidecar) return prepared;
+    if (!currentSource()) throw new Error('The source Tab changed.');
+
+    const projectId = prepared.workspaceProjectId ?? (project && isProjectVisibleToUser(project) ? project.id : undefined);
+    const managed = selection?.runtimeSource === 'managed-provider' ? managedCodexSessionIdentity(selection.model) : undefined;
+    const target = await createSession(prepared.workspacePath ?? source.agentDir, selection?.runtime, {
+      ...selection,
+      projectId,
+      providerExecutionIdentity: managed?.providerExecutionIdentity,
+      validateRuntimeSelection: !!selection,
+      origin: { kind: 'desktop', surface: 'new_chat_button' },
+    });
+
+    return {
+      newSessionId: target.id,
+      createNewSidecar: false,
+      openPublishedTarget: true,
+      workspacePath: target.agentDir,
+      finishBirth: async (accepted) => {
+        if (!accepted) {
+          await deleteSession(target.id);
+          return;
+        }
+        if (!selection) return;
+        const patch = target.providerExecutionIdentity ? {
+          runtimeBackedProviderSelection: target.providerExecutionIdentity,
+        } : {
+          ...runtimeChoicePatch(runtimeOption(selection.runtime, selection.runtimeSource)),
+          ...((selection.runtime === 'builtin' || selection.runtime === 'dsh')
+            ? { providerId: target.providerId, model: target.model ?? undefined } : {}),
+        };
+        const route = await prepareRuntimeSessionLaunch(sourceSessionId, projectId, project?.agentId, false, patch);
+        if (route.primaryAgentId) throw new Error('The primary Session changed.');
+      },
     };
-    if (!openTabNow(reserved)) return;
-    try {
-      const patch = {
-        ...runtimeChoicePatch(runtimeOption(selection.runtime, selection.runtimeSource)),
-        ...((selection.runtime === 'builtin' || selection.runtime === 'dsh')
-          ? { providerId: selection.providerId, model: selection.model } : {}),
-      };
-      const route = await prepareRuntimeSessionLaunch(sourceSessionId, project?.id, project?.agentId, primary, patch);
-      const currentTabs = tabWorkspaceController.getSnapshot().tabs;
-      if (!currentTabs.some(tab => tab.id === source.id && tab.view === 'chat' && tab.sessionId === sourceSessionId) ||
-          !currentTabs.some(tab => tab.id === reserved.id && tab.view === 'chat' && tab.awaitingRuntimeBirth)) return;
-      let target: SessionMetadata;
-      const workspace = route.project;
-      if (route.primaryAgentId) {
-        const rotation = await rotatePrimarySession(route.primaryAgentId, sourceSessionId, selection);
-        target = await readSessionMetadataForOpen(rotation.sessionId);
-      } else {
-        const managed = selection.runtimeSource === 'managed-provider' ? managedCodexSessionIdentity(selection.model) : undefined;
-        target = await createSession(workspace?.path ?? source.agentDir, selection.runtime, {
-          ...selection, providerExecutionIdentity: managed?.providerExecutionIdentity,
-          ...(workspace?.agentId && isProjectVisibleToUser(workspace) ? { projectId: workspace.id } : {}),
-          origin: { kind: 'desktop', surface: 'new_chat_button' },
-        });
-      }
-      await handleOpenTargetSession(target.id, target.agentDir, getSessionDisplayText(target), undefined, { reservedTabId: reserved.id });
-    } catch (error) {
-      toastRef.current.error(t('appChrome.launchFailed', { message: String(error) }));
-    } finally {
-      const pending = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === reserved.id);
-      if (pending?.view === 'chat' && pending.awaitingRuntimeBirth) {
-        const captured = tabWorkspaceController.capture(pending.id);
-        if (captured) tabWorkspaceController.removeMany([{ captured }], createNewTab, source.id);
-      }
-    }
-  }, [handleOpenTargetSession, openTabNow, t, tabWorkspaceController]);
+  }, [tabWorkspaceController]);
 
   // Startup restore reuses the existing Tab persistence owner for both Chat and
   // Record. Chat candidates keep their Session opening admission; Record
@@ -3147,104 +3144,107 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
    * Prepare a distinct conversation before releasing this Tab's source owner.
    */
   const handleNewSession = useCallback(
-    async (tabId: string, sourceSessionId: string, newWorkspacePath?: string, workspaceProjectId?: string, publishedTargetId?: string): Promise<boolean> => {
-      const currentTab = tabWorkspaceController
-        .getSnapshot()
-        .tabs.find((t) => t.id === tabId);
-      if (
-        currentTab?.view !== 'chat' ||
-        currentTab.sessionId !== sourceSessionId ||
-        !currentTab.agentDir
-      ) {
-        return false;
-      }
-
-      const oldSessionId = currentTab.sessionId;
-      const publishedMetadata = publishedTargetId && !newWorkspacePath ? await readSessionMetadataForOpen(publishedTargetId) : undefined;
-      const workspacePath = newWorkspacePath ?? publishedMetadata?.agentDir ?? currentTab.agentDir;
-      const releaseOpening = publishedTargetId ? tryClaimSessionResourceTransition(
-        sessionResourceTransitionsRef.current, publishedTargetId, 'opening', tabId,
-      ) : undefined;
-      if (publishedTargetId && !releaseOpening) return false;
-
-      // Each birth needs its own slot, including when the source is pending.
-      const targetSessionId = publishedTargetId ?? createPendingSessionId(`${tabId}-${crypto.randomUUID()}`);
-      try {
-        if (publishedTargetId && tabWorkspaceController.getSnapshot().tabs.some(tab =>
-          tab.view === 'chat' && tab.id !== tabId && tab.sessionId === publishedTargetId)) return false;
-        const ensured = await ensureSessionSidecar(
-          targetSessionId,
-          workspacePath,
-          'tab',
-          tabId,
-          ...(!publishedTargetId && workspaceProjectId ? [{ projectId: workspaceProjectId }] as const : [] as const),
-        );
-        if (!(await reconcileSessionTabActivation(targetSessionId, tabId))) {
-          throw new Error(
-            `Rust refused owner reconcile for session ${targetSessionId} and tab ${tabId}`,
-          );
-        }
-        const sourceTab = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === tabId);
-        if (sourceTab?.view !== 'chat' || sourceTab.sessionId !== oldSessionId) {
-          await releaseTabSession(targetSessionId, tabId);
+    (tabId: string, sourceSessionId: string, newWorkspacePath?: string, workspaceProjectId?: string, publishedTargetId?: string, finishBirth?: FinishDesktopBirth): Promise<boolean> =>
+      runTabIdentityTransition(tabId, async () => {
+        const currentTab = tabWorkspaceController
+          .getSnapshot()
+          .tabs.find((t) => t.id === tabId);
+        if (
+          currentTab?.view !== 'chat' ||
+          currentTab.sessionId !== sourceSessionId ||
+          !currentTab.agentDir
+        ) {
           return false;
         }
-        if (!publishedTargetId) await stopSseProxy(tabId);
 
-        // PRD 0.2.19 cross-review fix (B4): mark the upcoming session_new as
-        // 'new_chat_button' provenance. handleNewSession is the AI-running variant
-        // of resetSession (user clicked "新对话" while AI was still streaming) —
-        // without this, chat:system-init would fall back to 'launcher_input' and
-        // silently misclassify all AI-running new-session opens.
-        setPendingSessionBirth(
-          tabId,
-          birthContextForSurface('new_chat_button'),
-        );
+        const oldSessionId = currentTab.sessionId;
+        const publishedMetadata = publishedTargetId && !newWorkspacePath ? await readSessionMetadataForOpen(publishedTargetId) : undefined;
+        const workspacePath = newWorkspacePath ?? publishedMetadata?.agentDir ?? currentTab.agentDir;
+        const releaseOpening = publishedTargetId ? tryClaimSessionResourceTransition(
+          sessionResourceTransitionsRef.current, publishedTargetId, 'opening', tabId,
+        ) : undefined;
+        if (publishedTargetId && !releaseOpening) return false;
 
-        // Update tab state → TabProvider will detect sessionId change and reconnect
-        // Fresh sidecar for the new session → 'push' (overwrites any stale disposition)
-        // on the new session (e.g. user clicks "New Session" while still in IM Bot adoption window)
-        flushSync(() => tabWorkspaceController.update(tabId, 'chat', (tab) => ({
-          ...tab,
-          agentDir: workspacePath,
-          sessionId: targetSessionId,
-          discussionId: undefined,
-          initialMessage: undefined,
-          sidecarConfigDisposition: !publishedTargetId || ensured.isNew ? 'push' : 'adopt',
-        })));
-        // Rust already retained source work/recovery with its background owner.
-        // Retire only this old Tab token after publishing the ready target;
-        // source lifecycle settlement must not delay use of the new conversation.
-        if (!publishedTargetId) void releaseTabSession(oldSessionId, tabId).catch(error => {
-          console.warn('[App] Failed to release previous conversation Tab owner:', error);
-        });
-        const fbResult = await migrateFloatingBallSessionBinding(
-          oldSessionId,
-          targetSessionId,
-        ).catch(error => {
-          console.warn('[App] Floating ball binding did not follow the new conversation:', error);
-          return null;
-        });
-        if (fbResult?.migrated) {
-          console.log(
-            `[App] Floating ball session binding migrated to Session: ${oldSessionId} -> ${targetSessionId}, notified=${fbResult.notified}`,
+        // Each birth needs its own slot, including when the source is pending.
+        const targetSessionId = publishedTargetId ?? createPendingSessionId(`${tabId}-${crypto.randomUUID()}`);
+        try {
+          if (publishedTargetId && tabWorkspaceController.getSnapshot().tabs.some(tab =>
+            tab.view === 'chat' && tab.id !== tabId && tab.sessionId === publishedTargetId)) return false;
+          const ensured = await ensureSessionSidecar(
+            targetSessionId,
+            workspacePath,
+            'tab',
+            tabId,
+            ...(!publishedTargetId && workspaceProjectId ? [{ projectId: workspaceProjectId }] as const : [] as const),
           );
+          if (!(await reconcileSessionTabActivation(targetSessionId, tabId))) {
+            throw new Error(
+              `Rust refused owner reconcile for session ${targetSessionId} and tab ${tabId}`,
+            );
+          }
+          const sourceStillAttached = () => tabWorkspaceController.getSnapshot().tabs.some(tab =>
+            tab.id === tabId && tab.view === 'chat' && tab.sessionId === oldSessionId);
+          if (finishBirth && sourceStillAttached()) await finishBirth(true);
+          if (!sourceStillAttached()) {
+            await releaseTabSession(targetSessionId, tabId);
+            return false;
+          }
+          if (!publishedTargetId) await stopSseProxy(tabId);
+
+          // PRD 0.2.19 cross-review fix (B4): mark the upcoming session_new as
+          // 'new_chat_button' provenance. handleNewSession is the AI-running variant
+          // of resetSession (user clicked "新对话" while AI was still streaming) —
+          // without this, chat:system-init would fall back to 'launcher_input' and
+          // silently misclassify all AI-running new-session opens.
+          setPendingSessionBirth(
+            tabId,
+            birthContextForSurface('new_chat_button'),
+          );
+
+          // Update tab state → TabProvider will detect sessionId change and reconnect
+          // Fresh sidecar for the new session → 'push' (overwrites any stale disposition)
+          // on the new session (e.g. user clicks "New Session" while still in IM Bot adoption window)
+          flushSync(() => tabWorkspaceController.update(tabId, 'chat', (tab) => ({
+            ...tab,
+            agentDir: workspacePath,
+            sessionId: targetSessionId,
+            discussionId: undefined,
+            initialMessage: undefined,
+            sidecarConfigDisposition: !publishedTargetId || ensured.isNew ? 'push' : 'adopt',
+          })));
+          // Rust already retained source work/recovery with its background owner.
+          // Retire only this old Tab token after publishing the ready target;
+          // source lifecycle settlement must not delay use of the new conversation.
+          if (!publishedTargetId) void releaseTabSession(oldSessionId, tabId).catch(error => {
+            console.warn('[App] Failed to release previous conversation Tab owner:', error);
+          });
+          const fbResult = await migrateFloatingBallSessionBinding(
+            oldSessionId,
+            targetSessionId,
+          ).catch(error => {
+            console.warn('[App] Floating ball binding did not follow the new conversation:', error);
+            return null;
+          });
+          if (fbResult?.migrated) {
+            console.log(
+              `[App] Floating ball session binding migrated to Session: ${oldSessionId} -> ${targetSessionId}, notified=${fbResult.notified}`,
+            );
+          }
+          console.log(
+            `[App] handleNewSession: Attached Sidecar for Session ${targetSessionId}`,
+          );
+          return true;
+        } catch (error) {
+          await releaseTabSession(targetSessionId, tabId).catch(cleanupError => {
+            console.warn('[App] Failed to release unadopted new conversation:', cleanupError);
+          });
+          console.error('[App] handleNewSession failed:', error);
+          throw error;
+        } finally {
+          releaseOpening?.();
         }
-        console.log(
-          `[App] handleNewSession: Attached Sidecar for Session ${targetSessionId}`,
-        );
-        return true;
-      } catch (error) {
-        await releaseTabSession(targetSessionId, tabId).catch(cleanupError => {
-          console.warn('[App] Failed to release unadopted new conversation:', cleanupError);
-        });
-        console.error('[App] handleNewSession failed:', error);
-        throw error;
-      } finally {
-        releaseOpening?.();
-      }
-    },
-    [tabWorkspaceController],
+      }),
+    [runTabIdentityTransition, tabWorkspaceController],
   );
 
   const handleSelectTab = useCallback(
@@ -4901,7 +4901,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       onOpenHistorySession: handleOpenChatHistorySession,
       onOpenHistoryTag: handleOpenHistoryTag,
       onNewSession: handleNewSession,
-      onStartRuntime: handleStartRuntime,
+      onPrepareNewSession: prepareChatReplacement,
       onLaunchRuntimeBackedProviderSession:
         handleLaunchRuntimeBackedProviderSession,
       onUpdateGenerating: updateTabGenerating,
@@ -4926,7 +4926,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       handleFilePreviewIntentConsumed,
       handleForkSession,
       handleLaunchRuntimeBackedProviderSession,
-      handleNewSession, handleStartRuntime,
+      handleNewSession, prepareChatReplacement,
       handleOpenChatHistorySession,
       handleOpenHistoryTag,
       handleRenameSession,

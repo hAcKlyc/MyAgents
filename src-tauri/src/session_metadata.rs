@@ -36,17 +36,6 @@ fn persisted_session_row(session_id: &str) -> Option<Value> {
     Some(session.clone())
 }
 
-pub(crate) fn persisted_session_birth_selection(session_id: &str) -> Option<Value> {
-    let row = persisted_session_row(session_id)?;
-    let mut selection = serde_json::Map::new();
-    for key in ["runtime", "runtimeSource", "providerId", "model", "providerExecutionIdentity"] {
-        if let Some(value) = row.get(key).filter(|value| !value.is_null()) {
-            selection.insert(key.to_string(), value.clone());
-        }
-    }
-    Some(Value::Object(selection))
-}
-
 pub(crate) fn persisted_session_workspace(session_id: &str) -> Option<SessionWorkspace> {
     serde_json::from_value(persisted_session_row(session_id)?).ok()
 }

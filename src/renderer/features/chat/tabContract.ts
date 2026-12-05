@@ -70,7 +70,6 @@ export interface ChatTab extends TabBase<'chat'> {
   agentDir: string;
   sessionId: string | null;
   /** Transient Tab projection. The persistence codec omits these fields. */
-  awaitingRuntimeBirth?: boolean;
   idleForParking?: boolean;
   parking?: { phase: 'parking' | 'parked' | 'waking'; ownerReady?: boolean; failed?: boolean };
   isGenerating?: boolean;

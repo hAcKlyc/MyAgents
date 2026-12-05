@@ -21,7 +21,7 @@ export function createChatTabLifecycle({
   log,
 }: ChatLifecycleDependencies): TabLifecycleAdapter<ChatTab> {
   return {
-    prepareClose: tab => tab.awaitingRuntimeBirth ? 'blocked' : flushFileEdits ? flushFileEdits(tab.id).then(saved => saved ? 'allow' : 'blocked') : 'allow',
+    prepareClose: tab => flushFileEdits ? flushFileEdits(tab.id).then(saved => saved ? 'allow' : 'blocked') : 'allow',
     afterDetach: async (tab) => {
       if (tab.sessionId && tab.isGenerating) notifyBackgroundContinuation(tab);
       await detachChatTabResources(tab, {

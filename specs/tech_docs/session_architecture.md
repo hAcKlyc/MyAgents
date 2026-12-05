@@ -202,7 +202,9 @@ Retry 的 `model` / `reasoningEffort` 是与普通发送一致的可选发送意
 
 Stop/Reset 的结果也由 SessionEngine 决定。Stop 的回执或超时不代表 turn 已结束；前端等待执行事件，缺失时读取 `/api/session-state`，并丢弃已被更新执行事件、恢复或连接代际取代的读结果。Reset 成功返回前由 adapter 通过既有 publisher 发布新 identity 的 desktop 元数据和当前执行配置快照，并等待 writer 的 `flushForMutation` 确认磁盘可见；保证尚未发送首条消息也能绑定 Task/Goal、重启后仍能恢复模型配置。
 
-桌面新对话统一调用 Rust `cmd_new_desktop_session`，前端的 Channel 状态轮询仅供展示，不能决定 reset 路径。Rust 从 Router 查询 source 的当前 binding，并在 peer / projection / Session lifecycle fence 下校验实际 owners；同一 lifecycle owner 校验 Tab、持久 owner 与当前进程：空闲且可独占迁移时复用原进程；有其它 owner、离线渠道 binding、进程恢复中或已有执行时，保留 source 及原渠道绑定，由 App 在同一 Tab 准备独立新会话。活动状态暂时不可读取也走保留 source 的路径，而不是据此重置或拒绝新建；保活复用既有 BackgroundCompletion owner/poller。前端只消费裁决结果，不再二次探测忙碌状态。每次独立新建使用唯一 pending key，不能复用 Tab 首次出生的 pending key；新进程就绪前不释放 source Tab owner；新 Tab 投影提交后异步释放精确的旧 Tab owner，不能让旧会话恢复或释放锁阻塞新会话使用。`pending-*` 仅是 Manager bootstrap key：Rust 在 pinned generation 上读取 Runtime 的 canonical identity，再由 adapter 在 mutation boundary 核对它；不能把临时 key 当作 Product Session ID。Node 的 `/api/session/new-conversation` 在 adapter mutation boundary 内核对 expected source，完成 reset 和 durable publication 后才回执成功；`/chat/reset` 不再接受无 Rust admission 的切换。
+对话页「新对话」和 Runtime 菜单经 Rust `cmd_new_desktop_session` 校验精确来源 Tab owner。主对话由协调器发布新 Session 并提交主指针与 IM 绑定，普通对话保持原身份，由 App 通过 Global Sidecar 发布独立目标。主按钮以最新持久 Agent 配置出生，菜单以明确 Runtime 出生。显式选择更新 Agent 默认，主对话在轮换事务中提交，普通对话在目标 Sidecar 就绪后写入。Team AI 继续按团队配置隔离。其它调用保留已有的 Rust reset 路径。
+
+桌面来源保活复用既有 BackgroundCompletion owner/poller。Renderer 只接纳 Rust 返回的来源裁决和已发布的目标，不重新探测忙碌状态。旧的原进程迁移路径仍在 Session lifecycle fence 下校验 Tab、持久 owner 与当前进程，Node 的 `/api/session/new-conversation` 在 adapter mutation boundary 核对 expected source，完成 reset 和 durable publication 后才回执。
 
 同一 Tab 切换到独立新建的 pending Session 时，`TabProvider` 必须在新订阅接入前结束旧 Session 的展示生命周期：复用与原地迁移相同的清理入口，清除消息、流式缓冲、消息 ID 去重、交互状态和标题。消息 ID 只在各自 Session 内唯一；保留旧投影会把新消息误认为旧消息。pending→canonical 是同一会话的实体化，必须保留已经显示的首轮内容；同会话重连也不得清空历史。
 
@@ -288,7 +290,7 @@ SSE transport 断开不代表用户取消，也不拥有 abort 权限。turn 继
 
 会改变当前 Session snapshot、队列边界或阻塞式交互 UI 的事件必须携带 `sessionId`，并通过 `sessionScopedEventGuards.ts` 与当前 Tab identity 比较。pending→real 等已被 lifecycle authority 确认的 identity upgrade 可以沿用 transport；普通 real→real 历史导航必须 new/jump/revive 到目标 Tab，不能把旧连接标签当业务 authority。
 
-主对话在原 Tab 换新时，Rust 已发布目标，Renderer 以该目标的工作目录接入。旧、新物理 SSE 各有独立订阅键，两个 Session 上的逻辑 Tab owner 一致。目标 `chat:init` 或同代快照应用后释放旧订阅和旧 Session 的 Tab owner。若另一次独立换新取代尚未就绪的目标，Tab 结算已放弃的交接链。切 Runtime 先预留独立 Tab 容量，旧 Tab 保持原历史。
+原 Tab 换新以已发布目标的工作目录接入。旧、新物理 SSE 各有独立订阅键，两个 Session 上的逻辑 Tab owner 一致。目标 `chat:init` 或同代快照应用后释放旧订阅，并在 Rust 释放旧 Tab owner 时交接仍在执行的工作。即使来源使用 pending key，换到另一个已发布会话也重新订阅。若另一次独立换新取代尚未就绪的目标，Tab 结算已放弃的交接链。
 
 Renderer 的 execution activity 由 `TabProvider` / Companion 对当前 Session 的 REST snapshot 与 `chat:status` 投影。`chat:message-complete/stopped/error` 只结束一轮的消息展示，不能把整个 Session 改为空闲：Builtin 有排队工作时持续 running，不会重复广播相同状态。消息归档只清 streaming 引用；backend idle/error、Session reset 或 replacement 才清 execution activity。不要通过增加另一个 `isGenerating` truth source 或延时隐藏状态错位。
 

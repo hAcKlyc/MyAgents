@@ -347,7 +347,7 @@ async fn change_primary<R: Runtime>(
         }
         return Err(error);
     }
-    if let Some(old) = previous {
+    if let Some(old) = previous.filter(|_| channel_birth) {
         if let Err(error) = crate::sidecar::start_headless_background_completion(app, &manager, old)
         {
             ulog_warn!(
@@ -447,8 +447,6 @@ pub(crate) async fn rotate_desktop<R: Runtime>(
         return Err("stale_primary".into());
     }
     let refresh = selection.is_some();
-    let selection =
-        selection.or_else(|| crate::session_metadata::persisted_session_birth_selection(source));
     let change = change_primary(app, agent, selection, false, refresh, None).await?;
     drop(mutation);
     if refresh {
@@ -533,22 +531,6 @@ pub async fn cmd_ensure_primary_session<R: Runtime>(
     ensure_primary_session(&app, &agent_id)
         .await
         .map(|session_id| PrimarySessionId { session_id })
-}
-
-#[tauri::command]
-pub async fn cmd_rotate_primary_session_with_runtime<R: Runtime>(
-    app: AppHandle<R>,
-    agent_id: String,
-    expected_source_session_id: String,
-    runtime_selection: PrimaryRuntimeSelection,
-) -> Result<PrimarySessionChange, String> {
-    rotate_desktop(
-        &app,
-        &agent_id,
-        &expected_source_session_id,
-        Some(serde_json::to_value(runtime_selection).map_err(|error| error.to_string())?),
-    )
-    .await
 }
 
 #[derive(Serialize)]
@@ -1185,6 +1167,11 @@ mod tests {
             );
         }
         assert_eq!(payload["projectId"], "project");
+        if payload["origin"]["kind"] == "desktop" && payload["validateRuntimeSelection"].is_null() {
+            for field in ["runtime", "runtimeSource", "providerId", "model", "providerExecutionIdentity"] {
+                assert!(payload.get(field).is_none(), "default birth must resolve {field} from the Agent");
+            }
+        }
         let count = fixture.count.fetch_add(1, Ordering::SeqCst);
         let id = format!("session-{}", count + 1);
         assert_ne!(

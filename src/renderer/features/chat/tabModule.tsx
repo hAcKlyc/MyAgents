@@ -1,4 +1,4 @@
-import type { OpenNewSidecar } from '@/context/desktopSessionTransition';
+import type { OpenNewSidecar, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
 import { lazy, memo, Suspense } from 'react';
 
@@ -51,7 +51,7 @@ export interface ChatRenderBinding {
     historyEntrySource?: HistoryEntrySource,
   ) => Promise<void>;
   onOpenHistoryTag?: (tag: string) => void;
-  onStartRuntime?: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection: PrimaryRuntimeSelection) => Promise<void>;
+  onPrepareNewSession?: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
   onNewSession: (tabId: string, ...args: Parameters<OpenNewSidecar>) => Promise<boolean>;
   onLaunchRuntimeBackedProviderSession: (
     project: Project,
@@ -92,7 +92,6 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
   binding: ChatRenderBinding;
 }) {
   const { t } = useTranslation('chat');
-  if (tab.awaitingRuntimeBirth) return <ChatBootOverlay />;
   return (
     <TabProvider
       tabId={tab.id}
@@ -127,7 +126,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onOpenSessionInNewTab={(sessionId, title) =>
               binding.onOpenHistorySession(tab.id, sessionId, title, 'chat_dropdown_new_tab')
             }
-            onStartRuntime={binding.onStartRuntime && ((...args) => binding.onStartRuntime!(tab.id, ...args))}
+            onPrepareNewSession={binding.onPrepareNewSession && ((...args) => binding.onPrepareNewSession!(tab.id, ...args))}
             onNewSession={(...args) => binding.onNewSession(tab.id, ...args)}
             onLaunchRuntimeBackedProviderSession={binding.onLaunchRuntimeBackedProviderSession}
             startupError={binding.startupError?.(tab.id)}
@@ -165,7 +164,6 @@ export const chatTabModule = {
       contextualSubtitle: hasSessionTitle,
       isGenerating: tab.isGenerating,
       hasUnread: tab.hasUnread,
-      closeDisabled: tab.awaitingRuntimeBirth,
     };
   },
   identity: (tab) => `${tab.sessionId ?? ''}\n${tab.agentDir}`,

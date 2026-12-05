@@ -20,13 +20,6 @@ export async function ensurePrimarySession(agentId: string) {
   return invoke<{ sessionId: string }>('cmd_ensure_primary_session', { agentId });
 }
 
-export async function rotatePrimarySession(agentId: string, expectedSourceSessionId: string, runtimeSelection: PrimaryRuntimeSelection) {
-  const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<{ previousSessionId: string; sessionId: string }>('cmd_rotate_primary_session_with_runtime', {
-    agentId, expectedSourceSessionId, runtimeSelection,
-  });
-}
-
 export async function listPrimaryImCandidates(agentId: string) {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke<PrimaryImCandidate[]>('cmd_list_agent_private_im_candidates', { agentId });

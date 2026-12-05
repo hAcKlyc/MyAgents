@@ -495,7 +495,11 @@ describe('TabProvider sub-agent lifecycle projection', () => {
 });
 
 describe('TabProvider session activity ownership', () => {
-  it.each(['baseline', 'superseded'] as const)('retires the published predecessor when the target is %s', async outcome => {
+  it.each([
+    ['old-primary', 'baseline'],
+    ['pending-source', 'baseline'],
+    ['old-primary', 'superseded'],
+  ] as const)('retires the published predecessor %s on %s', async (source, outcome) => {
     tauriHarness.proxyFetch.mockImplementation(() => new Promise(() => {}));
     let status: StatusHandler | undefined;
     const targetConnection = {
@@ -513,7 +517,7 @@ describe('TabProvider session activity ownership', () => {
       } })}>rotate primary</button>;
     }
     function Owner() {
-      const [session, setSession] = useState('old-primary');
+      const [session, setSession] = useState<string>(source);
       return <TabProvider tabId="primary-tab" agentDir="/tmp/primary" sessionId={session} claimSessionOpeningTransition={allowSessionOpening}>
         <NewPrimaryButton adopt={setSession} />
         <button onClick={() => setSession('pending-unrelated')}>open unrelated</button>
@@ -536,7 +540,7 @@ describe('TabProvider session activity ownership', () => {
     } else {
       fireEvent.click(screen.getByText('open unrelated'));
     }
-    await waitFor(() => expect(releaseTabSession).toHaveBeenCalledWith('old-primary', 'primary-tab'));
+    await waitFor(() => expect(releaseTabSession).toHaveBeenCalledWith(source, 'primary-tab', { preserveWork: true }));
     expect(sseHarness.connection.disconnect).toHaveBeenCalledOnce();
     if (outcome === 'baseline') expect(targetConnection.disconnect).not.toHaveBeenCalled();
   });
@@ -1842,7 +1846,7 @@ describe('TabProvider session activity ownership', () => {
       runtime: 'builtin',
     });
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-refused-upgrade'));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-refused-upgrade', { expectedSourceSessionId: 'pending-refused-upgrade' }));
     expect(readActivity().sessionId).toBe('pending-refused-upgrade');
     expect(tauriHarness.proxyFetch.mock.calls.some(([url]) =>
       url.includes('/sessions/real-refused-upgrade'),
@@ -1873,7 +1877,7 @@ describe('TabProvider session activity ownership', () => {
       runtime: 'builtin',
     });
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-delayed-upgrade'));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-delayed-upgrade', { expectedSourceSessionId: 'pending-delayed-upgrade' }));
     expect(readActivity().sessionId).toBe('pending-delayed-upgrade');
 
     await act(async () => {
@@ -1917,7 +1921,7 @@ describe('TabProvider session activity ownership', () => {
       JSON.stringify({ id: 'real-birth', runtime: 'dsh' }),
     ));
     expect(screen.getByTestId('live-runtime-session-id')).toHaveTextContent('real-birth');
-    expect(onSessionIdChange).toHaveBeenCalledWith('real-birth');
+    expect(onSessionIdChange).toHaveBeenCalledWith('real-birth', { expectedSourceSessionId: 'pending-birth-metadata' });
     expect(tauriHarness.proxyFetch.mock.calls.some(([url]) =>
       url === 'http://127.0.0.1:1234/sessions/real-birth?limit=1',
     )).toBe(true);

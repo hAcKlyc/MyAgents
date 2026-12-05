@@ -102,6 +102,13 @@ impl NewDesktopSessionResult {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopNewChat {
+    expected_primary: bool,
+    runtime_selection: Option<crate::im::primary_session::PrimaryRuntimeSelection>,
+}
+
 /// Protecting a source from reset does not prevent this Tab from starting a
 /// separate conversation. The source's owners and Channel binding stay put.
 pub(crate) fn desktop_session_reset_port(
@@ -132,6 +139,24 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
     source: &str,
     tab_id: &str,
 ) -> Result<NewDesktopSessionResult, String> {
+    let birth = independent_desktop_birth(manager, source, tab_id)?;
+    let app = app.clone();
+    let manager = manager.clone();
+    let source = source.to_string();
+    // The legacy reset fallback delegates old work to the existing poller.
+    tauri::async_runtime::spawn_blocking(move || {
+        super::background::start_headless_background_completion(&app, &manager, &source)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(birth)
+}
+
+fn independent_desktop_birth(
+    manager: &ManagedSidecarManager,
+    source: &str,
+    tab_id: &str,
+) -> Result<NewDesktopSessionResult, String> {
     if !manager
         .lock()
         .map_err(|error| error.to_string())?
@@ -140,16 +165,6 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
         return Err("The Tab no longer owns this Session".to_string());
     }
     let workspace = desktop_workspace_selection(manager, source)?;
-    let app = app.clone();
-    let manager = manager.clone();
-    let source = source.to_string();
-    // Reuse the existing handoff owner even when the source is recovering or
-    // its activity cannot currently be sampled. The existing poller settles it.
-    tauri::async_runtime::spawn_blocking(move || {
-        super::background::start_headless_background_completion(&app, &manager, &source)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
     Ok(NewDesktopSessionResult {
         new_session_id: None,
         create_new_sidecar: true,
@@ -193,17 +208,30 @@ pub async fn cmd_new_desktop_session<R: Runtime>(
     state: tauri::State<'_, ManagedSidecarManager>,
     oldSessionId: String,
     tabId: String,
+    newChat: Option<DesktopNewChat>,
 ) -> Result<NewDesktopSessionResult, String> {
     if let Some(agent_id) = crate::im::primary_session::primary_agent_for_session(&oldSessionId) {
         if !state.lock().map_err(|error| error.to_string())?
             .session_has_exact_owner(&oldSessionId, &SidecarOwner::Tab(tabId.clone())) {
             return Err("The Tab no longer owns this Session".to_string());
         }
-        let change = crate::im::primary_session::rotate_desktop(&app, &agent_id, &oldSessionId, None).await?;
+        let selection = newChat
+            .as_ref()
+            .and_then(|intent| intent.runtime_selection.as_ref())
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let change = crate::im::primary_session::rotate_desktop(&app, &agent_id, &oldSessionId, selection).await?;
         return Ok(NewDesktopSessionResult {
             open_published_target: Some(true),
             ..NewDesktopSessionResult::migrated(change.session_id)
         });
+    }
+    if let Some(intent) = newChat {
+        if intent.expected_primary {
+            return Err("stale_primary".to_string());
+        }
+        return independent_desktop_birth(state.inner(), &oldSessionId, &tabId);
     }
     if let Some((current, source)) = desktop_workspace_selection(state.inner(), &oldSessionId)? {
         if crate::cron_task::normalize_path(&current.agent_dir) != crate::cron_task::normalize_path(&source) {
@@ -2443,15 +2471,24 @@ pub async fn cmd_delete_session_if_unowned(
 /// presence check and owner removal.
 #[tauri::command]
 #[allow(non_snake_case)]
-pub async fn cmd_release_tab_session(
+pub async fn cmd_release_tab_session<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, ManagedSidecarManager>,
     sessionId: String,
     tabId: String,
+    preserveWork: Option<bool>,
 ) -> Result<bool, String> {
     let _lifecycle = acquire_session_lifecycle(&[&sessionId]).await;
     let has_persisted_owner = has_persisted_session_owner(&sessionId).await?;
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if preserveWork == Some(true)
+            && manager.lock().map_err(|error| error.to_string())?
+                .session_has_exact_owner(&sessionId, &SidecarOwner::Tab(tabId.clone()))
+        {
+            // The old Tab can receive work until its replacement attaches.
+            super::background::start_headless_background_completion(&app, &manager, &sessionId)?;
+        }
         let release = {
             let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
             manager_guard.release_tab_session(&sessionId, &tabId, has_persisted_owner)
@@ -2502,6 +2539,7 @@ mod session_lifecycle_tests {
                     app.state(),
                     source.into(),
                     "recovering-tab".into(),
+                    None,
                 ),
             )
             .await
@@ -2560,6 +2598,7 @@ mod session_lifecycle_tests {
                     app.state(),
                     "discovery-source".into(),
                     "wrong-tab".into(),
+                    None,
                 )
             )
             .await
@@ -2572,6 +2611,7 @@ mod session_lifecycle_tests {
                     app.state(),
                     "discovery-source".into(),
                     "actual-tab".into(),
+                    None,
                 ),
             )
             .await

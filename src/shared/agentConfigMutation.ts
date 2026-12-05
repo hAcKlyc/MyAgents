@@ -41,8 +41,10 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
     }
     Object.assign(patch, next);
     if (current.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
-      patch.providerId = undefined;
-      patch.model = undefined;
+      if (!patch.providerId || patch.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
+        patch.providerId = undefined;
+        patch.model = undefined;
+      }
       patch.providerEnvJson = undefined;
     }
   } else if (patch.providerId !== undefined && patch.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID

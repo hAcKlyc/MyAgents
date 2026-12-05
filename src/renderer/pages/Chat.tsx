@@ -1,4 +1,4 @@
-import type { OpenNewSidecar } from '@/context/desktopSessionTransition';
+import type { OpenNewSidecar, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
@@ -588,7 +588,7 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onStartRuntime?: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection: PrimaryRuntimeSelection) => Promise<void>;
+  onPrepareNewSession?: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
   onNewSession?: OpenNewSidecar;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
@@ -643,7 +643,7 @@ function isCurrentSessionGoal(
 export default function Chat({
   registerFileEditSubmitter,
   windowPresentation,
-  onNewSession, onStartRuntime,
+  onNewSession, onPrepareNewSession,
   onOpenSession,
   onOpenSessionInNewTab,
   initialMessage,
@@ -6219,11 +6219,13 @@ export default function Chat({
     )
   );
 
-  // Channel discovery and idle/reset admission belong to Rust. A display
-  // snapshot may lag migration or startup and cannot select a mutation path.
   const handleNewSession = useCallback(
-    () => resetSession({ onNewSidecar: onNewSession }),
-    [onNewSession, resetSession],
+    (selection?: PrimaryRuntimeSelection) => resetSession({
+      onNewSidecar: onNewSession,
+      prepare: onPrepareNewSession && (({ oldSessionId }) =>
+        onPrepareNewSession(oldSessionId, currentProject, isPrimarySession, selection)),
+    }),
+    [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession],
   );
 
   return (
@@ -6379,8 +6381,8 @@ export default function Chat({
               {/* New Session button - before History */}
               <NewChatSplitButton compact={!!splitFile} project={currentProject} agent={currentAgent}
                 current={runtimeOption(currentRuntime, currentRuntimeSource)} onNew={handleNewSession}
-                onSelect={sessionId && onStartRuntime
-                  ? selection => void onStartRuntime(sessionId, currentProject, isPrimarySession, selection)
+                onSelect={sessionId && onPrepareNewSession
+                  ? selection => void handleNewSession(selection)
                   : undefined} />
               {/* Developer setting keeps this legacy entry reversible while it is phased out. */}
               {isChatHistoryEntryVisible && (

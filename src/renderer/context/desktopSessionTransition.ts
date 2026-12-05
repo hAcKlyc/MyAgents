@@ -1,12 +1,15 @@
 import type { NewDesktopSessionResult } from '@/api/sessionHandoverClient';
 import { i18n } from '@/i18n';
 
-export type OpenNewSidecar = (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string, publishedTargetId?: string) => Promise<boolean>;
+export type FinishDesktopBirth = (accepted: boolean) => Promise<void>;
+export type OpenNewSidecar = (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string, publishedTargetId?: string, finishBirth?: FinishDesktopBirth) => Promise<boolean>;
+export type PreparedDesktopSession = NewDesktopSessionResult & { finishBirth?: FinishDesktopBirth };
+export type PrepareNewDesktopSession = (args: { oldSessionId: string; tabId: string }) => Promise<PreparedDesktopSession>;
 
 interface DesktopSessionTransitionOptions {
   sessionId: string;
   tabId: string;
-  newDesktopSession: (args: { oldSessionId: string; tabId: string }) => Promise<NewDesktopSessionResult>;
+  newDesktopSession: PrepareNewDesktopSession;
   onNewSidecar?: OpenNewSidecar;
   adoptMigratedSession: (newSessionId: string, options: { sidecarAlreadyMigrated: true; newConversation: true }) => Promise<boolean>;
   releaseMigratedTabOwner: (sessionId: string, tabId: string) => Promise<unknown>;
@@ -35,8 +38,16 @@ export async function transitionDesktopSession(
   try {
     const result = await newDesktopSession({ oldSessionId: sessionId, tabId });
     if (result.openPublishedTarget) {
-      if (!result.newSessionId || !onNewSidecar) throw new Error('Missing published Session target');
-      return await onNewSidecar(sessionId, result.workspacePath, result.workspaceProjectId, result.newSessionId);
+      let accepted = false;
+      try {
+        if (!result.newSessionId || !onNewSidecar) throw new Error('Missing published Session target');
+        accepted = result.finishBirth
+          ? await onNewSidecar(sessionId, result.workspacePath, result.workspaceProjectId, result.newSessionId, result.finishBirth)
+          : await onNewSidecar(sessionId, result.workspacePath, result.workspaceProjectId, result.newSessionId);
+        return accepted;
+      } finally {
+        if (!accepted) await result.finishBirth?.(false);
+      }
     }
     if (result.createNewSidecar) {
       const opened = result.workspacePath

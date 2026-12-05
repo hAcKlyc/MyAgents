@@ -232,6 +232,7 @@ export async function createSession(
         enabledOfficialToolIds?: OfficialToolId[];
         origin?: SessionOrigin;
         prepareForFirstUserMessage?: boolean;
+        validateRuntimeSelection?: boolean;
         materializationSourceSessionId?: string;
         projectId?: string;
     },
@@ -252,6 +253,7 @@ export async function createSession(
             ...(opts?.enabledOfficialToolIds !== undefined ? { enabledOfficialToolIds: opts.enabledOfficialToolIds } : {}),
             ...(opts?.origin !== undefined ? { origin: opts.origin } : {}),
             ...(opts?.prepareForFirstUserMessage ? { prepareForFirstUserMessage: true } : {}),
+            ...(opts?.validateRuntimeSelection ? { validateRuntimeSelection: true } : {}),
             ...(opts?.materializationSourceSessionId !== undefined ? { materializationSourceSessionId: opts.materializationSourceSessionId } : {}),
             // PRD 0.2.34 §14 D14：桌面渠道创建时由服务端原子地种「最宽松权限 per
             // runtime」（getMaxPermissionForRuntime），避免创建后再 PATCH 的吞错窗口。

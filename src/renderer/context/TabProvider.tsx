@@ -2,7 +2,7 @@ import { antigravityToolTelemetryName } from '../../shared/antigravityToolTeleme
 import { perfMark } from '@/utils/perfMark';
 import { newDesktopSession } from '@/api/sessionHandoverClient';
 import { releaseTabSession } from '@/api/tauriClient';
-import { transitionDesktopSession, type OpenNewSidecar } from './desktopSessionTransition';
+import { transitionDesktopSession } from './desktopSessionTransition';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
 import { messageCompletionParams } from '@/analytics/conversation';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
@@ -1533,7 +1533,7 @@ export default function TabProvider({
 
   // Refs for SSE handling
   const sseRef = useRef<SseConnection | null>(null);
-  // A published primary owns a separate process. Keep the predecessor Tab owner until this
+  // A published replacement owns a separate process. Keep the predecessor Tab owner until this
   // Tab applies its new Session's live baseline, including rapid rotations.
   const publishedHandoffsRef = useRef(new Map<string, { target: string; transport?: SseConnection }>());
   const releasePredecessors = useCallback((connectedTarget?: string) => {
@@ -1557,7 +1557,7 @@ export default function TabProvider({
         try {
           await previous?.disconnect();
         } finally {
-          await releaseTabSession(source, tabId);
+          await releaseTabSession(source, tabId, { preserveWork: true });
         }
       })().catch(error => console.warn('[TabProvider] Failed to retire previous Tab attachment', error));
     }
@@ -1827,7 +1827,7 @@ export default function TabProvider({
     }
 
     const isSseNativeBirth =
-      isPendingSessionId(previousSessionId) ||
+      (!published && isPendingSessionId(previousSessionId)) ||
       isResetSessionBirth({
         resetBirthSessionId: resetBirthSessionIdRef.current,
         sessionId,
@@ -1938,30 +1938,39 @@ export default function TabProvider({
     ],
   );
 
-  const resetSession = useCallback(async (options?: { onNewSidecar?: OpenNewSidecar }): Promise<boolean> => {
+  const resettingSessionRef = useRef(false);
+  const resetSession = useCallback<TabContextValue['resetSession']>(async (options) => {
     const sourceId = currentSessionIdRef.current;
-    if (!sourceId) return false;
-    const success = await transitionDesktopSession({
-      sessionId: sourceId,
-      tabId,
-      newDesktopSession,
-      onNewSidecar: options?.onNewSidecar && (async (source, path, projectId, target) => {
-        if (!target) return options.onNewSidecar!(source, path, projectId);
-        publishedHandoffsRef.current.set(source, { target });
-        let adopted = false;
-        try {
-          adopted = await options.onNewSidecar!(source, path, projectId, target);
-          return adopted;
-        } finally {
-          if (!adopted && publishedHandoffsRef.current.get(source)?.target === target) publishedHandoffsRef.current.delete(source);
-        }
-      }),
-      adoptMigratedSession,
-      releaseMigratedTabOwner: releaseTabSession,
-      reportError: message => { setAgentError(message); toast?.error(message); },
-    });
-    if (success) setPendingSessionBirth(tabId, birthContextForSurface('new_chat_button'));
-    return success;
+    if (!sourceId || resettingSessionRef.current) return false;
+    resettingSessionRef.current = true;
+    const open = options?.onNewSidecar;
+    try {
+      const success = await transitionDesktopSession({
+        sessionId: sourceId,
+        tabId,
+        newDesktopSession: options?.prepare ?? newDesktopSession,
+        onNewSidecar: open && (async (source, path, projectId, target, finishBirth) => {
+          if (!target) return open(source, path, projectId);
+          publishedHandoffsRef.current.set(source, { target });
+          let adopted = false;
+          try {
+            adopted = finishBirth
+              ? await open(source, path, projectId, target, finishBirth)
+              : await open(source, path, projectId, target);
+            return adopted;
+          } finally {
+            if (!adopted && publishedHandoffsRef.current.get(source)?.target === target) publishedHandoffsRef.current.delete(source);
+          }
+        }),
+        adoptMigratedSession,
+        releaseMigratedTabOwner: releaseTabSession,
+        reportError: message => { setAgentError(message); toast?.error(message); },
+      });
+      if (success) setPendingSessionBirth(tabId, birthContextForSurface('new_chat_button'));
+      return success;
+    } finally {
+      resettingSessionRef.current = false;
+    }
   }, [tabId, adoptMigratedSession, setAgentError, toast]);
 
   const trackSessionNewForBirth = useCallback(
@@ -4267,7 +4276,9 @@ export default function TabProvider({
               // before committing the provider-local identity. App owns the
               // pending→real admission boundary, so a concurrent deletion that
               // wins that claim must leave every renderer projection on pending.
-              void Promise.resolve(onSessionIdChangeRef.current?.(newSessionId))
+              void Promise.resolve(onSessionIdChangeRef.current?.(newSessionId, {
+                expectedSourceSessionId: currentIdForSystemInit ?? undefined,
+              }))
                 .then((changed) => {
                   if (changed === false) {
                     console.error(
@@ -5871,6 +5882,7 @@ export default function TabProvider({
     // a zero-client window that can lose the sole live user echo (#491).
     if (
       hasActiveSubscription &&
+      !(connectedSessionId && publishedHandoffsRef.current.has(connectedSessionId)) &&
       shouldReuseSseSubscriptionForSessionChange({
         attachedSessionId: connectedSessionId,
         nextSessionId: sessionId,
@@ -7073,7 +7085,8 @@ export default function TabProvider({
     // Pending materialization and reset/migration birth already own their
     // live projection through SSE; persisted history restoration must not
     // compete with that path.
-    if (wasPendingSession || resetSessionBirth) {
+    const published = prevSessionId && publishedHandoffsRef.current.get(prevSessionId)?.target === sessionId;
+    if ((wasPendingSession && !published) || resetSessionBirth) {
       console.log(
         `[TabProvider ${tabId}] Session ${sessionId} is an SSE-native birth; skipping persisted restore`,
       );

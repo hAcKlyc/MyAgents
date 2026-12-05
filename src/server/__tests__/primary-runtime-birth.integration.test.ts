@@ -14,13 +14,15 @@ it('validates an explicit primary Runtime at the Global birth boundary before pu
   try {
     for (const dir of [configDir, workspace, join(scratch, 'tmp')]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(configDir, 'projects.json'), JSON.stringify([{ id: 'p', agentId: 'a', path: workspace }]));
-    writeFileSync(join(configDir, 'config.json'), JSON.stringify({
+    const config = {
       agents: [{ id: 'a', path: workspace, runtime: 'builtin', providerId: 'anthropic-api', model: 'claude-sonnet-5-5' }],
       providerApiKeys: { 'anthropic-api': 'test-fixture', deepseek: 'test-fixture' },
       managedCodexProviderDevGate: true,
       managedCodexRuntimeInstall: { status: 'installed', usable: true, installedVersion: MANAGED_CODEX_REQUIRED_RUNTIME.version },
       managedCodexAuth: { status: 'valid', authMethod: 'chatgpt' },
-    }));
+    };
+    const configFile = join(configDir, 'config.json');
+    writeFileSync(configFile, JSON.stringify(config));
     const sidecar = await startGlobalSidecar(scratch, home, workspace);
     stopSidecar = sidecar.stop;
     const sessionsUrl = sidecar.baseUrl + '/sessions';
@@ -49,8 +51,7 @@ it('validates an explicit primary Runtime at the Global birth boundary before pu
     for (const fields of [
       { ...dsh, providerId: 'deepseek', model: 'deepseek-flash' },
       { runtime: 'codex', runtimeSource: 'system-cli' },
-      // A regular New operation copies the previous Session snapshot even after
-      // its model is removed from the catalog.
+      // Explicit compatibility snapshots may still supply an unchecked historical model.
       { runtime: 'builtin', providerId: 'deepseek', model: 'removed-model', validateRuntimeSelection: false },
     ]) {
       const { validateRuntimeSelection: _validation, ...snapshot } = fields;
@@ -62,6 +63,15 @@ it('validates an explicit primary Runtime at the Global birth boundary before pu
       expect(await (await birth(managed)).json()).toMatchObject({ success: true, session: managed });
       expect((await birth({ ...managed, runtimeSource: 'system-cli' })).status).toBe(409);
     }
+    const old = await (await birth({ validateRuntimeSelection: false })).json();
+    expect(old.session).toMatchObject({ runtime: 'builtin', providerId: 'anthropic-api', model: 'claude-sonnet-5-5' });
+    Object.assign(config.agents[0], { runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' });
+    writeFileSync(configFile, JSON.stringify(config));
+    const latest = await (await birth({ validateRuntimeSelection: false })).json();
+    expect(latest.session).toMatchObject({ runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' });
+    expect(latest.session.id).not.toBe(old.session.id);
+    const catalog = await (await fetch(sessionsUrl)).json();
+    expect(catalog.sessions).toContainEqual(expect.objectContaining({ id: old.session.id, model: 'claude-sonnet-5-5' }));
   } finally {
     await stopSidecar?.();
     rmSync(scratch, { recursive: true, force: true });

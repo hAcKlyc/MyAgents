@@ -15,6 +15,7 @@
  */
 
 import { isTauriEnvironment } from '@/utils/browserMock';
+import type { PrimaryRuntimeSelection } from './primarySessionClient';
 
 let cachedInvoke: typeof import('@tauri-apps/api/core').invoke | null = null;
 
@@ -35,7 +36,11 @@ export interface NewDesktopSessionResult {
 }
 
 /** Rust resolves the binding and admits the exact Tab before any Runtime reset. */
-export async function newDesktopSession(args: { oldSessionId: string; tabId: string }): Promise<NewDesktopSessionResult> {
+export async function newDesktopSession(args: {
+    oldSessionId: string;
+    tabId: string;
+    newChat?: { expectedPrimary: boolean; runtimeSelection?: PrimaryRuntimeSelection };
+}): Promise<NewDesktopSessionResult> {
     if (!isTauriEnvironment()) throw new Error('New conversations require the desktop Session lifecycle');
     const invoke = await getInvoke();
     return invoke<NewDesktopSessionResult>('cmd_new_desktop_session', args);
