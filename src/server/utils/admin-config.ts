@@ -21,6 +21,7 @@ import {
 } from 'fs';
 import { resolve } from 'path';
 import { getHomeDirOrNull } from './platform';
+import { isLegacyAgentWorkspacePathValid, readLegacyAgentWorkspacePath } from '../../shared/legacyAgentWorkspace';
 import { hasLegacySystemCodexMcpSelection, normalizeConfigMcpSelections, normalizeProjectMcpSelections, resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
@@ -194,6 +195,7 @@ export interface AdminAppConfig {
   disabledProviderIds?: string[];
   // Agent
   agentRuntimePreferenceSchemaVersion?: number;
+  unlinkedAgentCleanup0519?: true;
   agents?: AgentConfigSlim[];
   defaultPermissionMode?: string;
   claudeTranscriptCleanupPeriodDays?: number;
@@ -268,22 +270,39 @@ export interface ProjectSlim {
 // Config read/write
 // ---------------------------------------------------------------------------
 
+function readConfigFile(path: string, requireExisting = false): AdminAppConfig {
+  const raw = JSON.parse(stripBom(readFileSync(path, 'utf-8'))) as AdminAppConfig;
+  if (requireExisting) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('The persisted configuration is invalid.');
+    }
+    const { agents } = raw;
+    if (agents !== undefined && (!Array.isArray(agents) || agents.some(agent => !agent
+      || typeof agent.id !== 'string' || typeof agent.name !== 'string' || typeof agent.enabled !== 'boolean'
+      || (agent.permissionMode !== undefined && typeof agent.permissionMode !== 'string')
+      || (agent.channels !== undefined && (!Array.isArray(agent.channels) || agent.channels.some(channel => !channel
+        || typeof channel.id !== 'string' || typeof channel.enabled !== 'boolean'
+        || typeof channel.type !== 'string' || !/^(telegram|feishu|dingtalk|openclaw:.+)$/.test(channel.type))))
+      || !isLegacyAgentWorkspacePathValid(agent)))) {
+      throw new Error('The persisted Agent configuration is invalid.');
+    }
+  }
+  const config = normalizeThemeConfigRecord(raw) as AdminAppConfig;
+  normalizeConfigMcpSelections(config);
+  promoteAgentMcpJsonToGlobal(config);
+  return config;
+}
+
 export function loadConfig(): AdminAppConfig {
   const configPath = getConfigPath();
   if (!existsSync(configPath)) {
     return normalizeThemeConfigRecord({}) as unknown as AdminAppConfig;
   }
   try {
-    const raw = readFileSync(configPath, 'utf-8');
-    const config = normalizeThemeConfigRecord(
-      JSON.parse(stripBom(raw)) as AdminAppConfig,
-    ) as AdminAppConfig;
     // Keep Admin API/CLI reads aligned with renderer and Rust IM config
     // readers: legacy Agent-only HTTP/SSE definitions are part of the MCP
     // catalogue until the user explicitly removes or disables them.
-    normalizeConfigMcpSelections(config);
-    promoteAgentMcpJsonToGlobal(config);
-    return config;
+    return readConfigFile(configPath);
   } catch {
     // Malformed JSON — try .bak fallback
     const bakPath = configPath + '.bak';
@@ -292,14 +311,7 @@ export function loadConfig(): AdminAppConfig {
         console.warn(
           '[admin-config] config.json parse failed, falling back to .bak',
         );
-        const config = normalizeThemeConfigRecord(
-          JSON.parse(
-            stripBom(readFileSync(bakPath, 'utf-8')),
-          ) as AdminAppConfig,
-        ) as AdminAppConfig;
-        normalizeConfigMcpSelections(config);
-        promoteAgentMcpJsonToGlobal(config);
-        return config;
+        return readConfigFile(bakPath);
       } catch {
         /* bak also corrupt */
       }
@@ -310,6 +322,37 @@ export function loadConfig(): AdminAppConfig {
     return normalizeThemeConfigRecord({}) as unknown as AdminAppConfig;
   }
 }
+
+/** Compare recovery identity evidence while both catalogue locks are held. */
+export function assertNoRecoverableAgentWorkspace(
+  agents: readonly AgentConfigSlim[],
+  projects: readonly ProjectSlim[],
+): void {
+  const linkedIds = new Set(projects.map(project => project.agentId));
+  const currentById = new Map(agents.map(agent => [agent.id, agent]));
+  for (const suffix of ['.bak', '.tmp']) {
+    let recovery: AdminAppConfig;
+    try {
+      recovery = JSON.parse(stripBom(readFileSync(getConfigPath() + suffix, 'utf-8'))) as AdminAppConfig;
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    if (!Array.isArray(recovery?.agents)) continue;
+    for (const agent of recovery.agents) {
+      if (typeof agent?.id !== 'string' || !agent.id.trim()) continue;
+      const current = currentById.get(agent.id);
+      const legacyPath = readLegacyAgentWorkspacePath(agent);
+      if (!current || (legacyPath && !linkedIds.has(agent.id)
+        && !workspacePathsEqual(legacyPath, readLegacyAgentWorkspacePath(current)))) {
+        throw new Error('Recovery files still contain an Agent identity or workspace association absent from the primary catalogue.');
+      }
+    }
+  }
+}
+
+type AuthorityReadOptions = { requireExisting?: boolean };
+type ConfigWriteOptions = AuthorityReadOptions & { preserveRecoveryFiles?: boolean };
 
 export function isCliToolRegistryEnabled(
   config: AdminAppConfig = loadConfig(),
@@ -328,6 +371,7 @@ export async function withConfigLock(
   modifier: (
     config: AdminAppConfig,
   ) => AdminAppConfig | Promise<AdminAppConfig>,
+  options?: ConfigWriteOptions,
 ): Promise<AdminAppConfig> {
   const configPath = getConfigPath();
   const configDir = getConfigDir();
@@ -345,7 +389,7 @@ export async function withConfigLock(
         staleMs: CONFIG_LOCK_STALE_MS,
       },
       async () => {
-        const config = loadConfig();
+        const config = options?.requireExisting ? readConfigFile(configPath, true) : loadConfig();
         const before = JSON.stringify(config);
         const modified = normalizeThemeConfigRecord(
           await modifier(config),
@@ -356,21 +400,27 @@ export async function withConfigLock(
           return modified;
         }
 
-        const tmpPath = configPath + '.tmp';
+        const preserveRecovery = options?.preserveRecoveryFiles === true;
+        const tmpPath = configPath + (preserveRecovery ? '.write.tmp' : '.tmp');
         const bakPath = configPath + '.bak';
 
-        writeFileSynced(tmpPath, JSON.stringify(modified, null, 2));
-        if (existsSync(configPath)) {
-          try {
-            copyFileSync(configPath, bakPath);
-          } catch {
-            /* best-effort backup */
+        try {
+          writeFileSynced(tmpPath, JSON.stringify(modified, null, 2));
+          if (existsSync(configPath) && (!preserveRecovery || !existsSync(bakPath))) {
+            try {
+              copyFileSync(configPath, bakPath);
+            } catch {
+              /* best-effort backup */
+            }
+          }
+          renameSync(tmpPath, configPath);
+          fsyncDir(configDir);
+          return modified;
+        } finally {
+          if (preserveRecovery && existsSync(tmpPath)) {
+            try { unlinkSync(tmpPath); } catch { /* Preserve the original write error. */ }
           }
         }
-        renameSync(tmpPath, configPath);
-        fsyncDir(configDir);
-
-        return modified;
       },
     );
   } catch (err) {
@@ -385,8 +435,9 @@ export async function atomicModifyConfig(
   modifier: (
     config: AdminAppConfig,
   ) => AdminAppConfig | Promise<AdminAppConfig>,
+  options?: ConfigWriteOptions,
 ): Promise<AdminAppConfig> {
-  return withConfigLock(modifier);
+  return withConfigLock(modifier, options);
 }
 
 /**
@@ -441,10 +492,16 @@ function fsyncDir(dir: string): void {
 // Projects read/write
 // ---------------------------------------------------------------------------
 
-function readProjects(): ProjectSlim[] {
+function readProjects(requireExisting = false): ProjectSlim[] {
   const path = getProjectsPath();
-  if (!existsSync(path)) return [];
-  const projects = JSON.parse(readFileSync(path, 'utf-8')) as ProjectSlim[];
+  if (!requireExisting && !existsSync(path)) return [];
+  const projects = JSON.parse(stripBom(readFileSync(path, 'utf-8'))) as ProjectSlim[];
+  if (requireExisting && (!Array.isArray(projects) || projects.some(project => !project
+    || typeof project.id !== 'string' || !project.id.trim() || typeof project.name !== 'string'
+    || typeof project.path !== 'string' || !project.path.trim()
+    || (project.agentId != null && typeof project.agentId !== 'string')))) {
+    throw new Error('The persisted workspace catalogue is invalid.');
+  }
   normalizeProjectMcpSelections(projects);
   return projects;
 }
@@ -485,6 +542,7 @@ export function saveProjects(projects: ProjectSlim[]): void {
  */
 export async function atomicModifyProjects(
   modifier: (projects: ProjectSlim[]) => ProjectSlim[] | Promise<ProjectSlim[]>,
+  options?: AuthorityReadOptions,
 ): Promise<ProjectSlim[]> {
   const projectsPath = getProjectsPath();
   const configDir = getConfigDir();
@@ -501,7 +559,7 @@ export async function atomicModifyProjects(
         staleMs: CONFIG_LOCK_STALE_MS,
       },
       async () => {
-        const projects = readProjects();
+        const projects = readProjects(options?.requireExisting);
         const before = JSON.stringify(projects);
         const modified = await modifier(projects);
         normalizeProjectMcpSelections(modified);

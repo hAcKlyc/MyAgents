@@ -16,6 +16,10 @@ export function readLegacyAgentWorkspacePath(record: unknown): string | undefine
   return readLegacyStringField(record, 'workspacePath');
 }
 
+export function isLegacyAgentWorkspacePathValid(record: Record<string, unknown>): boolean {
+  return record.workspacePath == null || typeof record.workspacePath === 'string';
+}
+
 export function readLegacyImBotWorkspacePath(record: unknown): string | undefined {
   return readLegacyStringField(record, 'defaultWorkspacePath');
 }

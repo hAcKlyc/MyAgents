@@ -3279,7 +3279,7 @@ function validateConfigMutationKey(key: string, action: 'set' | 'unset'): AdminR
         'presetRemovedModels', 'mcpServers', 'mcpEnabledServers', 'imBotConfigs', 'externalCliAccess',
         'proxySettings', 'themeId', 'themeSelectionExplicit', 'forceWakeLock', 'cliToolRegistryEnabled',
         'dshCollaboration', 'floatingBallSessionId', 'floatingBallSessionDate',
-        'floatingBallSessionWorkspace'].includes(root)) {
+        'floatingBallSessionWorkspace', 'unlinkedAgentCleanup0519'].includes(root)) {
     return { success: false, error: `Cannot ${action} '${key}' via config ${action}. Use its dedicated command or Settings.` };
   }
   if (action === 'unset') {

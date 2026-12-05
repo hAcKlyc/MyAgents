@@ -5010,6 +5010,157 @@ describe('admin-api Agent workspace removal', () => {
   });
 });
 
+describe('0.5.19 startup cleanup of unlinked Agents', () => {
+  const token = 'fixture-internal-token';
+  async function runCleanup() {
+    const { cleanupUnlinkedAgentsAtStartup } = await import('./migrations/cleanup-unlinked-agents');
+    const { resolveSidecarComposition } = await import('./sidecar-composition');
+    return cleanupUnlinkedAgentsAtStartup(resolveSidecarComposition('global', false), '0.5.19', token);
+  }
+
+  it('cleans the original pathless rows once, keeping registered and legacy Agent identities and history', async () => {
+    const root = join(scratch, '.myagents');
+    const { cleanupUnlinkedAgentsAtStartup } = await import('./migrations/cleanup-unlinked-agents');
+    const { resolveSidecarComposition } = await import('./sidecar-composition');
+    const global = resolveSidecarComposition('global', false);
+    const orphan = { id: 'old-test-agent', name: 'Old test', enabled: true, channels: [{ id: 'old-bot', type: 'telegram', enabled: true }] };
+    const workspace = join(scratch, 'workspace');
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, 'keep.txt'), 'keep');
+    const retained = [
+      { id: 'linked', name: orphan.name, enabled: true },
+      { id: 'legacy', name: 'Legacy', enabled: true, workspacePath: workspace },
+      { id: 'duplicate', name: 'Duplicate one', enabled: false },
+      { id: 'duplicate', name: 'Duplicate two', enabled: false },
+    ];
+    const projects = [{ id: 'project', name: 'Hidden', path: workspace, agentId: 'linked', hidden: true }];
+    const sessions = [{ id: 'old-chat', agentDir: workspace, title: 'Old chat' }];
+    writeJson(join(root, 'config.json'), { agents: [orphan, ...retained] });
+    writeFileSync(join(root, 'projects.json'), `\uFEFF${JSON.stringify(projects)}`);
+    writeJson(join(root, 'sessions.json'), sessions);
+
+    await cleanupUnlinkedAgentsAtStartup(global, '0.5.18', token);
+    await cleanupUnlinkedAgentsAtStartup(global, '0.5.20', token);
+    await cleanupUnlinkedAgentsAtStartup(global, null, token);
+    await cleanupUnlinkedAgentsAtStartup(global, '0.5.19', undefined);
+    await cleanupUnlinkedAgentsAtStartup(resolveSidecarComposition('session', false), '0.5.19', token);
+    await cleanupUnlinkedAgentsAtStartup(resolveSidecarComposition(null, true), '0.5.19', token);
+    expect(readConfig()).toEqual({ agents: [orphan, ...retained] });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+
+    await Promise.all([runCleanup(), runCleanup()]);
+    expect(readConfig()).toMatchObject({ unlinkedAgentCleanup0519: true, agents: retained });
+    expect(readFileSync(join(root, 'projects.json'), 'utf8')).toBe(`\uFEFF${JSON.stringify(projects)}`);
+    expect(readJson(join(root, 'sessions.json'))).toEqual(sessions);
+    expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
+
+    const later = { id: 'later', name: 'Later', enabled: false };
+    writeJson(join(root, 'config.json'), { ...readConfig(), agents: [...retained, later] });
+    const { handleConfigUnset } = await import('./admin-api');
+    expect(await handleConfigUnset({ key: 'unlinkedAgentCleanup0519' })).toMatchObject({ success: false });
+    await runCleanup();
+    expect(readConfig().agents).toEqual([...retained, later]);
+    expect(managementApiMocks.managementApi.mock.calls.map(([route]) => route)).toEqual(['/api/app/config-changed']);
+  });
+
+  it.each(['missing-projects', 'malformed-projects', 'invalid-projects', 'damaged-project-row',
+    'config-backup', 'damaged-agent-row', 'damaged-channel', 'damaged-permission', 'recoverable-workspace',
+    'recoverable-other-agent'])(
+    'does not remove Agent data with an incomplete persisted catalogue (%s)', async (defect) => {
+      const root = join(scratch, '.myagents');
+      const config = { agents: [{ id: 'orphan', name: 'Orphan', enabled: true }] };
+      writeJson(join(root, 'config.json'), config);
+      if (defect === 'malformed-projects') writeFileSync(join(root, 'projects.json'), '[');
+      if (defect === 'invalid-projects') writeJson(join(root, 'projects.json'), { projects: [] });
+      if (defect === 'damaged-project-row') {
+        writeJson(join(root, 'projects.json.bak'), [{ id: 'project', name: 'Work', path: '/work', agentId: 'orphan' }]);
+        writeJson(join(root, 'projects.json'), [{ id: 'project', path: '/work' }]);
+      }
+      if (defect === 'config-backup' || defect === 'damaged-agent-row' || defect === 'damaged-channel') {
+        writeJson(join(root, 'projects.json'), []);
+        writeJson(join(root, 'config.json.bak'), config);
+        if (defect === 'config-backup') writeFileSync(join(root, 'config.json'), '{');
+        if (defect === 'damaged-agent-row') writeJson(join(root, 'config.json'), { agents: [{ id: 'orphan', enabled: 'invalid' }] });
+        if (defect === 'damaged-channel') writeJson(join(root, 'config.json'), { agents: [{
+          ...config.agents[0], channels: [{ id: 'channel', enabled: true, type: 'unknown-platform' }],
+        }] });
+      }
+      if (defect === 'damaged-permission' || defect === 'recoverable-workspace') {
+        writeJson(join(root, 'projects.json'), []);
+        writeJson(join(root, 'config.json.bak'), { agents: [{ ...config.agents[0], workspacePath: '/work' }] });
+        if (defect === 'damaged-permission') {
+          writeJson(join(root, 'config.json'), { agents: [{ ...config.agents[0], permissionMode: false }] });
+        }
+      }
+      if (defect === 'recoverable-other-agent') {
+        writeJson(join(root, 'projects.json'), []);
+        writeJson(join(root, 'config.json.bak'), { agents: [{
+          id: 'previous-agent', name: 'Previous Agent', enabled: true, workspacePath: '/work',
+        }] });
+        writeJson(join(root, 'config.json'), { agents: [{
+          ...config.agents[0], channels: [{ id: 'channel', enabled: true, type: 'telegram', botToken: 42 }],
+        }] });
+      }
+      const original = readFileSync(join(root, 'config.json'), 'utf8');
+      const backup = join(root, 'config.json.bak');
+      const originalBackup = existsSync(backup) ? readFileSync(backup, 'utf8') : undefined;
+      await expect(runCleanup()).rejects.toThrow();
+      expect(readFileSync(join(root, 'config.json'), 'utf8')).toBe(original);
+      if (originalBackup !== undefined) expect(readFileSync(backup, 'utf8')).toBe(originalBackup);
+      expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves existing backup and temporary recovery files when only the completion marker needs writing', async () => {
+    const root = join(scratch, '.myagents');
+    const channel = { id: 'channel', enabled: true, type: 'telegram', botToken: 'fixture' };
+    const legacy = { id: 'legacy', name: 'Legacy', enabled: true, workspacePath: '/work', channels: [channel] };
+    const primary = { ...legacy, channels: [{ ...channel, botToken: 42 }] };
+    writeJson(join(root, 'projects.json'), []);
+    writeJson(join(root, 'config.json'), { agents: [primary] });
+    const backupFile = join(root, 'config.json.bak');
+    const recoveryFile = join(root, 'config.json.tmp');
+    const backup = JSON.stringify({ agents: [legacy] });
+    const recovery = JSON.stringify({ agents: [{ ...legacy, channels: [{ ...channel, botToken: 'other-fixture' }] }] });
+    writeFileSync(backupFile, backup);
+    writeFileSync(recoveryFile, recovery);
+    await runCleanup();
+    expect(readConfig()).toMatchObject({ agents: [primary], unlinkedAgentCleanup0519: true });
+    expect(readFileSync(backupFile, 'utf8')).toBe(backup);
+    expect(readFileSync(recoveryFile, 'utf8')).toBe(recovery);
+  });
+
+  it('leaves both config and marker unchanged on a write failure and uses the latest Project claim on retry', async () => {
+    const root = join(scratch, '.myagents');
+    const original = { id: 'original', name: 'Original', enabled: true };
+    const reattached = { id: 'reattached', name: 'Reattached', enabled: true, channels: [{ id: 'bot', type: 'telegram', enabled: true }] };
+    writeJson(join(root, 'config.json'), { agents: [original, reattached] });
+    writeJson(join(root, 'projects.json'), []);
+    adminConfigBehavior.failNextConfigWrite = true;
+    await expect(runCleanup()).rejects.toThrow('write failure');
+    expect(readConfig()).toEqual({ agents: [original, reattached] });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    adminConfigBehavior.delayNextIntent = true;
+    adminConfigBehavior.onIntentBlocked = entered.resolve;
+    adminConfigBehavior.intentGate = proceed.promise;
+    const cleanup = runCleanup();
+    await entered.promise;
+    const { atomicModifyProjects } = await import('./utils/admin-config');
+    const project = { id: 'project', name: 'Now associated', path: '/tmp/work', agentId: reattached.id };
+    try {
+      await atomicModifyProjects(() => [project]);
+    } finally {
+      proceed.resolve();
+    }
+    await cleanup;
+    expect(readConfig()).toMatchObject({ unlinkedAgentCleanup0519: true, agents: [reattached] });
+    expect(readJson(join(root, 'projects.json'))).toEqual([project]);
+  });
+});
+
 describe('admin-api Agent workspace archive', () => {
   it('archives a linked agent workspace and pauses proactive agent state', async () => {
     const { handleAgentArchive, handleAgentList } = await import('./admin-api');

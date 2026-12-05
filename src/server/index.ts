@@ -114,6 +114,8 @@ import { elapsedMs, emitPerfTrace, nowMs } from './utils/perf-trace';
 import { CrashDiagnostics } from './crash-diagnostics';
 import { fetchWithGeneralProxy } from './utils/cancellation';
 import { startOAuthMaintenanceForSidecarRole } from './mcp-oauth';
+import { INTERNAL_CLI_TOKEN_ENV } from '../shared/externalCliCapabilities';
+import { cleanupUnlinkedAgentsAtStartup } from './migrations/cleanup-unlinked-agents';
 import {
   composeSidecarRequestHandler,
   resolveSidecarComposition,
@@ -12000,6 +12002,17 @@ description: >
     status: 'ok',
     detail: { port, sessionId: initialSessionId ?? 'new' },
   });
+
+  // The cleanup uses the shared catalogue locks. Keep contention and the
+  // resulting config invalidation outside the Global readiness barrier.
+  void cleanupUnlinkedAgentsAtStartup(
+    sidecarComposition,
+    process.env.MYAGENTS_APP_VERSION ?? null,
+    process.env[INTERNAL_CLI_TOKEN_ENV],
+  ).catch(err => {
+    console.warn('[migration] One-time unlinked Agent cleanup deferred:', err instanceof Error ? err.message : String(err));
+  });
+
   void runDeferredInit(
     async () => {
       await runSidecarBootstrap(sidecarComposition, [
