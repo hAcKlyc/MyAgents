@@ -553,6 +553,14 @@ mod tests {
     }
 
     #[test]
+    fn preserves_optional_turn_summary_in_client_projection() {
+        let row = json!({"id": "s", "lastTurnPreview": "answer", "recentUserQueries": ["question"]});
+        assert_eq!(redact_session_metadata(row.clone()), Some(row));
+        let legacy = json!({"id": "s"});
+        assert_eq!(redact_session_metadata(legacy.clone()), Some(legacy));
+    }
+
+    #[test]
     fn redacts_provider_env_json() {
         let value = redact_session_metadata(json!({
             "id": "session-1",

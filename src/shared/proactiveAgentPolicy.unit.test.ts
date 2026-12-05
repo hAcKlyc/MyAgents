@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildProactiveAgentTogglePatch } from './proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, resolveAgentWorkspaceMode } from './proactiveAgentPolicy';
 
 describe('buildProactiveAgentTogglePatch', () => {
   it('creates all child configs and enables them together', () => {
@@ -60,5 +60,18 @@ describe('buildProactiveAgentTogglePatch', () => {
         lastGardenerStatus: 'completed',
       },
     });
+  });
+});
+
+describe('resolveAgentWorkspaceMode', () => {
+  it.each([
+    [{}, 'standard'],
+    [{ enabled: false }, 'standard'],
+    [{ enabled: true }, 'personal-proactive'],
+    [{ purpose: 'team-ai' }, 'team-ai'],
+    [{ purpose: 'team-ai', enabled: false }, 'team-ai'],
+    [{ purpose: 'team-ai', enabled: true }, 'team-ai'],
+  ] as const)('resolves %j as %s', (input, expected) => {
+    expect(resolveAgentWorkspaceMode(input)).toBe(expected);
   });
 });

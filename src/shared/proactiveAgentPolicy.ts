@@ -9,6 +9,13 @@ import {
   type MemoryEvolutionConfig,
 } from './types/im';
 
+export type AgentWorkspaceMode = 'standard' | 'personal-proactive' | 'team-ai';
+
+export function resolveAgentWorkspaceMode(input: { purpose?: 'team-ai'; enabled?: boolean }): AgentWorkspaceMode {
+  if (input.purpose === 'team-ai') return 'team-ai';
+  return input.enabled === true ? 'personal-proactive' : 'standard';
+}
+
 export interface ProactiveAgentConfigSource {
   enabled: boolean;
   heartbeat?: HeartbeatConfig;

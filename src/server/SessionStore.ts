@@ -58,7 +58,7 @@ import { elapsedMs, emitPerfTrace, nowMs } from './utils/perf-trace';
 import { reconcileDshV2Assistant } from './session-engine/dsh-product-projection';
 import { assertDshProductInputMatches, fingerprintDshProductInput } from './session-engine/dsh-root-operation';
 import { normalizeSessionRuntimeIdentity, resolveBuiltinSdkSessionId } from './utils/session-runtime-identity';
-import { resolveLastVisibleTurnPreview } from './utils/session-message-preview';
+import { deriveTurnSummary, lastUserHeartbeatAckLimit, resolveLastVisibleTurnPreview } from './utils/session-message-preview';
 
 const MYAGENTS_DIR = join(homedir(), '.myagents');
 const SESSIONS_FILE = join(MYAGENTS_DIR, 'sessions.json');
@@ -167,6 +167,17 @@ function inheritForkWorkspace(target: SessionMetadata, source: SessionMetadata):
     };
 }
 
+function deriveProjectionMetadata(projection: TranscriptProjection) {
+    const messages = [...projection.messages.values()];
+    return {
+        ...deriveTurnSummary(messages, undefined, projection),
+        stats: calculateSessionStats(messages),
+        lastMessagePreview: resolveLastVisibleTurnPreview(messages.filter(message => message.role === 'user')
+            .map(message => ({ role: message.role, content: typeof message.content === 'string'
+                ? message.content : JSON.stringify(message.content) }))).preview,
+    };
+}
+
 function createActiveTranscript(metadata: SessionMetadata, birth: boolean, decoded?: DecodedTranscript, incompleteSource = false): SessionTranscript {
     const transcript = new SessionTranscript({
         metadata, birth, filePath: getV2SessionFilePath(metadata.id),
@@ -174,20 +185,9 @@ function createActiveTranscript(metadata: SessionMetadata, birth: boolean, decod
         projection: decoded?.projection ?? createTranscriptProjection(),
         recoverIncompleteTail: decoded?.tail === 'incomplete',
         incompleteSource: incompleteSource || decoded?.tail === 'invalid',
-        deriveMetadata: projection => {
-            // Counts/usage are scalar message fields; tool bodies need no
-            // serialization to derive list metadata. Preview remains the last
-            // visible USER query, matching the established legacy behavior.
-            const messages = [...projection.messages.values()];
-            return {
-                stats: calculateSessionStats(messages),
-                lastMessagePreview: resolveLastVisibleTurnPreview(messages.filter(message => message.role === 'user')
-                    .map(message => ({ role: message.role, content: typeof message.content === 'string'
-                        ? message.content : JSON.stringify(message.content) }))).preview,
-            };
-        },
+        deriveMetadata: deriveProjectionMetadata,
         withLock: run => withSessionFileLock(metadata.id, run), publishMetadata: publishV2Metadata,
-        contentBoundMetadataKeys: sessionUsesDsh(metadata) ? DSH_EXECUTION_METADATA_KEYS : undefined,
+        contentBoundMetadataKeys: ['lastTurnPreview', 'recentUserQueries', ...(sessionUsesDsh(metadata) ? DSH_EXECUTION_METADATA_KEYS : [])],
         prepareReplacement: sessionUsesDsh(metadata) ? async (source, target) => {
             await withSessionsLock(async () => {
                 const rows = readSessionsIndexForWrite();
@@ -341,6 +341,8 @@ export type TranscriptWriteCursor = Readonly<{
     [transcriptCursorState]: Readonly<{
         sessionId: string;
         file: TranscriptFileIdentity;
+        turnSummary?: ReturnType<typeof deriveTurnSummary>;
+        lastUserHeartbeatAckLimit?: number;
         v2?: Readonly<{ generation: string; revision: number; instanceId?: string; liveRevision?: number }>;
     }>;
 }>;
@@ -774,10 +776,12 @@ function issueTranscriptCursor(
     sessionId: string,
     persistedMessageCount: number,
     file: TranscriptFileIdentity,
+    turnSummary: ReturnType<typeof deriveTurnSummary>,
+    heartbeatAckLimit?: number,
 ): TranscriptWriteCursor {
     return Object.freeze({
         persistedMessageCount,
-        [transcriptCursorState]: Object.freeze({ sessionId, file }),
+        [transcriptCursorState]: Object.freeze({ sessionId, file, turnSummary, lastUserHeartbeatAckLimit: heartbeatAckLimit }),
     });
 }
 
@@ -1617,6 +1621,7 @@ function loadSessionTranscriptLocked(sessionId: string): SessionTranscriptSnapsh
             sessionId,
             snapshot.messages.length,
             getTranscriptFileIdentity(filePath),
+            deriveTurnSummary(snapshot.messages), lastUserHeartbeatAckLimit(snapshot.messages),
         ),
         hasMalformedRows: snapshot.hasMalformedRows,
     };
@@ -2019,7 +2024,8 @@ function readDshSessionsIndexForWrite(sessionId: string): SessionMetadata[] {
     if (!active) return rows;
     const metadata = active.metadata;
     const index = rows.findIndex(row => row.id === sessionId);
-    if (index < 0) rows.push(metadata);
+    // The first DSH admission journal can precede the first durable body.
+    if (index < 0) rows.push({ ...metadata, lastTurnPreview: undefined, recentUserQueries: undefined });
     else {
         const execution = Object.fromEntries(DSH_EXECUTION_METADATA_KEYS.map(key => [key, metadata[key]]));
         rows[index] = { ...rows[index], ...execution };
@@ -2063,18 +2069,23 @@ function withDshProjection<T>(sessionId: string, run: () => Promise<T>): Promise
 }
 
 /** Cold callers own the file lock and never create a writer in a foreign Sidecar. */
-async function readDshMessagesForMutation(sessionId: string, options: { allowIncompleteLive?: boolean } = {}): Promise<SessionMessage[]> {
+async function readDshRowsForMutation(sessionId: string, options: { allowIncompleteLive?: boolean } = {}): Promise<SessionReadSource['rows']> {
     const active = getActiveSessionTranscript(sessionId);
     if (active) {
         if (active.writer.status.reason === 'invalid-history' && !options.allowIncompleteLive) throw new MalformedSessionTranscriptError(sessionId);
-        return transcriptMessages(active.writer.projection);
+        return { projection: active.writer.projection };
     }
     if (getSessionMetadata(sessionId)?.transcriptFormat === 2) {
         const decoded = await readTranscriptFile(getV2SessionFilePath(sessionId), sessionId);
         if (decoded.tail === 'invalid') throw new MalformedSessionTranscriptError(sessionId);
-        return transcriptMessages(decoded.projection);
+        return { projection: decoded.projection };
     }
-    return readSessionMessagesForMutation(sessionId);
+    return { messages: readSessionMessagesForMutation(sessionId) };
+}
+
+async function readDshMessagesForMutation(sessionId: string, options?: { allowIncompleteLive?: boolean }): Promise<SessionMessage[]> {
+    const rows = await readDshRowsForMutation(sessionId, options);
+    return 'projection' in rows ? transcriptMessages(rows.projection) : rows.messages;
 }
 
 function rewriteDshMessages(sessionId: string, messages: SessionMessage[]): void {
@@ -2104,7 +2115,7 @@ function rewriteDshMessages(sessionId: string, messages: SessionMessage[]): void
         }
         active.writer.replaceProjection(projection);
         // A named baseline replacement does not emit individual content ops.
-        active.patchMetadata({ stats: calculateSessionStats(messages), lastMessagePreview: resolveLastVisibleTurnPreview(messages).preview });
+        active.patchMetadata(deriveProjectionMetadata(projection));
         return;
     }
     if (getSessionMetadata(sessionId)?.transcriptFormat !== undefined) throw new Error('DSH V2 mutation requires the active Session owner');
@@ -2779,6 +2790,7 @@ export async function reconcileDshTurnProjections(input: {
                 const { preview } = resolveLastVisibleTurnPreview(target);
                 all[index] = {
                     ...current,
+                    ...deriveTurnSummary(target),
                     stats: calculateSessionStats(target),
                     lastMessagePreview: preview,
                     dshProjectionCursor: structuredClone(input.cursor),
@@ -3121,13 +3133,15 @@ export async function stageDshForkProduct(input: {
     const targetSessionId = input.targetMetadata.id;
     try {
         return await withSessionFileLocks([input.sourceSessionId, targetSessionId], async () => {
-            const sourceMessages = await readDshMessagesForMutation(input.sourceSessionId);
+            const sourceRows = await readDshRowsForMutation(input.sourceSessionId);
+            const sourceIds = 'projection' in sourceRows ? [...sourceRows.projection.messages.keys()] : sourceRows.messages.map(message => message.id);
             if (
-                sourceMessages.length < input.targetMessages.length
-                || input.targetMessages.some((message, index) => message.id !== sourceMessages[index]?.id)
+                sourceIds.length < input.targetMessages.length
+                || input.targetMessages.some((message, index) => message.id !== sourceIds[index])
             ) {
                 return dshMutationFailure('precondition_failed', 'The DSH fork transcript prefix changed');
             }
+            const prefix = 'projection' in sourceRows ? selectV2Messages(sourceRows.projection, input.targetMessages.map(message => message.id)) : undefined;
             const staged = await withSessionsLock<DshMutationStoreResult<SessionMetadata>>(async () => {
                 const all = readDshSessionsIndexForWrite(input.sourceSessionId);
                 const source = all.find(session => session.id === input.sourceSessionId);
@@ -3152,7 +3166,7 @@ export async function stageDshForkProduct(input: {
                     }
                     return { success: true, value: existing };
                 }
-                const target = inheritForkWorkspace(input.targetMetadata, source);
+                const target = { ...inheritForkWorkspace(input.targetMetadata, source), ...deriveTurnSummary(input.targetMessages, undefined, prefix) };
                 all.push(target);
                 writeDshSessionsIndex(all, input.sourceSessionId);
                 return { success: true, value: target };
@@ -3166,9 +3180,7 @@ export async function stageDshForkProduct(input: {
                     return dshMutationFailure('storage_consistency_error', 'The staged DSH fork transcript conflicts');
                 }
             } else if (staged.value.transcriptFormat === 2) {
-                const copied = await copyForkAttachments(input.targetMessages, targetSessionId);
-                const projection = createTranscriptProjection();
-                for (const message of copied) projection.messages.set(message.id, fromStoredTranscriptMessage(message));
+                const projection = await copyForkProjection(input.targetMessages, targetSessionId, prefix);
                 const generation = randomUUID();
                 const candidate = new TranscriptFile({
                     sessionId: targetSessionId, filePath: targetPath, generation, allowCreate: true,
@@ -3476,6 +3488,7 @@ export async function commitDshRewindProduct(input: {
                     pendingDshMutation: undefined,
                     runtimeUsageTotals: undefined,
                     lastContextUsage: undefined,
+                    ...deriveTurnSummary(messages),
                     stats: calculateSessionStats(messages),
                     lastMessagePreview: preview,
                 };
@@ -3533,6 +3546,7 @@ function conversationMutationSuccess(
             sessionId,
             messages.length,
             getTranscriptFileIdentity(getSessionFilePath(sessionId)),
+            { lastTurnPreview: metadata.lastTurnPreview, recentUserQueries: metadata.recentUserQueries }, lastUserHeartbeatAckLimit(messages),
         ),
     };
 }
@@ -3549,6 +3563,7 @@ function finalizeCodexRewindMetadata(
         pendingConversationMutation: undefined,
         runtimeUsageTotals: undefined,
         lastContextUsage: undefined,
+        ...deriveTurnSummary(messages),
         stats: calculateSessionStats(messages),
         lastMessagePreview: preview,
     };
@@ -3569,6 +3584,7 @@ function finalizeBuiltinRewindMetadata(
         pendingConversationMutation: undefined,
         runtimeUsageTotals: undefined,
         lastContextUsage: undefined,
+        ...deriveTurnSummary(messages),
         stats: calculateSessionStats(messages),
         lastMessagePreview: preview,
     };
@@ -3931,7 +3947,7 @@ function appendedSuffixMatches(
     return mode === 'exact' ? suffix.equals(bytes) : bytes.subarray(0, suffix.length).equals(suffix);
 }
 
-async function updateStatsAfterAppend(sessionId: string, messages: SessionMessage[]): Promise<void> {
+async function updateMetadataAfterAppend(sessionId: string, messages: readonly SessionMessage[], summary: ReturnType<typeof deriveTurnSummary>): Promise<void> {
     const delta = calculateSessionStats(messages);
     try {
         await withSessionsLock(async () => {
@@ -3945,6 +3961,7 @@ async function updateStatsAfterAppend(sessionId: string, messages: SessionMessag
             const stats = current.stats ?? { messageCount: 0, totalInputTokens: 0, totalOutputTokens: 0 };
             all[index] = {
                 ...current,
+                ...summary,
                 stats: {
                     messageCount: stats.messageCount + delta.messageCount,
                     totalInputTokens: stats.totalInputTokens + delta.totalInputTokens,
@@ -3972,6 +3989,7 @@ async function replaceDerivedTranscriptProjection(
             const { preview } = resolveLastVisibleTurnPreview(messages);
             all[index] = {
                 ...all[index],
+                ...deriveTurnSummary(messages),
                 stats: calculateSessionStats(messages),
                 lastMessagePreview: preview,
             };
@@ -3999,10 +4017,6 @@ export async function appendSessionMessages(
         for (const message of messages) {
             active.writer.observe({ kind: 'message-create', message: fromStoredTranscriptMessage(message) });
         }
-        if (messages.length) {
-            const projection = transcriptMessages(active.writer.projection);
-            active.patchMetadata({ stats: calculateSessionStats(projection), lastMessagePreview: resolveLastVisibleTurnPreview(projection).preview });
-        }
         if (!await active.writer.flush()) return { ok: false, reason: 'write-error', error: 'V2 append could not confirm saving', cursor };
         const snapshot = snapshotActiveTranscript(active);
         return { ok: true, action: messages.length ? 'appended' : 'noop', count: messages.length, totalCount: snapshot.messages.length, cursor: snapshot.cursor };
@@ -4015,6 +4029,10 @@ export async function appendSessionMessages(
     try {
         return await withSessionFileLock(sessionId, async () => {
             const before = cursor[transcriptCursorState].file;
+            const previous = cursor[transcriptCursorState].turnSummary;
+            const priorAckLimit = cursor[transcriptCursorState].lastUserHeartbeatAckLimit;
+            const summary = deriveTurnSummary(messages, previous, undefined, priorAckLimit);
+            const ackLimit = lastUserHeartbeatAckLimit(messages, priorAckLimit);
             const needsSeparator = before.exists && before.size > 0 && !before.endsWithNewline;
             const serialized = `${needsSeparator ? '\n' : ''}${messages.map(message => JSON.stringify(message)).join('\n')}${messages.length > 0 ? '\n' : ''}`;
             const bytes = Buffer.from(serialized, 'utf-8');
@@ -4025,7 +4043,7 @@ export async function appendSessionMessages(
                     const recoveredCursor = issueTranscriptCursor(
                         sessionId,
                         cursor.persistedMessageCount + messages.length,
-                        current,
+                        current, summary, ackLimit,
                     );
                     await replaceDerivedTranscriptProjection(sessionId, readJsonlSnapshot(filePath).messages);
                     return { ok: true, action: 'appended', count: messages.length, totalCount: recoveredCursor.persistedMessageCount, cursor: recoveredCursor };
@@ -4053,15 +4071,15 @@ export async function appendSessionMessages(
                     return { ok: false, reason: 'write-error', error: error instanceof Error ? error.message : String(error), cursor };
                 }
                 if (appendedSuffixMatches(filePath, before, afterFailure, bytes, 'exact')) {
-                    const recoveredCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount + messages.length, afterFailure);
-                    await updateStatsAfterAppend(sessionId, [...messages]);
+                    const recoveredCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount + messages.length, afterFailure, summary, ackLimit);
+                    await updateMetadataAfterAppend(sessionId, messages, summary);
                     return { ok: true, action: 'appended', count: messages.length, totalCount: recoveredCursor.persistedMessageCount, cursor: recoveredCursor };
                 }
                 if (appendedSuffixMatches(filePath, before, afterFailure, bytes, 'prefix')) {
                     try {
                         truncateSync(filePath, before.size);
                         const repaired = getTranscriptFileIdentity(filePath);
-                        const repairedCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount, repaired);
+                        const repairedCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount, repaired, previous ?? {}, priorAckLimit);
                         return { ok: false, reason: 'write-error', error: error instanceof Error ? error.message : String(error), cursor: repairedCursor };
                     } catch (repairError) {
                         return { ok: false, reason: 'storage-consistency-error', error: repairError instanceof Error ? repairError.message : String(repairError) };
@@ -4092,8 +4110,8 @@ export async function appendSessionMessages(
                 count: messages.length,
                 status: 'ok',
             });
-            await updateStatsAfterAppend(sessionId, [...messages]);
-            const nextCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount + messages.length, after);
+            await updateMetadataAfterAppend(sessionId, messages, summary);
+            const nextCursor = issueTranscriptCursor(sessionId, cursor.persistedMessageCount + messages.length, after, summary, ackLimit);
             return { ok: true, action: 'appended', count: messages.length, totalCount: nextCursor.persistedMessageCount, cursor: nextCursor };
         });
     } catch (error) {
@@ -4230,7 +4248,7 @@ export async function mutateSessionTranscript(
         if (!derived.target) return { ok: true, action: 'noop', cursor };
         const target = selectV2Messages(active.writer.projection, derived.target.map(message => message.id));
         active.writer.replaceProjection(target);
-        active.patchMetadata({ stats: calculateSessionStats(derived.target), lastMessagePreview: resolveLastVisibleTurnPreview(derived.target).preview });
+        active.patchMetadata(deriveProjectionMetadata(target));
         return { ok: true, action: 'replaced', cursor: snapshotActiveTranscript(active).cursor };
     }
     if (getSessionMetadata(sessionId)?.transcriptFormat !== undefined || await pathExists(getV2SessionFilePath(sessionId))) {
@@ -4271,7 +4289,7 @@ export async function mutateSessionTranscript(
             return {
                 ok: true,
                 action: 'replaced',
-                cursor: issueTranscriptCursor(sessionId, target.length, getTranscriptFileIdentity(filePath)),
+                cursor: issueTranscriptCursor(sessionId, target.length, getTranscriptFileIdentity(filePath), deriveTurnSummary(target), lastUserHeartbeatAckLimit(target)),
             };
         });
     } catch (error) {
@@ -4643,20 +4661,35 @@ export async function createSession(agentDir: string, snapshot?: Partial<Session
     return session;
 }
 
-/** Fork must import a complete product source, including any history predating
- * a resumed native turn. An incomplete live tail is still usable for AI. */
-export async function assertCompleteSessionForkSource(sessionId: string): Promise<void> {
+/** Active forks use live product history, including turns whose body write is still pending. */
+async function readCompleteForkSourceProjection(sessionId: string): Promise<TranscriptProjection | undefined> {
     const active = getActiveSessionTranscript(sessionId);
     if (active) {
         if (active.writer.status.reason === 'invalid-history') {
             throw new TranscriptStorageError('invalid-history', 'Cannot fork an incompletely restored conversation');
         }
-        return;
+        return active.writer.projection;
     }
-    const source = await getSessionData(sessionId);
-    if (!source || source.transcriptRecovery) {
+    const metadata = getSessionMetadata(sessionId);
+    const source = metadata && await readStoredSessionSource(metadata);
+    if (!source || source.metadata.transcriptRecovery) {
         throw new TranscriptStorageError('invalid-history', 'Cannot fork an incompletely restored conversation');
     }
+    return 'projection' in source.rows ? source.rows.projection : undefined;
+}
+
+export async function assertCompleteSessionForkSource(sessionId: string): Promise<void> {
+    await readCompleteForkSourceProjection(sessionId);
+}
+
+async function copyForkProjection(messages: readonly SessionMessage[], targetId: string, prefix?: TranscriptProjection): Promise<TranscriptProjection> {
+    const target = createTranscriptProjection();
+    if (prefix) target.turns = prefix.turns;
+    for (const message of await copyForkAttachments(messages, targetId)) {
+        if (target.messages.has(message.id)) throw new Error('Duplicate fork message identity');
+        target.messages.set(message.id, fromStoredTranscriptMessage(message));
+    }
+    return target;
 }
 
 /** Publish an unopened fork as one validated V2 baseline. This explicit
@@ -4669,17 +4702,13 @@ export async function publishForkSession(
     if (!ownsSessionMetadataBirth(metadata) || metadata.transcriptFormat !== 2 || getSessionMetadata(metadata.id)) {
         throw new Error('Fork target must be a fresh V2 Session birth');
     }
-    await assertCompleteSessionForkSource(sourceSessionId);
+    const source = await readCompleteForkSourceProjection(sourceSessionId);
+    const prefix = source && selectV2Messages(source, messages.map(message => message.id));
     const prepared: SessionMetadata = { ...metadata, materializationState: 'prepared', materializationSourceSessionId: sourceSessionId };
     let candidate: TranscriptFile | undefined;
     try {
         await publishV2Metadata(prepared, {}, true, undefined, sourceSessionId);
-        const copied = await copyForkAttachments(messages, metadata.id);
-        const projection = createTranscriptProjection();
-        for (const message of copied) {
-            if (projection.messages.has(message.id)) throw new Error('Duplicate fork message identity');
-            projection.messages.set(message.id, fromStoredTranscriptMessage(message));
-        }
+        const projection = await copyForkProjection(messages, metadata.id, prefix);
         const generation = randomUUID();
         const file = candidate = new TranscriptFile({
             sessionId: metadata.id, filePath: getV2SessionFilePath(metadata.id), generation,
@@ -4687,8 +4716,7 @@ export async function publishForkSession(
             publishBirth: async () => {
                 await publishV2Metadata(prepared, {
                     materializationState: undefined, materializationSourceSessionId: undefined,
-                    lastMessagePreview: resolveLastVisibleTurnPreview([...messages]).preview,
-                    stats: calculateSessionStats(messages),
+                    ...deriveProjectionMetadata(projection),
                 }, false);
             },
         });

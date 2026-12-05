@@ -1,9 +1,14 @@
-import type { SessionMessage } from '../types/session';
+import type { TranscriptMessage, TranscriptProjection } from '../../shared/sessionTranscript';
+import { isSilentAssistantChannelText } from '../session-core/channel-delivery';
+import { heartbeatAcknowledgementHasSubstantiveRemainder } from '../session-core/heartbeat-ack';
+import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, heartbeatReminderAckMaxChars, stripHeartbeatToken } from './heartbeat-response';
+import type { SessionMessage, SessionMetadata } from '../types/session';
 import {
   LOCAL_COMMAND_OUTPUT_TAG,
   SESSION_EVENT_TAG,
   SPACE_ISSUE_CONTEXT_TAG,
   parseLeadingSystemReminder,
+  parseSessionSendRequestDisplay,
 } from '../../shared/systemReminder';
 import {
   normalizeSessionOrigin,
@@ -204,6 +209,91 @@ export function resolveLastVisibleTurnPreview(
   }
 
   return { found: false };
+}
+
+type TurnSummary = Pick<SessionMetadata, 'lastTurnPreview' | 'recentUserQueries'>;
+
+function heartbeatAckLimit(message: TranscriptMessage | undefined): number | undefined {
+  if (message?.role !== 'user' || typeof message.content !== 'string') return undefined;
+  const reminder = parseLeadingSystemReminder(message.content);
+  if (reminder.kind === 'HEARTBEAT') return heartbeatReminderAckMaxChars(reminder.body);
+  if (/^\s*<HEARTBEAT>(?:[\s\S]*<\/HEARTBEAT>)?\s*$/u.test(message.content)) return DEFAULT_HEARTBEAT_ACK_MAX_CHARS;
+}
+
+/** V1 may commit the user input and its assistant reply in separate appends. */
+export function lastUserHeartbeatAckLimit(messages: readonly TranscriptMessage[], previous?: number, end = messages.length): number | undefined {
+  for (let i = end - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') return heartbeatAckLimit(messages[i]);
+  }
+  return previous;
+}
+
+function assistantPreviewText(
+  messages: readonly TranscriptMessage[], index: number, projection?: TranscriptProjection, previousHeartbeatAckLimit?: number,
+): string | null {
+  const message = messages[index];
+  const turn = message.turnId ? projection?.turns.get(message.turnId) : undefined;
+  if (message.messageKind === 'diagnostic' || message.completionState === 'partial' || message.terminalStatus
+    || (message.transcriptState && message.transcriptState !== 'complete')
+    || (turn && turn.status !== 'complete')) return null;
+  // Older rows without a terminal receipt can also contain interrupted output.
+  if (!message.completedAt && !message.runtimeTurnAnchor && turn?.status !== 'complete') return null;
+
+  const content = message.content;
+  const blocks = typeof content === 'string' ? parseStructuredBlocks(content) : content;
+  const parts = blocks?.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text);
+  // Terminal delivery concatenates text deltas with no display separator.
+  const deliveryText = parts ? parts.join('') : String(content);
+  if (content === '[]' || isSilentAssistantChannelText(deliveryText)) return null;
+
+  const rootId = turn?.rootUserMessageId ?? message.runtimeTurnAnchor?.rootUserMessageId;
+  let ackLimit: number | undefined;
+  if (rootId && projection) ackLimit = heartbeatAckLimit(projection.messages.get(rootId));
+  else if (turn?.origin !== 'collaboration' && message.runtimeTurnAnchor?.origin !== 'collaboration') {
+    ackLimit = lastUserHeartbeatAckLimit(messages, previousHeartbeatAckLimit, index);
+  }
+  if (ackLimit !== undefined) {
+    const result = stripHeartbeatToken(deliveryText, ackLimit);
+    return result.status === 'content' ? result.text : null;
+  }
+
+  const text = parts ? parts.join('\n\n') : deliveryText;
+  return /HEARTBEAT_OK/i.test(text) && !heartbeatAcknowledgementHasSubstantiveRemainder(text) ? null : text;
+}
+
+/** For appends, seed from the validated cursor. For replacement/fork, use only the retained prefix. */
+export function deriveTurnSummary(
+  messages: readonly TranscriptMessage[], previous?: TurnSummary, projection?: TranscriptProjection, previousHeartbeatAckLimit?: number,
+): TurnSummary {
+  let lastTurnPreview: string | undefined;
+  const queries: string[] = [];
+  for (let index = messages.length - 1; index >= 0 && queries.length < 5; index--) {
+    const message = messages[index];
+    if (message.role === 'assistant' && lastTurnPreview) continue;
+    let text: string | null;
+    let humanQuery = false;
+    if (message.role === 'user') {
+      const raw = typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
+      const reminder = parseLeadingSystemReminder(raw);
+      if (reminder.kind === LOCAL_COMMAND_OUTPUT_TAG
+        || (!reminder.hasReminder && /^\s*<local-command-(?:stdout|stderr)>/u.test(raw))) continue;
+      text = reminder.visibleText || parseSessionSendRequestDisplay(reminder)?.payload || null;
+      if (!text || (raw === text && /^\s*<(HEARTBEAT|MEMORY_UPDATE)>(?:[\s\S]*<\/\1>)?\s*$/u.test(raw))) continue;
+      humanQuery = isHumanUserMessage({ content: raw });
+    } else {
+      text = assistantPreviewText(messages, index, projection, previousHeartbeatAckLimit);
+    }
+    const normalized = text?.trim().replace(/\s+/gu, ' ');
+    if (!normalized) continue;
+    // Two UTF-16 units per code point suffice to extract the first 80.
+    const chars = Array.from(normalized.slice(0, 160));
+    lastTurnPreview ??= chars.slice(0, 80).join('');
+    if (humanQuery) queries.push(chars.slice(0, 30).join(''));
+  }
+  return {
+    lastTurnPreview: lastTurnPreview ?? previous?.lastTurnPreview,
+    recentUserQueries: [...(previous?.recentUserQueries ?? []), ...queries.reverse()].slice(-5),
+  };
 }
 
 function shrinkJsonValueForHistory(value: unknown, maxStringBytes: number, maxArrayItems: number, depth = 0): unknown {

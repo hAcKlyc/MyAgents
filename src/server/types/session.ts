@@ -84,6 +84,10 @@ export interface SessionMetadata {
   userTags?: string[];
   /** Preview of the last user message (truncated, for Task Center display) */
   lastMessagePreview?: string;
+  /** Latest visible user text or successful assistant reply, up to 80 characters. */
+  lastTurnPreview?: string;
+  /** Last five visible user queries in transcript order, up to 30 characters each. */
+  recentUserQueries?: string[];
   /** How the title was set: default (first message truncation), auto (AI-generated), user (manually renamed) */
   titleSource?: 'default' | 'auto' | 'user';
   /** #296 — number of auto-title GENERATION attempts made for this session.
