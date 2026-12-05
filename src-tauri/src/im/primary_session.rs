@@ -11,7 +11,7 @@ use super::{
     state::{ImConsumers, PeerLocks},
     types::{
         plan_legacy_primary_im_migration, resolve_agent_workspace_mode, AgentConfigRust,
-        AgentWorkspaceMode, ImSourceType, PrimaryImAutoBindState, PrimaryImBinding,
+        AgentWorkspaceMode, ImActiveSession, ImSourceType, PrimaryImAutoBindState, PrimaryImBinding,
         RuntimePreferenceRust,
     },
     HealthManager, ManagedAgents,
@@ -87,6 +87,18 @@ pub(super) fn is_primary_im_binding(agent_id: &str, channel_id: &str, session_ke
         effective_mode(agent_id, agent.enabled) == AgentWorkspaceMode::PersonalProactive
             && has_binding(&agent, channel_id, session_key)
     })
+}
+
+/// A bound peer without a published primary has no Session model snapshot yet.
+pub(super) fn primary_peer_session(
+    agent_id: &str,
+    channel_id: &str,
+    session_key: &str,
+) -> Option<Option<String>> {
+    require_personal(agent_id)
+        .ok()
+        .filter(|agent| has_binding(agent, channel_id, session_key))
+        .map(|agent| agent.primary_session_id)
 }
 
 fn has_binding(agent: &AgentConfigRust, channel_id: &str, session_key: &str) -> bool {
@@ -272,6 +284,9 @@ async fn change_primary<R: Runtime>(
     if channel_birth {
         birth["seedMaxPermission"] = json!(true);
     }
+    if update_runtime {
+        birth["validateRuntimeSelection"] = Value::Bool(true);
+    }
     let client = crate::local_http::json_client(Duration::from_secs(30));
     let published = create_birth_value(&client, &manager, &birth).await?;
     let target = birth_session_id(&published)?;
@@ -447,7 +462,7 @@ pub(super) async fn rotate_from_peer<R: Runtime>(
     agent_id: &str,
     channel_id: &str,
     key: &str,
-    model_selection: (&str, &Value),
+    model_selection: (Option<&str>, &Value),
 ) -> Result<Option<PrimarySessionChange>, String> {
     let mutation = primary_mutation_lock(agent_id).lock_owned().await;
     let change = rotate_linked_peer(app, agent_id, channel_id, key, Some(model_selection)).await?;
@@ -465,14 +480,14 @@ pub(super) async fn rotate_linked_peer<R: Runtime>(
     agent_id: &str,
     channel_id: &str,
     key: &str,
-    model_selection: Option<(&str, &Value)>,
+    model_selection: Option<(Option<&str>, &Value)>,
 ) -> Result<Option<PrimarySessionChange>, String> {
     let agent = read_agent(agent_id)?;
     if !has_binding(&agent, channel_id, key) || !personal_peer_admission(&agent, true)? {
         return Ok(None);
     }
     let selection = if let Some((expected, birth)) = model_selection {
-        if agent.primary_session_id.as_deref() != Some(expected) {
+        if agent.primary_session_id.as_deref() != expected {
             return Err("stale_primary".into());
         }
         Some(birth.clone())
@@ -732,24 +747,43 @@ async fn project_demoted_peer<R: Runtime>(
     } else {
         let health = HealthManager::new(agent_channel_health_path(agent_id, &binding.channel_id));
         let mut state = health.get_state().await;
-        let Some(index) = state
+        let active_index = state
             .active_sessions
             .iter()
-            .position(|peer| &peer.session_key == key)
-        else {
-            return Ok(());
-        };
-        if retain {
-            let peer = &mut state.active_sessions[index];
-            peer.session_id = session_id.to_owned();
-            if let Some(workspace) = persisted_session_workspace(session_id) {
-                peer.workspace_path = workspace.agent_dir;
+            .position(|peer| &peer.session_key == key);
+        match (retain, active_index) {
+            (true, Some(index)) => {
+                let peer = &mut state.active_sessions[index];
+                peer.session_id = session_id.to_owned();
+                if let Some(workspace) = persisted_session_workspace(session_id) {
+                    peer.workspace_path = workspace.agent_dir;
+                }
+                peer.message_count = 0;
+                peer.metadata_birth_pending = false;
+                peer.metadata_indexed = true;
             }
-            peer.message_count = 0;
-            peer.metadata_birth_pending = false;
-            peer.metadata_indexed = true;
-        } else {
-            state.active_sessions.remove(index);
+            (true, None) => {
+                let Some((peer, workspace)) = state.peer_session_history.iter()
+                    .find(|peer| &peer.session_key == key && peer.source_type == ImSourceType::Private)
+                    .zip(persisted_session_workspace(session_id))
+                else { return Ok(()); };
+                state.active_sessions.push(ImActiveSession {
+                    session_key: peer.session_key.clone(),
+                    session_id: session_id.to_owned(),
+                    source_type: peer.source_type.clone(),
+                    source_id: Some(peer.source_id.clone()),
+                    source_display_name: peer.source_display_name.clone(),
+                    last_sender_name: None,
+                    workspace_path: workspace.agent_dir,
+                    message_count: 0,
+                    metadata_birth_pending: false,
+                    metadata_indexed: true,
+                    // Peer history records membership, without an activity instant.
+                    last_active: String::new(),
+                });
+            }
+            (false, Some(index)) => { state.active_sessions.remove(index); }
+            (false, None) => return Ok(()),
         }
         let _projection = health.lock_active_sessions_projection().await;
         health
@@ -1162,6 +1196,18 @@ mod tests {
             "runtime": "builtin", "configSnapshotAt": "2026-12-05T00:00:00Z",
             "runtimeBinding": { "family": "integrated", "id": "claude-agent-sdk" },
         });
+        let row = if payload["runtime"] == "codex" {
+            assert_eq!(payload["validateRuntimeSelection"], true);
+            assert_eq!(payload["seedMaxPermission"], true);
+            let mut row = row;
+            row["runtime"] = json!("codex");
+            row["runtimeSource"] = json!("system-cli");
+            row["runtimeBinding"] = json!({ "family": "external", "id": "codex" });
+            row["model"] = payload["model"].clone();
+            row
+        } else {
+            row
+        };
         let mut rows: Vec<Value> = read_config_json(&fixture.index)
             .ok()
             .and_then(|value| serde_json::from_value(value).ok())
@@ -1205,6 +1251,11 @@ mod tests {
         });
         let routes = Router::new()
             .route("/sessions", post(publish_fixture))
+            .route("/api/im/model-options", post(|| async {
+                Json(json!({ "birth": {
+                    "runtime": "codex", "runtimeSource": "system-cli", "model": "test-model",
+                } }))
+            }))
             .with_state(fixture.clone());
         let server =
             tauri::async_runtime::spawn(
@@ -1392,6 +1443,88 @@ mod tests {
             super::super::channel_sidecar_owner(Some("one"), "same-private-peer"),
             super::super::channel_sidecar_owner(Some("two"), "same-private-peer"),
         );
+
+        // A prior independent IM conversation can remain on an offline Router
+        // while the configured primary role has yet to publish its first Session.
+        let key = "agent:agent:telegram:private:history-only";
+        let history_health = Arc::new(HealthManager::new(agent_channel_health_path("agent", "three")));
+        let peer = serde_json::from_value(json!({
+            "sessionKey": key, "sourceType": "private", "sourceId": "history-only",
+            "sourceDisplayName": "History only", "workspacePath": home, "sessionIds": ["session-1"],
+        })).unwrap();
+        {
+            let _projection = history_health.lock_active_sessions_projection().await;
+            history_health.persist_active_sessions_snapshot(Vec::new(), vec![peer]).await.unwrap();
+        }
+        update_agent("agent", |agent| { agent["enabled"] = json!(true); Ok(()) }).unwrap();
+        cmd_update_primary_im_bindings(handle.clone(), "agent".into(), vec![PrimaryImBinding {
+            channel_id: "three".into(), session_key: key.into(), source_id: None,
+        }]).await.unwrap();
+        assert_eq!(primary_peer_session("agent", "three", key), Some(None));
+
+        let stale_router = Arc::new(Mutex::new(SessionRouter::new(home.clone())));
+        let prior = serde_json::from_value(json!({
+            "sessionKey": key, "sessionId": "session-1", "sourceType": "private", "sourceId": "history-only",
+            "workspacePath": home, "messageCount": 4, "metadataIndexed": true,
+            "lastActive": "2026-12-05T10:00:00Z",
+        })).unwrap();
+        stale_router.lock().await.restore_sessions(&[prior]).await;
+        assert_eq!(stale_router.lock().await.get_peer_session(key).unwrap().session_id, "session-1");
+        let peer_locks = PeerLocks::default();
+        let workspace = home.to_str().unwrap();
+        let selection = json!({ "selection": { "kind": "external-cli", "runtime": "codex", "runtimeSource": "system-cli", "model": "test-model" } });
+        let menu = super::super::model_commands::ModelMenu { session_id: None, snapshot_at: None, observation: None, options: vec![selection.clone()] };
+        let select = || async {
+            let manager = handle.state::<ManagedSidecarManager>();
+            super::super::model_commands::select_model(super::super::model_commands::SelectionContext {
+                app: handle, manager: manager.inner(), router: &stale_router, health: &history_health,
+                peer_locks: &peer_locks, session_key: key, agent_id: "agent", channel_id: "three", workspace,
+            }, &menu, &selection).await
+        };
+        assert!(select().await.unwrap().starts_with("已创建并接管新会话"));
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 3);
+        let agent = read_agent("agent").unwrap();
+        assert_eq!(agent.primary_session_id.as_deref(), Some("session-3"));
+        assert_eq!(agent.runtime.as_deref(), Some("codex"));
+        assert_eq!(agent.runtime_config.unwrap()["model"], "test-model");
+        assert!(select().await.is_err());
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 3);
+
+        update_agent("agent", |agent| { agent["enabled"] = json!(false); Ok(()) }).unwrap();
+        reconcile_agent_mode(handle, "agent").await.unwrap();
+        let retained = HealthManager::new(agent_channel_health_path("agent", "three"))
+            .get_state().await.active_sessions;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].session_id, "session-3");
+        assert_eq!(retained[0].source_id.as_deref(), Some("history-only"));
+        assert_eq!(retained[0].source_display_name.as_deref(), Some("History only"));
+        assert!(retained[0].last_active.is_empty());
+
+        // The same coordinator used by /new serializes both peers while a
+        // channel can be preparing restore from its older saved projection.
+        update_agent("agent", |agent| { agent["enabled"] = json!(true); Ok(()) }).unwrap();
+        cmd_update_primary_im_bindings(handle.clone(), "agent".into(), vec![
+            bindings[0].clone(),
+            PrimaryImBinding { channel_id: "three".into(), session_key: key.into(), source_id: None },
+        ]).await.unwrap();
+        let rotate = |index: usize| {
+            let (channel, peer) = [("one", "telegram:private:peer"), ("three", key)][index];
+            async move {
+                let _primary = primary_mutation_lock("agent").lock_owned().await;
+                rotate_linked_peer(handle, "agent", channel, peer, None).await.unwrap().unwrap()
+            }
+        };
+        let reconnect = async {
+            let mut router = SessionRouter::new(home.clone());
+            router.restore_sessions(&retained).await;
+            restore_primary_bindings(&mut router, "agent", "three", &retained);
+            router
+        };
+        let (a, b, mut reconnected) = tokio::join!(rotate(0), rotate(1), reconnect);
+        assert_eq!(b.previous_session_id.as_deref(), Some(a.session_id.as_str()));
+        assert!(restore_primary_bindings(&mut reconnected, "agent", "three", &retained));
+        assert_eq!(reconnected.get_peer_session(key).unwrap().session_id, b.session_id);
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 5);
         server.abort();
     }
 

@@ -186,10 +186,10 @@ describe('App Shell chrome contract', () => {
       chat.indexOf('{/* History button */}'),
     );
 
-    expect(newSessionAction).toContain(
-      '<ComposeIcon className="h-3.5 w-3.5 flex-shrink-0" />',
-    );
-    expect(newSessionAction).not.toContain('<PlusIcon ');
+    expect(newSessionAction).toContain('<NewChatSplitButton ');
+    const splitButton = source('src/renderer/components/NewChatSplitButton.tsx');
+    expect(splitButton).toContain('<ComposeIcon className="h-3.5 w-3.5 shrink-0" />');
+    expect(splitButton).not.toContain('<PlusIcon ');
   });
 
   it('gates the legacy Chat history entry behind its default-off developer setting', () => {

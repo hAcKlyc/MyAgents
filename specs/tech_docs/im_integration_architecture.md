@@ -36,6 +36,8 @@ channel.enabled
 
 兼容迁移由Rust config owner在admission前、config lock内幂等执行。marker只表示迁移已提交，不得在后续读取时反复覆盖用户对Agent主动能力或Channel开关的修改。
 
+`Project.purpose === 'team-ai'` 优先选择团队模式。其余工作区按 `AgentConfig.enabled` 选择个人主动或普通模式。个人主动模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 由 `config.json` 持久化，Rust 负责把它们投影到在线 Router 与离线渠道状态。旧个人主动 Agent 迁入有效的 `lastActivePrivateTarget`。新开启且等待首次绑定的 Agent 只自动接纳首个全新私聊，其余由用户显式调整。离开个人主动模式会清空主对话指针并保留绑定配置，原会话只保留最近活跃的一路普通私聊关联，在线和离线共用这一规则。
+
 ### 2.1 Project 归属冲突与旧 Bot 迁移
 
 同一 Agent 被多个 Project 显式声明时，隐藏、归档 Project 也计入冲突。运行投影拒绝该 Agent，但不影响其它健康 Agent。发现入口必须同时返回诊断，不能把“不可安全运行”伪装成“没有配置”；CLI list 保留健康条目并显示诊断，设置 → 聊天机器人与工作区通用设置展示冲突路径。
@@ -147,7 +149,7 @@ IM 请求的结束通知在所属 operation 上只消费一次；Runtime 停止�
 
 ### 4.2 Session key 与 owner
 
-private和group使用不同、稳定的peer session key。每个binding记录Product Session id、workspace和当前Sidecar信息；Sidecar真正的存活权由`SidecarOwner::Agent(sessionKey)`表达。
+private 和 group 使用不同、稳定的 peer session key。每个 binding 记录 Product Session id、workspace 和当前 Sidecar 信息。执行租约由 `SidecarOwner::Agent("{channel_id}:{session_key}")` 表达，同平台两个 Bot 服务相同 peer 时仍有独立 owner。
 
 IM与Desktop可以共享同一个Product Session，但owner保持独立。Tab关闭只释放Tab，Channel轮换只释放目标Agent owner；两边都不能reset或迁移无关使用方的owner。
 
@@ -162,6 +164,8 @@ peer binding 是持久关联，Agent owner 是当前进程的执行租约：重�
 - 命令无需启动目标 Runtime；首条普通消息经标准 ensure 唤醒。
 
 desktop handover、heartbeat、模型选择和 surface migration 复用同一 per-peer fence。桌面主动的不兼容切换仍允许将当前渠道 binding 接管到新 Session，确认框明确告知转移；历史来源 tag 本身不授予 binding 修改权限。
+
+普通 Session 保持一对一 handover。仅当前主对话允许聚合显式绑定的多个私聊，入站任务持有精确 `(channel_id, session_key)`。主对话的桌面换新、私聊 `/new` 和切 Runtime 先发布新 Session，再由 `primary_session.rs` 提交指针并更新绑定投影。普通渠道解析和删除校验按已提交指针裁决重连前的旧路由，重连再修复投影。旧 consumer 在已接纳回复结算后释放精确渠道和 peer 租约，同一私聊重绑时继续保护尚未结算的轮次。
 
 #### 未完成请求与空闲回收
 
@@ -235,6 +239,8 @@ ReplySlot只服务产生它的Channel user request。一个request结束后，De
 | Memory或明确静默turn | none | none |
 
 builtin/external各自在真实turn owner中capture完整text block，成功terminal后交给`im-mirror.ts`transport。V1保留原有保存完成后的投递顺序；V2在SessionStore内存接纳、排队保存后即可投递，产品写盘失败不改变AI成功结果或阻止投递。失败、停止、被重试撤回、空文本、thinking/tool/subagent和`NO_REPLY`不投递。`SessionOrigin`与`InteractionScenario`只描述归因/prompt，不能推导delivery owner。
+
+在主对话中，桌面投递按在线绑定独立分发。IM 入站及成功回复镜像到其他在线绑定，原私聊的回复仍由自己的 ReplySlot 投递，镜像按精确渠道和私聊地址排除来源。自动分发按每条绑定的 `auto` / `tool_only` 判断，显式发送可以指定目标。单路失败由该目标结算，其他在线目标继续投递。
 
 ### 5.3 渠道发送模式与显式发送
 
@@ -324,7 +330,9 @@ request registry的清理权在admission route与runtime之间明确移交：adm
 
 ### 9.1 private target
 
-Agent 可以连接多个 Channel。`lastActivePrivateTarget { channelId, sessionKey }` 决定 Heartbeat 和手动唤醒的最近私聊目标，只由私聊用户消息或 handover 更新，群聊活动不能覆盖。Task 的默认通知地址不从该字段推断；只有显式选择 Agent 范围的最近私聊时，才复用这里的选址规则。
+个人主动 Agent 的 Heartbeat 持有 `AgentInstance` 的单一 runner。Tick 与 `/api/im/wake` 取得已发布的主对话并经 SessionEngine 唤醒。零在线目标仍执行桌面轮次。非静默成功回复按当前在线绑定的各自渠道设置投递，换新后的旧轮次继续属于原 Session。归档与模式对账负责收敛 runner。
+
+Team AI 等沿私聊选址的 Heartbeat 路径复用 `lastActivePrivateTarget { channelId, sessionKey }`。该字段只由私聊用户消息或 handover 更新，群聊活动不能覆盖。Task 仅在显式选择 Agent 范围的最近私聊时复用这里的选址规则。
 
 解析规则：
 
@@ -345,6 +353,8 @@ Task/Cron 通知已从 Heartbeat 的内存 pending 队列迁出，改由 TaskSto
 - 只有`agent-channel` continuation把成功文本写入Goal delivery outbox；
 - outbox按stable delivery id at-least-once投递，缺binding不ACK；
 - `NO_REPLY`保持静默。
+
+同一主对话的 Goal 成功结果按在线绑定分发，沿用 Goal terminal 与 outbox owner。普通私聊的单目标重试语义继续沿用其现有 outbox。
 
 detached/new-session Goal需要独立parent/return-target设计，不能混入current-session Goal。
 

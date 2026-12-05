@@ -342,6 +342,7 @@ import {
   isProjectArchived,
   isProjectVisibleToUser,
   type McpServerDefinition,
+  type Provider,
   type BackgroundAgentPermissionMode,
 } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
@@ -640,6 +641,8 @@ import { deleteProductSessionWithRuntime } from './session-engine/dsh-delete';
 import { sessionUserTagFailureStatus } from './session-user-tag-http';
 import {
   findProjectAgentByWorkspacePath,
+  getAllEffectiveProviders,
+  getProviderSelectionError,
   loadConfig,
   resolveProviderEnv,
   resolveWorkspaceConfig,
@@ -738,9 +741,11 @@ import type { ImagePayload } from './runtimes/types';
 import { rehomeImagePayloadsForSession } from './runtimes/image-payload';
 import {
   VALID_RUNTIMES,
+  runtimeSourceForRuntimeType,
   isRuntimePermissionMode,
   getMaxPermissionForRuntime,
 } from '../shared/types/runtime';
+import { isProviderModelCompatibleWithRuntime } from '../shared/runtimeProviderProjection';
 import { runtimeTypeForBinding } from '../shared/integrated-runtimes/identity';
 import { coerceRuntimeBirthReasoningEffort } from '../shared/runtimeBirthFields';
 import type {
@@ -3880,6 +3885,8 @@ async function main() {
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
+          /** Rust marks an explicit selection separately from an inherited primary snapshot. */
+          validateRuntimeSelection?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
           providerId?: string;
           model?: string | null;
@@ -4122,6 +4129,29 @@ async function main() {
           baseSnapshot.reasoningEffort = payloadReasoningEffort;
         if (appliedPeerProfile) {
           Object.assign(baseSnapshot, completePeerProfileSnapshot(baseSnapshot, appliedPeerProfile));
+        }
+        if (payload.validateRuntimeSelection === true) {
+          // Check both the requested owner and the resulting snapshot. Managed Codex
+          // canonicalizes its provider fields above, which can mask an invalid request.
+          const source = runtimeValue && runtimeSourceForRuntimeType(runtimeValue, runtimeSourceValue);
+          if (!runtimeValue || snapshotRuntime !== runtimeValue || baseSnapshot.runtimeSource !== source
+            || (payload.runtimeSource != null && payload.runtimeSource !== source)
+            || (payload.providerId !== undefined && payload.providerId !== baseSnapshot.providerId)
+            || (payload.model != null && payload.model !== baseSnapshot.model)) {
+            return jsonResponse({ success: false, error: 'The selected Runtime and execution identity do not match.' }, 409);
+          }
+          if (snapshotRuntime === 'builtin' || snapshotRuntime === 'dsh') {
+            const record = getAllEffectiveProviders(birthConfig).find(item => item.id === baseSnapshot.providerId);
+            const provider = record as unknown as Provider | undefined;
+            if (!record || !provider?.models?.some(item => item.model === baseSnapshot.model)
+              || !isProviderModelCompatibleWithRuntime(snapshotRuntime, provider, baseSnapshot.model)) {
+              return jsonResponse({ success: false, error: 'The selected Provider and model are unavailable for this Runtime.' }, 409);
+            }
+            const unavailable = getProviderSelectionError(record, birthConfig);
+            if (unavailable) return jsonResponse({ success: false, error: unavailable }, 409);
+          } else if (source === 'system-cli' && baseSnapshot.providerId !== undefined) {
+            return jsonResponse({ success: false, error: 'A System CLI Session cannot select a Product Provider.' }, 409);
+          }
         }
         if (payload.mcpEnabledServers !== undefined)
           baseSnapshot.mcpEnabledServers = payload.mcpEnabledServers;

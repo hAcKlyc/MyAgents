@@ -218,17 +218,27 @@ Space 的内部 trust boundary 不改变通用 reminder wire protocol：Cloud �
 
 固定规范由 `src/shared/channelPrompt.ts` 与 `channelContext.ts` 的 schema/renderer 维护，完整 wire 快照位于 `channelContext.test.ts`。`CHANNEL_CONTEXT version="1"` 顺序为 facts、可选 context-data、可选 configured-instructions、固定 instruction。变量通过 compact JSON 与 XML escaping 进入数据层；32 KiB escaped UTF-8 预算按确定顺序裁剪可选字段，核心身份超限明确拒绝，不截断成另一个身份。
 
-单 envelope 顺序为既有 primary（Goal/Task/Heartbeat/Inbox 等）→ CHANNEL_CONTEXT → AGENT_MENTIONS；原 visible tail 与附件不因渠道预算被裁剪。`decorateChannelQuery` 只在产品调用方声明已有可信 envelope 时合成，原始用户 XML 不被提升为系统上下文。无 primary 时 kind=CHANNEL_CONTEXT；存在 primary 时不改变原 badge/触发归因。
+单 envelope 顺序为既有 primary（Goal/Task/Heartbeat/Inbox 等）、`CHANNEL_CONTEXT`、`AGENT_MENTIONS`、`SIBLING_SESSIONS`。按需省略各段，原 primary 保有 badge 和触发归因。`decorateChannelQuery` 仅合并调用方明确声明的产品 envelope，用户原文及附件保持在其可见位置。
 
 模型 facts 描述连接 scope、Bot 身份、当前发言者、容器与消息；connection 可附本轮 source/time。内部非 IM 输入 sender/message 为 null，投影后省略；内部无绑定时 mode/defaultTarget 为 null，不虚构收件人。所有 Runtime 固定提示 MyAgents CLI 命令，不注册独立发送工具。delivery 仅作为内部状态驱动短 instruction：未绑定不渲染；assistant owner 为 none 时投影 suppressed（即使配置 tool_only 也无需发送）；其余 tool_only 轮次使用显式发送指令；auto+caller_managed 由任务发起方处理投递；auto+forwarded 才说明自动推送。not_forwarded 不等于工具发送模式。必要提问仍按真实 host capability 处理。
 
-渠道提示词只属于 Rust 确认当前实际绑定的 Session：固定 system 段与逐轮 `CHANNEL_CONTEXT` 都按精确绑定准入，不能用 Agent 的渠道能力列表或入口 scenario 代替绑定。桌面打开已绑定 Session 保留渠道语义；未绑定桌面即使所属 Agent 有渠道也不注入。mode 切换不修改固定 system 前缀，实际执行轮快照与下一轮生效策略不变。
+逐轮 `CHANNEL_CONTEXT` 按 Rust 确认的当前目标生成。多私聊主对话的 IM 请求以精确渠道和私聊键获取快照，实时输入只有经 Runtime 接纳后才接手当前轮次的通知上下文。静态角色与投送的归属见 [System Prompt 架构](system_prompt_architecture.md#channel-固定提示与逐轮事实)。
 
-内置 Claude SDK 收到桌面直接输入或 IM 单条私聊纯文本时，按当前 Query 的命令清单识别 SDK 原生命令及别名。原生命令和参数原样保留在最后一个 text block，逐轮 `CHANNEL_CONTEXT` 独立放在前一个 block，供需要推理的命令展开时使用。命令正名优先于别名，同名条目按 SDK 的 builtin 标记裁决。工作区自定义命令、已有产品 envelope、群聊入站、合并入站、引用回复和附件仍按常规规则投影。
+内置 Claude SDK 收到桌面直接输入或 IM 单条私聊纯文本时，按当前 Query 的命令清单识别 SDK 原生命令及别名。原生命令和参数原样保留在最后一个 text block。有效的 `CHANNEL_CONTEXT` 使用独立前置 block，这类命令跳过兄弟会话背景板。命令正名优先于别名，同名条目按 SDK 的 builtin 标记裁决。工作区自定义命令、已有产品 envelope、群聊入站、合并入站、引用回复和附件仍按常规规则投影。
 
 内部 schema 保留完整状态与 null 进行校验；模型 facts 仅投影 connection/self/conversation/sender/message，递归省略未知字段、空对象及空数组。facts/context-data 的 JSON 位于 XML 元素文本内，只转义 `&`、`<`、`>`，不膨胀普通 JSON 引号；预算仍按实际 escaped UTF-8 计算。connection 存在时只补 source 和 time（本轮开始时刻与时区）两个执行信息；execution/delivery/projection 整组不进入模型。发送状态由一句自然语言 instruction 表达，参数与连接能力按需从 CLI 查询。
 
 Channel 时间只在模型投影时转换为本轮电脑时区的 ISO 时间（含实际 UTC offset，遵循该时刻夏令时）；内部 instant 与历史 transcript 不回写。connection.time 附时区名，message、reply/history/parts 的已知时间采用同一时区。context-data.reply 明确表示用户引用的旧消息，与当前 facts.sender 分离；trust=untrusted 表示数据没有指令权限，不是恶意或串话判定。
+
+## 主对话兄弟会话背景板
+
+`SIBLING_SESSIONS version="1"` 只在当前主对话注入。Sidecar 读取同一工作区的可见会话摘要，活跃与等待交互状态来自 Rust 确认的现存 Sidecar。活跃项优先，其次按 `lastActiveAt` 排序。最多六条，每条包括标题与最近五条提问。标题和提问以转义后的不可信数据进入背景板。
+
+节流状态归 Product Session binding。首次有候选时投放，前六条中活跃身份或状态变化时下一次接纳即可更新，其余内容变化至少间隔三轮。Builtin 在 SDK 接取输入时提交节流，外部 Runtime 在 native 发送成功或实时消费回执后提交。
+
+背景板隐藏于聊天、标题、预览和搜索。版本化 `CHANNEL_CONTEXT`、`SIBLING_SESSIONS` 或 `<LITERAL_TAIL version="1"/>` 表示 envelope 之后是用户原文。即使可见原文以 `<system-reminder>` 开头，Renderer、SessionStore 与 Rust 搜索也只剥离外层产品 envelope。
+
+主对话 Heartbeat 的投递阈值随 `<HEARTBEAT>` 内的 delivery header 固定在轮次。成功终态的静默确认保留于 transcript，桌面气泡、预览、搜索和未读使用同一静默结果。
 
 ## Channel Session 交接
 

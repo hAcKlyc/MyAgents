@@ -499,6 +499,7 @@ mod tests {
                     consumers.lock().await.insert(
                         "chat".into(),
                         super::super::ImConsumerHandle {
+                            peer_key: "chat".into(),
                             retire_when_idle: Arc::new(AtomicBool::new(false)),
                             release_owner_on_retire: Arc::new(AtomicBool::new(false)),
                             cancel: Arc::new(AtomicBool::new(false)),

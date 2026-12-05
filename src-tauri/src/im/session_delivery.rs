@@ -2,11 +2,13 @@ use super::adapter::{ImAdapter, ImStreamAdapter};
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{
     adapter,
-    types::{ChannelDeliveryMode, ImSourceType, PrimaryImBinding},
+    types::{AgentConfigRust, AgentWorkspaceMode, ChannelDeliveryMode, ImSourceType, PrimaryImBinding},
     AnyAdapter, ManagedAgents, ManagedImBots,
 };
 
@@ -26,15 +28,64 @@ type ChannelSnapshot = (
     Arc<tokio::sync::Mutex<super::router::SessionRouter>>,
 );
 
+/// A configured primary peer belongs to the currently published primary even
+/// while a live or stopped Channel still projects its preceding Session.
+#[derive(Default)]
+pub(crate) struct PrimaryPeerSessions(HashMap<String, HashMap<String, String>>);
+
+impl PrimaryPeerSessions {
+    pub(super) fn read() -> Self {
+        Self::from_agents(&super::config_store::read_agent_configs_from_disk())
+    }
+
+    fn from_agents(agents: &[AgentConfigRust]) -> Self {
+        let mut by_channel = HashMap::<String, HashMap<String, String>>::new();
+        for agent in agents {
+            let (Some(session_id), Some(bindings)) =
+                (&agent.primary_session_id, &agent.primary_session_im_bindings)
+            else {
+                continue;
+            };
+            if bindings.is_empty()
+                || super::primary_session::effective_mode(&agent.id, agent.enabled)
+                    != AgentWorkspaceMode::PersonalProactive
+                || super::config_store::project_id_for_agent(&agent.id).is_none()
+            {
+                continue;
+            }
+            for binding in bindings.iter().filter(|binding| {
+                agent.channels.iter().any(|channel| channel.id == binding.channel_id)
+            }) {
+                by_channel
+                    .entry(binding.channel_id.clone())
+                    .or_default()
+                    .insert(binding.session_key.clone(), session_id.clone());
+            }
+        }
+        Self(by_channel)
+    }
+
+    pub(super) fn accepts(&self, channel_id: &str, session_key: &str, session_id: &str) -> bool {
+        self.0
+            .get(channel_id)
+            .and_then(|peers| peers.get(session_key))
+            .is_none_or(|current| current == session_id)
+    }
+}
+
 async fn find_in_snapshots(
     snapshots: Vec<ChannelSnapshot>,
     session_id: &str,
+    primary: &PrimaryPeerSessions,
 ) -> Option<SessionChannelTarget> {
     for (channel_id, adapter, router) in snapshots {
         let router = router.lock().await;
         let peer = router
             .peer_sessions_iter()
-            .find(|peer| peer.session_id == session_id)
+            .find(|peer| {
+                peer.session_id == session_id
+                    && primary.accepts(&channel_id, &peer.session_key, session_id)
+            })
             .map(|peer| {
                 (
                     peer.source_id.clone(),
@@ -154,37 +205,63 @@ pub(crate) async fn primary_live_targets(
         .collect()
 }
 
-async fn bound_ids_in_snapshots(snapshots: Vec<ChannelSnapshot>) -> Vec<String> {
+async fn bound_ids_in_snapshots(
+    snapshots: Vec<ChannelSnapshot>,
+    primary: &PrimaryPeerSessions,
+) -> Vec<String> {
     let mut session_ids = Vec::new();
-    for (_, _, router) in snapshots {
-        session_ids.extend(router.lock().await.bound_session_ids());
+    for (channel_id, _, router) in snapshots {
+        let router = router.lock().await;
+        if primary.0.contains_key(&channel_id) {
+            session_ids.extend(
+                router.peer_sessions_iter()
+                    .filter(|peer| primary.accepts(&channel_id, &peer.session_key, &peer.session_id))
+                    .map(|peer| peer.session_id.clone()),
+            );
+        } else {
+            session_ids.extend(router.bound_session_ids());
+        }
     }
     session_ids.sort();
     session_ids.dedup();
     session_ids
 }
 
-fn configured_channel_health_paths() -> Vec<std::path::PathBuf> {
-    let mut paths = super::config_store::read_agent_configs_from_disk()
-        .into_iter()
+fn configured_channel_health_paths(agents: &[AgentConfigRust]) -> Vec<(String, PathBuf)> {
+    let mut paths = agents
+        .iter()
         .flat_map(|agent| {
-            agent.channels.into_iter().map(move |channel| {
-                super::health::agent_channel_health_path(&agent.id, &channel.id)
+            agent.channels.iter().map(move |channel| {
+                (
+                    channel.id.clone(),
+                    super::health::agent_channel_health_path(&agent.id, &channel.id),
+                )
             })
         })
         .collect::<Vec<_>>();
     paths.extend(
         super::config_store::read_im_configs_from_disk()
             .into_iter()
-            .map(|(bot_id, _)| super::health::bot_health_path(&bot_id)),
+            .map(|(bot_id, _)| (bot_id.clone(), super::health::bot_health_path(&bot_id))),
     );
     paths
 }
 
-fn persisted_bound_session_ids(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<String> {
+fn persisted_bound_session_ids(
+    paths: impl IntoIterator<Item = (String, PathBuf)>,
+    primary: &PrimaryPeerSessions,
+) -> Vec<String> {
     let mut session_ids = paths
         .into_iter()
-        .flat_map(|path| super::health::persisted_active_session_ids(&path))
+        .flat_map(|(channel_id, path)| {
+            super::health::persisted_active_sessions(&path)
+                .into_iter()
+                .filter(move |peer| primary.accepts(&channel_id, &peer.session_key, &peer.session_id))
+        })
+        .filter_map(|peer| {
+            let id = peer.session_id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
         .collect::<Vec<_>>();
     session_ids.sort();
     session_ids.dedup();
@@ -192,7 +269,9 @@ fn persisted_bound_session_ids(paths: impl IntoIterator<Item = std::path::PathBu
 }
 
 fn configured_bound_session_ids() -> Vec<String> {
-    persisted_bound_session_ids(configured_channel_health_paths())
+    let agents = super::config_store::read_agent_configs_from_disk();
+    let primary = PrimaryPeerSessions::from_agents(&agents);
+    persisted_bound_session_ids(configured_channel_health_paths(&agents), &primary)
 }
 
 pub(crate) fn configured_session_binding_exists(session_id: &str) -> bool {
@@ -219,6 +298,7 @@ pub(crate) async fn find_channel_for_session(
     im_bots: Option<&ManagedImBots>,
     session_id: &str,
 ) -> Option<SessionChannelTarget> {
+    let primary = PrimaryPeerSessions::read();
     if let Some(agents) = agents {
         let snapshots = {
             let agents = agents.lock().await;
@@ -235,7 +315,7 @@ pub(crate) async fn find_channel_for_session(
                 })
                 .collect::<Vec<_>>()
         };
-        if let Some(target) = find_in_snapshots(snapshots, session_id).await {
+        if let Some(target) = find_in_snapshots(snapshots, session_id, &primary).await {
             return Some(target);
         }
     }
@@ -253,7 +333,7 @@ pub(crate) async fn find_channel_for_session(
                 })
                 .collect::<Vec<_>>()
         };
-        return find_in_snapshots(snapshots, session_id).await;
+        return find_in_snapshots(snapshots, session_id, &primary).await;
     }
 
     None
@@ -292,8 +372,10 @@ pub(crate) async fn bound_session_ids(
             )
         }));
     }
-    let mut session_ids = bound_ids_in_snapshots(snapshots).await;
-    session_ids.extend(configured_bound_session_ids());
+    let agents = super::config_store::read_agent_configs_from_disk();
+    let primary = PrimaryPeerSessions::from_agents(&agents);
+    let mut session_ids = bound_ids_in_snapshots(snapshots, &primary).await;
+    session_ids.extend(persisted_bound_session_ids(configured_channel_health_paths(&agents), &primary));
     session_ids.sort();
     session_ids.dedup();
     session_ids
@@ -694,8 +776,41 @@ mod tests {
             .expect("write state");
 
         assert_eq!(
-            persisted_bound_session_ids([path]),
+            persisted_bound_session_ids([("channel".into(), path.clone())], &PrimaryPeerSessions::default()),
             vec!["detached-session".to_string()]
         );
+        let primary = PrimaryPeerSessions(HashMap::from([("channel".into(), HashMap::from([
+            (state.active_sessions[0].session_key.clone(), "current-primary".into()),
+        ]))]));
+        assert!(persisted_bound_session_ids([("channel".into(), path.clone())], &primary).is_empty());
+        assert_eq!(persisted_bound_session_ids([("other-channel".into(), path.clone())], &primary), vec!["detached-session"]);
+
+        let channel = || super::super::channel_messaging::ChannelCapability {
+            id: "channel".into(),
+            platform: super::super::types::ImPlatform::Telegram,
+            name: None,
+            mode: ChannelDeliveryMode::Auto,
+            group_activation: None,
+            agent_id: None,
+            health_path: path.clone(),
+        };
+        let resolve = |live: &[SessionChannelTarget]| {
+            super::super::channel_messaging::resolve_scope_from_channels(
+                vec![channel()], (live, &HashMap::new()), "detached-session",
+                std::path::Path::new("/synthetic"), None, None, &primary,
+            ).unwrap()
+        };
+        assert!(resolve(&[]).binding.is_none());
+        let target = SessionChannelTarget {
+            adapter: Arc::new(AnyAdapter::Bridge(Arc::new(super::super::bridge::BridgeAdapter::new("test".into(), 0)))),
+            channel_id: "channel".into(),
+            session_key: state.active_sessions[0].session_key.clone(),
+            chat_id: "u1".into(),
+            source_type: ImSourceType::Private,
+            name: None,
+        };
+        assert!(resolve(std::slice::from_ref(&target)).binding.is_none());
+        let unrelated_peer = SessionChannelTarget { session_key: "ordinary-peer".into(), ..target.clone() };
+        assert_eq!(resolve(&[target, unrelated_peer]).session_key.as_deref(), Some("ordinary-peer"));
     }
 }

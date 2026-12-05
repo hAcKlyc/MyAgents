@@ -221,16 +221,26 @@ pub(super) async fn select_model<R: Runtime>(
             router.peer_session_snapshot(context.session_key),
         )
     };
-    let current_id = prior
+    let peer_session_id = prior
         .as_ref()
         .filter(|peer| peer.metadata_indexed)
         .map(|peer| peer.session_id.as_str());
+    let primary = super::primary_session::primary_peer_session(
+        context.agent_id, context.channel_id, context.session_key,
+    );
+    let current_id = match &primary {
+        Some(id) => id.as_deref(),
+        None => peer_session_id,
+    };
     if current_id != menu.session_id.as_deref() {
         return Err("会话已变化，请重新发送 /model".to_string());
     }
     let mut transferred = false;
     let mut final_session = current_id.map(str::to_string);
     let result = if let Some(session_id) = current_id {
+        if peer_session_id != Some(session_id) {
+            return Err("会话正在切换，请重新发送 /model".to_string());
+        }
         let port = ensure_sidecar_port_for_command(
             context.router,
             context.session_key,
@@ -253,13 +263,11 @@ pub(super) async fn select_model<R: Runtime>(
         json!({ "requiresNewSession": true, "birth": plan["birth"] })
     };
     let result = if result["requiresNewSession"].as_bool().unwrap_or(false) {
-        if let Some(source) = current_id.filter(|_| super::primary_session::is_primary_im_binding(
-            context.agent_id, context.channel_id, context.session_key,
-        )) {
+        if primary.is_some() {
             drop(fence);
             let change = super::primary_session::rotate_from_peer(
                 context.app, context.agent_id, context.channel_id, context.session_key,
-                (source, &result["birth"]),
+                (current_id, &result["birth"]),
             ).await?.ok_or("Primary binding changed; refresh /model")?;
             return Ok(format!("已创建并接管新会话 ({})", super::agent_channel::short_session_id(&change.session_id)));
         }

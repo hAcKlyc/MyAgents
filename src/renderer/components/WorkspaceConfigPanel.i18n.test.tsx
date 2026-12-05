@@ -169,12 +169,13 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.agentPermissionMode = 'plan';
     mocks.systemPromptsEditing = false;
     await i18n.changeLanguage('en-US');
-    mocks.invoke.mockResolvedValue({
+    const runtimes = {
       builtin: { installed: true },
       antigravity: { installed: true },
       'claude-code': { installed: true },
       codex: { installed: true },
-    });
+    };
+    mocks.invoke.mockImplementation(async command => command === 'cmd_list_agent_private_im_candidates' ? [] : runtimes);
     mocks.useAgentStatuses.mockReturnValue({
       refresh: vi.fn(),
       statuses: { 'agent-1': { agentId: 'agent-1', agentName: 'mino', channels: [], enabled: true } },
@@ -198,7 +199,8 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.getByText('Network proxy')).toBeInTheDocument();
     expect(screen.getByText('MyAgents proxy')).toBeInTheDocument();
     expect(screen.getByText('Follow terminal')).toBeInTheDocument();
-    expect(screen.getByText('Proactive Agent Mode')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Workspace mode' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Personal proactive agent' })).toBeChecked();
 
     await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledWith('/Users/me/mino'));
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();

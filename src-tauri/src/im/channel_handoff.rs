@@ -607,12 +607,12 @@ mod tests {
             };
             let scope = super::super::channel_messaging::resolve_scope_from_channels(
                 vec![channel],
-                &[bound],
-                &std::collections::HashMap::from([("bot".into(), owner.adapter.clone())]),
+                (&[bound], &std::collections::HashMap::from([("bot".into(), owner.adapter.clone())])),
                 "new-session",
                 std::path::Path::new("/synthetic"),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap()
             .projection();

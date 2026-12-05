@@ -57,11 +57,13 @@ identity 迁移由既有 Session binding owner 裁决，不能产生两个可继
 
 backend-created draft 使用 `materializationState: 'prepared'` 隐藏尚未提交的 metadata。所属出生事务 commit 或首轮 admission 与 rollback 经同一 binding/CAS 入口裁决；commit/admission 赢后清除 prepared，rollback 赢后不得继续发布 accepted。逻辑绑定成功不等同于 V2 已写盘，保存状态独立报告。
 
+个人主动 Agent 的主对话使用已发布的 Product Session。Rust `im/primary_session.rs` 统一协调首次打开、私聊入站和 Heartbeat，通过 Global Sidecar 先持久发布含完整配置快照的 Session，再在 `config.json` 提交 `primarySessionId`。桌面换新、切 Runtime 与私聊换新走同一协调者。旧 Session 继承原履历和已接纳工作，活跃轮次由已有的 `BackgroundCompletion` 交接，Goal 继续持有原 Session 的 owner。
+
 ### 2.3 删除
 
 用户删除的 lifecycle authority 是 Rust `cmd_delete_session_if_unowned`，不是 Renderer 或裸 HTTP storage delete。删除必须在 per-Session lifecycle fence 内同时确认：
 
-- 没有 Task、Goal、IM binding 或其它非 Tab owner；
+- 没有 Task、Goal、IM binding 或其它非 Tab owner，且 Session 已退出主对话角色；
 - active/recovering Sidecar 没有未授权 owner；
 - Runtime 已明确 idle，或正在运行的 turn 已安全移交给 `BackgroundCompletion`；
 - Node storage mutation 成功或幂等 not-found。
@@ -109,6 +111,8 @@ session selected IDs
 `lastActiveAt` 是 meaningful Session activity 的排序时间，不等于最后一条真人消息时间，也不随任意 JSONL 写入变化。被 turn lifecycle 接纳的可见工作在 admission 和 terminal 更新；pre-warm、replay、silent heartbeat、Memory maintenance 与纯历史重写不更新。需要真人输入时间的调用方应读取消息时间戳。
 
 `pinnedAt` 只表示 Workspace Session 列表中的置顶顺序。置顶与 Tag 都是整理动作，不推进 `lastActiveAt`。Tag assignment 绑定 Product Session id；pending materialization 保留，Reset 与 Fork 不继承。所有 Tag mutation 由 `SessionStore` 在 sessions index 锁内以 typed intent 更新，Renderer 不提交 replacement array，也不维护第二份 Tag catalog。
+
+`lastTurnPreview` 与 `recentUserQueries` 由 V1/V2 SessionStore 投影。前者取最近的可见输入或成功助手终态，后者保存最近五条可见用户提问。回退、重试、fork 与原始 transcript 同步重算相关摘要。主对话侧栏和兄弟会话背景板消费同一 metadata，历史旧行可以用 `lastMessagePreview` 补足。侧栏沿用 `session:metadata-changed` 刷新后台结果。工作区搬迁后，变更同时通知已创建会话的记录路径和 `projectId` 对应的当前路径。
 
 ## 4. Runtime 与 turn 生命周期
 
@@ -284,6 +288,8 @@ SSE transport 断开不代表用户取消，也不拥有 abort 权限。turn 继
 
 会改变当前 Session snapshot、队列边界或阻塞式交互 UI 的事件必须携带 `sessionId`，并通过 `sessionScopedEventGuards.ts` 与当前 Tab identity 比较。pending→real 等已被 lifecycle authority 确认的 identity upgrade 可以沿用 transport；普通 real→real 历史导航必须 new/jump/revive 到目标 Tab，不能把旧连接标签当业务 authority。
 
+主对话在原 Tab 换新时，Rust 已发布目标，Renderer 以该目标的工作目录接入。旧、新物理 SSE 各有独立订阅键，两个 Session 上的逻辑 Tab owner 一致。目标 `chat:init` 或同代快照应用后释放旧订阅和旧 Session 的 Tab owner。若另一次独立换新取代尚未就绪的目标，Tab 结算已放弃的交接链。切 Runtime 先预留独立 Tab 容量，旧 Tab 保持原历史。
+
 Renderer 的 execution activity 由 `TabProvider` / Companion 对当前 Session 的 REST snapshot 与 `chat:status` 投影。`chat:message-complete/stopped/error` 只结束一轮的消息展示，不能把整个 Session 改为空闲：Builtin 有排队工作时持续 running，不会重复广播相同状态。消息归档只清 streaming 引用；backend idle/error、Session reset 或 replacement 才清 execution activity。不要通过增加另一个 `isGenerating` truth source 或延时隐藏状态错位。
 
 Builtin 手动强制发送在旧 turn result 中把 in-flight 项从队列交给执行时，必须先保留 execution activity，再清 queue slot；旧 turn cleanup 同时检查这次已接纳的 continuation，不能仅因队列为空广播 idle。这个交接事实复用 turn lifecycle 的既有判断，不由 Renderer 根据消息气泡补推。
@@ -295,6 +301,8 @@ Builtin 手动强制发送在旧 turn result 中把 in-flight 项从队列交给
 普通 Session 的系统完成通知由 Rust `notification.rs` 统一裁决。Tab SSE proxy 与无 Tab 的 `BackgroundCompletion` 只能向当前 Sidecar generation 申请一次性资格，再由通知 owner 判断 origin、窗口焦点、偏好、badge 与 deep-link。
 
 Task、Goal、Agent Channel、Memory、Heartbeat 等领域使用自己的通知/投递语义。transport 断线期间的 turn 仍可恢复历史，但普通通知没有 durable outbox，不能承诺断线窗口补发。
+
+主对话 Heartbeat 的静默终态随原 transcript 持久化。产品 Chat、全文搜索、预览和 Tab 未读都跳过这条确认，运行时仍可读取完整轮次。
 
 ### 主窗口 WebContent replacement
 

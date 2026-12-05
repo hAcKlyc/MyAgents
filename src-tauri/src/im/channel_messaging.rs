@@ -177,12 +177,12 @@ pub(crate) async fn resolve_scope(
             .await;
     resolve_scope_from_channels(
         channels,
-        &live,
-        &live_channels,
+        (&live, &live_channels),
         session,
         workspace,
         primary_bindings,
         origin,
+        &session_delivery::PrimaryPeerSessions::read(),
     )
 }
 
@@ -191,12 +191,15 @@ pub(crate) async fn resolve_scope(
 /// tested with isolated inputs. Offline binding recovery keeps its existing path.
 pub(crate) fn resolve_scope_from_channels(
     mut channels: Vec<ChannelCapability>,
-    live: &[session_delivery::SessionChannelTarget],
-    live_channels: &std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
+    (live, live_channels): (
+        &[session_delivery::SessionChannelTarget],
+        &std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
+    ),
     session: &str,
     workspace: &Path,
     primary_bindings: Option<Vec<PrimaryImBinding>>,
     origin: Option<(&str, &str)>,
+    primary_peers: &session_delivery::PrimaryPeerSessions,
 ) -> Result<ResolvedChannelScope, String> {
     let mut unique_ids = std::collections::HashSet::new();
     if channels
@@ -214,7 +217,10 @@ pub(crate) fn resolve_scope_from_channels(
     }
     let live_targets = match &primary_bindings {
         Some(primary) => session_delivery::ordered_primary_targets(live, primary),
-        None => live.iter().collect(),
+        None => live
+            .iter()
+            .filter(|target| primary_peers.accepts(&target.channel_id, &target.session_key, session))
+            .collect(),
     };
     let mut bindings = Vec::new();
     for target in live_targets {
@@ -235,16 +241,12 @@ pub(crate) fn resolve_scope_from_channels(
             !live_channels.contains_key(&channel.id)
                 && !live.iter().any(|t| t.channel_id == channel.id)
         }) {
-            let state = std::fs::read(&channel.health_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ImHealthState>(&bytes).ok());
-            let Some(state) = state else {
-                continue;
-            };
-            for peer in state
-                .active_sessions
+            for peer in health::persisted_active_sessions(&channel.health_path)
                 .into_iter()
-                .filter(|peer| peer.session_id == session)
+                .filter(|peer| {
+                    peer.session_id == session
+                        && primary_peers.accepts(&channel.id, &peer.session_key, session)
+                })
             {
                 let id = peer
                     .source_id
@@ -385,12 +387,12 @@ mod primary_tests {
     fn desktop_only_primary_projects_identity_without_a_default_conversation() {
         let scope = resolve_scope_from_channels(
             Vec::new(),
-            &[],
-            &Default::default(),
+            (&[], &Default::default()),
             "s",
             Path::new("/synthetic"),
             Some(Vec::new()),
             None,
+            &Default::default(),
         )
         .unwrap()
         .projection();
@@ -435,12 +437,12 @@ mod primary_tests {
                     agent_id: Some("a".into()),
                     health_path: PathBuf::new(),
                 }],
-                &live,
-                &Default::default(),
+                (&live, &Default::default()),
                 "s",
                 Path::new("/synthetic"),
                 bindings,
                 origin,
+                &Default::default(),
             )
         };
         let desktop = resolve(Some(primary.clone()), None).unwrap();

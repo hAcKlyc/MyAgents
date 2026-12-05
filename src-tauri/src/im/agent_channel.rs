@@ -1994,6 +1994,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             match primary {
                                 Ok(None) => {}
                                 result => {
+                                    drop(primary_fence);
                                     model_menus.remove(&session_key);
                                     adapter_for_reply.ack_clear(&chat_id, &message_id).await;
                                     let reply = match result {
@@ -2078,7 +2079,10 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             (router.http_client().clone(), router.get_peer_session(&session_key).filter(|peer| peer.metadata_indexed).map(|peer| peer.session_id.clone()), router.peer_session_workspace(&session_key).unwrap_or_else(|| router.default_workspace_path()).to_string_lossy().to_string())
                         };
                         if arg.is_empty() {
-                            if session_id.is_some() {
+                            let primary = super::primary_session::primary_peer_session(
+                                &link.agent_id, &link.channel_id, &session_key,
+                            );
+                            if primary.is_none() && session_id.is_some() {
                                 let lock = { let mut locks = peer_locks_for_loop.lock().await; locks.entry(session_key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone() };
                                 let fence = lock.lock().await;
                                 let result = model_commands::ensure_peer_snapshot(&router_clone, &health_clone, &manager_clone, &session_key).await;
@@ -2088,6 +2092,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                     continue;
                                 }
                             }
+                            let session_id = primary.unwrap_or(session_id);
                             match model_commands::read_menu(&client, &manager_clone, &link.agent_id, session_id.as_deref()).await {
                                 Ok((menu, reply)) => {
                                     if send_immediate_reply(adapter_for_reply.as_ref(), &msg, &reply).await.is_ok() { model_menus.insert(session_key.clone(), menu); }
@@ -2392,6 +2397,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             match result {
                                 Ok(target) => (Some(fence), target),
                                 Err(error) => {
+                                    drop(fence);
                                     let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
                                         "session_snapshot_unavailable", &error).await;
                                     return;
@@ -2609,7 +2615,10 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             port,
                             &sidecar_session_id_initial,
                             sidecar_generation_initial,
-                            Some(super::enqueue::RetiredPeer { router: task_router.clone(), lock: peer_lock.clone(), key: session_key.clone() }),
+                            Some(super::enqueue::RetiredPeer {
+                                router: task_router.clone(), lock: peer_lock.clone(), key: session_key.clone(),
+                                consumers: Arc::downgrade(&task_consumers),
+                            }),
                             request_id.clone(),
                             Arc::clone(&task_adapter),
                             Arc::clone(&task_pending_approvals),

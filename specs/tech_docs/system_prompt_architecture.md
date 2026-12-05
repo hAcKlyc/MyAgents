@@ -116,10 +116,11 @@ Workspace 指令可能由 Runtime 原生加载，Codex 的 MyAgents append 则�
 | ---------------------------------------- | ------------------------------------------------------- | -------------------------------------------------- |
 | `myagents-identity`                      | 产品身份、准确 Runtime 名称、`~/.myagents`、时间检查    | 全部场景                                           |
 | `myagents-cron-task-instructions`        | Task ID、触发间隔、可选自结束说明                       | `cron`                                             |
-| `myagents-heartbeat-instructions`        | 如何处理周期 Heartbeat                                  | `im`、`agent-channel`                              |
+| `myagents-heartbeat-instructions`        | 如何处理周期 Heartbeat                                  | `im`、`agent-channel`、个人主动 Agent 的主对话        |
+| `myagents-primary-session`               | 工作区主对话角色、兄弟会话和跨会话协作入口              | Rust 确认当前 Session 为个人主动 Agent 的主对话       |
 | `myagents-registered-agent-instructions` | Registered Agent 身份、Issue 行动边界与当前状态读取要求 | `registeredAgent`                                  |
 | `myagents-floating-ball-instructions`    | 小窗回复应简短、桌面相邻上下文                          | `desktop.surface === floating-ball`                |
-| `myagents-generative-ui`                 | Widget 触发规则及按需读取设计契约                       | 全部 `desktop`，包括浮球                           |
+| `myagents-generative-ui`                 | Widget 触发规则及按需读取设计契约                       | 未绑定渠道的 `desktop`，包括浮球                     |
 | `myagents-session-events`                | Agent/Session identity、start/send/watch 协作方式       | 全部场景                                           |
 | `myagents-cli-task-automation`           | “以后再做”统一使用 Task Skill/CLI，不用 OS cron         | 全部场景                                           |
 | `myagents-cli-goal`                      | Goal Mode 只在用户明确要求时创建                        | `desktop`，以及私聊 `im` / `agent-channel`         |
@@ -269,7 +270,7 @@ payload，而 UI 只展示 envelope 后的 visible tail 或 badge。它适合 Tu
 - Goal 首轮、自动 continuation 与普通 query context；
 - 浮球当前窗口、选中文本和截图上下文；
 - Space IssueDelivery；
-- IM Heartbeat、群聊身份/回复规则和群聊自定义指令；
+- Heartbeat、群聊身份/回复规则、群聊自定义指令与主对话兄弟会话背景板；
 - Memory Update、watchdog resume、跨 Session 事件。
 
 生产、解析、escaping、badge、搜索/标题/预览过滤及前端接入 Checklist 全部以
@@ -359,7 +360,9 @@ badge、visible tail、标题、预览、搜索和测试 Checklist。
 
 每次实际 admission 经 `session-core/channel-context.ts` 捕获有效配置和调用入口，再用 shared renderer 合成；builtin 与 external/DSH 共用同一 schema/模板。DSH 沿既有 root/product-session 注入固定段，逐轮事实仍属于 User reminder。完整协议与快照见 [System Reminder](system_reminder_protocol.md#channel-context)。
 
-渠道提示词只属于 Rust 确认当前实际绑定的 Session：固定 system 段与逐轮 `CHANNEL_CONTEXT` 都按精确绑定准入，不能用 Agent 的渠道能力列表或入口 scenario 代替绑定。桌面打开已绑定 Session 保留渠道语义；未绑定桌面即使所属 Agent 有渠道也不注入。mode 切换不修改固定 system 前缀，实际执行轮快照与下一轮生效策略不变。
+固定渠道段按 Rust 确认的实际 Session 绑定加载。主对话采用已配置的私聊范围，实时目标和投递模式由逐轮 `CHANNEL_CONTEXT` 投影。桌面打开已绑定 Session 保留渠道语义，单个渠道的发送模式在下一轮捕获时生效。
+
+`isPrimarySession` 来自同一份 Rust 渠道范围，即使没有私聊绑定也可以为 `true`。Builtin、外部 Runtime 与 DSH 使用共同的组装规则。主对话角色和固定渠道段的变化进入既有 prompt 指纹，Runtime 在安全的轮次边界刷新，同一原生 Session 历史继续可用。兄弟会话的即时状态进入 User reminder，相关数据、节流与可见文本规则见 [System Reminder](system_reminder_protocol.md#主对话兄弟会话背景板)。
 
 内部 schema 保留完整状态与 null 进行校验；模型 facts 仅投影 connection/self/conversation/sender/message，递归省略未知字段和空对象。connection 存在时只补 source 和 time（本轮开始时刻与时区）两个执行信息；execution/delivery/projection 整组不进入模型。发送状态由一句自然语言 instruction 表达，参数与连接能力按需从 CLI 查询。
 

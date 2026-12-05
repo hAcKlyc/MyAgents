@@ -68,6 +68,19 @@ fn projects_catalog() -> Result<Value, String> {
     crate::config_io::read_config_json(&path)
 }
 
+fn catalog_workspace_dir<'a>(session: &Value, projects: Option<&'a Value>) -> Option<&'a str> {
+    if session.pointer("/origin/kind").and_then(Value::as_str) == Some("registered-agent") {
+        return None;
+    }
+    let owner = session.get("projectId")?.as_str()?;
+    projects?
+        .as_array()?
+        .iter()
+        .find(|project| project.get("id").and_then(Value::as_str) == Some(owner))?
+        .get("path")?
+        .as_str()
+}
+
 pub(crate) fn current_project_workspace(project_id: &str) -> Result<Option<SessionWorkspace>, String> {
     let path = sessions_path()?.with_file_name("projects.json");
     if !path.exists() { return Ok(None); }
@@ -228,9 +241,7 @@ fn read_session_metadata(agent_dir: Option<String>) -> Result<Vec<Value>, String
                 continue;
             }
             let current = match session.get("projectId") {
-                Some(owner) => owner.as_str().and_then(|id| projects.as_ref().and_then(Value::as_array).and_then(|projects| {
-                    projects.iter().find(|project| project.get("id").and_then(Value::as_str) == Some(id))
-                }).and_then(|project| project.get("path")).and_then(Value::as_str)),
+                Some(_) => catalog_workspace_dir(&session, projects.as_ref()),
                 None => session.get("agentDir").and_then(Value::as_str),
             }.map(crate::cron_task::normalize_path);
             if current.as_deref() != Some(expected) {
@@ -287,24 +298,27 @@ fn read_projection_snapshot() -> Result<SessionProjectionSnapshot, String> {
 fn changed_agent_dirs(
     previous: &SessionProjectionSnapshot,
     current: &SessionProjectionSnapshot,
+    projects: Option<&Value>,
 ) -> Option<Vec<String>> {
     let mut changed = false;
     let mut agent_dirs = BTreeSet::new();
+    let mut add_workspace_dirs = |session: &Value| {
+        if let Some(agent_dir) = session.get("agentDir").and_then(Value::as_str) {
+            agent_dirs.insert(agent_dir.to_string());
+        }
+        if let Some(agent_dir) = catalog_workspace_dir(session, projects) {
+            agent_dirs.insert(agent_dir.to_string());
+        }
+    };
 
     for (id, current_session) in current {
         if previous.get(id) == Some(current_session) {
             continue;
         }
         changed = true;
-        if let Some(agent_dir) = current_session.get("agentDir").and_then(Value::as_str) {
-            agent_dirs.insert(agent_dir.to_string());
-        }
-        if let Some(agent_dir) = previous
-            .get(id)
-            .and_then(|session| session.get("agentDir"))
-            .and_then(Value::as_str)
-        {
-            agent_dirs.insert(agent_dir.to_string());
+        add_workspace_dirs(current_session);
+        if let Some(previous_session) = previous.get(id) {
+            add_workspace_dirs(previous_session);
         }
     }
 
@@ -313,9 +327,7 @@ fn changed_agent_dirs(
             continue;
         }
         changed = true;
-        if let Some(agent_dir) = previous_session.get("agentDir").and_then(Value::as_str) {
-            agent_dirs.insert(agent_dir.to_string());
-        }
+        add_workspace_dirs(previous_session);
     }
 
     changed.then(|| agent_dirs.into_iter().collect())
@@ -324,9 +336,10 @@ fn changed_agent_dirs(
 fn changed_agent_dirs_from_baseline(
     previous: Option<&SessionProjectionSnapshot>,
     current: &SessionProjectionSnapshot,
+    projects: Option<&Value>,
 ) -> Option<Vec<String>> {
     match previous {
-        Some(previous) => changed_agent_dirs(previous, current),
+        Some(previous) => changed_agent_dirs(previous, current, projects),
         // Unknown is not the same state as an empty projection. We cannot
         // recover old workspace identities after a failed baseline read, so
         // the first successful read must invalidate every loaded slice even
@@ -433,7 +446,8 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
                 continue;
             }
         };
-        let change = changed_agent_dirs_from_baseline(snapshot.as_ref(), &current);
+        let projects = projects_catalog().ok();
+        let change = changed_agent_dirs_from_baseline(snapshot.as_ref(), &current, projects.as_ref());
         snapshot = Some(current);
         let Some(agent_dirs) = change else {
             continue;
@@ -641,7 +655,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            changed_agent_dirs(&previous, &current),
+            changed_agent_dirs(&previous, &current, None),
             Some(vec![
                 "/work/a".to_string(),
                 "/work/b".to_string(),
@@ -649,9 +663,9 @@ mod tests {
                 "/work/d".to_string(),
             ]),
         );
-        assert_eq!(changed_agent_dirs(&current, &current), None);
+        assert_eq!(changed_agent_dirs(&current, &current, None), None);
         assert_eq!(
-            changed_agent_dirs(&SessionProjectionSnapshot::new(), &current),
+            changed_agent_dirs(&SessionProjectionSnapshot::new(), &current, None),
             Some(vec![
                 "/work/a".to_string(),
                 "/work/b".to_string(),
@@ -659,8 +673,25 @@ mod tests {
             ]),
         );
         assert_eq!(
-            changed_agent_dirs_from_baseline(None, &SessionProjectionSnapshot::new()),
+            changed_agent_dirs_from_baseline(None, &SessionProjectionSnapshot::new(), None),
             Some(Vec::new()),
+        );
+    }
+
+    #[test]
+    fn background_activity_invalidates_the_moved_projects_current_directory() {
+        let before = projection_snapshot(vec![json!({
+            "id": "primary", "projectId": "agent-workspace", "agentDir": "/work/old",
+            "lastTurnPreview": "Previous heartbeat",
+        })]);
+        let after = projection_snapshot(vec![json!({
+            "id": "primary", "projectId": "agent-workspace", "agentDir": "/work/old",
+            "lastTurnPreview": "New reply",
+        })]);
+        let projects = json!([{ "id": "agent-workspace", "path": "/work/current" }]);
+        assert_eq!(
+            changed_agent_dirs(&before, &after, Some(&projects)),
+            Some(vec!["/work/current".to_string(), "/work/old".to_string()]),
         );
     }
 

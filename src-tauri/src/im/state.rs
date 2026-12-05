@@ -55,6 +55,7 @@ pub(crate) type PeerLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 /// /api/im/enqueue for a session_key, and is cancelled when the session_key
 /// is no longer active (Sidecar shutdown / peer eviction).
 pub(crate) struct ImConsumerHandle {
+    pub(crate) peer_key: String,
     pub(crate) retire_when_idle: event_consumer::CancelFlag,
     pub(crate) release_owner_on_retire: event_consumer::CancelFlag,
     pub(crate) cancel: event_consumer::CancelFlag,
