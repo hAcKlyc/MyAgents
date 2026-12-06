@@ -47,6 +47,7 @@ export default function WorkspaceGeneralTab({
   const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
   const mode = resolveAgentWorkspaceMode({ purpose: project?.purpose, enabled: agent?.enabled });
   const modeGroup = useId();
+  const modeDescriptionId = mode !== 'team-ai' ? `${modeGroup}-description` : undefined;
   const [pendingMode, setPendingMode] = useState<Exclude<AgentWorkspaceMode, 'team-ai'> | null>(null);
   const { statuses, refresh: refreshStatuses } = useAgentStatuses(!!agent);
   const toast = useToast();
@@ -144,7 +145,7 @@ export default function WorkspaceGeneralTab({
 
         {/* Card 3: Proactive Agent mode */}
         <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          <fieldset disabled={toggling} className="min-w-0">
+          <fieldset disabled={toggling} aria-describedby={modeDescriptionId} className="min-w-0">
             <legend className="flex items-center gap-2 text-base font-medium text-[var(--ink)]">
               <HeartPulseIcon className="h-[18px] w-[18px] text-[var(--heartbeat)]" />
               {t('agentSettings.general.modeTitle')}
@@ -173,6 +174,15 @@ export default function WorkspaceGeneralTab({
                 ))}
             </div>
           </fieldset>
+
+          {modeDescriptionId && (
+            <div className="mt-3 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-4 py-3">
+              <p className="text-sm font-medium text-[var(--ink)]">{t(`agentSettings.general.modes.${mode}`)}</p>
+              <p id={modeDescriptionId} className="mt-1.5 text-sm leading-relaxed text-[var(--ink-muted)]">
+                {t(`agentSettings.general.modeDescriptions.${mode}`)}
+              </p>
+            </div>
+          )}
 
           {mode === 'personal-proactive' && agent && (
             <div className="mt-6 border-t border-[var(--line)] pt-5">

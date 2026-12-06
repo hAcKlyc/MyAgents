@@ -986,9 +986,13 @@
       "basicsTitle": "Basic Settings",
       "modeTitle": "Workspace mode",
       "modes": {
-        "standard": "Standard workspace",
-        "personal-proactive": "Personal proactive agent",
+        "standard": "Project workspace",
+        "personal-proactive": "Agent assistant",
         "team-ai": "Team agent"
+      },
+      "modeDescriptions": {
+        "standard": "Work on a project across one or more folders. Start separate chats as needed to write code, research and analyze a topic, organize documents, or work with files. You can also connect chatbots and schedule tasks.",
+        "personal-proactive": "Your all-in-one personal assistant. With memory, your assistant learns your preferences as you work together and gets better over time. Turn on Heartbeat to have it proactively follow up on what matters to you. Pick up where you left off from the desktop or a linked messaging app, and coordinate your work through one main chat."
       },
       "leaveTeamTitle": "Remove from Team AI",
       "leaveTeamMessage": "Changing the mode removes this workspace from Team AI.",

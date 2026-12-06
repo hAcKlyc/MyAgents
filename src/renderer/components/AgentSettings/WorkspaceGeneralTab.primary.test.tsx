@@ -4,6 +4,7 @@ import WorkspaceGeneralTab from './WorkspaceGeneralTab';
 
 const mocked = vi.hoisted(() => ({
   purpose: undefined as 'team-ai' | undefined,
+  enabled: true,
   patchProject: vi.fn(),
   setEnabled: vi.fn(),
   refresh: vi.fn(),
@@ -21,7 +22,7 @@ vi.mock('@/hooks/useConfig', () => ({
   }),
 }));
 vi.mock('@/config/services/agentConfigService', () => ({
-  getAgentById: () => ({ id: 'agent', enabled: true, channels: [] }),
+  getAgentById: () => ({ id: 'agent', enabled: mocked.enabled, channels: [] }),
   setProactiveAgentEnabled: mocked.setEnabled,
 }));
 vi.mock('@/hooks/useAgentStatuses', () => ({
@@ -51,6 +52,7 @@ describe('workspace mode selector', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocked.purpose = undefined;
+    mocked.enabled = true;
     mocked.patchProject.mockResolvedValue(undefined);
     mocked.setEnabled.mockResolvedValue(undefined);
     mocked.refresh.mockResolvedValue(undefined);
@@ -63,11 +65,25 @@ describe('workspace mode selector', () => {
     expect(screen.getByText('primary bindings')).toBeTruthy();
   });
 
+  it('describes the selected workspace mode as the saved setting changes', () => {
+    mocked.enabled = false;
+    const { rerender } = render(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
+    const group = screen.getByRole('group', { name: 'agentSettings.general.modeTitle' });
+    expect(group).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.standard');
+    expect(screen.queryByText('agentSettings.general.modeDescriptions.personal-proactive')).toBeNull();
+
+    mocked.enabled = true;
+    rerender(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
+    expect(group).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.personal-proactive');
+    expect(screen.queryByText('agentSettings.general.modeDescriptions.standard')).toBeNull();
+  });
+
   it('keeps Team AI selected until the user confirms leaving', async () => {
     mocked.purpose = 'team-ai';
     render(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
     expect(screen.getAllByRole('radio')).toHaveLength(3);
     expect(screen.getByRole('radio', { name: 'agentSettings.general.modes.team-ai' })).toHaveProperty('checked', true);
+    expect(screen.getByRole('group', { name: 'agentSettings.general.modeTitle' })).not.toHaveAttribute('aria-describedby');
     expect(screen.queryByText('primary bindings')).toBeNull();
 
     const standard = screen.getByRole('radio', { name: 'agentSettings.general.modes.standard' });

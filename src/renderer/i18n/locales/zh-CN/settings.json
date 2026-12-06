@@ -986,9 +986,13 @@
       "basicsTitle": "基础设置",
       "modeTitle": "工作区模式",
       "modes": {
-        "standard": "普通工作区",
-        "personal-proactive": "个人主动 Agent",
+        "standard": "项目工作区",
+        "personal-proactive": "Agent 助理",
         "team-ai": "团队 Agent"
+      },
+      "modeDescriptions": {
+        "standard": "围绕一个项目开展工作，可包含多个文件夹。你可以按需开启独立对话，让 Agent 写代码、做调研分析、整理文档或处理文件，也可以接入聊天机器人、设置定时任务。",
+        "personal-proactive": "适合你的「全能个人助理」。Ta 有记忆，能在协作中逐步了解你的偏好，不断进化变强。开启心跳后，Ta 还能按设定主动跟进你关心的事。你可以在桌面或已绑定的聊天软件里接着聊，让 Ta 通过同一个主对话帮你统筹各项工作。"
       },
       "leaveTeamTitle": "移出 Team AI",
       "leaveTeamMessage": "切换模式会将此工作区移出 Team AI。",
