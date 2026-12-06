@@ -10431,23 +10431,26 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('routes DSH native compaction through the same Session operation', async () => {
+  it.each(['bound', 'transport-only', 'cold'] as const)('compacts the same persisted DSH Session from %s', async startup => {
     const harness = await createHarness([], { runtimeType: 'dsh' });
-    const sessionId = 'session-dsh-compact';
+    const sessionId = startup === 'bound'
+      ? 'session-dsh-compact'
+      : 'f413af1c-5d08-475e-87be-95121261b5fc';
     const workspacePath = join(harness.home, 'workspace');
     await restorePersistedDshSession(harness, sessionId, workspacePath);
-    await harness.externalSession.prewarmExternalSession({
-      sessionId,
-      workspacePath,
-      scenario: { type: 'desktop' },
-    });
-    await waitFor(
-      () => harness.externalSession.hasExternalRuntimeProcess(),
-      'DSH prewarm',
-    );
-    expect(harness.runtime.startSessionResumeIds).toEqual([
-      `runtime-${sessionId}`,
-    ]);
+    const bind = vi.fn(harness.runtime.startSession.bind(harness.runtime));
+    const open = vi.fn(async () => ({ accepts: () => true, bind, stop: async () => {} }));
+    harness.runtime.prewarmUnbound = open;
+    if (startup !== 'cold') {
+      await expect(harness.externalSession.prewarmExternalSession({
+        sessionId,
+        workspacePath,
+        scenario: { type: 'desktop' },
+      })).resolves.toEqual({ prewarmed: true });
+    }
+    const nativeId = `runtime-${sessionId}`;
+    expect(harness.runtime.startSessionResumeIds).toEqual(startup === 'bound' ? [nativeId] : []);
+    const messagesBefore = harness.engine.getStreamReplaySnapshot().replayMessages;
     broadcastEvents.length = 0;
 
     await expect(harness.engine.compactContext()).resolves.toEqual({
@@ -10455,6 +10458,10 @@ describe('external SessionEngine with fake runtime', () => {
     });
 
     expect(harness.runtime.compactCalls).toBe(1);
+    expect(harness.runtime.startSessionResumeIds).toEqual([nativeId]);
+    expect(open).toHaveBeenCalledTimes(startup === 'transport-only' ? 1 : 0);
+    expect(bind).toHaveBeenCalledTimes(startup === 'transport-only' ? 1 : 0);
+    expect(harness.engine.getStreamReplaySnapshot().replayMessages).toEqual(messagesBefore);
     expect(
       broadcastEvents.filter(({ event }) => event === 'chat:system-status'),
     ).toEqual([
@@ -10464,6 +10471,34 @@ describe('external SessionEngine with fake runtime', () => {
         data: { status: null, compactResult: 'success' },
       },
     ]);
+  });
+
+  it('leaves a DSH collaboration turn running when cold compaction discovers it during restore', async () => {
+    const harness = await createHarness([], { runtimeType: 'dsh' });
+    const sessionId = 'f413af1c-5d08-475e-87be-95121261b5fc';
+    const workspacePath = join(harness.home, 'workspace');
+    await restorePersistedDshSession(harness, sessionId, workspacePath);
+    const operationId = 'recovered-collaboration';
+    const start = harness.runtime.startSession.bind(harness.runtime);
+    vi.spyOn(harness.runtime, 'getActiveRootOperation').mockReturnValue({
+      clientOperationId: operationId,
+      clientUserMessageId: 'collaboration-input',
+    });
+    vi.spyOn(harness.runtime, 'startSession').mockImplementation(async (options, onEvent) => {
+      const process = await start(options, onEvent);
+      onEvent({ kind: 'root_turn_admitted', origin: 'collaboration', runtimeTurnId: 'collaboration-turn', clientOperationId: operationId });
+      return process;
+    });
+    broadcastEvents.length = 0;
+
+    await expect(harness.engine.compactContext()).resolves.toEqual({
+      success: false, status: 409, error: 'Wait for the current Session operation to finish',
+    });
+
+    expect(harness.runtime.compactCalls).toBe(0);
+    expect(harness.runtime.dshExtensionReconcileCalls).toBe(0);
+    expect(harness.engine.getStreamReplaySnapshot().initState.sessionState).toBe('running');
+    expect(broadcastEvents).not.toContainEqual({ event: 'chat:system-status', data: { status: 'compacting' } });
   });
 
 

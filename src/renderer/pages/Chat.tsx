@@ -5352,7 +5352,7 @@ export default function Chat({
         '/api/session/compact',
       ).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
-        toastRef.current.error(`${t('input.operationFailed')}: ${message}`);
+        toastRef.current.error(`${t('app:tabProvider.compactFailed')}: ${message}`);
       });
       return;
     }

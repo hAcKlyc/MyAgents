@@ -8722,8 +8722,8 @@ export async function retryExternalMcpServer(
 }
 
 /**
- * Run Managed Codex's native compact control turn. The Session owns admission
- * and status projection; the runtime adapter owns the app-server protocol.
+ * Run native context compaction. The Session owns admission and status
+ * projection; the runtime adapter owns the native protocol.
  * No user or assistant message is created for this operation.
  */
 export async function compactExternalContext(): Promise<{
@@ -8732,7 +8732,8 @@ export async function compactExternalContext(): Promise<{
   error?: string;
 }> {
   await awaitExternalLifecycleStarting();
-  if (!isManagedCodexProductRuntime() && !isDshProductRuntime()) {
+  const isDsh = isDshProductRuntime();
+  if (!isDsh && !isManagedCodexProductRuntime()) {
     return {
       success: false,
       status: 409,
@@ -8760,12 +8761,22 @@ export async function compactExternalContext(): Promise<{
   try {
     const unavailable = externalConversationWorkspaceFailure(getExternalLifecycleWorkspacePath());
     if (unavailable) return unavailable;
-    const active = await getCodexConversationBranchPair();
+    const active = isDsh
+      ? await getDshConversationMutationPair()
+      : await getCodexConversationBranchPair();
     if (!active || active.process.exited || !active.runtime.compactContext) {
       return {
         success: false,
         status: 409,
         error: 'The active Runtime Session is not ready for context compaction',
+      };
+    }
+    // Binding a DSH session can recover a native turn that was invisible before startup.
+    if (isDsh && (hasPendingDshNativeWork() || isExternalTurnBusy())) {
+      return {
+        success: false,
+        status: 409,
+        error: 'Wait for the current Session operation to finish',
       };
     }
 
@@ -8803,10 +8814,16 @@ export async function compactExternalContext(): Promise<{
     }
     return { success: false, status: 500, error: message };
   } finally {
-    setExternalCurrentTurnContextUsage(null);
-    if (started) setExternalSessionState('idle');
+    if (started) {
+      setExternalCurrentTurnContextUsage(null);
+      setExternalSessionState('idle');
+    }
     lease.release();
-    scheduleExternalQueueDrainAfterTurnBoundary();
+    if (isDsh && !started) {
+      setTimeout(drainExternalQueueAfterTurn, 0);
+    } else {
+      scheduleExternalQueueDrainAfterTurnBoundary();
+    }
   }
 }
 

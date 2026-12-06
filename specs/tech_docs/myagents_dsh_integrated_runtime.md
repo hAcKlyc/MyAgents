@@ -155,6 +155,8 @@ Provider `server_tool_use` 是独立、有界的内容投影，不进入 canonic
 
 ## 9. 冷恢复与 native history
 
+手动上下文压缩与 Fork、Rewind 共用既有原生会话恢复入口。桌面预热只连接进程时，压缩先绑定同一个已持久化的原生会话。恢复后确认没有活跃轮次，再发送原生压缩 RPC。
+
 `session/read` 的分页 assembler 校验 exact Session/generation、head、hash、连续 cursor 和 `inheritedEventCount`。`cursor_stale` / `session_read_unstable` 时丢弃整轮部分结果，从第一页重读，最多三轮、每轮 1,024 页；其他协议、identity 或 hash 错误不套用通用重试。
 
 继承前缀只提供模型/UI 上下文，不拥有目标 Session 的执行状态。startup 只查询并恢复 target-owned operations；源 settled root 保持源 identity。嵌套 fork 与 inherited-prefix rewind 使用官方 inherited scope 和 seed constructor，不能只拼接看似 hash 正确的 JSONL。

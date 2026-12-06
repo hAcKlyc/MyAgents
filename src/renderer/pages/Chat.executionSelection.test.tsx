@@ -389,6 +389,19 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  it("shows the localized failure when DSH rejects native compaction", async () => {
+    render(<Harness runtime="dsh" source="integrated" />);
+    mocks.post.mockRejectedValueOnce(new Error("Session unavailable"));
+
+    act(() => { mocks.input?.onSlashAction?.("compact"); });
+
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(
+      `${i18n.t("app:tabProvider.compactFailed")}: Session unavailable`,
+    ));
+    expect(mocks.post).toHaveBeenCalledWith("/api/session/compact");
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
   it("updates the primary badge in the current Chat when the workspace changes its primary", () => {
     mocks.config.projects[0].agentId = "personal";
     const personal = { id: "personal", name: "Agent", enabled: true, channels: [],
