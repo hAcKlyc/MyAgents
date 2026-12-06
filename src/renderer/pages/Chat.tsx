@@ -1,6 +1,7 @@
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
+import { apiGetJson } from '@/api/apiFetch';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
 import { resolveAgentWorkspaceMode } from '../../shared/proactiveAgentPolicy';
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
@@ -218,7 +219,9 @@ import {
   coerceReasoningEffortForRuntime,
   reasoningEffortChoices,
   reasoningEffortAfterModelChange,
+  reasoningEffortForProviderModel,
 } from '../../shared/reasoningEffort';
+import type { ReasoningEffortSource } from '../../shared/agentConfigMutation';
 import {
   createConcreteProviderRoute,
   hasProviderRouteCredential,
@@ -757,6 +760,7 @@ export default function Chat({
     config,
     projects,
     providers,
+    managedCodexRuntimeModels,
     patchProject,
     apiKeys,
     providerVerifyStatus,
@@ -3279,6 +3283,7 @@ export default function Chat({
        *  `agent.reasoningEffort` (builtin) / `agent.runtimeConfig.reasoningEffort`
        *  (external) + the session snapshot. */
       reasoningEffort?: string;
+      reasoningEffortSource?: ReasoningEffortSource | null;
       mcpEnabledServers?: string[];
       enabledPluginIds?: string[];
       enabledOfficialToolIds?: OfficialToolId[];
@@ -3292,16 +3297,17 @@ export default function Chat({
         patch.permissionMode !== undefined || patch.mcpEnabledServers !== undefined
       );
       const nextManagedModel = patch.runtimeBackedProviderSelection?.model;
+      const selectedProvider = patch.builtinSelection && providers.find(provider => provider.id === patch.builtinSelection?.providerId);
       const nextEffort = nextManagedModel
         ? reasoningEffortAfterModelChange(
             patch.reasoningEffort ?? reasoningEffort,
             codexModels.find((model) => model.value === nextManagedModel),
           )
-        : undefined;
+        : patch.builtinSelection && selectedProvider && (currentRuntime === 'builtin' || currentRuntime === 'dsh')
+          ? reasoningEffortForProviderModel(reasoningEffort, currentRuntime, selectedProvider, patch.builtinSelection.model)
+          : undefined;
       const effortReset =
         nextEffort === 'default' && reasoningEffort !== 'default';
-      if (nextEffort !== undefined)
-        patch = { ...patch, reasoningEffort: nextEffort };
       const handleExtensionUpdateResponse = (
         response: ExtensionUpdateResponse,
       ): void => {
@@ -3324,7 +3330,9 @@ export default function Chat({
         isExternalRuntime,
         usesProductConfiguration: currentRuntime === 'dsh',
         runtimePreference: agentRuntimePreferenceForRuntime(currentRuntime, currentRuntimeSource),
-        runtimeModelCatalog: nextManagedModel ? codexModels : patch.runtimeModelCatalog,
+        runtimeModelCatalog: nextManagedModel ? (managedCodexRuntimeModels ?? []) : patch.runtimeModelCatalog,
+        reasoningEffortSource: patch.reasoningEffortSource ?? undefined,
+        sessionModelEffort: nextEffort,
         fields: {
           builtinSelection: patch.builtinSelection,
           builtinProviderEnvPolicy: patch.builtinProviderEnvPolicy,
@@ -3345,7 +3353,7 @@ export default function Chat({
         // still wired with a policy hook so future non-Tab surfaces cannot drift.
         patchSnapshot: skipSnapshotWrite ? undefined : patchSnapshot,
         snapshotWriteMode: skipSnapshotWrite ? 'disabled' : 'required',
-        defaultsWriteMode: teamAiWorkspace || cliSessionEdit ? 'disabled' : 'enabled',
+        defaultsWriteMode: teamAiWorkspace || cliSessionEdit || patch.reasoningEffortSource === null ? 'disabled' : 'enabled',
         // Cross-review: Chat's MCP toggle previously did its own
         // `apiPost('/api/mcp/set')` AFTER the helper, leaving the helper's
         // `pushMcpToSidecar` plumbing dead-code. Wire it through so the
@@ -3417,6 +3425,8 @@ export default function Chat({
     [
       reasoningEffort,
       codexModels,
+      managedCodexRuntimeModels,
+      providers,
       skipSnapshotWrite,
       currentProject?.id,
       currentProject?.agentId,
@@ -4348,7 +4358,6 @@ export default function Chat({
               : {
                   builtinSelection: { providerId, model: targetModel },
                   builtinProviderEnvPolicy: 'preserve-provider-env' as const,
-                  permissionMode: effectivePermissionMode,
                 }),
           });
           if (!persisted) return;
@@ -4406,7 +4415,6 @@ export default function Chat({
           : {
               builtinSelection: { providerId, model },
               builtinProviderEnvPolicy: 'clear-stale-provider-env' as const,
-              permissionMode: effectivePermissionMode,
             }),
       });
       if (!persisted) return;
@@ -4441,7 +4449,6 @@ export default function Chat({
       currentProviderForHistory?.subscriptionAuth,
       currentProviderExecutionIntent,
       builtinSnapshotProviderHistoryUnknown,
-      effectivePermissionMode,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4512,7 +4519,6 @@ export default function Chat({
           : {
               builtinSelection: { providerId: currentProviderId, model },
               builtinProviderEnvPolicy: 'preserve-provider-env' as const,
-              permissionMode: effectivePermissionMode,
             }),
       });
       if (!persisted) return;
@@ -4536,7 +4542,6 @@ export default function Chat({
       effectiveSelectedProviderId,
       currentProvider?.id,
       builtinSnapshotProviderHistoryUnknown,
-      effectivePermissionMode,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4602,7 +4607,7 @@ export default function Chat({
   }, [configPending, pushReasoningEffort]);
 
   const handleReasoningEffortChange = useCallback(
-    async (effort: string) => {
+    async (effort: string, updateDefaults = true) => {
       if (guardCronConfigMutation()) return;
       const familyModel = currentRuntime === 'antigravity'
         ? resolveAntigravityModelSelection(antigravityModels, runtimeModel).model
@@ -4621,6 +4626,14 @@ export default function Chat({
       });
       const persisted = await persistTabConfigChange({
         reasoningEffort: effort,
+        reasoningEffortSource: updateDefaults && !waitingForExistingSessionMeta ? {
+          runtime: currentRuntime,
+          runtimeSource: currentRuntimeSource,
+          providerId: managedProviderRuntimeActive ? CODEX_SUBSCRIPTION_PROVIDER_ID
+            : inputUsesExternalRuntimeControls ? undefined : currentProvider?.id,
+          model: inputUsesExternalRuntimeControls ? effectiveRuntimeModel
+            : (selectedModel ?? currentProvider?.primaryModel),
+        } : null,
         ...(normalizedModel ? { runtimeModel: normalizedModel } : {}),
       });
       if (!persisted) return;
@@ -4643,6 +4656,13 @@ export default function Chat({
       currentRuntimeSource,
       antigravityModels,
       runtimeModel,
+      waitingForExistingSessionMeta,
+      managedProviderRuntimeActive,
+      inputUsesExternalRuntimeControls,
+      currentProvider?.id,
+      currentProvider?.primaryModel,
+      effectiveRuntimeModel,
+      selectedModel,
       persistTabConfigChange,
       pushReasoningEffort,
       guardCronConfigMutation,
@@ -4658,6 +4678,7 @@ export default function Chat({
     if (inputUsesExternalRuntimeControls || !effectiveModelProvider) return;
     if (configDispositionRef.current !== 'push') return;
     if (reasoningEffort === 'default') return;
+    if (currentRuntime === 'dsh' && reasoningEffort === 'off') return;
     const choices = reasoningEffortChoices(
       currentRuntime === 'dsh' ? 'dsh' : 'builtin',
       effectiveModelProvider.apiProtocol,
@@ -4669,7 +4690,7 @@ export default function Chat({
       (choices && !choices.includes(reasoningEffort)) ||
       (currentRuntime === 'dsh' && choices === null)
     ) {
-      void handleReasoningEffortChange('default');
+      void handleReasoningEffortChange('default', false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed to protocol-relevant provider fields
   }, [
@@ -5137,15 +5158,28 @@ export default function Chat({
       return;
     }
 
-    // A new Session uses the target installed catalog, not this old Session's process.
-    const targetEffort =
-      targetIntent.kind === 'runtime-backed-provider'
-        ? reasoningEffortAfterModelChange(
-            reasoningEffort,
-            newProvider.models?.find((model) => model.model === targetModel),
-          )
-        : reasoningEffort;
     try {
+      const targetIntegratedRuntime = resolveProviderSwitchIntegratedRuntime({
+        targetProvider: newProvider,
+        currentSessionRuntime: currentRuntime,
+        agentRuntimePreference: currentAgent?.runtimePreference,
+        legacyAgentRuntime: currentAgent?.runtime,
+        legacyAgentRuntimeSource: currentAgent?.runtimeConfig?.source,
+        legacyAgentProviderId: currentAgent?.providerId,
+        configuredDefaultIntegratedRuntime: config.defaultIntegratedRuntime,
+      });
+      let installedModel = managedCodexRuntimeModels?.find(model => model.value === targetModel);
+      if (targetIntent.kind === 'runtime-backed-provider' && !installedModel) {
+        // The picker can select a model before the installed catalog has loaded.
+        // Resolve its capabilities from the existing Global catalog, not the old Session.
+        const catalog = await apiGetJson<{ models?: typeof CC_MODELS }>(
+          runtimeModelCatalogPath('codex', 'managed-provider'),
+        ).catch(() => undefined);
+        installedModel = catalog?.models?.find(model => model.value === targetModel);
+      }
+      const targetEffort = targetIntent.kind === 'runtime-backed-provider'
+        ? reasoningEffortAfterModelChange(reasoningEffort, installedModel)
+        : reasoningEffortForProviderModel(reasoningEffort, targetIntegratedRuntime, newProvider, targetModel);
       const sessionTitle = `${newProvider.name} 会话`;
       let openedSessionId: string;
       if (targetIntent.kind === 'runtime-backed-provider') {
@@ -5179,19 +5213,11 @@ export default function Chat({
           providerId: pending.providerId,
           model: targetModel,
           permissionMode: effectivePermissionMode,
-          reasoningEffort,
+          reasoningEffort: targetEffort,
           mcpEnabledServers: workspaceMcpEnabled,
           enabledPluginIds: workspaceEnabledPlugins,
           enabledOfficialToolIds: workspaceOfficialToolEnabled,
-          targetIntegratedRuntime: resolveProviderSwitchIntegratedRuntime({
-            targetProvider: newProvider,
-            currentSessionRuntime: currentRuntime,
-            agentRuntimePreference: currentAgent?.runtimePreference,
-            legacyAgentRuntime: currentAgent?.runtime,
-            legacyAgentRuntimeSource: currentAgent?.runtimeConfig?.source,
-            legacyAgentProviderId: currentAgent?.providerId,
-            configuredDefaultIntegratedRuntime: config.defaultIntegratedRuntime,
-          }),
+          targetIntegratedRuntime,
         });
         const { createSession } = await import('@/api/sessionClient');
         const session = await createSession(agentDir, birth.runtime, {
@@ -5213,11 +5239,11 @@ export default function Chat({
           workspaceId: currentProject.id,
           agentId: currentProject.agentId,
           isExternalRuntime: false,
+          runtimeModelCatalog: targetIntent.kind === 'runtime-backed-provider' && installedModel ? [installedModel] : undefined,
           fields: {
             ...(targetIntent.kind === 'runtime-backed-provider'
               ? {
                   runtimeBackedProviderSelection: targetIntent,
-                  reasoningEffort: targetEffort,
                 }
               : {
                   builtinSelection: {
@@ -5225,7 +5251,6 @@ export default function Chat({
                     model: targetModel,
                   },
                 }),
-            permissionMode: effectivePermissionMode,
           },
           snapshotWriteMode: 'disabled',
           patchProject,
@@ -5283,6 +5308,7 @@ export default function Chat({
     currentProject,
     currentAgent,
     currentRuntime,
+    managedCodexRuntimeModels,
     config.defaultIntegratedRuntime,
     patchProject,
     refreshConfig,

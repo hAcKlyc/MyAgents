@@ -1,5 +1,5 @@
 import type { AgentRuntimePreference } from '@/../shared/integrated-runtimes/identity';
-import type { AgentConfigMutation } from '../../shared/agentConfigMutation';
+import type { AgentConfigMutation, ReasoningEffortSource } from '../../shared/agentConfigMutation';
 // Shared "user changed an option in the input toolbar" persistence policy.
 //
 // Both the chat-tab input and the launcher input write to the same trio
@@ -92,6 +92,10 @@ export interface PersistInputOptionParams {
   /** Runtime that owns an edit to native Agent defaults. */
   runtimePreference?: AgentRuntimePreference;
   runtimeModelCatalog?: readonly RuntimeModelInfo[];
+  /** Execution context of a standalone Chat effort edit, checked by the Agent writer. */
+  reasoningEffortSource?: ReasoningEffortSource;
+  /** Effort derived from the Session's prior setting when changing its model. */
+  sessionModelEffort?: string;
   fields: InputOptionFields;
 
   /** Disk writers — injected so the helper has zero direct module imports
@@ -320,9 +324,8 @@ export async function persistInputOptionChange(
       }
       // Model and its effort reset are one user intent. Forward both so a
       // later switch back cannot revive the process's previous override.
-      if (params.fields.reasoningEffort !== undefined) {
-        runtimeConfig.reasoningEffort = params.fields.reasoningEffort;
-      }
+      const effort = params.sessionModelEffort ?? params.fields.reasoningEffort;
+      if (effort !== undefined) runtimeConfig.reasoningEffort = effort;
       await params.pushRuntimeConfigToSidecar(runtimeConfig);
     } catch (e) {
       errors.push(`sidecar runtime config push: ${describe(e)}`);
@@ -426,9 +429,8 @@ function buildSnapshotPatch(params: PersistInputOptionParams): SessionSnapshotPa
       : fields.permissionMode;
   }
   // Effort is one snapshot field regardless of runtime (like snapshot.model).
-  if (fields.reasoningEffort !== undefined) {
-    patch.reasoningEffort = fields.reasoningEffort;
-  }
+  const effort = params.sessionModelEffort ?? fields.reasoningEffort;
+  if (effort !== undefined) patch.reasoningEffort = effort;
   if (fields.mcpEnabledServers !== undefined) {
     patch.mcpEnabledServers = fields.mcpEnabledServers;
   }
@@ -449,7 +451,11 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
     ? fields.runtimeBackedProviderSelection?.model : undefined;
   const providerSwitch = managedModel === undefined ? fields.runtimeBackedProviderSelection : undefined;
   if (providerSwitch) {
-    patch.runtimeBackedProviderSelection = providerSwitch;
+    const model = params.runtimeModelCatalog?.find(option => option.value === providerSwitch.model);
+    patch.runtimeBackedProviderSelection = model ? {
+      ...providerSwitch,
+      modelCapabilities: { supportedReasoningEfforts: model.supportedReasoningEfforts },
+    } : providerSwitch;
     if (fields.permissionMode !== undefined) patch.permissionMode = fields.permissionMode as PermissionMode;
     if (fields.reasoningEffort !== undefined) patch.reasoningEffort = fields.reasoningEffort;
   } else if (fields.builtinSelection !== undefined) {
@@ -481,6 +487,7 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
     else if (fields.builtinModel !== undefined) patch.model = fields.builtinModel ?? undefined;
     if (fields.reasoningEffort !== undefined) patch.reasoningEffort = fields.reasoningEffort;
   }
+  if (params.reasoningEffortSource) patch.reasoningEffortSource = params.reasoningEffortSource;
   return patch;
 }
 

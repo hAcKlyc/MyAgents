@@ -1,8 +1,8 @@
-import { getDefaultRuntimePermissionMode } from '../../../shared/types/runtime';
-import { resolveAgentConfigMutation, type AgentConfigMutation } from '../../../shared/agentConfigMutation';
+import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
+import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
-import { getEffectiveModelAliases, isProjectArchived } from '../types';
+import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived } from '../types';
 import {
   channelExecutionConfigChangeError,
   type AgentConfig,
@@ -42,6 +42,8 @@ import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspa
 import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
+import { reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
+import { projectProvidersForRuntime } from '../../../shared/runtimeProviderProjection';
 
 export {
   buildAgentForProject,
@@ -544,6 +546,39 @@ interface AgentConfigDiskPatchResult {
   resolvedMcpJson?: string;
 }
 
+function agentExecution(agent: AgentConfig, config: AppConfig): ReasoningEffortSource {
+  const managed = agentUsesManagedCodexProvider(agent);
+  const runtime = resolveEffectiveRuntime(agent.runtime, agent.runtimePreference, agent.runtimeConfig?.source,
+    agent.providerId, undefined, config.defaultIntegratedRuntime);
+  const productProvider = runtime === 'builtin' || runtime === 'dsh';
+  return {
+    runtime,
+    runtimeSource: runtimeSourceForRuntimeType(runtime, managed ? 'managed-provider' : agent.runtimeConfig?.source),
+    providerId: managed ? CODEX_SUBSCRIPTION_PROVIDER_ID : productProvider ? (agent.providerId || config.defaultProviderId) : undefined,
+    model: (managed ? managedCodexAgentModel(agent) : productProvider ? agent.model : agent.runtimeConfig?.model) || undefined,
+  };
+}
+
+async function effectiveProviderCatalog(config: AppConfig) {
+  const { getAllProviders } = await import('./providerService');
+  const catalog = await getAllProviders(config, { persistRepairs: false });
+  return applyProviderEnablementAndOrder(applyProviderModelOverrides(catalog, config), config);
+}
+
+async function matchesReasoningEffortSource(agent: AgentConfig, config: AppConfig, source: ReasoningEffortSource) {
+  const current = agentExecution(agent, config);
+  if (current.runtime !== source.runtime || current.runtimeSource !== source.runtimeSource) return false;
+  if (current.runtime !== 'builtin' && current.runtime !== 'dsh') {
+    return current.providerId === source.providerId && current.model === source.model;
+  }
+  const { resolveBuiltinSelection } = await import('./providerService');
+  const providers = projectProvidersForRuntime(await effectiveProviderCatalog(config), current.runtime, agent.providerId);
+  const workspace = (await loadProjects()).find(project => project.agentId === agent.id);
+  const selection = resolveBuiltinSelection({ agent, workspace }, config, providers,
+    config.providerApiKeys ?? {}, config.providerVerifyStatus ?? {});
+  return !!selection && selection.provider.id === source.providerId && selection.model === source.model;
+}
+
 async function persistAgentConfigPatch(
   agentId: string,
   patch: AgentConfigMutation,
@@ -604,11 +639,14 @@ async function persistAgentConfigPatch(
     }
   }
 
-  const committedConfig = await atomicModifyConfig(config => {
+  const committedConfig = await atomicModifyConfig(async config => {
     let nextConfig = config;
     let agents = [...(nextConfig.agents || [])];
     const idx = agents.findIndex(a => a.id === agentId);
     if (idx < 0) return nextConfig;
+    const source = patch.reasoningEffortSource;
+    const changesProductModel = 'model' in patch || 'providerId' in patch;
+    if (source && !await matchesReasoningEffortSource(agents[idx], config, source)) return config;
     if ('mcpEnabledServers' in patch) {
       const mcpResolution = resolveAgentMcpSelectionForConfig(
         nextConfig,
@@ -635,6 +673,20 @@ async function persistAgentConfigPatch(
         ? { providerEnvJson: resolvedProviderEnvJson ?? undefined }
         : {}),
     };
+    if (changesProductModel && patch.reasoningEffort === undefined && previous.reasoningEffort && previous.reasoningEffort !== 'default') {
+      const target = agentExecution(agents[idx], nextConfig);
+      if (target.providerId && (target.runtime === 'builtin' || target.runtime === 'dsh')) {
+        const provider = (await effectiveProviderCatalog(nextConfig)).find(item => item.id === target.providerId);
+        const model = target.model ?? provider?.primaryModel;
+        if (provider && model) {
+          const effort = reasoningEffortForProviderModel(previous.reasoningEffort, target.runtime, provider, model);
+          if (effort !== previous.reasoningEffort) {
+            patch.reasoningEffort = effort;
+            agents[idx].reasoningEffort = effort;
+          }
+        }
+      }
+    }
     updated = agents[idx];
     const next = {
       ...nextConfig,

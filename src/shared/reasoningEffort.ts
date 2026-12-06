@@ -18,6 +18,8 @@ import { OFFICIAL_DEEPSEEK_ANTHROPIC_BASE_URL } from './integrated-runtimes/prov
 // agent-level value is non-default. Absent/undefined also means default.
 
 import type { RuntimeModelInfo } from './types/runtime';
+import type { Provider } from './config-types';
+import { resolveProviderForModel } from './provider-model-routing';
 
 export const REASONING_EFFORT_DEFAULT = 'default';
 
@@ -128,6 +130,20 @@ export function reasoningEffortChoices(
       // Unknown runtimes → hidden.
       return null;
   }
+}
+
+/** Resolve the saved effort for an explicit Product Provider/model selection. */
+export function reasoningEffortForProviderModel(
+  value: string | null | undefined,
+  runtime: 'builtin' | 'dsh',
+  provider: Provider,
+  model: string,
+): string {
+  if (runtime === 'dsh' && normalizeReasoningEffort(value) === 'off') return 'off';
+  const effective = resolveProviderForModel(provider, model);
+  const effort = reasoningEffortAfterModelChange(value, provider.models.find(candidate => candidate.model === model));
+  const choices = reasoningEffortChoices(runtime, effective.apiProtocol, provider.id, model, effective.config.baseUrl);
+  return choices?.includes(effort) ? effort : REASONING_EFFORT_DEFAULT;
 }
 
 export type ReasoningEffortRoute = {

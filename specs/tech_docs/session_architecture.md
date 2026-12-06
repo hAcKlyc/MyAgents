@@ -84,6 +84,8 @@ Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspace
 
 已打开 Chat 的配置快照修改通过 `sessionSidecarFetch` 携带 Tab owner 调用 `PATCH /sessions/:id`，由对应 Session Sidecar 的 `SessionStore` 同时发布磁盘 metadata 并更新活动 V2 binding。不能经 Global Sidecar 保存后仅推送 runtime config：下一轮的 Session 快照会仍读到旧 binding，覆盖刚选的新配置。生产 Session Sidecar 只接受自身 Session ID 的 PATCH；未打开会话的标题、收藏等管理修改保留 Global 入口。
 
+单独调整推理强度时，Agent 默认写入在配置事务内核对来源会话的 Runtime/source、供应商和模型。只有执行配置一致时才写回 Agent。显式换模型时分别使用 Session 和 Agent 原有的推理强度，按各自目标模型保留兼容档位或恢复默认。权限由权限编辑入口处理，换模型保留同一作用域的权限。
+
 `configSnapshotAt` 存在表示 Session 拥有自己的执行配置快照。此后缺失字段代表产品默认或未固定，不能重新回落到 Agent/Project 当前值。Agent/Project 配置只用于：
 
 - 新 Session 模板；

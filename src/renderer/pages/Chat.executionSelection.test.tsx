@@ -31,10 +31,13 @@ const mocks = vi.hoisted(() => ({
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
   get: vi.fn(),
+  getInstalledManagedModels: vi.fn(),
   post: vi.fn<TabContextValue["apiPost"]>(
     async <T,>() => ({ success: true }) as T,
   ),
   patchSession: vi.fn(),
+  patchAgentConfig: vi.fn(async () => undefined),
+  patchAgentProjectConfig: vi.fn(async () => undefined),
   patchProject: vi.fn(async () => undefined),
   toast: { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() },
   noop: vi.fn(),
@@ -57,6 +60,21 @@ const mocks = vi.hoisted(() => ({
 // actual send callback and the picker props wired to its user-action handlers.
 vi.mock("@/hooks/useConfig", () => ({ useConfig: () => mocks.config }));
 vi.mock("@/api/sessionClient", () => ({ updateSession: mocks.patchSession }));
+vi.mock("@/api/apiFetch", async (original) => {
+  const api = await original<typeof import("@/api/apiFetch")>();
+  return {
+    ...api,
+    apiGetJson: (path: string, options?: Parameters<typeof api.apiGetJson>[1]) =>
+      path === "/api/runtime/models?type=codex&source=managed-provider"
+        ? mocks.getInstalledManagedModels()
+        : api.apiGetJson(path, options),
+  };
+});
+vi.mock("@/config/services/agentConfigService", async (original) => ({
+  ...(await original<typeof import("@/config/services/agentConfigService")>()),
+  patchAgentConfig: mocks.patchAgentConfig,
+  patchAgentProjectConfig: mocks.patchAgentProjectConfig,
+}));
 vi.mock("@/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/components/Toast", () => ({ useToast: () => mocks.toast }));
 vi.mock("@/context/FileActionContext", () => ({
@@ -344,6 +362,7 @@ beforeEach(() => {
   mocks.messageList = null;
   mocks.realPicker = false;
   mocks.publishMetadata = null;
+  mocks.getInstalledManagedModels.mockResolvedValue({ models: [] });
   mocks.config = {
     config: { ...DEFAULT_CONFIG },
     projects: [
@@ -389,6 +408,59 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  function renderHistoricalBuiltin() {
+    const provider = {
+      ...apiProvider,
+      models: apiProvider.models.map(model => model.model === "explicit-api-model" ? {
+        ...model, supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      } : model),
+    };
+    mocks.config.providers = [provider];
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.config.agents = [{
+      id: "agent", name: "Agent", enabled: true, channels: [], runtime: "builtin",
+      providerId: provider.id, model: "explicit-api-model", reasoningEffort: "xhigh", permissionMode: "auto",
+    }];
+    const metadata = {
+      ...ownedMetadata("mimo-v2.5"), runtime: "builtin" as const, runtimeSource: undefined,
+      providerId: provider.id, providerExecutionIdentity: undefined, reasoningEffort: "max", permissionMode: "fullAgency",
+    };
+    mocks.patchSession.mockImplementation(async (_id: string, patch: Partial<SessionMetadata>) => ({ ...metadata, ...patch }));
+    render(<Harness runtime="builtin" source={null} metadata={metadata} sidecarConfigDisposition="push" />);
+    return metadata;
+  }
+
+  it("qualifies an effort edit with the historical Session's execution context", async () => {
+    const metadata = renderHistoricalBuiltin();
+    await waitFor(() => expect(mocks.input?.selectedModel).toBe(metadata.model));
+
+    await act(async () => { await mocks.input?.onReasoningEffortChange?.("high"); });
+
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, { reasoningEffort: "high" }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("agent", {
+      reasoningEffort: "high", reasoningEffortSource: { runtime: "builtin", providerId: "old-api", model: "mimo-v2.5" },
+    });
+  });
+
+  it("saves the effort resolved for a new model without copying the history's permission", async () => {
+    const metadata = renderHistoricalBuiltin();
+    await waitFor(() => expect(mocks.input?.selectedModel).toBe(metadata.model));
+
+    await act(async () => { await mocks.input?.onBuiltinModelSelect?.({ providerId: "old-api", model: "explicit-api-model" }); });
+
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, {
+      model: "explicit-api-model",
+      providerId: "old-api",
+      providerRoute: { kind: "provider", providerId: "old-api", model: "explicit-api-model" },
+      providerEnvJson: null,
+      providerExecutionIdentity: null,
+      reasoningEffort: "default",
+    }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith("agent", {
+      providerId: "old-api", model: "explicit-api-model",
+    }, "workspace", { providerId: "old-api", model: "explicit-api-model" });
+  });
+
   it("shows the localized failure when DSH rejects native compaction", async () => {
     render(<Harness runtime="dsh" source="integrated" />);
     mocks.post.mockRejectedValueOnce(new Error("Session unavailable"));
@@ -435,6 +507,37 @@ describe("Chat execution selection (#685)", () => {
     expect(screen.queryByTitle('explicit-api-model')).not.toBeInTheDocument();
     expect(mocks.patchSession).not.toHaveBeenCalled();
     expect(mocks.patchProject).not.toHaveBeenCalled();
+  });
+
+  it("uses the installed catalog when confirming a named model from an unpinned Managed Codex Session", async () => {
+    const target = "session-native";
+    const installed = { value: target, displayName: "Installed", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] };
+    const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined, reasoningEffort: "high" };
+    const launch = vi.fn(async () => "fresh-session");
+    mocks.config.projects[0].agentId = "managed";
+    mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
+    mocks.getInstalledManagedModels.mockResolvedValue({ models: [installed] });
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{ ...installed, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] })
+      : path === "/api/session/config"
+        ? Promise.resolve({ ...snapshot, success: true, model: null })
+        : get(path));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="adopt" onLaunchRuntimeBackedProviderSession={launch} />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(target));
+
+    await act(async () => { await mocks.input?.onBuiltinModelSelect?.({ providerId: "codex-sub", model: target }); });
+    fireEvent.click(await screen.findByRole("button", { name: i18n.t("chat:shell.providerSwitch.codexTarget.confirm") }));
+
+    await waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      reasoningEffort: "default",
+    }), expect.anything()));
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("managed", {
+      runtimeBackedProviderSelection: {
+        ...identity, model: target,
+        modelCapabilities: { supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+      },
+    });
   });
 
   it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {

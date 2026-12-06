@@ -92,7 +92,7 @@ export async function atomicModifyCustomProvider(
     });
 }
 
-export async function loadCustomProviders(): Promise<Provider[]> {
+export async function loadCustomProviders({ persistRepairs = true } = {}): Promise<Provider[]> {
     if (isBrowserDevMode()) {
         return [];
     }
@@ -128,11 +128,12 @@ export async function loadCustomProviders(): Promise<Provider[]> {
                             if (isDebugMode()) {
                                 console.log('[configService] Fixed invalid primaryModel for provider:', p.id, '->', p.primaryModel);
                             }
-                            try {
-                                const providerPath = await join(providersDir, entry.name);
-                                await writeProviderJson(providerPath, p);
-                            } catch (e) {
-                                console.warn('[configService] Failed to persist primaryModel fix:', e);
+                            if (persistRepairs) {
+                                try {
+                                    await writeProviderJson(filePath, p);
+                                } catch (e) {
+                                    console.warn('[configService] Failed to persist primaryModel fix:', e);
+                                }
                             }
                         }
                     }
@@ -153,9 +154,9 @@ export async function loadCustomProviders(): Promise<Provider[]> {
     }
 }
 
-export async function getAllProviders(config?: AppConfig): Promise<Provider[]> {
+export async function getAllProviders(config?: AppConfig, options?: { persistRepairs?: boolean }): Promise<Provider[]> {
     const effectiveConfig = config ?? await loadAppConfig();
-    const customProviders = isBrowserDevMode() ? [] : await loadCustomProviders();
+    const customProviders = isBrowserDevMode() ? [] : await loadCustomProviders(options);
     const availableProviders = [...PRESET_PROVIDERS, ...customProviders].filter(provider => !isProviderSuspended(provider.id));
     return withManagedCodexProviderCatalog(availableProviders, effectiveConfig);
 }

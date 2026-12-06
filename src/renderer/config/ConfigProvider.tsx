@@ -21,7 +21,7 @@ import {
     MANAGED_CODEX_REQUIRED_RUNTIME,
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
-    applyProviderPrimaryModels,
+    applyProviderModelOverrides,
     getManagedCodexProviderReadiness,
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
@@ -35,7 +35,6 @@ import {
     loadAppConfig,
     atomicModifyConfig,
     ensureManagedCodexProviderDevGateDefault,
-    mergePresetCustomModels,
 } from './services/appConfigService';
 import {
     getAllProviders,
@@ -354,12 +353,15 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Platform availability is a read-only projection, never a config migration.
         const catalog = withManagedCodexProviderCatalog(rawProviders, readinessConfig, managedCodexRuntimeModels)
             .filter(provider => !getPlatformHiddenProviderIds().includes(provider.id));
-        const merged = mergePresetCustomModels(catalog, config.presetCustomModels, config.presetRemovedModels);
+        const withPrimaryOverrides = applyProviderModelOverrides(catalog, {
+            presetCustomModels: config.presetCustomModels,
+            presetRemovedModels: config.presetRemovedModels,
+            providerPrimaryModels: config.providerPrimaryModels,
+        });
         const providerOrderSettings = {
             providerOrder: config.providerOrder,
             disabledProviderIds: config.disabledProviderIds,
         };
-        const withPrimaryOverrides = applyProviderPrimaryModels(merged, config.providerPrimaryModels);
         return applyManagedCodexProviderReadiness(
             applyProviderEnablementAndOrder(withPrimaryOverrides, providerOrderSettings),
             readinessConfig,

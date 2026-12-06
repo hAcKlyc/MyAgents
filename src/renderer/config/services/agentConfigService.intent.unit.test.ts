@@ -18,11 +18,13 @@ const invokeMock = vi.hoisted(() => vi.fn(async () => {
 vi.mock('./appConfigService', () => ({
   loadAppConfig: vi.fn(async () => state.config),
   atomicModifyConfig: vi.fn(async (
-    modify: (config: AppConfig) => AppConfig,
+    modify: (config: AppConfig) => AppConfig | Promise<AppConfig>,
     options: { notification: 'immediate' | 'deferred' } = { notification: 'immediate' },
   ) => {
     state.events.push('agent-disk');
-    state.config = modify(state.config);
+    const previous = state.config;
+    state.config = await modify(previous);
+    if (state.config === previous) return state.config;
     if (options.notification === 'immediate') state.events.push('config-notify');
     return state.config;
   }),
@@ -30,6 +32,20 @@ vi.mock('./appConfigService', () => ({
     state.events.push('config-notify');
   }),
 }));
+
+vi.mock('./providerService', async original => {
+  const { PRESET_PROVIDERS } = await import('../../../shared/config-types');
+  return {
+    ...await original<typeof import('./providerService')>(),
+    loadApiKeys: vi.fn(async () => ({})),
+    getAllProviders: vi.fn(async () => PRESET_PROVIDERS.map(provider => provider.id === 'deepseek' ? {
+      ...provider,
+      models: provider.models.map(model => model.model === 'deepseek-flash' ? {
+        ...model, supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      } : model),
+    } : provider)),
+  };
+});
 
 vi.mock('./projectService', () => ({
   loadProjects: vi.fn(async () => [state.project]),
@@ -85,6 +101,7 @@ function initialConfig(): AppConfig {
     autoStart: false,
     osNotifications: true,
     notificationSound: true,
+    providerApiKeys: { deepseek: 'test-only' },
     agents: [{
       id: 'agent-1',
       name: 'Agent',
@@ -150,6 +167,132 @@ describe('Agent/Project configuration intent ownership', () => {
     });
     expect(state.config.agents![0].runtimeConfig).toEqual({ model: 'model-b', permissionMode: 'full-auto', reasoningEffort: 'high' });
     expect(state.config.agents![0]).not.toHaveProperty('runtimeConfigPatch');
+  });
+
+  it.each([
+    { runtime: 'builtin' as const, providerId: 'deepseek', model: 'deepseek-v4-pro' },
+    { runtime: 'builtin' as const, providerId: 'other-provider', model: 'deepseek-flash' },
+    { runtime: 'dsh' as const, runtimeSource: 'integrated' as const, providerId: 'deepseek', model: 'deepseek-flash' },
+    { runtime: 'builtin' as const, providerId: 'deepseek', model: 'deepseek-flash' },
+  ])('writes effort back only for the matching execution context $runtime $providerId $model', async source => {
+    const { persistInputOptionChange } = await import('../../api/persistInputOption');
+    Object.assign(state.config.agents![0], { runtime: 'builtin', providerId: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'xhigh' });
+    observeAgentImDefaults(state.config);
+    const patchSnapshot = vi.fn(async () => {});
+    const same = source.runtime === 'builtin' && source.providerId === 'deepseek' && source.model === 'deepseek-flash';
+
+    await expect(persistInputOptionChange({
+      workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: source.runtime === 'dsh',
+      usesProductConfiguration: source.runtime === 'dsh', fields: { reasoningEffort: 'max' },
+      reasoningEffortSource: source, patchSnapshot, snapshotWriteMode: 'required',
+      patchAgentConfig, patchAgentProjectConfig, patchProject: async () => {},
+    })).resolves.toMatchObject({ ok: true });
+
+    expect(patchSnapshot).toHaveBeenCalledWith({ reasoningEffort: 'max' });
+    expect(state.config.agents![0]).toMatchObject({ model: 'deepseek-flash', reasoningEffort: same ? 'max' : 'xhigh' });
+    expect(agentImSyncOffer('agent-1')?.fields).toEqual(same ? ['effort'] : undefined);
+    expect(state.config.agents![0]).not.toHaveProperty('reasoningEffortSource');
+  });
+
+  it('resolves the first available Provider and its primary model override from the latest config', async () => {
+    Object.assign(state.config.agents![0], { runtime: 'builtin', providerId: undefined, model: undefined, reasoningEffort: 'xhigh' });
+    state.project.providerId = null;
+    state.project.model = null;
+    state.config.providerPrimaryModels = { deepseek: 'deepseek-v4-pro' };
+    const effort = (model: string) => patchAgentConfig('agent-1', {
+      reasoningEffort: 'max', reasoningEffortSource: { runtime: 'builtin', providerId: 'deepseek', model },
+    });
+    await effort('deepseek-flash');
+    expect(state.config.agents![0].reasoningEffort).toBe('xhigh');
+    await effort('deepseek-v4-pro');
+    expect(state.config.agents![0].reasoningEffort).toBe('max');
+  });
+
+  it('compares the latest default after the Session snapshot write', async () => {
+    const { persistInputOptionChange } = await import('../../api/persistInputOption');
+    const source = { runtime: 'builtin' as const, providerId: 'deepseek', model: 'deepseek-v4-pro' };
+    Object.assign(state.config.agents![0], source, { reasoningEffort: 'xhigh' });
+    await persistInputOptionChange({
+      workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: false, reasoningEffortSource: source,
+      fields: { reasoningEffort: 'max' }, snapshotWriteMode: 'required',
+      patchSnapshot: async () => { state.config = { ...state.config, agents: [{ ...state.config.agents![0], model: 'deepseek-flash' }] }; },
+      patchAgentConfig, patchAgentProjectConfig, patchProject: async () => {},
+    });
+    expect(state.config.agents![0]).toMatchObject({ model: 'deepseek-flash', reasoningEffort: 'xhigh' });
+  });
+
+  it('does not carry a system CLI effort into a Managed Codex default with the same model', async () => {
+    Object.assign(state.config.agents![0], {
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'gpt-model', reasoningEffort: 'medium' },
+    });
+    await patchAgentConfig('agent-1', {
+      runtimeConfigPatch: { preference: { family: 'external', id: 'codex' }, fields: { reasoningEffort: 'high' } },
+      reasoningEffortSource: { runtime: 'codex', runtimeSource: 'system-cli', model: 'gpt-model' },
+    });
+    expect(state.config.agents![0].runtimeConfig?.reasoningEffort).toBe('medium');
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it.each([{ before: 'max', after: 'default' }, { before: 'high', after: 'high' }])(
+    'validates the Agent effort for a new model, and preserves its current permission ($before)',
+    async ({ before, after }) => {
+      const { persistInputOptionChange } = await import('../../api/persistInputOption');
+      Object.assign(state.config.agents![0], {
+        runtime: 'builtin', providerId: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: before,
+      });
+      const patchSnapshot = vi.fn(async () => {});
+      await persistInputOptionChange({
+        workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: false,
+        fields: { builtinSelection: { providerId: 'deepseek', model: 'deepseek-flash' } },
+        sessionModelEffort: 'default',
+        patchSnapshot, patchAgentConfig, patchAgentProjectConfig, patchProject: async () => {},
+      });
+      expect(patchSnapshot).toHaveBeenCalledWith(expect.objectContaining({ model: 'deepseek-flash', reasoningEffort: 'default' }));
+      expect(state.config.agents![0]).toMatchObject({ model: 'deepseek-flash', reasoningEffort: after, permissionMode: 'auto' });
+      expect(state.project).toMatchObject({ model: 'deepseek-flash', permissionMode: 'auto' });
+    },
+  );
+
+  it('validates a user-added per-model protocol using the same catalog as the picker', async () => {
+    Object.assign(state.config.agents![0], { runtime: 'builtin', reasoningEffort: 'xhigh' });
+    state.config.presetCustomModels = { 'opencode-go': [{
+      model: 'future-go', source: 'manual', executionProtocol: 'openai:responses',
+      supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+    }] };
+
+    await patchAgentConfig('agent-1', { providerId: 'opencode-go', model: 'future-go' });
+
+    expect(state.config.agents![0]).toMatchObject({ providerId: 'opencode-go', model: 'future-go', reasoningEffort: 'default' });
+    expect(state.project).toMatchObject({ providerId: 'opencode-go', model: 'future-go' });
+  });
+
+  it.each([
+    { alreadyManaged: false, targetEfforts: ['low', 'high'], expectedDefault: 'default' },
+    { alreadyManaged: true, targetEfforts: ['low', 'high'], expectedDefault: 'default' },
+    { alreadyManaged: true, targetEfforts: ['low', 'high', 'xhigh'], expectedDefault: 'xhigh' },
+  ])('validates Managed Codex defaults separately for a confirmed provider selection ($targetEfforts)', async ({ alreadyManaged, targetEfforts, expectedDefault }) => {
+    const { persistInputOptionChange } = await import('../../api/persistInputOption');
+    if (alreadyManaged) Object.assign(state.config.agents![0], {
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      runtimeConfig: { source: 'managed-provider', model: 'previous', reasoningEffort: 'xhigh', permissionMode: 'suggest' },
+    });
+    const patchSnapshot = vi.fn(async () => {});
+    await persistInputOptionChange({
+      workspaceId: 'project-1', agentId: 'agent-1', isExternalRuntime: false,
+      fields: {
+        runtimeBackedProviderSelection: { kind: 'runtime-backed-provider', providerId: 'codex-sub', runtime: 'codex', runtimeSource: 'managed-provider', model: 'target' },
+      },
+      sessionModelEffort: 'high',
+      runtimeModelCatalog: [{
+        value: 'target', displayName: 'Target',
+        supportedReasoningEfforts: targetEfforts.map(reasoningEffort => ({ reasoningEffort })),
+      }],
+      patchSnapshot, patchAgentConfig, patchAgentProjectConfig, patchProject: async () => {},
+    });
+    expect(patchSnapshot).toHaveBeenCalledWith(expect.objectContaining({ model: 'target', reasoningEffort: 'high' }));
+    expect(state.config.agents![0].runtimeConfig).toMatchObject({ model: 'target', reasoningEffort: expectedDefault });
+    if (alreadyManaged) expect(state.config.agents![0].runtimeConfig?.permissionMode).toBe('suggest');
   });
 
   it('makes direct mirrored-field writers commit both authorities before live projection', async () => {
