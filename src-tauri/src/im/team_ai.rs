@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 mod peers;
+pub(crate) mod sync_defaults;
 
 fn agent_config(id: &str) -> Result<AgentConfigRust, String> {
     read_agent_configs_from_disk()
@@ -39,6 +40,7 @@ struct LiveChannel {
     health: Arc<HealthManager>,
     locks: PeerLocks,
     gate: Arc<ChannelModelWorkGate>,
+    consumers: super::ImConsumers,
 }
 async fn live_channel(agents: &ManagedAgents, agent: &str, channel: &str) -> Option<LiveChannel> {
     let guard = agents.lock().await;
@@ -48,6 +50,7 @@ async fn live_channel(agents: &ManagedAgents, agent: &str, channel: &str) -> Opt
         health: bot.health.clone(),
         locks: bot.peer_locks.clone(),
         gate: bot.model_work_gate.clone(),
+        consumers: bot.im_consumers.clone(),
     })
 }
 
@@ -338,11 +341,14 @@ async fn metadata(workspace: &str, session: &str) -> Result<Value, String> {
 }
 
 async fn request_json(port: u16, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    request_url(format!("http://127.0.0.1:{port}{path}"), body).await
+}
+
+async fn request_url(url: impl reqwest::IntoUrl, body: Option<&Value>) -> Result<Value, String> {
     let client = crate::local_http::json_client(Duration::from_secs(60));
-    let url = format!("http://127.0.0.1:{port}{path}");
     let response = match body {
-        Some(body) => client.post(&url).json(body).send().await,
-        None => client.get(&url).send().await,
+        Some(body) => client.post(url).json(body).send().await,
+        None => client.get(url).send().await,
     }
     .map_err(|e| format!("Operation result unconfirmed; refresh: {e}"))?;
     let status = response.status();

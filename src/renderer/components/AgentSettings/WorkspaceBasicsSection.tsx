@@ -38,6 +38,7 @@ import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { MANAGED_BROWSER_MCP_ID } from '@/../shared/browserTools';
 import WorkspaceDirectories from './WorkspaceDirectories';
+import AgentImSyncPrompt from './AgentImSyncPrompt';
 import {
   isProviderModelCompatibleWithRuntime,
   ordinaryProviderDefaults, projectProvidersForRuntime,
@@ -784,6 +785,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
         )}
       </div>
       )}
+      {agent && <AgentImSyncPrompt key={agent.id} agentId={agent.id} />}
     </div>
   );
 }

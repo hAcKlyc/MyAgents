@@ -1002,6 +1002,23 @@
       "disabled": "主动 Agent 模式已关闭",
       "operationFailed": "操作失败"
     },
+    "imSync": {
+      "prompt": "Agent 设置已变更，是否同步到 {{count}} 个聊天？",
+      "sync": "全部同步",
+      "cancel": "取消",
+      "retry": "重试",
+      "working": "正在同步聊天设置…",
+      "saved": "{{count}} 个已同步",
+      "deferred": "{{count}} 个下轮生效",
+      "runtimePending": "{{count}} 个配置已保存，运行时待应用",
+      "replaced": "{{count}} 个已切换到新会话",
+      "failed": "{{count}} 个未同步",
+      "unreadable": "{{count}} 个渠道的绑定记录无法读取",
+      "error": "暂时无法同步聊天设置，请重试。",
+      "upToDate": "聊天设置已经同步。",
+      "confirmTitle": "同步并新建会话？",
+      "confirmMessage": "其中 {{count}} 个聊天需要新建会话。旧记录会保留，后续消息会使用新会话的上下文。"
+    },
     "basics": {
       "basicInfo": "基础信息",
       "name": "名称",

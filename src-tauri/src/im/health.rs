@@ -205,7 +205,7 @@ impl HealthManager {
     }
 }
 
-fn write_health_state(path: &Path, state: &ImHealthState) -> Result<(), String> {
+pub(super) fn write_health_state(path: &Path, state: &ImHealthState) -> Result<(), String> {
     let json =
         serde_json::to_vec_pretty(state).map_err(|error| format!("Serialize error: {error}"))?;
     if let Some(parent) = path.parent() {

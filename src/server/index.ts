@@ -730,6 +730,7 @@ import { handleSessionReadRoute } from './routes/session-read';
 import { handleChatStreamRoute } from './routes/chat-stream';
 import { handleSessionConfigRoute } from './routes/session-config';
 import { handleImModelRoute } from './routes/im-model-selection';
+import { AGENT_IM_SYNC_PATH, handleAgentImSync } from './routes/agent-im-sync';
 import { handleTeamSessionConfigRoute } from './routes/team-session-config';
 import { handleSessionOperationRoute } from './routes/session-operations';
 import {
@@ -5447,6 +5448,9 @@ async function main() {
 
       // ============= END PROVIDER VERIFICATION API =============
 
+      if (pathname === AGENT_IM_SYNC_PATH && request.method === 'POST') {
+        return await handleAgentImSync(request, sidecarRole === 'session');
+      }
       const teamConfigResponse = await handleTeamSessionConfigRoute(pathname, request);
       if (teamConfigResponse) return teamConfigResponse;
       const imModelRouteResponse = await handleImModelRoute(pathname, request);

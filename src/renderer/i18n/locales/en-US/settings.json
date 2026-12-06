@@ -1002,6 +1002,23 @@
       "disabled": "Proactive Agent Mode disabled",
       "operationFailed": "Operation failed"
     },
+    "imSync": {
+      "prompt": "Agent settings changed. Sync to {{count}} chats?",
+      "sync": "Sync all",
+      "cancel": "Cancel",
+      "retry": "Retry",
+      "working": "Syncing chat settings…",
+      "saved": "{{count}} synced",
+      "deferred": "{{count}} will apply next turn",
+      "runtimePending": "{{count}} saved, pending runtime application",
+      "replaced": "{{count}} switched to new sessions",
+      "failed": "{{count}} did not sync",
+      "unreadable": "Could not read bindings for {{count}} channels",
+      "error": "Chat settings could not be synced. Try again.",
+      "upToDate": "Chat settings are up to date.",
+      "confirmTitle": "Sync and start new sessions?",
+      "confirmMessage": "{{count}} chats need new sessions. Existing history is kept, and future messages use the new session context."
+    },
     "basics": {
       "basicInfo": "Basic info",
       "name": "Name",

@@ -311,7 +311,9 @@ async fn change_primary<R: Runtime>(
         // A deletion cannot slip between validating the newly published row and
         // committing its new primary role. No Channel or peer lock is held here.
         let _lifecycle = acquire_session_lifecycle(&[&target]).await;
-        if !runtime_matches {
+        if !super::team_ai::sync_defaults::settings_sync_birth_matches(&birth, &published) {
+            Err("The selected Session configuration is no longer available".to_string())
+        } else if !runtime_matches {
             Err("The selected Runtime is unavailable for this workspace".to_string())
         } else if persisted_session_workspace(&target)
             .and_then(|row| row.project_id)
@@ -464,6 +466,34 @@ pub(crate) async fn rotate_desktop<R: Runtime>(
         reload_runtime_default(app, agent_id).await;
     }
     Ok(change)
+}
+
+/// The Agent default is already committed. A sync only changes the current primary Session.
+pub(super) fn settings_sync_binding_ids(bindings: Vec<PrimaryImBinding>) -> Vec<(String, String)> {
+    let mut ids: Vec<_> = bindings.into_iter().map(|item| (item.channel_id, item.session_key)).collect();
+    ids.sort();
+    ids
+}
+
+pub(super) async fn rotate_for_settings_sync<R: Runtime>(
+    app: &AppHandle<R>,
+    agent_id: &str,
+    source: &str,
+    expected_bindings: &[(String, String)],
+    selection: Value,
+) -> Result<(), String> {
+    let mutation = primary_mutation_lock(agent_id).lock_owned().await;
+    let agent = require_personal(agent_id)?;
+    if agent.primary_session_id.as_deref() != Some(source)
+        || primary_im_bindings_for_session(source)
+            .is_none_or(|bindings| settings_sync_binding_ids(bindings) != expected_bindings)
+    {
+        return Err("Primary Session binding changed".into());
+    }
+    let change = change_primary(app, agent, Some(selection), true, false, None).await?;
+    drop(mutation);
+    sync_current_live_bindings(app, agent_id, &change.session_id).await;
+    Ok(())
 }
 
 pub(super) async fn rotate_from_peer<R: Runtime>(

@@ -1,0 +1,583 @@
+//! Apply the Agent's committed defaults to its current local IM Sessions.
+use super::{
+    agent_config, health, live_channel, model_commands, read_health, request_json,
+    stored_peer_profile,
+};
+use crate::im::{
+    agent_channel::{agent_channel_lifecycle_lock, primary_mutation_lock},
+    enqueue, primary_session,
+    router::canonical_agent_peer_key,
+    types::{ImActiveSession, ImHealthState, PeerSessionHistory},
+};
+use crate::sidecar::{acquire_session_lifecycle, release_session_sidecar, ManagedSidecarManager};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, time::Duration};
+use tauri::{AppHandle, Emitter, Manager};
+
+const SYNC_PATH: &str = "/api/im/agent-default-sync";
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+struct Target {
+    /// Absent for a shared primary Session, which has one independent binding owner.
+    channel: Option<String>,
+    key: String,
+    session: String,
+    count: usize,
+    #[serde(default)]
+    primary_bindings: Vec<(String, String)>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncField {
+    Runtime,
+    Model,
+    Effort,
+    Mcp,
+    Plugins,
+    Official,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Plan {
+    token: String,
+    changes: bool,
+    replace: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPreview {
+    targets: Vec<(Target, Option<Plan>)>,
+    unreadable_channels: usize,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    total: usize,
+    replacements: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<SyncPreview>,
+    saved: usize,
+    deferred: usize,
+    runtime_pending: usize,
+    replaced: usize,
+    failed: usize,
+    unreadable_channels: usize,
+}
+
+/// Match Router startup: the canonical row takes precedence over a legacy alias.
+fn canonical_routes<'a>(
+    agent: &str,
+    rows: &'a [ImActiveSession],
+) -> BTreeMap<String, &'a ImActiveSession> {
+    let mut routes = BTreeMap::new();
+    for row in rows {
+        let key = canonical_agent_peer_key(agent, &row.session_key).into_owned();
+        if key == row.session_key || !routes.contains_key(&key) {
+            routes.insert(key, row);
+        }
+    }
+    routes
+}
+
+async fn targets(app: &AppHandle, agent_id: &str) -> Result<(Vec<Target>, usize), String> {
+    let agent = agent_config(agent_id)?;
+    let primary = agent.primary_session_id.as_deref().and_then(|id| {
+        primary_session::primary_im_bindings_for_session(id).map(|bindings| (id, bindings))
+    });
+    let agents = app.state::<crate::im::ManagedAgents>();
+    let mut result = Vec::new();
+    let mut unreadable_channels = 0;
+    for channel in &agent.channels {
+        let routes = match live_channel(&agents, agent_id, &channel.id).await {
+            Some(live) => live.router.lock().await.active_sessions(),
+            None => match read_health(agent_id, &channel.id) {
+                Ok(state) => state.active_sessions,
+                Err(error) => {
+                    crate::ulog_warn!("[im] Cannot read stopped Channel for sync: {}", error);
+                    unreadable_channels += 1;
+                    continue;
+                }
+            },
+        };
+        for (key, route) in canonical_routes(agent_id, &routes) {
+            if route.metadata_birth_pending
+                || primary.as_ref().is_some_and(|(_, bindings)| {
+                    bindings.iter().any(|binding| {
+                        binding.channel_id == channel.id
+                            && crate::im::router::canonical_agent_peer_key(
+                                agent_id,
+                                &binding.session_key,
+                            ) == key.as_str()
+                    })
+                })
+                || stored_peer_profile(agent_id, &channel.id, &key).is_some()
+            {
+                continue;
+            }
+            result.push(Target {
+                channel: Some(channel.id.clone()),
+                key,
+                session: route.session_id.clone(),
+                count: 1,
+                primary_bindings: Vec::new(),
+            });
+        }
+    }
+    if let Some((id, bindings)) = primary {
+        if !bindings.is_empty() {
+            result.push(Target {
+                channel: None,
+                key: String::new(),
+                session: id.into(),
+                count: bindings.len(),
+                primary_bindings: primary_session::settings_sync_binding_ids(bindings),
+            });
+        }
+    }
+    result.sort();
+    Ok((result, unreadable_channels))
+}
+
+async fn plan_request(
+    port: u16,
+    agent: &str,
+    target: &Target,
+    fields: &[SyncField],
+) -> Result<Plan, String> {
+    let value = request_json(
+        port,
+        SYNC_PATH,
+        Some(&json!({
+            "agentId": agent, "sessionId": target.session, "fields": fields,
+        })),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+async fn apply_session(
+    manager: &ManagedSidecarManager,
+    agent: &str,
+    target: &Target,
+    fields: &[SyncField],
+    plan: &Plan,
+) -> Result<Value, String> {
+    let body = json!({ "agentId": agent, "sessionId": target.session, "fields": fields, "expected": plan.token });
+    let lifecycle = acquire_session_lifecycle(&[&target.session]).await;
+    let dispatch = manager
+        .lock()
+        .map_err(|e| e.to_string())?
+        .acquire_session_dispatch(&target.session)?;
+    let response = if let Some(dispatch) = dispatch {
+        drop(lifecycle);
+        let url = dispatch.url_for_path(SYNC_PATH)?;
+        super::request_url(url, Some(&body)).await?
+    } else {
+        // Keep a dormant Session dormant until its next actual owner starts it.
+        // The lifecycle guard prevents a new Sidecar from reading stale metadata.
+        request_json(
+            model_commands::global_port(manager)?,
+            SYNC_PATH,
+            Some(&body),
+        )
+        .await?
+    };
+    if response.get("birth").is_some() != plan.replace {
+        return Err("Session replacement plan changed".into());
+    }
+    Ok(response)
+}
+
+/// The common birth endpoint may fall back from a rejected profile or remove
+/// retired IDs. This operation may only move a binding to the chosen config.
+pub(crate) fn settings_sync_birth_matches(body: &Value, value: &Value) -> bool {
+    let Some(profile) = body.get("peerProfile") else {
+        return true;
+    };
+    if value["peerProfile"] != "applied" {
+        return false;
+    }
+    let session = &value["session"];
+    let set = |row: &Value, key: &str| -> std::collections::BTreeSet<String> {
+        row[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    [
+        "runtime",
+        "runtimeSource",
+        "model",
+        "providerId",
+        "providerExecutionIdentity",
+        "reasoningEffort",
+    ]
+    .iter()
+    .all(|key| {
+        profile
+            .get(*key)
+            .is_none_or(|expected| session.get(*key) == Some(expected))
+    }) && [
+        "mcpEnabledServers",
+        "enabledPluginIds",
+        "enabledOfficialToolIds",
+    ]
+    .iter()
+    .all(|key| set(profile, key) == set(session, key))
+}
+
+async fn birth(
+    app: &AppHandle,
+    manager: &ManagedSidecarManager,
+    body: &Value,
+) -> Result<String, String> {
+    let client = crate::local_http::json_client(Duration::from_secs(60));
+    let value = model_commands::create_birth_value(&client, manager, body).await?;
+    let id = model_commands::birth_session_id(&value)?;
+    if !settings_sync_birth_matches(body, &value) {
+        let _ = crate::sidecar::session_lifecycle::cmd_delete_session_if_unowned(
+            app.state(),
+            app.state(),
+            app.state(),
+            id,
+            Vec::new(),
+        )
+        .await;
+        return Err("The selected settings are no longer valid".into());
+    }
+    Ok(id)
+}
+
+fn change_offline_binding(
+    agent: &str,
+    state: &mut ImHealthState,
+    target: &Target,
+    new_id: &str,
+    workspace: String,
+) -> Result<(), String> {
+    let raw_key = canonical_routes(agent, &state.active_sessions)
+        .get(&target.key)
+        .filter(|row| row.session_id == target.session && !row.metadata_birth_pending)
+        .ok_or("Conversation binding changed")?
+        .session_key
+        .clone();
+    let row = state
+        .active_sessions
+        .iter_mut()
+        .find(|row| row.session_key == raw_key && row.session_id == target.session)
+        .ok_or("Conversation binding changed")?;
+    let history = match state
+        .peer_session_history
+        .iter_mut()
+        .find(|peer| peer.session_key == row.session_key)
+    {
+        Some(history) => history,
+        None => {
+            state
+                .peer_session_history
+                .push(PeerSessionHistory::from_active(row));
+            state
+                .peer_session_history
+                .last_mut()
+                .expect("just inserted peer history")
+        }
+    };
+    for session in [&row.session_id, new_id] {
+        if !history.session_ids.iter().any(|id| id == session) {
+            history.session_ids.push(session.to_string());
+        }
+    }
+    *row = ImActiveSession {
+        session_id: new_id.into(),
+        workspace_path: workspace,
+        message_count: 0,
+        metadata_birth_pending: false,
+        metadata_indexed: true,
+        ..row.clone()
+    };
+    Ok(())
+}
+
+async fn apply_target(
+    app: &AppHandle,
+    manager: &ManagedSidecarManager,
+    agent: &str,
+    target: &Target,
+    fields: &[SyncField],
+    plan: &Plan,
+) -> Result<&'static str, String> {
+    let Some(channel) = target.channel.as_deref() else {
+        let response = {
+            let _primary = primary_mutation_lock(agent).lock_owned().await;
+            if agent_config(agent)?.primary_session_id.as_deref() != Some(&target.session)
+                || primary_session::primary_im_bindings_for_session(&target.session).is_none_or(
+                    |bindings| {
+                        primary_session::settings_sync_binding_ids(bindings)
+                            != target.primary_bindings
+                    },
+                )
+            {
+                return Err("Primary Session binding changed".into());
+            }
+            apply_session(manager, agent, target, fields, plan).await?
+        };
+        if let Some(selection) = response.get("birth") {
+            primary_session::rotate_for_settings_sync(
+                app,
+                agent,
+                &target.session,
+                &target.primary_bindings,
+                selection.clone(),
+            )
+            .await?;
+            return Ok("replaced");
+        }
+        return Ok(apply_status(&response));
+    };
+    let agents = app.state::<crate::im::ManagedAgents>();
+    let lifecycle = agent_channel_lifecycle_lock(agent, channel);
+    if let Some(live) = live_channel(&agents, agent, channel).await {
+        let _work = live.gate.try_enter().ok_or("Channel is stopping")?;
+        let fence = live
+            .locks
+            .lock()
+            .await
+            .entry(target.key.clone())
+            .or_default()
+            .clone();
+        let _fence = fence.lock_owned().await;
+        if live
+            .router
+            .lock()
+            .await
+            .peer_session_snapshot(&target.key)
+            .is_none_or(|row| row.session_id != target.session)
+            || !follows_agent(agent, channel, &target.key)?
+        {
+            return Err("Conversation settings or binding changed".into());
+        }
+        let response = apply_session(manager, agent, target, fields, plan).await?;
+        let Some(selection) = response.get("birth") else {
+            return Ok(apply_status(&response));
+        };
+        let new_id = birth(app, manager, selection).await?;
+        let owner = {
+            let _projection = live.health.lock_active_sessions_projection().await;
+            let mut router = live.router.lock().await;
+            let _target = acquire_session_lifecycle(&[&new_id]).await;
+            if crate::session_metadata::persisted_session_workspace(&new_id).is_none() {
+                return Err("New Session was not persisted".into());
+            }
+            let transition = router.stage_materialized_session_binding(&target.key, &new_id);
+            if let Err(error) = live
+                .health
+                .persist_active_sessions_snapshot(router.active_sessions(), router.peer_history())
+                .await
+            {
+                router.rollback_peer_binding_transition(&transition);
+                return Err(error);
+            }
+            router.sidecar_owner(&target.key)
+        };
+        enqueue::retire_im_consumer(&live.consumers, manager, &target.key).await;
+        if let Err(error) = release_session_sidecar(manager, &target.session, &owner).await {
+            crate::ulog_warn!(
+                "[im] Sync replaced binding but could not release its old owner: {}",
+                error
+            );
+        }
+        return Ok("replaced");
+    }
+    let _channel = lifecycle.lock().await;
+    if live_channel(&agents, agent, channel).await.is_some()
+        || !follows_agent(agent, channel, &target.key)?
+    {
+        return Err("Conversation settings or lifecycle changed".into());
+    }
+    let mut state = read_health(agent, channel)?;
+    if canonical_routes(agent, &state.active_sessions)
+        .get(&target.key)
+        .is_none_or(|row| row.session_id != target.session || row.metadata_birth_pending)
+    {
+        return Err("Conversation binding changed".into());
+    }
+    let response = apply_session(manager, agent, target, fields, plan).await?;
+    let Some(selection) = response.get("birth") else {
+        return Ok(apply_status(&response));
+    };
+    let new_id = birth(app, manager, selection).await?;
+    let _target = acquire_session_lifecycle(&[&new_id]).await;
+    let workspace = crate::session_metadata::persisted_session_workspace(&new_id)
+        .ok_or("New Session was not persisted")?
+        .agent_dir;
+    change_offline_binding(agent, &mut state, target, &new_id, workspace)?;
+    health::write_health_state(&health::agent_channel_health_path(agent, channel), &state)?;
+    Ok("replaced")
+}
+
+fn follows_agent(agent: &str, channel: &str, key: &str) -> Result<bool, String> {
+    Ok(agent_config(agent)?
+        .channels
+        .iter()
+        .any(|row| row.id == channel)
+        && primary_session::primary_peer_session(agent, channel, key).is_none()
+        && stored_peer_profile(agent, channel, key).is_none())
+}
+
+fn apply_status(response: &Value) -> &'static str {
+    match response["status"].as_str() {
+        Some("deferred") => "deferred",
+        Some("runtime-pending") => "runtime-pending",
+        Some("saved") => "saved",
+        _ => "failed",
+    }
+}
+
+/// Execution only visits the bindings shown in this preview. Both the binding
+/// and Session plan are checked again at their respective write boundaries.
+#[tauri::command]
+pub async fn cmd_sync_agent_im_defaults(
+    app: AppHandle,
+    agent_id: String,
+    fields: Vec<SyncField>,
+    preview: Option<SyncPreview>,
+    allow_replacement: bool,
+) -> Result<SyncResult, String> {
+    let manager = app.state::<ManagedSidecarManager>();
+    let mut result = SyncResult::default();
+    let apply = preview.is_some();
+    let preview = match preview {
+        Some(preview) => preview,
+        None => {
+            let port = model_commands::global_port(&manager)?;
+            let (current_targets, unreadable_channels) = targets(&app, &agent_id).await?;
+            let mut planned = Vec::new();
+            for target in current_targets {
+                match plan_request(port, &agent_id, &target, &fields).await {
+                    Ok(plan) if plan.changes => planned.push((target, Some(plan))),
+                    Ok(_) => (),
+                    Err(error) => {
+                        crate::ulog_warn!("[im] Could not plan Agent settings sync: {}", error);
+                        planned.push((target, None));
+                    }
+                }
+            }
+            SyncPreview {
+                targets: planned,
+                unreadable_channels,
+            }
+        }
+    };
+    result.unreadable_channels = preview.unreadable_channels;
+    for (target, plan) in &preview.targets {
+        result.total += target.count;
+        match plan {
+            Some(plan) if plan.replace => result.replacements += target.count,
+            None => result.failed += target.count,
+            _ => (),
+        }
+    }
+    if !apply || (result.replacements > 0 && !allow_replacement) {
+        result.preview = Some(preview);
+        return Ok(result);
+    }
+    for (target, plan) in preview.targets {
+        let Some(plan) = plan else {
+            continue;
+        };
+        match apply_target(&app, &manager, &agent_id, &target, &fields, &plan).await {
+            Ok("deferred") => result.deferred += target.count,
+            Ok("runtime-pending") => result.runtime_pending += target.count,
+            Ok("replaced") => result.replaced += target.count,
+            Ok("failed") => result.failed += target.count,
+            Ok(_) => result.saved += target.count,
+            Err(error) => {
+                crate::ulog_warn!(
+                    "[im] Agent settings sync failed for current binding: {}",
+                    error
+                );
+                result.failed += target.count;
+            }
+        }
+    }
+    let _ = app.emit("agent:status-changed", json!({"agentId": agent_id}));
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::im::types::ImSourceType;
+
+    #[test]
+    fn a_birth_that_loses_selected_tools_does_not_authorize_rebinding() {
+        let profile = json!({ "peerProfile": { "runtime": "builtin", "model": "new", "mcpEnabledServers": ["retired"] } });
+        assert!(!settings_sync_birth_matches(&profile, &json!({
+            "peerProfile": "applied", "session": { "runtime": "builtin", "model": "new", "mcpEnabledServers": [] }
+        })));
+        assert!(settings_sync_birth_matches(&profile, &json!({
+            "peerProfile": "applied", "session": { "runtime": "builtin", "model": "new", "mcpEnabledServers": ["retired"] }
+        })));
+    }
+
+    #[test]
+    fn offline_replacement_keeps_history_and_leaves_unrelated_routes_alone() {
+        let mut state = ImHealthState::default();
+        let row = ImActiveSession {
+            session_key: "agent:agent:feishu:group:one".into(),
+            session_id: "old".into(),
+            source_type: ImSourceType::Group,
+            source_id: Some("one".into()),
+            source_display_name: None,
+            last_sender_name: None,
+            workspace_path: "/workspace".into(),
+            message_count: 3,
+            metadata_birth_pending: false,
+            metadata_indexed: true,
+            last_active: String::new(),
+        };
+        state.active_sessions = vec![
+            row.clone(),
+            ImActiveSession {
+                session_key: "agent:agent:feishu:group:elsewhere".into(),
+                session_id: "unrelated".into(),
+                ..row.clone()
+            },
+            ImActiveSession {
+                session_key: "im:feishu:group:one".into(),
+                session_id: "legacy-alias".into(),
+                ..row
+            },
+        ];
+        let target = Target {
+            channel: Some("stopped".into()),
+            key: "agent:agent:feishu:group:one".into(),
+            session: "old".into(),
+            count: 1,
+            primary_bindings: Vec::new(),
+        };
+        assert_eq!(canonical_routes("agent", &state.active_sessions).len(), 2);
+        change_offline_binding("agent", &mut state, &target, "new", "/workspace".into()).unwrap();
+        assert_eq!(state.active_sessions[0].session_id, "new");
+        assert_eq!(state.active_sessions[1].session_id, "unrelated");
+        assert_eq!(state.active_sessions[2].session_id, "legacy-alias");
+        assert_eq!(state.peer_session_history[0].session_ids, ["old", "new"]);
+        // Replaying a confirmation for the old route cannot overwrite the new one.
+        assert!(change_offline_binding(
+            "agent",
+            &mut state,
+            &target,
+            "duplicate",
+            "/workspace".into()
+        )
+        .is_err());
+        assert_eq!(state.active_sessions[0].session_id, "new");
+    }
+}

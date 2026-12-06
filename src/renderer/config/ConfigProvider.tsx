@@ -1,6 +1,7 @@
 // ConfigProvider — single source of truth for app config state
 // Dual Context pattern: data (changes often) vs actions (stable references)
 import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { observeAgentImDefaults } from './agentImSyncChanges';
 
 import {
     type AppConfig,
@@ -313,6 +314,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
     const [providerVerifyStatus, setProviderVerifyStatus] = useState<Record<string, ProviderVerifyStatus>>({});
     const [isLoading, setIsLoading] = useState(true);
+    useEffect(() => {
+        if (!isLoading) observeAgentImDefaults(config);
+    }, [config, isLoading]);
     const [error, setError] = useState<string | null>(null);
     const [managedCodexRuntimeUpdateInFlight, setManagedCodexRuntimeUpdateInFlight] = useState(
         () => managedCodexRuntimeUpdateRequest !== null,
