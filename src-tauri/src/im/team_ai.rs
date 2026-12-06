@@ -76,21 +76,6 @@ fn stored_peer_profile(agent_id: &str, channel_id: &str, session_key: &str) -> O
         .remove(session_key)
 }
 
-/// sessionKeys of a Channel whose Team AI peers own a profile (empty for ordinary Agents).
-pub(super) fn profiled_peer_keys(
-    agent_id: &str,
-    channel_id: &str,
-) -> std::collections::HashSet<String> {
-    if !super::config_store::agent_is_team_ai(agent_id) {
-        return Default::default();
-    }
-    agent_config(agent_id)
-        .ok()
-        .and_then(|cfg| cfg.channels.into_iter().find(|c| c.id == channel_id))
-        .map(|channel| channel.peer_profiles.into_keys().collect())
-        .unwrap_or_default()
-}
-
 /// Replace (`Some`) or delete (`None`) one peer profile. `expected` turns a
 /// delete into compare-and-delete so a stale rejection cannot drop a newer profile.
 fn write_peer_profile(
@@ -718,7 +703,6 @@ mod tests {
         let newer = json!({"runtime":"builtin","model":"b"});
         write_peer_profile("bot", "k", Some(first.clone()), None).unwrap();
         assert_eq!(stored_peer_profile("agent", "bot", "k"), Some(first.clone()));
-        assert!(profiled_peer_keys("agent", "bot").contains("k"));
         write_peer_profile("bot", "k", Some(newer.clone()), None).unwrap();
         // A stale rejection (observed for `first`) must not delete the newer profile.
         write_peer_profile("bot", "k", None, Some(&first)).unwrap();
@@ -726,7 +710,6 @@ mod tests {
         // Ordinary Agents never read peer profiles; the data is kept for a later re-join.
         projects(None);
         assert_eq!(stored_peer_profile("agent", "bot", "k"), None);
-        assert!(profiled_peer_keys("agent", "bot").is_empty());
         projects(Some("team-ai"));
         assert_eq!(stored_peer_profile("agent", "bot", "k"), Some(newer));
         write_peer_profile("bot", "k", None, None).unwrap();

@@ -181,7 +181,7 @@ consumer 的取消、generation 丢失和 task panic 共用退出收口：短锁
 
 IM 与桌面共享 owned Session 策略。`configSnapshotAt` 后，模型、Runtime/source/binding、effort、permission、MCP ID、plugins 和 official tools 服从该 Session；恢复、普通消息和 heartbeat 不读最新 Agent 模板覆盖它。SidecarManager 对 IM owner 同样优先持久执行身份，冲突 override 直接拒绝，不再按默认 Runtime drift 自动轮换。
 
-Agent 默认设置变更只刷新新会话模板，并向所有已建立私聊 binding 发送系统提示（Team AI 中拥有 peer 专属配置的私聊不跟随默认，跳过）；不发群聊，不启动目标 Sidecar、不查询模型目录、不进入 AI queue。已与默认一致的当前 Session 不重复提示。消息从当前 metadata 读取旧模型，提供 `/new`、`/model`；在业务锁释放后由一次性后台任务投递，配置刷新不等待平台，元数据 IPC 使用 5 秒期限。单个读取或发送失败继续其他私聊，不回滚默认，不增加通知 outbox。Channel 关闭或不可达时按 best effort 处理。
+Agent 默认设置变更刷新新会话模板。普通 Agent 和 Team AI 的渠道均无默认模型变更推送。桌面「全部同步」可按需更新已有会话。私聊可通过 `/new` 开启新会话，或通过 `/model` 选择模型。
 
 Agent 设置的「全部同步」是显式本地操作。已保存的 Agent 默认值只为本次变更的字段提供目标值，Rust 在实际提交前核对当前路由和 Team AI 专属设置。运行中渠道使用原 Router 与 peer fence，停用渠道使用生命周期锁下的 `state.json`。兼容更新经 SessionStore 与对应 SessionEngine 生效，未运行的 Session 读取已保存快照。需要新建时先确认，再发布并持久换绑；共享主对话使用已有主指针入口。此操作的结果依据本地写入，从停用渠道恢复时沿用已经提交的路由。
 
@@ -405,7 +405,7 @@ Channel credential、token、App Secret和provider env不得进入日志、analy
 | 路径 | 职责 |
 |---|---|
 | `src-tauri/src/im/agent_channel.rs` | Channel lifecycle与入站编排 |
-| `src-tauri/src/im/model_commands.rs` | 私聊模型菜单、选择、Session 创建与默认变更通知 |
+| `src-tauri/src/im/model_commands.rs` | 私聊模型菜单、选择与 Session 创建 |
 | `src/server/routes/im-model-selection.ts` | 同源目录、兼容计划、Session CAS、Engine apply 与默认提交 |
 | `src-tauri/src/im/router.rs` | peer→Session binding与Sidecar owner |
 | `src-tauri/src/im/enqueue.rs` | Rust→Node admission |
