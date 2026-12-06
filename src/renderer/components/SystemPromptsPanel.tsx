@@ -16,7 +16,7 @@ import {
   CapabilitiesIcon,
   FolderArchiveIcon,
 } from '@/components/icons';
-import { useCallback, useEffect, useState, useImperativeHandle, forwardRef, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useState, useImperativeHandle, forwardRef, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { apiGetJson as globalApiGet, apiPostJson as globalApiPost, apiPutJson as globalApiPut, apiDelete as globalApiDelete } from '@/api/apiFetch';
@@ -193,21 +193,25 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
             }
         }, [api, buildEndpoint]);
 
-        // Initial load
-        useEffect(() => {
+        // WorkspaceConfigPanel keys this editor by workspace identity.
+        const loadInitialFiles = useEffectEvent(() => {
             loadRuleFiles();
             loadFileContent({ type: 'claude-md' });
-        }, [loadRuleFiles, loadFileContent]);
+        });
+        useEffect(() => { loadInitialFiles(); }, []);
 
         // Switch file
         const handleSwitchFile = useCallback((file: FileId) => {
+            if (!error && (file.type === 'claude-md'
+                ? activeFile.type === 'claude-md'
+                : activeFile.type === 'rule' && activeFile.filename === file.filename)) return;
             if (isEditing) {
                 toastRef.current.warning(tRef.current('agentSettings.panel.unsavedWarning'));
                 return;
             }
             setActiveFile(file);
             loadFileContent(file);
-        }, [isEditing, loadFileContent]);
+        }, [activeFile, error, isEditing, loadFileContent]);
 
         // Edit mode
         const handleEdit = useCallback(() => {

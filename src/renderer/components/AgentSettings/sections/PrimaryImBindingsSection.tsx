@@ -19,7 +19,7 @@ export default function PrimaryImBindingsSection({
 }) {
   const { t } = useTranslation('settings');
   const anchor = useRef<HTMLButtonElement>(null);
-  const [candidates, setCandidates] = useState<PrimaryImCandidate[]>([]);
+  const [candidates, setCandidates] = useState<PrimaryImCandidate[]>();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -28,6 +28,7 @@ export default function PrimaryImBindingsSection({
 
   useEffect(() => {
     let active = true;
+    setLoading(true);
     void listPrimaryImCandidates(agent.id).then(rows => {
       if (active) {
         setCandidates(rows);
@@ -57,7 +58,7 @@ export default function PrimaryImBindingsSection({
     }
   }
 
-  const candidateRows = candidates.filter(candidate => !bindings.some(binding => matchesPeer(binding, candidate)));
+  const candidateRows = candidates?.filter(candidate => !bindings.some(binding => matchesPeer(binding, candidate))) ?? [];
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-4">
@@ -79,7 +80,7 @@ export default function PrimaryImBindingsSection({
       </div>
       {bindings.length === 0 && <p className="text-xs text-[var(--ink-muted)]">{t('agentSettings.primaryBindings.empty')}</p>}
       {bindings.map(binding => {
-        const candidate = candidates.find(peer => matchesPeer(binding, peer));
+        const candidate = candidates?.find(peer => matchesPeer(binding, peer));
         const channel = agent.channels.find(item => item.id === binding.channelId);
         const name = candidate?.displayName ?? binding.sourceId ?? binding.sessionKey;
         return (
@@ -101,15 +102,15 @@ export default function PrimaryImBindingsSection({
       })}
       {error && <p role="alert" className="text-xs text-[var(--error)]">{t('agentSettings.primaryBindings.failed')}</p>}
       <Popover open={open} onClose={() => setOpen(false)} anchorRef={anchor} placement="bottom-end" className="w-64 p-1">
-        {loading && <p role="status" className="px-3 py-2 text-xs text-[var(--ink-muted)]">{t('agentSettings.primaryBindings.loading')}</p>}
-        {!loading && !error && candidateRows.length === 0 && (
+        {loading && !candidates && <p role="status" className="px-3 py-2 text-xs text-[var(--ink-muted)]">{t('agentSettings.primaryBindings.loading')}</p>}
+        {candidates && !error && candidateRows.length === 0 && (
           <p className="px-3 py-2 text-xs text-[var(--ink-muted)]">{t('agentSettings.primaryBindings.noCandidates')}</p>
         )}
-        {!loading && candidateRows.map(candidate => (
+        {candidateRows.map(candidate => (
           <button
             key={JSON.stringify([candidate.channelId, candidate.sessionKey])}
             type="button"
-            disabled={saving}
+            disabled={loading || saving || error}
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--paper-inset)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
             onClick={() => void save(candidate, true)}
           >

@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   useCloseLayer: vi.fn(),
   toastWarning: vi.fn(),
   systemPromptsEditing: false,
+  workspacePath: '/Users/me/mino',
   agentRuntime: 'codex',
   agentPermissionMode: 'plan',
 }));
@@ -40,9 +41,9 @@ vi.mock('@/components/Toast', () => ({
 
 vi.mock('./SystemPromptsPanel', async () => {
   const React = await import('react');
-  const MockSystemPromptsPanel = React.forwardRef(function MockSystemPromptsPanel(_, ref) {
+  const MockSystemPromptsPanel = React.forwardRef(function MockSystemPromptsPanel({ agentDir }: { agentDir: string }, ref) {
     React.useImperativeHandle(ref, () => ({ isEditing: () => mocks.systemPromptsEditing }));
-    return React.createElement('div', null);
+    return React.createElement('div', null, agentDir);
   });
   return {
     default: MockSystemPromptsPanel,
@@ -134,7 +135,7 @@ vi.mock('@/hooks/useConfig', () => ({
         id: 'agent-1',
         name: 'mino',
         enabled: true,
-        workspacePath: '/Users/me/mino',
+        workspacePath: mocks.workspacePath,
         runtime: mocks.agentRuntime,
         permissionMode: mocks.agentPermissionMode,
         runtimeConfig: { envPolicy: { proxy: 'myagents' } },
@@ -154,7 +155,7 @@ vi.mock('@/hooks/useConfig', () => ({
       isAgent: true,
       isHidden: false,
       name: 'mino',
-      path: '/Users/me/mino',
+      path: mocks.workspacePath,
     }],
     providerVerifyStatus: {},
     providers: [],
@@ -168,6 +169,7 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.agentRuntime = 'codex';
     mocks.agentPermissionMode = 'plan';
     mocks.systemPromptsEditing = false;
+    mocks.workspacePath = '/Users/me/mino';
     await i18n.changeLanguage('en-US');
     const runtimes = {
       builtin: { installed: true },
@@ -183,6 +185,22 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.getAllMcpServers.mockResolvedValue([]);
     mocks.getEnabledMcpServerIds.mockResolvedValue([]);
     mocks.getWorkspaceCronTasks.mockResolvedValue([]);
+  });
+
+  it('resets the system prompt editor when the current workspace path changes', () => {
+    const onClose = vi.fn();
+    const panel = () => <WorkspaceConfigPanel agentDir="/Users/me/mino" projectId="workspace-1" initialTab="system-prompts" onClose={onClose} />;
+    const { rerender } = render(panel());
+    const oldEditor = screen.getByText('/Users/me/mino');
+
+    mocks.workspacePath = '/Users/me/mino/';
+    rerender(panel());
+    expect(screen.getByText('/Users/me/mino/')).toBe(oldEditor);
+
+    mocks.workspacePath = '/Users/me/mino-renamed';
+    rerender(panel());
+    expect(oldEditor).not.toBeInTheDocument();
+    expect(screen.getByText('/Users/me/mino-renamed')).toBeInTheDocument();
   });
 
   it('renders the Agent settings shell and General tab chrome in English', async () => {

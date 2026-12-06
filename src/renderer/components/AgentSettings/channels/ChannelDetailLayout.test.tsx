@@ -1,14 +1,14 @@
-import { fireEvent, render, screen, within, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfig, ChannelConfig } from '../../../../shared/types/agent';
 import ChannelDetailView from './ChannelDetailView';
 import BindCodePanel from '../../ImSettings/components/BindCodePanel';
 import BindQrPanel from '../../ImSettings/components/BindQrPanel';
 
-const mocks = vi.hoisted(() => ({ tauri: false, invoke: vi.fn(), mutate: vi.fn() }));
+const mocks = vi.hoisted(() => ({ tauri: false, invoke: vi.fn(), mutate: vi.fn(), stop: vi.fn() }));
 vi.mock('@tauri-apps/api/core', async original => ({ ...await original<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn() }));
-vi.mock('@/config/services/agentConfigService', async original => ({ ...await original<typeof import('@/config/services/agentConfigService')>(), mutateChannelAccess: mocks.mutate }));
+vi.mock('@/config/services/agentConfigService', async original => ({ ...await original<typeof import('@/config/services/agentConfigService')>(), mutateChannelAccess: mocks.mutate, stopAndDisableAgentChannel: mocks.stop }));
 vi.mock('@/analytics', () => ({ track: vi.fn() }));
 vi.mock('@/utils/browserMock', () => ({ isTauriEnvironment: () => mocks.tauri }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn() }) }));
@@ -16,7 +16,7 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ config: { agents: [] }
 
 afterEach(() => { Reflect.deleteProperty(window, '__TAURI_INTERNALS__'); });
 
-beforeEach(() => { mocks.tauri = false; mocks.mutate.mockReset().mockResolvedValue(undefined); mocks.invoke.mockReset().mockResolvedValue(null); });
+beforeEach(() => { mocks.tauri = false; mocks.mutate.mockReset().mockResolvedValue(undefined); mocks.invoke.mockReset().mockResolvedValue(null); mocks.stop.mockReset().mockResolvedValue(undefined); });
 
 function show(type: ChannelConfig['type'] = 'openclaw:wecom', accessMode?: ChannelConfig['accessMode'], groupPermissions?: ChannelConfig['groupPermissions']) {
   const agent: AgentConfig = { id: 'a', name: 'Agent', enabled: false, permissionMode: 'auto', channels: [{ id: 'c', type, accessMode, groupPermissions, enabled: false, allowedUsers: ['u'], userDisplayNames: { u: 'Alice' } }] };
@@ -28,6 +28,37 @@ function expectBefore(first: Element, second: Element) {
 }
 
 describe('Channel detail layout', () => {
+  it('retains online status after a failed poll and applies a confirmed stop', async () => {
+    mocks.tauri = true;
+    const online = {
+      channelId: 'c', channelType: 'openclaw:wecom', status: 'online', uptimeSeconds: 3600,
+      activeSessions: [], restartCount: 0, bufferedMessages: 0,
+    };
+    let statusReads = 0;
+    mocks.invoke.mockImplementation(async command => {
+      if (command !== 'cmd_agent_channel_status') return null;
+      statusReads++;
+      if (statusReads === 2) throw new Error('Status read failed');
+      return statusReads === 1 ? online : null;
+    });
+
+    vi.useFakeTimers();
+    try {
+      show();
+      const status = await vi.waitFor(() => screen.getByText('运行中'));
+
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(statusReads).toBe(2);
+      expect(screen.getByText('运行中')).toBe(status);
+
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(statusReads).toBe(3);
+      expect(screen.getByText('已停止')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows a reply delivery warning while the transport remains online', async () => {
     mocks.tauri = true;
     mocks.invoke.mockImplementation(async command => command === 'cmd_agent_channel_status' ? {
@@ -38,6 +69,39 @@ describe('Channel detail layout', () => {
     show();
     expect(await screen.findByRole('alert')).toHaveTextContent('有 1 条回复投递暂未完成，正在自动恢复。');
     expect(screen.getByText('运行中')).toBeInTheDocument();
+  });
+
+  it('ignores an online poll that finishes after a successful stop', async () => {
+    mocks.tauri = true;
+    const online = {
+      channelId: 'c', channelType: 'openclaw:wecom', status: 'online', uptimeSeconds: 1,
+      activeSessions: [], restartCount: 0, bufferedMessages: 0,
+    };
+    let finishPoll!: (status: typeof online) => void;
+    const pendingPoll = new Promise(resolve => { finishPoll = resolve; });
+    let statusReads = 0;
+    mocks.invoke.mockImplementation(async command => {
+      if (command !== 'cmd_agent_channel_status') return null;
+      statusReads++;
+      return statusReads === 1 ? online : pendingPoll;
+    });
+
+    vi.useFakeTimers();
+    try {
+      show();
+      await vi.waitFor(() => screen.getByText('运行中'));
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(statusReads).toBe(2);
+
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '停止' })));
+      expect(mocks.stop).toHaveBeenCalledWith('a', 'c');
+      expect(screen.getByText('已停止')).toBeInTheDocument();
+
+      await act(async () => finishPoll(online));
+      expect(screen.getByText('已停止')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('separates permission mode, expands user management and orders the management blocks', () => {

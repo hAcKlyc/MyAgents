@@ -68,6 +68,77 @@ it('merges committed edits before the settings page opens and cancels only the o
     expect(screen.queryByRole('button', { name: '全部同步' })).toBeNull();
 });
 
+it('keeps the same prompt in place across edits while only the latest preview can sync', async () => {
+    commit('previous');
+    const first = { total: 2, replacements: 0, channelIds: ['wechat'], preview: { targets: ['first'] } };
+    const latest = { ...first, preview: { targets: ['latest'] } };
+    let resolveEarlier!: (result: typeof first) => void;
+    let resolveLatest!: (result: typeof latest) => void;
+    invoke.mockResolvedValueOnce(first)
+        .mockReturnValueOnce(new Promise(resolve => { resolveEarlier = resolve; }))
+        .mockReturnValueOnce(new Promise(resolve => { resolveLatest = resolve; }))
+        .mockResolvedValueOnce({ saved: 2 });
+    renderPrompt([{ id: 'wechat', type: 'openclaw:openclaw-weixin' }]);
+    act(() => commit('next'));
+    const row = await screen.findByRole('status');
+    const text = row.textContent;
+    const sync = screen.getByRole('button', { name: '全部同步' });
+
+    act(() => commit('next', ['plugin']));
+    act(() => commit('latest', ['plugin']));
+    expect(screen.getByRole('status')).toBe(row);
+    expect(row.textContent).toBe(text);
+    expect(sync).toBeDisabled();
+    fireEvent.click(sync);
+    expect(invoke).toHaveBeenCalledTimes(3);
+
+    await act(async () => resolveLatest(latest));
+    await act(async () => resolveEarlier({ ...first, total: 5 }));
+    expect(screen.getByRole('status')).toBe(row);
+    expect(row.textContent).toBe(text);
+    expect(sync).toBeEnabled();
+    fireEvent.click(sync);
+    expect(invoke).toHaveBeenLastCalledWith('cmd_sync_agent_im_defaults', {
+        agentId: 'agent', fields: ['model', 'plugins'], preview: latest.preview, allowReplacement: false,
+    });
+    await waitFor(() => expect(row).toHaveTextContent('2 个已同步'));
+});
+
+it('closes an obsolete replacement confirmation and hides the row when the latest plan has no targets', async () => {
+    commit('previous');
+    let resolveLatest!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce({ total: 1, replacements: 1, channelIds: [] })
+        .mockReturnValueOnce(new Promise(resolve => { resolveLatest = resolve; }));
+    renderPrompt();
+    act(() => commit('next'));
+    fireEvent.click(await screen.findByRole('button', { name: '全部同步' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    act(() => commit('next', ['plugin']));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    await act(async () => resolveLatest({ total: 0, replacements: 0, channelIds: [] }));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it('does not restore a withdrawn preview when a new offer starts', async () => {
+    commit('previous');
+    let resolveLatest!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce({ total: 1, replacements: 0, channelIds: [] })
+        .mockReturnValueOnce(new Promise(resolve => { resolveLatest = resolve; }));
+    renderPrompt();
+    act(() => commit('next'));
+    await screen.findByRole('status');
+
+    act(() => commit('previous'));
+    expect(screen.queryByRole('status')).toBeNull();
+    act(() => commit('another'));
+    expect(screen.queryByRole('status')).toBeNull();
+
+    await act(async () => resolveLatest({ total: 2, replacements: 0, channelIds: [] }));
+    expect(screen.getByRole('status')).toHaveTextContent('2 个对话');
+});
+
 it('names only affected platforms and keeps the full conversation count', async () => {
     commit('previous');
     commit('next');
