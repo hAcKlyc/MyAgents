@@ -1,6 +1,6 @@
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
-import { normalizeImInbound } from './session-core/channel-context';
+import { admitChannelOrigin, normalizeImInbound } from './session-core/channel-context';
 import type { AskUserQuestionAnswers } from '../shared/types/askUserQuestion';
 import {
   appendFileSync,
@@ -10664,9 +10664,8 @@ async function main() {
               surface: 'channel_message',
             };
 
-            // Source facts are stored per request; execution/mode is added by
-            // the Runtime owner at dispatch, after any queue wait.
             requestEntry.channelInbound = normalizeImInbound(payload);
+            requestEntry.admittedChannel = await admitChannelOrigin(requestEntry.channelInbound);
             const finalMessage = payload.message || '';
 
             if (engine.kind === 'builtin') {

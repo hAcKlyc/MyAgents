@@ -156,6 +156,7 @@ pub(crate) struct ResolvedChannelScope {
     pub channels: Vec<ChannelCapability>,
     pub binding: Option<ChannelTarget>,
     pub primary_bindings: Option<Vec<PrimaryImBinding>>,
+    pub primary_agent_id: Option<String>,
     pub primary_live_targets: Vec<ChannelTarget>,
     pub live_adapters: std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
     pub session_key: Option<String>,
@@ -171,19 +172,22 @@ pub(crate) async fn resolve_scope(
     origin: Option<(&str, &str)>,
 ) -> Result<ResolvedChannelScope, String> {
     let channels = configured_channels();
-    let primary_bindings = super::primary_session::primary_im_bindings_for_session(session);
+    let (primary_peers, role) = session_delivery::PrimaryPeerSessions::scope_for_session(session);
+    let (primary_agent_id, primary_bindings) = role.unzip();
     let (live, live_channels) =
         session_delivery::exact_live_bindings(agents, bots, session, primary_bindings.is_some())
             .await;
-    resolve_scope_from_channels(
+    let mut scope = resolve_scope_from_channels(
         channels,
         (&live, &live_channels),
         session,
         workspace,
         primary_bindings,
         origin,
-        &session_delivery::PrimaryPeerSessions::read(),
-    )
+        &primary_peers,
+    )?;
+    scope.primary_agent_id = primary_agent_id;
+    Ok(scope)
 }
 
 /// Resolve one coherent live snapshot against configured connection metadata.
@@ -320,6 +324,7 @@ pub(crate) fn resolve_scope_from_channels(
         live_adapters,
         primary_live_targets,
         primary_bindings,
+        primary_agent_id: None,
         binding,
         source_type,
         binding_name,

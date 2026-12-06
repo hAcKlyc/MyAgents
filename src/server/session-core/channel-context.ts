@@ -181,6 +181,10 @@ export type ChannelTurnSnapshot = {
   timezone: string;
   askUserQuestion: AskUserQuestionHostCapability;
 };
+type ChannelScope = ChannelTurnSnapshot["scope"];
+export type AdmittedChannelOrigin = Pick<ChannelScope, "defaultTarget" | "conversationRef" | "sourceType" | "bindingName"> & {
+  channel: ChannelScope["channels"][number];
+};
 
 export function channelInputSource(
   source: string | undefined,
@@ -207,16 +211,23 @@ export function channelInputSource(
 export async function captureChannelTurn(
   askUserQuestion: AskUserQuestionHostCapability,
   inbound?: ChannelInbound,
+  admitted?: AdmittedChannelOrigin,
 ): Promise<ChannelTurnSnapshot | null> {
   const scope = await readChannelScope(inbound?.originSessionKey
     ? { originChannelId: inbound.channelId, originSessionKey: inbound.originSessionKey }
     : undefined);
   if (!scope) return null;
   const parsed = scopeSchema.parse(scope);
-  // Agent-wide send capabilities do not establish this Session's conversation.
+  // A rotation can remove the live route while a previously accepted input
+  // still owns its exact origin. Resolve the current primary role separately.
   if (inbound?.originSessionKey && (!parsed.defaultTarget || parsed.conversationRef?.channelId !== inbound.channelId
     || parsed.conversationRef?.sessionKey !== inbound.originSessionKey)) {
-    throw new Error("channel_context_invalid: IM event and Session binding disagree");
+    if (!admitted) throw new Error("channel_context_invalid: IM event and Session binding disagree");
+    const { channel, defaultTarget, conversationRef, sourceType, bindingName } = admitted;
+    if (!parsed.channels.some(candidate => candidate.channelId === channel.channelId)) {
+      parsed.channels.push(channel);
+    }
+    Object.assign(parsed, { defaultTarget, conversationRef, sourceType, bindingName });
   }
   if (!parsed.defaultTarget && !parsed.isPrimarySession) return null;
   if (parsed.defaultTarget && !parsed.channels.some((channel) => channel.channelId === parsed.defaultTarget!.channelId))
@@ -227,6 +238,16 @@ export async function captureChannelTurn(
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     askUserQuestion,
   };
+}
+
+export async function admitChannelOrigin(inbound: ChannelInbound): Promise<AdmittedChannelOrigin | undefined> {
+  if (!inbound.originSessionKey) return undefined;
+  const snapshot = await captureChannelTurn("none", inbound);
+  if (!snapshot) return undefined;
+  const { channels, defaultTarget, conversationRef, sourceType, bindingName } = snapshot.scope;
+  const channel = channels.find(candidate => candidate.channelId === inbound.channelId);
+  if (!channel) throw new Error("channel_context_invalid: binding has no matching connection");
+  return { channel, defaultTarget, conversationRef, sourceType, bindingName };
 }
 
 export function effectiveChannelDelivery(

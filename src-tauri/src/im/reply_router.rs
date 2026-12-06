@@ -181,6 +181,7 @@ pub struct ReplyRouter {
     lifecycle: Option<ReplyLifecycle>,
     pending_approvals: PendingApprovals,
     pending_questions: PendingQuestions,
+    on_visible_completion: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl ReplyRouter {
@@ -193,7 +194,12 @@ impl ReplyRouter {
             lifecycle: None,
             pending_approvals,
             pending_questions,
+            on_visible_completion: None,
         }
+    }
+
+    pub(super) fn set_visible_completion_listener(&mut self, listener: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        self.on_visible_completion = listener;
     }
 
     /// Pre-register a slot when /api/im/enqueue accepts the request.
@@ -320,11 +326,16 @@ impl ReplyRouter {
         }
         // Preserve producer authority before any cancellable delivery await.
         // Shutdown may interrupt transport, but cannot replace this outcome.
-        if matches!(event_type, "complete" | "error" | "cancelled") {
-            self.slots
-                .get_mut(&request_id)?
-                .producer_terminal
-                .get_or_insert_with(|| event.clone());
+        if is_terminal {
+            let slot = self.slots.get_mut(&request_id)?;
+            if slot.producer_terminal.is_none() {
+                slot.producer_terminal = Some(event.clone());
+                if let Some(listener) = &self.on_visible_completion {
+                    if let Some(text) = successful_terminal_text(event) {
+                        listener(text);
+                    }
+                }
+            }
         }
         // Retried receipts (including a later registry-expired error) must
         // never replace the original outcome, payload or delivery policy.
@@ -389,7 +400,6 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 return Some(TerminalOutcome {
-                    final_visible_text: successful_terminal_text(event),
                     session_id: event
                         .pointer("/data/sessionId")
                         .and_then(Value::as_str)
@@ -422,7 +432,6 @@ impl ReplyRouter {
                 adapter.post_stream_cleanup(&chat_id).await;
                 adapter::ImAdapter::ack_clear(adapter, &chat_id, &message_id).await;
                 return Some(TerminalOutcome {
-                    final_visible_text: None,
                     session_id: None,
                     silent: true,
                 });
@@ -674,7 +683,6 @@ impl ReplyRouter {
                     }
                     slot.is_done = true;
                     return Some(TerminalOutcome {
-                        final_visible_text: None,
                         session_id: None,
                         silent: true,
                     });
@@ -709,7 +717,6 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 Some(TerminalOutcome {
-                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -819,7 +826,6 @@ impl ReplyRouter {
                 let _ = adapter.send_message(&chat_id, &user_msg).await;
                 slot.is_done = true;
                 Some(TerminalOutcome {
-                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -1001,7 +1007,6 @@ impl ReplyRouter {
                     })
                 }));
         Some(TerminalOutcome {
-            final_visible_text: successful_terminal_text(event),
             session_id: if automatic {
                 None
             } else {
@@ -1114,7 +1119,6 @@ impl ReplyRouter {
                     }
                     slot.is_done = true;
                     return Some(TerminalOutcome {
-                        final_visible_text: None,
                         session_id: None,
                         silent: true,
                     });
@@ -1150,7 +1154,6 @@ impl ReplyRouter {
                 }
                 slot.is_done = true;
                 Some(TerminalOutcome {
-                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -1236,7 +1239,6 @@ impl ReplyRouter {
                 let _ = adapter.send_message(&chat_id, &user_msg).await;
                 slot.is_done = true;
                 Some(TerminalOutcome {
-                    final_visible_text: successful_terminal_text(event),
                     session_id: None,
                     silent: false,
                 })
@@ -1444,7 +1446,6 @@ impl ReplyRouter {
 /// Returned by `dispatch` when a slot reaches a terminal state.
 #[derive(Debug)]
 pub struct TerminalOutcome {
-    pub final_visible_text: Option<String>,
     /// Sidecar's session_id from the 'complete' event payload, if any.
     pub session_id: Option<String>,
     /// Group "always" mode NO_REPLY → don't surface to the user (silent close).
@@ -2142,7 +2143,7 @@ mod tests {
             )
             .await;
 
-        assert_eq!(terminal.unwrap().final_visible_text.as_deref(), Some("canonical final"));
+        assert!(terminal.is_some());
         assert_eq!(adapter.sent_messages(), Vec::<(String, String)>::new());
         assert_eq!(
             adapter.reply_operations(),
@@ -2464,6 +2465,7 @@ mod tests {
                 Arc::new(Mutex::new(HashMap::new())),
                 crate::local_http::sse_client(),
                 Arc::new(|_, _| {}),
+                None,
             )
             .await
             .unwrap();
@@ -2581,6 +2583,7 @@ mod tests {
             Arc::new(move |id, _| {
                 let _ = tx.send(id);
             }),
+            None,
         )
         .await
         .unwrap();
@@ -2658,6 +2661,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             crate::local_http::sse_client(),
             callback.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -2690,6 +2694,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             crate::local_http::sse_client(),
             callback,
+            None,
         )
         .await
         .unwrap();
@@ -2736,6 +2741,10 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
         );
         let adapter = RecordingAdapter::default();
+        let (mirror, mut received) = tokio::sync::mpsc::unbounded_channel();
+        replies.set_visible_completion_listener(Some(Arc::new(move |text| {
+            mirror.send(text).unwrap();
+        })));
         let cases = [
             (
                 "first",
@@ -2762,7 +2771,7 @@ mod tests {
                 .set_pending_delivery_mode(id, super::super::types::ChannelDeliveryMode::ToolOnly);
         }
         for (id, kind, payload, expected) in cases {
-            let receipt = replies
+            replies
                 .dispatch(
                     &json!({"requestId":id,"type":kind,"data":{"finalPayloads":payload}}),
                     &adapter,
@@ -2770,7 +2779,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(receipt.final_visible_text.as_deref(), expected, "{id}");
+            assert_eq!(received.try_recv().ok().as_deref(), expected, "{id}");
         }
         assert!(adapter.sent_messages().is_empty());
     }
@@ -2798,7 +2807,8 @@ mod tests {
                 0,
             )
             .await;
-        assert!(replies.dispatch(&json!({"requestId":"r","type":"complete","reconciled":true,"data":{"finalPayloads":[{"text":"full canonical answer"}]}}), &adapter, 0).await.unwrap().final_visible_text.is_none());
+        replies.set_visible_completion_listener(Some(Arc::new(|_| panic!("recovered output must not be mirrored"))));
+        assert!(replies.dispatch(&json!({"requestId":"r","type":"complete","reconciled":true,"data":{"finalPayloads":[{"text":"full canonical answer"}]}}), &adapter, 0).await.is_some());
         assert!(adapter
             .sent_messages()
             .iter()
@@ -2923,6 +2933,7 @@ mod tests {
                 Arc::new(move |id, _| {
                     tx.send(id).unwrap();
                 }),
+                None,
             )
             .await
             .unwrap();

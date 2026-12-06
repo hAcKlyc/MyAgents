@@ -167,6 +167,8 @@ desktop handover、heartbeat、模型选择和 surface migration 复用同一 pe
 
 普通 Session 保持一对一 handover。仅当前主对话允许聚合显式绑定的多个私聊，入站任务持有精确 `(channel_id, session_key)`。主对话的桌面换新、私聊 `/new` 和切 Runtime 先发布新 Session，再由 `primary_session.rs` 提交指针并更新绑定投影。普通渠道解析和删除校验按已提交指针裁决重连前的旧路由，重连再修复投影。旧 consumer 在已接纳回复结算后释放精确渠道和 peer 租约，同一私聊重绑时继续保护尚未结算的轮次。
 
+私聊的真实入站活动随已有 peer history 保存。解绑、重绑与换新只更新 Session 指向，降级时按私聊活动时间保留一路。离线渠道解除旧路由时保留历史私聊身份，供再次开启主对话时恢复绑定。发往其他私聊的助手镜像在 ReplyRouter 首次收到该请求的成功生产终态时分发，来源渠道单独结算回复投递。
+
 #### 未完成请求与空闲回收
 
 每个 ReplySlot 在注册前，按精确 Session/generation 从 SidecarManager 取得独立 `BackgroundCompletion(im-reply:UUID)` lease；取得失败拒绝准入。lease 覆盖排队、推理、工具和等待用户回答，真实 terminal 或 consumer teardown 完成后释放。UUID 使旧请求的迟到释放不能移除新请求的 owner；空 consumer 不保留 execution lease，也不会阻止桌面空闲迁移。`/new` 只将旧 consumer 标为 retire-when-idle，既有请求 lease 继续负责保活。

@@ -664,9 +664,6 @@ pub async fn cmd_update_primary_im_bindings<R: Runtime>(
     }
     update_agent(&agent_id, |row| {
         row["primarySessionImBindings"] = json!(selected);
-        if !selected.is_empty() {
-            row["primaryImAutoBindState"] = json!(PrimaryImAutoBindState::Consumed);
-        }
         Ok(())
     })?;
     if let Some(session_id) = agent.primary_session_id.as_deref() {
@@ -733,6 +730,16 @@ async fn project_demoted_peer<R: Runtime>(
             .active_sessions
             .iter()
             .position(|peer| &peer.session_key == key);
+        if let Some(index) = active_index {
+            let active = &state.active_sessions[index];
+            if let Some(peer) = state.peer_session_history.iter_mut().find(|entry| &entry.session_key == key) {
+                if peer.last_active.is_none() {
+                    peer.last_active = active.last_observed_activity();
+                }
+            } else {
+                state.peer_session_history.push(super::types::PeerSessionHistory::from_active(active));
+            }
+        }
         match (retain, active_index) {
             (true, Some(index)) => {
                 let peer = &mut state.active_sessions[index];
@@ -760,8 +767,7 @@ async fn project_demoted_peer<R: Runtime>(
                     message_count: 0,
                     metadata_birth_pending: false,
                     metadata_indexed: true,
-                    // Peer history records membership, without an activity instant.
-                    last_active: String::new(),
+                    last_active: peer.last_active.map(|time| time.to_rfc3339()).unwrap_or_default(),
                 });
             }
             (false, Some(index)) => { state.active_sessions.remove(index); }
@@ -920,13 +926,13 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
         for binding in stored {
             let health =
                 HealthManager::new(agent_channel_health_path(agent_id, &binding.channel_id));
-            let last_active = health
-                .get_state()
-                .await
-                .active_sessions
-                .into_iter()
+            let state = health.get_state().await;
+            let last_active = state.peer_session_history.iter()
                 .find(|peer| peer.session_key == binding.session_key)
-                .and_then(|peer| chrono::DateTime::parse_from_rfc3339(&peer.last_active).ok());
+                .and_then(|peer| peer.last_active)
+                .or_else(|| state.active_sessions.iter()
+                    .find(|peer| peer.session_key == binding.session_key)
+                    .and_then(|peer| peer.last_observed_activity()));
             ranked.push((binding, last_active));
         }
         ranked.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
@@ -1027,6 +1033,7 @@ pub(super) async fn prepare_private_peer<R: Runtime>(
     source_id: &str,
     router: &Arc<Mutex<SessionRouter>>,
     health: &HealthManager,
+    rotate: bool,
 ) -> Result<Option<String>, String> {
     let agent = read_agent(agent_id)?;
     let bound = has_binding(&agent, channel_id, key);
@@ -1059,12 +1066,14 @@ pub(super) async fn prepare_private_peer<R: Runtime>(
     }
     let manager = app.state::<ManagedSidecarManager>();
     if let Some(id) = agent.primary_session_id.as_ref().filter(|id| {
+        !rotate &&
         crate::sidecar::session_lifecycle::session_exists_for_continuation(&manager, id)
     }) {
         if let Some(binding) = first_private {
             let mut bindings = agent.primary_session_im_bindings.unwrap_or_default();
-            bindings.push(binding);
+            bindings.push(binding.clone());
             update_agent(agent_id, |row| commit_first_binding(row, &bindings))?;
+            sync_live_bindings(app, agent_id, std::slice::from_ref(&binding), id).await;
             change_event(app, agent_id, None, None);
         }
         return Ok(Some(id.clone()));
@@ -1219,16 +1228,23 @@ mod tests {
                     {"id":"one","type":"telegram","enabled":false},
                     {"id":"two","type":"feishu","enabled":false},
                     {"id":"three","type":"telegram","enabled":false}
-                ]}
+                ]},
+                {"id":"legacy","name":"Legacy","enabled":true,"channels":[
+                    {"id":"old","type":"telegram","enabled":false}
+                ],"lastActivePrivateTarget":{"channelId":"old","sessionKey":"telegram:private:known","lastActiveAt":"2026-12-05T12:00:00Z"}}
             ]})
             .to_string(),
         )
         .unwrap();
         fs::write(
             data.join("projects.json"),
-            json!([{"id":"project","agentId":"agent","path":home}]).to_string(),
+            json!([
+                {"id":"project","agentId":"agent","path":home},
+                {"id":"legacy-project","agentId":"legacy","path":home.join("legacy")}
+            ]).to_string(),
         )
         .unwrap();
+        fs::create_dir_all(home.join("legacy")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let fixture = Arc::new(BirthFixture {
@@ -1255,6 +1271,25 @@ mod tests {
         app.manage(Arc::new(std::sync::Mutex::new(manager)) as ManagedSidecarManager);
         let handle = app.handle();
 
+        let legacy_health = HealthManager::new(agent_channel_health_path("legacy", "old"));
+        {
+            let _lock = legacy_health.lock_active_sessions_projection().await;
+            let old_peer = serde_json::from_value(json!({
+                "sessionKey":"telegram:private:known", "sessionId":"legacy-session", "sourceType":"private",
+                "sourceId":"known", "workspacePath":home.join("legacy"), "messageCount":3,
+                "lastActive":"2026-12-05T12:00:00Z", "metadataIndexed":true,
+            })).unwrap();
+            legacy_health.persist_active_sessions_snapshot(vec![old_peer], Vec::new()).await.unwrap();
+        }
+        reconcile_agent_mode(handle, "legacy").await.unwrap();
+        let legacy = read_agent("legacy").unwrap();
+        assert_eq!(legacy.primary_im_auto_bind_state, Some(PrimaryImAutoBindState::Consumed));
+        assert!(legacy.primary_session_id.is_none(), "migration must preserve lazy birth");
+        let candidates = candidate_peers(&handle.state::<ManagedAgents>(), &legacy).await;
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].bound);
+        assert_eq!(candidates[0].binding.session_key, "telegram:private:known");
+
         let peer_router = Arc::new(Mutex::new(SessionRouter::new(home.clone())));
         let peer_health = HealthManager::new(agent_channel_health_path("agent", "one"));
         let prepare = || async {
@@ -1267,6 +1302,7 @@ mod tests {
                 "peer",
                 &peer_router,
                 &peer_health,
+                false,
             )
             .await
         };
@@ -1339,9 +1375,16 @@ mod tests {
                 "metadataIndexed": true, "lastActive": time,
             }))
             .unwrap();
+            let history = if channel == "three" {
+                Vec::new()
+            } else {
+                let mut legacy_history = super::super::types::PeerSessionHistory::from_active(&prior);
+                legacy_history.last_active = None;
+                vec![legacy_history]
+            };
             let _projection = health.lock_active_sessions_projection().await;
             health
-                .persist_active_sessions_snapshot(vec![prior], Vec::new())
+                .persist_active_sessions_snapshot(vec![prior], history)
                 .await
                 .unwrap();
         }
@@ -1405,11 +1448,18 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        assert!(primary_config("session-2").is_none());
+        let (during_exit, role) = super::super::session_delivery::PrimaryPeerSessions::scope_for_session("session-2");
+        assert!(role.is_none());
+        assert!(!during_exit.accepts("one", "telegram:private:peer", "session-2"));
+        assert!(!during_exit.accepts("two", "feishu:private:peer", "session-1"));
         assert!(
             prepare().await.is_err(),
             "no admission into the old shared route while mode is settling"
         );
         reconcile_agent_mode(handle, "agent").await.unwrap();
+        assert!(super::super::session_delivery::PrimaryPeerSessions::read()
+            .accepts("one", "telegram:private:peer", "session-2"));
         assert!(
             rotate_linked_peer(handle, "agent", "one", "telegram:private:peer", None)
                 .await
@@ -1426,10 +1476,25 @@ mod tests {
         assert_eq!(first.active_sessions[0].session_id, "session-2");
         assert_eq!(first.active_sessions[0].last_active, "2026-12-05T12:00:00Z");
         assert!(second.active_sessions.is_empty());
-        assert_ne!(
-            super::super::channel_sidecar_owner(Some("one"), "same-private-peer"),
-            super::super::channel_sidecar_owner(Some("two"), "same-private-peer"),
-        );
+        assert_eq!(first.peer_session_history[0].last_active, "2026-12-05T12:00:00Z".parse().ok());
+        assert_eq!(second.peer_session_history[0].last_active, "2026-12-05T11:00:00Z".parse().ok());
+        update_agent("agent", |agent| { agent["enabled"] = json!(true); Ok(()) }).unwrap();
+        reconcile_agent_mode(handle, "agent").await.unwrap();
+        assert_eq!(read_agent("agent").unwrap().primary_session_im_bindings.unwrap(), bindings[..2]);
+
+        let same_key = "agent:agent:telegram:private:peer";
+        let owner = |channel| super::super::channel_sidecar_owner(Some(channel), same_key);
+        let manager = handle.state::<ManagedSidecarManager>();
+        {
+            let mut manager = manager.lock().unwrap();
+            manager.insert_test_ready_frontend_sidecar("shared", port, owner("one"));
+            assert!(manager.add_session_owner("shared", owner("three")));
+        }
+        let consumers = ImConsumers::default();
+        retire_primary_consumer(&consumers, &manager, "one", same_key, "shared").await;
+        assert!(!manager.lock().unwrap().session_has_exact_owner("shared", &owner("one")));
+        assert!(manager.lock().unwrap().session_has_exact_owner("shared", &owner("three")));
+        retire_primary_consumer(&consumers, &manager, "three", same_key, "shared").await;
 
         // A prior independent IM conversation can remain on an offline Router
         // while the configured primary role has yet to publish its first Session.
@@ -1512,6 +1577,22 @@ mod tests {
         assert!(restore_primary_bindings(&mut reconnected, "agent", "three", &retained));
         assert_eq!(reconnected.get_peer_session(key).unwrap().session_id, b.session_id);
         assert_eq!(fixture.count.load(Ordering::SeqCst), 5);
+
+        // Manually adding a known peer still leaves the first new private
+        // chat eligible, including when it starts with /new.
+        update_agent("agent", |agent| { agent["primaryImAutoBindState"] = json!(PrimaryImAutoBindState::Armed); Ok(()) }).unwrap();
+        cmd_update_primary_im_bindings(handle.clone(), "agent".into(), bindings[..1].to_vec()).await.unwrap();
+        let fresh = "telegram:private:fresh";
+        let _primary = primary_mutation_lock("agent").lock_owned().await;
+        let created = prepare_private_peer(handle, "agent", "one", fresh, "fresh", &peer_router, &peer_health, true)
+            .await.unwrap().unwrap();
+        let agent = read_agent("agent").unwrap();
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 6);
+        assert_eq!(agent.primary_session_id.as_deref(), Some(created.as_str()));
+        assert_eq!(agent.primary_im_auto_bind_state, Some(PrimaryImAutoBindState::Consumed));
+        let selected = agent.primary_session_im_bindings.unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[1].session_key, fresh);
         server.abort();
     }
 

@@ -3,7 +3,7 @@ import type { InboxTurnMeta } from '../../inbox/types';
 import { imEventBus, type ImEventType } from '../../utils/im-event-bus';
 import { imRequestRegistry } from '../../utils/im-request-registry';
 import type { ExternalPendingInteractiveRequest } from './types';
-import type { ChannelInbound } from '../../session-core/channel-context';
+import type { ImRequestEntry } from '../../utils/im-request-registry';
 import type { ChannelDeliveryMode } from '../../../shared/channelContext';
 
 let activeRequestId: string | null = null;
@@ -32,8 +32,8 @@ export function getExternalActiveRequestId(): string | null {
 }
 
 /** Admission uses the incoming request's identity, which may differ from the active turn. */
-export function getExternalChannelInbound(requestId: string | undefined): ChannelInbound | undefined {
-  return requestId ? imRequestRegistry.get(requestId)?.channelInbound : undefined;
+export function getExternalImRequest(requestId: string | undefined): ImRequestEntry | undefined {
+  return requestId ? imRequestRegistry.get(requestId) : undefined;
 }
 
 export function publishExternalChannelDeliveryPolicy(

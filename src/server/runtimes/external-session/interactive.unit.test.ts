@@ -34,7 +34,7 @@ import {
 import { setExternalActiveProcess, setExternalActiveRuntime, resetExternalLifecycleState } from './lifecycle';
 import {
   getExternalInteractiveRequest,
-  getExternalChannelInbound,
+  getExternalImRequest,
   deleteExternalInteractiveRequest,
   getExternalPermissionSuggestions,
   resetExternalInteractiveState,
@@ -73,7 +73,7 @@ describe('external channel request association', () => {
     const events: ImEvent[] = [];
     imEventBus.subscribe(0, event => events.push(event));
 
-    expect(getExternalChannelInbound('incoming')).toEqual(incoming.channelInbound);
+    expect(getExternalImRequest('incoming')).toBe(incoming);
     publishExternalChannelDeliveryPolicy('incoming', 'tool_only');
 
     expect(incoming.channelDeliveryMode).toBe('tool_only');
@@ -104,8 +104,8 @@ describe('external channel request association', () => {
     imRequestRegistry.unregister('retired');
     const events: ImEvent[] = [];
     imEventBus.subscribe(0, event => events.push(event));
-    expect(getExternalChannelInbound(undefined)).toBeUndefined();
-    expect(getExternalChannelInbound('retired')).toBeUndefined();
+    expect(getExternalImRequest(undefined)).toBeUndefined();
+    expect(getExternalImRequest('retired')).toBeUndefined();
     publishExternalChannelDeliveryPolicy(undefined, 'tool_only');
     expect(events).toEqual([]);
     publishExternalChannelDeliveryPolicy('retired', 'tool_only');

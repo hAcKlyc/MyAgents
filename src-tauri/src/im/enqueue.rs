@@ -44,6 +44,7 @@ pub(super) async fn ensure_im_consumer<A>(
     pending_questions: PendingQuestions,
     stream_client: Client,
     on_terminal: Arc<dyn Fn(String, reply_router::TerminalOutcome) + Send + Sync>,
+    on_visible_completion: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Option<reply_router::SharedReplyRouter>
 where
     A: adapter::ImStreamAdapter + Send + Sync + 'static,
@@ -108,12 +109,15 @@ where
         Arc::new(std::sync::atomic::AtomicBool::new(false));
     let release_owner_on_retire = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reply_router = reply_router::shared_router(pending_approvals, pending_questions);
-    reply_router.lock().await.set_lifecycle(
+    let mut replies = reply_router.lock().await;
+    replies.set_visible_completion_listener(on_visible_completion);
+    replies.set_lifecycle(
         Arc::clone(&cancel),
         sidecar_manager.clone(),
         sidecar_session_id.to_string(),
         sidecar_generation,
     );
+    drop(replies);
     let join = event_consumer::spawn_consumer(
         stream_client,
         sidecar_port,

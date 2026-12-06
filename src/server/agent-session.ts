@@ -14506,11 +14506,12 @@ async function* messageGenerator(
     }
     try {
       if (item.channelSnapshot === undefined) {
-        const inbound = item.requestId ? imRequestRegistry.get(item.requestId)?.channelInbound : undefined;
+        const request = item.requestId ? imRequestRegistry.get(item.requestId) : undefined;
+        const inbound = request?.channelInbound;
         const activeSnapshot = !inbound && item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;
         item.channelSnapshot = activeSnapshot !== undefined && !activeSnapshot?.scope.isPrimarySession ? activeSnapshot : await captureChannelTurn(
           currentScenario.type === 'im' || currentScenario.type === 'agent-channel'
-            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none', inbound,
+            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none', inbound, request?.admittedChannel,
         );
         if (promotedQuery && appliedBuiltinChannelPrompt !== undefined &&
           channelPromptFingerprint(channelPromptOptionsFromScope(item.channelSnapshot?.scope)) !== appliedBuiltinChannelPrompt) {

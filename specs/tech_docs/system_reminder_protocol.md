@@ -222,7 +222,7 @@ Space 的内部 trust boundary 不改变通用 reminder wire protocol：Cloud �
 
 模型 facts 描述连接 scope、Bot 身份、当前发言者、容器与消息；connection 可附本轮 source/time。内部非 IM 输入 sender/message 为 null，投影后省略；内部无绑定时 mode/defaultTarget 为 null，不虚构收件人。所有 Runtime 固定提示 MyAgents CLI 命令，不注册独立发送工具。delivery 仅作为内部状态驱动短 instruction：未绑定不渲染；assistant owner 为 none 时投影 suppressed（即使配置 tool_only 也无需发送）；其余 tool_only 轮次使用显式发送指令；auto+caller_managed 由任务发起方处理投递；auto+forwarded 才说明自动推送。not_forwarded 不等于工具发送模式。必要提问仍按真实 host capability 处理。
 
-逐轮 `CHANNEL_CONTEXT` 按 Rust 确认的当前目标生成。多私聊主对话的 IM 请求以精确渠道和私聊键获取快照，实时输入只有经 Runtime 接纳后才接手当前轮次的通知上下文。静态角色与投送的归属见 [System Prompt 架构](system_prompt_architecture.md#channel-固定提示与逐轮事实)。
+逐轮 `CHANNEL_CONTEXT` 按 Rust 确认的目标生成。IM 入队前校验精确渠道和私聊键，已接纳的请求即使在换新后出队也保留原始来源。主对话身份和兄弟会话仍按执行时的配置判定。实时输入只有经 Runtime 接纳后才接手当前轮次的通知上下文。静态角色与投送的归属见 [System Prompt 架构](system_prompt_architecture.md#channel-固定提示与逐轮事实)。
 
 内置 Claude SDK 收到桌面直接输入或 IM 单条私聊纯文本时，按当前 Query 的命令清单识别 SDK 原生命令及别名。原生命令和参数原样保留在最后一个 text block。有效的 `CHANNEL_CONTEXT` 使用独立前置 block，这类命令跳过兄弟会话背景板。命令正名优先于别名，同名条目按 SDK 的 builtin 标记裁决。工作区自定义命令、已有产品 envelope、群聊入站、合并入站、引用回复和附件仍按常规规则投影。
 

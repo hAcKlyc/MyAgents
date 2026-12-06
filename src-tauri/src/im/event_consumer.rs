@@ -301,7 +301,6 @@ where
                     TerminalOutcome {
                         session_id: None,
                         silent: false,
-                        final_visible_text: None,
                     },
                 )
             }));
@@ -514,8 +513,12 @@ mod tests {
                         .await
                         .is_none());
                     let event = serde_json::json!({"requestId":"first","type":terminal,"data":{"finalPayloads":payloads}});
+                    let (mirror, mut received) = tokio::sync::mpsc::unbounded_channel();
                     {
                         let mut replies = router.lock().await;
+                        replies.set_visible_completion_listener(Some(Arc::new(move |text| {
+                            mirror.send(text).unwrap();
+                        })));
                         replies.register(
                             "first".into(),
                             "chat".into(),
@@ -536,6 +539,10 @@ mod tests {
                         assert!(replies.dispatch(&serde_json::json!({"requestId":"first","type":"error",
                             "channelDeliveryMode":"auto","data":{"finalPayloads":[{"text":"conflicting later result"}]}}), &adapter, 0).await.is_none());
                     }
+                    let expected = (terminal == "complete" && !payloads.as_array().unwrap().is_empty())
+                        .then_some("original answer");
+                    assert_eq!(received.try_recv().ok().as_deref(), expected);
+                    assert!(received.try_recv().is_err(), "source delivery retries must not mirror twice");
                     assert_eq!(state.attempts.lock().unwrap().len(), 6);
                     assert_eq!(
                         super::super::health::reply_handoff_warning(&consumers)

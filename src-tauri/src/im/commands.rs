@@ -1650,16 +1650,8 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
             channel_ids.extend(agent.channels.keys().cloned());
         }
     }
-    channel_ids.sort();
-    channel_ids.dedup();
-    let lifecycle_locks = channel_ids
-        .iter()
-        .map(|channel_id| agent_channel_lifecycle_lock(&agent_id, channel_id))
-        .collect::<Vec<_>>();
-    let mut _lifecycle_guards = Vec::with_capacity(lifecycle_locks.len());
-    for lock in &lifecycle_locks {
-        _lifecycle_guards.push(lock.lock().await);
-    }
+    let _lifecycle_guards =
+        super::agent_channel::lock_agent_channel_lifecycles(&agent_id, &channel_ids).await;
 
     // Freeze only live legacy peers using their Session owner before replacing templates.
     // Capture references under ManagedAgents, then do HTTP/per-peer work outside it.

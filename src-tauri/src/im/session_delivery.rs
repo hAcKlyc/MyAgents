@@ -32,30 +32,40 @@ type ChannelSnapshot = (
     Arc<tokio::sync::Mutex<super::router::SessionRouter>>,
 );
 
-/// A configured primary peer belongs to the currently published primary even
-/// while a live or stopped Channel still projects its preceding Session.
+/// A configured primary peer follows the published pointer. While a mode exit
+/// is cleaning those projections, hide them until the old pointer is cleared.
 #[derive(Default)]
-pub(crate) struct PrimaryPeerSessions(HashMap<String, HashMap<String, String>>);
+pub(crate) struct PrimaryPeerSessions(HashMap<String, HashMap<String, Option<String>>>);
 
 impl PrimaryPeerSessions {
     pub(super) fn read() -> Self {
         Self::from_agents(&super::config_store::read_agent_configs_from_disk())
     }
 
+    pub(super) fn scope_for_session(session_id: &str) -> (Self, Option<(String, Vec<PrimaryImBinding>)>) {
+        let agents = super::config_store::read_agent_configs_from_disk();
+        Self::snapshot(&agents, Some(session_id))
+    }
+
     fn from_agents(agents: &[AgentConfigRust]) -> Self {
-        let mut by_channel = HashMap::<String, HashMap<String, String>>::new();
+        Self::snapshot(agents, None).0
+    }
+
+    fn snapshot(agents: &[AgentConfigRust], session: Option<&str>) -> (Self, Option<(String, Vec<PrimaryImBinding>)>) {
+        let mut by_channel = HashMap::<String, HashMap<String, Option<String>>>::new();
+        let mut role = None;
         for agent in agents {
-            let (Some(session_id), Some(bindings)) =
-                (&agent.primary_session_id, &agent.primary_session_im_bindings)
-            else {
+            let Some(session_id) = agent.primary_session_id.as_ref() else {
                 continue;
             };
-            if bindings.is_empty()
-                || super::primary_session::effective_mode(&agent.id, agent.enabled)
-                    != AgentWorkspaceMode::PersonalProactive
-                || super::config_store::project_id_for_agent(&agent.id).is_none()
-            {
+            if super::config_store::project_id_for_agent(&agent.id).is_none() {
                 continue;
+            }
+            let personal = super::primary_session::effective_mode(&agent.id, agent.enabled)
+                == AgentWorkspaceMode::PersonalProactive;
+            let bindings = agent.primary_session_im_bindings.as_deref().unwrap_or_default();
+            if personal && session == Some(session_id.as_str()) {
+                role = Some((agent.id.clone(), bindings.to_vec()));
             }
             for binding in bindings.iter().filter(|binding| {
                 agent.channels.iter().any(|channel| channel.id == binding.channel_id)
@@ -63,17 +73,17 @@ impl PrimaryPeerSessions {
                 by_channel
                     .entry(binding.channel_id.clone())
                     .or_default()
-                    .insert(binding.session_key.clone(), session_id.clone());
+                    .insert(binding.session_key.clone(), personal.then(|| session_id.clone()));
             }
         }
-        Self(by_channel)
+        (Self(by_channel), role)
     }
 
     pub(super) fn accepts(&self, channel_id: &str, session_key: &str, session_id: &str) -> bool {
         self.0
             .get(channel_id)
             .and_then(|peers| peers.get(session_key))
-            .is_none_or(|current| current == session_id)
+            .is_none_or(|current| current.as_deref() == Some(session_id))
     }
 }
 
@@ -857,7 +867,7 @@ mod tests {
             vec!["detached-session".to_string()]
         );
         let primary = PrimaryPeerSessions(HashMap::from([("channel".into(), HashMap::from([
-            (state.active_sessions[0].session_key.clone(), "current-primary".into()),
+            (state.active_sessions[0].session_key.clone(), Some("current-primary".into())),
         ]))]));
         assert!(persisted_bound_session_ids([("channel".into(), path.clone())], &primary).is_empty());
         assert_eq!(persisted_bound_session_ids([("other-channel".into(), path.clone())], &primary), vec!["detached-session"]);

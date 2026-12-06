@@ -567,7 +567,7 @@ import {
   appendExternalActiveRequest,
   hasExternalActiveRequest,
   getExternalActiveRequestId,
-  getExternalChannelInbound,
+  getExternalImRequest,
   getExternalImBridgeTurnContext,
   getExternalAskUserQuestion,
   getExternalInteractiveRequest,
@@ -2184,9 +2184,10 @@ async function captureExternalChannelSnapshot(context: ExternalSendContext, real
   const scenario = context.scenario;
   const ask = !isManagedCodexProductRuntime() && (scenario.type === 'im' || scenario.type === 'agent-channel')
     ? scenario.hostInteraction?.askUserQuestion ?? 'none' : 'none';
-  const inbound = getExternalChannelInbound(context.requestId);
+  const request = getExternalImRequest(context.requestId);
+  const inbound = request?.channelInbound;
   const activeSnapshot = realtime && !inbound ? getExternalChannelSnapshot() : undefined;
-  const current = await captureChannelTurn(ask, inbound);
+  const current = await captureChannelTurn(ask, inbound, request?.admittedChannel);
   return activeSnapshot !== undefined && !activeSnapshot?.scope.isPrimarySession && !current?.scope.isPrimarySession
     ? activeSnapshot : current;
 }
@@ -2203,7 +2204,7 @@ async function prepareExternalChannelInput(text: string, context: ExternalSendCo
 function decoratePreparedExternalChannelInput(text: string, context: ExternalSendContext): string {
   if (!context.channelSnapshot) return text;
   const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner);
-  const inbound = getExternalChannelInbound(context.requestId);
+  const inbound = getExternalImRequest(context.requestId)?.channelInbound;
   return decorateChannelQuery(text, channelContextForInput(context.channelSnapshot, context.channelDelivery, source, inbound),
     !!(context.desktopQuery?.primaryContext || context.desktopQuery?.agentMentions?.length) || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox' || context.analyticsOrigin?.surface === 'task_notification', context.siblingBoard?.text);
 }

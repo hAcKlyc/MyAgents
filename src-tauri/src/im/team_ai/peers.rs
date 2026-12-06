@@ -137,6 +137,7 @@ pub(super) fn project(
                 user_username: None,
                 workspace_path: active.workspace_path.clone(),
                 session_ids: Vec::new(),
+                last_active: None,
             });
         if active.metadata_indexed && !entry.session_ids.contains(&active.session_id) {
             entry.session_ids.push(active.session_id.clone());

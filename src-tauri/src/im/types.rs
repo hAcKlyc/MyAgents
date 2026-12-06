@@ -797,6 +797,40 @@ pub struct PeerSessionHistory {
     pub user_username: Option<String>,
     pub workspace_path: String,
     pub session_ids: Vec<String>,
+    /// Last observed inbound IM activity, independent of Session rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl PeerSessionHistory {
+    pub(super) fn from_active(peer: &ImActiveSession) -> Self {
+        Self {
+            session_key: peer.session_key.clone(),
+            source_type: peer.source_type.clone(),
+            source_id: peer.source_id.clone().unwrap_or_else(|| {
+                super::router::parse_session_key(&peer.session_key).1
+            }),
+            source_display_name: peer.source_display_name.clone(),
+            user_id: None,
+            user_username: None,
+            workspace_path: peer.workspace_path.clone(),
+            session_ids: if peer.metadata_indexed || !peer.metadata_birth_pending {
+                vec![peer.session_id.clone()]
+            } else {
+                Vec::new()
+            },
+            last_active: peer.last_observed_activity(),
+        }
+    }
+}
+
+impl ImActiveSession {
+    /// A legacy route with completed turns predates durable peer activity.
+    pub(super) fn last_observed_activity(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        (self.message_count > 0)
+            .then(|| self.last_active.parse().ok())
+            .flatten()
+    }
 }
 
 /// Health state for persistence (written to im_state.json)

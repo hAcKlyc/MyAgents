@@ -52,7 +52,7 @@ pub(super) async fn channel_context_handler(
         .await?;
         let mut projection = scope.projection();
         if scope.primary_bindings.is_some() {
-            if let Some(agent_id) = im::primary_session::primary_agent_for_session(&source.product_session_id) {
+            if let Some(agent_id) = scope.primary_agent_id.as_deref() {
                 projection["primaryAgentId"] = json!(agent_id);
             }
             let project_id = crate::session_metadata::local_session_project_binding(&source.product_session_id).flatten();
@@ -682,6 +682,7 @@ mod tests {
                 health_path: Default::default(),
             }],
             primary_bindings: Some(Vec::new()),
+            primary_agent_id: Some("a".into()),
             primary_live_targets: vec![target("offline"), target("online")],
             live_adapters: std::collections::HashMap::from([("bot".into(), adapter)]),
             binding: Some(target("offline")),

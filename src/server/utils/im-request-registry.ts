@@ -39,6 +39,7 @@ export interface ImRequestEntry {
   /** Exact caller identity for Bridge tools. Owned by this request, not the Session surface. */
   imBridgeTurnContext?: ImBridgeTurnContext;
   channelInbound?: import('../session-core/channel-context').ChannelInbound;
+  admittedChannel?: import('../session-core/channel-context').AdmittedChannelOrigin;
   channelDeliveryMode?: import('../../shared/channelContext').ChannelDeliveryMode;
   status: ImRequestStatus;
   createdAt: number;

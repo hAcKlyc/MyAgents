@@ -360,9 +360,11 @@ impl SessionRouter {
                     user_username: None,
                     workspace_path: ps.workspace_path.display().to_string(),
                     session_ids: Vec::new(),
+                    last_active: None,
                 }
             });
             if msg.source_type == ImSourceType::Private {
+                entry.last_active = entry.last_active.max(Some(msg.timestamp));
                 entry.user_id = Some(msg.sender_id.clone());
                 entry.user_username = if msg.platform == ImPlatform::Telegram {
                     msg.source_metadata.sender_username.clone()
@@ -902,6 +904,7 @@ impl SessionRouter {
                     user_username: None,
                     workspace_path: peer.workspace_path.display().to_string(),
                     session_ids: Vec::new(),
+                    last_active: None,
                 }
             });
             if peer.source_display_name.is_some() {
@@ -1025,8 +1028,8 @@ impl SessionRouter {
         persisted_activity: Option<&str>,
     ) -> PeerBindingTransition {
         let previous_activity = self.get_peer_session(session_key).map(|peer| peer.last_active);
-        let restored = persisted_activity
-            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
+        let restored = self.peer_history.get(session_key).and_then(|peer| peer.last_active)
+            .or_else(|| persisted_activity.and_then(|timestamp| timestamp.parse().ok()))
             .and_then(|timestamp| chrono::Utc::now().signed_duration_since(timestamp).to_std().ok())
             .and_then(|age| Instant::now().checked_sub(age));
         let transition = self.stage_materialized_session_binding(session_key, session_id);
@@ -1266,6 +1269,16 @@ impl SessionRouter {
                 s.session_key.clone()
             };
             let (source_type, source_id) = parse_session_key(&session_key);
+            if source_type == ImSourceType::Private {
+                let history = self.peer_history.entry(session_key.clone()).or_insert_with(|| {
+                    let mut history = super::types::PeerSessionHistory::from_active(s);
+                    history.session_key = session_key.clone();
+                    history
+                });
+                if history.last_active.is_none() {
+                    history.last_active = s.last_observed_activity();
+                }
+            }
             let disposition = reconcile_peer_metadata_with_lookup(
                 s.metadata_birth_pending,
                 s.metadata_indexed,
@@ -2427,6 +2440,27 @@ mod tests {
         assert!(!restored_peer.metadata_birth_pending);
         assert!(restored_peer.metadata_indexed);
     }
+    #[test]
+    fn primary_rebind_keeps_observed_private_activity() {
+        let key = "agent:a:feishu:private:member";
+        let workspace = PathBuf::from("/tmp/workspace");
+        let mut router = SessionRouter::new_for_agent(workspace, "a".into());
+        router.upsert_peer_session(peer(key, "ordinary"));
+        let activity = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut previous = router.active_sessions();
+        previous[0].message_count = 1;
+        previous[0].last_active = activity.to_rfc3339();
+        router.restore_sessions_with_metadata_lookup(&previous, |_| true);
+
+        router.stage_primary_session_binding(key, "main", None);
+        router.remove_exact_peer_session(key, "main");
+        router.stage_primary_session_binding(key, "main", None);
+        let history = router.peer_history();
+        assert_eq!(history[0].last_active, Some(activity));
+        assert!(router.get_peer_session(key).unwrap().last_active.elapsed() > Duration::from_secs(7190));
+        assert_eq!(router.get_peer_session(key).unwrap().message_count, 0);
+    }
+
     #[test]
     fn peer_history_survives_rotation_removal_and_restore_without_changing_current() {
         let key = "agent:a:feishu:group:team";

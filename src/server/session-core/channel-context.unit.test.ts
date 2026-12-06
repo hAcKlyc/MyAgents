@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   normalizeImInbound,
+  admitChannelOrigin,
   captureChannelTurn,
   effectiveChannelDelivery,
   channelContextForInput,
@@ -146,6 +147,21 @@ describe("channel execution snapshot", () => {
         { ...inbound(), channelId: "other" },
       ),
     ).toThrow("disagree");
+  });
+  it("keeps an admitted IM origin after the Session rotates without retaining primary status", async () => {
+    const event = { ...inbound(), originSessionKey: "private:original" };
+    readScope.mockResolvedValue({ ...scope("auto"), isPrimarySession: true, liveSiblingSessionIds: ["sibling"] });
+    const admitted = await admitChannelOrigin(event);
+    expect(admitted?.conversationRef).toEqual({ channelId: "c", sessionKey: "private:original" });
+
+    readScope.mockResolvedValue({ channels: [], defaultTarget: null, sourceType: null, isPrimarySession: false });
+    await expect(captureChannelTurn("none", event)).rejects.toThrow("disagree");
+    const dispatched = (await captureChannelTurn("none", event, admitted))!;
+    expect(dispatched.scope.isPrimarySession).toBe(false);
+    expect(dispatched.scope.liveSiblingSessionIds).toBeUndefined();
+    const context = channelContextForInput(dispatched, { user: "none", assistant: "reply-router" }, "im", event);
+    expect(context.facts.conversation?.id).toBe("chat");
+    expect(context.facts.sender?.id).toBe("person");
   });
   it("uses source facts, never received time as source time, and excludes transport secrets", () => {
     const result = normalizeImInbound({

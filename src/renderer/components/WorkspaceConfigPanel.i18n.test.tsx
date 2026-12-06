@@ -200,7 +200,7 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.getByText('MyAgents proxy')).toBeInTheDocument();
     expect(screen.getByText('Follow terminal')).toBeInTheDocument();
     expect(screen.getByRole('group', { name: 'Workspace mode' })).toBeInTheDocument();
-    expect(screen.getByRole('radio', { name: 'Personal proactive agent' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Agent assistant' })).toBeChecked();
 
     await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledWith('/Users/me/mino'));
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();
