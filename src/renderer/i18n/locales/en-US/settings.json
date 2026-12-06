@@ -1003,7 +1003,12 @@
       "operationFailed": "Operation failed"
     },
     "imSync": {
-      "prompt": "Agent settings changed. Sync to {{count}} chats?",
+      "prompt_one": "Agent settings changed. Sync to {{count}} chat?",
+      "prompt_other": "Agent settings changed. Sync to {{count}} chats?",
+      "promptWithPlatforms_one": "Agent settings changed. Sync to {{count}} chat on {{platforms}}?",
+      "promptWithPlatforms_other": "Agent settings changed. Sync to {{count}} chats on {{platforms}}?",
+      "platformName": "{{name}}",
+      "platformSeparator": ", ",
       "sync": "Sync all",
       "cancel": "Cancel",
       "retry": "Retry",

@@ -3,9 +3,16 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { agentImSyncOffer, dismissAgentImSyncOffer, markAgentImSyncAttempt, refreshNewerAgentImSyncOffer, subscribeAgentImSync } from '@/config/agentImSyncChanges';
+import { getPlatformLabel } from '@/utils/platformLabel';
 import type { AgentImSyncResult } from '@/../shared/agentImSync';
+import type { ChannelConfig } from '@/../shared/types/agent';
 
-export default function AgentImSyncPrompt({ agentId }: { agentId: string }) {
+const textAction = 'min-h-8 px-1.5 text-sm enabled:hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:opacity-50';
+
+export default function AgentImSyncPrompt({ agentId, channels = [] }: {
+    agentId: string;
+    channels?: readonly Pick<ChannelConfig, 'id' | 'type'>[];
+}) {
     const { t } = useTranslation('settings', { keyPrefix: 'agentSettings.imSync' });
     const offer = useSyncExternalStore(subscribeAgentImSync, () => agentImSyncOffer(agentId));
     const [preview, setPreview] = useState<{ offer: typeof offer; result: AgentImSyncResult }>();
@@ -67,24 +74,32 @@ export default function AgentImSyncPrompt({ agentId }: { agentId: string }) {
         result.failed ? t('failed', { count: result.failed }) : '',
         result.unreadableChannels ? t('unreadable', { count: result.unreadableChannels }) : '',
     ].filter(Boolean).join(' · ');
+    const affectedChannels = channels.filter(channel => plan?.channelIds.includes(channel.id));
+    const platforms = affectedChannels.length === plan?.channelIds.length
+        ? [...new Set(affectedChannels.map(channel => getPlatformLabel(channel.type)))]
+        : [];
+    const platformList = platforms.map(name => t('platformName', { name })).join(t('platformSeparator'));
+    const prompt = platformList
+        ? t('promptWithPlatforms', { platforms: platformList, count: plan?.total })
+        : t('prompt', { count: plan?.total });
 
     return (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
             <p role="status" className="text-sm text-[var(--ink-muted)]">
                 {busy ? t('working') : error ? t('error') : summary
-                    || (plan?.total ? t('prompt', { count: plan.total })
+                    || (plan?.total ? prompt
                         : plan?.unreadableChannels ? t('unreadable', { count: plan.unreadableChannels }) : t('upToDate'))}
             </p>
             {offer && (
-                <div className="flex shrink-0 gap-2">
+                <div className="ml-auto flex shrink-0 gap-3">
                     <button type="button" disabled={busy} onClick={() => void apply()}
-                        className="rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm text-[var(--button-primary-text)] disabled:opacity-50">
+                        className={`${textAction} font-medium text-[var(--accent)]`}>
                         {t(result?.failed || result?.unreadableChannels || error ? 'retry' : 'sync')}
                     </button>
                     <button type="button" disabled={busy} onClick={() => {
                         setCompleted(undefined);
                         dismissAgentImSyncOffer(agentId, offer);
-                    }} className="rounded-lg px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]">
+                    }} className={`${textAction} text-[var(--ink-muted)]`}>
                         {t('cancel')}
                     </button>
                 </div>

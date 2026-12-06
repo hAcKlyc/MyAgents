@@ -12,7 +12,10 @@ use crate::im::{
 use crate::sidecar::{acquire_session_lifecycle, release_session_sidecar, ManagedSidecarManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 const SYNC_PATH: &str = "/api/im/agent-default-sync";
@@ -58,6 +61,7 @@ pub struct SyncPreview {
 pub struct SyncResult {
     total: usize,
     replacements: usize,
+    channel_ids: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<SyncPreview>,
     saved: usize,
@@ -66,6 +70,31 @@ pub struct SyncResult {
     replaced: usize,
     failed: usize,
     unreadable_channels: usize,
+}
+
+impl SyncPreview {
+    fn summarize(&self) -> SyncResult {
+        let mut result = SyncResult {
+            unreadable_channels: self.unreadable_channels,
+            ..SyncResult::default()
+        };
+        for (target, plan) in &self.targets {
+            result.total += target.count;
+            result.channel_ids.extend(
+                target
+                    .channel
+                    .iter()
+                    .chain(target.primary_bindings.iter().map(|(channel, _)| channel))
+                    .cloned(),
+            );
+            match plan {
+                Some(plan) if plan.replace => result.replacements += target.count,
+                None => result.failed += target.count,
+                _ => (),
+            }
+        }
+        result
+    }
 }
 
 /// Match Router startup: the canonical row takes precedence over a legacy alias.
@@ -451,7 +480,6 @@ pub async fn cmd_sync_agent_im_defaults(
     allow_replacement: bool,
 ) -> Result<SyncResult, String> {
     let manager = app.state::<ManagedSidecarManager>();
-    let mut result = SyncResult::default();
     let apply = preview.is_some();
     let preview = match preview {
         Some(preview) => preview,
@@ -475,15 +503,7 @@ pub async fn cmd_sync_agent_im_defaults(
             }
         }
     };
-    result.unreadable_channels = preview.unreadable_channels;
-    for (target, plan) in &preview.targets {
-        result.total += target.count;
-        match plan {
-            Some(plan) if plan.replace => result.replacements += target.count,
-            None => result.failed += target.count,
-            _ => (),
-        }
-    }
+    let mut result = preview.summarize();
     if !apply || (result.replacements > 0 && !allow_replacement) {
         result.preview = Some(preview);
         return Ok(result);
@@ -515,6 +535,46 @@ pub async fn cmd_sync_agent_im_defaults(
 mod tests {
     use super::*;
     use crate::im::types::ImSourceType;
+
+    #[test]
+    fn preview_summarizes_distinct_channels_for_shared_and_ordinary_sessions() {
+        let primary = Target {
+            channel: None,
+            key: String::new(),
+            session: "primary".into(),
+            count: 2,
+            primary_bindings: vec![
+                ("weixin".into(), "private".into()),
+                ("wecom".into(), "private".into()),
+            ],
+        };
+        let ordinary = Target {
+            channel: Some("wecom".into()),
+            key: "group".into(),
+            session: "ordinary".into(),
+            count: 1,
+            primary_bindings: Vec::new(),
+        };
+        let preview = SyncPreview {
+            targets: vec![
+                (
+                    primary,
+                    Some(Plan {
+                        token: "token".into(),
+                        changes: true,
+                        replace: true,
+                    }),
+                ),
+                (ordinary, None),
+            ],
+            unreadable_channels: 0,
+        };
+        let result = serde_json::to_value(preview.summarize()).unwrap();
+        assert_eq!(result["channelIds"], json!(["wecom", "weixin"]));
+        assert_eq!(result["total"], 3);
+        assert_eq!(result["replacements"], 2);
+        assert_eq!(result["failed"], 1);
+    }
 
     #[test]
     fn a_birth_that_loses_selected_tools_does_not_authorize_rebinding() {

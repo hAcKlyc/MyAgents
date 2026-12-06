@@ -21,7 +21,7 @@ const BUILTIN_LABELS: Record<string, string> = {
 
 export function getPlatformLabel(type: string): string {
   if (type.startsWith('openclaw:')) {
-    const promoted = findPromotedByPlatform(type);
+    const promoted = findPromotedByPlatform(type === 'openclaw:weixin' ? 'openclaw:openclaw-weixin' : type);
     return promoted?.name || type.slice('openclaw:'.length);
   }
   return BUILTIN_LABELS[type] || type;

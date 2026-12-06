@@ -4,6 +4,7 @@ export type AgentImSyncField = typeof AGENT_IM_SYNC_FIELDS[number];
 export interface AgentImSyncResult {
   total: number;
   replacements: number;
+  channelIds: string[];
   preview?: Record<string, unknown>;
   saved: number;
   deferred: number;

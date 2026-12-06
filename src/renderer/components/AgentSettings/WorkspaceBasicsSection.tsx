@@ -785,7 +785,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
         )}
       </div>
       )}
-      {agent && <AgentImSyncPrompt key={agent.id} agentId={agent.id} />}
+      {agent && <AgentImSyncPrompt key={agent.id} agentId={agent.id} channels={agent.channels} />}
     </div>
   );
 }
