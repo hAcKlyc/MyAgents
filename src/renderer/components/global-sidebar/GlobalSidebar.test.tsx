@@ -876,7 +876,10 @@ describe('GlobalSidebar rail flyout', () => {
     expect(onOpenWorkspace).toHaveBeenCalledOnce();
     const disclosure = within(card).getByRole('button', { expanded: false });
     disclosure.focus();
-    expect(disclosure.querySelector('[data-global-sidebar-disclosure-chevron]')).toHaveClass('group-focus-visible/disclosure:opacity-100');
+    const slot = disclosure.querySelector('[data-global-sidebar-disclosure-slot]');
+    expect(slot).toHaveAttribute('aria-hidden', 'true');
+    expect(slot?.firstElementChild).toHaveClass('group-hover/workspace:invisible', 'group-focus-visible/disclosure:invisible');
+    expect(slot?.lastElementChild).toHaveClass('invisible', 'group-hover/workspace:visible', 'group-focus-visible/disclosure:visible');
     fireEvent.click(disclosure);
     act(() => vi.advanceTimersByTime(16));
     expect(card).toHaveAttribute('aria-expanded', 'true');
@@ -1562,7 +1565,8 @@ describe('GlobalSidebar rail flyout', () => {
     // chevron only appears on row hover or keyboard focus.
     expect(workspaceToggle).toHaveClass('gap-3', 'pl-4', 'pr-2', 'text-sm');
     expect(disclosureSlot).toHaveClass('h-4', 'w-4');
-    expect(workspaceChevron).toHaveClass('absolute', 'opacity-0', 'group-hover/workspace:opacity-100');
+    expect(disclosureSlot?.firstElementChild).toHaveClass('group-hover/workspace:invisible');
+    expect(workspaceChevron).toHaveClass('absolute', 'invisible', 'group-hover/workspace:visible', 'transition-transform');
     expect(workspaceChevron).not.toHaveClass('rotate-90');
     expect(screen.queryByText('Animated session')).not.toBeInTheDocument();
 
@@ -1691,6 +1695,9 @@ describe('GlobalSidebar rail flyout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     const archived = screen.getByRole('button', { name: /已归档/ });
     expect(archived).toBeInTheDocument();
+    const slot = archived.querySelector('[data-global-sidebar-disclosure-slot]');
+    expect(slot?.firstElementChild).toHaveClass('group-hover/disclosure:invisible');
+    expect(slot?.lastElementChild).toHaveClass('group-hover/disclosure:visible');
     fireEvent.click(archived);
     const archivedRow = screen.getByText('Archived project').parentElement!;
     fireEvent.click(within(archivedRow).getByRole('button', {

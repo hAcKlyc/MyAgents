@@ -279,19 +279,24 @@ function SidebarDisclosureSlot({
   // Row hover reveals for the whole workspace row (including its actions);
   // keyboard focus reveals only via focus-visible on the toggle itself, so a
   // mouse click does not leave the avatar replaced by a chevron.
+  // Swap visibility so the two marks never overlap during pointer movement.
   const reveal = group === 'workspace'
-    ? 'group-hover/workspace:opacity-100 group-focus-visible/disclosure:opacity-100'
-    : 'group-hover/disclosure:opacity-100 group-focus-visible/disclosure:opacity-100';
+    ? 'group-hover/workspace:visible group-focus-visible/disclosure:visible'
+    : 'group-hover/disclosure:visible group-focus-visible/disclosure:visible';
   const conceal = group === 'workspace'
-    ? 'group-hover/workspace:opacity-0 group-focus-visible/disclosure:opacity-0'
-    : 'group-hover/disclosure:opacity-0 group-focus-visible/disclosure:opacity-0';
+    ? 'group-hover/workspace:invisible group-focus-visible/disclosure:invisible'
+    : 'group-hover/disclosure:invisible group-focus-visible/disclosure:invisible';
   return (
-    <span className={`relative flex shrink-0 items-center justify-center ${large ? 'h-8 w-8' : 'h-4 w-4'}`} data-global-sidebar-disclosure-slot>
-      <span className={`flex items-center justify-center transition-opacity duration-150 motion-reduce:transition-none ${conceal}`}>
+    <span
+      aria-hidden="true"
+      className={`relative flex shrink-0 items-center justify-center ${large ? 'h-8 w-8' : 'h-4 w-4'}`}
+      data-global-sidebar-disclosure-slot
+    >
+      <span className={`flex items-center justify-center ${conceal}`}>
         {children}
       </span>
       <ChevronRightIcon
-        className={`absolute h-4 w-4 text-[var(--ink-muted)] opacity-0 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none ${reveal} ${expanded ? 'rotate-90' : ''}`}
+        className={`absolute invisible h-4 w-4 text-[var(--ink-muted)] transition-transform duration-200 ease-out motion-reduce:transition-none ${reveal} ${expanded ? 'rotate-90' : ''}`}
         data-global-sidebar-disclosure-chevron
       />
     </span>
