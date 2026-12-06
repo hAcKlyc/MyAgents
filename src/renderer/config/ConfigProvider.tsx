@@ -315,8 +315,13 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     const [providerVerifyStatus, setProviderVerifyStatus] = useState<Record<string, ProviderVerifyStatus>>({});
     const [isLoading, setIsLoading] = useState(true);
     useEffect(() => {
-        if (!isLoading) observeAgentImDefaults(config);
-    }, [config, isLoading]);
+        if (isLoading) return;
+        // Read settled Agent settings for IM sync. A Tab refresh can publish the
+        // first half of a mirrored write before its Project save or rollback.
+        void withAgentConfigIntentLock(async () => {
+            observeAgentImDefaults(await loadAppConfig());
+        }).catch(error => console.warn('[ConfigProvider] Could not observe Agent defaults:', error));
+    }, [config.agents, config.defaultIntegratedRuntime, isLoading]);
     const [error, setError] = useState<string | null>(null);
     const [managedCodexRuntimeUpdateInFlight, setManagedCodexRuntimeUpdateInFlight] = useState(
         () => managedCodexRuntimeUpdateRequest !== null,

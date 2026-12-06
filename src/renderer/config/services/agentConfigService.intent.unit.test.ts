@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppConfig, Project } from '../types';
+import { agentImSyncOffer, observeAgentImDefaults } from '../agentImSyncChanges';
 
 const state = vi.hoisted(() => ({
   config: undefined as unknown as AppConfig,
@@ -99,6 +100,7 @@ function initialConfig(): AppConfig {
 describe('Agent/Project configuration intent ownership', () => {
   beforeEach(() => {
     state.config = initialConfig();
+    observeAgentImDefaults({ ...state.config, agents: [] });
     state.project = {
       id: 'project-1',
       name: 'Agent',
@@ -163,6 +165,16 @@ describe('Agent/Project configuration intent ownership', () => {
     ]);
     expect(state.config.agents?.[0].model).toBe('claude-opus-4-6');
     expect(state.project.model).toBe('claude-opus-4-6');
+  });
+
+  it('remembers committed Agent edits when the final config refresh coalesces both writes', async () => {
+    observeAgentImDefaults(state.config);
+    await patchAgentProjectConfig('agent-1', { model: 'claude-opus-4-6' }, 'project-1', {});
+    await patchAgentConfig('agent-1', { model: 'claude-sonnet-4-6' });
+    await patchAgentConfig('agent-1', { enabledPluginIds: ['plugin'] });
+    observeAgentImDefaults(state.config);
+
+    expect(agentImSyncOffer('agent-1')?.fields).toEqual(['model', 'plugins']);
   });
 
   it('preserves an old raw workspacePath while patching another Agent field', async () => {
@@ -274,6 +286,7 @@ describe('Agent/Project configuration intent ownership', () => {
 
   it('rolls back an automatically mirrored direct write when the Project save fails', async () => {
     state.failProject = true;
+    observeAgentImDefaults(state.config);
 
     await expect(patchAgentConfig(
       'agent-1',
@@ -282,6 +295,7 @@ describe('Agent/Project configuration intent ownership', () => {
 
     expect(state.config.agents?.[0].model).toBe('claude-sonnet-4-6');
     expect(state.project.model).toBe('claude-sonnet-4-6');
+    expect(agentImSyncOffer('agent-1')).toBeUndefined();
     expect(state.events).toEqual([
       'intent:start',
       'agent-disk',

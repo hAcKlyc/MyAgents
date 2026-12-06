@@ -1007,6 +1007,8 @@
       "prompt_other": "Agent settings changed. Sync to {{count}} chats?",
       "promptWithPlatforms_one": "Agent settings changed. Sync to {{count}} chat on {{platforms}}?",
       "promptWithPlatforms_other": "Agent settings changed. Sync to {{count}} chats on {{platforms}}?",
+      "promptPrimary": "Agent settings changed. Sync to the primary chat?",
+      "promptPrimaryWithPlatforms": "Agent settings changed. Sync to the primary chat linked to {{platforms}}?",
       "platformName": "{{name}}",
       "platformSeparator": ", ",
       "sync": "Sync all",

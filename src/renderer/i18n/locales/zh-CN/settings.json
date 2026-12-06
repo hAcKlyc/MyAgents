@@ -1005,6 +1005,8 @@
     "imSync": {
       "prompt": "Agent 设置已变更，是否同步到 {{count}} 个对话？",
       "promptWithPlatforms": "Agent 设置已变更，是否同步到{{platforms}}的 {{count}} 个对话？",
+      "promptPrimary": "Agent 设置已变更，是否同步到主对话？",
+      "promptPrimaryWithPlatforms": "Agent 设置已变更，是否同步到主对话（已绑定{{platforms}}）？",
       "platformName": "「{{name}}」",
       "platformSeparator": "、",
       "sync": "全部同步",

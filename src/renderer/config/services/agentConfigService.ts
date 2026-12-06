@@ -41,6 +41,7 @@ import {
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
 import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
+import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
 
 export {
   buildAgentForProject,
@@ -538,6 +539,7 @@ interface AgentConfigDiskPatchResult {
   previous?: AgentConfig;
   updated?: AgentConfig;
   configChanged: boolean;
+  defaultIntegratedRuntime?: AppConfig['defaultIntegratedRuntime'];
   effectivePatch: Partial<Omit<AgentConfig, 'id'>>;
   resolvedMcpJson?: string;
 }
@@ -602,7 +604,7 @@ async function persistAgentConfigPatch(
     }
   }
 
-  await atomicModifyConfig(config => {
+  const committedConfig = await atomicModifyConfig(config => {
     let nextConfig = config;
     let agents = [...(nextConfig.agents || [])];
     const idx = agents.findIndex(a => a.id === agentId);
@@ -645,7 +647,10 @@ async function persistAgentConfigPatch(
   const effectivePatch = shouldUpdateProviderEnv
     ? { ...patch, providerEnvJson: resolvedProviderEnvJson ?? undefined }
     : patch;
-  return { previous, updated, configChanged, effectivePatch, resolvedMcpJson };
+  return {
+    previous, updated, configChanged, effectivePatch, resolvedMcpJson,
+    defaultIntegratedRuntime: committedConfig.defaultIntegratedRuntime,
+  };
 }
 
 function restoreAgentFieldsIfUnchanged(
@@ -713,7 +718,12 @@ async function persistAgentProjectIntent(
         agentPatch,
         mirror ? 'deferred' : 'immediate',
       );
-      if (!result.updated || !mirror) return;
+      const { previous, updated, defaultIntegratedRuntime } = result;
+      if (!updated) return;
+      if (!mirror) {
+        if (previous) recordCommittedAgentImDefaults(previous, updated, defaultIntegratedRuntime);
+        return;
+      }
       try {
         const change = await patchProjectInIntent(mirror.projectId, { ...mirror.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
         if (!change.project) throw new Error(`Project '${mirror.projectId}' not found`);
@@ -751,6 +761,7 @@ async function persistAgentProjectIntent(
           ? `Agent configuration was not changed because its Project mirror could not be saved: ${reason}`
           : `Project mirror save failed after Agent configuration changed: ${reason}`);
       }
+      if (previous) recordCommittedAgentImDefaults(previous, updated, defaultIntegratedRuntime);
     });
   } catch (error) {
     if (result?.configChanged) notifyConfigChanged(notificationSource);
@@ -780,9 +791,7 @@ export async function patchAgentConfig(
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   if (!touchesProjectMirroredAgentField(patch)) {
-    const result = await withAgentConfigIntentLock(() => persistAgentConfigPatch(agentId, patch));
-    await projectLiveAgentConfigPatch(agentId, patch, result, options);
-    return result.updated;
+    return persistAgentProjectIntent(patch, async () => ({ agentId }), options, 'patchAgentConfig');
   }
 
   return persistAgentProjectIntent(

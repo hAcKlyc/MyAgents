@@ -26,7 +26,6 @@ struct Target {
     channel: Option<String>,
     key: String,
     session: String,
-    count: usize,
     #[serde(default)]
     primary_bindings: Vec<(String, String)>,
 }
@@ -62,6 +61,7 @@ pub struct SyncResult {
     total: usize,
     replacements: usize,
     channel_ids: BTreeSet<String>,
+    includes_primary_session: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview: Option<SyncPreview>,
     saved: usize,
@@ -79,7 +79,8 @@ impl SyncPreview {
             ..SyncResult::default()
         };
         for (target, plan) in &self.targets {
-            result.total += target.count;
+            result.total += 1;
+            result.includes_primary_session |= target.channel.is_none();
             result.channel_ids.extend(
                 target
                     .channel
@@ -88,8 +89,8 @@ impl SyncPreview {
                     .cloned(),
             );
             match plan {
-                Some(plan) if plan.replace => result.replacements += target.count,
-                None => result.failed += target.count,
+                Some(plan) if plan.replace => result.replacements += 1,
+                None => result.failed += 1,
                 _ => (),
             }
         }
@@ -151,7 +152,6 @@ async fn targets(app: &AppHandle, agent_id: &str) -> Result<(Vec<Target>, usize)
                 channel: Some(channel.id.clone()),
                 key,
                 session: route.session_id.clone(),
-                count: 1,
                 primary_bindings: Vec::new(),
             });
         }
@@ -162,7 +162,6 @@ async fn targets(app: &AppHandle, agent_id: &str) -> Result<(Vec<Target>, usize)
                 channel: None,
                 key: String::new(),
                 session: id.into(),
-                count: bindings.len(),
                 primary_bindings: primary_session::settings_sync_binding_ids(bindings),
             });
         }
@@ -513,17 +512,17 @@ pub async fn cmd_sync_agent_im_defaults(
             continue;
         };
         match apply_target(&app, &manager, &agent_id, &target, &fields, &plan).await {
-            Ok("deferred") => result.deferred += target.count,
-            Ok("runtime-pending") => result.runtime_pending += target.count,
-            Ok("replaced") => result.replaced += target.count,
-            Ok("failed") => result.failed += target.count,
-            Ok(_) => result.saved += target.count,
+            Ok("deferred") => result.deferred += 1,
+            Ok("runtime-pending") => result.runtime_pending += 1,
+            Ok("replaced") => result.replaced += 1,
+            Ok("failed") => result.failed += 1,
+            Ok(_) => result.saved += 1,
             Err(error) => {
                 crate::ulog_warn!(
                     "[im] Agent settings sync failed for current binding: {}",
                     error
                 );
-                result.failed += target.count;
+                result.failed += 1;
             }
         }
     }
@@ -542,7 +541,6 @@ mod tests {
             channel: None,
             key: String::new(),
             session: "primary".into(),
-            count: 2,
             primary_bindings: vec![
                 ("weixin".into(), "private".into()),
                 ("wecom".into(), "private".into()),
@@ -552,7 +550,6 @@ mod tests {
             channel: Some("wecom".into()),
             key: "group".into(),
             session: "ordinary".into(),
-            count: 1,
             primary_bindings: Vec::new(),
         };
         let preview = SyncPreview {
@@ -571,8 +568,9 @@ mod tests {
         };
         let result = serde_json::to_value(preview.summarize()).unwrap();
         assert_eq!(result["channelIds"], json!(["wecom", "weixin"]));
-        assert_eq!(result["total"], 3);
-        assert_eq!(result["replacements"], 2);
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["includesPrimarySession"], true);
+        assert_eq!(result["replacements"], 1);
         assert_eq!(result["failed"], 1);
     }
 
@@ -620,7 +618,6 @@ mod tests {
             channel: Some("stopped".into()),
             key: "agent:agent:feishu:group:one".into(),
             session: "old".into(),
-            count: 1,
             primary_bindings: Vec::new(),
         };
         assert_eq!(canonical_routes("agent", &state.active_sessions).len(), 2);

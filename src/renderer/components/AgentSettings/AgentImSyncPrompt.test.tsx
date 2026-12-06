@@ -1,8 +1,8 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
-import { agentImSyncOffer, markAgentImSyncAttempt, observeAgentImDefaults } from '@/config/agentImSyncChanges';
+import { agentImSyncOffer, observeAgentImDefaults } from '@/config/agentImSyncChanges';
 import { DEFAULT_CONFIG } from '@/config/types';
 import settings from '@/i18n/locales/zh-CN/settings.json';
 import AgentImSyncPrompt from './AgentImSyncPrompt';
@@ -130,7 +130,7 @@ it('does not restore a withdrawn preview when a new offer starts', async () => {
     act(() => commit('next'));
     await screen.findByRole('status');
 
-    act(() => commit('previous'));
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(screen.queryByRole('status')).toBeNull();
     act(() => commit('another'));
     expect(screen.queryByRole('status')).toBeNull();
@@ -171,24 +171,116 @@ it('keeps the preview count without attributing missing channels to the remainin
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('2 个已同步'));
 });
 
-it('keeps the field eligible when the Agent reverts after an attempted sync', () => {
-    commit('previous');
-    commit('next');
-    markAgentImSyncAttempt(agentImSyncOffer('agent')!);
-    commit('previous');
-    expect(agentImSyncOffer('agent')?.fields).toEqual(['model']);
+it('syncs a desktop model change back to Flash after reopening settings, as one primary chat', async () => {
+    commit('flash');
+    commit('pro');
+    const channels = [
+        { id: 'wechat', type: 'openclaw:openclaw-weixin' },
+        { id: 'wecom', type: 'openclaw:wecom' },
+    ] as const;
+    const preview = { targets: ['primary'] };
+    const primary = { total: 1, includesPrimarySession: true, channelIds: ['wechat', 'wecom'], replacements: 0, preview };
+    invoke.mockResolvedValueOnce({ total: 0, unreadableChannels: 0 })
+        .mockResolvedValueOnce(primary)
+        .mockResolvedValueOnce(primary)
+        .mockResolvedValueOnce({ total: 1, saved: 1 });
+
+    const settingsWhileOnPro = renderPrompt(channels);
+    await waitFor(() => expect(agentImSyncOffer('agent')).toBeUndefined());
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    settingsWhileOnPro.unmount();
+
+    commit('flash');
+    const opened = renderPrompt(channels);
+    const message = 'Agent 设置已变更，是否同步到主对话（已绑定「微信」、「企业微信」）？';
+    await screen.findByText(message);
+    opened.unmount();
+    renderPrompt(channels);
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部同步' }));
+
+    expect(invoke).toHaveBeenLastCalledWith('cmd_sync_agent_im_defaults', {
+        agentId: 'agent', fields: ['model'], preview, allowReplacement: false,
+    });
+    expect(await screen.findByText('1 个已同步')).toBeInTheDocument();
+});
+
+it('keeps reverted fields pending until the latest preview checks the Session', () => {
+    commit('flash');
+    commit('pro');
+    commit('flash', ['plugin']);
+    expect(agentImSyncOffer('agent')?.fields).toEqual(['model', 'plugins']);
 });
 
 it('discards a pending retry preview if the Agent settings revert', async () => {
     commit('previous');
     let completePreview!: (result: unknown) => void;
     const retryPreview = new Promise(resolve => { completePreview = resolve; });
-    invoke.mockRejectedValueOnce(new Error('Preview unavailable')).mockReturnValueOnce(retryPreview);
+    invoke.mockRejectedValueOnce(new Error('Preview unavailable')).mockReturnValueOnce(retryPreview)
+        .mockResolvedValueOnce({ total: 0, unreadableChannels: 0 });
     renderPrompt();
     act(() => commit('next'));
     fireEvent.click(await screen.findByRole('button', { name: '重试' }));
     act(() => commit('previous'));
     await act(async () => completePreview({ total: 1, replacements: 0, preview: { targets: ['obsolete'] } }));
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(3);
     expect(screen.queryByRole('status')).toBeNull();
+});
+
+it('rechecks a zero-target preview when a previous sync finishes writing', async () => {
+    commit('flash');
+    commit('pro');
+    const preview = { targets: ['primary'] };
+    const matching = { total: 1, replacements: 0, channelIds: [], preview };
+    let finishWrite!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce(matching)
+        .mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }))
+        .mockResolvedValueOnce({ total: 0, channelIds: [], unreadableChannels: 0 })
+        .mockResolvedValueOnce(matching);
+    renderPrompt();
+    fireEvent.click(await screen.findByRole('button', { name: '全部同步' }));
+    await act(async () => commit('flash'));
+    expect(screen.getByRole('button', { name: '全部同步' })).toBeDisabled();
+    expect(agentImSyncOffer('agent')?.fields).toEqual(['model']);
+
+    await act(async () => finishWrite({ total: 1, saved: 1 }));
+    expect(screen.getByRole('button', { name: '全部同步' })).toBeEnabled();
+    expect(invoke).toHaveBeenCalledTimes(4);
+});
+
+it('keeps the reopened panel busy while an earlier panel is applying the same offer', async () => {
+    commit('flash');
+    commit('pro');
+    const matching = { total: 1, replacements: 0, channelIds: [], preview: { targets: ['primary'] } };
+    let finishWrite!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce(matching)
+        .mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }))
+        .mockResolvedValueOnce(matching);
+    const opened = renderPrompt();
+    fireEvent.click(await screen.findByRole('button', { name: '全部同步' }));
+    opened.unmount();
+    renderPrompt();
+    expect(screen.getByRole('button', { name: '全部同步' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '取消' })).toBeDisabled();
+    await act(async () => finishWrite({ total: 1, saved: 1 }));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
+
+it('hides an outstanding replacement confirmation while another panel applies it', async () => {
+    commit('flash');
+    commit('pro');
+    const replacement = { total: 1, replacements: 1, channelIds: [], preview: { targets: ['primary'] } };
+    let finishWrite!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce(replacement)
+        .mockResolvedValueOnce(replacement)
+        .mockReturnValueOnce(new Promise(resolve => { finishWrite = resolve; }));
+    const first = within(renderPrompt().container);
+    const second = within(renderPrompt().container);
+    fireEvent.click(await first.findByRole('button', { name: '全部同步' }));
+    fireEvent.click(await second.findByRole('button', { name: '全部同步' }));
+    fireEvent.click(second.getByRole('button', { name: 'confirm replacement' }));
+    expect(first.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(first.getByRole('button', { name: '取消' })).toBeDisabled();
+    await act(async () => finishWrite({ total: 1, replaced: 1 }));
+    expect(first.queryByRole('status')).not.toBeInTheDocument();
 });

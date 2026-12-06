@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import ConfirmDialog from '@/components/ConfirmDialog';
-import { agentImSyncOffer, dismissAgentImSyncOffer, markAgentImSyncAttempt, refreshNewerAgentImSyncOffer, subscribeAgentImSync } from '@/config/agentImSyncChanges';
+import { agentImSyncOffer, beginAgentImSyncApply, dismissAgentImSyncOffer, finishAgentImSyncApply, isAgentImSyncApplying, subscribeAgentImSync } from '@/config/agentImSyncChanges';
 import { getPlatformLabel } from '@/utils/platformLabel';
 import type { AgentImSyncResult } from '@/../shared/agentImSync';
 import type { ChannelConfig } from '@/../shared/types/agent';
@@ -21,32 +21,41 @@ export default function AgentImSyncPrompt({ agentId, channels = [] }: {
 }) {
     const { t } = useTranslation('settings', { keyPrefix: 'agentSettings.imSync' });
     const offer = useSyncExternalStore(subscribeAgentImSync, () => agentImSyncOffer(agentId));
+    const applying = useSyncExternalStore(subscribeAgentImSync, () => isAgentImSyncApplying(agentId));
     const [feedback, setFeedback] = useState<Feedback>();
     const [confirmation, setConfirmation] = useState<AgentImSyncResult>();
     const [busy, setBusy] = useState(false);
+    const working = busy || applying;
     useEffect(() => {
         if (!offer) return;
         let active = true;
         const stillCurrent = () => active && agentImSyncOffer(agentId) === offer;
         void invoke<AgentImSyncResult>('cmd_sync_agent_im_defaults', { agentId, fields: offer.fields, allowReplacement: false })
-            .then(result => { if (stillCurrent()) setFeedback({ offer, kind: 'preview', result }); })
+            .then(result => {
+                if (!stillCurrent()) return;
+                if (!result.total && !result.unreadableChannels && !isAgentImSyncApplying(agentId)) {
+                    setFeedback(undefined);
+                    dismissAgentImSyncOffer(agentId, offer);
+                } else {
+                    setFeedback({ offer, kind: 'preview', result });
+                }
+            })
             .catch(() => { if (stillCurrent()) setFeedback({ offer, kind: 'error' }); });
         return () => { active = false; };
     }, [agentId, offer]);
 
-    // A new offer after a revert starts from a different baseline.
     const currentFeedback = offer && feedback?.offer === offer ? feedback : undefined;
     const refreshing = !!offer && !currentFeedback;
-    const sameBaseline = !!offer && feedback?.offer.baseline === offer.baseline;
-    const visibleFeedback = sameBaseline || (!offer && feedback?.kind === 'completed') ? feedback : undefined;
+    const sameBatch = !!offer && feedback?.offer.batch === offer.batch;
+    const visibleFeedback = sameBatch || (!offer && feedback?.kind === 'completed') ? feedback : undefined;
     const visiblePlan = visibleFeedback?.kind === 'preview' ? visibleFeedback.result : undefined;
     const plan = currentFeedback?.kind === 'preview' ? currentFeedback.result : undefined;
     const result = visibleFeedback?.kind === 'completed' ? visibleFeedback.result : undefined;
     const error = visibleFeedback?.kind === 'error';
-    if (!result && !visiblePlan?.total && !visiblePlan?.unreadableChannels && !error) return null;
+    if (!working && !result && !visiblePlan?.total && !visiblePlan?.unreadableChannels && !error) return null;
 
     const apply = async (approved?: AgentImSyncResult) => {
-        if (!offer || !currentFeedback || busy) return;
+        if (!offer || !currentFeedback || busy || isAgentImSyncApplying(agentId)) return;
         setConfirmation(undefined);
         setBusy(true);
         let attempted = false;
@@ -61,7 +70,7 @@ export default function AgentImSyncPrompt({ agentId, channels = [] }: {
                 setConfirmation(current);
                 return;
             }
-            markAgentImSyncAttempt(offer);
+            if (!beginAgentImSyncApply(agentId, offer)) return;
             attempted = true;
             const next = await invoke<AgentImSyncResult>('cmd_sync_agent_im_defaults', {
                 agentId, fields: offer.fields, preview: current.preview, allowReplacement: !!approved,
@@ -73,7 +82,7 @@ export default function AgentImSyncPrompt({ agentId, channels = [] }: {
         } catch {
             if (agentImSyncOffer(agentId) === offer) setFeedback({ offer, kind: 'error' });
         } finally {
-            if (attempted) refreshNewerAgentImSyncOffer(agentId, offer);
+            if (attempted) finishAgentImSyncApply(agentId, offer);
             setBusy(false);
         }
     };
@@ -91,24 +100,25 @@ export default function AgentImSyncPrompt({ agentId, channels = [] }: {
         ? [...new Set(affectedChannels.map(channel => getPlatformLabel(channel.type)))]
         : [];
     const platformList = platforms.map(name => t('platformName', { name })).join(t('platformSeparator'));
-    const prompt = platformList
-        ? t('promptWithPlatforms', { platforms: platformList, count: visiblePlan?.total })
-        : t('prompt', { count: visiblePlan?.total });
+    const primaryOnly = visiblePlan?.total === 1 && visiblePlan.includesPrimarySession;
+    const prompt = t(primaryOnly
+        ? platformList ? 'promptPrimaryWithPlatforms' : 'promptPrimary'
+        : platformList ? 'promptWithPlatforms' : 'prompt', { platforms: platformList, count: visiblePlan?.total });
 
     return (
-        <div aria-busy={busy || refreshing} className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
+        <div aria-busy={working || refreshing} className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
             <p role="status" className="text-sm text-[var(--ink-muted)]">
-                {busy ? t('working') : error ? t('error') : summary
+                {working ? t('working') : error ? t('error') : summary
                     || (visiblePlan?.total ? prompt
                         : visiblePlan?.unreadableChannels ? t('unreadable', { count: visiblePlan.unreadableChannels }) : t('upToDate'))}
             </p>
             {offer && (
                 <div className="ml-auto flex shrink-0 gap-3">
-                    <button type="button" disabled={busy || refreshing} onClick={() => void apply()}
+                    <button type="button" disabled={working || refreshing} onClick={() => void apply()}
                         className={`${textAction} font-medium text-[var(--accent)]`}>
                         {t(result?.failed || result?.unreadableChannels || error ? 'retry' : 'sync')}
                     </button>
-                    <button type="button" disabled={busy} onClick={() => {
+                    <button type="button" disabled={working} onClick={() => {
                         setFeedback(undefined);
                         dismissAgentImSyncOffer(agentId, offer);
                     }} className={`${textAction} text-[var(--ink-muted)]`}>
@@ -116,7 +126,7 @@ export default function AgentImSyncPrompt({ agentId, channels = [] }: {
                     </button>
                 </div>
             )}
-            {confirmation && plan === confirmation && (
+            {!working && confirmation && plan === confirmation && (
                 <ConfirmDialog title={t('confirmTitle')} message={t('confirmMessage', { count: plan.replacements })}
                     confirmText={t('sync')} confirmVariant="primary" disableEnterShortcut
                     onConfirm={() => void apply(confirmation)} onCancel={() => setConfirmation(undefined)} />

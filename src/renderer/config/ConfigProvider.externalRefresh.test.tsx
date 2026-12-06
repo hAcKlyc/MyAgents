@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConfigProvider } from './ConfigProvider';
+import { agentImSyncOffer, observeAgentImDefaults } from './agentImSyncChanges';
 import { DEFAULT_CONFIG, type AppConfig, type Project, type Provider } from './types';
 import { useConfigData } from './useConfigData';
 import { useConfigActions } from './useConfigActions';
@@ -113,13 +114,14 @@ function project(id: string, name: string, path: string): Project {
 
 function Probe() {
   const { config, projects, providers, apiKeys, providerVerifyStatus, error } = useConfigData();
-  const { updateConfig, updateCustomProvider, addProject } = useConfigActions();
+  const { updateConfig, updateCustomProvider, addProject, refreshProviderData } = useConfigActions();
   React.useEffect(() => { mocks.addProjectAction = addProject; }, [addProject]);
   return (
     <>
       <output data-testid="snapshot">
         {JSON.stringify({
           defaultProviderId: config.defaultProviderId,
+          model: config.agents?.[0]?.model,
           projects: projects.map(project => project.id),
           providers: providers.map(item => item.id),
           apiKeys: Object.keys(apiKeys),
@@ -130,6 +132,7 @@ function Probe() {
       <button type="button" onClick={() => void updateConfig({ defaultProviderId: 'local-provider' })}>
         Save local config
       </button>
+      <button type="button" onClick={() => void refreshProviderData()}>Refresh provider data</button>
       <button
         type="button"
         onClick={() => providers[0] && void updateCustomProvider(
@@ -181,6 +184,36 @@ describe('ConfigProvider external config invalidation', () => {
       agentProjections: [],
       diagnostics: [],
     });
+  });
+
+  it('does not create an IM sync offer from a provisional Agent write read during Tab activation', async () => {
+    const agent = { id: 'rollback-agent', name: 'Agent', enabled: true, channels: [], model: 'before', permissionMode: 'auto' as const };
+    const settled = { ...mocks.config, agents: [agent] };
+    await act(async () => {
+      mocks.config = settled;
+      observeAgentImDefaults(settled);
+      render(<ConfigProvider><Probe /></ConfigProvider>);
+    });
+    await waitFor(() => expect(screen.getByTestId('snapshot')).toHaveTextContent('"model":"before"'));
+    let finishRollback!: () => void;
+    const pendingWrite = new Promise<void>(resolve => { finishRollback = resolve; });
+    let observer: Promise<unknown> | undefined;
+    mocks.withAgentConfigIntentLock.mockImplementation(async (run: () => Promise<unknown>) => {
+      observer = pendingWrite.then(run);
+      return observer;
+    });
+    mocks.config = { ...settled, agents: [{ ...agent, model: 'provisional' }] };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh provider data' }));
+    await waitFor(() => expect(screen.getByTestId('snapshot')).toHaveTextContent('"model":"provisional"'));
+    expect(agentImSyncOffer(agent.id)).toBeUndefined();
+    expect(observer).toBeDefined();
+
+    await act(async () => {
+      mocks.config = settled;
+      finishRollback();
+      await observer;
+    });
+    expect(agentImSyncOffer(agent.id)).toBeUndefined();
   });
 
   it('keeps persisted config intact after asynchronous startup maintenance', async () => {

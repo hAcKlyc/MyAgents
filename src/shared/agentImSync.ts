@@ -5,6 +5,7 @@ export interface AgentImSyncResult {
   total: number;
   replacements: number;
   channelIds: string[];
+  includesPrimarySession: boolean;
   preview?: Record<string, unknown>;
   saved: number;
   deferred: number;
