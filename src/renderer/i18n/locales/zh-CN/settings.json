@@ -2210,8 +2210,8 @@
     "enableTitle": "启用",
     "enableDescription": "显示桌面悬浮入口和伴侣窗口。",
     "generalTitle": "通用设置",
-    "workspaceBindingTitle": "绑定工作区",
-    "workspaceBindingDescription": "默认跟随启动页工作区，也可以固定到某个项目。",
+    "workspaceBindingTitle": "绑定 Agent 工作区",
+    "workspaceBindingDescription": "跟随启动页的默认工作区，或绑定到指定的 Agent 工作区。",
     "followDefaultWorkspace": "跟随默认工作区",
     "hoverPeekTitle": "悬停预览浮窗",
     "hoverPeekDescription": "鼠标移到悬浮球上时自动展开半透明浮窗；关闭后点击悬浮球仍可打开。",
@@ -2266,6 +2266,7 @@
       "importPetdexFailed": "Petdex 链接导入失败：{{message}}",
       "chooseFileFailed": "选择文件失败：{{message}}",
       "workspaceBindingUpdated": "工作区绑定已更新",
+      "workspaceBindingFailed": "保存工作区绑定失败：{{message}}",
       "hoverPeekEnabled": "已开启悬停预览浮窗",
       "hoverPeekDisabled": "已关闭悬停预览浮窗"
     }

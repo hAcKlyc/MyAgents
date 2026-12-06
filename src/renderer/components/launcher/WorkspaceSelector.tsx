@@ -1,5 +1,5 @@
 /**
- * WorkspaceSelector - Dropdown workspace selector for Launcher brand section.
+ * WorkspaceSelector - Agent workspace selector for Launcher and Settings.
  *
  * Layout (post-PRD-0.2.7 layout polish):
  *   ┌─ Agent 工作区 ─────────────────────────────────┐
@@ -43,6 +43,8 @@ interface WorkspaceSelectorProps {
     onSelect: (project: Project) => void;
     onAddFolder?: () => void;
     variant?: 'launcher' | 'panel';
+    /** Let settings that store a workspace override clear it and follow the default. */
+    followDefault?: { label: string; onSelect: () => void };
     /** Promote a project to default workspace. When omitted (e.g. caller has no
      *  config write access), the hover-only "设为默认" button is hidden. */
     onSetDefault?: (project: Project) => void;
@@ -81,6 +83,7 @@ export default function WorkspaceSelector({
     onAddFolder,
     onSetDefault,
     variant = 'launcher',
+    followDefault,
 }: WorkspaceSelectorProps) {
     const { t } = useTranslation('launcher');
     const [isOpen, setIsOpen] = useState(false);
@@ -98,7 +101,7 @@ export default function WorkspaceSelector({
         return orderWorkspaceSelectorProjects(projects, defaultWorkspacePath);
     }, [projects, defaultWorkspacePath]);
 
-    if (projects.length === 0) {
+    if (projects.length === 0 && !followDefault) {
         return (
             <button
                 onClick={onAddFolder}
@@ -115,15 +118,19 @@ export default function WorkspaceSelector({
         <>
             <button
                 ref={triggerRef}
+                type="button"
+                aria-expanded={isOpen}
                 onClick={() => setIsOpen(!isOpen)}
                 className={`${variant === 'panel'
                     ? 'flex w-full min-w-0 items-center gap-3 rounded-lg border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]'
                     : 'inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)]'
                 } text-left transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]`}
             >
-                <WorkspaceIcon icon={selectedProject?.icon} size={16} />
+                {(selectedProject || !followDefault) && <WorkspaceIcon icon={selectedProject?.icon} size={16} />}
                 <span className={variant === 'panel' ? 'min-w-0 flex-1 truncate' : 'max-w-[120px] truncate'}>
-                    {selectedProject ? (selectedProject.displayName || getFolderName(selectedProject.path)) : t('workspaceSelector.selectWorkspace')}
+                    {selectedProject
+                        ? selectedProject.displayName || getFolderName(selectedProject.path)
+                        : followDefault?.label ?? t('workspaceSelector.selectWorkspace')}
                 </span>
                 <ChevronUpIcon className={`h-3 w-3 shrink-0 transition-transform ${isOpen ? '' : 'rotate-180'}`} />
             </button>
@@ -144,6 +151,23 @@ export default function WorkspaceSelector({
                  *  rounded-corner clipping; nested div is the correct way to
                  *  add scroll without fighting Tailwind's class order. */}
                 <div className="max-h-72 overflow-y-auto py-1">
+                    {followDefault && (
+                        <button
+                            type="button"
+                            aria-pressed={!selectedProject}
+                            onClick={() => {
+                                followDefault.onSelect();
+                                setIsOpen(false);
+                            }}
+                            className={`w-full border-b border-[var(--line)] px-3 py-2 text-left text-sm font-medium transition-colors ${
+                                selectedProject
+                                    ? 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
+                                    : 'bg-[var(--accent)]/10 text-[var(--accent)]'
+                            }`}
+                        >
+                            {followDefault.label}
+                        </button>
+                    )}
                     {orderedProjects.map(project => {
                         const isDefault = workspacePathsEqual(project.path, defaultWorkspacePath);
                         const isSelected = selectedProject?.id === project.id;

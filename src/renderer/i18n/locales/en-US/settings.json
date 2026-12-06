@@ -2210,8 +2210,8 @@
     "enableTitle": "Enable",
     "enableDescription": "Show the floating desktop entry point and companion window.",
     "generalTitle": "General Settings",
-    "workspaceBindingTitle": "Bound Workspace",
-    "workspaceBindingDescription": "Follow the launcher workspace by default, or pin the pet to a specific project.",
+    "workspaceBindingTitle": "Bind Agent Workspace",
+    "workspaceBindingDescription": "Follow the default workspace on the start page, or bind the pet to a specific Agent workspace.",
     "followDefaultWorkspace": "Follow default workspace",
     "hoverPeekTitle": "Hover Preview Window",
     "hoverPeekDescription": "Automatically open a translucent preview when the cursor hovers over the floating ball. When off, clicking the ball still opens it.",
@@ -2266,6 +2266,7 @@
       "importPetdexFailed": "Failed to import Petdex link: {{message}}",
       "chooseFileFailed": "Failed to choose file: {{message}}",
       "workspaceBindingUpdated": "Workspace binding updated",
+      "workspaceBindingFailed": "Failed to save workspace binding: {{message}}",
       "hoverPeekEnabled": "Hover preview window enabled",
       "hoverPeekDisabled": "Hover preview window disabled"
     }

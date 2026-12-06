@@ -16,16 +16,16 @@ import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 
 import ConfirmDialog from '@/components/ConfirmDialog';
-import CustomSelect from '@/components/CustomSelect';
 import { ExternalLink } from '@/components/ExternalLink';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
 import { useToast } from '@/components/Toast';
+import WorkspaceSelector from '@/components/launcher/WorkspaceSelector';
+import { isProjectActiveForUser, type Project } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useTauriFileDrop } from '@/hooks/useTauriFileDrop';
 import { track } from '@/analytics';
 import { isTauriEnvironment } from '@/utils/browserMock';
-import { shortenPathForDisplay } from '@/utils/pathDetection';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import {
     BUILTIN_PET_PACKS,
@@ -292,7 +292,7 @@ function PetdexImportDialog({
 export default function FloatingBallPetSettings() {
     const { t } = useTranslation('settings');
     const tRef = useRef(t);
-    const { config, updateConfig, projects, addProject } = useConfig();
+    const { config, updateConfig, projects } = useConfig();
     const toast = useToast();
     const [installedPacks, setInstalledPacks] = useState<PetPack[]>([]);
     const [loadingInstalled, setLoadingInstalled] = useState(false);
@@ -318,17 +318,25 @@ export default function FloatingBallPetSettings() {
             ...installedPacks.filter((pack) => !builtinIds.has(pack.id)),
         ];
     }, [installedPacks]);
-    const workspaceOptions = useMemo(
-        () => [
-            { value: '', label: t('floatingBallPet.followDefaultWorkspace') },
-            ...projects.map((project) => ({
-                value: project.path,
-                label: shortenPathForDisplay(project.path),
-                icon: <FolderOpenIcon className="h-3.5 w-3.5" />,
-            })),
-        ],
-        [projects, t],
-    );
+    const workspaceProjects = useMemo(() => projects.filter(isProjectActiveForUser), [projects]);
+    const { floatingBallWorkspaceOverride: boundPath, floatingBallWorkspaceOverrideProjectId: boundId } = config;
+    const boundProject = projects.find(project =>
+        boundId ? project.id === boundId : workspacePathsEqual(project.path, boundPath)
+    ) ?? null;
+
+    const setWorkspaceBinding = async (project: Project | null) => {
+        try {
+            await updateConfig({
+                floatingBallWorkspaceOverride: project?.path ?? null,
+                floatingBallWorkspaceOverrideProjectId: project?.id,
+            });
+            toast.success(t('floatingBallPet.toasts.workspaceBindingUpdated'));
+        } catch (error) {
+            toast.error(t('floatingBallPet.toasts.workspaceBindingFailed', {
+                message: error instanceof Error ? error.message : String(error),
+            }));
+        }
+    };
 
     const refreshInstalled = useCallback(async () => {
         const seq = refreshSeqRef.current + 1;
@@ -593,21 +601,19 @@ export default function FloatingBallPetSettings() {
                                 {t('floatingBallPet.workspaceBindingDescription')}
                             </p>
                         </div>
-                        <CustomSelect
-                            value={projects.find(project => project.id === config.floatingBallWorkspaceOverrideProjectId)?.path
-                                ?? config.floatingBallWorkspaceOverride ?? ''}
-                            size="md"
-                            options={workspaceOptions}
-                            onChange={async (value) => {
-                                const next = value || null;
-                                const project = next
-                                    ? projects.find(project => workspacePathsEqual(project.path, next)) ?? await addProject(next)
-                                    : undefined;
-                                await updateConfig({ floatingBallWorkspaceOverride: next, floatingBallWorkspaceOverrideProjectId: project?.id });
-                                toast.success(t('floatingBallPet.toasts.workspaceBindingUpdated'));
-                            }}
-                            className="w-full shrink-0 sm:w-72"
-                        />
+                        <div className="w-full shrink-0 sm:w-72">
+                            <WorkspaceSelector
+                                projects={workspaceProjects}
+                                selectedProject={boundProject}
+                                defaultWorkspacePath={config.defaultWorkspacePath}
+                                variant="panel"
+                                onSelect={setWorkspaceBinding}
+                                followDefault={{
+                                    label: t('floatingBallPet.followDefaultWorkspace'),
+                                    onSelect: () => void setWorkspaceBinding(null),
+                                }}
+                            />
+                        </div>
                     </div>
                     <div className="mt-4 flex flex-col items-start gap-4 border-t border-[var(--line)] pt-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
                         <div className="min-w-0 flex-1">
