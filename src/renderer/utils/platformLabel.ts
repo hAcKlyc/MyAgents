@@ -8,8 +8,7 @@
 //     plugin's display name (fallbacks to the bare platform slug).
 //   • Anything else → the raw type string unchanged.
 //
-// Used by places that show a user-friendly channel badge (AgentCardList,
-// NotificationConfigEditor, etc.) so the mapping stays in one file and
+// Used by places that show a user-friendly channel badge (such as NotificationConfigEditor) so the mapping stays in one file and
 // adding a new built-in platform or promoted plugin is a single-point edit.
 
 import { findPromotedByPlatform } from '@/components/ImSettings/promotedPlugins';

@@ -34,6 +34,39 @@ pub(super) fn primary_mutation_lock(agent_id: &str) -> Arc<Mutex<()>> {
     lifecycle_lock(format!("agent:{agent_id}:primary"))
 }
 
+/// Keep Agent -> peer order for role selection. A busy peer waits without
+/// pinning the Agent fence, then rechecks its role before accepting work.
+async fn admit_private_peer<F>(
+    primary: Arc<Mutex<()>>,
+    peer: &Arc<Mutex<()>>,
+    rotate: bool,
+    mut prepare: impl FnMut() -> F,
+) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, Option<String>), String>
+where
+    F: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    loop {
+        {
+            let _primary = primary.lock().await;
+            let target = prepare().await?;
+            if rotate && target.is_some() {
+                return Ok((None, target));
+            }
+            if let Ok(guard) = peer.clone().try_lock_owned() {
+                return Ok((Some(guard), target));
+            }
+        }
+        // The peer might have changed roles while this operation queued.
+        drop(peer.lock().await);
+    }
+}
+
+async fn private_peer_lock(locks: &PeerLocks, session_key: &str) -> Arc<Mutex<()>> {
+    locks.lock().await.entry(session_key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 pub(super) fn legacy_bot_lifecycle_lock(bot_id: &str) -> Arc<Mutex<()>> {
     lifecycle_lock(format!("legacy:{bot_id}"))
 }
@@ -1979,41 +2012,35 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                     if command == Some("/new") {
                         adapter_for_reply.ack_processing(&chat_id, &message_id).await;
                         let primary_link = agent_link_for_loop.read().await.clone();
-                        let primary_fence = if let Some(link) = primary_link.as_ref() {
-                            Some(primary_mutation_lock(&link.agent_id).lock_owned().await)
-                        } else {
-                            None
-                        };
-                        if let Some(link) = primary_link.as_ref() {
-                            let primary = super::primary_session::prepare_private_peer(
-                                &app_clone, &link.agent_id, &link.channel_id, &session_key,
-                                &chat_id, &router_clone, &health_clone, true,
+                        let peer_lock = private_peer_lock(&peer_locks_for_loop, &session_key).await;
+                        let _peer_guard = if let Some(link) = primary_link.as_ref() {
+                            let admission = admit_private_peer(
+                                primary_mutation_lock(&link.agent_id), &peer_lock, true,
+                                || super::primary_session::prepare_private_peer(
+                                    &app_clone, &link.agent_id, &link.channel_id, &session_key,
+                                    &chat_id, &router_clone, &health_clone, true,
+                                ),
                             ).await;
-                            match primary {
-                                Ok(None) => {}
+                            match admission {
+                                Ok((guard, None)) => guard,
                                 result => {
-                                    drop(primary_fence);
                                     model_menus.remove(&session_key);
                                     adapter_for_reply.ack_clear(&chat_id, &message_id).await;
                                     let reply = match result {
-                                        Ok(Some(session_id)) => format!("✅ 已创建新对话 ({})", short_session_id(&session_id)),
+                                        Ok((_, Some(session_id))) => {
+                                            super::primary_session::sync_current_live_bindings(&app_clone, &link.agent_id, &session_id).await;
+                                            format!("✅ 已创建新对话 ({})", short_session_id(&session_id))
+                                        }
                                         Err(error) => format!("创建新对话失败：{error}"),
-                                        Ok(None) => unreachable!(),
+                                        Ok((_, None)) => unreachable!(),
                                     };
                                     let _ = send_immediate_reply(adapter_for_reply.as_ref(), &msg, &reply).await;
                                     continue;
                                 }
                             }
-                        }
-                        let peer_lock = {
-                            let mut locks = peer_locks_for_loop.lock().await;
-                            locks
-                                .entry(session_key.clone())
-                                .or_insert_with(|| Arc::new(Mutex::new(())))
-                                .clone()
+                        } else {
+                            Some(peer_lock.lock_owned().await)
                         };
-                        let _peer_guard = peer_lock.lock().await;
-                        drop(primary_fence);
                         let runtime = runtime_for_loop.read().await.clone();
                         let (client, workspace, owner) = { let router = router_clone.lock().await; (router.http_client().clone(), router.peer_session_workspace(&session_key).unwrap_or_else(|| router.default_workspace_path()), router.channel_owner().map(|(a, c)| (a.to_string(), c.to_string()))) };
                         let result = match super::team_ai::birth_for_peer(&client, &manager_clone, &workspace.to_string_lossy(), owner.as_ref().map(|(a, c)| (a.as_str(), c.as_str())), &session_key).await {
@@ -2398,34 +2425,25 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                         } else {
                             None
                         };
-                        let (primary_fence, primary_target) = if let Some(link) = primary_link.as_ref() {
-                            let fence = primary_mutation_lock(&link.agent_id).lock_owned().await;
-                            let result = super::primary_session::prepare_private_peer(
-                                &task_app, &link.agent_id, &link.channel_id, &session_key,
-                                &chat_id, &task_router, &task_health, false,
-                            ).await;
-                            match result {
-                                Ok(target) => (Some(fence), target),
+                        let peer_lock = private_peer_lock(&task_locks, &session_key).await;
+                        let (_peer_guard, primary_target) = if let Some(link) = primary_link.as_ref() {
+                            match admit_private_peer(
+                                primary_mutation_lock(&link.agent_id), &peer_lock, false,
+                                || super::primary_session::prepare_private_peer(
+                                    &task_app, &link.agent_id, &link.channel_id, &session_key,
+                                    &chat_id, &task_router, &task_health, false,
+                                ),
+                            ).await {
+                                Ok(admission) => admission,
                                 Err(error) => {
-                                    drop(fence);
                                     let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
                                         "session_snapshot_unavailable", &error).await;
                                     return;
                                 }
                             }
                         } else {
-                            (None, None)
+                            (Some(peer_lock.clone().lock_owned().await), None)
                         };
-                        // Serialize requests to the same peer after resolving the Agent role.
-                        let peer_lock = {
-                            let mut locks = task_locks.lock().await;
-                            locks
-                                .entry(session_key.clone())
-                                .or_insert_with(|| Arc::new(Mutex::new(())))
-                                .clone()
-                        };
-                        let _peer_guard = peer_lock.lock().await;
-                        drop(primary_fence);
 
                         // 2. Acquire global semaphore (rate limit across all peers)
                         let _permit = match task_sem.clone().acquire_owned().await {
@@ -2450,10 +2468,14 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
 
                         if let Some(link) = primary_link.as_ref() {
                             if let Some(target) = primary_target.as_deref() {
-                                super::primary_session::project_bound_peer(
+                                if let Err(error) = super::primary_session::project_bound_peer(
                                     &task_router, &task_health, &task_consumers, &task_manager,
                                     &link.channel_id, &session_key, target,
-                                ).await;
+                                ).await {
+                                    let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
+                                        "session_snapshot_unavailable", &error).await;
+                                    return;
+                                }
                             } else if let Err(error) = super::primary_session::clear_unlisted_primary_route(
                                 &task_router, &task_health, &task_consumers, &task_manager,
                                 &link.agent_id, &link.channel_id, &session_key,
@@ -3491,6 +3513,29 @@ fn merge_media_group(mut messages: Vec<ImMessage>) -> ImMessage {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn busy_private_peer_does_not_hold_the_agent_admission_fence() {
+        let primary = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let a = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let b = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let active = a.lock().await;
+        let second_waiting = tokio::sync::Notify::new();
+        let queued_a = super::admit_private_peer(primary.clone(), &a, false, || async {
+            second_waiting.notify_one();
+            Ok(None)
+        });
+        let admission_b = async {
+            second_waiting.notified().await;
+            let (guard, _) = super::admit_private_peer(primary, &b, false, || async { Ok(None) }).await.unwrap();
+            assert!(guard.is_some());
+            drop(active);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let (a, ()) = tokio::join!(queued_a, admission_b);
+            assert!(a.unwrap().0.is_some());
+        }).await.unwrap();
+    }
+
     #[test]
     fn refreshed_group_name_cannot_transfer_approval_to_another_id() {
         use super::super::peer_names::{merge_peer_names, PeerDisplayName, PeerKind};

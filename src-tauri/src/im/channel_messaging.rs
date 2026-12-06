@@ -26,8 +26,12 @@ pub(crate) struct ChannelCapability {
 }
 
 pub(crate) fn configured_channels() -> Vec<ChannelCapability> {
+    configured_channels_for_agents(config_store::read_agent_configs_from_disk())
+}
+
+fn configured_channels_for_agents(agents: Vec<super::types::AgentConfigRust>) -> Vec<ChannelCapability> {
     let mut channels = Vec::new();
-    for agent in config_store::read_agent_configs_from_disk() {
+    for agent in agents {
         for channel in agent.channels {
             channels.push(ChannelCapability {
                 health_path: health::agent_channel_health_path(&agent.id, &channel.id),
@@ -171,23 +175,21 @@ pub(crate) async fn resolve_scope(
     workspace: &Path,
     origin: Option<(&str, &str)>,
 ) -> Result<ResolvedChannelScope, String> {
-    let channels = configured_channels();
-    let (primary_peers, role) = session_delivery::PrimaryPeerSessions::scope_for_session(session);
-    let (primary_agent_id, primary_bindings) = role.unzip();
+    let configured_agents = config_store::read_agent_configs_from_disk();
+    let (primary_peers, role) = session_delivery::PrimaryPeerSessions::snapshot(&configured_agents, Some(session));
+    let channels = configured_channels_for_agents(configured_agents);
     let (live, live_channels) =
-        session_delivery::exact_live_bindings(agents, bots, session, primary_bindings.is_some())
+        session_delivery::exact_live_bindings(agents, bots, session, role.is_some())
             .await;
-    let mut scope = resolve_scope_from_channels(
+    resolve_scope_from_channels(
         channels,
         (&live, &live_channels),
         session,
         workspace,
-        primary_bindings,
+        role,
         origin,
         &primary_peers,
-    )?;
-    scope.primary_agent_id = primary_agent_id;
-    Ok(scope)
+    )
 }
 
 /// Resolve one coherent live snapshot against configured connection metadata.
@@ -201,7 +203,7 @@ pub(crate) fn resolve_scope_from_channels(
     ),
     session: &str,
     workspace: &Path,
-    primary_bindings: Option<Vec<PrimaryImBinding>>,
+    role: Option<session_delivery::PrimaryRole>,
     origin: Option<(&str, &str)>,
     primary_peers: &session_delivery::PrimaryPeerSessions,
 ) -> Result<ResolvedChannelScope, String> {
@@ -219,6 +221,7 @@ pub(crate) fn resolve_scope_from_channels(
             channel.platform = adapter.routing_platform()?;
         }
     }
+    let (primary_agent_id, primary_bindings) = role.unzip();
     let live_targets = match &primary_bindings {
         Some(primary) => session_delivery::ordered_primary_targets(live, primary),
         None => live
@@ -295,7 +298,7 @@ pub(crate) fn resolve_scope_from_channels(
                 .find(|channel| channel.id == target.channel_id)
         })
         .and_then(|channel| channel.agent_id.clone());
-    let agent_id = match bound_agent {
+    let agent_id = match primary_agent_id.clone().or(bound_agent) {
         Some(agent) => Some(agent),
         None if binding.is_none() && !channels.is_empty() => {
             config_store::project_agent_for_workspace(workspace)?
@@ -324,7 +327,7 @@ pub(crate) fn resolve_scope_from_channels(
         live_adapters,
         primary_live_targets,
         primary_bindings,
-        primary_agent_id: None,
+        primary_agent_id,
         binding,
         source_type,
         binding_name,
@@ -395,7 +398,7 @@ mod primary_tests {
             (&[], &Default::default()),
             "s",
             Path::new("/synthetic"),
-            Some(Vec::new()),
+            Some(("a".into(), Vec::new())),
             None,
             &Default::default(),
         )
@@ -431,7 +434,7 @@ mod primary_tests {
                 source_id: None,
             })
             .collect();
-        let resolve = |bindings, origin| {
+        let resolve = |bindings: Option<Vec<PrimaryImBinding>>, origin| {
             resolve_scope_from_channels(
                 vec![ChannelCapability {
                     id: "bot".into(),
@@ -445,7 +448,7 @@ mod primary_tests {
                 (&live, &Default::default()),
                 "s",
                 Path::new("/synthetic"),
-                bindings,
+                bindings.map(|bindings| ("a".into(), bindings)),
                 origin,
                 &Default::default(),
             )

@@ -153,7 +153,7 @@ private 和 group 使用不同、稳定的 peer session key。每个 binding 记
 
 IM与Desktop可以共享同一个Product Session，但owner保持独立。Tab关闭只释放Tab，Channel轮换只释放目标Agent owner；两边都不能reset或迁移无关使用方的owner。
 
-peer binding 是持久关联，Agent owner 是当前进程的执行租约：重启恢复或空闲释放后，binding 可以存在而 Agent owner 不存在。桌面「新对话」由 Router 校验当前 binding，SidecarManager 允许当前 Tab 单独、或连同对应 Agent 租约一起迁移；其它 owner 与 recovering 实例仍禁止整进程迁移，但桌面可打开独立新会话，原渠道 binding 保留在 source。忙碌的渠道会话同样保留已有执行与绑定，只有空闲且可迁移的会话才联合移动 Tab 与渠道。离线渠道绑定不会阻止桌面另起对话。所有桌面新对话入口统一经 Rust Session lifecycle，不能根据前端尚未加载或过期的渠道标签选择普通 reset。迁移先在 Node 的 mutation boundary 内校验 source、freeze、reset 并完成新元数据持久化，再发布 Router / Manager target；任何不确定结果须先退休原 writer，才允许 source 恢复，避免超时后的迟到 reset 穿透回滚。当前端口只由 SidecarManager 提供，迁移时按实际 Agent 租约更新 Router 端口：已持有则保留当前端口以继续空闲回收，未持有则为 0，下次 Channel ensure 重新关联执行租约与 consumer。私聊 `/new` 只轮换 binding，不要求旧 Agent 租约仍在；活跃来源从 SidecarManager 获取端口完成 freeze，保留其它使用方和历史。
+peer binding 是持久关联，Agent owner 是当前进程的执行租约。桌面原 Tab 换新始终打开新发布的 Session，普通渠道绑定留在来源。私聊 `/new` 轮换 binding，活跃来源经 SidecarManager 取得当前 generation 冻结运行配置，保留历史与其它使用方。恢复旧格式时，Router、私聊历史和主对话绑定使用同一套 Agent peer key。
 
 `/new` 仅支持私聊，在 per-peer fence 内处理：
 
@@ -163,9 +163,9 @@ peer binding 是持久关联，Agent owner 是当前进程的执行租约：重�
 - 旧 consumer 有已接纳 request 时，复用 BackgroundCompletion owner 留到原请求 terminal 后退出，再释放精确 owner；历史与其它 Tab/Task/Goal owner 保留；
 - 命令无需启动目标 Runtime；首条普通消息经标准 ensure 唤醒。
 
-desktop handover、heartbeat、模型选择和 surface migration 复用同一 per-peer fence。桌面主动的不兼容切换仍允许将当前渠道 binding 接管到新 Session，确认框明确告知转移；历史来源 tag 本身不授予 binding 修改权限。
+desktop handover、heartbeat、模型选择和入站接纳复用同一 per-peer fence。等待繁忙私聊时释放 Agent 主指针锁，入队前重新裁决角色。桌面主动的不兼容切换仍允许将当前渠道 binding 接管到新 Session，确认框明确告知转移；历史来源 tag 本身不授予 binding 修改权限。
 
-普通 Session 保持一对一 handover。仅当前主对话允许聚合显式绑定的多个私聊，入站任务持有精确 `(channel_id, session_key)`。主对话的桌面换新、私聊 `/new` 和切 Runtime 先发布新 Session，再由 `primary_session.rs` 提交指针并更新绑定投影。普通渠道解析和删除校验按已提交指针裁决重连前的旧路由，重连再修复投影。旧 consumer 在已接纳回复结算后释放精确渠道和 peer 租约，同一私聊重绑时继续保护尚未结算的轮次。
+普通 Session 保持一对一 handover。仅当前主对话允许聚合显式绑定的多个私聊，入站任务持有精确 `(channel_id, session_key)`。主对话的桌面换新、私聊 `/new` 和切 Runtime 先发布新 Session，再由 `primary_session.rs` 提交指针并更新绑定投影。绑定以单条渠道与私聊为单位。添加先提交配置。解绑先准备可从配置重建的持久路由投影，配置提交后才撤销在线路由和旧执行租约。路由和投递以已提交的指针及绑定裁决，重连修复投影。退出个人模式时先停止共享路由，保留主指针对旧历史的删除保护，直到普通私聊关联已经持久化。旧 consumer 在已接纳回复结算后释放精确渠道和 peer 租约，同一私聊重绑时继续保护尚未结算的轮次。
 
 私聊的真实入站活动随已有 peer history 保存。解绑、重绑与换新只更新 Session 指向，降级时按私聊活动时间保留一路。离线渠道解除旧路由时保留历史私聊身份，供再次开启主对话时恢复绑定。发往其他私聊的助手镜像在 ReplyRouter 首次收到该请求的成功生产终态时分发，来源渠道单独结算回复投递。
 

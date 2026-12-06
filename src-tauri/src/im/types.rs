@@ -1360,7 +1360,8 @@ pub fn plan_legacy_primary_im_migration(
             .last_active_private_target
             .as_ref()
             .is_some_and(|last| {
-                last.channel_id == binding.channel_id && last.session_key == binding.session_key
+                last.channel_id == binding.channel_id
+                    && super::router::canonical_agent_peer_key(&agent.id, &last.session_key) == binding.session_key
             })
         {
             return Some((Consumed, Some(binding)));
@@ -1831,12 +1832,6 @@ impl ChannelConfigRust {
 pub struct AgentConfigPatch {
     #[serde(default)]
     pub reconcile_primary_mode: bool,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    pub primary_session_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    pub primary_session_im_bindings: Option<Option<Vec<PrimaryImBinding>>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    pub primary_im_auto_bind_state: Option<Option<PrimaryImAutoBindState>>,
     pub name: Option<String>,
     pub icon: Option<String>,
     pub enabled: Option<bool>,
@@ -1965,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_config_and_nullable_patch_round_trip() {
+    fn primary_config_round_trip() {
         use serde_json::json;
         let mut row = json!({"id":"a","name":"Agent","enabled":true});
         let legacy: AgentConfigRust = serde_json::from_value(row.clone()).unwrap();
@@ -1987,28 +1982,6 @@ mod tests {
             for key in fields {
                 assert_eq!(row[key], saved[key]);
             }
-            let patch: AgentConfigPatch = serde_json::from_value(row.clone()).unwrap();
-            assert_eq!(
-                patch.primary_im_auto_bind_state,
-                Some(config.primary_im_auto_bind_state)
-            );
-            assert_eq!(patch.primary_session_id, Some(config.primary_session_id));
-            assert_eq!(
-                patch.primary_session_im_bindings,
-                Some(config.primary_session_im_bindings)
-            );
-        }
-        for (value, present) in [
-            (json!({}), false),
-            (
-                json!({"primarySessionId":null,"primarySessionImBindings":null,"primaryImAutoBindState":null}),
-                true,
-            ),
-        ] {
-            let patch: AgentConfigPatch = serde_json::from_value(value).unwrap();
-            assert_eq!(patch.primary_session_id, present.then_some(None));
-            assert_eq!(patch.primary_session_im_bindings, present.then_some(None));
-            assert_eq!(patch.primary_im_auto_bind_state, present.then_some(None));
         }
     }
 

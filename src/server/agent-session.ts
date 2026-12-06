@@ -2,7 +2,7 @@ import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
 import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from './session-core/channel-context';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from './tools/channel-messaging';
-import { desktopContextOf } from '../shared/agentMentions';
+import { desktopContextOf, restoreDesktopQueryText } from '../shared/agentMentions';
 import { buildTurnProviderAnalytics } from './session-core/turn-analytics';
 import { selectBuiltinRewindBoundary } from './session-core/builtin-rewind-boundary';
 import { createBuiltinInterruptController } from './builtin-session/interrupt';
@@ -214,7 +214,6 @@ import {
   getPendingProductSessionMaterialization as getPendingDesktopMaterialization,
   isLazySessionMaterializationAllowed,
   preparePendingProductSession,
-  publishCurrentProductSessionMetadata,
   resetProductSessionMaterializationState as resetSessionMaterializationState,
   rollbackPendingProductSession,
   setCurrentProductSessionId,
@@ -1071,6 +1070,7 @@ async function surfaceBuiltinUserMessage(
         content: surface.message.content,
         timestamp: surface.message.timestamp,
         attachments: surface.message.attachments,
+        desktopQuery: surface.message.desktopQuery,
       },
     });
   }
@@ -1171,6 +1171,7 @@ async function surfaceInFlightQueueItem(
       content: userMessage.content,
       timestamp: userMessage.timestamp,
       attachments: userMessage.attachments,
+      desktopQuery: userMessage.desktopQuery,
     },
   });
 
@@ -5887,19 +5888,6 @@ export async function materializePendingDesktopSession(
   });
 }
 
-export async function materializeCurrentSessionMetadataForPublishedReset(scenario: SessionMaterializationScenario = 'agent-channel'): Promise<void> {
-  const result = await publishCurrentProductSessionMetadata((targetSessionId) => {
-    const { meta, snapshotKind } = createMetadataForSessionId(
-      targetSessionId,
-      'New Chat',
-      scenario,
-    );
-    if (!isLiveFollowScenario(scenario)) Object.assign(meta, buildOwnedFreezeSnapshotPatch());
-    return { metadata: meta, snapshotKind };
-  });
-  console.log(`[agent] session ${result.sessionId} persisted to SessionStore (published reset, snapshot=${result.snapshotKind})`);
-}
-
 /** Localize SDK/system error transcriptState.messages for IM end-users */
 function localizeImError(rawError: string): string {
   if (!rawError) return '模型处理消息时出错';
@@ -10408,7 +10396,7 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       if (!item.deferVisibleAdmission) broadcast('queue:cancelled', { queueId });
       console.log(`[agent] Queue item ${queueId} cancelled from queueState.messageQueue (wasQueued=${item.wasQueued})`);
       settleCancelledInputActivity();
-      return { status: 'cancelled', cancelledText: item.messageText };
+      return { status: 'cancelled', cancelledText: restoreDesktopQueryText(item.messageText, item.desktopQuery) };
     }
     case 'pending-mid-turn': {
       const pending = removed.pending!;
@@ -10421,7 +10409,10 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       settleCancelledInputActivity();
       return {
         status: 'cancelled',
-        cancelledText: typeof pending.userMessage.content === 'string' ? pending.userMessage.content : '',
+        cancelledText: restoreDesktopQueryText(
+          typeof pending.userMessage.content === 'string' ? pending.userMessage.content : undefined,
+          pending.sourceItem.desktopQuery,
+        ),
       };
     }
     case 'turn-boundary': {
@@ -10453,14 +10444,14 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       if (!invisibleAdmission) broadcast('queue:cancelled', { queueId });
       console.log(`[agent] Queue item ${queueId} cancelled from queueState.turnBoundaryQueue`);
       settleCancelledInputActivity();
-      return { status: 'cancelled', cancelledText: turnBoundary.messageText };
+      return { status: 'cancelled', cancelledText: restoreDesktopQueryText(turnBoundary.messageText, turnBoundary.desktopQuery) };
     }
     case 'in-flight': {
       const meta = getInFlightMetadata();
       const cancelResult = await cancelSdkAsyncMessage(queueId);
       const settlement = decideInFlightCancelSettlement(cancelResult);
       if (settlement.cancelled) {
-        const cancelledText = meta?.messageText ?? '';
+        const cancelledText = restoreDesktopQueryText(meta?.messageText, meta?.desktopQuery);
         const sourceItem = getCurrentTurnSourceItem();
         if (sourceItem?.id === queueId) await notifyQueuedTurnStopped(sourceItem);
         if (settlement.removePendingRequest) removePendingOutputOwnerByQueueId(queueId);
@@ -10495,7 +10486,7 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       broadcast('queue:cancelled', { queueId });
     }
     settleCancelledInputActivity();
-    return { status: 'cancelled', cancelledText: source.messageText };
+    return { status: 'cancelled', cancelledText: restoreDesktopQueryText(source.messageText, source.desktopQuery) };
   }
 
   console.log(`[agent] Queue item ${queueId} not found — already consumed or never existed`);

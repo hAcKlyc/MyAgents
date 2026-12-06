@@ -686,7 +686,7 @@ pub fn run() {
             im::commands::cmd_update_agent_config,
             im::primary_session::cmd_ensure_primary_session,
             im::primary_session::cmd_list_agent_private_im_candidates,
-            im::primary_session::cmd_update_primary_im_bindings,
+            im::primary_session::cmd_update_primary_im_binding,
             // Session ↔ channel surface handover (PRD 0.2.14)
             sidecar::session_lifecycle::cmd_new_desktop_session,
             im::handover::cmd_handover_session_to_channel,

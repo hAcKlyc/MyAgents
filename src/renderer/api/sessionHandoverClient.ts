@@ -1,18 +1,4 @@
-/**
- * sessionHandoverClient — frontend wrappers for session ↔ channel surface
- * commands (PRD 0.2.14).
- *
- * Two operations:
- *   1. newDesktopSession — when desktop user clicks "+新对话", Rust resolves
- *      the current binding and moves the participating Tab and any Channel
- *      binding together when the source is idle and exclusively migratable.
- *      Retained/busy sources keep their binding while App opens a separate conversation.
- *      IM `/new` only rotates the channel binding.
- *
- *   2. handoverSessionToChannel — when desktop user clicks the 📤 button on
- *      a pure desktop session, the chosen channel's binding is replaced to
- *      route to this session. The channel sends a system notification.
- */
+/** Desktop Session replacement and explicit Channel handover commands. */
 
 import { isTauriEnvironment } from '@/utils/browserMock';
 import type { PrimaryRuntimeSelection } from './primarySessionClient';
@@ -27,19 +13,14 @@ async function getInvoke() {
     return cachedInvoke;
 }
 
-export interface NewDesktopSessionResult {
-    newSessionId: string | null;
-    createNewSidecar: boolean;
-    openPublishedTarget?: boolean;
-    workspacePath?: string;
-    workspaceProjectId?: string;
-}
+type NewDesktopSessionResult =
+    | { kind: 'primary'; sessionId: string }
+    | { kind: 'ordinary'; workspacePath: string | null; workspaceProjectId: string | null };
 
-/** Rust resolves the binding and admits the exact Tab before any Runtime reset. */
 export async function newDesktopSession(args: {
     oldSessionId: string;
     tabId: string;
-    newChat?: { expectedPrimary: boolean; runtimeSelection?: PrimaryRuntimeSelection };
+    newChat: { expectedPrimary: boolean; runtimeSelection?: PrimaryRuntimeSelection };
 }): Promise<NewDesktopSessionResult> {
     if (!isTauriEnvironment()) throw new Error('New conversations require the desktop Session lifecycle');
     const invoke = await getInvoke();

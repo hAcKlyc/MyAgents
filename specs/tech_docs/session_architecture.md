@@ -200,17 +200,11 @@ Retry 的 `model` / `reasoningEffort` 是与普通发送一致的可选发送意
 
 响应必须区分会话提交、重发接纳和文件恢复结果：文件已恢复而记录修改失败不能说文件未变；会话已提交而 Runtime restore 失败不能说完全没执行。传输失败时前端回读权威历史，不用旧消息快照覆盖、不自动重发；明确的校验/能力拒绝直接展示原因。Fork 调用方用稳定的 `targetSessionId`，metadata 的 `forkOrigin` 关联来源；丢失响应后查询同一目标或重试同一身份，已发布目标返回已有结果。查询尚未确认目标只表示待确认，不证明此前失败；打开 Tab 失败也不删除已发布分支。这不承诺跨进程崩溃的 exactly-once 执行。
 
-Stop/Reset 的结果也由 SessionEngine 决定。Stop 的回执或超时不代表 turn 已结束；前端等待执行事件，缺失时读取 `/api/session-state`，并丢弃已被更新执行事件、恢复或连接代际取代的读结果。Reset 成功返回前由 adapter 通过既有 publisher 发布新 identity 的 desktop 元数据和当前执行配置快照，并等待 writer 的 `flushForMutation` 确认磁盘可见；保证尚未发送首条消息也能绑定 Task/Goal、重启后仍能恢复模型配置。
+Stop 的结果由 SessionEngine 决定。回执或超时不代表 turn 已结束，前端等待执行事件，缺失时读取 /api/session-state，并丢弃已被更新执行事件、恢复或连接代际取代的结果。
 
-对话页「新对话」和 Runtime 菜单经 Rust `cmd_new_desktop_session` 校验精确来源 Tab owner。主对话由协调器发布新 Session 并提交主指针与 IM 绑定，普通对话保持原身份，由 App 通过 Global Sidecar 发布独立目标。主按钮以最新持久 Agent 配置出生，菜单以明确 Runtime 出生。显式选择更新 Agent 默认，主对话在轮换事务中提交，普通对话在目标 Sidecar 就绪后写入。Team AI 继续按团队配置隔离。其它调用保留已有的 Rust reset 路径。
+对话页「新对话」和 Runtime 菜单经 Rust `cmd_new_desktop_session` 校验精确来源 Tab owner。主对话由协调器发布新 Session 并提交主指针与 IM 绑定，普通对话保持原身份，由 App 通过 Global Sidecar 发布独立目标。主按钮以最新持久 Agent 配置出生，菜单以明确 Runtime 出生。显式选择更新 Agent 默认，主对话在轮换事务中提交，普通对话在目标 Sidecar 就绪后写入。Team AI 继续按团队配置隔离。
 
-桌面来源保活复用既有 BackgroundCompletion owner/poller。Renderer 只接纳 Rust 返回的来源裁决和已发布的目标，不重新探测忙碌状态。旧的原进程迁移路径仍在 Session lifecycle fence 下校验 Tab、持久 owner 与当前进程，Node 的 `/api/session/new-conversation` 在 adapter mutation boundary 核对 expected source，完成 reset 和 durable publication 后才回执。
-
-同一 Tab 切换到独立新建的 pending Session 时，`TabProvider` 必须在新订阅接入前结束旧 Session 的展示生命周期：复用与原地迁移相同的清理入口，清除消息、流式缓冲、消息 ID 去重、交互状态和标题。消息 ID 只在各自 Session 内唯一；保留旧投影会把新消息误认为旧消息。pending→canonical 是同一会话的实体化，必须保留已经显示的首轮内容；同会话重连也不得清空历史。
-
-桌面新对话只在 Channel discovery、peer / projection / Router 和 source lifecycle 锁可立即取得时尝试原地迁移；任一锁忙碌即校验精确 Tab owner、复用 BackgroundCompletion 保留源并独立新建，不等待旧会话恢复，也不取消或改名旧会话。Channel 在 discovery 后已经换绑时，重新走普通 Session lifecycle 准入，不能用旧 binding 快照否决操作。源进程在 reset 请求发送前退出、或 bootstrap identity 的只读探测失败时，保留源并独立新建；这与 reset 请求发送后的不确定结果不同。显式 Channel handover 冻结旧会话时也必须经 Manager 按逻辑 Session 取得当前 generation 的 dispatch lease，并持 source lifecycle fence，不能使用 Router 缓存的旧端口。
-
-Runtime 成功前 Manager 与 Router 保持 source，成功后才发布 target。adapter 在既有 mutation boundary 重新判断已接纳工作，不能把 Rust 的较早 idle 采样当成重置许可；busy 返回 `sourceUnchanged` / `session_busy` / HTTP 409，Rust 同样转入保留 source、独立新建。其它进入 reset 前的明确拒绝也返回 `sourceUnchanged` / HTTP 409，Rust 保留旧 writer 和正在执行的操作。超时、坏回执或 reset 后写盘失败不等于取消：Rust 持有精确 generation 的 dispatch lease，关闭 admission、终止并确认旧 writer 退出后，才通过已有 recovery 保留原 owners；不能用一次 session-state 读到 source 或 target 就推定整个 mutation 已结束。前端只采用 Rust 已提交的 identity，拒绝时保留历史。App 打开新 Tab 失败须与「可在当前空会话 reset」区分，不能用失败触发破坏性的 fallback。
+桌面换新连接目标 Session 的 live baseline 后，释放原 Tab owner，并复用 BackgroundCompletion 保留来源已接纳的工作。展示投影随独立 Session 切换清空，pending→canonical 和原会话重连继续保留已显示内容。显式 Channel handover 冻结旧会话时经 Manager 取得当前 generation 的 dispatch lease，并持 Session lifecycle fence。
 
 ## 5. Goal 与跨 Session 协作
 

@@ -87,7 +87,7 @@ export function useDeliveryChannels(currentWorkspacePath?: string) {
     for (const a of agents) {
       const workspacePath = workspaceByAgent.get(a.id);
       if (workspacePath) wsToAgent.set(normalizeWorkspacePathIdentity(workspacePath), a.id);
-      // Find corresponding Project for display name (same logic as AgentCardList/AgentSettingsPanel)
+      // Find corresponding Project for display name
       const proj = projects.find(p => p.agentId === a.id);
       const displayName = proj?.displayName || proj?.name || workspacePath?.split(/[\\/]/).pop() || a.id;
       agentDisplayNames.set(a.id, displayName);

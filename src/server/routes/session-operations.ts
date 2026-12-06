@@ -24,7 +24,6 @@ function operationResponse(result: CapabilityOperationResult): Response {
 export async function handleSessionOperationRoute(
   pathname: string,
   request: Request,
-  deps: { workspacePath: string },
 ): Promise<Response | null> {
   if (pathname === '/api/mcp/retry') {
     if (request.method !== 'POST') {
@@ -101,52 +100,6 @@ export async function handleSessionOperationRoute(
     }
     const result = await getSessionEngine().forkAtAssistantMessage(messageId, { targetSessionId });
     return operationResponse(result);
-  }
-
-  if (pathname === '/api/session/new-conversation' && request.method === 'POST') {
-    try {
-      const body = await parseJsonObject(request);
-      const targetSessionId = typeof body.targetSessionId === 'string' ? body.targetSessionId : '';
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(targetSessionId)) {
-        return jsonResponse({ success: false, error: 'Missing or invalid targetSessionId' }, 400);
-      }
-      const sourceSessionId = typeof body.sourceSessionId === 'string' ? body.sourceSessionId : '';
-      if (!sourceSessionId || typeof body.channelBound !== 'boolean') {
-        return jsonResponse({ success: false, error: 'Missing Session transition admission' }, 400);
-      }
-      const migrationOptions: {
-        sourceSessionId: string;
-        channelBound: boolean;
-        targetSessionId: string;
-        metadataBirthPending: boolean;
-        metadataIndexed?: boolean;
-      } = {
-        sourceSessionId,
-        channelBound: body.channelBound,
-        targetSessionId,
-        metadataBirthPending: body.metadataBirthPending === true,
-      };
-      if (typeof body.metadataIndexed === 'boolean') {
-        migrationOptions.metadataIndexed = body.metadataIndexed;
-      }
-      const result = await getSessionEngine().transitionDesktopSession(
-        deps.workspacePath,
-        migrationOptions,
-      );
-      if (!result.success) {
-        return jsonResponse(result, result.sourceUnchanged ? 409 : 500);
-      }
-      if (result.sessionId !== targetSessionId) {
-        return jsonResponse({ success: false, error: 'Runtime adopted an unexpected Session identity' }, 500);
-      }
-      return jsonResponse({ sessionId: result.sessionId });
-    } catch (error) {
-      console.error('[session/new-conversation] Error:', error);
-      return jsonResponse(
-        { success: false, error: error instanceof Error ? error.message : 'Reset error' },
-        500,
-      );
-    }
   }
 
   return null;

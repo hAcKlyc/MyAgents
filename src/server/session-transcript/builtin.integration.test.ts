@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -9,7 +9,7 @@ import { heartbeatReminderOpen } from '../utils/heartbeat-response';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
-const state = vi.hoisted(() => ({ home: '', failProductIo: false, publicationGate: null as Promise<void> | null, publicationBlocked: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, beforeTurn: vi.fn(), query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
+const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, beforeTurn: vi.fn(), query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
 vi.mock('../utils/fs-utils', async original => {
   const actual = await original<typeof import('../utils/fs-utils')>();
@@ -23,10 +23,6 @@ vi.mock('../utils/fs-utils', async original => {
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual, mkdir: async (...args: Parameters<typeof actual.mkdir>) => {
-    if (state.publicationGate && String(args[0]).endsWith(join('.myagents', 'sessions-v2'))) {
-      state.publicationBlocked = true;
-      await state.publicationGate;
-    }
     if (state.failProductIo && String(args[0]).endsWith(join('.myagents', 'sessions-v2'))) {
       return Promise.reject(Object.assign(new Error('product directory denied'), { code: 'EACCES' }));
     }
@@ -262,8 +258,6 @@ beforeEach(async () => {
   state.home = await mkdtemp(join(tmpdir(), 'myagents-builtin-v2-'));
   state.events.length = 0;
   state.failProductIo = false;
-  state.publicationGate = null;
-  state.publicationBlocked = false;
   state.queryExitGate = null;
   state.queryInputEnded = 0;
   state.backgroundTask = false;
@@ -578,32 +572,6 @@ describe('builtin V2 execution independent of product storage', () => {
     }
   });
 
-  it.each(['normal', 'delayed', 'failed'] as const)('desktop reset waits for %s disk publication before exposing success', async mode => {
-    const workspace = join(state.home, 'workspace');
-    await mkdir(workspace, { recursive: true });
-    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
-    agent.setSessionModel('configured-model');
-    agent.setSessionProviderEnv({ providerId: 'configured-provider', baseUrl: 'http://127.0.0.1:1', apiKey: 'synthetic-not-a-secret' });
-    const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
-    if (mode === 'failed') state.failProductIo = true;
-    if (mode === 'delayed') state.publicationGate = new Promise<void>(resolve => { releaseWrite = resolve; });
-    let settled = false;
-    const reset = createBuiltinSessionEngine().transitionDesktopSession(workspace, { sourceSessionId: agent.getSessionId(), targetSessionId: '4d2c043d-e1ac-432d-9d3a-7f1619842ac0', channelBound: false }).finally(() => { settled = true; });
-    if (mode === 'failed') {
-      await expect(reset).rejects.toThrow();
-      return;
-    }
-    if (mode === 'delayed') {
-      await vi.waitFor(() => expect(state.publicationBlocked).toBe(true));
-      expect(settled).toBe(false);
-      releaseWrite!();
-    }
-    const result = await reset;
-    expect(result.success).toBe(true);
-    const disk = JSON.parse(await readFile(join(state.home, '.myagents', 'sessions.json'), 'utf8'));
-    expect(disk).toContainEqual(expect.objectContaining({ id: result.sessionId, agentDir: workspace, model: 'configured-model', providerId: 'configured-provider', configSnapshotAt: expect.any(String) }));
-    expect(agent.getMessages()).toHaveLength(0);
-  });
 
   it.each(['complete', 'stopped'] as const)('consumes builtin Inbox C/D during A before manual B, with %s terminal', async ending => {
     const workspace = join(state.home, 'workspace'); await mkdir(workspace);

@@ -2060,6 +2060,7 @@ describe('external SessionEngine with fake runtime', () => {
     const request = {
       ...desktopRequest(sessionId, workspacePath, 'Beach'),
       asyncQuestionReply: { questionId: asyncQuestions.id, questionIndex: 0 },
+      queryPrimaryContext: { kind: 'floating-context' as const, input: { appName: 'Editor' } },
     };
     const first = await harness.engine.sendDesktopMessage(request);
     expect(first.success).toBe(true);
@@ -2078,9 +2079,10 @@ describe('external SessionEngine with fake runtime', () => {
     expect(
       broadcastEvents.filter((item) => item.event === 'queue:started'),
     ).toHaveLength(0);
-    expect(
-      (await harness.engine.cancelQueuedMessage(first.queueId!)).status,
-    ).toBe('cancelled');
+    await expect(harness.engine.cancelQueuedMessage(first.queueId!)).resolves.toEqual({
+      status: 'cancelled',
+      cancelledText: 'Beach',
+    });
     const retry = await harness.engine.sendDesktopMessage(request);
     expect(retry.success).toBe(true);
     harness.runtime.emitForTest({
@@ -2090,6 +2092,15 @@ describe('external SessionEngine with fake runtime', () => {
     });
     await expect(retry.dispatchAcceptance).resolves.toEqual({ accepted: true });
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(broadcastEvents).toContainEqual({
+      event: 'queue:started',
+      data: expect.objectContaining({
+        queueId: retry.queueId,
+        userMessage: expect.objectContaining({
+          desktopQuery: expect.objectContaining({ visibleText: 'Beach', primaryContext: request.queryPrimaryContext }),
+        }),
+      }),
+    });
     const stored = (await harness.sessionStore.getSessionData(sessionId))!;
     expect(
       stored.messages.filter((message) => message.asyncQuestionReply),
@@ -8496,75 +8507,6 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('holds one Session mutation lease across reset so rewind and fork cannot race the rebind', async () => {
-    const harness = await createHarness(
-      [{ kind: 'success', text: 'first answer' }],
-      {
-        conversationBranching: true,
-        deferStopBeforeResult: true,
-      },
-    );
-    const sessionId = 'session-codex-reset-mutation-lease';
-    // Production bootstrap owns the Product binding before desktop sends.
-    await (await import('../session-engine/product-session-binding')).setCurrentProductSessionId(sessionId);
-    const workspacePath = join(harness.home, 'workspace');
-    const sent = await harness.engine.sendDesktopMessage(
-      desktopRequest(sessionId, workspacePath, 'first question'),
-    );
-    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
-    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
-    expect(
-      await harness.sessionStore
-        .getActiveSessionTranscript(sessionId)!
-        .writer.flush(),
-    ).toBe(true);
-    const sourceBefore =
-      (await harness.sessionStore.getSessionData(sessionId))!;
-    const firstUser = sourceBefore.messages.find(
-      (message) => message.role === 'user',
-    )!;
-    const firstAssistant = sourceBefore.messages.find(
-      (message) => message.role === 'assistant',
-    )!;
-    const indexedBefore =
-      harness.sessionStore.getSessionsByAgentDir(workspacePath).length;
-    const reset = harness.engine.transitionDesktopSession(workspacePath, { sourceSessionId: sessionId, targetSessionId: '4d2c043d-e1ac-432d-9d3a-7f1619842ac0', channelBound: false });
-
-    try {
-      await waitFor(
-        () => harness.runtime.isStopAwaitingRelease(),
-        'reset holding the Session mutation lease',
-      );
-      await expect(
-        harness.engine.rewindToUserMessage(firstUser.id),
-      ).resolves.toMatchObject({
-        success: false,
-        errorCode: 'session_busy',
-      });
-      await expect(
-        harness.engine.forkAtAssistantMessage(firstAssistant.id),
-      ).resolves.toMatchObject({
-        success: false,
-        errorCode: 'session_busy',
-      });
-      expect(harness.runtime.conversationBranches).toEqual([]);
-      expect(await harness.sessionStore.getSessionData(sessionId)).toEqual({
-        ...sourceBefore,
-        // Content and identity are immutable here; the background writer may
-        // independently advance the committed prefix during a native operation.
-        transcriptSaveStatus: {
-          ...sourceBefore?.transcriptSaveStatus,
-          durableRevision: expect.any(Number),
-        },
-      });
-      expect(
-        harness.sessionStore.getSessionsByAgentDir(workspacePath),
-      ).toHaveLength(indexedBefore);
-    } finally {
-      harness.runtime.releaseStop();
-      await expect(reset).resolves.toMatchObject({ success: true });
-    }
-  });
 
 
   it('keeps the Session mutation lease owned while restore resets module state', async () => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { listPrimaryImCandidates, updatePrimaryImBindings, type PrimaryImCandidate } from '@/api/primarySessionClient';
+import { listPrimaryImCandidates, updatePrimaryImBinding, type PrimaryImCandidate } from '@/api/primarySessionClient';
 import { PlusIcon, CloseIcon } from '@/components/icons';
 import { Popover } from '@/components/ui/Popover';
 import type { AgentConfig, PrimaryImBinding } from '../../../../shared/types/agent';
@@ -41,12 +41,12 @@ export default function PrimaryImBindingsSection({
     return () => { active = false; };
   }, [agent.id, agent.primarySessionImBindings, agent.channels, open]);
 
-  async function save(next: PrimaryImBinding[]) {
+  async function save(binding: PrimaryImBinding, bind: boolean) {
     setSaving(true);
     setError(false);
     setOpen(false);
     try {
-      await updatePrimaryImBindings(agent.id, next);
+      await updatePrimaryImBinding(agent.id, binding, bind);
       await onAgentChanged();
       anchor.current?.focus({ preventScroll: true });
     } catch {
@@ -92,7 +92,7 @@ export default function PrimaryImBindingsSection({
               aria-label={t('agentSettings.primaryBindings.remove', { name })}
               className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-[var(--ink-muted)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
               disabled={saving}
-              onClick={() => void save(bindings.filter(peer => !matchesPeer(peer, binding)))}
+              onClick={() => void save(binding, false)}
             >
               <CloseIcon className="h-3.5 w-3.5" />
             </button>
@@ -111,9 +111,7 @@ export default function PrimaryImBindingsSection({
             type="button"
             disabled={saving}
             className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--paper-inset)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-            onClick={() => void save([...bindings, {
-              channelId: candidate.channelId, sessionKey: candidate.sessionKey, sourceId: candidate.sourceId,
-            }])}
+            onClick={() => void save(candidate, true)}
           >
             <ChannelPlatformIcon type={candidate.platform} className="h-4 w-4 shrink-0" />
             <span className="min-w-0 flex-1">

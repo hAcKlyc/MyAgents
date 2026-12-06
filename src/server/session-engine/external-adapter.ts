@@ -53,7 +53,6 @@ import {
   isExternalSessionActive,
   isExternalSessionBusy,
   tryReserveIdleExternalRuntime,
-  tryAcquireExternalSessionMutationLease,
   isExternalSessionStateRestoredFor,
   isExternalTurnCurrent,
   listExternalPermissionRules,
@@ -114,14 +113,13 @@ import type { AgentConfig } from '../../shared/types/agent';
 import { createMaterializedSessionMetadata, isLiveFollowScenario } from '../utils/session-materialization';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { managedCodexNotReadyMessage } from '../utils/managed-codex-readiness';
-import { bindWorkspaceBirth, resolveWorkspaceBirthForReset, snapshotSessionWorkspace } from '../utils/session-workspace-directories';
+import { snapshotSessionWorkspace } from '../utils/session-workspace-directories';
 import {
   commitPendingProductSession,
   freezeCurrentProductSessionMetadata,
   getCurrentProductSessionId,
   getCurrentProductSessionContext,
   preparePendingProductSession,
-  publishCurrentProductSessionMetadata,
   resetProductSessionBinding,
   rollbackPendingProductSession,
 } from './product-session-binding';
@@ -1064,75 +1062,6 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
 
     async updateDesktopInteractionScenario(scenario) {
       return handleExternalDesktopInteractionScenarioChange(scenario);
-    },
-
-    async transitionDesktopSession(workspacePath, options) {
-      await awaitExternalSessionStarting();
-      // Check synchronously before acquiring our own lease: work may have
-      // arrived after Rust sampled idle, and the lease itself counts as busy.
-      if (isExternalSessionBusy()) {
-        return { success: false, sourceUnchanged: true, errorCode: 'session_busy' };
-      }
-      const lease = tryAcquireExternalSessionMutationLease();
-      if (!lease) {
-        return { success: false, sourceUnchanged: true, errorCode: 'session_busy', error: 'Wait for the current Session operation to finish' };
-      }
-      try {
-        if (getCurrentProductSessionId() !== options.sourceSessionId) {
-          return { success: false, sourceUnchanged: true, error: 'Session identity changed before new conversation' };
-        }
-        let workspaceBirth;
-        try {
-          const source = getSessionMetadata(options.sourceSessionId)
-            ?? snapshotSessionWorkspace(workspacePath, options.sourceSessionId);
-          workspaceBirth = resolveWorkspaceBirthForReset(workspacePath, source.projectId);
-        } catch (error) {
-          return { success: false, sourceUnchanged: true, error: String(error) };
-        }
-        if (options.channelBound) {
-          const freeze = await freezeCurrentProductSessionMetadata({
-            workspacePath,
-            snapshotPatch: buildExternalFreezeSnapshotPatch(),
-            allowMissingMetadata: options.metadataBirthPending === true || options.metadataIndexed === false,
-          });
-          if (!freeze.success) {
-            return { success: false, sourceUnchanged: true, error: freeze.error ?? 'Failed to freeze current Session before migration' };
-          }
-        }
-        if (hasExternalRuntimeProcess()) {
-          const stopped = await stopExternalSession();
-          if (!stopped && hasExternalRuntimeProcess()) {
-            return { success: false, error: 'External runtime process did not stop' };
-          }
-        }
-        if (workspaceBirth) bindWorkspaceBirth(options.targetSessionId, workspaceBirth);
-        await resetProductSessionBinding({
-          sessionId: options.targetSessionId,
-          workspacePath,
-          hasInitialPrompt: false,
-          allowLazySessionMaterialization: true,
-        });
-
-        // Identity + durable metadata form the commit acknowledged to Rust.
-        // Optional runtime pre-warm follows it and cannot invalidate that commit.
-        await publishCurrentProductSessionMetadata(sessionId => {
-          const created = createExternalProductSessionMetadata(sessionId, workspacePath, options.channelBound ? 'agent-channel' : 'desktop');
-          if (!options.channelBound) Object.assign(created.metadata, buildExternalFreezeSnapshotPatch());
-          return created;
-        });
-        try {
-          broadcast('chat:init', { agentDir: workspacePath, sessionState: 'idle', hasInitialPrompt: false });
-          const restored = await restoreExternalSessionState(options.targetSessionId, workspacePath, { type: 'desktop' });
-          if (!restored.success) {
-            console.warn('[session-engine] Surface migration pre-warm deferred:', restored.error);
-          }
-        } catch (error) {
-          console.warn('[session-engine] Surface migration post-commit preparation deferred:', error);
-        }
-        return { success: true, sessionId: options.targetSessionId };
-      } finally {
-        lease.release();
-      }
     },
   };
 }

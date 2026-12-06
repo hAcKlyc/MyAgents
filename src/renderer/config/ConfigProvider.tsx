@@ -712,7 +712,6 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
 
         void listenWithCleanup<{ botId: string }>('im:bot-config-changed', refreshOnConfigEvent, ac.signal);
         void listenWithCleanup('agent:config-changed', refreshOnConfigEvent, ac.signal);
-        void listenWithCleanup('agent:primary-session-changed', refreshOnConfigEvent, ac.signal);
         void listenWithCleanup('app:config-changed', refreshOnConfigEvent, ac.signal);
         // Native OAuth owns durable credential saving even when Settings is
         // unmounted. Rebuild the existing provider projection at app scope.

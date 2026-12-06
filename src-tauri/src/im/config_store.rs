@@ -92,7 +92,7 @@ struct ArchivedAgentWorkspaces {
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PartialProjectEntry {
+pub(super) struct PartialProjectEntry {
     id: Option<String>,
     agent_id: Option<String>,
     path: Option<String>,
@@ -101,7 +101,7 @@ struct PartialProjectEntry {
     purpose: Option<String>,
 }
 
-fn read_projects_for_agent_projection() -> Vec<PartialProjectEntry> {
+pub(super) fn read_projects_for_agent_projection() -> Vec<PartialProjectEntry> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -122,10 +122,13 @@ fn read_projects_for_agent_projection() -> Vec<PartialProjectEntry> {
 }
 
 pub(crate) fn project_id_for_agent(agent_id: &str) -> Option<String> {
-    let mut matches = read_projects_for_agent_projection()
-        .into_iter()
+    project_id_for_agent_in(&read_projects_for_agent_projection(), agent_id).map(str::to_owned)
+}
+
+pub(super) fn project_id_for_agent_in<'a>(projects: &'a [PartialProjectEntry], agent_id: &str) -> Option<&'a str> {
+    let mut matches = projects.iter()
         .filter(|project| project.agent_id.as_deref() == Some(agent_id))
-        .filter_map(|project| project.id)
+        .filter_map(|project| project.id.as_deref())
         .filter(|id| !id.is_empty());
     let project_id = matches.next()?;
     matches.next().is_none().then_some(project_id)
@@ -136,7 +139,7 @@ pub(super) fn agent_is_team_ai(agent_id: &str) -> bool {
     agent_is_team_ai_in(&read_projects_for_agent_projection(), agent_id)
 }
 
-fn agent_is_team_ai_in(projects: &[PartialProjectEntry], agent_id: &str) -> bool {
+pub(super) fn agent_is_team_ai_in(projects: &[PartialProjectEntry], agent_id: &str) -> bool {
     let mut claims = projects
         .iter()
         .filter(|project| project.agent_id.as_deref() == Some(agent_id));

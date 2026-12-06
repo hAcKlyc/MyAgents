@@ -1,4 +1,4 @@
-import type { OpenNewSidecar, PreparedDesktopSession } from '@/context/desktopSessionTransition';
+import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
@@ -10,7 +10,7 @@ import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '..
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
-import { desktopContextOf } from "../../shared/agentMentions";
+import { desktopContextOf, restoreDesktopQueryText } from "../../shared/agentMentions";
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import {
   acceptedAsyncQuestionReplies,
@@ -588,8 +588,8 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onPrepareNewSession?: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
-  onNewSession?: OpenNewSidecar;
+  onPrepareNewSession: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
+  onNewSession: OpenPublishedSession;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
     sessionId: string,
@@ -4960,7 +4960,7 @@ export default function Chat({
         ? messagesRef.current.filter(message => message.role === 'assistant').map(message => message.content)
         : [];
       const cancelledText = await cancelQueuedMessage(queueId);
-      if (cancelledText && sessionIdRef.current === cancelledSessionId) {
+      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length) && sessionIdRef.current === cancelledSessionId) {
         const restored = queuedMsg?.asyncQuestionReply
           ? restoreAsyncQuestionAnswerDraft(
               queuedMsg.asyncQuestionReply,
@@ -5797,7 +5797,7 @@ export default function Chat({
     if (!msg) return;
     setRewindTarget({
       messageId,
-      content: typeof msg.content === 'string' ? msg.content : '',
+      content: restoreDesktopQueryText(typeof msg.content === 'string' ? msg.content : undefined, msg.desktopQuery),
       attachments: msg.attachments,
       replacesDraft: Boolean(
         chatInputRef.current?.getCurrentValue().trim() ||
@@ -6039,7 +6039,7 @@ export default function Chat({
     if (userMsg.metadata?.clientRequestId && messagesRef.current.some(message =>
       message.role === 'user' && message.deliveryStatus === undefined &&
       message.metadata?.clientRequestId === userMsg.metadata?.clientRequestId)) return;
-    const text = typeof userMsg.content === 'string' ? userMsg.content : '';
+    const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
     await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
@@ -6221,9 +6221,8 @@ export default function Chat({
 
   const handleNewSession = useCallback(
     (selection?: PrimaryRuntimeSelection) => resetSession({
-      onNewSidecar: onNewSession,
-      prepare: onPrepareNewSession && (({ oldSessionId }) =>
-        onPrepareNewSession(oldSessionId, currentProject, isPrimarySession, selection)),
+      open: onNewSession,
+      prepare: sourceSessionId => onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection),
     }),
     [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession],
   );
@@ -6381,7 +6380,7 @@ export default function Chat({
               {/* New Session button - before History */}
               <NewChatSplitButton compact={!!splitFile} project={currentProject} agent={currentAgent}
                 current={runtimeOption(currentRuntime, currentRuntimeSource)} onNew={handleNewSession}
-                onSelect={sessionId && onPrepareNewSession
+                onSelect={sessionId
                   ? selection => void handleNewSession(selection)
                   : undefined} />
               {/* Developer setting keeps this legacy entry reversible while it is phased out. */}

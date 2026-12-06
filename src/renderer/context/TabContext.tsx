@@ -1,4 +1,4 @@
-import type { OpenNewSidecar, PrepareNewDesktopSession } from '@/context/desktopSessionTransition';
+import type { OpenPublishedSession, PrepareNewDesktopSession } from '@/context/desktopSessionTransition';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { AsyncQuestionReply } from '../../shared/asyncUserQuestions';
 /**
@@ -228,7 +228,7 @@ export interface TabContextValue extends TabState {
     retryCurrentSessionRestore: (targetMessageId?: string) => Promise<CurrentSessionRestoreResult>;
     /** Prepend the next page of older messages. Safe to call repeatedly — guarded internally. */
     loadOlderMessages: (options?: LoadOlderMessagesOptions) => Promise<void>;
-    resetSession: (options?: { onNewSidecar?: OpenNewSidecar; prepare?: PrepareNewDesktopSession }) => Promise<boolean>;
+    resetSession: (options: { open: OpenPublishedSession; prepare: PrepareNewDesktopSession }) => Promise<boolean>;
     /** Adopt the identity already committed by Rust's desktop-new lifecycle.
      * No backend reset or owner rekey is performed by this projection helper. */
     adoptMigratedSession: (newSessionId: string, options?: AdoptMigratedSessionOptions) => Promise<boolean>;

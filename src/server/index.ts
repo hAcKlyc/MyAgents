@@ -3422,13 +3422,7 @@ async function main() {
         return runtimeRouteResponse;
       }
 
-      const sessionOperationRouteResponse = await handleSessionOperationRoute(
-        pathname,
-        request,
-        {
-          workspacePath: currentAgentDir,
-        },
-      );
+      const sessionOperationRouteResponse = await handleSessionOperationRoute(pathname, request);
       if (sessionOperationRouteResponse) {
         return sessionOperationRouteResponse;
       }

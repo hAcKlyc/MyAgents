@@ -9,7 +9,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock('@/api/primarySessionClient', () => ({
   listPrimaryImCandidates: api.list,
-  updatePrimaryImBindings: api.update,
+  updatePrimaryImBinding: api.update,
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -17,11 +17,11 @@ vi.mock('react-i18next', () => ({
 
 const one = {
   channelId: 'one', sessionKey: 'one-peer', sourceId: 'one-address',
-  displayName: 'Existing chat', platform: 'telegram', channelName: 'Travel bot', bound: true,
+  displayName: 'Existing chat', platform: 'telegram', channelName: 'Travel bot',
 };
 const two = {
   channelId: 'two', sessionKey: 'two-peer', sourceId: 'two-address',
-  displayName: 'New chat', platform: 'feishu', channelName: 'Office bot', bound: false,
+  displayName: 'New chat', platform: 'feishu', channelName: 'Office bot',
 };
 const agent: AgentConfig = {
   id: 'agent', name: 'Agent', enabled: true, permissionMode: 'auto',
@@ -43,9 +43,9 @@ it('adds an available private chat and removes only the selected existing bindin
   expect(screen.getAllByText(one.displayName)).toHaveLength(1);
   fireEvent.click(available);
   const added = { channelId: two.channelId, sessionKey: two.sessionKey, sourceId: two.sourceId };
-  await waitFor(() => expect(api.update).toHaveBeenCalledWith('agent', [...agent.primarySessionImBindings!, added]));
+  await waitFor(() => expect(api.update).toHaveBeenCalledWith('agent', two, true));
   rerender(<PrimaryImBindingsSection agent={{ ...agent, primarySessionImBindings: [...agent.primarySessionImBindings!, added] }} onAgentChanged={refreshed} />);
   fireEvent.click(screen.getAllByRole('button', { name: 'agentSettings.primaryBindings.remove' })[0]);
-  await waitFor(() => expect(api.update).toHaveBeenLastCalledWith('agent', [added]));
+  await waitFor(() => expect(api.update).toHaveBeenLastCalledWith('agent', agent.primarySessionImBindings![0], false));
   expect(refreshed).toHaveBeenCalledTimes(2);
 });

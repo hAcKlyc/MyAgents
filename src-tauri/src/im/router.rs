@@ -872,8 +872,6 @@ impl SessionRouter {
     // ===== Surface handover helpers (PRD 0.2.14) =====
 
     /// True if a peer_session entry exists for the given session_key.
-    /// Used by `cmd_session_new_with_surface_migration` to find which channel
-    /// owns a session_key without exposing the full HashMap.
     pub fn has_peer_session(&self, session_key: &str) -> bool {
         self.peer_sessions.contains_key(session_key)
     }
@@ -885,10 +883,7 @@ impl SessionRouter {
     }
 
     pub fn restore_peer_history(&mut self, history: Vec<super::types::PeerSessionHistory>) {
-        self.peer_history = history
-            .into_iter()
-            .map(|entry| (entry.session_key.clone(), entry))
-            .collect();
+        self.peer_history = merge_peer_history(self.agent_id.as_deref(), history);
     }
 
     pub fn peer_history(&self) -> Vec<super::types::PeerSessionHistory> {
@@ -1041,45 +1036,6 @@ impl SessionRouter {
         transition
     }
 
-    /// Stage desktop surface migration after binding and live-owner admission.
-    /// Cache only the Manager-proven Channel lease port. Dormant bindings keep
-    /// port 0 for the next ensure; attached leases remain eligible for idle release.
-    pub fn stage_surface_session_migration(
-        &mut self,
-        session_key: &str,
-        expected_old_session_id: &str,
-        target_session_id: &str,
-        channel_sidecar_port: u16,
-    ) -> Result<PeerBindingTransition, String> {
-        let prior = self
-            .peer_sessions
-            .get(session_key)
-            .cloned()
-            .ok_or_else(|| format!("No peer binding for {session_key}"))?;
-        if prior.session_id != expected_old_session_id {
-            return Err(format!(
-                "Peer binding changed before surface migration: expected {}, found {}",
-                expected_old_session_id, prior.session_id
-            ));
-        }
-        let next = PeerSession {
-            session_id: target_session_id.to_string(),
-            sidecar_port: channel_sidecar_port,
-            message_count: 0,
-            metadata_birth_pending: false,
-            metadata_indexed: true,
-            last_active: Instant::now(),
-            ..prior.clone()
-        };
-        self.remember_current_peers();
-        self.peer_sessions.insert(session_key.to_string(), next);
-        Ok(PeerBindingTransition {
-            session_key: session_key.to_string(),
-            prior: Some(prior),
-            target_session_id: target_session_id.to_string(),
-        })
-    }
-
     /// Restore only the exact transition target. A later binding incarnation
     /// wins and cannot be overwritten by stale rollback work.
     pub fn rollback_peer_binding_transition(&mut self, transition: &PeerBindingTransition) -> bool {
@@ -1148,19 +1104,6 @@ impl SessionRouter {
     /// session_id without exposing the full HashMap.
     pub fn peer_sessions_iter(&self) -> impl Iterator<Item = &PeerSession> {
         self.peer_sessions.values()
-    }
-
-    /// Session identities retained by channel→conversation bindings, even
-    /// when their Sidecars were collected or released for hot reload.
-    pub fn bound_session_ids(&self) -> Vec<String> {
-        let mut session_ids = self
-            .peer_sessions
-            .values()
-            .map(|peer| peer.session_id.clone())
-            .collect::<Vec<_>>();
-        session_ids.sort();
-        session_ids.dedup();
-        session_ids
     }
 
     /// Snapshot the set of peer_session_keys currently bound. Used by the
@@ -1249,24 +1192,9 @@ impl SessionRouter {
         F: Fn(&str) -> bool,
     {
         for s in sessions {
-            // TD-2: Migrate session key format if router has agent_id but key uses legacy "im:" prefix.
-            // Old keys: im:{platform}:{type}:{id} → new: agent:{agentId}:{platform}:{type}:{id}
-            let session_key = if let Some(ref agent_id) = self.agent_id {
-                if s.session_key.starts_with("im:") {
-                    // Translate: im:{platform}:{type}:{id} → agent:{agentId}:{platform}:{type}:{id}
-                    let rest = s.session_key.strip_prefix("im:").unwrap_or(&s.session_key);
-                    let migrated = format!("agent:{}:{}", agent_id, rest);
-                    ulog_info!(
-                        "[im-router] Migrated session key: {} → {}",
-                        s.session_key,
-                        migrated
-                    );
-                    migrated
-                } else {
-                    s.session_key.clone()
-                }
-            } else {
-                s.session_key.clone()
+            let session_key = match &self.agent_id {
+                Some(agent_id) => canonical_agent_peer_key(agent_id, &s.session_key).into_owned(),
+                None => s.session_key.clone(),
             };
             let (source_type, source_id) = parse_session_key(&session_key);
             if source_type == ImSourceType::Private {
@@ -1275,9 +1203,17 @@ impl SessionRouter {
                     history.session_key = session_key.clone();
                     history
                 });
-                if history.last_active.is_none() {
-                    history.last_active = s.last_observed_activity();
+                if (s.metadata_indexed || !s.metadata_birth_pending)
+                    && !history.session_ids.contains(&s.session_id)
+                {
+                    history.session_ids.push(s.session_id.clone());
                 }
+                history.last_active = history.last_active.max(s.last_observed_activity());
+            }
+            // Old snapshots can contain both aliases. A legacy row carries
+            // history but cannot replace an already restored canonical route.
+            if session_key != s.session_key && self.peer_sessions.contains_key(&session_key) {
+                continue;
             }
             let disposition = reconcile_peer_metadata_with_lookup(
                 s.metadata_birth_pending,
@@ -1461,6 +1397,50 @@ fn peer_to_heartbeat_target(ps: &PeerSession) -> HeartbeatPeerTarget {
     }
 }
 
+/// Upgrade only the legacy built-in namespace. The protocol and full peer
+/// address remain intact, including any colons in the peer address.
+pub(super) fn canonical_agent_peer_key<'a>(agent_id: &str, key: &'a str) -> std::borrow::Cow<'a, str> {
+    match key.strip_prefix("im:") {
+        Some(peer) => format!("agent:{agent_id}:{peer}").into(),
+        None => key.into(),
+    }
+}
+
+/// Collapse legacy aliases while retaining every Session owned by that peer.
+pub(super) fn merge_peer_history(
+    agent_id: Option<&str>,
+    history: impl IntoIterator<Item = super::types::PeerSessionHistory>,
+) -> HashMap<String, super::types::PeerSessionHistory> {
+    let mut peers = HashMap::new();
+    for mut entry in history {
+        let key = match agent_id {
+            Some(agent_id) => canonical_agent_peer_key(agent_id, &entry.session_key).into_owned(),
+            None => entry.session_key.clone(),
+        };
+        entry.session_key.clone_from(&key);
+        match peers.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(entry); }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let stored = slot.get_mut();
+                // Preserve metadata from the more recently observed alias
+                // and the union of all Sessions this same peer has owned.
+                if entry.last_active > stored.last_active {
+                    std::mem::swap(stored, &mut entry);
+                }
+                stored.source_display_name = stored.source_display_name.take().or(entry.source_display_name);
+                stored.user_id = stored.user_id.take().or(entry.user_id);
+                stored.user_username = stored.user_username.take().or(entry.user_username);
+                for id in entry.session_ids {
+                    if !stored.session_ids.contains(&id) {
+                        stored.session_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    peers
+}
+
 /// Parse session key into (source_type, source_id)
 /// Supports both legacy and new format:
 ///   Legacy: im:{platform}:{private|group}:{id}
@@ -1511,10 +1491,10 @@ mod tests {
     use super::{
         parse_session_key, peer_binding_source_requires_freeze,
         reconcile_peer_metadata_with_lookup, EnsureSidecarInfo, EnsureSidecarPrep,
-        PeerMetadataDisposition, RouteError, SessionRouter, IDLE_TIMEOUT_SECS,
+        PeerMetadataDisposition, RouteError, SessionRouter,
     };
     use crate::im::types::{ImActiveSession, PeerSession};
-    use crate::sidecar::{release_session_sidecar, SidecarManager, SidecarOwner};
+    use crate::sidecar::{SidecarManager, SidecarOwner};
 
     #[test]
     fn enqueue_server_error_does_not_prove_input_was_rejected() {
@@ -1921,19 +1901,6 @@ mod tests {
     }
 
     #[test]
-    fn bound_session_ids_survive_sidecar_release_state() {
-        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
-        router.upsert_peer_session(peer("agent:a:feishu:private:first", "session-b"));
-        router.upsert_peer_session(peer("agent:a:feishu:private:second", "session-a"));
-        router.upsert_peer_session(peer("agent:a:feishu:private:duplicate", "session-b"));
-
-        assert_eq!(
-            router.bound_session_ids(),
-            vec!["session-a".to_string(), "session-b".to_string()]
-        );
-    }
-
-    #[test]
     fn new_binding_stage_is_lazy_and_exactly_rollbackable() {
         let session_key = "agent:a:feishu:private:user";
         let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
@@ -2022,95 +1989,6 @@ mod tests {
         assert_eq!(materialized.message_count, 1);
         assert!(!materialized.metadata_birth_pending);
         assert!(materialized.metadata_indexed);
-    }
-
-    #[test]
-    fn surface_stage_uses_current_lease_port_and_rollback_restores_prior_binding() {
-        for (port, current_lease_port) in [(0, 0), (32001, 0), (0, 32002), (32001, 32002)] {
-            let key = "agent:a:openclaw:wecom:group:chat";
-            let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
-            let mut source = peer(key, "session-a");
-            source.sidecar_port = port;
-            router.upsert_peer_session(source.clone());
-            let transition = router
-                .stage_surface_session_migration(key, "session-a", "session-b", current_lease_port)
-                .unwrap();
-            let next = router.peer_session_snapshot(key).unwrap();
-            assert_eq!(
-                next.sidecar_port, current_lease_port,
-                "cache follows the current lease, not the old Router port"
-            );
-            assert_eq!(next.session_id, "session-b");
-            assert!(router.rollback_peer_binding_transition(&transition));
-            let restored = router.peer_session_snapshot(key).unwrap();
-            assert_eq!(restored.session_id, source.session_id);
-            assert_eq!(restored.sidecar_port, source.sidecar_port);
-            assert_eq!(restored.message_count, source.message_count);
-        }
-    }
-
-    #[tokio::test]
-    async fn surface_migrated_channel_lease_is_collected_without_another_message() {
-        let key = "agent:a:openclaw:wecom:group:chat";
-        let manager = crate::sidecar::create_sidecar_manager();
-        let tab = SidecarOwner::Tab("tab-a".to_string());
-        let agent = SidecarOwner::Agent(key.to_string());
-        {
-            let mut state = manager.lock().unwrap();
-            state.insert_test_ready_frontend_sidecar("source", 32001, tab.clone());
-            state.add_session_owner("source", agent.clone());
-            assert!(
-                state.upgrade_session_id_for_surface_migration("source", "target", "tab-a", key)
-            );
-        }
-        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
-        router.upsert_peer_session(peer(key, "source"));
-        router
-            .stage_surface_session_migration(key, "source", "target", 32001)
-            .unwrap();
-        router.peer_sessions.get_mut(key).unwrap().last_active =
-            Instant::now() - Duration::from_secs(IDLE_TIMEOUT_SECS + 1);
-        assert_eq!(
-            router.idle_candidates(),
-            vec![(key.to_string(), "target".to_string(), 32001)]
-        );
-        release_session_sidecar(&manager, "target", &agent)
-            .await
-            .unwrap();
-        router.commit_idle_release(key, "target", 32001);
-        {
-            let state = manager.lock().unwrap();
-            assert!(state.session_has_exact_owner("target", &tab));
-            assert!(!state.session_has_exact_owner("target", &agent));
-        }
-        assert_eq!(router.peer_session_snapshot(key).unwrap().sidecar_port, 0);
-        release_session_sidecar(&manager, "target", &tab)
-            .await
-            .unwrap();
-        assert!(manager.lock().unwrap().get_session_port("target").is_none());
-        assert_eq!(
-            router.peer_session_snapshot(key).unwrap().session_id,
-            "target"
-        );
-    }
-
-    #[test]
-    fn surface_stage_requires_the_current_source_binding() {
-        let session_key = "agent:a:feishu:private:user";
-        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
-        router.upsert_peer_session(peer(session_key, "session-newer"));
-
-        let error = router
-            .stage_surface_session_migration(session_key, "session-stale", "session-target", 0)
-            .expect_err("stale source must fail closed");
-        assert!(error.contains("binding changed"));
-        assert_eq!(
-            router
-                .peer_session_snapshot(session_key)
-                .expect("binding preserved")
-                .session_id,
-            "session-newer"
-        );
     }
 
     #[test]
@@ -2459,6 +2337,40 @@ mod tests {
         assert_eq!(history[0].last_active, Some(activity));
         assert!(router.get_peer_session(key).unwrap().last_active.elapsed() > Duration::from_secs(7190));
         assert_eq!(router.get_peer_session(key).unwrap().message_count, 0);
+    }
+
+    #[test]
+    fn restore_combines_legacy_and_canonical_peer_history() {
+        let mut router = SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".into());
+        let history = serde_json::from_value(serde_json::json!([
+            {
+                "sessionKey":"agent:a:telegram:private:u", "sourceType":"private", "sourceId":"u",
+                "workspacePath":"/tmp/workspace", "lastActive":"2026-12-06T10:00:00Z",
+                "sessionIds":["initial", "rotated"],
+            },
+            {
+                "sessionKey":"im:telegram:private:u", "sourceType":"private", "sourceId":"u",
+                "workspacePath":"/tmp/workspace", "lastActive":"2026-12-06T09:00:00Z",
+                "sessionIds":["initial", "legacy-only"],
+            },
+        ])).unwrap();
+        router.restore_peer_history(history);
+        let rows = router.peer_history();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_key, "agent:a:telegram:private:u");
+        assert_eq!(rows[0].session_ids, ["initial", "rotated", "legacy-only"]);
+        assert_eq!(rows[0].last_active.unwrap().to_rfc3339(), "2026-12-06T10:00:00+00:00");
+        let active = ["agent:a:telegram:private:u", "im:telegram:private:u"]
+            .into_iter().enumerate().map(|(index, key)| serde_json::from_value(serde_json::json!({
+                "sessionKey": key, "sessionId": format!("active-{index}"), "sourceType": "private",
+                "sourceId": "u", "workspacePath": "/tmp/workspace", "messageCount": 1,
+                "metadataIndexed": true, "lastActive": "2026-12-06T11:00:00Z",
+            })).unwrap()).collect::<Vec<_>>();
+        router.restore_sessions_with_metadata_lookup(&active, |_| true);
+        let restored = router.peer_history();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].session_ids, ["initial", "rotated", "legacy-only", "active-0", "active-1"]);
+        assert_eq!(router.get_peer_session("agent:a:telegram:private:u").unwrap().session_id, "active-0");
     }
 
     #[test]

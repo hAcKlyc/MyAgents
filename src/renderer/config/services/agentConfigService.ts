@@ -802,16 +802,13 @@ export async function patchAgentConfig(
   );
 }
 
-/** Classify the exact source and commit ordinary defaults at the same disk-latest
- * Agent/Project boundary. A positive primary click can only rotate its original source. */
-export async function prepareRuntimeSessionLaunch(
+/** Revalidate the ordinary source when committing the admitted Runtime default. */
+export async function saveOrdinarySessionRuntimeDefault(
   sourceSessionId: string,
   projectId: string | undefined,
   expectedAgentId: string | undefined,
-  expectedPrimary: boolean,
   patch: AgentConfigMutation,
-): Promise<{ project?: Project; primaryAgentId?: string }> {
-  const route: { project?: Project; primaryAgentId?: string } = {};
+): Promise<void> {
   await persistAgentProjectIntent(patch, async () => {
     const [config, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
     const primary = config.agents?.find(agent => agent.primarySessionId === sourceSessionId);
@@ -820,19 +817,15 @@ export async function prepareRuntimeSessionLaunch(
     if ((projectId && !project) || (project && isProjectArchived(project)) || (expectedAgentId && project?.agentId !== expectedAgentId)) {
       throw new Error('The source workspace changed.');
     }
-    route.project = project;
     if (primary && project?.agentId === primary.id &&
       resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: primary.enabled }) === 'personal-proactive') {
-      route.primaryAgentId = primary.id;
-      return undefined;
+      throw new Error('The primary Session changed.');
     }
-    if (expectedPrimary) throw new Error('The primary Session changed.');
     if (!project?.agentId || project.purpose === 'team-ai' || !getAgentById(config, project.agentId)) return undefined;
     const mirror = touchesProjectMirroredAgentField(patch)
       ? { projectId: project.id, projectPatch: projectMirrorPatchFromAgentPatch(patch) } : undefined;
     return { agentId: project.agentId, mirror };
   }, {}, 'patchAgentConfig');
-  return route;
 }
 
 /**

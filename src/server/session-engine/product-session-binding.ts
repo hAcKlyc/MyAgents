@@ -557,22 +557,3 @@ export async function freezeCurrentProductSessionMetadata(options: {
   allowLazySessionMaterialization = false;
   return { success: true, sessionId: targetSessionId, metadata };
 }
-
-export async function publishCurrentProductSessionMetadata(
-  createMetadata: (sessionId: string) => { metadata: SessionMetadata; snapshotKind: string },
-): Promise<{ sessionId: string; metadata: SessionMetadata; snapshotKind: string }> {
-  const targetSessionId = currentProductSessionId;
-  const existing = getCurrentProductSessionMetadata();
-  const result = existing
-    ? { sessionId: targetSessionId, metadata: existing, snapshotKind: 'existing' }
-    : { sessionId: targetSessionId, ...createMetadata(targetSessionId) };
-  if (!existing) await saveSessionMetadata(result.metadata);
-  // saveSessionMetadata admits V2 birth to the active writer. A published
-  // identity must also be visible to Rust Task/Goal readers before success.
-  const active = getActiveSessionTranscript(targetSessionId);
-  if (active && !await active.writer.flushForMutation()) {
-    throw new Error('Session metadata could not be published');
-  }
-  allowLazySessionMaterialization = false;
-  return result;
-}

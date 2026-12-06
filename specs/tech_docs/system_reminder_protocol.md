@@ -123,6 +123,8 @@ Session；`renderSessionEventPrompt` 使用 `myagents-session-event` envelope �
 
 原 `SessionMessage.desktopQuery` 保存 visibleText 与非秘密 typed context，builtin/external 原 queue/codec/rewind 都保持它。retry 使用此 annotation 重新查目录和组合，不能重用旧 hidden 字符串再追加 envelope。展示与 Desktop→IM 镜像仍走既有 visible helpers。具体 identity/草稿/分页边界见 [Agent 网络](./agent_network.md)。
 
+时间回溯还原编辑框时优先使用 `desktopQuery.visibleText`。存量记录从 reminder 解析可见正文，兼容气泡可见的 `send.request` payload。撤回排队输入和重发未送达草稿时也优先读取 `desktopQuery.visibleText`，避免把已组合的模型上下文带入草稿或再次提交。
+
 ## 生产使用点
 
 严格符合"hidden payload + optional visible tail + badge tag"的生产入口：

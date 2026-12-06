@@ -13,7 +13,7 @@ import {
   setExternalChannelSnapshot,
 } from './external-session/turn-lifecycle';
 import type { InboxTurnMeta } from '../inbox/types';
-import { desktopContextOf } from '../../shared/agentMentions';
+import { desktopContextOf, restoreDesktopQueryText } from '../../shared/agentMentions';
 import { runtimeProviderAnalytics } from '../session-core/turn-analytics';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { RuntimeAgentWorkControl } from '../../shared/types/subagent-lifecycle';
@@ -1472,6 +1472,7 @@ function surfaceRealtimeSteeredUserMessage(
       content: entry.text,
       timestamp: userMsg.timestamp,
       attachments: userMsg.attachments,
+      desktopQuery: userMsg.desktopQuery,
       asyncQuestionReply: userMsg.asyncQuestionReply,
     },
   });
@@ -7696,6 +7697,7 @@ async function drainExternalOperationsAfterTurn(): Promise<void> {
               content: item.text,
               timestamp: userMsg.timestamp,
               attachments: userMsg.attachments,
+              desktopQuery: userMsg.desktopQuery,
               asyncQuestionReply: userMsg.asyncQuestionReply,
             },
           });
@@ -7841,7 +7843,7 @@ export async function cancelExternalQueueItem(
           (message) => message.id === saved.clientUserMessageId,
         )
           ? null
-          : { cancelledText: visibleDesktopMirrorText(saved.userMessage.content) };
+          : { cancelledText: restoreDesktopQueryText(saved.userMessage.content, saved.userMessage.desktopQuery) };
       }
     }
   }
@@ -7886,7 +7888,7 @@ export async function cancelExternalQueueItem(
       broadcast('queue:cancelled', { queueId });
       finalizeRejectedExternalOperation(entry.operation, 'cancelled', 'Input cancelled before native consumption');
     }
-    return { cancelledText: visibleDesktopMirrorText(pending.text) };
+    return { cancelledText: restoreDesktopQueryText(pending.text, pending.operation.context.desktopQuery) };
   }
   if (isExternalTurnCurrent(queueId)) return null;
   const item = cancelExternalQueuedMessageOperation(queueId);
@@ -7904,7 +7906,7 @@ export async function cancelExternalQueueItem(
     'cancelled',
     'External queued turn was cancelled',
   );
-  return { cancelledText: item.text };
+  return { cancelledText: restoreDesktopQueryText(item.text, item.context.desktopQuery) };
 }
 
 export function cancelExternalQueuedTurnsByOwner(

@@ -260,6 +260,8 @@ function Harness({
   wakeFailed = false,
   agentError = null,
   historyMessages,
+  queuedMessages,
+  cancelQueuedMessage,
   retryCurrentSessionRestore,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
@@ -277,6 +279,8 @@ function Harness({
   wakeFailed?: boolean;
   agentError?: TabContextValue["agentError"];
   historyMessages?: TabContextValue["historyMessages"];
+  queuedMessages?: TabContextValue["queuedMessages"];
+  cancelQueuedMessage?: TabContextValue["cancelQueuedMessage"];
   retryCurrentSessionRestore?: TabContextValue["retryCurrentSessionRestore"];
 }) {
   const defaults = useContext(TabContext);
@@ -306,6 +310,8 @@ function Harness({
           agentError,
           setAgentError: mocks.setAgentError,
           ...(historyMessages ? { historyMessages, messages: historyMessages } : {}),
+          ...(queuedMessages ? { queuedMessages } : {}),
+          ...(cancelQueuedMessage ? { cancelQueuedMessage } : {}),
           ...(retryCurrentSessionRestore ? { retryCurrentSessionRestore } : {}),
           sendMessage: mocks.send,
           apiGet: mocks.get,
@@ -315,6 +321,8 @@ function Harness({
         <Chat
           windowPresentation={{ surfaceAvailable: true, generation: 0 }}
           sidecarConfigDisposition="pending"
+          onPrepareNewSession={async () => ({ newSessionId: 'replacement' })}
+          onNewSession={async () => true}
           {...props}
         />
       </TabContext.Provider>
@@ -1385,6 +1393,84 @@ describe("Chat execution selection (#685)", () => {
     expect(resend).toBeEnabled();
     expect(mocks.messageList?.onFork).toBeTypeOf("function");
     expect(mocks.messageList?.exitPlanResponseBlocked).toBe(false);
+  });
+
+  it.each([
+    {
+      name: "historical primary query",
+      content: '<system-reminder>\n<SIBLING_SESSIONS version="1">Private session context</SIBLING_SESSIONS>\n</system-reminder>\nTranscript question',
+      expectedDraft: "Transcript question",
+    },
+    {
+      name: "annotated query with literal markup",
+      content: "<system-reminder><AGENT_MENTIONS>Private context</AGENT_MENTIONS></system-reminder>\nNormalized content",
+      desktopQuery: { visibleText: "<system-reminder>Typed example</system-reminder>" },
+      expectedDraft: "<system-reminder>Typed example</system-reminder>",
+    },
+    {
+      name: "visible session request",
+      content: '<system-reminder><myagents-session-event type="send.request"><payload>Visible request</payload><event-summary>Private context</event-summary></myagents-session-event></system-reminder>',
+      expectedDraft: "Visible request",
+    },
+  ])("restores only visible user text after rewind for $name", async ({ content, desktopQuery, expectedDraft }) => {
+    mocks.realPicker = true;
+    const historyMessages: TabContextValue["historyMessages"] = [
+      {
+        id: "user-turn",
+        role: "user",
+        content,
+        timestamp: new Date(0),
+        desktopQuery,
+      },
+      { id: "assistant-turn", role: "assistant", content: "Previous reply", timestamp: new Date(1) },
+    ];
+    const view = render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} />);
+
+    act(() => { mocks.messageList?.onRewind?.("user-turn"); });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.codexRewind.confirm") }));
+
+    await waitFor(() => expect(view.container.querySelector("textarea")).toHaveValue(expectedDraft));
+    expect(mocks.post).toHaveBeenCalledWith("/chat/rewind", { userMessageId: "user-turn" });
+  });
+
+  it("resends the original input of an undelivered prepared query", async () => {
+    const historyMessages: TabContextValue["historyMessages"] = [{
+      id: "failed-turn",
+      role: "user",
+      content: "<system-reminder><AGENT_MENTIONS>Private context</AGENT_MENTIONS></system-reminder>\nQuestion",
+      timestamp: new Date(0),
+      desktopQuery: { visibleText: "Question" },
+      deliveryStatus: "failed",
+    }];
+    render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} agentError="Turn not delivered" />);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.agentError.resend") }));
+
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("Question");
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("failed-turn");
+  });
+
+  it("restores an attachment when cancellation succeeds with empty text", async () => {
+    mocks.realPicker = true;
+    const cancelQueuedMessage = vi.fn(async () => "");
+    const queuedMessages: TabContextValue["queuedMessages"] = [{
+      queueId: "image-turn",
+      timestamp: 0,
+      text: "",
+      images: [{ id: "image", name: "photo.png", preview: "data:image/png;base64,AA==" }],
+    }];
+    const view = render(<Harness
+      metadata={ownedMetadata()}
+      queuedMessages={queuedMessages}
+      cancelQueuedMessage={cancelQueuedMessage}
+    />);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.queue.cancelQueued") }));
+
+    expect(await screen.findByRole("button", { name: "photo.png" })).toBeVisible();
+    expect(view.container.querySelector("textarea")).toHaveValue("");
+    expect(cancelQueuedMessage).toHaveBeenCalledWith("image-turn");
   });
 
   it("dismisses startup overlay and hides dead retry when a deferred-then-parked tab wake fails", () => {

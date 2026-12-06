@@ -1,4 +1,4 @@
-import type { OpenNewSidecar, PreparedDesktopSession } from '@/context/desktopSessionTransition';
+import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
 import { lazy, memo, Suspense } from 'react';
 
@@ -51,8 +51,8 @@ export interface ChatRenderBinding {
     historyEntrySource?: HistoryEntrySource,
   ) => Promise<void>;
   onOpenHistoryTag?: (tag: string) => void;
-  onPrepareNewSession?: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
-  onNewSession: (tabId: string, ...args: Parameters<OpenNewSidecar>) => Promise<boolean>;
+  onPrepareNewSession: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
+  onNewSession: (tabId: string, ...args: Parameters<OpenPublishedSession>) => Promise<boolean>;
   onLaunchRuntimeBackedProviderSession: (
     project: Project,
     sessionBirthHint: LaunchSessionBirthHint & {
@@ -126,7 +126,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onOpenSessionInNewTab={(sessionId, title) =>
               binding.onOpenHistorySession(tab.id, sessionId, title, 'chat_dropdown_new_tab')
             }
-            onPrepareNewSession={binding.onPrepareNewSession && ((...args) => binding.onPrepareNewSession!(tab.id, ...args))}
+            onPrepareNewSession={(...args) => binding.onPrepareNewSession(tab.id, ...args)}
             onNewSession={(...args) => binding.onNewSession(tab.id, ...args)}
             onLaunchRuntimeBackedProviderSession={binding.onLaunchRuntimeBackedProviderSession}
             startupError={binding.startupError?.(tab.id)}

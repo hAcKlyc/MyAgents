@@ -5,7 +5,6 @@ export interface PrimaryImCandidate extends PrimaryImBinding {
   displayName: string;
   channelName: string;
   platform: string;
-  bound: boolean;
 }
 
 export interface PrimaryRuntimeSelection {
@@ -25,7 +24,9 @@ export async function listPrimaryImCandidates(agentId: string) {
   return invoke<PrimaryImCandidate[]>('cmd_list_agent_private_im_candidates', { agentId });
 }
 
-export async function updatePrimaryImBindings(agentId: string, bindings: PrimaryImBinding[]) {
+export async function updatePrimaryImBinding(
+  agentId: string, { channelId, sessionKey }: PrimaryImBinding, bind: boolean,
+) {
   const { invoke } = await import('@tauri-apps/api/core');
-  return invoke<void>('cmd_update_primary_im_bindings', { agentId, bindings });
+  return invoke<void>('cmd_update_primary_im_binding', { agentId, channelId, sessionKey, bind });
 }

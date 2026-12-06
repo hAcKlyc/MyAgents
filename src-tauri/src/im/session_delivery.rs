@@ -2,7 +2,7 @@ use super::adapter::{ImAdapter, ImStreamAdapter};
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use super::{
     adapter,
     channel_messaging::ChannelCapability,
     types::{
-        AgentConfigRust, AgentWorkspaceMode, ChannelConfigRust, ChannelDeliveryMode, ImPlatform,
+        resolve_agent_workspace_mode, AgentConfigRust, AgentWorkspaceMode, ChannelConfigRust, ChannelDeliveryMode, ImPlatform,
         ImSourceType, PrimaryImBinding,
     },
     AnyAdapter, ManagedAgents, ManagedImBots,
@@ -26,64 +26,96 @@ pub(crate) struct SessionChannelTarget {
     pub name: Option<String>,
 }
 
-type ChannelSnapshot = (
-    String,
-    Arc<AnyAdapter>,
-    Arc<tokio::sync::Mutex<super::router::SessionRouter>>,
-);
+struct ChannelSnapshot {
+    id: String,
+    adapter: Arc<AnyAdapter>,
+    router: Arc<tokio::sync::Mutex<super::router::SessionRouter>>,
+    health: Arc<super::HealthManager>,
+}
+
+async fn channel_snapshots(
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+) -> Vec<ChannelSnapshot> {
+    let mut snapshots = Vec::new();
+    if let Some(agents) = agents {
+        let agents = agents.lock().await;
+        snapshots.extend(agents.values().flat_map(|agent| {
+            agent.channels.iter().map(|(id, channel)| {
+                let bot = &channel.bot_instance;
+                ChannelSnapshot {
+                    id: id.clone(), adapter: bot.adapter.clone(), router: bot.router.clone(), health: bot.health.clone(),
+                }
+            })
+        }));
+    }
+    if let Some(bots) = bots {
+        snapshots.extend(bots.lock().await.iter().map(|(id, bot)| ChannelSnapshot {
+            id: id.clone(), adapter: bot.adapter.clone(), router: bot.router.clone(), health: bot.health.clone(),
+        }));
+    }
+    snapshots
+}
 
 /// A configured primary peer follows the published pointer. While a mode exit
 /// is cleaning those projections, hide them until the old pointer is cleared.
 #[derive(Default)]
-pub(crate) struct PrimaryPeerSessions(HashMap<String, HashMap<String, Option<String>>>);
+pub(crate) struct PrimaryPeerSessions {
+    by_channel: HashMap<String, (String, HashMap<String, Option<String>>)>,
+    primary_ids: HashSet<String>,
+}
+pub(super) type PrimaryRole = (String, Vec<PrimaryImBinding>);
 
 impl PrimaryPeerSessions {
     pub(super) fn read() -> Self {
         Self::from_agents(&super::config_store::read_agent_configs_from_disk())
     }
 
-    pub(super) fn scope_for_session(session_id: &str) -> (Self, Option<(String, Vec<PrimaryImBinding>)>) {
-        let agents = super::config_store::read_agent_configs_from_disk();
-        Self::snapshot(&agents, Some(session_id))
-    }
-
     fn from_agents(agents: &[AgentConfigRust]) -> Self {
         Self::snapshot(agents, None).0
     }
 
-    fn snapshot(agents: &[AgentConfigRust], session: Option<&str>) -> (Self, Option<(String, Vec<PrimaryImBinding>)>) {
-        let mut by_channel = HashMap::<String, HashMap<String, Option<String>>>::new();
+    pub(super) fn snapshot(agents: &[AgentConfigRust], session: Option<&str>) -> (Self, Option<PrimaryRole>) {
+        use super::config_store::{agent_is_team_ai_in, project_id_for_agent_in, read_projects_for_agent_projection};
+        use super::router::canonical_agent_peer_key;
+
+        let mut snapshot = Self::default();
         let mut role = None;
+        let projects = read_projects_for_agent_projection();
         for agent in agents {
-            let Some(session_id) = agent.primary_session_id.as_ref() else {
-                continue;
-            };
-            if super::config_store::project_id_for_agent(&agent.id).is_none() {
+            let Some(session_id) = agent.primary_session_id.as_ref() else { continue; };
+            if project_id_for_agent_in(&projects, &agent.id).is_none() {
                 continue;
             }
-            let personal = super::primary_session::effective_mode(&agent.id, agent.enabled)
-                == AgentWorkspaceMode::PersonalProactive;
+            snapshot.primary_ids.insert(session_id.clone());
+            let purpose = agent_is_team_ai_in(&projects, &agent.id).then_some("team-ai");
+            let personal = resolve_agent_workspace_mode(purpose, agent.enabled) == AgentWorkspaceMode::PersonalProactive;
             let bindings = agent.primary_session_im_bindings.as_deref().unwrap_or_default();
-            if personal && session == Some(session_id.as_str()) {
-                role = Some((agent.id.clone(), bindings.to_vec()));
-            }
+            let mut role_bindings = Vec::new();
             for binding in bindings.iter().filter(|binding| {
                 agent.channels.iter().any(|channel| channel.id == binding.channel_id)
             }) {
-                by_channel
-                    .entry(binding.channel_id.clone())
-                    .or_default()
-                    .insert(binding.session_key.clone(), personal.then(|| session_id.clone()));
+                let key = canonical_agent_peer_key(&agent.id, &binding.session_key).into_owned();
+                let (_, peers) = snapshot.by_channel.entry(binding.channel_id.clone())
+                    .or_insert_with(|| (agent.id.clone(), HashMap::new()));
+                if personal && session == Some(session_id.as_str()) && !peers.contains_key(&key) {
+                    role_bindings.push(PrimaryImBinding { session_key: key.clone(), ..binding.clone() });
+                }
+                peers.insert(key, personal.then(|| session_id.clone()));
+            }
+            if personal && session == Some(session_id.as_str()) {
+                role = Some((agent.id.clone(), role_bindings));
             }
         }
-        (Self(by_channel), role)
+        (snapshot, role)
     }
 
     pub(super) fn accepts(&self, channel_id: &str, session_key: &str, session_id: &str) -> bool {
-        self.0
-            .get(channel_id)
-            .and_then(|peers| peers.get(session_key))
-            .is_none_or(|current| current.as_deref() == Some(session_id))
+        let binding = self.by_channel.get(channel_id).and_then(|(agent, peers)| {
+            let key = super::router::canonical_agent_peer_key(agent, session_key);
+            peers.get(key.as_ref())
+        });
+        binding.map_or_else(|| !self.primary_ids.contains(session_id), |current| current.as_deref() == Some(session_id))
     }
 }
 
@@ -92,7 +124,7 @@ async fn find_in_snapshots(
     session_id: &str,
     primary: &PrimaryPeerSessions,
 ) -> Option<SessionChannelTarget> {
-    for (channel_id, adapter, router) in snapshots {
+    for ChannelSnapshot { id: channel_id, adapter, router, .. } in snapshots {
         let router = router.lock().await;
         let peer = router
             .peer_sessions_iter()
@@ -134,36 +166,13 @@ pub(crate) async fn exact_live_bindings(
     Vec<SessionChannelTarget>,
     std::collections::HashMap<String, Arc<AnyAdapter>>,
 ) {
-    let mut snapshots = Vec::new();
-    if let Some(agents) = agents {
-        let agents = agents.lock().await;
-        for agent in agents.values() {
-            for (id, channel) in &agent.channels {
-                snapshots.push((
-                    id.clone(),
-                    Arc::clone(&channel.bot_instance.adapter),
-                    Arc::clone(&channel.bot_instance.router),
-                    Arc::clone(&channel.bot_instance.health),
-                ));
-            }
-        }
-    }
-    if let Some(bots) = im_bots {
-        let bots = bots.lock().await;
-        for (id, bot) in bots.iter() {
-            if !snapshots.iter().any(|(existing, _, _, _)| existing == id) {
-                snapshots.push((
-                    id.clone(),
-                    Arc::clone(&bot.adapter),
-                    Arc::clone(&bot.router),
-                    Arc::clone(&bot.health),
-                ));
-            }
-        }
-    }
     let mut live_channels = std::collections::HashMap::new();
     let mut bindings = Vec::new();
-    for (channel_id, adapter, router, health) in snapshots {
+    let mut seen = HashSet::new();
+    for ChannelSnapshot { id: channel_id, adapter, router, health } in channel_snapshots(agents, im_bots).await {
+        if !seen.insert(channel_id.clone()) {
+            continue;
+        }
         if online_only && health.get_state().await.status != super::types::ImStatus::Online {
             continue;
         }
@@ -224,17 +233,12 @@ async fn bound_ids_in_snapshots(
     primary: &PrimaryPeerSessions,
 ) -> Vec<String> {
     let mut session_ids = Vec::new();
-    for (channel_id, _, router) in snapshots {
-        let router = router.lock().await;
-        if primary.0.contains_key(&channel_id) {
-            session_ids.extend(
-                router.peer_sessions_iter()
-                    .filter(|peer| primary.accepts(&channel_id, &peer.session_key, &peer.session_id))
-                    .map(|peer| peer.session_id.clone()),
-            );
-        } else {
-            session_ids.extend(router.bound_session_ids());
-        }
+    for ChannelSnapshot { id: channel_id, router, .. } in snapshots {
+        session_ids.extend(
+            router.lock().await.peer_sessions_iter()
+                .filter(|peer| primary.accepts(&channel_id, &peer.session_key, &peer.session_id))
+                .map(|peer| peer.session_id.clone()),
+        );
     }
     session_ids.sort();
     session_ids.dedup();
@@ -313,44 +317,7 @@ pub(crate) async fn find_channel_for_session(
     session_id: &str,
 ) -> Option<SessionChannelTarget> {
     let primary = PrimaryPeerSessions::read();
-    if let Some(agents) = agents {
-        let snapshots = {
-            let agents = agents.lock().await;
-            agents
-                .values()
-                .flat_map(|agent| {
-                    agent.channels.iter().map(|(channel_id, channel)| {
-                        (
-                            channel_id.clone(),
-                            Arc::clone(&channel.bot_instance.adapter),
-                            Arc::clone(&channel.bot_instance.router),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        if let Some(target) = find_in_snapshots(snapshots, session_id, &primary).await {
-            return Some(target);
-        }
-    }
-
-    if let Some(im_bots) = im_bots {
-        let snapshots = {
-            let bots = im_bots.lock().await;
-            bots.iter()
-                .map(|(bot_id, bot)| {
-                    (
-                        bot_id.clone(),
-                        Arc::clone(&bot.adapter),
-                        Arc::clone(&bot.router),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        return find_in_snapshots(snapshots, session_id, &primary).await;
-    }
-
-    None
+    find_in_snapshots(channel_snapshots(agents, im_bots).await, session_id, &primary).await
 }
 
 /// Snapshot every Session identity retained by an IM channel binding.
@@ -361,31 +328,7 @@ pub(crate) async fn bound_session_ids(
     agents: &ManagedAgents,
     im_bots: &ManagedImBots,
 ) -> Vec<String> {
-    let mut snapshots = {
-        let agents = agents.lock().await;
-        agents
-            .values()
-            .flat_map(|agent| {
-                agent.channels.iter().map(|(channel_id, channel)| {
-                    (
-                        channel_id.clone(),
-                        Arc::clone(&channel.bot_instance.adapter),
-                        Arc::clone(&channel.bot_instance.router),
-                    )
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    {
-        let bots = im_bots.lock().await;
-        snapshots.extend(bots.iter().map(|(bot_id, bot)| {
-            (
-                bot_id.clone(),
-                Arc::clone(&bot.adapter),
-                Arc::clone(&bot.router),
-            )
-        }));
-    }
+    let snapshots = channel_snapshots(Some(agents), Some(im_bots)).await;
     let agents = super::config_store::read_agent_configs_from_disk();
     let primary = PrimaryPeerSessions::from_agents(&agents);
     let mut session_ids = bound_ids_in_snapshots(snapshots, &primary).await;
@@ -847,7 +790,7 @@ mod tests {
         let path = dir.path().join("state.json");
         let mut state = super::super::types::ImHealthState::default();
         state.active_sessions = vec![super::super::types::ImActiveSession {
-            session_key: "agent:a:weixin:private:u1".to_string(),
+            session_key: "im:telegram:private:u1".to_string(),
             session_id: "detached-session".to_string(),
             source_type: ImSourceType::Private,
             source_id: Some("u1".to_string()),
@@ -866,9 +809,13 @@ mod tests {
             persisted_bound_session_ids([("channel".into(), path.clone())], &PrimaryPeerSessions::default()),
             vec!["detached-session".to_string()]
         );
-        let primary = PrimaryPeerSessions(HashMap::from([("channel".into(), HashMap::from([
-            (state.active_sessions[0].session_key.clone(), Some("current-primary".into())),
-        ]))]));
+        let primary = PrimaryPeerSessions {
+            by_channel: HashMap::from([("channel".into(), ("a".into(), HashMap::from([
+                ("agent:a:telegram:private:u1".into(), Some("current-primary".into())),
+            ])))]),
+            primary_ids: HashSet::from(["current-primary".into()]),
+        };
+        assert!(!primary.accepts("channel", "unlisted-peer", "current-primary"));
         assert!(persisted_bound_session_ids([("channel".into(), path.clone())], &primary).is_empty());
         assert_eq!(persisted_bound_session_ids([("other-channel".into(), path.clone())], &primary), vec!["detached-session"]);
 

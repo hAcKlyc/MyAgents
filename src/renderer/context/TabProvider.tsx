@@ -1,6 +1,5 @@
 import { antigravityToolTelemetryName } from '../../shared/antigravityToolTelemetry';
 import { perfMark } from '@/utils/perfMark';
-import { newDesktopSession } from '@/api/sessionHandoverClient';
 import { releaseTabSession } from '@/api/tauriClient';
 import { transitionDesktopSession } from './desktopSessionTransition';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
@@ -1939,39 +1938,32 @@ export default function TabProvider({
   );
 
   const resettingSessionRef = useRef(false);
-  const resetSession = useCallback<TabContextValue['resetSession']>(async (options) => {
+  const resetSession = useCallback<TabContextValue['resetSession']>(async ({ prepare, open }) => {
     const sourceId = currentSessionIdRef.current;
     if (!sourceId || resettingSessionRef.current) return false;
     resettingSessionRef.current = true;
-    const open = options?.onNewSidecar;
     try {
-      const success = await transitionDesktopSession({
-        sessionId: sourceId,
-        tabId,
-        newDesktopSession: options?.prepare ?? newDesktopSession,
-        onNewSidecar: open && (async (source, path, projectId, target, finishBirth) => {
-          if (!target) return open(source, path, projectId);
-          publishedHandoffsRef.current.set(source, { target });
+      const success = await transitionDesktopSession(
+        sourceId,
+        prepare,
+        async (source, target) => {
+          publishedHandoffsRef.current.set(source, { target: target.newSessionId });
           let adopted = false;
           try {
-            adopted = finishBirth
-              ? await open(source, path, projectId, target, finishBirth)
-              : await open(source, path, projectId, target);
+            adopted = await open(source, target);
             return adopted;
           } finally {
-            if (!adopted && publishedHandoffsRef.current.get(source)?.target === target) publishedHandoffsRef.current.delete(source);
+            if (!adopted) publishedHandoffsRef.current.delete(source);
           }
-        }),
-        adoptMigratedSession,
-        releaseMigratedTabOwner: releaseTabSession,
-        reportError: message => { setAgentError(message); toast?.error(message); },
-      });
+        },
+        message => { setAgentError(message); toast?.error(message); },
+      );
       if (success) setPendingSessionBirth(tabId, birthContextForSurface('new_chat_button'));
       return success;
     } finally {
       resettingSessionRef.current = false;
     }
-  }, [tabId, adoptMigratedSession, setAgentError, toast]);
+  }, [tabId, setAgentError, toast]);
 
   const trackSessionNewForBirth = useCallback(
     (
@@ -5214,6 +5206,7 @@ export default function TabProvider({
               id: string;
               role: 'user';
               asyncQuestionReply?: AsyncQuestionReply;
+              desktopQuery?: Message['desktopQuery'];
               content: string;
               timestamp: string;
               attachments?: WireMessageAttachment[];
@@ -5313,6 +5306,7 @@ export default function TabProvider({
                   role: 'user' as const,
                   content: payload.userMessage!.content,
                   asyncQuestionReply: payload.userMessage!.asyncQuestionReply,
+                  desktopQuery: payload.userMessage!.desktopQuery,
                   timestamp: new Date(payload.userMessage!.timestamp),
                   attachments:
                     attachments && attachments.length > 0

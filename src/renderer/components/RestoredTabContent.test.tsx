@@ -98,6 +98,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     chat: {
       windowPresentation: AVAILABLE_PRESENTATION,
       onOpenHistorySession: vi.fn(async () => {}),
+      onPrepareNewSession: vi.fn(async () => ({ newSessionId: 'replacement' })),
       onNewSession: vi.fn(async () => true),
       onLaunchRuntimeBackedProviderSession: vi.fn(async () => null),
       onUpdateGenerating: vi.fn(),
