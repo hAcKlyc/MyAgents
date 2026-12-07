@@ -24,6 +24,7 @@
     "workspaceUnavailable": "This workspace is unavailable.",
     "sessionUnavailable": "Could not open this session. The session list has been refreshed.",
     "noSessions": "No sessions started by this Worker Agent yet",
+    "delete": "Delete",
     "deleteTitle": "Delete “{{name}}”?",
     "deleteMessage": "This removes the preset and its session list. Existing sessions and work in progress are kept.",
     "more": "More actions for {{name}}",

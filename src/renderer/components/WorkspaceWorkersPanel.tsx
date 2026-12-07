@@ -32,7 +32,6 @@ export default function WorkspaceWorkersPanel({ agentId, projectId, agentDir, wo
   onOpenSession?: (sessionId: string, projectId: string) => Promise<boolean>;
 }) {
   const { t } = useTranslation('settings');
-  const { t: common } = useTranslation('common');
   const { refreshConfig, providers } = useConfig();
   const active = useTabActive();
   const toast = useToast();
@@ -121,11 +120,11 @@ export default function WorkspaceWorkersPanel({ agentId, projectId, agentDir, wo
       {menu && <ContextMenu {...menu} onClose={() => setMenu(undefined)} items={[
         { label: t('workers.edit'), icon: <EditIcon className="h-3.5 w-3.5" />, onClick: () => edit(menu.worker) },
         { separator: true },
-        { label: common('actions.delete'), icon: <TrashIcon className="h-3.5 w-3.5" />, danger: true,
+        { label: t('workers.delete'), icon: <TrashIcon className="h-3.5 w-3.5" />, danger: true,
           onClick: () => { setSelectedId(undefined); setDeleteTarget(menu.worker); } },
       ]} />}
       {deleteTarget && <ConfirmDialog title={t('workers.deleteTitle', { name: deleteTarget.name })} message={t('workers.deleteMessage')}
-        confirmText={common('actions.delete')} confirmVariant="danger" disableEnterShortcut loading={deleting}
+        confirmText={t('workers.delete')} confirmVariant="danger" disableEnterShortcut loading={deleting}
         onConfirm={() => void deleteWorker()} onCancel={() => { if (!deleting) setDeleteTarget(undefined); }} />}
     </section>
   );
