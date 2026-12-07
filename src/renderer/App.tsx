@@ -229,7 +229,6 @@ import {
   originFromSessionMetadataLike,
 } from '../shared/session-origin';
 import { buildRuntimeBackedInitialSessionBirth } from '@/utils/providerSwitchSessionBirth';
-import { resolveGlobalSidebarWorkspace } from '@/utils/globalSidebarProjection';
 import {
   createInitialMainWindowPresentation,
   reduceMainWindowPresentation,
@@ -2130,6 +2129,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               replacement: buildChatFlipPatch(target, {
                 agentDir: project.path,
                 sessionId: effectiveSessionId,
+                launchWorkspaceProjectId: isProjectVisibleToUser(project) ? project.id : undefined,
                 title: flipTitle,
                 initialMessage,
                 sidecarConfigDisposition: 'push',
@@ -3180,6 +3180,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             ...tab,
             agentDir: workspacePath,
             sessionId: targetSessionId,
+            launchWorkspaceProjectId: undefined,
             discussionId: undefined,
             initialMessage: undefined,
             sidecarConfigDisposition: ensured.isNew ? 'push' : 'adopt',
@@ -4820,7 +4821,6 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   ]);
 
   useEffect(() => startAgentNetworkStore(), []);
-  const activeWorkspacePath = resolveGlobalSidebarWorkspace(activeTab);
   const launcherBinding = useMemo<BuiltinTabBindings['launcher']>(
     () => ({
       isStarting: (tabId) => loadingTabs[tabId] ?? false,
@@ -5014,7 +5014,6 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             onNewAgentPanelOpenChange={(open) => { setNewAgentPanelOpen(open); if (!open) setNewAgentPurpose(undefined); }}
             tabs={tabs}
             activeTab={activeTab}
-            activeWorkspacePath={activeWorkspacePath}
             sessionNotificationBadgeCounts={sessionNotificationBadgeCounts}
             teamSpaceAvailable={teamSpaceAvailable}
             onNewTab={handleSidebarNewChat}

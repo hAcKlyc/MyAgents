@@ -201,9 +201,20 @@ pub(crate) fn redact_session_metadata(mut session: Value) -> Option<Value> {
     Some(session)
 }
 
-fn read_session_metadata(agent_dir: Option<String>) -> Result<Vec<Value>, String> {
+fn read_session_metadata(
+    agent_dir: Option<String>,
+    session_ids: Option<BTreeSet<String>>,
+) -> Result<Vec<Value>, String> {
     let path = sessions_path()?;
-    let content = match std::fs::read_to_string(&path) {
+    read_session_metadata_from(&path, agent_dir, session_ids)
+}
+
+fn read_session_metadata_from(
+    path: &Path,
+    agent_dir: Option<String>,
+    session_ids: Option<BTreeSet<String>>,
+) -> Result<Vec<Value>, String> {
+    let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -221,10 +232,21 @@ fn read_session_metadata(agent_dir: Option<String>) -> Result<Vec<Value>, String
         .as_deref()
         .map(crate::cron_task::normalize_path)
         .filter(|value| !value.is_empty());
-    let projects = agent_dir_identity.as_ref().and_then(|_| projects_catalog().ok());
+    let projects = agent_dir_identity.as_ref().and_then(|_| {
+        crate::config_io::read_config_json(&path.with_file_name("projects.json")).ok()
+    });
 
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
+        if let Some(ids) = &session_ids {
+            if !session
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| ids.contains(id))
+            {
+                continue;
+            }
+        }
         if let Some(expected) = agent_dir_identity.as_deref() {
             if session.pointer("/origin/kind").and_then(Value::as_str) == Some("registered-agent") {
                 continue;
@@ -247,13 +269,15 @@ fn read_session_metadata(agent_dir: Option<String>) -> Result<Vec<Value>, String
     Ok(out)
 }
 
-/// Lightweight launcher/history metadata read. This intentionally avoids the
-/// global Node sidecar so the Launcher can show recent conversations before the
-/// AI runtime finishes cold-starting.
+/// Lightweight Session metadata, optionally scoped by workspace or exact IDs.
+/// This read is independent of the global Node sidecar.
 #[tauri::command]
 #[allow(non_snake_case)]
-pub async fn cmd_list_session_metadata(agentDir: Option<String>) -> Result<Vec<Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || read_session_metadata(agentDir))
+pub async fn cmd_list_session_metadata(
+    agentDir: Option<String>,
+    sessionIds: Option<BTreeSet<String>>,
+) -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_session_metadata(agentDir, sessionIds))
         .await
         .map_err(|e| format!("读取会话元数据任务失败：{}", e))?
 }
@@ -277,7 +301,7 @@ fn projection_snapshot(sessions: Vec<Value>) -> SessionProjectionSnapshot {
 }
 
 fn read_projection_snapshot() -> Result<SessionProjectionSnapshot, String> {
-    read_session_metadata(None).map(projection_snapshot)
+    read_session_metadata(None, None).map(projection_snapshot)
 }
 
 /// Return `None` when the visible Session projection is unchanged. `Some([])`
@@ -493,10 +517,32 @@ pub fn spawn_session_metadata_watcher(app_handle: AppHandle) {
 mod tests {
     use super::{
         changed_agent_dirs, changed_agent_dirs_from_baseline, is_session_projection_path,
-        projection_snapshot, redact_session_metadata, SessionProjectionSnapshot,
+        projection_snapshot, read_session_metadata_from, redact_session_metadata,
+        SessionProjectionSnapshot,
     };
     use serde_json::{json, Value};
     use std::path::Path;
+
+    #[test]
+    fn exact_lookup_finds_moved_session_without_its_workspace_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let moved = json!({"id":"moved", "agentDir":"/work/old", "projectId":"owner"});
+        let other = json!({"id":"other", "agentDir":"/work/old"});
+        let prepared = json!({"id":"draft", "agentDir":"/work/old", "materializationState":"prepared"});
+        std::fs::write(&path, json!([moved, other, prepared]).to_string()).unwrap();
+        std::fs::write(path.with_file_name("projects.json"), json!([
+            {"id":"owner", "path":"/work/current"},
+        ]).to_string()).unwrap();
+
+        let exact = read_session_metadata_from(
+            &path,
+            None,
+            Some(["moved".to_string(), "draft".to_string()].into_iter().collect()),
+        ).unwrap();
+        assert_eq!(exact, vec![moved]);
+        assert_eq!(read_session_metadata_from(&path, Some("/work/old".into()), None).unwrap(), vec![other]);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

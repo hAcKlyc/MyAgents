@@ -569,8 +569,19 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--hover-bg);
 }
 
-.global-sidebar-resource-row[aria-current='page'] {
+.global-sidebar-resource-row[data-global-sidebar-workspace-row][aria-selected='true'] {
   --global-sidebar-row-bg: var(--paper-inset);
+}
+
+.global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page']::before {
+  position: absolute;
+  inset-block: var(--space-2);
+  inset-inline-start: var(--space-1);
+  width: 2px;
+  border-radius: var(--radius-full);
+  background-color: var(--accent);
+  pointer-events: none;
+  content: '';
 }
 
 /* A workspace just created from the New Agent panel flashes once, then
@@ -610,11 +621,12 @@ html[data-color-scheme='dark'] {
 
 /* Selected/open sidebar entries fill their AppIcon tint layer instead of
    adding a second accent marker; the row surface alone carries selection. */
-.global-sidebar-row:is([aria-current='page'], [aria-expanded='true'][data-notification-center-trigger]) {
+.global-sidebar-row:is([aria-current='page'], [aria-selected='true'][data-global-sidebar-workspace-row], [aria-expanded='true'][data-notification-center-trigger]) {
   --app-icon-tint: 0.2;
 }
 
 .global-sidebar-workspace-actions {
+  padding-left: var(--space-3);
   padding-right: calc(var(--global-sidebar-action-inset) - var(--space-2));
   border-top-right-radius: inherit;
   border-bottom-right-radius: inherit;
@@ -622,8 +634,8 @@ html[data-color-scheme='dark'] {
      The rail flyout supplies paper-elevated; the sidebar supplies its chrome.
      Layering avoids a guessed accent mix and works without color-mix support. */
   background:
-    linear-gradient(to right, transparent, var(--global-sidebar-row-bg) var(--space-6)),
-    linear-gradient(to right, transparent, var(--global-sidebar-surface) var(--space-6));
+    linear-gradient(to right, transparent, var(--global-sidebar-row-bg) var(--space-3)),
+    linear-gradient(to right, transparent, var(--global-sidebar-surface) var(--space-3));
 }
 
 [data-global-sidebar-session-action-overlay] {

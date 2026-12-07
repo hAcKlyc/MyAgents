@@ -1678,7 +1678,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
     let owned_sessions = if live_channels.is_empty() {
         std::collections::HashSet::new()
     } else {
-        crate::session_metadata::cmd_list_session_metadata(None)
+        crate::session_metadata::cmd_list_session_metadata(None, None)
             .await
             .unwrap_or_default()
             .into_iter()

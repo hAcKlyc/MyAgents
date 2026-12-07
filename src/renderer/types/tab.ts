@@ -76,6 +76,7 @@ export function buildChatFlipPatch(
   fields: {
     agentDir: string;
     sessionId: string;
+    launchWorkspaceProjectId?: string;
     title: string;
     initialMessage?: InitialMessage;
     sidecarConfigDisposition: SidecarConfigDisposition;
@@ -91,6 +92,7 @@ export function buildChatFlipPatch(
     id: tab.id,
     agentDir: fields.agentDir,
     sessionId: fields.sessionId,
+    ...(fields.launchWorkspaceProjectId ? { launchWorkspaceProjectId: fields.launchWorkspaceProjectId } : {}),
     view: 'chat',
     title: fields.title,
     ...(initialMessage ? { initialMessage } : {}),

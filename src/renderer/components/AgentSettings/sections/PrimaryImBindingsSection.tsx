@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listPrimaryImCandidates, updatePrimaryImBinding, type PrimaryImCandidate } from '@/api/primarySessionClient';
-import { PlusIcon, CloseIcon } from '@/components/icons';
+import { CloseIcon } from '@/components/icons';
 import { Popover } from '@/components/ui/Popover';
 import type { AgentConfig, PrimaryImBinding } from '../../../../shared/types/agent';
 import { ChannelPlatformIcon } from '../channelPlatform';
+import ChannelAddButton from '../ChannelAddButton';
 
 function matchesPeer(a: PrimaryImBinding, b: PrimaryImBinding): boolean {
   return a.channelId === b.channelId && a.sessionKey === b.sessionKey;
@@ -63,20 +64,17 @@ export default function PrimaryImBindingsSection({
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-4">
         <h4 className="text-sm font-semibold text-[var(--ink)]">{t('agentSettings.primaryBindings.title')}</h4>
-        <button
+        <ChannelAddButton
           ref={anchor}
-          type="button"
           aria-expanded={open}
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[var(--line)] px-2.5 text-xs text-[var(--ink)] hover:bg-[var(--paper-inset)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50"
           disabled={saving}
           onClick={() => {
             if (!open) setLoading(true);
             setOpen(!open);
           }}
         >
-          <PlusIcon className="h-3.5 w-3.5" />
           {t('agentSettings.primaryBindings.add')}
-        </button>
+        </ChannelAddButton>
       </div>
       {bindings.length === 0 && <p className="text-xs text-[var(--ink-muted)]">{t('agentSettings.primaryBindings.empty')}</p>}
       {bindings.map(binding => {

@@ -47,8 +47,9 @@ import { extractPlatformDisplay } from '@/utils/taskCenterUtils';
 import { perfMark } from '@/utils/perfMark';
 import { RENDERER_PERF_PHASE } from '../../shared/perfTrace';
 import { CUSTOM_EVENTS } from '../../shared/constants';
+import { isProjectActiveForUser, type Project } from '../../shared/config-types';
 import { isManagedScheduledJob } from '../../shared/managedScheduledJob';
-import { normalizeWorkspacePathIdentity } from '../../shared/workspacePath';
+import { indexUniqueProjectIdsByWorkspacePath, normalizeWorkspacePathIdentity } from '../../shared/workspacePath';
 import { shareEqualJson } from '../../shared/shareEqualJson';
 import type { CronTask } from '@/types/cronTask';
 
@@ -68,6 +69,8 @@ export type SessionTag =
 
 export interface TaskCenterData {
     sessions: SessionMetadata[];
+    /** Persisted ownership for open Chats, independent of the visible history slices. */
+    openSessionProjects: ReadonlyMap<string, string | null>;
     cronTasks: CronTask[];
     deleteProtectedSessionIds: ReadonlySet<string>;
     sessionTagsMap: Map<string, SessionTag[]>;
@@ -202,6 +205,7 @@ function filterManagedCronTasks(data: CronTask[]): CronTask[] {
 
 interface StoreState {
     sessions: SessionMetadata[];
+    openSessionProjects: TaskCenterData['openSessionProjects'];
     cronTasks: CronTask[];
     deleteProtectedSessionIds: string[];
     backgroundSessionIds: string[];
@@ -218,6 +222,7 @@ interface StoreState {
 
 let state: StoreState = {
     sessions: [],
+    openSessionProjects: new Map(),
     cronTasks: [],
     deleteProtectedSessionIds: [],
     backgroundSessionIds: [],
@@ -245,6 +250,11 @@ const workspaceSessionRequests = new Map<string, Promise<void>>();
 const workspaceForceAfterRequest = new Set<string>();
 const demandedWorkspaceDirs = new Map<string, string>();
 const sidebarWorkspaceDirs = new Map<string, string>();
+type WorkspaceCatalogProject = Pick<Project, 'id' | 'path' | 'hidden' | 'internal' | 'archivedAt'>;
+let workspacePathsByProject = new Map<string, string>();
+let activeProjectIdsByPath: ReadonlyMap<string, string | null> = new Map();
+let sidebarOpenSessions: ReadonlyMap<string, string> = new Map();
+let openSessionsRevision = 0;
 const passiveWorkspaceDemand = new Map<string, { agentDir: string; count: number }>();
 let sessionDecorationRequest: Promise<void> | null = null;
 let onDemandGeneration = 0;
@@ -330,6 +340,7 @@ function buildSnapshot(): TaskCenterData {
     }
     return {
         sessions: state.sessions,
+        openSessionProjects: state.openSessionProjects,
         cronTasks: state.cronTasks,
         deleteProtectedSessionIds: new Set(state.deleteProtectedSessionIds),
         sessionTagsMap: mapsCache.sessionTagsMap,
@@ -476,7 +487,6 @@ function applyCanonicalSessionMetadata(
     onDemandGeneration++;
     workspaceSessionRequests.clear();
     workspaceForceAfterRequest.clear();
-    loadedWorkspaceSessionKeys.add(normalizeWorkspacePathIdentity(session.agentDir));
     setState({
         sessions: sortSessionsByLastActive([
             ...state.sessions.filter((candidate) => candidate.id !== session.id),
@@ -758,9 +768,13 @@ async function refreshSessionDecorationsOnDemand(): Promise<void> {
 
 function mergeWorkspaceSessions(agentDir: string, sessions: SessionMetadata[]): void {
     const targetKey = normalizeWorkspacePathIdentity(agentDir);
-    const retained = state.sessions.filter(
-        (session) => normalizeWorkspacePathIdentity(session.agentDir) !== targetKey,
-    );
+    const incomingIds = new Set(sessions.map(session => session.id));
+    const retained = state.sessions.filter(session => {
+        if (incomingIds.has(session.id)) return false;
+        if (session.origin?.kind === 'registered-agent' || session.projectId === null) return true;
+        const workspace = session.projectId === undefined ? session.agentDir : workspacePathsByProject.get(session.projectId);
+        return workspace === undefined || normalizeWorkspacePathIdentity(workspace) !== targetKey;
+    });
     setState({
         sessions: sortSessionsByLastActive(filterTombstoned([...retained, ...sessions], deletedSessionIds)),
     });
@@ -790,15 +804,15 @@ export function ensureWorkspaceSessions(agentDirs: readonly string[], force = fa
         }
         patchWorkspaceSessionState(key, { isLoading: true, error: null });
         const generation = onDemandGeneration;
-        const request = getSessions(agentDir)
+        const request: Promise<void> = getSessions(agentDir)
             .then((sessions) => {
-                if (generation !== onDemandGeneration) return;
+                if (generation !== onDemandGeneration || workspaceSessionRequests.get(key) !== request) return;
                 loadedWorkspaceSessionKeys.add(key);
                 mergeWorkspaceSessions(agentDir, sessions);
                 patchWorkspaceSessionState(key, { isLoading: false, error: null });
             })
             .catch((err) => {
-                if (generation !== onDemandGeneration) return;
+                if (generation !== onDemandGeneration || workspaceSessionRequests.get(key) !== request) return;
                 console.warn(`[taskCenterStore] workspace sessions failed (${agentDir}):`, err);
                 patchWorkspaceSessionState(key, {
                     isLoading: false,
@@ -806,7 +820,7 @@ export function ensureWorkspaceSessions(agentDirs: readonly string[], force = fa
                 });
             })
             .finally(() => {
-                if (generation !== onDemandGeneration) return;
+                if (generation !== onDemandGeneration || workspaceSessionRequests.get(key) !== request) return;
                 workspaceSessionRequests.delete(key);
                 if (workspaceForceAfterRequest.delete(key)) {
                     // A caller that explicitly queued a forced refresh owns
@@ -830,7 +844,11 @@ function rebuildDemandedWorkspaceDirs(): void {
 }
 
 /** Replace the App Shell's current expansion demand without starting full polling. */
-export function setSidebarWorkspaceSessionDemand(agentDirs: readonly string[]): void {
+export function setSidebarWorkspaceSessionDemand(
+    agentDirs: readonly string[],
+    projects?: readonly WorkspaceCatalogProject[],
+): void {
+    if (projects) updateWorkspaceCatalog(projects);
     const next = new Map<string, string>();
     for (const agentDir of agentDirs) {
         const key = normalizeWorkspacePathIdentity(agentDir);
@@ -839,7 +857,62 @@ export function setSidebarWorkspaceSessionDemand(agentDirs: readonly string[]): 
     sidebarWorkspaceDirs.clear();
     for (const [key, agentDir] of next) sidebarWorkspaceDirs.set(key, agentDir);
     rebuildDemandedWorkspaceDirs();
-    ensureWorkspaceSessions(agentDirs);
+    resumeDemandedWorkspaceSessions(false);
+}
+
+function updateWorkspaceCatalog(projects: readonly WorkspaceCatalogProject[]): void {
+    const nextPaths = new Map(projects.map(project => [project.id, normalizeWorkspacePathIdentity(project.path)]));
+    const nextOwners = indexUniqueProjectIdsByWorkspacePath(projects.filter(isProjectActiveForUser));
+    const affectedPaths = new Set<string>();
+    for (const [id, path] of workspacePathsByProject) {
+        if (nextPaths.get(id) !== path) affectedPaths.add(path);
+    }
+    for (const [id, path] of nextPaths) {
+        if (workspacePathsByProject.get(id) !== path) affectedPaths.add(path);
+    }
+    workspacePathsByProject = nextPaths;
+    for (const path of affectedPaths) {
+        loadedWorkspaceSessionKeys.delete(path);
+        workspaceSessionRequests.delete(path);
+        workspaceForceAfterRequest.delete(path);
+    }
+    const ownersChanged = nextOwners.size !== activeProjectIdsByPath.size
+        || [...nextOwners].some(([path, id]) => activeProjectIdsByPath.get(path) !== id);
+    activeProjectIdsByPath = nextOwners;
+    if (ownersChanged) refreshOpenSessionProjects();
+}
+
+function refreshOpenSessionProjects(): void {
+    const revision = ++openSessionsRevision;
+    if (sidebarOpenSessions.size === 0) return;
+    void getSessions(undefined, [...sidebarOpenSessions.keys()]).then(sessions => {
+        if (revision !== openSessionsRevision) return;
+        const next = new Map<string, string | null>();
+        for (const session of filterTombstoned(sessions, deletedSessionIds)) {
+            // Resolve legacy path ownership as part of this read. A later catalog
+            // update must not reinterpret older data against a path's new owner.
+            const projectId = session.projectId === undefined
+                ? activeProjectIdsByPath.get(normalizeWorkspacePathIdentity(session.agentDir)) ?? null
+                : session.projectId;
+            next.set(session.id, session.origin?.kind === 'registered-agent' ? null : projectId);
+        }
+        const current = state.openSessionProjects;
+        if (next.size !== current.size || [...next].some(([id, projectId]) => current.get(id) !== projectId)) {
+            setState({ openSessionProjects: next });
+        }
+    }).catch(error => {
+        if (revision === openSessionsRevision) console.warn('[taskCenterStore] open Session metadata failed:', error);
+    });
+}
+
+/** Track open Chat metadata by Product Session ID, including when its history is collapsed. */
+export function setSidebarOpenSessionDemand(sessions: ReadonlyMap<string, string>): void {
+    if (sessions.size === sidebarOpenSessions.size && [...sessions].every(([id, dir]) => sidebarOpenSessions.get(id) === dir)) return;
+    sidebarOpenSessions = sessions;
+    if ([...state.openSessionProjects.keys()].some(id => !sessions.has(id))) {
+        setState({ openSessionProjects: new Map([...state.openSessionProjects].filter(([id]) => sessions.has(id))) });
+    }
+    refreshOpenSessionProjects();
 }
 
 /**
@@ -880,6 +953,9 @@ function handleSessionMetadataChanged(payload: SessionMetadataChangedPayload): v
             .map(normalizeWorkspacePathIdentity)
             .filter(Boolean),
     );
+    if (changedKeys.size === 0 || [...sidebarOpenSessions.values()].some(dir => changedKeys.has(normalizeWorkspacePathIdentity(dir)))) {
+        refreshOpenSessionProjects();
+    }
     if (changedKeys.size === 0) {
         loadedWorkspaceSessionKeys.clear();
     } else {
@@ -978,7 +1054,9 @@ export const actions: TaskCenterActions = {
             return result;
         }
         deletedSessionIds.add(sessionId); // tombstone — survives across all subscribers
-        setState({ sessions: state.sessions.filter((s) => s.id !== sessionId) });
+        const openSessionProjects = new Map(state.openSessionProjects);
+        openSessionProjects.delete(sessionId);
+        setState({ sessions: state.sessions.filter((s) => s.id !== sessionId), openSessionProjects });
         if (started) refresh('sessions', { force: true, reason: 'delete-session', silent: true });
         return result.deleted ? result : { deleted: true };
     },
@@ -1108,8 +1186,9 @@ export function getSnapshot(): TaskCenterData {
 /** Test-only: reset all module state between cases. */
 export function __resetTaskCenterStoreForTest(): void {
     onDemandGeneration++;
+    openSessionsRevision++;
     lifecycleGen++;
-    state = { sessions: [], cronTasks: [], deleteProtectedSessionIds: [], backgroundSessionIds: [], agentStatuses: {}, agents: [], floatingBallSessionId: null, isLoading: true, isSessionsLoading: true, error: null, sessionsError: null, workspaceSessionStates: new Map() };
+    state = { sessions: [], openSessionProjects: new Map(), cronTasks: [], deleteProtectedSessionIds: [], backgroundSessionIds: [], agentStatuses: {}, agents: [], floatingBallSessionId: null, isLoading: true, isSessionsLoading: true, error: null, sessionsError: null, workspaceSessionStates: new Map() };
     listeners.clear();
     passiveListeners.clear();
     agentStatusListeners.clear();
@@ -1126,6 +1205,9 @@ export function __resetTaskCenterStoreForTest(): void {
     workspaceForceAfterRequest.clear();
     demandedWorkspaceDirs.clear();
     sidebarWorkspaceDirs.clear();
+    workspacePathsByProject = new Map();
+    activeProjectIdsByPath = new Map();
+    sidebarOpenSessions = new Map();
     passiveWorkspaceDemand.clear();
     sessionDecorationRequest = null;
     fullSessionAuthoritySeq = null;

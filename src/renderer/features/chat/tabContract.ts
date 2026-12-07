@@ -69,6 +69,8 @@ export interface FilePreviewIntent {
 export interface ChatTab extends TabBase<'chat'> {
   agentDir: string;
   sessionId: string | null;
+  /** Workspace selected at desktop launch, used until the Session metadata arrives. */
+  launchWorkspaceProjectId?: string;
   /** Transient Tab projection. The persistence codec omits these fields. */
   idleForParking?: boolean;
   parking?: { phase: 'parking' | 'parked' | 'waking'; ownerReady?: boolean; failed?: boolean };

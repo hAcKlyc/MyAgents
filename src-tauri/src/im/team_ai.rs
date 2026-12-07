@@ -318,7 +318,7 @@ fn configured_peer_name(
 }
 
 async fn metadata(workspace: &str, session: &str) -> Result<Value, String> {
-    crate::session_metadata::cmd_list_session_metadata(Some(workspace.to_string()))
+    crate::session_metadata::cmd_list_session_metadata(Some(workspace.to_string()), None)
         .await?
         .into_iter()
         .find(|m| m["id"].as_str() == Some(session))

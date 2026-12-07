@@ -101,7 +101,9 @@ import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import type { Tab, InitialMessage } from '@/types/tab';
 import { isSupportedLocale } from '../../../shared/i18n';
 import { isAutomationHistoryOrigin } from '../../../shared/session-origin';
-import { normalizeWorkspacePathIdentity, workspacePathsEqual } from '../../../shared/workspacePath';
+import { indexUniqueProjectIdsByWorkspacePath, normalizeWorkspacePathIdentity, workspacePathsEqual } from '../../../shared/workspacePath';
+import { resolveGlobalSidebarProjectId } from '@/utils/globalSidebarProjection';
+import { isPendingSessionId } from '../../../shared/constants';
 import {
   DEFAULT_GLOBAL_SIDEBAR_PREFERENCE,
   loadGlobalSidebarPreference,
@@ -190,7 +192,6 @@ export type CapabilitySection = 'skills' | 'plugins' | 'mcp';
 interface GlobalSidebarProps {
   tabs: readonly Tab[];
   activeTab: Tab | undefined;
-  activeWorkspacePath: string | null;
   sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
   teamSpaceAvailable: boolean;
   onNewTab: () => void;
@@ -494,7 +495,6 @@ function HistorySearchOverlayFallback({ onClose }: { onClose: () => void }) {
 export default memo(function GlobalSidebar({
   tabs,
   activeTab,
-  activeWorkspacePath,
   sessionNotificationBadgeCounts,
   teamSpaceAvailable,
   onNewTab,
@@ -600,9 +600,13 @@ export default memo(function GlobalSidebar({
     }
   }, []);
 
-  const sortedProjects = useMemo(
-    () => sortLauncherProjects(selectUsableAgentWorkspaceRecords(projects, []).projects.filter(isProjectVisibleToUser)),
+  const catalogProjects = useMemo(
+    () => selectUsableAgentWorkspaceRecords(projects, []).projects,
     [projects],
+  );
+  const sortedProjects = useMemo(
+    () => sortLauncherProjects(catalogProjects.filter(isProjectVisibleToUser)),
+    [catalogProjects],
   );
   const activeProjects = useMemo(
     () => sortedProjects.filter(isProjectActiveForUser),
@@ -630,7 +634,55 @@ export default memo(function GlobalSidebar({
       .filter(project => primaryIdsByProject.has(project.id) || expandedKeys.has(normalizeWorkspacePathIdentity(project.path)))
       .map(project => project.path);
   }, [activeProjects, primaryIdsByProject, preference.expandedWorkspaceKeys]);
-  const taskCenterData = useGlobalSidebarTaskCenterData(demandedWorkspacePaths, searchOpen);
+  const openSessions = useMemo(() => {
+    const sessions = new Map<string, string>();
+    for (const tab of tabs) {
+      if (tab.view === 'chat' && tab.sessionId && !isPendingSessionId(tab.sessionId)) {
+        sessions.set(tab.sessionId, tab.agentDir);
+      }
+    }
+    return sessions;
+  }, [tabs]);
+  const taskCenterData = useGlobalSidebarTaskCenterData(demandedWorkspacePaths, searchOpen, catalogProjects, openSessions);
+  const { openSessionProjects } = taskCenterData;
+  const projectIdsByPrimarySession = useMemo(() => {
+    const ids = new Map<string, string>();
+    for (const project of activeProjects) {
+      const sessionId = primaryIdsByProject.get(project.id);
+      if (sessionId) ids.set(sessionId, project.id);
+    }
+    return ids;
+  }, [activeProjects, primaryIdsByProject]);
+  const activityByProject = useMemo(() => {
+    const map = new Map<string, { isGenerating: boolean; hasUnread: boolean }>();
+    for (const tab of tabs) {
+      if (tab.view !== 'chat' || (!tab.isGenerating && !tab.hasUnread)) continue;
+      const projectId = resolveGlobalSidebarProjectId(tab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
+      if (!projectId) continue;
+      const activity = map.get(projectId);
+      map.set(projectId, {
+        isGenerating: Boolean(activity?.isGenerating || tab.isGenerating),
+        hasUnread: Boolean(activity?.hasUnread || tab.hasUnread),
+      });
+    }
+    return map;
+  }, [activeProjects, openSessionProjects, projectIdsByPrimarySession, tabs]);
+  const historyProjectIds = useMemo(() => {
+    const projectByPath = indexUniqueProjectIdsByWorkspacePath(activeProjects);
+    const ids = new Map<string, string>();
+    for (const session of taskCenterData.sessions) {
+      if (session.origin?.kind === 'registered-agent') continue;
+      const exactProjectId = openSessionProjects.get(session.id);
+      const projectId = exactProjectId !== undefined ? exactProjectId : session.projectId;
+      // A cached legacy row for an open Chat may predate a directory change.
+      // Wait for the exact projection before placing that row in a workspace.
+      const owner = projectId === undefined && !openSessions.has(session.id)
+        ? projectByPath.get(normalizeWorkspacePathIdentity(session.agentDir))
+        : projectId;
+      if (owner) ids.set(session.id, owner);
+    }
+    return ids;
+  }, [activeProjects, openSessionProjects, openSessions, taskCenterData.sessions]);
   const primaryByProject = useMemo(() => {
     const sessions = new Map(taskCenterData.sessions.map(session => [session.id, session]));
     const primary = new Map<string, SessionMetadata | undefined>();
@@ -638,13 +690,11 @@ export default memo(function GlobalSidebar({
       if (!primaryIdsByProject.has(project.id)) continue;
       const id = primaryIdsByProject.get(project.id);
       const session = id ? sessions.get(id) : undefined;
-      const belongsToProject = session && (session.projectId === undefined
-        ? workspacePathsEqual(session.agentDir, project.path)
-        : session.projectId === project.id);
+      const belongsToProject = session && historyProjectIds.get(session.id) === project.id;
       primary.set(project.id, belongsToProject ? session : undefined);
     }
     return primary;
-  }, [activeProjects, primaryIdsByProject, taskCenterData.sessions]);
+  }, [activeProjects, historyProjectIds, primaryIdsByProject, taskCenterData.sessions]);
   const sidebarProjects = useMemo(() => [...activeProjects].sort((left, right) =>
     Number(primaryByProject.has(right.id)) - Number(primaryByProject.has(left.id))
     || primaryActivity(primaryByProject.get(right.id)) - primaryActivity(primaryByProject.get(left.id))
@@ -1130,6 +1180,8 @@ export default memo(function GlobalSidebar({
   }, [closeFlyout, closeNotificationCenter, historyTagIntent]);
 
   const activeView = activeTab?.view;
+  const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
+  const activeProjectId = resolveGlobalSidebarProjectId(activeTab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
   const searchAvailable = isTauriEnvironment();
   const isWindows = typeof navigator !== 'undefined'
     && navigator.platform.toLowerCase().includes('win');
@@ -1138,13 +1190,16 @@ export default memo(function GlobalSidebar({
       fadeBottom={expanded}
       projects={sidebarProjects}
       primaryByProject={primaryByProject}
+      primaryIdsByProject={primaryIdsByProject}
+      historyProjectIds={historyProjectIds}
       archivedProjects={archivedProjects}
       projectsLoading={projectsLoading}
       projectsError={projectsError}
       taskCenterData={taskCenterData}
       tabs={tabs}
-      activeTab={activeTab}
-      activeWorkspacePath={activeWorkspacePath}
+      activeSessionId={activeSessionId}
+      activeProjectId={activeProjectId}
+      activityByProject={activityByProject}
       expandedWorkspaceKeys={preference.expandedWorkspaceKeys}
       sessionLimits={sessionLimits}
       showAutomationSessions={preference.showAutomationSessions}
@@ -1400,7 +1455,7 @@ export default memo(function GlobalSidebar({
                   aria-label={t('globalSidebar.workspaces')}
                   aria-expanded={flyoutOpen}
                   className={`global-sidebar-row flex h-9 w-10 items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
-                    activeWorkspacePath
+                    activeProjectId
                       ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
                       : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                   }`}
@@ -1644,6 +1699,8 @@ export default memo(function GlobalSidebar({
 
 interface WorkspaceTreeProps {
   primaryByProject: ReadonlyMap<string, SessionMetadata | undefined>;
+  primaryIdsByProject: ReadonlyMap<string, string | undefined>;
+  historyProjectIds: ReadonlyMap<string, string>;
   onOpenPrimarySession: (project: Project) => void;
   fadeBottom: boolean;
   projects: Project[];
@@ -1652,8 +1709,9 @@ interface WorkspaceTreeProps {
   projectsError: string | null;
   taskCenterData: TaskCenterData;
   tabs: readonly Tab[];
-  activeTab: Tab | undefined;
-  activeWorkspacePath: string | null;
+  activeSessionId: string | null;
+  activeProjectId: string | null;
+  activityByProject: ReadonlyMap<string, { isGenerating: boolean; hasUnread: boolean }>;
   expandedWorkspaceKeys: string[];
   sessionLimits: Record<string, number>;
   showAutomationSessions: boolean;
@@ -1755,6 +1813,8 @@ function WorkspaceSessionBranch({
 
 function WorkspaceTree({
   primaryByProject,
+  primaryIdsByProject,
+  historyProjectIds,
   onOpenPrimarySession,
   fadeBottom,
   projects,
@@ -1763,8 +1823,9 @@ function WorkspaceTree({
   projectsError,
   taskCenterData,
   tabs,
-  activeTab,
-  activeWorkspacePath,
+  activeSessionId,
+  activeProjectId,
+  activityByProject,
   expandedWorkspaceKeys,
   sessionLimits,
   showAutomationSessions,
@@ -1802,28 +1863,25 @@ function WorkspaceTree({
   const viewMenuRef = useRef<HTMLButtonElement | null>(null);
   const workspaceRefs = useRef(new Map<string, HTMLDivElement>());
 
-  const sessionsByWorkspace = useMemo(() => {
+  const sessionsByProject = useMemo(() => {
     const map = new Map<string, SessionMetadata[]>();
-    const workspaceByProject = new Map(projects.map(project => [project.id, project.path]));
     for (const session of taskCenterData.sessions) {
-      if (session.origin?.kind === 'registered-agent') continue;
       if (!showAutomationSessions && isAutomationHistoryOrigin(session.origin, {
         cronTaskId: session.cronTaskId,
         source: session.source,
       })) continue;
       if (sessionView === 'favorites' && !session.favorite) continue;
-      const workspace = session.projectId === undefined ? session.agentDir : workspaceByProject.get(session.projectId ?? '');
-      if (!workspace) continue;
-      const key = normalizeWorkspacePathIdentity(workspace);
-      const list = map.get(key) ?? [];
+      const projectId = historyProjectIds.get(session.id);
+      if (!projectId) continue;
+      const list = map.get(projectId) ?? [];
       list.push(session);
-      map.set(key, list);
+      map.set(projectId, list);
     }
     for (const [key, list] of map) {
       map.set(key, sortWorkspaceSessions(list));
     }
     return map;
-  }, [projects, sessionView, showAutomationSessions, taskCenterData.sessions]);
+  }, [historyProjectIds, sessionView, showAutomationSessions, taskCenterData.sessions]);
 
   const tabBySession = useMemo(() => {
     const map = new Map<string, Tab>();
@@ -1835,43 +1893,22 @@ function WorkspaceTree({
     return map;
   }, [tabs]);
 
-  // Chat Tabs already own these attention signals. Do not derive from the
-  // history list: collapsed workspaces may never have loaded it, and filters
-  // or pagination must not hide activity (including a new pending Session).
-  const activityByWorkspace = useMemo(() => {
-    const map = new Map<string, { isGenerating: boolean; hasUnread: boolean }>();
-    for (const tab of tabs) {
-      if (tab.view !== 'chat' || (!tab.isGenerating && !tab.hasUnread)) continue;
-      const key = normalizeWorkspacePathIdentity(tab.agentDir);
-      const activity = map.get(key);
-      map.set(key, {
-        isGenerating: Boolean(activity?.isGenerating || tab.isGenerating),
-        hasUnread: Boolean(activity?.hasUnread || tab.hasUnread),
-      });
-    }
-    return map;
-  }, [tabs]);
-
-  const activeWorkspaceKey = activeWorkspacePath
-    ? normalizeWorkspacePathIdentity(activeWorkspacePath)
-    : null;
-  const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
-
   useEffect(() => {
-    if (!activeWorkspaceKey) return;
-    const workspaceNode = workspaceRefs.current.get(activeWorkspaceKey);
+    if (!activeProjectId) return;
+    const workspaceNode = workspaceRefs.current.get(activeProjectId);
     if (typeof workspaceNode?.scrollIntoView === 'function') {
       workspaceNode.scrollIntoView({ block: 'nearest' });
     }
-  }, [activeWorkspaceKey]);
+  }, [activeProjectId]);
 
   useEffect(() => {
     if (!recentlyCreatedWorkspaceKey) return;
-    const workspaceNode = workspaceRefs.current.get(recentlyCreatedWorkspaceKey);
+    const project = projects.find(project => normalizeWorkspacePathIdentity(project.path) === recentlyCreatedWorkspaceKey);
+    const workspaceNode = project && workspaceRefs.current.get(project.id);
     if (typeof workspaceNode?.scrollIntoView === 'function') {
       workspaceNode.scrollIntoView({ block: 'nearest' });
     }
-  }, [recentlyCreatedWorkspaceKey]);
+  }, [projects, recentlyCreatedWorkspaceKey]);
 
   const setViewMenu = useCallback((open: boolean) => {
     setViewMenuOpen(open);
@@ -1989,19 +2026,20 @@ function WorkspaceTree({
               const key = normalizeWorkspacePathIdentity(project.path);
               const primary = primaryByProject.get(project.id);
               const isPersonal = primaryByProject.has(project.id);
-              const history = sessionsByWorkspace.get(key) ?? [];
+              const history = sessionsByProject.get(project.id) ?? [];
               const sessions = primary ? history.filter(session => session.id !== primary.id) : history;
               const limit = sessionLimits[key] ?? SESSION_PAGE_SIZE;
               const page = sessions.slice(0, limit);
               const visibleSessions = primary ? [primary, ...page] : page;
               const workspaceSessionState = taskCenterData.workspaceSessionStates.get(key);
-              const isActiveWorkspaceContext = activeWorkspaceKey === key;
+              const isActiveWorkspaceContext = activeProjectId === project.id;
+              const isActivePrimary = isActiveWorkspaceContext && !!activeSessionId && primaryIdsByProject.get(project.id) === activeSessionId;
               return (
                 <div
                   key={project.id}
                   ref={(node) => {
-                    if (node) workspaceRefs.current.set(key, node);
-                    else workspaceRefs.current.delete(key);
+                    if (node) workspaceRefs.current.set(project.id, node);
+                    else workspaceRefs.current.delete(project.id);
                   }}
                 >
                   {!isPersonal && index > 0 && primaryByProject.has(projects[index - 1].id) && (
@@ -2015,9 +2053,9 @@ function WorkspaceTree({
                     primary={primary}
                     onOpenPrimary={() => onOpenPrimarySession(project)}
                     expanded={expandedSet.has(key)}
-                    active={isActiveWorkspaceContext && !activeSessionId}
-                    isGenerating={activityByWorkspace.get(key)?.isGenerating ?? false}
-                    hasUnread={activityByWorkspace.get(key)?.hasUnread ?? false}
+                    active={isActiveWorkspaceContext}
+                    isGenerating={activityByProject.get(project.id)?.isGenerating ?? false}
+                    hasUnread={activityByProject.get(project.id)?.hasUnread ?? false}
                     recentlyCreated={recentlyCreatedWorkspaceKey === key}
                     actionTipPosition={index === 0 ? 'bottom' : 'top'}
                     onToggle={() => onToggleWorkspace(project)}
@@ -2033,7 +2071,9 @@ function WorkspaceTree({
                       {isPersonal && !primary && (
                         <button
                           type="button"
-                          className="global-sidebar-row global-sidebar-resource-row flex h-8 w-full items-center gap-2 rounded-lg pl-3 text-left text-sm text-[var(--ink-secondary)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+                          aria-current={isActivePrimary ? 'page' : undefined}
+                          data-global-sidebar-session-row
+                          className="global-sidebar-row global-sidebar-resource-row relative flex h-8 w-full items-center gap-2 rounded-lg pl-3 text-left text-sm text-[var(--ink-secondary)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
                           onClick={() => onOpenPrimarySession(project)}
                         >
                           <MessageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -2077,7 +2117,7 @@ function WorkspaceTree({
                               primary={session === primary}
                               project={project}
                               tab={tabBySession.get(session.id)}
-                              active={activeTab?.view === 'chat' && activeTab.sessionId === session.id}
+                              active={isActiveWorkspaceContext && activeSessionId === session.id}
                               tags={taskCenterData.sessionTagsMap.get(session.id) ?? EMPTY_TAGS}
                               unreadNotificationCount={sessionNotificationBadgeCounts?.get(session.id) ?? 0}
                               deleteProtected={taskCenterData.deleteProtectedSessionIds.has(session.id)}
@@ -2208,7 +2248,7 @@ function WorkspaceRow({
     <div
       role="treeitem"
       aria-expanded={expanded}
-      aria-current={active ? 'page' : undefined}
+      aria-selected={active || undefined}
       className={`global-sidebar-row global-sidebar-resource-row group/workspace relative flex select-none items-center transition-colors ${personal ? 'h-14' : 'h-8'}`}
       data-menu-open={menuOpen || undefined}
       data-recently-created={recentlyCreated || undefined}
@@ -2245,7 +2285,9 @@ function WorkspaceRow({
           >
             <span className="flex w-full min-w-0 items-center gap-1.5">
               <span className="global-sidebar-label min-w-0 truncate text-sm font-medium text-[var(--ink)]" data-global-sidebar-workspace-title>{displayName}</span>
-              <TabActivityIndicator isGenerating={isGenerating} hasUnread={hasUnread} />
+              <span className="flex w-1.5 shrink-0 justify-center" data-global-sidebar-workspace-activity>
+                <TabActivityIndicator isGenerating={isGenerating} hasUnread={hasUnread} />
+              </span>
               {activityTime > 0 && (
                 <time
                   dateTime={new Date(activityTime).toISOString()}
@@ -2261,19 +2303,19 @@ function WorkspaceRow({
         <button
           type="button"
           onClick={onToggle}
-          className="group/disclosure flex h-full min-w-0 flex-1 items-center gap-3 pl-4 pr-2 text-left text-sm text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+          className="group/disclosure flex h-full min-w-0 flex-1 items-center pl-4 pr-2 text-left text-sm text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
         >
           <SidebarDisclosureSlot expanded={expanded} group="workspace">
             <WorkspaceIcon icon={project.icon} size={16} />
           </SidebarDisclosureSlot>
           <span
-            className="global-sidebar-label min-w-0 flex-1 truncate font-medium"
+            className="global-sidebar-label ml-3 min-w-0 flex-1 truncate font-medium"
             data-global-sidebar-workspace-title
           >
             {displayName}
           </span>
           <span
-            className="flex h-full w-8 shrink-0 items-center justify-center"
+            className="pointer-events-none flex h-full w-6 shrink-0 items-center justify-center"
             data-global-sidebar-workspace-activity
           >
             <TabActivityIndicator isGenerating={isGenerating} hasUnread={hasUnread} />
@@ -2286,7 +2328,7 @@ function WorkspaceRow({
           supplies 8px, and the local right padding keeps controls outside
           Fluent's 16px overlay hit region. */}
       <div
-        className={`global-sidebar-workspace-actions pointer-events-none absolute inset-y-0 right-0 flex items-center gap-1 pl-6 transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-0 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100'}`}
+        className={`global-sidebar-workspace-actions pointer-events-none absolute inset-y-0 right-0 flex items-center gap-1 transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-0 group-hover/workspace:opacity-100 group-focus-within/workspace:opacity-100'}`}
         data-global-sidebar-workspace-actions
       >
         <Tip label={tLauncher('workspaceCard.more')} position={actionTipPosition} align="end" disabled={menuOpen}>

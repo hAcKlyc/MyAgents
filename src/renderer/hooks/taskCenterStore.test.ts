@@ -67,6 +67,7 @@ import {
     subscribePassive,
     ensureWorkspaceSessions,
     registerPassiveWorkspaceSessionDemand,
+    setSidebarOpenSessionDemand,
     setSidebarWorkspaceSessionDemand,
     __resetTaskCenterStoreForTest,
     __setTaskCenterSessionsForTest,
@@ -308,6 +309,105 @@ describe('store snapshot', () => {
             releaseChat();
             unsubscribeStore();
         }
+    });
+
+    it('reads open Chat ownership by ID and refreshes it without loading workspace history', async () => {
+        const oldPath = '/work/old';
+        let rows: SessionMetadata[] = [{ ...favoriteSession(), id: 'moved', agentDir: oldPath, projectId: 'owner' }];
+        sessionClientMocks.getSessions.mockImplementation(async () => rows);
+        browserMocks.isTauri = true;
+        const unsubscribe = subscribePassive(() => undefined);
+        try {
+            setSidebarOpenSessionDemand(new Map([['moved', oldPath]]));
+            await vi.waitFor(() => expect(getSnapshot().openSessionProjects.get('moved')).toBe('owner'));
+            expect(sessionClientMocks.getSessions).toHaveBeenCalledWith(undefined, ['moved']);
+            expect(getSnapshot().sessions).toEqual([]);
+
+            rows = [{ ...rows[0], projectId: null }];
+            for (const handler of tauriListenMocks.handlers.get('session:metadata-changed') ?? []) {
+                handler({ payload: { agentDirs: [oldPath, '/work/current'] } });
+            }
+            await vi.waitFor(() => expect(getSnapshot().openSessionProjects.get('moved')).toBeNull());
+
+            let finishRead!: (sessions: SessionMetadata[]) => void;
+            sessionClientMocks.getSessions.mockReturnValueOnce(new Promise(resolve => { finishRead = resolve; }));
+            setSidebarOpenSessionDemand(new Map([['moved', oldPath], ['next', '/work/next']]));
+            setSidebarOpenSessionDemand(new Map());
+            finishRead(rows);
+            await Promise.resolve();
+            expect(getSnapshot().openSessionProjects.size).toBe(0);
+        } finally {
+            unsubscribe();
+        }
+    });
+
+    it('merges moved history by the current project path and deduplicates exact Session IDs', async () => {
+        const oldPath = '/work/old';
+        const currentPath = '/work/current';
+        const moved = { ...favoriteSession(), id: 'moved', agentDir: oldPath, projectId: 'owner' };
+        sessionClientMocks.getSessions.mockImplementation(async (path: string) => path === currentPath ? [moved] : []);
+        setSidebarWorkspaceSessionDemand([currentPath], [{ id: 'owner', path: currentPath }]);
+        await vi.waitFor(() => expect(getSnapshot().sessions).toEqual([moved]));
+
+        ensureWorkspaceSessions([oldPath, currentPath], true);
+        await vi.waitFor(() => expect(getSnapshot().workspaceSessionStates.get(oldPath)?.isLoading).toBe(false));
+        await vi.waitFor(() => expect(getSnapshot().workspaceSessionStates.get(currentPath)?.isLoading).toBe(false));
+        expect(getSnapshot().sessions).toEqual([moved]);
+    });
+
+    it('keeps resolved legacy ownership while re-reading it after a directory move', async () => {
+        const oldPath = '/work/old';
+        const currentPath = '/work/current';
+        const legacy = { ...favoriteSession(), id: 'legacy', agentDir: oldPath };
+        sessionClientMocks.getSessions.mockResolvedValueOnce([legacy]);
+        setSidebarWorkspaceSessionDemand([], [{ id: 'owner', path: oldPath }]);
+        setSidebarOpenSessionDemand(new Map([['legacy', oldPath]]));
+        await vi.waitFor(() => expect(getSnapshot().openSessionProjects.get('legacy')).toBe('owner'));
+
+        let finishRead!: (sessions: SessionMetadata[]) => void;
+        sessionClientMocks.getSessions.mockReturnValueOnce(new Promise(resolve => { finishRead = resolve; }));
+        setSidebarWorkspaceSessionDemand([], [
+            { id: 'owner', path: currentPath },
+            { id: 'replacement', path: oldPath },
+        ]);
+        expect(sessionClientMocks.getSessions).toHaveBeenCalledTimes(2);
+        expect(getSnapshot().openSessionProjects.get('legacy')).toBe('owner');
+        finishRead([{ ...legacy, projectId: 'owner' }]);
+        await Promise.resolve();
+        expect(getSnapshot().openSessionProjects.get('legacy')).toBe('owner');
+    });
+
+    it('keeps ambiguous legacy directory ownership unassigned without losing explicit ownership', async () => {
+        const agentDir = 'd:/work';
+        const legacy = { ...favoriteSession(), id: 'legacy', agentDir };
+        sessionClientMocks.getSessions.mockResolvedValueOnce([legacy, { ...legacy, id: 'bound', projectId: 'owner' }]);
+        setSidebarWorkspaceSessionDemand([], [
+            { id: 'owner', path: 'D:\\Work' },
+            { id: 'different-owner', path: 'd:/work/' },
+        ]);
+        setSidebarOpenSessionDemand(new Map([['legacy', agentDir], ['bound', agentDir]]));
+        await vi.waitFor(() => expect(getSnapshot().openSessionProjects.get('legacy')).toBeNull());
+        expect(getSnapshot().openSessionProjects.get('bound')).toBe('owner');
+    });
+
+    it('reloads a reused workspace path and drops its older in-flight slice', async () => {
+        const oldPath = '/work/old';
+        const currentPath = '/work/current';
+        const moved = { ...favoriteSession(), id: 'moved', agentDir: oldPath, projectId: 'owner' };
+        sessionClientMocks.getSessions.mockResolvedValueOnce([]);
+        setSidebarWorkspaceSessionDemand([currentPath], [{ id: 'owner', path: oldPath }]);
+        await vi.waitFor(() => expect(getSnapshot().workspaceSessionStates.get(currentPath)?.isLoading).toBe(false));
+
+        let finishStaleRead!: (sessions: SessionMetadata[]) => void;
+        sessionClientMocks.getSessions.mockReturnValueOnce(new Promise(resolve => { finishStaleRead = resolve; }));
+        ensureWorkspaceSessions([currentPath], true);
+        sessionClientMocks.getSessions.mockResolvedValueOnce([moved]);
+        setSidebarWorkspaceSessionDemand([currentPath], [{ id: 'owner', path: currentPath }]);
+        await vi.waitFor(() => expect(getSnapshot().sessions).toEqual([moved]));
+
+        finishStaleRead([]);
+        await Promise.resolve();
+        expect(getSnapshot().sessions).toEqual([moved]);
     });
 
     it('refreshes a loaded passive workspace when authoritative Session metadata changes', async () => {

@@ -4,7 +4,7 @@ import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useState, useCallback, useRef, useEffect, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { PlusIcon, CloseIcon, LoaderIcon } from '@/components/icons';
+import { CloseIcon, LoaderIcon } from '@/components/icons';
 import type { AgentConfig, ChannelConfig, ChannelType } from '../../../../shared/types/agent';
 import type { AgentStatusData, ChannelStatusData } from '@/hooks/useAgentStatuses';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
@@ -16,6 +16,7 @@ import ChannelPlatformSelect from '../channels/ChannelPlatformSelect';
 import ChannelWizard from '../channels/ChannelWizard';
 import ChannelDetailView from '../channels/ChannelDetailView';
 import { ChannelPlatformIcon, getChannelPlatformLabel } from '../channelPlatform';
+import ChannelAddButton from '../ChannelAddButton';
 import { resolveChannelDisplayName } from '@/utils/channelDisplayName';
 
 interface AgentChannelsSectionProps {
@@ -157,13 +158,9 @@ export default function AgentChannelsSection({
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <h3 className="text-base font-medium text-[var(--ink)]">{t('agentSettings.channels.title')}</h3>
-          <button
-            className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]"
-            onClick={() => setOverlay({ view: 'add' })}
-          >
-            <PlusIcon className="h-3.5 w-3.5" />
+          <ChannelAddButton onClick={() => setOverlay({ view: 'add' })}>
             {t('agentSettings.channels.add')}
-          </button>
+          </ChannelAddButton>
         </div>
 
         {(agent.channels?.length ?? 0) === 0 && (
