@@ -148,6 +148,7 @@ function WorkerRow({ worker, provider, sessions, running, open, onToggle, onClos
   const { t } = useTranslation('settings');
   const anchor = useRef<HTMLButtonElement>(null);
   useCloseLayer(() => { if (!open) return false; onClose(); anchor.current?.focus(); return true; }, 260);
+  const avatarSrc = workerAvatarSrc(worker.id);
   const runtime = sessionRuntimePresentation(worker.runtime, worker.runtimeSource).name;
   const modelName = provider?.models.find(model => model.model === worker.model)?.modelName || worker.model;
   const model = modelName ?? t('agentSettings.basics.defaultModel');
@@ -163,7 +164,7 @@ function WorkerRow({ worker, provider, sessions, running, open, onToggle, onClos
       onContextMenu={event => onMenu(event, worker)}>
       <button type="button" ref={anchor} onClick={onToggle} aria-expanded={open} title={worker.description}
         className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-1.5 text-left">
-        <img src={workerAvatarSrc(worker.id)} alt="" width={32} height={32} draggable={false}
+        <img src={avatarSrc} alt="" width={32} height={32} draggable={false}
           className="size-8 shrink-0 rounded-lg bg-[var(--paper-inset)] object-cover" />
         <span className="min-w-0">
           <span className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink)]">
@@ -177,11 +178,16 @@ function WorkerRow({ worker, provider, sessions, running, open, onToggle, onClos
         className="mr-1 rounded p-1 text-[var(--ink-muted)] opacity-0 hover:bg-[var(--paper-inset)] group-hover/worker:opacity-100 focus-visible:opacity-100">
         <MoreIcon className="h-4 w-4" />
       </button>
-      <Popover open={open} onClose={onClose} anchorRef={anchor} placement="left-start" viewportPadding={12} maxHeight="26rem"
+      <Popover open={open} onClose={onClose} anchorRef={anchor} placement="left-start" viewportPadding={12}
         className="w-96 max-w-[calc(100vw-24px)] text-sm">
         <div className="border-b border-[var(--line-subtle)] px-4 pb-4 pt-3.5">
-          <div className="mb-3 flex items-center justify-between gap-3">
-            <h3 className="min-w-0 truncate text-base font-semibold text-[var(--ink)]" title={worker.name}>{worker.name}</h3>
+          <div className="mb-3 flex items-center gap-3">
+            <img src={avatarSrc} alt="" width={40} height={40} draggable={false}
+              className="size-10 shrink-0 rounded-lg bg-[var(--paper-inset)] object-cover" />
+            <div className="min-w-0 flex-1">
+              <h3 className="truncate text-base font-semibold leading-tight text-[var(--ink)]" title={worker.name}>{worker.name}</h3>
+              {worker.description && <p className="mt-0.5 break-words text-sm text-[var(--ink-muted)]">{worker.description}</p>}
+            </div>
             <button type="button" onClick={onEdit} className="shrink-0 text-sm text-[var(--accent)] hover:underline">{t('workers.edit')}</button>
           </div>
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 rounded-lg bg-[var(--paper-inset)] px-3 py-2.5">
@@ -192,23 +198,24 @@ function WorkerRow({ worker, provider, sessions, running, open, onToggle, onClos
               </div>
             ))}
           </dl>
-          {worker.description && <p className="mt-3 break-words text-sm text-[var(--ink-muted)]">{worker.description}</p>}
         </div>
         <div className="px-2.5 pb-2.5 pt-3">
           <h4 className="mb-1 px-1.5 text-sm font-semibold text-[var(--ink)]">{t('workers.recentTasks')}</h4>
           {sessions.length === 0 && <p className="px-1.5 py-1.5 text-xs text-[var(--ink-muted)]">{t('workers.noSessions')}</p>}
-          {sessions.slice(0, RECENT_TASK_LIMIT).map(session => (
-            <button type="button" key={session.id} onClick={() => void onOpenSession(session)}
-              className="flex w-full items-center justify-between gap-3 rounded-md px-1.5 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)]">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate">{session.title}</span>
-                <TabActivityIndicator isGenerating={running.has(session.id)} />
-              </span>
-              <time dateTime={session.lastActiveAt} className="shrink-0 text-xs text-[var(--ink-muted)]">
-                {formatPastRelativeTime(Date.parse(session.lastActiveAt))}
-              </time>
-            </button>
-          ))}
+          <div className="max-h-[calc(var(--task-row-height)*4.2)] overflow-y-auto overscroll-contain [--task-row-height:2rem]">
+            {sessions.slice(0, RECENT_TASK_LIMIT).map(session => (
+              <button type="button" key={session.id} onClick={() => void onOpenSession(session)}
+                className="flex h-[var(--task-row-height)] w-full items-baseline justify-between gap-3 rounded-md px-1.5 pt-0.5 text-left text-sm hover:bg-[var(--hover-bg)]">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate">{session.title}</span>
+                  <TabActivityIndicator isGenerating={running.has(session.id)} />
+                </span>
+                <time dateTime={session.lastActiveAt} className="shrink-0 text-xs text-[var(--ink-muted)]">
+                  {formatPastRelativeTime(Date.parse(session.lastActiveAt))}
+                </time>
+              </button>
+            ))}
+          </div>
         </div>
       </Popover>
     </div>
