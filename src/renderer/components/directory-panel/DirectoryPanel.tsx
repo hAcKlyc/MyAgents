@@ -94,6 +94,7 @@ import {
 } from './pathDisplay';
 import { useDirectorySearch } from './hooks/useDirectorySearch';
 import AgentCapabilitiesPanel from "../AgentCapabilitiesPanel";
+import WorkspaceWorkersPanel from "../WorkspaceWorkersPanel";
 import WorkspaceIcon from "../launcher/WorkspaceIcon";
 import { useWorkspaceTreeModel } from "../workspace-tree/useWorkspaceTreeModel";
 import {
@@ -143,6 +144,8 @@ const DirectoryPanel = memo(
   forwardRef<DirectoryPanelHandle, DirectoryPanelProps>(function DirectoryPanel(
     {
       agentDir,
+      workerWorkspace,
+      onOpenWorkerSession,
       projectIcon,
       projectDisplayName,
       provider: _provider,
@@ -352,8 +355,11 @@ const DirectoryPanel = memo(
     // Narrow mode collapse state (for responsive layout)
     const [isNarrowMode, setIsNarrowMode] = useState(false);
 
-    // ── Vertical drag: tree / capabilities ratio ──
-    // Default 0.6 = tree 60%, capabilities 40%. Resets on tab close (local state).
+    // The cap is shared by the two mutually exclusive drawer bodies.
+    const [activeBottomSection, setActiveBottomSection] = useState<'workers' | 'capabilities' | null>('workers');
+    const bottomLayout = useRef<HTMLDivElement>(null);
+    const [bottomHeight, setBottomHeight] = useState(0);
+    const [bottomHasOverflow, setBottomHasOverflow] = useState(false);
     const [capRatio, setCapRatio] = useState(0.4);
     const capRatioRef = useRef(0.4);
     capRatioRef.current = capRatio;
@@ -643,6 +649,21 @@ const DirectoryPanel = memo(
     }, []);
 
     // Vertical divider drag handler (tree ↔ capabilities)
+    useEffect(() => {
+      const layout = bottomLayout.current;
+      if (!layout) return;
+      const body = layout.querySelector<HTMLElement>('[data-workspace-bottom-body]');
+      const measure = () => {
+        setBottomHeight(layout.clientHeight);
+        setBottomHasOverflow(!!body && body.clientHeight > 0 && body.scrollHeight > body.clientHeight);
+      };
+      const observer = new ResizeObserver(measure);
+      observer.observe(layout);
+      if (body) observer.observe(body);
+      measure();
+      return () => observer.disconnect();
+    }, [activeBottomSection, workerWorkspace?.workers, enabledAgents, enabledCommands, enabledSkills, isCollapsed, capRatio]);
+
     const handleCapDividerMouseDown = useCallback((e: React.MouseEvent) => {
       e.preventDefault();
       isDraggingCapRef.current = true;
@@ -3239,8 +3260,7 @@ const DirectoryPanel = memo(
               </div>
             )}
 
-            {/* Tree + Capabilities container (60/40 split) */}
-            <div className="flex min-h-0 flex-1 flex-col">
+            <div ref={bottomLayout} className="flex min-h-0 flex-1 flex-col">
               {/* Tree container */}
               <div
                 ref={treeContainerRef}
@@ -3402,17 +3422,26 @@ const DirectoryPanel = memo(
                 )}
               </div>
 
-              {/* Vertical drag divider — tree ↔ capabilities
-                Outer div: invisible hit area (py-1.5 = 12px), cursor hint
-                Inner div: thin visual line, hover changes color via group */}
               <div
-                className="group/cap-divider mx-4 cursor-row-resize py-1.5"
-                onMouseDown={handleCapDividerMouseDown}
+                className={`group/cap-divider mx-4 ${bottomHasOverflow ? "cursor-row-resize py-1.5" : "pt-1"}`}
+                onMouseDown={bottomHasOverflow ? handleCapDividerMouseDown : undefined}
               >
                 <div className="border-b border-[var(--line-subtle)] transition-colors group-hover/cap-divider:border-[var(--accent)]/40" />
               </div>
-
-              {/* Agent Capabilities Panel */}
+              {workerWorkspace && (
+                <>
+                  <WorkspaceWorkersPanel
+                    key={workerWorkspace.projectId}
+                    {...workerWorkspace}
+                    agentDir={agentDir}
+                    expanded={activeBottomSection === 'workers'}
+                    onToggle={() => setActiveBottomSection(activeBottomSection === 'workers' ? null : 'workers')}
+                    bodyMaxHeight={bottomHeight ? capRatio * bottomHeight : undefined}
+                    onOpenSession={onOpenWorkerSession}
+                  />
+                  <div className="mx-4 border-b border-[var(--line-subtle)]" />
+                </>
+              )}
               <AgentCapabilitiesPanel
                 enabledAgents={enabledAgents}
                 enabledSkills={enabledSkills}
@@ -3425,7 +3454,9 @@ const DirectoryPanel = memo(
                   refresh();
                   onRefreshAll?.();
                 }}
-                heightRatio={capRatio}
+                expanded={activeBottomSection === 'capabilities'}
+                onExpandChange={open => setActiveBottomSection(open ? 'capabilities' : null)}
+                bodyMaxHeight={bottomHeight ? capRatio * bottomHeight : undefined}
               />
             </div>
           </>

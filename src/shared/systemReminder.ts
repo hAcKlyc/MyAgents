@@ -98,7 +98,7 @@ function leadingReminderKind(body: string): string | undefined {
 export const LITERAL_TAIL_FRAGMENT = '<LITERAL_TAIL version="1"/>';
 
 export function hasLiteralReminderTail(body: string): boolean {
-  return body.includes('<CHANNEL_CONTEXT version="1">') || body.includes('<SIBLING_SESSIONS version="1"') || body.includes(LITERAL_TAIL_FRAGMENT);
+  return body.includes('<CHANNEL_CONTEXT version="1">') || body.includes('<SIBLING_SESSIONS version="1"') || body.includes('<WORKSPACE_WORKERS_UPDATE version="1"') || body.includes(LITERAL_TAIL_FRAGMENT);
 }
 
 function parseSingleLeadingSystemReminder(raw: string | null | undefined): ParsedLeadingSystemReminder {

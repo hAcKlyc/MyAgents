@@ -1,3 +1,7 @@
+import { normalizeWorkerExecution } from '../../shared/workerAgents';
+import { normalizeReasoningEffort, REASONING_EFFORT_DEFAULT } from '../../shared/reasoningEffort';
+import { getAllEffectiveProviders, loadCurrentConfig } from '../utils/admin-config';
+import { workerConfigVersion } from './worker-agents';
 import type { AgentConfig } from '../../shared/types/agent';
 import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 import {
@@ -48,6 +52,7 @@ export interface FreshSessionStartResponse {
   accepted: boolean | null;
   unconfirmed?: boolean;
   reason?: string;
+  code?: string;
 }
 
 async function rollbackPreparedSession(sessionId: string, messageId: string): Promise<string | undefined> {
@@ -84,11 +89,37 @@ export async function handleFreshSessionStart(
     return { accepted: false, reason: 'target Session metadata already exists' };
   }
 
-  // Re-validate birthOverrides permissionMode against the target Sidecar's
-  // freshly loaded persisted Agent/Project/Config before writing metadata so a
-  // concurrent `agent set` lowering the Agent's ceiling during Sidecar cold-start
-  // cannot be bypassed (TOCTOU defense-in-depth).
-  if (context.birthOverrides?.permissionMode && context.config) {
+  const workerOrigin = context.birthOverrides?.workerOrigin;
+  let agent = context.agent;
+  if (workerOrigin && context.birthOverrides) {
+    const config = loadCurrentConfig();
+    const worker = config.agents?.find(candidate => candidate.id === context.agent.id)
+      ?.workerAgents?.find(candidate => candidate.id === workerOrigin.workerId);
+    if (!worker) return { accepted: false, code: 'WORKER_NOT_FOUND', reason: 'The Worker preset was removed.' };
+    try {
+      const current = normalizeWorkerExecution(worker);
+      const request = context.birthOverrides;
+      const provider = current.runtime === 'builtin' || current.runtime === 'dsh'
+        ? getAllEffectiveProviders(config).find(candidate => candidate.id === current.providerId)
+        : undefined;
+      const expectedModel = current.model ?? (typeof provider?.primaryModel === 'string' ? provider.primaryModel.trim() : undefined);
+      const currentEffort = current.reasoningEffort === REASONING_EFFORT_DEFAULT
+        ? REASONING_EFFORT_DEFAULT
+        : normalizeReasoningEffort(current.reasoningEffort);
+      if (workerConfigVersion(worker) !== workerOrigin.configVersion
+        || current.runtime !== context.runtime || current.runtimeSource !== context.runtimeSource
+        || current.providerId !== request.providerId || current.permissionMode !== request.permissionMode
+        || (expectedModel || undefined) !== request.model
+        || currentEffort !== request.reasoningEffort) {
+        return { accepted: false, code: 'WORKER_CONFIG_CHANGED', reason: 'The Worker settings changed. Review the preset and retry.' };
+      }
+    } catch {
+      return { accepted: false, code: 'WORKER_CONFIG_CHANGED', reason: 'The Worker settings are no longer valid.' };
+    }
+    // The workspace still owns capability selections. Execution defaults for
+    // this birth, including omissions, come from the Worker alone.
+    agent = { ...agent, model: undefined, reasoningEffort: undefined, runtimeConfig: undefined };
+  } else if (context.birthOverrides?.permissionMode && context.config) {
     const freshDefaults = resolveTargetAgentDefaults(
       context.agent as unknown as AgentConfigSlim,
       context.project,
@@ -112,7 +143,7 @@ export async function handleFreshSessionStart(
     agentDir: context.workspacePath,
     sessionId: context.sessionId,
     scenario: 'desktop',
-    agent: context.agent,
+    agent,
     runtimePolicy:
       context.config?.defaultIntegratedRuntime !== undefined
         ? { defaultIntegratedRuntime: context.config.defaultIntegratedRuntime }
@@ -124,6 +155,9 @@ export async function handleFreshSessionStart(
     title: deriveSessionTitle(message.text, 40) || 'New Chat',
     origin,
   });
+  if (workerOrigin) {
+    metadata.workerOrigin = { workerId: workerOrigin.workerId, workerName: workerOrigin.workerName };
+  }
   metadata.materializationState = 'prepared';
   metadata.materializationSourceSessionId = message.messageId;
   await saveSessionMetadata(metadata);

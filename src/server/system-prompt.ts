@@ -105,6 +105,7 @@ function renderTemplate(template: string, vars: Record<string, string>): string 
 // ===== Main entry =====
 
 export interface SystemPromptOptions {
+  workspaceWorkersPrompt?: string;
   workspaceDirectories?: { primaryPath: string; relatedPaths: string[]; unavailablePaths: string[] };
   /**
    * Current runtime driving this session, used to render a runtime-accurate
@@ -229,6 +230,7 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
   // a capability the AI should notice without needing to load the skill doc.
   const sessionInboxSection = buildSessionInboxSection(scenario);
   if (sessionInboxSection) parts.push(sessionInboxSection);
+  if (options?.workspaceWorkersPrompt) parts.push(options.workspaceWorkersPrompt);
 
   // L4: CLI-backed capability hints — universal across runtimes since v0.2.11
   // (both agent-session.ts and external-session.ts pass cliToolsEnabled: true;

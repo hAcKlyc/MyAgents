@@ -38,7 +38,7 @@ pub fn strip_leading_system_reminder(raw: &str) -> String {
         };
         let body = &trimmed[SYSTEM_REMINDER_OPEN.len()..close_idx];
         text = &trimmed[close_idx + SYSTEM_REMINDER_CLOSE.len()..];
-        if body.contains("<CHANNEL_CONTEXT version=\"1\">") || body.contains("<SIBLING_SESSIONS version=\"1\"") || body.contains("<LITERAL_TAIL version=\"1\"/>") {
+        if body.contains("<CHANNEL_CONTEXT version=\"1\">") || body.contains("<SIBLING_SESSIONS version=\"1\"") || body.contains("<WORKSPACE_WORKERS_UPDATE version=\"1\"") || body.contains("<LITERAL_TAIL version=\"1\"/>") {
             return text.strip_prefix('\n').unwrap_or(text).to_owned();
         }
     }
@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn versioned_board_keeps_the_literal_searchable_tail() {
         let tail = "  <system-reminder>literal</system-reminder>\n";
-        for fragment in ["<SIBLING_SESSIONS version=\"1\" count=\"1\">", "<CHANNEL_CONTEXT version=\"1\">", "<LITERAL_TAIL version=\"1\"/>"] {
+        for fragment in ["<SIBLING_SESSIONS version=\"1\" count=\"1\">", "<CHANNEL_CONTEXT version=\"1\">", "<WORKSPACE_WORKERS_UPDATE version=\"1\" mode=\"replace\">", "<LITERAL_TAIL version=\"1\"/>"] {
             let query = format!("<system-reminder>{fragment}</system-reminder>\n{tail}");
             assert_eq!(strip_leading_system_reminder(&query), tail);
         }

@@ -41,3 +41,22 @@ export async function detectCliInstallation(
   }
   return installation;
 }
+
+/** Exit status only. Authentication output can contain account details. */
+export async function cliStatus(
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<boolean> {
+  signal.throwIfAborted();
+  const child = spawn(argv, { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const stop = () => child.kill('SIGKILL');
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    const code = await child.exited;
+    signal.throwIfAborted();
+    return code === 0;
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}

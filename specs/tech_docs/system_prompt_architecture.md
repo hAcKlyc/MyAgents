@@ -184,6 +184,10 @@ name/description。Integrated DSH 在调用 Skill 时通过 DSH `resourceBase` �
 目录，Codex/Claude 继续使用各自 native parser；`references/`、`scripts/`、`assets/`
 只在模型实际需要时由普通工具读取，不递归塞入 system Prompt。
 
+## 工作区工作 Agent
+
+普通工作区会话在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将受限的配置数据交给纯提示词组装器。Worker 出生的会话省略该清单，仍接收 Session 事件说明。续轮使用同一 generation 的 [隐藏提醒](./system_reminder_protocol.md#工作-agent-配置同步)。
+
 ## Runtime 投送与生命周期
 
 ### Builtin Claude Agent SDK

@@ -1,3 +1,5 @@
+import { normalizeWorkerExecution, workerNameKey, type WorkerAgentConfig } from '../../shared/workerAgents';
+import { resolveWorkerWorkspace, workerConfigVersion } from './worker-agents';
 import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   isProjectArchived,
@@ -49,12 +51,13 @@ import {
 } from '../utils/agent-workspace-identity';
 import { cancellableFetch } from '../utils/cancellation';
 import { managementRequestHeaders } from '../utils/management-api-client';
-import { detectRuntimeInstallation, queryRuntimeModels } from '../session-engine/runtime-inspection';
+import { checkWorkerRuntimeLogin, detectRuntimeInstallation, queryRuntimeModels } from '../session-engine/runtime-inspection';
 import { getSessionMetadata } from '../SessionStore';
 import { deriveCallerInboxLabel } from './admin-handler';
 
 export interface AdminSessionStartRequest extends Record<string, unknown> {
   agentId?: unknown;
+  worker?: unknown;
   prompt?: unknown;
   replyBack?: unknown;
   runtime?: unknown;
@@ -94,6 +97,7 @@ interface RustFreshStartOutcome {
   messageId: string;
   replyBack: boolean;
   reason?: string;
+  code?: string;
 }
 
 function isFreshStartOutcome(value: unknown): value is RustFreshStartOutcome {
@@ -117,6 +121,7 @@ function isFreshStartOutcome(value: unknown): value is RustFreshStartOutcome {
  */
 const FORBIDDEN_OVERRIDE_FIELDS = [
   'runtimeSource',
+  'workerOrigin',
   'runtimeConfig',
   'mcpEnabledServers',
   'enabledPluginIds',
@@ -243,8 +248,10 @@ async function validateExternalModelForStart(
   model: string,
   runtime: RuntimeType,
   runtimeSource: RuntimeSource | undefined,
+  strict = false,
+  effort?: string,
 ): Promise<{ status: number; response: AdminSessionStartResponse } | null> {
-  if (!modelLooksLikeRuntime(model, runtime)) {
+  if (model && !modelLooksLikeRuntime(model, runtime)) {
     return invalidOverrideError(
       'INVALID_MODEL',
       `Model '${model}' does not belong to runtime '${runtime}'.`,
@@ -257,8 +264,10 @@ async function validateExternalModelForStart(
   try {
     const models = (await queryRuntimeModels(runtime, {
       runtimeSource,
+      ...(strict ? { throwOnError: true, installationOnly: true, signal: AbortSignal.timeout(12_000) } : {}),
     })) as RuntimeModelInfo[];
-    if (models.length > 0 && !models.some((candidate) => candidate.value === model)) {
+    const selected = model ? models.find(candidate => candidate.value === model) : models.find(candidate => candidate.isDefault);
+    if (model && (strict || models.length > 0) && !selected) {
       const examples = models
         .slice(0, 5)
         .map((candidate) => candidate.value)
@@ -273,7 +282,15 @@ async function validateExternalModelForStart(
         },
       );
     }
+    if (strict && runtime === 'antigravity' && !models.length) {
+      return invalidOverrideError('WORKER_RUNTIME_NOT_READY', 'Sign in to Antigravity and verify its model catalog.');
+    }
+    if (effort && (runtime === 'codex' || runtime === 'antigravity')
+      && !selected?.supportedReasoningEfforts?.some(option => option.reasoningEffort === effort)) {
+      return invalidOverrideError('INVALID_REASONING_EFFORT', `Reasoning effort '${effort}' could not be verified for the selected model in '${runtime}'. Select a specific model with that effort or use the default effort.`);
+    }
   } catch {
+    if (strict) return invalidOverrideError('RUNTIME_CATALOG_UNAVAILABLE', `Could not verify the model catalog for '${runtime}'. Try again later.`);
     // Transient discovery failure does not mask an otherwise plausible model id.
   }
   return null;
@@ -284,7 +301,15 @@ export async function handleAdminSessionStart(
   body: AdminSessionStartRequest,
   sourceKind: 'internal-session' | 'external-cli',
 ): Promise<{ status: number; response: AdminSessionStartResponse }> {
-  const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+  let agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+  const startsWorker = body.worker !== undefined;
+  const workerName = typeof body.worker === 'string' ? workerNameKey(body.worker) : undefined;
+  if (startsWorker && (!workerName || ALLOWED_OVERRIDE_FIELDS.some(field => body[field] !== undefined))) {
+    return invalidOverrideError('ARGUMENT_INVALID', '--worker requires a name and cannot be combined with execution override flags.');
+  }
+  if (startsWorker && sourceKind === 'external-cli' && !agentId) {
+    return invalidOverrideError('ARGUMENT_INVALID', 'Starting a Worker from external CLI requires --agent <agentId>.');
+  }
   const prompt = typeof body.prompt === 'string' ? body.prompt : '';
   if (sourceKind === 'internal-session' && !callerSessionId) {
     return {
@@ -298,7 +323,7 @@ export async function handleAdminSessionStart(
       },
     };
   }
-  if (!agentId || !prompt) {
+  if ((!agentId && !startsWorker) || !prompt) {
     return {
       status: 400,
       response: {
@@ -342,54 +367,88 @@ export async function handleAdminSessionStart(
     );
   }
 
-  let registry: Awaited<ReturnType<typeof resolvePersistedAgentWorkspaceRegistry>>;
-  try {
-    registry = await resolvePersistedAgentWorkspaceRegistry();
-  } catch (error) {
-    const failure = agentWorkspaceIdentityFailure(error);
-    return {
-      status: 409,
-      response: {
-        accepted: false,
-        error: { code: failure.code ?? 'agent_identity_conflict', message: failure.error },
-      },
-    };
-  }
-  const diagnostic = registry.diagnostics.find(item => item.agentIds.includes(agentId));
-  if (diagnostic) {
-    return {
-      status: 409,
-      response: {
-        accepted: false,
-        agentId,
-        error: { code: diagnostic.code, message: diagnostic.message },
-      },
-    };
-  }
-  const identity = registry.agentProjections.find(item => item.agentId === agentId);
-  if (!identity || (identity.project && !isProjectVisibleToUser(identity.project))) {
-    return {
-      status: 404,
-      response: {
-        accepted: false,
-        agentId,
-        error: { code: 'agent_not_found', message: `Agent '${agentId}' not found` },
-      },
-    };
-  }
-  if (identity.project && isProjectArchived(identity.project)) {
-    return {
-      status: 409,
-      response: {
-        accepted: false,
-        agentId,
-        error: { code: 'agent_archived', message: `Agent '${agentId}' belongs to an archived workspace` },
-      },
-    };
-  }
+  let identity: Awaited<ReturnType<typeof resolvePersistedAgentWorkspaceRegistry>>['agentProjections'][number] | undefined;
+  let rootConfig: AdminAppConfig;
+  let worker: WorkerAgentConfig | undefined;
+  let workerExecution: ReturnType<typeof normalizeWorkerExecution> | undefined;
+  let workerBirth: SessionBirthOverrides['workerOrigin'];
+  if (startsWorker) {
+    try {
+      const resolved = resolveWorkerWorkspace(sourceKind === 'internal-session' ? callerSessionId : undefined, agentId, true);
+      if (!resolved.ok) return invalidOverrideError(resolved.code, resolved.error);
+      identity = resolved.target;
+      rootConfig = resolved.config;
+      agentId = identity.agentId;
+      worker = identity.agent.workerAgents?.find(candidate => workerNameKey(candidate.name) === workerName);
+      if (!worker) {
+        return invalidOverrideError('WORKER_NOT_FOUND', `Worker '${body.worker}' does not exist.`, {
+          recoveryCommand: 'myagents session workers',
+          message: 'List Workers in the workspace.',
+        });
+      }
+      workerExecution = normalizeWorkerExecution(worker);
+      Object.assign(rawOverrides, {
+        providerId: workerExecution.providerId,
+        model: workerExecution.model,
+        reasoningEffort: workerExecution.reasoningEffort,
+        permissionMode: workerExecution.permissionMode,
+      });
+      workerBirth = { workerId: worker.id, workerName: worker.name, configVersion: workerConfigVersion(worker) };
+    } catch (error) {
+      return invalidOverrideError('WORKER_CONFIG_INVALID', `Worker configuration is unavailable: ${String(error)}`);
+    }
+  } else {
+    let registry: Awaited<ReturnType<typeof resolvePersistedAgentWorkspaceRegistry>>;
+    try {
+      registry = await resolvePersistedAgentWorkspaceRegistry();
+    } catch (error) {
+      const failure = agentWorkspaceIdentityFailure(error);
+      return {
+        status: 409,
+        response: {
+          accepted: false,
+          error: { code: failure.code ?? 'agent_identity_conflict', message: failure.error },
+        },
+      };
+    }
+    const diagnostic = registry.diagnostics.find(item => item.agentIds.includes(agentId));
+    if (diagnostic) {
+      return {
+        status: 409,
+        response: {
+          accepted: false,
+          agentId,
+          error: { code: diagnostic.code, message: diagnostic.message },
+        },
+      };
+    }
+    identity = registry.agentProjections.find(item => item.agentId === agentId);
+    if (!identity || (identity.project && !isProjectVisibleToUser(identity.project))) {
+      return {
+        status: 404,
+        response: {
+          accepted: false,
+          agentId,
+          error: { code: 'agent_not_found', message: `Agent '${agentId}' not found` },
+        },
+      };
+    }
+    if (identity.project && isProjectArchived(identity.project)) {
+      return {
+        status: 409,
+        response: {
+          accepted: false,
+          agentId,
+          error: { code: 'agent_archived', message: `Agent '${agentId}' belongs to an archived workspace` },
+        },
+      };
+    }
 
-  const rootConfig = registry.config ?? {};
-  const targetDefaults = resolveTargetAgentDefaults(identity.agent, identity.project, rootConfig);
+    rootConfig = registry.config ?? {};
+  }
+  const targetDefaults: TargetAgentEffectiveDefaults = workerExecution
+    ? { ...workerExecution, usesManagedCodex: workerExecution.runtimeSource === 'managed-provider' }
+    : resolveTargetAgentDefaults(identity.agent, identity.project, rootConfig);
 
   let birthOverrides: SessionBirthOverrides | undefined;
   let effectiveConfig: SessionStartEffectiveConfig = {
@@ -401,7 +460,7 @@ export async function handleAdminSessionStart(
     permissionMode: targetDefaults.permissionMode,
   };
 
-  if (hasAnyOverride) {
+  if (worker || hasAnyOverride) {
     // 1. Validate & resolve requested runtime + runtimeSource
     let requestedRuntime: RuntimeType = targetDefaults.runtime;
     let requestedRuntimeSource: RuntimeSource | undefined = targetDefaults.runtimeSource;
@@ -428,7 +487,7 @@ export async function handleAdminSessionStart(
       || requestedRuntime === 'antigravity'
       || (requestedRuntime === 'codex' && !usesManagedCodex);
 
-    if (rawOverrides.providerId !== undefined) {
+    if (!worker && rawOverrides.providerId !== undefined) {
       if (rawOverrides.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
         if (
           rawOverrides.runtime !== undefined
@@ -485,7 +544,7 @@ export async function handleAdminSessionStart(
           { recoveryCommand: 'myagents runtime list', message: 'See installed runtimes and install hints.' },
         );
       }
-    } else if (rawOverrides.runtime !== undefined || runtimeChanged) {
+    } else if (worker || rawOverrides.runtime !== undefined || runtimeChanged) {
       const installed = await detectRuntimeInstallation(requestedRuntime, requestedRuntimeSource).catch(() => false);
       if (!installed) {
         return invalidOverrideError(
@@ -494,6 +553,12 @@ export async function handleAdminSessionStart(
           { recoveryCommand: 'myagents runtime list', message: 'See installed runtimes and install hints.' },
         );
       }
+    }
+
+    if (worker && effectiveIsExternalCli && requestedRuntime !== 'antigravity') {
+      const ready = await checkWorkerRuntimeLogin(requestedRuntime).catch(() => false);
+      if (!ready) return invalidOverrideError('WORKER_RUNTIME_NOT_READY',
+        `Runtime '${requestedRuntime}' requires a compatible installation and an active login for Worker Agents.`);
     }
 
     // 3. Validate provider & model
@@ -505,11 +570,13 @@ export async function handleAdminSessionStart(
     if (usesManagedCodex) {
       effectiveProviderId = CODEX_SUBSCRIPTION_PROVIDER_ID;
       effectiveModel = rawOverrides.model ?? (targetDefaults.usesManagedCodex ? targetDefaults.model : undefined);
-      if (rawOverrides.model !== undefined) {
+      if (rawOverrides.model !== undefined || (worker && normalizeReasoningEffort(rawOverrides.reasoningEffort))) {
         const modelErr = await validateExternalModelForStart(
-          rawOverrides.model,
+          rawOverrides.model ?? '',
           'codex',
           'managed-provider',
+          Boolean(worker),
+          worker ? normalizeReasoningEffort(rawOverrides.reasoningEffort) : undefined,
         );
         if (modelErr) return modelErr;
       }
@@ -620,11 +687,13 @@ export async function handleAdminSessionStart(
       }
     } else if (effectiveIsExternalCli) {
       effectiveProviderId = undefined;
-      if (rawOverrides.model !== undefined) {
+      if (rawOverrides.model !== undefined || (worker && (requestedRuntime === 'antigravity' || normalizeReasoningEffort(rawOverrides.reasoningEffort)))) {
         const modelErr = await validateExternalModelForStart(
-          rawOverrides.model,
+          rawOverrides.model ?? '',
           requestedRuntime,
           requestedRuntimeSource,
+          Boolean(worker),
+          worker ? normalizeReasoningEffort(rawOverrides.reasoningEffort) : undefined,
         );
         if (modelErr) return modelErr;
         effectiveModel = rawOverrides.model;
@@ -666,7 +735,9 @@ export async function handleAdminSessionStart(
     }
 
     // 5. Enforce cross-runtime 4-tier permission ceiling (aware of managed-provider identity)
-    const permissionResolution = resolveSessionStartPermissionMode({
+    const permissionResolution = worker
+      ? { ok: true as const, permissionMode: targetDefaults.permissionMode }
+      : resolveSessionStartPermissionMode({
       targetRuntime: targetDefaults.runtime,
       targetRuntimeSource: targetDefaults.runtimeSource,
       targetEffectivePermissionMode: targetDefaults.permissionMode,
@@ -686,6 +757,7 @@ export async function handleAdminSessionStart(
     }
 
     birthOverrides = {
+      workerOrigin: workerBirth,
       runtime: requestedRuntime,
       ...(requestedRuntimeSource ? { runtimeSource: requestedRuntimeSource } : {}),
       ...(effectiveProviderId !== undefined ? { providerId: effectiveProviderId } : {}),
@@ -797,6 +869,7 @@ export async function handleAdminSessionStart(
         accepted: true,
         asynchronous: true,
         ...receipt,
+        ...(workerBirth ? { worker: { id: workerBirth.workerId, name: workerBirth.workerName } } : {}),
         ...(outcome.replyBack ? { resultDelivery: 'send.result' as const } : {}),
         effectiveConfig,
       },
@@ -826,7 +899,7 @@ export async function handleAdminSessionStart(
       accepted: false,
       ...receipt,
       error: {
-        code: outcome.status === 'rejected' ? 'rejected' : 'delivery_failed',
+        code: outcome.status === 'rejected' ? outcome.code ?? (worker ? 'WORKER_START_REJECTED' : 'rejected') : 'delivery_failed',
         message: outcome.reason ?? 'fresh Session admission failed',
       },
     },

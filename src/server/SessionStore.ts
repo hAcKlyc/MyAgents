@@ -1339,7 +1339,7 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             pendingDshRootOperation: _root, pendingDshRootInputs: _roots, pendingDshInputs: _inputs,
             pendingDshMutation: _mutation, dshProjectionCursor: _cursor,
             id: _id, transcriptFormat: _format, createdAt: _createdAt, agentDir: _agentDir,
-            projectId: _project, relatedWorkspacePaths: _directories,
+            projectId: _project, relatedWorkspacePaths: _directories, workerOrigin: _worker,
             materializationState: _prepared, materializationSourceSessionId: _source,
             ...patch
         } = session;
@@ -1367,6 +1367,7 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             // snapshot must neither erase a pending intent nor resurrect one.
             all[index] = {
                 ...session, projectId: current.projectId, relatedWorkspacePaths: current.relatedWorkspacePaths,
+                workerOrigin: current.workerOrigin,
                 pendingDshInputs: current.pendingDshInputs,
             };
         } else {

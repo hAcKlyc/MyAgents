@@ -2942,6 +2942,11 @@ describe('internal CLI command admission', () => {
   ])('rejects silently ignored options before dispatch', (positional, flags) => {
     expect(validateInternalCliInvocation(positional as string[], flags)).toMatchObject({ code: 'UNKNOWN_FLAG' });
   });
+  it('keeps a flag-like Worker name as a value', () => {
+    const { flags } = parseArgs(['session', 'start', '--worker=--review', '-p', 'Review']);
+    expect(buildRequestBody('session', 'start', [], flags)).toMatchObject({ worker: '--review', prompt: 'Review' });
+  });
+
   it('admits one-shot local session start overrides and forwards them cleanly in buildRequestBody', () => {
     const parsed = parseArgs([
       'session',

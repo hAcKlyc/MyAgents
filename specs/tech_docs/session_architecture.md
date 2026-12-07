@@ -379,6 +379,10 @@ Sidecar ready 而 External/DSH Product Session 尚未绑定 workspace owner 时�
 - Prompt envelope：[`system_reminder_protocol.md`](system_reminder_protocol.md)
 - 可执行护栏：[`pit_of_success.md`](pit_of_success.md)
 
+### 工作 Agent 出生与运行
+
+工作 Agent 预设由工作区 AgentConfig 持有。Fresh Inbox 在物化前核对预设执行指纹，并在 Session 写入不可变的 `workerOrigin`。运行时依照既有权限模式执行，由各 Runtime 直接拒绝需要人工交互的请求。打开 Tab 或恢复 Session 时继续应用这一规则。分叉复制执行快照，独立建立普通会话身份。
+
 ### Channel 跨会话交接
 
 `myagents im send-message` 的其他实际会话目标由 Rust Channel owner 解析为原 Router peer key；同会话继续直接发送。缺少目标 Session 时，复用 `ensure_peer_snapshot` 与 `ensure_sidecar` 建立正常绑定及其配置快照，不能伪造 ImMessage，也不修改入站授权。持有原 peer fence 和 model-work gate 完成 `prepare_existing_delivery` / Inbox ACK，无新增队列或重放记录。

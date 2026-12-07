@@ -5665,6 +5665,7 @@ watch observes completion without assigning work or approving it remotely.
 Run exact leaf help for flags, output, exit codes, and recovery:
   myagents session list --help
   myagents session start --help
+  myagents session workers --help
   myagents session send --help
   myagents session watch --help
   myagents session state --help
@@ -5735,7 +5736,17 @@ RECOVERY
   latest page again. Exit 0 means the read succeeded; CLI argument errors exit 2,
   owner/query errors exit nonzero. Use session state for current activity.`,
 
-  'session/start': `myagents session start --agent <agentId> — Start clean work
+  'session/workers': `myagents session workers [--agent <agentId>] [--json]
+
+List saved Worker Agent presets in a local workspace. Inside a MyAgents Session,
+omit --agent to use the current workspace. External callers must pass a local
+Agent ID from myagents agent list. This command never starts a Session.`,
+
+  'session/start': `myagents session start — Start clean work
+
+USAGE
+  myagents session start --agent <agentId> -p "<prompt>"
+  myagents session start --worker <name> [--agent <agentId>] -p "<prompt>"
 
 WHEN TO CALL
   When the target Agent should work in a brand-new isolated context. Use send
@@ -5749,7 +5760,8 @@ EFFECT
   modify the target Agent's persisted defaults or IM Channels.
 
 OPTIONS
-  --agent <agentId>          Required target from agent list
+  --agent <agentId>          Target from agent list. Optional for Workers inside their workspace.
+  --worker <name>            Local preset from session workers. Cannot combine with execution overrides.
   -p, --prompt TEXT          Short single-line prompt; exclusive with --prompt-file
   --prompt-file <path|->     Prompt file or '-' for stdin/heredoc (maximum 1 MB)
   --runtime <runtime>        Optional one-shot runtime for local Agents (builtin|dsh|claude-code|codex|antigravity)
@@ -9212,6 +9224,7 @@ export async function handleSessionList(payload: {
         ) ?? null,
       model: session.model ?? null,
       origin: session.origin ?? null,
+      ...(session.workerOrigin ? { workerId: session.workerOrigin.workerId, workerName: session.workerOrigin.workerName } : {}),
     }));
   return {
     success: true,

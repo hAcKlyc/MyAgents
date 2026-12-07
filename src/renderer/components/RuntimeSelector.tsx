@@ -86,6 +86,7 @@ interface RuntimeSelectorProps {
   onDisabledClick?: () => void;
   distributionPolicy?: AgentRuntimeDistributionPolicy;
   integratedOnly?: boolean;
+  allowUnavailable?: boolean;
 }
 
 export default memo(function RuntimeSelector({
@@ -105,6 +106,7 @@ export default memo(function RuntimeSelector({
   onDisabledClick,
   distributionPolicy = AGENT_RUNTIME_DISTRIBUTION_POLICY,
   integratedOnly = false,
+  allowUnavailable = false,
 }: RuntimeSelectorProps) {
   const { t } = useTranslation('chat');
   const [open, setMenuOpen] = useState(false);
@@ -202,8 +204,9 @@ export default memo(function RuntimeSelector({
           const isManaged = type === 'managed-codex';
           const detection = isManaged ? undefined : detections[type];
           const reason = optionDisabledReason?.(type);
-          const available = !reason && (isManaged ? managed.selectable : type === 'builtin' ||
-            !!(detection?.installed && detection.reason !== 'protocol-mismatch'));
+          const ready = isManaged ? managed.selectable : type === 'builtin'
+            || !!(detection?.installed && detection.reason !== 'protocol-mismatch');
+          const available = !reason && (ready || allowUnavailable);
           const selected = !follow?.selected && type === value;
           const name = RUNTIME_PRESENTATION[type].name;
           const cli = type === 'claude-code' || type === 'antigravity' || type === 'codex' ? type : undefined;
@@ -218,12 +221,17 @@ export default memo(function RuntimeSelector({
               className={`flex min-w-0 items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${withUpdate ? 'flex-1' : `w-full ${selectedStyle}`}`}
               onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
               {content}
+              {!ready && allowUnavailable && (
+                <span className="shrink-0 text-xs text-[var(--ink-muted)]">
+                  {managedAction ?? t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}
+                </span>
+              )}
               {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
             </button>
           );
           const installGuide = cli && !detecting && !detectionFailed && detection?.installed === false
             ? CLI_INSTALL_GUIDES[cli] : undefined;
-          const managedAction = isManaged && !available
+          const managedAction = isManaged && !ready
             ? t(managed.reason === 'provider-disabled' ? 'runtime.enable' :
                 managed.reason === 'runtime-downloading' ? 'runtime.downloading' :
                 managed.reason === 'auth-logging-in' ? 'runtime.loggingIn' :

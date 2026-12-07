@@ -208,6 +208,7 @@ export interface ExternalAssistantSnapshotState {
 export interface ExternalSendContext {
   channelPrimaryReminder?: boolean;
   siblingBoard?: PreparedSiblingBoard;
+  workerUpdate?: import('../../session-engine/workspace-workers-cursor').PreparedWorkersUpdate;
   channelSnapshot?: import('../../session-core/channel-context').ChannelTurnSnapshot | null;
   /** DSH uses the Product Provider picker; external CLIs own their Provider. */
   providerRoute?: import('../../../shared/providerRoute').ProviderRoute;

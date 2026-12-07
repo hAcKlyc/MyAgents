@@ -1112,6 +1112,8 @@ export class DshRuntime implements AgentRuntime {
         };
       },
       'host/interaction/request': async (params, context) => {
+        // A rejected reverse registration expires the interaction in DSH.
+        if (options.workerUnattended) throw new Error('Worker Agents cannot wait for user interaction.');
         const interactionId = string(params.interactionId, 'DSH interaction id');
         const kind = string(params.kind, 'DSH interaction kind') as PendingInteraction['kind'];
         if (kind !== 'permission' && kind !== 'ask_user' && kind !== 'plan_approval') {

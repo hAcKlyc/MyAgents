@@ -61,6 +61,8 @@ interface AgentCapabilitiesPanelProps {
     onRefresh?: () => void;
     /** Height ratio (0-1) when expanded, controlled by parent drag. Default 0.4. */
     heightRatio?: number;
+    expanded?: boolean;
+    bodyMaxHeight?: number;
 }
 
 /** Tooltip shown on hover — width matches the sidebar with small inset */
@@ -132,9 +134,12 @@ export default memo(function AgentCapabilitiesPanel({
     onExpandChange,
     onRefresh,
     heightRatio = 0.4,
+    expanded,
+    bodyMaxHeight,
 }: AgentCapabilitiesPanelProps) {
     const { t } = useTranslation('settings');
-    const [isExpanded, setIsExpanded] = useState(false);
+    const [localExpanded, setIsExpanded] = useState(false);
+    const isExpanded = expanded ?? localExpanded;
     const toast = useToast();
     const toastRef = useRef(toast);
     useEffect(() => { toastRef.current = toast; }, [toast]);
@@ -155,13 +160,14 @@ export default memo(function AgentCapabilitiesPanel({
     const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
 
     const toggleExpand = useCallback(() => {
+        if (expanded !== undefined) { onExpandChangeRef.current?.(!expanded); return; }
         setIsExpanded(prev => {
             const next = !prev;
             // Notify parent after DOM update for layout recalculation
             requestAnimationFrame(() => onExpandChangeRef.current?.(next));
             return next;
         });
-    }, []);
+    }, [expanded]);
 
     // Convert agents map to list. `folderName` rides through so the context-menu
     // "设置" handler can route to the agent's detail panel without a second lookup.
@@ -310,7 +316,7 @@ export default memo(function AgentCapabilitiesPanel({
         <div
             data-capabilities-panel
             className={`flex flex-col ${isExpanded ? 'min-h-0' : 'shrink-0'}`}
-            style={isExpanded ? { flex: `0 0 ${heightRatio * 100}%` } : undefined}
+            style={isExpanded && expanded === undefined ? { flex: `0 0 ${heightRatio * 100}%` } : undefined}
         >
             {/* Header - always visible */}
             <div className="flex w-full shrink-0 items-center px-3 py-2">
@@ -336,8 +342,9 @@ export default memo(function AgentCapabilitiesPanel({
             {/* Expanded content - scrollable */}
             {isExpanded && (
                 <div
+                    data-workspace-bottom-body
                     className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-2 space-y-2"
-                    style={{ scrollbarGutter: 'stable' }}
+                    style={{ scrollbarGutter: 'stable', maxHeight: bodyMaxHeight }}
                 >
                     {/* Commands Group */}
                     {commandsCount > 0 && (

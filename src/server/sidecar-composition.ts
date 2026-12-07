@@ -121,6 +121,7 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/provider/verify',
   '/api/process/graceful-shutdown',
   '/api/session/messages',
+  '/api/session/worker-activity',
   '/api/session-tags',
   '/api/workspace/directories',
   '/api/subscription/status',
@@ -208,6 +209,7 @@ const COMMON_ADMIN_ROUTES = new Set([
   // what lets the authenticated Global Host serve ordinary local programs.
   'session/list',
   'session/start',
+  'session/workers',
   'session/send',
   'session/get',
   'session/state',

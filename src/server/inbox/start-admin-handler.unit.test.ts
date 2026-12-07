@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   cancellableFetch: vi.fn(),
+  loadCurrentConfig: vi.fn(),
+  loadProjects: vi.fn(),
   resolvePersistedAgentWorkspaceRegistry: vi.fn(),
   agentWorkspaceIdentityFailure: vi.fn((error: unknown) => ({
     error: error instanceof Error ? error.message : String(error),
@@ -11,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   getProviderSelectionError: vi.fn(),
   isManagedCodexProviderReady: vi.fn(),
   detectRuntimeInstallation: vi.fn(),
+  checkWorkerRuntimeLogin: vi.fn(),
   queryRuntimeModels: vi.fn(),
 }));
 
@@ -23,12 +26,15 @@ vi.mock('../SessionStore', () => ({ getSessionMetadata: mocks.getSessionMetadata
 vi.mock('../utils/admin-config', () => ({
   getAllEffectiveProviders: mocks.getAllEffectiveProviders,
   getProviderSelectionError: mocks.getProviderSelectionError,
+  loadCurrentConfig: mocks.loadCurrentConfig,
+  loadProjects: mocks.loadProjects,
 }));
 vi.mock('../utils/managed-codex-readiness', () => ({
   isManagedCodexProviderReady: mocks.isManagedCodexProviderReady,
 }));
 vi.mock('../session-engine/runtime-inspection', () => ({
   detectRuntimeInstallation: mocks.detectRuntimeInstallation,
+  checkWorkerRuntimeLogin: mocks.checkWorkerRuntimeLogin,
   queryRuntimeModels: mocks.queryRuntimeModels,
 }));
 
@@ -129,10 +135,89 @@ describe('handleAdminSessionStart', () => {
     mocks.getProviderSelectionError.mockReturnValue(null);
     mocks.isManagedCodexProviderReady.mockReturnValue(true);
     mocks.detectRuntimeInstallation.mockResolvedValue(true);
+    mocks.checkWorkerRuntimeLogin.mockResolvedValue(true);
     mocks.queryRuntimeModels.mockResolvedValue([
       { value: 'gpt-5.5', label: 'GPT-5.5' },
       { value: 'gpt-5.4', label: 'GPT-5.4' },
     ]);
+  });
+
+  it('starts a saved Worker from a lower-permission Session with independent defaults', async () => {
+    const { agent, project } = registry().agentProjections[0];
+    const worker = {
+      id: 'worker-a', name: 'Review Work', runtimePreference: { family: 'external', id: 'codex' },
+      runtime: 'codex', runtimeSource: 'system-cli', permissionMode: 'no-restrictions',
+      createdAt: '2026-12-08', updatedAt: '2026-12-08',
+    };
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...agent, reasoningEffort: 'high', workerAgents: [worker] }] });
+    mocks.loadProjects.mockReturnValue([project]);
+    mocks.getSessionMetadata.mockReturnValue({ title: 'Source chat', agentDir: project.path, projectId: project.id });
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse());
+    const result = await handleAdminSessionStart('source-session', { worker: ' REVIEW WORK ', prompt: 'Review' }, 'internal-session');
+
+    expect(result.response).toMatchObject({
+      accepted: true, worker: { id: 'worker-a', name: 'Review Work' },
+      effectiveConfig: { runtime: 'codex', runtimeSource: 'system-cli', permissionMode: 'no-restrictions' },
+    });
+    const body = JSON.parse(mocks.cancellableFetch.mock.calls[0][1].body);
+    expect(body.birthOverrides).toEqual({
+      runtime: 'codex', runtimeSource: 'system-cli', permissionMode: 'no-restrictions',
+      workerOrigin: { workerId: 'worker-a', workerName: 'Review Work', configVersion: expect.any(String) },
+    });
+    expect(mocks.resolvePersistedAgentWorkspaceRegistry).not.toHaveBeenCalled();
+  });
+
+  it('rejects an installed but logged-out Worker runtime before starting a Sidecar', async () => {
+    const { agent, project } = registry().agentProjections[0];
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...agent, workerAgents: [{
+      id: 'worker-a', name: 'Review', runtimePreference: { family: 'external', id: 'claude-code' },
+      runtime: 'claude-code', runtimeSource: 'system-cli', permissionMode: 'dontAsk',
+      createdAt: '2026-12-08', updatedAt: '2026-12-08',
+    }] }] });
+    mocks.loadProjects.mockReturnValue([project]);
+    mocks.checkWorkerRuntimeLogin.mockResolvedValue(false);
+    const result = await handleAdminSessionStart('', { agentId: 'agent-1', worker: 'Review', prompt: 'Review' }, 'external-cli');
+    expect(result.response.error?.code).toBe('WORKER_RUNTIME_NOT_READY');
+    expect(mocks.checkWorkerRuntimeLogin).toHaveBeenCalledWith('claude-code');
+    expect(mocks.cancellableFetch).not.toHaveBeenCalled();
+  });
+
+  it('checks Antigravity against the installed catalog, not the calling Session model', async () => {
+    const { agent, project } = registry().agentProjections[0];
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...agent, workerAgents: [{
+      id: 'worker-a', name: 'Review', runtimePreference: { family: 'external', id: 'antigravity' },
+      runtime: 'antigravity', runtimeSource: 'system-cli', permissionMode: 'dangerously-skip-permissions',
+      model: 'gemini-3.5-flash', reasoningEffort: 'high', createdAt: '2026-12-08', updatedAt: '2026-12-08',
+    }] }] });
+    mocks.loadProjects.mockReturnValue([project]);
+    mocks.queryRuntimeModels.mockResolvedValue([{ value: 'gemini-3.5-flash', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]);
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(false));
+    const result = await handleAdminSessionStart('', { agentId: 'agent-1', worker: 'Review', prompt: 'Review' }, 'external-cli');
+    expect(result.response).toMatchObject({ accepted: true, effectiveConfig: { reasoningEffort: 'high' } });
+    expect(mocks.queryRuntimeModels).toHaveBeenCalledWith('antigravity', expect.objectContaining({ installationOnly: true }));
+  });
+
+  it('refuses an explicit Antigravity effort if the default model is unknown', async () => {
+    const { agent, project } = registry().agentProjections[0];
+    const worker = {
+      id: 'worker-a', name: 'Review', runtimePreference: { family: 'external', id: 'antigravity' },
+      runtime: 'antigravity', runtimeSource: 'system-cli', permissionMode: 'dangerously-skip-permissions',
+      reasoningEffort: 'high', createdAt: '2026-12-08', updatedAt: '2026-12-08',
+    };
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...agent, workerAgents: [worker] }] });
+    mocks.loadProjects.mockReturnValue([project]);
+    mocks.queryRuntimeModels.mockResolvedValue([{ value: 'gemini-3.5-flash', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }]);
+    const result = await handleAdminSessionStart('', { agentId: 'agent-1', worker: 'Review', prompt: 'Review' }, 'external-cli');
+    expect(result.response.error?.code).toBe('INVALID_REASONING_EFFORT');
+    expect(mocks.cancellableFetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects a remote Worker and prevents combining with a manual permission', async () => {
+    const remote = await handleAdminSessionStart('', { worker: 'Review', agentId: 'ma-agent:1:remote', prompt: 'Review' }, 'external-cli');
+    const mixed = await handleAdminSessionStart('source', { worker: 'Review', prompt: 'Review', permissionMode: 'auto' }, 'internal-session');
+    expect(remote.response.error?.code).toBe('WORKER_LOCAL_ONLY');
+    expect(mixed.response.error?.code).toBe('ARGUMENT_INVALID');
+    expect(mocks.cancellableFetch).not.toHaveBeenCalled();
   });
 
   it('returns a non-blocking accepted receipt with effectiveConfig and omits birthOverrides when none passed', async () => {

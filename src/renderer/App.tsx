@@ -3108,6 +3108,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     })().catch(error => console.error('[App] Native Renderer recovery failed:', error));
   }, [rendererAttachment, restoreCandidate, restoreTabs, configLoading, tabWorkspaceController]);
 
+  const handleOpenWorkerSession = useCallback(async (sessionId: string, projectId: string): Promise<boolean> => {
+    const target = (await getSessions(undefined, [sessionId])).find(session =>
+      session.id === sessionId && session.projectId === projectId && session.workerOrigin);
+    if (!target) return false;
+    return handleOpenTargetSession(target.id, target.agentDir, target.title, 'worker_agent');
+  }, [handleOpenTargetSession]);
+
   /** Chat-local adapter: all history selections use the canonical new/jump/revive path. */
   const handleOpenChatHistorySession = useCallback(
     async (
@@ -4865,6 +4872,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       onTabWakeSettled: finishTabWake,
       onRetryWake: wakeParkedTab,
       onOpenHistorySession: handleOpenChatHistorySession,
+      onOpenWorkerSession: handleOpenWorkerSession,
       onOpenHistoryTag: handleOpenHistoryTag,
       onNewSession: handleNewSession,
       onPrepareNewSession: prepareChatReplacement,
@@ -4893,7 +4901,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       handleForkSession,
       handleLaunchRuntimeBackedProviderSession,
       handleNewSession, prepareChatReplacement,
-      handleOpenChatHistorySession,
+      handleOpenChatHistorySession, handleOpenWorkerSession,
       handleOpenHistoryTag,
       handleRenameSession,
       markSidecarConfigAdopted,

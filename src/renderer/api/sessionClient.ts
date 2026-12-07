@@ -2,6 +2,7 @@
  * Frontend API client for Session management
  */
 
+import type { WorkerOrigin } from '../../shared/workerAgents';
 import { apiFetch, apiGetJson, apiPostJson } from './apiFetch';
 import {
     deleteSessionIfUnowned,
@@ -53,6 +54,7 @@ export interface MessageUsage {
 }
 
 export interface SessionMetadata {
+  workerOrigin?: WorkerOrigin;
     transcriptFormat?: 2;
     id: string;
     agentDir: string;

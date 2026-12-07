@@ -138,6 +138,7 @@ export type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 
 export type MessageQueueItem = {
   siblingBoard?: PreparedSiblingBoard;
+  workerUpdate?: import('../session-engine/workspace-workers-cursor').PreparedWorkersUpdate;
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;
   channelPrimaryReminder?: boolean;
   surfacedUserMessageId?: string;

@@ -1474,7 +1474,13 @@ async function routeAdminApi(
   // Strip the prefix for matching
   const route = pathname.replace('/api/admin/', '');
   const sourceKind = caller.kind === 'external-cli' ? 'external-cli' : 'internal-session';
-  if (['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
+  if (route === 'session/workers') {
+    const { handleAdminSessionWorkers } = await import('./inbox/worker-agents');
+    return handleAdminSessionWorkers(payload.agentId,
+      sourceKind === 'internal-session' ? getRuntimeSessionIdForRequest() : undefined);
+  }
+  if (!(route === 'session/start' && payload.worker !== undefined)
+    && ['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
     const { routeNetworkRequest } = await import('./agent-network/source');
     const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal);
     if (networkResult) return networkResult;
@@ -11630,6 +11636,19 @@ description: >
             400,
           );
         }
+      }
+
+      if (pathname === '/api/session/worker-activity' && request.method === 'POST') {
+        const body = await request.json().catch(() => null) as { sessionIds?: unknown } | null;
+        if (!Array.isArray(body?.sessionIds) || body.sessionIds.length > 24
+          || body.sessionIds.some(id => typeof id !== 'string')) {
+          return jsonResponse({ error: 'Expected up to 24 Session IDs.' }, 400);
+        }
+        const { readSessionActivity } = await import('./session-observation');
+        const candidates = [...new Set<string>(body.sessionIds)]
+          .filter(id => getSessionMetadata(id)?.workerOrigin);
+        const states = await Promise.all(candidates.map(id => readSessionActivity(id, request.signal).catch(() => null)));
+        return jsonResponse({ running: states.flatMap(state => state?.state === 'running' ? [state.sessionId] : []) });
       }
 
       // POST /api/inbox/start — Fresh Session admission. Unlike ordinary

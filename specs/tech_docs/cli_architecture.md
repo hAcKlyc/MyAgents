@@ -461,6 +461,10 @@ receipt 的 `messageId` 对应后续 `requestEventId`。
 `<myagents-session-event ...>`，payload 内部会 neutralize 协议结构标签。新增
 session event 类型时必须同时更新该渲染层、目标 Sidecar 处理路径和 CLI help 文案。
 
+### 工作 Agent 派发
+
+`myagents session workers` 读取本地工作区的预设，`session start --worker <name>` 用该预设派发新 Session。Session 内可省略工作区选择，外部调用须指定本地 `--agent`。Worker 派发只接受保存的执行配置，沿用 Fresh Inbox 的接纳回执和 `send.result` 回投。
+
 ### Agent 网络 selector
 
 外部 CLI 的 addressed Session 读写（list/start/send/get/state）必须在生产 Sidecar composition 中登记为 common：Global Host 只委托目标 owner，不要求调用方拥有 Session。`sidecar-composition.unit.test.ts` 从公开 capability 表逐项验证 Global 能进入 caller admission，并验证 watch 管理与当前 Session 私有端点仍留在 Session role；不能只用 development-union 或下层 handler 测试证明入口可用。

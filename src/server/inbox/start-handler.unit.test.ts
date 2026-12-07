@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import type { AgentConfig } from '../../shared/types/agent';
 import type { PendingInboxMessage } from './types';
 
 const mocks = vi.hoisted(() => ({
+  loadCurrentConfig: vi.fn(),
   claimPreparedSessionForTurnAdmission: vi.fn(),
   deleteSession: vi.fn(),
   getSessionMetadata: vi.fn(),
@@ -18,11 +20,17 @@ vi.mock('../SessionStore', () => ({
   saveSessionMetadata: mocks.saveSessionMetadata,
 }));
 
+vi.mock('../utils/admin-config', async original => ({
+  ...await original<typeof import('../utils/admin-config')>(),
+  loadCurrentConfig: mocks.loadCurrentConfig,
+}));
+
 vi.mock('../utils/session-materialization', () => ({
   createMaterializedSessionMetadata: mocks.createMaterializedSessionMetadata,
 }));
 
 import { handleFreshSessionStart, type FreshSessionInjector } from './start-handler';
+import { workerConfigVersion } from './worker-agents';
 
 const message: PendingInboxMessage = {
   messageId: 'message-1',
@@ -56,6 +64,24 @@ describe('handleFreshSessionStart', () => {
     });
     mocks.claimPreparedSessionForTurnAdmission.mockResolvedValue({ status: 'claimed' });
     mocks.deleteSession.mockResolvedValue({ deleted: true });
+  });
+
+  it('rejects a changed or deleted Worker before creating the prepared Session', async () => {
+    const worker = {
+      id: 'worker-a', name: 'Review', runtimePreference: agentRuntimePreferenceForRuntime('codex', 'system-cli'),
+      runtime: 'codex' as const, runtimeSource: 'system-cli' as const, permissionMode: 'no-restrictions',
+      createdAt: '2026-12-08', updatedAt: '2026-12-08',
+    };
+    const request = { ...context, birthOverrides: {
+      ...worker, workerOrigin: { workerId: worker.id, workerName: worker.name, configVersion: workerConfigVersion(worker) },
+    } };
+    const inject = vi.fn<FreshSessionInjector>();
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...context.agent, workerAgents: [{ ...worker, model: 'changed' }] }] });
+    await expect(handleFreshSessionStart(message, request, inject)).resolves.toMatchObject({ accepted: false, code: 'WORKER_CONFIG_CHANGED' });
+    mocks.loadCurrentConfig.mockReturnValue({ agents: [{ ...context.agent, workerAgents: [] }] });
+    await expect(handleFreshSessionStart(message, request, inject)).resolves.toMatchObject({ accepted: false, code: 'WORKER_NOT_FOUND' });
+    expect(mocks.saveSessionMetadata).not.toHaveBeenCalled();
+    expect(inject).not.toHaveBeenCalled();
   });
 
   it('commits prepared metadata at dispatch acceptance and returns without terminal output', async () => {

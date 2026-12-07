@@ -1,3 +1,4 @@
+import type { WorkerAgentConfig } from '../workerAgents';
 import { providerRequiresClaudeSdk } from '../integrated-runtimes/provider-constraints';
 // Agent architecture types (v0.1.41)
 // Agent = upgraded workspace with pluggable I/O channels
@@ -209,6 +210,7 @@ export interface AgentConfig {
 
   // Runtime
   setupCompleted?: boolean;
+  workerAgents?: WorkerAgentConfig[];
 }
 
 function resolveAgentChannelProviderId(agent: AgentConfig, _channel: ChannelConfig): string | undefined {

@@ -70,7 +70,17 @@ fn drain_outcome(message_id: &str, response: Result<DrainResponse, String>) -> D
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkerBirth {
+    pub worker_id: String,
+    pub worker_name: String,
+    pub config_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionBirthOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_origin: Option<WorkerBirth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +121,8 @@ pub struct FreshSessionStartOutcome {
     pub reply_back: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,6 +131,8 @@ struct FreshStartTargetResponse {
     accepted: Option<bool>,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// Tauri command 接收 inbox message 并投递到 target sidecar。
@@ -318,6 +332,7 @@ impl PreparedFreshSession {
         FreshSessionStartOutcome {
             status: status.into(),
             reason,
+            code: None,
             agent_id: self.request.agent_id.clone(),
             session_id: self.session_id.clone(),
             message_id: self.message.message_id.clone(),
@@ -378,14 +393,13 @@ impl PreparedFreshSession {
                 )
                 }
             }
-            Ok(response) if response.accepted == Some(false) => outcome(
-                "rejected",
-                Some(
-                    response
-                        .reason
-                        .unwrap_or_else(|| "target rejected admission".to_string()),
-                ),
-            ),
+            Ok(response) if response.accepted == Some(false) => FreshSessionStartOutcome {
+                code: response.code,
+                ..outcome(
+                    "rejected",
+                    Some(response.reason.unwrap_or_else(|| "target rejected admission".to_string())),
+                )
+            },
             Ok(response) => {
                 // ACK ambiguity deliberately has no durable retry protocol. Reuse
                 // the existing headless completion owner when possible, return the
@@ -448,6 +462,7 @@ pub(crate) async fn prepare_fresh_session(
         let Some(from_session_id) = request.from_session_id.clone() else {
             return Err(FreshSessionStartOutcome {
                 status: "rejected".to_string(),
+                code: None,
                 agent_id: request.agent_id,
                 session_id,
                 message_id: uuid::Uuid::new_v4().to_string(),
@@ -809,6 +824,11 @@ mod tests {
             prompt: "Review this".to_string(),
             reply_back: true,
             birth_overrides: Some(SessionBirthOverrides {
+                worker_origin: Some(WorkerBirth {
+                    worker_id: "worker-a".to_string(),
+                    worker_name: "Code Review".to_string(),
+                    config_version: "fingerprint".to_string(),
+                }),
                 runtime: Some("codex".to_string()),
                 runtime_source: Some("system-cli".to_string()),
                 provider_id: None,
@@ -829,6 +849,11 @@ mod tests {
                 "prompt": "Review this",
                 "replyBack": true,
                 "birthOverrides": {
+                    "workerOrigin": {
+                        "workerId": "worker-a",
+                        "workerName": "Code Review",
+                        "configVersion": "fingerprint",
+                    },
                     "runtime": "codex",
                     "runtimeSource": "system-cli",
                     "model": "gpt-5.5",
@@ -842,6 +867,7 @@ mod tests {
     #[test]
     fn birth_overrides_runtime_takes_precedence_over_agent_default_identity() {
         let overrides = SessionBirthOverrides {
+            worker_origin: None,
             runtime: Some("dsh".to_string()),
             runtime_source: Some("integrated".to_string()),
             provider_id: Some("deepseek".to_string()),
@@ -896,6 +922,7 @@ mod tests {
     #[test]
     fn fresh_start_outcome_keeps_receipt_ids_for_unconfirmed_admission() {
         let outcome = FreshSessionStartOutcome {
+            code: None,
             status: "unconfirmed".to_string(),
             agent_id: "agent-1".to_string(),
             session_id: "fresh-session".to_string(),

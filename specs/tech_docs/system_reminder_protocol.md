@@ -242,6 +242,10 @@ Channel 时间只在模型投影时转换为本轮电脑时区的 ISO 时间（�
 
 主对话 Heartbeat 的投递阈值随 `<HEARTBEAT>` 内的 delivery header 固定在轮次。成功终态的静默确认保留于 transcript，桌面气泡、预览、搜索和未读使用同一静默结果。
 
+## 工作 Agent 配置同步
+
+Runtime generation 将实际投送的工作 Agent 清单作为续轮增量基线。下一条普通输入在同一个 leading envelope 末尾携带 `WORKSPACE_WORKERS_UPDATE`。恢复、分叉、回溯以及输入接纳不明后的校正使用 `mode="replace"`。成功读取的空清单可以清除历史别名，读取失败则保留当前基线。Builtin 原生命令保留原输入形状，更新交给下一条普通消息。
+
 ## Channel Session 交接
 
 Channel owner 生成 `send.request.channelHandoff`（source? / target 环境、context、可选目标拥有的附件引用），双方 Product Session ID 在事件属性中。`sourceNotification=none`、`replyBack=false` 保持私聊结果不自动回到来源群；普通 Session send 不能声明此扩展。

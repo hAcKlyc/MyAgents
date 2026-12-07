@@ -497,6 +497,7 @@ Examples:
   myagents agent show <agentId>                # identity + effective defaults
   myagents agent network-diagnose --json      # protocol/devices/connection state
   myagents session list --agent <agentId>      # recent reusable contexts
+  myagents session workers                    # workspace presets (inside a Session)
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
   myagents session get <sessionId> --limit 5 --json
   myagents agent archive <agent-id>
@@ -838,7 +839,7 @@ export function adminHttpErrorResult(
 export function commandResultExitCode(result: Record<string, unknown>): 0 | 1 | 2 | 3 {
   if (result.success) return 0;
   if (result.code === 'admission_unconfirmed' || result.code === 'INPUT_VALIDATION_ERROR') return 2;
-  if (result.code === 'MYAGENTS_UNAVAILABLE') return 3;
+  if (result.code === 'MYAGENTS_UNAVAILABLE' || result.code === 'ARGUMENT_INVALID') return 3;
   return 1;
 }
 
@@ -1272,6 +1273,17 @@ export function printResult(
   }
   if (group === 'agent' && action === 'current') {
     printAgentCurrent(result.data as Record<string, unknown>);
+    return;
+  }
+  if (group === 'session' && action === 'workers') {
+    const workers = result.workers as Array<Record<string, unknown>>;
+    if (!workers.length) console.log('No Worker Agents configured in this workspace.');
+    for (const worker of workers) {
+      console.log(String(worker.name));
+      console.log(`  ${[worker.runtime, worker.runtimeSource, worker.providerName ?? worker.providerId, worker.model ?? 'default model', worker.reasoningEffort ?? 'default effort', worker.permissionMode].filter(Boolean).join(' · ')}`);
+      if (worker.description) console.log(`  ${worker.description}`);
+      console.log(`  myagents session start --worker=${shellQuoteArg(String(worker.name))} --agent ${shellQuoteArg(String(result.agentId))} -p "Describe the task"`);
+    }
     return;
   }
   if (group === 'session' && action === 'list') {
@@ -3405,7 +3417,8 @@ async function main(): Promise<void> {
       || code === 'caller_session_required'
       || code === 'watch_failed'
     ) process.exit(2);
-    if (code === 'MYAGENTS_UNAVAILABLE') process.exit(3);
+    if (action === 'start' && flags.worker !== undefined && code === 'MYAGENTS_UNAVAILABLE') process.exit(2);
+    if (code === 'MYAGENTS_UNAVAILABLE' || code === 'ARGUMENT_INVALID') process.exit(3);
     process.exit(1); // fallback
   }
 
@@ -3582,7 +3595,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'space/issue-list', 'space/issue-get', 'space/issue-comment', 'space/issue-comments', 'space/issue-comment-get',
   'space/issue-status', 'space/issue-claim', 'space/issue-close', 'space/issue-complete', 'space/issue-cancel-claim',
   'space/claim-local-task', 'space/attachment-download', 'space/attachment-add', 'space/attachment-inspect',
-  'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
+  'session/list', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
@@ -6638,6 +6651,9 @@ export function buildRequestBody(
 
   // ===== Agent / Session collaboration (PRD 0.4.3) =====
   if (group === 'session') {
+    if (action === 'workers') {
+      return { agentId: flags.agent ?? flags.agentId };
+    }
     if (action === 'list') {
       const agentId = typeof flags.agent === 'string' && flags.agent.trim()
         ? flags.agent.trim()
@@ -6685,7 +6701,11 @@ export function buildRequestBody(
         : typeof flags.agentId === 'string' && flags.agentId.trim()
           ? flags.agentId.trim()
           : '';
-      if (!agentId) {
+      const worker = typeof flags.worker === 'string' ? flags.worker.trim() : undefined;
+      if (flags.worker !== undefined && !worker) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: '--worker requires a name.' }, 3);
+      }
+      if (!agentId && !worker) {
         return exitAgentCliError(
           flags,
           {
@@ -6730,8 +6750,12 @@ export function buildRequestBody(
         }
         optionalOverrides[key] = raw.trim();
       }
+      if (worker && Object.keys(optionalOverrides).length) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: '--worker cannot be combined with execution override flags.' }, 3);
+      }
       return {
-        agentId,
+        ...(agentId ? { agentId } : {}),
+        ...(worker ? { worker } : {}),
         prompt: resolveSessionPromptText(flags, 'start'),
         replyBack: !flags.noReply,
         ...optionalOverrides,

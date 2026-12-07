@@ -3,7 +3,7 @@ import { apiFetch } from '@/api/apiFetch';
 import { runtimeModelCatalogPath } from '@/utils/runtimeModelCatalog';
 import type { RuntimeModelInfo, RuntimeSource } from '../../shared/types/runtime';
 
-type CatalogRuntime = 'codex' | 'antigravity';
+type CatalogRuntime = 'codex' | 'antigravity' | 'claude-code';
 interface CatalogState {
   revision: string;
   request: number;

@@ -1,4 +1,45 @@
 {
+  "workers": {
+    "title": "Worker Agents",
+    "titleWithCount": "Worker Agents ({{count}})",
+    "create": "Create",
+    "createTitle": "Create Worker Agent",
+    "edit": "Edit",
+    "empty": "Configure different runtimes & models for your main Agent to dispatch in parallel.",
+    "intro": "Configure dedicated helpers for your main Agent. Each Worker Agent can use its own runtime, model, and permissions.",
+    "name": "Name",
+    "provider": "Provider",
+    "chooseProvider": "Select provider",
+    "description": "Description",
+    "descriptionLimit": "Up to 50 characters",
+    "invalidName": "Enter 1 to 48 characters without quotes, angle brackets, or line breaks.",
+    "duplicateName": "This workspace already has a Worker Agent with that name.",
+    "invalidDescription": "Keep the description on one line, up to 50 characters.",
+    "workerLimit": "A workspace can have up to 20 Worker Agents.",
+    "invalidPermission": "Select an unattended permission mode supported by this runtime.",
+    "invalidProvider": "Select a provider compatible with this runtime.",
+    "runtimeUnavailable": "Install this runtime before dispatching work.",
+    "saveFailed": "Could not save the Worker Agent. Try again.",
+    "workerUnavailable": "This Worker Agent was removed. Reopen the settings.",
+    "workspaceUnavailable": "This workspace is unavailable.",
+    "sessionUnavailable": "Could not open this session. The session list has been refreshed.",
+    "noSessions": "No sessions started by this Worker Agent yet",
+    "deleteTitle": "Delete “{{name}}”?",
+    "deleteMessage": "This removes the preset and its session list. Existing sessions and work in progress are kept.",
+    "more": "More actions for {{name}}",
+    "permissions": {
+      "fullAccess": "Full Access"
+    },
+    "permissionLabels": {
+      "fullAgency": "Full autonomy",
+      "workspace-autonomous": "Workspace autonomy",
+      "full-autonomous": "Full autonomy",
+      "no-restrictions": "Full Access",
+      "dangerously-skip-permissions": "Full Access",
+      "bypassPermissions": "Bypass Permissions",
+      "dontAsk": "Don't Ask"
+    }
+  },
   "capabilities": {
     "toolMarketOpen": "Open MyAgents Tool Market",
     "toolMarketBanner": "MyAgents Tool Market: Everyday tools · Easy install · More capabilities",

@@ -1,3 +1,4 @@
+import type { WorkerOrigin } from '../../shared/workerAgents';
 import type {
   SessionMessage,
   MessageUsage,
@@ -53,6 +54,7 @@ export interface SessionMetadata {
   agentDir: string;
   /** Stable product ownership even after this Session's primary directory changes role. */
   projectId?: string | null;
+  workerOrigin?: WorkerOrigin;
   /** The additional canonical roots fixed at Session birth. */
   relatedWorkspacePaths?: string[];
   title: string;

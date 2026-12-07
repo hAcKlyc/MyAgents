@@ -7,7 +7,6 @@ import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { ChevronRightIcon } from '@/components/icons';
 import { useConfig } from '@/hooks/useConfig';
@@ -26,8 +25,7 @@ import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
-import RuntimeSelector from '../RuntimeSelector';
-import { PermissionModeIcon, PermissionModeMenuContent, type PermissionModeMenuItem } from '../PermissionModeMenu';
+import { permissionText, WorkspacePermissionField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
 import { Popover } from '../ui/Popover';
 import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
@@ -50,17 +48,6 @@ interface WorkspaceBasicsSectionProps {
   agentDir: string;
 }
 
-function permissionText(mode: string | null | undefined, t: TFunction<'settings'>): PermissionModeMenuItem {
-  const value = mode === 'fullAgency' || mode === 'auto' || mode === 'plan' ? mode : 'plan';
-  const icon = PERMISSION_MODES.find(item => item.value === value)?.icon;
-  return {
-    value,
-    icon,
-    label: t(`agentSettings.permission.${value}`),
-    description: t(`agentSettings.permission.${value}Description`),
-  };
-}
-
 export default function WorkspaceBasicsSection({ project, agent, agentDir }: WorkspaceBasicsSectionProps) {
   const { t } = useTranslation('settings');
   const { t: tChat } = useTranslation('chat');
@@ -77,12 +64,11 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     [project?.displayName, project?.name],
   );
   const [name, setName] = useState(canonicalName);
-  const [openPopup, setOpenPopup] = useState<'icon' | 'model' | 'effort' | 'permission' | 'mcp' | 'plugins' | null>(null);
+  const [openPopup, setOpenPopup] = useState<'icon' | 'model' | 'effort' | 'mcp' | 'plugins' | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
   const [globalEnabledMcp, setGlobalEnabledMcp] = useState<string[]>([]);
   const isMountedRef = useRef(true);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
-  const permissionButtonRef = useRef<HTMLButtonElement>(null);
   const effortButtonRef = useRef<HTMLButtonElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -414,21 +400,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       {/* Runtime (v0.1.59) — only visible when multi-agent runtime is enabled in developer settings */}
       {runtimeSelectorAvailable && (
         <>
-          <div className="flex items-center gap-3">
-            <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.runtime')}</label>
-            <div className="min-w-0 flex-1">
-              <RuntimeSelector
-                managedCodexConfig={config}
-                value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
-                detections={runtimeDetection.detections}
-                detecting={runtimeDetection.detecting}
-                detectionFailed={runtimeDetection.detectionFailed}
-                onDetectAgain={runtimeDetection.retry}
-                onChange={handleRuntimeChange}
-                variant="panel"
-              />
-            </div>
-          </div>
+          <WorkspaceRuntimeField value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
+            detection={runtimeDetection} onChange={handleRuntimeChange} />
 
           {/* External CLI runtime notice */}
           {usesSystemCli && (() => {
@@ -650,39 +623,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       )}
 
       {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
-      <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.permission')}</label>
-        <button
-          ref={permissionButtonRef}
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'permission' ? null : 'permission')}
-        >
-          <span className="flex items-center gap-1.5">
-            <PermissionModeIcon
-              value={permissionMode.value}
-              fallback={permissionMode.icon}
-              className="h-4 w-4 shrink-0"
-            />
-            {permissionMode.label}
-          </span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-
-        <Popover
-          open={openPopup === 'permission'}
-          onClose={() => setOpenPopup(null)}
-          anchorRef={permissionButtonRef}
-          placement="bottom-start"
-          className="composer-toolbar-menu-enter w-72 py-1"
-        >
-          <PermissionModeMenuContent
-            items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))}
-            selectedValue={permissionMode.value}
-            header={tChat('input.permissionModeHeader')}
-            onSelect={handlePermissionSelect}
-          />
-        </Popover>
-      </div>
+        <WorkspacePermissionField value={permissionMode} onChange={handlePermissionSelect}
+          items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))} />
       )}
 
       {(usesProductConfiguration || usesNativeModelSettings) && (

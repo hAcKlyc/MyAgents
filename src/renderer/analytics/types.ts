@@ -140,6 +140,7 @@ export type HistoryEntrySource =
   | 'launcher_overlay'
   | 'chat_dropdown'
   | 'chat_dropdown_new_tab'
+  | 'worker_agent'
   | 'settings_helper_history'
   | 'task_run_history';
 

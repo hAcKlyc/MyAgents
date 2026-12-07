@@ -60,8 +60,17 @@ async function startHost(
   await writeFile(
     join(configDir, "config.json"),
     JSON.stringify({
+      providerApiKeys: { deepseek: "synthetic-provider-key" },
       agents: [
-        { id: "target-agent", name: "Target", enabled: false },
+        {
+          id: 'target-agent', name: 'Target', enabled: false, permissionMode: 'auto',
+          workerAgents: [{
+            id: 'worker-fixture', name: '--research',
+            runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' },
+            runtime: 'builtin', providerId: 'deepseek', permissionMode: 'fullAgency',
+            createdAt: '2026-12-08', updatedAt: '2026-12-08',
+          }],
+        },
         ...(role === "global" ? [{ id: startupOrphan, name: "Old Agent", enabled: false }] : []),
       ],
     }),
@@ -273,6 +282,26 @@ describe("production external CLI Session collaboration routing", () => {
     } finally {
       allowStartupNotification();
     }
+  });
+
+  it('lists and starts a saved Worker through the published external CLI', async () => {
+    const { port, home } = hosts.global;
+    const cli = (args: string[]) => run(process.execPath, [cliBundle, ...args, '--json'], {
+      env: { ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_API_TOKEN: externalToken },
+    });
+    const list = await cli(['session', 'workers', '--agent', 'target-agent']);
+    expect(JSON.parse(list.stdout)).toMatchObject({
+      success: true, agentId: 'target-agent', workers: [{ id: 'worker-fixture', name: '--research', permissionMode: 'fullAgency' }],
+    });
+    const start = await cli(['session', 'start', '--agent', 'target-agent', '--worker=--research', '-p', 'Fixture work']);
+    expect(JSON.parse(start.stdout)).toMatchObject({
+      success: true, worker: { id: 'worker-fixture', name: '--research' }, replyBack: false,
+      effectiveConfig: { runtime: 'builtin', providerId: 'deepseek', permissionMode: 'fullAgency' },
+    });
+    expect(calls.findLast(call => call.path === '/api/inbox/start-session')?.body.birthOverrides).toMatchObject({
+      permissionMode: 'fullAgency', workerOrigin: { workerId: 'worker-fixture', configVersion: expect.any(String) },
+    });
+    await expect(cli(['session', 'workers'])).rejects.toMatchObject({ code: 3, stdout: expect.stringContaining('ARGUMENT_INVALID') });
   });
 
   it.each([

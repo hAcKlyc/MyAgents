@@ -52,7 +52,7 @@ import {
   type CodexThreadTokenUsage,
 } from './codex-token-usage';
 import { stripAnsi } from './env-utils';
-import { detectCliInstallation } from './cli-installation';
+import { cliStatus, detectCliInstallation } from './cli-installation';
 import { resolveCodexCommandContext, type CodexCommandContext } from './codex-command-context';
 import { ensureDirSync } from '../utils/fs-utils';
 import { killWithEscalation } from './utils/kill-with-escalation';
@@ -2884,6 +2884,7 @@ class CodexProcess implements RuntimeProcess {
   runtimeSource: RuntimeSource = 'system-cli';
   model = '';
   approvalPolicy: CodexApprovalPolicy = 'on-request';
+  workerUnattended = false;
   approvalsReviewer: CodexApprovalsReviewer = 'user';
   supportsApprovalsReviewer = false;
   workspacePolicy?: CodexWorkspacePolicy;
@@ -3599,6 +3600,11 @@ export class CodexRuntime implements AgentRuntime {
     return { ...detection, version: detection.version.replace(/^codex-cli\s*/i, '') };
   }
 
+  async checkUnattendedLogin(signal: AbortSignal): Promise<boolean> {
+    const { commandPath, env } = await resolveCodexCommandContext({ source: 'system-cli' });
+    return cliStatus([commandPath, 'login', 'status'], env, signal);
+  }
+
   async queryModels(options: NonNullable<Parameters<AgentRuntime['queryModels']>[0]> = {}): Promise<RuntimeModelInfo[]> {
     const { signal } = options;
     signal?.throwIfAborted();
@@ -3946,6 +3952,7 @@ export class CodexRuntime implements AgentRuntime {
       extensionMaterialization.cleanup();
     };
     codexProc.sessionId = options.sessionId;
+    codexProc.workerUnattended = Boolean(options.workerUnattended);
     codexProc.workspacePath = options.workspacePath;
     codexProc.scenario = options.scenario;
     codexProc.runtimeSource = runtimeSource;
@@ -6208,6 +6215,10 @@ export class CodexRuntime implements AgentRuntime {
     };
     codexProc.pendingHostCalls.set(callId, pending);
     if (codexProc.approvalPolicy !== 'never') {
+      if (codexProc.workerUnattended) {
+        codexProc.abortPendingHostCall(callId, 'Worker Agents cannot wait for user approval.');
+        return;
+      }
       const requestId = String(rpcId);
       codexProc.pendingRequests.set(requestId, {
         kind: 'host_tool_approval',
@@ -6293,13 +6304,20 @@ export class CodexRuntime implements AgentRuntime {
       return;
     }
     const requestId = String(rpcId);
-    const track = (pending: PendingCodexRequest): void => {
+    const track = (pending: PendingCodexRequest): boolean => {
+      if (codexProc.workerUnattended) {
+        const response = serializeCodexPermissionResponse(pending, 'deny');
+        if (response.type === 'result') codexProc.rpc.respond(rpcId, response.result);
+        else codexProc.rpc.respondError(rpcId, response.code, response.message);
+        return false;
+      }
       codexProc.pendingRequests.set(requestId, pending);
+      return true;
     };
 
     switch (method) {
       case 'item/commandExecution/requestApproval': {
-        track({ kind: 'command_approval', rpcId, method, params: p });
+        if (!track({ kind: 'command_approval', rpcId, method, params: p })) break;
         onEvent({
           kind: 'permission_request',
           requestId,
@@ -6315,7 +6333,7 @@ export class CodexRuntime implements AgentRuntime {
       }
 
       case 'item/fileChange/requestApproval': {
-        track({ kind: 'file_approval', rpcId, method, params: p });
+        if (!track({ kind: 'file_approval', rpcId, method, params: p })) break;
         onEvent({
           kind: 'permission_request',
           requestId,
@@ -6340,7 +6358,7 @@ export class CodexRuntime implements AgentRuntime {
           codexProc.rpc.respond(rpcId, action.type === 'result' ? action.result : null);
           break;
         }
-        track({ kind: 'tool_user_input', rpcId, method, params: p });
+        if (!track({ kind: 'tool_user_input', rpcId, method, params: p })) break;
         onEvent({
           kind: 'permission_request',
           requestId,
@@ -6369,7 +6387,7 @@ export class CodexRuntime implements AgentRuntime {
             }
             break;
           }
-          track({ kind: 'mcp_elicitation', rpcId, method, params: p });
+          if (!track({ kind: 'mcp_elicitation', rpcId, method, params: p })) break;
           onEvent({
             kind: 'permission_request',
             requestId,
@@ -6379,7 +6397,7 @@ export class CodexRuntime implements AgentRuntime {
           });
           break;
         }
-        track({ kind: 'mcp_elicitation', rpcId, method, params: p });
+        if (!track({ kind: 'mcp_elicitation', rpcId, method, params: p })) break;
         const isToolApproval = isCodexMcpApprovalElicitation(p);
         onEvent({
           kind: 'permission_request',
@@ -6397,7 +6415,7 @@ export class CodexRuntime implements AgentRuntime {
       }
 
       case 'item/permissions/requestApproval': {
-        track({ kind: 'permissions_approval', rpcId, method, params: p });
+        if (!track({ kind: 'permissions_approval', rpcId, method, params: p })) break;
         onEvent({
           kind: 'permission_request',
           requestId,
@@ -6414,7 +6432,7 @@ export class CodexRuntime implements AgentRuntime {
 
       case 'execCommandApproval':
       case 'applyPatchApproval': {
-        track({ kind: method === 'execCommandApproval' ? 'command_approval' : 'file_approval', rpcId, method, params: p });
+        if (!track({ kind: method === 'execCommandApproval' ? 'command_approval' : 'file_approval', rpcId, method, params: p })) break;
         onEvent({
           kind: 'permission_request',
           requestId,

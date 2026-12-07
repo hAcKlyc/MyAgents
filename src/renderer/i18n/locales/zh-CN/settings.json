@@ -1,4 +1,45 @@
 {
+  "workers": {
+    "title": "工作 Agent",
+    "titleWithCount": "工作 Agent（{{count}}）",
+    "create": "创建",
+    "createTitle": "创建工作 Agent",
+    "edit": "编辑",
+    "empty": "配置不同运行环境与模型，让主 Agent 按需并行派发任务",
+    "intro": "为当前主 Agent 配置专属帮手，每个工作 Agent 都可独立指定运行环境、模型与权限。",
+    "name": "别名",
+    "provider": "供应商",
+    "chooseProvider": "选择供应商",
+    "description": "角色简介",
+    "descriptionLimit": "最多 50 个字符",
+    "invalidName": "请输入 1 到 48 个字符，不能包含引号、尖括号或换行。",
+    "duplicateName": "该工作区已有同名工作 Agent。",
+    "invalidDescription": "角色简介最多 50 个字符，请保持单行。",
+    "workerLimit": "此工作区最多配置 20 个工作 Agent。",
+    "invalidPermission": "请选择该运行环境支持的自主权限。",
+    "invalidProvider": "请选择与运行环境匹配的供应商。",
+    "runtimeUnavailable": "此运行环境尚未安装，安装后才能派发。",
+    "saveFailed": "未能保存工作 Agent，请重试。",
+    "workerUnavailable": "该工作 Agent 已移除，请重新打开设置。",
+    "workspaceUnavailable": "工作区已不可用。",
+    "sessionUnavailable": "无法打开该会话，已刷新关联会话。",
+    "noSessions": "暂无该工作 Agent 的派发会话",
+    "deleteTitle": "删除「{{name}}」？",
+    "deleteMessage": "仅移除预设和关联会话入口。已有会话和正在执行的任务会保留。",
+    "more": "{{name}} 的更多操作",
+    "permissions": {
+      "fullAccess": "完全访问权限"
+    },
+    "permissionLabels": {
+      "fullAgency": "完全自主",
+      "workspace-autonomous": "工作区自主",
+      "full-autonomous": "完全自主",
+      "no-restrictions": "完全访问权限",
+      "dangerously-skip-permissions": "完全访问权限",
+      "bypassPermissions": "Bypass Permissions",
+      "dontAsk": "Don't Ask"
+    }
+  },
   "capabilities": {
     "toolMarketOpen": "打开 MyAgents 工具市集",
     "toolMarketBanner": "MyAgents 工具市集：常用工具 · 一键安装 · 能力拓展",

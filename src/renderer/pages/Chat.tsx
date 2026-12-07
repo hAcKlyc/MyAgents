@@ -600,6 +600,7 @@ interface ChatProps {
     historyEntrySource?: HistoryEntrySource,
   ) => void;
   /** Explicit per-row new-tab action; it shares the same canonical App path. */
+  onOpenWorkerSession?: (sessionId: string, projectId: string) => Promise<boolean>;
   onOpenSessionInNewTab?: (sessionId: string, title: string) => void;
   /** Initial message from Launcher for auto-send on workspace open */
   initialMessage?: InitialMessage;
@@ -649,6 +650,7 @@ export default function Chat({
   onNewSession, onPrepareNewSession,
   onOpenSession,
   onOpenSessionInNewTab,
+  onOpenWorkerSession,
   initialMessage,
   discussionId,
   startupError,
@@ -6970,6 +6972,10 @@ export default function Chat({
               <DirectoryPanel
                 ref={directoryPanelRef}
                 agentDir={agentDir}
+                workerWorkspace={currentProject && currentAgent && currentProject.purpose !== 'team-ai'
+                  ? { agentId: currentAgent.id, projectId: currentProject.id, workers: currentAgent.workerAgents }
+                  : undefined}
+                onOpenWorkerSession={onOpenWorkerSession}
                 projectIcon={currentProject?.icon}
                 projectDisplayName={currentProject?.displayName}
                 provider={effectiveModelProvider}

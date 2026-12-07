@@ -1,3 +1,4 @@
+import type { WorkerBirth } from './workerAgents';
 import {
   isRuntimePermissionMode,
   type RuntimeSource,
@@ -10,6 +11,7 @@ import {
  * (`SessionMetadata`) and never back to the target Agent's persisted defaults.
  */
 export interface SessionBirthOverrides {
+  workerOrigin?: WorkerBirth;
   runtime?: RuntimeType;
   runtimeSource?: RuntimeSource;
   providerId?: string;

@@ -1,8 +1,9 @@
+import { MAX_WORKER_AGENTS, normalizeWorkerAgent, type WorkerAgentDraft } from '../../../shared/workerAgents';
 import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
 import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
-import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived } from '../types';
+import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived, isProjectVisibleToUser } from '../types';
 import {
   channelExecutionConfigChangeError,
   type AgentConfig,
@@ -947,6 +948,36 @@ export async function patchAgentProjectConfig(
     options,
     'patchAgentProjectConfig',
   );
+}
+
+export async function saveWorkspaceWorker(projectId: string, agentId: string, workerId: string | undefined, draft: WorkerAgentDraft | null): Promise<void> {
+  await withAgentConfigIntentLock(async () => {
+    const project = (await loadProjects()).find(candidate => candidate.id === projectId && candidate.agentId === agentId);
+    if (!project || !isProjectVisibleToUser(project) || isProjectArchived(project)) throw new Error('workspaceUnavailable');
+    await atomicModifyConfig(config => {
+      const agent = config.agents?.find(candidate => candidate.id === agentId);
+      if (!agent) throw new Error('workspaceUnavailable');
+      const workers = agent.workerAgents ?? [];
+      const previous = workers.find(worker => worker.id === workerId);
+      if (workerId && !previous) throw new Error('workerUnavailable');
+      if (draft && !previous && workers.length >= MAX_WORKER_AGENTS) throw new Error('workerLimit');
+
+      const now = new Date().toISOString();
+      const updated = draft && normalizeWorkerAgent(draft, workers, {
+        id: previous?.id ?? crypto.randomUUID(),
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+      });
+      const workerAgents = previous
+        ? workers.flatMap(worker => worker.id === previous.id ? (updated ? [updated] : []) : [worker])
+        : updated ? [...workers, updated] : workers;
+      return {
+        ...config,
+        agents: config.agents?.map(candidate => candidate === agent ? { ...agent, workerAgents } : candidate),
+      };
+    });
+  });
+  notifyConfigChanged('saveWorkspaceWorker');
 }
 
 export async function modifyAgentChannelConfig(

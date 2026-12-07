@@ -31,6 +31,7 @@
  * (first-message correctness) stays in Launcher, eager, and never flows here.
  */
 
+import { apiPostJson } from '@/api/apiFetch';
 import {
     deleteSession as deleteSessionApi,
     getSessions,
@@ -1241,3 +1242,70 @@ export function __resetTaskCenterStoreForTest(): void {
 export function __setTaskCenterSessionsForTest(sessions: SessionMetadata[]): void {
     setState({ sessions });
 }
+
+// Worker rows use the existing passive workspace Session projection. A single
+// shared activity refresh covers only Session IDs requested by visible drawers.
+const workerActivityDemands = new Map<symbol, readonly string[]>();
+const workerActivityListeners = new Set<() => void>();
+let runningWorkers = new Set<string>();
+let workerActivityTimer: ReturnType<typeof setTimeout> | undefined;
+let workerActivityInFlight = false;
+let workerActivityOffset = 0;
+
+function publishWorkerActivity(running: Set<string>) {
+    if (running.size === runningWorkers.size && [...running].every(id => runningWorkers.has(id))) return;
+    runningWorkers = running;
+    for (const listener of workerActivityListeners) listener();
+}
+
+async function refreshWorkerActivity() {
+    workerActivityTimer = undefined;
+    const ids = [...new Set([...workerActivityDemands.values()].flat())];
+    if (!ids.length) return;
+    const offset = workerActivityOffset % ids.length;
+    const batch = [...ids.slice(offset), ...ids.slice(0, offset)].slice(0, 24);
+    workerActivityOffset = (offset + batch.length) % ids.length;
+    workerActivityInFlight = true;
+    try {
+        const { running } = await apiPostJson<{ running: string[] }>('/api/session/worker-activity', { sessionIds: batch });
+        const currentIds = new Set([...workerActivityDemands.values()].flat());
+        const checked = new Set(batch);
+        publishWorkerActivity(new Set([...runningWorkers].filter(id => currentIds.has(id) && !checked.has(id))
+            .concat(running.filter(id => currentIds.has(id)))));
+    } catch {
+        const checked = new Set(batch);
+        publishWorkerActivity(new Set([...runningWorkers].filter(id => !checked.has(id))));
+    } finally {
+        workerActivityInFlight = false;
+        scheduleWorkerActivity(3_000);
+    }
+}
+
+function scheduleWorkerActivity(delay: number) {
+    if (!workerActivityInFlight && !workerActivityTimer && workerActivityDemands.size) {
+        workerActivityTimer = setTimeout(() => { void refreshWorkerActivity(); }, delay);
+    }
+}
+
+export function registerWorkerActivityDemand(ids: readonly string[]): () => void {
+    if (!ids.length) return () => undefined;
+    const demand = Symbol();
+    workerActivityDemands.set(demand, ids);
+    scheduleWorkerActivity(0);
+    return () => {
+        workerActivityDemands.delete(demand);
+        if (!workerActivityDemands.size) {
+            clearTimeout(workerActivityTimer);
+            workerActivityTimer = undefined;
+            workerActivityOffset = 0;
+            publishWorkerActivity(new Set());
+        }
+    };
+}
+
+export function subscribeWorkerActivity(listener: () => void) {
+    workerActivityListeners.add(listener);
+    return () => { workerActivityListeners.delete(listener); };
+}
+
+export function getWorkerActivitySnapshot(): ReadonlySet<string> { return runningWorkers; }
