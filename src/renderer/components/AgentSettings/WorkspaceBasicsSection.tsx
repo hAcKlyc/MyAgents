@@ -1,5 +1,4 @@
 import { agentRuntimePreferenceForRuntime } from '@/../shared/integrated-runtimes/identity';
-import { GroupedModelList, providerModelGroups } from '@/components/GroupedModelList';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // WorkspaceBasicsSection — workspace name, icon, model, permission, MCP tools
 // AI config (model/provider/permission/mcp) reads from AgentConfig (source of truth).
@@ -14,7 +13,6 @@ import { useAvailableProviders } from '@/hooks/useAvailableProviders';
 import { getAllMcpServers, getEnabledMcpServerIds } from '@/config/configService';
 import { patchAgentConfig, patchAgentProjectConfig } from '@/config/services/agentConfigService';
 import { isProviderAvailable } from '@/config/services/providerService';
-import { CUSTOM_EVENTS } from '@/../shared/constants';
 import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools';
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
@@ -25,7 +23,7 @@ import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
-import { permissionText, WorkspacePermissionField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
+import { permissionText, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
 import { Popover } from '../ui/Popover';
 import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
@@ -208,7 +206,6 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     const provider = availableProviders.find(p => p.id === providerId);
     if (!provider) return;
     void saveAgentConfig({ providerId, model });
-    setOpenPopup(null);
   }, [availableProviders, saveAgentConfig]);
 
   const handlePermissionSelect = useCallback((mode: string) => {
@@ -300,13 +297,6 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     ? (selectedProvider?.models?.find(m => m.model === effectiveModel)?.modelName || effectiveModel)
     : (selectedProvider?.primaryModel || t('agentSettings.basics.notSet'));
   const providerName = selectedProvider?.name || t('agentSettings.basics.defaultProvider');
-
-  const openProviderSettings = useCallback(() => {
-    window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, {
-      detail: { section: 'providers' },
-    }));
-    setOpenPopup(null);
-  }, []);
 
   const effectivePermissionMode = usesManagedCodexProvider
     ? managedCodexAgentPermission(agent) ?? getDefaultRuntimePermissionMode('codex')
@@ -475,57 +465,10 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {/* Product provider/model configuration is shared by Builtin and DSH. */}
       {usesProductConfiguration && (
-      <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</label>
-        <button
-          ref={modelButtonRef}
-          aria-expanded={openPopup === 'model'}
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'model' ? null : 'model')}
-        >
-          <span className="flex min-w-0 items-center gap-2">
-            <span className="truncate">{providerName} / {modelName}</span>
-            {!isSelectedProviderAvailable && selectedProvider && (
-              // Saved provider lost credentials — warn the user inline so
-              // they don't hit a runtime error when a message fires.
-              <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-[var(--warning)]"
-                title={t('agentSettings.basics.providerUnavailableTitle')}
-              >
-                ⚠ {t('agentSettings.basics.unavailable')}
-              </span>
-            )}
-          </span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-
-        <Popover
-          open={openPopup === 'model'}
-          onClose={() => setOpenPopup(null)}
-          anchorRef={modelButtonRef}
-          placement="bottom-start"
-          className="flex w-[320px] max-w-[calc(100vw-16px)] flex-col rounded-xl"
-        >
-          {availableProviders.length === 0 ? (
-            <div className="px-3 py-3">
-              <p className="mb-2 text-xs leading-relaxed text-[var(--ink-muted)]">
-                {t('agentSettings.basics.noProviders')}
-              </p>
-              <button
-                type="button"
-                onClick={openProviderSettings}
-                className="text-xs font-medium text-[var(--accent-warm)] hover:underline"
-              >
-                {t('agentSettings.basics.openProviderSettings')}
-              </button>
-            </div>
-          ) : (
-            <GroupedModelList onDismiss={() => setOpenPopup(null)}
-              groups={providerModelGroups(availableProviders, handleModelSelect)}
-              selectedGroupId={effectiveProviderId ?? undefined} selectedModelId={effectiveModel ?? undefined} />
-          )}
-        </Popover>
-      </div>
+        <WorkspaceProviderModelField open={openPopup === 'model'} onOpenChange={open => setOpenPopup(open ? 'model' : null)}
+          providers={availableProviders} providerId={effectiveProviderId ?? undefined} modelId={effectiveModel ?? undefined}
+          summary={`${providerName} / ${modelName}`} providerUnavailable={!isSelectedProviderAvailable}
+          onSelect={handleModelSelect} />
       )}
 
       {usesNativeModelSettings && agent && (

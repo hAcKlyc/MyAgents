@@ -12,8 +12,8 @@ import { agentRuntimePreferenceForRuntime, runtimeTypeForAgentRuntimePreference 
 import { reasoningEffortChoices } from '../../shared/reasoningEffort';
 import { isProviderModelCompatibleWithRuntime, projectProvidersForRuntime } from '../../shared/runtimeProviderProjection';
 import { getWorkerPermissionModes, limitWorkerDescription, workerNameError, type WorkerAgentConfig, type WorkerAgentDraft } from '../../shared/workerAgents';
-import { executionInputClass, permissionText, WorkspacePermissionField, WorkspaceRuntimeField } from './AgentSettings/WorkspaceExecutionFields';
-import { GroupedModelList, providerModelGroups } from './GroupedModelList';
+import { executionInputClass, permissionText, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './AgentSettings/WorkspaceExecutionFields';
+import { GroupedModelList } from './GroupedModelList';
 import OverlayBackdrop from './OverlayBackdrop';
 import { Popover } from './ui/Popover';
 import { runtimeOption, type RuntimeOption } from './runtimePresentation';
@@ -100,18 +100,16 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
     }
   }
 
-  const applyModel = (model?: string) => {
-    setDraft(previous => ({ ...previous, model, reasoningEffort: undefined }));
+  function applyModel(model?: string, providerId = draft.providerId) {
+    setDraft(previous => ({ ...previous, providerId, model, reasoningEffort: undefined }));
     setModelOpen(false);
-  };
-  const groups = integrated
-    ? providerModelGroups(provider ? [{
-      ...provider,
-      models: provider.models.filter(item => isProviderModelCompatibleWithRuntime(runtime, provider, item.model)),
-    }] : [], (_, model) => applyModel(model))
-    : [{ id: option, name: t('agentSettings.basics.model'), models: models.map(item => ({
-      id: item.value, name: item.displayName, select: () => applyModel(item.value),
-    })) }];
+  }
+  const providerChoices = availableProviders.map(candidate => ({
+    ...candidate,
+    models: candidate.models.filter(item => isProviderModelCompatibleWithRuntime(runtime, candidate, item.model)),
+  }));
+  const defaultModel = t('agentSettings.basics.defaultModel');
+  const providerName = provider?.name ?? draft.providerId;
   const selectedModelName = provider?.models.find(item => item.model === draft.model)?.modelName ?? selectedNativeModel?.displayName ?? draft.model;
   const unavailable = !integrated && !managed && !detection.detecting && !detection.detections[runtime].installed;
   return (
@@ -124,37 +122,38 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         <p className="text-sm text-[var(--ink-muted)]">{t('workers.intro')}</p>
         <label className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('workers.name')}</span>
-          <input required ref={nameInput} value={draft.name} className={executionInputClass}
+          <input required ref={nameInput} value={draft.name} className={executionInputClass} placeholder={t('workers.namePlaceholder')}
             onChange={event => setDraft({ ...draft, name: event.target.value })} />
         </label>
         {draft.name && nameError && <p role="alert" className="text-xs text-[var(--error)]">{t(`workers.${nameError}`)}</p>}
         <WorkspaceRuntimeField value={option} detection={detection} onChange={changeRuntime} allowUnavailable />
         {unavailable && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('workers.runtimeUnavailable')}</p>}
-        {integrated && <div className="flex items-center gap-3">
-          <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('workers.provider')}</span>
-          <CustomSelect value={draft.providerId ?? ''} ariaLabel={t('workers.provider')} placeholder={t('workers.chooseProvider')}
-            className="min-w-0 flex-1" size="toolbar" options={[
-              ...(draft.providerId && !provider ? [{ value: draft.providerId, label: draft.providerId }] : []),
-              ...availableProviders.map(item => ({ value: item.id, label: item.name })),
-            ]} onChange={providerId => setDraft({ ...draft, providerId, model: undefined, reasoningEffort: undefined })} />
-        </div>}
-        <div className="flex items-center gap-3">
+        {integrated ? (
+          <WorkspaceProviderModelField modal open={modelOpen} onOpenChange={setModelOpen}
+            providers={providerChoices} providerId={draft.providerId} modelId={draft.model}
+            summary={providerName ? `${providerName} / ${selectedModelName ?? defaultModel}` : t('workers.chooseModel')}
+            onSelect={(providerId, model) => applyModel(model, providerId)}
+            onSelectDefault={providerId => applyModel(undefined, providerId)} />
+        ) : <div className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</span>
-          <button type="button" ref={anchor} aria-expanded={modelOpen} disabled={integrated && !draft.providerId}
+          <button type="button" ref={anchor} aria-expanded={modelOpen}
             className={`${executionInputClass} flex items-center justify-between text-left`} onClick={() => setModelOpen(!modelOpen)}>
-            <span className="truncate">{draft.model ? selectedModelName : t('agentSettings.basics.defaultModel')}</span>
+            <span className="truncate">{draft.model ? selectedModelName : defaultModel}</span>
             <ChevronRightIcon className="h-3.5 w-3.5 shrink-0" />
           </button>
           <Popover open={modelOpen} onClose={() => setModelOpen(false)} anchorRef={anchor} matchAnchorWidth maxHeight="19rem">
-            <GroupedModelList groups={groups} flat selectedGroupId={integrated ? draft.providerId : option}
-              selectedModelId={draft.model} follow={{ name: t('agentSettings.basics.defaultModel'), selected: !draft.model, select: () => applyModel() }}
+            <GroupedModelList flat selectedGroupId={option} selectedModelId={draft.model}
+              groups={[{ id: option, name: t('agentSettings.basics.model'), models: models.map(item => ({
+                id: item.value, name: item.displayName, select: () => applyModel(item.value),
+              })) }]}
+              follow={{ name: defaultModel, selected: !draft.model, select: () => applyModel() }}
               onDismiss={() => setModelOpen(false)}>
               {modelLoading && <p role="status" className="px-2 py-2 text-xs">{chat('input.modelCatalogLoading')}</p>}
               {modelError && <button type="button" className="px-2 py-2 text-xs text-[var(--accent)]"
                 onClick={managed ? refreshProviders : catalog.retry}>{chat('input.refreshModelCatalog')}</button>}
             </GroupedModelList>
           </Popover>
-        </div>
+        </div>}
         {(effort.length > 0 || draft.reasoningEffort) && <div className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</span>
           <CustomSelect value={draft.reasoningEffort ?? ''} ariaLabel={t('agentSettings.basics.reasoningEffort')}
@@ -168,7 +167,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
           onChange={permissionMode => setDraft({ ...draft, permissionMode })} />
         <label className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('workers.description')}</span>
-          <input value={draft.description ?? ''} className={executionInputClass} placeholder={t('workers.descriptionLimit')}
+          <input value={draft.description ?? ''} className={executionInputClass} placeholder={t('workers.descriptionPlaceholder')}
             onChange={event => setDraft({ ...draft, description: limitWorkerDescription(event.target.value) })} />
         </label>
         {error && <p role="alert" className="text-xs text-[var(--error)]">{t(`workers.${error}`, { defaultValue: t('workers.saveFailed') })}</p>}

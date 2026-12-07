@@ -91,7 +91,7 @@ describe('Workspace basics menus', () => {
     render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} agentDir={project.path} />);
     const labels = ['模型', '推理强度', '权限', '工具'];
     const rows = await Promise.all(labels.map(async label =>
-      (await screen.findByText(label, { selector: 'label' })).parentElement,
+      (await screen.findByText(label)).parentElement,
     ));
     for (let i = 1; i < rows.length; i++) {
       expect(rows[i - 1]?.nextElementSibling).toBe(rows[i]);
@@ -104,7 +104,7 @@ describe('Workspace basics menus', () => {
       ...agent, runtime, runtimePreference: { family: 'external', id: runtime },
     }} agentDir={project.path} />);
     for (const label of ['模型', '推理强度', '权限', '工具']) {
-      expect(await screen.findByText(label, { selector: 'label' })).toBeVisible();
+      expect(await screen.findByText(label)).toBeVisible();
     }
     await user.click(screen.getByRole('button', { name: '未启用工具' }));
     await user.click(await screen.findByRole('checkbox', { name: 'Test Tool' }));
@@ -213,7 +213,7 @@ describe('Workspace basics menus', () => {
       runtimeConfig: { source, permissionMode: 'suggest' },
     };
     render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
-    await user.click(screen.getByRole('button', { name: 'Suggest' }));
+    await user.click(screen.getByRole('button', { name: '权限 Suggest' }));
     expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^完全访问权限/ })).toBeInTheDocument();

@@ -2,15 +2,87 @@ import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronRightIcon } from '@/components/icons';
-import { PERMISSION_MODES } from '@/config/types';
+import { PERMISSION_MODES, type Provider } from '@/config/types';
+import { CUSTOM_EVENTS } from '@/../shared/constants';
 import { useConfig } from '@/hooks/useConfig';
 import type { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import RuntimeSelector from '../RuntimeSelector';
+import { GroupedModelList, providerModelGroups } from '../GroupedModelList';
 import type { RuntimeOption } from '../runtimePresentation';
 import { PermissionModeIcon, PermissionModeMenuContent, type PermissionModeMenuItem } from '../PermissionModeMenu';
 import { Popover } from '../ui/Popover';
 
 export const executionInputClass = 'min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] hover:border-[var(--line-strong)]';
+
+export function WorkspaceProviderModelField({
+  open, onOpenChange, providers, providerId, modelId, summary, providerUnavailable, onSelect, onSelectDefault, modal,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  providers: readonly Provider[];
+  providerId?: string;
+  modelId?: string;
+  summary: string;
+  providerUnavailable?: boolean;
+  onSelect: (providerId: string, model: string) => void;
+  onSelectDefault?: (providerId: string) => void;
+  modal?: boolean;
+}) {
+  const { t } = useTranslation('settings');
+  const anchor = useRef<HTMLButtonElement>(null);
+  const dismiss = () => onOpenChange(false);
+  const groups = providerModelGroups(providers, (provider, model) => {
+    onSelect(provider, model);
+    dismiss();
+  });
+  if (onSelectDefault) {
+    for (const group of groups) {
+      group.models.unshift({
+        id: '',
+        name: t('agentSettings.basics.defaultModel'),
+        select: () => {
+          onSelectDefault(group.id);
+          dismiss();
+        },
+      });
+    }
+  }
+  return (
+    <div className="relative flex items-center gap-3">
+      <label className={`${modal ? 'w-20' : 'w-16'} shrink-0 text-sm text-[var(--ink-muted)]`}>{t('agentSettings.basics.model')}</label>
+      <button type="button" ref={anchor} aria-expanded={open}
+        className={`${executionInputClass} flex items-center justify-between gap-2 text-left`}
+        onClick={() => onOpenChange(!open)}>
+        <span className="min-w-0 truncate" title={summary}>{summary}</span>
+        {providerUnavailable && (
+          <span className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-[var(--warning)]"
+            title={t('agentSettings.basics.providerUnavailableTitle')}>
+            ⚠ {t('agentSettings.basics.unavailable')}
+          </span>
+        )}
+        <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
+      </button>
+      <Popover open={open} onClose={dismiss} anchorRef={anchor} placement="bottom-start"
+        className="flex w-80 max-w-[calc(100vw-16px)] flex-col rounded-xl">
+        {groups.length ? (
+          <GroupedModelList groups={groups} selectedGroupId={providerId} selectedModelId={modelId ?? (onSelectDefault ? '' : undefined)}
+            onDismiss={dismiss} />
+        ) : (
+          <div className="px-3 py-3">
+            <p className="mb-2 text-xs leading-relaxed text-[var(--ink-muted)]">{t('agentSettings.basics.noProviders')}</p>
+            <button type="button" className="text-xs font-medium text-[var(--accent-warm)] hover:underline"
+              onClick={() => {
+                window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, { detail: { section: 'providers' } }));
+                dismiss();
+              }}>
+              {t('agentSettings.basics.openProviderSettings')}
+            </button>
+          </div>
+        )}
+      </Popover>
+    </div>
+  );
+}
 
 export function permissionText(mode: string | null | undefined, t: TFunction<'settings'>): PermissionModeMenuItem {
   const value = mode === 'fullAgency' || mode === 'auto' || mode === 'plan' ? mode : 'plan';
