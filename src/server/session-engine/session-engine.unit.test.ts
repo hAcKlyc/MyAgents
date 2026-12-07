@@ -742,6 +742,7 @@ describe('session-engine selector and adapters', () => {
         },
       }),
       undefined,
+      'realtime',
     );
   });
 
@@ -815,6 +816,7 @@ describe('session-engine selector and adapters', () => {
         providerRoute: { kind: 'api', providerId: 'deepseek', model: 'deepseek-v4-pro' },
       }),
       undefined,
+      'realtime',
     );
   });
 

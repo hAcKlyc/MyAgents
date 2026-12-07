@@ -139,6 +139,8 @@ export type InboxMessageRequest = {
   queueId?: string;
   /** Final prepared-session claim at the Runtime dispatch boundary. */
   beforeDispatch?: DispatchGuard;
+  /** Keep a local notification out of an active IM turn and suppress its automatic mirror. */
+  sessionOnly?: boolean;
 };
 
 export type InboxAdmissionResult = {

@@ -246,6 +246,8 @@ builtin/external各自在真实turn owner中capture完整text block，成功term
 
 在主对话中，桌面投递按在线绑定独立分发。IM 入站及成功回复镜像到其他在线绑定，原私聊的回复仍由自己的 ReplySlot 投递，镜像按精确渠道和私聊地址排除来源。IM 用户消息的前缀是 `[From: <来源渠道名>的用户消息]`，由当前主对话所属 Agent 的配置按来源 `channelId` 查找渠道名，未配置名称时使用平台标识。自动分发按每条绑定的 `auto` / `tool_only` 判断，显式发送可以指定目标。单路失败由该目标结算，其他在线目标继续投递。
 
+主对话上下文只从可表示为类型化目标的绑定推导显式默认地址。社区插件缺少类型化目标时，原始私聊绑定仍可通过适配器接收自动镜像。显式发送和指定精确 IM 入站来源继续严格校验目标。
+
 ### 5.3 渠道发送模式与显式发送
 
 `ChannelConfig.messageDeliveryMode` 为 `auto | tool_only`，旧配置缺省 auto；UI 通过原配置 patch owner 保存，下一轮执行生效。模式不属于 Session runtime identity，更新不重建 Session。Builtin queue item / External turn lifecycle 在实际 admission 读取 Rust capability projection 并冻结；实时输入复用当前执行轮，排队输入在自己的执行边界冻结。不可按模型 prompt 或可变全局最近请求判断模式。固定渠道 prompt 与逐轮 CHANNEL_CONTEXT 仅属于当前精确绑定的 Session；Agent 的渠道能力非空不构成绑定。assistant owner 为 none 的轮次仍静默，auto 的 caller-owned 轮次由发起方投递，都不能被提示词改写成必须显式发送。

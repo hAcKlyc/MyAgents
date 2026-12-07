@@ -261,6 +261,8 @@ recurring/scheduled mode when omitted, rather than leaving accepted schedule fie
 
 Rust `task::notification` 统一处理通知策略与 Task 内的投递记录。`TaskApplication` 创建时按以下优先级确定 IM 目标：显式参数 → 当前执行中已确定的父 Task 策略（包括关闭）→ 经宿主验证的发起聊天 → 关闭。桌面开关和通知事件分别继承。普通 Agent 与 Team AI 规则一致；GUI 和没有有效宿主上下文的 CLI 不推测来源。
 
+「投送到主对话」是独立的 Task 通知开关，仅 Agent 助理工作区有当前主对话。新建普通 Task 时，显式值优先，其次继承同工作区父 Task 本次执行的已保存设置，最后使用工作区默认。历史 Task 缺字段时视为关闭，更新省略保持原值。退出助理模式停止主对话投递，重新启用后保存偏好用于新通知。
+
 Node 只从内部调用当前轮次的 SessionEngine 快照生成来源上下文，丢弃调用者自报的 `notificationContext`；Management API 再校验 Sidecar 代次、父 Task、队列项与执行 Session。CLI 接入边界见 [CLI 架构](cli_architecture.md#task-通知)。
 
 事件与目标分别解析。创建时未指定 `notification.events` 则继承父 Task 本轮已确定的订阅（包括空数组）；没有可继承的订阅时使用 `notification::DEFAULT_EVENTS`，当前为 `execution,done,blocked,endCondition`，覆盖每轮成功或失败的 AI 执行结果。显式列表替换默认／继承订阅，空数组不订阅任何事件；更新时省略字段保持原值。普通委托通常省略 CLI 的 `--notificationEvents`，只在需要筛选时设置；IM 回报仍需启用目标。
@@ -283,6 +285,8 @@ TaskStore 在同一结算事务的 `lastExecution.notification` 保存本轮通�
 旧 `botChannelId` 唯一归属 Agent 时保留跨 Channel 自动选择语义；独立 Bot 保留连接范围。旧 `botThread` 不作为精确聊天地址启用，目标缺失或归属有歧义时留下可见诊断。未知通知版本使 TaskStore 只读，防止有损重写。Cron GUI/DTO 传递统一通知结构，旧 `delivery`/`notifyEnabled` 仅在兼容入口转换；局部更新不得覆盖未指定字段。
 
 命中通知订阅的执行事件及其终态，在提交结果的同一 TaskStore 事务中合并通知意图，固定当时的策略与结果。需要 IM 投递或报告策略错误的意图写入 `notificationDeliveries`；仅桌面通知的意图不保存到该列表。IM 通知作业可据此恢复，业务任务不因投递失败重新运行。记录数量及结果、准备文本大小有明确上限，具体值见 `task/notification.rs`；超限报告失败并保留执行 Session，不挤掉待发通知。桌面通知独立尽力发送，不持久重放。
+
+主对话意图使用相同 TaskStore 事务与 `notification_worker`。记录冻结工作区和关联 Agent，投递及准入按 `im::primary_session` 核对当前主对话，换新后已接纳的轮次留在原 Session。主对话与 IM 共用同一个任务事件，分别记录投递反馈，同一目标 Session 共用一次接纳。仅主对话投送以独立轮次执行，并关闭该轮 IM 自动镜像。
 
 每条记录有稳定的 `deliveryId`，每次尝试有独立的 `attemptId`，后者同时作为转述队列的 `queueId`。Session 接纳回执必须匹配准确的 attempt；迟到回执必须匹配当前尝试与目标 Session。新增通知以 `handed-off` 表示目标 Session 已接纳，不代表 IM 已发送；旧版的 prepared/sending/sent/suppressed/partial 保留历史语义，准确枚举见共享 Task 类型。重启后无法确认完成的准备或发送转为 `unknown`；`unknown`/`partial` 不自动重试，用户明确 `resend` 才承担重复风险。删除 Task 时在同一事务取消未交接记录；停止、重跑和归档不等于取消通知，已被 Session 接纳的信息无法收回。旧 suppressed 可手动 retry；升级不自动补发。旧 prepared 尚未外发，恢复为 waiting 并交接原始事件，不再发旧准备文本。
 

@@ -7607,6 +7607,7 @@ export default function Chat({
               : (cronOpenPreset ?? cronState.config)
         }
         workspacePath={agentDir}
+        editingTask={Boolean(cronState.task)}
         onConfirm={async (config: CronSettingsResult) => {
           if (composerConfigLockedReason && config.taskKind !== 'goal') {
             toastRef.current.warning(composerConfigLockedReason, 3500);

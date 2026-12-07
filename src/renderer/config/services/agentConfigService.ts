@@ -105,6 +105,11 @@ export function getProjectAgent(
   return getAgentById(config, matches[0].agentId);
 }
 
+export function supportsPrimarySession(config: AppConfig, project: Project | undefined | null): boolean {
+  const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
+  return !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent?.enabled }) === 'personal-proactive';
+}
+
 async function resolvePersistedAgentWorkspace(
   agentId: string,
 ): Promise<ResolvedAgentWorkspaceProjection<Project, AgentConfig>> {

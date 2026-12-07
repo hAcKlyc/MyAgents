@@ -4702,7 +4702,7 @@ emits a warning when you do):
                                           offset/Z required; offset MUST be
                                           +HH:MM, not +HH)
 
-IM / desktop notification:
+Task notifications:
   From an active Channel conversation, omitted IM target returns to that exact Channel + sessionKey (ordinary and Team AI alike). During a Task, it inherits that execution's frozen policy, including off. GUI/global/external CLI without context defaults to off.
   --notificationTarget off|current|<JSON>  Explicit target; current requires an exact host conversation
   --notificationTargetFile <path>          Read the same JSON target from a file
@@ -4710,6 +4710,7 @@ IM / desktop notification:
            {"type":"recent-private","scope":"channel","channelId":"…"};
            {"type":"recent-private","scope":"agent","agentId":"…"}
   --notificationDesktop true|false        Independent desktop toggle
+  --notificationPrimarySession true|false Send Task results to the Agent assistant workspace’s main chat. Defaults on for new Tasks in an Agent assistant workspace, unless inherited from a Task in that workspace. Omit on update to keep the saved setting.
   --notificationEvents <comma-separated events>  Optional filter; explicit lists replace the default/inherited events; [] subscribes to none
   For ordinary delegation without a parent Task, omit --notificationEvents to receive every successful/failed AI execution result through enabled notification targets.
   On create, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
@@ -4846,7 +4847,7 @@ Related:
     effect:
       'Creates a Todo Task in the current workspace. Omit workspace flags normally; pass both only for explicit cross-workspace creation.',
     options:
-      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time\n  --intervalMinutes <n> Fixed interval; --startAt controls the first tick\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
+      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time\n  --intervalMinutes <n> Fixed interval; --startAt controls the first tick\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the Agent assistant workspace’s main chat (default on)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
     mutation:
       'Persists Todo only; does not start AI. A recurring interval without startAt gets its first tick about 2 seconds after task run.',
     output:
@@ -4879,7 +4880,7 @@ Related:
     effect:
       'Updates the existing Task under its authoritative lock; omitted fields stay unchanged.',
     options:
-      '  <taskId>             Required Task id\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride',
+      '  <taskId>             Required Task id\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride\n  --notificationPrimarySession true|false Set main chat delivery (omit to keep the saved setting)',
     mutation: 'Rejected while Running/Verifying; does not start AI.',
     output: 'Authoritative updated Task and docs.',
     example: 'myagents task update <taskId> --intervalMinutes 30 --json',

@@ -37,7 +37,7 @@ pub struct TaskTriggerCheckNowResult {
 
 #[derive(Debug)]
 struct ActiveTaskExecution {
-    notification_policy: Option<crate::task::NotificationConfig>,
+    notification_policy: Option<(String, crate::task::NotificationConfig)>,
     queue_id: String,
     canceled: bool,
     session_id: Option<String>,
@@ -1213,7 +1213,7 @@ impl TaskSchedulerController {
     /// batch. Exact queue authority gates the write, so a stop that wins first
     /// prevents later Session dispatch; once published, `/task/stop` can target
     /// the active SessionEngine turn.
-    pub(crate) async fn notification_policy_for_execution(&self, task_id: &str, queue_id: &str, session: &str) -> Result<crate::task::NotificationConfig, String> {
+    pub(crate) async fn notification_policy_for_execution(&self, task_id: &str, queue_id: &str, session: &str) -> Result<(String, crate::task::NotificationConfig), String> {
         let active = self.executions.read().await;
         let execution = active.get(task_id).filter(|e| !e.canceled && e.queue_id == queue_id && e.session_id.as_deref() == Some(session)).ok_or("Task notification source execution is stale")?;
         execution.notification_policy.clone().ok_or_else(|| "Task notification execution snapshot unavailable".into())
@@ -2755,7 +2755,9 @@ async fn run_one_claimed(
     {
         let mut active = executions.write().await;
         let execution = active.get_mut(task_id).filter(|e| e.queue_id == queue_id && !e.canceled).ok_or("Task execution was replaced")?;
-        execution.notification_policy = Some(task.notification.clone().map(crate::task::notification::migrate_legacy).unwrap_or_default());
+        let project_id = crate::im::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path)
+            .map_or_else(|| task.workspace_id.clone(), |(project_id, _)| project_id);
+        execution.notification_policy = Some((project_id, task.notification.clone().map(crate::task::notification::migrate_legacy).unwrap_or_default()));
     }
     let started = Instant::now();
     let handle = app_handle
@@ -5214,11 +5216,12 @@ mod tests {
     async fn parent_notification_policy_requires_the_exact_live_execution() {
         let scheduler = TaskSchedulerController::new();
         scheduler.executions.write().await.insert("parent".into(), ActiveTaskExecution {
-            notification_policy: Some(crate::task::NotificationConfig { desktop: false, im: Some(crate::task::notification::NotificationTarget::Off), events: Some(vec![]), ..Default::default() }),
+            notification_policy: Some(("workspace".into(), crate::task::NotificationConfig { desktop: false, im: Some(crate::task::notification::NotificationTarget::Off), events: Some(vec![]), ..Default::default() })),
             queue_id: "q1".into(), canceled: false, session_id: Some("B".into()), pending_session_birth: None,
             state: TaskExecutionState::Running, error: None, detector: None,
         });
-        let policy = scheduler.notification_policy_for_execution("parent", "q1", "B").await.unwrap();
+        let (workspace, policy) = scheduler.notification_policy_for_execution("parent", "q1", "B").await.unwrap();
+        assert_eq!(workspace, "workspace");
         assert!(!policy.desktop); assert_eq!(policy.events, Some(vec![]));
         for (task, queue, session) in [("other", "q1", "B"), ("parent", "q2", "B"), ("parent", "q1", "A")] {
             assert!(scheduler.notification_policy_for_execution(task, queue, session).await.is_err());

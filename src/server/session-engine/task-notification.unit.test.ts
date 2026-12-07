@@ -42,6 +42,31 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 describe("Task result Session handoff", () => {
+  it("requests a real local-only Session turn for a main chat result", async () => {
+    const result = { ...event, conversation: null, primaryOnly: true };
+    const reminder = renderSessionEventPrompt(result);
+    expect(reminder).toMatch(/^<system-reminder>/);
+    expect(reminder).toContain('Tell the user the outcome');
+    const target = engine(async () => ({ queued: true, dispatchAcceptance: Promise.resolve({ accepted: true }) }));
+    await admitTaskNotification(target, result, reminder, "/workspace");
+    expect(target.enqueueInboxMessage).toHaveBeenCalledWith(expect.objectContaining({ text: reminder, sessionOnly: true }));
+    expect(target.recordNotificationEvent).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "handed-off" })));
+  });
+
+  it("declines a main chat result when the target rotates during runtime preparation", async () => {
+    const target = engine(async input => ({
+      queued: true,
+      dispatchAcceptance: (async () => {
+        expect((await input.beforeDispatch!()).accepted).toBe(true);
+        management.mockResolvedValueOnce({ ok: true, accepted: false, code: "binding_changed", error: "rotated" });
+        return input.beforeDispatch!.recheckBeforeAdmission!();
+      })(),
+    }));
+    await admitTaskNotification(target, { ...event, primaryOnly: true }, "reminder", "/workspace");
+    await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "binding_changed" })));
+  });
+
   it.each(["auto", "tool_only"] as const)("lets the destination Session follow its %s mode", mode => {
     const facts = channelFactsSchema.parse(JSON.parse(readFileSync(new URL("../../shared/__fixtures__/channel-context/p1.json", import.meta.url), "utf8")));
     facts.delivery.mode = mode;

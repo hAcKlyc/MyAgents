@@ -831,7 +831,8 @@ mod tests {
         let resolve = |live: &[SessionChannelTarget]| {
             super::super::channel_messaging::resolve_scope_from_channels(
                 vec![channel()], (live, &HashMap::new()), "detached-session",
-                std::path::Path::new("/synthetic"), None, None, &primary,
+                std::path::Path::new("/synthetic"), None,
+                super::super::channel_messaging::ScopeRequest::Strict, &primary,
             ).unwrap()
         };
         assert!(resolve(&[]).binding.is_none());

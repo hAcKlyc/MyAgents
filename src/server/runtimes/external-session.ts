@@ -5279,6 +5279,11 @@ async function _doStartExternalSession(options: {
       });
     options.initialRuntimeMessage = await prepareExternalChannelInput(options.initialRuntimeMessage ?? options.initialMessage, messageOperation.context, workersCursor);
     options.channelDelivery = messageOperation.context.channelDelivery;
+    const recheck = messageOperation.context.beforeDispatch?.recheckBeforeAdmission;
+    if (recheck) {
+      const guarded = await evaluateExternalDispatchGuard(recheck);
+      if (!guarded.accepted) throw new Error(guarded.error);
+    }
     assertExternalTurnPromotionCurrent(options.dispatchPromotion ?? null);
     commitExternalChannelInput(messageOperation.context);
     const channelDelivery = options.channelDelivery ?? NO_CHANNEL_DELIVERY;
@@ -5703,7 +5708,8 @@ async function _doStartExternalSession(options: {
           ...options.messageOperation,
           context: {
             ...options.messageOperation.context,
-            beforeDispatch: undefined,
+            beforeDispatch: options.messageOperation.context.beforeDispatch?.recheckBeforeAdmission
+              ? options.messageOperation.context.beforeDispatch : undefined,
           },
           deferredDispatchAccepted: options.onDispatchAccepted,
         });
@@ -6702,6 +6708,10 @@ async function dispatchExternalMessageOperation(
     }
     assertExternalTurnPromotionCurrent(dispatchPromotion);
     runtimeText = await prepareExternalChannelInput(runtimeText, operation.context, runtimeWorkersCursors.get(activeProcess));
+    if (context?.beforeDispatch?.recheckBeforeAdmission) {
+      const guarded = await evaluateExternalDispatchGuard(context.beforeDispatch.recheckBeforeAdmission);
+      if (!guarded.accepted) throw new Error(guarded.error);
+    }
     if (context) context.channelDelivery = operation.context.channelDelivery;
     assertExternalTurnPromotionCurrent(dispatchPromotion);
     commitExternalChannelInput(operation.context);
@@ -7315,8 +7325,9 @@ export async function validateExternalAsyncQuestionReply(
 /** Inbox timing is independent of desktop settings; the original queue owns admission. */
 export function enqueueExternalSendForInbox(
   text: string, context: ExternalSendContext, images?: ImagePayload[],
+  queueResponseMode: 'realtime' | 'turn' = 'realtime',
 ): ReturnType<typeof enqueueExternalQueuedMessage> {
-  return enqueueExternalQueuedMessage(text, images, undefined, undefined, context, 'realtime', 'inbox');
+  return enqueueExternalQueuedMessage(text, images, undefined, undefined, context, queueResponseMode, 'inbox');
 }
 
 /** Full admission shared by human input and independent work. The caller owns

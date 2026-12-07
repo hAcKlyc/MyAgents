@@ -114,7 +114,7 @@ pub(super) fn is_primary_im_binding(agent_id: &str, channel_id: &str, session_ke
 }
 
 /// A bound peer without a published primary has no Session model snapshot yet.
-pub(super) fn primary_peer_session(
+pub(crate) fn primary_peer_session(
     agent_id: &str,
     channel_id: &str,
     session_key: &str,
@@ -125,7 +125,7 @@ pub(super) fn primary_peer_session(
         .map(|agent| agent.primary_session_id)
 }
 
-fn has_binding(agent: &AgentConfigRust, channel_id: &str, session_key: &str) -> bool {
+pub(super) fn has_binding(agent: &AgentConfigRust, channel_id: &str, session_key: &str) -> bool {
     let session_key = canonical_agent_peer_key(&agent.id, session_key);
     agent
         .primary_session_im_bindings
@@ -427,6 +427,28 @@ fn require_personal(agent_id: &str) -> Result<AgentConfigRust, String> {
         return Err("not_personal_proactive".into());
     }
     Ok(agent)
+}
+
+pub(crate) fn personal_agent_for_project(project_id: &str) -> Option<AgentConfigRust> {
+    let agent_id = super::agent_id_for_project(project_id)?;
+    if project_id_for_agent(&agent_id).as_deref() != Some(project_id) {
+        return None;
+    }
+    let agent = require_personal(&agent_id).ok()?;
+    (!super::is_agent_workspace_archived(&agent)).then_some(agent)
+}
+
+/// Legacy Cron stored the Agent ID as the Task workspace ID. Resolve that
+/// historical shape only when its saved path still identifies that Agent.
+pub(crate) fn primary_task_project(workspace_id: &str, workspace_path: &str) -> Option<(String, AgentConfigRust)> {
+    if let Some(agent) = personal_agent_for_project(workspace_id) {
+        return Some((workspace_id.to_owned(), agent));
+    }
+    let project_id = project_id_for_agent(workspace_id)?;
+    let agent = personal_agent_for_project(&project_id)?;
+    let matched = agent.id == workspace_id && crate::cron_task::normalize_path(workspace_path)
+        == crate::cron_task::normalize_path(&agent.resolved_workspace_path);
+    matched.then_some((project_id, agent))
 }
 
 pub(crate) async fn ensure_primary_session<R: Runtime>(
@@ -921,10 +943,16 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
         }
     }
     let agents = app.state::<ManagedAgents>();
-    if super::config_store::is_agent_workspace_archived(&agent) {
+    let archived = super::config_store::is_agent_workspace_archived(&agent);
+    let mode = effective_mode(agent_id, agent.enabled);
+    if archived || mode != AgentWorkspaceMode::PersonalProactive {
+        if let Some(store) = crate::task::get_task_store() {
+            store.retire_primary_notifications(agent_id).await?;
+        }
+    }
+    if archived {
         return Ok(());
     }
-    let mode = effective_mode(agent_id, agent.enabled);
     let previous = agent.primary_session_id.as_deref();
     let stored = agent
         .primary_session_im_bindings
@@ -1301,6 +1329,32 @@ mod tests {
         manager.insert_test_ready_global(port);
         app.manage(Arc::new(std::sync::Mutex::new(manager)) as ManagedSidecarManager);
         let handle = app.handle();
+
+        let task_store = crate::task::TaskStore::new(data.clone());
+        let task_app = crate::task_application::TaskApplication::new(&task_store, None);
+        let input: crate::task::TaskCreateDirectInput = serde_json::from_value(json!({
+            "name":"Primary result fixture", "executor":"agent", "workspaceId":"project", "workspacePath":home,
+            "taskMdContent":"Report completion", "executionMode":"once",
+        })).unwrap();
+        let mut task = task_app.create_direct(input.clone()).await.unwrap();
+        assert_eq!(task.notification.as_ref().unwrap().primary_session, Some(true));
+        let mut ineligible = input;
+        ineligible.workspace_id = "missing-project".into();
+        ineligible.notification = Some(crate::task::NotificationConfig { primary_session: Some(true), ..Default::default() });
+        assert!(task_app.create_direct(ineligible).await.is_err());
+
+        // The dedicated IM leg and the main chat share one event, and each
+        // persists its own attempt without requiring a published main chat.
+        task.notification.as_mut().unwrap().im = Some(crate::task::notification::NotificationTarget::Conversation {
+            address: crate::task::notification::ConversationRef { channel_id: "one".into(), session_key: "peer".into() },
+        });
+        crate::task::notification::record_event(&mut task, None, Some(("result", Some("execution-session"))));
+        let [im, primary] = task.notification_deliveries.as_slice() else { panic!("expected IM and primary receipts") };
+        assert_eq!(primary.primary_workspace_id.as_deref(), Some("project"));
+        assert_eq!(primary.agent_id.as_deref(), Some("agent"));
+        assert_eq!(im.paired_delivery_id.as_deref(), Some(primary.id.as_str()));
+        assert_eq!(primary.paired_delivery_id.as_deref(), Some(im.id.as_str()));
+        assert!(primary.target_session_id.is_none());
 
         let legacy_health = HealthManager::new(super::super::health::bot_health_path("old"));
         {

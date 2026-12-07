@@ -4078,7 +4078,7 @@ async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Val
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_policy(t.notification.as_ref()),
+                    notification_destination: im::task_notification::describe_task_policy(&t),
                     task: t,
                     docs,
                     execution_state: execution.as_ref().map(|value| value.state),
@@ -4254,7 +4254,7 @@ async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateA
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_policy(task.notification.as_ref()),
+                    notification_destination: im::task_notification::describe_task_policy(&task),
                     task,
                     docs,
                     execution_state: execution.as_ref().map(|value| value.state),

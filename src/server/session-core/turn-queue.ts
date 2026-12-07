@@ -48,6 +48,8 @@ export type DispatchGuardResult = {
 
 export type DispatchGuard = (() => Promise<DispatchGuardResult>) & {
   cancel?: () => void | Promise<void>;
+  /** Re-read a live routing decision after runtime preparation and before admission. */
+  recheckBeforeAdmission?: () => Promise<DispatchGuardResult>;
 };
 
 export type TurnOwner = {

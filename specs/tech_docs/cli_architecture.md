@@ -672,3 +672,5 @@ Session scope 的 `myagents im channels` 返回该 Agent 的连接能力与精�
 通知的来源上下文由宿主提供，不能通过 CLI JSON 声明身份。Node Admin API 丢弃调用者传入的 `notificationContext`，仅从当前内部 SessionEngine 轮次读取 Channel 快照或 Task 执行身份；Rust 校验 Sidecar 代次、所属范围和活动执行记录。公开 CLI、无活动上下文的 Global Sidecar 不能借用其他 Session 的来源。
 
 通知目标及局部更新统一交给 TaskApplication/TaskStore。普通 Agent 和 Team AI 从 Channel 创建 Task 时都默认通知原聊天；当前 Task 内创建后续 Task 则继承本次执行已确定的策略，显式参数优先。无来源的创建默认关闭 IM。目标类型、兼容和异常处理见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)；具体参数以 `task create-direct --help`、`task update --help` 为准。`task notification` 只管理某条投递记录，重试或重新发送均不重新执行业务。
+
+`--notificationPrimarySession true|false` 控制 Agent 助理工作区的主对话通知。创建省略时由 Rust 处理同工作区父 Task 继承与工作区默认，更新省略时保留原配置。`task get` 和通知回执显示主对话是否可用以及该目标的投递记录。主对话与 IM 目标分别配置。

@@ -27,7 +27,7 @@ pub(super) async fn creation_context(
         get_im_bots(),
         &source.product_session_id,
         &source.workspace_path,
-        None,
+        im::channel_messaging::ScopeRequest::TurnContext(None),
     )
     .await?;
     let allowed_channels: Vec<_> = scope.channels.iter().map(|c| c.id.clone()).collect();
@@ -38,22 +38,24 @@ pub(super) async fn creation_context(
     {
         return Err("Notification source is outside the Session's Agent".into());
     }
-    let parent_policy = match context.task_id {
-        Some(task_id) => Some(
-            crate::task_scheduler::get_task_scheduler()
+    let (parent_policy, parent_workspace_id) = match context.task_id {
+        Some(task_id) => {
+            let (workspace, policy) = crate::task_scheduler::get_task_scheduler()
                 .notification_policy_for_execution(
                     &task_id,
                     &context.queue_id,
                     &source.product_session_id,
                 )
-                .await?,
-        ),
-        None => None,
+                .await?;
+            (Some(policy), Some(workspace))
+        }
+        None => (None, None),
     };
     Ok(CreationContext {
         conversation: context.conversation,
         parent_policy,
         allowed_channels: Some(allowed_channels),
+        parent_workspace_id,
     })
 }
 
@@ -99,6 +101,15 @@ async fn checked_record(
 pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) -> Json<Value> {
     let result = async {
         let d = checked_record(&headers, &request).await?;
+        if let Some(project_id) = d.primary_workspace_id.as_deref() {
+            let agent = im::primary_session::personal_agent_for_project(project_id)
+                .filter(|agent| Some(&agent.id) == d.agent_id.as_ref());
+            return Ok(match agent {
+                None => json!({"ok":true,"accepted":false,"code":"failed","error":task::notification::PRIMARY_UNAVAILABLE}),
+                Some(agent) if agent.primary_session_id != d.target_session_id => json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Primary chat changed before dispatch"}),
+                Some(_) => json!({"ok":true,"accepted":true}),
+            });
+        }
         let address = d.target.ok_or("Notification target missing")?;
         let channel = im::task_notification::channel(&address.channel_id)?;
         if channel.agent_id != d.agent_id { return Err("Notification Channel ownership changed".into()); }
@@ -108,6 +119,13 @@ pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) 
         };
         if owner.notification_peer(&address.session_key).await.is_none_or(|p| Some(p.session_id) != d.target_session_id) {
             return Ok(json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Notification binding changed before dispatch"}));
+        }
+        if let Some(agent_id) = channel.agent_id.as_deref() {
+            if let Some(current) = im::primary_session::primary_peer_session(agent_id, &address.channel_id, &address.session_key) {
+                if current != d.target_session_id {
+                    return Ok(json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Primary chat changed before dispatch"}));
+                }
+            }
         }
         Ok::<_, String>(json!({"ok":true,"accepted":true}))
     }.await;

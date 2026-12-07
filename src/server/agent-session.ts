@@ -14666,6 +14666,19 @@ async function* messageGenerator(
       }
     }
 
+    if (item.beforeDispatch?.recheckBeforeAdmission) {
+      try {
+        guardResult = await item.beforeDispatch.recheckBeforeAdmission();
+      } catch (error) {
+        guardResult = { accepted: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (!guardResult.accepted || isPromotedItemCanceled(item.id)) {
+        await rejectPromotedMessageBeforeDispatch(item, guardResult.accepted
+          ? { accepted: false, code: 'dispatch_canceled', error: 'Queue item was cancelled' }
+          : guardResult);
+        continue;
+      }
+    }
     setCommittingTurnAdmissionQueueId(item.id);
     if (!await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin)) {
       setCommittingTurnAdmissionQueueId(null);

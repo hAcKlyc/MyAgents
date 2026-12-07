@@ -24,6 +24,12 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 vi.mock("@/features/team-ai/client", () => ({ teamChannels: loadPeers }));
+vi.mock("@/hooks/useConfig", () => ({
+  useConfig: () => ({
+    config: { agents: [{ id: "assistant", enabled: true }, { id: "project", enabled: false }] },
+    projects: [{ id: "assistant", agentId: "assistant" }, { id: "project", agentId: "project" }],
+  }),
+}));
 vi.mock("@/hooks/useDeliveryChannels", () => ({
   useDeliveryChannels: () => ({
     options: [
@@ -74,6 +80,22 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 describe("shared Task notification editor", () => {
+  it("shows the new Task default only for its Agent assistant workspace", () => {
+    const editor = (workspaceId: string, defaultPrimarySession: boolean) => (
+      <NotificationConfigEditor workspaceId={workspaceId} value={{ desktop: true }}
+        defaultPrimarySession={defaultPrimarySession} onChange={changed} />
+    );
+    const { rerender } = render(editor("assistant", true));
+    const primary = screen.getByRole("switch", { name: "notifications.primaryTitle" });
+    expect(primary).toBeChecked();
+    fireEvent.click(primary);
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ desktop: true, primarySession: false }));
+    rerender(editor("assistant", false));
+    expect(screen.getByRole("switch", { name: "notifications.primaryTitle" })).not.toBeChecked();
+    rerender(editor("project", true));
+    expect(screen.queryByRole("switch", { name: "notifications.primaryTitle" })).not.toBeInTheDocument();
+  });
+
   it("keeps an offline selected conversation and changes desktop independently", async () => {
     render(
       <Editor

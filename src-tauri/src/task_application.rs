@@ -220,6 +220,15 @@ impl<'a> TaskApplication<'a> {
         source: Option<crate::task::TransitionSource>, context: crate::task::notification::CreationContext,
     ) -> Result<Task, TaskApplicationError> {
         let mut config = crate::task::notification::normalize_create(input.notification.take(), &context).map_err(TaskApplicationError::mutation)?;
+        let primary_project = crate::im::primary_session::primary_task_project(&input.workspace_id, &input.workspace_path);
+        if config.primary_session == Some(true) && primary_project.is_none() {
+            return Err(TaskApplicationError::mutation(crate::task::notification::PRIMARY_UNAVAILABLE.into()));
+        }
+        if let Some((project_id, _)) = primary_project {
+            if config.primary_session.is_none() {
+                config.primary_session = Some(context.parent_primary_for(&project_id).unwrap_or(true));
+            }
+        }
         if config.source.as_deref() != Some("parent-task") { crate::task::notification::freeze_channel_owner(&mut config).map_err(TaskApplicationError::mutation)?; }
         if let Some(app) = crate::logger::get_app_handle() {
             let agents = app.try_state::<crate::im::ManagedAgents>();
@@ -265,6 +274,9 @@ impl<'a> TaskApplication<'a> {
         &self,
         input: TaskCreateAttachedInput,
     ) -> Result<Task, TaskApplicationError> {
+        if input.notification.as_ref().is_some_and(|n| n.primary_session == Some(true)) {
+            return Err(TaskApplicationError::mutation("Primary chat notifications are available for ordinary Tasks".into()));
+        }
         self.tasks
             .create_attached(input)
             .await

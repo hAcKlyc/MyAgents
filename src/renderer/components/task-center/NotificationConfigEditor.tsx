@@ -2,6 +2,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDeliveryChannels } from "@/hooks/useDeliveryChannels";
+import { useConfig } from "@/hooks/useConfig";
+import { supportsPrimarySession } from "@/config/services/agentConfigService";
+import { workspacePathsEqual } from "@/../shared/workspacePath";
 import { teamChannels } from "@/features/team-ai/client";
 import CustomSelect from "@/components/CustomSelect";
 import type { SelectOption } from "@/components/CustomSelect";
@@ -16,14 +19,23 @@ interface Props {
   value?: NotificationConfig;
   onChange: (next: NotificationConfig) => void;
   workspacePath?: string;
+  workspaceId?: string;
+  defaultPrimarySession?: boolean;
 }
 export function NotificationConfigEditor({
   value,
   onChange,
   workspacePath,
+  workspaceId,
+  defaultPrimarySession = false,
 }: Props) {
   const { t } = useTranslation("task");
   const { options, channels } = useDeliveryChannels(workspacePath);
+  const { config, projects } = useConfig();
+  const matchingProjects = projects.filter(project => workspaceId
+    ? project.id === workspaceId
+    : workspacePath && workspacePathsEqual(project.path, workspacePath));
+  const showPrimary = matchingProjects.length === 1 && supportsPrimarySession(config, matchingProjects[0]);
   const im = value?.im ?? { type: "off" as const };
   const channelId = "channelId" in im ? im.channelId : "";
   const channel = channels.find((ch) => ch.botId === channelId);
@@ -139,6 +151,19 @@ export function NotificationConfigEditor({
           ariaLabel={t("notifications.desktopAria")}
         />
       </div>
+      {showPrimary && (
+        <div className="flex items-center justify-between rounded-[var(--radius-lg)] border border-[var(--line)] bg-[var(--paper)] px-4 py-3">
+          <div className="min-w-0 pr-3">
+            <div className="text-sm text-[var(--ink)]">{t("notifications.primaryTitle")}</div>
+            <div className="mt-0.5 text-xs text-[var(--ink-muted)]">{t("notifications.primaryDescription")}</div>
+          </div>
+          <Toggle
+            checked={value?.primarySession ?? defaultPrimarySession}
+            onChange={(primarySession) => patch({ primarySession })}
+            ariaLabel={t("notifications.primaryTitle")}
+          />
+        </div>
+      )}
       <div className="space-y-2">
         <label className="block text-sm font-medium text-[var(--ink-secondary)]">
           {t("notifications.imBot")}

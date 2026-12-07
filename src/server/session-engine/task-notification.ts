@@ -1,4 +1,5 @@
 import type { SessionEngine, InboxAdmissionResult } from "./types";
+import type { DispatchGuard } from "../session-core/turn-queue";
 import type { TaskResultEvent } from "../inbox/session-event";
 import { managementApi } from "../utils/management-api-client";
 
@@ -18,12 +19,13 @@ export async function admitTaskNotification(
     return { queued: false, error: "Notification target Session mismatch" };
   const identity = { sidecarId, taskId: event.taskId, deliveryId: event.deliveryId, attemptId: event.attemptId };
   let rejection: string | undefined;
-  const guard = async () => {
+  const guard: DispatchGuard = async () => {
     const response = await managementApi("/api/task/notification/authorize", "POST", identity);
     if (response.accepted === true && response.ok === true) return { accepted: true as const };
     rejection = typeof response.code === "string" ? response.code : "failed";
     return { accepted: false as const, code: rejection, error: String(response.error ?? "Notification no longer authorized") };
   };
+  if (event.primaryOnly || event.primaryGuard) guard.recheckBeforeAdmission = () => guard();
   const settle = async (outcome: string, error?: string) => {
     const response = await managementApi("/api/task/notification/terminal", "POST", { ...identity, outcome, error });
     if (response.ok !== true) throw new Error(String(response.error ?? "Notification receipt not committed"));
@@ -48,6 +50,7 @@ export async function admitTaskNotification(
       queueId: event.attemptId,
       analyticsOrigin: { kind: "automation", surface: "task_notification" },
       beforeDispatch: guard,
+      ...(event.primaryOnly ? { sessionOnly: true } : {}),
     });
   } catch (error) {
     await settle("unknown", String(error));

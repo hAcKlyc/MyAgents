@@ -168,12 +168,20 @@ pub(crate) struct ResolvedChannelScope {
     pub binding_name: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScopeRequest<'a> {
+    /// Explicit sends require the entire default target projection to succeed.
+    Strict,
+    /// Turn discovery can omit untyped primary peers outside the exact origin.
+    TurnContext(Option<(&'a str, &'a str)>),
+}
+
 pub(crate) async fn resolve_scope(
     agents: Option<&ManagedAgents>,
     bots: Option<&ManagedImBots>,
     session: &str,
     workspace: &Path,
-    origin: Option<(&str, &str)>,
+    request: ScopeRequest<'_>,
 ) -> Result<ResolvedChannelScope, String> {
     let configured_agents = config_store::read_agent_configs_from_disk();
     let (primary_peers, role) = session_delivery::PrimaryPeerSessions::snapshot(&configured_agents, Some(session));
@@ -187,7 +195,7 @@ pub(crate) async fn resolve_scope(
         session,
         workspace,
         role,
-        origin,
+        request,
         &primary_peers,
     )
 }
@@ -204,9 +212,13 @@ pub(crate) fn resolve_scope_from_channels(
     session: &str,
     workspace: &Path,
     role: Option<session_delivery::PrimaryRole>,
-    origin: Option<(&str, &str)>,
+    request: ScopeRequest<'_>,
     primary_peers: &session_delivery::PrimaryPeerSessions,
 ) -> Result<ResolvedChannelScope, String> {
+    let origin = match request {
+        ScopeRequest::TurnContext(origin) => origin,
+        ScopeRequest::Strict => None,
+    };
     let mut unique_ids = std::collections::HashSet::new();
     if channels
         .iter()
@@ -235,8 +247,21 @@ pub(crate) fn resolve_scope_from_channels(
             .iter()
             .find(|channel| channel.id == target.channel_id)
         {
+            let typed_target = match binding_target(channel, &target.chat_id, &target.source_type) {
+                Ok(target) => target,
+                // The primary still owns this binding for automatic delivery. A plugin without
+                // a typed send target cannot provide the turn's default explicit destination.
+                Err(_)
+                    if matches!(request, ScopeRequest::TurnContext(_))
+                        && primary_bindings.is_some()
+                        && origin != Some((target.channel_id.as_str(), target.session_key.as_str())) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             bindings.push((
-                binding_target(channel, &target.chat_id, &target.source_type)?,
+                typed_target,
                 target.source_type.clone(),
                 target.name.clone(),
                 target.session_key.clone(),
@@ -399,7 +424,7 @@ mod primary_tests {
             "s",
             Path::new("/synthetic"),
             Some(("a".into(), Vec::new())),
-            None,
+            ScopeRequest::TurnContext(None),
             &Default::default(),
         )
         .unwrap()
@@ -408,6 +433,63 @@ mod primary_tests {
         assert_eq!(scope["primaryBindings"], json!([]));
         assert_eq!(scope["defaultTarget"], Value::Null);
         assert_eq!(scope["conversationRef"], Value::Null);
+    }
+
+    #[test]
+    fn primary_without_an_im_origin_keeps_untyped_plugin_bindings_without_a_default_target() {
+        let channel_id = "fixture";
+        let session_key = "private:local";
+        let adapter = Arc::new(super::super::AnyAdapter::Bridge(Arc::new(
+            super::super::bridge::BridgeAdapter::new(channel_id.into(), 0),
+        )));
+        let live = [SessionChannelTarget {
+            adapter,
+            chat_id: "local".into(),
+            session_key: session_key.into(),
+            channel_id: channel_id.into(),
+            source_type: ImSourceType::Private,
+            name: None,
+        }];
+        let resolve = |request| {
+            resolve_scope_from_channels(
+                vec![ChannelCapability {
+                    id: channel_id.into(),
+                    platform: ImPlatform::OpenClaw("fixture".into()),
+                    name: None,
+                    mode: ChannelDeliveryMode::Auto,
+                    group_activation: None,
+                    agent_id: Some("a".into()),
+                    health_path: PathBuf::new(),
+                }],
+                (&live, &Default::default()),
+                "s",
+                Path::new("/synthetic"),
+                Some((
+                    "a".into(),
+                    vec![PrimaryImBinding {
+                        channel_id: channel_id.into(),
+                        session_key: session_key.into(),
+                        source_id: Some("local".into()),
+                    }],
+                )),
+                request,
+                &Default::default(),
+            )
+        };
+        let scope = resolve(ScopeRequest::TurnContext(None)).unwrap().projection();
+        assert_eq!(scope["isPrimarySession"], true);
+        assert_eq!(scope["primaryBindings"][0]["channelId"], channel_id);
+        assert_eq!(scope["defaultTarget"], Value::Null);
+        assert_eq!(scope["channels"][0]["targetTypes"], json!([]));
+        for request in [
+            ScopeRequest::Strict,
+            ScopeRequest::TurnContext(Some((channel_id, session_key))),
+        ] {
+            assert_eq!(
+                resolve(request).err().as_deref(),
+                Some("Unsupported channel target protocol")
+            );
+        }
     }
 
     #[test]
@@ -449,7 +531,7 @@ mod primary_tests {
                 "s",
                 Path::new("/synthetic"),
                 bindings.map(|bindings| ("a".into(), bindings)),
-                origin,
+                ScopeRequest::TurnContext(origin),
                 &Default::default(),
             )
         };

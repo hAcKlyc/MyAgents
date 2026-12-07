@@ -2834,7 +2834,8 @@ function printTaskDetail(task: Record<string, unknown>): void {
   console.log(`  IM target:      ${JSON.stringify(notif?.im ?? { type: 'off' })}`);
   console.log(`  Default source: ${notif?.source ?? 'default'}`);
   if (notif?.error) console.log(`  Unavailable:    ${notif.error}`);
-  const destination = task.notificationDestination as { label?: string; availability?: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean } | undefined;
+  const destination = task.notificationDestination as { label?: string; availability?: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean; primarySession?: string } | undefined;
+  if (destination?.primarySession) console.log(`  Main chat:      ${destination.primarySession}`);
   const events = destination?.events ?? notif?.events;
   if (Array.isArray(events)) console.log(`  Events:         ${events.join(', ') || '(none)'}`);
   if (typeof destination?.executionResultsSubscribed === 'boolean') {
@@ -2842,14 +2843,19 @@ function printTaskDetail(task: Record<string, unknown>): void {
   }
   if (destination) console.log(`  Destination:    ${destination.label} (${destination.availability})${destination.reason ? ` — ${destination.reason}` : ''}`);
   const lastExecution = task.lastExecution as Record<string, unknown> | undefined;
-  const decision = lastExecution?.notification as { reason: string; events: string[]; subscribedEvents: string[]; deliveryId?: string } | undefined;
+  const decision = lastExecution?.notification as { reason: string; events: string[]; subscribedEvents: string[]; deliveryId?: string; primaryDeliveryId?: string } | undefined;
   if (lastExecution) {
     console.log(`  Last execution: ${decision ? `${decision.reason}; events=${decision.events.join(', ')}; subscribed=${decision.subscribedEvents.join(', ') || '(none)'}${decision.deliveryId ? `; delivery=${decision.deliveryId}` : ''}` : 'notification decision not recorded (older execution)'}`);
   }
   const notifications = task.notificationDeliveries as Array<Record<string, unknown>> | undefined;
   if (notifications?.length) {
     const latest = notifications[notifications.length - 1];
-    console.log(`  Latest:         ${latest.state} (${latest.id})${latest.error ? ` — ${latest.error}` : ''}`);
+    console.log(`  Latest:         ${latest.state} (${latest.id})${latest.primaryWorkspaceId ? ' [main chat]' : ''}${latest.error ? ` — ${latest.error}` : ''}`);
+    const latestOtherRoute = notifications.findLast(delivery => Boolean(delivery.primaryWorkspaceId) !== Boolean(latest.primaryWorkspaceId));
+    if (latestOtherRoute) {
+      const route = latestOtherRoute.primaryWorkspaceId ? 'Main chat' : 'IM';
+      console.log(`  ${route} delivery: ${latestOtherRoute.state} (${latestOtherRoute.id})${latestOtherRoute.error ? ` — ${latestOtherRoute.error}` : ''}`);
+    }
   }
 
   // Sessions + source Record
@@ -7322,6 +7328,7 @@ function buildTaskEndConditions(
  *   --notificationBotChannelId <bot-id>     IM bot id (see `myagents im channels`)
  *   --notificationBotThread <chat-id>       Override bot routing thread / channel
  *   --notificationDesktop true|false        Toggle desktop notification (default true)
+ *   --notificationPrimarySession true|false Send results to the workspace’s main chat
  *   --notificationEvents execution,...     Optional replacement event filter;
  *                                         omit to use the host's defaults/inheritance
  */
@@ -7333,12 +7340,14 @@ function buildNotificationFromFlags(
   const channel = flags.notificationBotChannelId;
   const thread = flags.notificationBotThread;
   const desktop = flags.notificationDesktop;
+  const primary = flags.notificationPrimarySession;
   const events = flags.notificationEvents;
   if (
     target === undefined && targetFile === undefined
     && channel === undefined
     && thread === undefined
     && desktop === undefined
+    && primary === undefined
     && events === undefined
   ) {
     return undefined;
@@ -7351,6 +7360,15 @@ function buildNotificationFromFlags(
     const parsed = raw === 'off' || raw === 'current' ? { type: raw } : JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Notification target must be an object');
     out.im = parsed;
+  }
+  if (primary !== undefined) {
+    if (primary !== 'true' && primary !== 'false' && typeof primary !== 'boolean') {
+      return exitAgentCliError(flags, {
+        code: 'NOTIFICATION_PRIMARY_SESSION_INVALID',
+        error: '--notificationPrimarySession requires true or false.',
+      });
+    }
+    out.primarySession = primary === true || primary === 'true';
   }
   if (desktop !== undefined) {
     // Accept `true` / `false` strings (CLI parser leaves un-quoted bools as

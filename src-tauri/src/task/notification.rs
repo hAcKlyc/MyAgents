@@ -8,6 +8,7 @@ pub const MAX_PENDING: usize = 32;
 pub const MAX_RETAINED: usize = 32;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_EVENTS: &[&str] = &["execution", "done", "blocked", "endCondition"];
+pub(crate) const PRIMARY_UNAVAILABLE: &str = "Primary chat notifications require an Agent assistant workspace";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -109,9 +110,17 @@ pub struct CreationContext {
     pub conversation: Option<ConversationRef>,
     pub parent_policy: Option<NotificationConfig>,
     pub allowed_channels: Option<Vec<String>>,
+    pub parent_workspace_id: Option<String>,
 }
 
 impl CreationContext {
+    pub(crate) fn parent_primary_for(&self, workspace_id: &str) -> Option<bool> {
+        if self.parent_workspace_id.as_deref() != Some(workspace_id) {
+            return None;
+        }
+        self.parent_policy.as_ref()?.primary_session
+    }
+
     /// A verified parent execution already owns its recipient authority. Only
     /// a newly selected destination is constrained by the executing Agent.
     pub fn selection_scope(&self, policy: &NotificationConfig) -> Option<&[String]> {
@@ -258,6 +267,9 @@ pub fn normalize_replacement(
     mut config: NotificationConfig,
     existing: Option<&NotificationConfig>,
 ) -> Result<NotificationConfig, String> {
+    if config.primary_session.is_none() {
+        config.primary_session = existing.and_then(|old| old.primary_session);
+    }
     validate(&config)?;
     if config.im.is_none() && config.bot_channel_id.is_none() && config.bot_thread.is_none() {
         if let Some(existing) = existing {
@@ -386,6 +398,10 @@ pub struct NotificationDelivery {
     pub result: String,
     pub execution_session_id: Option<String>,
     pub target: Option<ConversationRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_delivery_id: Option<String>,
     /// Ownership must remain stable even if a connection is reassigned later.
     pub agent_id: Option<String>,
     pub target_session_id: Option<String>,
@@ -439,6 +455,8 @@ pub struct NotificationDecision {
     pub reason: DecisionReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_delivery_id: Option<String>,
 }
 
 /// Called inside the original Task mutation, before its atomic persist. This
@@ -478,6 +496,9 @@ pub fn record_event(
                     delivery_id: delivery.as_ref()
                         .filter(|_| reason == DecisionReason::DeliveryRecorded)
                         .map(|d| d.id.clone()),
+                    primary_delivery_id: delivery.as_ref().and_then(|d| {
+                        if d.primary_workspace_id.is_some() { Some(d.id.clone()) } else { d.paired_delivery_id.clone() }
+                    }),
                 });
             }
         }
@@ -539,6 +560,8 @@ pub fn record_event(
         result,
         execution_session_id: execution.and_then(|e| e.1.map(str::to_string)),
         target: None,
+        primary_workspace_id: None,
+        paired_delivery_id: None,
         agent_id: None,
         target_session_id: None,
         attempt_id: None,
@@ -548,37 +571,62 @@ pub fn record_event(
         error: None,
         retry_at: None,
     };
-    if delivery
+    let notify_im = delivery
         .policy
         .im
         .as_ref()
-        .is_none_or(|t| matches!(t, NotificationTarget::Off))
-        && delivery.policy.error.is_none()
-    {
+        .is_some_and(|t| !matches!(t, NotificationTarget::Off))
+        || delivery.policy.error.is_some();
+    let notify_primary = !internal && delivery.policy.primary_session == Some(true);
+    if !notify_im && !notify_primary {
         return if delivery.policy.desktop {
             finish(task, DecisionReason::DesktopOnly, Some(delivery))
         } else {
             finish(task, DecisionReason::Disabled, None)
         };
     }
-    if delivery.result.len() > MAX_TEXT_BYTES
-        || task
-            .notification_deliveries
-            .iter()
-            .filter(|d| d.state.pending())
-            .count()
-            >= MAX_PENDING
-    {
+    let mut primary = notify_primary.then(|| {
+        let mut primary = delivery.clone();
+        primary.id = Uuid::new_v4().to_string();
+        let target = crate::im::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path);
+        primary.primary_workspace_id = Some(target.as_ref().map_or_else(|| task.workspace_id.clone(), |(project, _)| project.clone()));
+        primary.policy.im = Some(NotificationTarget::Off);
+        primary.policy.error = None;
+        primary.agent_id = target.map(|(_, agent)| agent.id);
+        if primary.agent_id.is_none() {
+            primary.state = DeliveryState::Failed;
+            primary.error = Some(PRIMARY_UNAVAILABLE.into());
+        }
+        if notify_im {
+            delivery.paired_delivery_id = Some(primary.id.clone());
+            primary.paired_delivery_id = Some(delivery.id.clone());
+        }
+        primary
+    });
+    if let Some(error) = delivery.policy.error.clone() {
         delivery.state = DeliveryState::Failed;
-        delivery.error = Some(
-            "Notification capacity exceeded; business result is retained in its execution Session"
-                .into(),
-        );
-        delivery.result.clear();
-    } else if let Some(error) = &delivery.policy.error {
-        delivery.state = DeliveryState::Failed;
-        delivery.error = Some(error.clone());
+        delivery.error = Some(error);
     }
+    if notify_im {
+        append_delivery(task, &mut delivery);
+    }
+    if let Some(primary) = &mut primary {
+        append_delivery(task, primary);
+    }
+    finish(task, DecisionReason::DeliveryRecorded, if notify_im { Some(delivery) } else { primary })
+}
+
+fn append_delivery(task: &mut Task, delivery: &mut NotificationDelivery) {
+    let pending: Vec<_> = task.notification_deliveries.iter().filter(|d| d.state.pending()).collect();
+    let pending_for_target = pending.iter().filter(|d| d.primary_workspace_id.is_some() == delivery.primary_workspace_id.is_some()).count();
+    if delivery.result.len() > MAX_TEXT_BYTES || (delivery.state.pending() && pending_for_target >= MAX_PENDING) {
+        delivery.state = DeliveryState::Failed;
+        delivery.error = Some("Notification capacity exceeded; business result is retained in its execution Session".into());
+        delivery.result.clear();
+    }
+    // Keep a paired Session receipt while the other path can still consume it.
+    let paired: std::collections::HashSet<_> = pending.iter().filter_map(|d| d.paired_delivery_id.clone())
+        .chain(delivery.paired_delivery_id.clone()).collect();
     let terminal_count = task
         .notification_deliveries
         .iter()
@@ -586,7 +634,7 @@ pub fn record_event(
         .count();
     let mut remove = terminal_count.saturating_sub(MAX_RETAINED - 1);
     task.notification_deliveries.retain(|d| {
-        if !d.state.pending() && remove > 0 {
+        if !d.state.pending() && !paired.contains(&d.id) && remove > 0 {
             remove -= 1;
             false
         } else {
@@ -594,7 +642,6 @@ pub fn record_event(
         }
     });
     task.notification_deliveries.push(delivery.clone());
-    finish(task, DecisionReason::DeliveryRecorded, Some(delivery))
 }
 
 pub fn recover(task: &mut Task) -> bool {
@@ -638,6 +685,37 @@ pub(crate) struct PreparationReceipt<'a> {
 }
 
 impl TaskStore {
+    pub(crate) async fn retire_primary_notifications(&self, agent_id: &str) -> Result<(), String> {
+        let mut inner = self.inner.write().await;
+        let mut next = inner.clone();
+        let mut changed = Vec::new();
+        for task in next.values_mut() {
+            let mut updated = false;
+            for d in &mut task.notification_deliveries {
+                if d.primary_workspace_id.is_some() && d.agent_id.as_deref() == Some(agent_id) && d.state.pending() {
+                    if d.state == DeliveryState::Preparing {
+                        d.state = DeliveryState::Unknown;
+                        d.error = Some("Agent assistant mode ended while Session admission was awaiting confirmation".into());
+                    } else {
+                        d.state = DeliveryState::Cancelled;
+                        d.error = Some(PRIMARY_UNAVAILABLE.into());
+                    }
+                    d.attempt_id = None;
+                    d.updated_at = now_ms();
+                    updated = true;
+                }
+            }
+            if updated { changed.push(task.id.clone()); }
+        }
+        if changed.is_empty() { return Ok(()); }
+        self.ensure_writable()?;
+        Self::persist_locked(&self.jsonl_path, &next)?;
+        *inner = next;
+        drop(inner);
+        for task_id in changed { emit_task_event("task:updated", serde_json::json!({"taskId":task_id})); }
+        Ok(())
+    }
+
     pub(crate) async fn settle_notification_preparation(
         &self,
         task_id: &str,
@@ -735,7 +813,7 @@ impl TaskStore {
             match action {
                 "cancel" if !matches!(d.state, DeliveryState::Sending | DeliveryState::Sent | DeliveryState::HandedOff) => { d.state = DeliveryState::Cancelled; d.attempt_id = None; }
                 "retry" if matches!(d.state, DeliveryState::Failed | DeliveryState::Waiting | DeliveryState::Suppressed) && (d.attempt_id.is_none() || d.state == DeliveryState::Suppressed) => { d.state = DeliveryState::Waiting; d.attempt_id = None; d.prepared_text = None; d.error = None; d.retry_at = None; }
-                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; }
+                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; d.paired_delivery_id = None; }
                 _ => return Err("This notification cannot perform that action; unknown/partial delivery requires explicit resend (may duplicate)".into()),
             }
             Ok(())
@@ -931,6 +1009,24 @@ mod tests {
             legacy.apply(Some(source)).unwrap().events,
             Some(vec!["execution".into()])
         );
+    }
+
+    #[test]
+    fn primary_setting_is_inherited_only_within_the_same_workspace_and_updates_are_partial() {
+        let existing = policy(json!({"version":1,"desktop":false,"primarySession":false,"events":[]}));
+        let context = CreationContext {
+            parent_workspace_id: Some("one".into()),
+            parent_policy: Some(existing.clone()),
+            ..Default::default()
+        };
+        assert_eq!(context.parent_primary_for("one"), Some(false));
+        assert_eq!(context.parent_primary_for("two"), None);
+        let patch: TaskNotificationPatch = serde_json::from_value(json!({"version":1,"primarySession":true})).unwrap();
+        let updated = patch.apply(Some(existing)).unwrap();
+        assert_eq!(updated.primary_session, Some(true));
+        assert!(!updated.desktop);
+        assert_eq!(updated.events, Some(vec![]));
+        assert_eq!(normalize_replacement(policy(json!({"desktop":true})), Some(&updated)).unwrap().primary_session, Some(true));
     }
 }
 

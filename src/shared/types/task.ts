@@ -219,6 +219,7 @@ export type NotificationTarget =
 export interface NotificationConfig {
   version?: 1;
   desktop: boolean;
+  primarySession?: boolean;
   im?: NotificationTarget;
   source?: string;
   error?: string;
@@ -236,6 +237,7 @@ export interface TaskNotificationDelivery {
   updatedAt: number;
   title: string;
   target?: ConversationRef | null;
+  primaryWorkspaceId?: string;
   executionSessionId?: string | null;
   targetSessionId?: string | null;
   error?: string | null;
@@ -248,6 +250,7 @@ export interface TaskNotificationDelivery {
 export interface TaskNotificationPatch {
   im?: NotificationTarget | null;
   desktop?: boolean | null;
+  primarySession?: boolean | null;
   botChannelId?: string | null;
   botThread?: string | null;
   events?: NotificationConfig['events'] | null;
@@ -279,12 +282,13 @@ export interface TaskLastExecution {
     subscribedEvents: string[];
     reason: 'delivery-recorded' | 'desktop-only' | 'not-subscribed' | 'disabled' | 'internal-task';
     deliveryId?: string;
+    primaryDeliveryId?: string;
   };
 }
 
 /** A Task — workspace-scoped execution unit. */
 export interface Task {
-  notificationDestination?: { label: string; availability: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean };
+  notificationDestination?: { label: string; availability: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean; primarySession?: 'off' | 'configured' | 'unavailable' };
   id: string;
   name: string;
   executor: TaskExecutor;

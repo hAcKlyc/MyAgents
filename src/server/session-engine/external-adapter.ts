@@ -579,9 +579,10 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
           birthOrigin: request.birthOrigin,
           queueId: request.queueId,
           beforeDispatch: request.beforeDispatch,
-          channelDelivery: SESSION_BOUND_CHANNEL_DELIVERY,
+          channelDelivery: request.sessionOnly ? injectedTurnChannelDelivery('none') : SESSION_BOUND_CHANNEL_DELIVERY,
         },
         request.images,
+        request.sessionOnly ? 'turn' : 'realtime',
       );
       const dispatchAcceptance = result.dispatch.then(
         dispatched => ({ accepted: dispatched.queued && !dispatched.error, error: dispatched.error }),

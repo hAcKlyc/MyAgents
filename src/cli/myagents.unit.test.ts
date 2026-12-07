@@ -801,6 +801,16 @@ describe('myagents CLI Sidecar capability diagnostics', () => {
 });
 
 describe('myagents CLI Task notification updates', () => {
+  it('sets independent main chat flags on creation and update', () => {
+    const input = { taskMdContent: 'Check the release', notificationPrimarySession: 'true' };
+    expect(buildRequestBody('task', 'create-direct', ['review'], input)).toMatchObject({
+      notification: { version: 1, primarySession: true },
+    });
+    expect(buildRequestBody('task', 'update', ['t'], { notificationPrimarySession: 'false' })).toEqual({
+      id: 't', notificationPatch: { version: 1, primarySession: false },
+    });
+  });
+
   it('accepts exact targets, explicit off/current, empty events and receipt-only operations', () => {
     for (const target of ['off', 'current', '{"type":"conversation","channelId":"c","sessionKey":"group:one"}']) {
       expect(buildRequestBody('task', 'update', ['t'], { notificationTarget: target, notificationEvents: '[]' })).toMatchObject({ notificationPatch: { version: 1, events: [], im: target.startsWith('{') ? JSON.parse(target) : { type: target } } });

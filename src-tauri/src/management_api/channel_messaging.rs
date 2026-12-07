@@ -1,7 +1,7 @@
 use super::*;
 use crate::im::channel_messaging::{
     media_types, resolve_scope, target_types, transport_target, ChannelCapability, ChannelTarget,
-    ResolvedChannelScope,
+    ResolvedChannelScope, ScopeRequest,
 };
 
 #[derive(Deserialize)]
@@ -47,7 +47,7 @@ pub(super) async fn channel_context_handler(
             get_im_bots(),
             &source.product_session_id,
             &source.workspace_path,
-            origin,
+            ScopeRequest::TurnContext(origin),
         )
         .await?;
         let mut projection = scope.projection();
@@ -307,7 +307,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
         get_im_bots(),
         &source.product_session_id,
         &source.workspace_path,
-        None,
+        ScopeRequest::Strict,
     )
     .await?;
     if scope.primary_bindings.is_some() {

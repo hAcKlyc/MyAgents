@@ -286,6 +286,8 @@ pub struct NotificationConfig {
     pub desktop_explicit: bool,
     #[serde(default = "default_true")]
     pub desktop: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_session: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +308,7 @@ impl Default for NotificationConfig {
             error: None,
             desktop_explicit: true,
             desktop: true,
+            primary_session: None,
             bot_channel_id: None,
             bot_thread: None,
             events: None,
@@ -328,6 +331,7 @@ impl TryFrom<serde_json::Value> for NotificationConfig {
             version: field(&value, "version")?, im: if value.get("im").is_some_and(serde_json::Value::is_null) || value.get("botChannelId").is_some_and(serde_json::Value::is_null) { Some(notification::NotificationTarget::Off) } else { field(&value, "im")? },
             source: field(&value, "source")?, error: field(&value, "error")?,
             desktop: field(&value, "desktop")?.unwrap_or(true), desktop_explicit: object.contains_key("desktop"),
+            primary_session: field(&value, "primarySession")?,
             bot_channel_id: field(&value, "botChannelId")?, bot_thread: field(&value, "botThread")?, events: field(&value, "events")?,
         };
         if config.version.is_some_and(|v| v != notification::VERSION) { return Err("Unsupported notification version; refusing a lossy rewrite".into()); }
@@ -375,6 +379,8 @@ pub struct TaskNotificationPatch {
     #[serde(default)]
     desktop: NotificationFieldPatch<bool>,
     #[serde(default)]
+    primary_session: NotificationFieldPatch<bool>,
+    #[serde(default)]
     bot_channel_id: NotificationFieldPatch<String>,
     #[serde(default)]
     bot_thread: NotificationFieldPatch<String>,
@@ -386,9 +392,14 @@ impl TaskNotificationPatch {
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.im, NotificationFieldPatch::Unchanged)
             && matches!(self.desktop, NotificationFieldPatch::Unchanged)
+            && matches!(self.primary_session, NotificationFieldPatch::Unchanged)
             && matches!(self.bot_channel_id, NotificationFieldPatch::Unchanged)
             && matches!(self.bot_thread, NotificationFieldPatch::Unchanged)
             && matches!(self.events, NotificationFieldPatch::Unchanged)
+    }
+
+    fn enables_primary_session(&self) -> bool {
+        matches!(self.primary_session, NotificationFieldPatch::Set(true))
     }
 
     pub(crate) fn apply(self, existing: Option<NotificationConfig>) -> Result<NotificationConfig, String> {
@@ -402,6 +413,11 @@ impl TaskNotificationPatch {
             NotificationFieldPatch::Set(value) => { config.im = Some(value); config.error = None; config.source = Some("explicit".into()); notification::freeze_channel_owner(&mut config)?; },
         }
         match self.desktop { NotificationFieldPatch::Unchanged => {}, NotificationFieldPatch::Clear => config.desktop = true, NotificationFieldPatch::Set(v) => config.desktop = v }
+        match self.primary_session {
+            NotificationFieldPatch::Unchanged => {},
+            NotificationFieldPatch::Clear => config.primary_session = Some(false),
+            NotificationFieldPatch::Set(value) => config.primary_session = Some(value),
+        }
         match self.bot_channel_id {
             NotificationFieldPatch::Unchanged => {}, // botThread alone never selected a destination.
             NotificationFieldPatch::Clear => { config.im = Some(notification::NotificationTarget::Off); config.error = None; config.channel_owner = None; },
@@ -1128,7 +1144,7 @@ impl TaskProjection {
             .flatten()
             .map(|value| value.timestamp_millis());
         Self {
-            notification_destination: crate::im::task_notification::describe_policy(task.notification.as_ref()),
+            notification_destination: crate::im::task_notification::describe_task_policy(&task),
             task,
             execution_state: execution.as_ref().map(|value| value.state),
             execution_error: execution.and_then(|value| value.error),
@@ -1419,6 +1435,21 @@ pub struct TaskUpdateInput {
     /// JSONL row. Empty string is rejected — prompt must have content.
     #[serde(default)]
     pub prompt: Option<String>,
+}
+
+impl TaskUpdateInput {
+    fn validate_primary_session_update(&self, current: &Task) -> Result<(), String> {
+        let enable = self.notification.as_ref().is_some_and(|n| n.primary_session == Some(true))
+            || self.notification_patch.as_ref().is_some_and(TaskNotificationPatch::enables_primary_session);
+        let workspace_id = self.workspace_id.as_deref().unwrap_or(&current.workspace_id);
+        let workspace_path = self.workspace_path.as_deref().unwrap_or(&current.workspace_path);
+        if enable && (is_managed_task(current)
+            || current.dispatch_origin == TaskDispatchOrigin::AttachedSession
+            || crate::im::primary_session::primary_task_project(workspace_id, workspace_path).is_none()) {
+            return Err(notification::PRIMARY_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
 }
 
 /// Internal-only status-transition payload. Accepts explicit `actor`/`source`
@@ -3200,6 +3231,7 @@ impl TaskStore {
     pub(crate) async fn validate_notification_update(&self, input: &TaskUpdateInput) -> Result<(), String> {
         if input.notification.is_some() || input.notification_patch.as_ref().is_some_and(|p| !p.is_empty()) {
             let current = self.get(&input.id).await.ok_or("Task not found")?;
+            input.validate_primary_session_update(&current)?;
             let config = if let Some(config) = input.notification.clone() { notification::normalize_replacement(config, current.notification.as_ref())? }
                 else { input.notification_patch.clone().unwrap().apply(current.notification.clone())? };
             if current.notification.as_ref().and_then(|c| c.im.as_ref()) != config.im.as_ref() && config.error.is_none() {
@@ -3422,6 +3454,7 @@ impl TaskStore {
             .get(&input.id)
             .ok_or_else(|| String::from(TaskOpError::not_found(&input.id)))?
             .clone();
+        input.validate_primary_session_update(&existing)?;
         if existing.deleted {
             return Err(String::from(TaskOpError::already_deleted()));
         }
@@ -5068,7 +5101,7 @@ pub async fn cmd_task_get(
         .flatten()
         .map(|value| value.timestamp_millis());
     Ok(Some(TaskWithDocs {
-        notification_destination: crate::im::task_notification::describe_policy(task.notification.as_ref()),
+        notification_destination: crate::im::task_notification::describe_task_policy(&task),
         task,
         docs,
         execution_state: execution.as_ref().map(|value| value.state),

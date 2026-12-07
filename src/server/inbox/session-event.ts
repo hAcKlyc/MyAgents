@@ -114,7 +114,9 @@ export interface TaskResultEvent extends SessionEventBase {
   deliveryId: string;
   attemptId: string;
   targetSessionId: string;
-  conversation: { channelId: string; sessionKey: string };
+  conversation?: { channelId: string; sessionKey: string } | null;
+  primaryOnly?: boolean;
+  primaryGuard?: boolean;
   title: string;
   payload: string;
   statusOnly: boolean;
@@ -231,6 +233,7 @@ function renderOpenTag(event: RenderableSessionEvent): string {
     event.type === 'network.return_unavailable' ? attr('request_event_id', event.requestEventId) : null,
     event.type === 'network.return_unavailable' ? attr('watch_id', event.watchId) : null,
     event.type === 'task.result' ? attr('task_id', event.taskId) : null,
+    event.type === 'task.result' ? attr('task_title', event.title) : null,
     event.type === 'task.result' ? attr('delivery_id', event.deliveryId) : null,
     attr('created_at', event.createdAt),
   ].filter(Boolean);
@@ -241,6 +244,9 @@ function renderOpenTag(event: RenderableSessionEvent): string {
 function summaryForEvent(event: RenderableSessionEvent): string {
   switch (event.type) {
     case 'task.result':
+      if (event.primaryOnly) {
+        return 'MyAgents returned a Task result to this workspace’s main chat. Tell the user the outcome and preserve the Task/result reference for follow-up. Do not rerun the Task, send the result to a messaging channel, or reply to the execution Session.';
+      }
       return 'MyAgents returned a Task result to this conversation. Use this information to decide whether and how to inform the user, following this turn’s Channel delivery instruction. The Task only hands information to this Session; it does not send your response. Do not rerun the Task or reply to its execution Session. Preserve the Task/result reference for follow-up.';
     case 'network.return_unavailable':
       return 'MyAgents could not deliver the remote result after connection recovery ended. This notification does not determine whether the remote task succeeded or failed.';

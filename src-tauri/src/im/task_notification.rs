@@ -6,7 +6,25 @@ use super::{
     types::ImHealthState,
     ManagedAgents, ManagedImBots,
 };
-use crate::task::notification::{ConversationRef, NotificationTarget, RecentPrivate};
+use crate::task::notification::{ConversationRef, NotificationDelivery, NotificationTarget, RecentPrivate};
+
+pub(crate) fn may_target_primary(agent: &super::types::AgentConfigRust, delivery: &NotificationDelivery) -> bool {
+    let matches_address = |address: &ConversationRef| {
+        super::primary_session::has_binding(agent, &address.channel_id, &address.session_key)
+    };
+    if let Some(address) = &delivery.target { return matches_address(address); }
+    let bindings = agent.primary_session_im_bindings.as_deref().unwrap_or_default();
+    match delivery.policy.im.as_ref() {
+        Some(NotificationTarget::Conversation { address }) => matches_address(address),
+        Some(NotificationTarget::RecentPrivate { target: RecentPrivate::Channel { channel_id } }) => {
+            bindings.iter().any(|binding| &binding.channel_id == channel_id)
+        }
+        Some(NotificationTarget::RecentPrivate { target: RecentPrivate::Agent { agent_id } }) => {
+            &agent.id == agent_id && !bindings.is_empty()
+        }
+        _ => false,
+    }
+}
 
 pub(crate) fn channel(id: &str) -> Result<ChannelCapability, String> {
     let mut matches = configured_channels().into_iter().filter(|c| c.id == id);
@@ -137,7 +155,24 @@ pub(crate) async fn resolve_target(
 
 /// Read-only destination description. Configuration/peer health are projections,
 /// not a promise that the platform will accept the eventual send.
-pub(crate) fn describe_policy(
+pub(crate) fn describe_task_policy(task: &crate::task::Task) -> serde_json::Value {
+    let mut description = describe_policy(task.notification.as_ref());
+    if crate::task::is_managed_task(task) || task.dispatch_origin == crate::task::TaskDispatchOrigin::AttachedSession {
+        return description;
+    }
+    let available = super::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path).is_some();
+    let enabled = task.notification.as_ref().and_then(|n| n.primary_session) == Some(true);
+    if available || enabled {
+        description["primarySession"] = serde_json::json!(match (available, enabled) {
+            (true, true) => "configured",
+            (false, true) => "unavailable",
+            _ => "off",
+        });
+    }
+    description
+}
+
+fn describe_policy(
     policy: Option<&crate::task::NotificationConfig>,
 ) -> serde_json::Value {
     let events = crate::task::notification::effective_events(policy);

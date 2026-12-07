@@ -474,6 +474,7 @@ export default memo(function BrandSection({
             endConditions: stagedCron.endConditions,
             notifyEnabled: stagedCron.notifyEnabled,
             delivery: stagedCron.delivery,
+            notification: stagedCron.notification,
             name: stagedCron.name,
             intervalMinutes: stagedCron.intervalMinutes,
             // Carry executionTarget through to Launcher (which

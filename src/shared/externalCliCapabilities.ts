@@ -32,7 +32,7 @@ const TASK_SCHEDULE_FLAGS = [
   'taskMdContent', 'executionMode', 'runMode', 'preselectedSessionId',
   'triggerFile', 'intervalMinutes', 'cronExpression', 'cronTimezone',
   'dispatchAt', 'startAt', 'tags', 'notificationBotChannelId',
-  'notificationBotThread', 'notificationDesktop', 'notificationEvents', 'notificationTarget', 'notificationTargetFile',
+  'notificationBotThread', 'notificationDesktop', 'notificationPrimarySession', 'notificationEvents', 'notificationTarget', 'notificationTargetFile',
   'runtime', 'providerId', 'model', 'permissionMode', 'runtimeConfig',
   'mcpEnabledServers',
 ] as const;
