@@ -26,6 +26,13 @@ const precheckSchema = z.strictObject({
     .optional(),
 });
 
+// Only the authenticated local Rust connector can opt in. The remote operation
+// itself retains its original request schema.
+const networkReadSchema = z.union([
+  operationSchema,
+  z.strictObject({ operation: operationSchema, sessionHistoryBlocks: z.literal(true) }),
+]);
+
 /** Called only by the target's App via a fixed internal route. Resolving a
  * local ID here never re-derives the remote caller from this Global Sidecar. */
 async function resolveTarget(input: z.infer<typeof precheckSchema>) {
@@ -110,7 +117,12 @@ export async function handleNetworkTargetRead(
   payload: unknown,
 ): Promise<Record<string, unknown>> {
   try {
-    const operation = operationSchema.parse(payload);
+    const request = networkReadSchema.parse(payload);
+    const extended = 'operation' in request;
+    const operation = extended ? request.operation : request;
+    if (extended && operation.method !== 'session.get') {
+      return { success: false, code: 'NETWORK_ARGUMENT_INVALID', error: 'NETWORK_ARGUMENT_INVALID' };
+    }
     if (
       operation.method !== "agent.show" &&
       operation.method !== "session.list" &&
@@ -179,7 +191,7 @@ export async function handleNetworkTargetRead(
         sessionId: operation.params.localSessionId,
         limit: operation.params.limit,
         before: operation.params.before,
-      });
+      }, extended ? 'history-wire' : 'text');
       if (!response.success)
         return {
           success: false,

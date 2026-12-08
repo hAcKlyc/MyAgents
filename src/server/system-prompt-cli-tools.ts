@@ -206,7 +206,7 @@ CHOOSE THE RIGHT ACTION
     myagents session send <sessionId> -p "<prompt>"
 - Read current idle/running/waiting_user_action activity without waking it:
     myagents session state <sessionId>
-- Read visible requests and answers in its transcript:
+- Read visible requests, answers and recorded top-level tool names in its transcript:
     myagents session get <sessionId>
 - Observe an existing Session without assigning new work:
     myagents session watch <sessionId>

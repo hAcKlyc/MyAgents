@@ -1,9 +1,9 @@
 {
   "package": "@myagents/agent-network-protocol",
-  "version": "1.2.0",
-  "file": "myagents-agent-network-protocol-1.2.0-240dc3b654ab221d.tgz",
-  "sha256": "240dc3b654ab221db2904ba41dcf68d61d04492d6b3a10c370c59609c926720a",
+  "version": "1.3.0",
+  "file": "myagents-agent-network-protocol-1.3.0-546d89574ece9b66.tgz",
+  "sha256": "546d89574ece9b668cb898fe92906f31f04340e37f3d7d349783c6f22d968b9c",
   "license": "Apache-2.0",
   "authority": "hAcKlyc/MyAgents-Agenthub/packages/agent-network-protocol",
-  "sourceCommit": "eb6e2954b1b556766a616c67bb271335ae0d75e0"
+  "sourceCommit": "6462bbde16ebd1c57bdc2ec9b90fe723b5b7d57f"
 }

@@ -244,6 +244,7 @@ pub(crate) async fn precheck(
 pub(crate) async fn read(
     manager: &ManagedSidecarManager,
     operation: &Operation,
+    session_history_blocks: bool,
     memory: super::memory::MemoryBudget,
 ) -> Result<(Outcome, super::memory::Allocation), NetworkError> {
     if !matches!(
@@ -252,13 +253,13 @@ pub(crate) async fn read(
     ) {
         return Err(NetworkError::new("READ_OPERATION_REQUIRED"));
     }
-    let (value, mut allocation) = request_owned(
-        manager,
-        Route::Read,
-        serde_json::to_value(operation).map_err(|_| NetworkError::new("PROTOCOL_INVALID"))?,
-        memory,
-    )
-    .await?;
+    let body = serde_json::to_value(operation).map_err(|_| NetworkError::new("PROTOCOL_INVALID"))?;
+    let body = if session_history_blocks && matches!(operation, Operation::Get(_)) {
+        json!({"operation":body,"sessionHistoryBlocks":true})
+    } else {
+        body
+    };
+    let (value, mut allocation) = request_owned(manager, Route::Read, body, memory).await?;
     // Validate the whole original owner's outcome against the shared wire DTO.
     // Validation briefly holds a second Value; reserve actual bytes only.
     allocation.resize(super::memory::measure(&value)?.0 * 3)?;

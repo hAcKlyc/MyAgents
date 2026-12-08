@@ -521,7 +521,7 @@ myagents session start --agent <agentId> -p "<prompt>" --no-reply
 # 只观察另一个 Session；不注入新工作
 myagents session watch <sessionId>
 myagents session state <sessionId> --json                # idle / running / waiting_user_action；不启动 AI
-myagents session get <sessionId> --limit 5 --json         # 分页读取可见正文
+myagents session get <sessionId> --limit 5 --json         # 分页读取正文和顶层工具名
 myagents session watches --json                         # 仅当前调用方的观察
 myagents session unwatch <watchId>                       # 或 --all；不停止目标工作
 myagents agent --help                                        # Agent identity 完整契约
@@ -539,7 +539,7 @@ myagents session --help                                      # 完整用法 / EX
 - AI 身份(from label)系统会自动从你所在 session 元数据推导——你不需要也不应该手动指定
 - 只使用 discovery 返回的完整 ID，不猜 ID，不用名称或 workspace path 充当 selector。远端使用完整 `ma-agent:1:...` / `ma-session:1:...`，不截短
 - 同账号远端设备必须入网、在线且开放目标 Agent；`enabled`、IM Channel 与网络开放互相独立。发现结果 `complete=false` 时不要把缺项当作不存在
-- `session get` 默认最近 5 条按旧到新返回；`before` 排除锚点，用当前页第一条 message id 向前翻页。只读可见正文，不含工具、思考与隐藏控制事件
+- `session get` 默认最近 5 条按旧到新返回；`before` 排除锚点，用当前页第一条 message id 向前翻页。同机或跨设备双方新版时返回可见正文和顶层工具名，纯工具消息也占一条。JSON 的 `content` 仍是正文，`blocks` 保留调用位置。任一端旧版时回到原纯正文分页。工具参数、结果、子 Agent 内部调用、思考和隐藏控制事件均省略。记录到工具名无法证明已审批、执行或成功。
 
 **异步语义与一次性覆盖(关键):**
 - `start` / `send` CLI 成功只表示首条请求已接纳，**不表示工作完成**

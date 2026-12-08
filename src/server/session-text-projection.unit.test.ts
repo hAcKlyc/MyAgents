@@ -181,6 +181,58 @@ describe('session text projection', () => {
     ).toThrowError(SessionTextProjectionError);
   });
 
+  it('projects only ordered top-level call names and preserves existing text', () => {
+    const raw = JSON.stringify([
+      { type: 'text', text: '先看配置。' },
+      { type: 'tool_use', tool: { name: 'Agent', input: { secret: 'never' }, result: 'hidden', subagentCalls: [{ name: 'HiddenChild' }] } },
+      { type: 'thinking', thinking: 'private' },
+      { type: 'tool_use', tool: { name: 'Bash' } },
+      { type: 'tool_use', name: 'Bash' },
+      { type: 'text', text: '完成。' },
+      { type: 'server_tool_use', tool: { name: 'Search', result: 'hidden' } },
+      { type: 'tool_use', tool: { input: { name: 'NotAName' } } },
+    ]);
+    const assistant = message('2', 'assistant', raw);
+    const blocks = [
+      { type: 'text', text: '先看配置。' },
+      { type: 'tool_call', name: 'Agent' },
+      { type: 'tool_call', name: 'Bash' },
+      { type: 'tool_call', name: 'Bash' },
+      { type: 'text', text: '完成。' },
+      { type: 'tool_call', name: 'Search' },
+    ];
+    expect(projectSessionTextMessage(assistant)).toEqual({
+      id: '2', role: 'assistant', timestamp: assistant.timestamp, content: '先看配置。\n\n完成。', blocks,
+    });
+    expect(projectSessionTextMessage(assistant, 'history-wire')).toEqual({
+      id: '2', role: 'assistant', timestamp: assistant.timestamp, blocks,
+    });
+    expect(strictAssistantText(raw)).toBe('先看配置。\n\n完成。');
+  });
+
+  it('filters for each negotiated projection before pagination, with one tool-only row in the active V2 overlay', async () => {
+    const user = message('1', 'user', 'check status');
+    const liveTool = message('2', 'assistant', JSON.stringify([{ type: 'tool_use', tool: { name: 'Bash' } }]));
+    mocks.history.mockResolvedValue({ id: 'target-session', transcriptFormat: 2, messages: [user, liveTool] });
+    mocks.overlay.mockReturnValue({ isActive: true, inMemoryMessages: [user, liveTool], liveStreamingMessage: liveTool });
+    const input = { sessionId: 'target-session', limit: 1 };
+    const block = { type: 'tool_call', name: 'Bash' };
+    expect(await readLocalSessionTextPage(input)).toMatchObject({
+      session: { messages: [{ id: '2', content: '', blocks: [block] }], hasMoreBefore: true },
+    });
+    expect(await readLocalSessionTextPage({ ...input, projection: 'history-wire' })).toMatchObject({
+      session: { messages: [{ id: '2', blocks: [block] }], hasMoreBefore: true },
+    });
+    expect(await readLocalSessionTextPage({ ...input, projection: 'text' })).toMatchObject({
+      session: { messages: [{ id: '1', content: 'check status' }], hasMoreBefore: false },
+    });
+    expect(await readLocalSessionTextPage({ ...input, before: '2' })).toMatchObject({
+      session: { messages: [{ id: '1', content: 'check status' }], hasMoreBefore: false },
+    });
+    await expect(readLocalSessionTextPage({ ...input, before: '2', projection: 'text' }))
+      .rejects.toMatchObject({ code: 'SESSION_BEFORE_ANCHOR_NOT_FOUND' });
+  });
+
   it('preserves ordinary user JSON even when it resembles assistant blocks', () => {
     const content = JSON.stringify([
       {
@@ -215,6 +267,7 @@ describe('session text projection', () => {
       {
         sessionId: 'target-session',
         limit: 5,
+        projection: 'history',
       },
       { timeoutMs: 18_000 },
     );

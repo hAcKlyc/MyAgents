@@ -177,8 +177,11 @@ beforeAll(async () => {
       response.end(JSON.stringify({ ok: true }));
     } else if (path === "/api/external-cli/admit") {
       response.end(
-        JSON.stringify({ ok: true, allowed: body.token === externalToken }),
+        JSON.stringify({ ok: true, allowed: body.token === externalToken,
+          ...(body.token === 'fixture-disabled' ? { code: 'external_cli_disabled' } : {}) }),
       );
+    } else if (path === '/api/session/text-page') {
+      response.end(JSON.stringify({ ok: true, active: false }));
     } else if (path === "/api/im/send-message") {
       const input = body.request as Record<string, unknown>;
       const partial = input.text === "partial fixture";
@@ -281,6 +284,49 @@ describe("production external CLI Session collaboration routing", () => {
       });
     } finally {
       allowStartupNotification();
+    }
+  });
+
+  it.each(['global', 'session'])('reads name-only tool history through the packaged CLI and %s production HTTP entry', async role => {
+    const { port, home } = hosts[role];
+    const data = join(home, '.myagents');
+    const id = 'session-with-tool-history';
+    const endpoint = `http://127.0.0.1:${port}/api/admin/session/get`;
+    const timestamp = '2026-12-09T00:00:00.000Z';
+    await writeFile(join(data, 'sessions.json'), JSON.stringify([{ id, agentDir: join(home, 'workspace'),
+      title: 'Fixture history', createdAt: timestamp, lastActiveAt: timestamp }]));
+    await mkdir(join(data, 'sessions'), { recursive: true });
+    await writeFile(join(data, 'sessions', `${id}.jsonl`), [
+      { id: 'ask', role: 'user', timestamp, content: 'Check the files.' },
+      { id: 'calls', role: 'assistant', timestamp, content: JSON.stringify([
+        { type: 'tool_use', tool: { name: 'Bash', input: { command: 'private-arguments' }, result: 'private-result' } },
+        { type: 'thinking', thinking: 'private-reasoning' },
+        { type: 'tool_use', tool: { name: 'Bash' } },
+      ]) },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    const cli = (flags: string[]) => run(process.execPath, [cliBundle, 'session', 'get', id, '--limit', '1', ...flags], {
+      env: { ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_API_TOKEN: externalToken },
+    });
+    const { stdout } = await cli(['--json']);
+    const result = JSON.parse(stdout);
+    expect(result).toMatchObject({ success: true, session: { id, messages: [{ id: 'calls', role: 'assistant',
+      timestamp, content: '', blocks: [{ type: 'tool_call', name: 'Bash' }, { type: 'tool_call', name: 'Bash' }] }],
+      hasMoreBefore: true } });
+    expect(stdout).not.toContain('private-');
+    expect((await cli([])).stdout).toBe(`assistant  calls\ntoolCalls[Bash, Bash]\n\nEarlier: myagents session get ${id} --before calls\n`);
+
+    const direct = (token?: string) => fetch(endpoint, { method: 'POST', headers: {
+      'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    }, body: JSON.stringify({ sessionId: id, limit: 1 }) });
+    expect(await (await direct(externalToken)).json()).toEqual(result);
+    for (const [token, status, code] of [
+      [undefined, 401, 'EXTERNAL_CLI_TOKEN_REQUIRED'],
+      ['fixture-wrong', 401, 'EXTERNAL_CLI_TOKEN_INVALID'],
+      ['fixture-disabled', 403, 'EXTERNAL_CLI_DISABLED'],
+    ] as const) {
+      const response = await direct(token);
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ success: false, code });
     }
   });
 

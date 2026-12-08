@@ -127,7 +127,7 @@
     "@lezer/highlight": "^1.2.3",
     "@lezer/markdown": "^1.7.2",
     "@monaco-editor/react": "^4.7.0",
-    "@myagents/agent-network-protocol": "file:vendor/agent-network-protocol/myagents-agent-network-protocol-1.2.0-240dc3b654ab221d.tgz",
+    "@myagents/agent-network-protocol": "file:vendor/agent-network-protocol/myagents-agent-network-protocol-1.3.0-546d89574ece9b66.tgz",
     "@playwright/mcp": "0.0.68",
     "@tauri-apps/api": "2.11.1",
     "@tauri-apps/plugin-autostart": "^2.5.1",

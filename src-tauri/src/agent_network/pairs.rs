@@ -5,7 +5,7 @@ use super::crypto::private_roots;
 use super::identity::{NetworkIdentity, PeerIdentity};
 use super::jwt::VerifiedPeer;
 use super::NetworkError;
-use myagents_agent_network_protocol::{budget, BusinessObject, DeviceScope};
+use myagents_agent_network_protocol::{budget, BusinessObject, DeviceScope, Outcome};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -444,26 +444,33 @@ impl Pairs {
     fn write_object(
         &mut self,
         channel_id: &str,
-        object: BusinessObject,
+        mut object: BusinessObject,
     ) -> Result<(), NetworkError> {
-        let bytes = super::memory::measure(&object)?.0;
+        let entry = self
+            .channels
+            .get_mut(channel_id)
+            .ok_or_else(|| NetworkError::new("CHANNEL_NOT_FOUND"))?;
+        let sequences = self.sequences.get_mut(&entry.pair).expect("installed sequence");
+        // Size the full envelope with the value Channel::send will stamp. A page
+        // can fit the target-owner JSON yet exceed the wire limit by its envelope.
+        object.set_sequence(sequences.next_value()?);
+        let mut bytes = super::memory::measure(&object)?.0;
         if bytes > budget("objectBytes") {
-            return Err(NetworkError::new("MESSAGE_TOO_LARGE"));
+            let error = NetworkError::new("MESSAGE_TOO_LARGE");
+            let BusinessObject::Response(response) = &mut object else { return Err(error) };
+            if !matches!(response.outcome, Outcome::Get { .. }) {
+                return Err(error);
+            }
+            // A read has no execution receipt to preserve. Settle only this query
+            // with a bounded error and leave the multiplexed pair usable.
+            response.outcome = super::incoming::error_outcome(error);
+            bytes = super::memory::measure(&object)?.0;
         }
         // Validation Value, encoded frame and TLS writer coexist during encode.
         let _encoding = self
             .memory
             .reserve(bytes * 3 + budget("channelQueueBytes"))?;
-        let entry = self
-            .channels
-            .get_mut(channel_id)
-            .ok_or_else(|| NetworkError::new("CHANNEL_NOT_FOUND"))?;
-        entry.channel.send(
-            object,
-            self.sequences
-                .get_mut(&entry.pair)
-                .expect("installed sequence"),
-        )?;
+        entry.channel.send(object, sequences)?;
         self.account_buffers()
     }
     pub(crate) fn ready_for(&self, peer: &DeviceScope, epoch: &str) -> Option<&str> {
@@ -478,6 +485,9 @@ impl Pairs {
     }
     pub(crate) fn has_channel(&self, channel_id: &str) -> bool {
         self.channels.contains_key(channel_id)
+    }
+    pub(crate) fn supports_session_history_blocks(&self, channel_id: &str) -> bool {
+        self.channels.get(channel_id).is_some_and(|entry| entry.channel.supports_session_history_blocks())
     }
     pub(crate) fn peer(&self, channel_id: &str) -> Result<(&DeviceScope, &str), NetworkError> {
         let channel = &self
@@ -599,6 +609,64 @@ mod tests {
         assert!(pairs.channels.contains_key(&channel));
         pairs.remove(&channel);
         assert_eq!(pairs.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn oversized_session_history_settles_the_query_without_retiring_the_pair() {
+        use myagents_agent_network_protocol::{decode_tls_frame, RpcResponse};
+        let (sender, mut receiver, send_sequence, mut receive_sequence) =
+            super::super::channel::tests::ready_pair();
+        let channel = sender.id.clone();
+        let mut pairs = Pairs::default();
+        pairs.sequences.insert("pair".into(), send_sequence);
+        pairs.credits.insert(channel.clone(), Credits::default());
+        pairs.channels.insert(channel.clone(), Entry {
+            channel: sender, pair: "pair".into(), announced: true, accepted: true,
+            certificate_expires_at: jsonwebtoken::get_current_timestamp() + 3600,
+        });
+        let response = |text: String| BusinessObject::Response(RpcResponse {
+            version: 1,
+            sender_sequence: pairs.sequences["pair"].next_value().unwrap(),
+            op_id: uuid::Uuid::new_v4().to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            outcome: Outcome::Get { result: serde_json::json!({
+                "id":"session", "messages":[{
+                    "id":"message", "role":"assistant", "timestamp":"2026-12-09T00:00:00Z",
+                    "blocks":[{"type":"text","text":text},{"type":"tool_call","name":"Bash"}]
+                }], "hasMoreBefore":false, "isLive":false, "liveSessionState":null, "snapshotRevision":1,
+            }) },
+        });
+        let overhead = super::super::memory::measure(&response(String::new())).unwrap().0;
+        let room = budget("objectBytes") - overhead;
+        let text = "界".repeat(room / 3) + &"x".repeat(room % 3);
+        let fits = response(text.clone());
+        let oversized = response(text + "x");
+        let small = response("still readable".into());
+        assert_eq!(super::super::memory::measure(&fits).unwrap().0, budget("objectBytes"));
+        pairs.send(&channel, fits).unwrap();
+        pairs.send(&channel, oversized).unwrap();
+        pairs.send(&channel, small).unwrap();
+
+        let mut received = Vec::new();
+        loop {
+            let mut drained = false;
+            while let Some(frame) = pairs.next_frame().unwrap() {
+                drained = true;
+                received.extend(receiver.feed(decode_tls_frame(&frame).unwrap().1, &mut receive_sequence).unwrap());
+            }
+            if !drained { break; }
+            let flow = &pairs.credits[&channel];
+            pairs.credit(&channel, flow.return_sequence + 1, flow.sent).unwrap();
+        }
+        let outcomes: Vec<_> = received.into_iter().map(|object| match object {
+            BusinessObject::Response(response) => response.outcome,
+            _ => panic!("expected session history response"),
+        }).collect();
+        assert!(matches!(outcomes.as_slice(), [
+            Outcome::Get { .. }, Outcome::Error { error }, Outcome::Get { .. }
+        ] if error.code == "MESSAGE_TOO_LARGE"));
+        assert!(pairs.take_failures().is_empty());
+        assert!(pairs.has_channel(&channel));
     }
     #[test]
     fn writer_capacity_retires_only_the_affected_pair() {

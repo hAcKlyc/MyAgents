@@ -510,6 +510,8 @@ struct SessionTextPageRequest {
 enum SessionReadProjection {
     #[default]
     Text,
+    History,
+    HistoryWire,
     Activity,
 }
 

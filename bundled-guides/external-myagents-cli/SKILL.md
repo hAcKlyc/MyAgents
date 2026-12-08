@@ -187,7 +187,7 @@ Agent 的注册、Task、Record 与 Runtime discovery 仍操作本机 Host；跨
 - 外部 `start/send` 是 one-way。成功回执只表示请求已接受或投递，不代表 AI 已执行成功；需要结果时主动 `session get`。外部调用不提供自动结果回调或 `session watch/watches/unwatch`。
 - `session state` 只读返回 `idle`、`running` 或 `waiting_user_action`；后者要求目标用户处理审批、确认或必须回答的问题。查询不唤醒模型、不代替用户批准，`idle` 也不表示任务成功。
 - 状态不可读时返回查询错误，可按错误提示重试读取；不要把查询失败解释成目标 idle。
-- `session get` 默认返回最近 5 条非空 user/assistant 文本，按旧到新排列；工具调用、thinking 和隐藏协议不会作为正文返回。`isLive=true` 时 `liveSessionState` 投影目标当前状态；`isLive=false` 时它为 `null`，不代表错误。暂时没有新 assistant 正文不等于失败或完成。更早内容按 leaf help 使用 `before` 分页。
+- `session get` 默认返回最近 5 条可读消息，按旧到新排列。同机或跨设备双方新版时包含主会话顶层工具名，纯工具助手消息计入页大小。普通输出用 `toolCalls[…]` 显示，JSON 的 `content` 仍是正文，`blocks` 保留工具名的位置和重复项。任一设备为旧版时沿用纯正文分页。工具参数、结果、子 Agent 内部调用、思考与隐藏协议均省略。记录到工具名无法证明已审批、执行或成功。解析 JSON 时请允许附加字段，并保留 `content` 为空的纯工具消息。`isLive=true` 时 `liveSessionState` 投影目标当前状态；`isLive=false` 时它为 `null`，不代表错误。暂时没有新 assistant 正文不等于失败或完成。更早内容按 leaf help 使用 `before` 分页。
 - transport failure 或 `admission_unconfirmed` 可能表示结果不确定。保留已取得的 ID 并先查询，**不要自动重发**。
 
 ### Task Center 与自动化

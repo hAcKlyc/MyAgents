@@ -82,6 +82,30 @@ describe('Claude plugin CLI', () => {
 });
 
 describe('Session observation CLI', () => {
+  it('groups adjacent tool names in text, escapes names, and prints a single unmodified JSON response', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const result = { success: true, session: { id: 'session-full', hasMoreBefore: true, messages: [
+        { id: 'm1', role: 'assistant', content: 'Read.\n\nDone.', blocks: [
+          { type: 'text', text: 'Read.' }, { type: 'tool_call', name: 'Bash' },
+          { type: 'text', text: ' ' }, { type: 'tool_call', name: 'Bash' },
+          { type: 'text', text: 'Done.' }, { type: 'tool_call', name: 'mcp__server__read' },
+        ] },
+        { id: 'm2', role: 'assistant', content: '', blocks: [{ type: 'tool_call', name: 'bad],\n\u001b' }] },
+      ] } };
+      printResult('session', 'get', result, false);
+      expect(log.mock.calls.map(call => call[0])).toEqual([
+        'assistant  m1', 'Read.\n\ntoolCalls[Bash, Bash]\n\nDone.\n\ntoolCalls[mcp__server__read]', '',
+        'assistant  m2', 'toolCalls["bad\\u005d\\u002c\\n\\u001b"]', '',
+        'Earlier: myagents session get session-full --before m1',
+      ]);
+      log.mockClear();
+      printResult('session', 'get', result, true);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0][0])).toEqual(result);
+    } finally { log.mockRestore(); }
+  });
+
   it('prints the wrapped observation receipt in JSON and human output', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const result = { success: true, data: { watches: [{ watchId: 'watch', targetSessionId: 'target', cancelled: true }] } };

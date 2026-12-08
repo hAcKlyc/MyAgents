@@ -32,6 +32,7 @@ import { REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
 import { INTERNAL_CLI_FLAGS } from './internalCliFlags';
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
 import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
+import type { SessionHistoryBlock } from '../shared/sessionHistoryBlocks';
 
 // Long loopback operations are bounded by callApi's AbortSignal, including
 // their response body. Do not let Undici's default five-minute timer win first.
@@ -850,6 +851,28 @@ export function commandResultExitCode(result: Record<string, unknown>): 0 | 1 | 
 // Output formatting
 // ---------------------------------------------------------------------------
 
+function formatSessionHistoryBlocks(blocks: readonly SessionHistoryBlock[]): string {
+  const sections: string[] = [];
+  let tools: string[] = [];
+  const flush = () => {
+    if (tools.length) sections.push(`toolCalls[${tools.join(', ')}]`);
+    tools = [];
+  };
+  for (const block of blocks) {
+    if (block.type === 'tool_call') {
+      const name = /^[A-Za-z0-9_.:/+-]+$/.test(block.name) ? block.name
+        : JSON.stringify(block.name).replace(/[[\],\u007f-\u009f\u2028\u2029]/gu,
+          character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+      tools.push(name);
+    } else if (block.text.trim()) {
+      flush();
+      sections.push(block.text);
+    }
+  }
+  flush();
+  return sections.join('\n\n');
+}
+
 export function printResult(
   group: string,
   action: string,
@@ -1298,7 +1321,7 @@ export function printResult(
     const messages = (session.messages as Array<Record<string, unknown>>) ?? [];
     for (const message of messages) {
       console.log(`${String(message.role)}  ${String(message.id)}`);
-      console.log(String(message.content ?? ''));
+      console.log(Array.isArray(message.blocks) ? formatSessionHistoryBlocks(message.blocks) : String(message.content ?? ''));
       console.log('');
     }
     if (messages.length === 0) console.log('(no readable text messages)');

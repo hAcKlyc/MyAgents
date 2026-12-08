@@ -42,6 +42,8 @@ Registry 的递增 revision 隔离迟到拓扑/选择投影；每连接 snapshot
 
 ## 调用与回程
 
+`session get` 沿用原请求。内层 TLS 双方优先协商协议包定义的 `myagents-agent/1+session-get-blocks`，旧端保留 `myagents-agent/1`。目标在 owner 投影和分页前锁定该通道所选格式。新格式的工具行在设备间仅发送一份有序文本与顶层工具名，来源端恢复公开 JSON 的 `content`。旧端收到原纯正文页。中继控制消息、TLS 帧与预算沿用现有协议。
+
 CLI 使用原 `agent list/show`、`session list/get/state/start/send/watch` 命令。`src/shared/agentNetworkRouting.ts` 只区分本地 ID 与 `ma-agent:1:service:network:mount` / `ma-session:1:service:network:mount:localSession`。本地沿原 owner 路径；远端经来源 Node → Rust Management → App connector → relay → 目标原 owner。不能把 arbitrary Admin path、配置覆盖或远端文件路径送入 transport。
 
 Rust 来源入口通过协议 `SourceRequest::reference()` 按操作解析完整引用，再把其中的 Agent scope 交给连接 registry。`get/state/send/watch` 的 Session 引用不能直接交给 `AgentReference::parse`；原请求须保留精确 Session ID，待目标 mount 解析后由 `bind()` 组装业务操作。连接选择只消费 service/network scope，不重新定义引用类型。

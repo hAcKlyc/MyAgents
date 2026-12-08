@@ -430,7 +430,7 @@ session 选择、结构化事件生成与投递确认。
 | `myagents session list --agent` | 无 | 只读 `sessions.json` 的 history-visible metadata，按 `lastActiveAt` 倒序；不唤醒、不探测 live、不读 transcript |
 | `myagents session start --agent` | `send.request` / 可选 `send.result` | Rust 生成 Session/request ID；本地调用支持一次性 `--runtime/--providerId/--model/--reasoningEffort/--permissionMode` 覆盖（按 4-tier 跨 5-runtime 权限天花板校验，不改写目标 Agent 默认；禁止覆盖能力字段及远端 Agent）；目标 Sidecar 将解析结果写入 owned birth snapshot，Runtime dispatch acceptance 是成功点，CLI receipt 不等待 terminal |
 | `myagents session send` | `send.request` / 可选 `send.result` | 目标 session 收到 `<myagents-session-event type="send.request">`；支持 `-p`、`--prompt-file <path>` 与 `--prompt-file -`（非交互 stdin，上限 1 MiB）；只有内部 Session 调用可回投，外部调用固定 one-way；ACK 解析失败或 transport 超时返回 `admission_unconfirmed`，不得假报成功或自动重发 |
-| `myagents session get` | 无 | 只读合并持久/内存/live transcript；过滤后分页，默认 5、最大 500、正序；只返回 user/assistant 顶层 text，不回退工具/思考 JSON，不创建 turn；owner transport/body 失败只重解析 owner 后重试一次 |
+| `myagents session get` | 无 | 只读合并持久/内存/live transcript，按选定范围过滤后分页，默认 5、最大 500、正序。同机或双方新版返回正文与顶层工具名称，纯工具消息参与分页。任一端旧版沿用纯正文页。tool-only 行的 JSON `content` 为空，工具 `blocks` 保持顺序。owner transport/body 失败只重解析 owner 后重试一次 |
 | `myagents session watch` | `watch.already_idle` / `watch.completed` / `watch.error` | Rust Management API 先确认目标 live state；目标忙时在目标 Sidecar 注册 pending watch，完成事件确认送达后才 ack 清理；目标已 idle 时调用方立即收到最近结果 |
 
 `start` 不是“先建空 Session，再 best-effort send”的两步写入。source 只解析目标

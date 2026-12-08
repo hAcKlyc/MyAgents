@@ -455,7 +455,10 @@ describe('admin-api help registry', () => {
     expect(get).toContain('--limit <1..500>');
     expect(get).toContain('--before <messageId>');
     expect(get).toContain('liveSessionState=null');
-    expect(get).toContain('hidden reminder instructions');
+    expect(get).toContain('hidden events are omitted');
+    expect(get).toContain('toolCalls[...]');
+    expect(get).toContain('Tool-only messages count toward pagination');
+    expect(get).toContain('text-only pagination when either device is older');
     for (const path of [
       ['session', 'get', 'session-id'], ['skill', 'info', 'skill-name'],
       ['record', 'get', 'record-id'], ['task', 'comments', 'task-id'],

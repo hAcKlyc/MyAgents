@@ -148,4 +148,20 @@ describe("unified source routing", () => {
       .toMatchObject({ success: false, code: 'NETWORK_RECEIPT_INVALID' });
   });
 
+  it('restores public content from negotiated ordered blocks without changing old pages or CLI parameters', async () => {
+    const user = { id: 'm1', role: 'user', timestamp: '2026-12-09', content: 'hi' };
+    const tool = { id: 'm2', role: 'assistant', timestamp: '2026-12-09', blocks: [{ type: 'tool_call', name: 'Bash' }] };
+    const answer = { ...tool, id: 'm3', blocks: [{ type: 'text', text: '先看' }, ...tool.blocks, { type: 'text', text: '完成' }] };
+    const page = { id: 'legacy-session', messages: [user, tool, answer], hasMoreBefore: false,
+      isLive: false, liveSessionState: null, snapshotRevision: 0 };
+    management.mockResolvedValueOnce({ ok: true, outcome: { method: 'session.get', result: page } });
+    expect(await routeNetworkRequest('session/get', { sessionId: session }, 'external-cli'))
+      .toMatchObject({ success: true, session: { id: session, messages: [user,
+        { ...tool, content: '' }, { ...answer, content: '先看\n\n完成' }] } });
+    const legacy = { ...page, messages: [user] };
+    management.mockResolvedValueOnce({ ok: true, outcome: { method: 'session.get', result: legacy } });
+    expect(await routeNetworkRequest('session/get', { sessionId: session }, 'external-cli'))
+      .toEqual({ success: true, session: { ...legacy, id: session } });
+  });
+
 });

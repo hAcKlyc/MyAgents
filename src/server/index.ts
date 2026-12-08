@@ -11608,11 +11608,8 @@ description: >
         request.method === 'POST'
       ) {
         try {
-          const input = (await request.json()) as {
-            sessionId: string;
-            limit?: number;
-            before?: string;
-            projection?: 'text' | 'activity';
+          const input = (await request.json()) as Omit<import('./session-text-projection').SessionTextPageInput, 'projection'> & {
+            projection?: import('./session-text-projection').SessionTextPageInput['projection'] | 'activity';
           };
           if (input.projection === 'activity') {
             const { readLocalSessionActivity } = await import('./session-observation');
@@ -11621,7 +11618,7 @@ description: >
           const { readLocalSessionTextPage } = await import(
             './session-text-projection'
           );
-          return jsonResponse(await readLocalSessionTextPage(input));
+          return jsonResponse(await readLocalSessionTextPage({ ...input, projection: input.projection }));
         } catch (error) {
           const code =
             error instanceof Error && 'code' in error

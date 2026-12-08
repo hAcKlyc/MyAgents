@@ -5661,7 +5661,7 @@ accepted the request, not that work completed. By default the final target turn
 is pushed back as a <myagents-session-event type="send.result"> block. The target
 runs with its own Agent/Session configuration and permissions.
 For scheduled or durable work with run tracking, use task readme instead.
-get reads visible transcript text; state reads the current three-state activity.
+get reads visible text and top-level tool names; state reads the current three-state activity.
 watch observes completion without assigning work or approving it remotely.
 
 Run exact leaf help for flags, output, exit codes, and recovery:
@@ -5706,7 +5706,7 @@ RECOVERY
   Archived Agent history remains readable; hidden targets are rejected and
   identity conflicts fail closed with diagnostics.`,
 
-  'session/get': `myagents session get <sessionId> — Read visible transcript text
+  'session/get': `myagents session get <sessionId> — Read visible transcript and tool names
 
 WHEN TO CALL
   Inspect what was asked and answered in an existing local or remote Session.
@@ -5721,14 +5721,16 @@ OPTIONS
 OUTPUT
   success and session: id, messages, hasMoreBefore, isLive, liveSessionState,
   snapshotRevision. Messages contain id, role, timestamp, content and available
-  turnId/transcriptState. Only visible user/request and assistant text is included;
-  hidden reminder instructions, automatic result/watch events, thinking and tool
-  blocks are omitted. Pagination counts readable messages in chronological order.
+  turnId/transcriptState. content is plain visible text. Assistant messages with
+  named top-level tool calls also have ordered blocks in JSON, or toolCalls[...]
+  lines in plain output. Tool-only messages count toward pagination and have empty
+  content. Cross-device reads use text-only pagination when either device is older.
+  Tool arguments and results, nested calls, thinking and hidden events are omitted.
   Active liveSessionState uses idle/running/waiting_user_action, as session state does.
   waiting_user_action requires the target user to approve, confirm or answer.
   With no live owner, isLive=false and liveSessionState=null; this is absence of
-  live observation. An early turn may have no assistant text yet. This is a text
-  transcript, not a tool-progress feed or proof that a particular request succeeded.
+  live observation. An early turn may have no assistant text yet. A recorded tool
+  name does not prove execution, approval or success.
 IDENTITY / PERMISSIONS
   Read the original target Session; the caller does not adopt or override it.
 EXAMPLE
@@ -9244,7 +9246,7 @@ export async function handleSessionGet(payload: {
   sessionId?: unknown;
   limit?: unknown;
   before?: unknown;
-}): Promise<AdminResponse> {
+}, projection?: import('./session-text-projection').SessionTextPageInput['projection']): Promise<AdminResponse> {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
   if (!sessionId) {
     return { success: false, code: 'SESSION_ID_REQUIRED', error: 'session get requires <sessionId>.' };
@@ -9253,6 +9255,7 @@ export async function handleSessionGet(payload: {
     const { readSessionTextPage } = await import('./session-text-projection');
     return await readSessionTextPage({
       sessionId,
+      ...(projection ? { projection } : {}),
       ...(payload.limit === undefined ? {} : { limit: Number(payload.limit) }),
       ...(typeof payload.before === 'string' && payload.before.trim()
         ? { before: payload.before.trim() }

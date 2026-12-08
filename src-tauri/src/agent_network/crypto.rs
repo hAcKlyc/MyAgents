@@ -1,6 +1,7 @@
 //! Private-key and TLS primitives called exclusively by the Rust App owner.
 //! No credential or traffic secret is exposed as a serialized/Debug value.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use myagents_agent_network_protocol::inner_alpn;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::DecodePrivateKey;
 use rcgen::PublicKeyData;
@@ -319,11 +320,7 @@ impl TlsIdentity {
             .map_err(|_| CryptoError::InvalidKey)?;
         Ok(Self { certificates, key })
     }
-    pub fn client_config(
-        &self,
-        roots: RootCertStore,
-        alpn: &[u8],
-    ) -> Result<ClientConfig, CryptoError> {
+    fn client_config(&self, roots: RootCertStore) -> Result<ClientConfig, CryptoError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -333,10 +330,10 @@ impl TlsIdentity {
             .map_err(|_| CryptoError::InvalidKey)?;
         config.enable_early_data = false;
         config.resumption = rustls::client::Resumption::disabled();
-        config.alpn_protocols = vec![alpn.to_vec()];
+        config.alpn_protocols = inner_protocols();
         Ok(config)
     }
-    pub fn server_config(&self, roots: RootCertStore) -> Result<ServerConfig, CryptoError> {
+    fn server_config(&self, roots: RootCertStore) -> Result<ServerConfig, CryptoError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
@@ -353,9 +350,16 @@ impl TlsIdentity {
         config.max_early_data_size = 0;
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        config.alpn_protocols = vec![b"myagents-agent/1".to_vec()];
+        config.alpn_protocols = inner_protocols();
         Ok(config)
     }
+}
+
+fn inner_protocols() -> Vec<Vec<u8>> {
+    let alpn = inner_alpn();
+    [alpn.session_get_blocks, alpn.legacy]
+        .map(|name| name.as_bytes().to_vec())
+        .to_vec()
 }
 
 /// Inner TLS consumes ordered relay chunks. Exact peer binding is mandatory
@@ -375,22 +379,12 @@ impl InnerTls {
         expected_san: String,
         expected_fingerprint: String,
     ) -> Result<Self, CryptoError> {
-        let config = identity.client_config(roots, b"myagents-agent/1")?;
+        let config = identity.client_config(roots)?;
         let name =
             ServerName::try_from(expected_san).map_err(|_| CryptoError::InvalidCertificate)?;
-        let mut connection = ClientConnection::new(Arc::new(config), name.clone())
+        let connection = ClientConnection::new(Arc::new(config), name.clone())
             .map_err(|_| CryptoError::TlsFailure)?;
-        connection.set_buffer_limit(Some(myagents_agent_network_protocol::budget(
-            "receiveBytes",
-        )));
-        Ok(Self {
-            connection: Connection::Client(connection),
-            expected_fingerprint,
-            expected_name: name,
-            verified: false,
-            failed: false,
-            plaintext_reserved: 0,
-        })
+        Ok(Self::from_connection(Connection::Client(connection), name, expected_fingerprint))
     }
     pub fn server(
         identity: &TlsIdentity,
@@ -400,22 +394,33 @@ impl InnerTls {
     ) -> Result<Self, CryptoError> {
         let expected_name =
             ServerName::try_from(expected_san).map_err(|_| CryptoError::InvalidCertificate)?;
-        let mut connection = ServerConnection::new(Arc::new(identity.server_config(roots)?))
+        let connection = ServerConnection::new(Arc::new(identity.server_config(roots)?))
             .map_err(|_| CryptoError::TlsFailure)?;
+        Ok(Self::from_connection(Connection::Server(connection), expected_name, expected_fingerprint))
+    }
+    fn from_connection(
+        mut connection: Connection,
+        expected_name: ServerName<'static>,
+        expected_fingerprint: String,
+    ) -> Self {
         connection.set_buffer_limit(Some(myagents_agent_network_protocol::budget(
             "receiveBytes",
         )));
-        Ok(Self {
-            connection: Connection::Server(connection),
+        Self {
+            connection,
             expected_fingerprint,
             expected_name,
             verified: false,
             failed: false,
             plaintext_reserved: 0,
-        })
+        }
     }
     pub fn verified(&self) -> bool {
         self.verified && !self.failed
+    }
+    pub(crate) fn supports_session_history_blocks(&self) -> bool {
+        self.verified()
+            && self.connection.alpn_protocol() == Some(inner_alpn().session_get_blocks.as_bytes())
     }
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if self.failed {
@@ -454,8 +459,11 @@ impl InnerTls {
                     .map_err(|_| CryptoError::PeerMismatch)?;
                 rustls::client::verify_server_name(&parsed, &self.expected_name)
                     .map_err(|_| CryptoError::PeerMismatch)?;
+                let alpn = inner_alpn();
                 if certificate_fingerprint(peer) != self.expected_fingerprint
-                    || self.connection.alpn_protocol() != Some(b"myagents-agent/1".as_slice())
+                    || !self.connection.alpn_protocol().is_some_and(|selected| {
+                        selected == alpn.legacy.as_bytes() || selected == alpn.session_get_blocks.as_bytes()
+                    })
                     || self.connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
                 {
                     return Err(CryptoError::PeerMismatch);
@@ -644,6 +652,39 @@ pub(crate) mod tests {
             }
         }
         panic!("TLS handshake did not converge");
+    }
+
+    #[test]
+    fn session_history_blocks_require_both_tls_peers_to_support_the_extended_alpn() {
+        let fixture = Fixture::new();
+        let legacy = inner_alpn().legacy.as_bytes().to_vec();
+        for (legacy_client, legacy_server) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut client_config = fixture.first.client_config(fixture.roots()).unwrap();
+            let mut server_config = fixture.second.server_config(fixture.roots()).unwrap();
+            if legacy_client {
+                client_config.alpn_protocols = vec![legacy.clone()];
+            }
+            if legacy_server {
+                server_config.alpn_protocols = vec![legacy.clone()];
+            }
+            let client_target = ServerName::try_from("second.network.invalid").unwrap();
+            let server_target = ServerName::try_from("first.network.invalid").unwrap();
+            let mut client = InnerTls::from_connection(
+                Connection::Client(ClientConnection::new(Arc::new(client_config), client_target.clone()).unwrap()),
+                client_target,
+                certificate_fingerprint(&fixture.second.certificates[0]),
+            );
+            let mut server = InnerTls::from_connection(
+                Connection::Server(ServerConnection::new(Arc::new(server_config)).unwrap()),
+                server_target,
+                certificate_fingerprint(&fixture.first.certificates[0]),
+            );
+            assert!(!client.supports_session_history_blocks());
+            handshake(&mut client, &mut server).unwrap();
+            let expected = !legacy_client && !legacy_server;
+            assert_eq!(client.supports_session_history_blocks(), expected);
+            assert_eq!(server.supports_session_history_blocks(), expected);
+        }
     }
 
     #[test]
