@@ -11,8 +11,6 @@ const ALLOWED = new Set([
   'components/icons/AppIcons.tsx',
   'components/file-icon/FileIcon.tsx',
   'components/file-icon/fileIconGlyphs.tsx',
-  'assets/workspace-icons/glyphs.tsx',
-  'components/launcher/WorkspaceIcon.tsx',
   // The shared brand wordmark has its own optical sizes; it is not a UI glyph.
   'components/brand/MyAgentsLogotype.tsx',
   // Data visualisations, not icons.
