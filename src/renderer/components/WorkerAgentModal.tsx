@@ -6,10 +6,10 @@ import { useConfig } from '@/hooks/useConfig';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
-import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '@/config/types';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, type Provider } from '@/config/types';
 import { saveWorkspaceWorker } from '@/config/services/agentConfigService';
 import { agentRuntimePreferenceForRuntime, runtimeTypeForAgentRuntimePreference } from '../../shared/integrated-runtimes/identity';
-import { reasoningEffortChoices } from '../../shared/reasoningEffort';
+import { normalizeReasoningEffort, reasoningEffortAfterModelChange, reasoningEffortChoices, reasoningEffortForProviderModel } from '../../shared/reasoningEffort';
 import { isProviderModelCompatibleWithRuntime, projectProvidersForRuntime } from '../../shared/runtimeProviderProjection';
 import { getWorkerPermissionModes, limitWorkerDescription, workerNameError, type WorkerAgentConfig, type WorkerAgentDraft } from '../../shared/workerAgents';
 import { executionInputClass, permissionText, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './AgentSettings/WorkspaceExecutionFields';
@@ -50,9 +50,11 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
   const catalog = useRuntimeModelCatalog(systemRuntime, modelOpen || Boolean(draft.model || draft.reasoningEffort),
     'system-cli', systemRuntime ? detection.detections[systemRuntime].revision : undefined);
   const models = managed ? managedCodexRuntimeModels : catalog.models;
-  const selectedNativeModel = models.find(candidate => candidate.value === draft.model) ?? (!draft.model ? models.find(item => item.isDefault) : undefined);
+  const selectedNativeModel = models.find(candidate => candidate.value === draft.model);
+  const effortModel = draft.model ? selectedNativeModel : models.find(item => item.isDefault);
+  const selectedEffort = normalizeReasoningEffort(draft.reasoningEffort);
   const effort = runtime === 'codex' || runtime === 'antigravity'
-    ? selectedNativeModel?.supportedReasoningEfforts?.map(item => item.reasoningEffort) ?? []
+    ? effortModel?.supportedReasoningEfforts?.map(item => item.reasoningEffort) ?? []
     : reasoningEffortChoices(runtime, provider?.apiProtocol, provider?.id, draft.model ?? provider?.primaryModel, provider?.config.baseUrl) ?? [];
   const permissionChoices = getWorkerPermissionModes(runtime).map(mode => runtime === 'builtin' ? permissionText(mode.value, t) : ({
     ...mode,
@@ -100,17 +102,25 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
     }
   }
 
-  function applyModel(model?: string, providerId = draft.providerId) {
-    setDraft(previous => ({ ...previous, providerId, model, reasoningEffort: undefined }));
-    setModelOpen(false);
+  function applyModel(model: string, nextProvider?: Provider) {
+    setDraft(previous => {
+      const effort = integrated && nextProvider
+        ? reasoningEffortForProviderModel(previous.reasoningEffort, runtime, nextProvider, model)
+        : reasoningEffortAfterModelChange(previous.reasoningEffort, models.find(item => item.value === model));
+      return {
+        ...previous,
+        providerId: nextProvider?.id ?? previous.providerId,
+        model,
+        reasoningEffort: normalizeReasoningEffort(effort),
+      };
+    });
   }
   const providerChoices = availableProviders.map(candidate => ({
     ...candidate,
     models: candidate.models.filter(item => isProviderModelCompatibleWithRuntime(runtime, candidate, item.model)),
   }));
-  const defaultModel = t('agentSettings.basics.defaultModel');
   const providerName = provider?.name ?? draft.providerId;
-  const selectedModelName = provider?.models.find(item => item.model === draft.model)?.modelName ?? selectedNativeModel?.displayName ?? draft.model;
+  const selectedModelName = provider?.models.find(item => item.model === draft.model)?.modelName || selectedNativeModel?.displayName || draft.model;
   const unavailable = !integrated && !managed && !detection.detecting && !detection.detections[runtime].installed;
   return (
     <OverlayBackdrop onClose={close} className="z-[220] px-4" portal>
@@ -131,22 +141,23 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         {integrated ? (
           <WorkspaceProviderModelField modal open={modelOpen} onOpenChange={setModelOpen}
             providers={providerChoices} providerId={draft.providerId} modelId={draft.model}
-            summary={providerName ? `${providerName} / ${selectedModelName ?? defaultModel}` : t('workers.chooseModel')}
-            onSelect={(providerId, model) => applyModel(model, providerId)}
-            onSelectDefault={providerId => applyModel(undefined, providerId)} />
+            summary={providerName && selectedModelName ? `${providerName} / ${selectedModelName}` : undefined}
+            onSelect={(providerId, model) => {
+              const nextProvider = availableProviders.find(item => item.id === providerId);
+              if (nextProvider) applyModel(model, nextProvider);
+            }} />
         ) : <div className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</span>
           <button type="button" ref={anchor} aria-expanded={modelOpen}
             className={`${executionInputClass} flex items-center justify-between text-left`} onClick={() => setModelOpen(!modelOpen)}>
-            <span className="truncate">{draft.model ? selectedModelName : defaultModel}</span>
+            <span className={`truncate ${selectedModelName ? '' : 'text-[var(--ink-muted)]'}`}>{selectedModelName ?? chat('input.selectModel')}</span>
             <ChevronRightIcon className="h-3.5 w-3.5 shrink-0" />
           </button>
           <Popover open={modelOpen} onClose={() => setModelOpen(false)} anchorRef={anchor} matchAnchorWidth maxHeight="19rem">
             <GroupedModelList flat selectedGroupId={option} selectedModelId={draft.model}
               groups={[{ id: option, name: t('agentSettings.basics.model'), models: models.map(item => ({
-                id: item.value, name: item.displayName, select: () => applyModel(item.value),
+                id: item.value, name: item.displayName, select: () => { applyModel(item.value); setModelOpen(false); },
               })) }]}
-              follow={{ name: defaultModel, selected: !draft.model, select: () => applyModel() }}
               onDismiss={() => setModelOpen(false)}>
               {modelLoading && <p role="status" className="px-2 py-2 text-xs">{chat('input.modelCatalogLoading')}</p>}
               {modelError && <button type="button" className="px-2 py-2 text-xs text-[var(--accent)]"
@@ -154,12 +165,12 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
             </GroupedModelList>
           </Popover>
         </div>}
-        {(effort.length > 0 || draft.reasoningEffort) && <div className="flex items-center gap-3">
+        {(effort.length > 0 || selectedEffort) && <div className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</span>
-          <CustomSelect value={draft.reasoningEffort ?? ''} ariaLabel={t('agentSettings.basics.reasoningEffort')}
+          <CustomSelect value={selectedEffort ?? ''} ariaLabel={t('agentSettings.basics.reasoningEffort')}
             className="min-w-0 flex-1" size="toolbar" options={[
               { value: '', label: t('agentSettings.basics.defaultValue') },
-              ...[...new Set([...effort, ...(draft.reasoningEffort ? [draft.reasoningEffort] : [])])]
+              ...[...new Set([...effort, ...(selectedEffort ? [selectedEffort] : [])])]
                 .map(level => ({ value: level, label: level })),
             ]} onChange={level => setDraft({ ...draft, reasoningEffort: level || undefined })} />
         </div>}

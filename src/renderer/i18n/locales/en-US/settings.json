@@ -10,7 +10,6 @@
     "name": "Name",
     "namePlaceholder": "Give this Agent a nickname",
     "provider": "Provider",
-    "chooseModel": "Choose a provider and model",
     "description": "Description",
     "descriptionPlaceholder": "Describe when to call this Agent",
     "invalidName": "Enter 1 to 48 characters without quotes, angle brackets, or line breaks.",

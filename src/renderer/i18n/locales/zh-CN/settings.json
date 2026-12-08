@@ -10,7 +10,6 @@
     "name": "别名",
     "namePlaceholder": "给他起个小名",
     "provider": "供应商",
-    "chooseModel": "选择供应商与模型",
     "description": "角色简介",
     "descriptionPlaceholder": "说说什么时候适合调用这个 Agent",
     "invalidName": "请输入 1 到 48 个字符，不能包含引号、尖括号或换行。",

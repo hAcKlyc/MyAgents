@@ -15,45 +15,35 @@ import { Popover } from '../ui/Popover';
 export const executionInputClass = 'min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] hover:border-[var(--line-strong)]';
 
 export function WorkspaceProviderModelField({
-  open, onOpenChange, providers, providerId, modelId, summary, providerUnavailable, onSelect, onSelectDefault, modal,
+  open, onOpenChange, providers, providerId, modelId, summary, providerUnavailable, onSelect, modal,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   providers: readonly Provider[];
   providerId?: string;
   modelId?: string;
-  summary: string;
+  summary?: string;
   providerUnavailable?: boolean;
   onSelect: (providerId: string, model: string) => void;
-  onSelectDefault?: (providerId: string) => void;
   modal?: boolean;
 }) {
   const { t } = useTranslation('settings');
+  const { t: chat } = useTranslation('chat');
   const anchor = useRef<HTMLButtonElement>(null);
   const dismiss = () => onOpenChange(false);
   const groups = providerModelGroups(providers, (provider, model) => {
     onSelect(provider, model);
     dismiss();
   });
-  if (onSelectDefault) {
-    for (const group of groups) {
-      group.models.unshift({
-        id: '',
-        name: t('agentSettings.basics.defaultModel'),
-        select: () => {
-          onSelectDefault(group.id);
-          dismiss();
-        },
-      });
-    }
-  }
   return (
     <div className="relative flex items-center gap-3">
       <label className={`${modal ? 'w-20' : 'w-16'} shrink-0 text-sm text-[var(--ink-muted)]`}>{t('agentSettings.basics.model')}</label>
       <button type="button" ref={anchor} aria-expanded={open}
         className={`${executionInputClass} flex items-center justify-between gap-2 text-left`}
         onClick={() => onOpenChange(!open)}>
-        <span className="min-w-0 truncate" title={summary}>{summary}</span>
+        <span className={`min-w-0 truncate ${summary ? '' : 'text-[var(--ink-muted)]'}`} title={summary}>
+          {summary ?? chat('input.selectModel')}
+        </span>
         {providerUnavailable && (
           <span className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-[var(--warning)]"
             title={t('agentSettings.basics.providerUnavailableTitle')}>
@@ -65,7 +55,7 @@ export function WorkspaceProviderModelField({
       <Popover open={open} onClose={dismiss} anchorRef={anchor} placement="bottom-start"
         className="flex w-80 max-w-[calc(100vw-16px)] flex-col rounded-xl">
         {groups.length ? (
-          <GroupedModelList groups={groups} selectedGroupId={providerId} selectedModelId={modelId ?? (onSelectDefault ? '' : undefined)}
+          <GroupedModelList groups={groups} selectedGroupId={providerId} selectedModelId={modelId}
             onDismiss={dismiss} />
         ) : (
           <div className="px-3 py-3">
