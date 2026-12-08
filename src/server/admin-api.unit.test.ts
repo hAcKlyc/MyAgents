@@ -299,6 +299,13 @@ describe('current Runtime configuration ownership', () => {
 });
 
 describe('admin-api help registry', () => {
+  it('identifies the Worker Agent UI label in Session help', async () => {
+    const { handleHelp } = await import('./admin-api');
+    for (const path of [['session'], ['session', 'workers'], ['session', 'start']]) {
+      expect(handleHelp({ path }).data).toMatchObject({ text: expect.stringContaining('工作 Agent') });
+    }
+  });
+
   it('lists config unset and all MCP env actions in group help', async () => {
     const { handleHelp } = await import('./admin-api');
     const config = String((handleHelp({ path: ['config'] }).data as { text?: string })?.text ?? '');

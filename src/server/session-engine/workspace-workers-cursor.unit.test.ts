@@ -10,7 +10,7 @@ describe('Worker discovery across native turns', () => {
     const update = cursor.prepare();
     expect(cursor.systemPrompt).toBe('');
     expect(update?.text).toContain('mode="replace"');
-    expect(update?.text).toContain('no Worker Agents');
+    expect(update?.text).toContain('no Worker Agents (工作 Agent)');
     update?.commit();
     expect(cursor.prepare()).toBeUndefined();
   });
@@ -21,6 +21,7 @@ describe('Worker discovery across native turns', () => {
     current = [worker];
     const first = cursor.prepare();
     expect(first?.text).toContain('mode="diff"');
+    expect(first?.text).toContain('Worker Agents (工作 Agent in the MyAgents UI)');
     expect(cursor.prepare()?.text).toEqual(first?.text);
     current = undefined;
     expect(cursor.prepare()).toBeUndefined();
@@ -59,6 +60,7 @@ describe('Worker discovery across native turns', () => {
       `<system-reminder>existing owned context</system-reminder>\n${original}`, cursor.prepare(), true,
     );
     expect(merged).toContain('existing owned context\n<WORKSPACE_WORKERS_UPDATE');
+    expect(merged).toContain('Worker Agents (工作 Agent in the MyAgents UI)');
     expect(stripLeadingSystemReminder(merged)).toBe(original);
     expect(cursor.systemPrompt).toContain('&lt;/system-reminder&gt;');
     expect(stripLeadingSystemReminder(appendWorkspaceWorkersUpdate(original, cursor.prepare(), false))).toBe(original);
@@ -70,6 +72,7 @@ describe('Worker discovery across native turns', () => {
     }));
     const rendered = renderWorkspaceWorkers(workers);
     expect(Buffer.byteLength(rendered)).toBeLessThanOrEqual(8192);
+    expect(rendered).toContain('Worker Agents (工作 Agent in the MyAgents UI)');
     expect(rendered).toContain('myagents session workers');
     expect(rendered.match(/<worker>/g)).toHaveLength(20);
   });

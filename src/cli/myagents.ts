@@ -458,6 +458,7 @@ Choose by intent:
   Save an idea or result: record (durable capture without starting AI)
   Durable work, scheduling and run tracking: task readme
   Work together now: agent list → session start (fresh) or send (reuse)
+  Use a workspace Worker Agent (工作 Agent): session workers → session start --worker
   Read or observe without assigning work: session get / state / watch
   agent list includes callable Agents on other devices across all active networks; use --network NAME_OR_CONNECTION_ID to filter;
   copy the complete qualified ID and use the same Session commands.
@@ -563,8 +564,10 @@ Run 'myagents <command> --help' for details on a specific command.`;
 
 export function publicCliHelp(positional: string[]): string | undefined {
   const group = positional[0];
+  const commandLine = (command: string) =>
+    `  myagents ${command}${command === 'session workers' ? '  # list Worker Agents (工作 Agent)' : ''}`;
   if (!group) {
-    return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map((command) => `  myagents ${command}`).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
+    return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
   const publicGroups = new Set([
     'status',
@@ -592,7 +595,7 @@ export function publicCliHelp(positional: string[]): string | undefined {
     const matching = EXTERNAL_CLI_PUBLIC_COMMANDS.filter(
       (command) => command === group || command.startsWith(`${group} `),
     );
-    return `${group} — public external CLI commands\n\n${matching.map((command) => `  myagents ${command}`).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
+    return `${group} — public external CLI commands\n\n${matching.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
   return undefined;
 }
@@ -1277,7 +1280,7 @@ export function printResult(
   }
   if (group === 'session' && action === 'workers') {
     const workers = result.workers as Array<Record<string, unknown>>;
-    if (!workers.length) console.log('No Worker Agents configured in this workspace.');
+    if (!workers.length) console.log('No Worker Agents (工作 Agent) configured in this workspace.');
     for (const worker of workers) {
       console.log(String(worker.name));
       console.log(`  ${[worker.runtime, worker.runtimeSource, worker.providerName ?? worker.providerId, worker.model ?? 'default model', worker.reasoningEffort ?? 'default effort', worker.permissionMode].filter(Boolean).join(' · ')}`);

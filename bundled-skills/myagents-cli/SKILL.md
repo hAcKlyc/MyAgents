@@ -9,7 +9,7 @@ description: >-
   "接个 X 工具进来"（→ mcp）、"配 X 模型/Provider"（→ model）、"在飞书/钉钉/Telegram 里跟我聊"（→ agent channel）、
   "装个 X 插件 / 装个 X skill"（→ plugin / skill）、"处理 Space Issue / 下载附件 / 回复 Issue"（→ space）、
   "把图发到 IM 里"（→ im send-media）、"用已配置的读图模型理解图片"（→ vision analyze）、"持续执行直到目标完成"（→ goal）、
-  "做个图表/仪表盘"
+  "查看工作 Agent / 让工作 Agent 处理"（→ session workers / session start --worker）、"做个图表/仪表盘"
   （→ widget readme）、"看下我有啥任务/定时/Runtime/版本"（→ list / status / version）、"改下应用设置"（→ config）。
   即使用户没说"用 MyAgents 做"几个字，只要意图能映射到上述能力之一，就该走这个 skill。
   反向边界：纯业务任务（立即写代码、查资料、读文件）不归这里；只有需要操作 MyAgents 产品状态或未来自动化时才使用本 Skill。
@@ -491,6 +491,10 @@ myagents im readme                                      # 拉 IM 工具完整文
 及其执行默认的长期地址；`enabled=false` 只关闭 Heartbeat、Memory Update、
 Memory Evo 三项主动能力，不会关闭由 `channel.enabled` 独立控制的 Channel，
 也不会取消身份或妨碍显式发起 Session。一个 Agent 可以拥有多个相互隔离的 Session。
+
+「工作 Agent」（Worker Agent）是本地工作区里可按别名派发的执行预设。
+用户提到界面里的「工作 Agent」时，用 `myagents session workers` 确认可用预设，再用
+`myagents session start --worker <name> -p "<prompt>"` 派发。Session 内默认使用当前工作区。
 
 ```bash
 # 先发现 Agent，并确认哪个是当前 CLI 调用方

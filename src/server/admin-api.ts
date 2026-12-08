@@ -5648,6 +5648,7 @@ the target device's original Session and configuration; no cloud execution.
 
 Choose by context intent:
   Fresh context:       session start --agent <agentId> -p "<prompt>"
+  Worker Agent (工作 Agent): session workers → session start --worker <name> -p "<prompt>"
   Reuse known context: session send <sessionId> -p "<prompt>"
   Observe only:        session watch <sessionId>
 
@@ -5739,9 +5740,10 @@ RECOVERY
 
   'session/workers': `myagents session workers [--agent <agentId>] [--json]
 
-List saved Worker Agent presets in a local workspace. Inside a MyAgents Session,
-omit --agent to use the current workspace. External callers must pass a local
-Agent ID from myagents agent list. This command never starts a Session.`,
+List saved Worker Agent presets (工作 Agent in the UI) in a local workspace.
+Inside a MyAgents Session, omit --agent to use the current workspace. External
+callers must pass a local Agent ID from myagents agent list. This command never
+starts a Session.`,
 
   'session/start': `myagents session start — Start clean work
 
@@ -5762,7 +5764,8 @@ EFFECT
 
 OPTIONS
   --agent <agentId>          Target from agent list. Optional for Workers inside their workspace.
-  --worker <name>            Local preset from session workers. Cannot combine with execution overrides.
+  --worker <name>            Worker Agent (工作 Agent) preset from session workers.
+                             Cannot combine with execution overrides.
   -p, --prompt TEXT          Short single-line prompt; exclusive with --prompt-file
   --prompt-file <path|->     Prompt file or '-' for stdin/heredoc (maximum 1 MB)
   --runtime <runtime>        Optional one-shot runtime for local Agents (builtin|dsh|claude-code|codex|antigravity)

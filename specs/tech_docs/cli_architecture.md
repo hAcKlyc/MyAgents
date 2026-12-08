@@ -463,7 +463,7 @@ session event 类型时必须同时更新该渲染层、目标 Sidecar 处理路
 
 ### 工作 Agent 派发
 
-`myagents session workers` 读取本地工作区的预设，`session start --worker <name>` 用该预设派发新 Session。Session 内可省略工作区选择，外部调用须指定本地 `--agent`。Worker 派发只接受保存的执行配置，沿用 Fresh Inbox 的接纳回执和 `send.result` 回投。
+`myagents session workers` 读取本地工作区的「工作 Agent」（Worker Agent）预设，`session start --worker <name>` 按别名用该预设派发新 Session。Session 内可省略工作区选择，外部调用须指定本地 `--agent`。Worker 派发只接受保存的执行配置，沿用 Fresh Inbox 的接纳回执和 `send.result` 回投。
 
 ### Agent 网络 selector
 

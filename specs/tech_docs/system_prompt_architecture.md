@@ -186,7 +186,7 @@ name/description。Integrated DSH 在调用 Skill 时通过 DSH `resourceBase` �
 
 ## 工作区工作 Agent
 
-普通工作区会话在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将受限的配置数据交给纯提示词组装器。Worker 出生的会话省略该清单，仍接收 Session 事件说明。续轮使用同一 generation 的 [隐藏提醒](./system_reminder_protocol.md#工作-agent-配置同步)。
+普通工作区会话在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将受限的配置数据交给纯提示词组装器。初始清单与后续更新明确对应界面用语「工作 Agent」和 CLI 的 Worker Agent。Worker 出生的会话省略该清单，仍接收 Session 事件说明。续轮使用同一 generation 的 [隐藏提醒](./system_reminder_protocol.md#工作-agent-配置同步)。
 
 ## Runtime 投送与生命周期
 

@@ -331,6 +331,15 @@ describe('myagents CLI port authority', () => {
 });
 
 describe('CLI help and Session list output', () => {
+  it('uses the UI label for Worker Agent discovery in CLI help', () => {
+    expect(TOP_HELP).toContain('Worker Agent (工作 Agent): session workers → session start --worker');
+    expect(publicCliHelp([])).toContain('session workers  # list Worker Agents (工作 Agent)');
+    expect(publicCliHelp(['session'])).toContain('session workers  # list Worker Agents (工作 Agent)');
+    for (const action of ['workers', 'start']) {
+      expect(publicCliHelp(['session', action])).toContain('工作 Agent');
+    }
+  });
+
   it('routes capability discovery by intent for both local and network collaboration', () => {
     expect(TOP_HELP).toContain('Choose by intent');
     expect(TOP_HELP).toContain('Durable work, scheduling and run tracking: task readme');
