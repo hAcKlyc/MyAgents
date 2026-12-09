@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NO_CHANNEL_DELIVERY } from '../session-core/channel-delivery';
 import { parseLeadingSystemReminder } from '../../shared/systemReminder';
 import { heartbeatReminderOpen } from '../utils/heartbeat-response';
+import type { TranscriptOperation } from '../../shared/sessionTranscript';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
@@ -313,6 +314,46 @@ afterEach(async () => {
 });
 
 describe('builtin V2 execution independent of product storage', () => {
+  it('publishes the first desktop user row of a cold prepared Session before its live echo', async () => {
+    const workspace = join(state.home, 'handoff-workspace');
+    await mkdir(workspace);
+    const { id: sessionId } = await store.createSession(workspace, {
+      runtime: 'builtin', configSnapshotAt: 'frozen',
+    });
+    await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    expect(engine.getStreamReplaySnapshot({ includeHistory: false })).toMatchObject({ replayMessages: [] });
+    const clientRequestId = randomUUID();
+    const admission = await engine.sendDesktopMessage({
+      text: 'read the source session', clientRequestId, images: [],
+      sessionId, workspacePath: workspace, scenario: { type: 'desktop' },
+    });
+    expect(admission.error).toBeUndefined();
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const acceptedUser = state.events.filter(([event, payload]) => {
+      if (event !== 'chat:transcript-operation') return false;
+      const { operation } = payload as { operation: TranscriptOperation };
+      return operation.kind === 'message-create' && operation.message.role === 'user';
+    });
+    expect(acceptedUser).toEqual([[
+      'chat:transcript-operation', expect.objectContaining({
+        sessionId, operation: expect.objectContaining({
+          message: expect.objectContaining({ id: '0', metadata: { source: 'desktop', clientRequestId } }),
+        }),
+      }),
+    ]]);
+    const userText = state.events.findIndex(([event, payload]) => {
+      if (event !== 'chat:transcript-operation') return false;
+      const { operation } = payload as { operation: TranscriptOperation };
+      return operation.kind === 'text-append' && operation.messageId === '0' &&
+        operation.text === 'read the source session';
+    });
+    expect(userText).toBeGreaterThan(state.events.indexOf(acceptedUser[0]));
+    expect(userText).toBeLessThan(state.events.findIndex(([event]) => event === 'chat:message-replay'));
+    expect((await store.getSessionData(sessionId))?.messages.map(row => row.role)).toEqual(['user', 'assistant']);
+  });
+
   it.each([
     { birth: 'fresh', selection: ['selected', 'disabled'], expected: ['selected'] },
     { birth: 'owned', selection: ['selected', 'disabled'], expected: ['selected'] },

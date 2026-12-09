@@ -18,6 +18,7 @@ import type {
 } from '../../shared/types/runtime';
 import { PROXY_ENV_KEYS } from '../../shared/proxyScope';
 import { createDshBinding } from '../../shared/integrated-runtimes/identity';
+import type { TranscriptOperation } from '../../shared/sessionTranscript';
 import {
   getDefaultRuntimePermissionMode,
   getMaxPermissionForRuntime,
@@ -9586,6 +9587,32 @@ describe('external SessionEngine with fake runtime', () => {
     await harness.engine.recordNotificationEvent('status-event','Task status changed');
     await harness.engine.recordNotificationEvent('status-event','Task status changed');
     expect((await harness.sessionStore.getSessionData(sessionId))?.messages.filter(message=>message.id==='status-event')).toHaveLength(1);
+  });
+
+  it('publishes a notification recorded before the first Runtime event of a restored V2 Session', async () => {
+    const harness = await createHarness([]);
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, { recursive: true });
+    const { id: sessionId } = await harness.sessionStore.createSession(workspacePath, {
+      runtime: 'codex', runtimeSource: 'system-cli',
+    });
+    await expect(harness.externalSession.restoreExternalSessionState(
+      sessionId, workspacePath, { type: 'desktop' },
+    )).resolves.toEqual({ success: true });
+    await harness.engine.recordNotificationEvent('first-status', 'Task status changed');
+    await harness.engine.recordNotificationEvent('first-status', 'Task status changed');
+
+    const created = broadcastEvents.filter(({ event, data }) => event === 'chat:transcript-operation' &&
+      (data as { operation: TranscriptOperation }).operation.kind === 'message-create');
+    expect(created).toEqual([{
+      event: 'chat:transcript-operation',
+      data: expect.objectContaining({
+        sessionId, operation: expect.objectContaining({
+          message: expect.objectContaining({ id: 'first-status', role: 'user' }),
+        }),
+      }),
+    }]);
+    expect((await harness.sessionStore.getSessionData(sessionId))?.messages.map(row => row.id)).toEqual(['first-status']);
   });
 
   it.each(['dsh', 'codex', 'claude-code'] as const)('rechecks a cold %s binding after Runtime startup and before input', async runtimeType => {

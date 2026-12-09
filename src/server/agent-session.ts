@@ -155,6 +155,7 @@ import {
 import type { OfficialToolId } from '../shared/official-tools';
 import { prepareSessionTranscriptMutation, activateSessionTranscript, claimPreparedSessionForTurnAdmission, commitPreparedSessionForFirstUserTurn, migratePendingSessionIdentity, resolvePendingConversationMutation, saveSessionMetadata, publishForkSession, assertCompleteSessionForkSource, updateSessionTitleFromMessage, updateSessionMetadata, updateSessionMetadataForBinding, getSessionMetadata, loadSessionTranscript } from './SessionStore';
 import { TranscriptPresentation } from './session-transcript/presentation';
+import type { ProductTranscriptContent } from './session-transcript/content';
 import { projectTranscriptToolInput, toStoredTranscriptMessage, type TranscriptObject } from '../shared/sessionTranscript';
 import { firePostTurnTitleHook } from './turn-hooks';
 import { createSessionMetadata, type SessionMetadata, type SessionMessage, type MessageAttachment, type SessionSource, type TurnAnalyticsSource } from './types/session';
@@ -1552,30 +1553,31 @@ async function setCurrentSessionId(next: string): Promise<void> {
   if (changing) resetBuiltinLiveRevision();
 }
 
-// Product identity is shared with Integrated DSH, but SDK content ownership
-// is not. A dormant SDK facade must never subscribe to another adapter's writer.
-configureBuiltinTranscriptBinding(() => getCurrentRuntimeType() === 'builtin' ? getCurrentProductSessionId() : '');
-
 let builtinTranscriptPresentation: TranscriptPresentation | undefined;
 
-function getBuiltinTranscriptPresentation(): TranscriptPresentation | undefined {
-  const product = getBuiltinProductContent();
-  if (!product) return undefined;
-  if (builtinTranscriptPresentation?.content !== product) {
-    builtinTranscriptPresentation = new TranscriptPresentation(product, operation => {
-      const projected = toClientTranscriptOperation(operation);
-      if (projected) broadcast('chat:transcript-operation', {
-        sessionId: product.writer.status.sessionId, generation: product.writer.status.generation,
-        instanceId: product.writer.status.instanceId, operation: projected,
-      });
-    }, target => {
-      stageSessionBoundAssistantBlock(() => {
-        const text = product.readBlock(target)?.text;
-        return typeof text === 'string' ? text : undefined;
-      });
+function bindBuiltinTranscriptPresentation(product: ProductTranscriptContent): void {
+  builtinTranscriptPresentation = new TranscriptPresentation(product, operation => {
+    const projected = toClientTranscriptOperation(operation);
+    if (projected) broadcast('chat:transcript-operation', {
+      sessionId: product.writer.status.sessionId, generation: product.writer.status.generation,
+      instanceId: product.writer.status.instanceId, operation: projected,
     });
-  }
-  return builtinTranscriptPresentation;
+  }, target => {
+    stageSessionBoundAssistantBlock(() => {
+      const text = product.readBlock(target)?.text;
+      return typeof text === 'string' ? text : undefined;
+    });
+  });
+}
+
+// The SDK facade must never bind a writer owned by another adapter.
+configureBuiltinTranscriptBinding(
+  () => getCurrentRuntimeType() === 'builtin' ? getCurrentProductSessionId() : '',
+  bindBuiltinTranscriptPresentation,
+);
+
+function getBuiltinTranscriptPresentation(): TranscriptPresentation | undefined {
+  return getBuiltinProductContent() ? builtinTranscriptPresentation : undefined;
 }
 
 function broadcast(event: string, data: unknown): void {

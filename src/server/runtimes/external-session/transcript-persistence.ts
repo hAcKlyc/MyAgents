@@ -22,11 +22,20 @@ let lastPersistedRuntimeUsageTotals: MessageUsage | null = null;
 let transcriptSessionId = '';
 let transcriptCursor: TranscriptWriteCursor | null = null;
 let productContent: ProductTranscriptContent | undefined;
+let onProductContentBound: ((content: ProductTranscriptContent) => void) | undefined;
+
+export function configureExternalTranscriptBinding(onContentBound: (content: ProductTranscriptContent) => void): void {
+  onProductContentBound = onContentBound;
+}
 
 export function getExternalProductContent(): ProductTranscriptContent | undefined {
   const active = getActiveSessionTranscript(transcriptSessionId || getExternalLifecycleSessionId());
   if (!active) return undefined;
-  if (productContent?.writer !== active.writer) productContent = new ProductTranscriptContent(active.writer);
+  if (productContent?.writer !== active.writer) {
+    productContent = new ProductTranscriptContent(active.writer);
+    // A status notification can write before the Runtime emits any events.
+    onProductContentBound?.(productContent);
+  }
   return productContent;
 }
 

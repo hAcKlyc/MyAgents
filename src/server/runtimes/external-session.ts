@@ -535,6 +535,7 @@ import {
 import {
   appendAndPersistExternalAssistantTurn,
   clearExternalSessionMessages,
+  configureExternalTranscriptBinding,
   forEachExternalSessionMessage,
   getLastExternalAssistantTextFromTranscript,
   getExternalSessionMessageCount,
@@ -1599,36 +1600,35 @@ function bindExternalSessionContext(
 
 let transcriptPresentation: TranscriptPresentation | undefined;
 
-function getTranscriptPresentation(): TranscriptPresentation | undefined {
-  const content = getExternalProductContent();
-  if (!content) return undefined;
-  if (transcriptPresentation?.content !== content) {
-    transcriptPresentation = new TranscriptPresentation(
-      content,
-      (operation) => {
-        const projected = toClientTranscriptOperation(operation);
-        if (projected)
-          broadcast('chat:transcript-operation', {
-            sessionId: content.writer.status.sessionId,
-            generation: content.writer.status.generation,
-            instanceId: content.writer.status.instanceId,
-            operation: projected,
-          });
-      },
-      (target) => {
-        const sessionId = content.writer.status.sessionId;
-        // Eligibility belongs to the channel owner at this block's completion.
-        // Resolve its text only when the terminal owner releases delivery, so
-        // complete-frame corrections/retractions cannot send the stale partial.
-        stageExternalAssistantChannelDelivery(async () => {
-          const text = content.readBlock(target)?.text;
-          if (typeof text === 'string' && text)
-            await mirrorIfChannelBound({ sessionId, role: 'assistant', text });
+configureExternalTranscriptBinding(content => {
+  transcriptPresentation = new TranscriptPresentation(
+    content,
+    operation => {
+      const projected = toClientTranscriptOperation(operation);
+      if (projected)
+        broadcast('chat:transcript-operation', {
+          sessionId: content.writer.status.sessionId,
+          generation: content.writer.status.generation,
+          instanceId: content.writer.status.instanceId,
+          operation: projected,
         });
-      },
-    );
-  }
-  return transcriptPresentation;
+    },
+    target => {
+      const sessionId = content.writer.status.sessionId;
+      // Eligibility belongs to the channel owner at this block's completion.
+      // Resolve its text only when the terminal owner releases delivery, so
+      // complete-frame corrections/retractions cannot send the stale partial.
+      stageExternalAssistantChannelDelivery(async () => {
+        const text = content.readBlock(target)?.text;
+        if (typeof text === 'string' && text)
+          await mirrorIfChannelBound({ sessionId, role: 'assistant', text });
+      });
+    },
+  );
+});
+
+function getTranscriptPresentation(): TranscriptPresentation | undefined {
+  return getExternalProductContent() ? transcriptPresentation : undefined;
 }
 
 function broadcast(event: string, data: unknown): void {

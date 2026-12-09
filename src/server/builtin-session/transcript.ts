@@ -13,16 +13,25 @@ const liveSessionUuids = new Set<string>();
 let pendingReloadAnchor: string | undefined = undefined;
 let productContent: ProductTranscriptContent | undefined;
 let readProductSessionId: () => string = () => '';
+let onProductContentBound: ((content: ProductTranscriptContent) => void) | undefined;
 
 /** The facade supplies its binding authority; content never imports SessionEngine. */
-export function configureBuiltinTranscriptBinding(readSessionId: () => string): void {
+export function configureBuiltinTranscriptBinding(
+  readSessionId: () => string,
+  onContentBound?: (content: ProductTranscriptContent) => void,
+): void {
   readProductSessionId = readSessionId;
+  onProductContentBound = onContentBound;
 }
 
 export function getBuiltinProductContent(): ProductTranscriptContent | undefined {
   const active = getActiveSessionTranscript(readProductSessionId());
   if (!active) return undefined;
-  if (productContent?.writer !== active.writer) productContent = new ProductTranscriptContent(active.writer);
+  if (productContent?.writer !== active.writer) {
+    productContent = new ProductTranscriptContent(active.writer);
+    // Bind live projection before the first content mutation can publish.
+    onProductContentBound?.(productContent);
+  }
   return productContent;
 }
 
