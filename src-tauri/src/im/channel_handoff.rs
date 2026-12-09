@@ -104,14 +104,32 @@ fn lark_group_name(id: &str, names: &[PeerDisplayName]) -> Result<String, String
         .ok_or_else(|| "Cannot resolve this Lark chat_id to an inbound group. For a private conversation use the user's open_id; no message was sent.".into())
 }
 
+fn notification_peer_snapshot(router: &SessionRouter, key: &str) -> Option<super::types::PeerSession> {
+    let key = router.channel_owner().map_or_else(
+        || std::borrow::Cow::Borrowed(key),
+        |(agent, _)| super::router::canonical_agent_peer_key(agent, key),
+    );
+    router.peer_session_snapshot(&key)
+}
+
 impl ChannelOwner {
     pub(crate) async fn notification_peer(&self, key: &str) -> Option<super::types::PeerSession> {
         let router = self.router.lock().await;
-        let key = router.channel_owner().map_or_else(
-            || std::borrow::Cow::Borrowed(key),
-            |(agent, _)| super::router::canonical_agent_peer_key(agent, key),
-        );
-        router.peer_session_snapshot(&key)
+        notification_peer_snapshot(&router, key)
+    }
+
+    pub(crate) async fn current_notification_peer(&self, key: &str) -> Result<Option<super::types::PeerSession>, String> {
+        let Some(_work) = self.gate.try_enter() else { return Ok(None); };
+        let router = self.router.lock().await;
+        let Some((agent_id, channel_id)) = router.channel_owner() else {
+            return Ok(notification_peer_snapshot(&router, key));
+        };
+        let agent = super::primary_session::read_agent(agent_id)?;
+        if !agent.channels.iter().any(|channel| channel.id == channel_id) {
+            return Ok(None);
+        }
+        let primary = super::session_delivery::PrimaryPeerSessions::for_current_agent(agent)?;
+        Ok(notification_peer_snapshot(&router, key).filter(|peer| primary.accepts(channel_id, key, &peer.session_id)))
     }
 
     pub(crate) async fn latest_notification_private(&self) -> Option<String> {
@@ -144,14 +162,7 @@ impl ChannelOwner {
         }
         model_commands::ensure_peer_snapshot(&self.router, &self.health, manager, &session_key).await?;
         SessionRouter::ensure_sidecar(&self.router, &session_key, app, manager).await?;
-        let peer = self.notification_peer(&session_key).await.ok_or("Notification conversation no longer exists")?;
-        if let Some(agent_id) = delivery.agent_id.as_deref() {
-            if let Some(current) = super::primary_session::primary_peer_session(agent_id, &address.channel_id, &session_key) {
-                if current.as_deref() != Some(&peer.session_id) {
-                    return Err("Waiting for the IM peer to follow the current primary chat".into());
-                }
-            }
-        }
+        let peer = self.current_notification_peer(&session_key).await?.ok_or("Notification conversation no longer has a current route")?;
         crate::task::notification_worker::deliver_result_to_session(
             app, manager, store, task_id, delivery, &peer.session_id, peer.workspace_path,
         ).await

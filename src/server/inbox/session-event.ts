@@ -116,7 +116,6 @@ export interface TaskResultEvent extends SessionEventBase {
   targetSessionId: string;
   conversation?: { channelId: string; sessionKey: string } | null;
   primaryOnly?: boolean;
-  primaryGuard?: boolean;
   title: string;
   payload: string;
   statusOnly: boolean;

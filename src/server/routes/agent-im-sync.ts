@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { AGENT_IM_SYNC_FIELDS, type AgentImSyncField } from '../../shared/agentImSync';
 import { canManageSessionExtensions } from '../../shared/teamAi';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { getSessionEngine } from '../session-engine';
 import { broadcast } from '../sse';
 import type { SessionMetadata } from '../types/session';
-import { resolveProviderEnv, resolveWorkspaceConfig } from '../utils/admin-config';
+import { loadCurrentConfig, loadProjects, resolveProviderEnv, resolveWorkspaceConfig, type AgentConfigSlim } from '../utils/admin-config';
+import { isBindingPathComponent, withBindingFiles } from '../utils/binding-commit';
+import { getHomeDirOrNull } from '../utils/platform';
+import { stripBom } from '../../shared/utils';
 import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import { peerProfileFromSession } from '../utils/peer-profile';
 import { snapshotForImSession } from '../utils/session-snapshot';
@@ -29,12 +34,65 @@ const toolFields = {
 interface SyncRequest {
   agentId: string;
   sessionId: string;
+  peer?: { channelId: string; keys: string[] } | null;
   fields: AgentImSyncField[];
   expected?: string;
 }
 
+// Rust chooses the target. Node compares the persisted inputs to that choice
+// at its snapshot write, without independently resolving a peer or primary role.
+function bindingObservation(
+  agent: (Pick<AgentConfigSlim, 'id' | 'enabled'> & {
+    primarySessionId?: unknown;
+    primarySessionImBindings?: unknown;
+    channels?: readonly { id: string; peerProfiles?: unknown }[];
+  }) | undefined,
+  body: SyncRequest,
+): string {
+  const storedBindings = agent?.primarySessionImBindings;
+  const { peer } = body;
+  const bindings = Array.isArray(storedBindings) ? storedBindings : [];
+  if (!peer) return JSON.stringify([agent?.id, agent?.enabled, agent?.primarySessionId, bindings]);
+  const channel = agent?.channels?.find(channel => channel.id === peer.channelId);
+  const profiles = channel?.peerProfiles as Record<string, unknown> | undefined;
+  return JSON.stringify([agent?.id, agent?.enabled, channel?.id,
+    bindings.filter(binding => binding?.channelId === peer.channelId && peer.keys.includes(binding.sessionKey)),
+    peer.keys.map(key => profiles?.[key])]);
+}
+
+function peerStatePath(body: SyncRequest): string | undefined {
+  const { agentId, peer } = body;
+  if (!peer) return undefined;
+  const home = getHomeDirOrNull();
+  if (!home) throw new Error('Agent workspace is unavailable');
+  return join(home, '.myagents', 'agents', agentId, 'channels', peer.channelId, 'state.json');
+}
+
+function peerRouteObservation(body: SyncRequest): string | undefined {
+  const path = peerStatePath(body);
+  if (!body.peer || !path) return undefined;
+  const { keys } = body.peer;
+  const state = JSON.parse(stripBom(readFileSync(path, 'utf8'))) as { activeSessions?: { sessionKey: string; sessionId: string }[] };
+  // Compare the Rust-owned projection without replicating its routing or
+  // legacy alias selection. Changing another peer has no effect here.
+  return JSON.stringify((state.activeSessions ?? [])
+    .filter(row => keys.includes(row.sessionKey)).map(row => [row.sessionKey, row.sessionId]).sort());
+}
+
+function workspaceObservation(agentId: string, projectId: string): string {
+  const projects = loadProjects().filter(project => project.agentId === agentId);
+  const project = projects[0];
+  if (projects.length !== 1 || project?.id !== projectId || project.archivedAt) {
+    throw new Error('Agent workspace is no longer available');
+  }
+  return JSON.stringify([project.id, project.path, project.purpose]);
+}
+
 async function planSync(body: SyncRequest) {
   const owner = agentContext(body.agentId);
+  if (body.peer && !owner.agent.channels?.some(channel => channel.id === body.peer?.channelId)) {
+    throw new Error('Agent does not own the Channel');
+  }
   const current = getSessionMetadata(body.sessionId);
   if (!current || !sessionBelongsToWorkspace(current, owner.projectId, owner.workspacePath)) {
     throw new Error('Session workspace does not match Agent');
@@ -116,8 +174,11 @@ async function planSync(body: SyncRequest) {
     },
   } : undefined;
   const observation = imSnapshotObservation(current);
-  const token = createHash('sha256').update(JSON.stringify({ observation, fields: [...fields].sort(), patch, birth })).digest('hex');
-  return { current, config: owner.config, patch, birth, observation, token, changes };
+  const binding = bindingObservation(owner.agent, body);
+  const route = peerRouteObservation(body);
+  const workspace = workspaceObservation(body.agentId, owner.projectId);
+  const token = createHash('sha256').update(JSON.stringify({ observation, binding, route, workspace, fields: [...fields].sort(), patch, birth })).digest('hex');
+  return { current, config: owner.config, patch, birth, observation, binding, route, workspace, projectId: owner.projectId, token, changes };
 }
 
 function json(body: unknown, status = 200) {
@@ -130,7 +191,10 @@ export async function handleAgentImSync(request: Request, ownsActiveSession: boo
     const body = await request.json() as SyncRequest;
     if (typeof body.agentId !== 'string' || typeof body.sessionId !== 'string'
       || !Array.isArray(body.fields) || !body.fields.length
-      || body.fields.some(field => !AGENT_IM_SYNC_FIELDS.includes(field))) {
+      || body.fields.some(field => !AGENT_IM_SYNC_FIELDS.includes(field))
+      || (body.peer && (!isBindingPathComponent(body.agentId) || !isBindingPathComponent(body.peer.channelId)
+        || !Array.isArray(body.peer.keys) || body.peer.keys.length < 1 || body.peer.keys.length > 2
+        || body.peer.keys.some(key => typeof key !== 'string')))) {
       return json({ error: 'Invalid Agent settings sync request' }, 400);
     }
     const plan = await planSync(body);
@@ -144,7 +208,11 @@ export async function handleAgentImSync(request: Request, ownsActiveSession: boo
     if (!stillOwnsSession()) return json({ error: 'Session binding changed' }, 409);
     const updated = await updateSessionMetadata(current.id,
       buildSessionSnapshotPatchUpdates({ existing: current, payload: patch, nowIso: new Date().toISOString() }),
-      metadata => stillOwnsSession() && imSnapshotObservation(metadata) === plan.observation);
+      metadata => !request.signal.aborted && stillOwnsSession() && imSnapshotObservation(metadata) === plan.observation
+        && bindingObservation(loadCurrentConfig().agents?.find(agent => agent.id === body.agentId), body) === plan.binding
+        && workspaceObservation(body.agentId, plan.projectId) === plan.workspace
+        && peerRouteObservation(body) === plan.route,
+      write => withBindingFiles(peerStatePath(body), write));
     if (!updated) return json({ error: 'Session configuration changed' }, 409);
     if (!engine) return json({ status: 'saved' });
     broadcast('chat:session-config-changed', { sessionId: updated.id });

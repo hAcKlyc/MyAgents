@@ -176,7 +176,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
       },
     });
 
-    await expect(claimPreparedMaterializationForTurnAdmission('hello')).resolves.toBe(true);
+    await expect(claimPreparedMaterializationForTurnAdmission('hello')).resolves.toBe('claimed');
     expect(mockedClaimPreparedSessionForTurnAdmission).toHaveBeenCalledWith(
       'prepared-target',
       'pending-source',
@@ -194,7 +194,7 @@ describe('materializePendingDesktopSession rollback guard', () => {
     });
     mockedClaimPreparedSessionForTurnAdmission.mockResolvedValue({ status: 'not-found' });
 
-    await expect(claimPreparedMaterializationForTurnAdmission('hello')).resolves.toBe(false);
+    await expect(claimPreparedMaterializationForTurnAdmission('hello')).resolves.toBeNull();
   });
 
   it('refuses to patch a prepared row not owned by the pending transaction', async () => {

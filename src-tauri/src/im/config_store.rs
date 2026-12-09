@@ -102,23 +102,21 @@ pub(super) struct PartialProjectEntry {
 }
 
 pub(super) fn read_projects_for_agent_projection() -> Vec<PartialProjectEntry> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
+    read_current_projects_for_agent_projection().unwrap_or_else(|error| {
+        ulog_warn!("[agent] Cannot resolve Agent workspaces: {}", error);
+        Vec::new()
+    })
+}
+
+pub(super) fn read_current_projects_for_agent_projection() -> Result<Vec<PartialProjectEntry>, String> {
+    let home = dirs::home_dir().ok_or("Agent workspaces are unavailable")?;
     let path = home.join(".myagents").join("projects.json");
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
     };
-    match serde_json::from_str::<Vec<PartialProjectEntry>>(strip_bom(&content)) {
-        Ok(projects) => projects,
-        Err(error) => {
-            ulog_warn!(
-                "[agent] projects.json parse failed while resolving Agent workspaces: {}",
-                error
-            );
-            Vec::new()
-        }
-    }
+    serde_json::from_str(strip_bom(&content)).map_err(|error| error.to_string())
 }
 
 pub(crate) fn project_id_for_agent(agent_id: &str) -> Option<String> {
@@ -190,13 +188,26 @@ fn agent_channel_ids_from_value(value: &serde_json::Value, agent_id: &str) -> Ve
 }
 
 pub(crate) fn agent_id_for_project(project_id: &str) -> Option<String> {
-    let mut matches = read_projects_for_agent_projection()
-        .into_iter()
+    agent_id_for_project_in(&read_projects_for_agent_projection(), project_id).map(str::to_owned)
+}
+
+pub(super) fn agent_id_for_project_in<'a>(projects: &'a [PartialProjectEntry], project_id: &str) -> Option<&'a str> {
+    let mut matches = projects.iter()
         .filter(|project| project.id.as_deref() == Some(project_id))
-        .filter_map(|project| project.agent_id)
+        .filter_map(|project| project.agent_id.as_deref())
         .filter(|id| !id.is_empty());
     let agent_id = matches.next()?;
     matches.next().is_none().then_some(agent_id)
+}
+
+pub(super) fn is_agent_workspace_archived_in(agent: &types::AgentConfigRust, projects: &[PartialProjectEntry]) -> bool {
+    let workspace = crate::cron_task::normalize_path(&agent.resolved_workspace_path);
+    projects.iter().any(|project| {
+        project.archived_at.as_ref().is_some_and(|value| !value.is_empty()) && (
+            project.agent_id.as_deref() == Some(agent.id.as_str())
+            || project.path.as_ref().is_some_and(|path| crate::cron_task::normalize_path(path) == workspace)
+        )
+    })
 }
 
 /// Resolve an unbound Session through the Project's explicit Agent identity.

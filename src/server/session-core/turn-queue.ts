@@ -42,6 +42,8 @@ export type DispatchGuardResult = {
   code?: string;
   /** Synchronous lease check immediately before admission side effects commit. */
   validateAtCommit?: () => DispatchGuardResult;
+  /** Check the same binding evidence under its file locks for durable admission. */
+  withBindingAuthority?: <T>(commit: () => Promise<T>) => Promise<T>;
   /** Durable claim rollback that must settle before rejection is published. */
   rollbackBeforeReject?: Promise<void>;
 };

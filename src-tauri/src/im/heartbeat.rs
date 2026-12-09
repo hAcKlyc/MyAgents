@@ -73,9 +73,21 @@ pub(super) fn wake_for_pending_cron_event(event: &PendingCronEvent) -> Heartbeat
 /// Heartbeat prompt sent to sidecar
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct HeartbeatRequest {
+struct PrimaryWakeTarget<'a> {
+    agent_id: &'a str,
+    session_id: &'a str,
+    generation: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HeartbeatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     surface: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_target: Option<PrimaryWakeTarget<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    manual_texts: Vec<String>,
     prompt: String,
     source: String,
     source_id: String,
@@ -237,7 +249,7 @@ async fn run_primary_heartbeat<R: Runtime>(
             owner.clone(),
         )
         .await;
-        let _ = ready.send(result.map(|sidecar| sidecar.port));
+        let _ = ready.send(result);
         let _ = released.await;
         if let Err(error) = release_session_sidecar(&sidecars, &session_for_lease, &owner).await {
             ulog_warn!(
@@ -248,9 +260,9 @@ async fn run_primary_heartbeat<R: Runtime>(
         }
     });
     let result = match port_rx.await {
-        Ok(Ok(port)) => {
-            dispatch_primary_heartbeat(app, &session_id, client, port, config, manual, manual_texts)
-                .await
+        Ok(Ok(sidecar)) => {
+            let target = PrimaryWakeTarget { agent_id, session_id: &session_id, generation: sidecar.generation };
+            dispatch_primary_heartbeat(app, target, client, sidecar.port, config, manual, manual_texts).await
         }
         Ok(Err(error)) => Err(error),
         Err(_) => Err("Primary heartbeat Sidecar ensure interrupted".to_owned()),
@@ -262,7 +274,7 @@ async fn run_primary_heartbeat<R: Runtime>(
 
 async fn dispatch_primary_heartbeat<R: Runtime>(
     app: &AppHandle<R>,
-    session_id: &str,
+    target: PrimaryWakeTarget<'_>,
     client: &reqwest::Client,
     port: u16,
     config: &HeartbeatConfig,
@@ -271,6 +283,7 @@ async fn dispatch_primary_heartbeat<R: Runtime>(
 ) -> Result<(), String> {
     use super::primary_session::primary_im_bindings_for_session;
     use super::session_delivery::{primary_live_targets, push_assistant_text_to_targets};
+    let session_id = target.session_id;
     let Some(bindings) = primary_im_bindings_for_session(session_id) else {
         return Ok(());
     };
@@ -278,6 +291,8 @@ async fn dispatch_primary_heartbeat<R: Runtime>(
     let targets = primary_live_targets(Some(agents.inner()), None, session_id, &bindings).await;
     let mut request = HeartbeatRequest {
         surface: Some("primary-desktop"),
+        primary_target: Some(target),
+        manual_texts,
         prompt: heartbeat_prompt(),
         source: "desktop".to_owned(),
         source_id: String::new(),
@@ -293,15 +308,6 @@ async fn dispatch_primary_heartbeat<R: Runtime>(
         request.source = format!("{platform}_private");
         request.source_id = first.chat_id.clone();
         request.host_interaction = HostInteractionCapability::for_platform(&platform);
-    }
-    for text in manual_texts {
-        client
-            .post(format!("http://127.0.0.1:{port}/api/im/system-event"))
-            .json(&serde_json::json!({"event": "manual_wake", "content": text}))
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| error.to_string())?;
     }
     let reply: HeartbeatResponse = client
         .post(format!("http://127.0.0.1:{port}/api/im/heartbeat"))
@@ -800,6 +806,8 @@ impl HeartbeatRunner {
         // Call sidecar heartbeat endpoint (peer_lock is held — no concurrent IM chat possible)
         let request = HeartbeatRequest {
             surface: None,
+            primary_target: None,
+            manual_texts: Vec::new(),
             prompt,
             source: source.clone(),
             source_id: source_id.clone(),
@@ -1195,13 +1203,6 @@ mod tests {
         let server = Router::new()
             .route("/health", get(|| async { "ok" }))
             .route(
-                "/api/im/system-event",
-                post(|Json(event): Json<Value>| async move {
-                    assert_eq!(event["content"], "manual");
-                    Json(json!({"ok":true}))
-                }),
-            )
-            .route(
                 "/api/im/heartbeat",
                 post(move |Json(payload): Json<Value>| {
                     let sent = sent.clone();
@@ -1227,12 +1228,19 @@ mod tests {
         assert_eq!(body["surface"], "primary-desktop");
         assert_eq!(body["source"], "desktop");
         assert_eq!(body["metadataBirthPending"], false);
+        assert_eq!(body["manualTexts"], json!(["manual"]));
+        assert_eq!(body["primaryTarget"]["agentId"], "a");
+        assert_eq!(body["primaryTarget"]["sessionId"], "s");
+        assert!(body["primaryTarget"]["generation"].as_u64().is_some_and(|generation|
+            sidecars.lock().unwrap().is_live("s", generation)));
+        assert!(super::super::primary_session::allows_primary_heartbeat("a", "s"));
         assert!(sidecars
             .lock()
             .unwrap()
             .session_has_exact_owner("s", &heartbeat_owner));
         projects[0]["archivedAt"] = json!("2026-01-01");
         std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        assert!(!super::super::primary_session::allows_primary_heartbeat("a", "s"));
         reconcile_agent_heartbeat_runner(app.handle(), "a").await;
         assert!(!state.lock().await.contains_key("a"));
         tokio::time::timeout(Duration::from_secs(2), first.closed())
@@ -1317,6 +1325,8 @@ mod tests {
     fn heartbeat_request_serializes_metadata_birth_authority() {
         let request = HeartbeatRequest {
             surface: None,
+            primary_target: None,
+            manual_texts: Vec::new(),
             prompt: "heartbeat".to_string(),
             source: "feishu_private".to_string(),
             source_id: "peer-1".to_string(),

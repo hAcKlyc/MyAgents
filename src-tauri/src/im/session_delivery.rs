@@ -10,7 +10,7 @@ use super::{
     adapter,
     channel_messaging::ChannelCapability,
     types::{
-        resolve_agent_workspace_mode, AgentConfigRust, AgentWorkspaceMode, ChannelConfigRust, ChannelDeliveryMode, ImPlatform,
+        AgentConfigRust, AgentWorkspaceMode, ChannelConfigRust, ChannelDeliveryMode, ImPlatform,
         ImSourceType, PrimaryImBinding,
     },
     AnyAdapter, ManagedAgents, ManagedImBots,
@@ -75,21 +75,42 @@ impl PrimaryPeerSessions {
         Self::snapshot(agents, None).0
     }
 
+    pub(super) fn for_current_agent(agent: AgentConfigRust) -> Result<Self, String> {
+        use super::config_store::{project_id_for_agent_in, read_current_projects_for_agent_projection};
+        if agent.primary_session_id.is_none() && agent.primary_session_im_bindings.as_ref().is_none_or(Vec::is_empty) {
+            return Ok(Self::default());
+        }
+        let projects = read_current_projects_for_agent_projection()?;
+        if project_id_for_agent_in(&projects, &agent.id).is_none() {
+            return Err("Agent workspace is unavailable or ambiguous".into());
+        }
+        Ok(Self::snapshot_in(&[agent], None, &projects).0)
+    }
+
     pub(super) fn snapshot(agents: &[AgentConfigRust], session: Option<&str>) -> (Self, Option<PrimaryRole>) {
-        use super::config_store::{agent_is_team_ai_in, project_id_for_agent_in, read_projects_for_agent_projection};
+        let projects = super::config_store::read_projects_for_agent_projection();
+        Self::snapshot_in(agents, session, &projects)
+    }
+
+    fn snapshot_in(agents: &[AgentConfigRust], session: Option<&str>, projects: &[super::config_store::PartialProjectEntry]) -> (Self, Option<PrimaryRole>) {
+        use super::config_store::project_id_for_agent_in;
         use super::router::canonical_agent_peer_key;
 
         let mut snapshot = Self::default();
         let mut role = None;
-        let projects = read_projects_for_agent_projection();
         for agent in agents {
-            let Some(session_id) = agent.primary_session_id.as_ref() else { continue; };
-            if project_id_for_agent_in(&projects, &agent.id).is_none() {
+            if project_id_for_agent_in(projects, &agent.id).is_none() {
                 continue;
             }
-            snapshot.primary_ids.insert(session_id.clone());
-            let purpose = agent_is_team_ai_in(&projects, &agent.id).then_some("team-ai");
-            let personal = resolve_agent_workspace_mode(purpose, agent.enabled) == AgentWorkspaceMode::PersonalProactive;
+            let session_id = agent.primary_session_id.as_ref();
+            let personal = super::primary_session::effective_mode_in(projects, agent) == AgentWorkspaceMode::PersonalProactive;
+            if let Some(id) = session_id {
+                snapshot.primary_ids.insert(id.clone());
+            } else if !personal {
+                continue;
+            }
+            let current = session_id.filter(|_| personal);
+            let selected = session.is_some_and(|id| current.is_some_and(|current| current == id));
             let bindings = agent.primary_session_im_bindings.as_deref().unwrap_or_default();
             let mut role_bindings = Vec::new();
             for binding in bindings.iter().filter(|binding| {
@@ -98,12 +119,12 @@ impl PrimaryPeerSessions {
                 let key = canonical_agent_peer_key(&agent.id, &binding.session_key).into_owned();
                 let (_, peers) = snapshot.by_channel.entry(binding.channel_id.clone())
                     .or_insert_with(|| (agent.id.clone(), HashMap::new()));
-                if personal && session == Some(session_id.as_str()) && !peers.contains_key(&key) {
+                if selected && !peers.contains_key(&key) {
                     role_bindings.push(PrimaryImBinding { session_key: key.clone(), ..binding.clone() });
                 }
-                peers.insert(key, personal.then(|| session_id.clone()));
+                peers.insert(key, current.cloned());
             }
-            if personal && session == Some(session_id.as_str()) {
+            if selected {
                 role = Some((agent.id.clone(), role_bindings));
             }
         }

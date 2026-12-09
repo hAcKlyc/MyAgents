@@ -147,7 +147,7 @@ export type InboxAdmissionResult = {
   queued: boolean;
   error?: string;
   terminationUnconfirmed?: boolean;
-  dispatchAcceptance?: Promise<{ accepted: boolean; error?: string }>;
+  dispatchAcceptance?: Promise<{ accepted: boolean; error?: string; admissionUnconfirmed?: boolean }>;
 };
 
 export type InjectedTurnRequest = {

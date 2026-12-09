@@ -1,18 +1,25 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMetadata } from '../types/session';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
+import { withFileLock } from '../utils/file-lock';
 
 const mocks = vi.hoisted(() => ({
-  get: vi.fn(), update: vi.fn(), target: vi.fn(), catalog: vi.fn(), apply: vi.fn(), engine: vi.fn(), mcp: vi.fn(),
+  get: vi.fn(), update: vi.fn(), target: vi.fn(), catalog: vi.fn(), apply: vi.fn(), engine: vi.fn(), mcp: vi.fn(), config: vi.fn(), home: vi.fn(),
 }));
+vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<typeof import('../utils/platform')>(), getHomeDirOrNull: mocks.home }));
 vi.mock('../SessionStore', () => ({ getSessionMetadata: mocks.get, updateSessionMetadata: mocks.update }));
 vi.mock('../session-engine', () => ({ getSessionEngine: mocks.engine }));
 vi.mock('../sse', () => ({ broadcast: vi.fn() }));
 vi.mock('../utils/managed-codex-readiness', () => ({ isManagedCodexProviderReady: () => true }));
 vi.mock('../utils/session-snapshot', () => ({ snapshotForImSession: mocks.target }));
-vi.mock('../utils/admin-config', () => ({ resolveProviderEnv: () => undefined, resolveWorkspaceConfig: () => ({}) }));
+vi.mock('../utils/admin-config', () => ({ loadCurrentConfig: mocks.config, resolveProviderEnv: () => undefined, resolveWorkspaceConfig: () => ({}),
+  loadProjects: () => [{ id: 'project', agentId: 'agent', path: '/workspace' }],
+}));
 vi.mock('./im-model-selection', () => ({
-  agentContext: () => ({ config: {}, workspacePath: '/workspace', projectId: 'project', agent: { id: 'agent' } }),
+  agentContext: () => ({ config: {}, workspacePath: '/workspace', projectId: 'project', agent: mocks.config().agents[0] }),
   modelContext: mocks.catalog,
   sessionEffortChoices: () => ['high'],
   effortForModelSelection: () => 'high',
@@ -30,9 +37,9 @@ const next = {
   providerRoute: createConcreteProviderRoute('provider', 'new'),
   reasoningEffort: 'high', mcpEnabledServers: ['agent-tools'],
 };
-function request(fields: string[], expected?: string, active = false) {
+function request(fields: string[], expected?: string, active = false, signal?: AbortSignal, peer?: { channelId: string; keys: string[] }) {
   return handleAgentImSync(new Request('http://localhost' + AGENT_IM_SYNC_PATH, {
-    method: 'POST', body: JSON.stringify({ agentId: 'agent', sessionId: 'session', fields, expected }),
+    method: 'POST', body: JSON.stringify({ agentId: 'agent', sessionId: 'session', fields, expected, peer }), signal,
   }), active);
 }
 function catalog(requiresNewSession = false) {
@@ -43,12 +50,19 @@ function catalog(requiresNewSession = false) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.get.mockReturnValue(existing);
+  mocks.config.mockReturnValue({ agents: [{ id: 'agent' }] });
   mocks.target.mockReturnValue(next);
   mocks.update.mockImplementation(async (_id, patch, guard) => guard(existing) ? { ...existing, ...patch } : null);
   mocks.engine.mockReturnValue({ getCurrentSessionContext: () => ({ sessionId: 'session' }), isBusy: () => true, applyModelSelection: mocks.apply, updateMcpServers: mocks.mcp });
   mocks.apply.mockResolvedValue({ success: true, status: 'deferred' });
   mocks.mcp.mockResolvedValue({ success: true });
   catalog();
+});
+
+let routeFixtureHome: string | undefined;
+afterEach(() => {
+  if (routeFixtureHome) rmSync(routeFixtureHome, { recursive: true, force: true });
+  routeFixtureHome = undefined;
 });
 
 describe('syncing Agent defaults to a bound Session', () => {
@@ -85,6 +99,83 @@ describe('syncing Agent defaults to a bound Session', () => {
     mocks.get.mockReturnValue({ ...existing, configSnapshotAt: 'later' });
     expect((await request(['model'], token)).status).toBe(409);
     expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it.each(['binding changed', 'transport closed'])('blocks the prepared write after %s', async change => {
+    const { token } = await (await request(['model'])).json();
+    const controller = new AbortController();
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const write = vi.fn();
+    mocks.update.mockImplementationOnce(async (_id, patch, guard) => {
+      await blocked;
+      return guard(existing) ? write({ ...existing, ...patch }) : null;
+    });
+    const response = request(['model'], token, true, controller.signal);
+    await vi.waitFor(() => expect(mocks.update).toHaveBeenCalledOnce());
+    if (change === 'binding changed') {
+      mocks.config.mockReturnValue({ agents: [{ id: 'agent', primarySessionId: 'replacement' }] });
+    } else {
+      controller.abort();
+    }
+    resume();
+    expect((await response).status).toBe(409);
+    expect(write).not.toHaveBeenCalled();
+    expect(mocks.apply).not.toHaveBeenCalled();
+  });
+
+  it('keeps a valid peer selected after a different peer changes and rejects an ordinary route that moves before commit', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'myagents-sync-route-'));
+    routeFixtureHome = home;
+    mocks.home.mockReturnValue(home);
+    const dir = join(home, '.myagents', 'agents', 'agent', 'channels', 'channel');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'state.json');
+    const peer = { channelId: 'channel', keys: ['agent:agent:telegram:private:a', 'im:telegram:private:a'] };
+    const writeRoute = (sessionId: string) => writeFileSync(path, JSON.stringify({ activeSessions: [
+      { sessionKey: peer.keys[1], sessionId }, { sessionKey: 'im:telegram:private:b', sessionId: 'other' },
+    ] }));
+    writeRoute('session');
+    mocks.config.mockReturnValue({ agents: [{ id: 'agent', enabled: true, channels: [{ id: 'channel' }] }] });
+    const { token } = await (await request(['model'], undefined, false, undefined, peer)).json();
+    mocks.config.mockReturnValue({ agents: [{ id: 'agent', enabled: true, channels: [{ id: 'channel', peerProfiles: { 'im:telegram:private:b': {} } }] }] });
+    expect(await (await request(['model'], token, false, undefined, peer)).json()).toEqual({ status: 'saved' });
+
+    let resume!: () => void;
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    const write = vi.fn();
+    mocks.update.mockImplementationOnce(async (_id, patch, guard) => {
+      await blocked;
+      return guard(existing) ? write({ ...existing, ...patch }) : null;
+    });
+    const response = request(['model'], token, false, undefined, peer);
+    await vi.waitFor(() => expect(mocks.update).toHaveBeenCalledTimes(2));
+    writeRoute('replacement');
+    resume();
+    expect((await response).status).toBe(409);
+    expect(write).not.toHaveBeenCalled();
+
+    writeRoute('session');
+    let release!: () => void;
+    const claimed = vi.fn();
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    mocks.update.mockImplementationOnce(async (_id, patch, guard, authority) => {
+      let saved: SessionMetadata | undefined;
+      await authority(async () => {
+        if (!guard(existing)) return;
+        claimed();
+        await hold;
+        saved = { ...existing, ...patch };
+      });
+      return saved;
+    });
+    const committedResponse = request(['model'], token, false, undefined, peer);
+    await vi.waitFor(() => expect(claimed).toHaveBeenCalledOnce());
+    const replaceRoute = withFileLock({ lockPath: `${path}.lock`, timeoutMs: 0 }, async () => writeRoute('replacement'));
+    await expect(replaceRoute).rejects.toThrow(/busy/i);
+    release();
+    expect(await (await committedResponse).json()).toEqual({ status: 'saved' });
+    await expect(withFileLock({ lockPath: `${path}.lock` }, async () => writeRoute('replacement'))).resolves.toBeUndefined();
   });
 
   it('does not change the model or runtime when only tools were selected', async () => {

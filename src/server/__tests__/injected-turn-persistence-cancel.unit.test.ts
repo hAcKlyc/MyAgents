@@ -49,6 +49,7 @@ vi.mock('../SessionStore', async (importOriginal) => {
 
 import {
   appendSessionMessages,
+  claimPreparedSessionForTurnAdmission,
   commitPreparedSessionForFirstUserTurn,
   mutateSessionTranscript,
   saveSessionMetadata,
@@ -174,6 +175,27 @@ describe('injected-turn cancellation before user persistence', () => {
       expect.anything(),
     ]);
     expect(sdkMocks.query).not.toHaveBeenCalled();
+  });
+
+  it('keeps a published Session cancellable while its final binding check is pending', async () => {
+    vi.mocked(claimPreparedSessionForTurnAdmission).mockResolvedValueOnce({ status: 'already-committed', metadata: {
+      id: 'published', agentDir: workspace, title: 'Published', createdAt: '', lastActiveAt: '',
+    } });
+    const rechecking = deferred<void>();
+    const result = deferred<{ accepted: boolean; error?: string }>();
+    const beforeDispatch = Object.assign(async () => ({ accepted: true }), {
+      recheckBeforeAdmission: () => { rechecking.resolve(); return result.promise; },
+      cancel: () => result.resolve({ accepted: false, error: 'cancelled' }),
+    });
+    const admission = await enqueueUserMessage('stale heartbeat', [], undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, {
+        queueId: 'cancel-binding-admission', beforeDispatch, queueResponseModeOverride: 'turn', channelDelivery: NO_CHANNEL_DELIVERY,
+      });
+    await rechecking.promise;
+    await expect(cancelQueueItem('cancel-binding-admission')).resolves.toMatchObject({ status: 'cancelled' });
+    await expect(admission.dispatchAcceptance).resolves.toMatchObject({ accepted: false });
+    expect(getMessages().some(message => message.content === 'stale heartbeat')).toBe(false);
+    expect(getDispatchedTurnIdentity()).toBeNull();
   });
 
   it('cancels an admitted IM request while its user row is persisting before SDK yield', async () => {

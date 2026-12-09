@@ -3,7 +3,9 @@
 
 use super::{
     agent_channel::{lock_agent_channel_lifecycles, primary_mutation_lock},
-    config_store::{agent_is_team_ai, project_id_for_agent, read_agent_channel_ids_from_disk},
+    config_store::{agent_id_for_project_in, agent_is_team_ai, agent_is_team_ai_in, is_agent_workspace_archived_in,
+        project_id_for_agent, project_id_for_agent_in, read_agent_channel_ids_from_disk, read_current_projects_for_agent_projection,
+        PartialProjectEntry},
     enqueue::retire_primary_consumer,
     health::agent_channel_health_path,
     model_commands::{birth_session_id, create_birth_value},
@@ -38,7 +40,11 @@ pub(crate) fn effective_mode(agent_id: &str, enabled: bool) -> AgentWorkspaceMod
     resolve_agent_workspace_mode(agent_is_team_ai(agent_id).then_some("team-ai"), enabled)
 }
 
-fn read_agent(agent_id: &str) -> Result<AgentConfigRust, String> {
+pub(super) fn effective_mode_in(projects: &[PartialProjectEntry], agent: &AgentConfigRust) -> AgentWorkspaceMode {
+    resolve_agent_workspace_mode(agent_is_team_ai_in(projects, &agent.id).then_some("team-ai"), agent.enabled)
+}
+
+pub(super) fn read_agent(agent_id: &str) -> Result<AgentConfigRust, String> {
     let config = read_config_json(&config_path()?)?;
     let agent = config["agents"]
         .as_array()
@@ -99,6 +105,13 @@ fn normalize_binding_keys(agent_id: &str, bindings: &mut Vec<PrimaryImBinding>) 
 
 pub(crate) fn primary_agent_for_session(session_id: &str) -> Option<String> {
     primary_config(session_id).map(|agent| agent.id)
+}
+
+pub(crate) fn allows_primary_heartbeat(agent_id: &str, session_id: &str) -> bool {
+    let Ok(projects) = read_current_projects_for_agent_projection() else { return false; };
+    current_personal_agent(agent_id, &projects).is_some_and(|(_, agent)| {
+        agent.primary_session_id.as_deref() == Some(session_id) && agent.effective_heartbeat().enabled
+    })
 }
 
 /// Some(empty) is the desktop-only primary, independently of Channel availability.
@@ -345,19 +358,7 @@ async fn change_primary<R: Runtime>(
     if let Err(error) = commit {
         // The target was published by this call and no product intent references it.
         // Recheck config before cleanup because rename can succeed before an fsync error.
-        if primary_agent_for_session(&target).is_none() {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::sidecar::session_lifecycle::cmd_delete_session_if_unowned(
-                    app.state(),
-                    app.state(),
-                    app.state(),
-                    target,
-                    Vec::new(),
-                )
-                .await;
-            });
-        }
+        discard_unadopted_session(app, target);
         return Err(error);
     }
     if let Some(old) = previous.filter(|_| channel_birth) {
@@ -373,6 +374,18 @@ async fn change_primary<R: Runtime>(
     Ok(PrimarySessionChange {
         session_id: target,
     })
+}
+
+pub(super) fn discard_unadopted_session<R: Runtime>(app: &AppHandle<R>, target: String) {
+    if has_committed_primary_pointer(&target) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::sidecar::session_lifecycle::cmd_delete_session_if_unowned(
+            app.state(), app.state(), app.state(), target, Vec::new(),
+        ).await;
+    });
 }
 
 fn set_runtime_default(agent: &mut Value, snapshot: &Value) -> Result<(), String> {
@@ -430,12 +443,17 @@ fn require_personal(agent_id: &str) -> Result<AgentConfigRust, String> {
 }
 
 pub(crate) fn personal_agent_for_project(project_id: &str) -> Option<AgentConfigRust> {
-    let agent_id = super::agent_id_for_project(project_id)?;
-    if project_id_for_agent(&agent_id).as_deref() != Some(project_id) {
-        return None;
-    }
-    let agent = require_personal(&agent_id).ok()?;
-    (!super::is_agent_workspace_archived(&agent)).then_some(agent)
+    let projects = read_current_projects_for_agent_projection().ok()?;
+    let agent_id = agent_id_for_project_in(&projects, project_id)?;
+    let (current_project, agent) = current_personal_agent(agent_id, &projects)?;
+    (current_project == project_id).then_some(agent)
+}
+
+fn current_personal_agent<'a>(agent_id: &str, projects: &'a [PartialProjectEntry]) -> Option<(&'a str, AgentConfigRust)> {
+    let project_id = project_id_for_agent_in(projects, agent_id)?;
+    let agent = read_agent(agent_id).ok()?;
+    (effective_mode_in(projects, &agent) == AgentWorkspaceMode::PersonalProactive
+        && !is_agent_workspace_archived_in(&agent, projects)).then_some((project_id, agent))
 }
 
 /// Legacy Cron stored the Agent ID as the Task workspace ID. Resolve that
@@ -724,10 +742,25 @@ pub async fn cmd_update_primary_im_binding<R: Runtime>(
         result
     };
     match (agent.primary_session_id.as_deref(), candidate.as_ref(), existing) {
-        (Some(session_id), Some(binding), _) => {
+        (session_id, Some(binding), _) => {
+            let agents = app.state::<ManagedAgents>();
+            let live = live_channel(&agents, &agent_id, &channel_id).await;
+            // Publish under the same peer fence that protects ordinary Session
+            // mutations. The old route must not acquire a new setting after this commit.
+            let _peer = match &live {
+                Some(channel) => Some(channel.lock_peer(&session_key).await),
+                None => None,
+            };
             commit()?;
-            drop(_mutation);
-            sync_live_bindings(&app, &agent_id, std::slice::from_ref(binding), session_id).await;
+            if let (Some(channel), Some(session_id)) = (live, session_id) {
+                let manager = app.state::<ManagedSidecarManager>();
+                if let Err(error) = project_bound_peer(
+                    &channel.router, &channel.health, &channel.consumers, &manager,
+                    &binding.channel_id, &session_key, session_id,
+                ).await {
+                    ulog_warn!("[primary-session] Channel {} projection failed: {}", channel_id, error);
+                }
+            }
         }
         (Some(session_id), None, Some(binding)) => {
             let binding = PrimaryImBinding { session_key: session_key.to_string(), ..binding.clone() };
@@ -1492,10 +1525,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let current_routes = || super::super::session_delivery::PrimaryPeerSessions::for_current_agent(read_agent("agent").unwrap()).unwrap();
+        assert!(current_routes().accepts("three", &bindings[2].session_key, "session-2"));
 
         cmd_update_primary_im_binding(handle.clone(), "agent".into(), bindings[2].channel_id.clone(), bindings[2].session_key.clone(), false)
             .await
             .unwrap();
+        assert!(!current_routes().accepts("three", &bindings[2].session_key, "session-2"));
         assert!(
             HealthManager::new(agent_channel_health_path("agent", "three"))
                 .get_state()
@@ -1616,6 +1652,7 @@ mod tests {
             .await.unwrap();
         cmd_update_primary_im_binding(handle.clone(), "agent".into(), "three".into(), key.into(), true).await.unwrap();
         assert_eq!(primary_peer_session("agent", "three", key), Some(None));
+        assert!(!current_routes().accepts("three", key, "session-1"));
 
         let stale_router = Arc::new(Mutex::new(SessionRouter::new(home.clone())));
         let prior = serde_json::from_value(json!({

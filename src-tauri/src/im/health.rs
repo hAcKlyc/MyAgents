@@ -212,7 +212,13 @@ pub(super) fn write_health_state(path: &Path, state: &ImHealthState) -> Result<(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create health dir: {error}"))?;
     }
-    crate::workspace_files::path_safety::atomic_write_file(path, &json)
+    // SessionStore's Agent-default CAS observes this durable projection. Share
+    // the file fence through publication, including after an apply RPC times out.
+    let lock_path = path.with_extension("json.lock");
+    crate::utils::file_lock::with_file_lock_blocking(&lock_path, Default::default(), || {
+        crate::workspace_files::path_safety::atomic_write_file(path, &json)
+            .map_err(|error| crate::utils::file_lock::FileLockError::Io(std::io::Error::other(error)))
+    })
         .map_err(|error| format!("Failed to write health state: {error}"))
 }
 

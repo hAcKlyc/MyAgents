@@ -26,6 +26,29 @@ pub(super) fn caller(
         .ok_or_else(|| "A live Session process is required.".into())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PrimaryWake {
+    sidecar_id: String,
+    agent_id: String,
+    session_id: String,
+    generation: u64,
+}
+
+pub(super) async fn authorize_primary_wake(headers: HeaderMap, Json(wake): Json<PrimaryWake>) -> Json<Value> {
+    let Ok(evidence) = super::binding_evidence::observe(Some(&wake.agent_id), None, true) else {
+        return Json(json!({"ok": false, "accepted": false}));
+    };
+    let dispatch = get_sidecar_state().and_then(|sidecars| {
+        sidecars.lock().ok()?.acquire_session_dispatch(&wake.session_id).ok().flatten()
+    });
+    let accepted = dispatch.as_ref().is_some_and(|dispatch| dispatch.generation() == wake.generation)
+        && request_sidecar_generation(&headers).ok() == Some(wake.generation)
+        && caller(&headers, &wake.sidecar_id).is_ok_and(|source| source.product_session_id == wake.session_id)
+        && im::primary_session::allows_primary_heartbeat(&wake.agent_id, &wake.session_id);
+    Json(json!({"ok": true, "accepted": accepted, "bindingEvidence": evidence}))
+}
+
 pub(super) async fn channel_context_handler(
     headers: HeaderMap,
     Json(request): Json<ChannelContextRequest>,

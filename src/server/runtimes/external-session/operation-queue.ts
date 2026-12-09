@@ -283,12 +283,11 @@ export function clearExternalQueueOperationsWithCancellation(): ExternalQueuedMe
     item.settleDispatchAcceptance({ queued: false });
   }
   if (externalReservedDrainOperation?.kind === 'message') {
-    queuedMessages.push(externalReservedDrainOperation);
-    markExternalUserMessageRetracted(externalReservedDrainOperation);
-    externalReservedDrainOperation.context.beforeDispatch?.cancel?.();
-    externalReservedDrainOperation.settleDispatchAcceptance({
-      queued: false,
-    });
+    const reserved = externalReservedDrainOperation;
+    queuedMessages.push(reserved);
+    markExternalUserMessageRetracted(reserved);
+    reserved.context.beforeDispatch?.cancel?.();
+    reserved.settleDispatchAcceptance({ queued: false, admissionUnconfirmed: reserved.nativeAdmissionPending });
   }
   externalOperationQueue.length = 0;
   externalReservedDrainOperation = null;

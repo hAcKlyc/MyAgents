@@ -185,6 +185,8 @@ Agent 默认设置变更刷新新会话模板。普通 Agent 和 Team AI 的渠�
 
 Agent 设置的「全部同步」是显式本地操作。已保存的 Agent 默认值只为本次变更的字段提供目标值，Rust 在实际提交前核对当前路由和 Team AI 专属设置。运行中渠道使用原 Router 与 peer fence，停用渠道使用生命周期锁下的 `state.json`。兼容更新经 SessionStore 与对应 SessionEngine 生效，未运行的 Session 读取已保存快照。需要新建时先确认，再发布并持久换绑；共享主对话使用已有主指针入口。此操作的结果依据本地写入，从停用渠道恢复时沿用已经提交的路由。
 
+在线私聊加入主对话的配置提交与普通路由修改使用同一个 peer fence。SessionStore 持久写比较 Rust 已选目标相关的当前 Project、配置和持久路由投影。按 `projects.json.lock` → `config.json.lock` → 渠道 `state.json.lock` → Session 索引锁执行短时 CAS 与落盘，Rust Health 写入复用相同文件锁。请求超时释放原 Rust guard 后，这个顺序仍能阻止过期写入。配置已保存与 Runtime 后续应用分别结算。
+
 旧完整快照原样使用。legacy 活跃实例仅由对应 Session owner freeze；离线数据无法证明完整配置时拒绝恢复并引导 `/new`，保留历史，不能拿当前默认制造旧 snapshot。Cloud registered Agent 的 live-follow 生命周期保持独立。
 
 ### 4.4 私聊模型命令
@@ -336,7 +338,9 @@ request registry的清理权在admission route与runtime之间明确移交：adm
 
 ### 9.1 private target
 
-个人主动 Agent 的 Heartbeat 持有 `AgentInstance` 的单一 runner。Tick 与 `/api/im/wake` 取得已发布的主对话并经 SessionEngine 唤醒。零在线目标仍执行桌面轮次。非静默成功回复按当前在线绑定的各自渠道设置投递，换新后的旧轮次继续属于原 Session。归档与模式对账负责收敛 runner。
+个人主动 Agent 的 Heartbeat 持有 `AgentInstance` 的单一 runner。Tick 与 `/api/im/wake` 取得已发布的主对话并经 SessionEngine 唤醒。一次请求携带预期 Session、Sidecar 代次和本次手动文字，Runtime 准备完成时由 Rust 核对主角色、开关与进程代次。零在线目标仍执行桌面轮次。非静默成功回复按当前在线绑定的各自渠道设置投递，换新后的旧轮次继续属于原 Session。归档与模式对账负责收敛 runner。
+
+主对话唤醒携带其 Session 与 Sidecar generation，手动文字随本次请求交接。SessionEngine 在 Runtime 准备后向 Rust 核验当前主角色，废止的请求保留无关的待处理事件。手动命令仍以 runner 接纳唤醒信号为回执。
 
 Team AI 等沿私聊选址的 Heartbeat 路径复用 `lastActivePrivateTarget { channelId, sessionKey }`。该字段只由私聊用户消息或 handover 更新，群聊活动不能覆盖。Task 仅在显式选择 Agent 范围的最近私聊时复用这里的选址规则。
 
@@ -454,4 +458,6 @@ Channel 路由使用 Adapter 已验证的协议身份；OpenClaw 从注册后的
 
 Task 自动回报使用 `ConversationRef { channelId, sessionKey }`。`im::task_notification` 从既有配置、health、ChannelOwner 和 Router 解析目标，不新增聊天存储。固定 Channel 的 `recent-private` 只在该连接内选择私聊；Agent 范围允许跨连接，沿用最近私聊的选址规则。两者均不经过 Heartbeat 待发队列或唤醒流程。首次解析后由 TaskStore 固定聊天地址与连接归属；目标离线时等待，归属变化时失败，不改投其他联系人。
 
-交接前在 ChannelOwner 的 peer fence 内初始化当前 Session，复用 Inbox delivery lease。排队后的 `beforeDispatch` 再检查绑定，换绑使旧队列项失效，由 Task 通知作业重新解析同一个聊天。TaskStore 在准确 Session 接纳后记录 handed-off，不调用 IM `channel_send`；目标 Session 使用自己的普通回复/显式工具发送路径。auto/tool_only 只控制外发方式，均允许交接输入。普通 ReplyRouter、显式 handoff、Heartbeat 与 Goal 的生命周期不变。状态与重试规则由 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录) 统一说明。
+交接前在 ChannelOwner 的 peer fence 内初始化当前 Session，复用 Inbox delivery lease。排队和 Runtime 接纳前使用同一投递授权，读取当前配置与 Router，并复用主对话的 `PrimaryPeerSessions` 避免把解绑后的旧投影当作普通路由。节点回调复检期间不重新取得交接方的 peer fence。换绑使旧队列项失效，由 Task 通知作业重新解析同一个聊天。TaskStore 在准确 Session 接纳后记录 handed-off，目标 Session 使用自己的普通回复/显式工具发送路径。auto/tool_only 只控制外发方式，均允许交接输入。普通 ReplyRouter、显式 handoff、Heartbeat 与 Goal 的生命周期不变。状态与重试规则由 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录) 统一说明。
+
+Task 与个人 Heartbeat 的最终 Rust 授权附带本地绑定文件的版本。Sidecar 在实际准入前比较文件版本。DSH 在完成 Runtime 输入准备后，按设置同步的文件锁顺序校验版本并写入已有恢复日志。Rust 授权调用在文件锁外，Native RPC 在提交后发送。Task 遇到尚未确认的原生回执按 `unknown` 结算，即使当前进程随后已停止。

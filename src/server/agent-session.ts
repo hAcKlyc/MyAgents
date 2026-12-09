@@ -5406,7 +5406,7 @@ async function commitPreparedSessionAfterUserMessagePersist(
 export async function claimPreparedMaterializationForTurnAdmission(
   messageText: string,
   origin?: SessionOrigin,
-): Promise<boolean> {
+): Promise<'claimed' | 'already-committed' | null> {
   const pendingMaterialization = getPendingDesktopMaterialization();
   const targetSessionId = pendingMaterialization?.targetSessionId ?? sessionId;
   const visibleText = resolveVisibleUserTurnText(messageText)?.trim();
@@ -5423,18 +5423,18 @@ export async function claimPreparedMaterializationForTurnAdmission(
   );
 
   if (claim.status === 'claimed' || claim.status === 'already-committed') {
-    return true;
+    return claim.status;
   }
   // A genuinely lazy pending session has no metadata until the first admitted
   // user turn. That is distinct from a renderer-prepared target disappearing:
   // the latter still has an in-process transaction and must fail closed.
   if (claim.status === 'not-found' && !pendingMaterialization) {
-    return true;
+    return 'already-committed';
   }
   console.warn(
     `[agent] prepared turn-admission claim refused target=${targetSessionId} source=${pendingMaterialization?.priorSessionId ?? '-'} status=${claim.status}`,
   );
-  return false;
+  return null;
 }
 
 async function persistMessagesToStorageAndCommitPreparedFirstUserTurn(
@@ -14666,21 +14666,9 @@ async function* messageGenerator(
       }
     }
 
-    if (item.beforeDispatch?.recheckBeforeAdmission) {
-      try {
-        guardResult = await item.beforeDispatch.recheckBeforeAdmission();
-      } catch (error) {
-        guardResult = { accepted: false, error: error instanceof Error ? error.message : String(error) };
-      }
-      if (!guardResult.accepted || isPromotedItemCanceled(item.id)) {
-        await rejectPromotedMessageBeforeDispatch(item, guardResult.accepted
-          ? { accepted: false, code: 'dispatch_canceled', error: 'Queue item was cancelled' }
-          : guardResult);
-        continue;
-      }
-    }
     setCommittingTurnAdmissionQueueId(item.id);
-    if (!await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin)) {
+    const materialized = await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin);
+    if (!materialized) {
       setCommittingTurnAdmissionQueueId(null);
       await rejectPromotedMessageBeforeDispatch(item, {
         accepted: false,
@@ -14690,6 +14678,24 @@ async function* messageGenerator(
       continue;
     }
 
+    // A routing verdict can expire while the prepared Session claim waits on
+    // storage. Make the last owner check after preparation, before user input.
+    if (item.beforeDispatch?.recheckBeforeAdmission) {
+      if (materialized === 'already-committed') setCommittingTurnAdmissionQueueId(null);
+      try {
+        guardResult = await item.beforeDispatch.recheckBeforeAdmission();
+      } catch (error) {
+        guardResult = { accepted: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (!guardResult.accepted || isPromotedItemCanceled(item.id)) {
+        setCommittingTurnAdmissionQueueId(null);
+        await rejectPromotedMessageBeforeDispatch(item, guardResult.accepted
+          ? { accepted: false, code: 'dispatch_canceled', error: 'Queue item was cancelled' }
+          : guardResult);
+        continue;
+      }
+      setCommittingTurnAdmissionQueueId(item.id);
+    }
     if (guardResult?.validateAtCommit) {
       let commitResult: DispatchGuardResult;
       try {

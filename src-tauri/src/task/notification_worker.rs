@@ -341,8 +341,6 @@ pub(crate) async fn deliver_result_to_session(
 ) -> Result<Option<DeliverOutcome>, String> {
     let attempt = delivery.attempt_id.as_deref().ok_or("Missing notification attempt")?;
     let primary_only = delivery.primary_workspace_id.is_some();
-    let primary_guard = primary_only || delivery.agent_id.as_deref().zip(delivery.target.as_ref())
-        .is_some_and(|(agent, address)| primary_session::primary_peer_session(agent, &address.channel_id, &address.session_key).is_some());
     let paired = paired_delivery(store, task_id, delivery).await.and_then(|peer| paired_admission(&peer, session_id));
     store.mutate_notification(task_id, &delivery.id, Some(attempt), |d| {
         if d.state != DeliveryState::Waiting { return Err("Notification is no longer waiting".into()); }
@@ -370,7 +368,7 @@ pub(crate) async fn deliver_result_to_session(
         "version":1,"type":"task.result","eventId":attempt,"createdAt":chrono::Utc::now().to_rfc3339(),
         "sourceSessionId":delivery.execution_session_id,"targetSessionId":session_id,
         "taskId":task_id,"deliveryId":delivery.id,"attemptId":attempt,
-        "conversation":delivery.target,"primaryOnly":primary_only,"primaryGuard":primary_guard,"title":delivery.title,"payload":delivery.result,
+        "conversation":delivery.target,"primaryOnly":primary_only,"title":delivery.title,"payload":delivery.result,
         "statusOnly":status_only,"sameSession":delivery.execution_session_id.as_deref() == Some(session_id)
     }));
     Ok(Some(match prepare_existing_delivery(app, manager, message, workspace_path).await {

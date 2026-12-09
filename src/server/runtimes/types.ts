@@ -645,6 +645,8 @@ export interface AgentRuntime {
     options?: {
       clientUserMessageId?: string;
       clientOperationId?: string;
+      /** Complete Product admission after asynchronous native input preparation. */
+      beforeDispatch?: () => Promise<void>;
       /** Recovered roots remain turn-boundary-only until their exact terminal settles. */
       allowRealtimeSteer?: boolean;
     },

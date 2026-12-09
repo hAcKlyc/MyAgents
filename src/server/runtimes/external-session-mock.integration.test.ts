@@ -447,6 +447,7 @@ class FakeRuntime implements AgentRuntime {
     _images?: Parameters<AgentRuntime['sendMessage']>[2],
     options?: Parameters<AgentRuntime['sendMessage']>[3],
   ): Promise<void> {
+    await options?.beforeDispatch?.();
     if (this.rejectDispatchAck) {
       this.sentMessages.push(message);
       if (this.rejectedSendGate) await this.rejectedSendGate;
@@ -9566,13 +9567,17 @@ describe('external SessionEngine with fake runtime', () => {
     await waitFor(()=>harness.runtime.sentMessages.includes('existing'),'existing work');
     let bound = true;
     const admitted = vi.fn(); const terminal = vi.fn();
+    const recheck = vi.fn(async () => bound
+      ? { accepted: true }
+      : { accepted: false, error: 'binding changed', code: 'binding_changed' });
     const relay = runInjectedTurn(harness,{...request,prompt:'stale notification',queueId:'stale-attempt',assistantChannelDelivery:'caller-owned',onEnqueued:admitted,onTerminal:terminal,
-      beforeDispatch:async()=>bound ? {accepted:true as const} : {accepted:false as const,error:'binding changed',code:'binding_changed'}});
+      beforeDispatch: Object.assign(async () => ({ accepted: true }), { recheckBeforeAdmission: recheck }) });
     await waitFor(()=>admitted.mock.calls.length===1,'short notification admission');
     expect(harness.runtime.sentMessages).not.toContain('stale notification');
     bound=false;
     await expect(active).resolves.toMatchObject({success:true});
     await expect(relay).resolves.toMatchObject({success:false});
+    expect(recheck).toHaveBeenCalled();
     expect(harness.runtime.sentMessages).not.toContain('stale notification');
     const finalTerminal=vi.fn();
     await expect(runInjectedTurn(harness,{...request,prompt:'fresh notification',queueId:'fresh-attempt',assistantChannelDelivery:'caller-owned',onTerminal:finalTerminal})).resolves.toMatchObject({success:true});
@@ -9581,6 +9586,166 @@ describe('external SessionEngine with fake runtime', () => {
     await harness.engine.recordNotificationEvent('status-event','Task status changed');
     await harness.engine.recordNotificationEvent('status-event','Task status changed');
     expect((await harness.sessionStore.getSessionData(sessionId))?.messages.filter(message=>message.id==='status-event')).toHaveLength(1);
+  });
+
+  it.each(['dsh', 'codex', 'claude-code'] as const)('rechecks a cold %s binding after Runtime startup and before input', async runtimeType => {
+    const harness = await createHarness([], { runtimeType, deferStart: true });
+    const sessionId = `cold-primary-${runtimeType}`;
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, { recursive: true });
+    let current = true;
+    const recheck = vi.fn(async () => ({ accepted: current, error: 'Primary heartbeat target changed' }));
+    const result = runInjectedTurn(harness, {
+      prompt: 'stale heartbeat', sessionId, workspacePath, scenario: { type: 'desktop' },
+      assistantChannelDelivery: 'caller-owned', timeoutMs: 2000, pollMs: 10,
+      beforeDispatch: Object.assign(async () => ({ accepted: true }), { recheckBeforeAdmission: recheck }),
+    });
+    try {
+      await waitFor(() => harness.runtime.startSessionInitialMessages.length > 0, 'cold Runtime startup');
+      expect(recheck).not.toHaveBeenCalled();
+      current = false;
+    } finally {
+      harness.runtime.releaseStart();
+    }
+    await expect(result).resolves.toMatchObject({ success: false, enqueued: false });
+    expect(recheck).toHaveBeenCalled();
+    expect(harness.runtime.sentMessages).toEqual([]);
+  });
+
+  it.each(['runtime preparation', 'journal commit', 'request cancellation', 'unrelated configuration write'])('checks DSH binding during %s before persisting a root', async boundary => {
+    const harness = await createHarness([{ kind: 'success', text: 'warm' }, { kind: 'success', text: 'admitted' }], { runtimeType: 'dsh' });
+    const sessionId = 'dsh-primary-native-preparation';
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, { recursive: true });
+    await expect(runInjectedTurn(harness, {
+      prompt: 'warm', sessionId, workspacePath, scenario: { type: 'desktop' }, timeoutMs: 2_000, pollMs: 10,
+    })).resolves.toMatchObject({ success: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    const { bindingCommitEvidence } = await import('../utils/binding-commit');
+    const { withFileLock } = await import('../utils/file-lock');
+    const root = join(harness.home, '.myagents');
+    const config = join(root, 'config.json');
+    const agent = { id: 'fixture', primarySessionId: sessionId };
+    writeFileSync(config, JSON.stringify({ agents: [agent] }));
+    const evidence = [
+      { file: 'projects.json', checks: [], values: [] },
+      { file: 'config.json', checks: [{ steps: ['agents', { key: 'id', values: [agent.id] }], fields: ['primarySessionId'] }],
+        values: [[[sessionId]]] },
+    ];
+    const preparing = Promise.withResolvers<void>();
+    const dispatch = Promise.withResolvers<void>();
+    const send = harness.runtime.sendMessage.bind(harness.runtime);
+    vi.spyOn(harness.runtime, 'sendMessage').mockImplementation(async (...args) => {
+      preparing.resolve();
+      await dispatch.promise;
+      await send(...args);
+    });
+    let bound = true;
+    let requestActive = true;
+    const stale = () => ({ accepted: false, error: 'binding changed' });
+    const recheck = vi.fn(async () => bound ? bindingCommitEvidence(evidence, stale, () => requestActive) : stale());
+    const input = await harness.engine.enqueueInboxMessage({
+      text: 'guarded input', sessionId, workspacePath, sessionOnly: true,
+      beforeDispatch: Object.assign(async () => ({ accepted: true }), { recheckBeforeAdmission: recheck }),
+    });
+    try {
+      await preparing.promise;
+      expect(recheck).not.toHaveBeenCalled();
+      if (boundary === 'runtime preparation') bound = false;
+      else await withFileLock({ lockPath: `${config}.lock` }, async () => {
+        dispatch.resolve();
+        await vi.waitFor(() => expect(recheck).toHaveBeenCalledOnce());
+        if (boundary === 'request cancellation') requestActive = false;
+        else writeFileSync(config, JSON.stringify({ agents: [boundary === 'journal commit'
+          ? { ...agent, primarySessionId: 'replacement' } : { ...agent, model: 'other model' }] }));
+      });
+    } finally {
+      dispatch.resolve();
+    }
+    if (boundary === 'unrelated configuration write') {
+      await expect(input.dispatchAcceptance).resolves.toMatchObject({ accepted: true });
+      expect(harness.runtime.sentMessages).toEqual(['warm', 'guarded input']);
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+      return;
+    }
+    await expect(input.dispatchAcceptance).resolves.toMatchObject({ accepted: false, error: 'binding changed' });
+    expect(harness.runtime.sentMessages).toEqual(['warm']);
+    expect(harness.sessionStore.getSessionMetadata(sessionId)?.pendingDshRootOperation).toBeUndefined();
+    expect((await harness.sessionStore.getSessionData(sessionId))?.messages.map(message => message.content)).not.toContain('guarded input');
+  });
+
+  it.each(['dsh', 'codex'] as const)('rejects a stale realtime %s Task input without losing the current turn', async runtimeType => {
+    const harness = await createHarness([{ kind: 'success', text: 'current answer', completeDelayMs: 400 }], {
+      runtimeType, realtimeSteering: true,
+    });
+    const sessionId = `realtime-stale-binding-${runtimeType}`;
+    const workspacePath = join(harness.home, 'workspace');
+    const active = await harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, 'current turn'));
+    await active.dispatchAcceptance;
+    if (runtimeType === 'dsh') {
+      const steer = harness.runtime.steerMessage!.bind(harness.runtime);
+      harness.runtime.steerMessage = async (process, message, images, options) => {
+        await options?.beforeDispatch?.({ clientOperationId: options.clientOperationId!, inputFingerprint: 'a'.repeat(64) });
+        await steer(process, message, images, options);
+      };
+    }
+    const lateGuard = vi.fn(async () => ({ accepted: false, error: 'binding changed' }));
+    const input = await harness.engine.enqueueInboxMessage({
+      text: 'stale Task', sessionId, workspacePath, queueId: 'stale-attempt',
+      beforeDispatch: Object.assign(async () => ({ accepted: true }), { recheckBeforeAdmission: lateGuard }),
+    });
+    await expect(input.dispatchAcceptance).resolves.toMatchObject({ accepted: false, error: 'binding changed' });
+    expect(lateGuard).toHaveBeenCalledOnce();
+    expect(harness.runtime.steeredMessages).toEqual([]);
+    expect(harness.sessionStore.getSessionMetadata(sessionId)?.pendingDshInputs ?? []).toEqual([]);
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+  });
+
+  it.each([false, true])('keeps a lost guarded native receipt unknown even after Runtime stops (warm: %s)', async warm => {
+    const harness = await createHarness([{ kind: 'success', text: 'warm' }]);
+    const sessionId = `lost-native-binding-ack-${warm}`;
+    const workspacePath = join(harness.home, 'workspace');
+    if (warm) {
+      const active = await harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, 'warm'));
+      await active.dispatchAcceptance;
+      await harness.engine.waitIdle(2_000, 10);
+    }
+    const send = vi.spyOn(harness.runtime, 'sendMessage').mockRejectedValueOnce(new Error('native acknowledgement lost'));
+    const allow = async () => ({ accepted: true });
+    const input = await harness.engine.enqueueInboxMessage({
+      text: 'may have been accepted', sessionId, workspacePath, queueId: 'attempt', sessionOnly: true,
+      beforeDispatch: Object.assign(allow, { recheckBeforeAdmission: allow }),
+    });
+    await expect(input.dispatchAcceptance).resolves.toMatchObject({ accepted: false, admissionUnconfirmed: true });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it('preserves unknown when Stop clears a reserved Task input waiting for native acknowledgement', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'warm' }]);
+    const sessionId = 'stop-with-unconfirmed-native-receipt';
+    const workspacePath = join(harness.home, 'workspace');
+    const active = await harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, 'warm'));
+    await active.dispatchAcceptance;
+    await harness.engine.waitIdle(2_000, 10);
+    const sent = Promise.withResolvers<void>();
+    const acknowledgement = Promise.withResolvers<void>();
+    vi.spyOn(harness.runtime, 'sendMessage').mockImplementationOnce(async () => {
+      sent.resolve();
+      await acknowledgement.promise;
+      throw new Error('native acknowledgement lost');
+    });
+    const allow = async () => ({ accepted: true });
+    const input = await harness.engine.enqueueInboxMessage({
+      text: 'may have been accepted', sessionId, workspacePath, queueId: 'attempt', sessionOnly: true,
+      beforeDispatch: Object.assign(allow, { recheckBeforeAdmission: allow }),
+    });
+    try {
+      await sent.promise;
+      await harness.engine.stopTurn();
+      await expect(input.dispatchAcceptance).resolves.toMatchObject({ accepted: false, admissionUnconfirmed: true });
+    } finally {
+      acknowledgement.resolve();
+    }
   });
 
   it.each(['dsh', 'codex', 'claude-code'] as const)('admits a busy %s Inbox immediately, then dispatches through the same boundary queue', async runtimeType => {

@@ -1478,6 +1478,7 @@ export class DshRuntime implements AgentRuntime {
     clientUserMessageId: string,
     requestedClientOperationId?: string,
     allowRealtimeSteer = true,
+    beforeDispatch?: () => Promise<void>,
   ): Promise<void> {
     if (process.activeOperationId) throw new Error('DSH already owns an active root turn');
     // Global collaboration choices become effective through the existing
@@ -1507,10 +1508,12 @@ export class DshRuntime implements AgentRuntime {
     process.operationUserMessages.set(clientOperationId, clientUserMessageId);
     try {
       await process.configuration.preparedProvider?.beforeTurn();
+      const input = await this.canonicalInput(process, message, images);
+      await beforeDispatch?.();
       const result = await process.host.request('turn/start', {
         clientOperationId,
         clientUserMessageId,
-        input: await this.canonicalInput(process, message, images),
+        input,
         configRevision: process.configuration.revision,
         extensionDigest: process.extensionDigest,
         executionEnvironmentRevision: process.executionEnvironment.revision,
@@ -1549,6 +1552,7 @@ export class DshRuntime implements AgentRuntime {
       options?.clientUserMessageId ?? `user-${randomUUID()}`,
       options?.clientOperationId,
       options?.allowRealtimeSteer !== false,
+      options?.beforeDispatch,
     );
   }
 

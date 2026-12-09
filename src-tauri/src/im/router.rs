@@ -1406,6 +1406,13 @@ pub(super) fn canonical_agent_peer_key<'a>(agent_id: &str, key: &'a str) -> std:
     }
 }
 
+pub(crate) fn peer_binding_keys(agent_id: Option<&str>, key: &str) -> Vec<String> {
+    let Some(agent_id) = agent_id else { return vec![key.to_owned()]; };
+    let canonical = canonical_agent_peer_key(agent_id, key);
+    let legacy = canonical.strip_prefix(&format!("agent:{agent_id}:")).map(|peer| format!("im:{peer}"));
+    std::iter::once(canonical.into_owned()).chain(legacy).collect()
+}
+
 /// Collapse legacy aliases while retaining every Session owned by that peer.
 pub(super) fn merge_peer_history(
     agent_id: Option<&str>,

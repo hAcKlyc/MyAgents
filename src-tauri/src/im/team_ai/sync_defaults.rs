@@ -5,9 +5,10 @@ use super::{
 };
 use crate::im::{
     agent_channel::{agent_channel_lifecycle_lock, primary_mutation_lock},
+    config_store::{is_agent_workspace_archived_in, project_id_for_agent_in, read_current_projects_for_agent_projection},
     enqueue, primary_session,
-    router::canonical_agent_peer_key,
-    types::{ImActiveSession, ImHealthState, PeerSessionHistory},
+    router::{canonical_agent_peer_key, peer_binding_keys},
+    types::{AgentWorkspaceMode, ImActiveSession, ImHealthState, PeerSessionHistory},
 };
 use crate::sidecar::{acquire_session_lifecycle, release_session_sidecar, ManagedSidecarManager};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,14 @@ struct Target {
     session: String,
     #[serde(default)]
     primary_bindings: Vec<(String, String)>,
+}
+
+impl Target {
+    fn peer_scope(&self, agent: &str) -> Option<Value> {
+        let channel_id = self.channel.as_deref()?;
+        let keys = peer_binding_keys(Some(agent), &self.key);
+        Some(json!({ "channelId": channel_id, "keys": keys }))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -180,7 +189,7 @@ async fn plan_request(
         port,
         SYNC_PATH,
         Some(&json!({
-            "agentId": agent, "sessionId": target.session, "fields": fields,
+            "agentId": agent, "sessionId": target.session, "fields": fields, "peer": target.peer_scope(agent),
         })),
     )
     .await?;
@@ -194,7 +203,7 @@ async fn apply_session(
     fields: &[SyncField],
     plan: &Plan,
 ) -> Result<Value, String> {
-    let body = json!({ "agentId": agent, "sessionId": target.session, "fields": fields, "expected": plan.token });
+    let body = json!({ "agentId": agent, "sessionId": target.session, "fields": fields, "expected": plan.token, "peer": target.peer_scope(agent) });
     let lifecycle = acquire_session_lifecycle(&[&target.session]).await;
     let dispatch = manager
         .lock()
@@ -370,7 +379,7 @@ async fn apply_target(
         return Ok(apply_status(&response));
     };
     let agents = app.state::<crate::im::ManagedAgents>();
-    let lifecycle = agent_channel_lifecycle_lock(agent, channel);
+    let _channel = agent_channel_lifecycle_lock(agent, channel).lock_owned().await;
     if let Some(live) = live_channel(&agents, agent, channel).await {
         let _work = live.gate.try_enter().ok_or("Channel is stopping")?;
         let fence = live
@@ -396,12 +405,15 @@ async fn apply_target(
             return Ok(apply_status(&response));
         };
         let new_id = birth(app, manager, selection).await?;
-        let owner = {
+        let owner = async {
             let _projection = live.health.lock_active_sessions_projection().await;
             let mut router = live.router.lock().await;
             let _target = acquire_session_lifecycle(&[&new_id]).await;
             if crate::session_metadata::persisted_session_workspace(&new_id).is_none() {
                 return Err("New Session was not persisted".into());
+            }
+            if !follows_agent(agent, channel, &target.key)? {
+                return Err("Conversation settings or binding changed".into());
             }
             let transition = router.stage_materialized_session_binding(&target.key, &new_id);
             if let Err(error) = live
@@ -412,8 +424,9 @@ async fn apply_target(
                 router.rollback_peer_binding_transition(&transition);
                 return Err(error);
             }
-            router.sidecar_owner(&target.key)
-        };
+            Ok(router.sidecar_owner(&target.key))
+        }.await;
+        let owner = finish_replacement(app, new_id, owner)?;
         enqueue::retire_im_consumer(&live.consumers, manager, &target.key).await;
         if let Err(error) = release_session_sidecar(manager, &target.session, &owner).await {
             crate::ulog_warn!(
@@ -423,10 +436,7 @@ async fn apply_target(
         }
         return Ok("replaced");
     }
-    let _channel = lifecycle.lock().await;
-    if live_channel(&agents, agent, channel).await.is_some()
-        || !follows_agent(agent, channel, &target.key)?
-    {
+    if !follows_agent(agent, channel, &target.key)? {
         return Err("Conversation settings or lifecycle changed".into());
     }
     let mut state = read_health(agent, channel)?;
@@ -441,22 +451,39 @@ async fn apply_target(
         return Ok(apply_status(&response));
     };
     let new_id = birth(app, manager, selection).await?;
-    let _target = acquire_session_lifecycle(&[&new_id]).await;
-    let workspace = crate::session_metadata::persisted_session_workspace(&new_id)
-        .ok_or("New Session was not persisted")?
-        .agent_dir;
-    change_offline_binding(agent, &mut state, target, &new_id, workspace)?;
-    health::write_health_state(&health::agent_channel_health_path(agent, channel), &state)?;
+    let committed = async {
+        let _target = acquire_session_lifecycle(&[&new_id]).await;
+        if !follows_agent(agent, channel, &target.key)? {
+            return Err("Conversation settings or binding changed".into());
+        }
+        let workspace = crate::session_metadata::persisted_session_workspace(&new_id)
+            .ok_or("New Session was not persisted")?.agent_dir;
+        change_offline_binding(agent, &mut state, target, &new_id, workspace)?;
+        health::write_health_state(&health::agent_channel_health_path(agent, channel), &state)
+    }.await;
+    finish_replacement(app, new_id, committed)?;
     Ok("replaced")
 }
 
-fn follows_agent(agent: &str, channel: &str, key: &str) -> Result<bool, String> {
-    Ok(agent_config(agent)?
-        .channels
-        .iter()
-        .any(|row| row.id == channel)
-        && primary_session::primary_peer_session(agent, channel, key).is_none()
-        && stored_peer_profile(agent, channel, key).is_none())
+fn finish_replacement<T>(app: &AppHandle, candidate: String, committed: Result<T, String>) -> Result<T, String> {
+    if committed.is_err() {
+        primary_session::discard_unadopted_session(app, candidate);
+    }
+    committed
+}
+
+fn follows_agent(agent_id: &str, channel_id: &str, key: &str) -> Result<bool, String> {
+    let agent = primary_session::read_agent(agent_id)?;
+    let projects = read_current_projects_for_agent_projection()?;
+    if project_id_for_agent_in(&projects, agent_id).is_none() || is_agent_workspace_archived_in(&agent, &projects) {
+        return Err("Agent workspace is unavailable or ambiguous".into());
+    }
+    let Some(channel) = agent.channels.iter().find(|row| row.id == channel_id) else { return Ok(false); };
+    Ok(match primary_session::effective_mode_in(&projects, &agent) {
+        AgentWorkspaceMode::PersonalProactive => !primary_session::has_binding(&agent, channel_id, key),
+        AgentWorkspaceMode::TeamAi => !channel.peer_profiles.contains_key(key),
+        AgentWorkspaceMode::Standard => true,
+    })
 }
 
 fn apply_status(response: &Value) -> &'static str {

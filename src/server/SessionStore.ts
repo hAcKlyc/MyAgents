@@ -4370,12 +4370,14 @@ export async function updateSessionMetadata(
      * the user renamed during the multi-second LLM call (review #3).
      */
     precondition?: (current: SessionMetadata) => boolean,
+    /** Protect an external authority observation through the durable write. */
+    withAuthority?: (write: () => Promise<void>) => Promise<void>,
 ): Promise<SessionMetadata | null> {
     if ('mcpEnabledServers' in updates) {
         updates = { ...updates, mcpEnabledServers: normalizeMcpSelection(updates.mcpEnabledServers) };
     }
     const active = activeTranscripts.get(sessionId);
-    if (active && updates.pinned === undefined && !precondition) {
+    if (active && updates.pinned === undefined && !precondition && !withAuthority) {
         if (active.isRevoked) return null;
         const current = active.metadata;
         if (changesPendingDshAuthority(current, updates)) return null;
@@ -4399,7 +4401,7 @@ export async function updateSessionMetadata(
     // — all atomic. (review-by-codex F3.)
     ensureStorageDir();
     let result: SessionMetadata | null = null;
-    await withSessionsLock(async () => {
+    const write = () => withSessionsLock(async () => {
         const all = readSessionsIndexForWrite();
         const idx = all.findIndex(s => s.id === sessionId);
         if (idx < 0) {
@@ -4440,6 +4442,7 @@ export async function updateSessionMetadata(
             console.error('[SessionStore] updateSessionMetadata write failed:', error);
         }
     });
+    await (withAuthority ? withAuthority(write) : write());
     if (result && active) active.adoptPublishedMetadata(result);
     return result;
 }

@@ -585,7 +585,8 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         request.sessionOnly ? 'turn' : 'realtime',
       );
       const dispatchAcceptance = result.dispatch.then(
-        dispatched => ({ accepted: dispatched.queued && !dispatched.error, error: dispatched.error }),
+        dispatched => ({ accepted: dispatched.queued && !dispatched.error && !dispatched.admissionUnconfirmed, error: dispatched.error,
+          admissionUnconfirmed: dispatched.admissionUnconfirmed || dispatched.terminationUnconfirmed }),
         () => ({ accepted: false, error: 'external runtime dispatch failed' }),
       );
       return {

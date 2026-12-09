@@ -132,6 +132,7 @@ export interface ExternalConfigApplyResult {
 export type ExternalSendResult = {
   queued: boolean;
   error?: string;
+  admissionUnconfirmed?: boolean;
   /** The runtime may have consumed the turn and its process could not be stopped. */
   terminationUnconfirmed?: boolean;
 };
@@ -162,6 +163,8 @@ export interface ExternalMessageOperation {
   deferredDispatchAccepted?: () => void;
   /** Stable Product-minted identity reused by DSH admission and crash recovery. */
   dshClientOperationId?: string;
+  /** Native send started and has not returned an acceptance. */
+  nativeAdmissionPending?: boolean;
   /** Dispatch settlement belongs to every operation, including direct error retries. */
   dispatchAcceptance: Promise<ExternalSendResult>;
   settleDispatchAcceptance: (result: ExternalSendResult) => void;

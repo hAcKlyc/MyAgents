@@ -41,11 +41,11 @@ const mocks = vi.hoisted(() => {
       const options = args[11] as {
         queueId?: string;
         beforeUserPersistence?: () => Promise<{ accepted: boolean; error?: string }>;
-        beforeDispatch?: () => Promise<{
+        beforeDispatch?: (() => Promise<{
           accepted: boolean;
           error?: string;
           validateAtCommit?: () => { accepted: boolean; error?: string };
-        }>;
+        }>) & { recheckBeforeAdmission?: () => Promise<{ accepted: boolean; error?: string }> };
         onTerminal?: (outcome: {
           status: 'complete' | 'stopped';
           assistantMessagePresent: boolean;
@@ -62,11 +62,12 @@ const mocks = vi.hoisted(() => {
         };
       }
       const dispatchAcceptance: Promise<{ accepted: boolean; error?: string }> = options?.beforeDispatch
-        ? options.beforeDispatch().then(result => (
-          result.accepted && result.validateAtCommit
-            ? result.validateAtCommit()
-            : result
-        ))
+        ? options.beforeDispatch().then(async result => {
+          if (result.accepted && options.beforeDispatch?.recheckBeforeAdmission) {
+            result = await options.beforeDispatch.recheckBeforeAdmission();
+          }
+          return result.accepted && result.validateAtCommit ? result.validateAtCommit() : result;
+        })
         : Promise.resolve({ accepted: true });
       queueMicrotask(() => {
         void (async () => {
@@ -1746,6 +1747,23 @@ describe('session-engine selector and adapters', () => {
     });
     expect(domainGuard.cancel).toHaveBeenCalledOnce();
     expect(mocks.cancelQueueItem).toHaveBeenCalledWith('goal-claim-timeout');
+  });
+
+  it('rechecks a builtin heartbeat after Runtime preparation and rejects a changed target', async () => {
+    let moved = false;
+    const lateCheck = vi.fn(async () => ({ accepted: !moved, error: 'Primary heartbeat target changed' }));
+    const beforeDispatch = Object.assign(async () => {
+      moved = true;
+      return { accepted: true };
+    }, { recheckBeforeAdmission: lateCheck });
+    const onDispatched = vi.fn();
+    await expect(runInjectedTurn({
+      prompt: 'heartbeat', sessionId: 'sid', workspacePath: '/workspace',
+      scenario: { type: 'desktop' }, assistantChannelDelivery: 'caller-owned',
+      timeoutMs: 1000, beforeDispatch, onDispatched,
+    })).resolves.toMatchObject({ success: false, enqueued: false, error: 'Primary heartbeat target changed' });
+    expect(lateCheck).toHaveBeenCalledOnce();
+    expect(onDispatched).not.toHaveBeenCalled();
   });
 
   it('interrupts an active builtin injected turn when its deadline expires', async () => {

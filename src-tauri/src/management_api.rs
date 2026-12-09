@@ -31,6 +31,7 @@ use crate::task;
 use crate::thought;
 use crate::{ulog_error, ulog_info, ulog_warn};
 
+mod binding_evidence;
 mod channel_messaging;
 mod task_notifications;
 use channel_messaging::{channel_context_handler, send_channel_message_handler};
@@ -276,6 +277,7 @@ pub async fn start_management_api() -> Result<u16, String> {
         )
         .route("/api/im/channels", get(list_im_channels_handler))
         .route("/api/im/wake", post(wake_bot_handler))
+        .route("/api/im/wake/authorize", post(channel_messaging::authorize_primary_wake))
         .route("/api/im/send-media", post(send_media_handler))
         .route("/api/im/send-message", post(send_channel_message_handler))
         .route("/api/im/channel-context", post(channel_context_handler))

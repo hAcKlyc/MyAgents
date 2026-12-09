@@ -655,6 +655,7 @@ import {
 import { createGlobalSkillInventorySnapshot } from './global-skill-inventory';
 import { isManagedSymlink } from './utils/project-user-config-sync';
 import { managementApi } from './utils/management-api-client';
+import { bindingCommitEvidence } from './utils/binding-commit';
 import { snapshotForOwnedSession, snapshotForImSession } from './utils/session-snapshot';
 import { completePeerProfileSnapshot, resolvePeerProfileBirth, type PeerProfile } from './utils/peer-profile';
 import {
@@ -10987,6 +10988,8 @@ async function main() {
         try {
           const payload = (await request.json()) as {
             surface?: 'primary-desktop' | 'primary-im';
+            primaryTarget?: { agentId: string; sessionId: string; generation: number };
+            manualTexts?: string[];
             prompt: string;
             source: string;
             sourceId: string;
@@ -11020,6 +11023,35 @@ async function main() {
           if (!payload.prompt) {
             return respondAfterDrain({ status: 'silent', reason: 'empty' });
           }
+
+          const primaryHeartbeat = payload.surface === 'primary-desktop' || payload.surface === 'primary-im';
+          const target = payload.primaryTarget;
+          const sidecarId = process.env.MYAGENTS_SIDECAR_ID;
+          const ownsWake = () => Boolean(target && sidecarId && !request.signal.aborted
+            && target.sessionId === getRuntimeSessionIdForRequest()
+            && String(target.generation) === process.env.MYAGENTS_SIDECAR_GENERATION);
+          if (primaryHeartbeat && !ownsWake()) {
+            return respondAfterDrain({ status: 'silent', reason: 'primary_changed' });
+          }
+          let primaryRejected = false;
+          const primaryChanged = () => {
+            primaryRejected = true;
+            return { accepted: false, code: 'primary_changed', error: 'Primary heartbeat target changed' };
+          };
+          const checkPrimary = async () => {
+            const reply = ownsWake()
+              ? await managementApi('/api/im/wake/authorize', 'POST', { ...target, sidecarId }, { parentSignal: request.signal })
+              : null;
+            if (reply?.ok !== true || reply.accepted !== true || !ownsWake()) return primaryChanged();
+            return bindingCommitEvidence(reply.bindingEvidence, primaryChanged, ownsWake);
+          };
+          const beforeDispatch = primaryHeartbeat
+            ? Object.assign(async () => ({ accepted: ownsWake() }), { recheckBeforeAdmission: checkPrimary })
+            : undefined;
+          const manualEvents = primaryHeartbeat && Array.isArray(payload.manualTexts)
+            ? payload.manualTexts.filter(text => typeof text === 'string').map(content => ({
+              event: 'manual_wake', content, timestamp: Date.now(),
+            })) : [];
 
           // --- Gate: Read HEARTBEAT.md from workspace root ---
           // The actual checklist lives in HEARTBEAT.md, not in config.
@@ -11152,7 +11184,8 @@ description: >
           if (
             !heartbeatMdContent &&
             drainedEvents.length === 0 &&
-            bodyCronEvents.length === 0
+            bodyCronEvents.length === 0 &&
+            manualEvents.length === 0
           ) {
             console.log(
               '[im/heartbeat] Skipped: HEARTBEAT.md is empty and no pending events',
@@ -11164,7 +11197,6 @@ description: >
           }
 
           const ackMaxChars = payload.ackMaxChars ?? DEFAULT_HEARTBEAT_ACK_MAX_CHARS;
-          const primaryHeartbeat = payload.surface === 'primary-desktop' || payload.surface === 'primary-im';
           let enrichedPrompt: string;
           let alreadyWrappedSystemReminder = false;
 
@@ -11181,8 +11213,9 @@ description: >
           } else {
             // Standard heartbeat prompt (from Rust)
             enrichedPrompt = payload.prompt;
-            if (otherEvents.length > 0) {
-              const eventLines = otherEvents
+            const events = [...otherEvents, ...manualEvents];
+            if (events.length > 0) {
+              const eventLines = events
                 .map(
                   (e) =>
                     `[System Event: ${neutralizeSystemReminderStructuralTags(e.event)}] ${neutralizeSystemReminderStructuralTags(e.content)}`,
@@ -11232,10 +11265,20 @@ description: >
               surface: 'channel_heartbeat',
             },
             assistantChannelDelivery: 'caller-owned',
+            beforeDispatch,
             timeoutMs: 300000,
             pollMs: 500,
           });
           messageEnqueued = turnResult.enqueued === true;
+          if (!messageEnqueued && primaryHeartbeat && (primaryRejected || !ownsWake())) {
+            if (!effectiveCronEvents.length) {
+              for (const event of otherEvents) pushSystemEvent(event);
+            }
+            return respondAfterDrain({ status: 'silent', reason: 'primary_changed' });
+          }
+          if (effectiveCronEvents.length) {
+            for (const event of manualEvents) pushSystemEvent(event);
+          }
           if (!turnResult.success) {
             return respondAfterDrain({
               status: 'error',

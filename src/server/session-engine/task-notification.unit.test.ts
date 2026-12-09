@@ -63,7 +63,7 @@ describe("Task result Session handoff", () => {
         return input.beforeDispatch!.recheckBeforeAdmission!();
       })(),
     }));
-    await admitTaskNotification(target, { ...event, primaryOnly: true }, "reminder", "/workspace");
+    await admitTaskNotification(target, event, "reminder", "/workspace");
     await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "binding_changed" })));
   });
 
@@ -99,6 +99,20 @@ describe("Task result Session handoff", () => {
     await admitTaskNotification(target, { ...event, sameSession: true }, "reminder", "/workspace");
     expect(target.enqueueInboxMessage).not.toHaveBeenCalled();
     expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "handed-off" }));
+  });
+
+  it("keeps a queued notification without a dispatch receipt unknown", async () => {
+    const target = engine(async () => ({ queued: true }));
+    await admitTaskNotification(target, event, "reminder", "/workspace");
+    expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "unknown" }));
+  });
+
+  it("keeps a native dispatch with unconfirmed termination unknown", async () => {
+    const target = engine(async () => ({ queued: true,
+      dispatchAcceptance: Promise.resolve({ accepted: false, admissionUnconfirmed: true, error: "receipt missing" }),
+    }));
+    await admitTaskNotification(target, event, "reminder", "/workspace");
+    await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "unknown" })));
   });
   it("delivers status-only events to the ordinary Session input too", async () => {
     const target = engine(async () => ({ queued: true, dispatchAcceptance: Promise.resolve({ accepted: true }) }));

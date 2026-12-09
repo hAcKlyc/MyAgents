@@ -767,6 +767,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         return result;
       };
       promoted.cancel = () => prior.cancel?.();
+      promoted.recheckBeforeAdmission = prior.recheckBeforeAdmission;
       const beforeDispatch = createScheduledDispatchGuard({
         preceding: promoted,
         requiredSystemSkill: request.requiredSystemSkill,

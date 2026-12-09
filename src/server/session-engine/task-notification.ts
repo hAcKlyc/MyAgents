@@ -2,6 +2,7 @@ import type { SessionEngine, InboxAdmissionResult } from "./types";
 import type { DispatchGuard } from "../session-core/turn-queue";
 import type { TaskResultEvent } from "../inbox/session-event";
 import { managementApi } from "../utils/management-api-client";
+import { bindingCommitEvidence } from "../utils/binding-commit";
 
 let pendingReceipts = 0;
 export const hasPendingTaskNotificationReceipt = (): boolean => pendingReceipts !== 0;
@@ -19,13 +20,21 @@ export async function admitTaskNotification(
     return { queued: false, error: "Notification target Session mismatch" };
   const identity = { sidecarId, taskId: event.taskId, deliveryId: event.deliveryId, attemptId: event.attemptId };
   let rejection: string | undefined;
-  const guard: DispatchGuard = async () => {
-    const response = await managementApi("/api/task/notification/authorize", "POST", identity);
-    if (response.accepted === true && response.ok === true) return { accepted: true as const };
+  const authorize = async (checkCommit: boolean) => {
+    const response = await managementApi("/api/task/notification/authorize", "POST",
+      checkCommit ? { ...identity, includeBindingEvidence: true } : identity);
+    if (response.accepted === true && response.ok === true) {
+      if (!checkCommit) return { accepted: true };
+      return bindingCommitEvidence(response.bindingEvidence, () => {
+        rejection = "binding_changed";
+        return { accepted: false, code: rejection, error: "Notification binding changed before dispatch" };
+      });
+    }
     rejection = typeof response.code === "string" ? response.code : "failed";
     return { accepted: false as const, code: rejection, error: String(response.error ?? "Notification no longer authorized") };
   };
-  if (event.primaryOnly || event.primaryGuard) guard.recheckBeforeAdmission = () => guard();
+  const guard: DispatchGuard = () => authorize(false);
+  guard.recheckBeforeAdmission = () => authorize(true);
   const settle = async (outcome: string, error?: string) => {
     const response = await managementApi("/api/task/notification/terminal", "POST", { ...identity, outcome, error });
     if (response.ok !== true) throw new Error(String(response.error ?? "Notification receipt not committed"));
@@ -60,13 +69,16 @@ export async function admitTaskNotification(
     await settle(rejection ?? "failed", result.error);
     return result;
   }
-  const acceptance: NonNullable<InboxAdmissionResult["dispatchAcceptance"]> =
-    result.dispatchAcceptance ?? Promise.resolve({ accepted: true });
+  const acceptance = result.dispatchAcceptance;
+  if (!acceptance) {
+    await settle("unknown", "Session dispatch acceptance was not confirmed");
+    return result;
+  }
   // The ordinary Inbox/Runtime owns the input and any resulting reply. A later
   // provider error cannot retract an already accepted Task result.
   pendingReceipts++;
   void acceptance.then(async (dispatch) => {
-    await settle(dispatch.accepted ? "handed-off" : rejection ?? "failed", dispatch.error);
+    await settle(dispatch.admissionUnconfirmed ? "unknown" : dispatch.accepted ? "handed-off" : rejection ?? "failed", dispatch.error);
   }, async (error: unknown) => {
     await settle("unknown", String(error));
   }).catch(() => {
