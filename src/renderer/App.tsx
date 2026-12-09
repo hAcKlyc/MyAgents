@@ -2297,11 +2297,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
   // Clear initialMessage from a tab after it has been consumed by Chat
   const clearInitialMessage = useCallback(
-    (tabId: string) => {
-      tabWorkspaceController.update(tabId, 'chat', (tab) => ({
-        ...tab,
-        initialMessage: undefined,
-      }));
+    (tabId: string, expected?: InitialMessage) => {
+      let consumed = false;
+      tabWorkspaceController.update(tabId, 'chat', (tab) => {
+        if (expected && tab.initialMessage !== expected) return tab;
+        consumed = true;
+        return { ...tab, initialMessage: undefined };
+      });
+      return consumed;
     },
     [tabWorkspaceController],
   );
@@ -3148,7 +3151,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
    * until the target live baseline is applied.
    */
   const handleNewSession = useCallback(
-    (tabId: string, sourceSessionId: string, { newSessionId: targetSessionId, workspacePath: targetPath, finishBirth }: PreparedDesktopSession): Promise<boolean> =>
+    (tabId: string, sourceSessionId: string, { newSessionId: targetSessionId, workspacePath: targetPath, finishBirth, initialMessage }: PreparedDesktopSession): Promise<boolean> =>
       runTabIdentityTransition(tabId, async () => {
         const currentTab = tabWorkspaceController
           .getSnapshot()
@@ -3189,7 +3192,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             sessionId: targetSessionId,
             launchWorkspaceProjectId: undefined,
             discussionId: undefined,
-            initialMessage: undefined,
+            initialMessage,
             sidecarConfigDisposition: ensured.isNew ? 'push' : 'adopt',
           })));
           const fbResult = await migrateFloatingBallSessionBinding(

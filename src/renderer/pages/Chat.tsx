@@ -201,6 +201,7 @@ import {
 import { BrowserPanelContext } from '@/context/BrowserPanelContext';
 import { BROWSER_BLANK_URL } from '@/components/browserConstants';
 import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { isValidProductSessionId } from '../../shared/transcriptFormat';
 import { syncTeamAiPeerProfile } from '@/features/team-ai/client';
 import {
   applyBuiltinBrowserExecutionToolToggle,
@@ -607,8 +608,8 @@ interface ChatProps {
   discussionId?: string;
   startupError?: string | null;
   onRetryStartup?: () => Promise<void | undefined>;
-  /** Called after initialMessage has been consumed */
-  onInitialMessageConsumed?: () => void;
+  /** Passing the expected message claims it before sending to an already-open Session. */
+  onInitialMessageConsumed?: (expected?: InitialMessage) => boolean | void;
   /** How this chat reconciles config with its sidecar: 'push' (push tab config),
    *  'adopt' (adopt the live sidecar's config), or 'pending' (instant flip before
    *  ensure resolved — do NEITHER until the post-ensure resolver decides). See the
@@ -651,7 +652,7 @@ export default function Chat({
   onOpenSession,
   onOpenSessionInNewTab,
   onOpenWorkerSession,
-  initialMessage,
+  initialMessage: pendingInitialMessage,
   discussionId,
   startupError,
   onRetryStartup,
@@ -667,6 +668,8 @@ export default function Chat({
   sessionNotificationBadgeCounts,
   onOpenHistoryTag,
 }: ChatProps) {
+  const replacementQuery = pendingInitialMessage?.targetSessionId ? pendingInitialMessage : undefined;
+  const initialMessage = replacementQuery ? undefined : pendingInitialMessage;
   // Get state from TabContext (required - Chat must be inside TabProvider)
   const {
     tabId,
@@ -4949,6 +4952,47 @@ export default function Chat({
     ],
   );
 
+  useEffect(() => {
+    // A replacement inherits its execution configuration from the restored Session.
+    if (!replacementQuery || !sessionMeta || replacementQuery.targetSessionId !== sessionId ||
+        sessionMeta.id !== sessionId || !isConnected || sendBlocked) return;
+    // Claim the query once at its Tab owner, including across a Chat remount.
+    if (onInitialMessageConsumedRef.current?.(replacementQuery) !== true) return;
+
+    const recoverQuery = () => {
+      if (sessionIdRef.current !== sessionId) return;
+      const input = chatInputRef.current;
+      if (input && !input.getCurrentValue().trim()) {
+        input.setValue(replacementQuery.text);
+        toastRef.current.error(t('shell.toasts.autoSendRestoredDraft'));
+      } else {
+        toastRef.current.error(t('app:tabProvider.sendFailed'));
+      }
+    };
+    if (pinnedProviderUnavailable || builtinSnapshotProviderSelectionIncomplete) {
+      recoverQuery();
+      return;
+    }
+    const usesProductRoute = sessionMeta.runtime === 'builtin' || sessionMeta.runtime === 'dsh';
+    const providerRoute = concreteSessionProviderRoute ?? (
+      usesProductRoute && sessionMeta.providerId && sessionMeta.model
+        ? createConcreteProviderRoute(sessionMeta.providerId, sessionMeta.model)
+        : undefined
+    );
+    scrollToBottom();
+    let submitted = false;
+    void sendMessage(
+      replacementQuery.text, undefined, sessionMeta.permissionMode as PermissionMode | undefined,
+      sessionMeta.model, undefined, undefined, sessionMeta.reasoningEffort, providerRoute,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      () => { submitted = true; },
+    ).then(admitted => { if (!admitted && !submitted) recoverQuery(); }, recoverQuery);
+  }, [
+    replacementQuery, sessionId, sessionMeta, isConnected, sendBlocked,
+    pinnedProviderUnavailable, builtinSnapshotProviderSelectionIncomplete,
+    concreteSessionProviderRoute, scrollToBottom, sendMessage, t,
+  ]);
+
   // Ref-stabilize handleSendMessage for handleRetry (avoids frequent re-creation)
   const handleSendMessageRef = useRef(handleSendMessage);
   handleSendMessageRef.current = handleSendMessage;
@@ -6248,11 +6292,21 @@ export default function Chat({
   );
 
   const handleNewSession = useCallback(
-    (selection?: PrimaryRuntimeSelection) => resetSession({
+    (selection?: PrimaryRuntimeSelection, handoff = false) => resetSession({
       open: onNewSession,
-      prepare: sourceSessionId => onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection),
+      prepare: async sourceSessionId => {
+        const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
+        if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
+        return {
+          ...target,
+          initialMessage: {
+            targetSessionId: target.newSessionId,
+            text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
+          },
+        };
+      },
     }),
-    [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession],
+    [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
 
   return (
@@ -6408,8 +6462,9 @@ export default function Chat({
               {/* New Session button - before History */}
               <NewChatSplitButton compact={!!splitFile} project={currentProject} agent={currentAgent}
                 current={runtimeOption(currentRuntime, currentRuntimeSource)} onNew={handleNewSession}
-                onSelect={sessionId
-                  ? selection => void handleNewSession(selection)
+                canHandoff={!!sessionId && !isPendingSessionId(sessionId) && isValidProductSessionId(sessionId)}
+                onSelect={sessionId && isActive
+                  ? (selection, handoff) => void handleNewSession(selection, handoff)
                   : undefined} />
               {/* Developer setting keeps this legacy entry reversible while it is phased out. */}
               {isChatHistoryEntryVisible && (

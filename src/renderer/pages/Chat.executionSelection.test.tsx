@@ -280,6 +280,7 @@ function Harness({
   historyMessages,
   queuedMessages,
   cancelQueuedMessage,
+  resetSession,
   retryCurrentSessionRestore,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
@@ -299,6 +300,7 @@ function Harness({
   historyMessages?: TabContextValue["historyMessages"];
   queuedMessages?: TabContextValue["queuedMessages"];
   cancelQueuedMessage?: TabContextValue["cancelQueuedMessage"];
+  resetSession?: TabContextValue["resetSession"];
   retryCurrentSessionRestore?: TabContextValue["retryCurrentSessionRestore"];
 }) {
   const defaults = useContext(TabContext);
@@ -330,6 +332,7 @@ function Harness({
           ...(historyMessages ? { historyMessages, messages: historyMessages } : {}),
           ...(queuedMessages ? { queuedMessages } : {}),
           ...(cancelQueuedMessage ? { cancelQueuedMessage } : {}),
+          ...(resetSession ? { resetSession } : {}),
           ...(retryCurrentSessionRestore ? { retryCurrentSessionRestore } : {}),
           sendMessage: mocks.send,
           apiGet: mocks.get,
@@ -553,6 +556,100 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send).toHaveBeenCalledOnce();
     expect(mocks.send.mock.calls[0][0]).toBe(launch.text);
     expect(mocks.send.mock.calls[0][3]).toBeUndefined();
+  });
+
+  it("sends a replacement query once after the matching Session restores and reconnects", async () => {
+    const query: InitialMessage = {
+      targetSessionId: "session-selection",
+      text: '请先运行 `myagents session get "source-session" --limit 20` 读取上一会话的记录，再接手我尚未完成的工作。',
+    };
+    const snapshot = { ...ownedMetadata(), reasoningEffort: "high" as const };
+    const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const launch = { text: "previous launcher message" };
+    const view = render(<Harness sessionId="source-session" initialMessage={launch} onInitialMessageConsumed={vi.fn()} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    mocks.send.mockClear();
+
+    const target = (connected: boolean, restoring = false) => <Harness active={false}
+      connected={connected} restoring={restoring} initialMessage={query} onInitialMessageConsumed={claim} />;
+    view.rerender(target(true, true));
+    act(() => mocks.publishMetadata?.({ ...snapshot, id: "source-session" }));
+    view.rerender(target(true));
+    expect(claim).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+
+    view.rerender(target(false));
+    act(() => mocks.publishMetadata?.(snapshot));
+    expect(claim).not.toHaveBeenCalled();
+    view.rerender(target(true));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(claim).toHaveBeenCalledWith(query);
+    expect(mocks.send.mock.calls[0]?.slice(0, 8)).toEqual([
+      query.text, undefined, "auto-edit", chosenModel, undefined, undefined, "high", undefined,
+    ]);
+
+    view.rerender(target(false));
+    view.rerender(target(true));
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("disarms the previous Tab's menu and creates a plain query from the exact replacement source", async () => {
+    const language = i18n.language;
+    await i18n.changeLanguage("zh-CN");
+    try {
+      const open = vi.fn().mockResolvedValue(true);
+      const prepare = vi.fn().mockResolvedValue({ newSessionId: "target-session" });
+      const resetSession: TabContextValue["resetSession"] = async ({ prepare, open }) =>
+        open("source-session", await prepare("source-session"));
+      const tab = (active: boolean) => <Harness active={active} sessionId="source-session"
+        resetSession={resetSession} onPrepareNewSession={prepare} onNewSession={open} />;
+      const view = render(tab(true));
+      const showMenu = () => fireEvent.click(screen.getByRole("button", { name: "选择其他运行环境新建对话" }));
+      const checkbox = () => screen.getByRole("checkbox", { name: "交接当前会话" });
+      showMenu();
+      fireEvent.click(checkbox());
+      view.rerender(tab(false));
+      expect(screen.queryByRole("checkbox", { name: "交接当前会话" })).not.toBeInTheDocument();
+      view.rerender(tab(true));
+      showMenu();
+      expect(checkbox()).not.toBeChecked();
+      fireEvent.click(checkbox());
+      fireEvent.click(screen.getByTitle("MyAgents (Claude Agent SDK)"));
+      await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith("source-session", {
+        newSessionId: "target-session",
+        initialMessage: {
+          targetSessionId: "target-session",
+          text: '请先运行 `myagents session get "source-session" --limit 20` 读取上一会话的记录，再接手我尚未完成的工作。',
+        },
+      }));
+      expect(prepare).toHaveBeenCalledWith("source-session", expect.anything(), false,
+        { runtime: "builtin", runtimeSource: undefined, providerId: "old-api", model: "mimo-v2.5" });
+    } finally {
+      await act(async () => { await i18n.changeLanguage(language); });
+    }
+  });
+
+  it("takes the handoff provider from the restored DSH Session when the previous picker is stale", async () => {
+    const model = "dsh-model";
+    const targetProvider = {
+      ...apiProvider, id: "dsh-provider", models: [{ ...apiProvider.models[0], model }],
+    };
+    mocks.config.providers.push(targetProvider);
+    mocks.config.apiKeys[targetProvider.id] = "test-only";
+    const snapshot: SessionMetadata = {
+      ...ownedMetadata(), runtime: "dsh", runtimeSource: "integrated",
+      configSnapshotAt: undefined, providerExecutionIdentity: undefined,
+      providerId: targetProvider.id, model, permissionMode: "approval-required",
+    };
+    const view = render(<Harness runtime="builtin" source={null} sessionId="source-session" />);
+    expect(mocks.input?.provider?.id).toBe(apiProvider.id);
+    const query = { targetSessionId: snapshot.id, text: "read the source session" };
+    const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    view.rerender(<Harness runtime="dsh" source="integrated" initialMessage={query} onInitialMessageConsumed={claim} />);
+    act(() => mocks.publishMetadata?.(snapshot));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBe(model);
+    expect(mocks.send.mock.calls[0]?.[7]).toEqual({ kind: "provider", providerId: targetProvider.id, model });
   });
 
   it.each([

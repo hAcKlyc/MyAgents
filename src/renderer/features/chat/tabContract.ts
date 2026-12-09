@@ -23,6 +23,8 @@ export interface InitialMessageCron {
 /** Launcher-to-Chat first-turn handoff. Security: provider ids only, no keys. */
 export interface InitialMessage {
   clientRequestId?: string;
+  /** A first query for a Session with an already committed execution snapshot. */
+  targetSessionId?: string;
   discussionId?: string;
   primaryContext?: import("../../../shared/agentMentions").DesktopPrimaryContext;
   text: string;

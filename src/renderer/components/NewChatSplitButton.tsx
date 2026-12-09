@@ -11,7 +11,8 @@ import { resolveBuiltinSelection } from '@/config/configService';
 import type { Project } from '@/config/types';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import RuntimeSelector from './RuntimeSelector';
-import { ComposeIcon } from './icons';
+import Tip from './Tip';
+import { ComposeIcon, InfoIcon } from './icons';
 import { isDshReadyForLaunch, type RuntimeOption } from './runtimePresentation';
 
 interface Props {
@@ -19,15 +20,18 @@ interface Props {
   current: RuntimeOption;
   project?: Project;
   agent?: AgentConfig;
+  canHandoff?: boolean;
   onNew: () => Promise<boolean>;
-  onSelect?: (selection: PrimaryRuntimeSelection) => void;
+  onSelect?: (selection: PrimaryRuntimeSelection, handoff: boolean) => void;
 }
 
-function RuntimeDropdown({ current, project, agent, onSelect }: Props) {
+function RuntimeDropdown({ current, project, agent, canHandoff = false, onSelect }: Props) {
   const { t } = useTranslation('chat');
   const { config, providers, apiKeys, providerVerifyStatus } = useConfigData();
   const [requested, setRequested] = useState(false);
+  const [handoff, setHandoff] = useState(false);
   const detection = useRuntimeDetections(requested);
+  const handoffHelp = t('shell.header.handoffHelp');
   function selection(choice: RuntimeOption): PrimaryRuntimeSelection | undefined {
     if (choice === 'managed-codex') return {
       runtime: 'codex', runtimeSource: 'managed-provider', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: managedCodexAgentModel(agent),
@@ -40,13 +44,36 @@ function RuntimeDropdown({ current, project, agent, onSelect }: Props) {
   }
   return <RuntimeSelector variant="new-chat" value={current} managedCodexConfig={config}
     detections={detection.detections} detecting={detection.detecting} detectionFailed={detection.detectionFailed}
-    onOpenChange={open => { if (open) setRequested(true); }} onDetectAgain={detection.retry}
+    onOpenChange={open => { if (open) setRequested(true); else setHandoff(false); }} onDetectAgain={detection.retry}
+    headerAction={(
+      <div className="flex shrink-0 items-center gap-1 text-xs text-[var(--ink)]">
+        <label className="inline-flex min-h-8 items-center gap-1.5 has-[:disabled]:text-[var(--ink-muted)]">
+          <input
+            type="checkbox"
+            checked={canHandoff && handoff}
+            disabled={!canHandoff}
+            onChange={event => setHandoff(event.currentTarget.checked)}
+            className="size-4 accent-[var(--accent)]"
+          />
+          {t('shell.header.handoffCurrentSession')}
+        </label>
+        <Tip label={handoffHelp} align="end">
+          <button type="button" aria-label={handoffHelp}
+            className="inline-flex size-8 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
+            <InfoIcon className="size-4" aria-hidden="true" />
+          </button>
+        </Tip>
+      </div>
+    )}
     optionDisabledReason={choice => {
       if (choice === 'dsh' && detection.detections.dsh.installed && !isDshReadyForLaunch(detection.detections.dsh.readiness)) return t('shell.header.runtimeNotReady');
       if (!selection(choice)) return t('shell.header.runtimeProviderUnavailable');
       return undefined;
     }}
-    onChange={choice => { const target = selection(choice); if (target) onSelect?.(target); }}
+    onChange={choice => {
+      const target = selection(choice);
+      if (target) onSelect?.(target, canHandoff && handoff);
+    }}
   />;
 }
 

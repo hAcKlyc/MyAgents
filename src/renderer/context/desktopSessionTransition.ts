@@ -1,8 +1,10 @@
 import { i18n } from '@/i18n';
+import type { InitialMessage } from '@/features/chat/tabContract';
 
 export interface PreparedDesktopSession {
   newSessionId: string;
   workspacePath?: string;
+  initialMessage?: InitialMessage;
   finishBirth?: (accepted: boolean) => Promise<void>;
 }
 

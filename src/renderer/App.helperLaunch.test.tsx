@@ -10,6 +10,7 @@ import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
 import { MAX_TABS } from '@/types/tab';
 import type { SessionMetadata } from '@/api/sessionClient';
+import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
 import { useTabStateOptional } from '@/context/TabContext';
@@ -669,6 +670,8 @@ describe('App helper launch', () => {
     const props = mocks.chatProps.at(-1);
     if (!props) throw new Error('Chat props were not captured');
     return props as {
+      initialMessage?: InitialMessage;
+      onInitialMessageConsumed: (expected?: InitialMessage) => boolean;
       onNewSession: (sourceSessionId: string, target: PreparedDesktopSession) => Promise<boolean>;
       onPrepareNewSession: (sourceId: string, project: typeof mocks.project & { purpose?: 'team-ai' }, primary: boolean,
         selection?: Record<string, unknown>) => Promise<PreparedDesktopSession>;
@@ -760,14 +763,32 @@ describe('App helper launch', () => {
         ? { kind: 'primary', sessionId: 'rotated-runtime-session' }
         : { kind: 'ordinary', workspaceProjectId: mocks.project.id }
       : undefined);
+    let handoff: InitialMessage | undefined;
     await act(async () => {
       const chat = latestChatProps();
       const target = await chat.onPrepareNewSession(source.sessionId!, mocks.project, mode === 'primary', selection);
-      expect(await chat.onNewSession(source.sessionId!, target)).toBe(true);
+      if (mode !== 'team-ai') {
+        handoff = {
+          text: `Read the previous session with myagents session get "${source.sessionId}" --limit 20.`,
+          targetSessionId: target.newSessionId,
+        };
+      }
+      expect(await chat.onNewSession(source.sessionId!, { ...target, initialMessage: handoff })).toBe(true);
     });
     expect(latestTabbarProps().tabs).toEqual([
       expect.objectContaining({ id: source.id, sessionId: mode === 'primary' ? 'rotated-runtime-session' : 'prepared-managed-session' }),
     ]);
+    expect(latestChatProps().initialMessage).toBe(handoff);
+    if (handoff) {
+      const chat = latestChatProps();
+      const query = handoff;
+      await act(async () => {
+        expect(chat.onInitialMessageConsumed({ ...query })).toBe(false);
+        expect(chat.onInitialMessageConsumed(query)).toBe(true);
+        expect(chat.onInitialMessageConsumed(query)).toBe(false);
+      });
+      expect(latestChatProps().initialMessage).toBeUndefined();
+    }
     expect(tauriCoreMocks.invoke).toHaveBeenCalledWith('cmd_new_desktop_session', {
       oldSessionId: source.sessionId, tabId: source.id,
       newChat: { expectedPrimary: mode === 'primary', runtimeSelection: selection },

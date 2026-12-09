@@ -75,7 +75,7 @@ export interface ChatRenderBinding {
   ) => Promise<boolean>;
   onUpdateSessionId: (tabId: string, newSessionId: string, options?: AdoptMigratedSessionOptions) => Promise<boolean>;
   claimSessionOpeningTransition: (sessionId: string, ownerId: string) => (() => void) | null;
-  onClearInitialMessage: (tabId: string) => void;
+  onClearInitialMessage: (tabId: string, expected?: InitialMessage) => boolean;
   onSidecarConfigAdopted: (tabId: string) => void;
   onFilePreviewIntentConsumed: (tabId: string, intentId: string) => void;
   sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
@@ -135,7 +135,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onRetryStartup={async () => { await binding.onRetryStartup?.(tab.id); }}
             discussionId={tab.discussionId}
             initialMessage={tab.initialMessage}
-            onInitialMessageConsumed={() => binding.onClearInitialMessage(tab.id)}
+            onInitialMessageConsumed={expected => binding.onClearInitialMessage(tab.id, expected)}
             sidecarConfigDisposition={tab.sidecarConfigDisposition}
             onSidecarConfigAdopted={() => binding.onSidecarConfigAdopted(tab.id)}
             pendingFilePreview={tab.pendingFilePreview}

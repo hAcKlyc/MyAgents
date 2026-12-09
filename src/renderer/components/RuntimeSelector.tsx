@@ -2,6 +2,7 @@
 // Used by the Launcher and Agent settings; a Chat Session's Runtime is read-only.
 
 import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   CheckIcon,
   ChevronUpIcon,
@@ -77,6 +78,7 @@ interface RuntimeSelectorProps {
   systemCliUpdates?: SystemCliUpdates;
   onChange: (runtime: RuntimeOption) => void;
   variant?: 'launcher' | 'panel' | 'new-chat';
+  headerAction?: ReactNode;
   optionDisabledReason?: (option: RuntimeOption) => string | undefined;
   onOpenSettings?: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -99,7 +101,7 @@ export default memo(function RuntimeSelector({
   onDetectAgain,
   systemCliUpdates,
   onChange,
-  variant = 'launcher', optionDisabledReason,
+  variant = 'launcher', headerAction, optionDisabledReason,
   onOpenSettings, onOpenChange, onNavigateToProvider,
   disabled = false,
   disabledReason,
@@ -179,10 +181,15 @@ export default memo(function RuntimeSelector({
         placement={variant === 'new-chat' ? 'bottom-end' : 'top-start'}
         preserveTabOrder={false}
         maxHeight="min(540px, 75dvh)"
-        className="w-88 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2"
+        className={`${variant === 'new-chat' ? 'w-[26rem]' : 'w-88'} max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2`}
       >
         <div className="flex items-center justify-between gap-2 px-3 pb-1 pt-1">
-          <span className="text-xs font-semibold text-[var(--ink-muted)]">{t('runtime.header')}</span>
+          {variant === 'new-chat' ? (
+            <span className="min-w-0 text-base font-semibold text-[var(--ink)]">{t('shell.header.newWithRuntime')}</span>
+          ) : (
+            <span className="text-xs font-semibold text-[var(--ink-muted)]">{t('runtime.header')}</span>
+          )}
+          {headerAction}
           {onOpenSettings && (
             <button
               type="button"
