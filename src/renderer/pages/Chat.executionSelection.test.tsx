@@ -604,16 +604,16 @@ describe("Chat execution selection (#685)", () => {
       const tab = (active: boolean) => <Harness active={active} sessionId="source-session"
         resetSession={resetSession} onPrepareNewSession={prepare} onNewSession={open} />;
       const view = render(tab(true));
-      const showMenu = () => fireEvent.click(screen.getByRole("button", { name: "选择其他运行环境新建对话" }));
-      const checkbox = () => screen.getByRole("checkbox", { name: "交接当前会话" });
+      const showMenu = () => fireEvent.click(screen.getByRole("button", { name: "选择运行环境创建新对话" }));
+      const handoff = () => screen.getByRole("radio", { name: "接续当前会话" });
       showMenu();
-      fireEvent.click(checkbox());
+      fireEvent.click(handoff());
       view.rerender(tab(false));
-      expect(screen.queryByRole("checkbox", { name: "交接当前会话" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("radio", { name: "接续当前会话" })).not.toBeInTheDocument();
       view.rerender(tab(true));
       showMenu();
-      expect(checkbox()).not.toBeChecked();
-      fireEvent.click(checkbox());
+      expect(screen.getByRole("radio", { name: "空白对话" })).toBeChecked();
+      fireEvent.click(handoff());
       fireEvent.click(screen.getByTitle("MyAgents (Claude Agent SDK)"));
       await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith("source-session", {
         newSessionId: "target-session",

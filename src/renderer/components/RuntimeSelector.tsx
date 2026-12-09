@@ -78,7 +78,7 @@ interface RuntimeSelectorProps {
   systemCliUpdates?: SystemCliUpdates;
   onChange: (runtime: RuntimeOption) => void;
   variant?: 'launcher' | 'panel' | 'new-chat';
-  headerAction?: ReactNode;
+  beforeOptions?: ReactNode;
   optionDisabledReason?: (option: RuntimeOption) => string | undefined;
   onOpenSettings?: () => void;
   onOpenChange?: (open: boolean) => void;
@@ -101,7 +101,7 @@ export default memo(function RuntimeSelector({
   onDetectAgain,
   systemCliUpdates,
   onChange,
-  variant = 'launcher', headerAction, optionDisabledReason,
+  variant = 'launcher', beforeOptions, optionDisabledReason,
   onOpenSettings, onOpenChange, onNavigateToProvider,
   disabled = false,
   disabledReason,
@@ -128,6 +128,8 @@ export default memo(function RuntimeSelector({
   }, [disabled, open, setOpen]);
 
   const menuOpen = open && !disabled;
+  const isNewChat = variant === 'new-chat';
+  const newChatTitle = isNewChat ? t('shell.header.newWithRuntime') : undefined;
 
   // Register with close layer system so Cmd+W dismisses dropdown before closing Tab
   useCloseLayer(() => {
@@ -160,15 +162,15 @@ export default memo(function RuntimeSelector({
         }}
         className={`${variant === 'panel'
           ? 'flex w-full min-w-0 items-center justify-between gap-3 rounded-lg border border-[var(--line)] bg-transparent px-3 py-2 text-sm text-[var(--ink)] [--runtime-icon-surface:var(--paper-elevated)]'
-          : variant === 'new-chat' ? 'inline-flex items-center self-stretch rounded-r-lg px-1.5 text-[var(--ink-muted)]' : 'inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] [--runtime-icon-surface:var(--paper)]'
+          : isNewChat ? 'inline-flex items-center self-stretch rounded-r-lg px-1.5 text-[var(--ink-muted)]' : 'inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] [--runtime-icon-surface:var(--paper)]'
         } transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${disabled
           ? 'cursor-not-allowed opacity-50'
           : 'hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] hover:[--runtime-icon-surface:var(--hover-bg)]'
         }`}
-        aria-label={variant === 'new-chat' ? t('shell.header.newWithRuntime') : undefined}
-        title={disabled ? disabledReason : variant === 'new-chat' ? t('shell.header.newWithRuntime') : `Runtime: ${currentName}`}
+        aria-label={newChatTitle}
+        title={disabled ? disabledReason : newChatTitle ?? `Runtime: ${currentName}`}
       >
-        {variant !== 'new-chat' && <span className="flex min-w-0 items-center gap-3">
+        {!isNewChat && <span className="flex min-w-0 items-center gap-3">
           <RuntimeIcon type={value} size={16} />
           {variant === 'panel' && <span className="truncate">{currentName}</span>}
         </span>}
@@ -178,18 +180,17 @@ export default memo(function RuntimeSelector({
         open={menuOpen}
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
-        placement={variant === 'new-chat' ? 'bottom-end' : 'top-start'}
+        placement={isNewChat ? 'bottom-end' : 'top-start'}
         preserveTabOrder={false}
         maxHeight="min(540px, 75dvh)"
-        className={`${variant === 'new-chat' ? 'w-[26rem]' : 'w-88'} max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2`}
+        className={`${isNewChat ? 'w-[26rem]' : 'w-88'} max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2`}
       >
         <div className="flex items-center justify-between gap-2 px-3 pb-1 pt-1">
-          {variant === 'new-chat' ? (
-            <span className="min-w-0 text-base font-semibold text-[var(--ink)]">{t('shell.header.newWithRuntime')}</span>
+          {isNewChat ? (
+            <span className="min-w-0 text-base font-semibold text-[var(--ink)]">{newChatTitle}</span>
           ) : (
             <span className="text-xs font-semibold text-[var(--ink-muted)]">{t('runtime.header')}</span>
           )}
-          {headerAction}
           {onOpenSettings && (
             <button
               type="button"
@@ -201,6 +202,7 @@ export default memo(function RuntimeSelector({
             </button>
           )}
         </div>
+        {beforeOptions}
         {follow && (
           <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]"
             aria-pressed={follow.selected} onClick={() => { setOpen(false); follow.onSelect(); }}>
@@ -214,7 +216,7 @@ export default memo(function RuntimeSelector({
           const ready = isManaged ? managed.selectable : type === 'builtin'
             || !!(detection?.installed && detection.reason !== 'protocol-mismatch');
           const available = !reason && (ready || allowUnavailable);
-          const selected = !follow?.selected && type === value;
+          const selected = isNewChat ? undefined : !follow?.selected && type === value;
           const name = RUNTIME_PRESENTATION[type].name;
           const cli = type === 'claude-code' || type === 'antigravity' || type === 'codex' ? type : undefined;
           const installation = cli && systemCliUpdates?.versions?.[cli];

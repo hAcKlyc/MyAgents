@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PRESET_PROVIDERS } from '@/config/types';
 import { i18n } from '@/i18n';
@@ -25,15 +26,18 @@ vi.mock('@/hooks/useRuntimeDetections', () => ({
 describe('NewChatSplitButton', () => {
   beforeEach(async () => { await i18n.changeLanguage('en-US'); harness.dshReady = true; harness.showProvider = true; });
 
-  it('keeps the ordinary action separate and submits exact Managed and system Codex choices', () => {
+  it('offers immediate runtime actions without marking the current runtime as selected', () => {
     const onNew = vi.fn().mockResolvedValue(true);
     const onSelect = vi.fn();
     render(<NewChatSplitButton current="codex" compact={false} onNew={onNew} onSelect={onSelect} />);
     fireEvent.click(screen.getByText('New chat'));
     expect(onNew).toHaveBeenCalledOnce();
-    const toggle = screen.getByRole('button', { name: 'Start a new chat with another runtime' });
+    const toggle = screen.getByRole('button', { name: 'Choose a runtime to start a new chat' });
     fireEvent.click(toggle);
-    expect(screen.getByTitle('Codex CLI')).toHaveAttribute('aria-pressed', 'true');
+    const currentRuntime = screen.getByTitle('Codex CLI');
+    expect(currentRuntime).not.toHaveAttribute('aria-pressed');
+    expect(currentRuntime).not.toHaveClass('bg-[var(--accent-warm-subtle)]');
+    expect(screen.getByTitle('MyAgents (Codex)')).not.toHaveAttribute('aria-pressed');
     fireEvent.click(screen.getByTitle('MyAgents (Codex)'));
     expect(onSelect).toHaveBeenLastCalledWith({
       runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub', model: undefined,
@@ -41,40 +45,57 @@ describe('NewChatSplitButton', () => {
     fireEvent.click(toggle);
     fireEvent.click(screen.getByTitle('Codex CLI'));
     expect(onSelect).toHaveBeenLastCalledWith({ runtime: 'codex', runtimeSource: 'system-cli' }, false);
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    expect(onNew).toHaveBeenCalledOnce();
   });
 
-  it('offers handoff for one menu opening and keeps the ordinary button independent', async () => {
+  it('offers a mode for one menu opening and keeps the ordinary button independent', async () => {
     await i18n.changeLanguage('zh-CN');
+    const user = userEvent.setup();
     const onNew = vi.fn().mockResolvedValue(true);
     const onSelect = vi.fn();
     render(<><NewChatSplitButton current="builtin" compact={false} canHandoff onNew={onNew} onSelect={onSelect} />
       <button type="button">外部按钮</button></>);
-    const toggle = screen.getByRole('button', { name: '选择其他运行环境新建对话' });
+    const toggle = screen.getByRole('button', { name: '选择运行环境创建新对话' });
     fireEvent.click(toggle);
-    expect(screen.getByText('选择其他运行环境新建对话')).toHaveClass('text-base', 'font-semibold');
-    const help = '勾选后，新对话中的 AI 会先读取当前会话的上下文，再接着处理。';
-    fireEvent.mouseEnter(screen.getByRole('button', { name: help }));
-    expect(await screen.findByRole('tooltip')).toHaveTextContent(help);
-    const checkbox = () => screen.getByRole('checkbox', { name: '交接当前会话' });
-    expect(checkbox()).not.toBeChecked();
-    fireEvent.click(checkbox());
-    expect(checkbox()).toBeChecked();
+    expect(screen.getByText('选择运行环境创建新对话')).toHaveClass('text-base', 'font-semibold');
+    expect(screen.getByRole('radiogroup', { name: '新对话的开场方式' })).toHaveTextContent(/^空白对话接续当前会话$/);
+    const blank = () => screen.getByRole('radio', { name: '空白对话' });
+    const handoff = () => screen.getByRole('radio', { name: '接续当前会话' });
+    const helpText = '选择接续当前会话后，新对话中的 AI 会先读取当前会话的上下文，再接着处理。';
+    const help = screen.getByRole('button', { name: helpText });
+    expect(screen.queryByText(helpText)).not.toBeInTheDocument();
+    await user.hover(help);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(helpText);
+    await user.unhover(help);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    await user.click(help);
+    expect(blank()).toBeChecked();
+    expect(onSelect).not.toHaveBeenCalled();
+    blank().focus();
+    await user.keyboard('{ArrowRight}');
+    expect(handoff()).toBeChecked();
+    await user.keyboard('{ArrowLeft}');
+    expect(blank()).toBeChecked();
+    await user.click(screen.getByText('接续当前会话'));
+    expect(handoff()).toBeChecked();
+    expect(onSelect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTitle('Codex CLI'));
     expect(onSelect).toHaveBeenCalledExactlyOnceWith({ runtime: 'codex', runtimeSource: 'system-cli' }, true);
 
     fireEvent.click(toggle);
-    expect(checkbox()).not.toBeChecked();
-    fireEvent.click(checkbox());
-    fireEvent.keyDown(checkbox(), { key: 'Escape' });
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(blank()).toBeChecked();
+    fireEvent.click(handoff());
+    fireEvent.keyDown(handoff(), { key: 'Escape' });
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
     fireEvent.click(toggle);
-    expect(checkbox()).not.toBeChecked();
-    fireEvent.click(checkbox());
+    expect(blank()).toBeChecked();
+    fireEvent.click(handoff());
     fireEvent.mouseDown(screen.getByText('外部按钮'));
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
     fireEvent.click(toggle);
-    expect(checkbox()).not.toBeChecked();
-    fireEvent.click(checkbox());
+    expect(blank()).toBeChecked();
+    fireEvent.click(handoff());
     fireEvent.click(screen.getByText('新对话'));
     expect(onNew).toHaveBeenCalledOnce();
     expect(onSelect).toHaveBeenCalledOnce();
@@ -83,8 +104,9 @@ describe('NewChatSplitButton', () => {
   it('keeps runtimes available when the source has no readable Session ID', () => {
     const onSelect = vi.fn();
     render(<NewChatSplitButton current="builtin" compact onNew={vi.fn()} onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Start a new chat with another runtime' }));
-    expect(screen.getByRole('checkbox')).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Choose a runtime to start a new chat' }));
+    expect(screen.getByRole('radio', { name: 'Blank chat' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Continue from this chat' })).toBeDisabled();
     fireEvent.click(screen.getByTitle('Codex CLI'));
     expect(onSelect).toHaveBeenCalledExactlyOnceWith({ runtime: 'codex', runtimeSource: 'system-cli' }, false);
   });
@@ -93,7 +115,7 @@ describe('NewChatSplitButton', () => {
     harness.showProvider = false;
     const onSelect = vi.fn();
     render(<NewChatSplitButton current="builtin" compact onNew={vi.fn()} onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Start a new chat with another runtime' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Choose a runtime to start a new chat' }));
     expect(screen.getByTitle('MyAgents (DeepSeek Harness)')).toBeDisabled();
     expect(screen.getByTitle('MyAgents (DeepSeek Harness)')).toHaveTextContent('Configure a compatible provider and model');
     expect(onSelect).not.toHaveBeenCalled();
@@ -103,7 +125,7 @@ describe('NewChatSplitButton', () => {
     harness.dshReady = false;
     const onSelect = vi.fn();
     render(<NewChatSplitButton current="builtin" compact onNew={vi.fn()} onSelect={onSelect} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Start a new chat with another runtime' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Choose a runtime to start a new chat' }));
     expect(screen.getByText('Runtime is not ready')).toBeInTheDocument();
     const option = screen.getByTitle('MyAgents (DeepSeek Harness)');
     expect(option).toBeDisabled();

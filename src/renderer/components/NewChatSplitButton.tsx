@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { isAgentRuntimeSelectorAvailable, runtimeSourceForRuntimeType } from '../../shared/types/runtime';
 import { isProviderModelCompatibleWithRuntime, projectProvidersForRuntime } from '../../shared/runtimeProviderProjection';
@@ -12,7 +12,7 @@ import type { Project } from '@/config/types';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import RuntimeSelector from './RuntimeSelector';
 import Tip from './Tip';
-import { ComposeIcon, InfoIcon } from './icons';
+import { AlertIcon, ComposeIcon } from './icons';
 import { isDshReadyForLaunch, type RuntimeOption } from './runtimePresentation';
 
 interface Props {
@@ -30,8 +30,10 @@ function RuntimeDropdown({ current, project, agent, canHandoff = false, onSelect
   const { config, providers, apiKeys, providerVerifyStatus } = useConfigData();
   const [requested, setRequested] = useState(false);
   const [handoff, setHandoff] = useState(false);
-  const detection = useRuntimeDetections(requested);
+  const modeGroup = useId();
+  const shouldHandoff = canHandoff && handoff;
   const handoffHelp = t('shell.header.handoffHelp');
+  const detection = useRuntimeDetections(requested);
   function selection(choice: RuntimeOption): PrimaryRuntimeSelection | undefined {
     if (choice === 'managed-codex') return {
       runtime: 'codex', runtimeSource: 'managed-provider', providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: managedCodexAgentModel(agent),
@@ -45,24 +47,38 @@ function RuntimeDropdown({ current, project, agent, canHandoff = false, onSelect
   return <RuntimeSelector variant="new-chat" value={current} managedCodexConfig={config}
     detections={detection.detections} detecting={detection.detecting} detectionFailed={detection.detectionFailed}
     onOpenChange={open => { if (open) setRequested(true); else setHandoff(false); }} onDetectAgain={detection.retry}
-    headerAction={(
-      <div className="flex shrink-0 items-center gap-1 text-xs text-[var(--ink)]">
-        <label className="inline-flex min-h-8 items-center gap-1.5 has-[:disabled]:text-[var(--ink-muted)]">
-          <input
-            type="checkbox"
-            checked={canHandoff && handoff}
-            disabled={!canHandoff}
-            onChange={event => setHandoff(event.currentTarget.checked)}
-            className="size-4 accent-[var(--accent)]"
-          />
-          {t('shell.header.handoffCurrentSession')}
-        </label>
-        <Tip label={handoffHelp} align="end">
-          <button type="button" aria-label={handoffHelp}
-            className="inline-flex size-8 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
-            <InfoIcon className="size-4" aria-hidden="true" />
-          </button>
-        </Tip>
+    beforeOptions={(
+      <div role="radiogroup" aria-label={t('shell.header.newChatMode')}
+        className="mx-3 mb-1 mt-0.5 grid grid-cols-2 gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
+        {[false, true].map(isHandoff => {
+          const id = `${modeGroup}-${isHandoff ? 'handoff' : 'blank'}`;
+          return (
+            <div key={id} className="relative min-w-0">
+              <input
+                id={id}
+                type="radio"
+                name={modeGroup}
+                checked={shouldHandoff === isHandoff}
+                disabled={isHandoff && !canHandoff}
+                onChange={() => setHandoff(isHandoff)}
+                className="peer sr-only"
+              />
+              <div className="flex min-h-8 cursor-pointer items-center justify-center gap-0.5 rounded-[var(--radius-sm)] px-2 py-1 text-center text-sm text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-1 peer-focus-visible:outline-[var(--accent)] peer-disabled:cursor-not-allowed peer-disabled:[&_label]:opacity-50">
+                <label htmlFor={id} className="after:absolute after:inset-0">
+                  {t(isHandoff ? 'shell.header.handoffCurrentSession' : 'shell.header.blankChat')}
+                </label>
+                {isHandoff && (
+                  <Tip label={handoffHelp} align="end" wrap className="z-10 shrink-0">
+                    <button type="button" aria-label={handoffHelp}
+                      className="inline-flex size-6 items-center justify-center rounded-full text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
+                      <AlertIcon className="size-3.5" aria-hidden="true" />
+                    </button>
+                  </Tip>
+                )}
+              </div>
+            </div>
+          );
+        })}
       </div>
     )}
     optionDisabledReason={choice => {
@@ -72,7 +88,7 @@ function RuntimeDropdown({ current, project, agent, canHandoff = false, onSelect
     }}
     onChange={choice => {
       const target = selection(choice);
-      if (target) onSelect?.(target, canHandoff && handoff);
+      if (target) onSelect?.(target, shouldHandoff);
     }}
   />;
 }
