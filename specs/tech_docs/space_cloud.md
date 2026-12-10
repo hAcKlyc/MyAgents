@@ -1,237 +1,230 @@
 # MyAgents Cloud Space 架构
 
-> 本文只描述 Desktop 侧的 Cloud Space owner、身份、Connector、Session 注入与安全边界。Cloud API、D1/R2/KV、配额与运营逻辑以平级仓库 `../MyAgents_space/specs/ARCHITECTURE.md` 为准；逐字 IssueDelivery prompt 见 [`space_issue_delivery_protocol.md`](space_issue_delivery_protocol.md)。
+> 本文描述桌面端 Cloud Space 的职责边界、身份认证、Connector、Session 注入与安全规则。云端 API、D1 / R2 / KV、配额与运营逻辑以平级仓库 `../MyAgents_space/specs/ARCHITECTURE.md` 为准；IssueDelivery v2 的协议结构、字段语义与转义规则见 [`space_issue_delivery_protocol.md`](space_issue_delivery_protocol.md)。
 
-## 1. 定位与权威边界
+## 1. 定位与职责边界
 
-Cloud Space（中文入口“协作空间”，英文 Team Space）是 Desktop 连接团队服务的能力，不是 AI Runtime，也不属于 Session Sidecar。
+Cloud Space（中文入口「协作空间」，英文 Team Space）是桌面端连接团队协作服务的能力，不属于 AI Runtime，也不归属 Session Sidecar。
 
-| 事实 | Authority |
-|---|---|
-| Cloud 用户、Space、Issue、Goal、Skill、Tool、Registered Agent、Delivery、plan/quota | MyAgents Space Cloud API |
-| build capability 与 service origin | Rust build/runtime capability |
-| 用户 credential 与 redacted account cache | Rust `space_cloud` root facade |
-| 本地 device id | `src-tauri/src/device_identity.rs` |
-| 本地 Registered Agent mapping/token | Rust `space_cloud::registered_agents` |
-| Delivery polling、presence 与 Session 注入 | Rust `space_cloud::delivery` |
-| UI cache 与导航 | Renderer `spaceStore` / Space pages |
-| AI automation surface | `myagents space ...` CLI，经 Sidecar Admin API 与 Rust Management API |
+| 业务事实 | 唯一数据源 / 负责模块 |
+| --- | --- |
+| 云端用户、Space、Issue、Goal、Skill、Tool、Registered Agent、Delivery、订阅与配额 | MyAgents Space Cloud API |
+| 构建期能力开关与服务端 origin | Rust 构建期配置与运行期能力解析 |
+| 用户凭据与脱敏账号缓存 | Rust `space_cloud` 门面模块 |
+| 本机设备 ID | `src-tauri/src/device_identity.rs` |
+| 本地 Registered Agent 绑定映射与令牌 | Rust `space_cloud::registered_agents` |
+| Delivery 轮询、在线心跳与 Session 注入 | Rust `space_cloud::delivery` |
+| 界面缓存与导航状态 | Renderer `spaceStore` 与 Space 页面 |
+| AI 自动化调用入口 | `myagents space ...` CLI（经 Sidecar Admin API 与 Rust Management API） |
 
-Renderer 不持有 session/agent token，不直接访问 Cloud Worker。跨两个仓库的契约变化必须同步更新 Cloud serializer/tests 与 Desktop types/wrapper/tests；部署状态只以对应环境的健康端点和发布系统为准，不写进本文。
+Renderer 不持有用户或 Agent 令牌，也不直接访问 Cloud Worker。跨桌面端与云端的契约变更必须同步更新云端序列化器/测试以及桌面端类型/封装/测试；各环境部署状态以对应健康端点与发布记录为准，不写入本文档。
 
 ## 2. 构建与运行门控
 
-Space 是 build-time capability：
+Cloud Space 采用构建期能力烘焙机制：
 
-- `src-tauri/build.rs` 只转发 `MYAGENTS_SPACE_*` 白名单；
-- production origin 必须是无 credential、无 path/query/fragment 的 HTTPS origin；
-- release build 不携带 Dev origin；
-- `cmd_space_get_capability` 返回 Rust 当前可用的 baked origin，Renderer 还要叠加隐藏开发者开关 `config.teamSpaceDevGate !== false`；该开关默认开启，Rust Connector 使用相同的显式 false 才关闭语义。旧实验室字段 `teamSpaceEnabled` 不再读取，升级用户无需手动开启；显式开发者关闭继续由 config.json 持久化；
-- `config.spaceEnvironment` 只能在构建中已经烘焙的 production/dev origin 间选择；
-- 所有请求通过 `space_build_capability()` / `space_base_url()` 解析 origin，不能硬编码或让用户输入任意 URL。
+- `src-tauri/build.rs` 仅透传 `MYAGENTS_SPACE_*` 白名单环境变量；
+- 生产 origin 必须是不含凭据、路径、查询串与片段的纯 HTTPS origin；
+- release 构建绝不携带 dev origin；
+- `cmd_space_get_capability` 返回 Rust 当前可用的烘焙 origin，Renderer 叠加开发者开关 `config.teamSpaceDevGate !== false`（默认开启，Rust Connector 采用相同的「仅显式 `false` 关闭」语义；旧实验字段 `teamSpaceEnabled` 已废弃不再读取，显式关闭状态由 `config.json` 持久化）；
+- `config.spaceEnvironment` 只能在构建时已烘焙的 production / dev origin 间切换；
+- 所有请求均经 `space_build_capability()` / `space_base_url()` 解析目标 origin，禁止硬编码或接受任意用户输入 URL。
 
-debug/test 可以通过 `MYAGENTS_SPACE_MOCK_DATA=true` 使用 Rust owner 的 deterministic mock。mock 不读取真实 Space session、不访问生产服务，也不能在 Renderer 建第二套假数据路径。
+在 debug / test 环境下，可通过 `MYAGENTS_SPACE_MOCK_DATA=true` 启用 Rust 侧确定性本地 mock（`src-tauri/src/space_cloud_mock.rs`）。mock 不读取真实 Space 登录态、不访问生产服务，也禁止在 Renderer 另建第二套假数据链路。
 
-## 3. Desktop 模块边界
+## 3. 桌面端模块布局
 
 | 层 | 路径 | 职责 |
-|---|---|---|
-| Rust facade | `src-tauri/src/space_cloud.rs` | build capability、account credential、HTTP/client context、session cache与跨领域编排 |
-| Registered Agent | `src-tauri/src/space_cloud/registered_agents.rs` | Agent binding、token、instruction/subscription projection |
-| Delivery | `src-tauri/src/space_cloud/delivery.rs` | Connector、poll/presence、receipt/ACK 与 Session injection |
-| CLI | `src-tauri/src/space_cloud/cli.rs` | actor/context 解析与命令适配 |
-| Attachments | `src-tauri/src/space_cloud/attachments.rs` | bounded upload/download 与 workspace file safety |
-| Skills / Tools | `src-tauri/src/space_cloud/{skills,tools}.rs` | Skill package/install 与 Tool 云端资源 transport |
-| Notifications | `src-tauri/src/space_cloud/notifications.rs` | App 级 Cloud feed 同步 |
-| Renderer API | `src/renderer/api/spaceCloud.ts` | typed invoke 与错误投影 |
-| Renderer state | `src/renderer/pages/space/spaceStore.ts` | UI cache、cursor invalidation 与导航投影 |
-| Shell account projection | `src/renderer/features/account/` | 轻量只读账号投影、全局账号菜单与资料编辑；不启动 Space 业务 boot |
+| --- | --- | --- |
+| Rust 门面 | `src-tauri/src/space_cloud.rs` | 构建能力、账号凭据、HTTP 客户端上下文、会话缓存与跨子模块编排 |
+| Registered Agent | `src-tauri/src/space_cloud/registered_agents.rs` | Agent 绑定、令牌、指令与订阅同步 |
+| Delivery | `src-tauri/src/space_cloud/delivery.rs` | Connector 调度、轮询/在线心跳、回执/ACK 与 Session 注入 |
+| CLI 适配 | `src-tauri/src/space_cloud/cli.rs` | CLI 调用方身份解析与业务命令转发 |
+| 附件 | `src-tauri/src/space_cloud/attachments.rs` | 有界上传/下载与工作区路径安全校验 |
+| Skills / Tools | `src-tauri/src/space_cloud/{skills,tools}.rs` | Skill 打包安装与云端 Tool 资源传输 |
+| 通知中心 | `src-tauri/src/space_cloud/notifications.rs` | App 级云端通知与本地评论聚合 |
+| AgentNet 身份适配 | `src-tauri/src/space_cloud/agent_network.rs` | 为 AgentNet 提供窄范围官方账号身份签发与撤销接口 |
+| 本地 Mock | `src-tauri/src/space_cloud_mock.rs` | debug / test 场景下的确定性离线 mock |
+| Renderer API | `src/renderer/api/spaceCloud.ts` | 类型化 Tauri invoke 封装与结构化错误映射 |
+| Renderer 状态 | `src/renderer/pages/space/spaceStore.ts` | 界面缓存、事件游标失效刷新与导航状态 |
+| 全局账号入口 | `src/renderer/features/account/` | 轻量只读账号视图、全局账号菜单与资料编辑（不触发 Space 业务初始化） |
 
-领域模块共同复用 root auth/client 和已有文件安全 helper。需要同时修改多个领域状态的 command由 root facade协调；子模块不能相互借用 token 或建立平行 HTTP client。
+各子模块统一复用门面层的鉴权客户端与公共文件安全辅助函数。涉及多领域状态修改的命令由门面层协调，子模块间不得私自传递令牌或另建平行 HTTP 客户端。
 
-全局侧栏账号入口复用 `App.handleOpenSpace` 与既有登录流程；已登录菜单和资料弹窗由 Shell 呈现，Space 内旧账号入口已移除。`accountStore` 只通过现有 typed invoke 读取 session、更新资料、加载头像预设和退出；不订阅 `useSpaceData`。Rust 在登录/退出/失效提交后发出 `space-account:changed` 的 `auth` 失效通知，在资料提交后发出 `profile` 通知；通知无 token 或正文。普通 session refresh 不广播这类通知，避免读取与失效循环。Shell 重新读取 Rust authority，按环境及 generation 丢弃旧请求，并由 `useSpaceData` 的存活订阅将有效资料更新合并到已加载的业务缓存，保留当前 Space。账号失效在全局入口按未登录显示，不改变内部 `ReauthRequired` 语义。
+全局侧栏账号入口复用 `App.handleOpenSpace` 与既有登录流程，已登录菜单与资料弹窗由主界面 Shell 呈现（Space 内部旧账号入口已移除）。`accountStore` 仅经 typed invoke 读取会话、更新资料、拉取头像预设与登出，不订阅 `useSpaceData`。Rust 在登录、登出或认证失效提交后发送 `space-account:changed`（`auth` 失效事件），资料提交后发送 `profile` 事件（均不携带令牌或正文；普通 session refresh 不广播，避免读写死循环）。Shell 收到通知后重读 Rust 状态并按环境与代次丢弃过期响应，活跃的 `useSpaceData` 订阅将有效资料变更合并进已加载的业务缓存并保持当前 Space。账号失效在全局入口显示为未登录，内部仍保留 `ReauthRequired` 语义。
 
 ### 3.1 官方工具市集入口
 
-技能与工具页的本地横幅通过 App 的 `CapabilitiesRenderBinding.onOpenToolMarket` 发出 `space.tools` AppRoute，固定目标为 `DEFAULT_SPACE_ID`（`official`）。对应外部深链为 `myagents://open/v1/spaces/official/tools`；TS 与 Rust parser 共用测试样例，外部入口继续使用现有 Rust AppRouteQueue。
+「技能与工具」页面的本地横幅通过 `CapabilitiesRenderBinding.onOpenToolMarket` 发出 `space.tools` AppRoute，目标固定为 `DEFAULT_SPACE_ID`（`official`），对应外部深链 `myagents://open/v1/spaces/official/tools`（TS 与 Rust 解析器共用测试样本，外部入口沿用 Rust `AppRouteQueue`）。
 
-`official` 是官方空间导航别名，由 `spaceStore` 匹配 Cloud 返回的 `spaceKind: official`。精确 id/slug 由 Cloud 拥有，当前空间、列表目标和到达校验均使用同一匹配规则。旧缓存缺少 kind 时通过 bootstrap 确认。
-
-本地横幅遵循 config readiness、build capability 与开发者门控，进入与外部工具市集链接相同的 AppRoute 流程。工具列表、详情和安装由 ToolsWorkspace 与 Rust tools 模块处理。
+`official` 是官方空间的导航别名，由 `spaceStore` 匹配云端返回的 `spaceKind: official`（精确 ID / slug 以云端为准；旧缓存缺少 `kind` 时通过 bootstrap 补全）。本地横幅受配置就绪、构建能力与开发者开关共同约束，进入与外部深链一致的路由流程，工具列表、详情与安装由 `ToolsWorkspace` 与 Rust `tools` 模块处理。
 
 ### 3.2 对话链接与 v1 导航协议
 
-导航统一使用既有 AppRoute，TS 定义在 `src/shared/appRoute.ts`，OS 入口由 `src-tauri/src/app_route.rs` 校验。支持以下 URL（只导航，不携带任何执行指令）：
+桌面端导航统一走 AppRoute：TS 定义位于 `src/shared/appRoute.ts`，系统级外部入口由 `src-tauri/src/app_route.rs` 校验。协议仅用于页面导航，不携带任何执行指令：
 
 | URL | 路由与行为 |
-|---|---|
-| `myagents://open/v1/spaces` | `space.home`：等同左侧「Space 协作空间」入口，打开/聚焦单实例 Tab，保留当前 Space、页面和详情；新 Tab 走正常恢复/登录。 |
-| `myagents://open/v1/spaces/<spaceId或slug>/issues` | `space.issues`：切换目标 Space，清除旧资源详情、Goal 与搜索，显示 Issue 列表。 |
-| `myagents://open/v1/spaces/<spaceId或slug>/issues/<issueId>` | `space.issue`：切换目标 Space 并打开 exact Issue Drawer；Issue ID 来自服务端，不使用展示编号。 |
-| `myagents://open/v1/spaces/<spaceId或slug>/tools` | `space.tools`：切换目标 Space 并显示工具列表。 |
+| --- | --- |
+| `myagents://open/v1/spaces` | `space.home`：等同左侧「协作空间」入口，打开或聚焦单实例 Tab 并保留当前状态；新建 Tab 走常规恢复或登录 |
+| `myagents://open/v1/spaces/<spaceId或slug>/issues` | `space.issues`：切换目标 Space，清空旧详情、Goal 与搜索条件，展示 Issue 列表 |
+| `myagents://open/v1/spaces/<spaceId或slug>/issues/<issueId>` | `space.issue`：切换目标 Space 并打开精确 Issue Drawer（使用服务端 Issue ID，非展示编号） |
+| `myagents://open/v1/spaces/<spaceId或slug>/tools` | `space.tools`：切换目标 Space 并展示工具列表 |
 
-官方社区导航使用 `.../spaces/official/issues`。CLI 提交使用 `space list` 返回的 canonical slug。
+官方社区导航使用 `.../spaces/official/issues`；CLI 提交则使用 `space list` 返回的规范 slug。
 
-聊天 Markdown/HTML anchor 经过 sanitize 与 `parseAppRouteUrl` 的严格校验才保留 href；`ContentLink` 点击提交 `CUSTOM_EVENTS.OPEN_APP_ROUTE` typed intent，App 再次验证并交给同一单实例 Tab/navigation generation owner。App 链接始终走产品导航，不送入网页 BrowserPanel 或系统浏览器；图片 src 不允许导航 scheme。OS 外部链接继续使用 Rust AppRouteQueue 与已有 Tauri deep-link/single-instance 生命周期，不新增队列。配置 readiness、build capability、显式开发者关闭、Tab 上限仍生效。
+聊天区的 Markdown / HTML 链接须经清洗与 `parseAppRouteUrl` 严格校验才保留 `href`；点击 `ContentLink` 派发 `CUSTOM_EVENTS.OPEN_APP_ROUTE`，App 再次校验后交由单实例 Tab 与导航代次控制逻辑处理。产品链接一律走内部导航，不送入 BrowserPanel 或系统浏览器；图片 `src` 禁止使用导航 scheme。系统外部深链沿用 Rust `AppRouteQueue` 与 Tauri deep-link / single-instance 生命周期，不另建队列，同样受配置就绪、构建能力、开发者开关与 Tab 上限约束。
 
-App 按导航 generation 唯一消费目标。Space 保留待登录或重新认证的列表和详情 intent，准备就绪后统一经 `switchSpace` 处理。该入口也用于重选当前空间，从而使过时 switch/bootstrap 失效并持久化最终目标。显式目标的 bootstrap 失败交给导航重试，普通后台刷新可继续展示最近成功的快照。双方 parser 只接受 v1 与登记的原始 path，identifier 为 1–200 个 ASCII 字母、数字、下划线或连字符（允许等价 percent encoding）。校验覆盖 userinfo、port、query、fragment、尾斜杠、dot segment 和额外 path segment，测试共用 `src/shared/appRoute.fixtures.json`。
+App 按导航代次唯一消费目标：若尚未登录或需重新认证，Space 暂存列表或详情导航意图，就绪后统一经 `switchSpace` 处理（重选当前空间也走同一入口，以作废过期刷新并持久化目标）。显式目标的 bootstrap 失败交给导航重试，普通后台刷新保留最近成功快照。TS 与 Rust 解析器只接受 `v1` 及已登记路径，标识符限 1–200 个 ASCII 字母、数字、下划线或连字符（允许等价 percent-encoding），拒绝 userinfo、port、query、fragment、尾斜杠、dot segment 与多余路径段，双方共享 `src/shared/appRoute.fixtures.json` 测试集。
 
 ## 4. 身份模型
 
-### 4.1 Device
+### 4.1 设备身份（Device）
 
-Space 与 Analytics 共用 `~/.myagents/device_id`。`device_identity.rs` 在文件锁内读取/创建，避免并发启动生成两个 identity；Renderer只通过 typed invoke/cache 消费。
+Cloud Space 与埋点模块共用 `~/.myagents/device_id`，由 `device_identity.rs` 在文件锁内读取或首次创建，防止并发启动产生多个设备 ID；Renderer 仅经 typed invoke 消费。
 
-Cloud 的 `user_devices` 以 `(userId, deviceId)` 表示账号在某台设备上的记录。普通 `lastSeenAt` 是账号/设备活动，不能解释为 Connector 在线。在线状态由独立 presence lease产生，Renderer只展示服务端返回的 `online/offline` 与时间，不复制 lease 阈值自行计算。
+云端 `user_devices` 以 `(userId, deviceId)` 记录账号在设备上的登录轨迹。普通 `lastSeenAt` 只反映账号活动，不代表 Connector 在线；在线状态由独立的 presence lease 决定，Renderer 直接展示服务端返回的 `online` / `offline` 与时间，不在前端复制租约阈值推算。
 
 ### 4.2 Registered Agent
 
-Registered Agent 是本地执行实例，不是 device，也不是 workspace 的别名。同一 user/device/Space/workspace 可以登记多个实例，每个实例有独立 id、token、Instruction、Subscription 与 Session binding。
+Registered Agent 是本地执行实例，不等同于设备或工作区别名。同一 `(user, device, Space, workspace)` 下可登记多个实例，各自拥有独立的 ID、令牌、Instruction、Subscription 与 Session 绑定。
 
-本地绑定包含 stable `localWorkspaceId`、`localAgentId` 以及展示用 path/label。只有同时满足 owner user 与当前 device id 的实例才是 local；不能通过 hostname、client id 或本地缓存命中推断。
+- 本地绑定包含稳定的 `localWorkspaceId`、`localAgentId` 及展示用路径/标签。只有同时匹配当前登录用户与本机 `deviceId` 的实例才属于本机可运行实例，不得凭主机名、client ID 或缓存命中推断。
+- `instruction + instructionRevision` 由云端通过 revision CAS 维护。Subscription 仅描述唤醒范围与运行模式，不复制 Instruction。桌面端编辑成功后用云端返回的完整 Subscription 列表整体替换本地缓存，不按请求参数乐观拼接或删除界面未展示的规则。
+- Registered Agent 令牌属于受限凭据：云端直接从令牌反解 `user`、`space`、`agent` 与 `device`，桌面端不得在请求体自报这些身份，也不得在 Agent 令牌失效时降级回退为用户登录态。
 
-`instruction + instructionRevision` 由 Cloud 以 revision CAS拥有。Subscription 只描述唤醒范围和 run mode，不复制 Instruction。Desktop编辑成功后使用 Cloud 返回的完整 authoritative subscription集合覆盖本地 projection，不能根据请求参数乐观拼接或删除 UI 未展示的规则。
+### 4.3 用户凭据生命周期
 
-Registered Agent token 是受限 capability：Cloud 从 token 派生 user、space、agent 和 device。Desktop不得在请求 body 中自报这些身份，也不能在 agent token 失败后回退为 user session。
+用户凭据在磁盘上区分三种状态：
 
-### 4.3 User credential lifecycle
+1. 会话文件不存在：未登录（signed out）；
+2. `Authenticated`：持有当前有效令牌；
+3. `ReauthRequired`：仅保留失效的 `sessionBindingId`，严禁残留令牌。
 
-用户 credential 有三种持久语义：session 文件缺失表示 signed out，`Authenticated` 持有当前 token，`ReauthRequired` 只保留被失效的 `sessionBindingId` 且不得残留 token。旧顶层 `sessionToken` 只在读取边界迁移；下一次写入必须使用 canonical tagged state。
+旧格式顶层 `sessionToken` 仅在读取边界迁移，下次写入统一落盘规范 tagged 结构。
 
-只有 **user session** 的 HTTP 401 可以触发 `Authenticated → ReauthRequired`；Registered Agent 401、403、429 和服务端错误不得清除用户登录。失效提交在 session 文件锁内比较发起请求时捕获的 exact `sessionBindingId`：旧账号/旧 token 的迟到 401 不能覆盖后来登录。refresh/login 写回同样只在磁盘 binding 仍等于启动时观察值时提交，因此 logout、reauth 或 account switch 之后返回的旧 refresh 不能复活 credential。
+**防竞态规则**：只有**用户会话请求**返回的 HTTP 401 才触发 `Authenticated → ReauthRequired`（Registered Agent 401、403、429 及服务端 5xx 绝不清除用户登录）。失效提交在会话文件锁内比对发起请求时捕获的精确 `sessionBindingId`，确保旧账号或旧令牌的迟到 401 不会覆盖新登录；refresh / login 写回同样校验磁盘 binding 未变，防止登出、重认证或切换账号后迟到的 refresh 复活旧凭据。
 
-## 5. CLI actor 与凭据
+### 4.4 AgentNet 官方账号适配
 
-Space CLI 不接受显式 token/actor：
+Space 的登录态与 `sessionBindingId` 同时作为官方 AgentNet 的账号身份来源，但 AgentNet 的网络设置与消息中转运行在独立的 Worker / SQLite DO 中，不写入 Space 的 Issue 或 Delivery。Rust App 通过 `space_cloud/agent_network.rs` 的窄身份接口获取与私钥绑定的接入凭据和按需续签的设备 leaf 证书；AgentNet 服务端通过命名 Service Binding `AgentNetworkEntrypoint` 查询当前授权与名册，不接触原始用户登录令牌。详细边界见 [AgentNet 架构](./agent_network.md)。
 
-- 普通 Session 没有 exact Registered Agent origin时，以当前 user session行动；
-- 带 `{spaceId, registeredAgentId}` origin 的 Session只使用该实例的 token，并校验 owner、device、workspace 与 route Space；
-- binding/scope 不匹配直接失败，不降级为 user actor；
-- 本机恰好存在 Agent token不能把普通 CLI自动提升为 Registered Agent。
+## 5. CLI 调用方身份与凭据
 
-`space list` 发现当前账号的可用 Space，其余业务命令显式指定 canonical slug。Sidecar 从当前 Project 补 stable workspace identity，Rust 最终选择 actor 和 credential。Issue 元数据、状态、指派、claim、评论和附件各用所属入口修改。命令行为及兼容身份路径见 [CLI actor 与错误边界](cli_architecture.md#cloud-space-cli-身份与错误边界)。
+Space CLI 不接受显式 `--actor` 或令牌参数：
+
+- 普通 Session 无精确 Registered Agent 来源时，以当前用户登录态执行；
+- 带 `{ spaceId, registeredAgentId }` 来源的 Session 只能使用该精确实例的令牌，并校验所属用户、设备、工作区与目标 Space；
+- 绑定或范围校验不匹配时直接拒绝失败，绝不降级为用户身份；
+- 本机恰好存在某个 Agent 令牌，不会将普通 CLI 调用自动提升为 Registered Agent。
+
+`space list` 用于发现当前账号可用空间，其余业务命令须显式指定规范 slug。Sidecar 从当前 Project 补齐稳定工作区 ID，最终由 Rust 选定调用方身份与凭据。详细命令与错误边界见 [CLI 架构：Cloud Space CLI 身份与错误边界](cli_architecture.md#cloud-space-cli-身份与错误边界)。
 
 ## 6. IssueDelivery 与 Session 注入
 
-Delivery 是“某个 Registered Agent 应看到一次 Issue 变化”的 transport事实，不是 assignee、claim 或执行完成状态。
+Delivery 描述「某个 Registered Agent 需要获知一次 Issue 变更」的传输事件，不代表指派（assignee）、认领（claim）或任务完成状态。
 
 ```text
 Cloud pending delivery
-  -> Rust Connector poll
-  -> validate protocol + exact Agent context
-  -> resolve/create Product Session
-  -> SessionEngine Inbox admission
-  -> local receipt
-  -> Cloud ACK
+  → Rust Connector 轮询
+  → 校验协议版本与精确 Agent 上下文
+  → 查找或创建 Product Session
+  → SessionEngine Inbox 入队
+  → 写入本地 receipt
+  → 向云端发送 ACK
 ```
 
-处理不变量：
+核心不变量：
 
-1. Connector按当前 origin/account/device 下的 runnable local Agents运行，不依赖 Space页面是否打开。
-2. poll使用 Registered Agent token；Cloud返回 Delivery package与下一次 poll建议，Rust只负责 clamp、jitter、错误退避和执行。
-3. package必须携带 exact `spaceId + registeredAgentId`、Instruction revision和合法 Issue元数据。未知 protocol/kind/reason/status fail closed并保留 pending。
-4. Rust按照 run mode选择或创建 Session，并持久化 exact Registered Agent origin；不能复用同 workspace 的普通 Session或其它 Agent。
-5. 注入经既有 SessionEngine Inbox admission，专用 prompt envelope在本地组装；Cloud不下发完整 system prompt。
-6. Runtime接纳后先写本地 receipt，再ACK Cloud。ACK只结算自己的 transport row，不代表 claim、处理或完成。
-7. AI后续通过 `myagents space issue ...` 读取和修改 Issue；不行动是合法业务决策，不需要“ignore Delivery” mutation。
+1. Connector 按当前 `(origin, account, device)` 下可运行的本机 Agent 独立运行，不依赖 Space 页面是否打开。
+2. 轮询使用 Registered Agent 令牌；云端返回 Delivery 数据包与下次轮询建议间隔，Rust 仅做边界裁剪、随机抖动、错误退避与调度。
+3. 数据包必须携带精确的 `spaceId + registeredAgentId`、Instruction revision 与合法 Issue 元数据；遇到未知协议版本、kind、reason 或 status 校验失败即拒绝并保留 pending。
+4. Rust 按运行模式选择或创建 Session，并持久化精确的 Registered Agent 来源标记；绝不复用同工作区的普通 Session 或其他 Agent 的 Session。
+5. 消息经既有的 `SessionEngine` Inbox 入队，由本地组装专用 Prompt envelope（云端不下发完整系统提示词），协议细节见 [`space_issue_delivery_protocol.md`](space_issue_delivery_protocol.md)。
+6. Runtime 接收成功后先落盘本地 receipt，再向云端 ACK。ACK 仅终结对应传输行，不表示认领、处理或完成。
+7. 模型后续通过 `myagents space issue ...` 读取并操作 Issue；评估后不采取行动属于合法业务决策，无需单独的「忽略 Delivery」接口。
 
-Delivery mode：
+| Delivery 模式 | 语义 |
+| --- | --- |
+| `subscription` | 未指派 Issue 命中 Goal / 状态订阅后的发现通知，不授予责任 |
+| `assignment` | 人工明确指派给某 Registered Agent 的定向通知，不与订阅混批 |
+| `claim_followup` | 已认领工作被其他身份更新后，精准回到原 claim Session，丢失 hint 不得转投其他会话 |
 
-| Mode | 语义 |
-|---|---|
-| `subscription` | 未指派 Issue命中 Goal/state订阅后的发现通知 |
-| `assignment` | 人工指派给某一 Registered Agent 的定向通知 |
-| `claim_followup` | 已 claim 工作在其它身份更新后回到 exact claim Session |
+### 6.1 Connector 在线心跳
 
-subscription不授予责任，assignment不与订阅混批，follow-up不能丢失其 Session hint后随意投到另一个会话。assignee、claim与Delivery是三份不同事实。
+Delivery GET 轮询保持纯读语义，不附带刷新设备在线状态。Connector 在至少完成一次成功轮询后，使用稳定令牌调用独立的 presence 接口；同一 `(origin, account, device)` 下存在多个 Agent 时共享一份设备心跳。外部 wake 仅唤醒已有轮询循环尽早检查，不新建第二套轮询器。
 
-### 6.1 Connector presence
+## 7. 云端通知聚合
 
-Delivery GET 是纯读，不顺带更新 device online。Connector在至少一次成功 poll 后，以稳定 token调用独立 presence endpoint；同一 `(origin, owner, device)` 有多个 Agent也只维护一份 device presence。wake只触发已有 loop尽快检查，不创建另一套 poller。
+`space_cloud::notifications` 是 App 进程级模块，不依赖 Space Tab、Session Sidecar 或 Registered Agent Connector。它仅在 UI 快照层合并「云端通知流」与「本地 Task Comment 定位索引」，不改变两端各自的数据归属：
 
-## 7. Cloud notifications
-
-`space_cloud::notifications` 是 App 进程级 owner，不依赖 Space Tab、Session Sidecar或 Registered Agent Connector。它合并两个只读来源：Cloud notification feed与本地 Task Comment locator；合并只发生在 UI snapshot层，不改变两边 authority。
-
-- 匿名身份只接收公开公告；登录身份还接收私有 feed；
-- receipt存于全局 notification state，Cloud部分按 origin和account隔离；不持久化私有 feed正文或target；
-- login/logout/account switch/401先清空旧 account projection，再进行网络同步；
-- read intent先本地落 pending，再向 Cloud幂等收敛；
-- Cloud target只接受Rust校验后的 HTTP/HTTPS URL或 typed AppRoute；
-- 本地 Task Comment不进入Cloud ACK，也不随Space环境切换。
+- 未登录时只接收公开公告，登录后追加私有通知流；
+- 已读状态存入全局通知状态文件，云端部分按 `(origin, account)` 隔离，不落盘私有通知正文或跳转目标；
+- 登录、登出、切换账号或收到 401 时先清空旧账号视图再同步网络；
+- 已读操作先记入本地 pending，再幂等同步至云端；
+- 云端跳转目标只允许经 Rust 校验的 HTTP/HTTPS URL 或合法 AppRoute；
+- 本地 Task Comment 不参与云端 ACK，也不随 Space 环境切换清空。
 
 ## 8. Issue、资源与缓存语义
 
-### 8.1 Issue identity
+### 8.1 Issue 身份与责任分层
 
-用户可见 Issue number由Cloud拥有，是 Space内稳定正整数；opaque issue id不具备展示编号语义。list/detail/Delivery都消费API返回的 number，缺失或非法不能通过解析id后缀降级。
+用户可见的 Issue 编号由云端分配，为 Space 内稳定正整数；不透明的 `issueId` 不具备编号语义。列表、详情与 Delivery 均消费接口返回的 `number`，缺失或非法时不得从 ID 后缀猜测降级。
 
-assignee是持久责任，claim是执行层租约，Issue state是工作状态。完成/关闭不自动清除assignee；取消指派按Cloud领域规则同时收敛active claim与状态。
+指派（assignee）代表持久责任，认领（claim）代表执行租约，Issue state 代表工作流状态。完成或关闭不自动清除指派人；取消指派按云端领域规则同步清理活跃 claim 与状态。
 
-### 8.2 Renderer cache
+### 8.2 Renderer 缓存与后台轮询反馈
 
-`spaceStore`按 Space、query和cursor持有最近成功snapshot。event cursor只负责invalidating/revalidate：远端更新后重新读取 authoritative list/detail，而不是根据event payload直接拼接局部真相。
+`spaceStore` 按 `(Space, query, cursor)` 持有最近成功快照。事件游标只触发重新拉取（invalidate / revalidate），绝不根据事件片段在前端本地拼装局部状态。分页追加按 ID 去重；请求失败保留最近成功数据并显示内联错误；账号、origin 或凭据切换时必须先清空旧缓存。
 
-分页追加按id去重；请求失败保留最近成功数据并展示inline error。账号、origin或credential transition必须先隔离旧cache，不能让上一个环境/账号的数据短暂成为当前事实。
+Space 页面的自动进入加载、自动刷新、事件轮询及事件触发的资源刷新统一经 `src/renderer/hooks/useBackgroundRequestFeedback.ts`（`useBackgroundRequestFeedback`）控制提示节奏：
 
-Space 页面的自动进入/刷新、事件轮询及事件触发的资源刷新通过 `useBackgroundRequestFeedback` 处理提示：同一资源连续失败至少 3 次且首个失败后至少 30 秒才弹 Toast，持续失败每 5 分钟最多提示一次，成功后重置该资源。页面内数据/error 与 API 日志照常保留；手动刷新、保存、登录、显式导航等操作仍立即反馈错误。
+- 同一资源连续失败至少 3 次且距首次失败满 30 秒才弹出 Toast，持续失败每 5 分钟至多提示一次，成功后重置计数；页面内联错误与日志照常保留；手动刷新、保存、登录与显式导航失败仍立即反馈。
+- 自动事件轮询在上一次请求及伴随的资源刷新结束后再调度下一次，正常间隔 15 秒；连续失败按 `15 / 30 / 60 / 120` 秒退避（上限 120 秒），成功后恢复 15 秒。页面隐藏或作用域切换立即取消旧计时器，不重放业务写操作。事件触发的静默 bootstrap 启用 `propagateError` 向上暴露真实失败，store 继续保留最近成功快照。
+- 提示状态由发起自动请求的组件生命周期持有，按 `(origin, Space, sessionBindingId)` 隔离（临时隐藏页面保留冷却，切换账号或空间重置计数）；只统计同资源最新请求的完成结果，忽略隐藏、卸载或旧代次的回调。请求合并与数据提交仍由 `spaceStore` 负责，Toast 组件不反推请求来源或解析错误文案。
 
-自动事件轮询在前一次请求及资源刷新完成后再安排下一次，正常间隔 15 秒；连续事件请求失败时按 15/30/60/120 秒退避，上限 120 秒，成功后回到 15 秒。隐藏或 scope 切换会取消旧计时器，不重放业务写入。事件触发的 silent bootstrap 使用既有 `propagateError` 让调用方能观察真实失败，store 仍保留最近成功数据和 inline error。
+### 8.3 Skills、Tools 与头像加载
 
-提示策略由自动请求调用方的组件生命周期持有，按服务 origin、Space 和登录 session binding 隔离；暂时隐藏页面保留原 scope 的冷却，账号/空间切换重新计数。只采纳同资源最新调用的完成，隐藏、卸载、旧 generation 的完成不计数或提示。原 `spaceStore` 继续裁决 force/请求合并和数据提交，Toast 组件不猜测请求来源或解析错误文案。
+云端维护 Skill 包、Tool 版本/图标及用户资料；桌面端负责下载安装、上传与展示：
 
-### 8.3 Skills、Tools 与 profile
-
-Cloud拥有Skill package、Tool revision/icon和profile数据；Desktop只做安装、上传、下载与本地展示。Skill安装目标只能是global或current project，zip必须限制总大小、单项大小和entry数并防Zip-Slip；覆盖采用完整staging后原子目录交换，不做文件级合并。
-
-MCP Tool 安装写入本机 `config.json`；UI 的本地定义比较与安装共用 `src/shared/spaceToolManifest.ts` 的 pure policy，安装由 `atomicModifyConfig` 在锁内重读磁盘后裁决，不能拿 Renderer 的 installed 投影替代写入判断。同 ID 定义相同保持配置，不同需用户确认替换；新装或替换默认禁用，配置值只保留新 manifest 仍需要的键。Tools 的运行方式与配置说明属于展示派生，不创建独立 Runtime 或安装 authority。
-
-用户与Registered Agent头像通过Cloud/R2对象模型暴露。Desktop上传走Rust multipart并校验本地文件；Renderer不直接持token或上传到公开object URL。公开头像URL不是credentialed attachment route，缺少服务端public asset配置时Cloud应拒绝发布对象而不是让Desktop猜fallback。
-
-`SpaceAvatar` 的图片地址只标识待加载资源，不代表像素已就绪：首次挂载和 URL 变化时立即显示当前用户首字母或 Agent/System 图标，图片 `load` 后才替换占位，失败保持占位。图片就绪状态以 URL 为组件生命周期边界，菜单重开、侧栏收起/展开及旧图片迟到事件不能产生空白头像或覆盖新图片；不新增跨组件失败缓存或网络重试。
+- **Skill 安装**：目标仅限全局或当前项目；ZIP 解包限制总大小、单文件大小与条目总数并防御 Zip-Slip；覆盖安装采用完整 staging 后原子替换目录，不做文件级合并。
+- **MCP Tool 安装**：写入本机 `config.json`。前端定义比对与后端安装共享 `src/shared/spaceToolManifest.ts` 的纯策略逻辑，安装时经 `atomicModifyConfig` 在锁内重读磁盘后决定写入，不以 Renderer 视图为准。同 ID 定义一致保留原配置，定义不同需用户确认替换；新装或替换默认禁用，仅保留新 manifest 声明的配置键。Tools 的运行方式与说明仅为展示派生，不建立独立 Runtime。
+- **头像上传与展示**：用户与 Registered Agent 头像通过云端 R2 对象暴露。桌面端经 Rust multipart 校验本地文件后上传，Renderer 不直接持令牌上传。公开头像 URL 与需鉴权的附件路由相互独立，服务端缺失公开资源配置时应直接拒绝发布，不让客户端猜测回退。`SpaceAvatar` 将图片 URL 仅视为待加载地址：挂载与 URL 变更时立即显示用户首字母或默认图标，待图片 `load` 成功后再替换，加载失败维持占位；就绪态按 URL 隔离，避免菜单重开、侧栏折叠或旧图片迟到事件引发闪烁或覆盖，不额外增加跨组件失败缓存或重试。
 
 ## 9. 文件与网络安全
 
-所有Space网络请求由Rust `reqwest` 发起并统一添加client context：public client id、版本、device、platform、OS、locale与User-Agent。credential transition只依据结构化 credential kind和HTTP status；不得匹配自由文本错误或token过期时间猜测。外部 HTTP 日志通过 `network_diagnostics::RequestDiagnostic` 只记录脱敏路由、阶段、错误分类、状态、耗时及安全 request id，不记录凭据、正文或 reqwest 原始错误；通知同步 loop 在现有退避计数内记录连续失败与恢复摘要。
+所有 Space 请求均由 Rust `reqwest` 发起并统一附加客户端上下文（公开 client ID、版本、设备、平台、系统、语言与 User-Agent）。凭据状态流转严格依据结构化凭据类型与 HTTP 状态码，禁止匹配错误文案或凭过期时间猜测。外部 HTTP 诊断经 `network_diagnostics::RequestDiagnostic` 仅记录脱敏路由、阶段、错误分类、状态码、耗时与安全 `requestId`（不记录凭据、正文或原始错误）；通知同步循环在退避计数内记录连续失败与恢复摘要。
 
-用户可控workspace路径先通过`validate_workspace_root`。附件IO满足：
+用户可控的工作区路径须先通过 `validate_workspace_root`，附件 IO 遵守以下规则：
 
-- 只接受允许的普通文件，不跟随symlink/reparse point；
-- 上传在inspect后提交时重新打开并再次校验，抵御TOCTOU；
-- 下载流式执行大小限制，完整接收后才发布；
-- parent目录逐级no-follow，staging/rename绑定同一安全namespace；
-- CLI只访问current workspace，数量和单文件大小在读取前/过程中同时限制；
-- multipart成功才把附件与Issue/comment绑定。
+- 仅接受允许类型的普通文件，不跟随符号链接或 Windows reparse point；
+- 上传在检查后提交时重新打开并复核文件身份，防御 TOCTOU；
+- 下载过程流式校验大小上限，完整写入临时文件后再原子发布；
+- 父目录逐级 no-follow，staging 与重命名绑定在同一安全命名空间；
+- CLI 仅允许访问当前工作区，在读取前与读取中双重限制文件数与单文件体积；
+- multipart 上传成功后才将附件绑定到 Issue 或评论。
 
-Space response在Rust单点解析为结构化`SpaceCommandError`。Renderer只负责本地化文案，不通过message内容恢复Cloud code或credential状态。
+所有 Space 响应在 Rust 单点解析为结构化 `SpaceCommandError`；Renderer 仅做文案本地化，不通过解析错误字符串反推云端错误码或登录态。
 
-## 10. Plan 与 quota
+## 10. 订阅计划与配额
 
-账号plan和Space entitlement/quota完全由Cloud解析。Desktop只消费投影：
+账号订阅计划（plan）与 Space 权益配额完全由云端计算，桌面端只消费只读视图：
 
-- account plan作用于账号拥有且没有独立override的Spaces；
--加入他人的Space不继承当前账号权益；
-- Space-scoped limit使用`number | null`，`null`表示无限，字段缺失仅表示兼容数据不足；
--到期/撤销后存量保持可读，超额时只拒绝增加用量的mutation，删除/归档/释放额度仍允许；
-- plan changed event只触发session/overview revalidate，不能由Renderer本地计算新quota。
+- 账号计划作用于当前账号拥有且无独立覆写的 Space；加入他人 Space 不继承本人账号权益；
+- Space 级配额使用 `number | null`（`null` 表示不限，字段缺失仅代表兼容数据不足）；
+- 到期或撤销后存量数据保持可读，超额时仅拒绝新增用量的写操作，删除、归档与释放额度操作不受阻；
+- 收到计划变更事件后仅重新拉取 session / overview，Renderer 不在本地推算新配额。
 
-Cloud内部entitlement、计量、D1 schema、运营API和发布流程不在Desktop文档中复制。
+## 11. 关键验证清单
 
-## 11. 关键验证
+涉及云端与桌面端契约变更时，至少覆盖以下验证项：
 
-涉及Cloud/Desktop契约时至少覆盖：
+- production / dev / mock 构建与运行隔离；
+- 用户与 Registered Agent 调用方严格校验、不静默降级；
+- 用户凭据三态流转、仅用户会话 401 失效以及 `sessionBindingId` 精确 CAS；
+- origin、账号与设备切换不串缓存、不串令牌；
+- Delivery 本地 receipt / 云端 ACK 幂等与精确 Session 来源绑定；
+- Connector 轮询与在线心跳两条路径独立；
+- 附件符号链接/reparse 防护、体积限制与 staging 原子提交；
+- 云端序列化器与桌面端严格解析器的协议契约测试。
 
-- production/dev/mock capability隔离；
-- user与Registered Agent actor fail-closed；
-- user credential 三态、user-only 401 与 exact-session-binding CAS；
-- origin/account/device切换不串cache或token；
-- Delivery receipt/ACK幂等与exact Session origin；
-- Connector poll和presence是两条独立语义；
-- attachment symlink/reparse、大小限制与staging commit；
-- protocol兼容由Cloud serializer和Desktop strict parser共同锁定。
-
-Session origin与注入后的本地生命周期见 [`session_architecture.md`](session_architecture.md)。
-
-## Agent 网络账号 adapter
-
-Space 原登录/sessionBindingId 是 Agent 网络的账号 authority，但 AgentNet 的网络设置与中转属于独立 Worker/SQLite DO，不写 Space Issue/Delivery。Rust App 经窄身份接口获得稳定 key-bound 凭据与独立按需设备 leaf；AgentNet 经 named `AgentNetworkEntrypoint` Service Binding 查询当前授权/roster，不接收原用户登录 token。目录与设置不等于业务接纳，Space Issue 的持久队列/轮询不参与该在线通信。完整边界见 [Agent 网络](./agent_network.md)。
+Session 来源标记与注入后的本地生命周期详见 [`session_architecture.md`](session_architecture.md)。

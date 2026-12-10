@@ -1,33 +1,23 @@
-# Analytics Event Contract
+# 埋点事件规范
 
-> Tracked source of truth for analytics event names and stable dimensions.
-> Local PRDs under `specs/prd/` are ignored and must not be test inputs.
+> 本文是客户端埋点事件名与稳定维度的权威定义。单元测试 `src/renderer/analytics/eventRegistry.test.ts` 会自动校验代码中所有已上报的字面量事件均已登记于本文。`specs/prd/` 下的本地草稿不作为测试输入。
 
-## Principles
+## 基本原则
 
-- Events describe product state changes, not raw UI clicks.
-- Reuse dimensions (`source`, `surface`, `entry_intent`) instead of splitting events by every entry point.
-- Session-scoped events should carry `session_id` directly or receive it from the active analytics context.
-- User-defined Agent/workspace names use local salted hashes for grouping; their raw names are not uploaded.
+- 事件描述明确的产品状态变化，而非原始 UI 点击。
+- 优先复用公共维度（`source`、`surface`、`entry_intent`），不按每个入口拆分重复事件名。
+- 会话相关事件应直接携带 `session_id`，或从当前活跃埋点上下文自动补全。
+- 用户自定义的 Agent / 工作区名称仅使用本地加盐哈希分组，不上传原始名称。
 
-## Shared Dimensions
+## 公共维度
 
-### Device Identity
+### 设备标识（`device_id`）
 
-`device_id` is the stable desktop endpoint id stored at `~/.myagents/device_id`.
-The value predates Cloud Space and must remain stable across the Space device
-identity work. The implementation owner is the shared device identity layer
-(`src-tauri/src/device_identity.rs` + `src/renderer/identity/deviceIdentity.ts`);
-analytics must consume that layer instead of creating its own id.
+`device_id` 是持久化在 `~/.myagents/device_id` 的稳定桌面端标识，早于 Cloud Space 引入并在跨设备体系中保持不变。其实现归属共享设备身份层（`src-tauri/src/device_identity.rs` + `src/renderer/identity/deviceIdentity.ts`），埋点模块直接复用该层，不另行生成 ID。Cloud Space 登记 `user_devices(userId, deviceId)` 与 Registered Agent 时同样复用此值，它不是服务端新签发的替换 ID。
 
-Cloud Space uses the same value as `deviceId` when upserting
-`user_devices(userId, deviceId)` and registering Registered Agents. This is a
-shared identity source, not a new analytics dimension and not a server-issued
-replacement id.
+### 触发来源（`source`）
 
-### Source
-
-`source` identifies the process/channel that triggered an event:
+标识触发事件的进程或产品渠道：
 
 - `desktop`
 - `floating_ball`
@@ -36,317 +26,127 @@ replacement id.
 - `cron`
 - `im`
 
-### Surface
+### 产品表面（`surface`）
 
-`surface` identifies the UI or product surface within a source:
+标识来源内部的具体界面或功能面：
 
-- `launcher_input`
-- `global_sidebar`
-- `agent_card`
-- `history_click`
-- `new_chat_button`
-- `task_center`
-- `record_detail`
-- `speech_tool_card`
-- `bug_report`
-- `space_tools`
-- `agent_setup`
-- `cmd_k`
-- `external_link`
-- `cron`
-- `im`
-- `floating_ball`
-- `unknown`
+- `launcher_input`、`global_sidebar`、`agent_card`、`history_click`、`new_chat_button`
+- `task_center`、`record_detail`、`speech_tool_card`
+- `bug_report`、`space_tools`、`agent_setup`、`cmd_k`、`external_link`
+- `cron`、`im`、`floating_ball`、`unknown`
 
-Global Sidebar keeps the established event names: fresh workspace launches emit
-`workspace_open` with `surface='global_sidebar'`; existing sessions emit
-`history_open` with `entry_source='global_sidebar'`. Expanded-sidebar and rail
-flyout interactions share this value because they are two projections of the
-same navigation surface.
+全局侧栏沿用既有事件名：打开新工作区上报 `workspace_open`（`surface='global_sidebar'`），打开历史会话上报 `history_open`（`entry_source='global_sidebar'`）。展开侧栏与收起浮层属于同一导航面的两种形态，共用 `global_sidebar`。
 
-### Entry Intent
+### 入口意图（`entry_intent`）
 
-`entry_intent` describes what the entry point is trying to do:
+描述本次入口操作的目标意图：
 
-- `send_message`
-- `open_workspace`
-- `open_history`
-- `thought_alignment`
-- `workspace_init`
-- `support_diagnostics`
-- `tool_install`
-- `new_chat`
-- `fork`
-- `unknown`
+- `send_message`、`open_workspace`、`open_history`、`thought_alignment`、`workspace_init`
+- `support_diagnostics`、`tool_install`、`new_chat`、`fork`、`unknown`
 
-### Runtime Identity
+### Runtime 身份（`runtime` / `runtime_source`）
 
-Events that describe session or turn execution carry:
+描述会话或回合执行的事件均携带：
 
-- `runtime`: the shared `RuntimeType` from `src/shared/types/runtime.ts`, with
-  `unknown` available on renderer fallback paths.
-- `runtime_source`: runtime owner source. `builtin` / `unknown` report `null`;
-  DSH reports `integrated`; external runtime turns report `system-cli` for user-installed CLIs or
-  `managed-provider` for product-managed runtime-backed Providers such as
-  `codex-sub`.
+- `runtime`：来自 `src/shared/types/runtime.ts` 的 `RuntimeType`（前端回退路径可用 `unknown`）；
+- `runtime_source`：Runtime 分发与认证归属。`builtin` / `unknown` 为 `null`；Integrated DSH 为 `integrated`；外部用户自装 CLI 为 `system-cli`；产品托管的运行时绑定 Provider（如 `codex-sub`）为 `managed-provider`。
 
-`source` and `runtime_source` are intentionally different dimensions:
-`source` answers which product channel triggered the event (`desktop`, `cron`,
-`im`, ...); `runtime_source` answers who owns the selected Runtime distribution/auth.
+`source` 与 `runtime_source` 含义正交：`source` 回答由哪个产品渠道发起（桌面、定时任务、IM 等），`runtime_source` 回答所选 Runtime 由谁分发与认证。
 
-Session and turn events (`session_new`, `history_open`, `message_send`,
-`message_complete`, `message_error`, `message_stop`, `ai_turn_complete`),
-conversation operations (`message_retry`, `session_rewind`, `session_fork`),
-and Chat tool, permission, Provider, model and reasoning-effort events carry
-Runtime identity. Background Tabs and the Companion window supply their own
-`session_id` and Runtime dimensions explicitly; the active Tab context must
-not attribute their events. Missing identity remains unknown.
+会话与回合事件（`session_new`、`history_open`、`message_send`、`message_complete`、`message_error`、`message_stop`、`ai_turn_complete`）、对话操作（`message_retry`、`session_rewind`、`session_fork`）以及工具、权限、Provider、模型与推理强度事件均携带 Runtime 维度。后台 Tab 与伴随窗口必须显式提供自身的 `session_id` 与 Runtime 维度，严禁误用主窗口活跃 Tab 上下文；缺失时保持未知。
 
-## Event Names
+## 事件清单
 
-Application lifecycle:
+### 应用生命周期与会话管理
 
-- `app_launch`
+- 应用生命周期：`app_launch`
+- 会话管理：`session_new`、`session_rewind`、`session_title_edit`、`session_fork`
 
-Session management:
+### 核心对话、思考与工具权限
 
-- `session_new`
-- `session_rewind`
-- `session_title_edit`
-- `session_fork`
+- 核心交互：`message_send`、`message_complete`、`message_stop`、`message_error`、`message_retry`、`message_copy`、`message_export`
+- 思考导出与复制：`thinking_copy`、`thinking_export`
+- 工具与权限：`tool_use`、`official_tool_vision_analyze`、`permission_grant`、`permission_deny`
 
-Core interaction:
+说明：
 
-- `message_send`
-- `message_complete`
-- `message_stop`
-- `message_error`
-- `message_retry`
-- `message_copy`
-- `message_export`
+- `tool_use.tool_origin` 区分 `runtime` 工具与 `provider` 服务端工具，`tool` 保留原生工具名；Antigravity 的工具与权限事件仅记录固定工具类别，不上传展示标题、命令参数或用户 MCP 名称。
+- 权限事件在审批响应被接收后上报；伴随窗口事件固定使用 `source='floating_ball'`、`surface='floating_ball'` 并绑定自身冻结的 Session。
 
-Thinking export and copy:
+### 配置、Agent、渠道与技能
 
-- `thinking_copy`
-- `thinking_export`
+- 配置变更：`provider_switch`、`model_switch`、`reasoning_effort_switch`、`mcp_add`、`mcp_remove`
+- Agent、渠道与技能：`agent_add`、`agent_remove`、`agent_channel_create`、`agent_channel_remove`、`agent_channel_toggle`、`skill_use`
 
-Tool and permission flow:
+#### 已废弃历史事件（Legacy）
 
-- `tool_use`
-- `official_tool_vision_analyze`
-- `permission_grant`
-- `permission_deny`
+- `im_bot_create`、`im_bot_toggle`、`im_bot_remove`
 
-Configuration changes:
+以上三个事件已由 `agent_channel_create` / `agent_channel_toggle` / `agent_channel_remove` 替代，现网代码不再调用，仅保留在 `EventName` 类型定义中以兼容历史数据仓库查询。
 
-- `provider_switch`
-- `model_switch`
-- `reasoning_effort_switch`
-- `mcp_add`
-- `mcp_remove`
+### 通用功能、更新与悬浮球
 
-Agent, channel, and skill management:
+- 通用功能：`tab_new`、`tab_close`、`restore_last_session`、`settings_open`、`workspace_open`、`workspace_create`、`history_open`、`file_drop`、`tts_play`、`task_center_open`、`bug_report_submit`
+- 系统更新：`update_check`、`update_install`
+- 悬浮球：`floating_ball_toggle`、`floating_ball_summon`、`floating_ball_expand`、`floating_ball_pet_select`
 
-- `agent_add`
-- `agent_remove`
-- `agent_channel_create`
-- `agent_channel_remove`
-- `agent_channel_toggle`
-- `skill_use`
-- `im_bot_create`
-- `im_bot_toggle`
-- `im_bot_remove`
+### 定时调度、任务中心与 Launcher
 
-Feature usage:
+- 定时调度：`cron_enable`、`cron_stop`、`cron_recover`、`launcher_cron_stage`、`launcher_cron_create_standalone`
+- 任务中心：`task_create`、`task_run`、`task_stop`、`task_delete`、`task_align_discuss`
+- Launcher 模式：`launcher_mode_switch`
 
-- `tab_new`
-- `tab_close`
-- `restore_last_session`
-- `settings_open`
-- `workspace_open`
-- `workspace_create`
-- `history_open`
-- `file_drop`
-- `tts_play`
-- `task_center_open`
-- `bug_report_submit`
+`task_run.run_count` 取自任务执行管理方接受运行/重跑后返回的 `attemptOrdinal`（从 1 起计），不按 `sessionIds` 长度推算；派发前失败不上报。桌面与 CLI 共享同一结果，保证复用会话与新建会话路径统计一致。
 
-MyAgents Space:
+### MyAgents Space
 
-- `space_open`
-- `space_auth_start`
-- `space_auth_complete`
-- `space_switch`
-- `space_issue_mutation`
-- `space_goal_mutation`
-- `space_skill_mutation`
-- `space_tool_mutation`
-- `space_registered_agent_mutation`
-- `space_member_mutation`
-- `space_settings_mutation`
+- `space_open`、`space_auth_start`、`space_auth_complete`、`space_switch`
+- `space_issue_mutation`、`space_goal_mutation`、`space_skill_mutation`、`space_tool_mutation`、`space_registered_agent_mutation`、`space_member_mutation`、`space_settings_mutation`
 
-Space event dimensions are deliberately allowlisted:
+Space 维度实行严格白名单：
 
-- `space_kind`: `official`, `team`, `personal`, or `unknown`.
-- `is_official`: boolean derived from `space_kind`.
-- `space_role`: `owner`, `admin`, `member`, or `unknown`.
-- `space_surface`: `home`, `issue_list`, `issue_detail`, `goals`,
-  `skills`, `tools`, `agents`, `members`, `settings`, or `unknown`.
-- `operation`: normalized product operation such as `create`, `update`,
-  `comment`, `state_change`, `install`, `list_load`, `register`, or `revoke`.
-- `ok`: boolean success marker.
-- `error_code`: normalized error bucket only; raw error messages are not
-  uploaded.
-- `duration_ms`: mutation duration.
+- `space_kind`：`official`、`team`、`personal`、`unknown`（`is_official` 由其派生）；
+- `space_role`：`owner`、`admin`、`member`、`unknown`；
+- `space_surface`：`home`、`issue_list`、`issue_detail`、`goals`、`skills`、`tools`、`agents`、`members`、`settings`、`unknown`；
+- `operation`：归一化操作，如 `create`、`update`、`comment`、`state_change`、`install`、`list_load`、`register`、`revoke`；
+- `ok`、`error_code`（仅归一化错误分类，不传原始报错文本）、`duration_ms`。
 
-Space analytics must not upload user-defined Space names/slugs, raw Issue,
-Goal, Skill, or Agent ids, Issue titles/bodies/comments, member emails, Google
-profile details, or workspace paths. Space business facts are owned by
-MyAgents_space admin APIs; client events only describe desktop usage behavior.
+严禁上传用户自定义 Space 名称/slug、原始 Issue / Goal / Skill / Agent ID、标题/正文/评论、成员邮箱、Google 资料或本地路径。Space 业务事实归属 `MyAgents_space` 管理接口，客户端埋点仅反映桌面使用行为。
 
-Space Tool 使用 `space_tool_mutation`，稳定字段沿用其它 Space mutation。
-Tools 列表加载结果复用 `space_open`，并固定
-`space_surface=tools`、`operation=list_load`，只记录成功状态、数量和归一化错误。
-自定义安装提示词启动小助理时，Session birth 使用
-`surface=space_tools`、`entry_intent=tool_install`、
-`assistant_entry=space_tool_install`；不得上传 Tool 安装指令或 Space 名称。
+Space Tools 列表加载复用 `space_open`（固定 `space_surface=tools`、`operation=list_load`，仅记录成功态、数量与归一化错误）；通过自定义安装提示词唤起小助理时，会话创建携带 `surface=space_tools`、`entry_intent=tool_install`、`assistant_entry=space_tool_install`，不上传安装指令或 Space 名称。
 
-System events:
+### Record、录音与本地语音识别
 
-- `update_check`
-- `update_install`
+- `record_create`、`recording_start_result`、`recording_finish`、`recording_recovery`
+- `speech_processing_finish`、`record_use`、`speech_resource_mutation`、`speech_attachment_job`
 
-Cron and launcher scheduling:
+上述事件固定 `event_schema_version=1`，由 `RecordStore`、`RecordingManager`、`SpeechRecognitionManager` 与语音资源管理模块在权威提交后生成结构化本地回执，经 App Shell 单一监听器按白名单送入既有 `track()` 队列（不新增网络端点、持久化 outbox、重试器或业务重放）：
 
-- `cron_enable`
-- `cron_stop`
-- `cron_recover`
-- `launcher_cron_stage`
-- `launcher_cron_create_standalone`
+- **隐私与脱敏**：本地桥接必须在调用 `track()` 前将随机 Record / 任务 ID 替换为本地加盐、域隔离的 `record_hash` / `job_hash`。严禁上传原始 ID、标题、标签、转写、笔记、说话人姓名、文件路径、音频字节或原始错误文本；`error_code` 仅接受归一化大写错误码。媒体时长、文件字节、数量、覆盖率与成句延迟使用固定分桶；模型包体积与纯技术操作耗时不含用户媒体信息，可保留精确值。
+- **语义边界**：
+  - `record_use` 仅上报已确认的操作（不记悬停或未提交点击）：前端仅负责 Tab 打开成功后的 `open` 与媒体元素进入新播放会话后的 `play`（暂停/恢复/拖动不重复上报）；导出、归档、删除与说话人纠错在 Rust 权威操作成功后上报，稳定字段为 `record_hash`、`record_kind`、`operation`、`source`、`surface`。
+  - `recording_start_result` 仅记录新一次录音启动结果（不记已活跃采集槽的幂等重入或聚焦）；`recording_finish` 在归档与终态清单落盘后上报；`recording_recovery` 在进程内有界非持久缓存直至监听器注册，避免启动恢复事件丢失。
+  - `speech_processing_finish` 覆盖 Record 回补与说话人区分终态；`speech_attachment_job` 覆盖 Session 级 Agent 附件任务的提交与终态；`speech_resource_mutation` 覆盖显式下载/更新/重试/卸载结果。绝不从 Worker stdout、UI 按钮点击或 CLI 格式化推断成功。
 
-Task center:
+### 服务端 AI 回合（`ai_turn_complete`）
 
-- `task_create`
-- `task_run`
-- `task_stop`
-- `task_delete`
-- `task_align_discuss`
+`ai_turn_complete` 是单个主对话回合成功完成的标准用量事件：Claude Agent SDK（`builtin`）在非中止成功结果后上报，共享 Runtime 会话管理方在成功终态与会话记录完成后上报；失败、手动停止与预热操作不上报，该事件也不统计失败请求或子模型调用。
 
-`task_run.run_count` 使用 Task execution owner 接受 run/rerun 后返回的 `attemptOrdinal`，并从 1 开始计数。它不由 `sessionIds` 数量推算；dispatch/admission 前失败不会产生该事件。Desktop 与 CLI 使用同一操作结果，因此 Session 复用与 new-session 路径的统计语义一致。
+Sidecar 记录 `source`、来源字段、Product `session_id`、`runtime`、`runtime_source`、实际模型、token 计数、工具调用次数与耗时。Provider 归因取自本次回合实际生效的配置（在异步持久化会话前捕获，不受后续配置修改影响）：
 
-Launcher and thoughts:
+- `provider_id` / `provider_name`：生效 Provider 标识与显示名（`builtin` 订阅为 `anthropic-sub` / `Anthropic (订阅)`；DSH 取解析后的 Provider，不用 Runtime 显示名）；
+- `api_protocol` / `provider_api_protocol`：生效协议 `anthropic` 或 `openai`（两字段同值）；
+- `provider_api_family`：生效请求族 `anthropic-messages`、`openai-responses` 或 `openai-completions`（DSH 读取编译后的 profile，涵盖逐模型路由、原生协议选择与 OAuth 租约）；
+- `provider_base_url`：剔除 URL 凭据、query 与 fragment 后的 HTTP(S) 端点（`builtin` 订阅固定 `https://api.anthropic.com`）。
 
-- `launcher_mode_switch`
+CLI 自管凭据不向宿主暴露端点：Claude Code 与 Codex 保留其 Runtime 显示名作为 `provider_name`，未知的 Provider 标识、协议族与端点填 `null`；缺少执行归因的 DSH 报告未知 Provider 而非 CLI 标签。
 
-Record, recording, and local speech:
-
-- `record_create`
-- `recording_start_result`
-- `recording_finish`
-- `recording_recovery`
-- `speech_processing_finish`
-- `record_use`
-- `speech_resource_mutation`
-- `speech_attachment_job`
-
-These events use `event_schema_version=1`. RecordStore, RecordingManager,
-SpeechRecognitionManager, and the speech resource owner produce typed local
-receipts only after their authoritative mutation or terminal commit. A single
-App-shell listener explicitly maps the receipt allowlist into the existing
-`track()` queue; it does not add a network endpoint, persistent analytics
-outbox, retry owner, or business-state replay.
-
-The local bridge may receive a random Record/job identity, but must replace it
-with the existing locally peppered, domain-separated `record_hash` or
-`job_hash` before calling `track()`. Raw Record/job IDs, title, tag,
-transcript, note, Speaker name, source/output paths, media bytes, and raw error
-messages are forbidden. `error_code` accepts normalized uppercase codes only.
-Media duration, file bytes, count, coverage, and segment-final latency use the
-fixed buckets defined by the typed receipt mapper; model resource bytes and technical operation
-duration may remain exact because they contain no user media facts.
-
-`record_use` reports an accepted Record operation, never a hover or an
-uncommitted click. Renderer owns only `open` after Record Tab navigation
-succeeds and `play` after the media element actually enters a new playback
-session; pause/resume/seek do not emit another event. Rust-owned export,
-archive, delete, and Speaker correction operations emit only after their
-authoritative operation succeeds. Stable fields are `record_hash`,
-`record_kind`, the fixed `operation`, `source`, and `surface`.
-
-`recording_start_result` records one new start admission result, not an
-idempotent replay or focus of an already-active slot. `recording_finish` is
-emitted after archive/final manifest settlement and contains only fixed
-finish/outcome enums and aggregate buckets. `recording_recovery` is buffered
-in process until the App-shell listener confirms registration so startup
-recovery receipts are not lost; the buffer is bounded and non-persistent.
-
-`speech_processing_finish` covers terminal Record backfill and diarization.
-`speech_attachment_job` covers accepted submit and terminal finish/cancel for
-Session-scoped Agent jobs. `speech_resource_mutation` covers explicit
-download/update/retry/remove results. All three reuse the same Rust owners and
-existing Renderer analytics transport; Worker stdout, UI buttons, and CLI
-formatting never infer success.
-
-Floating ball:
-
-- `floating_ball_toggle`
-- `floating_ball_summon`
-- `floating_ball_expand`
-- `floating_ball_pet_select`
-
-Server-side AI turn:
-
-- `ai_turn_complete`
-
-`ai_turn_complete` is the canonical usage event for a successfully completed
-root turn. Builtin emits after a non-aborted successful result; the shared
-Runtime session owner emits after a successful terminal and transcript
-settlement. Failed, stopped and pre-warm operations do not emit this success
-event. It is not a complete accounting of failed requests or child-model calls.
-
-The Sidecar records `source`, origin fields, Product `session_id`, `runtime`,
-`runtime_source`, effective `model`, token counts, tool count and duration.
-Provider attribution comes from the configuration used to execute the turn:
-
-- `provider_id` and `provider_name`: configured Provider identity and display
-  name. Builtin subscription uses `anthropic-sub` / `Anthropic (订阅)`.
-  DSH uses the resolved Provider, never the Runtime display name.
-- `api_protocol` and `provider_api_protocol`: effective `anthropic` or `openai`
-  protocol. Both fields use the same value.
-- `provider_api_family`: effective request family, `anthropic-messages`,
-  `openai-responses` or `openai-completions`. DSH reads the compiled profile,
-  including per-model routing, native protocol selection and OAuth leases.
-- `provider_base_url`: effective HTTP(S) endpoint with URL credentials, query
-  and fragment removed. Builtin subscription uses `https://api.anthropic.com`.
-
-CLI-owned credentials do not expose a configured API endpoint to the Host.
-Claude Code and Codex retain their Runtime display name as `provider_name`;
-Provider identity, API family/protocol and endpoint remain `null` when unknown.
-DSH without execution attribution reports an unknown Provider rather than a
-CLI label. Attribution and counters are captured before asynchronous transcript
-persistence, so later configuration or turn changes cannot alter this record.
-
-`message_complete` is the Renderer observation of the terminal event, not a
-second usage record to add to `ai_turn_complete`. Both Chat Tabs and Companion
-use the shared completion mapper: missing or invalid measurements are omitted,
-and an explicitly reported zero remains zero. Never infer zero usage from a
-Runtime omitting a field. `message_error` and `message_stop` describe UI-observed
-failure and stop terminals; they contain no raw error text and do not supply
-usage accounting for turns without a successful result.
-
-`tool_use.tool_origin` distinguishes `runtime` tool calls from `provider`
-server tools. The `tool` value preserves the Runtime's native tool name.
-For Antigravity, tool usage and permission events record a fixed tool category.
-Native presentation titles, command arguments, and user MCP server/tool identifiers
-stay in session content. Permission events are emitted after the response is accepted. Companion events use
-`source='floating_ball'` and `surface='floating_ball'`, with the Companion's
-frozen Session binding rather than the main window's active Tab.
-
+`message_complete` 是前端对终态事件的观测，不得与 `ai_turn_complete` 叠加统计用量。Chat Tab 与伴随窗口共用完成映射器：缺失或非法度量直接省略，显式上报的 0 保持为 0，绝不把缺失字段推断为 0。`message_error` 与 `message_stop` 仅记录前端观测到的失败与停止终态，不含原始报错文本，也不补报失败回合用量。
 
 ## 投递确认与失败诊断
 
-Renderer 与各 Sidecar 分别维护内存队列。只有 HTTP 请求成功，且云端返回 `success: true`、`received` 等于整批数量，才确认送达并移除该批事件；Cloud Analytics 在 D1 原子批量提交后返回此确认。
+Renderer 与各 Sidecar 分别维护内存队列：仅当 HTTP 成功且云端返回 `success: true` 且 `received` 等于整批数量时，才确认送达并移出该批（Cloud Analytics 在 D1 原子批量提交后返回此确认）。
 
-网络异常、408、429、5xx 和无效响应保留队首批次，按指数退避重试，最长间隔 60 秒。新事件和页面可见性变化触发的发送不得绕过重试期限；每个队列同时最多发送一个批次。其他 4xx 视为永久拒收，移除该批并记录状态。失败日志只含固定原因、状态、数量与等待时间，不输出传输异常原文、密钥或事件参数。
-
-队列总容量包含正在发送的批次；容量满时拒绝新事件，并在每次持续满载期间只告警一次。Renderer 事件限流和 Sidecar 等待配置的缓冲限制继续生效，数值以实现为准。这是进程内尽力投递：退出会丢失内存队列；请求超时后服务端可能已经提交，重试可能重复。没有持久化发送队列或幂等事件 ID，不能保证每条事件恰好投递一次。
+- 网络异常、408、429、5xx 与无效响应保留队首批次，按指数退避重试（最长间隔 60 秒）；新事件或页面可见性变化不得绕过退避截止时间，每个队列同时最多在途发送 1 批。
+- 其他 4xx 视为永久拒收，移出该批并记状态日志；失败日志仅含固定原因、状态码、数量与退避时长，不输出传输异常原文、密钥或事件参数。
+- 队列总容量计入在途批次，满载时拒绝新事件且每次持续满载仅告警一次。此机制为进程内尽力投递：退出会丢弃内存队列，超时重试可能导致服务端重复记录，不提供持久化发送队列或恰好一次语义。

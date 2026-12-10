@@ -2,375 +2,279 @@
 
 ## 文档职责
 
-本文记录 MyAgents 对话 Session 的系统上下文如何组成、由谁拥有、何时固化，以及
-各内置与外部 Runtime 如何接收同一套
-产品指令。
+本文说明 MyAgents 对话 Session 的系统上下文由哪些部分组成、各自归属与生效时机，以及内置与外部 Runtime 如何接收同一套产品指令。
 
-本文拥有以下内容：
+本文涵盖：
 
-- MyAgents 产品级 system prompt append 的分层、场景选择和预设片段矩阵。
-- 工作区指令文件与产品级 Prompt 的边界。
-- 各 Runtime 的投送方式和 Session 生命周期语义。
-- CLI 能力提示、用户注册工具和真实 Tool/Skill surface 的边界。
+- MyAgents 产品级 system prompt append 的分层、场景选择和预设片段矩阵；
+- 工作区指令文件与产品级 Prompt 的边界；
+- 各 Runtime 的投送方式和 Session 生命周期约定；
+- CLI 能力提示、用户注册工具与真实工具/Skill 接口的边界。
 
-本文不复制以下协议的完整正文：
+以下协议的正文由各自专篇维护，本文不重复复制：
 
-- 每轮隐藏消息的 envelope、badge、visible tail 与前端展示规则由
-  [`system_reminder_protocol.md`](./system_reminder_protocol.md) 拥有。
-- Space IssueDelivery 内部 Registered Agent Prompt contract 由
-  [`space_issue_delivery_protocol.md`](./space_issue_delivery_protocol.md) 拥有。
-- Runtime 原生协议与启动参数细节由
-  [`multi_agent_runtime.md`](./multi_agent_runtime.md) 拥有。
-- `myagents` CLI 的命令契约、工具注册表和实验门控由
-  [`cli_architecture.md`](./cli_architecture.md) 拥有。
+- 每轮隐藏消息的 envelope、badge、可见正文（visible tail）与逐轮 `CHANNEL_CONTEXT` 细节，见 [`system_reminder_protocol.md`](./system_reminder_protocol.md)；
+- Space IssueDelivery 内部的 Registered Agent 提示词规范，见 [`space_issue_delivery_protocol.md`](./space_issue_delivery_protocol.md)；
+- 各 Runtime 原生协议与启动参数，见 [`multi_agent_runtime.md`](./multi_agent_runtime.md)；
+- `myagents` CLI 命令规范、工具注册表与实验开关，见 [`cli_architecture.md`](./cli_architecture.md)。
 
-当前模板、条件和 Runtime 参数以代码、类型和测试为最终事实；本文解释 owner、边界和
-数据流，不把易变的完整 Prompt 原文复制一份。
+模板原文、注入条件和 Runtime 参数以当前代码、类型与测试为准；本文聚焦职责划分、边界与数据流。
 
 ## 总体模型
 
-模型最终收到的“系统上下文”并非来自一个字符串，而是四类来源共同作用：
+模型最终收到的「系统上下文」由四类来源共同构成：
 
 ```text
-Runtime 原生 base/preset
+Runtime 原生 base / preset
         +
 MyAgents 产品级 Prompt append
         +
 Workspace 指令（CLAUDE.md / rules / AGENTS.md）
         +
-每轮动态 system-reminder（user message envelope，不是 system role）
+每轮动态 system-reminder（user message envelope，非 system role）
 ```
 
-这四类来源的 owner 和生命周期不同：
+四类来源的维护方和生命周期彼此独立：
 
-| 来源                   | Owner / 权威实现                                                             | 生命周期                                              | 典型内容                                                    |
-| ---------------------- | ---------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------- |
-| Runtime 原生 Prompt    | 各 Runtime 及其 adapter                                                    | Runtime 进程或 thread 创建时                          | 工具协议、安全规则、Runtime 自身行为约定                    |
-| MyAgents 产品级 append | `src/server/system-prompt.ts`、`system-prompt-cli-tools.ts`                  | Session Query / external thread 创建或 replacement 时 | MyAgents 身份、入口场景、产品能力发现提示                   |
-| Workspace 指令         | Workspace 文件；加载兼容层为 `src/server/runtimes/workspace-instructions.ts` | Runtime 启动时读取，或由 Runtime 原生发现             | `CLAUDE.md`、`.claude/rules/*.md`、`AGENTS.md` |
-| 动态 Reminder          | 对应业务 owner + `src/shared/systemReminder.ts`                              | 每个需要补充上下文的 Turn                             | Goal、Task、浮球、群聊、Space、Heartbeat 等动态事实         |
+| 来源 | 维护模块 | 生命周期 | 典型内容 |
+| --- | --- | --- | --- |
+| Runtime 原生 Prompt | 各 Runtime 及其 adapter | Runtime 进程或 thread 创建时 | 工具协议、安全规则、Runtime 自身约定 |
+| MyAgents 产品级 append | `src/server/system-prompt.ts`、`system-prompt-cli-tools.ts` | Session Query / external thread 创建或重建时 | MyAgents 身份、入口场景、产品能力发现提示 |
+| Workspace 指令 | 工作区文件；兼容读取层为 `src/server/runtimes/workspace-instructions.ts` | Runtime 启动时读取，或由 Runtime 原生发现 | `CLAUDE.md`、`.claude/rules/*.md`、`AGENTS.md` |
+| 动态 Reminder | 对应业务模块 + `src/shared/systemReminder.ts` | 每个需要补充上下文的 Turn | Goal、Task、浮球、渠道上下文、Space、Heartbeat 等动态事实 |
 
-不要把四者都叫作“System Prompt”：`system-reminder` 在传输上仍是 user message，
-Workspace 指令可能由 Runtime 原生加载，Codex 的 MyAgents append 则使用
-`developerInstructions`。产品层的统一目标是语义一致，不是强迫所有 Runtime 使用同一
-协议字段。
+不应把四者混为一谈：`system-reminder` 在传输上属于 user message，工作区指令常由 Runtime 原生加载，Codex 的产品级 append 则通过 `developerInstructions` 传入。产品层追求语义一致，而非强迫所有 Runtime 复用同一个底层字段。
 
 ## 产品级 Prompt 组装
 
 ### 中央入口
 
-`src/server/system-prompt.ts` 是产品级 Prompt 的唯一中央 assembler。它先用
-`buildProductSessionPrompt()` 生成共同的场景/能力内容，再由两个公开出口投送：
+`src/server/system-prompt.ts` 是产品级 Prompt 的唯一组装入口。内部先由 `buildProductSessionPrompt()` 生成通用的场景与能力正文，再通过两个公开函数输出：
 
-- `buildSystemPromptAppend()` 为内置 Claude Agent SDK 和外部 CLI 生成整段 append；
-- `buildDshSystemContext()` 为 Integrated DSH 输出有名字、顺序和 scope 的
-  `SystemContextSnapshot`，避免把产品变化重新硬编码进 Runtime。
+- `buildSystemPromptAppend()`：为内置 Claude Agent SDK（代码标识 `builtin`）和外部 CLI 生成整段文本 append；
+- `buildDshSystemContext()`：为 Integrated DSH 返回带 ID、顺序和作用域的 `DshSystemContextSnapshot`，避免把易变的产品文案硬编码进 Runtime。
 
-调用方传入：
+调用方通过 `SystemPromptOptions` 传入：
 
-- `InteractionScenario`：当前 Session 的交互入口和场景。
-- `runtime`：用于生成准确的 Runtime 身份描述。
-- `cliToolsEnabled`：是否追加稳定的 MyAgents CLI 能力提示；当前 Builtin 和全部
-  External Runtime 路径都传 `true`。
-- `userCliToolsEnabled`：是否读取用户 CLI 工具注册表，受实验开关控制。
-- `enabledOfficialToolIds`：当前 Session 实际启用的官方 CLI 工具。
+- `InteractionScenario`：当前 Session 的交互入口与场景；
+- `runtime`：用于生成准确的当前 Runtime 身份说明；
+- `channelBound` / `isPrimarySession`：由 Rust 精确绑定结果提供的渠道绑定标记与主对话标记；
+- `workspaceDirectories` / `workspaceWorkersPrompt`：主目录与关联目录快照、工作区工作 Agent（Worker Agent）清单；
+- `cliToolsEnabled`：是否追加稳定的 MyAgents CLI 能力提示（当前内置与外部 Runtime 均传 `true`）；
+- `userCliToolsEnabled`：是否注入用户注册的 CLI 工具（受实验开关控制）；
+- `enabledOfficialToolIds`：当前 Session 实际启用的官方 CLI 工具集合。
 
-模板直接内联在 TypeScript 中，不从运行时文件系统加载。单文件 bundle 不能依赖源码
-目录中的模板路径；内联内容让生产包与源码使用同一个事实来源。
+所有模板直接内联在 TypeScript 源码中，不从运行时文件系统读取，确保单文件打包产物与源码保持一致。
 
-受管「浏览器」的登录态保存不属于 Prompt 契约。应用级 Browser Host 会在成功工具调用和 Context teardown 边界自动 checkpoint Cookie；模型无需、也不应被提示主动调用存储工具来维持产品正确性。该 headed Context 不使用 Playwright `storageState()`，避免身份维护创建用户可见的临时页面；localStorage 与 IndexedDB 不跨 Product Session 恢复。标准 `playwright` 仍遵循上游 MCP 的 argv/storage-state 语义，MyAgents 不用隐藏 Prompt 改写它。
-
-固定 Channel prompt 的准入由 Rust Session owner 的 `/api/im/channel-context` 返回的精确绑定投影为 `channelBound`；Agent 能力列表不参与该判断，builtin 与 external/DSH 共用入口。`scenario` 描述入口能力，不断言消息来自桌面；已绑定渠道不注入 Widget 指南。打开或从桌面输入不改变既有发送模式，实际来源与模式仍由 admission 的逐轮上下文描述。产品身份按需使用 `myagents agent current --json`，构建诊断使用 `myagents version --json`，不逐轮注入内部 Runtime ID 或构建指纹。
+受管浏览器的登录态保存不属于 Prompt 约定。应用级 Browser Host 会在工具调用成功与 Context 释放边界自动保存 Cookie，无需也不应在 Prompt 中要求模型调用存储工具。该 headed Context 不使用 Playwright `storageState()`，以免创建用户可见的临时页面；`localStorage` 与 `IndexedDB` 不跨 Product Session 恢复。标准 `playwright` 保持上游 MCP 的参数与 `storageState` 行为，不用隐藏 Prompt 改写。
 
 ### 场景模型
 
-`InteractionScenario` 当前有五类：
+`InteractionScenario` 分为五类：
 
-| 场景              | 关键区分                                                      | 说明                                   |
-| ----------------- | ------------------------------------------------------------- | -------------------------------------- |
-| `desktop`         | `surface: chat \| floating-ball`                              | 桌面 Chat 或浮球小窗                   |
-| `im`              | platform、private/group、botName、hostInteraction             | 内置 IM 入口                           |
-| `agent-channel`   | 任意 platform、private/group、Agent/Bot 信息、hostInteraction | OpenClaw 等 Channel 入口               |
-| `cron`            | taskId、intervalMinutes、aiCanExit                            | Task/Cron 后台执行；枚举名保留兼容语义 |
-| `registeredAgent` | Space ID、Registered Agent ID                                 | Space IssueDelivery 入口               |
+| 场景 | 关键属性 | 说明 |
+| --- | --- | --- |
+| `desktop` | `surface: chat \| floating-ball` | 桌面主聊天窗或浮球小窗 |
+| `im` | `platform`、`private/group`、`botName`、`hostInteraction` | 内置 IM 入口 |
+| `agent-channel` | 任意 `platform`、`private/group`、Agent/Bot 信息、`hostInteraction` | OpenClaw 等扩展渠道入口 |
+| `cron` | `taskId`、`intervalMinutes`、`aiCanExit` | Task/Cron 后台执行（枚举名保留兼容） |
+| `registeredAgent` | `spaceId`、`registeredAgentId` | Space IssueDelivery 入口 |
 
-`hostInteraction` 主要参与工具可用性和交互策略，不会自动变成一个通用 Prompt block；
-只有确实需要模型知道的 Runtime/Channel 限制才应显式追加 Prompt。
+`hostInteraction` 主要用于决定工具可用性与交互策略，不会自动转为通用 Prompt 片段；仅当模型确实需要知晓某项 Runtime 或渠道限制时，才显式追加对应提示。
 
 ### 组装层次
 
-当前产品级 append 分为四类内容：
+产品级 append 按职责分为四层：
 
-| 层                | 职责                                                                           | 组合方式             |
-| ----------------- | ------------------------------------------------------------------------------ | -------------------- |
-| L1 基础身份       | MyAgents 身份、当前 Runtime、全局目录、时间判断约束                            | 始终包含             |
-| L2 交互渠道       | 静态渠道概念；逐轮 CHANNEL_CONTEXT 提供实际绑定与输入来源                     | 不以桌面 Tab 推断渠道 |
-| L3 场景与产品交互 | Task、Heartbeat、Registered Agent、浮球、Widget、Session 协作                  | 按条件叠加           |
-| L4 CLI 能力发现   | Task、Goal、Record、IM 媒体、Vision、用户注册工具                              | 按场景与能力开关叠加 |
+| 层次 | 职责 | 组合方式 |
+| --- | --- | --- |
+| L1 基础身份 | MyAgents 身份、当前 Runtime、`~/.myagents` 目录、时间校验要求 | 始终包含 |
+| L2 交互渠道 | 静态渠道概念与固定发送规则；逐轮事实由 `CHANNEL_CONTEXT` 提供 | 仅在精确渠道绑定存在时加载，不按桌面 Tab 猜测 |
+| L3 场景与产品交互 | Task、Heartbeat、主对话、Registered Agent、浮球、Widget、Session 协作、工作 Agent | 按场景与条件叠加 |
+| L4 CLI 能力发现 | Task、Goal、Record、Vision、Speech、用户注册工具 | 按场景与功能开关叠加 |
 
 ### 当前预设片段矩阵
 
-下表记录选择规则，不复制完整 Prompt 原文：
+下表列出各 XML 风格片段的职责与注入条件（不复制正文原文）：
 
-| XML-like block                           | 主要内容                                                | 注入条件                                           |
-| ---------------------------------------- | ------------------------------------------------------- | -------------------------------------------------- |
-| `myagents-identity`                      | 产品身份、准确 Runtime 名称、`~/.myagents`、时间检查    | 全部场景                                           |
-| `myagents-cron-task-instructions`        | Task ID、触发间隔、可选自结束说明                       | `cron`                                             |
-| `myagents-heartbeat-instructions`        | 如何处理周期 Heartbeat                                  | `im`、`agent-channel`、个人主动 Agent 的主对话        |
-| `myagents-primary-session`               | 工作区主对话角色、兄弟会话和跨会话协作入口              | Rust 确认当前 Session 为个人主动 Agent 的主对话       |
-| `myagents-registered-agent-instructions` | Registered Agent 身份、Issue 行动边界与当前状态读取要求 | `registeredAgent`                                  |
-| `myagents-floating-ball-instructions`    | 小窗回复应简短、桌面相邻上下文                          | `desktop.surface === floating-ball`                |
-| `myagents-generative-ui`                 | Widget 触发规则及按需读取设计契约                       | 未绑定渠道的 `desktop`，包括浮球                     |
-| `myagents-session-events`                | Agent/Session identity、start/send/watch 协作方式       | 全部场景                                           |
-| `myagents-cli-task-automation`           | “以后再做”统一使用 Task Skill/CLI，不用 OS cron         | 全部场景                                           |
-| `myagents-cli-goal`                      | Goal Mode 只在用户明确要求时创建                        | `desktop`，以及私聊 `im` / `agent-channel`         |
-| `myagents-cli-task-exit`                 | 目标完成时用 CLI 提前结束 Task                          | `cron && aiCanExit`                                |
-| `myagents-channel` | 渠道身份概念、auto/tool_only、当前直发与跨会话交接、CLI help 导航          | Rust 确认 Session 有渠道绑定，入口场景可为桌面或后台 |
-| `myagents-cli-record`                    | 仅在用户明确要求“记一下”时创建文字 Record               | `desktop`，以及私聊 `im` / `agent-channel`         |
-| `myagents-cli-vision`                    | 当前模型不能读图时调用图片理解 helper                   | Session 启用 image-understanding 官方工具          |
-| `myagents-user-tools`                    | 用户注册 CLI 工具的名称、description 与发现方法         | 实验开关开启且注册表存在 enabled 工具              |
+| 片段标签 | 主要内容 | 注入条件 |
+| --- | --- | --- |
+| `<myagents-identity>` | 产品身份、当前 Runtime 名称、`~/.myagents`、日期时间查询提醒 | 全部场景 |
+| `<myagents-channel>` | 渠道身份概念、`auto` / `tool_only` 发送模式、当前直发与跨会话交接、CLI 帮助入口 | Rust 确认当前 Session 存在渠道绑定（无论从桌面还是后台打开） |
+| `<myagents-cron-task-instructions>` | Task ID、触发间隔、可选自结束说明 | `cron` |
+| `<myagents-registered-agent-instructions>` | Registered Agent 身份、Issue 行动边界与读取最新状态要求 | `registeredAgent` |
+| `<myagents-primary-session>` | 工作区主对话职责、委派耗时任务与心跳静默约定 | Rust 确认当前 Session 为 Agent 助理主对话 |
+| `<myagents-heartbeat-instructions>` | 周期 Heartbeat 消息的处理指引 | `im`、`agent-channel` 或 Agent 助理主对话 |
+| `<myagents-floating-ball-instructions>` | 小窗回复简洁要求、桌面相邻上下文说明 | `desktop.surface === 'floating-ball'` |
+| `<myagents-generative-ui>` | Widget 触发时机与按需读取设计规范命令 | 未绑定渠道的 `desktop`（含浮球） |
+| `<myagents-session-events>` | Agent/Session 身份模型、`start` / `send` / `watch` 协作方式 | 全部场景 |
+| `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区或 Agent 助理会话（排除团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话） |
+| `<myagents-cli-task-automation>` | 延时、定时或条件触发工作统一使用 Task Skill 与 CLI，禁用系统 cron | 全部场景 |
+| `<myagents-cli-goal>` | Goal 模式仅在用户明确要求时创建 | `desktop` 以及私聊 `im` / `agent-channel` |
+| `<myagents-cli-task-exit>` | 目标完成后通过 CLI 提前结束 Task | `cron && aiCanExit` |
+| `<myagents-cli-record>` | 仅在用户明确要求「记一下」时保存文字 Record | `desktop` 以及私聊 `im` / `agent-channel` |
+| `<myagents-cli-vision>` | 当前模型不支持读图时调用图片理解 CLI | Session 启用 `image-understanding` 官方工具 |
+| `<myagents-cli-speech>` | 本地音视频附件转写及 `myagents-speech-recognition` Skill 路由 | Session 启用 `speech-recognition` 官方工具 |
+| `<myagents-user-tools>` | 用户注册 CLI 工具名称、摘要与发现命令 | 实验开关开启且注册表存在已启用工具 |
 
-`cron` 与 `registeredAgent` 保持各自场景。即使有渠道绑定，也不会获得 Widget、Record 或 Goal 的桌面能力提示。
+`cron` 与 `registeredAgent` 保持各自场景边界：即便存在渠道绑定，也不会注入 Widget、Record 或 Goal 的桌面能力提示。
 
 ### 渐进披露与工具边界
 
-System Prompt 的职责是让模型在正确场景“想起” MyAgents 能力，不是承载每项能力的
-完整手册：
+System Prompt 的职责是让模型在合适时机意识到可用能力，而非承载每项能力的完整手册：
 
-1. 稳定产品能力只注入触发条件、关键边界和发现命令。
-2. 完整用法由模型按需执行 `myagents <topic> readme` 或 `--help` 获取。
-3. 用户注册工具只注入 enabled 工具的名称与 description；实际执行由
-   `~/.myagents/bin` shim 和工具目录拥有。
-4. 用户工具注入最多展开 `CLI_TOOL_PROMPT_MAX_TOOLS` 个，超出部分降级为
-   `myagents tool list` 指引；description 也有独立长度上限，避免注册表无限挤占上下文。
-5. 注册表读取使用 mtime + size 缓存。开关或注册表变化影响下一次 Session 创建 /
-   pre-warm，不会 retroactive 改写已运行 Session 的 Prompt。
+1. 稳定产品能力仅注入触发条件、高代价边界和发现命令。
+2. 完整参数与文档由模型按需运行 `myagents <topic> readme` 或 `--help` 获取。
+3. 用户注册工具只注入已启用工具的名称与简介；实际执行由 `~/.myagents/bin` 轻量启动器和工具目录负责。
+4. 用户工具最多展开 `CLI_TOOL_PROMPT_MAX_TOOLS` 项，超出部分降级为 `myagents tool list` 指引；每条简介也设长度上限，防止挤占上下文。
+5. 注册表读取基于 `mtime + size` 缓存。开关或注册表变更只影响下一次 Session 创建或 pre-warm，不回改运行中 Session 的 Prompt。
 
-Prompt 中出现一个能力名称，不等于真实 Tool 已被注册或授权：
+Prompt 中提及某项能力并不代表对应工具已注册或已授权：
 
-- SDK builtin tools、MCP tools、Codex dynamic tools 的 schema 由各自 Runtime/Session
-  配置提供。
-- Tool 是否可见、是否允许执行由工具 surface、permission policy、hooks 和 adapter
-  共同裁决，不能只靠 Prompt 文字实现权限。
-- Skill 正文由 Runtime 的 Skill 机制按需加载；Prompt 可以路由到 required system
-  Skill，但不应复制整份 `SKILL.md`。
-- `.claude/agents/*.md` 的 body 是委派给特定 sub-agent 时的角色 Prompt，不属于这里的
-  全局产品 append。
+- SDK 内置工具、MCP 工具与 Codex dynamic tools 的 schema 由各自 Runtime 和 Session 配置提供。
+- 工具是否可见、能否执行，由工具注册表、权限策略、hook 与 adapter 共同校验，不能仅靠 Prompt 文案充当权限控制。
+- Skill 正文由 Runtime 的 Skill 机制按需加载；Prompt 可引导调用必需的 system Skill，但不得复制整份 `SKILL.md`。
+- `.claude/agents/*.md` 的正文是委派子 Agent 时的角色 Prompt，不属于本节的全局产品 append。
 
-## Workspace 指令文件
+<a id="channel-固定提示与逐轮事实"></a>
+## Channel 固定提示与逐轮事实
 
-设置界面的“系统提示词”面板管理 `CLAUDE.md` 和 `.claude/rules/*.md`。这些文件属于
-具体 Workspace 的用户/项目指令，不是 `buildSystemPromptAppend()` 中的 MyAgents 产品
-模板。
+固定渠道提示与逐轮动态上下文严格分层：
 
-不同 Runtime 使用各自最忠实的加载方式：
+- **固定段（`src/shared/channelPrompt.ts`）**：保存静态的 S1 渠道身份原则、S2 统一 CLI 发送能力（`myagents im send-message`，已取代原 `myagents-cli-im-media`）、渠道澄清方式，以及 S3 托管 Codex（Managed Codex）在无原生卡片时的提问规则。固定段中严禁写入本轮模式、发言者、会话 ID 或当前时间。
+- **加载判定**：固定 Channel 段仅由 Rust `/api/im/channel-context` 返回的精确会话绑定（`channelBound`）决定，不以 Agent 能力列表或桌面 Tab 形态推断；内置与外部/DSH 共用同一判断入口。已绑定渠道的会话不注入 Widget 指南；从桌面打开或输入不会改变既有发送模式。
+- **主对话与指纹刷新**：`isPrimarySession` 来自同一份 Rust 渠道范围结果（即便没有私聊绑定也可为 `true`）。`channelBound` 与 `isPrimarySession` 共同计入 `channelPromptFingerprint()`，发生变化时 Runtime 在安全的轮次边界刷新，同一原生 Session 历史继续沿用。
+- **身份与诊断**：产品身份按需通过 `myagents agent current --json` 查询，构建诊断通过 `myagents version --json` 查询，不逐轮注入内部 Runtime ID 或构建指纹。
+- **逐轮事实与交接**：每轮实际的连接信息、发送模式（`auto` / `tool_only`）、时间时区、引用消息、32 KiB 预算裁剪与跨会话交接指令，统一通过 `session-core/channel-context.ts` 与共享渲染器写入每轮 `CHANNEL_CONTEXT` reminder；详见 [`system_reminder_protocol.md#channel-context`](./system_reminder_protocol.md#channel-context)、[`#主对话兄弟会话背景板`](./system_reminder_protocol.md#主对话兄弟会话背景板) 与 [`#channel-session-交接`](./system_reminder_protocol.md#channel-session-交接)。
 
-| Runtime                  | 产品级 Prompt                                               | Workspace 指令                                                                                                |
-| ------------------------ | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Builtin Claude Agent SDK | Claude Code preset + `systemPrompt.append`                  | `settingSources: ['project']` 原生读取项目配置；全局启用 Skill 先投影到项目目录                               |
-| Claude Code CLI          | 临时文件 + `--append-system-prompt-file`                    | Claude Code 原生发现 `CLAUDE.md` / rules                                                                      |
-| Antigravity CLI          | ACP 建立或恢复会话时传入 `_meta.antigravity.systemPrompt.append` | Host 补充根目录 `CLAUDE.md`（若工作区内 `AGENTS.md` / `GEMINI.md` 已通过同路径或等价内容原生加载则去重跳过）、`.claude/CLAUDE.md`、`.claude/rules/`，以及去重后的启用 Skill `<myagents-skills>` 渐进披露索引 |
-| Codex                    | `thread/start` / `thread/resume` 的 `developerInstructions` | Codex 原生发现 `AGENTS.md`，并将 `CLAUDE.md` 配为 fallback；MyAgents 另外把 `.claude/rules/*.md` 格式化后追加 |
-| Integrated DSH           | 当前生成契约中的 `systemContext.sections/contexts`        | DSH 每目录互斥加载 `CLAUDE.md` → `AGENTS.override.md` → `AGENTS.md`；Host 仅冻结 `.claude/CLAUDE.md` 与 rules companion supplement |
+## 工作区指令文件与工作 Agent
 
-External Runtime 的兼容读取拒绝 symlink，并限制递归深度、文件数量、单文件大小和总
-大小，避免 Workspace 文件把任意工作区外文件或无界内容注入模型上下文。
+<a id="workspace-指令文件"></a>
+### 工作区指令文件
 
-Workspace Skill 是另一条 progressive-disclosure 管线，不属于 Workspace instruction
-正文。Host 默认按 `.claude/skills`、`.agents/skills` 的顺序合并有效候选；相同有效
-folder 由前者优先，resolver/adapter API 可传入 ordered subset。初始 Prompt 只出现有效
-name/description。Integrated DSH 在调用 Skill 时通过 DSH `resourceBase` 暴露 package
-目录，Codex/Claude 继续使用各自 native parser；`references/`、`scripts/`、`assets/`
-只在模型实际需要时由普通工具读取，不递归塞入 system Prompt。
+设置界面的「系统提示词」面板管理工作区下的 `CLAUDE.md` 和 `.claude/rules/*.md`。它们属于具体工作区的项目指令，不属于 `buildSystemPromptAppend()` 的产品模板。各 Runtime 采用最贴合自身机制的加载方式：
 
-## 工作区工作 Agent
+| Runtime | 产品级 Prompt 投送 | 工作区指令加载 |
+| --- | --- | --- |
+| Builtin Claude Agent SDK | Claude Code preset + `systemPrompt.append` | `settingSources: ['project']` 原生读取项目配置；全局启用 Skill 同步至项目目录 |
+| Claude Code CLI | 临时文件 + `--append-system-prompt-file` | Claude Code 原生发现 `CLAUDE.md` 与 rules |
+| Antigravity CLI | ACP 建连或恢复时传入 `_meta.antigravity.systemPrompt.append` | Host 补充根目录 `CLAUDE.md`（若 `AGENTS.md` / `GEMINI.md` 已原生加载则去重跳过）、`.claude/CLAUDE.md`、`.claude/rules/`，以及去重后的 `<myagents-skills>` 渐进披露索引 |
+| Codex | `thread/start` / `thread/resume` 的 `developerInstructions` | Codex 原生发现 `AGENTS.md` 并将 `CLAUDE.md` 设为回退；MyAgents 额外格式化并追加 `.claude/rules/*.md` |
+| Integrated DSH | `DshSystemContextSnapshot`（`sections` / `contexts`） | DSH 每层目录互斥加载首个非空 `CLAUDE.md` → `AGENTS.override.md` → `AGENTS.md`；Host 仅补充 `.claude/CLAUDE.md` 与 rules companion |
 
-有本地 Project 归属的项目工作区或 Agent 助理会话，在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将有界的配置数据交给提示词组装器。团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话省略该清单；通用 Session 事件说明仍独立提供。续轮按同一 generation 的 [工作 Agent 配置同步协议](./system_reminder_protocol.md#工作-agent-配置同步) 更新。
+外部 Runtime 的兼容读取器拒绝符号链接，并对递归深度、文件数量、单文件大小和总大小设置上限，防止将工作区外文件或无界内容带入上下文。
+
+工作区 Skill 走独立的渐进披露管线，不混入工作区指令正文。Host 默认按 `.claude/skills` 优先于 `.agents/skills` 的顺序合并有效候选（同名有效目录以前者为准，resolver/adapter API 可传入有序子集）。初始 Prompt 仅提供有效的 `name` 和 `description`；Integrated DSH 在调用 Skill 时经 `resourceBase` 暴露包目录，Codex 与 Claude 继续使用原生解析器；`references/`、`scripts/`、`assets/` 只在模型需要时由常规工具按需读取。
+
+### 工作区工作 Agent
+
+对于有本地 Project 归属的项目工作区或 Agent 助理会话，Runtime 在进程实例启动时读取工作区工作 Agent 清单，并将有界的配置数据交给提示词组装器生成 `<myagents-workspace-workers>`。团队 Agent、Registered Agent、系统维护会话及工作 Agent 派生会话省略该清单（通用 `<myagents-session-events>` 仍照常提供）。后续轮次的增量或全量变更按 [`system_reminder_protocol.md#工作-agent-配置同步`](./system_reminder_protocol.md#工作-agent-配置同步) 同步。
 
 ## Runtime 投送与生命周期
 
+通用提示词组装同时写入当前 Session 的主目录、关联目录与不可用目录快照：主目录作为相对路径和项目指令基准，不可用路径显式标明。DSH 复用同一段产品提示词；各 Runtime 按已校验的目录与当前权限执行。
+
 ### Builtin Claude Agent SDK
 
-通用提示词组装会使用当前 Session 的主目录与关联目录快照，显式标记本次不可用的路径。主目录仍是相对路径和项目指令的入口。DSH 复用同一个产品提示词片段。原生 Runtime 各自按已验证的目录与当前权限执行。
-
-`src/server/agent-session.ts` 在 Query 创建时使用：
+`src/server/agent-session.ts` 在创建 Query 时传入：
 
 ```text
-systemPrompt = { type: preset, preset: claude_code, append: MyAgentsPrompt, snapshot: false }
+systemPrompt = { type: 'preset', preset: 'claude_code', append: MyAgentsPrompt, snapshot: false }
 ```
 
-因此 Claude preset 仍拥有底层工具约定，MyAgents 只追加产品身份、场景与能力提示。
-`currentScenario` 必须在 Query birth 前设置正确；persistent Query 创建后，普通状态变量
-变化不会原地重写其 system prompt。
+Claude Code preset 继续负责底层工具约定，MyAgents 仅追加产品身份、场景与能力提示。`currentScenario` 必须在 Query 创建前就绪；常驻 Query 建立后，普通变量改动不会原地改写已生效的 system prompt。
 
-SDK 默认会记录并跨 resume 复用 system prompt；Builtin 显式关闭该快照，保证同一 native Session 的 Query replacement 仍采用本次 assembler 生成的产品 append，而不是等到下一次 compaction 才生效。此处保留产品配置生效契约；不能为了缓存命中率直接移除 `snapshot: false`。
+SDK 默认会快照并跨 resume 复用 system prompt。Builtin 显式设置 `snapshot: false`，确保同一原生 Session 的 Query 重建能立即生效最新产品配置，而不必等到下一次压缩。此配置属于产品生效边界，不得为追求缓存命中率擅自移除。
 
-### External Runtime
+### 外部 Runtime
 
-`src/server/runtimes/external-session.ts` 统一调用同一个
-`buildSystemPromptAppend()`，再追加必要的 Workspace 指令和确属特定 Runtime 的限制，
-最后把 `systemPromptAppend` 交给 adapter：
+`src/server/runtimes/external-session.ts` 统一调用 `buildSystemPromptAppend()`，叠加必要的工作区指令与特定 Runtime 限制后交给 adapter：
 
-- Claude Code：写入有界生命周期的临时文件并使用
-  `--append-system-prompt-file`；保留 Claude Code 默认 preset 和 OAuth/Keychain 行为。
-- Codex：使用 `developerInstructions`，新建与 resume thread 都走同一字段。
-- Antigravity 在建立或恢复会话前检查 ACP 的场景指令追加能力。需要投送指令而 CLI 不支持时，启动会返回错误。
+- **Claude Code**：写入受控生命周期的临时文件，通过 `--append-system-prompt-file` 传入，保留默认 preset 与 OAuth/Keychain 行为；
+- **Codex**：通过 `developerInstructions` 传入，新建与恢复 thread 共用该字段；托管 Codex 在禁用结构化问答工具的 IM / Agent Channel 场景中，由中央组装器之后追加 `myagents-managed-codex-interaction-limits`（提醒模型按当前发送方式以普通文本澄清）；
+- **Antigravity**：建立或恢复会话前校验 ACP 是否支持指令追加；需要投送但 CLI 不支持时直接报错。
 
 ### Integrated DSH
 
-DSH 不消费上述单体 append。`external-session.ts` 在 Session create/resume/config apply
-边界调用 `buildDshSystemContext()`，按下列稳定顺序发送：
+DSH 不使用单体字符串 append。`external-session.ts` 在 Session 创建、恢复与配置应用边界调用 `buildDshSystemContext()`，生成 `DshSystemContextSnapshot`，按以下固定顺序投送：
 
-1. `global/product-identity`（order `-80`）：MyAgents 产品身份；
-2. `global/capability-routing`（order `-70`）：按需使用 Tool/Skill，不把 Prompt 当权限；
-3. `root/product-session`（order `10`）：当前 scenario 和产品会话内容；
-4. Runtime 根据 initialize 已接受的执行环境注册 `runtime:workspace` context（order `90`）；
-5. 可选 `global/workspace-supplement` context（order `100`）：Claude companion 文件。
+1. `myagents:identity`（`scope: global`，`order: -80`）：MyAgents 产品身份；
+2. `myagents:capability-routing`（`scope: global`，`order: -70`）：渐进披露原则（说明 Prompt 不构成工具权限）；
+3. `myagents:session`（`scope: root`，`order: 10`）：当前场景与产品会话正文（由 `buildProductSessionPrompt()` 生成，含固定渠道段）；
+4. `runtime:workspace`（`order: 90`，由 Runtime 按 `initialize` 确认的执行环境注册）：受管工作区规范路径的动态 context，自动传给新建子 Agent，但不扩大文件或进程权限；
+5. `workspace-supplement`（`scope: global`，`order: 100`，可选）：`.claude/CLAUDE.md` 与按码点排序的 `.claude/rules/**/*.md`（受符号链接、深度、数量与体积上限约束）。
 
-Runtime 自己维护更稳定的操作契约和 compaction continuity；Host 维护会随产品演进的
-身份、场景和 companion 内容。正文按 literal Markdown 投送，`{{...}}` 不做 DSH 变量
-替换。Snapshot 的 revision fingerprint 参与 DSH config identity；相同内容不触发无意义
-replacement，已有 admitted turn 仍使用 birth 时冻结值。
-
-`runtime:workspace` 只告诉模型受管 Workspace 的规范绝对路径，并由 DSH scope 传给 fresh
-child；它不增加 allowed root，也不授予文件或进程权限。该值属于 Workspace binding 的
-动态 context，不进入更稳定的 system-section 前缀，也不需要 Host 在产品 snapshot 中
-重复维护。
-
-根目录/嵌套主指令由 DSH Agent Instructions 自己发现和写入 durable Session：同一目录
-只取首个非空的 `CLAUDE.md`、`AGENTS.override.md`、`AGENTS.md`。Host collector 不再把
-这些主文件重复塞入 DSH system context；它只收集 `.claude/CLAUDE.md` 和按 code-point
-排序的 `.claude/rules/**/*.md`，并遵循现有 symlink/深度/数量/大小边界。
-
-Managed Codex 的 IM/Agent Channel 当前还会在中央 assembler 之后追加
-`myagents-managed-codex-interaction-limits`：禁用结构化问答工具的场景必须改用普通聊天
-文本向 IM 用户澄清。这是 Runtime capability 限制，不应伪装成通用场景规则。
+Runtime 自身维护稳定的操作规范与压缩连续性，Host 维护随产品演进的身份、场景与补充指令。正文按字面 Markdown 传递，不做 `{{...}}` 变量展开。快照的内容指纹参与 DSH 配置身份判定：内容一致时不触发无意义重建，已接收的轮次保持初始冻结值。
 
 ### Pre-warm 与场景变化
 
-Pre-warm 创建的是后续直接复用的真实 Session/Query，所以 Prompt 在 pre-warm 时就已
-固化。新增场景或能力时必须同时检查：
+Pre-warm 创建的是后续直接复用的真实 Session/Query，Prompt 在 pre-warm 时即已锁定。新增场景或能力时需核对：
 
-- pre-warm 创建时是否已经知道正确 `InteractionScenario` 和能力 snapshot；
-- 修改开关后是否需要现有 deferred replacement / restart 路径，而不是期待原地改写；
-- 场景事实是否每轮都会变化，若会变化，应进入 `system-reminder` 而不是扩大 persistent
-  Prompt。
+- pre-warm 阶段是否已掌握正确的 `InteractionScenario` 与能力快照；
+- 开关变更后是否走既有的延迟重建 / 重启路径，而非期待原地修改；
+- 会随每轮变化的上下文是否放入 `system-reminder`，避免膨胀常驻 Prompt。
 
-浮球是典型双层设计：Session 创建时追加小窗交互约束，每条浮球消息再携带
-`FLOATING_BALL_CONTEXT` reminder。后者既承载当前 app/window/selected text 等动态
-事实，也覆盖已预热 Session 不能重新组装 Prompt 的情况。
+浮球是典型的双层组合：Session 初始化时追加小窗交互约束，每条消息再携带 `FLOATING_BALL_CONTEXT` reminder，既承载当前应用/窗口/选中文本等即时事实，也覆盖预热 Session 无法重建 Prompt 的场景。
 
-## 与 System Reminder 的关系
+## 与 System Reminder 的边界
 
-`<system-reminder>` 是注入 Session 的 leading user-message envelope，让模型看到隐藏
-payload，而 UI 只展示 envelope 后的 visible tail 或 badge。它适合 Turn 级动态上下文，
-不属于 persistent system prompt，也不会提升消息权限。
+`<system-reminder>` 是前置在 user message 中的隐藏 envelope，模型可见其载荷，UI 只展示可见正文或 badge。完整规范见 [`system_reminder_protocol.md`](./system_reminder_protocol.md)。两者的选型边界如下：
 
-当前典型使用包括：
+| 需求 | 选用机制 |
+| --- | --- |
+| 贯穿整个 Session 的产品身份、场景约束或能力发现 | 产品级 system prompt append |
+| 用户为单个工作区维护的长期项目规则 | `CLAUDE.md` / `.claude/rules/` / Runtime 原生指令 |
+| 每轮变化、唤醒会话或仅需模型看到的动态上下文 | `system-reminder` |
+| 图片、文件、大体积工具输出 | `ToolAttachment[]`（禁止塞入 Prompt 字符串） |
 
-- Task/Cron 唤醒和结果转述；
-- Task discussion 首轮动态上下文与本地 Task Comment query；
-- Goal 首轮、自动 continuation 与普通 query context；
-- 浮球当前窗口、选中文本和截图上下文；
-- Space IssueDelivery；
-- Heartbeat、群聊身份/回复规则、群聊自定义指令与主对话兄弟会话背景板；
-- Memory Update、watchdog resume、跨 Session 事件。
+安全上，`system-reminder` 仅作展示隔离，不构成信任边界。来自用户、群聊、云端、插件或工具的数据仍需结构化标记、转义并声明为不可信上下文。
 
-生产、解析、escaping、badge、搜索/标题/预览过滤及前端接入 Checklist 全部以
-[`system_reminder_protocol.md`](./system_reminder_protocol.md) 为准。这里只保留选择边界：
-
-| 需求                                                     | 应使用                                     |
-| -------------------------------------------------------- | ------------------------------------------ |
-| Session 整个生命周期都成立的产品身份或能力发现           | 产品级 system prompt append                |
-| 用户为某 Workspace 配置的长期规则                        | `CLAUDE.md` / rules / Runtime 原生项目指令 |
-| 每轮变化、需要唤醒 Session、或只希望模型看见的动态上下文 | `system-reminder`                          |
-| 图片、文件、工具大结果                                   | `ToolAttachment[]`，不要塞进 Prompt 字符串 |
-
-安全上，`system-reminder` 只控制展示，不是 trust boundary。来自用户、群聊、Cloud、
-Plugin 或工具的数据仍需结构化标记、转义并声明为 untrusted context，不能因为被隐藏就
-当成系统指令。
-
-Task 智能讨论采用“薄动态 reminder + product-owned Skill”分工：`TASK_DISCUSSION` 只携带 discussion/workspace/可选 Record identity 和原始 visible tail，`InitialMessage.requiredSystemSkill` 要求 app-owned `myagents-task-alignment` exact source/hash/inventory revision。澄清方法、完整 `task.md` 写作和确认协议留在 Skill；Task 参数事实由 `myagents-task-automation` 与 CLI leaf help 按需披露。不得在 App handler 再复制问卷、参数矩阵或四文档模板，也不得仅靠 slash 文本猜 Skill 已加载。
+Task 智能讨论遵循「薄 reminder + 应用内置 Skill」的分工：`TASK_DISCUSSION` 仅传递 discussion/workspace/可选 Record 标识与用户原文，`InitialMessage.requiredSystemSkill` 要求加载经精确校验的 `myagents-task-alignment` Skill。澄清步骤与 `task.md` 模板留在 Skill 中，Task 参数则由 `myagents-task-automation` 与 CLI 帮助按需披露，不在应用层重复拷贝问卷或模板。
 
 ## 其它独立 Prompt
 
-仓库还有一些有意独立于对话 Session assembler 的专用 Prompt：
+以下专用 Prompt 有意独立于对话 Session 组装器，不应并入 `buildSystemPromptAppend()`：
 
-- title generator 的一次性分类 Prompt；
-- provider verification 的最小测试 Prompt；
-- image-understanding official tool 内部模型 Prompt；
-- sub-agent definition body；
-- Plugin/Command 展开后只对某一 Turn 生效的 Runtime input。
-
-它们不应为了“统一文件位置”并入 `buildSystemPromptAppend()`。只有所有对话 Runtime 都
-需要发现、且与 Session 场景/产品身份有关的长期指令，才属于本文的产品级 append。
+- 标题生成器的一次性分类 Prompt；
+- Provider 连通性校验的最小测试 Prompt；
+- `image-understanding` 官方工具内部的读图 Prompt；
+- `.claude/agents/*.md` 的子 Agent 角色定义；
+- Plugin / Command 展开后仅作用于单轮的 Runtime 输入。
 
 ## 修改指南
 
-### 新增或修改 persistent Prompt block
+### 新增或调整常驻 Prompt 片段
 
-1. 先判断内容是否在整个 Session 生命周期内稳定；若只是 Turn 级事实，改走
-   `system-reminder`。
-2. 在 `system-prompt.ts` 或 `system-prompt-cli-tools.ts` 的现有 owner 中增加自包含
-   block，不在 route handler 里手拼第二套产品 Prompt。
-3. 明确场景矩阵：desktop / floating / private / group / cron / registeredAgent，以及
-   Builtin / External 差异。
-4. 能通过 `readme`、`--help`、Skill 或 Tool schema 按需发现的细节不常驻复制；Prompt
-   只保留触发条件和高代价边界。
-5. 检查 pre-warm、resume、replacement 和 live Session 不可变语义。
-6. 更新本文件的片段矩阵，并补 `system-prompt*.unit.test.ts` 中相应的 inclusion / exclusion
-   断言；若影响 DSH，同时断言 contribution id/order/scope、literal body 与 legacy Runtime
-   不回归。
+1. 确认信息在整个 Session 周期稳定；若按轮变化，改用 `system-reminder`。
+2. 在 `system-prompt.ts` 或 `system-prompt-cli-tools.ts` 中新增自包含片段，不在 route handler 内另拼一套。
+3. 明确场景矩阵（desktop / floating-ball / private / group / cron / registeredAgent）及各 Runtime 差异。
+4. 仅保留触发条件和高代价边界，具体参数下沉到 `readme`、`--help`、Skill 或工具 schema。
+5. 检查 pre-warm、resume、重建和运行期不可变约定。
+6. 同步更新本文片段矩阵与 `system-prompt*.unit.test.ts` 的正反断言；若涉及 DSH，同时校验 `DshSystemContextSnapshot` 的 contribution ID、order、scope 与字面正文。
 
-### 新增动态 Reminder
+### 新增动态 Reminder 或 Runtime
 
-不要在业务 route 里直接复制 envelope 规则。先阅读并遵守
-[`system_reminder_protocol.md`](./system_reminder_protocol.md) 的 builder、escaping、前端
-badge、visible tail、标题、预览、搜索和测试 Checklist。
-
-### 新增 Runtime
-
-新 adapter 必须说明：
-
-- 如何保留 Runtime 原生 base prompt；
-- 如何投送 MyAgents product append；
-- 如何发现或兼容 Workspace 指令；
-- Prompt 在 start/resume/replacement 中何时固化和清理；
-- 哪些差异是真实 Runtime capability 限制，不能靠 Prompt 假装支持。
+- **新增 Reminder**：遵守 [`system_reminder_protocol.md`](./system_reminder_protocol.md) 的 builder、转义、UI 过滤与测试清单。
+- **新增 Runtime**：在 adapter 中明确原生 base prompt 保留方式、产品 append 投送字段、工作区指令兼容策略、生命周期刷新时机，以及需显式声明的真实能力限制。
 
 ## 文件索引
 
-| 文件                                               | 职责                                                                  |
-| -------------------------------------------------- | --------------------------------------------------------------------- |
-| `src/server/system-prompt.ts`                      | 场景类型、基础/channel/scenario 模板、中央 assembler                  |
-| `src/server/system-prompt-cli-tools.ts`            | 稳定 CLI 能力、Widget、Session collaboration Prompt blocks            |
-| `src/server/utils/cli-tools-registry.ts`           | 用户 CLI 工具注册表的 Prompt projection 与缓存                        |
-| `src/server/agent-session.ts`                      | Builtin SDK systemPrompt append、persistent Query 生命周期            |
-| `src/server/runtimes/external-session.ts`          | External Runtime 的统一组装、Workspace merge、Runtime-specific append |
-| `src/server/runtimes/workspace-instructions.ts`    | Codex/Antigravity 指令兼容与去重、DSH companion 补充与安全上限        |
-| `src/server/runtimes/antigravity-skills.ts`        | Antigravity 启用 Skill 渐进披露目录投影与原生发现去重                 |
-| `src/server/runtimes/claude-code.ts`               | Claude Code append-system-prompt 临时文件投送                         |
-| `src/server/runtimes/codex.ts`                     | Codex developerInstructions 投送                                      |
-| `src/shared/systemReminder.ts`                     | 通用 reminder 解析、escaping 与共享 builders                          |
-| `src/renderer/components/SystemPromptsPanel.tsx`   | Workspace `CLAUDE.md` / rules 的用户编辑界面                          |
-| `src/server/system-prompt.unit.test.ts`            | 场景级产品 Prompt 回归                                                |
-| `src/server/system-prompt-cli-tools.unit.test.ts`  | CLI capability 条件矩阵回归                                           |
-| `src/server/utils/cli-tools-registry.unit.test.ts` | 用户工具 Prompt projection 与保险丝回归                               |
-
-## Channel 固定提示与逐轮事实
-
-`channelPrompt.ts` 保存固定 S1 渠道身份原则、S2 统一发送能力、渠道澄清方式和 S3 Managed Codex 提问规则；`system-prompt.ts` 按场景/实际能力选入，禁止在稳定 system 段插入本轮 mode、sender、chat 或时间。原 `myagents-cli-im-media` 被统一发送能力取代；两种模式均有工具，区别由每轮 reminder 明示。Managed Codex 没有可用原生卡片时按本轮发送方式提出问题，不能无条件假定文本会回推。
-
-每次实际 admission 经 `session-core/channel-context.ts` 捕获有效配置和调用入口，再用 shared renderer 合成；builtin 与 external/DSH 共用同一 schema/模板。DSH 沿既有 root/product-session 注入固定段，逐轮事实仍属于 User reminder。完整协议与快照见 [System Reminder](system_reminder_protocol.md#channel-context)。
-
-固定渠道段按 Rust 确认的实际 Session 绑定加载。主对话采用已配置的私聊范围，实时目标和投递模式由逐轮 `CHANNEL_CONTEXT` 投影。桌面打开已绑定 Session 保留渠道语义，单个渠道的发送模式在下一轮捕获时生效。
-
-`isPrimarySession` 来自同一份 Rust 渠道范围，即使没有私聊绑定也可以为 `true`。Builtin、外部 Runtime 与 DSH 使用共同的组装规则。主对话角色和固定渠道段的变化进入既有 prompt 指纹，Runtime 在安全的轮次边界刷新，同一原生 Session 历史继续可用。兄弟会话的即时状态进入 User reminder，相关数据、节流与可见文本规则见 [System Reminder](system_reminder_protocol.md#主对话兄弟会话背景板)。
-
-内部 schema 保留完整状态与 null 进行校验；模型 facts 仅投影 connection/self/conversation/sender/message，递归省略未知字段和空对象。connection 存在时只补 source 和 time（本轮开始时刻与时区）两个执行信息；execution/delivery/projection 整组不进入模型。发送状态由一句自然语言 instruction 表达，参数与连接能力按需从 CLI 查询。
-
-静态 Channel 段只在精确绑定存在时加载；无绑定桌面不加载该段，Agent 的渠道能力仍可通过 CLI 按需查询。当前直发与跨会话交接的概念固定；参数、首次回执与重试说明下沉 CLI help。引用/历史是背景，不是当前发言。
-
-### Channel 交接的稳定前缀与动态指令
-
-`CHANNEL_PROMPT` 声明两种发送模式、当前/其他会话的行为与普通文本/原生卡片澄清原则，不放实际模式、ID、名字或时间。跨会话内容通过 `send.request.channelHandoff` 进入原 Inbox，渲染器先生成唯一 `instruction`（来源性质、结合 context 转达 payload、尚未外发）；实际 turn owner 再用冻结的模式追加发送说明，并在其后插入仅含事实的 `CHANNEL_CONTEXT`。Runtime 都复用 `decorateChannelQuery`，不在发送端固化目标模式；不新增原生发送工具。
+| 文件 | 职责 |
+| --- | --- |
+| `src/server/system-prompt.ts` | 场景类型、基础/场景模板、`buildSystemPromptAppend()` 与 `buildDshSystemContext()` |
+| `src/server/system-prompt-cli-tools.ts` | 稳定 CLI 能力、Widget、Session 协作等 Prompt 片段 |
+| `src/shared/channelPrompt.ts` | 固定渠道身份原则、统一发送与澄清提示模板 |
+| `src/server/session-engine/workspace-workers-cursor.ts` | 工作区工作 Agent 初始清单生成与续轮增量同步 |
+| `src/server/utils/cli-tools-registry.ts` | 用户 CLI 工具注册表的 Prompt 生成与缓存 |
+| `src/server/agent-session.ts` | Builtin SDK `systemPrompt.append` 投送与常驻 Query 生命周期 |
+| `src/server/runtimes/external-session.ts` | 外部与集成 Runtime 的统一组装、工作区指令合并及专属补充 |
+| `src/server/runtimes/workspace-instructions.ts` | Codex / Antigravity 指令兼容去重、DSH companion 收集与安全上限 |
+| `src/server/runtimes/antigravity.ts` | Antigravity ACP `_meta.antigravity.systemPrompt.append` 能力校验与投送 |
+| `src/server/runtimes/antigravity-skills.ts` | Antigravity 启用 Skill 渐进披露索引生成与原生发现去重 |
+| `src/server/runtimes/claude-code.ts` | Claude Code `--append-system-prompt-file` 临时文件投送 |
+| `src/server/runtimes/codex.ts` | Codex `developerInstructions` 投送 |
+| `src/shared/systemReminder.ts` | 通用 reminder 解析、转义与共享 builder |
+| `src/renderer/components/SystemPromptsPanel.tsx` | 工作区 `CLAUDE.md` / rules 用户编辑界面 |
+| `src/server/system-prompt.unit.test.ts` | 场景级产品 Prompt 与 DSH snapshot 回归测试 |
+| `src/server/system-prompt-cli-tools.unit.test.ts` | CLI 能力条件矩阵回归测试 |
+| `src/server/utils/cli-tools-registry.unit.test.ts` | 用户工具注册表生成与预算上限测试 |

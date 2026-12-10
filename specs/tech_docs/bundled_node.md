@@ -1,149 +1,110 @@
 # Bundled Node.js 运行时架构
 
-MyAgents 随应用提供单一 Node.js v24，用于 Sidecar、Plugin Bridge、MCP Server 和 `myagents` CLI。用户不需要安装系统 Node 才能运行产品功能；内置 Node/npm 的精确组合以 `scripts/node-runtime.json` 为唯一构建权威，下载脚本和前端版本展示共同读取。
+MyAgents 随应用内置单一 Node.js v24，用于 Sidecar、Plugin Bridge、MCP Server 与 `myagents` CLI，用户无需安装系统 Node。内置 Node/npm 的精确组合以 `scripts/node-runtime.json` 为唯一数据源，供下载脚本与前端版本展示共同读取。
 
-开发与构建工具链由 `package.json#engines` / `devEngines` 定义最低版本：Node `>=24.14.0`、npm `>=11.15.0`。`.nvmrc` 推荐与内置运行时一致的 Node 版本。setup 的无依赖版本检查与 npm 的安装、构建检查通过回归测试保持一致。原生扩展仍须针对内置 Node 的 ABI 重建，不能用构建机版本替代运行时 identity。
+开发与构建工具链最低版本由 `package.json#engines` / `devEngines` 约定（Node `>=24.14.0`、npm `>=11.15.0`，`.nvmrc` 推荐与内置版本一致）。原生扩展须针对内置 Node 的 ABI 构建，不得用构建机版本替代运行时版本。
+
+---
 
 ## 获取、缓存与打包
 
-Node 下载脚本从 nodejs.org 取得官方 target artifact，并维护两层目录：
+下载脚本从 nodejs.org 获取官方对应平台归档并维护两层目录：
 
-- `src-tauri/resources/nodejs-cache/<platform>-<arch>-v<version>/`：按平台、架构和版本隔离的本地 cache；
-- `src-tauri/resources/nodejs/`：当前 Tauri target 的 staging projection。
+- `src-tauri/resources/nodejs-cache/<platform>-<arch>-v<version>/`：按平台、架构与版本隔离的本地缓存；
+- `src-tauri/resources/nodejs/`：当前构建目标的暂存副本（不作为跨目标缓存）。
 
-macOS/Linux 构建脚本在每个 target build 前从正确 cache 重建 staging，并验证版本、平台与架构。版本诊断读取已验证的 metadata，不要求 host 能运行目标二进制。`resources/nodejs/` 不是跨 target 的权威缓存；双架构或交叉构建不能复用上一个 target 遗留的 staging。
+核心规则：
+- macOS / Linux 构建在每个目标前从对应缓存重建 staging 并核对版本、平台与架构（读取已校验 metadata，不要求主机运行目标二进制）。
+- Windows 的 setup、开发与正式构建共用 `scripts/download_nodejs.ps1`，核验 staging 中的 Node 与 npm/npx 版本，不匹配时重新下载官方 ZIP 并用 `robocopy` 复制深层依赖。
+- npm 随官方 Node 包整组获取，禁止通过 `npm/latest` 或独立升级覆盖；缓存复用与校验必须读取 npm 自身的 `package.json` 及 npm/npx 入口。
+- Windows NSIS 在覆盖安装、自动更新与卸载时先完整清理旧 `nodejs/` 目录，避免旧 npm 残留依赖遮蔽新版（详见 [`auto_update.md#windows-installer-handoff`](auto_update.md#windows-installer-handoff)）。
 
-Windows setup、dev build 和 release build 共用 `scripts/download_nodejs.ps1`，直接核验 staging 中 Node 的版本/平台/架构与 npm/npx 版本；不匹配则重新下载官方 ZIP 并用 robocopy 复制深层依赖。
+打包后相对 Tauri `resource_dir()` 的位置：macOS / Linux 为 `nodejs/bin/node`，Windows 为 `nodejs/node.exe`。业务 bundle（`server-dist.js`、`plugin-bridge-dist.mjs`、`cli/myagents.cjs`）随安装目录交付，不复制到用户 HOME。
 
-npm 随官方 Node 发行包整组获取，禁止通过 `npm/latest` 或独立升级覆盖它。缓存复用和 staging 校验必须读取 npm 自身的 `package.json` 并检查 npm/npx 入口，不能仅凭 Node 版本命中缓存。需要调整组合时修改 manifest，且所选官方发行包必须自带声明的 npm；不匹配即准备失败。
-
-Windows NSIS 在进程清理后、复制新资源前完整删除安装目录下的 `nodejs/`，卸载也清理同一组件；删除失败立即停止，不使用延迟到重启的删除。自动更新、手动覆盖升级和同版本重装共用此入口，已有残留随下一次安装清除。仅覆盖当前文件清单会保留旧 npm 已移除的嵌套依赖，Node 的就近解析可让它们遮蔽新依赖（#636）；npm/npx 的 `--version` 成功不能证明该模块树可用。插件安装不拥有此目录，也不通过换包管理器修复它；用户 `.myagents/` 数据不在清理范围。
-
-打包后的位置相对于 Tauri `resource_dir()`：
-
-| 平台 | Runtime |
-| --- | --- |
-| macOS / Linux | `nodejs/bin/node` |
-| Windows | `nodejs/node.exe` |
-
-构建产物还包含 `server-dist.js`、`plugin-bridge-dist.mjs` 和 `cli/myagents.cjs`。这些业务 bundle 与 Node 一起由当前安装目录拥有，不投影到用户 HOME。
+---
 
 ## Integrated DSH
 
-DSH Runtime 使用同一个 bundled Node，不增加第二份 Node，也不回退到系统 Node。`scripts/node-runtime.json` 拥有产品内置 Node/npm 组合；DSH handoff 的 Runtime manifest 拥有构建 provenance 和所需 Node 版本。内置运行时当前固定为 Node `24.20.0` / npm `11.19.0`，其中 Node 必须与 handoff 所需版本一致；DSH 的 npm 记录仅表示构建 provenance，Runtime 不执行 npm。构建 MyAgents 的本机 Node/npm 只需满足开发工具链最低版本，不必与内置运行时相等。
+Integrated DSH 与应用共用同一份内置 Node，不增加第二份 Node，也不回退系统 Node。`scripts/node-runtime.json` 锁定产品 Node/npm 组合，DSH handoff 清单声明所需 Node 版本（当前 `24.20.0`），两者必须一致；DSH 记录的 npm 仅用于构建溯源，运行期不执行 npm。
 
-`src-tauri/resources/integrated-runtimes/dsh/` 保存完整不可变交付。`ingest:dsh-runtime` 在临时副本内设置可打包权限并验证后原子接纳；`verify:dsh-runtime` 校验交付、契约与所需 Node 版本；开发 freshness 检查还对照配置的 Runtime 仓库 HEAD。构建默认从绑定的 GitHub Release 准备 DSH；本地来源只能显式选择已验证 handoff，不在打包时从兄弟仓库临时编译。
+交付物暂存于 `src-tauri/resources/integrated-runtimes/dsh/`。DSH 的 Release/本地来源选择、结构校验（使用构建机 Node 调用无原生自检的 `verifyBatch3IntegrationHandoffReport`）及打包签名规范见 [`build_resource_preparation.md#integrated-dsh-构建来源`](build_resource_preparation.md#integrated-dsh-构建来源) 与 [`pit_of_success.md#dsh-build-node`](pit_of_success.md#dsh-build-node)。
 
-DSH 准备入口只核对 `scripts/node-runtime.json` 的 Node 版本与 handoff 所需版本，不重复探测目标 Node/npm。Node 下载器负责目标资源的版本、架构与完整性。Release 打包以发布归档摘要验证完整字节；本地 handoff 和显式资源校验使用构建机 Node 调用官方 `verifyBatch3IntegrationHandoffReport()`，验证文件与契约，不调用包含原生 Runtime self-check 的 `verify.mjs`。目标运行验证由 DSH 各平台发布流程负责，跨目标打包不执行目标 Node，也不因 Intel DSH 校验要求 Rosetta。
+---
 
-## Claude Agent SDK native child
+## Claude Agent SDK 原生子进程
 
-Builtin Claude Agent SDK 自带 target-specific native executable；它是独立进程，不复用 MyAgents Node 的进程内状态。MyAgents 只通过 SDK transport 与它通信。
+Claude Agent SDK（`builtin`）自带目标平台原生可执行文件，作为独立进程经 SDK transport 通信，不复用 MyAgents Node 的进程内状态。打包脚本从 `@anthropic-ai/claude-agent-sdk-<triple>` 复制对应二进制（macOS Release 另行签名）。
 
-构建脚本从已安装的 `@anthropic-ai/claude-agent-sdk-<triple>` package 复制对应 binary，macOS release 还必须 codesign。路径、package 版本和 artifact 大小以 lockfile、安装包与构建脚本为准。
+所有生产 `builtin` 的 `query()` 统一经过 `src/server/utils/sdk-child-launch-guard.ts::createGuardedSdkQuery()`：
 
-所有生产 builtin `query()` 经过 `src/server/utils/sdk-child-launch-guard.ts::createGuardedSdkQuery()`：
+- `EPERM`、`EACCES`、`ENOEXEC` 归类为可执行文件启动被拒，不得伪装成 Provider 或网络故障；
+- Rust 按可执行文件身份维护跨 Sidecar 熔断器与有界半开探测，仅明确返回拒绝时拦截（管理通道不可用时放行）；
+- 应用更新或重装改变可执行文件身份后，旧熔断状态自动失效；外部 Runtime 不进入此熔断器。
 
-- `EPERM`、`EACCES`、`ENOEXEC` 属于 executable launch rejection，不得伪装成 Provider 或网络错误；
-- Rust 按 executable identity 维护跨 Sidecar circuit 与有界 half-open probe；
-- 只有 Rust 明确返回的 launch denial 能阻止本次启动；管理通道不可用时跳过 circuit，不能误杀可运行的 SDK；
-- executable identity 随更新或重装变化，旧 circuit 自动失效；
-- external runtime 不进入 builtin SDK circuit。
+`builtin` 的 `anthropic-sub` OAuth 凭据仍由 Claude Code 原生凭据库管理，MyAgents 不通过 `CLAUDE_CONFIG_DIR` 重定向。
 
-Builtin `anthropic-sub` 的 OAuth credential 仍由 Claude Code native credential store 拥有。MyAgents 不用 `CLAUDE_CONFIG_DIR` 重定向它，也不接管 token 生命周期。
+---
 
 ## Runtime locator 与 PATH
 
-`src/server/utils/runtime.ts` 是 Node/npm/npx 定位入口。产品自身的可执行链与交互 shell 的 PATH 有意不同。
+`src/server/utils/runtime.ts` 是 Node / npm / npx 查找入口。应用自有入口与用户交互 Shell 的 PATH 策略有意区分：
 
-### MyAgents-owned 入口
+### 应用自有入口
 
-- Rust 启动 Sidecar 时优先使用安装目录中 bundled Node 的绝对路径：先查 resource root，再查 executable-relative layout，最后调用 `system_binary::find()` 查找 Node。最后一步虽注释为开发回退，代码没有仅 debug 生效的限制；不能宣称 Sidecar 生产环境绝不回退系统 Node。
-- Plugin Bridge 的安装、repair 和启动共用 `im/bridge.rs::find_bundled_node_npm()`，仅接受应用资源中的完整 Node/npm；缺失时明确报错，不回退系统发行包。仅该子进程的 PATH 前置内置 Node 目录。
-- `~/.myagents/bin/{myagents,myagents.cmd}` 是 Rust 原子生成的薄启动器，只回到当前 MyAgents executable 并透明转发 argv。
-- `src-tauri/src/cli.rs` 从当前 executable 的受信 resource root 定位 Node 与 `myagents.cjs`；资源缺失或路径逃逸时 fail closed，不回退系统 Node 或 HOME 里的旧业务脚本。
+- **Sidecar**：Rust 优先使用安装目录内置 Node（依次查 resource root、可执行文件相对路径），缺失时回退 `system_binary::find()`（注意该回退在发布构建中也存在，不可宣称绝不回退）。
+- **Plugin Bridge**：安装、修复与启动统一经 `src-tauri/src/im/bridge.rs::find_bundled_node_npm()`，仅接受完整内置 Node/npm，缺失即报错；仅对该子进程将内置 Node 目录置于 PATH 最前。
+- **`myagents` CLI**：`~/.myagents/bin/{myagents,myagents.cmd}` 为 Rust 原子生成的薄启动器，透传参数给当前应用的 `src-tauri/src/cli.rs`；后者从受信任资源根定位内置 Node 与 `myagents.cjs`，缺失或路径越界时校验失败即拒绝，不回退系统 Node 或用户目录旧脚本。
 
-### SDK shell
+### 内置 SDK Shell
 
-AI 的 Bash 工具需要尊重用户开发环境，因此 `buildClaudeSessionEnv()` 构造的 PATH 顺序是：
+AI 的 Bash 工具需尊重用户本地开发环境，`buildClaudeSessionEnv()` 构造的 PATH 顺序为：
 
-1. `~/.myagents/bin`，保证产品保留命令不被 shadow；
-2. 用户系统 Node 目录；
-3. bundled Node 目录；
-4. MyAgents-localized npm global bin；
-5. inherited PATH。
+1. `~/.myagents/bin`（防止产品命令被覆盖）
+2. 常见系统 Node 目录（`getSystemNodeDirs()`：Homebrew、`/usr/local/bin`、`/usr/bin`、Volta、nvm/current、fnm/current）
+3. 内置 Node 目录
+4. MyAgents 本地 npm 全局 bin
+5. 继承 PATH
 
-SDK shell 不设置全局 `npm_config_prefix` 等会干扰 nvm 的变量。需要固定 npm 安装目录时，在单条命令上显式设置。
+不设置会干扰 nvm 的全局 `npm_config_prefix`；系统 Node 失败时不自动切换内置 Node。
 
-这里的“系统 Node 目录”是 `getSystemNodeDirs()` 枚举的常见位置，并不等于原终端 PATH 的完整优先级。macOS/Linux 按 Homebrew、`/usr/local/bin`、`/usr/bin`、Volta、nvm/current、fnm/current 排序；只存在于 inherited PATH 的自定义版本目录在 bundled 之后。Shell 初始化、版本管理器或命令显式修改 PATH/指定绝对路径后，实际选择可以改变。此处没有版本兼容性探测，也不会因系统 Node 较旧或命令失败就自动再试 bundled Node。
+### 外部 Runtime、应用内终端与用户注册工具
 
-### 外部 Runtime 与应用内终端
-
-- Claude Code / Codex 等外部 Runtime 的进程环境走 `runtimes/env-utils.ts → getShellEnv()`，不是 `buildClaudeSessionEnv()`。macOS/Linux 的 PATH 顺序为用户交互登录 Shell 检测结果、inherited PATH、缺失的兜底目录；Windows 使用 inherited PATH，再追加兜底目录。保留用户目录顺序，去重时不按软件版本重排。Shell 发现失败时保留 inherited PATH 优先级。
-- 外部 Runtime 的检测、Codex 模型查询/诊断与会话启动，必须先等待 `ensureShellPath()` 完成首次发现，再从即将交给子进程的同一份 env 解析 CLI 绝对路径。发现异步执行且有五秒超时，不阻塞 Sidecar HTTP 启动。Rust `system_binary` 使用相同优先规则，CLI 版本探测也传入匹配的 PATH，使 npm shim 的 `env node` 使用同一用户环境。两端规则通过 `runtime-search-path.json` 共享案例验证。
-- Rust 在应用启动时异步读取用户 Shell 启动配置；手动「重新检测」也会刷新 PATH 与终端代理。新建 Sidecar 继承最近成功的快照，已经运行的 Sidecar 保留启动时发现的环境。独立终端窗口中临时执行的 `fnm use`、alias/function 或项目切换 hook 不属于自动同步范围。CLI 内部 Shell 的最终环境由相应 Runtime 决定。应用自有 Node 仍使用资源定位入口，不参与外部 CLI 的选择。
-- MyAgents 自有 CC SessionStart forwarder 使用当前 Sidecar `process.execPath`，路径按 Bash 参数安全引用，并显式声明 hook shell。保留旧版 CC 的 command-hook 协议，不要求 2.1.139 才增加的 exec-form args；Windows 沿用产品的 Git Bash 依赖。它不改变外部 Runtime 的 AI Shell PATH。
-- 应用内 PTY 终端由 `src-tauri/src/terminal.rs::inject_terminal_env()` 注入：`~/.myagents/bin`、应用可执行资源目录、bundled Node、inherited PATH。因此它的初始优先级与内置 AI 的 Shell 不同；终端 Shell 加载用户配置后还可能重排。
-- `myagents tool add` 注册的用户工具也不等同于官方 CLI：POSIX 启动器使用 `#!/usr/bin/env node`，随后沿用该 Node；Windows shim 优先使用写入时的 bundled Node 绝对路径，失效后才回退 PATH 上的 Node。
+- **外部 Runtime（Claude Code / Codex 等）**：环境经 `runtimes/env-utils.ts::getShellEnv()`。macOS / Linux 按「用户交互登录 Shell PATH → 继承 PATH → 常见备用目录」合并，Windows 按「继承 PATH → 备用目录」合并，保留用户目录顺序。检测、查询与启动前须先等待 `ensureShellPath()` 完成（异步 5 秒超时，不阻塞 Sidecar 启动），再用同一份 env 解析 CLI 绝对路径；Rust `system_binary` 遵循相同规则，并通过 `src/shared/fixtures/runtime-search-path.json` 锁定一致。已运行 Sidecar 保留启动时快照，点击「重新检测」可刷新供新 Sidecar 继承。
+- **CC SessionStart forwarder**：使用当前 Sidecar 的 `process.execPath`（按 Bash 参数安全引用并显式声明 hook shell），兼容旧版 command-hook 协议，不改变外部 Runtime 的 AI Shell PATH。
+- **应用内 PTY 终端**：由 `src-tauri/src/terminal.rs::inject_terminal_env()` 注入（`~/.myagents/bin` → 应用资源目录 → 内置 Node → 继承 PATH），随后终端 Shell 初始化脚本仍可重排。
+- **用户工具（`myagents tool add`）**：POSIX 启动器使用 `#!/usr/bin/env node`；Windows shim 优先写入时的内置 Node 绝对路径，失效后回退 PATH。
 
 ### Task command Detector
 
-Activation Trigger 的 command Detector 不是交互 shell。bare `node` / `node.exe` 使用 Sidecar 的 Node locator，优先 bundled，缺失时也有上述系统查找回退；其它 bare executable 走 `system_binary::find()`。它使用结构化 executable、args 与 cwd，不经 shell 字符串重拼。
+定时任务的条件触发器不是交互 Shell：裸 `node` / `node.exe` 走 Sidecar Node locator（优先内置，缺失回退系统），其他可执行文件走 `system_binary::find()`；通过结构化可执行文件、参数与 `cwd` 启动，在 `env_clear()` 后仅注入 OS、证书、通用代理、PATH 与 UTF-8 基线，不继承 Provider 密钥或会话端口。
 
-Detector 在 `env_clear()` 后只恢复 OS、证书、general proxy、PATH 和 UTF-8 基线，不继承 Provider credential、Session 控制端口或启动 shell 的任意变量。
+---
 
 ## npm / npx 与 MCP
 
-`src/server/utils/mcp-command.ts::resolveNpxMcpInvocation()` 是 stdio MCP 的 npx 解释入口，Builtin Claude、Managed Codex 和 MCP warmup 共用：
+`src/server/utils/mcp-command.ts::resolveNpxMcpInvocation()` 与 `buildMcpStdioLaunchConfig()` 统一负责 stdio MCP 的启动解析（`builtin`、托管 Codex 与 MCP 预热共用）：
 
-- 优先系统 npx，再用 bundled npx 和 runtime sibling fallback；
-- Windows 不把 `.cmd` shim 直接交给不支持它的原生 spawn，而是解析为同一 Node distribution 的 `node.exe + npx-cli.js`；
-- product preset 使用 `src/shared/mcpPackages.ts` 的精确 package spec；
-- 用户附加参数只追加，不覆盖 preset 的 package / 基础参数；
-- localhost 保护和 proxy env 由对应进程 owner 注入。
-
-`buildMcpStdioLaunchConfig()` 统一配置检查、preset 预热、initialize probe、builtin prewarm/live 与 Managed Codex 的 stdio 参数：默认 PATH 复用 `buildSessionExecutablePath()`，随后将选中 npx/Node 的目录移到最前，最后合并 per-server env。Windows 统一输出大写 `PATH`，覆盖 MCP SDK 同名默认值，避免 `Path` 与 `PATH` 并存。预热同时使用 server.env 和当前 workspace cwd；custom command 检查使用同一解析结果和 PATH，无需外部 `which/where`。
-
-“系统 npx 优先”特指常见目录中的入口选择；POSIX 仍执行 npx 文件（可包含包管理器 shim），Windows 使用完整 Node/npx CLI 配对。用户显式 command/env 继续生效，npm 的包内 `.bin` 优先级也保持；这不是强制所有 MCP 使用内置 Node。Managed Codex 仅通过每个 MCP 的原生 `env.PATH` 设置子进程 PATH，不污染 Codex parent 或 AI Shell；用户 env 仍经过既有安全校验，代理由对应 Runtime owner 决定。
-
-全局设置预热只缓存包，CLI `mcp test` 只证明当前全局配置可 initialize；它们不拥有 Session 的 effective MCP 或 Runtime acceptance。Managed Codex 仍可能拒绝受保护 env/不支持的 transport，system CLI Runtime 仍自管自己的 MCP。实际可用状态由 Session adapter 的现有 readback 给出。
+- 优先常见目录中的系统 npx，其次内置 npx 与同目录回退；Windows 解析为同套发行的 `node.exe + npx-cli.js`，避免原生 spawn 直接执行 `.cmd` shim 失败；
+- 预置 MCP 使用 `src/shared/mcpPackages.ts` 的精确包版本，用户附加参数只追加不覆盖；
+- PATH 基于 `buildSessionExecutablePath()` 并将选中的 npx/Node 目录置顶，再合并单服务 env（Windows 统一输出大写 `PATH`，避免与 `Path` 并存）；托管 Codex 仅对各 MCP 写入独立 `env.PATH`，不污染 Codex 父进程与 AI Shell；
+- 全局预热与 `myagents mcp test` 仅验证当前全局配置可初始化，会话实际可用状态以各 Runtime adapter 读回结果为准。
 
 ### OpenClaw 插件安装
 
-`src-tauri/src/im/bridge.rs` 初装只运行内置 Node + `npm-cli.js install <spec> --omit=peer`，保留包生命周期脚本；repair 复用本次已选择的同套运行时，执行 `install --ignore-scripts --omit=peer`，保持既有 best-effort 语义。SDK shim 始终最后写入。初装失败保留实际退出码/诊断，不换系统 npm 重跑生命周期脚本，也不误报“未安装 Node”。
+`src-tauri/src/im/bridge.rs` 首次安装仅用内置 Node 执行 `npm-cli.js install <spec> --omit=peer`（保留生命周期脚本）；修复复用同一运行时执行 `--ignore-scripts --omit=peer`，SDK shim 始终最后写入。失败保留原始退出码，不切换系统 npm 重试，也不误报“未安装 Node”。`runtime.ts::getPackageManagerPath()` 无生产调用方。
 
-已有插件不自动重装；下一次 Bridge 启动使用相同内置 Node 与 PATH 策略。插件显式可执行路径和 npm 包内 `.bin` 仍遵从包自身语义。`runtime.ts::getPackageManagerPath()` 没有生产调用方，不能用它代表插件安装路径。
+> 标准 `playwright` preset 仍走上游 stdio MCP；应用自有「浏览器」工具由 Global Sidecar 与 Rust 资源模块管理官方 Chromium，不经过 npx 或内置 Node（详见 [`managed_browser.md`](managed_browser.md)）。
 
-标准 `playwright` preset 仍是上游 stdio MCP。应用自有「浏览器」由 Global Sidecar Browser Host 和 Rust resource owner 管理，不通过 npx，也不从 bundled Node、系统 Chrome 或用户 Playwright cache 猜浏览器。Chromium artifact 不是 Node bundle 的一部分。
+---
 
-## In-process builtin MCP
+## 内置进程内 MCP
 
-User-toggleable builtin MCP 通过 `src/server/tools/builtin-mcp-meta.ts` 登记轻量 metadata，再由 `getBuiltinMcpInstance()` 按需加载工具模块和构建 schema。禁止在 metadata 模块顶层导入 SDK 或 Zod，否则每个 Sidecar 冷启动都会支付全部 schema 初始化成本。
+用户可开关的进程内 MCP 通过 `src/server/tools/builtin-mcp-meta.ts` 登记轻量元数据，由 `getBuiltinMcpInstance()` 按需加载模块并构建 schema（详见 [`pit_of_success.md#builtin-mcp`](pit_of_success.md#builtin-mcp) 与 [`sdk_custom_tools_guide.md`](sdk_custom_tools_guide.md)）。动态渠道工具由对应上下文模块注入；Task、Goal、IM 媒体等能力统一由 `myagents` CLI 提供。
 
-动态 Channel 工具由自己的 context owner 注入，不进入静态 metadata registry。Task、Goal 和 IM media 等产品能力由 `myagents` CLI surface 拥有，不应重新复制成一套 builtin MCP。
+---
 
-详见 [`sdk_custom_tools_guide.md`](sdk_custom_tools_guide.md)。
+## 打包不变量与 Windows Git Bash
 
-## 构建不变量
-
-正式构建必须：
-
-1. 为当前 target staging 正确的 Node、SDK native child 和业务 bundle；
-2. 用 CommonJS 语义发布 `cli/myagents.cjs`；
-3. 保持依赖 package-local 文件结构的 runtime package 为 external resource，不能错误地压进单文件 bundle；
-4. 检查 release resource 中没有跨架构或旧 target 残留；
-5. 让 Rust owner 对 resource path 做 no-follow / root containment 校验。
-
-构建命令、签名和平台依赖由 `specs/guides/` 中的对应指南维护。
-
-## Windows Git Bash
-
-Builtin Claude 的 shell 工具在 Windows 需要 Git Bash。安装器与启动环境负责提供或定位它，SDK 使用 `CLAUDE_CODE_GIT_BASH_PATH` 或受控 PATH。缺失时应呈现明确的 runtime dependency 错误；不要把 Git Bash 当成 Node fallback，也不要通过 `cmd /c` 模拟 Bash。
-
-## 验证
-
-- locator 测试覆盖 dev/release layout、Windows wrapper 和 resource 缺失；
-- cache/staging 测试或构建检查覆盖 target、arch、version；
-- CLI launcher 测试覆盖空格、Unicode、`%`、argv 透明转发与旧 payload 替换；
-- MCP invocation 测试覆盖系统/bundled npx 及 Windows `.cmd`；
-- release smoke 在无系统 Node 的环境验证 Sidecar、Plugin Bridge、CLI 和 builtin MCP。
+- **打包不变量**：按当次目标准备 Node、SDK 原生子进程与业务 bundle；`cli/myagents.cjs` 以 CommonJS 发布；依赖包内相对路径的运行时包保持 external resource，不打进单文件 bundle；检查无跨架构残留；Rust 侧对资源路径执行不跟随符号链接与根越界校验。
+- **Windows Git Bash**：`builtin` 的 Bash 工具依赖 Git Bash（由安装器提供或经 `CLAUDE_CODE_GIT_BASH_PATH` 指定），缺失时报错提示依赖缺失，禁止用 `cmd /c` 模拟或归因于 Node。
+- **验证覆盖**：单元测试覆盖 dev/release 布局、Windows wrapper、CLI 特殊字符透传与 npx 解析；发布前在无系统 Node 环境验证 Sidecar、Plugin Bridge、CLI 与内置 MCP。

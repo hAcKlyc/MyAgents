@@ -1,267 +1,120 @@
 # MyAgents 构建与发布指南
 
-setup / build 分工、业务构建去重与缓存失效规则见 [构建资源准备与复用](../tech_docs/build_resource_preparation.md)。
-
-本文档描述 MyAgents 的构建流程、发布流程以及分发渠道的完整信息。
+本文档说明 macOS（ARM64 / x86_64）版本的构建、R2 发布、附属资源发布与完整发版流程。通用资源缓存、DSH / 原生推理 / Cuse / CLIProxy 准备机制见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)，一次性 Apple 证书与公证配置见 [macOS 分发指南](./macos_distribution_guide.md)。
 
 ---
 
 ## 概览
 
-MyAgents 提供以下平台构建入口；Ubuntu 的交付范围与验收要求见对应指南：
+| 平台 | 架构 | 构建脚本 | 发布脚本 | 平台指南 |
+| --- | --- | --- | --- | --- |
+| macOS | ARM64 (Apple Silicon)、x86_64 (Intel) | `build_macos.sh` | `publish_release.sh` | 本文档 |
+| Windows | x86_64 | `build_windows.ps1` | `publish_windows.ps1` | [Windows 构建与测试指南](./windows_build_guide.md) |
+| Ubuntu 24.04 | x86_64 | `build_linux.sh` | 暂无自动发布，手动分发 `.deb` | [Ubuntu 24.04 x64 构建与验收](./linux_build_guide.md) |
 
-| 平台 | 架构 | 构建脚本 | 发布脚本 |
-|------|------|---------|---------|
-| macOS | ARM64 (Apple Silicon), x86_64 (Intel) | `build_macos.sh` | `publish_release.sh` |
-| Windows | x86_64 | `build_windows.ps1` | `publish_windows.ps1` |
-| Ubuntu 24.04 | x86_64 | `build_linux.sh` | 暂无自动发布脚本；手动分发 deb |
+### 分发渠道与 R2 布局
 
-> **Windows 用户**：请参阅 [Windows 构建与测试指南](./windows_build_guide.md)
->
-> **Ubuntu 用户**：请参阅 [Ubuntu 24.04 x64 构建与验收](./linux_build_guide.md)，其中列明当前功能边界与真实桌面验收要求。
+所有桌面发布文件托管于 **Cloudflare R2**，经 `download.myagents.io` 对外提供：
 
-本文档主要描述 **macOS** 版本的构建流程。macOS 支持 Apple Silicon (ARM64) 和 Intel (x86_64) 两种架构。
+| 渠道 | 用途 | 产物 | 清单文件 |
+| --- | --- | --- | --- |
+| **官网下载** | 手动下载安装 | `.dmg` | `latest.json` |
+| **自动更新** | Tauri Updater 应用内更新 | `.app.tar.gz` + `.sig` | `darwin-aarch64.json` / `darwin-x86_64.json` |
 
-DSH 集成版 Dev 构建默认拉取 `src/shared/integrated-runtimes/dsh-release.json` 指定的版本；需要集成本地 DSH 改动时，显式使用官方 handoff：`./build_dev.sh --dsh-source local --dsh-handoff /absolute/path/to/handoff`。正式版 `./build_macos.sh` 按同一版本和目标平台直接获取固定 GitHub Release 资产，并核对发布清单与归档摘要；若对应 Release 不可用则在打包前失败。详见 [构建资源准备](../tech_docs/build_resource_preparation.md)。
-
-### 分发渠道
-
-| 渠道 | 用途 | 所需文件 | 清单文件 |
-|------|------|---------|---------|
-| **官网下载** | 用户从官网手动下载安装 | `.dmg` | `latest.json` |
-| **自动更新** | 应用内静默更新 (Tauri Updater) | `.app.tar.gz` + `.sig` | `darwin-aarch64.json` / `darwin-x86_64.json` |
-
-### 存储位置
-
-所有发布文件存储在 **Cloudflare R2**，通过自定义域名 `download.myagents.io` 提供访问。
-
-```
+```text
 myagents-releases/
 ├── update/
-│   ├── darwin-aarch64.json    # ARM 自动更新清单
-│   ├── darwin-x86_64.json     # Intel 自动更新清单
-│   └── latest.json            # 官网下载 API
+│   ├── darwin-aarch64.json         # ARM 自动更新清单
+│   ├── darwin-x86_64.json          # Intel 自动更新清单
+│   └── latest.json                 # 官网下载 API
 └── releases/
     └── v{VERSION}/
-        ├── MyAgents_{VERSION}_aarch64.dmg         # ARM DMG
-        ├── MyAgents_{VERSION}_x64.dmg             # Intel DMG
-        ├── MyAgents_{VERSION}_aarch64.app.tar.gz  # ARM 更新包
-        ├── MyAgents_{VERSION}_aarch64.app.tar.gz.sig  # ARM 签名
-        ├── MyAgents_{VERSION}_x64.app.tar.gz      # Intel 更新包
-        └── MyAgents_{VERSION}_x64.app.tar.gz.sig  # Intel 签名
+        ├── MyAgents_{VERSION}_aarch64.dmg     # ARM DMG
+        ├── MyAgents_{VERSION}_x64.dmg         # Intel DMG
+        ├── MyAgents_aarch64.app.tar.gz        # ARM 更新包（不含版本号）
+        ├── MyAgents_aarch64.app.tar.gz.sig    # ARM 签名
+        ├── MyAgents_x86_64.app.tar.gz         # Intel 更新包（不含版本号）
+        └── MyAgents_x86_64.app.tar.gz.sig     # Intel 签名
 ```
+
+> 本地 Tauri 产物名为 `MyAgents.app.tar.gz(.sig)`，`publish_release.sh` 上传至 R2 时自动追加架构后缀为 `MyAgents_aarch64.app.tar.gz(.sig)` 与 `MyAgents_x86_64.app.tar.gz(.sig)`，避免 ARM 与 Intel 互相覆盖。
 
 ---
 
 ## 构建脚本
 
-### build_macos.sh
+### `build_macos.sh`
 
-**用途**：构建 macOS 签名版应用，包含 Apple 签名和公证。
+构建带 Apple 签名与公证的 macOS Release 应用，交互选择 `1) ARM`、`2) Intel` 或 `3) Both`：
 
-**运行方式**：
 ```bash
 ./build_macos.sh
 ```
 
-**交互选项**：
-```
-请选择目标架构:
-  1) ARM (Apple Silicon) [默认]
-  2) Intel (x86_64)
-  3) Both (同时构建两个版本)
-```
+**构建流程：**
 
-**构建流程**：
-1. 加载 `.env` 签名配置
-2. 检查依赖（Rust 通过 `rustup` 使用仓库 `rust-toolchain.toml` 固定版本、Node.js、codesign；任一 macOS 架构的原生推理资源冷构建额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang）
-3. 使用仓库 Tauri 配置中的跨平台 CSP
-4. TypeScript 类型检查
-5. 通过共享 SDK 准备脚本校验所选架构的原生包，缺失或损坏时用 npm 补装（首次下载可能较慢，显示目标、版本和 npm 下载日志）
-6. 对每个目标架构准备 Node 和 DSH 资源，再执行 `build:assets`，使业务 bundle 绑定该目标的 DSH 身份；后续 Tauri 调用关闭重复的业务构建钩子
-7. 按目标准备、复制并签名其余原生资源，构建 Tauri 应用（Release、签名、公证）
-8. 恢复主机架构的 Node、DSH、CLIProxy 与配套业务 bundle
+1. **加载 `.env`** 中的 Apple 签名/公证与 Tauri 更新签名密钥（缺少 `TAURI_SIGNING_PRIVATE_KEY` 时会提示告警，产物将无法使用自动更新）。
+2. **依赖与工具链检查**：核对 Rust（经 `rustup` 读取 `rust-toolchain.toml`）、Node.js 与 `codesign`；若任一目标未命中原生推理缓存，额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang（原因与缓存规则见 [构建资源准备](../tech_docs/build_resource_preparation.md#当前入口职责)）。
+3. **TypeScript 检查与 SDK 校验**：调用 `scripts/ensure_claude_sdk_package.sh` 校验并按需补装所选架构的 Claude Agent SDK 原生包。
+4. **按目标循环构建**：
+   - 准备当次目标的 Node、DSH（从 `src/shared/integrated-runtimes/dsh-release.json` 绑定的 GitHub Release 下载校验；本地 Dev 测试改动可用 `./build_dev.sh --dsh-source local --dsh-handoff /absolute/path`）、Cuse Skill+CLI（`prepare-cuse-bundle.mjs`）、CLIProxy（`prepare-cliproxy.mjs`）与文档/语音原生推理（`prepare-native-inference.mjs`）；
+   - 执行 `npm run build:assets` 生成绑定该目标 DSH 身份的业务 bundle，并在 Tauri 构建时关闭重复钩子；
+   - 对目标原生资源签名，执行 Tauri Release 打包、签名、公证与 `codesign` / `stapler` / `spctl` 复验。
+5. **恢复主机 staging**：构建结束后恢复主机架构的 Node、DSH、CLIProxy 与业务 bundle。
 
-**产物检查**：
-构建完成后会显示每个架构的文件状态：
-- DMG 文件（官网下载用）
-- tar.gz 文件（自动更新用）
-- .sig 签名文件（自动更新验证用）
-- Apple 签名验证结果
-- 公证验证结果
+> Speech adapter 在本机冷构建时启用 `BUILD_TESTING=ON` 并运行 CTest；Apple Silicon 交叉构建 Intel 时设 `BUILD_TESTING=OFF`（标记 `NOT RUN`，不依赖 Rosetta），Intel 运行验收须在 Intel 真机完成。
 
-**环境变量要求**：
+**必需环境变量：**
 
 | 变量 | 用途 | 必需 |
-|------|------|------|
-| `APPLE_SIGNING_IDENTITY` | Apple Developer ID 签名身份 | ✅ |
+| --- | --- | --- |
+| `APPLE_SIGNING_IDENTITY` | Apple Developer ID Application 证书名 | ✅ |
 | `APPLE_TEAM_ID` | Apple 开发者团队 ID | ✅ |
-| `APPLE_API_ISSUER` | App Store Connect API Issuer | ✅ |
-| `APPLE_API_KEY` | App Store Connect API Key ID | ✅ |
-| `APPLE_API_KEY_PATH` | API Key 文件路径 | ✅ |
-| `TAURI_SIGNING_PRIVATE_KEY` | Tauri 更新签名私钥 | 自动更新需要 |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码 | 自动更新需要 |
-
-**注意**：如果未设置 `TAURI_SIGNING_PRIVATE_KEY`，脚本会显示警告并询问是否继续。构建出的应用**无法使用自动更新功能**。
-
-MyAgents 支持 macOS 13，而官方 ONNX Runtime 1.28 arm64 archive 的最低系统版本是 macOS 14，且没有 x64 archive。因此 Apple Silicon 与 Intel 都从锁定源码按 deployment target 13.0 构建共享 ONNX Runtime。`build_macos.sh` 会在正式构建前对每个所选 target 调用 `scripts/prepare-native-inference.mjs`；顶层入口只解析一次 target，并以 exact target prepared cache（而非当前 `resources/*/v1` 投影）完成 document/speech 预检和准备。因此在 Apple Silicon 上选择 Both 时，先前的 arm64 投影不会参与 x86_64 的 cache 或 ORT identity 决策。已有当前 fingerprint 的完整 prepared cache 时不会强制要求源码构建工具。脚本不会自动执行 Homebrew 或修改系统环境，缺项时会给出对应的安装与验证命令。
-
-native inference 的受支持 target 由 `src-tauri/document-worker/resource-lock.json::targets` 唯一锁定：`aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`。每个正式产物都必须由同一 `prepare-native-inference` 入口生成 document/speech 两份 target manifest；speech bundle 只携带 media Worker、sherpa adapter/native 依赖与 legal inventory，ONNX Runtime 必须引用同 target document artifact，不能复制第二份。真实发布验收需在对应 target 机器/runner 上检查签名、notices、Worker 最小加载和至少一份媒体 smoke；不能用 host-only 单测替代五 target 产物证据。
+| `APPLE_API_ISSUER` / `APPLE_API_KEY` / `APPLE_API_KEY_PATH` | App Store Connect 公证 API 凭据 | ✅ |
+| `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Tauri 自动更新签名私钥与密码 | 自动更新需要 |
 
 ---
 
 ## 发布脚本
 
-### publish_release.sh
+### 桌面产物发布（`publish_release.sh`）
 
-**用途**：将构建产物上传到 Cloudflare R2，并生成更新清单。
+将已构建的 macOS 产物上传至 R2、生成并上传 `latest.json` / `darwin-*.json` 清单，随后自动做 HTTP 可达性校验，并调用 `upload_github_release_mac.sh` 将 DMG 附加到对应的 GitHub Release：
 
-**运行方式**：
 ```bash
 ./publish_release.sh
 ```
 
-**发布流程**（7 步）：
+**7 步流程：** 加载 R2 配置（`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_ACCOUNT_ID`）→ 检查 `rclone` → 物料完整性分级检查（无任何 DMG 直接退出；缺单架构或签名须手动输入 `yes`）→ 生成更新清单 → 上传前终审确认 → 上传 DMG 与带架构后缀的 `.app.tar.gz(.sig)` → 上传清单并验证 HTTP 可访问性。
 
-1. **加载配置** - 从 `.env` 读取 R2 凭证
-2. **检查 rclone** - 确保 rclone 已安装
-3. **物料完整性检查** - 检测所有必要文件是否存在
-4. **生成更新清单** - 创建 JSON 清单文件
-5. **上传前最终确认** - 显示完整文件列表，等待用户确认
-6. **上传构建产物** - 上传 DMG、tar.gz、sig 文件到 R2
-7. **上传更新清单** - 上传 JSON 清单文件
+> 若 R2 上传成功但 GitHub Release 附件上传失败，可单独重跑 `upload_github_release_mac.sh`。
 
-**防呆机制**：
+### 独立资产发布（按需，非每次发版必跑）
 
-脚本包含多层检查，防止上传不完整的发布：
+以下三类运行期资源拥有各自的版本锁，**仅在升级对应锁时独立发布**，不绑定每次桌面 App 构建：
 
-```
-物料检查 → 问题分级 → 最终确认 → 上传 → 验证
-    ↓           ↓           ↓              ↓
-  缺失警告   严重=退出    Y/n确认      HTTP验证
-            警告=输入yes
-```
+1. **托管 Codex Runtime（`publish_managed_codex_runtime.sh`）**
+   - 唯一版本锁：`src/shared/managed-codex-runtime.json::version`（固定派生 `runtimeSet = codex-<version>`）。
+   - macOS 主机运行 `./publish_managed_codex_runtime.sh -y` 上传 `darwin-arm64` / `darwin-x64` 分片；Windows 主机运行 `.\publish_managed_codex_runtime.ps1 -Yes` 上传 `win32-x64` 分片。默认拒绝覆盖已存在的同平台 manifest（重发须显式传 `--force-republish` / `-ForceRepublish`）。
+   - 升级时须同步核对 `scripts/package-managed-codex-policy.js` 与原生文件清单 fixture，保留上游 OpenAI / Microsoft 签名校验（仅固定路径的未签名 helper 才用 `APPLE_SIGNING_IDENTITY` 补签）；本地开发包使用 `npm run package:managed-codex`，禁止上传正式路径。版本目录切换与运行期机制见 [多 Agent Runtime](../tech_docs/multi_agent_runtime.md)。
 
-**问题分级**：
+2. **离线语音模型包（`publish_speech_model_set.sh`）**
+   - 锁变化或启用新 `packRevision`（当前 `local-standard-speech-v3`）时，在安装有 `minisign` CLI 的发布机执行：
+     ```bash
+     npm run publish:speech-model-set -- -y
+     ```
+   - 脚本复用 Tauri Updater Minisign 私钥与 R2 配置，按内容寻址上传缺失资源并逐一回读比对后再上传签名清单（不得覆盖已发布旧 revision；本地校验用 `npm run package:speech-model-set -- --allow-unsigned`）。架构细节见 [录音与语音识别](../tech_docs/recording_and_speech_recognition.md)。
 
-| 级别 | 触发条件 | 行为 |
-|------|---------|------|
-| 严重错误 | 没有任何 DMG 文件 | 直接退出，不允许发布 |
-| 警告 | 缺少某个架构的文件 / 缺少签名文件 | 必须输入 `yes` 才能继续 |
-| 通过 | 所有文件就绪 | 自动继续 |
-
-**物料清单显示**：
-
-```
-  ┌─────────────────────────────────────────────────────────┐
-  │  物料清单 - v0.1.0                                      │
-  ├─────────────────────────────────────────────────────────┤
-  │  Apple Silicon (ARM64)                                  │
-  │    ✓ DMG:    MyAgents_0.1.0_aarch64.dmg              │
-  │    ✓ tar.gz: MyAgents.app.tar.gz                      │
-  │    ✓ 签名:   MyAgents.app.tar.gz.sig                  │
-  │                                                         │
-  │  Intel (x86_64)                                         │
-  │    ✓ DMG:    MyAgents_0.1.0_x64.dmg                   │
-  │    ✓ tar.gz: MyAgents.app.tar.gz                      │
-  │    ✓ 签名:   MyAgents.app.tar.gz.sig                  │
-  └─────────────────────────────────────────────────────────┘
-```
-
-**上传后验证**：
-
-脚本会自动验证上传的文件是否可访问：
-```
-  📋 验证上传结果...
-    检查 latest.json... ✓
-    检查 darwin-aarch64.json... ✓
-    检查 darwin-x86_64.json... ✓
-    检查 ARM DMG... ✓
-    检查 Intel DMG... ✓
-```
-
-**环境变量要求**：
-
-| 变量 | 用途 |
-|------|------|
-| `R2_ACCESS_KEY_ID` | Cloudflare R2 Access Key |
-| `R2_SECRET_ACCESS_KEY` | Cloudflare R2 Secret Key |
-| `R2_ACCOUNT_ID` | Cloudflare Account ID |
-
-### publish_managed_codex_runtime.sh
-
-**用途**：单独打包并上传 MyAgents 托管的 Codex Runtime 到 R2。它是开发 / 发版准备阶段的资源发布入口，不属于桌面 App 的 `publish_release.sh` / `publish_windows.ps1` 流程。
-
-桌面 App 客户端会锁定一个固定的 runtime set manifest 地址，例如 `runtimes/codex/sets/<runtime-set>/...`。多个 App 版本可以复用同一个 runtime set；只有决定升级内置 Codex runtime 时，才修改唯一权威锁 `src/shared/managed-codex-runtime.json::version` 并上传新的 runtime set。`runtimeSet` 固定派生为 `codex-<version>`；Rust、TypeScript、打包器与两端发布脚本都从该值派生，不再手工同步版本。正式发布入口不接受 version / runtime set 覆盖，防止不同平台向同一个 immutable set 上传不同 Codex 版本。脚本默认会检查远端 manifest，发现同一个 runtime set 已存在时拒绝覆盖；只有显式传 `--force-republish` 才允许重发同一路径。
-
-**运行方式**：
-```bash
-./publish_managed_codex_runtime.sh
-```
-
-默认读取 `src/shared/managed-codex-runtime.json`，而不是读取 `tauri.conf.json` 的桌面应用版本。正常升级或补发都无需传版本参数：
-
-```bash
-./publish_managed_codex_runtime.sh -y
-```
-
-脚本复用 `.env` 凭证、R2 bucket、`download.myagents.io` 域名、Cloudflare purge 和上传后 HTTP 验证。正式上传仍要求 `scripts/package-managed-codex-runtime.mjs` 完成 manifest/artifact 校验；它会逐个枚举 Mach-O / PE，固定 native 文件集合，并校验上游签名。macOS 主 `codex`、`codex-code-mode-host` 及 voice host / 动态库必须保持 OpenAI Team/Developer ID；原生路径清单位于 `scripts/package-managed-codex-policy.js`，voice 目录不使用通配放行，新增或缺失 Mach-O 都会阻断打包。完整保留上游 voice manifest、runtime、sources、NOTICE 和 licenses，打包支持不代表启用产品语音 UI；macOS `rg` / `zsh` helper 若已有同一 OpenAI Developer ID 或旧版 ad-hoc 签名则原样保留并复验，只有固定路径且确认为完全未签名时才使用 `.env` 中的 `APPLE_SIGNING_IDENTITY` 补签。Windows 的 OpenAI 原生二进制必须通过 Authenticode 且 publisher 默认为 `OpenAI OpCo, LLC`，实际 signer certificate SHA-256 只写入 `release-audit-v1.json`，不作为每个版本都要人工更新的发布锁；Windows `codex-path/rg.exe` 保持上游未签名状态并写入 audit。开发用 unsigned 包只应使用 `npm run package:managed-codex` 本地生成，不应上传到正式 R2 路径。
-
-客户端升级采用版本目录 + Sidecar 启动边界切换：已验证安装的旧 runtime 在 `update-required`、后台下载或下载失败期间仍可使用；运行中的 Codex `app-server` 固定其启动时的绝对 binary path，不会因下载完成被 abort 或热替换。新 artifact 安装完成后只原子更新后续进程的安装指针，新建 / 自然重启的 Sidecar 使用新版，既有 Sidecar 继续使用旧版直到 owner 自然释放。macOS 与 Windows 产品时序相同，Windows 也因此无需覆盖运行中的 `codex.exe`。
-
-Windows voice host / DLL 同样属于精确原生清单；其中 `vcruntime140.dll` 使用 Microsoft Corporation 的 Authenticode 签名，不能套用 OpenAI publisher。清单与测试 fixture 从锁定版本的官方 npm 包提取；版本升级时同步核对三平台库存和各文件签名来源。
-
-Runtime set 是按平台分片补发的：macOS 主机默认发布 `darwin-arm64,darwin-x64`，Windows 主机使用 `publish_managed_codex_runtime.ps1` 发布 `win32-x64`。两边上传到同一个 `sets/<runtime-set>/` 前缀，默认只允许新增缺失平台；如果同平台 manifest 已存在会拒绝覆盖。
-
-```powershell
-.\publish_managed_codex_runtime.ps1 -Yes
-```
-
-### publish_speech_model_set.sh
-
-**用途**：把当前 App/Worker 已编译锁定的标准语音模型资源与签名清单发布到 R2。当前 `local-standard-speech-v3` 将四个模型 asset 和三个 remote legal source 放在 `models/speech/assets/sha256/<sha256>/<filename>` 的 content-addressed 第一方路径；manifest 目录仍只使用 pack revision，JSON 内的 `schemaVersion: 1` 是 manifest schema，因此文件名不重复带 `-v1` / `-v2`。v3 从同一 pyannote archive 选择 FP32 文件，发布新 revision 的签名清单；不能修改已发布 v2 清单。
-
-本地可用 unsigned 模式验证输出路径与逐字节 identity，但该产物不能发布，也不会被 App 接受：
-
-```bash
-npm run package:speech-model-set -- --allow-unsigned
-```
-
-正式发布从 source lock 自动派生 immutable `packRevision`，复用现有 Tauri updater Minisign 私钥、R2 配置和 Cloudflare 域名；发布机需安装成熟的 `minisign` CLI，脚本会用 App 内同一 updater 公钥在上传前验签：
-
-```bash
-npm run publish:speech-model-set -- -y
-```
-
-发布脚本把运行时 source lock 与 release-only `model-pack-mirror-origin-lock.json` 按 exact ID join，复用构建资源的 content-addressed cache 从锁定的上游 URL 下载并校验七个 source。它先只补传缺失的 immutable source，并逐个从公网完整回读比对；确认全部可用后才上传 `manifest.json` 与 `manifest.json.sig`。远端已有 source/manifest 必须与本地逐字节一致，已有或新签名都必须通过 App updater 公钥验签；任何漂移都要求提升 `packRevision`。脚本不接受 revision、URL、asset 或 trust-root 覆盖，避免发布内容与客户端编译 lock 分叉。模型资源发布是独立 release 动作，不应绑到每次桌面 App build；锁变化或首次启用新 revision 时必须先完成发布和真实安装 smoke。
-
-### 可选「浏览器」Runtime 资源
-
-`myagents-browser` /「浏览器」直接下载 Playwright 锁定版本对应的官方 Chromium artifact。桌面 App 只包含 `@playwright/mcp` / Playwright 控制代码；三个锁定控制包以原生目录结构位于 `Resources/node_modules`，不合并进 ESM `server-dist.js`。MyAgents 不镜像、不重新打包、也不上传浏览器资源。`tauri:dev`、`tauri:build`、`build_macos.sh`、`build_windows.ps1` 和桌面发布脚本均不得访问 Playwright CDN 或下载 Chromium。
-
-唯一版本锁是 `src/shared/managed-browser-runtime.json`。它必须同时满足：
-
-- MCP/Core/Chromium revision 与当前安装的 `@playwright/mcp`、`playwright-core/browsers.json` 完全一致；
-- 五个平台的 `sourceUrl` 与该 Playwright Core registry 解析结果一致；
-- `url` 是该 source URL 当前受控跳转后的官方 Chrome for Testing / Playwright CDN 最终地址；
-- `archiveSizeBytes`、SHA-256、archive root 与 executable path 来自同一个 exact artifact；
-- 每个平台只描述有头 Chromium，不包含 Headless Shell、FFmpeg、winldd、Firefox 或 WebKit。
-
-升级 Playwright 时，维护者在显式网络核对流程中下载五个官方 artifact、复核 URL 跳转链并计算 size/SHA-256，再提交新的版本锁。这个动作不是 App build 或发布脚本的一部分，也不产生待上传的 MyAgents Browser artifact。发布 App 前必须在对应 release-like 真机完成首次显式安装、进度、重启恢复、自动更新与有头 Chromium smoke。
-
-首次安装由用户在工具卡点击“安装资源”触发；只有首次完整成功后，Rust owner 才在后续 App 版本需要新 set 时自动维护。App/installer/updater artifact scan 必须确认不存在 `playwright-browsers`、Chromium、Headless Shell 或 FFmpeg 可执行资源。
+3. **托管浏览器（`myagents-browser`）**
+   - 桌面安装包只携带 Playwright 控制代码，不捆绑也不镜像 Chromium。升级 Playwright 时维护者按 `src/shared/managed-browser-runtime.json` 核对五平台官方有头 Chromium URL、大小与 SHA-256 并提交版本锁，发版前在对应真机验证首次安装与更新。详见 [托管浏览器工具](../tech_docs/managed_browser.md)。
 
 ---
-
-## 发布清单
-
-官网下载使用 `latest.json` 的 `downloads.mac_arm64` 和 `downloads.mac_intel`。自动更新按平台读取 `darwin-aarch64.json` 或 `darwin-x86_64.json`，其中包含版本及对应产物的 URL 和签名。字段与生成顺序以 `publish_release.sh` 为准，客户端 endpoint 和公钥见 `src-tauri/tauri.conf.json`。Windows 的发布入口见 [Windows 构建指南](windows_build_guide.md#发布流程)。
 
 ## 完整发布流程
 
 ### 1. 更新版本号
 
-`package.json` 是桌面 App 版本的单一数据源。先更新 npm 根包和 lock，再显式同步 Tauri、App 与 Document Worker manifest。以下命令跳过会触发 Git 暂存的 npm hook：
+`package.json` 是桌面 App 版本的唯一数据源。依次更新根包、同步 Tauri / Worker 版本并刷新两份 Cargo lockfile：
 
 ```bash
 npm version x.y.z --no-git-tag-version --ignore-scripts
@@ -270,68 +123,54 @@ cargo tree --manifest-path src-tauri/Cargo.toml --depth 0
 cargo tree --manifest-path src-tauri/document-worker/Cargo.toml --depth 0
 ```
 
-将 `x.y.z` 替换为目标版本。Cargo 命令会同步两个独立的 lockfile。检查 `package.json`、`package-lock.json`、Tauri 版本、两个 Cargo manifest 及其 lockfile 的根包记录一致，确认 lockfile 只包含预期变化，再分别用同一 `cargo tree` 命令加 `--locked` 复核。Managed Codex、DSH 等上游 Runtime 继续使用各自的版本锁。
+检查 `package.json`、`package-lock.json`、Tauri 版本与两份 Cargo manifest / lockfile 一致后，分别追加 `--locked` 复核上述 `cargo tree` 命令。
 
-### 2. 构建应用
+### 2. 构建并验证本地产物
 
 ```bash
-# 构建两个架构
-./build_macos.sh
-# 选择 3) Both
+./build_macos.sh   # 选择 3) Both
 ```
 
-### 3. 验证构建产物
+确认两套目标目录均产出 `.dmg`、`.app.tar.gz` 与 `.app.tar.gz.sig`：
+- `src-tauri/target/aarch64-apple-darwin/release/bundle/{dmg,macos}/`
+- `src-tauri/target/x86_64-apple-darwin/release/bundle/{dmg,macos}/`
 
-确保以下文件都存在：
-- `src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg`
-- `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz`
-- `src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig`
-- `src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg`
-- `src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz`
-- `src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig`
+### 3. 合并、打标签与创建 GitHub Release
 
-### 4. 合并、版本标签与 GitHub Release
+1. 在特性分支显式暂存并提交版本变更与发布说明（禁止使用宽泛暂存），待该分支 HEAD 通过 `.github/workflows/test.yml` 后，以 `--no-ff` 合并到 `main`。
+2. 待 `main` 最新 SHA 再次通过 CI 后，创建对应版本标签与 GitHub Release（仓库 `Release (Disabled)` workflow 当前停用，需先建好 GitHub Release 供本地脚本附加安装包）。
 
-在 feature 分支提交版本元数据和本次发布说明。现有 GitHub `Test` workflow 在该分支 HEAD 的精确 SHA 成功后，按项目流程以 `--no-ff` 合并到 `main`。待最终 main SHA 的 `Test` 也成功后，创建指向该 SHA 的版本标签和对应的 GitHub Release。测试 job 以 `.github/workflows/test.yml` 为准，标签关联的版本及构建产物应与已验证的候选一致。
+### 4. 发布桌面产物与验收
 
-仓库中的 `Release (Disabled)` workflow 当前停用。创建 GitHub Release 后再运行本地发布脚本，它们会尝试将安装包附加到该 Release。
-
-### 5. 发布桌面产物
-
-发布脚本向 R2 上传桌面 App 安装包、自动更新包和清单，然后调用 `upload_github_release_mac.sh` 将 DMG 附加到现有 GitHub Release。Managed Codex 与 Speech model set 分别由独立发布入口维护，托管浏览器采用其官方锁定产物。若本客户端版本锁定了新的 Codex runtime set，必须先确认对应平台资源已上传且 exact manifest 可读；若更新了 Speech model source lock，则先运行独立的 `publish:speech-model-set`，确认固定 manifest/signature 可读并完成真实模型安装 smoke；若更新了 Browser runtime lock，则确认各平台官方 exact artifact 可读并完成 release-like 安装 smoke。
+若本次版本升级了托管 Codex、语音模型包或托管浏览器版本锁，先确认对应资源已发布/可达并完成真机烟雾测试，再执行桌面上传：
 
 ```bash
 ./publish_release.sh
 ```
 
-### 6. 验证发布
+验证公网清单与 GitHub Release 附件：
 
 ```bash
-# 检查官网 API
 curl -s https://download.myagents.io/update/latest.json | jq .
-
-# 检查自动更新清单
 curl -s https://download.myagents.io/update/darwin-aarch64.json | jq .
 curl -s https://download.myagents.io/update/darwin-x86_64.json | jq .
 ```
 
-另检查 GitHub Release 的 DMG 附件。R2 上传成功但 GitHub 附件上传失败时，可单独重跑 `upload_github_release_mac.sh`。
+---
 
 ## 环境配置参考
 
-### .env 文件模板
+### `.env` 模板
 
 ```bash
-# === Apple 签名配置 ===
+# === Apple 签名与公证 ===
 APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAM_ID)"
 APPLE_TEAM_ID="TEAM_ID"
 APPLE_API_ISSUER="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 APPLE_API_KEY="XXXXXXXXXX"
 APPLE_API_KEY_PATH="/path/to/AuthKey_XXXXXXXXXX.p8"
 
-# === Tauri 更新签名 ===
-# 注意: 私钥必须是单行格式，换行符用 \n 表示
-# 可以用以下命令转换: cat key.pem | tr '\n' '\\n'
+# === Tauri 更新签名（私钥须为单行，换行符转义为 \n：cat key.pem | tr '\n' '\\n'）===
 TAURI_SIGNING_PRIVATE_KEY="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 TAURI_SIGNING_PRIVATE_KEY_PASSWORD="your-password"
 
@@ -341,70 +180,40 @@ R2_SECRET_ACCESS_KEY="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 R2_ACCOUNT_ID="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
-> **安全提示**: `.env` 文件包含敏感凭证，确保:
-> - 已加入 `.gitignore`
-> - 文件权限设为 `600` (`chmod 600 .env`)
+> 确保 `.env` 位于 `.gitignore` 中，且文件权限设为 `chmod 600 .env`。
 
-### 生成 Tauri 签名密钥
+### 生成 Tauri 更新签名密钥
 
 ```bash
 npx tauri signer generate -w ~/.tauri/myagents.key
 ```
 
-生成后：
-1. 私钥内容添加到 `.env` 的 `TAURI_SIGNING_PRIVATE_KEY`
-2. 公钥更新到 `tauri.conf.json` 的 `plugins.updater.pubkey`
+将私钥写入 `.env` 的 `TAURI_SIGNING_PRIVATE_KEY`，将公钥写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
 
 ---
 
 ## 故障排查
 
-### 构建问题
+| 问题 | 排查与处理 |
+| --- | --- |
+| 未生成 `.sig` 签名文件 | 检查 `.env` 是否正确配置 `TAURI_SIGNING_PRIVATE_KEY` |
+| Apple 公证超时或失败 | 核对 Apple API 凭据与网络连通性；详细排障见 [macOS 分发指南](./macos_distribution_guide.md#常见问题) |
+| 物料检查报错 | 按提示核对缺失架构产物并重跑 `./build_macos.sh` |
+| 上传后 HTTP 验证失败 | 等待 CDN 缓存刷新或核对 R2 公开访问配置 |
+| 应用内更新检查失败 | 检查 `src-tauri/tauri.conf.json` 的 `plugins.updater.endpoints`、应用与系统代理配置及网络连通性，并查看 Rust `[Updater]` 日志 |
+| 更新签名校验失败 | 确认 `tauri.conf.json` 中的 `pubkey` 与构建私钥匹配，且对应 `.sig` 已完整上传 |
 
-**签名文件未生成**
-- 原因：未设置 `TAURI_SIGNING_PRIVATE_KEY`
-- 解决：在 `.env` 中配置签名私钥
-
-**公证失败**
-- 检查 Apple API 凭证是否正确
-- 确认网络能访问 Apple 服务器
-
-### 发布问题
-
-**物料检查报错**
-- 根据提示信息确认缺失的文件
-- 重新运行 `./build_macos.sh` 构建
-
-**上传后验证失败**
-- 可能是 CDN 缓存延迟，等待几分钟后重试
-- 检查 R2 bucket 公开访问配置
-
-### 自动更新问题
-
-**更新检查失败**
-- 检查 CSP 配置是否允许 `download.myagents.io`
-- 查看 Rust 日志 `[Updater]` 前缀
-
-**签名验证失败**
-- 确认 `tauri.conf.json` 中的 pubkey 与构建时使用的私钥匹配
-- 检查 .sig 文件是否正确上传
+更多构建期排障见 [构建问题排查指南](./build_troubleshooting.md)。
 
 ---
 
 ## 相关文档
 
-- [Windows 构建与测试指南](./windows_build_guide.md) - Windows 版本构建流程
-- [自动更新系统](../tech_docs/auto_update.md) - 运行时 owner、平台安装流程与安全不变量
-- [macOS 分发指南](./macos_distribution_guide.md) - 代码签名、公证详解
-- [Node.js Sidecar 打包](../tech_docs/bundled_node.md) - 运行时打包机制
-
-### Cuse 桌面操作 Skill
-
-Mac 正式/开发构建会按目标拉取并校验 Cuse 完整 Skill+CLI，再对 CLI 使用客户端身份签名。Windows 构建使用独立 Windows 包。资源随 App 更新，全局关闭状态保留；协议、低层构建准备命令和校验规则见 [Cuse bundle](../tech_docs/cuse_bundle.md)。
-
-
-### 原生资源的构建与测试架构
-
-CLIProxy 的 setup、开发/发布构建和 CI 共用 `scripts/prepare-cliproxy.mjs`，默认消费仓库签名快照并自动下载锁定资源，完整摘要缓存可离线使用；不要求开发者生成发布清单或持有组件签名密钥。组件更新及显式本地 distribution 用法见 [CLIProxy 操作手册](../tech_docs/managed_cliproxy.md)。
-
-Speech 的 adapter 按目标架构编译。本机 target 冷构建启用 `BUILD_TESTING=ON` 并执行 CTest，任一测试失败即中止；跨架构构建使用 `BUILD_TESTING=OFF`，输出 `NOT RUN` 及目标/宿主，不尝试执行目标二进制，不要求 Rosetta 或模拟器。比如 Apple Silicon 上 Both 的 Intel 阶段只做目标编译/链接/资源校验，其运行测试应在 Intel 环境完成；跨编译成功不等于 Intel 运行验证通过。命中完整 prepared cache 时沿既有规则直接复用产物，并不重复声明测试通过。
+- [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)
+- [macOS 分发指南](./macos_distribution_guide.md)
+- [Windows 构建与测试指南](./windows_build_guide.md)
+- [Ubuntu 24.04 x64 构建与验收](./linux_build_guide.md)
+- [自动更新架构](../tech_docs/auto_update.md)
+- [Bundled Node.js 运行时架构](../tech_docs/bundled_node.md)
+- [Cuse bundle](../tech_docs/cuse_bundle.md)
+- [CLIProxy 操作手册](../tech_docs/managed_cliproxy.md)

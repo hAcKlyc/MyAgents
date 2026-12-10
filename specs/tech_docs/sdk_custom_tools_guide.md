@@ -1,46 +1,47 @@
 # In-process MCP 工具架构
 
-MyAgents 的 builtin custom tools 以 MCP server handler 为复用边界。Builtin Claude 通过 Claude Agent SDK 的 in-process MCP transport 使用它们；Managed Codex 与 Integrated DSH 经共享 `product-extensions` dispatcher，把同一 handler 投影到各自的原生 Host tool 协议。
+MyAgents 的内置自定义工具以进程内 MCP server handler 作为复用边界：内置 Claude Agent SDK（`builtin`）通过 SDK 进程内 MCP 传输直接调用，托管 Codex（Managed Codex）与 Integrated DSH 则经共享 `product-extensions` 分发器将同一套 handler 暴露到各自原生宿主工具协议。
 
-本文不维护完整工具清单。当前注册项以 `src/server/tools/builtin-mcp-meta.ts`、动态 Channel owner 和测试为准。
+本文不维护工具清单；当前注册项以 `src/server/tools/builtin-mcp-meta.ts`、动态渠道模块及测试为准。
 
-## Surface 分类
+## 工具与接口分类
 
-| 类型 | Owner | Lifecycle |
+| 类别 | 管理模块 | 生命周期 |
 | --- | --- | --- |
-| User-toggleable builtin | `builtin-mcp-meta.ts` + `builtin-mcp-registry.ts` | Sidecar 内按 ID 懒加载、按 Session 配置 |
-| Context-injected Channel tools | 对应 Channel/context module，例如 `im-bridge-tools.ts` | 只在所需 context 已建立后创建，可 live sync |
-| External stdio / HTTP MCP | 用户或 preset 配置 + MCP resolver | 由 Runtime adapter 启动或连接 |
-| Task、Goal、Record 等产品命令 | `myagents` CLI | 不再复制为 SDK-only MCP |
+| 用户可开关内置 MCP | `builtin-mcp-meta.ts` + `builtin-mcp-registry.ts` | Sidecar 内按 ID 懒加载，按 Session 配置启用 |
+| 上下文注入渠道工具 | 对应渠道模块（如 `im-bridge-tools.ts`） | 所需上下文建立后创建，支持运行期动态同步 |
+| 外部 stdio / HTTP MCP | 用户或预设配置 + MCP 解析器 | 由 Runtime adapter 启动或连接 |
+| Task / Goal / Record / 渠道发消息等产品命令 | `myagents` CLI | 统一跨 Runtime CLI，不再复制为 SDK 专属 MCP |
 
-只有真正需要 in-process schema/handler、并且应暴露为模型工具的能力才进入 builtin MCP。普通应用 API、跨 Runtime 产品命令或一次性 helper 不应为了“方便调用”再造 MCP surface。
+仅当某项能力确实需要进程内 schema/handler 且应作为模型工具暴露时，才接入内置 MCP；普通应用接口、跨 Runtime 产品命令或一次性辅助逻辑不应另建 MCP 工具。
 
-## 两层 lazy registry
+<a id="两层-lazy-registry"></a>
+## 两层懒加载注册表
 
-Sidecar 冷启动只执行轻量 metadata 注册：
+Sidecar 冷启动阶段只注册轻量元数据，避免启动期加载重型依赖：
 
 ```text
 builtin-mcp-meta.ts
   -> registerBuiltinMcpMeta({ id, load })
-  -> 用户启用 / Settings 验证 / Session pre-warm
+  -> 用户启用 / 设置校验 / Session pre-warm
   -> getBuiltinMcpInstance(id)
-  -> dynamic import tool module
-  -> createSdkMcpServer + Zod schema construction
+  -> dynamic import 工具模块
+  -> createSdkMcpServer + Zod schema 构建
 ```
 
-约束：
+关键约束：
 
-1. metadata 模块顶层不能导入 `@anthropic-ai/claude-agent-sdk` 或 `zod`；
-2. tool module 的 `createXxxServer()` 内部动态导入 SDK 与 Zod；
-3. `configure` / `validate` 保持轻量 export，由 registry 在实例需要时调用；
-4. instance promise 按 ID 去重并缓存；load reject 时必须逐出 poisoned cache，允许下次重试；
-5. esbuild 当前仍输出单一 server bundle，lazy import 的收益是避免模块执行和 schema construction，不是减少 artifact 体积。
+1. 元数据模块顶层严禁导入 `@anthropic-ai/claude-agent-sdk` 或 `zod`；
+2. 工具模块的 `createXxxServer()` 内部按需动态导入 SDK 与 Zod；
+3. `configure` / `validate` 保持轻量导出，按需由注册表调用；
+4. 实例 Promise 按 ID 去重缓存；加载失败时必须清除失效缓存以支持后续重试；
+5. 虽然 esbuild 仍打包为单文件，懒加载可避免冷启动执行模块与构建 schema 的耗时。
 
-新增 user-toggleable builtin 只在 metadata registry 增加一处登记，并提供对应 async factory。不要在 `agent-session.ts` 再维护平行 switch 或静态工具名单。
+新增可开关内置工具只需在元数据注册表登记一次并提供异步工厂，不在 `agent-session.ts` 维护平行 switch 或静态名单。
 
-## SDK API 边界
+## SDK 接口边界
 
-当前安装 SDK 的核心 shape 是：
+当前 SDK 核心构建方式如下（精确签名以已安装 `sdk.d.ts` 及 [Claude Agent SDK 自定义工具](https://code.claude.com/docs/en/agent-sdk/custom-tools) 为准）：
 
 ```ts
 createSdkMcpServer({
@@ -54,78 +55,56 @@ createSdkMcpServer({
 });
 ```
 
-精确签名以已安装的 `sdk.d.ts` 为准，使用方式见 [Claude Agent SDK 自定义工具](https://code.claude.com/docs/en/agent-sdk/custom-tools)。Schema 使用当前 SDK 接受的 Zod raw shape。Handler 返回 MCP `CallToolResult`：
+Schema 使用 SDK 接受的 Zod raw shape，Handler 返回标准 MCP `CallToolResult`：
 
-- 成功内容放在 `content`；
-- 失败设置 `isError: true` 并返回对模型有行动意义、但不泄漏 secret 的文字；
-- image/audio 使用 MCP 支持的 base64 content block；
-- 大文本遵守现有 spill / ref policy，不能无界塞回模型上下文。
+- 正常内容写入 `content`；
+- 失败返回 `isError: true` 与对模型有行动指引、不泄露密钥的错误信息；
+- 图片/音频采用 MCP base64 内容块；
+- 大文本遵守溢出与引用策略（spill / ref），不得无界塞回上下文。
 
-工具命名使用稳定、可读、snake_case 的 server-local name。最终 wire name 由 Runtime 投影拥有，handler 不解析 `mcp__server__tool` 或 Codex dynamic name。
+工具名使用清晰稳定的 `snake_case` 服务内名称；最终协议前缀名由 Runtime adapter 统一组装，handler 自身不解析 `mcp__server__tool` 或 Codex 动态名称。
 
-## Session context
+## Session 上下文与隔离
 
-工具需要 Session/workspace/config 时，由 factory 的 `configure(env, context)` 或专用 context owner 注入。要求：
+需要 Session、工作区或配置的工具由工厂的 `configure(env, context)` 或专用上下文模块注入：
 
-- context 按 Session/generation 更新，不能从 process-global “当前 Tab”猜测；
-- credential 只在执行进程内存在，不出现在 tool result、日志或 public wire type；
-- tool call 开始时冻结本次所需 identity，异步 completion 不得写入已经替换的 Session；
-- handler 结束时释放临时文件、网络 response 和模型 context；
-- 多个 Sidecar 各自拥有实例，不依赖跨进程 module singleton。
+- 上下文随 Session 与进程代次更新，严禁从进程全局「当前 Tab」猜测；
+- 凭据只存在于当前执行进程内存，不写入工具返回值、日志或公开协议字段；
+- 单次调用开始时锁定身份，异步完成后不得写回已替换的 Session；
+- 调用结束释放临时文件、网络响应与模型上下文；
+- 多个 Sidecar 进程各自持有实例，不依赖跨进程单例。
 
-需要动态 Channel 信息的工具在 Channel context 建立后由 `buildSdkMcpServers()` / live MCP sync 注入。Context 的更新与清理由对应 Channel owner 裁决，桌面 Tab 换新或关闭不清理仍在使用的 context。
+依赖动态渠道信息的工具在渠道上下文建立后由 `buildSdkMcpServers()` 或运行期 MCP 同步注入；上下文的更新与清理归对应渠道模块，桌面 Tab 切换或关闭不清理仍在使用的渠道上下文。
 
 ## Builtin Claude 投送
 
-`buildSdkMcpServers()` 根据 current Session effective MCP 配置：
+`buildSdkMcpServers()` 根据当前 Session 有效 MCP 配置依次完成：解析可开关内置 ID → 懒加载实例 → 注入当前环境与上下文 → 合并外部 MCP 与上下文注入 MCP。
 
-1. 解析 user-toggleable builtin ID；
-2. 懒加载 instance；
-3. 以当前 env / Session context configure；
-4. 与 external MCP 和 context-injected MCP 合并；
-5. Query 启动时通过 `mcpServersDelivery: 'initialize'` 从标准输入发送外部服务配置，使凭据和长配置避开原生进程命令行。进程内服务仍由 SDK 持有，运行中更新继续走受控的 `setMcpServers()`。
+Query 启动时通过 `mcpServersDelivery: 'initialize'` 经标准输入下发外部服务配置，避免凭据与长配置进入子进程命令行；进程内服务由 SDK 直接持有，运行期变更走受控的 `setMcpServers()`（由单一变更入口串行化，带超时、指纹比对与重建回退，禁止在 Settings handler 中直接修改活跃 Query）。工具注册仅控制可见性，执行许可仍由 [`sdk_canUseTool_guide.md`](sdk_canUseTool_guide.md) 的权限策略与 hook 把关。
 
-Live mutation 由单一 mutation owner 串行化，有 timeout、fingerprint 和 replacement fallback。不能在 Settings handler 直接修改 active Query 的 MCP map。
+## 托管 Codex 与 Integrated DSH 复用
 
-工具是否已注册只决定可见性；执行权限仍由 [`sdk_canUseTool_guide.md`](sdk_canUseTool_guide.md) 中的 permission policy 和 hooks 裁决。
+`src/server/runtimes/product-extensions/host-dispatcher.ts` 是跨 Runtime 复用内置 MCP handler 的共享执行入口（托管 Codex 同名模块仅作转发，不重写工具逻辑）：
 
-## Managed Codex 复用
+1. 获取同一个 `McpServer` 实例，以配对的 `InMemoryTransport` 建立内存内 MCP Client/Server 连接；
+2. 托管 Codex 通过 `listTools` 映射为 `dynamicTools`（因 Codex 保留 `mcp` / `mcp__*` 命名空间，adapter 使用独立的 `myagents__mcp__<server>__<tool>` 协议名，不反写注册表 ID），调用时还原为原生 MCP 调用并对大结果溢出，进程代次结束时关闭双端传输；
+3. 同一缓存 server 在重连前必须等待上一条连接完全关闭，防止跨进程代次竞争 transport；
+4. Integrated DSH 复用同一发现与分发器，由 DSH 扩展编译器生成原生 `host_tool` 声明，反向端口将调用交给共享 handler（按进程代次校验声明、调用与附件，不复用 Codex 命名）；
+5. 其余外部 Runtime 若无等价宿主工具协议，通过能力声明明确标示不支持，不伪装跨 Runtime 可用。
 
-`src/server/runtimes/product-extensions/host-dispatcher.ts` 是共用执行 owner；Managed Codex 的同名模块只转发这个入口，不重写 builtin handler：
+<a id="统一渠道消息工具"></a>
+## 已退役的旧接口
 
-1. 取得同一个 `McpServer` instance；
-2. 用 linked `InMemoryTransport` 建立 MCP Client/Server connection；
-3. `listTools` 后投影为 Codex `dynamicTools`；
-4. 把 Codex call 还原为原生 MCP tool call；
-5. 将 MCP result 映射为 Codex host result，并对大值 spill；
-6. generation 结束时关闭 client、server 和两个 transport。
+Task / Cron 完成通知、IM 定时投递以及渠道文本/媒体发送均已统一归入 `myagents` CLI（其中 `myagents im send-message` 的统一 Node 处理位于 `src/server/tools/channel-messaging.ts`，由全部内置与外部 Runtime 共用，不注册独立 MCP / 宿主工具，也不恢复旧的 `im-media` / `cron-tools` 等进程内服务）。完整命令规范、权限校验与跨会话交接规则见 [`cli_architecture.md`](cli_architecture.md) 与 [`im_integration_architecture.md`](im_integration_architecture.md)。
 
-Codex 保留 `mcp` / `mcp__*` namespace，因此 host tool 使用独立的 `myagents__mcp__<server>__<tool>` wire name。这个名字只是 adapter projection，不能写回 MCP registry identity。
+## 新增工具检查清单
 
-同一 cached server reconnect 前要等待上一 connection 完整关闭；否则共享 `McpServer` 会发生 generation 间 transport 竞争。
+1. 确认能力确属进程内 MCP，而非 CLI 命令、普通接口或外部 MCP；
+2. 明确配置注入、Session/代次隔离、凭据边界与资源释放；
+3. 在工具模块内动态导入 SDK 与 Zod 创建服务，保持元数据注册层轻量；
+4. 仅在元数据注册表或动态上下文模块登记一次；
+5. 返回标准 MCP `CallToolResult` 并复用附件/溢出辅助函数；
+6. 校验有效 MCP 启用规则与权限拦截路径；
+7. 若需支持托管 Codex 与 Integrated DSH，验证共享分发器的 schema、命名、结果映射与连接回收。
 
-其它 external Runtime 没有等价 host-tool protocol 时，不得假装 in-process MCP 已跨 Runtime 可用。是否支持必须由 adapter capability 明确表达。
-
-Integrated DSH 使用同一 discovery/dispatcher，但由 DSH compiler 创建 `host_tool` 声明，reverse port 把原生调用交给共享 handler。声明、实际调用与输出附件分别按 generation 校验，不复用 Codex wire name。
-
-## 不应恢复的旧 surface
-
-Task/Cron completion 与 IM scheduled delivery 由统一 `myagents` CLI / management API 拥有。继续在工具指南中保留它们的旧 schema 会诱导新代码建立第二套 owner。这些能力保持 CLI discovery；渠道文本/媒体复用下述 CLI handler，不注册 MCP/host tool，也不恢复独立 IM media owner。
-
-## 新增工具检查
-
-1. 确认能力属于 in-process MCP，而不是 CLI、普通 API 或 external MCP。
-2. 定义 owner、Session/generation context、credential 和 cleanup。
-3. 在 tool module 内创建 SDK server，保持 SDK/Zod lazy import。
-4. 只在 metadata registry 或动态 context owner 登记一次。
-5. 返回标准 MCP content；复用 attachment/spill helper。
-6. 验证 effective MCP enablement 与 permission path。
-7. 若 Managed Codex 也应支持，验证 host dispatcher 的 schema、name、result 和 teardown projection。
-
-测试至少覆盖 schema validation、成功/失败 result、并发 lazy load、load failure retry、Session reconfigure、MCP live mutation、Managed Codex reconnect 和大结果 spill。
-
-## 统一渠道消息工具
-
-`tools/channel-messaging.ts` 为 `myagents im send-message` 的统一 Node handler，各 Runtime 的 CLI 共用请求 schema、文件约束及 Rust management API。Rust 拥有连接、精确默认绑定和最终发送；调用方身份来自 Sidecar/generation，schema 不接受模型指定 sessionId。两种 mode 都提供工具，配置只管普通回推。
-
-Builtin、Managed Codex 新旧 thread、DSH、Claude Code 和系统 Codex 均通过既有 MyAgents CLI 运行 `myagents im send-message`。不注册新 MCP/host tool；system prompt 和逐轮 reminder 统一写 CLI 方法。可用性依赖可信 Session/Agent 资格，不依赖正在进行的 IM request。
+测试至少覆盖：schema 校验、成功与失败返回、并发懒加载、加载失败重试、Session 重配、运行期 MCP 变更、托管 Codex 重连与大结果溢出。

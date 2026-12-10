@@ -36,7 +36,7 @@ if (lineCount > 180 || byteCount > 16_000) {
 }
 
 for (const heading of [
-  'Owner 与 authority 优先',
+  '状态归属与职责边界',
   '通信分为控制面和大载荷数据面',
   'Runtime 分流只有一个入口',
   '按任务加载文档',
