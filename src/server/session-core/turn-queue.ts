@@ -15,6 +15,8 @@ export type RealtimeHandoff = 'sdk-inflight' | 'local-queue';
 
 export type PreparedSiblingBoard = { text?: string; commit(): void };
 
+export type PreparedWorkersUpdate = { text: string; sent(): void; commit(): void; cancel(): void; uncertain(): void };
+
 export type QueueLocation = 'message' | 'pending-mid-turn' | 'turn-boundary' | 'in-flight';
 
 export type DesktopDeliveryMode = 'realtime' | 'turn';

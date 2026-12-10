@@ -18,6 +18,7 @@ import type {
   DispatchGuard,
   DesktopDeliveryMode,
   PreparedSiblingBoard,
+  PreparedWorkersUpdate,
   TurnOwner,
   TurnTerminalObserver,
 } from '../session-core/turn-queue';
@@ -138,7 +139,7 @@ export type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 
 export type MessageQueueItem = {
   siblingBoard?: PreparedSiblingBoard;
-  workerUpdate?: import('../session-engine/workspace-workers-cursor').PreparedWorkersUpdate;
+  workerUpdate?: PreparedWorkersUpdate;
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;
   channelPrimaryReminder?: boolean;
   surfacedUserMessageId?: string;

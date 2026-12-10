@@ -3,6 +3,9 @@ import { type WorkerAgentConfig, orderWorkerAgents } from '../../shared/workerAg
 import { getAllEffectiveProviders, loadCurrentConfig, loadProjects } from '../utils/admin-config';
 import type { InteractionScenario } from '../system-prompt';
 import type { SessionMetadata } from '../types/session';
+import type { PreparedWorkersUpdate } from '../session-core/turn-queue';
+
+export type { PreparedWorkersUpdate };
 
 const BUDGET = 8 * 1024;
 const CLI = 'Use myagents session start --worker "<name>" -p "<prompt>" or --prompt-file for multiline input. Discover presets with myagents session workers.';
@@ -18,8 +21,6 @@ interface WorkersScope {
   scenario: InteractionScenario;
   metadata?: SessionMetadata | null;
 }
-
-export type PreparedWorkersUpdate = { text: string; sent(): void; commit(): void; cancel(): void; uncertain(): void };
 
 function boundedSection(open: string, close: string, intro: string, rows: string[], shortRows: string[] = []) {
   const format = (body: string[]) => [open, intro, ...body, close].filter(Boolean).join('\n');
