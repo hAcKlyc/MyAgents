@@ -53,7 +53,7 @@ YYYYMMDD_<12 lowercase hex>
   assets/               # 仅实际被 Markdown 引用时存在
 ```
 
-Manager 在输出根先创建 `.myagents-anydoc-<job-id>.staging`；只有 Worker 成功、artifact 校验通过、job/generation 仍是 active owner 且输出根 directory identity 未变化时，才同卷 rename 为公开 job 目录。rename 前先在私有 job 目录 crash-durable 写入 `publish-intent.json`；owner marker 随 staging 一起进入公开目录，输出根 directory sync 与 terminal `job.json` durable 后才移除 marker，marker 删除也 sync 后才清 intent。启动恢复因此能区分并完成已提交 success，或清理未提交的 authenticated public directory 后把非终态 job 收敛为 `interrupted`。一旦 durable job 是 success，终态不可逆：authenticated staging 会完成 no-replace publish；用户随后删除或修改 artifact 只改变查询时派生的 `artifactAvailable`，不会倒写 history 或移动用户目录。失败、取消、超时、crash、identity drift 均清理 staging，不发布 `conversion.json`、输入副本、解密副本、页图或 OCR crop。
+Manager 在输出根创建 `.myagents-anydoc-<job-id>.staging`，由同一 owner 验证和发布产物。失败、取消或超时的任务不发布部分结果。公开输出仅含 Markdown 与实际引用的媒体资产，转换元数据、源文件副本、解密内容、页图和 OCR crop 留在内部边界。发布与崩溃恢复见[路径与 artifact 安全](#路径与-artifact-安全)。
 
 状态机：
 
@@ -68,7 +68,7 @@ queued/running/cancelling --App restart/shutdown--> interrupted
 
 `succeeded_with_warnings` 是带可用 artifact 的成功。`status/list` 查询成功时退出 0，即使所查 job 已失败；`wait` 对 failed/cancelled/interrupted 退出 1。Ctrl-C wait 退出 130，job 继续运行。
 
-持久 metadata 位于 MyAgents data root 的 `document-processing/jobs/<job-id>/job.json`，可包含 source/output path、格式、大小/hash、timestamps、warning/error、metrics 和 pipeline provenance；不得包含密码、正文、资产、解密数据或 OCR crop。同目录的 `publish-intent.json` 只是 Manager-owned 两阶段发布恢复记录，不是第二份 job 状态源：它只保存 job/path/token identity；任何 metadata write 的未知结果都保留 intent，直到 terminal authority 与 artifact 结果明确且相关目录 mutation 已 sync 才删除。非终态记录在下次启动统一转 `interrupted`，不自动重放；已 durable 的终态不可逆。终态 metadata 可见期 30 天；过期清理 metadata，不删除已经发布到用户输出根的 artifact。
+持久 metadata 位于 MyAgents data root 的 `document-processing/jobs/<job-id>/job.json`，可包含 source/output path、格式、大小/hash、timestamps、warning/error、metrics 和 pipeline provenance。密码、正文、资产、解密数据及 OCR crop 不入 job metadata。同目录的 `publish-intent.json` 保存用于恢复发布的 job/path/token identity。启动时将未提交终态的 job 收敛为 `interrupted`，用户需显式提交新任务。过期清理只删除 metadata，已发布 artifact 保留在用户输出目录。产物稍后被修改或移除时，只影响查询派生的 `artifactAvailable`。
 
 ## Queue 与 Worker lifecycle
 
@@ -102,7 +102,7 @@ AnyDoc 的 recoverable 分支直接产生 typed `{code, message, location}` diag
 
 ### PDF 逐页 routing
 
-未加密 PDF 先由 `pdf-inspector 1.14.2` 输出逐页 native Markdown 和 `needs_ocr`。页码 adapter 显式按 0-based source index 校验 coverage；只有 `needs_ocr` 页由 PDFium `chromium/7999` 渲染后 OCR，再按原页顺序组合并保留 `## Page N` 边界。不得用字符数另造 routing，也不得对混合 PDF 全文 OCR。
+未加密 PDF 先由 `pdf-inspector` 输出逐页 native Markdown 和 `needs_ocr`。页码 adapter 按 0-based source index 校验 coverage，交给 PDFium 渲染和 OCR 的范围由逐页 `needs_ocr` 决定。按原页顺序组合时保留 `## Page N` 边界。依赖版本见 Worker Cargo 锁和资源锁。
 
 PDF 始终先由 `pdf-inspector` 区分损坏与加密；传入密码不会把损坏 PDF 错判为密码错误。确认加密后才用 transient password 由 PDFium 打开，当前对加密 PDF 所有页 render + OCR；未加密 PDF 即使多传了密码仍走原生逐页 routing。PDFium 只从 manifest 的绝对库路径加载；系统库与 PATH 不参与 fallback。
 
@@ -127,8 +127,8 @@ Adapter 负责 detector resize/normalize、DB bitmap/box filtering、crop/order�
 | protocol frame | 1 MiB |
 | job deadline | 30 min |
 | history | 30 days，list 单次 1..100 |
-| detector min / max side | 736 / 4000 px（32 对齐） |
-| recognizer width | min 320 / max 3200 at height 48 |
+| detector resize | 短边以 736 px 为目标，长边上限 4000 px，32 对齐 |
+| recognizer input | 高 48 px，归一化张量填充至 320–3200 px 宽 |
 | OCR text boxes | 3000 |
 | output volume preflight | 128 MiB + 256 MiB reserve |
 | private volume preflight | source bytes + 256 MiB reserve |
@@ -167,7 +167,9 @@ prepare owner 把生命周期分成三层：
 - `x86_64-unknown-linux-gnu`
 - `aarch64-unknown-linux-gnu`
 
-ONNX Runtime 官方 1.28 macOS arm64 archive 的最低系统版本是 macOS 14，且没有 macOS x64 binary；MyAgents 最低支持 macOS 13，因此两个 macOS target 都从精确 commit `da9b5e364c465de65c49d91e696cd6485270757f`、固定 recipe 与 deployment target 13.0 构建 shared library，其余 target 使用锁定官方 archive。该源码路径由 prepare owner 在 cache miss 后、任何资源网络/源码 mutation 前统一检查 Git、Python 3.10+、CMake 3.28+ 与 Apple Clang；Python 下限来自锁定 recipe 的 mandatory driver syntax 与 shared-library CMake `find_package`，不能沿用其执行顺序之后才运行的陈旧 3.8 自检。setup 与各平台 build 都在固定 Rust toolchain 就绪后、各自首个耗时下载/安装/清理/编译动作前调用同一 `--check-prerequisites` 只读预检，不复制工具规则。preflight 只以 exact target prepared cache 决定是否需要工具，不读取当前投影；已有对应 fingerprint 的有效 prepared bundle 时不要求源码工具，prepare owner 也不自动安装原生构建工具。PDFium 全部使用 `chromium/7999` 锁定 archive。安装资源同时包含 AnyDoc/Paddle/ORT/PDFium license 与 PDFium 第三方 license tree；顶层 `THIRD_PARTY_NOTICES.md` 保留组件分类。speech 使用锁定 sherpa-onnx/codec 源码及其 legal tree，构建时只从上游 archive 展开根 `CMakeLists.txt`、`LICENSE`、`cmake/` 与 `sherpa-onnx/`，显式关闭 CoreML 和 C API examples，并通过要求 CMake 3.28+ 的 App-owned native adapter 链接上述同一 CPU ORT。
+两个 macOS target 按资源锁的源码和 recipe 构建兼容 macOS 13 的 ONNX Runtime。其余 target 使用锁定的官方二进制，PDFium 使用各 target 的锁定 archive。安装资源随附各组件许可证及 PDFium 第三方许可证目录，顶层 `THIRD_PARTY_NOTICES.md` 维护组件分类。
+
+setup 与各平台 build 在耗时资源操作前调用统一 `--check-prerequisites`。该只读入口分别核对 document 和 speech 的目标平台与 prepared fingerprint。macOS document 缺有效 prepared bundle 时，检查源码构建 ORT 所需的 Git、Python 3.10+、CMake 3.28+ 和 Apple Clang。speech 缺有效产物时独立检查 CMake 与目标平台编译器，即使已有 ORT 产物也需要这项检查。源码工具由开发环境提供，当前投影不作为缓存命中依据。speech native 构建见 [录音与语音识别](recording_and_speech_recognition.md#随包原生资源校验)。
 
 macOS ORT source cache 是可中断状态机：仅存在 `.git` 不代表已有可用 checkout。prepare owner 必须校准锁定 repository 的 `origin`，把 unborn/missing/wrong `HEAD` 视为 cache miss 并 fetch + detached checkout 锁定 commit；只有验证到该 commit 的 `HEAD` 才能直接复用。该恢复只适用于 App 管理的 derived source cache，不得推广到用户仓库。
 

@@ -41,7 +41,7 @@ MyAgents 是以长时间阅读、持续协作和多任务切换为核心的桌�
 
 `Theme` 是一套完整视觉语言；`system / light / dark` 是 `AppearanceMode`。每套 Theme 必须同时交付 light 和 dark，system 只解析当前系统明暗，不产生第三套 Theme。
 
-当前生产目录包含 MyAgents Light、MyAgents Classic、MyAgents Classic2、Sage、Claude、Linear、Proof、Codex、Raycast 九套 Theme。产品顺序、默认值、fallback、完整 Token 与 embedded adapters 由 `src/renderer/theme/registry.ts` 和 [`tech_docs/theme_system.md`](tech_docs/theme_system.md) 负责，本文不复制注册表。
+产品目录和展示顺序以 `src/renderer/theme/registry.ts` 为准。默认值、回退、Token 和 embedded adapter 的职责见 [Theme 技术规范](tech_docs/theme_system.md)。
 
 组件必须消费语义 Token 或 `useResolvedTheme()`，不得：
 
@@ -315,8 +315,8 @@ App Shell 使用“全局侧栏 + 顶部 Tab”的双层注意力模型，完整
 
 | 产品面 | 当前交互规范 |
 |---|---|
-| 全局侧栏、顶部 Tab、工作区与 Session 树、通知 | [`design/app_shell.md`](design/app_shell.md) |
-| Launcher、Chat/Record 模式与共享 Composer | [`design/launcher_and_composer.md`](design/launcher_and_composer.md) |
+| 全局侧栏、顶部 Tab、Agent 助理主对话入口、工作区与 Session 树、通知 | [`design/app_shell.md`](design/app_shell.md) |
+| Launcher、Chat/Record 模式、共享 Composer 和新对话运行环境菜单 | [`design/launcher_and_composer.md`](design/launcher_and_composer.md) |
 | Task 创建、列表、详情与评论 | [`design/task_center.md`](design/task_center.md) |
 | text/audio Record、录音、播放、转录、笔记与 AI 讨论 | [`design/records_and_recording.md`](design/records_and_recording.md) |
 
@@ -325,7 +325,7 @@ App Shell 使用“全局侧栏 + 顶部 Tab”的双层注意力模型，完整
 | 领域 | 技术文档 |
 |---|---|
 | Theme 与 embedded adapter | [`tech_docs/theme_system.md`](tech_docs/theme_system.md) |
-| Task/Record store、调度和 Session 边界 | [`tech_docs/task_center.md`](tech_docs/task_center.md) |
+| Task store、调度与通知投递 | [`tech_docs/task_center.md`](tech_docs/task_center.md) |
 | Recording/Speech owner、Worker 与资源生命周期 | [`tech_docs/recording_and_speech_recognition.md`](tech_docs/recording_and_speech_recognition.md) |
 | Chat 滚动与窗口呈现 | [`tech_docs/chat_scroll_presentation_lifecycle.md`](tech_docs/chat_scroll_presentation_lifecycle.md) |
 | 搜索与虚拟列表数据链路 | [`tech_docs/search_architecture.md`](tech_docs/search_architecture.md) |

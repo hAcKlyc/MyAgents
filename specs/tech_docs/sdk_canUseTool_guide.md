@@ -6,7 +6,7 @@ SDK 类型与行为必须先核对当前安装的：
 
 - `node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts`；
 - `node_modules/@anthropic-ai/claude-agent-sdk/sdk-tools.d.ts`；
-- 对应 native package / SDK 实现。
+- 对应 native package / SDK 实现及 [Claude Agent SDK TypeScript 参考](https://code.claude.com/docs/en/agent-sdk/typescript)。
 
 ## 可见性不等于授权
 
@@ -35,7 +35,7 @@ MyAgents 在 Query 创建时把产品模式映射到 SDK mode：
 
 ## canUseTool 返回契约
 
-当前 SDK 的 allow result 为：
+SDK 的 `PermissionResult` 将 `updatedInput` 定义为可选字段。MyAgents 返回允许结果时始终传入该字段：
 
 ```ts
 {
@@ -44,7 +44,7 @@ MyAgents 在 Query 创建时把产品模式映射到 SDK mode：
 }
 ```
 
-MyAgents 的允许路径必须带 `updatedInput`。AskUserQuestion 等会改变输入的工具返回补全后的 input；普通允许则原样回传。拒绝返回用户可理解的 `message`；控制转移工具在用户取消时使用 `interrupt: true`，防止模型把取消当作普通 tool error 后继续执行。
+AskUserQuestion 等会改变输入的工具返回补全后的 input，普通允许原样回传。拒绝返回用户可理解的 `message`；控制转移工具在用户取消时使用 `interrupt: true`，防止模型把取消当作普通 tool error 后继续执行。
 
 不要从旧示例猜 SDK shape，类型字段和 hook output 以已安装 `sdk.d.ts` 为准。
 
@@ -52,13 +52,15 @@ MyAgents 的允许路径必须带 `updatedInput`。AskUserQuestion 等会改变�
 
 ### Plan mode
 
-旧 SDK 在 `allowDangerouslySkipPermissions` / plan 组合下可能自行 resolve 调用，不产生普通 `canUseTool` request；上游已修复该短路，但产品更严格的只读保证与切换竞态仍由 `PreToolUse` 使用 `src/server/utils/plan-mode-gate.ts` 的共享 policy 裁决，不能因升级移除。
+SDK 可在无需宿主确认的路径跳过 `canUseTool`。产品的只读保证和权限切换竞态由 `PreToolUse` 使用 `src/server/utils/plan-mode-gate.ts` 的共享策略裁决。
 
 有效 mode 同时观察 hook 的 `permission_mode` 与 Sidecar 的 live mirror；任一表示 plan 都按 plan 处理，以关闭切换期间的异步窗口。非只读工具 fail closed。`canUseTool` 与 hook 共用同一 policy，不能各维护一份名单。
 
 ### 不支持交互的 Channel
 
 AskUserQuestion、EnterPlanMode、ExitPlanMode 等需要原生 UI 的工具，在不支持 native card 的 IM / Channel 上由 tool visibility 与 `PreToolUse` 双重阻止，并提示模型改用普通文本。不能发出无人能够回答的 permission request。
+
+Builtin 工作 Agent 从 Session 的 `workerOrigin` 获取无人值守策略：Query 设置 `permissionPrompts: 'none'`，并由 `PreToolUse` 拒绝需要原生 UI 的工具。打开其 Chat Tab 不改变这个执行约束。其它 Runtime 的同类处理见 [工作 Agent 出生与运行](session_architecture.md#工作-agent-出生与运行)。
 
 ### Background sub-agent
 
@@ -82,7 +84,7 @@ SDK `canUseTool.mcpServer` 与 hook `mcp_server` 是工具服务来源的事实�
 
 - 用户可能长时间阅读或切走应用；
 - inactivity watchdog 必须把 pending human interaction 视为合法停顿；
-- 请求只由用户回答/取消、SDK AbortSignal、Session reset/stop 或 Query finally drain 结束。
+- 请求由用户回答/取消、SDK AbortSignal、停止执行或 Query 退役时的 finally drain 结束。
 
 不要给 permission promise 增加任意分钟数 timer。真正需要的边界是所有 terminal path 都能清理 map、解除 listener，并且 late response 不能命中新 Query。
 

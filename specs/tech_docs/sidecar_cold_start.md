@@ -22,7 +22,7 @@
 - `sidecar/spawn.rs`：Node/script 定位、路径 normalize、spawn diagnostic
 
 - TCP 成功后，HTTP readiness 首次立即探测；其后按 20、40、80、150、250ms 轮询。每次 HTTP 与 sleep 共用同一截止时间。
-- TCP health check 指数退避 50→500ms（前 5 次累计 1.25s 覆盖常见冷启动窗口），代替固定 500ms 轮询
+- TCP health check 快速探测，失败后按 `sidecar/health.rs` 的有界退避等待。
 - `try_wait()` 非阻塞，crash 检测由 health loop 的 alive check 承担，不另加固定 guard sleep。
 - TCP 可连接只表示存活。Global 初次启动与 monitor replacement 均在 manager 锁外等待 `/health/ready`，完成后由 manager 校验当前 generation / desired owner，再发布 `healthy` 与 CLI port。Session 也在自己的生命周期入口等待 readiness；不得将 TCP 成功直接当作路由可用，否则启动期一次性模型查询会收到 503。
 
@@ -53,15 +53,11 @@ Rust 在 App 启动时异步探测登录 Shell 的 PATH 与终端代理；新 Si
 
 `initializeAgent` 对 Tab session 传 `resolveWorkspaceConfig(..., { includeMcp: false })`，跳过 MCP 磁盘扫描。
 
-**为什么 Tab 不需要 self-resolve MCP：**
-- Tab 的 MCP 由前端 `/api/mcp/set` 下发
-- self-resolve 不仅做白工，还会触发 fingerprint 差异 → abort → 30s 重启循环
-
-启动解析复用同一次 metadata 读取，避免重复磁盘 IO。
+新建 Tab Sidecar 通过 `/api/mcp/set` 接收配置，接入已有 Sidecar 时则采纳它的当前配置。两者由 [Session 配置方向](session_architecture.md#71-sidecarconfigdisposition) 裁决。重复解析既会扫描磁盘，也可能造成指纹差异和 Query 重启。启动解析复用同一次 metadata 读取。
 
 ## External Runtime pre-warm：process ready ≠ MCP ready
 
-Codex / DSH 的 persistent runtime 预热和 Sidecar HTTP readiness 是两层不同契约。Sidecar `/health/ready` 只说明 Node owner 可接请求；external `startSession()` 返回才说明该 runtime 能接首轮 turn。
+Sidecar `/health/ready` 只说明 Node 的路由可用。Codex、DSH 和 Antigravity 的预热终点由各 adapter 裁决；DSH 和 Antigravity 可先建立未绑定的 transport，待首轮准入时才连接原生会话。详见 [Runtime 预热](multi_agent_runtime.md#64-pre-warm)。
 
 Managed Codex 又多一层：`initialize` 完成后 app-server 已存活，但 MyAgents 通过进程参数注入的 MCP 仍异步启动。`CodexRuntime.startSession()` 在发起 `thread/start|resume` 的 native startup boundary 消费从应用级 demand 接受时开始的 10 秒 absolute dispatch grace；Codex 原生 `startup_timeout_sec=60` 是单次启动尝试的上界，不重置也不延长前者。grace 到期只放行基础 turn，Runtime 状态与 tool catalog 仍持续观察；late-ready 会直接更新当前 Product Session，若启动准入时尚未把本地 MCP 放入进程，则 external-session owner 在 idle boundary replacement 并自动 pre-warm。这个 owner 不包含 Codex 用户目录自有配置；只有 process exit、thread/RPC failure 仍是 Runtime startup failure。
 
@@ -93,26 +89,9 @@ pre-warm 创建后续直接复用的真实 Query，builtin 的 Query-scoped 配�
 
 Admin、OpenAI bridge、ZIP 解析和具体 Runtime 实现均在首次使用时动态加载；标题生成复用同一加载入口并独立创建 adapter。DSH 的 SessionEngine 可同步选择，原生 Runtime 与存储管理只在实际操作时加载。生产采用单文件 bundle，验收检查这些模块的初始化调用是否发生在启动期。`.dependency-cruiser.cjs` 检查回流到重模块的静态依赖。
 
-### 大模块改为 `await import()`
-
-| 模块 | 触发条件 |
-|------|---------|
-| `admin-api` | 首次处理 `/api/admin/*` 请求 |
-| `openai-bridge` | 首次使用 OpenAI 兼容 Provider |
-| `adm-zip` | 首次执行需要 ZIP 读写的操作 |
-
-只在用户真正触发对应功能时才 parse。
-
 ### Builtin MCP 懒加载架构
 
-当前两个 user-toggleable in-process MCP（`gemini-image` / `edge-tts`）通过 `src/server/tools/builtin-mcp-meta.ts` 集中登记 META，运行时按需 `getBuiltinMcpInstance(id)` 加载。Task/IM 命令归 `myagents` CLI，runtime-dynamic `im-bridge-tools` 走独立的 context-injected surface owner；它们都不进入该 registry。
-
-- 首次调用才初始化 SDK/Zod schema；
-- 同一进程复用已加载 instance promise
-- 失败自动 evict 防 poisoned cache
-- ESLint `@typescript-eslint/no-restricted-imports` 规则（作用域 `src/server/tools/*.ts`）结构性禁止顶层 value-import SDK/zod
-
-详见 `pit_of_success.md` 的「Builtin MCP 懒加载架构」节。
+可开关的 in-process MCP 在 `src/server/tools/builtin-mcp-meta.ts` 登记轻量 metadata，只有启用、验证或 Session 需要实例时才执行 factory、初始化 SDK/Zod schema。注册与实例缓存契约见 [In-process MCP 工具](sdk_custom_tools_guide.md#两层-lazy-registry)。
 
 ### Settings UI 的 MCP 列表
 

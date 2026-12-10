@@ -12,7 +12,7 @@ MyAgents 提供以下平台构建入口；Ubuntu 的交付范围与验收要求�
 
 | 平台 | 架构 | 构建脚本 | 发布脚本 |
 |------|------|---------|---------|
-| macOS | ARM64 (M1/M2), x86_64 (Intel) | `build_macos.sh` | `publish_release.sh` |
+| macOS | ARM64 (Apple Silicon), x86_64 (Intel) | `build_macos.sh` | `publish_release.sh` |
 | Windows | x86_64 | `build_windows.ps1` | `publish_windows.ps1` |
 | Ubuntu 24.04 | x86_64 | `build_linux.sh` | 暂无自动发布脚本；手动分发 deb |
 
@@ -67,7 +67,7 @@ myagents-releases/
 **交互选项**：
 ```
 请选择目标架构:
-  1) ARM (Apple Silicon M1/M2) [默认]
+  1) ARM (Apple Silicon) [默认]
   2) Intel (x86_64)
   3) Both (同时构建两个版本)
 ```
@@ -75,12 +75,12 @@ myagents-releases/
 **构建流程**：
 1. 加载 `.env` 签名配置
 2. 检查依赖（Rust 通过 `rustup` 使用仓库 `rust-toolchain.toml` 固定版本、Node.js、codesign；任一 macOS 架构的原生推理资源冷构建额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang）
-3. 配置生产环境 CSP
+3. 使用仓库 Tauri 配置中的跨平台 CSP
 4. TypeScript 类型检查
 5. 通过共享 SDK 准备脚本校验所选架构的原生包，缺失或损坏时用 npm 补装（首次下载可能较慢，显示目标、版本和 npm 下载日志）
 6. 对每个目标架构准备 Node 和 DSH 资源，再执行 `build:assets`，使业务 bundle 绑定该目标的 DSH 身份；后续 Tauri 调用关闭重复的业务构建钩子
 7. 按目标准备、复制并签名其余原生资源，构建 Tauri 应用（Release、签名、公证）
-8. 恢复主机架构的 Node、DSH 和业务 bundle，再恢复开发配置；已打包产物不受影响
+8. 恢复主机架构的 Node、DSH、CLIProxy 与配套业务 bundle
 
 **产物检查**：
 构建完成后会显示每个架构的文件状态：
@@ -253,93 +253,24 @@ npm run publish:speech-model-set -- -y
 
 ---
 
-## 清单文件格式
+## 发布清单
 
-### latest.json（官网下载用）
-
-```json
-{
-  "version": "0.1.0",
-  "pub_date": "2026-01-24T10:00:00Z",
-  "release_notes": "MyAgents v0.1.0",
-  "downloads": {
-    "mac_arm64": {
-      "name": "Apple Silicon",
-      "url": "https://download.myagents.io/releases/v0.1.0/MyAgents_0.1.0_aarch64.dmg"
-    },
-    "mac_intel": {
-      "name": "Intel Mac",
-      "url": "https://download.myagents.io/releases/v0.1.0/MyAgents_0.1.0_x64.dmg"
-    }
-  }
-}
-```
-
-**官网使用示例**：
-```typescript
-const res = await fetch('https://download.myagents.io/update/latest.json');
-const data = await res.json();
-
-// 根据用户设备选择下载链接
-const isMacARM = navigator.userAgent.includes('ARM64');
-const downloadUrl = isMacARM
-  ? data.downloads.mac_arm64.url
-  : data.downloads.mac_intel.url;
-```
-
-### darwin-aarch64.json / darwin-x86_64.json（自动更新用）
-
-```json
-{
-  "version": "0.1.0",
-  "notes": "MyAgents v0.1.0",
-  "pub_date": "2026-01-24T10:00:00Z",
-  "platforms": {
-    "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6...",
-      "url": "https://download.myagents.io/releases/v0.1.0/MyAgents.app.tar.gz"
-    }
-  }
-}
-```
-
-**Tauri 配置** (`tauri.conf.json`)：
-```json
-{
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6...",
-      "endpoints": [
-        "https://download.myagents.io/update/{{target}}.json"
-      ]
-    }
-  }
-}
-```
-
----
+官网下载使用 `latest.json` 的 `downloads.mac_arm64` 和 `downloads.mac_intel`。自动更新按平台读取 `darwin-aarch64.json` 或 `darwin-x86_64.json`，其中包含版本及对应产物的 URL 和签名。字段与生成顺序以 `publish_release.sh` 为准，客户端 endpoint 和公钥见 `src-tauri/tauri.conf.json`。Windows 的发布入口见 [Windows 构建指南](windows_build_guide.md#发布流程)。
 
 ## 完整发布流程
 
 ### 1. 更新版本号
 
-桌面 App 版本的单一数据源是 `package.json`。使用 npm 的版本命令更新它，并让仓库内置
-`version` hook 同步 Tauri 与 Cargo 配置：
+`package.json` 是桌面 App 版本的单一数据源。先更新 npm 根包和 lock，再显式同步 Tauri、App 与 Document Worker manifest。以下命令跳过会触发 Git 暂存的 npm hook：
 
 ```bash
-npm version x.x.x --no-git-tag-version
-cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 >/dev/null
-cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
+npm version x.y.z --no-git-tag-version --ignore-scripts
+node scripts/sync-version.js
+cargo tree --manifest-path src-tauri/Cargo.toml --depth 0
+cargo tree --manifest-path src-tauri/document-worker/Cargo.toml --depth 0
 ```
 
-提交前确认以下位置一致：
-
-- `package.json` 与 `package-lock.json` 根包版本；
-- `src-tauri/tauri.conf.json`；
-- `src-tauri/Cargo.toml` 与 `Cargo.lock` 中的 `myagents` 根包版本。
-
-构建脚本会校验 package / Tauri / Cargo 三处版本，不一致时拒绝继续。Managed Codex Runtime
-使用 `src/shared/managed-codex-runtime.json` 的独立版本锁，不能随桌面 App 版本自动递增。
+将 `x.y.z` 替换为目标版本。Cargo 命令会同步两个独立的 lockfile。检查 `package.json`、`package-lock.json`、Tauri 版本、两个 Cargo manifest 及其 lockfile 的根包记录一致，确认 lockfile 只包含预期变化，再分别用同一 `cargo tree` 命令加 `--locked` 复核。Managed Codex、DSH 等上游 Runtime 继续使用各自的版本锁。
 
 ### 2. 构建应用
 
@@ -359,15 +290,21 @@ cargo metadata --manifest-path src-tauri/Cargo.toml --locked --no-deps --format-
 - `src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz`
 - `src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig`
 
-### 4. 发布到 R2
+### 4. 合并、版本标签与 GitHub Release
 
-发布脚本只上传桌面 App 安装包、自动更新包和更新清单；不会打包或上传 Managed Codex Runtime、Speech model set，也不会处理「浏览器」Runtime。若本客户端版本锁定了新的 Codex runtime set，必须先确认对应平台资源已上传且 exact manifest 可读；若更新了 Speech model source lock，则先运行独立的 `publish:speech-model-set`，确认固定 manifest/signature 可读并完成真实模型安装 smoke；若更新了 Browser runtime lock，则确认各平台官方 exact artifact 可读并完成 release-like 安装 smoke。
+在 feature 分支提交版本元数据和本次发布说明。现有 GitHub `Test` workflow 在该分支 HEAD 的精确 SHA 成功后，按项目流程以 `--no-ff` 合并到 `main`。待最终 main SHA 的 `Test` 也成功后，创建指向该 SHA 的版本标签和对应的 GitHub Release。测试 job 以 `.github/workflows/test.yml` 为准，标签关联的版本及构建产物应与已验证的候选一致。
+
+仓库中的 `Release (Disabled)` workflow 当前停用。创建 GitHub Release 后再运行本地发布脚本，它们会尝试将安装包附加到该 Release。
+
+### 5. 发布桌面产物
+
+发布脚本向 R2 上传桌面 App 安装包、自动更新包和清单，然后调用 `upload_github_release_mac.sh` 将 DMG 附加到现有 GitHub Release。Managed Codex 与 Speech model set 分别由独立发布入口维护，托管浏览器采用其官方锁定产物。若本客户端版本锁定了新的 Codex runtime set，必须先确认对应平台资源已上传且 exact manifest 可读；若更新了 Speech model source lock，则先运行独立的 `publish:speech-model-set`，确认固定 manifest/signature 可读并完成真实模型安装 smoke；若更新了 Browser runtime lock，则确认各平台官方 exact artifact 可读并完成 release-like 安装 smoke。
 
 ```bash
 ./publish_release.sh
 ```
 
-### 5. 验证发布
+### 6. 验证发布
 
 ```bash
 # 检查官网 API
@@ -375,22 +312,10 @@ curl -s https://download.myagents.io/update/latest.json | jq .
 
 # 检查自动更新清单
 curl -s https://download.myagents.io/update/darwin-aarch64.json | jq .
+curl -s https://download.myagents.io/update/darwin-x86_64.json | jq .
 ```
 
-### 6. 提交代码和打 Tag
-
-feature 分支 push 后，必须等待现有 GitHub `Test` workflow 对 feature HEAD 的精确 SHA 成功，再以 `--no-ff` 合并并 push `main`。随后再次等待 `Test` 对最终 main SHA 成功；没有 run、run 被取消或任一 job 失败都停止发布，不能拿父 commit 或其它分支的绿色结果替代。测试内容只由该 workflow 定义，发布步骤不复制一份 job 清单。
-
-```bash
-git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock CHANGELOG.md
-git commit -m "chore: release v0.1.0" -m "Prepare the tracked version metadata and changelog for the v0.1.0 release."
-git push origin main
-# 确认 Test 对当前 git rev-parse HEAD 的 run 已 terminal success
-git tag -a v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
-```
-
----
+另检查 GitHub Release 的 DMG 附件。R2 上传成功但 GitHub 附件上传失败时，可单独重跑 `upload_github_release_mac.sh`。
 
 ## 环境配置参考
 

@@ -123,7 +123,7 @@ Cuse 的原始 ZIP 使用同一 `acquireLockedResource` helper，缓存到 `reso
 
 语音原生构建的 Eigen 归档由 `src-tauri/document-worker/resource-lock.json` 固定，所有目标共用同一下载入口。下载地址使用 [CP2K 官方依赖镜像](https://www.cp2k.org/static/downloads/eigen-5.0.1.tar.gz)；上游来源仍是 [Eigen 5.0.1 GitLab 归档](https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz)。切换前已下载两份归档并确认逐字节一致，锁定的大小、SHA-256、版本和文件名均不变，也满足固定 Sherpa 源码内 `cmake/eigen.cmake` 的摘要要求。更换 URL 不改变内容寻址下载缓存身份；完整 lock 参与的 prepared fingerprint 会变化，现有入口按新指纹重建。
 
-v0.5.12 Ubuntu setup 曾收到原地址的 HTTP 406；本机后续请求能成功，尚无证据确定 GitLab 当时拒绝请求的具体策略。此修复只更换经过校验的资源位置，不将 406 归入临时故障、不扩展 curl 回退条件，也不接受重新打包后摘要不同的同版本归档。镜像可用性仍需真实网络与对应平台构建验证；默认测试保持离线。
+更换镜像须保留原始归档的字节、大小和摘要。永久 HTTP 错误和完整性失败沿用上面的下载策略。镜像可用性由真实网络与对应平台构建验证，默认测试保持离线。
 
 ## 修改时的验证与文档维护
 

@@ -1,6 +1,6 @@
 # 自动更新架构
 
-本文只描述桌面应用自动更新的当前 owner、平台差异和安全不变量。发布凭据、构建命令和上传步骤由 [`../guides/build_and_release_guide.md`](../guides/build_and_release_guide.md)、各平台构建指南与 `.github/workflows/release.yml` 管理。
+本文描述桌面应用自动更新的 owner、平台差异和安全不变量。构建、签名和上传步骤见 [构建与发布指南](../guides/build_and_release_guide.md)及对应的平台指南。
 
 ## 产品语义
 
@@ -86,14 +86,14 @@ verified-clean handoff 只证明进程与锁已释放，安装资源的完整替
 
 - Updater endpoint、公钥和 capability 以 `src-tauri/tauri.conf.json` 及 capability 配置为准。
 - 外部更新请求属于 general network owner，使用 `proxy_config` 的 general helper；loopback 不参与更新下载。
-- 清单、artifact、签名和版本必须由 release workflow 一起发布。文档不复制域名目录结构和示例 JSON，以免与 workflow 漂移。
+- macOS 和 Windows 的本地发布脚本负责校验对应版本的安装包与签名，再发布 updater 清单。GitHub 的 `Release (Disabled)` workflow 当前停用。
 - 应用拒绝降级；server/CDN 返回的 stale version 不能覆盖更高的当前版本或 pending version。
 
 ## 验证
 
 确定性测试至少覆盖：
 
-- pending package 的原子提交、清理和 cache=disk 一致性；
+- pending bytes 的原子替换、两步落盘的失败处理，以及清理和缓存的状态一致性；
 - stale / downgrade / version mismatch；
 - latest-wins 下载的成功与失败终态；
 - Windows quiesce admission、残留进程与文件锁 fail-closed；

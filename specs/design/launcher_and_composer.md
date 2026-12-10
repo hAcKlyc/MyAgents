@@ -47,7 +47,7 @@ Composer 从上到下为：
 
 工具栏新增动作不得撑高外框；文字动作与图标动作在视觉上共享同一基线和命中高度。
 
-新对话的 Runtime 在 Launcher 的工作区 / Runtime 行选择；Agent 设置仍可管理后续会话的默认 Runtime。进入 Chat Session 后，Composer 不提供 Runtime 切换入口；当前 Runtime 在顶部 Session 菜单以只读身份展示。
+Launcher 在工作区 / Runtime 行设置新对话的运行环境，Agent 设置管理后续会话的默认 Runtime。Chat 顶部 Session 菜单以只读方式显示当前 Runtime。「新对话」主按钮使用已保存的 Agent 默认配置，旁边的菜单可直接选择 Runtime 创建会话。默认开启空白对话，已发布的会话可选择「接续当前会话」，由新会话发送读取来源会话的首条请求。选择只在本次菜单打开期间有效。发布、原 Tab 接入和旧会话交接见 [Session 架构](../tech_docs/session_architecture.md)。
 
 ## 5. 添加菜单和选择器
 
@@ -62,12 +62,12 @@ Composer 从上到下为：
 菜单展示真实 Runtime 能力，不根据输入框长相猜测：
 
 - builtin Claude Agent SDK 可展示自身系统指令；
-- Managed Codex 只额外展示已原生支持的 `/compact`；
+- Integrated DSH 和 Managed Codex 在 Chat 提供 Runtime 原生的 `/compact`；
 - 用户自管 Claude Code/Codex 不展示未适配的 SDK 系统指令。
 
 权限图标使用统一语义：只读规划、逐项确认、自动编辑、受约束自主执行、跳过审批分别使用对应的 Eye、ShieldQuestion、FilePenLine、ShieldCheck、LockOpen 词汇。未知自定义模式保留 Runtime 自己声明的图标和文案。
 
-`/compact` 与 context 卡片中的“智能压缩”复用同一个 Session 控制动作和状态，不生成对话消息。
+`/compact` 和上下文卡片的「智能压缩」使用当前 Runtime 的压缩入口。Claude Agent SDK 执行 SDK 原生命令，Integrated DSH 和 Managed Codex 经 SessionEngine 提交控制操作。压缩不生成普通用户气泡。
 
 ## 7. Goal 草稿
 

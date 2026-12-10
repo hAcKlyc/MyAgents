@@ -125,13 +125,12 @@ Workspace 指令可能由 Runtime 原生加载，Codex 的 MyAgents append 则�
 | `myagents-cli-task-automation`           | “以后再做”统一使用 Task Skill/CLI，不用 OS cron         | 全部场景                                           |
 | `myagents-cli-goal`                      | Goal Mode 只在用户明确要求时创建                        | `desktop`，以及私聊 `im` / `agent-channel`         |
 | `myagents-cli-task-exit`                 | 目标完成时用 CLI 提前结束 Task                          | `cron && aiCanExit`                                |
-| `myagents-channel` | `对话环境` / `消息发送` 两个子标题；渠道身份概念、auto/tool_only、当前直发与跨会话交接、CLI help 导航 | IM/Channel，或具有渠道发送能力的其他场景 |
+| `myagents-channel` | 渠道身份概念、auto/tool_only、当前直发与跨会话交接、CLI help 导航          | Rust 确认 Session 有渠道绑定，入口场景可为桌面或后台 |
 | `myagents-cli-record`                    | 仅在用户明确要求“记一下”时创建文字 Record               | `desktop`，以及私聊 `im` / `agent-channel`         |
 | `myagents-cli-vision`                    | 当前模型不能读图时调用图片理解 helper                   | Session 启用 image-understanding 官方工具          |
 | `myagents-user-tools`                    | 用户注册 CLI 工具的名称、description 与发现方法         | 实验开关开启且注册表存在 enabled 工具              |
 
-`cron` 与 `registeredAgent` 使用 desktop-style shell I/O 的 channel block，但不因此成为
-桌面交互场景；它们不会获得 Widget、Record 或 Goal 的桌面能力提示。
+`cron` 与 `registeredAgent` 保持各自场景。即使有渠道绑定，也不会获得 Widget、Record 或 Goal 的桌面能力提示。
 
 ### 渐进披露与工具边界
 
@@ -186,7 +185,7 @@ name/description。Integrated DSH 在调用 Skill 时通过 DSH `resourceBase` �
 
 ## 工作区工作 Agent
 
-普通工作区会话在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将受限的配置数据交给纯提示词组装器。初始清单与后续更新明确对应界面用语「工作 Agent」和 CLI 的 Worker Agent。Worker 出生的会话省略该清单，仍接收 Session 事件说明。续轮使用同一 generation 的 [隐藏提醒](./system_reminder_protocol.md#工作-agent-配置同步)。
+有本地 Project 归属的项目工作区或 Agent 助理会话，在原生 generation 启动时由 Runtime owner 读取工作 Agent 投影，将有界的配置数据交给提示词组装器。团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话省略该清单；通用 Session 事件说明仍独立提供。续轮按同一 generation 的 [工作 Agent 配置同步协议](./system_reminder_protocol.md#工作-agent-配置同步) 更新。
 
 ## Runtime 投送与生命周期
 

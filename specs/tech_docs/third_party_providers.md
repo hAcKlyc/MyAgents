@@ -43,9 +43,9 @@ Agent / Channel defaults 保留 Provider choice，不把 managed runtime project
 | 普通 API Provider | `config.json` / Provider API key store | 按 Provider definition 生成 `ProviderEnv` |
 | `xai-sub` | Rust `GrokAuthManager` | `ProviderEnv` 只携带 managed credential reference；SDK Bridge 或 DSH Host 凭据端口每请求取 bearer |
 | `codex-sub` | Managed Codex Runtime | 不进入 builtin ProviderEnv |
-| `antigravity-sub` | 原版 CLIProxy；Rust 只拥有组件、账号目录和准入 | endpointSource → 异步 binding → SDK 或 DSH 直连 Anthropic 接口 |
+| `antigravity-sub`（当前暂停） | 原版 CLIProxy；Rust 管理组件、账号目录和准入 | 启用时，endpointSource → 异步 binding → SDK 或 DSH 直连 Anthropic 接口 |
 
-Subscription 是产品/计费类型，不决定执行 Runtime 或 auth owner。官方 `anthropic-sub` 和 `anthropic-api` 只在 Claude Agent SDK 执行；`codex-sub` 由 Managed Codex 执行。其余已声明通用 API family 的 Provider 可由 Claude Agent SDK 或 DSH 执行；Grok OAuth 与 Antigravity CLIProxy 仍由上述唯一 Host owner 管理。新增 subscription 必须显式选择 `sdk-native`、`host-managed-oauth`、`proxy-managed` 或 `runtime-managed`，不能把所有 subscription 当成“空 ProviderEnv”。
+Subscription 描述产品和计费类型。执行 Runtime 与凭据归属分别由 Provider 契约裁决。官方 `anthropic-sub` 和 `anthropic-api` 只在 Claude Agent SDK 执行，`codex-sub` 由 Managed Codex 执行。符合兼容策略的通用 API Provider 可由 Claude Agent SDK 或 DSH 执行。新增订阅须显式选择 `sdk-native`、`host-managed-oauth`、`proxy-managed` 或 `runtime-managed`。
 
 模型管理面板可以直接编辑供应商的内置预设。首次编辑只把改动的显示名称、上下文窗口或输入模态保存在该供应商的 `presetCustomModels` 条目的 `presetSettings` 中。未改字段继续使用当前预设与目录的合并值；清空上下文覆盖会恢复继承。协议仍由供应商的逐模型路由规则决定。
 
@@ -118,9 +118,7 @@ One-shot verification 必须在完整 SDK / translator terminal success 后才�
 
 ## CLIProxy subscription
 
-`antigravity-sub` 可由 builtin SDK 或 DSH 消费同一 CLIProxy binding。Rust `CliProxyManager` 管理原版组件、active/candidate 目录、浏览器回调运输和 Query lease；OAuth/refresh 与协议转换归 CLIProxy。统一 `prepareProviderBinding()` 覆盖主 Query、pre-warm、标题、vision 及后台 Session。登录由原版账号摘要确认后即完整可用，无模型测试；模型从原版接口读取，不加白名单。binding 携带原生模型元数据，SDK env builder 拒绝未准备或持久化拷贝的 endpoint reference。
-
-客户端普通升版不改组件资源；CLIProxy 更新按最低 MyAgents 版本策略分发。账号清理、更新 draining、稳定 history、资源发布操作手册与原版接口合同见 [托管 CLIProxy](./managed_cliproxy.md)。Grok 继续使用自己的 Rust OAuth + Responses Bridge，不做迁移。
+当前构建依据 `src/shared/managed-cliproxy-available.json` 暂停 `antigravity-sub` 的目录展示与执行准入，保留已有账号和会话。独立 Antigravity CLI Runtime 使用自己的登录和执行入口。订阅供应商启用时，Claude Agent SDK 与 DSH 通过统一的 `prepareProviderBinding()` 取得仅供当前执行使用的 CLIProxy binding。账号、升级与原版接口的权威说明见 [托管 CLIProxy](./managed_cliproxy.md)。
 
 ## OpenAI Bridge
 

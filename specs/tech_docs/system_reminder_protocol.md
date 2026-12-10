@@ -55,7 +55,7 @@ Space IssueDelivery 在这层通用 envelope 内还有独立的 Registered Agent
 4. `system-reminder` 内部 payload 会进入模型上下文；在有 `visibleText` 的标准
    mixed message 中，用户气泡、Session 搜索/预览、Query Navigator 与统计详情的
    turn trigger 都只使用 `visibleText`。
-5. 同一条消息只应有一个 leading `system-reminder` envelope。对于带版本 CHANNEL_CONTEXT 的新消息，`parseLeadingSystemReminder()` 只移除一个 envelope 及一个分隔换行，literal visible tail（包括 XML 和空白）原样保留。历史消息保留第一段的 kind/body/rawReminder，并兼容性地从 visible tail 再剥离至多 8 段连续 reminder；`systemReminder.test.ts` 的 nested-envelope 用例覆盖此行为。Desktop → IM 镜像也在其防泄漏边界防御性剥离异常堆叠的 leading envelope。这些都是历史/异常输入兼容，生产者不得据此堆叠 envelope。
+5. 同一条消息只应有一个 leading `system-reminder` envelope。版本化 `CHANNEL_CONTEXT`、`SIBLING_SESSIONS`、`WORKSPACE_WORKERS_UPDATE` 或 `<LITERAL_TAIL version="1"/>` 标记后面的 visible tail 为用户原文，解析只移除外层 envelope 和分隔换行。历史消息保留第一段的 kind/body/rawReminder，并兼容性地从 visible tail 再剥离至多 8 段连续 reminder。Desktop → IM 镜像也在其防泄漏边界处理异常堆叠的 envelope。生产者不得依赖此兼容行为。
 6. 如果没有 `visibleText` 且没有用户附件，前端应把整条 user bubble 视为纯隐藏
    reminder，不渲染气泡正文。Goal 自动续跑、objective update 等“只给模型看”的
    注入依赖这个语义。
@@ -100,22 +100,7 @@ Session；`renderSessionEventPrompt` 使用 `myagents-session-event` envelope �
 - 未被 `systemTagLabel()` 识别的 `kind` 不会自动有 badge；新增 badge tag 必须显式
   更新前端映射和测试。
 
-当前有 badge 的 tags：
-
-| Tag | Badge | 主要生产入口 |
-|-----|-------|--------------|
-| `HEARTBEAT` | Heartbeat / 心跳感知 | 普通 heartbeat；保留旧 cron event payload 的兼容格式，当前 Task 通知不使用它 |
-| `CRON_TASK` | Cron task / 定时任务 | Cron task 执行 prompt |
-| `FLOATING_BALL_CONTEXT` | Floating context / 浮球上下文 | 浮球消息上下文注入 |
-| `myagents-space-issue` | Space issue | Agent 提及 | `src/shared/agentMentions.ts::composeQueryReminder`，调用方 SessionEngine facade | 单 leading envelope 内的 `<AGENT_MENTIONS>`；正文保留完整代号，不自动执行协作 |
-| Space IssueDelivery |
-| `GOAL_CONTINUATION` | 目标模式 | Goal 自动续跑 / Goal 第一轮启动 |
-| `GOAL_CONTEXT` | 目标模式 | Goal 运行中用户普通 query 的 hidden context |
-| `TASK_DISCUSSION` | 任务讨论 | 智能创建 / Record AI 讨论首轮 |
-| `TASK_COMMENT` | Task 评论 | 本地 Task 时间线向 exact Session 注入 query |
-
-`MEMORY_UPDATE` 当前是内部纯隐藏场景，不属于有 badge 的可复用展示协议。若要让它
-或新 tag 出现在用户气泡上，先补 `systemTagLabel()`、文案资源和渲染测试。
+Badge 的 tag 与文案映射以 `Message.tsx` 的 `systemTagLabel()` 为准。它识别渠道上下文、心跳、Agent 提及、定时任务、浮球、Space Issue、Goal 和 Task 评论；`TASK_DISCUSSION` 保留用户正文，`MEMORY_UPDATE` 仅用于内部维护。
 
 ## Desktop query 的组合与重试
 
@@ -238,7 +223,7 @@ Channel 时间只在模型投影时转换为本轮电脑时区的 ISO 时间（�
 
 节流状态归 Product Session binding。首次有候选时投放，前六条中活跃身份或状态变化时下一次接纳即可更新，其余内容变化至少间隔三轮。Builtin 在 SDK 接取输入时提交节流，外部 Runtime 在 native 发送成功或实时消费回执后提交。
 
-背景板隐藏于聊天、标题、预览和搜索。版本化 `CHANNEL_CONTEXT`、`SIBLING_SESSIONS` 或 `<LITERAL_TAIL version="1"/>` 表示 envelope 之后是用户原文。即使可见原文以 `<system-reminder>` 开头，Renderer、SessionStore 与 Rust 搜索也只剥离外层产品 envelope。
+背景板隐藏于聊天、标题、预览和搜索。Renderer、SessionStore 与 Rust 搜索均按[外层协议](#协议结构)保留用户原文。
 
 主对话 Heartbeat 的投递阈值随 `<HEARTBEAT>` 内的 delivery header 固定在轮次。成功终态的静默确认保留于 transcript，桌面气泡、预览、搜索和未读使用同一静默结果。
 

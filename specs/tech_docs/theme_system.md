@@ -12,11 +12,7 @@
 | 外观偏好 | `AppearanceMode` | durable `AppConfig.appearanceMode` | `system / light / dark` |
 | 已解析明暗 | `ResolvedColorScheme` | 每个 Webview 的 Theme runtime | 当前实际使用的 `light / dark` |
 
-Production registry 的展示顺序与 canonical 注册顺序解耦，当前九套完整 Theme 的产品顺序为：
-`myagents-light`（用户可见名 `MyAgents Light`）、`myagents-default`（`MyAgents Classic`）、
-`default-black`（`MyAgents Classic2`）、`sage`、`absolutely`（`Claude`）、`linear`、`proof`、
-`codex`、`raycast`。canonical package 仍先注册并独立承担 fail-fast fallback。
-不得把 light/dark 拆成两个 Theme，也不得重新用 `theme` 字段表达 appearance。
+生产 Theme 的目录、展示顺序和名称以 `registry.ts`、各 manifest 及其契约测试为准。Canonical package 先注册并承担启动兜底。每个 Theme 同时提供 light 和 dark 两套 scheme，用户的明暗偏好独立保存。
 
 目录：
 
@@ -265,18 +261,13 @@ Space 是全局 Theme 的标准 CSS host surface：组件直接消费 root seman
 - component DOM：Hero、xterm、Monaco、Mermaid、Prism、Widget 原位更新；
 - floating DOM：snapshot → durable config → Tauri live event；
 - architecture unit + dependency-cruiser：禁止 consumer 直引 internals、禁止本地 palette/MutationObserver 回流；
-- preset contract：accepted IDs/名称/顺序精确等于九套，设置下拉直接映射 Registry 的显式产品顺序；七套 preset-built
-  Theme 的正文和实色主动作对比度不低于 4.5:1，`myagents-light` / `default-black` 分别验证新增黑色主按钮对比度并
-  逐 Token 锁定其余值等于 Claude / canonical；`verify:theme-presets` 先按 Vite production 使用的
-  esbuild CSS minifier 序列化八套实际 optional stylesheet，再经 optional factory 完成精确九套 Registry
-  注册并逐套 resolve light/dark；
-- structural surface contract：九套生产 Theme 的 light/dark 都必须让 `--global-sidebar-bg` 的亮度严格位于 `--paper` 与 `--paper-inset` 之间，并与 `--paper-elevated` 保持不同值；`GlobalSidebar`、`CustomTitleBar` 与 `TabBar` 是直接宿主消费点；用户消息的语义 token `--message-user-bg` / `--message-user-bg-a0` 在生产主题中分别引用侧栏及其透明端点，实现无边框同色气泡。其余页面与卡片不直接借用该 Token；
-- dark control contrast：九套 Theme 的 Primary 正常/hover 均验证 4.5:1，深色 action
-  surface 锁定白色/近白前景；全部 production Theme 的 dark Switch thumb 锁定为白色/近白控制面；
+- preset contract：测试锁定 Registry 的 ID、名称和展示顺序。`verify:theme-presets` 使用与生产构建一致的 CSS 序列化路径，验证可选样式注册及全部 Theme 的 light/dark 解析；
+- structural surface contract：所有生产 Theme 的 `--global-sidebar-bg` 亮度位于 `--paper` 与 `--paper-inset` 之间，并与 `--paper-elevated` 区分。Shell 直接消费侧栏 Token，用户气泡通过配对的 `--message-user-bg` 和透明端点引用同套值；
+- contrast contract：测试覆盖主按钮正常态、悬停态和录音播放器的对比度，以及深色动作前景与开关拇指的明暗要求；
 - build smoke：`build:web` 串行执行 `verify:theme-css` 与 `verify:theme-presets`；前者读取实际
   `dist/assets/*.css`，验证 font/radius/shadow/duration utility 仍引用 runtime Theme Token，且 bundle
   不存在未编译 raw `@theme`，后者防止 production `?inline` 序列化导致 preset catalog 启动时被拒绝。
 
 发布前仍必须完成视觉截图矩阵、browser dev 和 macOS/Windows 实机验证；自动化不能替代真实渲染验证。
 
-Record media 回归：`presetContrast.test.tsx` 检查九套主题两种 scheme 的媒体前景、次要文字和强调色对比；`node scripts/verify-record-media-theme.mjs webkit`（或 `chrome`）在真实浏览器验证录音、暂停、播放准备态与音轨菜单。使用合成数据，不读取用户录音。
+Record media 可用 `node scripts/verify-record-media-theme.mjs webkit`（或 `chrome`）在实际浏览器以合成数据检查录音、暂停、播放准备态和音轨菜单。

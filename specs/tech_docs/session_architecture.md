@@ -29,7 +29,7 @@ Session 不是单一对象，而是同一产品会话在不同生命周期阶段
 
 普通新会话中两个身份可能相同，这只是初始化结果，不是可依赖的不变量。读取和写入 metadata 时使用 `src/server/types/session.ts` 的当前类型，不在文档中复制完整字段表。
 
-`runtimeBinding` 是已有 Session 的执行权威，Agent/Channel 的 `runtimePreference` 只影响未来 Session。新 birth 写合法 binding 与 legacy `runtime/runtimeSource` 投影；启动迁移在 index lock 内补齐合法 legacy 行，未知组合保留证据并标记 `runtimeBindingCompatibility`，只允许读历史。Fork/snapshot 复制 binding 或 compatibility，不能用 fallback 拼接身份。
+`runtimeBinding` 是已有 Session 的执行权威。Agent 的 `runtimePreference` 和 Team AI 的聊天专属设置是出生输入。新 birth 写合法 binding 与 legacy `runtime/runtimeSource` 投影；启动迁移在 index lock 内补齐合法 legacy 行，未知组合保留证据并标记 `runtimeBindingCompatibility`，只允许读历史。Fork/snapshot 复制 binding 或 compatibility，不能用 fallback 拼接身份。
 
 ### 2.1 新建、恢复与 SDK probe
 
@@ -65,10 +65,10 @@ backend-created draft 使用 `materializationState: 'prepared'` 隐藏尚未提�
 
 - 没有 Task、Goal、IM binding 或其它非 Tab owner，且 Session 已退出主对话角色；
 - active/recovering Sidecar 没有未授权 owner；
-- Runtime 已明确 idle，或正在运行的 turn 已安全移交给 `BackgroundCompletion`；
-- Node storage mutation 成功或幂等 not-found。
+- 活跃 Runtime 已可确认空闲；运行中或状态无法核对时拒绝删除；
+- 原 writer 进程已退出，Global Sidecar 已确认删除或目标已不存在。
 
-只有满足这些条件后，Rust 才释放调用方提交且已验证的 Tab owner。失败时保留 Session 与 Tab，不能用 Renderer 的 `isGenerating`、事前端口探测或列表缓存代替最终裁决。
+只有到达这两个存储终态后，Rust 才释放调用方提交且已验证的 Tab owner。其它拒绝与失败保留 Tab owner。不能用 Renderer 的 `isGenerating`、事前端口探测或列表缓存代替最终裁决。
 
 ### 2.4 DSH 原生存储
 
@@ -94,9 +94,9 @@ Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspace
 - 尚未建立 snapshot 的兼容会话；
 - 独立的 Cloud registered Agent live-follow 场景。
 
-IM/Agent Channel 与桌面一样拥有完整 snapshot；消息、heartbeat、恢复均不回落到最新默认。新 IM Session 仅在出生时采用最高 unattended 权限。私聊 `/model` 经对应 Session Sidecar CAS 保存 snapshot，再经 SessionEngine 应用，并单独提交 Agent 默认（Team AI Agent 改为同步该 peer 的专属配置，见 `im_integration_architecture.md`「Team AI 管理投影」）；忙时下一轮生效。身份不兼容时主动创建并 handover，默认 reload 不再自动轮换。默认变化仅按既有私聊 binding 投递系统提示。
+IM/Agent Channel 与桌面一样拥有完整 snapshot；消息、heartbeat、恢复均使用该 Session 的配置。私聊 `/model` 和设置中的「全部同步」分别经已验证的会话入口更新快照，需要换 Session 时先发布目标再换绑。Agent 默认变更刷新新会话模板，已有会话的显式同步、Team AI 专属配置与权限规则见 [IM 集成](im_integration_architecture.md#43-session-配置与默认变更)。
 
-`providerRoute` 是 builtin provider/model 的 canonical identity，只持久化 provider 类型、provider id 与 model。API key、base URL、auth mode 和 aliases 始终从当前 `config.json` materialize，不能写入 Session 历史。`providerEnvJson` 只作为旧 Session 的只读兼容输入；新的 snapshot 写入必须使用 `providerRoute` 并移除 legacy env。
+`providerRoute` 是 Claude Agent SDK 和 Integrated DSH 的产品侧 Provider/模型身份，只持久化 provider 类型、provider id 与 model。运行时按当前供应商定义、用户配置及对应的认证与端点 owner 解析连接参数，这些参数不写入 Session 历史。`providerEnvJson` 作为旧 Session 的只读兼容输入，新 snapshot 使用 `providerRoute` 并移除 legacy env。
 
 MCP 也是分层 authority：Session snapshot 冻结 server ID 选择，当前 `config.json` 拥有 server definition 与全局 enabled 安全总闸。执行前的有效集合为：
 
@@ -106,7 +106,7 @@ session selected IDs
 ∩ current server definitions
 ```
 
-同 ID definition 变化需要更新 Runtime MCP surface；Project 默认变化不能改写已有 Session 的选择。 新会话与无 snapshot 的兼容解析统一读取 Agent 的选择；Agent 存在时其缺省/空选择不会回落到旧 Project 镜像，只有无 Agent 才使用 Project。桌面 pending、reset、Companion、Task 的默认解析遵循相同规则。MCP 在进入 SDK 前构建失败时，由该 Query/map owner 保存有界失败码并进入现有 effective snapshot 与 pre-warm 裁决，不能从 desired 集合中消失。
+同 ID definition 变化需要更新 Runtime MCP surface；Project 默认变化不能改写已有 Session 的选择。新会话与无 snapshot 的兼容解析统一读取 Agent 的选择；Agent 存在时其缺省/空选择不会回落到旧 Project 镜像，只有无 Agent 才使用 Project。MCP 在进入 SDK 前构建失败时，由该 Query/map owner 保存有界失败码并进入现有 effective snapshot 与 pre-warm 裁决，不能从 desired 集合中消失。
 
 系统 Codex CLI 与 Antigravity CLI 的桌面聊天菜单将模型、推理强度与权限保存至当前 Session 快照。Agent 默认变化由后续新 Session 采纳。系统 Codex 聊天可修改工具选择，既有外部 Session 代次替换在下一轮前应用。新建系统 Codex Session 的 `systemCodexMcpSelectionVersion` 确认其 MCP ID 可执行。未带该字段的旧会话保留历史，直到会话菜单明确修改 MCP 选择才启用追加。Antigravity 已有聊天的工具选择只读，恢复继续使用自己的快照。
 
@@ -114,7 +114,7 @@ session selected IDs
 
 `lastActiveAt` 是 meaningful Session activity 的排序时间，不等于最后一条真人消息时间，也不随任意 JSONL 写入变化。被 turn lifecycle 接纳的可见工作在 admission 和 terminal 更新；pre-warm、replay、silent heartbeat、Memory maintenance 与纯历史重写不更新。需要真人输入时间的调用方应读取消息时间戳。
 
-`pinnedAt` 只表示 Workspace Session 列表中的置顶顺序。置顶与 Tag 都是整理动作，不推进 `lastActiveAt`。Tag assignment 绑定 Product Session id；pending materialization 保留，Reset 与 Fork 不继承。所有 Tag mutation 由 `SessionStore` 在 sessions index 锁内以 typed intent 更新，Renderer 不提交 replacement array，也不维护第二份 Tag catalog。
+`pinnedAt` 只表示 Workspace Session 列表中的置顶顺序。置顶与 Tag 都是整理动作，不推进 `lastActiveAt`。Tag assignment 绑定 Product Session id；pending materialization 保留，另起新对话与 Fork 各有独立的 Tag 归属。所有 Tag mutation 由 `SessionStore` 在 sessions index 锁内以 typed intent 更新，Renderer 不提交 replacement array，也不维护第二份 Tag catalog。
 
 `lastTurnPreview` 与 `recentUserQueries` 由 V1/V2 SessionStore 投影。前者取最近的可见输入或成功助手终态，后者保存最近五条可见用户提问。回退、重试、fork 与原始 transcript 同步重算相关摘要。主对话侧栏和兄弟会话背景板消费同一 metadata，历史旧行可以用 `lastMessagePreview` 补足。侧栏沿用 `session:metadata-changed` 刷新后台结果。工作区搬迁后，变更同时通知已创建会话的记录路径和 `projectId` 对应的当前路径。
 
@@ -122,7 +122,7 @@ session selected IDs
 
 ### 4.1 统一 facade
 
-所有 Session 操作经 `src/server/session-engine/` 选择 adapter。Route handler 不自行判断 builtin/external，也不借用另一 Runtime 的 reset、Session 创建或 identity 逻辑。
+所有 Runtime Session 操作经 `src/server/session-engine/` 选择 adapter。Route handler 不自行判断 builtin/external，也不借用另一 Runtime 的 Session 创建或 identity 逻辑。
 
 Product Session 的 prepare/commit/rollback 由 `product-session-binding.ts` 管理。只有 adapter 完成自己的 Runtime 清理和准备后，新的 binding 才能发布。Global Sidecar 可以加载公共类型和工具，但不能建立当前 Product Session binding；Chat、IM、Inbox 也不能间接授予它此权限。
 
@@ -132,9 +132,9 @@ Product Session 的 prepare/commit/rollback 由 `product-session-binding.ts` 管
 
 ### 4.2 builtin
 
-SDK 合并后台 task-notification 时，前置通知可产生 `origin.kind=task-notification`、成功且 `num_turns=0` 的空 result 回执（0.3.276 实测不携带 `terminal_reason`）；它只确认通知被合并，不拥有产品 turn 的 terminal、usage、队列晋级或 rewind boundary。SDK iterator 在这些副作用前过滤该精确形态，其余真人、错误、取消和实际模型结果仍走原 turn owner。不能仅按空文本或零轮数忽略 result。
+SDK 合并后台 task-notification 时，前置通知可产生 `origin.kind=task-notification`、成功且 `num_turns=0` 的空 result 回执。SDK iterator 在 terminal、usage、队列晋级或 rewind boundary 结算前过滤该精确形态；其余真人、错误、取消和实际模型结果仍走原 turn owner。不能仅按空文本或零轮数忽略 result。
 
-SDK `result.modelUsage` 是按模型累计的快照；0.3.277 起恢复和 fork 后也继承累计量。`builtin-session/turn-lifecycle.ts` 在真正接纳 result 为产品 turn 时按上一快照求差，`transcript-persistence.ts` 将本轮增量和原始累计快照写进 Product turn usage；有 assistant 时也写进消息 usage。新 Query 从当前 Product transcript 最近的 turn 快照恢复基线，包括没有 assistant 的 `/compact` 控制回合；rewind 截断的历史自然裁剪该基线。`conversation_reset` 记录空基线，避免下一次 Query 沿用清空前累计量。升级前的历史没有原始快照，首次恢复只采用 SDK 的扁平 `result.usage` 作为保守近似，并从该轮开始建立精确基线。空的后台通知回执及自动重试结果不推进基线；最终失败的重试结果仍记录实际用量。
+SDK `result.modelUsage` 是按模型累计的快照，恢复和 fork 会继承累计量。`builtin-session/turn-lifecycle.ts` 在真正接纳 result 为产品 turn 时按上一快照求差，`transcript-persistence.ts` 将本轮增量和原始累计快照写进 Product turn usage；有 assistant 时也写进消息 usage。新 Query 从当前 Product transcript 最近的 turn 快照恢复基线，包括没有 assistant 的 `/compact` 控制回合；rewind 截断的历史自然裁剪该基线。`conversation_reset` 记录空基线，避免下一次 Query 沿用清空前累计量。升级前的历史没有原始快照，首次恢复只采用 SDK 的扁平 `result.usage` 作为保守近似，并从该轮开始建立精确基线。空的后台通知回执及自动重试结果不推进基线；最终失败的重试结果仍记录实际用量。
 
 `src/server/agent-session.ts` 是 builtin 的 public facade。可变状态按 owner 分布在 `src/server/builtin-session/`：
 
@@ -164,7 +164,7 @@ Builtin 中断请求由 `builtin-session/interrupt.ts` 在既有 Session 内按�
 
 普通 turn Stop 不等于关闭整个 Query。V1 / V2 都在逻辑结算点记录 terminal，持久化完成回调只发布捕获的记录，不写回当前 turn。SDK iterator 在该停止期间或停止 terminal 后退出时，Query catch 使用本 Query 生命周期内产生的停止记录，不能再把已停止回合改写为错误；启动时继承的旧记录不能抑制替代 Query 的启动失败；未接纳输入时只发布 Session 错误，不调用 turn 结算，未发送输入由既有队列 finalization 恢复或取消。新输入 / turn 接纳通过 `resetTurnUsage` 清除旧 terminal，真实后续失败继续按错误处理。Windows 无确定根因的 exit 1 只展示退出事实，stderr 尾巴保留在日志中，不作为面向用户的故障原因。
 
-SDK background Agent/Bash 与父 turn 共用同一个 Query 和 Sidecar。自动 deferred restart、MCP 变更与 rewind 退休以该 Query 的 `background_tasks_changed` 活动快照裁决，真实后台工作结束的整表更新会重新推进延迟重建；ambient 监听和仅用于展示的 task 边沿记录不阻塞重建；显式 Stop、Reset、Session switch、应用退出和真实 Query crash 仍可终止。
+SDK background Agent/Bash 与父 turn 共用同一个 Query 和 Sidecar。自动 deferred restart、MCP 变更与 rewind 退休以该 Query 的 `background_tasks_changed` 活动快照裁决，真实后台工作结束的整表更新会重新推进延迟重建。Ambient 监听和仅用于展示的 task 边沿记录不阻塞重建。显式停止、SDK Query 的内部退役、应用退出和 Query crash 可终止后台工作。桌面另起新对话通过 Tab owner 交接，具体规则见下文。
 
 后台执行活跃性由 exact Query 的 SDK `background_tasks_changed.tasks` 整表替换，排除 `ambient`；Query replacement 时清空。它通过 SessionEngine live snapshot 的 `hasBackgroundWork` 提供给调度。不能从任务卡片或 start/terminal edge registry 推断：前台任务也可能发 start，前台转后台未必重发 start，ambient 监听也不应阻塞 Goal。
 
@@ -265,7 +265,7 @@ Space Issue Delivery 复用 Inbox admission，但使用专用 `myagents-space-is
 
 `SessionStore` 用 `sessions.json` 固定格式和 metadata；旧 Session 沿用 `sessions/` 的原 JSON/JSONL 读写，新建及 fork 目标固定到 `sessions-v2/` 的内容操作日志。无迁移、双写或 V2→V1 fallback。路径先经过 canonical Session id validation。
 
-V2 的 live projection 与异步 writer 同属 SessionStore。约 100 ms 的持续批次保存未结束内容，插话产生稳定展示段，完整帧/工具/附件更新原目标。待写队列无容量上限，持续故障时接受积压的内存风险；保存失败或挂起只报告产品记录异常与 toast，不主动阻断 AI。显式 fork/rewind/reset/delete 仍守自身 lifecycle 和物理写权限边界。格式、恢复与接口细节见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+V2 的 live projection 与异步 writer 同属 SessionStore。普通 AI 执行与后台保存分别结算；Fork、Rewind、Retry 和 Delete 仍遵守各自的生命周期与物理写权限。插话分段、写入与恢复细节见 [Product Session 历史 V2](session_transcript_v2.md)。
 
 ### 6.2 MyAgents 与 SDK 双重存储
 
@@ -290,7 +290,9 @@ SSE transport 断开不代表用户取消，也不拥有 abort 权限。turn 继
 
 原 Tab 换新以已发布目标的工作目录接入。旧、新物理 SSE 各有独立订阅键，两个 Session 上的逻辑 Tab owner 一致。目标 `chat:init` 或同代快照应用后释放旧订阅，并在 Rust 释放旧 Tab owner 时交接仍在执行的工作。即使来源使用 pending key，换到另一个已发布会话也重新订阅。若另一次独立换新取代尚未就绪的目标，Tab 结算已放弃的交接链。
 
-Renderer 的 execution activity 由 `TabProvider` / Companion 对当前 Session 的 REST snapshot 与 `chat:status` 投影。`chat:message-complete/stopped/error` 只结束一轮的消息展示，不能把整个 Session 改为空闲：Builtin 有排队工作时持续 running，不会重复广播相同状态。消息归档只清 streaming 引用；backend idle/error、Session reset 或 replacement 才清 execution activity。不要通过增加另一个 `isGenerating` truth source 或延时隐藏状态错位。
+从运行环境菜单选择「接续当前会话」时，来源必须已有正式 Session ID。App 将一条可见的接续请求绑定到已发布的目标，由目标 Tab 在连接和配置恢复之后认领一次，按目标 Session 的执行快照发送。请求引导目标 AI 通过 `myagents session get` 读取来源历史，目标仍拥有独立的产品历史和原生 Runtime 身份。
+
+Renderer 的 execution activity 由 `TabProvider` / Companion 对当前 Session 的 REST snapshot 与 `chat:status` 投影。`chat:message-complete/stopped/error` 只结束一轮的消息展示，不能把整个 Session 改为空闲：Builtin 有排队工作时持续 running，不会重复广播相同状态。消息归档只清 streaming 引用；backend idle/error 或 Session 切换才清 execution activity。不要通过增加另一个 `isGenerating` truth source 或延时隐藏状态错位。
 
 Builtin 手动强制发送在旧 turn result 中把 in-flight 项从队列交给执行时，必须先保留 execution activity，再清 queue slot；旧 turn cleanup 同时检查这次已接纳的 continuation，不能仅因队列为空广播 idle。这个交接事实复用 turn lifecycle 的既有判断，不由 Renderer 根据消息气泡补推。
 
@@ -347,7 +349,7 @@ Sidecar ready 而 External/DSH Product Session 尚未绑定 workspace owner 时�
 `sidecarConfigDisposition` 约束 desktop writer；Runtime config policy 还必须约束 IM 等其它 writer。已有 `configSnapshotAt` 的 Session 保持 snapshot authority：
 
 - desktop 用户主动修改先写 Session snapshot，再经 desktop source 应用；
-- IM warm/sync 不覆盖 owned model/provider/permission/reasoning；
+- 普通 IM 唤醒和配置刷新沿用 owned snapshot；显式「全部同步」通过 SessionStore 提交已验证的 snapshot 变更，再由 SessionEngine 应用；
 - IM 每轮需要的 channel 配置通过 send context 在 admission 时解析；
 - external Runtime 先执行 source-aware filtering，再把合法配置 operation 加入 turn-boundary queue；
 - Task 配置只初始化新的 Task Session，已有 Session 继续使用自己的 snapshot。

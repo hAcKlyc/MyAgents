@@ -49,6 +49,7 @@ replacement id.
 - `record_detail`
 - `speech_tool_card`
 - `bug_report`
+- `space_tools`
 - `agent_setup`
 - `cmd_k`
 - `external_link`
@@ -73,6 +74,7 @@ same navigation surface.
 - `thought_alignment`
 - `workspace_init`
 - `support_diagnostics`
+- `tool_install`
 - `new_chat`
 - `fork`
 - `unknown`
@@ -81,8 +83,8 @@ same navigation surface.
 
 Events that describe session or turn execution carry:
 
-- `runtime`: execution runtime (`builtin`, `dsh`, `claude-code`, or `codex`;
-  `unknown` on renderer fallback paths).
+- `runtime`: the shared `RuntimeType` from `src/shared/types/runtime.ts`, with
+  `unknown` available on renderer fallback paths.
 - `runtime_source`: runtime owner source. `builtin` / `unknown` report `null`;
   DSH reports `integrated`; external runtime turns report `system-cli` for user-installed CLIs or
   `managed-provider` for product-managed runtime-backed Providers such as

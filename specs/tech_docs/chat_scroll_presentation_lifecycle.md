@@ -99,7 +99,7 @@ Virtuoso 的 Footer 必须使用模块级稳定组件类型，动态内容通过
 
 ### 行高精度与最终滚动范围
 
-行、Header、Footer 的真实 `getBoundingClientRect()` 尺寸保留小数；不能逐项 `Math.round()`。已复现的 5px 末尾偏差来自 14 行各丢失 0.34375px，末行丢失 0.390625px：模型总高 5882px，真实内容高 5887.203125px，`scrollToIndex(LAST/end)` 因此落到实际底部上方 5px。没有尺寸变化时不会再发生结算，增加重试或空 React 更新只会掩盖模型错误。
+行、Header、Footer 的真实 `getBoundingClientRect()` 尺寸保留小数。逐项取整的误差会随行数累积，导致 `scrollToIndex(LAST/end)` 无法定位实际末端。没有尺寸变化时不会再发生结算，增加重试或空 React 更新无法修复尺寸模型。
 
 浏览器的原生滚动范围还会取整；仅保留行高精度，连续输出时 Footer 仍会因总高度的小数余量而发生不足 1px 的位移。锁定版本补丁在 Virtuoso 的垂直 element viewport 布局边界统一处理：令 `E = totalListHeight + deviation`，既有 extent 节点投影 `ceil(E)`，主列表既有 trailing padding 增加 `ceil(E) - E`。这只是当前总高度的无状态布局投影，余量小于 1px；不改变每行尺寸，不持有另一个高度缓存。余量位于被测量的行和 Footer 外，因而不会反馈进入尺寸模型；真实内容缩短仍正常触发测量与范围回收。Window/custom scroll parent 和 horizontal 不采用该 element viewport 尾部投影。
 
@@ -123,7 +123,7 @@ MessageList 将 `followOutput` 固定为 `false`，因为 react-virtuoso 4.18.3 
 
 `ChatBootOverlay` 只展示居中的启动状态；deferred / Suspense fallback 与 mounted Chat 使用相同外壳，保留原有 300 ms 退场动画，不在遮罩中复制用户气泡。
 
-带 `initialMessage` 的 Chat 用本次发送的 `clientRequestId` 关联后台接纳后的用户行，只有真实 MessageList 的 `itemsRendered` 提交该行时才正常退场。前端 optimistic 气泡、Fork 的旧历史、Runtime `starting/running` 与 assistant 输出都不能代替这一呈现边界。TabProvider 的即时发送投影、loading、后台初始化与 canonical 接替继续照常运行；不等待 AI 回答。
+使用启动遮罩的 Chat 若带首条启动消息，会以 `clientRequestId` 关联后台接纳后的用户行，只有真实 MessageList 的 `itemsRendered` 提交该行时才正常退场。前端 optimistic 气泡、Fork 的旧历史、Runtime `starting/running` 与 assistant 输出都不能代替这一呈现边界。TabProvider 的即时发送投影、loading、后台初始化与 canonical 接替继续照常运行。原 Tab 换新时的接续消息是目标就绪后发送的普通输入，见 [Session 的 REST snapshot 与 SSE](session_architecture.md#63-rest-snapshot-与-sse)。
 
 MessageList 的呈现准入与 recovery fence 继续由现有 owner 裁决；不可呈现时不发布可供启动退场的行，但仍通知滚动 owner，让 recovery 可正常结算。无首条消息的入口在连接及恢复就绪后退场；普通 Cron 在任务创建完成后退场，因为它可能只安排未来执行、不产生当前 Tab 的 query。发送失败与待处理的人类交互允许立即展示相应操作，保留原有 30 秒无响应逃生超时。
 

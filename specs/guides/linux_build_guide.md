@@ -109,4 +109,4 @@ Linux 的 Provider 列表过滤托管 Codex 与 CLIProxy/Antigravity，禁止托
 
 隐藏的内置 Provider 仍是合法配置项，不能被 Settings 的无效 ID 清理删除。保存代理范围或启用/排序时，ConfigProvider 在既有配置锁内从磁盘最新状态保留隐藏项；可见列表不承担完整持久化配置的权威。
 
-浏览器 Chromium/Headless Shell/FFmpeg 通过既有 Rust resource owner 按需下载，不随普通安装包预装。Mino 与其它 bundled workspaces 只初始化新工作区，不覆盖用户已有副本。
+托管浏览器由 Rust resource owner 按需下载锁定的官方有头 Chromium 包。App 安装包只附带控制代码。Mino 与其它 bundled workspaces 只用于初始化新工作区。

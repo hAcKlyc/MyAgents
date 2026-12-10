@@ -81,15 +81,7 @@ myagents-releases/
 
 ### Git 安装包（构建必需）
 
-NSIS 安装程序会内置 Git for Windows，需要手动放置安装包：
-
-1. 下载 Git for Windows：https://git-scm.com/downloads/win
-2. 将安装包重命名为 `Git-Installer.exe`
-3. 放置到 `src-tauri/nsis/Git-Installer.exe`
-
-> **注意**：此文件已加入 `.gitignore`，不会提交到仓库
-
----
+`setup_windows.ps1` 下载锁定的 Git for Windows 安装包，并用 Authenticode 验证已有文件和新下载。正式构建检查 `src-tauri/nsis/Git-Installer.exe`，缺失时先重跑 setup。网络下载失败时，按 setup 输出的固定 URL 和路径手动补齐，并重新运行 setup 完成验证。该文件属于本地构建资源。
 
 ## 构建流程
 
@@ -142,7 +134,7 @@ Sherpa 的附加宏通过 `CMAKE_CXX_FLAGS_INIT` 传入，不能覆盖 `CMAKE_CX
 
 1. **加载环境配置** - 从 `.env` 读取签名密钥
 2. **检查依赖与原生推理 preflight** - 验证 Rust/rustup、npm，补齐固定 Rust components/Windows target，初始化 MSVC 环境，并在下载、清理或构建前检查 CMake 3.28+/MSVC
-3. **配置生产 CSP** - 更新安全策略
+3. **验证生产 CSP** - 核对 Tauri 配置中 Windows IPC 等规则
 4. **TypeScript 类型检查** - 确保代码无类型错误
 5. **构建前端和服务端** - 打包服务端代码、复制 SDK 依赖、构建前端
 6. **构建 Tauri 应用** - 生成 NSIS 安装包
@@ -177,7 +169,7 @@ src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/
 
 1. 已运行 `build_windows.ps1` 完成构建
 2. `.env` 中配置了 R2 凭证
-3. 已安装 rclone
+3. 已安装 rclone，且已建好对应版本的 GitHub Release，供发布脚本附加 NSIS 安装包
 
 **运行方式**：
 
@@ -195,7 +187,7 @@ src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/
 6. **上传构建产物** - 上传到 R2
 7. **上传更新清单** - 上传 JSON 文件
 
-`publish_windows.ps1` 只发布 Windows 桌面 App 和自动更新清单，不上传 Managed Codex Runtime，也不上传「浏览器」Chromium 资源。
+`publish_windows.ps1` 负责 Windows 桌面产物及更新清单，随后调用 `upload_github_release_win.ps1` 附加 NSIS 安装包。R2 上传成功但 GitHub 附件上传失败时，可单独重试该上传脚本。Managed Codex 与托管浏览器资源遵循各自的交付流程。
 
 ### publish_managed_codex_runtime.ps1
 
@@ -342,13 +334,7 @@ curl -s https://download.myagents.io/update/latest_win.json
 
 ### 代码签名
 
-当前 Windows 版本**未签名**，用户首次运行时会看到 SmartScreen 警告：
-
-> "Windows 已保护你的电脑"
-
-用户需要点击"更多信息" → "仍要运行"。
-
-后续如需消除此警告，需购买 Windows 代码签名证书（EV 证书可直接获得信任）。
+当前 Tauri 配置的 Windows Authenticode 证书指纹为空。Tauri updater 的 `.sig` 使用单独的签名机制，验收时分别核对安装包的 Authenticode 状态和 updater 签名。Windows 可能依据安装包签名和声誉显示 SmartScreen 提示。
 
 ### 路径问题
 
@@ -436,60 +422,11 @@ Get-Process | Where-Object { $_.ProcessName -eq "node" }
 netstat -ano | findstr "31415"
 ```
 
-### 升级体验问题
+### 覆盖安装和自动更新
 
-**安装新版本时提示必须先卸载旧版本**
+在保留用户数据的测试环境验证手动覆盖和同版本重装。检查安装前清理旧 `nodejs/` 后，新版 Node/npm/npx 可执行，工作区、供应商配置和会话均可恢复。应用数据通常位于用户的 `%USERPROFILE%\.myagents`，WebView2 数据目录属于独立的系统投影。
 
-**问题描述**：
-从 v0.1.6 升级到 v0.1.7 时，双击安装包后提示"建议卸载现有版本"，用户必须手动卸载后才能安装新版本。
-
-**根本原因**：
-Tauri NSIS 安装程序的默认行为会在检测到旧版本时推荐卸载。
-
-**解决方案**：
-
-1. **配置 allowDowngrades**（已在 v0.1.7 实施）
-
-   在 `src-tauri/tauri.conf.json` 中显式设置：
-   ```json
-   {
-     "bundle": {
-       "windows": {
-         "allowDowngrades": true,
-         "nsis": {
-           "installMode": "currentUser",
-           "languages": ["SimpChinese", "English"]
-         }
-       }
-     }
-   }
-   ```
-
-   效果：安装提示中应该提供"不卸载，继续"选项。
-
-2. **使用自动更新（推荐）**
-
-   最佳体验是不要手动安装，使用内置的自动更新功能：
-   - 应用启动时自动检测更新
-   - 后台下载更新包
-   - 提示用户"重启以更新"
-   - 自动安装，无需手动操作
-
-   详见 [自动更新系统](../tech_docs/auto_update.md)
-
-3. **验证测试步骤**
-
-   ```powershell
-   # 1. 确保已安装旧版本
-   # 2. 双击新版本安装包
-   # 3. 查看安装提示是否有"不卸载，继续"或"继续安装"按钮
-   # 4. 选择继续安装（不卸载）
-   # 5. 验证安装后版本号和用户数据是否保留
-   ```
-
-**注意事项**：
-- 覆盖安装后，用户数据（Projects、Providers）应该保留在 `%APPDATA%\MyAgents`
-- 如遇到 WebView 缓存问题，可清理 `%LOCALAPPDATA%\MyAgents\EBWebView`
+应用内更新另需验证签名包的下载、重启后恢复、点击安装、旧进程树停止与新版本启动。手动或自动更新都使用同一 NSIS 资源清理入口。完整流程见 [自动更新系统](../tech_docs/auto_update.md#windows-installer-handoff)。
 
 ### 发布问题
 

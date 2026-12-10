@@ -39,9 +39,7 @@ Task 的核心职责：
 
 `cmd_all_agents_status` 的实时权威在 Rust。Renderer 复用 `taskCenterStore` 的 `agentStatuses` 切片；`useAgentStatuses` 是其窄订阅，不拥有独立轮询，也不启动 TaskCenter 的 Session/Task 全量抓取。多个 Chat 共用一个 5 秒周期与一个状态变化监听；TaskCenter 全量/按需装饰读取复用该请求入口，有 Chat 周期时不另发周期状态请求。
 
-状态变化事件和显式刷新可以取代在途旧读取，只有当前请求可发布；等值响应保留引用。Agent 状态独立发布，不随较慢的 TaskCenter 全量结果再次写回，避免后到的会话装饰覆盖已更新状态。最后一个相关需求退出后释放相应监听/定时器，保留可供重挂载立即展示的健康投影；读取失败不清空旧数据。
-
-最后一个持续需求退出时，释放监听与定时器并断开在途请求的复用指针；这不撤销应用级一次性状态读取的发布权，侧边栏/搜索仍可拿到结果。新的挂载会另起读取、推进 Agent 状态序号，旧响应不能覆盖新值。请求复用由指针决定，发布新鲜度由独立状态序号决定，不借 Session 读取状态推断 Agent 状态需求。
+状态变化事件和显式刷新可以取代在途旧读取，只有当前序号可发布；等值响应保留引用，读取失败保留旧数据。Agent 状态独立发布，较慢的 TaskCenter 全量结果无权回写。最后一个持续订阅退出时，释放监听、定时器和请求复用指针；侧栏和搜索的一次性读取仍可在序号有效时发布。新挂载另起读取并推进序号。
 
 ```text
 Todo -> Running -> Verifying -> Done
@@ -241,7 +239,7 @@ Goal 是 Session 状态，不是 Task execution mode：
 - App Shell 只挂一个 `DispatchTaskDialog`。智能创建与 Record AI 讨论共用 discussion builder、runtime selection、required product Skill 和新 Chat launch；确认前不写 Task。
 - 讨论原始输入由 Rust 的 `task-discussions/<discussionId>/input.json` 保管：跳转前写入完整正文、typed `TASK_DISCUSSION` scope、必需 Skill 的精确契约和 clientRequestId。保存失败不交接；Tab 只持久化 discussion locator，允许尚未 materialize 的 discussion Tab 恢复，但不从磁盘自动发送。pending discussion 的 transport/send 要等待原 Session birth owner 裁决；重载先提供恢复与显式启动重试，托管模型必须先创建真实 metadata，再附着 Sidecar。
 - HTTP send receipt 只确认请求/队列接纳，不能证明 Skill dispatch 或 transcript 已持久保存。真实 user transcript（clientRequestId 或同一 typed discussion scope）到达后，历史接管恢复入口；原始 input 作为不可覆盖的讨论 artifact 留存，HTTP 成功和关闭 Tab 均不删除它。当前不设自动清理策略，讨论目录需整体保留，直到显式清理其 artifacts。
-- 恢复提供原文查看、复制和完整契约重试。响应丢失显示“发送状态未确认”，先核对历史/队列再由用户明确重试；clientRequestId 只作关联，不承诺服务端幂等。`DesktopQueryDraft` 随持久 user message 保存 required Skill，原生 retry 仍经普通 admission 校验；旧 typed discussion annotation 补当前 canonical requirement，用户文本中的 XML 不获得此权限。旧目录没有正文时不推测恢复。明确 reset 与普通 pending→real materialization 分开：前者清掉 discussion locator 和 composer annotations，后者保留首轮契约；旧发送回执不能更新另一个 conversation 的投影。
+- 恢复提供原文查看、复制和完整契约重试。响应丢失显示“发送状态未确认”，先核对历史/队列再由用户明确重试；clientRequestId 只作关联，不承诺服务端幂等。`DesktopQueryDraft` 随持久 user message 保存 required Skill，原生 retry 仍经普通 admission 校验；旧 typed discussion annotation 补当前 canonical requirement，用户文本中的 XML 不获得此权限。旧目录没有正文时不推测恢复。Tab 换到已发布的新会话时清除 discussion locator 和 composer annotations；pending→real 实体化保留本次讨论的首轮契约。旧发送回执不能更新另一个 conversation 的投影。
 - text Record 把当前完整正文作为用户可见 query；audio Record 只引用 `RecordStore` 在源 Record 根目录保证刷新的唯一 `content.md`。隐藏 reminder 只携带执行所需的 scope、Record identity/path 和文稿路径。
 - 手动创建与编辑只写完整 `task.md`。`workspaceId + workspacePath` 由 TaskStore 在同一写锁内成对更新；周期专属字段不能从隐藏表单值进入一次性 Task。
 - 任务中心的 Record 区只订阅 RecordStore change event，不轮询或复制 Recording/Speech 状态；详情从对应 authority 读取 snapshot。Record 与 Task 删除是独立事务。
@@ -249,12 +247,9 @@ Goal 是 Session 状态，不是 Task execution mode：
 - Command Task 的 test、check-now、run-now、reset 分别调用对应应用入口。新建 `single-session` Task 必须先 materialize 并持久化真实 `preselectedSessionId`。
 
 
-### Retained Task audit reads
+### 已删除 Task 的审计读取
 
-A deleted ordinary Task remains readable through get, comments, comment pagination/context
-and runs. TaskStore decides this read identity; the Cron scheduling projection is not a
-read authority. Comment insertion still rejects deleted Tasks. CLI schedule flags select
-recurring/scheduled mode when omitted, rather than leaving accepted schedule fields unused.
+普通 Task 删除后仍可通过 TaskStore 读取记录、评论、分页或上下文与运行历史。Cron 调度投影不参与审计读取。已删除任务拒绝新增评论。
 
 
 ### Task 通知策略与投递记录
@@ -284,10 +279,10 @@ TaskStore 在同一结算事务的 `lastExecution.notification` 保存本轮通�
 
 旧 `botChannelId` 唯一归属 Agent 时保留跨 Channel 自动选择语义；独立 Bot 保留连接范围。旧 `botThread` 不作为精确聊天地址启用，目标缺失或归属有歧义时留下可见诊断。未知通知版本使 TaskStore 只读，防止有损重写。Cron GUI/DTO 传递统一通知结构，旧 `delivery`/`notifyEnabled` 仅在兼容入口转换；局部更新不得覆盖未指定字段。
 
-命中通知订阅的执行事件及其终态，在提交结果的同一 TaskStore 事务中合并通知意图，固定当时的策略与结果。需要 IM 投递或报告策略错误的意图写入 `notificationDeliveries`；仅桌面通知的意图不保存到该列表。IM 通知作业可据此恢复，业务任务不因投递失败重新运行。记录数量及结果、准备文本大小有明确上限，具体值见 `task/notification.rs`；超限报告失败并保留执行 Session，不挤掉待发通知。桌面通知独立尽力发送，不持久重放。
+命中通知订阅的事件在提交结果的同一 TaskStore 事务中合并，固定当时的策略与结果。需要 IM、主对话投递或报告策略错误的意图写入 `notificationDeliveries`，由通知作业恢复；执行任务本身不会因投递失败重跑。桌面通知独立发送，无持久重放。记录数量和结果大小受 `task/notification.rs` 的限制；超限报告失败、保留执行 Session 和既有待发通知。
 
-主对话意图使用相同 TaskStore 事务与 `notification_worker`。记录冻结工作区和关联 Agent，投递及准入按 `im::primary_session` 核对当前主对话，换新后已接纳的轮次留在原 Session。主对话与 IM 共用同一个任务事件，分别记录投递反馈，同一目标 Session 共用一次接纳。仅主对话投送以独立轮次执行，并关闭该轮 IM 自动镜像。
+主对话意图使用相同 TaskStore 事务与 `notification_worker`。记录冻结工作区和关联 Agent，投递及准入按 `im::primary_session` 核对当前主对话，换新后已接纳的轮次留在原 Session。主对话与 IM 共用同一个任务事件，分别记录投递反馈，同一目标 Session 共用一次接纳。投往其他 Session 的仅主对话通知创建独立轮次，并关闭该轮 IM 自动镜像。
 
 每条记录有稳定的 `deliveryId`，每次尝试有独立的 `attemptId`，后者同时作为转述队列的 `queueId`。Session 接纳回执必须匹配准确的 attempt；迟到回执必须匹配当前尝试与目标 Session。新增通知以 `handed-off` 表示目标 Session 已接纳，不代表 IM 已发送；旧版的 prepared/sending/sent/suppressed/partial 保留历史语义，准确枚举见共享 Task 类型。重启后无法确认完成的准备或发送转为 `unknown`；`unknown`/`partial` 不自动重试，用户明确 `resend` 才承担重复风险。删除 Task 时在同一事务取消未交接记录；停止、重跑和归档不等于取消通知，已被 Session 接纳的信息无法收回。旧 suppressed 可手动 retry；升级不自动补发。旧 prepared 尚未外发，恢复为 waiting 并交接原始事件，不再发旧准备文本。
 
-`notification_worker` 解析并固定聊天地址，复用 ChannelOwner、Inbox 和 SessionEngine。`admitTaskNotification` 使用普通 `enqueueInboxMessage` 与精确 `dispatchAcceptance`：排队 ACK 不等于已交接，真正接纳后记录 `handed-off`，不等待模型回复，不代替目标 Session 向 IM 发送。目标按实际执行轮的 auto/tool_only 模式决定是否及如何通知用户，模式不阻断 Task 信息入站。排队后的 `beforeDispatch` 检查绑定，换绑则重解析同一个聊天。已接纳后的模型或 IM 失败不改判交接状态；不增加 Task 执行次数，不创建 replyBack。执行 Session 已是目标 Session 时复用已有结果，状态事件在同 Session 只补 transcript 记录；其他状态事件也进入普通 Inbox。未知交接不自动重试。
+`notification_worker` 为 IM 固定聊天地址，为主对话票据保留工作区和 Agent，并使用当前绑定选取目标 Session。`admitTaskNotification` 通过 Inbox 与 SessionEngine 接纳，排队 ACK 后仍需精确的 `dispatchAcceptance` 才能记录 `handed-off`。目标按本轮 auto/tool_only 模式决定是否及如何对 IM 外发。排队后换绑时作业重解析既定目标；已接纳后的模型或 IM 失败不改判交接状态，也不增加 Task 执行次数。执行 Session 已是目标时复用已有结果，状态事件只补 transcript 记录；投给其他 Session 的状态事件沿普通 Inbox 进入。

@@ -151,7 +151,7 @@ IM 请求的结束通知在所属 operation 上只消费一次；Runtime 停止�
 
 private 和 group 使用不同、稳定的 peer session key。每个 binding 记录 Product Session id、workspace 和当前 Sidecar 信息。执行租约由 `SidecarOwner::Agent("{channel_id}:{session_key}")` 表达，同平台两个 Bot 服务相同 peer 时仍有独立 owner。
 
-IM与Desktop可以共享同一个Product Session，但owner保持独立。Tab关闭只释放Tab，Channel轮换只释放目标Agent owner；两边都不能reset或迁移无关使用方的owner。
+IM 与桌面可共享同一个 Product Session，双方各自持有 owner。Tab 关闭只释放对应 Tab owner，渠道换绑只释放对应 Agent owner。
 
 peer binding 是持久关联，Agent owner 是当前进程的执行租约。桌面原 Tab 换新始终打开新发布的 Session，普通渠道绑定留在来源。私聊 `/new` 轮换 binding，活跃来源经 SidecarManager 取得当前 generation 冻结运行配置，保留历史与其它使用方。恢复旧格式时，Router、私聊历史和主对话绑定使用同一套 Agent peer key。
 
@@ -241,7 +241,7 @@ ReplySlot只服务产生它的Channel user request。一个request结束后，De
 | IM user request | none | ReplyRouter |
 | Session Inbox / 普通后台消息 | none | Session binding |
 | Heartbeat / Agent Channel Goal | none | caller-owned |
-| Task result Inbox | none | Session binding |
+| Task result Inbox | none | IM 目标使用 Session binding；仅投主对话时为 none |
 | Memory或明确静默turn | none | none |
 
 builtin/external各自在真实turn owner中capture完整text block，成功terminal后交给`im-mirror.ts`transport。V1保留原有保存完成后的投递顺序；V2在SessionStore内存接纳、排队保存后即可投递，产品写盘失败不改变AI成功结果或阻止投递。失败、停止、被重试撤回、空文本、thinking/tool/subagent和`NO_REPLY`不投递。`SessionOrigin`与`InteractionScenario`只描述归因/prompt，不能推导delivery owner。
@@ -338,9 +338,7 @@ request registry的清理权在admission route与runtime之间明确移交：adm
 
 ### 9.1 private target
 
-个人主动 Agent 的 Heartbeat 持有 `AgentInstance` 的单一 runner。Tick 与 `/api/im/wake` 取得已发布的主对话并经 SessionEngine 唤醒。一次请求携带预期 Session、Sidecar 代次和本次手动文字，Runtime 准备完成时由 Rust 核对主角色、开关与进程代次。零在线目标仍执行桌面轮次。非静默成功回复按当前在线绑定的各自渠道设置投递，换新后的旧轮次继续属于原 Session。归档与模式对账负责收敛 runner。
-
-主对话唤醒携带其 Session 与 Sidecar generation，手动文字随本次请求交接。SessionEngine 在 Runtime 准备后向 Rust 核验当前主角色，废止的请求保留无关的待处理事件。手动命令仍以 runner 接纳唤醒信号为回执。
+`AgentInstance` 为个人主动 Agent 持有一个 Heartbeat runner。Tick 与 `/api/im/wake` 取得已发布的主对话，经 SessionEngine 唤醒；手动命令以 runner 接纳信号为回执。请求携带预期 Session、Sidecar 代次和本次手动文字，Runtime 准备就绪后由 Rust 核对主角色、开关与代次。零在线目标仍可执行。非静默成功回复按当前在线绑定的各自渠道设置投递；换新后已接纳轮次继续属于原 Session。归档与模式对账负责收敛 runner。
 
 Team AI 等沿私聊选址的 Heartbeat 路径复用 `lastActivePrivateTarget { channelId, sessionKey }`。该字段只由私聊用户消息或 handover 更新，群聊活动不能覆盖。Task 仅在显式选择 Agent 范围的最近私聊时复用这里的选址规则。
 
@@ -420,7 +418,10 @@ Channel credential、token、App Secret和provider env不得进入日志、analy
 | `src-tauri/src/im/{telegram,feishu,dingtalk}.rs` | native adapters |
 | `src-tauri/src/im/bridge.rs` | Plugin Bridge process/transport owner |
 | `src-tauri/src/im/{buffer,group_history,handover}.rs` | buffer、group context与surface handover |
-| `src-tauri/src/im/{health,heartbeat,runtime_change}.rs` | health、private wake与Runtime drift |
+| `src-tauri/src/im/health.rs`、`heartbeat.rs` | 渠道状态和持久路由投影、主对话与私聊的心跳执行 |
+| `src-tauri/src/im/primary_session.rs` | 助理主对话发布、绑定配置与路由投影 |
+| `src-tauri/src/im/runtime_change.rs` | 离线历史配置快照兼容核对 |
+| `src-tauri/src/im/team_ai/sync_defaults.rs`、`src/server/routes/agent-im-sync.ts` | 已保存默认设置的显式同步、目标校验与 Session 写入 |
 | `src-tauri/src/memory_auto_update.rs` | Memory Update managed task/config owner |
 | `src/server/session-engine/` | Runtime-neutral IM admission与turn result |
 | `src/server/tools/im-bridge-tools.ts` | Bridge MCP surface与request context |

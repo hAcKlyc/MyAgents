@@ -38,20 +38,11 @@ UI 日志缓冲由 `frontendLogger.ts` 管理，单窗口最多保留 5,000 条�
 
 | 来源 | 持久化方式 | 说明 |
 |------|-----------|------|
-| React | 前端 buffer → `/api/unified-log` | 批量发送，500ms debounce |
+| React | 前端 buffer → Rust 代理 → Global Sidecar `/api/unified-log` | 500ms 批量窗口，累计 50 条时提前发送 |
 | NODE | 服务端 `UnifiedLogger.ts` queue + 100ms flusher | 延后批量同步文件写入、有界队列 1000，50MB rotation，overflow 计数告警 |
 | Rust | `logger.rs` bounded mpsc + BufWriter | async/bounded writer，200ms flush，overflow 计数告警；Rust 侧仍直接写文件避免循环 |
 
-Rust 日志直接在 Rust 侧写入文件，而不是通过前端 API，这样可以避免日志循环：
-```
-❌ Rust log → 前端 → POST /api/unified-log → Rust proxy 日志 → 新 Rust log → ...
-✅ Rust log → logger.rs bounded writer → 直接写入文件 (无循环)
-```
-
-Node/Rust 日志都不是 per-call 同步写入：
-
-- Node `UnifiedLogger.ts`：in-memory queue、100ms flusher、bounded queue、drop counter、50MB per-file rotation、exit drain。
-- Rust `logger.rs`：bounded mpsc、single writer task、`BufWriter<File>`、200ms flush、drop counter、pre-init sync fallback。
+Rust 直接持久化；`log:rust` 只供窗口展示。回送前端持久化 API 会让代理日志进入自身的采集链路。Node 在退出时尝试排空缓冲，Rust 在 writer 初始化前支持同步写入。
 
 同一条 Node 日志必须只有一个文件持久化 owner。Sidecar logger 初始化后，`console.log/warn/error/debug` 与 `sendLog()` 由 Node `UnifiedLogger.ts` 落盘；`console.info` 没有被该 logger 接管，不能用它记录需要排障留存的 Sidecar 诊断。Rust 只保留真实的原始 stderr（native/runtime crash 与 logger 初始化前输出），不得让已被 Node 落盘的 `console.warn/error` 再经 stderr 进入 `[bun-err]`。stdout 仅承担初始化握手，Rust 看到 `[Logger] Unified logging initialized` 后停止捕获。Plugin Bridge 不初始化 Node UnifiedLogger，因此它的 stdout/stderr 仍由 Rust Bridge owner 落盘。
 
@@ -63,30 +54,7 @@ Renderer HTTP 请求通过 `x-myagents-log-session-id` 传递日志关联 Sessio
 
 ## 日志类型
 
-```typescript
-// src/shared/types/log.ts
-// The historical 'bun' source tag remains part of the persisted wire format.
-// Renderer presentation maps it to the current Node label.
-export type LogSource = 'bun' | 'rust' | 'react';
-export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
-
-export interface LogEntry {
-  source: LogSource;
-  level: LogLevel;
-  message: string;
-  timestamp: string;  // ISO 8601
-  meta?: Record<string, unknown>;
-  sessionId?: string;
-  tabId?: string;
-  ownerId?: string;
-  requestId?: string;
-  turnId?: string;
-  runtime?: string;
-  runtimeSource?: string;
-}
-```
-
-`src/shared/types/log.ts` 是 Renderer 与 Server 共用日志类型的唯一定义。`src/renderer/types/log.ts` 只做 type-only re-export，Server 不得反向依赖 Renderer 类型。
+Renderer 与 Server 共用 [`LogEntry`](../../src/shared/types/log.ts)。`src/renderer/types/log.ts` 只做 type-only re-export。`bun` 是历史 wire key，Renderer 显示为 Node。
 
 ## 核心组件
 
@@ -94,49 +62,15 @@ export interface LogEntry {
 
 拦截前端 `console.log/error/warn/debug`，将这些日志分发到 UI 和持久化队列；`console.info` 不在此拦截范围内。
 
-```typescript
-// 初始化（在 main.tsx 调用一次）
-import { initFrontendLogger } from '@/utils/frontendLogger';
-initFrontendLogger();
-
-// 之后所有 console.log 自动被拦截
-console.log('[MyComponent] something happened');  // 自动分发
-```
-
-**关键特性**：
-- 批量发送：500ms debounce，50 条强制刷新
-- 防递归：过滤 `[FrontendLogger]` 前缀的消息
-- Cleanup：`forceFlushLogs()` 在 App unmount 时调用
+`main.tsx` 初始化窗口 logger。持久化尚未就绪时缓冲有上限，发送失败走退避。`[FrontendLogger]` 内部日志使用原始 console 以防递归。
 
 ### 2. UnifiedLogger.ts (服务端持久化)
 
-将日志写入每日文件 `~/.myagents/logs/unified-{YYYY-MM-DD}.log`。
-
-```typescript
-// 服务端使用
-import { appendUnifiedLog, cleanupOldUnifiedLogs } from './UnifiedLogger';
-
-// 启动时清理旧日志
-cleanupOldUnifiedLogs();
-
-// 写入日志
-appendUnifiedLog({
-  source: 'bun',
-  level: 'info',
-  message: 'Server started',
-  timestamp: new Date().toISOString()
-});
-```
+`appendUnifiedLog()` 和 `appendUnifiedLogBatch()` 将记录排入 Node writer，写入按本地日期分组的统一日志。Global Sidecar 启动后及运行期间依据 [`log-retention.ts`](../../src/server/log-retention.ts) 分别清理统一日志和会话日志，按来源应用最长保留期、近期保护窗口和容量预算。
 
 ### 3. AgentLogger.ts (Agent 会话日志)
 
-独立的 Agent 会话日志，与统一日志分开存储。
-
-```typescript
-// 文件命名：{YYYY-MM-DD}-{sessionId}.log
-// 存储位置：~/.myagents/logs/
-// 特性：懒加载创建（首次写入时才创建文件）
-```
+首次写入时在日志目录创建 `{YYYY-MM-DD}-{sessionId}.log`，与统一日志分开存储。
 
 ### 4. 异常 crash artifact（不属于 unified log）
 
@@ -150,14 +84,6 @@ Node Sidecar 只拥有自己的懒写文件：文件名含 timestamp + PID + non
 - 目录总量最多 200MB，超限时从最旧文件开始删除。
 
 排查磁盘增长时必须分别统计 unified/session log 与 crash artifact；后者的文件数量不再代表 Sidecar 生命周期次数。
-
-### 5. logUtils.ts (共享常量)
-
-```typescript
-export const MYAGENTS_DIR = join(homedir(), '.myagents');
-export const LOGS_DIR = join(MYAGENTS_DIR, 'logs');
-export const LOG_RETENTION_DAYS = 30;
-```
 
 ## API 端点
 
@@ -219,29 +145,11 @@ console.log('[FrontendLogger] ...');  // 会被过滤掉
 
 ### 4. Cleanup 时刷新日志
 
-```typescript
-// App.tsx
-useEffect(() => {
-  return () => {
-    forceFlushLogs();  // 确保日志不丢失
-    // Sidecar 应用生命周期由 Rust RunEvent::ExitRequested 统一清理；
-    // React unmount 也可能来自 error recovery，不能在这里停止进程。
-  };
-}, []);
-```
+App 卸载时调用 `forceFlushLogs()` 尽力提交剩余批次。React 卸载也发生于错误恢复，Sidecar 关闭归 Rust 应用退出流程。
 
 ### 5. 批量发送日志
 
-```typescript
-// ✅ 使用 queueLogsForPersistence 批量入队
-import { queueLogsForPersistence } from '@/utils/frontendLogger';
-queueLogsForPersistence(entries);  // 自动批量发送
-
-// ❌ 每条日志单独发送 HTTP 请求
-for (const entry of entries) {
-  await fetch('/api/unified-log', { body: JSON.stringify({ entries: [entry] }) });
-}
-```
+普通业务诊断走已拦截的 `console.log/warn/error/debug`，由 `frontendLogger` 管理批次及发送时机。Rust 事件和 Session SSE 日志调用 `appendFrontendLog()` 写 UI 缓冲，两类事件已由各自来源负责持久化。
 
 ### 6. 在 secret-bearing transport 边界投影错误
 
@@ -295,12 +203,7 @@ HTTP client 的错误文本通常携带完整请求 URL。若协议把凭据放�
 
 应用启动时输出 Rust `[boot]` 自检；每个 Session Sidecar 完成 Runtime 初始化后输出 Node `[boot]` 自检。Global Sidecar 不创建 Session Runtime，因此没有第二行 Session 自检：
 
-```
-[boot] v=0.3.1 build=release os=macos-aarch64 provider=deepseek mcp=2 agents=3 channels=5 scheduled_tasks=12 proxy=false dir=/Users/xxx/.myagents
-[boot] pid=12345 port=31415 node=24.14.0 workspace=/path session=abc-123 resume=true model=deepseek-chat bridge=yes mcp=playwright builtin-mcp-meta=gemini-image,edge-tts
-```
-
-**排查第一步**：`grep '[boot]' ./logs/unified-*.log`
+用 `rg -F '[boot]' ~/.myagents/logs/unified-*.log` 定位启动记录，按报告时间和 Session 范围过滤。
 
 ### 主窗口启动阶段
 
@@ -340,8 +243,6 @@ Builtin / external runtime 在 turn/content 完成边界输出 `[assistant-outpu
 SDK user message 摘要通过 `contentKind`、`textLength`、`isEmptyContent` 区分字符串、内容块、空值与缺失，并保留 `isReplay`。`contentBlockCount=0` 只表示没有数组内容块，不表示字符串消息为空；仅图片的非空数组也不算空消息。generator yield 沿既有 `queueId` / `requestId` 关联这份摘要，不记录原始正文或改变投递队列。
 
 Antigravity 的工具启动 trace 与审批响应日志只记录稳定工具类别。命令、路径、ACP 展示标题和 MCP 服务/工具名保留在会话数据里。
-
-**时间戳格式**：本地时间 `YYYY-MM-DD HH:MM:SS.mmm`（非 UTC ISO 8601）。
 
 ## 故障排查
 
@@ -417,5 +318,6 @@ rg '\[AppErrorBoundary\]|renderer-react-error|\[REACT\] \[ERROR\]' ~/.myagents/l
 | `src/server/logger.ts` | Node.js 日志拦截 |
 | `src/server/UnifiedLogger.ts` | 统一日志持久化 |
 | `src/server/AgentLogger.ts` | Agent 会话日志 |
-| `src/server/logUtils.ts` | 共享常量 |
+| `src/server/logUtils.ts` | 日志目录与初始化 |
+| `src/server/log-retention.ts` | 统一日志和会话日志保留策略 |
 | `src-tauri/src/logger.rs` | Rust 日志模块 |

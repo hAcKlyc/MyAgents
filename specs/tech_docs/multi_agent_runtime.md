@@ -7,12 +7,12 @@
 ```text
 routes
   -> session-engine/selector.ts
-      -> builtin-adapter.ts  -> agent-session.ts       -> Claude Agent SDK
-      -> integrated-adapter.ts -> DSH RuntimeProcessHost -> native DSH
-      -> external-adapter.ts -> external-session.ts    -> AgentRuntime
-                                                         |- Claude Code CLI
-                                                         |- Codex app-server
-                                                         `- Antigravity CLI (ACP)
+      -> builtin-adapter.ts  -> agent-session.ts -> Claude Agent SDK
+      -> external-adapter.ts -> external-session.ts -> AgentRuntime
+                                                      |- Integrated DSH (RuntimeProcessHost)
+                                                      |- Claude Code CLI
+                                                      |- Codex app-server
+                                                      `- Antigravity CLI (ACP)
 ```
 
 `SessionEngine` 是 route 面向当前 Session Runtime 的唯一 facade。Route 只做请求校验和响应映射，不自行判断 builtin/integrated/external，也不直接 import Runtime owner。
@@ -33,11 +33,11 @@ Session identity、恢复与配置 snapshot 见 [`session_architecture.md`](sess
 - desktop、IM、Inbox 与 scheduled turn 的 admission；
 - stop by exact domain owner and queue id；
 - live state、stream replay、latest result、completion terminal 与 config snapshot 读取；
-- Rewind、Fork、Retry、desktop reset 与已证明的 surface migration；
+- Rewind、Fork、Retry 与 Runtime 侧的 Product Session binding；
 - model、permission、reasoning、MCP、Agent、Plugin 与 interaction scenario 配置入口；
 - 按 adapter 能力提供 pre-warm、diagnostics 与 native compact。
 
-`product-session-binding.ts` 是 Product Session prepare/commit/rollback 的事务入口。adapter 只能在完成自身 Runtime 清理和绑定后提交产品 identity；SDK UUID、Codex thread id 等 native identity 不进入这里。
+`product-session-binding.ts` 是 Product Session prepare/commit/rollback 的事务入口。adapter 完成自己的 Runtime 准备后才能提交 Product binding，原生 Session/thread ID 保持独立。桌面「新对话」由 App 和 Rust 发布新 Session 并交接原 Tab，见 [Session 操作与换新](session_architecture.md#44-rewindforkretry-与-reload-anchor)。
 
 `runInjectedTurn()` 等同步入口必须等待真实 terminal settlement，并使用 adapter 的成功分类。`isBusy() === false` 或进程退出都不等于 turn 成功。
 
@@ -311,7 +311,7 @@ Session lifecycle owner 串行预热与真实发送，持有当前目标的进�
 |---|---|---|
 | Codex | app-server 与 thread 已建立 | 首个真实 turn 提交 Product metadata 和输入 |
 | Antigravity | 新建目标停在 ACP initialize | 首轮以当前模型、权限和 MCP 调用 session/new；已有原生 ID 的历史会话继续走 resume |
-| Integrated DSH | 已有规范 UUID 的空闲目标停在 runtime/status，含恢复、空 Tab 重置和显式预建 | 首轮编译 Provider/Profile、配置扩展并 create/resume。已有待对账的原生操作由原恢复入口接管。普通 pending-* 目标在首轮启动 |
+| Integrated DSH | 已有规范 UUID 的空闲目标可停在 `runtime/status`，包括恢复与显式预建 | 首轮编译 Provider/Profile、配置扩展并 create/resume。已有待对账的原生操作由原恢复入口接管。普通 pending-* 目标在首轮启动 |
 | Claude Code | 每轮新建进程 | 启动当前主进程的 CLI 与 hook |
 
 未绑定的预热进程不产生原生历史、Product 消息、running 状态或 per-turn watchdog。`isBusy()` 只表达 turn activity。预热失败后真实发送可再次启动。
@@ -407,7 +407,7 @@ native compact 是 capability，不是所有 Runtime 的共同功能。builtin �
 
 - Runtime binary、RPC schema 与 CLI flags 必须从当前安装版本的类型/生成物核对，不凭记忆维护。
 - prompt、tool delta、raw NDJSON/JSON-RPC、provider error body 与 secret 不进入常规日志；只记录长度、hash、枚举与不可逆摘要。
-- per-turn watchdog 只覆盖 active turn，不能杀死合法 idle pre-warm process。
+- External watchdog 监控活跃 turn 与未结算的发送 dispatch，合法的空闲或预热进程不参与。
 - path、attachment、MCP template 与 subprocess env 使用共享安全 helper，不在 adapter 复制一套校验。
 - Runtime mismatch 在 restore/pre-warm/send 三个入口都要检查，防止 native history 串入另一 Runtime。
 - external terminal 只以 adapter 的真实 success result为成功；stale assistant text 不能被 Task/Goal/Heartbeat 复用。

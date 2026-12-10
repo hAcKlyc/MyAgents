@@ -2,24 +2,13 @@
 
 ## 概述
 
-将 Tauri 应用分发给其他用户安装，需要完成以下步骤：
-1. **代码签名** - 使用 Apple Developer ID 签名应用
-2. **公证 (Notarization)** - Apple 验证应用安全性
-3. **打包** - 生成 .dmg 或 .pkg 安装包
-
-> [!IMPORTANT]
-> macOS Catalina (10.15) 及以后版本要求所有分发的应用必须经过代码签名和公证，否则 Gatekeeper 会阻止运行。
-
----
+MyAgents 在 Mac App Store 外分发。发布产物使用 Developer ID Application 签名并经 Apple 公证，由对应架构的 DMG 和 updater 包交付。
 
 ## 前置条件
 
-- [x] Apple Developer 账号（付费版，$99/年）
-- [ ] macOS 电脑（用于生成证书）
-- [ ] Xcode 26+ 已安装（当前 apple-metal 原生依赖需要对应 SDK）
-- [ ] Tauri 项目可正常构建
-
----
+- 可签发 Developer ID Application 证书的 Apple Developer 团队。
+- 已完成 [MyAgents 构建环境](build_and_release_guide.md#构建脚本) 准备的 macOS 主机。
+- 可供 `notarytool` 使用的 Apple 公证凭据。
 
 ## 第一步：创建证书签名请求 (CSR)
 
@@ -96,26 +85,9 @@ source ~/.zshrc
 
 ---
 
-## 第五步：更新 Tauri 配置
+## 第五步：核对 Tauri 配置
 
-编辑 `src-tauri/tauri.conf.json`：
-
-```json
-{
-  "bundle": {
-    "macOS": {
-      "signingIdentity": null,
-      "minimumSystemVersion": "13.0",
-      "entitlements": "Entitlements.plist",
-      "exceptionDomain": null
-    }
-  }
-}
-```
-
-> `signingIdentity: null` 表示使用环境变量 `APPLE_SIGNING_IDENTITY`。录音能力要求 `Entitlements.plist` 保留 `com.apple.security.device.audio-input = true`；修改 entitlement 后必须重新构建并启动新的 `.app`，前端热重载不会更新已有进程的签名。构建后应检查实际签名产物，而不只检查源码配置。
-
----
+`src-tauri/tauri.conf.json` 已声明最低系统版本与签名时使用的 `Entitlements.plist`。发布入口从环境读取 Developer ID；麦克风录音要求签名产物保留 `com.apple.security.device.audio-input` entitlement。签名配置变更后重新构建、验证并启动对应的 `.app`。
 
 ## 第六步：构建签名并公证的应用
 
@@ -124,46 +96,23 @@ source ~/.zshrc
 ./build_macos.sh
 ```
 
-环境变量配置正确后，构建脚本与 Tauri 依次完成：
-1. ✅ 构建脚本按目标准备资源，为 DSH 内嵌的 Mach-O 可执行文件、`.node` 与动态库签名
-2. ✅ Tauri 使用 Developer ID 签名应用并提交到 Apple 公证，默认关闭 S3 加速上传
-3. ✅ 等待公证完成（通常 2-5 分钟）
-4. ✅ Staple 公证票据到应用，生成 DMG 与更新包，并验证签名、票据和 Gatekeeper
-
----
+构建脚本为当次目标的原生资源签名，再由 Tauri 签名并提交应用。Apple 返回公证结果后，Tauri 附加票据并生成 DMG 和更新包。构建入口校验应用签名、票据和 Gatekeeper 评估结果。构建选项和产物清单见 [构建与发布指南](build_and_release_guide.md#构建脚本)。
 
 ## 第七步：验证签名和公证
 
+按所选架构检查产物。Apple Silicon 与 Intel 各有独立的目标目录。
+
 ```bash
-# 验证签名
-codesign --verify --deep --strict --verbose=2 \
-  src-tauri/target/universal-apple-darwin/release/bundle/macos/MyAgents.app
+target=aarch64-apple-darwin  # Intel 使用 x86_64-apple-darwin
+bundle_dir="src-tauri/target/$target/release/bundle"
+app="$bundle_dir/macos/MyAgents.app"
 
-# 验证公证
-spctl --assess --type exec --verbose=2 \
-  src-tauri/target/universal-apple-darwin/release/bundle/macos/MyAgents.app
-
-# 查看公证状态
-xcrun stapler validate \
-  src-tauri/target/universal-apple-darwin/release/bundle/macos/MyAgents.app
+codesign --verify --deep --strict --verbose=2 "$app"
+xcrun stapler validate "$app"
+spctl --assess --type exec --verbose=2 "$app"
 ```
 
----
-
-## 分发方式
-
-### 方式一：.dmg 安装包（推荐）
-
-Tauri 默认会生成 `.dmg` 文件，位于：
-```
-src-tauri/target/universal-apple-darwin/release/bundle/dmg/
-```
-
-### 方式二：直接分发 .app
-
-压缩 `.app` 文件夹为 `.zip` 分发。
-
----
+官网以 `$bundle_dir/dmg/` 中的已验证安装包为发布输入。应用内更新使用同一目标的 `.app.tar.gz` 与 `.sig`。
 
 ## 常见问题
 
@@ -194,7 +143,7 @@ Tauri CLI 2.11.4 在签名前对 `.app` 执行 `xattr -crs`，简略错误会隐
 /usr/bin/xattr -crs src-tauri/target/debug/bundle/macos/MyAgents.app
 ```
 
-2026-09-06 的 DSH 集成故障由 3 个平台 evidence JSON 的 `0400` 权限引起：导入时保留只读权限，复制进 App 后 `xattr` 返回 `Permission denied`。`ingest:dsh-runtime` 已在临时副本中统一资源权限，保持文件内容和原始交付物不变，并在原子替换前重新校验完整交付包。已有 staging 需用锁定交付物重新运行导入，再运行 `./build_dev.sh`；不要对源交付包递归 chmod，也不要用 `sudo`、跳过签名或忽略 `xattr` 失败来绕过问题。具体权限和校验边界见 [DSH 集成指南](../tech_docs/myagents_dsh_integrated_runtime.md#7-generated-protocol-and-artifact-consumption)。
+如果失败路径属于 DSH 资源，检查 staging 文件的权限，使用正式入口或 Dev 的显式 handoff 选项重新准备并构建。handoff 准备在独立副本中规范打包权限并校验内容；保留原交付物用于重新验证。权限和来源见 [Integrated DSH 构建来源](../tech_docs/build_resource_preparation.md#integrated-dsh-构建来源)。
 
 ### Q: 公证失败怎么办？
 
@@ -210,15 +159,9 @@ xcrun notarytool log <submission-id> --keychain-profile "notarytool-profile"
 2. 需要 staple - 运行 `xcrun stapler staple Your.app`
 3. 用户离线 - 首次运行需要联网验证
 
-### Q: CI/CD 中如何配置？
+### Q: 推送标签后为什么没有生成 macOS 产物？
 
-在 GitHub Actions 中设置 secrets：
-- `APPLE_CERTIFICATE`: base64 编码的 .p12 文件
-- `APPLE_CERTIFICATE_PASSWORD`: 导出密码
-- `APPLE_SIGNING_IDENTITY`
-- `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_KEY_PATH`
-
----
+仓库的 `Release (Disabled)` workflow 当前停用。正式 macOS 构建与上传使用 `build_macos.sh`、`publish_release.sh`。凭据和发布步骤见 [构建与发布指南](build_and_release_guide.md#完整发布流程)。
 
 ## 检查清单
 

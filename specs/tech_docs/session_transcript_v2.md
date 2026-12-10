@@ -23,7 +23,7 @@ Rust 在 metadata 尚未发布的窗口，沿 active 或 recovering SessionSidec
 - Builtin 的产品错误提示通过 `ProductTranscriptContent.appendDiagnostic` 创建独立 assistant 记录，携带 `messageKind: diagnostic`，无 native UUID/anchor，不改变当前 native assistant、block/tool 目标和 usage。字段从创建操作进入 canonical 历史，并经 wire、冷恢复和 fork 保留；诊断自身不是 native fork 点。旧无标记 Error 不按正文猜来源或自动拆分。
 - 工具 JSON 输入以 `inputJson` + `inputComplete` 表达，旧 wire 的 `input` 在读取时派生。结果/输入大字符串分块入日志；媒体字节仍走既有附件管线。
 - 成功终态的最后一个 assistant 展示段可携带 `completedAt`（ISO 时间）。Product terminal owner 只写一次，并经既有 message-update/持久化/回放传递；停止、失败不标成完成。DSH 原生恢复为缺失的完成记录使用 durable terminalAt，已有 Product 完成时间保留。消息创建 timestamp 与耗时不用于反推完成时间；旧记录缺失字段直接不展示，fork 保留已有值。
-- 列表 stats 从 canonical message 的角色与 usage 标量派生，预览沿用最后可见用户 query 的既有语义；不序列化 assistant 工具正文计算统计。Turn 的 root user、状态、usage 与 message 分开，同一 turn 多个展示段不重复计费。native success/Stop/error 输出读当前 projection，不读旧磁盘结果。
+- 列表 stats 从 canonical message 的角色与 usage 标量派生，不序列化 assistant 工具正文。`lastMessagePreview` 保留最后可见用户提问的兼容语义；`lastTurnPreview` 与 `recentUserQueries` 供主对话和兄弟会话读取，字段语义见 [Session metadata](session_architecture.md#32-活跃时间置顶与-tag)。Turn 的 root user、状态、usage 与 message 分开，同一 turn 多个展示段不重复计费。native success/Stop/error 输出读当前 projection，不读旧磁盘结果。
 
 每行 batch 包含连续 revision、唯一 batch ID、操作及原始 batch JSON 字节的 SHA-256。替换文件使用 header 中的 generation 与完整 baseline 结束标记。Node codec 和 Rust `session_transcript.rs` 共享 `src/shared/fixtures/session-transcript-v2.json`。冷读只 fold 有效连续前缀，不跳过损坏中间行；未完成 baseline 不可当成会话历史。
 
@@ -51,7 +51,7 @@ Node 冷读先校验原始 batch 字节与操作 schema，再仅在该 batch 的
 
 冷恢复仅在旧 execution owner 已失效后派生并提交 interrupted 状态。未结束工具保留已观察结果，停止展示 loading，不自动重跑；不能把仍活跃的后台子任务因父 turn terminal 关掉。
 
-`setCurrentProductSessionId` 在同进程变更真实 binding 前调用 `releaseSessionTranscriptForBinding`，在同一截止时间内先尝试保存当前 live revision，再退役 writer、移除 active 实例。普通保存失败不新增切换拦截；物理 IO 尚未结束、无法安全退役时保留原 writer 与旧 binding。SDK reset/switch 在 binding 成功后才清空展示、UUID 和交互状态。pending materialization 在 claim 目标 metadata 前完成旧 writer 退役，并在等待后复核原事务归属；失败仍可沿既有入口 retry/rollback。目标身份生效后才执行 `afterBind`。异步 candidate 清理只处理该实例独占的未发布文件。普通保存失败不阻止同一 binding 上继续 AI。
+`setCurrentProductSessionId` 在同进程变更真实 binding 前调用 `releaseSessionTranscriptForBinding`，在同一截止时间内先尝试保存当前 live revision，再退役 writer、移除 active 实例。普通保存失败不新增切换拦截；物理 IO 尚未结束、无法安全退役时保留原 writer 与旧 binding。pending materialization 在 claim 目标 metadata 前完成旧 writer 退役，并在等待后复核原事务归属；失败仍可沿既有入口 retry/rollback。目标身份生效后才执行 `afterBind`。异步 candidate 清理只处理该实例独占的未发布文件。普通保存失败不阻止同一 binding 上继续 AI。
 
 - Rewind 先由 SessionStore 检查来源；已有未落盘 mutation 时先通过 writer 的 `flushForMutation` 等待，再做 native/file 副作用；本次 commit 同样等待实际 IO 并核对 cursor 和 binding。正常慢写无业务 deadline，真实 IO 失败仍由既有 writer 后台重试；忙碌/写盘未完成不是历史损坏。复用命名 mutation 和 pending intent；target live/native binding 已裁决后，普通对话继续使用 target，磁盘发布后台补齐，不能回退 native 或重复执行。
 - Fork 经 `publishForkSession` 登记隐藏的 prepared 目标，复制用户与工具附件，生成、校验并发布完整 V2 baseline，最后解除 prepared 状态进入持久列表。不完整来源不能 fork；必要附件尚未保存或缺失时显式失败。源 V1 不强刷、不改写；目标 writer 不留在源 Sidecar。失败仅清理自身未发布资源，metadata 已提交后不删除目标；正常慢写等待实际 IO，不设置固定发布取消 deadline。
@@ -79,7 +79,9 @@ REST 返回同一 revision 的历史、live overlay 与保存状态。恢复刷�
 
 `SseConnection` 在业务解析前自动读取全文，后续事件等待同一连接的正文加载；Tab 与 Companion 不另建全文缓存或点击入口。新 transport generation / disconnect 撤销旧读与待处理事件，ref 读取失败、超时或待处理队列超限走既有连接重试，记录不含正文的原因与队列计数；退避有上限但不因四次失败永久退役订阅，只有 surface disconnect 才停止。Tab 使用现有系统提示展示自动重连。禁止把不完整正文当成有效 baseline。终态通知 event 不采用该 envelope，继续由 Rust notification owner 直接检查。
 
-V2 用户正文只由 canonical `message-create` / 内容操作建立；较早的 live-user-echo 只投影受理状态，不能成为正文基线。若首次连接尚未识别 V2、legacy 回声已显示同 ID，canonical 创建仍接管正文。前端本地附件预览在用户创建时合并，晚到回声不能丢掉预览；不要用显示层 offset 去重掩盖两种基线混用。SSE 建连不再全量重放冷历史；`getStreamReplaySnapshot({ includeHistory: false })` 不复制历史正文，只捕获状态、live row 和 `snapshotRevision`。`chat:init` 携带该 revision：与已采用基线一致时继续增量，否则通过既有 REST restore/fence 恢复分页历史，即使后端已 idle、没有后续事件也能发现缺口。新会话的首次实时输出仍立即显示；其后重连走同一分页恢复。若 reconnect 先于 pending→real identity 接纳，`chat:system-init` 携带同一快照的 Session/revision，在 App 接受出生身份后才恢复。内部需要完整 replay 的读取调用保持默认行为，磁盘格式不变。
+当前 Runtime 在取得 writer 时订阅 canonical 操作，保证冷会话的首条内容操作也能进入有序 SSE。V2 用户正文只由 canonical `message-create` / 内容操作建立，live-user-echo 只投影受理状态。若首次连接尚未识别 V2、legacy 回声已显示同 ID，canonical 创建仍接管正文；用户行合并本地附件预览，晚到回声不清掉预览。
+
+SSE 建连使用 `getStreamReplaySnapshot({ includeHistory: false })` 捕获状态、live row 和 `snapshotRevision`。`chat:init` 携带该 revision，与已采用基线一致时继续增量。发现缺口时，即使后端已空闲且没有后续增量，也经 REST restore/fence 恢复分页历史。若 reconnect 先于 pending→real identity 接纳，`chat:system-init` 携带同一快照的 Session/revision，在 App 接受出生身份后才恢复。需要完整 replay 的内部调用保持默认行为。
 
 Desktop 接纳本地发送后，TabProvider 立即投影用户气泡与 loading；执行中的插话沿用立即显示的 queue pill。尚未收到后台接纳时不等待 HTTP、Runtime 启动或 SSE。本地投影同时同步调用 `onSubmitted`，由 Composer 一次性释放本次正文、附件与上下文，使气泡/排队条上屏和清空草稿属于同一次 React 提交；本地校验或 Session authority 拒绝不触发交接。`sendMessage` 的返回 promise 仍只表示后台 admission，供启动恢复与异步问题状态使用，迟到回执不能再次清理新草稿。请求中的 `clientRequestId` 由既有 SessionEngine 路径带入服务端用户消息 metadata，前端按该身份接替临时气泡，不能按正文或附件名称匹配。临时正文只用于显示，不写入 canonical history ref；canonical 创建的空正文与后续 offset 仍由 V2 操作维护。发送失败保留带失败标记的临时气泡及完整重试上下文（包括异步问题回复身份），停止本次等待；临时 ID 不提供 native rewind。错误提示的显式重发对本地失败消息走普通发送并替换该失败投影，不调用依赖 native history anchor 的 retry；正式消息仍走 SessionEngine retry。该投影只属于当前 Tab，Session 切换时清除，pending Session 出生时保留。
 

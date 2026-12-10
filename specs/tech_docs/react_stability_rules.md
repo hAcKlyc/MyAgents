@@ -67,7 +67,7 @@ useEffect(() => {
 }, []);
 ```
 
-setup 必须每次显式恢复 `true`。即使生产入口暂未包 `StrictMode`，组件和测试也必须能承受 setup → cleanup → setup；不能依赖“effect 只执行一次”维持资源正确性。
+setup 每次显式恢复 `true`。组件必须能承受 setup → cleanup → setup，资源正确性由清理与重建保证。
 
 每个 timer、animation frame、DOM listener、Tauri event listener、Observer 和网络订阅都由创建它的 effect cleanup。若注册是 async 的，使用现有 abort-aware helper，避免 cleanup 发生后晚到的注册逃逸。
 

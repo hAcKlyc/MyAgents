@@ -97,7 +97,7 @@ macOS CI或 Chromium browser test不能替代 Windows WebView2真机证据。影
 
 - pure/unit test锁定 URL、policy、geometry decision、fallback或schema；
 - Windows debug build的 DevTools/CSP验证；
-- release-like signed/bundled smoke验证实际 resource path和native child WebView；
+- release-like 安装包 smoke 验证实际资源路径和原生 child WebView。涉及 updater 时另行验证更新包签名。
 - macOS回归，确认跨端修复没有改坏 WKWebView表现。
 
 平台构建方式见 [`../guides/windows_build_guide.md`](../guides/windows_build_guide.md)，通用 Windows owner与进程/路径约束见 [`windows_platform.md`](windows_platform.md)。

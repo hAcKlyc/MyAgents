@@ -55,7 +55,7 @@ Renderer 文案按 namespace 分组，目前包括 `common`、`app`、`settings`
 
 ## System Locale
 
-`system` 表示跟随系统语言，不是固定英文。Tauri 环境下 native locale 是主源：Rust 使用 `sys-locale` 获取平台 UI locale，并带环境变量 fallback。Renderer 在 Tauri 内读取 `cmd_get_ui_language_state` 的结果；只有浏览器开发环境才用 `navigator.languages` 作为 fallback。
+`system` 表示跟随系统语言。Tauri 环境以 native locale 为准，Rust 通过 `sys-locale` 和环境变量解析系统设置，Renderer 从 `cmd_get_ui_language_state` 和语言变更事件读取。浏览器开发环境及原生结果尚未可用时，Renderer 根据配置和 `navigator.languages` 计算回退值。
 
 不要在新的 renderer 代码里重新实现一套 system-locale 解析，否则主窗口、浮窗、托盘会出现 split-brain。
 

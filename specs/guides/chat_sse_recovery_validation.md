@@ -1,6 +1,6 @@
-# Chat SSE 断线恢复验证清单（0.4.2）
+# Chat SSE 断线恢复验证清单
 
-本文只验证 Tauri SSE 维护型订阅。不要使用 reload、切换 Session 或重启 App 作为“恢复”步骤；恢复必须自动发生。
+本文验证 [Rust 按 owner 维护的 SSE 订阅](../tech_docs/session_architecture.md)。断线与 Sidecar 换代用例均要求原 Chat Tab 自动恢复。
 
 ## Windows 11 / WebView2 构建
 
@@ -33,9 +33,9 @@ cargo test --manifest-path src-tauri\Cargo.toml sse_owner_resolver --lib
 
 使用 Microsoft Sysinternals TCPView（或能关闭单条 TCP connection 的等价工具）：
 
-1. 打开一个真实 existing Chat Session，等待 SSE 正常连接；统一日志中会出现 `Subscription <tabId> transport connected`。
+1. 打开一个已有 Chat Session，等待统一日志出现 `Subscription <connectionKey> transport connected`。用同一订阅键跟踪后续 transport generation。
 2. 在 TCPView 找到 `myagents.exe` 到 `node.exe` loopback 端口的长期 `ESTABLISHED` connection。普通 HTTP 很短暂；持续存在的是 SSE。
-3. 右键该 connection，选择 **Close Connection**。这会让 reqwest 进入 Windows reset/close 等价分支；无需精确复现最初未确认的根因。
+3. 右键该 connection，选择 **Close Connection**，触发 Windows reset/close 等价分支。
 4. 在自动重连前后继续当前 turn，或立即发送一条可辨识但不含隐私的测试消息。
 5. 不做 reload/Session 切换。等待日志出现旧 generation disconnected、retry 和更大的 transport generation connected。
 
@@ -56,9 +56,9 @@ Stop-Process -Id <SIDE_CAR_PID> -Force
 
 ## 逐项产品验收
 
-- A1 reset window：streaming 中关闭 SSE connection；窗口内继续 turn/发送；消息恰好一次且 terminal 自动恢复。
+- A1 reset window：按上述断线用例验证消息恰好一次且 terminal 自动恢复。
 - A2 normal EOF：`sse_attempt_forwards_one_generation_on_every_event_then_retries_eof` 与 `supervisor_retries_and_resolves_the_sidecar_port_again` 通过；App 在 Sidecar 正常/异常退出后都不会永久假在线。
-- A3 new port：kill 当前 Session Sidecar；supervisor 自动解析 replacement port。
+- A3 new port：按上述 Sidecar 换端口用例验证原订阅自动恢复。
 - A10 Floating Ball：打开 companion，对 `connectionKey=fb` 的长期 connection 注入关闭，再验证后续消息继续进入；切换 companion Session/关闭窗口后，旧 supervisor 无 retry/emit。
 - A11 multi-Tab：同时打开至少两个不同 Session，只关闭其中一个端口的 SSE connection；另一个 Tab 无 generation/REST/UI 变化，恢复 Tab 不串消息。
 

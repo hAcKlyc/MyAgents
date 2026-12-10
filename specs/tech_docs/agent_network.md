@@ -62,7 +62,7 @@ Rust 来源入口通过协议 `SourceRequest::reference()` 按操作解析完整
 
 跨设备内部 Agent 的初始请求沿原 `VerifiedCaller.label` 携带 `Agent名称@来源设备名称`；Rust 来源入口按当前账号/network/device scope 经原 metadata 控制面读取网络显示名称，包含用户昵称，并计入原调用 deadline / generation。目标 `start/send` 原 Inbox 和请求气泡直接使用这个展示标签。CLI 的参数与 transport 始终使用完整稳定 selector，名称仅参与展示。本地跨会话标签保持原格式，已有历史不改写。
 
-Session label 继续表示会话标题/原摘要。来源回执和异步事件另含 Agent/设备 identity，显示为 `Agent @ device · Session label`，不拿 UUID 充当标题。`session list` 文本保留完整可复制的 Session selector。`agent network-diagnose --json` 按需列出协议能力、分页设备 appVersion 与原目录 connectionState（ready / syncing / offline）。设备行的 `isLocal` 由 Rust 读取本机已有设备 ID 后与名册 ID 比对，无法读取时为 `null`。错误记录阶段、代码、requestId，schema 日志只记录字段路径，不打印正文或配置；只有已发送的 start/send 可能接纳未知，读失败按查询错误重试。严格旧客户端会拒绝这些协议扩展（包括目录 icon），本次 dev 验收双方须升级同一固定包。
+Session label 表示会话标题或原摘要。来源回执和异步事件另含 Agent 与设备名称，`session list` 文本保留完整可复制的 Session selector。`agent network-diagnose --json` 按需列出协议能力、设备 appVersion 和目录连接状态；`isLocal` 由设备 ID 比较确定，无法读取本机 ID 时为 `null`。schema 失败日志只记录字段路径。兼容性验证应覆盖消费实际 schema 的旧端，以及当前双方协商的格式。
 
 ## 身份、加密与资源
 
@@ -100,7 +100,7 @@ Renderer 只合并同一账号/连接投影 revision 下完全相同的在途目
 
 `discoverAgents/getAgentDiscovery` 复用本地身份 owner，合并 Rust 当前网络目录。CLI 保留原本地完整 registry；紧凑 @ projection 有明确预算/完整性状态。只有同设备、同 localAgentId 的网络 alias 才能与本地项折叠。目录与引用不授予执行许可。
 
-@ 空关键词只查询/展示 Agent、想法，有关键词后按 Agent→想法→文件拼接，一个滚动/键盘导航区域；每组默认五项，展开更多每次最多增加五项，visibleCount 与 owner 页缓存分离。面板宽度 25.5rem，并限制在 viewport 留白内；展开/收起控制行居中。面板固定目标高度，加载/搜索/展开不随结果条数缩放，shared Popover size 只按 anchor 可用空间约束；composer 保留顶部栏空间。本机图标沿 ConfigData 的现有工作区身份投影；远端目录只同步拥有设备 Project 的 `icon` 字符串，复用 `WorkspaceIcon` 渲染，缺失或本机不支持的图标名称使用机器人图标，兼容旧目录和旧 @ 快照。图标只属于展示，不改变 exposure revision 或执行权限；想法日期/标签/摘要只占一行。想法沿原 ManagedRecordStore text Record projection；文件沿原 WorkspaceFileService/Rust walk。stateless cursor 绑定 scope/query/snapshot；hasMore 与 scanLimitReached 区分，通用扫描截断提示不在面板展示，但保留 partial 事实；超预算或目录不可用不得假报全部/空，网络不完整与失败提示仍保留。
+@ 空关键词查询 Agent 和想法，输入关键词后再查工作区文件。想法复用 text Record 的投影，文件复用 WorkspaceFileService 与 Rust 遍历。分页可见数量与各来源页缓存分离，cursor 绑定 scope、query 和 snapshot。分页、扫描截断、超预算与目录不可用是不同结果，部分可用时保留已取得的条目和不完整提示。本机图标来自持久工作区投影，远端目录只传 Project 的图标 ID，使用 `WorkspaceIcon` 渲染。图标属于展示数据，不参与授权。
 
 首屏 Agent、想法、文件并行查询，共用一个 loading；全部完成后一次展示，最多等待 2 秒（非空搜索另有 150ms debounce）。Agent 先读取带当前账号 context 的 local-only projection，再查询云端，保证云端慢时仍能展示本机项。到期保留已取得的数据，未完成来源明确标记不完整/失败并允许主动重试；迟到首屏结果失效，不再插入当前列表。网络 presence/catalog revision 不自动刷新打开中的面板，重新打开或主动重试获取新目录；账号、工作区或关键词改变仍使旧请求失效。展开分页和主动重试仅在所属组加载。
 
@@ -126,11 +126,11 @@ Renderer 只合并同一账号/连接投影 revision 下完全相同的在途目
 2. 从已提交的 Agenthub 来源导入同一包到客户端 `vendor/agent-network-protocol/`，记录对应服务端源码提交，更新根依赖与锁文件；不修改包内定义或提交构建投影目录。
 3. 运行客户端产物校验、TS/Rust parity、受影响业务测试和构建，并运行服务端 source/artifact 校验。根据真实协议兼容责任决定部署顺序，不随客户端版本机械升级、不自动重发不确定调用。
 
-具体打包、tag 发布与显式导入命令由 Agenthub 的 `specs/RELEASE.md` 维护（`npm run release:import -- --target ../MyAgents --release v<version>`）；普通构建不执行跨仓库打包或拉取源码。包随公开客户端提交，使新的贡献者无需私有 AgentNet 权限即可构建。源码迁移不代表自部署认证、多网络 UI 或完整产品验收已经完成。
+打包、tag 发布与显式导入命令以 Agenthub 的 `specs/RELEASE.md` 为准。普通客户端构建使用提交中的协议包，独立于服务端源码和私有 AgentNet 仓库。
 
 ## Dev 环境
 
-客户端沿现有开发者设置选择 Space dev；`build.rs` 注入对应公开 AgentNet service ID，release 不携带可切换的 dev origin。服务端先部署 Space dev additive API/issuer/named `AgentNetworkEntrypoint`，再部署 AgentNet dev，最后验证客户端 dev 构建。记录 exact Git SHA、Worker Version ID 与 100% traffic；产品完成仍需 PRD/RFC 的完整矩阵。
+客户端通过开发者设置选择构建中已有的 Space dev 环境。`build.rs` 注入相应的公开 AgentNet service ID。release 只携带生产配置。跨仓库部署与验证顺序见[构建资源规范](build_resource_preparation.md#agentnet-部署身份)和服务端发布指南。
 
 设备详情的 `lastNetworkSeenAt` 来自网络 DO 的 ready/连接关闭与 Hibernation auto-response 在线事实，不能用账号 roster 的 `lastAccountSeenAt` 代替。Project 的 `agentNetworkExposureRevision` 由原归档配置入口持久化，UI/CLI 共用 `nextAgentNetworkExposureRevision`；unarchive 保留该代次。catalog `exposureRevision` 比旧代次增加时原 DO 事务关闭 mount，解决离线 archive→unarchive 被最终 snapshot 合并的问题；rename 不增加代次，简介仍由网络设置 owner 保留。
 
@@ -138,7 +138,7 @@ Renderer 只合并同一账号/连接投影 revision 下完全相同的在途目
 
 ### Metadata failure outcomes
 
-Rust 原 connector 拥有连续连接失败退避：首次恢复仍为 5 秒，连续失败按 10/20/40/60 秒基线与最多 20% jitter 限速；成功 ready、账号/电源 boundary 重置。有效 429/503 `Retry-After`（秒或 HTTP date，最多一小时）仅作为后台重连等待下限，不改变业务读写的错误投影、不保存/重放请求。boundary 继续立即打断等待；Space IssueDelivery 的 60/180/300 秒轮询不变。
+Rust connector 拥有连续连接失败退避，成功 ready 或账号、电源边界重置。429/503 的有效 `Retry-After` 只作为后台重连等待下限。账号与电源变更可立即打断等待。业务读写维持各自的失败结算，请求不会因此自动重放。
 
 Metadata reads and connection snapshots do not assert a user save. After metadata queue handoff, timeout or a dropped connection future yields uncertain outcome only for metadata mutations; receipt inspection remains read-only and no write is replayed. Actual auth-generation changes fence discarded account scope; transport or power-generation changes alone are not evidence of account change. The existing actor reconnect loop owns recovery; Renderer describes that state and keeps its read retry separate from write receipt recovery.
 
@@ -147,7 +147,7 @@ Metadata reads and connection snapshots do not assert a user save. After metadat
 
 `AccountVerifier` 的克隆共享当前 identity 生命周期内的公钥及刷新时间；同一轮成功刷新合并并发等待，失败或取消不替换旧公钥。服务环境/账号实例不跨 scope 复用；验证在等待前后均检查 account binding，缓存不代替实时账号 authority。
 
-Rust 外部 HTTP owner 通过 `network_diagnostics::RequestDiagnostic` 记录阶段、粗粒度错误分类、HTTP status、耗时及安全 requestId；路由动态段和查询参数脱敏，不记录凭据、正文或 reqwest 原始错误。AgentNet connector 和通知同步 loop 在原退避 owner 内汇总连续失败、持续时间、下一次等待与恢复。空白或非 JSON 的 HTTP 429/5xx 保留真实状态和可重试语义，成功响应的格式/schema 错误仍按响应无效处理；`Retry-After` 只影响后台重连，不自动重放业务请求。
+Rust 外部 HTTP owner 通过 `network_diagnostics::RequestDiagnostic` 记录脱敏路由、阶段、错误分类、HTTP status、耗时及安全 requestId。AgentNet connector 在退避 owner 内汇总连续失败、等待和恢复。空白或非 JSON 的 429/5xx 仍保留 HTTP 状态，成功响应的格式或 schema 错误单独结算。
 
 ### 持久目录失效通知
 

@@ -52,7 +52,9 @@ CM 内部位置统一为 LF 坐标，`decodeSource` / `encodeSource` 是 IO / �
 
 GFM 默认 Table 是单个 leaf，编辑大表时会同步重解析整个 leaf。`incrementalTables` 使用公开 composite extension 建立可复用 row tree；逐节点坐标测试与上游 GFM 对齐，包括引用 / 列表。composite 回调记录外层容器是否接受了下一行；缺少前缀的 lazy continuation 通过公开 PartialParse wrapper 每次 advance 消费有上限的一组行（128 行 / 16 KiB），再交还 CM 的解析预算；避免外层 quote/list 被提前结束，也避免单次 eager 消费超长链。Language base 先配置行调度，markdown() 的代码/HTML mixed parser 再包在外侧。正文行包在 LiveTableRowGroup block 中，让 FragmentCursor 直接复用整组，避免匿名 balance 节点被展开后逐行重建树；组节点不承载产品状态。块中断规则保留同级列表语义；不读写 parser 私有字段，不改写 AST。
 
-表格模型的单元格范围来自语法节点 / delimiter；空格子和缺失格子通过源范围补齐。结构修改和 TSV 粘贴组合成父文档一次事务。只有一个活跃 mini CM，无独立 history / 保存；父 CM 的 `cellEditRange` 保存当前精确输入范围，不能把 parser 去掉布局 padding 后的范围当作活跃输入真源，否则逐键空格会被吞掉。父文档操作后重新投影，结构分隔符不能被 cell 末尾反斜杠转义。大量行使用主 scroller 的行虚拟化，初始块高度按源码行数估计。`tableGeometry` 只索引已测行相对默认行高的修正量，通过二分查找计算偏移与可见行；不因几十个可见行的测量而分配/重建整表行高数组。宽度溢出只增加局部水平滚动。
+表格模型从语法节点和分隔符确定单元格范围，通过 CM Text 的行索引按需解析 `rows.at(index)`，只有结构性列操作遍历全部行。空格子和缺失格子按源范围补齐。父 CM 的 `cellEditRange` 保存活跃 mini CM 的精确输入范围，保留 parser 布局范围省略的空格。主 scroller 虚拟化表格行，`tableGeometry` 索引已测行相对默认高度的修正量。宽表可在局部横向滚动。
+
+表格结构修改与多单元格 TSV 粘贴提交为父文档一次事务，共用其撤销历史。粘贴的临时 `EditorState` 没有 View 推进后台解析，每步变更后用 `ensureSyntaxTree` 的返回值解析至映射后的表格末尾，再计算下一步坐标。正常输入和渲染继续服从解析预算。结构分隔符需要避开 cell 末尾反斜杠的转义。
 
 Theme 经 `@/theme` 公共 API 读取；CM syntax colors 从既有 `adapters.prism` 派生，正文和控件使用语义 CSS token。切换 theme 重配 extension，不重建文档。
 
@@ -108,8 +110,4 @@ Live Preview 左缘的短横线入口不占正文布局，悬停展开共享 `Po
 - `useTauriFileDrop.test.tsx`：DPR、可用性、嵌套 surface / overlay / inert 与 listener cleanup。
 - Rust `workspace_files::`：路径 / symlink / 并发独占创建、图片约束、原文件保留和副本。
 
-DOM composition 事件仅证明调度和 view identity，不能代替真实输入法验收。Chrome 或独立 WKWebView 的开发态 harness 也不能证明真实 Tauri OS drop、Windows WebView2 或完整 cold 性能。具体发布证据与尚未关闭的 mandatory 检查留在对应 PRD 执行台账，不把未测项写成实现已通过。
-
-表格模型利用 CM Text 的行索引和语法树按需解析 `rows.at(index)`，渲染/编辑热路径中仅结构性列操作才遍历全部行；投影以 immutable Text 身份失效，不在每次输入时把整表拷成字符串。定义索引包含匿名子树以复用稳定分组；可见行出现额外 GFM cell 时提示源码出口。
-
-多单元格 TSV 粘贴通过一系列临时 `EditorState` 组合父文档的 `ChangeSet`。临时状态没有 View 推进后台解析，限时解析得到的 `syntaxTree(state)` 可能不完整。每步结构或单元格变更后，必须补全到映射后的当前表格末尾，再用 `ensureSyntaxTree` 返回的树计算下一步坐标；该函数不会同步替换状态中原有的树快照。正常输入与渲染仍按解析时间预算执行，最终只向父文档提交一次事务。
+真实输入法、系统拖放、WebView2 和冷启动性能需要对应平台的 Tauri 包实测。DOM 与浏览器 harness 覆盖输入法事件调度、编辑器实例和浏览器布局。

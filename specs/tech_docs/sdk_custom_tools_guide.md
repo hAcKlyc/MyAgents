@@ -54,7 +54,7 @@ createSdkMcpServer({
 });
 ```
 
-精确签名以 `node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts` 为准。Schema 使用当前 SDK 接受的 Zod raw shape；不要从旧版文档复制 wrapper。Handler 返回 MCP `CallToolResult`：
+精确签名以已安装的 `sdk.d.ts` 为准，使用方式见 [Claude Agent SDK 自定义工具](https://code.claude.com/docs/en/agent-sdk/custom-tools)。Schema 使用当前 SDK 接受的 Zod raw shape。Handler 返回 MCP `CallToolResult`：
 
 - 成功内容放在 `content`；
 - 失败设置 `isError: true` 并返回对模型有行动意义、但不泄漏 secret 的文字；
@@ -73,7 +73,7 @@ createSdkMcpServer({
 - handler 结束时释放临时文件、网络 response 和模型 context；
 - 多个 Sidecar 各自拥有实例，不依赖跨进程 module singleton。
 
-需要动态 Channel 信息的工具不进入静态 metadata registry；必须在 Channel context 建立后由 `buildSdkMcpServers()` / live MCP sync 注入。Session reset 不能误清仍由活跃 Channel owner 使用的 context。
+需要动态 Channel 信息的工具在 Channel context 建立后由 `buildSdkMcpServers()` / live MCP sync 注入。Context 的更新与清理由对应 Channel owner 裁决，桌面 Tab 换新或关闭不清理仍在使用的 context。
 
 ## Builtin Claude 投送
 

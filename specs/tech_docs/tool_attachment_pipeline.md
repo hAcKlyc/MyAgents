@@ -4,7 +4,7 @@
 
 本文描述 Runtime 工具产物进入 MyAgents 消息、持久化和 WebView 数据面的当前契约。历史接入过程和未来能力不属于本文。
 
-`ToolAttachment` wire 与 Renderer 都是 Runtime-neutral；当前生产者包括 builtin Claude Agent SDK、Codex 和 Integrated DSH。没有产物映射的 Runtime 不伪造附件。
+`ToolAttachment` wire 与 Renderer 都是 Runtime-neutral。builtin Claude Agent SDK、Codex、Integrated DSH 和 Antigravity adapter 通过各自的产物映射接入共享保存流程。
 
 Integrated DSH 事件只携带 Runtime registry 签发的 `image_ref` 与元数据。adapter 按 exact generation/session/digest 获取只读 lease，校验路径后调用共享 `saveToolAttachment({ externalPath })`，并在成功/失败时释放 lease；附件失败只降级该附件。图片字节和任意绝对路径不进入普通 Runtime JSON 事件。
 
@@ -54,30 +54,11 @@ Builtin SDK 的大体积 MCP 成功转存通知在 `PostToolUse` 被规范为成
 
 SDK 辅助 `tool_use_result` 中的 `structuredContentOmitted` 是省略通知，显示应保留 content 正文、附件和省略说明，不能把标记 JSON 当作正文。MCP `_meta` 因大小上限被移除时，仍识别仅含 MCP CallToolResult 字段的 content envelope，普通 Read/Bash/search 结构化对象保持原语义。`detachedToolCall: true` 表示该调用转到后台并等待后续实际结果；SDK ingress 在主 Agent / sub-agent 分流和工具完成计数前跳过该回执，不发布 completed、不结束 loading，也不减少 in-flight 工具数量。
 
-Codex adapter 从 `imageGeneration`、`mcpToolCall`、`dynamicToolCall` 等原生 item 提取附件；Runtime schema 的完整事件映射由 `src/server/runtimes/codex.ts` 和对应协议测试维护，不在文档复制字段清单。
+Codex adapter 从原生 item 提取附件。Antigravity adapter 将 ACP 工具的图片、音频与包含 blob 的资源块归档为附件。各 Runtime 的完整事件映射由 adapter 与对应协议测试维护。
 
 ## Wire 与持久化
 
-权威类型在 `src/shared/types/tool-attachment.ts`：
-
-```ts
-interface ToolAttachment {
-  kind: 'image' | 'audio' | 'pdf' | 'file';
-  mimeType: string;
-  refPath: string;
-  savedPath?: string;
-  sourcePath?: string;
-  sizeBytes?: number;
-  width?: number;
-  height?: number;
-  caption?: string;
-  producedBy?: string;
-  pendingId?: string;
-  presentation?: 'artifact' | 'process';
-}
-```
-
-必须遵守以下边界：
+wire 类型与上限以 [`ToolAttachment`](../../src/shared/types/tool-attachment.ts) 为准。跨层消费者依赖以下语义。
 
 - `refPath` 是 `/api/attachment/tool/<sessionId>/<turnId>/<filename>` 形态的相对引用；Session 数据不保存端口或绝对资源 URL。
 - `savedPath` 只供 Sidecar registry 恢复和受控 Rust 导出使用，不授予 Renderer 文件读取权限。
@@ -90,7 +71,7 @@ Session transcript 只保存附件 metadata 和 path 引用，不保存图片或
 
 ## 异步保存与 Turn 边界
 
-Codex 的大载荷保存不阻塞原始 Runtime notification：
+Codex 和 Antigravity 的大载荷保存独立于原始 Runtime notification：
 
 1. adapter 生成带 `pendingId` 的 placeholder，并登记 in-flight save；
 2. `tool_result` 先进入 streaming content 和 Renderer；
@@ -169,6 +150,7 @@ Settings TTS 试听由设置弹窗自身持有，`useTtsPreview` 只是其局部
 | `src/server/runtimes/builtin-media-attachments.ts` | builtin result 媒体提取和保存 |
 | `src/server/utils/tool-result-attachments.ts` | builtin 结构化 result 归一化 |
 | `src/server/runtimes/codex.ts` | Codex 原生 item → normalized attachment |
+| `src/server/runtimes/antigravity.ts` | Antigravity ACP 工具媒体块 → normalized attachment |
 | `src/server/runtimes/external-session/content-blocks.ts` | 顶层与 nested streaming content owner |
 | `src/server/index.ts` | Session Sidecar attachment endpoint |
 | `src-tauri/src/attachment_protocol.rs` | app-owned resource protocol 与 current Sidecar resolution |

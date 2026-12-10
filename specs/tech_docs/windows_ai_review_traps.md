@@ -68,10 +68,10 @@ Explorer启动的应用没有用户 interactive shell的 PATH/console/env语义�
 审查：
 
 - GUI拥有的短后台 child使用 `process_cmd::new`；会派生后代的 long-lived child使用 `spawn_tree` 并保留 `ChildTree`；
-- CLI mode用 raw `Command` 继承用户 console；Terminal由 `portable-pty` / ConPTY管理，不能强行改走 `CREATE_NO_WINDOW`；
+- CLI mode 通过 Windows `CreateProcessW` 入口继承标准流和用户 console。Terminal 由 `portable-pty` / ConPTY 管理。后台短进程的 `CREATE_NO_WINDOW` 策略不适用于这两类 owner。
 - Windows Job Object在初始线程 resume前绑定，确保 kill-on-close覆盖整棵树；
 - normal shutdown按 live handle/owner清理，不扫描全机；
-- prior instance确定死亡后的 recovery才允许 `process_cleanup` 枚举；
+- `process_cleanup` 枚举用于前一实例停止后的启动恢复和 updater 安装前的残留检查，详见 [Windows 进程恢复](windows_platform.md#recovery)。
 - localhost proxy bypass和Provider/general env在 spawn owner处构造；
 - GUI不依赖裸 PATH查 node、git、npm或runtime。
 

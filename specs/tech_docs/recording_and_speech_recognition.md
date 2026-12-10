@@ -47,7 +47,7 @@ Renderer → Tauri 的普通命令属于控制面。Worker 使用私有 stdin/st
 - Ogg archive/test 与 bundled libopus 共享固定内部 profile。Worker reader 保留分配前 packet 上限、连续 page sequence 与 fail-closed 校验；
 - Opus 浮点解码和附件 sinc 重采样允许产生正常的 full-scale overshoot；两条 decoder 都在输出边界将有限 PCM 限幅到 `[-1, 1]` 后交给推理。NaN/Inf 仍是解码错误，不能当作静音吞掉。
 - sherpa 的 `max_speech_duration` 只是促使端点出现的软参数。native VAD adapter 按模型窗口喂入，基于连续 detected speech 预算强制 flush，并预留 onset lookback；静音、自然端点、pause flush 和 reset 清除预算，保证长段在达到 ASR 硬上限前形成有界结果。
-- 锁定的 sherpa-onnx 1.13.6 在强制 `Flush` 排空 lookback 后，后续短静音窗口可能让 VAD 的 `end - start_` 为负，进而向 `CircularBuffer::Get/Pop` 传入非法长度。speech builder 对精确 SHA 校验后的上游源码施加局部补丁：仅在端点尚未超过起点时继续积累窗口；达到有效端点后仍走原有分段路径。补丁不可匹配时构建失败，不静默改写未知上游版本。#609 的私有 104 秒失败样本和重复形成的 208 秒样本已在本地 bundle 验证完整转写，原始音频与正文不进入仓库或日志。
+- 锁定的 sherpa-onnx 在强制 `Flush` 排空 lookback 后，后续短静音窗口可能让 VAD 的 `end - start_` 为负，进而向 `CircularBuffer::Get/Pop` 传入非法长度。speech builder 对精确 SHA 校验后的上游源码做局部修正，端点超过起点后再按原路径切段。补丁不可匹配时构建失败。锁定版本在 native 资源锁维护。
 - diarization 模型推理属于 sherpa-onnx，受控 source patch 暴露原始 chunk/slot 活动、独占干净语音与可缺失 embedding；局部和全局融合复用 native complete-link，无 HDBSCAN noise 吸附、第二个 embedding extractor 或固定人数假设；
 - transcript revision 与 recording lifecycle 共享 `DurableRecordJournal` 的 regular-file、identity/schema、sequence/checksum、单行上限、durable append 与 torn-tail repair。
 
@@ -132,13 +132,13 @@ live/final 共用来源、时间与回声预处理。Media Worker 使用 Sonora 
 
 原始活动、身份建模与弱证据归属分开：当前至少 2 秒模型预测独占语音才参与局部 complete-link 和中心/witness；该时长是待真实语料校准的资格参数，不表示模型已证明单人纯度。较短有效向量只向固定建模组尝试归属，要求所有成员距离低于同一 cut、与最近竞争成员保持至少 0.10 间隔且无活动冲突；不更新中心/witness，不通过弱观察串联人物。两个同时活动的弱槽位若竞争同一身份，则都保留 unknown。已归属的独占活动仍传播同源/跨源不能合并约束；缺向量、歧义和无可靠建模组均保留 unknown。窗口 ownership 只去除重复权重；上下文有活动而主窗口缺失时，按各 native chunk 最大同时活动数补 unknown，不叠加重复窗口票数。并发 unknown 不是同一人物，不能按 `(source, None)` 合并。可靠同源槽位重叠及跨源独占活动建立不能合并约束，complete-link 不能经第三人物绕过它；可靠 echo-only 在此前排除。
 
-局部融合窗口为 300 秒、相邻重叠 11 秒；模型仍按 10 秒 chunk 推理。每窗最多 192 raw observations / 32 local prototypes，两来源共用 2048 global prototypes 上限。窗口长度须同时约束原始证据和整场候选密度：沿用旧 68 秒窗口会让五人八小时录音在约 6.5 小时耗尽全局预算。当前参数使八小时每来源约 100 窗，无需扩大全局距离矩阵或以强行合并换内存；异常碎裂等超限仍明确失败，不截掉末尾、不丢少数人物。
+局部融合窗口为 300 秒、相邻重叠 11 秒，模型仍按 10 秒 chunk 推理。每窗最多 192 raw observations / 32 local prototypes，两来源共用 2048 global prototypes 上限。窗口长度同时约束单窗证据和长录音的全局候选密度。超限时报告失败，保留原音频及已提交的旧结果。
 
 ## 用户模型包
 
 模型资源不按操作系统或 CPU 架构分片：macOS arm64/x64、Windows x64、Linux x64/arm64 共用同一份 source lock、签名清单和 ONNX 模型文件，一次 R2 模型发布覆盖全部五个构建 target。平台差异属于随 App 打包的 Media Worker、speech native adapter 与共享 ONNX Runtime，由各 target 的 native preparation/build 处理；模型发布脚本不发布这些二进制。公网资源校验通过只证明下载内容就绪，各平台安装、实际模型加载和录音行为仍需在对应客户端验收。
 
-当前下载目标 pack identity 固定为 `local-standard-speech / local-standard-speech-v3`。pyannote segmentation 3.0 使用同一已锁定上游 archive 中的 FP32 模型：分段漏检会使后续声纹匹配无从归属，不能靠放宽聚类距离修复。SenseVoice、Silero 和 ERes2Net 不变，source 下载字节数不变，安装体积增加 4,452,407 字节；模型文件与 pack revision 一起更新，不覆盖已发布 v2 的身份。编译期 source lock 位于 `src-tauri/media-worker/model-pack-source-lock.json`，固定：
+当前下载目标为 `local-standard-speech / local-standard-speech-v3`。pyannote segmentation 3.0 使用锁定 archive 中的 FP32 模型。分段漏检会让后续声纹匹配缺乏证据，放宽聚类距离无法补充分段信息。模型文件与 pack revision 一起发布。编译期 source lock 位于 `src-tauri/media-worker/model-pack-source-lock.json`，固定：
 
 - 四项第一方镜像 asset 与各自 URL、upstream revision、size、SHA-256、格式和许可；
 - 五个实际推理文件的 archive source path、安装相对路径、size 与 SHA-256；
@@ -186,8 +186,6 @@ https://download.myagents.io/models/speech/assets/sha256/<sha256>/<filename>
 8. staging 以 no-replace directory rename 发布到唯一 pack 目录，先为旧、新 pack 保存包含原始签名的 immutable `activation.json` receipt，再 atomic replace 根 `active.json`。旧 v2 安装首次升级时从其已认证 active pointer 补存 receipt；receipt 不决定默认版本，只供旧任务按冻结 revision 解析，读取仍验签并匹配完整兼容锁。rename 前明确失败会删除新 pack并保持旧 pointer；rename 已可见但 parent-directory sync 失败时绝不删除 pointer 已引用的 pack，状态保留新 active 并报告 `SPEECH_RESOURCE_ACTIVATION_DURABILITY_UNCONFIRMED`。
 
 目标版本与可用版本分离：检查、下载、更新失败都不撤销健康的兼容旧版；新版完整校验并原子激活后，新 admission 使用新 active，已有 `SpeechPipelineSnapshot` 按 revision 解析保留的旧 pack，跨 Worker replacement 与 App 重启不改变版本。旧目录沿现有保留策略直到用户移除，不在更新期间删除或覆盖。真正损坏或不兼容的资源仍不可执行。
-
-安装成功只改变 capability；不会扫描历史 Record，也不会自动创建 backfill job。历史音频必须由用户点击“开始转录”后才进入 admission。
 
 ## 移除、恢复与安全
 

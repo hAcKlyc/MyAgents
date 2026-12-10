@@ -111,7 +111,7 @@ Windows production document origin、IPC和custom resource URL与macOS不同：
 
 - Tauri IPC通过 `http://ipc.localhost` 的 Fetch，需要同时被 `default-src` / `connect-src` 允许；
 - `fetch-src` 不是标准 CSP directive，不能代替 `connect-src`；
-- loopback `connect-src` 供登记的 `/refs`、`/attachment` 大载荷 fetch 使用，普通控制面仍经 Rust；工具/用户 attachment subresource 走 `myagents-resource` origin；
+- loopback `connect-src` 供登记的 `/refs/:id` 和 `/api/attachment/tool/*` 大载荷 fetch 使用，普通控制面经 Rust。工具与用户附件的 subresource 使用 `myagents-resource` origin。
 - `srcdoc` widget继承 top-level CSP，已登记外部库在 render时替换为bundled inline source；
 - `webview_policy.rs` 为所有共享 data directory的 WebView统一选择 Windows Fluent Overlay scrollbar。
 

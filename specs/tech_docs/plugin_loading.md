@@ -33,7 +33,7 @@ Builtin Runtime 不解析 Plugin 内部组件，也不复制 SDK 的 manifest、
 myagents agent set <agentId> enabledPluginIds '["my-plugin@local"]'
 ```
 
-这条命令通过 Agent 配置写入路径保存未来 Session 的默认选择并同步关联的 Project。已有配置快照的 Session 继续使用快照中的选择。全局关闭的插件仍可保留在默认名单里。
+这条命令通过 Agent 配置写入路径保存未来 Session 的默认选择并同步关联的 Project。已有 Session 使用自己的快照，桌面 Agent 设置可通过[显式同步](im_integration_architecture.md#43-session-配置与默认变更)将变更提交给符合条件的 IM 会话。全局关闭的插件仍可保留在默认名单里。
 
 所有 AppConfig 修改必须经过 `withConfigLock`。写入路径在锁内重读并合并磁盘状态，不能用 Renderer 的旧副本覆盖其它 writer。
 
@@ -123,11 +123,11 @@ Chat 的 slash menu 合并两类快照：
 1. 工作区/用户静态 commands 与 skills。Launcher 由 Rust `cmd_list_slash_commands` 扫描；Chat 使用 `/api/project-capabilities` 的 enabled snapshot。
 2. Builtin SDK 的 `initializationResult().commands` 与 `commands_changed.commands`。Sidecar 通过 `chat:slash-commands` 发布全量替换快照；空数组同样有效。
 
-SDK 0.3.277 起同名 command 可能同时返回内置与插件/项目来源。Sidecar 按 SDK 的 `builtin` 标记保留内置项，让菜单描述与输入 `/name` 后真正执行的命令一致；别名仍按 SDK 自身解析，不参与同名优先级判断。
+SDK 可能同时返回同名的内置与插件或项目命令。Sidecar 按 SDK 的 `builtin` 标记保留内置项，让菜单描述与输入 `/name` 后的执行一致。别名由 SDK 解析。
 
 本地静态命令优先，SDK 只补充同名项之外的命令，不能覆盖 Renderer client action 或本地自定义命令。Renderer 不扫描 Plugin 安装目录重建 SDK 语义。Managed Codex 由 compiler 在 turn admission 时展开 Plugin Command，不消费这条 SSE。
 
-`pending-* → UUID` 的 Session birth upgrade 只有在内部 state 已采纳真实 id、父级 prop 只是补同步时才能保留对应 SDK command snapshot。真实 target replacement、reset 或切换 external Runtime 必须清空旧 snapshot；普通历史导航不能伪装成 birth upgrade。
+`pending-* → UUID` 补同步时，如果 Tab 内部已采纳同一个真实 Session ID，可保留该 SDK command snapshot。原 Tab 换到新发布的会话或改用外部 Runtime 时清空旧快照。普通历史导航遵循 [Session 架构](session_architecture.md) 的打开规则。
 
 ## 事件与失效
 

@@ -67,7 +67,7 @@
 <a id="test-classification-no-egress"></a>
 ## Test classification + non-credentialed no-egress
 
-**Problem.** 旧 `stateful` 测试池把两类东西混在一起：可稳定进 CI 的后端集成测试，以及需要真实 Provider / SDK / upstream network 的 smoke 测试。结果是高价值集成测试长期不进 CI，后续 AI 也容易新增裸 `src/server/**/*.test.ts`，不知道它到底应该跑在哪个 gate。
+**Problem.** 本地确定性集成测试和依赖真实 Provider、SDK 或上游网络的验证需要不同的运行条件。把两者放在同一测试池会让 CI 依赖凭证，或遗漏应当常跑的集成覆盖。
 
 **Surface.**
 - `vitest.config.ts` 四池：`unit` / `dom` / `integration` / `credentialed`
@@ -176,7 +176,7 @@ macOS 原生 Cmd+Q、应用菜单 Quit 和 Dock Quit 必须先投影为可取消
 **Problem.** Windows 上 Tauri 2 的 `app_handle.path().resource_dir()`、Rust 的 `std::env::current_exe()` / `std::fs::canonicalize()` 返回的 `PathBuf` 带有 `\\?\` 长路径前缀（NT namespace `extended-length path`）。Rust 自家的 `fs::*` 接受这种形式，但**任何把路径带出 Rust 的边界都会炸**：
 
 - Node `fileURLToPath` → `ERR_INVALID_FILE_URL_PATH: must be absolute`（`file://///?/C:/...` 不合规）
-- npm / Bun / 子进程的 cwd 或 arg → 部分版本静默挂起或路径解析失败
+- npm 与其它子进程的 cwd 或参数可能无法解析
 - 拼成日志 / 配置时人眼难读
 
 该 trap 会让 Plugin Bridge 启动即 crash：`find_tsx_runtime_loader` 的结果若未经归一化就生成 Node `--import file:///...` URL，Windows 长路径前缀会形成非法 URL。
@@ -396,7 +396,7 @@ ConfigProvider 的 `config/projects/providers/apiKeys/verifyStatus` 属于一个
 - `fetchRef(id)` / `getRefStreamPath(id)` —— 消费方拉回
 - `/refs/:id` HTTP 路由 —— 使用 `createReadStream` 流式返回，绕过 deferred-init gate；新 writer 生成 32 个小写十六进制字符，reader 保留 `^[a-f0-9]{8,32}$` 的历史读取范围
 - Node / Rust writer 共用不可覆盖的提交协议：独占创建 `<id>.part` → flush/sync body → 用 hard link 发布 body → 独占创建 `<id>.meta.json.part` → flush/sync meta → 用 hard link 发布 meta；reader 只读取完整的 body + meta 组合
-- `clearExpiredRefs` / `clearSessionRefs` + 60s `startRefsGc` 后台清理；session reset 联动；GC 同时回收陈旧 `.part`、`.meta.json.part` 与 body-without-meta
+- `startRefsGc` 定期驱动 `clearExpiredRefs`，并回收陈旧 `.part`、`.meta.json.part` 和无 metadata 的 body。Builtin 故障恢复重置可通过 `clearSessionRefs` 提前释放旧会话的引用。
 - Rust `proxy_spill.rs` 边读边决定：loopback >1MiB spill、单响应最多 512MiB；external 单响应最多 8MiB、只在内存中返回，不创建本地 ref
 - Rust `ProxySpillManager` 只统计 proxy 的在途写入与删除失败残留（合计 1GiB）；提交成功后，文件回到既有 ref TTL 管理。启动清点必须等前一实例的 writer 确认停止后执行一次；若残留清理、panic 恢复或清点失败，本次运行拒绝新的 Rust spill，不能在运行期间重扫共享目录。残留大小按物理文件 identity 统计，hard-link alias 不重复计费；只有新的 spill 请求到达且重试时间已到时，才有上限地重试已知残留，不运行长期后台配额任务
 - SSE 三档优先级（`src/server/sse.ts`）：
@@ -515,10 +515,10 @@ ConfigProvider 的 `config/projects/providers/apiKeys/verifyStatus` 属于一个
 <a id="file-response"></a>
 ## `file-response` (`src/server/utils/file-response.ts`)
 
-**Problem.** Node 没有 `new Response(Bun.file(p))` 这种文件直接转 Response 的便利构造，每个 HTTP 路由返回文件都要内联 `fs.readFile + new Response`。
+**Problem.** 在 HTTP 路由中用 `fs.readFile()` 构造整份响应会把大文件读进内存。共用流式响应 helper 让附件和预览保留有界内存占用。
 
 **Surface.**
-- `fileResponse(p, { contentType })` — 用 `createReadStream + Readable.toWeb` 生成流式 Web Response
+- `fileResponse(p, { contentType })` — 用 `createReadStream + Readable.toWeb` 生成流式 Web Response，`stat` 失败或路径不是普通文件时返回 `null`
 - `sniffMime(path)` — ext→MIME 映射
 
 **CORS / CSP（Renderer 直连 Sidecar HTTP）.** 绝大部分 Sidecar 接口走 Tauri invoke proxy；只有明确登记的大载荷端点由 Renderer 原生 `fetch('http://127.0.0.1:<port>/...')`。这些端点必须返回 `Access-Control-Allow-Origin: '*'`，并把允许的地址列进 CSP `connect-src`。非标准 `fetch-src` 不生效，不能替代 `connect-src`。
@@ -714,11 +714,11 @@ Sidecar HTTP workspace IO endpoint 已全部下线，Renderer 唯一入口是 `u
 <a id="client-action-slash"></a>
 ## Client-action 斜杠命令 (`src/renderer/utils/slashActions.ts`)
 
-**Problem.** 多数斜杠命令要么插文本发给 AI（`/compact`），要么是 Rust 扫描器发现的磁盘 skill/command。但有一类是 **client-action**：选中触发**渲染层 UI 动作**（`/goal` 打开目标模式面板，`/loop` 作为兼容 alias），从不发给 AI。若把它当普通 builtin 注册进 Rust/shared 文本插入清单，会在没接处理器的宿主里成为"点了没反应"的死条目；若不保留名字，用户一个叫 `goal` / `loop` 的磁盘 skill 会把 `/goal` / `/loop` 静默 shadow 成插文本。
+**Problem.** `client-action` 的选择结果由 Renderer 处理，例如 `/goal` 或 `/loop` 打开 Goal 草稿。把这类条目注册到文本插入清单会在缺少处理器的宿主留下无效条目，也让同名磁盘 Skill 抢占产品动作。Built-in SDK 的 `/compact` 走原生命令，Integrated DSH 和 Managed Codex 的 `/compact` 则由 Chat 根据 Runtime 支持情况注入 client-action 并提交 Session 控制操作。
 
 **Surface.**
 - `CLIENT_ACTION_SLASH_COMMANDS` — 定义（仅渲染层，唯一来源）
-- `withClientActionCommands(commands, enabled)` — **仅当**宿主接了 `onSlashAction`（`enabled`）才注入，并 **reserve** 其名字（抢占同名磁盘 skill）
+- `withClientActionCommands(commands, enabled, additionalCommands?)` — 宿主接入 `onSlashAction` 后注入产品及当前 Runtime 支持的动作，并保留其名称与别名。
 - `isClientActionCommand(cmd)` — 分发时判断走动作还是插文本
 
 **Invariants enforced.** 命令与其动作**按构造耦合**：没处理器就不出现（不会死条目），名字被保留（不会被同名 skill shadow）。

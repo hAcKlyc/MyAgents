@@ -83,7 +83,7 @@ Rust spawn_plugin_bridge()
    └─ 注入 proxy_config 环境变量
 4. Rust 持有返回的 ChildTree，负责 Bridge 及其后代进程的停止与 Drop 清理
 5. stdout/stderr → 统一日志（Rust 是 Bridge 进程唯一持久化 owner；过滤 heartbeat 噪音）
-6. Health check: GET /health × 30 次, 500ms 间隔, 最多 15s
+6. 按 Rust 的启动探针等待 GET /health 成功；每次请求有独立超时
   ↓
 Bridge HTTP Server 就绪
 ```
@@ -355,7 +355,7 @@ git diff src/server/plugin-bridge/sdk-shim/  # 审查变更
 
 ### SDK 契约迁移与旧插件兼容
 
-OpenClaw [#162333](https://github.com/openclaw/openclaw/pull/162333) 移除了五个 deprecated facade；微信 [#338](https://github.com/Tencent/openclaw-weixin/pull/338) 在 2.4.10 迁移到聚焦子路径。MyAgents 同时保留旧入口和新入口，不跟随上游删除已发布插件依赖的 facade。
+Shim 为下列能力同时保留聚焦子路径和既有 facade，供已发布的插件版本使用。维护时应按已安装插件的实际调用契约核对两个入口。
 
 | 能力 | 新入口 | Bridge owner / 历史行为 |
 |---|---|---|

@@ -55,11 +55,9 @@ debug/test 可以通过 `MYAGENTS_SPACE_MOCK_DATA=true` 使用 Rust owner 的 de
 
 技能与工具页的本地横幅通过 App 的 `CapabilitiesRenderBinding.onOpenToolMarket` 发出 `space.tools` AppRoute，固定目标为 `DEFAULT_SPACE_ID`（`official`）。对应外部深链为 `myagents://open/v1/spaces/official/tools`；TS 与 Rust parser 共用测试样例，外部入口继续使用现有 Rust AppRouteQueue。
 
-`official` 是 Cloud API 保留的官方空间别名，不是资源的实际 slug。`spaceStore` 的统一匹配同时接受精确 id/slug，以及 `official` 对 Cloud 返回 `spaceKind: official` 的资源；当前空间、列表目标与 bootstrap 到达校验共用该判断。实际官方 slug（通常为 `myagents`）和 opaque id 仍由 Cloud 拥有，不能硬编码或从名称推断；旧缓存缺少 kind 时通过现有 bootstrap 刷新确认。
+`official` 是官方空间导航别名，由 `spaceStore` 匹配 Cloud 返回的 `spaceKind: official`。精确 id/slug 由 Cloud 拥有，当前空间、列表目标和到达校验均使用同一匹配规则。旧缓存缺少 kind 时通过 bootstrap 确认。
 
-App 复用协作空间单实例 Tab，并持有导航 generation；Space 等待 boot/auth ready 后通过 `spaceStore.switchSpace` 切换，再显示 Tools 列表、清除资源详情并消费当前 generation。未登录或需重新认证时保留目标，瞬时切换错误沿已有 routeFailure 重试；过时 intent 不消费新目标。本地横幅同时遵循 config readiness、build capability 与开发者门控。工具列表、详情和安装继续由现有 ToolsWorkspace 与 Rust tools 模块处理。
-
-导航 effect 以 intent、认证 binding、origin 与 readiness 为生命周期边界，使用 effect event 读取当前 session；本地 Space 投影不重启在途导航。所有路由（含当前 Space）都交给 `switchSpace`，由已有请求 sequence 取消过时 switch/bootstrap，并沿既有队列持久化最新目标。未知空间的显式切换要求 bootstrap 传播原始失败，且不能把默认空间回退当成目标到达；普通后台刷新仍保留最近成功快照与错误投影。
+本地横幅遵循 config readiness、build capability 与开发者门控，进入与外部工具市集链接相同的 AppRoute 流程。工具列表、详情和安装由 ToolsWorkspace 与 Rust tools 模块处理。
 
 ### 3.2 对话链接与 v1 导航协议
 
@@ -72,11 +70,11 @@ App 复用协作空间单实例 Tab，并持有导航 generation；Space 等待 
 | `myagents://open/v1/spaces/<spaceId或slug>/issues/<issueId>` | `space.issue`：切换目标 Space 并打开 exact Issue Drawer；Issue ID 来自服务端，不使用展示编号。 |
 | `myagents://open/v1/spaces/<spaceId或slug>/tools` | `space.tools`：切换目标 Space 并显示工具列表。 |
 
-官方社区导航推荐 `.../spaces/official/issues`；`official` 由 `spaceStore` 映射至 Cloud 的 `spaceKind: official`，不假定实际 slug。CLI 提交使用 `space list` 返回的 canonical slug（当前社区为 `myagents`）。
+官方社区导航使用 `.../spaces/official/issues`。CLI 提交使用 `space list` 返回的 canonical slug。
 
 聊天 Markdown/HTML anchor 经过 sanitize 与 `parseAppRouteUrl` 的严格校验才保留 href；`ContentLink` 点击提交 `CUSTOM_EVENTS.OPEN_APP_ROUTE` typed intent，App 再次验证并交给同一单实例 Tab/navigation generation owner。App 链接始终走产品导航，不送入网页 BrowserPanel 或系统浏览器；图片 src 不允许导航 scheme。OS 外部链接继续使用 Rust AppRouteQueue 与已有 Tauri deep-link/single-instance 生命周期，不新增队列。配置 readiness、build capability、显式开发者关闭、Tab 上限仍生效。
 
-列表/详情目标在未登录或需重新认证时保留，认证恢复后继续；导航失败沿现有 routeFailure 重试或消费不可恢复目标，新 generation 优先于旧异步结果。首页通过 `switchSpace` 重选当前空间，取消旧在途 switch/bootstrap 并收口 last-active 持久化，保留当前页面与详情。双方 parser 只接受 v1 与登记的原始 path，identifier 为 1–200 个 ASCII 字母/数字/下划线/连字符（允许等价 percent encoding），拒绝 userinfo、port、query、fragment、尾斜杠、dot segment 归一及额外 path segment。共用 `src/shared/appRoute.fixtures.json` 锁定 TS/Rust parity。
+App 按导航 generation 唯一消费目标。Space 保留待登录或重新认证的列表和详情 intent，准备就绪后统一经 `switchSpace` 处理。该入口也用于重选当前空间，从而使过时 switch/bootstrap 失效并持久化最终目标。显式目标的 bootstrap 失败交给导航重试，普通后台刷新可继续展示最近成功的快照。双方 parser 只接受 v1 与登记的原始 path，identifier 为 1–200 个 ASCII 字母、数字、下划线或连字符（允许等价 percent encoding）。校验覆盖 userinfo、port、query、fragment、尾斜杠、dot segment 和额外 path segment，测试共用 `src/shared/appRoute.fixtures.json`。
 
 ## 4. 身份模型
 
@@ -111,7 +109,7 @@ Space CLI 不接受显式 token/actor：
 - binding/scope 不匹配直接失败，不降级为 user actor；
 - 本机恰好存在 Agent token不能把普通 CLI自动提升为 Registered Agent。
 
-每个命令显式指定 Space slug；Sidecar从当前 Project补 stable workspace identity，Rust最终选择 actor和 credential。generic Issue update只修改明确定义的 metadata字段；state、assignee、claim、comment和attachment使用各自命令，避免一个宽泛 endpoint绕过领域权限。
+`space list` 发现当前账号的可用 Space，其余业务命令显式指定 canonical slug。Sidecar 从当前 Project 补 stable workspace identity，Rust 最终选择 actor 和 credential。Issue 元数据、状态、指派、claim、评论和附件各用所属入口修改。命令行为及兼容身份路径见 [CLI actor 与错误边界](cli_architecture.md#cloud-space-cli-身份与错误边界)。
 
 ## 6. IssueDelivery 与 Session 注入
 

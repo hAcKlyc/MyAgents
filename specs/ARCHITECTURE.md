@@ -54,7 +54,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React Renderer 提供
 
 | 状态 | 回答的问题 | 典型 Owner |
 |------|------------|------------|
-| desired state | 用户希望以后如何运行 | `config.json`、Task/Agent/Goal Store |
+| desired state | 用户希望以后如何运行 | `config.json` 中的用户与 Agent 配置、TaskStore、SessionGoalManager |
 | birth snapshot | 本 Session 以什么身份出生 | Session metadata |
 | effective runtime state | 当前 generation 实际采用什么 | SessionEngine adapter / Runtime process |
 | UI projection | 当前窗口如何展示 | App、TabProvider 或 feature store |
@@ -165,7 +165,7 @@ Task、Goal 与 Agent Channel 都复用 Product Session 和同一 Runtime queue�
 
 - TaskStore/Scheduler 拥有 schedule、execution claim、状态与审计；Task 只在执行期持有 `SidecarOwner::Task`。IM 和主对话通知记录由 TaskStore 与执行结果原子提交。通知作业分别按 Channel + sessionKey 和工作区主对话指针解析目标，共用 Inbox 与 SessionEngine，独立于业务重跑与 Heartbeat 巡检。
 - SessionGoalManager 拥有 Goal 状态、continuation、deadline 和当前 Turn fence；Goal 不创建 Task。
-- Agent/IM owner 管理 Channel 绑定与消息投递。Team AI 复用这条路径：工作区用途由 Project 保存，聊天专属配置由 Rust 在 `config.json` 中维护；新建 Session 时采用专属配置或 Agent 默认值，已有 Session 以自身快照为准，兼容改动经 Session 接口应用。详见 [Team AI](tech_docs/im_integration_architecture.md#team-ai-管理投影)。
+- Rust Agent/IM owner 管理 Channel 绑定与消息投递。Agent 助理的主对话是一个已发布的 Product Session，主指针与私聊绑定由 Rust 协调并写入 `config.json`。桌面、已绑定私聊和心跳复用该会话。Team AI 的工作区用途由 Project 保存，聊天专属配置由 Rust 持久化。已有 Session 以自己的配置快照为准，兼容改动经 Session 接口应用。详见 [IM 集成](tech_docs/im_integration_architecture.md)。
 - BackgroundCompletion 保活已接纳且尚未结算的工作：前台 owner 离开时交接；IM ReplySlot 从准入开始持有独立 lease，防止聊天绑定的空闲策略中断执行。
 
 等待 Runtime idle 不能代替业务 terminal。状态提交、通知和 owner 释放必须按各自 owner 的终态协议执行。
@@ -175,6 +175,8 @@ Task、Goal 与 Agent Channel 都复用 Product Session 和同一 Runtime queue�
 ### 工作区、附件与本地计算
 
 Agent 与 Project 通过稳定 ID 关联。Project 持有当前主目录和关联目录，Session 出生时保存自己的目录快照。切换主目录后，新会话采用 Project 当前值，恢复、重试和 fork 沿用原快照。目录快照和历史归属见 [Session 架构](./tech_docs/session_architecture.md#31-配置快照)。
+
+工作 Agent 预设归工作区 AgentConfig 管理。Fresh Inbox 校验并采用已保存的执行配置创建独立 Session，出生记录保留预设身份，SessionEngine 的各 Runtime owner 负责处理该会话的人工交互限制。详见 [工作 Agent 出生与运行](./tech_docs/session_architecture.md#工作-agent-出生与运行)。
 
 工作区文件 IO 属于 Rust/Tauri，不依赖 Sidecar。Runtime 产出的富媒体统一归一为 Tool Attachment 引用；用户附件、Tool Attachment 与 Record media 都通过受控资源协议投影给 WebView，二进制不进入普通控制面 JSON。
 
@@ -200,7 +202,7 @@ MyAgents 只包含客户端实现；`src/server/agent-network/` 是本机 Node S
 | SessionEngine | Node facade；builtin/integrated/external Runtime 的唯一 route-facing 入口 | [Multi-Agent Runtime](./tech_docs/multi_agent_runtime.md) |
 | Builtin Session | Node；Claude Agent SDK Query、queue、turn、transcript 与配置 owner 分层 | [Session](./tech_docs/session_architecture.md) |
 | Integrated DSH | Session Sidecar 的 adapter 与独立 DSH 进程；原生 Session/Turn、工具、子 Agent 与 mutation receipts 由 Runtime 拥有，Host 负责配置、交互和 Product projection | [DSH 集成](./tech_docs/myagents_dsh_integrated_runtime.md) |
-| External Runtime | Node；Claude Code/Codex adapter、进程与 normalized event | [Multi-Agent Runtime](./tech_docs/multi_agent_runtime.md) |
+| External Runtime | Node；Claude Code、Codex、Antigravity adapter、进程与 normalized event | [Multi-Agent Runtime](./tech_docs/multi_agent_runtime.md) |
 | Provider / OpenAI Bridge | Node + Rust credential owner；Provider route materialization 与协议转换 | [第三方 Provider](./tech_docs/third_party_providers.md) |
 | 托管 CLIProxy | Rust 拥有组件/账号目录/进程与执行 lease；原版 CLIProxy 拥有 OAuth/refresh/协议转换，SDK 仍属 builtin | [CLIProxy](./tech_docs/managed_cliproxy.md) |
 | Custom MCP OAuth | Node state store；Global scheduler 主动刷新，Session Sidecar 观察 credential revision | [冷启动](./tech_docs/sidecar_cold_start.md) |
@@ -239,7 +241,7 @@ MyAgents 只包含客户端实现；`src/server/agent-network/` 是本机 Node S
 
 - 所有 localhost Rust HTTP client 使用 `crate::local_http`，不继承系统代理。
 - 文件读取和写入分别使用既有 canonical/lexical、no-follow、bounded-read 与 credential blacklist helper；不能复制路径判断。
-- WebView capability 最小化；内嵌 Browser WebView 无 Tauri IPC 权限，导航仅允许 http/https。
+- WebView capability 最小化。内嵌 Browser WebView 无 Tauri IPC 权限，可导航至 HTTP(S) 网页和经 Rust 路径校验的本地 HTML 预览。
 - secret 只经显式 credential 流程传递，不进入日志、Session snapshot、Tauri event 或错误 payload；Renderer 不把它保存为独立状态源。
 - 大载荷先落受控存储再传引用；外部 URL 获取必须满足协议、DNS/地址、redirect 与大小限制。
 

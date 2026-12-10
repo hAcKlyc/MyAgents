@@ -79,7 +79,7 @@ Host 的 `sessions.json` 与 Product transcript 属于另一层：它们服务�
 
 Host 只接入匹配当前生成契约的 DSH 进程；原生格式解析由官方 JSONL codec 拥有。旧开发数据在写入进程停止后手动清理；应用中没有自建旧 DSH schema 迁移、开发数据自动重置或自动删除入口。其他 Runtime 仍在执行的兼容行为独立维护。
 
-V2 产品记录先更新 canonical live projection，再由 TranscriptWriter 后台保存。正文 IO 失败或悬挂不阻止后续 AI turn；执行 journal 保留尚未落盘的准确输入与 generation。fork/rewind/reset/delete 仍遵守各自的物理写权限与发布边界。详细保存和恢复协议见 [Product transcript V2](session_transcript_v2.md)。
+V2 产品记录先更新 canonical live projection，再由 TranscriptWriter 后台保存。正文 IO 失败或悬挂不阻止后续 AI turn；执行 journal 保留尚未落盘的准确输入与 generation。Fork、Rewind、Retry 和 Delete 的物理写入与发布规则见 [Product transcript V2](session_transcript_v2.md)。
 
 ## 5. 模型、凭据与网络
 
@@ -155,7 +155,7 @@ Provider `server_tool_use` 是独立、有界的内容投影，不进入 canonic
 
 ## 9. 冷恢复与 native history
 
-手动上下文压缩与 Fork、Rewind 共用既有原生会话恢复入口。桌面预热只连接进程时，压缩先绑定同一个已持久化的原生会话。恢复后确认没有活跃轮次，再发送原生压缩 RPC。
+手动上下文压缩在同一 Session mutation lease 下使用 Fork、Rewind 的原生会话恢复入口。冷启动或只有 transport 预热时，先绑定当前产品会话对应的原生会话。绑定可能恢复未结算的原生轮次，Host 因此在发送 `session/compact` 前重新确认空闲。
 
 `session/read` 的分页 assembler 校验 exact Session/generation、head、hash、连续 cursor 和 `inheritedEventCount`。`cursor_stale` / `session_read_unstable` 时丢弃整轮部分结果，从第一页重读，最多三轮、每轮 1,024 页；其他协议、identity 或 hash 错误不套用通用重试。
 

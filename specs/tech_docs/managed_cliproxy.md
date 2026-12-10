@@ -1,6 +1,6 @@
 # 托管 CLIProxy 组件
 
-当前构建通过 `src/shared/managed-cliproxy-available.json` 暂停 Antigravity 订阅供应商。设置、模型目录和执行准入共用此构建值，Rust 跳过 CLIProxy 初始化与预热，已有账号和会话保留。下文说明该供应商启用时的行为。独立的 Antigravity CLI Runtime 使用自己的执行和登录入口。
+当前构建通过 `src/shared/managed-cliproxy-available.json` 暂停 Antigravity 订阅供应商。设置、模型目录和执行准入共用此构建值。Rust 跳过 CLIProxy 初始化与预热，只在组件安装目录和执行目录范围内清理旧进程，保留已有账号和会话。下文说明该供应商启用时的行为。独立的 Antigravity CLI Runtime 使用自己的执行和登录入口。
 
 `antigravity-sub` 使用 Rust 管理的原版 CLIProxy Anthropic 接口，可由 Claude Agent SDK 或 Integrated DSH 执行，不经过 OpenAI Bridge。随包基线由 `src/shared/managed-cliproxy-source.json` 锁定；线上资源按最低 MyAgents 版本选择，独立于客户端发版。组件完整性、资源策略与模型目录分开裁决。MyAgents 不维护模型白名单，不以模型请求验证登录。
 
@@ -105,7 +105,7 @@ MyAgents 不传 `-local-model`，保留原版启动及每三小时更新线上 m
 - `credentialCompatibleVersions` 记录已经验证可双向共用账号文件的旧组件版本。它只在发布新 CLIProxy 时维护，不随 MyAgents 或 SDK 升版改变。已登录账号随 App 向前升级到随包组件时直接沿用账号目录。独立在线升级和向旧组件回退使用这份双向兼容记录。
 - App、CLIProxy、门槛均按数值 `x.y.z` 比较，不接受预发布后缀。SDK 版本锁定与回归测试仍由客户端开发负责，SDK 版本不参与组件准入。
 
-例：`.17 → 7.2.158` 与 `.20 → 7.3.0` 共存时（这里 `.17` 表示 `0.4.17`），0.4.17–0.4.19 使用前者，0.4.20 及未来客户端使用后者。修改 `.17` 不影响已存在的 `.20`。没有匹配条目表示没有适用更新，保持本地可用组件；不会把其它门槛的资源当成候选。
+没有匹配条目时保留本地可用组件。
 
 Rust 构建与运行时共用 `src-tauri/src/cliproxy_policy.rs` 的门槛选择；Node 打包/发布使用 `scripts/cliproxy-release-policy.mjs`，两者的版本边界测试必须同步。
 
@@ -144,7 +144,7 @@ setup、开发构建、macOS/Windows 正式构建、直接 `npm run tauri:dev` �
 
 CLIProxy 升版默认沿用已核验线上清单中的最低 `minAppVersion`。只有新组件的正常运行确实依赖新版 MyAgents 才具备的必要兼容支持时，才提升门槛，且应设为首个包含该支持的 MyAgents 版本。提高门槛须说明具体客户端依赖及验证依据；CLIProxy 的版本跨度、当前 MyAgents 开发/发布版本或 SDK 升版本身，都不是提高门槛的理由。
 
-- 无新增客户端兼容依赖：保持当前线上最低门槛不变，替换该门槛的目标组件；例如从 `7.2.158` 升至 `8.0.13` 时仍使用 `0.4.17`。
+- 无新增客户端兼容依赖时，保持当前线上最低门槛并更新该门槛的目标组件。
 - 必须依赖新版客户端支持：新增对应的更高 `minAppVersion`，保留全部既有门槛及其适用组件，旧客户端继续使用原有目标。
 - 每个门槛的目标版本只能前进，不能通过删旧条目或写低版本实施隐式降级。线上需要紧急停止时使用既有 controls 撤销/停用机制。
 

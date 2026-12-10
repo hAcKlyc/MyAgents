@@ -6,12 +6,6 @@ MyAgents 内置了一个 CLI 工具（`myagents`），既供 App 内 Agent 调�
 
 按任务定位：命令解析与端口查“CLI 脚本设计”，安装包/薄启动器查“Bundle authority 与 launcher 收敛”，业务写入查“Admin API”，Task 创建查“Task 创建链路”，运行失败查“排查指南”。
 
-## 设计动机
-
-GUI 能做的配置操作（MCP 管理、Provider 配置、Agent Channel 管理、定时任务等），AI 也应该能做。传统方式是让 AI 输出操作步骤让用户去 GUI 点击，但这违背了 Agent 产品的自主性原则。CLI 让 AI 通过 Bash 工具**直接执行**管理操作，能力与 GUI 对等（部分命令如 `agent show` / `runtime describe` 甚至只在 CLI 存在，服务于 AI 的发现链路）。
-
-Goal Mode 是 CLI 的特殊 current-session 控制能力：`myagents goal create` 与 UI `/goal` 创建同一个 session-owned Goal，`myagents goal update` 是模型把 Goal 标记为 complete / blocked 的受限出口。它不是普通 Cron command 的别名。
-
 ## 架构图
 
 ```
@@ -163,7 +157,7 @@ Admin API 的响应格式统一：
 
 ### 发现型命令（Discovery）
 
-AI 在调用写操作前通常需要先「问清楚选项」。以下三条命令是纯查询，不改状态：
+写操作所需的运行环境、选项及稳定身份来自只读发现命令。
 
 ```bash
 myagents runtime list                             # 看哪些 runtime 装了、未装的给出安装提示
@@ -173,7 +167,7 @@ myagents agent show <agent-id>                    # 看 identity + Agent 对未�
 myagents session list --agent <agent-id>          # 看最近可复用的 persisted Session context
 ```
 
-这三条命令的存在让 `task create-direct --runtime X --model Y --permissionMode Z` 的值空间对 AI 完全自解释 —— `--help` 里只列 flag，值通过 `runtime describe` 查，避免 `--help` 文案与实际可用值漂移。
+`--help` 描述 flag，`runtime describe` 和供应商目录提供执行选项。
 
 `agent set` 不是裸 JSON 属性写入：只接受帮助中列出的 canonical 字段
 `name/enabled/runtime/runtimeConfig/providerId/model/permissionMode/reasoningEffort/mcpEnabledServers/enabledPluginIds`，同时支持单字段位置形态与多字段 flag 原子提交（如 `--runtime ... --providerId ... --model ... --reasoningEffort ... --permissionMode ...`），未知字段或混用位置与 flag 均在写盘前拒绝；
@@ -203,8 +197,6 @@ Project identity、重复 workspace 和多 Project claim 均返回局部 diagnos
 失败不覆盖为整个侧栏加载错误。
 
 桌面「移除 Agent 和工作区」与内部 CLI 的 `agent remove <id> --confirm` 由 Global Sidecar 提交。移除在既有 intent lock 内按精确 ID 验证归属，持久暂停 Agent 与渠道，交给 Rust 停止渠道和主动任务，再解除 Project 声明并移除配置。文件与会话保留，工作区路径释放前固定历史会话归属。缺少 Project 的旧记录走同一入口，`agent list --unlinked` 可查看其 ID。系统预置工作区沿用可恢复的隐藏动作。
-
-桌面 0.5.19 的 Global Sidecar 在后台执行一次旧 Agent 配置清理。持有既有 Agent intent 与文件锁时，只从两份有效的原始登记定位无 Project 声明、无旧工作区路径且 ID 唯一的记录。若恢复文件保留着原始登记缺失的 Agent 身份或工作区关联，等待登记修复。配置移除与 `unlinkedAgentCleanup0519` 完成标记在同一次原子写入提交，已有恢复文件保留。清理范围限于配置数据，Global readiness 独立推进。
 
 ### Goal Mode 命令
 
@@ -369,7 +361,7 @@ fn discover_sidecar_port() -> Option<String> {
 }
 ```
 
-Rust 只在继承环境没有有效 `MYAGENTS_PORT` 时注入这个 Global 端口。Session Runtime 已注入的端口必须保留；Node parser 的 `--port` 再覆盖环境。需要 HTTP 的命令仍要求对应 Sidecar 存活；只有 CLI 自身明确实现为本地输出的 surface（当前如顶层 help）不依赖端口。
+Rust 对 Global 端口的回退遵守[端口选择规则](#cli-端口选择)。需要 HTTP 的命令依赖对应 Sidecar，顶层帮助等本地输出可离线使用。
 
 ## Admin API
 
@@ -391,7 +383,7 @@ Admin API 注册在 Sidecar 的 `/api/admin/*` 路由下，提供与 GUI 对等�
 | `/api/admin/vision/*` | 官方图片理解 CLI 工具：`readme` / `analyze` |
 | `/api/admin/plugin/*` | OpenClaw 插件安装/卸载/列表 |
 | `/api/admin/im/*` | IM runtime actions（send-media） |
-| `/api/admin/session/*` | Agent Session `list/start` discovery/fresh admission、`send/watch` 既有上下文通信，以及只读 `get` 文本投影 |
+| `/api/admin/session/*` | Session 与工作 Agent 发现、新建与通信、历史读取和运行状态 |
 | `/api/admin/space/*` | Cloud Space：显式 slug、whoami/assignee/Goal discovery、Issue create/read/metadata update、comment/top attachment、claim/complete/download |
 | `/api/admin/widget/*` | Generative UI widget 资料 |
 | `/api/admin/config/*` | 通用配置读写 |
@@ -400,7 +392,7 @@ Admin API 注册在 Sidecar 的 `/api/admin/*` 路由下，提供与 GUI 对等�
 | `/api/admin/reload` | 热重载配置 |
 | `/api/admin/help` | 命令帮助文本（子命令 help 来自这里） |
 
-所有 `/api/admin/*` 请求必须先经过统一 caller admission，再进入上表 handler。内部请求使用 App 生命周期 capability，保留完整既有能力；外部请求必须同时满足“功能已开启 + Bearer token 正确 + canonical route 在 `EXTERNAL_CLI_PUBLIC_ROUTES` 固定清单”。Rust Management API 与目标 Sidecar 的 Inbox/internal 端点也要求同一进程生命周期 capability，只有受管 Sidecar、Plugin Bridge 与 Rust 内部转发会携带；因此直连旧 Management 端口不能绕过 Node admission。公开命令的 canonical route、显式 alias、flags、位置参数范围和离线 leaf usage 由 `externalCliCapabilities.ts` 同一份元数据声明；外部/未认证调用在 HTTP 前拒绝未知命令和未知 flag，内部 capability 仍使用完整 CLI registry。公开面当前只包括 status/version、Agent create/list/show、Runtime list/describe、Session list/start/send/get/state、列明的 Task alias/动作与 Record list/get/create/delete；旧直连、换端口或伪造 Session 环境不能绕过。
+所有 `/api/admin/*` 请求必须先经过统一 caller admission，再进入上表 handler。内部请求使用 App 生命周期 capability，保留完整既有能力；外部请求必须同时满足“功能已开启 + Bearer token 正确 + canonical route 在 `EXTERNAL_CLI_PUBLIC_ROUTES` 固定清单”。Rust Management API 与目标 Sidecar 的 Inbox/internal 端点也要求同一进程生命周期 capability，只有受管 Sidecar、Plugin Bridge 与 Rust 内部转发会携带。公开命令、路由、显式 alias、flags、位置参数范围和离线 leaf usage 以 [`externalCliCapabilities.ts`](../../src/shared/externalCliCapabilities.ts) 为准。外部调用在 HTTP 前校验参数，内部 capability 使用完整 CLI registry。
 
 ### Cloud Space CLI 身份与错误边界
 
@@ -463,11 +455,11 @@ session event 类型时必须同时更新该渲染层、目标 Sidecar 处理路
 
 ### 工作 Agent 派发
 
-`myagents session workers` 读取本地工作区的「工作 Agent」（Worker Agent）预设，`session start --worker <name>` 按别名用该预设派发新 Session。Session 内可省略工作区选择，外部调用须指定本地 `--agent`。Worker 派发只接受保存的执行配置，沿用 Fresh Inbox 的接纳回执和 `send.result` 回投。
+`myagents session workers` 读取本地工作区的「工作 Agent」（Worker Agent）预设，`session start --worker <name>` 按别名用该预设派发新 Session。Session 内可省略工作区选择，外部调用须指定本地 `--agent`。派发使用保存的运行配置，与临时执行配置覆盖互斥。Fresh Inbox 在发布前复核预设，并通过标准接纳回执返回结果。内部 Session 的终态沿用 `send.result`，外部调用为单向。执行身份及人工交互限制见 [工作 Agent 出生与运行](session_architecture.md#工作-agent-出生与运行)。
 
 ### Agent 网络 selector
 
-外部 CLI 的 addressed Session 读写（list/start/send/get/state）必须在生产 Sidecar composition 中登记为 common：Global Host 只委托目标 owner，不要求调用方拥有 Session。`sidecar-composition.unit.test.ts` 从公开 capability 表逐项验证 Global 能进入 caller admission，并验证 watch 管理与当前 Session 私有端点仍留在 Session role；不能只用 development-union 或下层 handler 测试证明入口可用。
+面向指定工作区或 Session 的外部 CLI 公开路由在生产 Sidecar composition 中登记为 common。Global Host 将读写委托给目标 owner，调用方可以没有 Session。`sidecar-composition.unit.test.ts` 从公开 capability 表验证 Global 准入，以及 watch 管理和当前 Session 私有端点的 Session-only 约束。
 
 原本地命令与本地 ID 继续使用原路径。Agent list 合并在线网络对象，show/start/list 接受 qualified Agent selector，get/send/state/watch 接受 qualified Session selector；完整代号不能截短或按名称猜对象。Node 统一 router 只选择寻址/传输，Rust App 拥有设备身份与 E2EE，目标仍交给原 Inbox/SessionEngine。start/send 只确认异步接纳；内部 Session 保留原回投与 watch，外部 CLI 仍 one-way。离线明确失败，无云端留存或自动重发。实现/预算/回程 owner 见 [Agent 网络](./agent_network.md)。
 
@@ -485,13 +477,7 @@ CLI → Admin API → atomicModifyConfig() → 写 config.json（磁盘优先）
 
 `model set-key / set-default / verify / add / remove`、MCP mutation，以及普通 `config set`、Agent/Project mutation 和身份登记/修复，在完成各自磁盘提交后复用 app-wide config notifier：保留当前 Sidecar 的 `config:changed`，再经 Management API `/api/app/config-changed` 向所有 WebView 和 App-owned 消费者广播空 payload 的应用级失效信号。挂载 `ConfigProvider` 的 renderer surface 重新读取同一份磁盘 snapshot；Rust 网络 actor 重读持久身份 registry。SSE bridge 是窗口消费者，不向 native 反向发布重复通知。
 
-Agent 的破坏性生命周期 intent 还必须收敛 Rust live owner：`agent channel remove` 先从
-`config.json` 删除精确 Channel，再调用 Management API `/api/agent/stop-channel`；`agent disable`、
-`agent set <id> enabled false` 与 `agent archive` 先提交 durable disabled/archived 状态，再调用
-`/api/agent/stop-channels`。Rust 在既有 Channel lifecycle lock 内 shutdown runtime、释放 Sidecar owner、
-终止 Plugin Bridge 并注销 plugin-use registry；整组停止的锁集合必须合并 durable 与 live Channel ID，
-从而等待尚未登记进 `ManagedAgents` 的启动流程。Management API 失败时 CLI 必须明确报告“配置已提交但
-live runtime 未收敛”，不能把当前 Sidecar 的 `config:changed` 当作生命周期完成信号。
+`agent disable` 和 `agent set <id> enabled false` 提交主动能力配置变更，Channel 启停由各自的 `channel.enabled` 决定。`agent channel remove` 持久删除精确 Channel 后调用 `/api/agent/stop-channel`。整体归档或移除通过 `/api/agent/stop-channels` 收敛 Rust live owner。Rust 的 Channel lifecycle lock 覆盖持久与 live Channel ID，也包含尚在启动登记中的连接。CLI 区分配置已提交与 live runtime 已收敛，当前 Sidecar 的 `config:changed` 只作失效通知。
 
 这确保了 CLI model / MCP mutation 和 GUI 配置产生相同的应用级效果。`model add/remove` 的 provider 文件必须持有 `${providerPath}.lock` 并原子替换；Provider 文件是定义权威，`availableProvidersJson` 只是 Rust IM 的派生投影。新增先提交可幂等重试的定义文件再重建投影；删除先提交 config 清理再删除定义文件，使 config 失败时定义天然保持不变，不引入跨文件伪事务。投影的 availability、primary 与 wire shape 只由 `src/shared/availableProvidersProjection.ts` 生成，renderer/Node 仅分别负责目录读取和持久化，禁止复制投影策略。GUI 不读取该投影作为 Provider authority，而是以一次 `config.json` 读取派生 credential/verify，并结合同代 projects/provider 文件形成完整 snapshot；所有磁盘 refresh 经 ConfigProvider 的同一个 snapshot commit owner，本地磁盘提交也推进同一 revision，拒绝旧读覆盖新写。应用级事件 payload 永远为空，不能把 API key/MCP env 放进 Tauri event；Management API 返回失败时，model/MCP mutation 保留向 CLI 报告“已写盘但 app-wide refresh 失败”的严格行为；Agent/Project/普通 config 的通用通知返回结果并记录失败，不将已提交写入报告为回滚。网络连接恢复时仍由既有 actor 从磁盘重建目录。
 
@@ -634,11 +620,11 @@ DSH Session 路由下，`myagents skill list` 的 JSON 保留安装字段，并�
 
 Cuse 是可关闭的版本化 Skill，携带独立 CLI，由构建从 Cuse 发布源下载，运行时不联网更新。它复用上述内容归属/启停分离与完整目录投影，详见 [Cuse bundle](cuse_bundle.md)。
 
-Round 6 diagnostics: `config list [prefix]` enumerates the existing config reader's normalized keys with types/descriptions and no values; credential maps remain opaque. `status` reads actual MCP states from SessionEngine's current effective snapshot, independently of global configuration and workspace selection. Missing/stale observations remain unknown. `runtime describe dsh` directs model discovery to the Provider catalog. `skill list --verbose` expands normal admission details; abnormal admissions remain visible by default. Session recovery commands require `session list --agent <agentId> --json`.
+`status` 从 SessionEngine 当前 generation 的有效快照查询 MCP 状态。缺失或过期观测显示 unknown。`skill list --verbose` 展开正常准入详情，异常准入默认可见。查询 DSH 模型以供应商目录为准。
 
 `model add` 的参数准入与 group/leaf help 由 `src/shared/modelAddOptions.ts` 的同一声明生成；请求字段仍由 CLI 的显式映射构造，Provider 定义校验与写入由 Admin `handleModelAdd` 负责。协议、认证类型、上游格式、正整数限制及 primary model 成员关系在 dry-run 与写盘前使用同一校验。没有实现效果的 `--type` / `--api-key` 不属于 add 契约，凭据走已有 `model set-key`。`config unset --dry-run` 必须通过 CLI preview 准入，且不删除实际配置。
 
-`config list` 现在标明 `settable`。通用 `config set` 只接收显式登记的简单偏好键和值，`--dry-run` 也做同样校验；有独立 owner 或副作用的配置仍走专用命令或设置页。`config unset <key>` 可删除已有误写键，但拒绝敏感和受专用 owner 管理的字段。`agent show.effectiveDefaults` 保留兼容字段名，其 `scope` 明确为未来 Session 的 Agent 默认值；`runtime describe.defaultPermissionMode` 是 Runtime 目录兜底值；`config get defaultPermissionMode` 是 App 新 Session 默认值。当前 Session 的真实权限以其固化配置和当前 generation 的 runtime 诊断为准。
+`config list [prefix]` 返回规范化配置键、类型、说明和 `settable`，凭据字典保持不透明。通用 `config set` 和 `--dry-run` 复用登记的简单偏好键校验，有独立 owner 的配置通过专用命令或设置修改。`config unset <key>` 可删除误写键，敏感和专用字段受保护。`agent show.effectiveDefaults` 投影未来 Session 的 Agent 默认值，`runtime describe.defaultPermissionMode` 是 Runtime 兜底值，`config get defaultPermissionMode` 是 App 新 Session 默认值。现有 Session 权限以固化配置及当前 Runtime 诊断为准。
 
 `version` separates Rust-launcher App identity from Sidecar identity. Bundles embed version/commit/dirty/capture time during esbuild; source-mode processes capture metadata once at startup, never at diagnostic request time. A launcher that did not send App metadata is reported as unknown. `diagnose runtime dsh` goes through SessionEngine and the existing runtime adapter: it verifies installed handoff bytes, uses the lifecycle owner's process and handshake identity, and projects effective model/permissions/extensions plus names of allowed environment and general-proxy keys and proxy endpoints stripped of credentials, paths and query values. It never exposes environment values, credentials or permission rule targets, and never creates a diagnostic Session.
 

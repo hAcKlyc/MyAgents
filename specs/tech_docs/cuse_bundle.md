@@ -43,6 +43,6 @@ Mac 提供 Cuse 的后台窗口定向输入；前台输入仍共享用户鼠标/
 - `project-user-config-sync.unit.test.ts` 与 `codex-app-server-protocol.unit.test.ts`：全局关闭/重新启用与相对资源投影。
 - 对真实 staging CLI 执行 `--version`、`--help`、`readme`；Windows ZIP 可在 Mac 校验，但 Windows 原生执行需要 Windows。
 
-构建下载每次允许 5 分钟，临时网络错误、408/429/500/502/503/504 最多尝试三次，间隔 1 秒、2 秒。元数据仍每次联网核对最新版本；不缓存 latest 作为离线 authority。下载日志包含 URL、尝试次数和超时，永久 HTTP 错误与完整性失败直接报错；最后失败保留旧 staging，修复网络后重跑原平台脚本。用户端文件不完整时由下次启动从 App bundle 补全；若 App 自身缺包则需修复客户端构建，不能让 Agent 自行下载另一份 CLI。
+下载时限、重试和诊断沿用[构建资源下载策略](build_resource_preparation.md#下载时限重试与原始缓存)。每次准备均联网核对发布元数据，ZIP 可命中已验证的原始缓存。失败时保留旧 staging，修复网络后重跑原平台脚本。用户端文件不完整时由下次启动从 App bundle 补全；若 App 自身缺包则需修复客户端构建。
 
 可选原生验收：准备并签名 Cuse 后，将 `MYAGENTS_CUSE_SMOKE_SOURCE` 指向完整 `cuse/` 目录，显式运行 ignored Rust 测试 `cuse_prepared_bundle_native_smoke`。它通过真实系统 Skill 同步 helper 安装到临时目录，再执行同包 CLI 的 version/help/readme，不触碰用户 Skill 或桌面输入。

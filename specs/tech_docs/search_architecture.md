@@ -2,13 +2,13 @@
 
 ## 概述
 
-MyAgents 的全文搜索由一个 Rust 层单例 `SearchEngine` 提供，构建在 [Tantivy](https://github.com/quickwit-oss/tantivy)（Rust 原生全文搜索引擎，BM25 评分）+ [tantivy-jieba](https://github.com/jiegec/tantivy-jieba)（中文分词，~37 万词词典）之上。对外暴露三类能力：
+Rust `SearchEngine` 使用 Tantivy 与 jieba 分词管理以下三类派生索引。
 
 1. **Session 搜索** — 跨所有工作区检索会话标题与消息内容
 2. **Record 搜索** — 检索 text/audio Record 的 title、tags、content、transcript 与 speaker projection
 3. **工作区文件搜索** — 检索单个工作区内的文件名与文件内容
 
-**仅 Tauri 可用**：搜索直接走 Tauri IPC（`invoke('cmd_search_*')`）到 Rust 层，不经 Node.js Sidecar。浏览器开发模式（`start_dev.sh`）没有 fallback — UI 入口在非 Tauri 环境下不出现。
+Task Center 的 Task 搜索和旧 Thought 搜索也由 Rust 提供，分别扫描 TaskStore 和 RecordStore。搜索通过 `cmd_search_*` Tauri IPC 调用。浏览器开发模式没有同等搜索能力。
 
 `SearchEngine` 与 `SidecarManager`、`TaskStore` 处于同层，作为 Tauri managed state 注入到命令处理器。
 
@@ -79,21 +79,20 @@ MyAgents 的全文搜索由一个 Rust 层单例 `SearchEngine` 提供，构建�
 | `cmd_search_session_page(request)` | `SessionSearchResult` | consumerId、generation、queryId、cursor 获取下一批；同一 cursor 可重试 |
 | `cmd_close_session_search(consumerId, generation)` | `()` | 取消对应窗口/consumer 的指定及更旧 generation，释放搜索 reader |
 | `cmd_search_records(query, limit?)` | `RecordSearchResult` | 全局 Record 搜索；每个 Record 至多一个 hit |
-| `cmd_search_workspace_files(query, workspace, limit?, maxMatchesPerFile?)` | `FileSearchResult` | 工作区文件搜索 |
+| `cmd_search_workspace_files(query, workspace, limit?, maxMatchesPerFile?)` | `FileSearchResult` | 工作区文件和目录搜索 |
 | `cmd_search_index_status()` | `IndexStatus` | 索引文档数 + 存储目录（调试用） |
 | `cmd_invalidate_workspace_index(workspace)` | `()` | 硬失效一个工作区索引（下次从零重建） |
 | `cmd_refresh_workspace_index(workspace)` | `(total, changed)` | 增量刷新当前工作区索引 |
 
-前端 wrapper: `src/renderer/api/searchClient.ts`。
+索引入口由 `src/renderer/api/searchClient.ts` 封装，Task Center 的 store 扫描入口由 `src/renderer/api/taskCenter.ts` 封装。
 
 ## Schema 与分词
 
 ### Session Schema (`schema::session_schema`)
 
-存储字段（`STORED` 回取）：`session_id`、`message_id`、`agent_dir`、`role`、`timestamp`、`last_active_at`、`source`、`message_count`。
-索引字段（用于全文匹配，走 `"chinese"` 分词器）：`title`、`content`。
+元数据字段包括 `session_id`、`message_id`、`agent_dir`、`role`、`timestamp`、`last_active_at`、`source` 和 `message_count`。`title`、`content` 同时保存用于回取，并通过 `chinese` 分词器索引。
 
-Session `content` 只索引用户可见文本：leading `<system-reminder>...</system-reminder>` 的 hidden payload 属于模型上下文，不进入搜索；有 visible tail 时只索引 tail，纯 hidden reminder 索引为空。这个语义变化也必须 bump Session schema version，让旧索引重建。
+Session `content` 只索引可见正文。Rust 从产品 reminder 提取可见尾部，保留字面用户输入，并跳过纯隐藏提醒、工具块、思考块及标记为 `silentHeartbeat` 的确认。V2 按 metadata 固定格式读取连续的有效操作，V1 继续读取旧 JSONL。V2 索引按 Session 和消息 ID 更新，经 generation 与末批边界验证增量游标。重启补扫覆盖离线变更。见 [Session Transcript V2](session_transcript_v2.md)。
 
 `session_id` 同时为 STRING / STORED / raw string FAST 字段。FAST 字典 ordinal 供 collector 在不回取正文、不计算 BM25 的情况下完整聚合命中 Session，不能先对消息文档应用 TopDocs 上限。
 
@@ -109,13 +108,13 @@ Session `content` 只索引用户可见文本：leading `<system-reminder>...</s
 
 ### Schema 版本门控
 
-`SESSION_SCHEMA_VERSION = 4` 只控制 Session 索引；文件索引保持 `SCHEMA_VERSION = 3`，Record 使用自己的版本。各目录以 `.schema_version` marker 判断是否重建。**修改字段、分词器、indexing option 时必须 bump 受影响索引的版本**，Session 增加 FAST 字段不能连带重建文件索引。
+Session、文件和 Record 使用 `schema.rs` 中各自的版本号。各目录以 `.schema_version` 判断是否重建。修改字段、分词器、索引选项或存量正文投影语义时，递增受影响索引的版本。
 
 ### 中文分词
 
 `tokenizer::TOKENIZER_NAME = "chinese"`。构建链：`JiebaTokenizer → RemoveLongFilter(40) → LowerCaser`。
 
-**致命陷阱**：schema 字段 MUST 显式引用该分词器名（通过 `chinese_text_options()`），**禁止**使用 Tantivy 裸 `TEXT`。裸 `TEXT` 走默认英文分词器，把中文按单字切分后又因长度过滤丢失，最终零命中。
+全文字段通过 `chinese_text_options()` 引用该分词器。Tantivy 默认 `TEXT` 不具备应用所需的 jieba 切词语义。
 
 **注册时机**：`index.tokenizers().register(...)` MUST 在 `IndexWriter` 创建之前，Tantivy 会在 writer 创建时快照 tokenizer manager。
 
@@ -169,14 +168,9 @@ Record 已有单一写 owner 和 in-process change broadcast，因此不再增�
 
 ## 文件系统观察者 (`watcher.rs`)
 
-### 为什么选 watcher 而不是 writer 主动通知
+### Watcher 的同步边界
 
-Session 文件由 Node.js Sidecar 写入，索引在 Rust。两个显而易见的替代方案都有问题：
-
-1. **Bun → Rust 反向调用**：Rust 只做 Bun 的 HTTP 代理，没有反向通道；为一个 cross-cutting concern 新增进程耦合得不偿失
-2. **每个写入方都记得调通知**：今天只有 Sidecar，明天是 CLI、迁移脚本、崩溃恢复 — 任何一个忘记通知就静默孤立索引
-
-**Watcher 让正确行为成为默认路径**：任何进程接触 `~/.myagents/sessions/` 或 `sessions-v2/` 都会自动流入索引，与 `local_http` / `process_cmd` 同属 pit-of-success 模式。
+Node.js SessionStore 写入权威文件，Rust 以文件变更维护派生索引。Watcher 同样覆盖迁移和恢复写入，各写入入口无需通过 Management API 另发索引通知。
 
 ### 去抖策略
 
@@ -278,7 +272,7 @@ Rust `str` 是 UTF-8 字节索引，JavaScript `String` 是 UTF-16 代码单元�
 
 ### Char boundary 安全夹紧
 
-snippet 构建常见 "取匹配位置前后各 N 字符" 的近似切片。裸 `str.get(a..b)` 对中文/emoji 会在 codepoint 中间 panic。`util::floor_char_boundary` / `ceil_char_boundary` 提供夹紧方法，配合 `char_indices() + c.len_utf8()` 迭代是字节安全的。
+snippet 的近似字节偏移可能落在中文或 emoji 的字符中间。Rust 的直接范围索引此时会 panic，`str.get()` 返回 `None`。用 `util::floor_char_boundary` 和 `ceil_char_boundary` 夹紧偏移，再切片。
 
 ### XSS 安全
 
@@ -318,21 +312,11 @@ snippet 构建常见 "取匹配位置前后各 N 字符" 的近似切片。裸 `
 - **Chunk 渐进披露**：每个 file 默认渲染前 2 条真实正文命中，显式“展开”后渲染 Rust 本次响应提供的全部命中（最多 10 条），并可“收起”回 2 条；file header 不再有把 chunk 全隐藏的 chevron。filename-only file 的 `matchCount` 为 0，只显示并高亮文件名，不显示 badge、空 chunk 或展开控件。
 - **展开状态保留**：expanded set 只表达“2 条 → 最多 10 条”。新 query、退出再进入 search 都清空；同 query 后台 refresh 使用 `mergeExpandedFilesAfterRefresh`，只保留仍存在文件的手动 expanded path，新增命中文件保持默认 2 条，消失文件被移除。Folder 没有折叠状态。
 
-## 与 Pit-of-Success 模块的关系
-
-**搜索子系统与 `local_http` / `process_cmd` / `proxy_config` 三驾马车无关**：
-
-- 不发 HTTP（纯 Rust 内部 + Tauri IPC）
-- 不启动子进程（Tantivy + jieba 都是 in-process Rust crate）
-- 不与代理相关（无任何 outbound 网络调用）
-
-**但搜索的 watcher 自身是第四个 pit-of-success 典范**：把"任何写入者都必须记得通知索引"这条必然会被违反的隐性契约，替换成"watcher 观察结果目录"的可靠模式。这一设计本身就是 MyAgents 长期架构延续性原则的案例（见 CLAUDE.md 核心架构约束第一原则）。
-
 ## 已知陷阱速查
 
 | 场景 | 症状 | 根因 | 解决 |
 |------|------|------|------|
-| 修改 schema 后启动崩溃 | Tantivy panic | schema 不匹配 | `SCHEMA_VERSION` bump 触发自动重建 |
+| 修改 schema 后启动崩溃 | Tantivy panic | schema 不匹配 | 递增该索引的 schema 版本触发重建 |
 | 中文搜索零命中 | 空结果 | 字段未引用 `"chinese"` tokenizer 或 writer 在 register 之前 | `chinese_text_options()` + register 先于 writer |
 | 所有 session 反复被当新增 reindex | 启动后 CPU 飙高 | watcher 先于 `index_all_sessions` 启动 | 保持 `start_background_indexing` 内的顺序 |
 | macOS 上 watcher 零事件 | 搜索不自动刷新 | APFS firmlink 路径不等于监听路径 | `classify_path` 结构匹配 |
@@ -357,5 +341,3 @@ snippet 构建常见 "取匹配位置前后各 N 字符" 的近似切片。裸 `
 - 前端组件：`src/renderer/components/search/`
 - 搜索导航 helper：`src/renderer/utils/workspaceSearchNavigation.ts`
 - 文件预览跳转：`src/renderer/components/FilePreviewModal.tsx`、`markdown-editor/MarkdownEditor.tsx` 与 `focusTarget.ts`、`MonacoEditor.tsx`
-
-V2 由 Rust `session_transcript.rs` 按 metadata 固定格式读取有效连续操作前缀；索引按 Session/message ID upsert，generation/末批边界游标验证替换与修复，启动重扫覆盖离线变更。派生缓存有界，详情见 [`session_transcript_v2.md`](session_transcript_v2.md)。

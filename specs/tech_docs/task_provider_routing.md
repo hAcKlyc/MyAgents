@@ -101,7 +101,7 @@ TaskScheduler reads current Task
 
 1. Task 显式 runtime/provider/model/MCP override。
 2. 缺失项跟随 Agent/workspace 当前配置。
-3. builtin `providerId` 在 Sidecar 从当前 config materialize credential。
+3. Claude Agent SDK 与 Integrated DSH 的 `providerId` 在 Sidecar 从当前 config materialize credential。
 4. 生成 Session metadata/config snapshot，之后由 Session 自己拥有。
 
 Provider materialization 失败时，SessionEngine admission 使用调用点已经掌握的来源给出恢复入口：
@@ -158,7 +158,7 @@ Session queue 和现有 CLI 完成。Task Store、Task Scheduler 与 Goal Store 
 - `src-tauri/src/sidecar/cron_execute.rs`：Rust -> Node sync transport
 - `src/server/routes/scheduled-turns.ts`：`/cron/execute-sync` 的请求校验与响应映射
 - `src/server/session-engine/task-turn-orchestrator.ts`：Task scheduled turn 生命周期
-- `src/server/session-engine/builtin-adapter.ts`、`integrated-adapter.ts`、`external-adapter.ts`：Runtime 原生 `prepareScheduledTurn()`
+- `src/server/session-engine/builtin-adapter.ts`、`external-adapter.ts`：各 Runtime 的 `prepareScheduledTurn()`，DSH 使用同一 external adapter 的 `integrated` 实例
 - `src/server/session-engine/selector.ts`：builtin/integrated/external adapter 选择
 - `src/server/utils/admin-config.ts`：provider config resolver
 - `src/renderer/components/task-center/editors/TaskAdvancedConfigEditor.tsx`：UI 配对编辑

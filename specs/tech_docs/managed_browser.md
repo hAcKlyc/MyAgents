@@ -4,7 +4,7 @@
 
 ## Owner 与生命周期
 
-- Rust `BrowserResourceManager` 根据随 App 的资源 lock 安装、校验和公布 Chromium；Global Sidecar 只消费它返回的 executable。上游 `browser_install` 不经过这个 owner，故从托管工具目录移除，直接调用也返回产品安装入口。普通 Playwright preset 不受影响。
+- Rust `browser_resource.rs` 根据随 App 的 `managed-browser-runtime.json` 安装、校验和公布 Chromium。锁为每个平台选定一个官方有头 Chromium 归档。首次安装由用户在工具卡触发，已有可信安装记录时可随 App 要求更新。Global Sidecar 消费 Rust 公布的 executable。托管目录移除上游 `browser_install`，直接调用返回产品安装入口。普通 Playwright preset 继续使用自己的资源规则。
 - Rust `BrowserRuntimeAuthority` 按 Product Session、workspace、source/Host generation 验证 capability。Host 的 lazy Context getter 和工具后处理读取当前连接 binding；pending→正式 Session adoption 同时迁移已排队的 checkpoint timer。正在创建或关闭的 Context、冲突 owner 保留既有 rekey fence，不能猜测合并。
 - Global Sidecar `BrowserContextRegistry` 拥有共享 Chromium 以及每 Product Session 的 Context；每 MCP backend 仅借用。传输断开后保留 15 秒重连窗口；真正关闭由 Registry 负责。Playwright 的 SIGINT/SIGTERM handler 关闭，信号退出先经过产品 drain/checkpoint。
 - 借用代理跟踪 listener/route，清理一个 backend 不得关闭实际 Context。Page close 后释放该页监听记录；once 被触发时立即移除其跟踪记录。选择/排序引用由真实 Context 的 Page-close 观察器释放，跨越 backend 断开后的重连窗口。

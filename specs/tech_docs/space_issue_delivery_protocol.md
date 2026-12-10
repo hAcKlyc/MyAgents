@@ -1,6 +1,6 @@
 # MyAgents Space Issue Delivery Protocol
 
-> 本文是当前 Desktop Protocol v2 的 Prompt 与拼接权威。Cloud 仍按客户端版本投影 legacy/v1 wire 给旧 Desktop，但当前 Desktop只实现严格v2 parser/builder；两边的实际部署状态以各自发布系统和健康端点为准。
+> 本文维护 Desktop Protocol v2 的 Prompt 与拼接规则。当前 Desktop 使用严格的 v2 parser/builder，Cloud 负责向旧客户端提供兼容投影。
 
 ## 1. 文档目的
 
@@ -114,14 +114,14 @@ Issue mutation commits
 
 ## 5. Protocol v1：Cloud 对旧 Desktop 的兼容投影
 
-v1仅描述Cloud必须继续返回给旧客户端的wire，不是当前Desktop执行路径。旧Prompt由旧Desktop builder拥有；Cloud不返回完整Prompt，只继续返回旧parser需要的：
+Cloud 为旧客户端提供早期字段投影，由客户端版本决定格式，见[版本与兼容](#19-版本与兼容)。旧 Desktop 负责用这些字段组装 Prompt。
 
 ~~~text
 deliveryKind / claimId / targetSessionId / cloudInstruction /
 trigger / issueMeta / goalMeta
 ~~~
 
-这些字段在poll时从当前Registered Agent Instruction、source IssueUpdate与当前Issue/Goal/assignee projection动态生成；legacy snapshot列不是权威。旧Prompt逐字内容、截断规则与golden由`MyAgents_space` serializer/tests和旧Desktop版本拥有，当前文档不复制。当前Desktop不保留v1 builder或运行时fallback。
+这些字段在 poll 时从当前 Registered Agent Instruction、source IssueUpdate 与 Issue/Goal/assignee 投影动态生成。旧版 Prompt、截断规则和 golden 由对应版本 Desktop 和 `MyAgents_space` serializer/tests 维护。
 
 ## 6. Protocol v2：结构不变量
 
@@ -620,15 +620,13 @@ myagents space issue <command> --help
 
 ### 19.2 Client version response shaping
 
-Cloud 使用现有可信 client-version header 与 semver helper：
+Cloud 根据 client-version header 和 semver helper 选择响应形态。认证和权限独立裁决。
 
 | 客户端版本 | Cloud 响应 | Prompt owner |
 | --- | --- | --- |
 | 缺失、无效或 `< 0.2.50` | legacy subscription-only projection | 旧 Desktop |
 | `>= 0.2.50 && < 0.3.2` | v1 `deliveryKind / claimId / targetSessionId / cloudInstruction / trigger / issueMeta / goalMeta` | 旧 Desktop |
 | `>= 0.3.2` | v2 `space / registeredAgent / items / poll` package | 新 Desktop v2 builder |
-
-Cloud永远不下发完整Prompt。当前Desktop不实现v1 builder或运行时fallback。
 
 ### 19.3 兼容保留边界
 
@@ -638,16 +636,10 @@ legacy/v1响应、endpoint和Cloud列只服务最低支持客户端与rollback f
 
 ### 20.1 Desktop
 
-- src-tauri/src/space_cloud/delivery.rs 的 poll parser、builder、receipt 与 ACK；
-- 当前Desktop只保留v2 parser/builder；旧客户端兼容不通过新客户端复制v1 builder实现；
-- src/shared/session-origin.ts 的 context normalize/serialize/restore；
-- src/server/session-engine/ 的 origin 与 hidden message facade；
-- builtin/integrated/external Runtime 的一致行为；
-- src/cli/myagents.ts、当前 app bundle、Admin API 与 Rust Management route；CLI 不再有独立复制版本号；
-- bundled myagents-cli skill；
-- Renderer 的 instruction、multi-subscription、legacy warning 与 visible copy；
-- 登记/编辑弹窗中，名称正下方的“目标与指令”textarea、placeholder、帮助文案与校验；
-- system reminder badge、preview/search/title 的既有行为。
+- [`delivery.rs`](../../src-tauri/src/space_cloud/delivery.rs) 的 poll parser、Prompt builder、receipt 与 ACK。
+- `src/shared/session-origin.ts` 和 `src/server/session-engine/` 的身份与注入，以及 builtin、integrated、external 的一致性。
+- [CLI discovery contract](#18-cli-discovery-contract) 的命令说明和 bundled Skill。
+- Renderer 的目标与指令字段、订阅与兼容提示，以及 reminder 气泡、预览、标题和搜索。
 
 ### 20.2 Cloud
 
@@ -655,10 +647,8 @@ legacy/v1响应、endpoint和Cloud列只服务最低支持客户端与rollback f
 - Delivery transport-only schema、kind/reason/version range；
 - consistent poll projection；
 - Agent × Issue pending 合并与 successor；
-- v1/v2 response shaping 和 ACK；
-- legacy response shaping、ACK与pending/directed唯一不变量；
+- legacy、v1 与 v2 response shaping、ACK 和 pending/directed 唯一约束；
 - backfill / reevaluation 使用不可变 `issues.id` cursor 发现候选，最终 INSERT 以当前 Issue 行重验范围与 notification boundary；activity anchor 可以早于并发后的 boundary，但只是 immutable source index；
-- prune；
 - compatibility floor与prune边界。
 
 ### 20.3 必备 Prompt snapshots
@@ -695,13 +685,3 @@ legacy/v1响应、endpoint和Cloud列只服务最低支持客户端与rollback f
 任何 Prompt 标签、字段、kind、reason、visible copy 或 CLI discovery 变化，都必须同步更新本文、对应测试和Cloud serializer。PRD不作为现行协议的同步副本。
 
 本地 Task Comment 不属于 IssueDelivery。Attached Task 可以同时有本地 Comment 时间线，但只有 Cloud 下发的 query 使用本文 `myagents-space-issue` instruction 并回复 Cloud Issue；从本地时间线注入的 query 使用独立 `TASK_COMMENT` reminder 与 `myagents task comment`。Task 类型、workspace 或 Session identity 都不能替代当前 query 来源，Desktop 不镜像、不代理、不双写两边评论。
-
-## 21. 非目标
-
-- 不新增 Registered Agent role enum 或固定 handling mode；
-- 不把 Instruction 放进 Subscription；
-- 不把完整业务 snapshot 放进 Delivery；
-- 不由模型维护 Delivery transport 状态；
-- 不引入 exactly-once、lease、2PC、业务 projection hash 或回环抑制状态机；
-- 不新增第二套通知/消息协议；
-- 不因同 workspace 多实例而改变 quota 计数。
