@@ -1027,7 +1027,7 @@
     "general": {
       "missingWorkspace": "Workspace configuration not found",
       "basicsTitle": "Basic Settings",
-      "modeTitle": "Workspace mode",
+      "modeTitle": "Agent mode",
       "modes": {
         "standard": "Project workspace",
         "personal-proactive": "Agent assistant",

@@ -1027,7 +1027,7 @@
     "general": {
       "missingWorkspace": "未找到工作区配置",
       "basicsTitle": "基础设置",
-      "modeTitle": "工作区模式",
+      "modeTitle": "Agent 模式",
       "modes": {
         "standard": "项目工作区",
         "personal-proactive": "Agent 助理",
