@@ -25,7 +25,7 @@ const PERMISSION_MODE_ICONS: Partial<Record<string, AppIconComponent>> = {
   default: ShieldQuestionIcon,
   manual: ShieldQuestionIcon,
   dontAsk: BanIcon,
-  acceptEdits: FileEditIcon,
+  acceptEdits: ShieldQuestionIcon,
   'accept-edits': ShieldQuestionIcon,
   'dangerously-skip-permissions': LockOpenIcon,
   bypassPermissions: LockOpenIcon,
