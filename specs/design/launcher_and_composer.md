@@ -64,8 +64,7 @@ Launcher 与 Chat 保持一致的初始输入几何；工具栏文字按钮与�
 权限模式图标统一使用 `components/icons/` 自绘图标集：
 
 - 只读规划（`plan`）：`EyeIcon`
-- 逐项确认 / 请求批准（`default` / `manual` / `suggest` / `approval-required` / `acceptEdits` / `accept-edits`）：`ShieldQuestionIcon`
-- 自动编辑（`auto-edit`）：`FileEditIcon`
+- 逐项确认 / 请求批准（`default` / `manual` / `suggest` / `approval-required` / `acceptEdits` / `accept-edits` / `auto-edit`）：`ShieldQuestionIcon`
 - 受约束自主执行（`auto` / `full-auto` / `workspace-autonomous`）：`ShieldCheckIcon`
 - 拒绝自动提权（`dontAsk`）：`BanIcon`
 - 跳过审批（`bypassPermissions` / `fullAgency` / `full-autonomous` / `no-restrictions`）：`LockOpenIcon`
