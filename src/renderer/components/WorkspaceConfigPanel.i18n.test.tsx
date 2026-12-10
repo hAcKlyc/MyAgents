@@ -225,20 +225,21 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.queryByText('基础设置')).not.toBeInTheDocument();
   });
 
-  it('uses the conversation permission menu style in Agent settings', async () => {
+  it('uses the shared permission menu in Agent settings', async () => {
     mocks.agentRuntime = 'builtin';
     const user = userEvent.setup();
     render(<WorkspaceConfigPanel agentDir="/Users/me/mino" onClose={vi.fn()} />);
 
-    await user.click(screen.getByRole('button', { name: 'Plan' }));
+    const trigger = screen.getByRole('button', { name: 'Permission Plan' });
+    await user.click(trigger);
 
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('Session mode')).toBeInTheDocument();
-    expect(document.querySelector('.composer-toolbar-menu-enter')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-shield-check')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-eye')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-lock-open')).toBeInTheDocument();
     expect(screen.queryByText(/⚡|📋|🚀/u)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /PlanAgent only researches information/ })).toHaveAttribute('aria-current', 'true');
+    expect(screen.getByRole('button', { name: /^Plan\s*Agent only researches information/ })).toHaveAttribute('aria-current', 'true');
   });
 
   it('routes the close layer through the unsaved-edit guard', async () => {
