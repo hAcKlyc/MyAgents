@@ -30,6 +30,22 @@
     "runtimeImageUnsupported": "当前运行环境不接收图片。可移除图片后发送，草稿已保留。",
     "modelCatalogLoading": "正在加载模型列表…",
     "modelCatalogFailed": "模型列表加载失败，已选模型仍可使用。",
+    "modelCatalogErrors": {
+      "auth_required": "Antigravity 尚未登录，请在终端运行 agy login 后重试。",
+      "account_ineligible_location": "当前 Google 账号归属地区暂不支持 Antigravity，请检查账号地区设置或切换账号。",
+      "account_ineligible_verification": "当前 Google 账号需要完成验证后才能加载模型列表。",
+      "account_ineligible": "当前 Google 账号暂不符合 Antigravity 使用资格，请检查账号状态或切换账号。",
+      "network_error": "连接 Antigravity 服务失败，请检查网络或代理设置后重试。",
+      "timeout": "加载 Antigravity 模型列表超时，请检查网络或代理设置后重试。"
+    },
+    "modelCatalogDegraded": {
+      "default": "实时刷新失败，当前展示上次会话的模型列表。",
+      "account_ineligible_location": "实时刷新受限（账号归属地区不支持），当前展示上次会话的模型列表。",
+      "account_ineligible_verification": "实时刷新受限（账号需要验证），当前展示上次会话的模型列表。",
+      "account_ineligible": "实时刷新受限（账号资格校验未通过），当前展示上次会话的模型列表。",
+      "network_error": "实时刷新失败（网络或代理异常），当前展示上次会话的模型列表。",
+      "timeout": "实时刷新超时，当前展示上次会话的模型列表。"
+    },
     "modelCatalogEmpty": "暂未发现可用模型。",
     "refreshModelCatalog": "重新加载",
     "runtimeModelHeader": "{{runtime}} 模型",

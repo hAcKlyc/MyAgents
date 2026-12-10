@@ -54,6 +54,7 @@ import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../../shared/official-tools';
 import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '../../../shared/antigravityModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { ANTIGRAVITY_FULL_ACCESS } from '../../../shared/types/runtime';
 import { retainFocusOnMouseDown } from '@/utils/focusRetention';
 import { detectExcessiveRepetition } from '@/utils/excessiveRepetition';
@@ -206,6 +207,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   runtimeModels,
   runtimeModelsLoading = false,
   runtimeModelsError = false,
+  runtimeModelsErrorDetail = null,
+  runtimeModelsDegradedWarning = null,
   onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimeSupportsImageInput,
@@ -2094,8 +2097,27 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     </div>
                     {runtimeModelsError ? (
                       <div className="flex items-start justify-between gap-2 px-3 py-2 text-sm text-[var(--ink-muted)]">
-                        <span role="status">{t(selectedModel ? 'input.modelCatalogFailed' : 'input.runtimeModelCatalogFailed')}</span>
-                        {onRuntimeModelsRetry && <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={onRuntimeModelsRetry}>
+                        <span role="status">
+                          {formatRuntimeModelCatalogNotice({
+                            failure: runtimeModelsErrorDetail,
+                            hasSelectedModel: Boolean(selectedModel),
+                            t,
+                          })}
+                        </span>
+                        {onRuntimeModelsRetry && <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={(e) => { e.stopPropagation(); onRuntimeModelsRetry(); }}>
+                          {t('input.refreshModelCatalog')}
+                        </button>}
+                      </div>
+                    ) : runtimeModelsDegradedWarning ? (
+                      <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs text-[var(--ink-muted)]">
+                        <span role="status">
+                          {formatRuntimeModelCatalogNotice({
+                            failure: runtimeModelsDegradedWarning,
+                            degraded: true,
+                            t,
+                          })}
+                        </span>
+                        {onRuntimeModelsRetry && <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={(e) => { e.stopPropagation(); onRuntimeModelsRetry(); }}>
                           {t('input.refreshModelCatalog')}
                         </button>}
                       </div>

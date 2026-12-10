@@ -708,10 +708,11 @@ import { registerBridgeSeedFn } from './bridge-cache';
 // native binary failed to load. The handler is in the post-bind path, so
 // dynamic-import there is free.
 import {
-  queryRuntimeModels,
+  queryRuntimeModelCatalog,
   getRuntimePermissionModes,
   getActiveRuntimeType,
 } from './runtimes/external-session';
+import { isRuntimeModelQueryError } from './runtimes/types';
 import {
   getAskUserQuestionResponseEngine,
   getPermissionResponseEngine,
@@ -3385,8 +3386,9 @@ async function main() {
           sourceParam === 'system-cli'
             ? sourceParam
             : undefined;
+        const forceRefresh = url.searchParams.get('refresh') === '1';
         try {
-          const models = await queryRuntimeModels(
+          const catalog = await queryRuntimeModelCatalog(
             type as import('../shared/types/runtime').RuntimeType,
             {
               runtimeSource,
@@ -3394,12 +3396,24 @@ async function main() {
               throwOnError: type === 'codex' || type === 'antigravity',
               inventoryRevision: url.searchParams.get('inventoryRevision') ?? undefined,
               desktopInventory: true,
+              forceRefresh,
             },
           );
-          return jsonResponse({ models });
+          return jsonResponse({
+            models: catalog.models,
+            ...(catalog.degraded ? {
+              degraded: true,
+              ...(catalog.warningCode ? { warningCode: catalog.warningCode } : {}),
+              ...(catalog.warning ? { warning: catalog.warning } : {}),
+            } : {}),
+          });
         } catch (error) {
+          const errorCode = isRuntimeModelQueryError(error) ? error.errorCode : undefined;
           return jsonResponse(
-            { error: error instanceof Error ? error.message : 'Unknown error' },
+            {
+              error: error instanceof Error ? error.message : 'Unknown error',
+              ...(errorCode ? { errorCode } : {}),
+            },
             500,
           );
         }

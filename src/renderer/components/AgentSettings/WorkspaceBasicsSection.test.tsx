@@ -239,4 +239,42 @@ describe('Workspace basics menus', () => {
     fireEvent.mouseDown(document.body);
     expect(tools).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('shows Antigravity location-ineligibility copy and degraded ACP cache banner with reload in model settings', async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(
+        { error: 'region blocked', errorCode: 'account_ineligible_location' },
+        { status: 500 },
+      ))
+      .mockResolvedValueOnce(Response.json({
+        models: [
+          { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isDefault: true },
+          { value: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+        ],
+        degraded: true,
+        warningCode: 'account_ineligible_location',
+      }));
+    try {
+      const agyAgent: AgentConfig = {
+        ...agent,
+        runtime: 'antigravity',
+        runtimePreference: { family: 'external', id: 'antigravity' },
+        runtimeConfig: { source: 'system-cli' },
+      };
+      render(<WorkspaceBasicsSection project={project} agent={agyAgent} agentDir={project.path} />);
+      await user.click(screen.getByRole('button', { name: '默认模型' }));
+
+      expect(await screen.findByText(/当前 Google 账号归属地区暂不支持 Antigravity/)).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '重新加载' }));
+
+      expect(
+        await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次会话的模型列表。/),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Claude Opus 5.5' })).toBeInTheDocument();
+      expect(fetchSpy.mock.calls[1]?.[0]).toContain('refresh=1');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

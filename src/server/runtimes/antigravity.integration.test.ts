@@ -1,8 +1,9 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { setSidecarPort } from "../session-core/sidecar-port";
+import * as envUtils from "./env-utils";
 import * as subprocess from "../utils/subprocess";
 import {
   isRuntimeSteerUnavailableError,
@@ -1609,4 +1610,118 @@ it.each([
   expect(events.filter((event) => event.kind === "usage")).toMatchObject([
     { semantics: "delta", inputTokens: consumed ? 7 : 3, outputTokens: consumed ? 3 : 1 },
   ]);
+});
+
+it("falls back to cached ACP catalog when agy models fails eligibility, clears on auth_required, and invalidates on binary change", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "MyAgents-agy-catalog-fallback-"));
+  directory = workDir;
+  const fakeAgy = join(workDir, "agy");
+  const cachePath = join(workDir, "cache", "antigravity-acp-models.json");
+  await writeFile(fakeAgy, "#!/bin/sh\necho agy-v1\n");
+  await chmod(fakeAgy, 0o755);
+  const catalogTarget = { executable: fakeAgy, searchPath: workDir, revision: "rev-1" };
+  let cliMode: "ineligible" | "auth" | "ok" = "ineligible";
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  vi.spyOn(envUtils, "resolveCommand").mockImplementation((cmd) => (cmd === "agy" ? fakeAgy : cmd));
+
+  vi.spyOn(subprocess, "spawn").mockImplementation((argv, options) => {
+    if (argv[1] === "models") {
+      if (cliMode === "ineligible") {
+        return originalSpawn([
+          process.execPath,
+          "-e",
+          `console.error("Error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location."); process.exit(1);`,
+        ], options);
+      }
+      if (cliMode === "auth") {
+        return originalSpawn([
+          process.execPath,
+          "-e",
+          `console.error("Error: You are not logged in."); process.exit(1);`,
+        ], options);
+      }
+      return originalSpawn([
+        process.execPath,
+        "-e",
+        `console.log("model-a-high\\tModel A (High)\\nmodel-a-low\\tModel A (Low)");`,
+      ], options);
+    }
+    return originalSpawn([process.execPath, "-e", fixture], options);
+  });
+
+  const adapter = new AntigravityRuntime({ modelCachePath: cachePath });
+
+  // 1. Cold start without cache surfaces structured eligibility errorCode.
+  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
+    errorCode: "account_ineligible_location",
+    exitCode: 1,
+  });
+
+  // 2. Starting a real ACP session persists the session-neutral catalog snapshot.
+  processHandle = await adapter.startSession(
+    { workspacePath: workDir, sessionId: "product-cache", scenario: { type: "desktop" } },
+    () => undefined,
+  );
+  await adapter.stopSession(processHandle);
+  processHandle = undefined;
+
+  // 3. Subsequent unbound query hitting eligibility error falls back cleanly to cached ACP catalog.
+  const degraded = await adapter.queryModelCatalog({ catalogTarget });
+  expect(degraded).toMatchObject({
+    degraded: true,
+    warningCode: "account_ineligible_location",
+  });
+  expect(degraded.models).toEqual([
+    {
+      value: "model-a",
+      displayName: "model-a",
+      isDefault: true,
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "medium", description: "medium" },
+        { reasoningEffort: "high", description: "high" },
+      ],
+    },
+    {
+      value: "model-b",
+      displayName: "model-b",
+      defaultReasoningEffort: "low",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low", description: "Low" },
+        { reasoningEffort: "high", description: "High" },
+      ],
+    },
+  ]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("errorCode=account_ineligible_location"));
+
+  // 4. Changing the agy binary invalidates the cached catalog.
+  await writeFile(fakeAgy, "#!/bin/sh\necho agy-v2-upgraded-binary\n");
+  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
+    errorCode: "account_ineligible_location",
+  });
+
+  // 5. Re-populate via live agy models success, then verify auth_required clears cache and never falls back.
+  cliMode = "ok";
+  const recovered = await adapter.queryModelCatalog({ catalogTarget });
+  expect(recovered.degraded).toBeUndefined();
+  expect(recovered.models).toEqual([
+    {
+      value: "model-a",
+      displayName: "Model A",
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low", description: "Low" },
+        { reasoningEffort: "high", description: "High" },
+      ],
+    },
+  ]);
+
+  cliMode = "auth";
+  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
+    errorCode: "auth_required",
+  });
+  cliMode = "ineligible";
+  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
+    errorCode: "account_ineligible_location",
+  });
 });

@@ -75,6 +75,7 @@ import type {
   ResolvedImagePayload,
 } from './types';
 import {
+  isRuntimeModelQueryError,
   isRuntimeSteerUnavailableError,
   RuntimeConversationBranchError,
   RuntimeSteerUnavailableError,
@@ -10135,21 +10136,34 @@ export async function prewarmExternalSession(options: {
   return { prewarmed: true };
 }
 
+export interface QueryRuntimeModelsOptions {
+  runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
+  signal?: AbortSignal;
+  throwOnError?: boolean;
+  inventoryRevision?: string;
+  desktopInventory?: boolean;
+  installationOnly?: boolean;
+  forceRefresh?: boolean;
+}
+
+async function readRuntimeCatalogFromAdapter(
+  runtime: AgentRuntime,
+  options: Parameters<AgentRuntime['queryModels']>[0],
+): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
+  if (runtime.queryModelCatalog) {
+    return runtime.queryModelCatalog(options);
+  }
+  return { models: await runtime.queryModels(options) };
+}
+
 /**
- * Query models for a given runtime type
+ * Query models and optional degradation metadata for a given runtime type.
  */
-export async function queryRuntimeModels(
+export async function queryRuntimeModelCatalog(
   runtimeType: RuntimeType,
-  options: {
-    runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
-    signal?: AbortSignal;
-    throwOnError?: boolean;
-    inventoryRevision?: string;
-    desktopInventory?: boolean;
-    installationOnly?: boolean;
-  } = {},
-): Promise<unknown[]> {
-  if (runtimeType === 'builtin') return [];
+  options: QueryRuntimeModelsOptions = {},
+): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
+  if (runtimeType === 'builtin') return { models: [] };
   const runtimeSource =
     runtimeType === 'antigravity' ? 'system-cli' : runtimeType === 'codex' ? options.runtimeSource ?? 'system-cli' : undefined;
   const sessionCatalog = !options.installationOnly && (runtimeType === 'codex' || runtimeType === 'antigravity') &&
@@ -10188,16 +10202,17 @@ export async function queryRuntimeModels(
         ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
         : sessionRole ? undefined : options.inventoryRevision);
     const query = bound
-      ? bound.runtime.queryModels({ runtimeSource, process: bound.process, signal: options.signal })
+      ? readRuntimeCatalogFromAdapter(bound.runtime, { runtimeSource, process: bound.process, signal: options.signal })
       : queryRuntimeModelsSingleFlight(
           runtimeType,
-          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal, catalogTarget }),
+          async signal => readRuntimeCatalogFromAdapter(await getExternalRuntime(runtimeType), { runtimeSource, signal, catalogTarget }),
           runtimeSource, options.signal, discoveryScope,
+          options.forceRefresh ? { forceRefresh: true } : undefined,
         );
-    let result: unknown[];
+    let result: import('../../shared/types/runtime').RuntimeModelCatalogResult;
     let failure: { error: unknown } | undefined;
     try { result = await query; }
-    catch (error) { failure = { error }; result = []; }
+    catch (error) { failure = { error }; result = { models: [] }; }
 
     if (sessionCatalog && isExternalLifecycleStarting()) await waitForLifecycle();
     verifyProduct();
@@ -10205,21 +10220,43 @@ export async function queryRuntimeModels(
     if (sessionCatalog && (latest?.process !== bound?.process || generation !== getExternalRuntimeGeneration())) {
       if (runtimeType !== 'antigravity' || !latest) throw changed();
       // Even an empty directory published by this bound ACP worker is authoritative.
-      const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
+      const catalog = await readRuntimeCatalogFromAdapter(latest.runtime, { runtimeSource, process: latest.process, signal: options.signal });
       verifyProduct();
       if (readOwner()?.process !== latest.process) throw changed();
-      return models;
+      return catalog;
     }
     if (failure) throw failure.error;
     return result;
   } catch (err) {
     if (!options.signal?.aborted) {
-      console.error(`[external-session] Failed to query models for ${runtimeType}:`,
-        runtimeType === 'antigravity' ? summarizeExternalRuntimeMessageForLog(err) : err);
+      if (runtimeType === 'antigravity') {
+        const errorCode = isRuntimeModelQueryError(err) ? err.errorCode : undefined;
+        const exitCode = isRuntimeModelQueryError(err) ? err.exitCode : undefined;
+        const meta = [
+          ...(errorCode ? [`errorCode=${errorCode}`] : []),
+          ...(exitCode !== undefined ? [`exitCode=${exitCode}`] : []),
+        ].join(' ');
+        console.error(
+          `[external-session] Failed to query models for ${runtimeType}${meta ? ` (${meta})` : ''}:`,
+          summarizeExternalRuntimeMessageForLog(err),
+        );
+      } else {
+        console.error(`[external-session] Failed to query models for ${runtimeType}:`, err);
+      }
     }
     if (options.throwOnError) throw err;
-    return [];
+    return { models: [] };
   }
+}
+
+/**
+ * Query models for a given runtime type
+ */
+export async function queryRuntimeModels(
+  runtimeType: RuntimeType,
+  options: QueryRuntimeModelsOptions = {},
+): Promise<unknown[]> {
+  return (await queryRuntimeModelCatalog(runtimeType, options)).models;
 }
 
 /**

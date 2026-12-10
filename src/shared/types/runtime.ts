@@ -321,6 +321,40 @@ export interface RuntimeModelInfo {
   currentReasoningEffort?: string;
 }
 
+export const RUNTIME_MODEL_CATALOG_ERROR_CODES = [
+  'auth_required',
+  'account_ineligible_location',
+  'account_ineligible_verification',
+  'account_ineligible',
+  'network_error',
+  'timeout',
+  'cli_failed',
+] as const;
+
+export type RuntimeModelCatalogErrorCode =
+  (typeof RUNTIME_MODEL_CATALOG_ERROR_CODES)[number];
+
+export function isRuntimeModelCatalogErrorCode(
+  value: unknown,
+): value is RuntimeModelCatalogErrorCode {
+  return (
+    typeof value === 'string' &&
+    (RUNTIME_MODEL_CATALOG_ERROR_CODES as readonly string[]).includes(value)
+  );
+}
+
+export interface RuntimeModelCatalogResult {
+  models: RuntimeModelInfo[];
+  degraded?: boolean;
+  warningCode?: RuntimeModelCatalogErrorCode;
+  warning?: string;
+}
+
+export interface RuntimeModelCatalogFailure {
+  code?: RuntimeModelCatalogErrorCode;
+  message?: string;
+}
+
 /**
  * Permission mode for an external runtime
  */

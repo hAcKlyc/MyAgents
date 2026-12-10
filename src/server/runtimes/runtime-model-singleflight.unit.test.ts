@@ -134,3 +134,54 @@ it('starts a fresh query when the last subscriber cancelled before the old RPC s
   await expect(retry).resolves.toEqual(['new']);
   finish(['stale']);
 });
+
+it('bypasses the Antigravity TTL cache when forceRefresh is set', async () => {
+  const queryer = vi.fn()
+    .mockResolvedValueOnce({ models: [{ value: 'cached-a' }], degraded: true, warningCode: 'account_ineligible_location' })
+    .mockResolvedValueOnce({ models: [{ value: 'live-a' }] });
+
+  await expect(
+    queryRuntimeModelsSingleFlight('antigravity', queryer, 'system-cli', undefined, 'rev-1'),
+  ).resolves.toEqual({ models: [{ value: 'cached-a' }], degraded: true, warningCode: 'account_ineligible_location' });
+  await expect(
+    queryRuntimeModelsSingleFlight('antigravity', queryer, 'system-cli', undefined, 'rev-1'),
+  ).resolves.toEqual({ models: [{ value: 'cached-a' }], degraded: true, warningCode: 'account_ineligible_location' });
+  expect(queryer).toHaveBeenCalledTimes(1);
+
+  await expect(
+    queryRuntimeModelsSingleFlight('antigravity', queryer, 'system-cli', undefined, 'rev-1', { forceRefresh: true }),
+  ).resolves.toEqual({ models: [{ value: 'live-a' }] });
+  expect(queryer).toHaveBeenCalledTimes(2);
+});
+
+it('detaches a stale in-flight query when forceRefresh arrives and prevents late overwrite', async () => {
+  let resolveStale!: (value: { models: { value: string }[]; degraded?: boolean }) => void;
+  const staleQueryer = vi.fn(
+    () => new Promise<{ models: { value: string }[]; degraded?: boolean }>((resolve) => { resolveStale = resolve; }),
+  );
+  const freshQueryer = vi.fn(async () => ({ models: [{ value: 'fresh-live' }] }));
+
+  const stalePromise = queryRuntimeModelsSingleFlight('antigravity', staleQueryer, 'system-cli', undefined, 'rev-race');
+  const freshPromise = queryRuntimeModelsSingleFlight(
+    'antigravity',
+    freshQueryer,
+    'system-cli',
+    undefined,
+    'rev-race',
+    { forceRefresh: true },
+  );
+
+  await expect(freshPromise).resolves.toEqual({ models: [{ value: 'fresh-live' }] });
+  expect(staleQueryer).toHaveBeenCalledTimes(1);
+  expect(freshQueryer).toHaveBeenCalledTimes(1);
+
+  resolveStale({ models: [{ value: 'stale-degraded' }], degraded: true });
+  await expect(stalePromise).resolves.toEqual({ models: [{ value: 'stale-degraded' }], degraded: true });
+
+  // Cache must keep the fresh result rather than letting the late stale completion overwrite it.
+  const cachedRead = vi.fn(async () => ({ models: [{ value: 'should-not-run' }] }));
+  await expect(
+    queryRuntimeModelsSingleFlight('antigravity', cachedRead, 'system-cli', undefined, 'rev-race'),
+  ).resolves.toEqual({ models: [{ value: 'fresh-live' }] });
+  expect(cachedRead).not.toHaveBeenCalled();
+});

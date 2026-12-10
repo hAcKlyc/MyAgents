@@ -1127,6 +1127,8 @@ export default function Launcher({
           }
           runtimeModelsLoading={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'loading' : runtimeModelCatalog.loading}
           runtimeModelsError={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'error' : runtimeModelCatalog.error}
+          runtimeModelsErrorDetail={usesManagedCodexProvider ? null : runtimeModelCatalog.errorDetail}
+          runtimeModelsDegradedWarning={usesManagedCodexProvider ? null : runtimeModelCatalog.degradedWarning}
           onModelMenuOpenChange={setModelMenuOpen}
           onRuntimeModelsRetry={usesManagedCodexProvider ? refreshProviders : runtimeModelCatalog.retry}
           runtimePermissionModes={

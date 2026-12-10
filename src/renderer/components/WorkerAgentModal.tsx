@@ -6,6 +6,7 @@ import { useConfig } from '@/hooks/useConfig';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, type Provider } from '@/config/types';
 import { saveWorkspaceWorker } from '@/config/services/agentConfigService';
 import { agentRuntimePreferenceForRuntime, runtimeTypeForAgentRuntimePreference } from '../../shared/integrated-runtimes/identity';
@@ -160,8 +161,31 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
               })) }]}
               onDismiss={() => setModelOpen(false)}>
               {modelLoading && <p role="status" className="px-2 py-2 text-xs">{chat('input.modelCatalogLoading')}</p>}
-              {modelError && <button type="button" className="px-2 py-2 text-xs text-[var(--accent)]"
-                onClick={managed ? refreshProviders : catalog.retry}>{chat('input.refreshModelCatalog')}</button>}
+              {modelError && (
+                <div className="flex items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+                  <span role="status">
+                    {formatRuntimeModelCatalogNotice({
+                      failure: managed ? null : catalog.errorDetail,
+                      t: chat,
+                    })}
+                  </span>
+                  <button type="button" className="shrink-0 text-[var(--accent)] hover:underline"
+                    onClick={managed ? refreshProviders : catalog.retry}>{chat('input.refreshModelCatalog')}</button>
+                </div>
+              )}
+              {!modelError && !managed && catalog.degradedWarning && (
+                <div className="flex items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+                  <span role="status">
+                    {formatRuntimeModelCatalogNotice({
+                      failure: catalog.degradedWarning,
+                      degraded: true,
+                      t: chat,
+                    })}
+                  </span>
+                  <button type="button" className="shrink-0 text-[var(--accent)] hover:underline"
+                    onClick={catalog.retry}>{chat('input.refreshModelCatalog')}</button>
+                </div>
+              )}
             </GroupedModelList>
           </Popover>
         </div>}

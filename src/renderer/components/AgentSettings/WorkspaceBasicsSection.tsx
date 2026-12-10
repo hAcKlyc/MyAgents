@@ -29,6 +29,7 @@ import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
 import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexAgentPermission } from '../../../shared/providerExecution';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
@@ -94,6 +95,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     models: managedCodexRuntimeModels,
     loading: managedCodexModelCatalogStatus === 'loading',
     error: managedCodexModelCatalogStatus === 'error',
+    errorDetail: null,
+    degradedWarning: null,
     retry: refreshProviders,
   } : systemCatalog;
   const nativeModels = nativeCatalog.models;
@@ -493,7 +496,24 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           )}
           {nativeCatalog.error && (
             <div className="flex items-start justify-between gap-2 px-2 py-2 text-sm text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
+              <span role="status">
+                {formatRuntimeModelCatalogNotice({
+                  failure: nativeCatalog.errorDetail,
+                  t: tChat,
+                })}
+              </span>
+              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
+            </div>
+          )}
+          {!nativeCatalog.error && nativeCatalog.degradedWarning && (
+            <div className="flex items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+              <span role="status">
+                {formatRuntimeModelCatalogNotice({
+                  failure: nativeCatalog.degradedWarning,
+                  degraded: true,
+                  t: tChat,
+                })}
+              </span>
               <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
             </div>
           )}
@@ -534,7 +554,26 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           )}
           {usesNativeModelSettings && nativeCatalog.error && (
             <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
+              <span role="status">
+                {formatRuntimeModelCatalogNotice({
+                  failure: nativeCatalog.errorDetail,
+                  t: tChat,
+                })}
+              </span>
+              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
+                {tChat('input.refreshModelCatalog')}
+              </button>
+            </div>
+          )}
+          {usesNativeModelSettings && !nativeCatalog.error && nativeCatalog.degradedWarning && (
+            <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs text-[var(--ink-muted)]">
+              <span role="status">
+                {formatRuntimeModelCatalogNotice({
+                  failure: nativeCatalog.degradedWarning,
+                  degraded: true,
+                  t: tChat,
+                })}
+              </span>
               <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
                 {tChat('input.refreshModelCatalog')}
               </button>

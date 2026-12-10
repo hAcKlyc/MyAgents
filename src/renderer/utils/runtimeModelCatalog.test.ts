@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   clearRuntimeModelOverride,
+  formatRuntimeModelCatalogNotice,
+  parseRuntimeModelCatalogError,
   resolveAgentRuntimeModelCatalogIdentity,
   resolveRuntimeModelCatalogIdentity,
   runtimeModelCatalogPath,
@@ -24,6 +26,65 @@ describe('runtimeModelCatalogPath', () => {
   it('does not add a Codex source to other runtimes', () => {
     expect(runtimeModelCatalogPath('claude-code', 'managed-provider'))
       .toBe('/api/runtime/models?type=claude-code');
+  });
+
+  it('appends refresh=1 only when explicitly requested', () => {
+    expect(runtimeModelCatalogPath('antigravity', 'system-cli', 'rev1', { refresh: true }))
+      .toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev1&refresh=1');
+  });
+});
+
+describe('runtimeModelCatalog error and notice helpers', () => {
+  it('parses validated errorCode/warningCode and ignores unknown codes', () => {
+    expect(parseRuntimeModelCatalogError({
+      errorCode: 'account_ineligible_location',
+      error: 'region blocked',
+    })).toEqual({
+      code: 'account_ineligible_location',
+      message: 'region blocked',
+    });
+
+    expect(parseRuntimeModelCatalogError({
+      warningCode: 'network_error',
+      warning: 'offline',
+    })).toEqual({
+      code: 'network_error',
+      message: 'offline',
+    });
+
+    expect(parseRuntimeModelCatalogError({
+      errorCode: 'not_a_real_code',
+      error: 'boom',
+    })).toEqual({
+      message: 'boom',
+    });
+  });
+
+  it('maps structured codes to specific i18n keys and preserves legacy fallbacks', () => {
+    const t = (key: string) => key;
+    expect(formatRuntimeModelCatalogNotice({
+      failure: { code: 'account_ineligible_location' },
+      hasSelectedModel: true,
+      t,
+    })).toBe('input.modelCatalogErrors.account_ineligible_location');
+
+    expect(formatRuntimeModelCatalogNotice({
+      failure: { code: 'account_ineligible_location' },
+      degraded: true,
+      t,
+    })).toBe('input.modelCatalogDegraded.account_ineligible_location');
+
+    expect(formatRuntimeModelCatalogNotice({
+      failure: { code: 'cli_failed' },
+      hasSelectedModel: true,
+      t,
+    })).toBe('input.modelCatalogFailed');
+
+    expect(formatRuntimeModelCatalogNotice({
+      failure: null,
+      hasSelectedModel: false,
+      t,
+    })).toBe('input.runtimeModelCatalogFailed');
   });
 });
 

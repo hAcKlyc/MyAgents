@@ -170,7 +170,11 @@ import { useSessionCronRestore } from '@/hooks/useSessionCronRestore';
 import { isDebugMode } from '@/utils/debug';
 import { getChannelTypeLabel } from '@/utils/taskCenterUtils';
 import { appendCronPromptToDraft } from '@/utils/cronComposerRecovery';
-import { resolveAgentRuntimeModelCatalogIdentity, runtimeModelCatalogPath } from '@/utils/runtimeModelCatalog';
+import {
+  parseRuntimeModelCatalogError,
+  resolveAgentRuntimeModelCatalogIdentity,
+  runtimeModelCatalogPath,
+} from '@/utils/runtimeModelCatalog';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
 import { launchSupportDiagnostics } from '@/utils/supportDiagnostics';
 import { createDefaultSessionGoalDraftConfig } from '@/utils/sessionGoalDraft';
@@ -1959,8 +1963,17 @@ export default function Chat({
   const agyCatalogInit = currentRuntime === 'antigravity' ? systemInitInfo : null;
   const [runtimeModelsLoading, setRuntimeModelsLoading] = useState(false);
   const [runtimeModelsError, setRuntimeModelsError] = useState(false);
+  const [runtimeModelsErrorDetail, setRuntimeModelsErrorDetail] = useState<import('../../shared/types/runtime').RuntimeModelCatalogFailure | null>(null);
+  const [runtimeModelsDegradedWarning, setRuntimeModelsDegradedWarning] = useState<import('../../shared/types/runtime').RuntimeModelCatalogFailure | null>(null);
   const [runtimeModelsRequest, setRuntimeModelsRequest] = useState(0);
-  const retryRuntimeModels = useCallback(() => setRuntimeModelsRequest(request => request + 1), []);
+  const runtimeModelsForceRefreshRef = useRef(false);
+  const refreshRuntimeModels = useCallback(() => {
+    setRuntimeModelsRequest(request => request + 1);
+  }, []);
+  const retryRuntimeModels = useCallback(() => {
+    runtimeModelsForceRefreshRef.current = true;
+    setRuntimeModelsRequest(request => request + 1);
+  }, []);
   const [antigravityModels, setAntigravityModels] = useState<typeof CC_MODELS>([]);
   const [catalogAfterPrewarm, setCatalogAfterPrewarm] = useState<string | null>(null);
   const prewarmKey = sessionId && runtimeSupportsPrewarm(currentRuntime)
@@ -1979,22 +1992,45 @@ export default function Chat({
     if ((currentRuntime !== 'codex' && currentRuntime !== 'antigravity') || !isConnected) return;
     setRuntimeModelsLoading(true);
     setRuntimeModelsError(false);
+    setRuntimeModelsErrorDetail(null);
+    setRuntimeModelsDegradedWarning(null);
     const setModels = currentRuntime === 'antigravity' ? setAntigravityModels : setCodexModels;
     const controller = new AbortController();
+    const forceRefresh = runtimeModelsForceRefreshRef.current;
+    runtimeModelsForceRefreshRef.current = false;
     apiGet(
       runtimeModelCatalogPath(
         currentRuntime,
         managedProviderRuntimeActive ? 'managed-provider' : 'system-cli',
         catalogInventoryRevision,
+        forceRefresh ? { refresh: true } : undefined,
       ),
       { signal: controller.signal },
     )
       .then((res: unknown) => {
-        const data = res as { models?: typeof CC_MODELS } | undefined;
-        if (!controller.signal.aborted) setModels(data?.models ?? []);
+        const data = res as {
+          models?: typeof CC_MODELS;
+          degraded?: boolean;
+          warningCode?: unknown;
+          warning?: unknown;
+        } | undefined;
+        if (!controller.signal.aborted) {
+          setModels(data?.models ?? []);
+          setRuntimeModelsDegradedWarning(
+            data?.degraded ? parseRuntimeModelCatalogError(data) : null,
+          );
+        }
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setRuntimeModelsError(true);
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          const failure = parseRuntimeModelCatalogError(err);
+          setRuntimeModelsError(true);
+          setRuntimeModelsErrorDetail(failure);
+          setRuntimeModelsDegradedWarning(null);
+          if (failure.code === 'auth_required') {
+            setModels([]);
+          }
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setRuntimeModelsLoading(false);
@@ -3951,7 +3987,7 @@ export default function Chat({
 
     apiPost<{ success: boolean }>('/api/model/set', { model: modelToPush })
       .then((result) => {
-        if (currentRuntime === 'antigravity' && result?.success) retryRuntimeModels();
+        if (currentRuntime === 'antigravity' && result?.success) refreshRuntimeModels();
       })
       .catch((err) => {
         console.error('[Chat] sync model failed:', err);
@@ -3971,7 +4007,7 @@ export default function Chat({
     sessionSnapshotOwnsConfig,
     sessionMeta?.model,
     currentRuntime,
-    retryRuntimeModels,
+    refreshRuntimeModels,
   ]);
 
   // #324 — NO mount-time effort-push effect, deliberately diverging from the
@@ -4591,7 +4627,7 @@ export default function Chat({
     (effort: string) => {
       apiPost<{ success: boolean }>('/api/reasoning-effort/set', { effort })
         .then((result) => {
-          if (currentRuntime === 'antigravity' && result?.success) retryRuntimeModels();
+          if (currentRuntime === 'antigravity' && result?.success) refreshRuntimeModels();
         })
         .catch((err) => {
           if (cliSessionSettings && err instanceof Error) toastRef.current.warning(err.message);
@@ -4601,7 +4637,7 @@ export default function Chat({
           );
         });
     },
-    [apiPost, currentRuntime, cliSessionSettings, retryRuntimeModels],
+    [apiPost, currentRuntime, cliSessionSettings, refreshRuntimeModels],
   );
   useEffect(() => {
     if (configPending) return;
@@ -6975,6 +7011,8 @@ export default function Chat({
               }
               runtimeModelsLoading={isConnected && runtimeModelsLoading && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
               runtimeModelsError={isConnected && runtimeModelsError && (currentRuntime === 'codex' || currentRuntime === 'antigravity')}
+              runtimeModelsErrorDetail={isConnected && (currentRuntime === 'codex' || currentRuntime === 'antigravity') ? runtimeModelsErrorDetail : null}
+              runtimeModelsDegradedWarning={isConnected && (currentRuntime === 'codex' || currentRuntime === 'antigravity') ? runtimeModelsDegradedWarning : null}
               onRuntimeModelsRetry={retryRuntimeModels}
               runtimeSupportsImageInput={currentRuntime === 'antigravity' ? systemInitInfo?.supportsImageInput : undefined}
               runtimePermissionModes={runtimePermissionModes}

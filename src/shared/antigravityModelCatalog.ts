@@ -1,4 +1,7 @@
-import type { RuntimeModelInfo } from './types/runtime';
+import type {
+  RuntimeModelCatalogErrorCode,
+  RuntimeModelInfo,
+} from './types/runtime';
 
 // Shared pure policy for Antigravity CLI (`agy`) model catalog normalization and
 // legacy flat-ID compatibility across sidecar and renderer.
@@ -189,4 +192,139 @@ export function resolveAntigravityModelSelection(
       ? split.effort
       : undefined;
   return { model: family, ...(legacyEffort ? { legacyEffort } : {}) };
+}
+
+export interface AntigravityModelsCliErrorClassification {
+  errorCode: RuntimeModelCatalogErrorCode;
+  message: string;
+}
+
+/**
+ * Classify `agy models` failure output into a stable error code and user-facing
+ * summary without leaking raw CLI stderr into UI or unified logs.
+ */
+export function classifyAntigravityModelsCliError(
+  stderr: string,
+  stdout = '',
+  options?: { timedOut?: boolean },
+): AntigravityModelsCliErrorClassification {
+  if (options?.timedOut) {
+    return {
+      errorCode: 'timeout',
+      message: '查询 Antigravity 模型列表超时，请检查网络或代理设置后重试',
+    };
+  }
+  const combined = `${stderr}\n${stdout}`;
+  if (/eligibility check failed|not eligible for antigravity|not currently available in your location|unsupported region/i.test(combined)) {
+    if (/location|region|country|area|territory/i.test(combined)) {
+      return {
+        errorCode: 'account_ineligible_location',
+        message: '当前 Google 账号归属地区暂不支持 Antigravity，请检查账号地区设置或切换账号',
+      };
+    }
+    if (/\bverif|\bage\b/i.test(combined)) {
+      return {
+        errorCode: 'account_ineligible_verification',
+        message: '当前 Google 账号需要完成验证后才能获取 Antigravity 模型列表',
+      };
+    }
+    return {
+      errorCode: 'account_ineligible',
+      message: '当前 Google 账号暂不符合 Antigravity 使用资格，请检查账号状态或切换账号',
+    };
+  }
+  if (/not authenticated|authentication required|not logged in|sign in|login required/i.test(combined)) {
+    return {
+      errorCode: 'auth_required',
+      message: '请在终端运行 agy 并完成登录，然后重试',
+    };
+  }
+  if (/context deadline exceeded|timed? ?out|econnrefused|econnreset|enotfound|etimedout|network|unavailable|connection refused|proxyconnect|tls:|:\s*eof\b/i.test(combined)) {
+    return {
+      errorCode: 'network_error',
+      message: '连接 Antigravity 服务失败，请检查网络或代理设置后重试',
+    };
+  }
+  return {
+    errorCode: 'cli_failed',
+    message: '无法执行 agy models',
+  };
+}
+
+export interface AntigravityAcpCatalogSnapshotInput {
+  families: readonly { value: string; name: string }[];
+  availableModels: readonly RawAntigravityModelEntry[];
+  defaultModel?: string;
+  currentModel?: string;
+  liveReasoningEfforts?: readonly { reasoningEffort: string; description?: string }[];
+  defaultReasoningEffort?: string;
+}
+
+/**
+ * Extract a session-neutral model catalog from a live ACP session so it can be
+ * cached across Sidecar processes as a fallback when `agy models` fails.
+ * Intentionally omits session-scoped `isCurrent` and `currentReasoningEffort`.
+ */
+export function extractAntigravityCatalogSnapshot(
+  input: AntigravityAcpCatalogSnapshotInput,
+): RuntimeModelInfo[] {
+  const normalizedFlat = normalizeAntigravityFlatModels(input.availableModels);
+  const flatByValue = new Map<string, RuntimeModelInfo>(
+    normalizedFlat.map((entry) => [entry.value, entry]),
+  );
+  const defaultFamilyId = input.defaultModel
+    ? splitAntigravityFlatModelId(input.defaultModel)?.familyId ?? input.defaultModel
+    : undefined;
+
+  if (input.families.length > 0) {
+    const result: RuntimeModelInfo[] = [];
+    for (const family of input.families) {
+      const value = family.value.trim();
+      const displayName = family.name.trim();
+      if (!value || !displayName) continue;
+      const flatMatch = flatByValue.get(value);
+      const isCurrentModel = value === input.currentModel;
+      const efforts =
+        isCurrentModel && input.liveReasoningEfforts && input.liveReasoningEfforts.length > 0
+          ? input.liveReasoningEfforts.map((option) => ({
+              reasoningEffort: option.reasoningEffort,
+              ...(option.description ? { description: option.description } : {}),
+            }))
+          : flatMatch?.supportedReasoningEfforts?.map((option) => ({
+              reasoningEffort: option.reasoningEffort,
+              ...(option.description ? { description: option.description } : {}),
+            }));
+      const defaultEffort =
+        isCurrentModel && input.defaultReasoningEffort !== undefined
+          ? input.defaultReasoningEffort
+          : flatMatch?.defaultReasoningEffort;
+      result.push({
+        value,
+        displayName,
+        ...(value === input.defaultModel || value === defaultFamilyId ? { isDefault: true } : {}),
+        ...(efforts && efforts.length > 0 ? { supportedReasoningEfforts: efforts } : {}),
+        ...(defaultEffort !== undefined ? { defaultReasoningEffort: defaultEffort } : {}),
+      });
+    }
+    return result;
+  }
+
+  return normalizedFlat.map((entry) => ({
+    value: entry.value,
+    displayName: entry.displayName,
+    ...(entry.value === input.defaultModel || entry.value === defaultFamilyId
+      ? { isDefault: true }
+      : {}),
+    ...(entry.supportedReasoningEfforts?.length
+      ? {
+          supportedReasoningEfforts: entry.supportedReasoningEfforts.map((option) => ({
+            reasoningEffort: option.reasoningEffort,
+            ...(option.description ? { description: option.description } : {}),
+          })),
+        }
+      : {}),
+    ...(entry.defaultReasoningEffort !== undefined
+      ? { defaultReasoningEffort: entry.defaultReasoningEffort }
+      : {}),
+  }));
 }
