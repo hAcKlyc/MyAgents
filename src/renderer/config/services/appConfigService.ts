@@ -1,12 +1,10 @@
-// AppConfig core — load, save, atomicModify, migration, availableProviders, bundledWorkspace, selfAwareness
+// AppConfig core — load, save, atomicModify, migration, availableProviders, selfAwareness
 import { join } from '@tauri-apps/api/path';
 
 import {
     type AppConfig,
     DEFAULT_CONFIG,
     type Project,
-    DEFAULT_SYSTEM_PRESET_WORKSPACE_ID,
-    getSystemPresetProjectMetadataPatch,
     normalizeClaudeTranscriptCleanupPeriodDays,
     normalizeMarkdownReadingSize,
 } from '../types';
@@ -19,7 +17,6 @@ import {
     CONFIG_FILE,
     safeLoadJson,
     safeWriteJson,
-    isLockBusyError,
 } from './configStore';
 import {
     mockLoadConfig,
@@ -334,78 +331,6 @@ async function _writeAppConfigLocked(config: AppConfig): Promise<void> {
             ? {}
             : { [PRIVATE_EXTERNAL_CLI_CONFIG_KEY]: privateEnvelope }),
     });
-}
-
-// ============= Available Providers Cache =============
-
-// ============= Bundled Workspace =============
-
-let _bundledWorkspaceChecked = false;
-
-export async function ensureBundledWorkspace(): Promise<boolean> {
-    if (_bundledWorkspaceChecked) return false;
-    _bundledWorkspaceChecked = true;
-
-    if (isBrowserDevMode()) return false;
-
-    try {
-        // Lazy import to break circular dep (addProject is in projectService)
-        const { addProject } = await import('./projectService');
-        const { loadProjects } = await import('./projectService');
-
-        const { invoke } = await import('@tauri-apps/api/core');
-        const result = await invoke<{ path: string; is_new: boolean }>('cmd_initialize_bundled_workspace');
-        const projects = await loadProjects();
-        const found = projects.find(p => workspacePathsEqual(p.path, result.path));
-
-        if (found) {
-            const metadataPatch = getSystemPresetProjectMetadataPatch(found, DEFAULT_SYSTEM_PRESET_WORKSPACE_ID);
-            if (Object.keys(metadataPatch).length > 0) {
-                const { patchProject } = await import('./projectService');
-                try {
-                    await patchProject(found.id, metadataPatch);
-                } catch (e) {
-                    if (isLockBusyError(e)) throw e;
-                    console.warn('[configService] Failed to repair bundled workspace metadata:', e);
-                }
-            }
-            return result.is_new;
-        }
-
-        const project = await addProject(result.path);
-        // Set Mino icon and display name for the bundled workspace
-        const { patchProject } = await import('./projectService');
-        try {
-            const metadataPatch = getSystemPresetProjectMetadataPatch(project, DEFAULT_SYSTEM_PRESET_WORKSPACE_ID);
-            await patchProject(project.id, metadataPatch);
-        } catch (e) {
-            if (isLockBusyError(e)) throw e;
-            console.warn('[configService] Failed to set bundled workspace icon:', e);
-        }
-
-        if (result.is_new && !project.hidden) {
-            await withConfigLock(async () => {
-                const config = await loadAppConfig();
-                if (!config.defaultWorkspacePath) {
-                    await _writeAppConfigLocked({ ...config, defaultWorkspacePath: result.path });
-                }
-            });
-            console.log('[configService] Bundled workspace initialized:', result.path);
-            return result.is_new;
-        }
-
-        console.log(result.is_new
-            ? '[configService] Bundled workspace initialized without default selection:'
-            : '[configService] Bundled workspace recovered into projects:', result.path);
-        return true;
-    } catch (err) {
-        if (isLockBusyError(err)) {
-            _bundledWorkspaceChecked = false;
-            throw err;
-        }
-        console.warn('[configService] ensureBundledWorkspace failed:', err);
-        return false;
-    }
 }
 
 // ============= Self-Awareness Workspace (Bug Report) =============

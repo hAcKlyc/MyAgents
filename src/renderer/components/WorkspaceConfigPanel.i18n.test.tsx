@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   useCloseLayer: vi.fn(),
   toastWarning: vi.fn(),
   systemPromptsEditing: false,
+  workspacePath: '/Users/me/mino',
   agentRuntime: 'codex',
   agentPermissionMode: 'plan',
 }));
@@ -40,9 +41,9 @@ vi.mock('@/components/Toast', () => ({
 
 vi.mock('./SystemPromptsPanel', async () => {
   const React = await import('react');
-  const MockSystemPromptsPanel = React.forwardRef(function MockSystemPromptsPanel(_, ref) {
+  const MockSystemPromptsPanel = React.forwardRef(function MockSystemPromptsPanel({ agentDir }: { agentDir: string }, ref) {
     React.useImperativeHandle(ref, () => ({ isEditing: () => mocks.systemPromptsEditing }));
-    return React.createElement('div', null);
+    return React.createElement('div', null, agentDir);
   });
   return {
     default: MockSystemPromptsPanel,
@@ -134,7 +135,7 @@ vi.mock('@/hooks/useConfig', () => ({
         id: 'agent-1',
         name: 'mino',
         enabled: true,
-        workspacePath: '/Users/me/mino',
+        workspacePath: mocks.workspacePath,
         runtime: mocks.agentRuntime,
         permissionMode: mocks.agentPermissionMode,
         runtimeConfig: { envPolicy: { proxy: 'myagents' } },
@@ -154,7 +155,7 @@ vi.mock('@/hooks/useConfig', () => ({
       isAgent: true,
       isHidden: false,
       name: 'mino',
-      path: '/Users/me/mino',
+      path: mocks.workspacePath,
     }],
     providerVerifyStatus: {},
     providers: [],
@@ -168,13 +169,15 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.agentRuntime = 'codex';
     mocks.agentPermissionMode = 'plan';
     mocks.systemPromptsEditing = false;
+    mocks.workspacePath = '/Users/me/mino';
     await i18n.changeLanguage('en-US');
-    mocks.invoke.mockResolvedValue({
+    const runtimes = {
       builtin: { installed: true },
       antigravity: { installed: true },
       'claude-code': { installed: true },
       codex: { installed: true },
-    });
+    };
+    mocks.invoke.mockImplementation(async command => command === 'cmd_list_agent_private_im_candidates' ? [] : runtimes);
     mocks.useAgentStatuses.mockReturnValue({
       refresh: vi.fn(),
       statuses: { 'agent-1': { agentId: 'agent-1', agentName: 'mino', channels: [], enabled: true } },
@@ -182,6 +185,22 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.getAllMcpServers.mockResolvedValue([]);
     mocks.getEnabledMcpServerIds.mockResolvedValue([]);
     mocks.getWorkspaceCronTasks.mockResolvedValue([]);
+  });
+
+  it('resets the system prompt editor when the current workspace path changes', () => {
+    const onClose = vi.fn();
+    const panel = () => <WorkspaceConfigPanel agentDir="/Users/me/mino" projectId="workspace-1" initialTab="system-prompts" onClose={onClose} />;
+    const { rerender } = render(panel());
+    const oldEditor = screen.getByText('/Users/me/mino');
+
+    mocks.workspacePath = '/Users/me/mino/';
+    rerender(panel());
+    expect(screen.getByText('/Users/me/mino/')).toBe(oldEditor);
+
+    mocks.workspacePath = '/Users/me/mino-renamed';
+    rerender(panel());
+    expect(oldEditor).not.toBeInTheDocument();
+    expect(screen.getByText('/Users/me/mino-renamed')).toBeInTheDocument();
   });
 
   it('renders the Agent settings shell and General tab chrome in English', async () => {
@@ -198,27 +217,29 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.getByText('Network proxy')).toBeInTheDocument();
     expect(screen.getByText('MyAgents proxy')).toBeInTheDocument();
     expect(screen.getByText('Follow terminal')).toBeInTheDocument();
-    expect(screen.getByText('Proactive Agent Mode')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Agent mode' })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'Agent assistant' })).toBeChecked();
 
     await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledWith('/Users/me/mino'));
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();
     expect(screen.queryByText('基础设置')).not.toBeInTheDocument();
   });
 
-  it('uses the conversation permission menu style in Agent settings', async () => {
+  it('uses the shared permission menu in Agent settings', async () => {
     mocks.agentRuntime = 'builtin';
     const user = userEvent.setup();
     render(<WorkspaceConfigPanel agentDir="/Users/me/mino" onClose={vi.fn()} />);
 
-    await user.click(screen.getByRole('button', { name: 'Plan' }));
+    const trigger = screen.getByRole('button', { name: 'Permission Plan' });
+    await user.click(trigger);
 
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByText('Session mode')).toBeInTheDocument();
-    expect(document.querySelector('.composer-toolbar-menu-enter')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-shield-check')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-eye')).toBeInTheDocument();
     expect(document.querySelector('.app-icon-lock-open')).toBeInTheDocument();
     expect(screen.queryByText(/⚡|📋|🚀/u)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /PlanAgent only researches information/ })).toHaveAttribute('aria-current', 'true');
+    expect(screen.getByRole('button', { name: /^Plan\s*Agent only researches information/ })).toHaveAttribute('aria-current', 'true');
   });
 
   it('routes the close layer through the unsaved-edit guard', async () => {

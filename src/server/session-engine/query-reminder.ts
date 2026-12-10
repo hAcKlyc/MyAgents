@@ -39,7 +39,7 @@ export async function prepareDesktopQuery(
       request: {
         ...request,
         desktopQuery:
-          request.queryPrimaryContext || requiredSystemSkill
+          request.queryPrimaryContext || requiredSystemSkill || request.text.trimStart().startsWith("<system-reminder>")
             ? {
                 visibleText: request.text,
                 requiredSystemSkill,

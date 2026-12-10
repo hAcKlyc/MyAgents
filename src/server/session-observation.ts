@@ -1,35 +1,14 @@
-import { z } from 'zod';
+import { activitySchema } from './session-engine/session-activity-reader';
+export { readSessionActivity } from './session-engine/session-activity-reader';
 import { getSessionEngine } from './session-engine';
 import { projectSessionActivity } from './session-engine/observation';
-import { getSessionMetadata, getSessionData, isHistoryVisibleSession } from './SessionStore';
-import { managementApi } from './utils/management-api-client';
+import { getSessionData } from './SessionStore';
 import { strictAssistantText } from './session-text-projection';
-
-const activitySchema = z.strictObject({ sessionId: z.string(), state: z.enum(['idle', 'running', 'waiting_user_action']) });
 
 export function readLocalSessionActivity(sessionId: string) {
   const engine = getSessionEngine();
   if (engine.getRuntimeIdentity().sessionId !== sessionId) throw new Error('SESSION_OWNER_SCOPE_MISMATCH');
   return { success: true, session: activitySchema.parse({ sessionId, state: projectSessionActivity(engine.getLiveSessionState()) }) };
-}
-
-/** Same Rust owner resolver as text pages. No Sidecar creation or model turn. */
-export async function readSessionActivity(sessionId: string) {
-  const result = await managementApi('/api/session/text-page', 'POST', {
-    sessionId, projection: 'activity',
-  }, { timeoutMs: 18_000 });
-  if (result.ok !== true) throw new Error('SESSION_STATE_UNAVAILABLE');
-  if (result.active === true) {
-    const response = result.result as { success?: boolean; session?: unknown } | undefined;
-    if (response?.success !== true) throw new Error('SESSION_STATE_UNAVAILABLE');
-    const state = activitySchema.parse(response.session);
-    if (state.sessionId !== sessionId) throw new Error('SESSION_OWNER_SCOPE_MISMATCH');
-    return state;
-  }
-  if (result.active !== false) throw new Error('SESSION_STATE_UNAVAILABLE');
-  const metadata = getSessionMetadata(sessionId);
-  if (!metadata || !isHistoryVisibleSession(metadata)) throw new Error('SESSION_NOT_FOUND');
-  return { sessionId, state: 'idle' as const };
 }
 
 export type LatestSessionResult = {

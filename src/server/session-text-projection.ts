@@ -4,6 +4,7 @@ import { managementApi } from './utils/management-api-client';
 import { parseLeadingSystemReminder, parseSessionSendRequestDisplay } from '../shared/systemReminder';
 import { projectSessionActivity } from './session-engine/observation';
 import type { SessionMessage } from './types/session';
+import { sessionHistoryText, type SessionHistoryBlock } from '../shared/sessionHistoryBlocks';
 
 export class SessionTextProjectionError extends Error {
   constructor(
@@ -15,13 +16,20 @@ export class SessionTextProjectionError extends Error {
   }
 }
 
-export interface SessionTextMessage {
+export type SessionTextMessage = {
   id: string;
   role: 'user' | 'assistant';
   timestamp: string;
-  content: string;
   turnId?: string;
   transcriptState?: SessionMessage['transcriptState'];
+} & ({ content: string; blocks?: SessionHistoryBlock[] } | { content?: never; blocks: SessionHistoryBlock[] });
+
+type SessionHistoryProjection = 'text' | 'history' | 'history-wire';
+export interface SessionTextPageInput {
+  sessionId: string;
+  limit?: number;
+  before?: string;
+  projection?: SessionHistoryProjection;
 }
 
 function structuredBlocks(content: string): Record<string, unknown>[] | null {
@@ -57,11 +65,33 @@ function structuredBlocks(content: string): Record<string, unknown>[] | null {
 
 export function strictAssistantText(content: string): string {
   const blocks = structuredBlocks(content);
-  if (!blocks) return content;
+  return blocks ? joinAssistantText(blocks) : content;
+}
+
+function joinAssistantText(blocks: Record<string, unknown>[]): string {
   return blocks
     .filter((block) => block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text as string)
     .join('\n\n');
+}
+
+function projectAssistantHistory(blocks: Record<string, unknown>[]): SessionHistoryBlock[] | undefined {
+  const result: SessionHistoryBlock[] = [];
+  let hasTool = false;
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      result.push({ type: 'text', text: block.text });
+    } else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+      const tool = block.tool;
+      // Product history uses tool.name. Some legacy rows use the SDK block shape.
+      const name = tool && typeof tool === 'object' && 'name' in tool ? tool.name : block.name;
+      if (typeof name === 'string' && name.trim()) {
+        result.push({ type: 'tool_call', name });
+        hasTool = true;
+      }
+    }
+  }
+  return hasTool ? result : undefined;
 }
 
 function strictUserText(content: string): string {
@@ -76,23 +106,27 @@ function strictUserText(content: string): string {
 
 export function projectSessionTextMessage(
   message: SessionMessage,
+  projection: SessionHistoryProjection = 'history',
 ): SessionTextMessage | null {
   if (message.role !== 'user' && message.role !== 'assistant') return null;
-  const content =
-    message.role === 'assistant'
-      ? strictAssistantText(message.content)
-      : strictUserText(message.content);
-  if (!content.trim()) return null;
-  return {
+  const assistantBlocks = message.role === 'assistant' ? structuredBlocks(message.content) : null;
+  const blocks = assistantBlocks && projection !== 'text' ? projectAssistantHistory(assistantBlocks) : undefined;
+  const identity = {
     id: message.id,
     role: message.role,
     timestamp: message.timestamp,
-    content,
     ...(message.turnId ? { turnId: message.turnId } : {}),
     ...(message.transcriptState
       ? { transcriptState: message.transcriptState }
       : {}),
   };
+  if (blocks) {
+    return projection === 'history-wire' ? { ...identity, blocks }
+      : { ...identity, content: sessionHistoryText(blocks), blocks };
+  }
+  const content = message.role === 'user' ? strictUserText(message.content)
+    : assistantBlocks ? joinAssistantText(assistantBlocks) : message.content;
+  return content.trim() ? { ...identity, content } : null;
 }
 
 export function mergeSessionMessagesByIdentity(
@@ -142,11 +176,7 @@ export function paginateSessionTextMessages(
   };
 }
 
-export async function readLocalSessionTextPage(input: {
-  sessionId: string;
-  limit?: number;
-  before?: string;
-}): Promise<Record<string, unknown>> {
+export async function readLocalSessionTextPage(input: SessionTextPageInput): Promise<Record<string, unknown>> {
   const limit = input.limit ?? 5;
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
     throw new SessionTextProjectionError(
@@ -183,7 +213,7 @@ export async function readLocalSessionTextPage(input: {
     overlay.isActive ? overlay.liveStreamingMessage : undefined,
   );
   const projected = merged
-    .map(projectSessionTextMessage)
+    .map(message => projectSessionTextMessage(message, input.projection))
     .filter((message): message is SessionTextMessage => message !== null);
 
   const { messages, hasMoreBefore } = paginateSessionTextMessages(projected, {
@@ -203,15 +233,11 @@ export async function readLocalSessionTextPage(input: {
   };
 }
 
-export async function readSessionTextPage(input: {
-  sessionId: string;
-  limit?: number;
-  before?: string;
-}): Promise<Record<string, unknown>> {
+export async function readSessionTextPage(input: SessionTextPageInput): Promise<Record<string, unknown>> {
   const ownerResult = await managementApi(
     '/api/session/text-page',
     'POST',
-    input,
+    { ...input, projection: input.projection ?? 'history' },
     { timeoutMs: 18_000 },
   );
   if (ownerResult.ok !== true) {

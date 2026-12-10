@@ -3,10 +3,11 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  config: { defaultWorkspacePath: null as string | null, agents: [] },
+  config: { defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; primarySessionId?: string}> },
   projects: [] as Array<Record<string, unknown>>,
   taskData: {
     sessions: [] as Array<Record<string, unknown>>,
+    openSessionProjects: new Map<string, string | null>(),
     isSessionsLoading: false,
     error: null as string | null,
     sessionTagsMap: new Map(),
@@ -78,7 +79,7 @@ vi.mock('@/hooks/useConfig', () => ({
 }));
 
 vi.mock('@/hooks/useTaskCenterData', () => ({
-  useGlobalSidebarTaskCenterData: () => mocks.taskData,
+  useGlobalSidebarTaskCenterData: vi.fn(() => mocks.taskData),
 }));
 
 vi.mock('@/hooks/taskCenterStore', () => ({ ensureWorkspaceSessions: vi.fn() }));
@@ -162,6 +163,7 @@ vi.mock('@/components/launcher', async (importOriginal) => ({
   ),
 }));
 
+import { useGlobalSidebarTaskCenterData } from '@/hooks/useTaskCenterData';
 import { i18n } from '@/i18n';
 import type { ChatTab, Tab } from '@/types/tab';
 import { GLOBAL_SIDEBAR_PREFERENCE_KEY } from '@/utils/globalSidebarPreference';
@@ -180,7 +182,6 @@ function sidebar(overrides: Partial<SidebarProps> = {}) {
     <GlobalSidebar
       tabs={[launcherTab]}
       activeTab={launcherTab}
-      activeWorkspacePath={null}
       teamSpaceAvailable
       onNewTab={vi.fn()}
       onOpenTaskCenter={vi.fn()}
@@ -210,12 +211,14 @@ describe('GlobalSidebar rail flyout', () => {
     window.localStorage.clear();
     mocks.projects.length = 0;
     mocks.taskData.sessions.length = 0;
+    mocks.taskData.openSessionProjects = new Map();
     mocks.taskData.sessionTagsMap.clear();
     mocks.taskData.workspaceSessionStates.clear();
     mocks.taskData.deleteProtectedSessionIds.clear();
     mocks.deleteSession.mockResolvedValue({ deleted: true });
     mocks.updateSession.mockReset();
     mocks.config.defaultWorkspacePath = null;
+    mocks.config.agents = [];
     mocks.configError = null;
     mocks.forcedRail = true;
     mocks.isTauri = false;
@@ -838,6 +841,263 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getAllByRole('img', { name: String(i18n.t('launcher:rightRail.pinned')) })).toHaveLength(2);
   });
 
+  it('demands collapsed personal workspaces and sorts their cards using unfiltered primary metadata', () => {
+    mocks.forcedRail = false;
+    const names = ['Team', 'Standard', 'Latest', 'Earlier', 'Empty'];
+    mocks.projects = names.map(name => ({
+      id: name, agentId: name, name, path: '/work/' + name, purpose: name === 'Team' ? 'team-ai' : undefined,
+    }));
+    mocks.config.agents = names.map(id => ({
+      id, enabled: id !== 'Standard', primarySessionId: id === 'Empty' ? undefined : id + '-session',
+    }));
+    mocks.taskData.sessions = [
+      { id: 'Earlier-session', projectId: 'Earlier', title: 'Older conversation', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+      { id: 'Latest-session', projectId: 'Latest', title: 'Old title', createdAt: '2026-12-01', lastActiveAt: '2026-12-03', cronTaskId: 'auto', lastTurnPreview: 'Newest reply' },
+    ];
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: [], hasSeededDefaultExpansion: true,
+      showAutomationSessions: false, sessionView: 'favorites',
+    }));
+    const onOpenPrimarySession = vi.fn();
+    const onOpenWorkspace = vi.fn(async () => true);
+    const { rerender } = renderSidebar({ onOpenPrimarySession, onOpenWorkspace });
+    const titles = () => [...document.querySelectorAll('[data-global-sidebar-workspace-title]')].map(node => node.textContent);
+    expect(titles().slice(0, 3)).toEqual(['Latest', 'Earlier', 'Empty']);
+    const groupOrder = [...screen.getByRole('tree').querySelectorAll('h3, [data-global-sidebar-workspace-title]')]
+      .map(node => node.textContent);
+    expect(groupOrder).toEqual(['Latest', 'Earlier', 'Empty', '项目工作区', ...titles().slice(3)]);
+    const demand = vi.mocked(useGlobalSidebarTaskCenterData).mock.lastCall![0];
+    expect([...demand].sort()).toEqual(['/work/Earlier', '/work/Empty', '/work/Latest']);
+    expect(screen.getByText('Older conversation')).toBeInTheDocument();
+    const card = screen.getByText('Newest reply').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    fireEvent.click(screen.getByText('Newest reply'));
+    expect(onOpenPrimarySession).toHaveBeenCalledWith(mocks.projects[2]);
+    expect(card).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(within(card).getByRole('button', { name: String(i18n.t('app:globalSidebar.newChatHere')) }));
+    expect(onOpenWorkspace).toHaveBeenCalledOnce();
+    const disclosure = within(card).getByRole('button', { expanded: false });
+    disclosure.focus();
+    const slot = disclosure.querySelector('[data-global-sidebar-disclosure-slot]');
+    expect(slot).toHaveAttribute('aria-hidden', 'true');
+    expect(slot?.firstElementChild).toHaveClass('group-hover/workspace:invisible', 'group-focus-visible/disclosure:invisible');
+    expect(slot?.lastElementChild).toHaveClass('invisible', 'group-hover/workspace:visible', 'group-focus-visible/disclosure:visible');
+    fireEvent.click(disclosure);
+    act(() => vi.advanceTimersByTime(16));
+    expect(card).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(screen.getByText('主对话'));
+    expect(onOpenPrimarySession).toHaveBeenCalledTimes(2);
+    fireEvent.contextMenu(screen.getByText('主对话'));
+    expect(screen.getByText(String(i18n.t('launcher:rightRail.viewStats')))).toBeInTheDocument();
+    expect(screen.queryByText(String(i18n.t('launcher:rightRail.delete')))).toBeNull();
+    // The same workspace's replacement pointer is empty. Its new createdAt
+    // determines order and neither reply nor date can come from the retired id.
+    mocks.config.agents = mocks.config.agents.map(agent => agent.id === 'Latest' ? { ...agent, primarySessionId: 'rotated' } : agent);
+    mocks.taskData.sessions = [...mocks.taskData.sessions, {
+      id: 'rotated', projectId: 'Latest', title: 'New Chat', createdAt: '2026-12-01', lastActiveAt: '2026-12-05',
+    }];
+    rerender(sidebar({ onOpenPrimarySession, onOpenWorkspace }));
+    expect(titles().slice(0, 3)).toEqual(['Earlier', 'Latest', 'Empty']);
+    expect(screen.queryByText('Newest reply')).toBeNull();
+    expect(within(card).getByText('开始主对话')).toBeInTheDocument();
+
+    mocks.projects = mocks.projects.slice(2);
+    rerender(sidebar({ onOpenPrimarySession, onOpenWorkspace }));
+    expect(screen.queryByRole('heading', { name: '项目工作区' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the current Agent or project selected while switching tabs with collapsed or filtered history', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [
+      { id: 'agent-a', name: 'Agent A', path: '/work/agent-a', agentId: 'agent-a' },
+      { id: 'agent-b', name: 'Agent B', path: '/work/agent-b', agentId: 'agent-b' },
+      { id: 'project', name: 'Project', path: '/work/project' },
+    ];
+    mocks.config.agents = [
+      { id: 'agent-a', enabled: true, primarySessionId: 'primary-a' },
+      { id: 'agent-b', enabled: true, primarySessionId: 'primary-b' },
+    ];
+    mocks.taskData.sessions = [
+      { id: 'primary-b', projectId: 'agent-b', agentDir: '/work/old-b', title: 'Chat B', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+      { id: 'ordinary', projectId: 'project', agentDir: '/work/project', title: 'History only', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+    ];
+    mocks.taskData.openSessionProjects.set('ordinary', 'project');
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['/work/project'],
+      hasSeededDefaultExpansion: true, sessionView: 'favorites',
+    }));
+    const chat = (sessionId: string, agentDir: string): ChatTab => ({
+      id: `${sessionId}-tab`, view: 'chat', title: 'Chat', agentDir, sessionId, sidecarConfigDisposition: 'adopt',
+    });
+    const launch = { ...launcherTab, launcherWorkspacePath: '/work/project' };
+    const primaryA = chat('primary-a', '/work/agent-a');
+    const primaryB = chat('primary-b', '/work/old-b');
+    const ordinary = chat('ordinary', '/work/project');
+    const settings: Tab = { id: 'settings', view: 'settings', title: 'Settings' };
+    const tabs = [launch, primaryA, primaryB, ordinary, settings];
+    const { rerender } = renderSidebar({ tabs, activeTab: launch });
+    const selectedWorkspaces = () => Array.from(
+      screen.getByRole('tree').querySelectorAll('[data-global-sidebar-workspace-row][aria-selected="true"] [data-global-sidebar-workspace-title]'),
+      title => title.textContent,
+    );
+
+    expect(selectedWorkspaces()).toEqual(['Project']);
+    rerender(sidebar({ tabs, activeTab: primaryA }));
+    expect(selectedWorkspaces()).toEqual(['Agent A']);
+    rerender(sidebar({ tabs, activeTab: primaryB }));
+    expect(selectedWorkspaces()).toEqual(['Agent B']);
+    const agentB = screen.getByText('Agent B').closest('[data-global-sidebar-workspace-row]')!;
+    expect(agentB).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(within(agentB as HTMLElement).getByRole('button', { expanded: false }));
+    act(() => vi.advanceTimersByTime(20));
+    expect(screen.getByText('主对话').closest('[data-global-sidebar-session-row]')).toHaveAttribute('aria-current', 'page');
+    expect(selectedWorkspaces()).toEqual(['Agent B']);
+
+    rerender(sidebar({ tabs, activeTab: ordinary }));
+    expect(selectedWorkspaces()).toEqual(['Project']);
+    expect(screen.queryByText('History only')).not.toBeInTheDocument();
+    expect(screen.getByText('主对话').closest('[data-global-sidebar-session-row]')).not.toHaveAttribute('aria-current');
+    rerender(sidebar({ tabs, activeTab: settings }));
+    expect(selectedWorkspaces()).toEqual([]);
+  });
+
+  it('uses exact open-Session ownership for a collapsed relocated project and its activity', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [
+      { id: 'owner', name: 'Moved project', path: '/work/current' },
+      { id: 'replacement', name: 'Former directory', path: '/work/old' },
+    ];
+    mocks.taskData.sessions = [{
+      id: 'restored-session', agentDir: '/work/old', title: 'Cached legacy Chat',
+      createdAt: '2026-12-01', lastActiveAt: '2026-12-02',
+    }];
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: [], hasSeededDefaultExpansion: true,
+    }));
+    const activeTab: ChatTab = {
+      id: 'restored-tab', view: 'chat', title: 'Restored Chat', agentDir: '/work/old',
+      sessionId: 'restored-session', sidecarConfigDisposition: 'adopt', isGenerating: true,
+    };
+    const view = renderSidebar({ tabs: [activeTab], activeTab });
+    const moved = screen.getByText('Moved project').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    const former = screen.getByText('Former directory').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    expect(former).not.toHaveAttribute('aria-selected');
+    expect(former?.querySelector('[data-tab-activity-indicator]')).toBeNull();
+
+    mocks.taskData.openSessionProjects = new Map([['restored-session', 'owner']]);
+    view.rerender(sidebar({ tabs: [{ ...activeTab }], activeTab: { ...activeTab } }));
+    expect(moved).toHaveAttribute('aria-expanded', 'false');
+    expect(moved).toHaveAttribute('aria-selected', 'true');
+    expect(moved?.querySelector('[data-tab-activity-indicator]')).toHaveAttribute('data-tab-activity-indicator', 'generating');
+    expect(former).not.toHaveAttribute('aria-selected');
+    expect(screen.queryByText('Cached legacy Chat')).not.toBeInTheDocument();
+
+    fireEvent.click(within(former).getByRole('button', { name: /Former directory/ }));
+    act(() => vi.advanceTimersByTime(20));
+    expect(screen.queryByText('Cached legacy Chat')).not.toBeInTheDocument();
+    fireEvent.click(within(moved).getByRole('button', { name: /Moved project/ }));
+    act(() => vi.advanceTimersByTime(20));
+    const historyRow = screen.getByText('Cached legacy Chat').closest<HTMLElement>('[data-global-sidebar-session-row]');
+    expect(moved.parentElement).toContainElement(historyRow);
+    expect(historyRow).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('marks a visible current main conversation while its history loads', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [{ id: 'agent', agentId: 'agent', name: 'Agent', path: '/work/current' }];
+    mocks.config.agents = [{ id: 'agent', enabled: true, primarySessionId: 'primary-session' }];
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['/work/current'], hasSeededDefaultExpansion: true,
+    }));
+    const activeTab: ChatTab = {
+      id: 'primary-tab', view: 'chat', title: 'Primary Chat', agentDir: '/work/old',
+      sessionId: 'primary-session', sidecarConfigDisposition: 'adopt',
+    };
+    mocks.taskData.workspaceSessionStates.set('/work/current', { isLoading: true, error: null });
+    const view = renderSidebar({ tabs: [activeTab], activeTab });
+
+    const row = screen.getByText('Agent').closest('[data-global-sidebar-workspace-row]');
+    const statusSlot = row?.querySelector('[data-global-sidebar-workspace-activity]');
+    expect(row).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('button', { name: '主对话' }).closest('[data-global-sidebar-session-row]')).toHaveAttribute('aria-current', 'page');
+    expect(statusSlot).toHaveClass('w-1.5', 'shrink-0');
+    expect(statusSlot?.querySelector('[data-tab-activity-indicator]')).toBeNull();
+    view.rerender(sidebar({ tabs: [{ ...activeTab, isGenerating: true }], activeTab }));
+    expect(row?.querySelector('[data-global-sidebar-workspace-activity]')).toBe(statusSlot);
+    expect(statusSlot?.querySelector('[data-tab-activity-indicator]')).toHaveAttribute('data-tab-activity-indicator', 'generating');
+  });
+
+  it('places only explicitly owned history under Projects with the same legacy directory', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [
+      { id: 'explicit-owner', name: 'Owner', path: 'D:\\Work' },
+      { id: 'other-project', name: 'Other', path: 'd:/work/' },
+    ];
+    mocks.taskData.sessions = [
+      { id: 'legacy', title: 'Unattributed legacy Chat', agentDir: 'd:/work', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+      { id: 'explicit', title: 'Bound Chat', agentDir: 'd:/work', projectId: 'explicit-owner', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+    ];
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['d:/work'], hasSeededDefaultExpansion: true,
+    }));
+    const activeTab: ChatTab = {
+      id: 'legacy-chat', view: 'chat', title: 'Legacy Chat', agentDir: 'd:/work',
+      sessionId: 'legacy', sidecarConfigDisposition: 'adopt', isGenerating: true,
+    };
+    mocks.taskData.openSessionProjects.set('legacy', null);
+    const view = renderSidebar({ tabs: [activeTab], activeTab });
+    expect(screen.queryByText('Unattributed legacy Chat')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-global-sidebar-workspace-row][aria-selected]')).toBeNull();
+    expect(document.querySelector('[data-tab-activity-indicator]')).toBeNull();
+
+    const boundTab = { ...activeTab, id: 'bound-chat', sessionId: 'explicit' };
+    mocks.taskData.openSessionProjects = new Map([['explicit', 'explicit-owner']]);
+    view.rerender(sidebar({ tabs: [boundTab], activeTab: boundTab }));
+    const owner = screen.getByText('Owner').closest('[data-global-sidebar-workspace-row]');
+    const bound = screen.getByText('Bound Chat').closest<HTMLElement>('[data-global-sidebar-session-row]');
+    expect(owner).toHaveAttribute('aria-selected', 'true');
+    expect(owner?.parentElement).toContainElement(bound);
+    expect(bound).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('restores the retired main conversation to ordinary history and its deletion menu', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [{ id: 'a', agentId: 'a', name: 'Mino', path: '/work/a' }];
+    mocks.config.agents = [{ id: 'a', enabled: true, primarySessionId: 'initial' }];
+    mocks.taskData.sessions = [
+      { id: 'initial', projectId: 'a', title: 'First conversation', lastTurnPreview: 'First response', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+      { id: 'other', projectId: 'a', title: 'Other conversation', createdAt: '2026-12-02', lastActiveAt: '2026-12-03', pinnedAt: '2026-12-04' },
+    ];
+    const { rerender } = renderSidebar();
+    const card = screen.getByText('Mino').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    fireEvent.click(within(card).getByRole('button', { expanded: false }));
+    act(() => vi.advanceTimersByTime(16));
+    const titles = () => [...document.querySelectorAll('[data-global-sidebar-session-title]')].map(node => node.textContent);
+    expect(titles()).toEqual(['主对话', 'Other conversation']);
+    mocks.config.agents = [{ id: 'a', enabled: true, primarySessionId: 'replacement' }];
+    mocks.taskData.sessions = [...mocks.taskData.sessions, { id: 'replacement', projectId: 'a', title: 'New Chat', createdAt: '2026-12-06' }];
+    rerender(sidebar());
+    expect(titles()).toEqual(['主对话', 'Other conversation', 'First conversation']);
+    fireEvent.contextMenu(screen.getByText('First conversation'));
+    expect(screen.getByText(String(i18n.t('launcher:rightRail.delete')))).toBeInTheDocument();
+  });
+
+  it('keeps an actionable first row before the primary has been created or while its metadata is loading', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [{ id: 'a', agentId: 'a', name: 'Mino', path: '/work/a' }];
+    mocks.config.agents = [{ id: 'a', enabled: true }];
+    mocks.taskData.workspaceSessionStates.set('/work/a', { isLoading: true, error: null });
+    const onOpenPrimarySession = vi.fn();
+    renderSidebar({ onOpenPrimarySession });
+    const card = screen.getByText('Mino').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    fireEvent.click(within(card).getByRole('button', { expanded: false }));
+    act(() => vi.advanceTimersByTime(16));
+    const main = screen.getByRole('button', { name: '主对话' });
+    expect(card.nextElementSibling?.querySelector('button')).toBe(main);
+    expect(card.querySelector('time')).toBeNull();
+    fireEvent.click(main);
+    expect(onOpenPrimarySession).toHaveBeenCalledWith(mocks.projects[0]);
+  });
+
   it('persists a sidebar pin intent and publishes the canonical Session response', async () => {
     const current = {
       id: 'session-pin',
@@ -1134,7 +1394,6 @@ describe('GlobalSidebar rail flyout', () => {
     view.rerender(sidebar({
       tabs: [launcherTab, activeSessionTab],
       activeTab: activeSessionTab,
-      activeWorkspacePath: '/work/project-one',
     }));
 
     expect(screen.queryByRole('region', { name: 'Agent 工作区' })).not.toBeInTheDocument();
@@ -1176,7 +1435,6 @@ describe('GlobalSidebar rail flyout', () => {
     view.rerender(sidebar({
       tabs: [launcherTab, activeSessionTab],
       activeTab: activeSessionTab,
-      activeWorkspacePath: '/work/project-one',
       onOpenSession,
     }));
     expect(screen.queryByRole('region', { name: 'Agent 工作区' })).not.toBeInTheDocument();
@@ -1213,7 +1471,6 @@ describe('GlobalSidebar rail flyout', () => {
     view.rerender(sidebar({
       tabs: [launcherTab, pendingWorkspaceTab],
       activeTab: pendingWorkspaceTab,
-      activeWorkspacePath: '/work/project-one',
       onOpenWorkspace,
     }));
     expect(screen.queryByRole('region', { name: 'Agent 工作区' })).not.toBeInTheDocument();
@@ -1356,7 +1613,7 @@ describe('GlobalSidebar rail flyout', () => {
       showAutomationSessions: true,
       sessionView: 'all',
     }));
-    renderSidebar({ activeWorkspacePath: '/work/project-one' });
+    renderSidebar({ activeTab: { ...launcherTab, launcherWorkspacePath: '/work/project-one' } });
 
     for (const label of [
       i18n.t('app:globalSidebar.newChat'),
@@ -1417,7 +1674,7 @@ describe('GlobalSidebar rail flyout', () => {
     const workspaceActions = inactiveRow.querySelector<HTMLElement>('[data-global-sidebar-workspace-actions]');
     expect(inactiveRow).toHaveClass('relative');
     expect(workspaceToggle).toHaveClass('flex-1');
-    expect(workspaceActions).toHaveClass('pointer-events-none', 'absolute', 'inset-y-0', 'right-0', 'gap-1', 'pl-6');
+    expect(workspaceActions).toHaveClass('pointer-events-none', 'absolute', 'inset-y-0', 'right-0', 'gap-1');
     expect(workspaceActions).not.toHaveClass('shrink-0');
     expect(workspaceActions).toHaveClass('global-sidebar-workspace-actions');
 
@@ -1425,8 +1682,8 @@ describe('GlobalSidebar rail flyout', () => {
     expect(inactiveTitle).toHaveClass('font-medium');
     expect(inactiveTitle).not.toHaveClass('font-normal');
     expect(inactiveRow).toHaveAttribute('data-menu-open', 'true');
-    expect(inactiveRow).not.toHaveAttribute('aria-current');
-    expect(activeRow).toHaveAttribute('aria-current', 'page');
+    expect(inactiveRow).not.toHaveAttribute('aria-selected');
+    expect(activeRow).toHaveAttribute('aria-selected', 'true');
   });
 
   it('animates workspace branches in the expanded sidebar and cancels a pending collapse when reopened', () => {
@@ -1458,9 +1715,11 @@ describe('GlobalSidebar rail flyout', () => {
     expect(branch).toHaveAttribute('data-state', 'closed');
     // Avatar and chevron share one 16px slot on the sidebar icon axis; the
     // chevron only appears on row hover or keyboard focus.
-    expect(workspaceToggle).toHaveClass('gap-3', 'pl-4', 'pr-2', 'text-sm');
+    expect(workspaceToggle).toHaveClass('pl-4', 'pr-2', 'text-sm');
+    expect(workspaceToggle.querySelector('[data-global-sidebar-workspace-title]')).toHaveClass('ml-3');
     expect(disclosureSlot).toHaveClass('h-4', 'w-4');
-    expect(workspaceChevron).toHaveClass('absolute', 'opacity-0', 'group-hover/workspace:opacity-100');
+    expect(disclosureSlot?.firstElementChild).toHaveClass('group-hover/workspace:invisible');
+    expect(workspaceChevron).toHaveClass('absolute', 'invisible', 'group-hover/workspace:visible', 'transition-transform');
     expect(workspaceChevron).not.toHaveClass('rotate-90');
     expect(screen.queryByText('Animated session')).not.toBeInTheDocument();
 
@@ -1589,6 +1848,9 @@ describe('GlobalSidebar rail flyout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     const archived = screen.getByRole('button', { name: /已归档/ });
     expect(archived).toBeInTheDocument();
+    const slot = archived.querySelector('[data-global-sidebar-disclosure-slot]');
+    expect(slot?.firstElementChild).toHaveClass('group-hover/disclosure:invisible');
+    expect(slot?.lastElementChild).toHaveClass('group-hover/disclosure:visible');
     fireEvent.click(archived);
     const archivedRow = screen.getByText('Archived project').parentElement!;
     fireEvent.click(within(archivedRow).getByRole('button', {
@@ -1680,12 +1942,12 @@ describe('GlobalSidebar rail flyout', () => {
       { type: 'cron' },
     ]);
 
-    renderSidebar({ activeWorkspacePath: '/work/project-one' });
+    renderSidebar({ activeTab: { ...launcherTab, launcherWorkspacePath: '/work/project-one' } });
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
 
     expect(document.querySelector('[data-global-sidebar-workspace-list]')).not.toHaveClass('space-y-1');
     const workspaceRow = screen.getByText('Project one').closest('[data-global-sidebar-workspace-row]');
-    expect(workspaceRow).toHaveAttribute('aria-current', 'page');
+    expect(workspaceRow).toHaveAttribute('aria-selected', 'true');
     expect(workspaceRow).not.toHaveClass('bg-[var(--paper-elevated)]', 'shadow-sm');
     expect(workspaceRow?.querySelector('[data-global-sidebar-workspace-actions]')).toHaveClass('global-sidebar-workspace-actions');
     const firstSession = screen.getByRole('button', { name: /Session 1/ });
@@ -1738,6 +2000,7 @@ describe('GlobalSidebar rail flyout', () => {
       { id: 'generating-session', title: 'Generating session' },
     ];
     sessionSpecs.forEach((session, index) => {
+      mocks.taskData.openSessionProjects.set(session.id, 'project-1');
       mocks.taskData.sessions.push({
         ...session,
         agentDir: '/work/project-one',
@@ -1780,14 +2043,13 @@ describe('GlobalSidebar rail flyout', () => {
     renderSidebar({
       tabs: [launcherTab, activeSessionTab, openSessionTab, unreadSessionTab, generatingSessionTab],
       activeTab: activeSessionTab,
-      activeWorkspacePath: '/work/project-one',
     });
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
 
     const rowFor = (title: string) => screen.getByText(title).closest<HTMLElement>('[data-global-sidebar-session-row]')!;
     const activeRow = rowFor('Active session');
     const workspaceRow = screen.getByText('Project one').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
-    expect(workspaceRow).not.toHaveAttribute('aria-current');
+    expect(workspaceRow).toHaveAttribute('aria-selected', 'true');
     expect(workspaceRow).not.toHaveClass('bg-[var(--hover-bg)]');
     expect(workspaceRow.querySelector('[data-global-sidebar-workspace-title]')).toHaveClass('font-medium');
     expect(activeRow).toHaveClass('global-sidebar-resource-row');
@@ -1829,6 +2091,8 @@ describe('GlobalSidebar rail flyout', () => {
     };
     const otherUnread: ChatTab = { ...unread, id: 'other-tab', sessionId: 'other-session', agentDir: '/work/b' };
     const foreign: ChatTab = { ...running, id: 'foreign-tab', agentDir: '/work/elsewhere' };
+    mocks.taskData.openSessionProjects.set('unread-session', 'project-a');
+    mocks.taskData.openSessionProjects.set('other-session', 'project-b');
     const initialTabs = [launcherTab, running, unread, idle, otherUnread, foreign];
     const view = renderSidebar({ tabs: initialTabs });
     if (preferredMode === 'rail') fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
@@ -1838,6 +2102,8 @@ describe('GlobalSidebar rail flyout', () => {
     const statusSlot = workspaceRow('Project A').querySelector('[data-global-sidebar-workspace-activity]');
     expect(workspaceRow('Project A')).toHaveAttribute('aria-expanded', 'false');
     expect(document.querySelector('[data-global-sidebar-session-row]')).toBeNull();
+    expect(statusSlot).toHaveClass('w-6', 'shrink-0', 'pointer-events-none');
+    expect(statusSlot).not.toHaveClass('absolute');
     expect(indicator('Project A')).toHaveAttribute('data-tab-activity-indicator', 'generating');
     expect(within(workspaceRow('Project A')).getByText(String(i18n.t('app:tabs.generating')))).toHaveClass('sr-only');
     expect(indicator('Project B')).toHaveAttribute('data-tab-activity-indicator', 'unread');
@@ -1879,6 +2145,7 @@ describe('GlobalSidebar rail flyout', () => {
       id: 'running-tab', view: 'chat', title: 'Session 5', agentDir: '/work/a',
       sessionId: 'session-5', sidecarConfigDisposition: 'adopt', isGenerating: true,
     };
+    mocks.taskData.openSessionProjects.set('session-5', 'project-a');
     renderSidebar({ tabs: [launcherTab, running] });
     const workspaceRow = screen.getByText('Project A').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
     const expectRunning = () => expect(workspaceRow.querySelector('[data-tab-activity-indicator]'))

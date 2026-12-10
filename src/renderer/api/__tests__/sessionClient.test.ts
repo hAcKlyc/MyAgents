@@ -122,6 +122,15 @@ describe('getSessions', () => {
         });
     });
 
+    it('requests known open Sessions by ID without a workspace filter', async () => {
+        await getSessions(undefined, ['session-tauri']);
+        expect(mocks.invoke).toHaveBeenCalledWith('cmd_list_session_metadata', {
+            agentDir: null,
+            sessionIds: ['session-tauri'],
+        });
+        expect(mocks.apiGetJson).not.toHaveBeenCalled();
+    });
+
     it('falls back to the HTTP sessions endpoint when the fast path fails', async () => {
         mocks.invoke.mockRejectedValue(new Error('ipc unavailable'));
 

@@ -116,6 +116,7 @@ interface CronTaskSettingsModalProps {
   initialConfig?: CronInitialConfig | null;
   /** Current workspace path for delivery channel grouping */
   workspacePath?: string;
+  editingTask?: boolean;
 }
 
 function toLocalDateTimeString(d: Date): string {
@@ -130,6 +131,7 @@ function CronTaskSettingsForm({
   onClose,
   onConfirm,
   workspacePath,
+  editingTask = false,
 }: Omit<CronTaskSettingsModalProps, 'isOpen'>) {
   const { t } = useTranslation('task');
   const [taskKind, setTaskKind] = useState<ScheduledTaskKind>(initialConfig?.taskKind ?? 'cron');
@@ -363,7 +365,7 @@ function CronTaskSettingsForm({
           {/* ── 任务通知 ── */}
           <div>
             <SectionHeader icon={BellIcon}>{t('cron.settingsModal.notifications')}</SectionHeader>
-            {!isGoalMode ? <div className="mt-3"><NotificationConfigEditor value={notification} onChange={setNotification} workspacePath={workspacePath} /></div> : (
+            {!isGoalMode ? <div className="mt-3"><NotificationConfigEditor value={notification} onChange={setNotification} workspacePath={workspacePath} defaultPrimarySession={!editingTask} /></div> : (
             <div className="mt-3 space-y-3">
               <div className="flex items-center justify-between rounded-lg border border-[var(--line)] bg-[var(--paper)] px-4 py-3">
                 <span className="text-sm text-[var(--ink)]">{t(isGoalMode ? 'cron.settingsModal.goalNotifyOnStop' : 'cron.settingsModal.notifyOnCompletion')}</span>
@@ -410,6 +412,7 @@ export default function CronTaskSettingsModal({
   initialPrompt = '',
   initialConfig = null,
   workspacePath,
+  editingTask,
 }: CronTaskSettingsModalProps) {
   useCloseLayer(() => { if (!isOpen) return false; onClose(); return true; }, 50);
   if (!isOpen) return null;
@@ -418,6 +421,7 @@ export default function CronTaskSettingsModal({
     <CronTaskSettingsForm
       initialPrompt={initialPrompt}
       initialConfig={initialConfig}
+      editingTask={editingTask}
       onClose={onClose}
       onConfirm={onConfirm}
       workspacePath={workspacePath}

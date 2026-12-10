@@ -1,6 +1,4 @@
 import { broadcast } from "../sse";
-import { bindWorkspaceBirth, resolveWorkspaceBirthForReset } from '../utils/session-workspace-directories';
-import { getPendingProductWorkspace } from './product-session-binding';
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
 import { retryDesktopRequest } from './retry';
@@ -48,10 +46,7 @@ import {
   interruptCurrentResponse,
   isSessionBusy,
   freezeCurrentSessionMetadataForImDetach,
-  materializeCurrentSessionMetadataForPublishedReset,
   materializePendingDesktopSession as materializeBuiltinPendingDesktopSession,
-  resetSession,
-  runSerializedSessionMutation,
   resetInteractionScenario,
   requireCurrentBuiltinSkill,
   rewindSession,
@@ -578,10 +573,10 @@ export function createBuiltinSessionEngine(): SessionEngine {
           allowLazySessionMaterialization: request.allowLazySessionMaterialization === true,
           sessionBirthOrigin: request.birthOrigin,
           queueId: request.queueId,
-          queueResponseModeOverride: 'realtime',
+          queueResponseModeOverride: request.sessionOnly ? 'turn' : 'realtime',
           inputSource: 'inbox',
           beforeDispatch: request.beforeDispatch,
-          channelDelivery: SESSION_BOUND_CHANNEL_DELIVERY,
+          channelDelivery: request.sessionOnly ? injectedTurnChannelDelivery('none') : SESSION_BOUND_CHANNEL_DELIVERY,
         },
       );
     },
@@ -772,6 +767,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         return result;
       };
       promoted.cancel = () => prior.cancel?.();
+      promoted.recheckBeforeAdmission = prior.recheckBeforeAdmission;
       const beforeDispatch = createScheduledDispatchGuard({
         preceding: promoted,
         requiredSystemSkill: request.requiredSystemSkill,
@@ -1019,40 +1015,6 @@ export function createBuiltinSessionEngine(): SessionEngine {
     async updateDesktopInteractionScenario(scenario) {
       await setInteractionScenario(scenario);
       return { success: true };
-    },
-
-    async transitionDesktopSession(workspacePath, options) {
-      // Source validation, freeze and reset share the existing Runtime mutation
-      // owner. A queued request cannot mutate a subsequently adopted identity.
-      return runSerializedSessionMutation(async () => {
-        if (getSessionId() !== options.sourceSessionId) {
-          return { success: false, sourceUnchanged: true as const, error: 'Session identity changed before new conversation' };
-        }
-        if (isSessionBusy()) {
-          return { success: false, sourceUnchanged: true as const, errorCode: 'session_busy' as const };
-        }
-        let workspaceBirth;
-        try {
-          const source = getSessionMetadata(options.sourceSessionId) ?? getPendingProductWorkspace(workspacePath);
-          workspaceBirth = resolveWorkspaceBirthForReset(workspacePath, source.projectId);
-        } catch (error) {
-          return { success: false, sourceUnchanged: true as const, error: String(error) };
-        }
-        if (options.channelBound) {
-          const freeze = await freezeCurrentSessionMetadataForImDetach(undefined, {
-            allowMissingMetadata: options.metadataBirthPending === true || options.metadataIndexed === false,
-          });
-          if (!freeze.success) {
-            return { success: false, sourceUnchanged: true as const, error: freeze.error ?? 'Failed to freeze current Session before migration' };
-          }
-        }
-        if (workspaceBirth) bindWorkspaceBirth(options.targetSessionId, workspaceBirth);
-        await resetSession({ sessionId: options.targetSessionId });
-        // Rust publishes the new binding only after this durable write. On any
-        // failure it retires this writer before recovering the source identity.
-        await materializeCurrentSessionMetadataForPublishedReset(options.channelBound ? 'agent-channel' : 'desktop');
-        return { success: true, sessionId: options.targetSessionId };
-      });
     },
   };
 }

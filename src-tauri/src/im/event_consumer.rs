@@ -53,6 +53,8 @@ pub(super) struct ConsumerLifetime {
     pub retire_when_idle: CancelFlag,
     pub manager: crate::sidecar::ManagedSidecarManager,
     pub generation: u64,
+    pub retired_peer: Option<super::enqueue::RetiredPeer>,
+    pub release_owner_on_retire: CancelFlag,
 }
 
 pub(super) fn spawn_consumer<A>(
@@ -74,6 +76,8 @@ where
             retire_when_idle,
             manager,
             generation,
+            retired_peer,
+            release_owner_on_retire,
         } = lifetime;
         let mut last_seq: u64 = 0;
         let mut backoff_ms = RECONNECT_INITIAL_MS;
@@ -301,6 +305,9 @@ where
                 )
             }));
         }
+        if let Some(peer) = retired_peer.filter(|_| release_owner_on_retire.load(Ordering::SeqCst)) {
+            peer.release(&manager, &session_label).await;
+        }
     })
 }
 
@@ -491,7 +498,9 @@ mod tests {
                     consumers.lock().await.insert(
                         "chat".into(),
                         super::super::ImConsumerHandle {
+                            peer_key: "chat".into(),
                             retire_when_idle: Arc::new(AtomicBool::new(false)),
+                            release_owner_on_retire: Arc::new(AtomicBool::new(false)),
                             cancel: Arc::new(AtomicBool::new(false)),
                             reply_router: router.clone(),
                             sidecar_port: 0,
@@ -504,8 +513,12 @@ mod tests {
                         .await
                         .is_none());
                     let event = serde_json::json!({"requestId":"first","type":terminal,"data":{"finalPayloads":payloads}});
+                    let (mirror, mut received) = tokio::sync::mpsc::unbounded_channel();
                     {
                         let mut replies = router.lock().await;
+                        replies.set_visible_completion_listener(Some(Arc::new(move |text| {
+                            mirror.send(text).unwrap();
+                        })));
                         replies.register(
                             "first".into(),
                             "chat".into(),
@@ -526,6 +539,10 @@ mod tests {
                         assert!(replies.dispatch(&serde_json::json!({"requestId":"first","type":"error",
                             "channelDeliveryMode":"auto","data":{"finalPayloads":[{"text":"conflicting later result"}]}}), &adapter, 0).await.is_none());
                     }
+                    let expected = (terminal == "complete" && !payloads.as_array().unwrap().is_empty())
+                        .then_some("original answer");
+                    assert_eq!(received.try_recv().ok().as_deref(), expected);
+                    assert!(received.try_recv().is_err(), "source delivery retries must not mirror twice");
                     assert_eq!(state.attempts.lock().unwrap().len(), 6);
                     assert_eq!(
                         super::super::health::reply_handoff_warning(&consumers)

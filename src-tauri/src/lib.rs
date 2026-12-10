@@ -681,9 +681,13 @@ pub fn run() {
             im::team_ai::cmd_team_ai_action,
             im::team_ai::cmd_team_ai_sync_peer_profile,
             im::team_ai::cmd_team_ai_peer_config,
+            im::team_ai::sync_defaults::cmd_sync_agent_im_defaults,
             im::commands::cmd_agent_status,
             im::commands::cmd_all_agents_status,
             im::commands::cmd_update_agent_config,
+            im::primary_session::cmd_ensure_primary_session,
+            im::primary_session::cmd_list_agent_private_im_candidates,
+            im::primary_session::cmd_update_primary_im_binding,
             // Session ↔ channel surface handover (PRD 0.2.14)
             sidecar::session_lifecycle::cmd_new_desktop_session,
             im::handover::cmd_handover_session_to_channel,

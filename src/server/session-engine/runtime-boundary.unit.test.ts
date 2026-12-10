@@ -93,7 +93,7 @@ describe('SessionEngine runtime boundary', () => {
     const source = readFileSync(join(repoRoot, 'src/server/session-engine/external-adapter.ts'), 'utf8');
     const builtinImport = source.match(/import\s*{([\s\S]*?)}\s*from '\.\.\/agent-session';/)?.[1] ?? '';
 
-    expect(builtinImport).not.toMatch(/\b(?:resetSession|getSessionId|materializePendingDesktopSession|materializeCurrentSessionMetadataForPublishedReset|freezeCurrentSessionMetadataForImDetach)\b/);
+    expect(builtinImport).not.toMatch(/\b(?:resetSession|getSessionId|materializePendingDesktopSession|freezeCurrentSessionMetadataForImDetach)\b/);
     expect(source).toContain("from './product-session-binding'");
   });
 

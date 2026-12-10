@@ -1,186 +1,114 @@
 # Windows 平台架构
 
-本文记录 Windows 特有的 path、process、WebView2、file IO 与 packaged runtime 边界。构建和发布命令由 [`../guides/windows_build_guide.md`](../guides/windows_build_guide.md) 与脚本本身拥有；跨端 UI 真机矩阵见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)。
+本文档记录 Windows 特有的路径、编码、进程、图标、WebView2、文件 IO 与内置工具边界。构建、打包与发布步骤见 [`../guides/windows_build_guide.md`](../guides/windows_build_guide.md)，WebView2 跨端 UI 实测契约见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)，跨平台通用 helper 详见 [`pit_of_success.md`](pit_of_success.md)。
 
-## 路径与 identity
+## 路径与标识
 
-### Workspace path
+### 工作区路径
 
-跨 config、Task、Session、Agent 或 UI store比较 workspace时，使用：
+跨配置、Task、Session、Agent 或 UI store 比较工作区路径时，统一使用 `src/shared/workspacePath.ts` 的 `normalizeWorkspacePathIdentity()` 与 `workspacePathsEqual()`（详见 [`pit_of_success.md#workspace-path-identity`](pit_of_success.md#workspace-path-identity)）。桌面新建普通工作区时，若文件夹选择返回 junction 路径，登记阶段以 Rust 校验后的实际目录保存并去重；历史记录沿用原保存路径。
 
-- `normalizeWorkspacePathIdentity()` 生成 Map/Set key；
-- `workspacePathsEqual()` 比较两个可能为空的路径。
+### 文件系统、URL 与归档
 
-Windows normalization处理盘符大小写、`/` / `\` 和 trailing separator；Unix仍保持 case-sensitive。不要把 display path、canonical filesystem path和持久化 identity混为同一个字段。
+- Node 路径与 `file://` 互转统一使用 `pathToFileURL` / `fileURLToPath`；应用内附件走 `myagents-resource` 协议。
+- ZIP、manifest 与安装元数据中的相对路径统一使用 `/`，不直接序列化 OS 分隔符。
+- Rust `PathBuf` 离开 Rust 传给 Node、npm、URL 或子进程前，必须调用 `crate::sidecar::normalize_external_path` 剥离 `\\?\` 前缀（详见 [`pit_of_success.md#normalize_external_path`](pit_of_success.md#normalize_external_path)）。
+- 写侧尚不存在的目标走词法解析，读侧已存在路径走真实路径解析，重解析点（reparse point）与受管全局 Skill junction（`<workspace>/.claude/skills/<name>` → `~/.myagents/skills/<name>`）的写入拦截统一由 `workspace_files/path_safety.rs` 与 `src/server/global-skill-inventory.ts` 负责（详见 [`pit_of_success.md#workspace-files`](pit_of_success.md#workspace-files) 与 [`pit_of_success.md#system-skill-sync`](pit_of_success.md#system-skill-sync)）。
 
-桌面新建普通工作区时，文件夹选择结果可包含 junction 路径。登记时保存经过 Rust 工作区校验的实际目录，并以实际目录检查重复登记。已有历史仍使用其已保存的主目录。
+## UTF-8 边界与凭据 DACL
 
-### 文件系统、URL 与 archive
+### 凭据 DACL 加固
 
-- Node filesystem path ↔ `file://` 使用 `pathToFileURL` / `fileURLToPath`；
-- app内 attachment/resource使用 `myagents-resource` protocol helper；
-- ZIP、manifest和installed metadata中的 relative key用 `/`，不是 OS separator；
-- Rust `PathBuf` 交给 Node、npm、URL或child process前走现有 `normalize_external_path`，剥离 `\\?\`；
-- 不存在的 write target走 workspace lexical resolver；已存在 source才可依赖 canonical identity；
-- source、ancestor和publish target的 reparse-point检查由 workspace/path safety owner完成。
+托管 Codex（`Managed Codex`）与 Grok 凭据文件通过 `credential_permissions::harden_windows_acl` 维护访问控制：关闭权限继承并移除继承 ACE，为当前用户授予 FullControl，保留其他显式 ACE。共享逻辑只加载并写入 `Access` 段，不修改 owner、group 或 SACL，避免 `Set-Acl` 复制完整描述符而触发 `SeSecurityPrivilege` 审计写入失败。
 
-不要手拼 slash、`file://` prefix或用字符串 `starts_with` 做 containment。
+- Windows PowerShell 使用 .NET Framework `File.SetAccessControl`；PowerShell Core 使用 `FileSystemAclExtensions.SetAccessControl`。
+- 失败时脚本只输出单行 ASCII 异常类型与 HRESULT，Rust 不记录原始 CLIXML、路径或凭据内容。
+- CLIProxy 私有目录使用原生 `SetFileSecurityW` 的 DACL 封装，其继承规则不同，与上述凭据文件分开维护。
 
-### Managed global Skill junction
+### 进程编码与 BOM
 
-`~/.myagents/skills/<name>` 是 global Skill 的物理 authority；`<workspace>/.claude/skills/<name>` 可以是 Windows junction projection。通过 projection写入会直接修改全局源。
+Claude Agent SDK（`builtin`）的 Bash 输出最终以 UTF-8 进入 JSONL 与 SSE，但 Windows 子进程默认可能输出 ANSI/OEM 编码。`buildClaudeSessionEnv()` 为其注入：
 
-所有 workspace mutation command统一调用 `path_safety::reject_managed_global_skill_mutation`，覆盖链接叶子、后代、尚不存在但祖先受管的路径和 broken reparse point。普通 project-owned Skill目录仍可写；read、reveal和copy-out允许。
+- `LANG=C.UTF-8` / `LC_ALL=C.UTF-8`
+- `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`
+- `LESSCHARSET=utf-8`
+- 受管 `BASH_ENV` 启动脚本，在 Git Bash 启动时切换至 UTF-8 代码页
 
-Runtime admission基于 `global-skill-inventory.ts` 的完整快照和可信链接 identity。命名冲突只在证据足够时 block单个候选；不自动 rename/delete/merge，也不建立 watcher或后台 repair。
+PowerShell 不读取 `BASH_ENV`；机器可读的 PowerShell 输出须在生成侧转为 `base64(UTF-8(JSON))` 等 ASCII 安全封装，禁止在 Renderer 事后修补乱码。用户可编辑的 JSON 在读取边界剥离 UTF-8 BOM；严格协议遇非法 UTF-8 应报错，`from_utf8_lossy` 仅用于面向人工阅读的 stderr 日志。
 
-## UTF-8 boundary
+## 进程管理
 
-### Credential DACL
+### 正常运行周期
 
-Managed Codex 与 Grok 凭据文件通过 `credential_permissions::harden_windows_acl` 维护既有策略：关闭继承并移除继承 ACE，设置当前用户 FullControl，保留其他显式 ACE。调用方拥有文件生命周期与 PowerShell 定位；共享 leaf 只加载并写入 `Access` section，不修改 owner、group 或 SACL。不能用 `Set-Acl` 复制完整 descriptor，否则已保护的 DACL 仍可能触发不需要的 `SeSecurityPrivilege` 审计写入。
+App 管理的后台 Rust 子进程默认走 `crate::process_cmd`（详见 [`pit_of_success.md#process_cmd`](pit_of_success.md#process_cmd)）：
 
-Windows PowerShell 使用 .NET Framework `File.SetAccessControl`；PowerShell Core 使用 `FileSystemAclExtensions.SetAccessControl`。错误 producer 只输出 ASCII exception type / HRESULT；Rust 只接纳该单行 typed receipt，不把原始 CLIXML、路径或凭据内容灌入日志。CLIProxy 的私有目录使用 native `SetFileSecurityW` DACL-only helper，其 Owner Rights/继承规则与这两个凭据文件不同，不混用 policy。
+- 短生命周期子进程使用 `process_cmd::new()`，自动附带 `CREATE_NO_WINDOW`。
+- 会派生后代的长生命周期进程（Sidecar、Plugin Bridge、Document/Media Worker、Task command Detector）使用 `spawn_tree()`：先挂起创建，绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object 后恢复线程，确保停止或 `Drop` 终止整棵进程树。`CREATE_NO_WINDOW` 子进程无可靠控制台信号，不附加无效优雅等待。
+- 应用进入退出流程后禁止新进程创建，并等待已登记子进程结束。
 
-Claude SDK 的 Bash output最终以 UTF-8 string进入 Session JSONL/SSE，但 Windows child可能按 ANSI/OEM code page输出。`buildClaudeSessionEnv()` 为 SDK subprocess设置：
-
-- `LANG=C.UTF-8` / `LC_ALL=C.UTF-8`；
-- `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`；
-- `LESSCHARSET=utf-8`；
-- MyAgents-owned `BASH_ENV` prelude，在 Git Bash启动时切换到 UTF-8 code page。
-
-PowerShell不读取 `BASH_ENV`。机器可读 PowerShell结果应在 producer端转成 base64(UTF-8(JSON)) 等 ASCII-safe envelope；不要在 Renderer修复已经错误解码的 string。
-
-用户可编辑 JSON读取边界剥 UTF-8 BOM。严格协议遇到非 UTF-8应返回可诊断错误；lossy decode只用于人读 stderr。
-
-## Process owner
-
-### Live lifecycle
-
-App 拥有的后台 Rust child 默认通过 `crate::process_cmd`：
-
-- 普通短进程：`process_cmd::new()`，Windows使用 `CREATE_NO_WINDOW`；
-- 会派生后代的长生命周期进程：`spawn_tree()`，owner持有 `ChildTree`。
-
-Windows `spawn_tree()` 先 suspended创建根进程、绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object，再恢复线程，避免 child在进入 Job前逃逸。stop / Drop终止整棵树。`CREATE_NO_WINDOW` child没有可靠 console signal，不增加无效 graceful wait。
-
-创建入口在 App shutdown关闭后必须拒绝新 spawn；owner等待已登记 children，不能边退出边产生新进程。
-
-需要继承用户 console 的 CLI mode 是明确例外：Rust CLI 入口用 Windows `CreateProcessW` 启动内置 Node，继承标准输入输出，并以 `STARTF_USESHOWWINDOW + SW_HIDE` 隐藏仅在没有可继承 console 时新建的窗口。不能使用 `CREATE_NO_WINDOW`，因为 DSH 受限令牌下该标志可能导致子进程初始化失败。Terminal 的进程创建由 `portable-pty` / ConPTY owner 管理。
+**两类明确例外：**
+- **CLI 模式**：`cli.rs` 通过 Windows `CreateProcessW` 启动内置 Node，继承标准流与用户控制台，仅在无可继承控制台时用 `STARTF_USESHOWWINDOW + SW_HIDE` 隐藏新建窗口；禁用 `CREATE_NO_WINDOW`（DSH 受限令牌下可能导致子进程初始化失败）。
+- **应用内终端**：由 `portable-pty` / ConPTY 管理。
 
 ### Recovery
 
-Builtin SDK 的通用 exit 1 只证明异常退出；stderr 尾部可能是较早的 warning。`sdk-subprocess-diagnostics` 保留原始摘要，仅在明确 Bash 缺失、spawn denial 或 native crash 证据下分类，不把通用退出推断为缺 Git、杀毒拦截或模型不支持；只有明确 spawn failure 才称启动失败。
+- `builtin` SDK 进程通用退出码 1 只表示异常退出，stderr 末尾可能是较早的警告。`sdk-subprocess-diagnostics` 保留原始摘要，仅在明确命中 Git Bash 缺失、启动被拒或原生崩溃证据时归类，不把通用退出臆断为缺 Git、杀毒软件拦截或模型不支持。
+- `process_cleanup::kill_stale_processes()` 仅用于前一实例退出后的启动恢复与更新器安装前残留检查，正常退出禁止扫描全机进程或按 `node.exe` / `chrome.exe` 名称强杀。
+- Task command Detector 同样绑定 Job Object，通过结构化可执行文件、参数与 `cwd` 启动，不经 `cmd /c`。
 
-`process_cleanup::kill_stale_processes()` 只用于 prior instance已死亡后的启动恢复和 updater verified-clean。Normal shutdown不扫描全机进程，也不按 `node.exe` / `chrome.exe` 名称清理。
+### 可执行文件查找
 
-Task Activation Detector同样拥有 Job Object。timeout、stdout超限、Task stop/delete和App shutdown都结束同一树；structured executable、args和cwd不经 `cmd /c`。
+`crate::system_binary::find()` 补充 GUI 应用缺少的常见路径；具体运行时的内置与系统查找优先级以 [`bundled_node.md`](bundled_node.md) 和 [`multi_agent_runtime.md`](multi_agent_runtime.md) 为准。
 
-### Executable discovery
+## CLI 启动器
 
-`system_binary::find()` 补充 GUI应用缺少的常见 PATH。具体 runtime优先使用自己的 locator：
-
-- Sidecar 优先使用 bundled Node，资源缺失时保留系统查找回退；Plugin Bridge 与 CLI 只接受完整 bundled 资源；
-- Task Detector 的 bare Node 优先 bundled，缺失时沿 Sidecar locator 查找系统 Node；
-- SDK shell允许系统 Node优先、bundled Node兜底；
-- managed runtime使用签名/验证后的绝对 executable，不回退 PATH同名程序。
-
-详见 [`bundled_node.md`](bundled_node.md) 和 [`multi_agent_runtime.md`](multi_agent_runtime.md)。
-
-## CLI launcher
-
-`%USERPROFILE%\.myagents\bin\myagents.cmd` 和 extensionless `myagents` 是 Rust生成的薄 launcher，只调用当前 `MyAgents.exe` 的私有 CLI入口并透明转发 argv。业务代码只存在安装目录 `resources/cli/myagents.cjs`。
-
-Launcher使用 no-follow检查、临时文件和原子 replace；路径 quoting必须覆盖空格、Unicode和 `%`。CLI mode attach parent console，并只使用当前 bundle的 Node和CLI。资源缺失时fail closed，不执行HOME旧 payload或系统 Node。
+`%USERPROFILE%\.myagents\bin\myagents.cmd` 与无扩展名 `myagents` 由 Rust 原子生成（不跟随符号链接），只负责转发参数给当前安装目录的 `MyAgents.exe` 私有 CLI 入口；业务脚本位于安装目录 `resources/cli/myagents.cjs`。路径引用必须覆盖空格、Unicode 与 `%`。CLI 模式挂载父控制台，资源缺失时校验失败即拒绝，不回退用户目录旧脚本或系统 Node。
 
 ## Windows 应用图标
 
-`lib.rs::app_context()` 在构建 App、窗口和托盘之前，将 Windows 的 `default_window_icon` 显式设为现有的 256×256 PNG（`icons/128x128@2x.png`）。运行时窗口和托盘继续从这一个默认图标派生；录音提示点按源图尺寸缩放。
+`src-tauri/src/lib.rs::app_context()` 在创建窗口与托盘前，将 Windows 的 `default_window_icon` 显式设为 `icons/128x128@2x.png`（256×256），运行时窗口、托盘及录音提示点均由此派生。
 
-原因：当前 `tauri-codegen` 的 ICO 解码只读取 `entries()[0]`。仓库的 `icon.ico` 虽包含 16/24/32/48/64/128/256 七档，第一帧却是 16×16，直接用生成的默认 Context 会把这张小图交给 Windows，在任务栏和高 DPI 下放大失真。仅调整 `bundle.icon` 中 PNG 的顺序不能解决 Windows 优先读取 ICO 的行为。参见 [Tauri 上游问题 #14596](https://github.com/tauri-apps/tauri/issues/14596)。
-
-EXE、快捷方式与 NSIS 安装器继续使用完整的多尺寸 `icon.ico`，由 Windows Shell 选择尺寸；macOS 保留现有 ICNS 与独立托盘 template。不要为了运行时窗口重排或删减 ICO 的尺寸，也不要把托盘 template 用作应用图标。
-
-回归测试检查实际启动 Context 的图标分辨率与 RGBA 完整性。Windows 真机应检查 100/150/200% 缩放下的运行中任务栏、Alt+Tab、标题栏和托盘（含录音提示点）；区分运行时窗口图标与已固定快捷方式的 Shell 缓存。
+原因：当前 `tauri-codegen` 的 ICO 解码只读取首帧 `entries()[0]`，而仓库 `icon.ico` 首帧为 16×16，直接使用会在任务栏和高 DPI 下模糊失真（见 [Tauri #14596](https://github.com/tauri-apps/tauri/issues/14596)）。EXE、快捷方式与 NSIS 安装器仍继续使用多尺寸 `icon.ico`，不要重排或删减 ICO 帧，也不要把 macOS 托盘 template 用作 Windows 应用图标。真机验收应检查 100% / 150% / 200% 缩放下的任务栏、Alt+Tab、标题栏与托盘（注意区分运行时窗口图标与系统快捷方式缓存）。
 
 ## WebView2 与 CSP
 
-主窗口的 native activation 与 DOM focus 是独立事实。`useTrayEvents` 在原生重新聚焦时恢复切出前的 DOM 控件及选区，不依赖 Chat Tab 的 `isActive` 变化；隐藏或已关闭的控件、弹层、新的键盘/鼠标焦点决定和窗口再次失焦会取消恢复，且恢复不触发滚动。
+- **窗口聚焦恢复**：主窗口的原生激活与 DOM 焦点相互独立，`useTrayEvents` 在窗口重新聚焦时恢复切出前的控件与选区（不依赖 Chat Tab `isActive` 变化，不触发滚动，且弹层或新点击会取消恢复）。
+- **CSP 边界**（以 `src-tauri/tauri.conf.json` 为准）：Windows Tauri IPC 通过 `http://ipc.localhost` 发起 Fetch，必须在 `default-src` / `connect-src` 中放行（非标准 `fetch-src` 无效）；loopback `connect-src` 仅服务已登记的大载荷端点 `/refs/:id` 与 `/api/attachment/tool/*`，附件子资源走 `myagents-resource` 协议；`srcdoc` widget 继承顶层 CSP，已登记外部库改为内联本地源码；所有共享数据目录的 WebView 经 `webview_policy.rs` 统一采用 Fluent Overlay 滚动条。详见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)。
+- **Browser 预览与托管浏览器**：右侧 `BrowserPanel` 是绑定 Chat Tab 的原生子 WebView，几何同步细则见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)；工具页 `myagents-browser` 由 Global Sidecar 托管官方有头 Chromium（纳入同一进程树，不捆绑进安装包，不回退系统 Chrome），详见 [`managed_browser.md`](managed_browser.md)。
 
-Windows production document origin、IPC和custom resource URL与macOS不同：
+### 空闲 CPU / GPU / I/O 排查要点
 
-- Tauri IPC通过 `http://ipc.localhost` 的 Fetch，需要同时被 `default-src` / `connect-src` 允许；
-- `fetch-src` 不是标准 CSP directive，不能代替 `connect-src`；
-- loopback `connect-src` 供登记的 `/refs`、`/attachment` 大载荷 fetch 使用，普通控制面仍经 Rust；工具/用户 attachment subresource 走 `myagents-resource` origin；
-- `srcdoc` widget继承 top-level CSP，已登记外部库在 render时替换为bundled inline source；
-- `webview_policy.rs` 为所有共享 data directory的 WebView统一选择 Windows Fluent Overlay scrollbar。
+持续负载必须追查仍在工作的生产者（JS timer / rAF、CSS 动画、媒体播放、内嵌浏览器或真实业务事件），不可仅凭历史消息量归因：
 
-CSP authority是 `src-tauri/tauri.conf.json`。新增 network/subresource surface必须明确归入 control面或登记的数据面，不能为了通过WebView2直接扩大 `http:` / CDN通配。
+- 按精确进程树采样，结合 `--type` 区分 browser、renderer、GPU 与 utility 进程，不要把全机 `msedgewebview2.exe` 混为一谈。
+- `Win32_Perf*Data_PerfProc_Process` 的 I/O 字节数含文件、网络与设备 I/O，不能直接折算为 SSD 写入量；核实磁盘写入须用 ProcMon 或 ETW 查看具体路径与字节数（见 [Microsoft 计数器文档](https://learn.microsoft.com/en-us/previous-versions/aa394323(v=vs.85))）。
+- GPU 重启必须有进程退出/启动或失败事件，不能凭存在 `ShaderCache` / `GPUCache` 推定；优先使用 DevTools Performance 与 WebView2 ETW trace（见 [Microsoft WebView2 性能指南](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/performance)）。
+- 采样须对照前台会话、非会话 Tab、最小化/隐藏与彻底退出状态，并记录桌宠、内嵌浏览器与音频状态；媒体资源生命周期见 [`tool_attachment_pipeline.md#音频播放资源生命周期`](tool_attachment_pipeline.md#音频播放资源生命周期)。
 
-### 空闲 CPU / GPU / I/O 诊断
+## Windows 文件 IO
 
-持续负载必须追到仍在工作的生产者：JS timer/rAF、CSS 动画、媒体播放、native browser 页面或真实业务事件。页面复杂度会放大一次更新的成本，但不能单凭历史消息数量认定空闲持续渲染的原因；Chat 已有分页和虚拟列表。
+配置与工作区写入沿用加锁、重读合并、写临时文件、刷盘与原子重命名流程。`src-tauri/src/config_io.rs::cmd_fsync_path` 的 Windows 差异：
 
-- 只采样 MyAgents 精确进程树，按 `--type` 区分 browser、renderer、GPU 和 utility；全机同名 `msedgewebview2.exe` 不都属于本应用。
-- `Win32_Perf*Data_PerfProc_Process` 的 I/O bytes 包含文件、网络和设备 I/O，不能换算成 SSD 写入量。目录净大小、缓存文件存在或单次修改时间也不能证明持续原地改写。需要用 ProcMon/ETW 的具体路径、操作和字节量确定磁盘写入；参见 [Microsoft 计数器定义](https://learn.microsoft.com/en-us/previous-versions/aa394323(v=vs.85))。
-- GPU 重启必须有进程退出/启动或失败事件；“存在 ShaderCache / GPUCache”不构成证据。性能定位优先采集 DevTools Performance 与 WebView2 ETW trace，见 [Microsoft WebView2 性能指南](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/performance)。
-- 对比前台会话、非会话 Tab、窗口隐藏/最小化、恢复和托盘彻底退出；记录桌宠、内嵌浏览器与媒体是否活跃。未经控制的低负载样本不能用作前台高占用问题的修复验收。
-- `--autoplay-policy=no-user-gesture-required` 只是播放权限，不会自行创建音频流。媒体 owner 仍须在结束/失败时卸载资源，并拒绝所属 UI 关闭后的异步播放，见 [音频资源生命周期](tool_attachment_pipeline.md#音频播放资源生命周期)。
+- `FlushFileBuffers` 需要写权限，文件刷盘通过 `opts_for_fsync()` 以可写句柄打开。
+- Defender、索引器或同步工具可能短暂返回 `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED`，仅对该窗口做有限次退避重试，不得吞掉持续权限错误或在失败后刷新 UI 为成功。
+- **`cmd_fsync_path` 跳过目录 fsync 仅是当前配置 IO 的兼容行为**；需要真正目录元数据刷盘的持久化存储必须使用 [`crate::durable_fs::sync_directory`](pit_of_success.md#durable-fs)（以 `FILE_FLAG_BACKUP_SEMANTICS + GENERIC_WRITE` 打开目录后执行 `FlushFileBuffers`）。
 
-## Native Browser child
+## 录音、文档与音频推理 Worker
 
-`BrowserPanel` 页面预览是 Tauri 的原生 child WebView，绑定 Chat Tab 的生命周期，与工具页的托管 Chromium 分开。
+- 麦克风与系统音频采集使用 `cpal` WASAPI（系统音频取默认输出设备的 loopback），不依赖 ffmpeg、PowerShell 或虚拟声卡；录音启动锁定精确设备 ID，设备变更返回 `RECORDING_DEVICE_CHANGED`，不静默切换。
+- Document / Media Worker 通过 `spawn_tree()` 纳入 Job Object，DLL 与模型只从 manifest 指定的绝对路径加载，不搜索 PATH 或用户缓存，且拒绝重解析点逃逸。详见 [`document_processing.md`](document_processing.md) 与 [`recording_and_speech_recognition.md`](recording_and_speech_recognition.md)。
 
-Renderer `BrowserPanel` 通过 lifecycle token和常驻 geometry reconciler维护OS child bounds；split过渡、拖拽和overlay期间隐藏native view但继续更新Rust cache。不能用一次性 ResizeObserver或transition-end采样替代。
+## 代理与内置 Shell 工具
 
-工具页的 `myagents-browser` 由 Global Sidecar 的 Browser Host 拥有共享 Chromium，每个 Product Session 使用独立 BrowserContext，Chromium 后代进入同一 process tree。Browser resource 由 Rust 按随 App 签名的 lock 下载官方 artifact、校验 URL/size/SHA-256 并安装到应用数据目录。Release 不捆绑 Chromium，也不回退系统 Chrome、npx 或用户 cache。正常 shutdown 先做 Browser checkpoint/close，再由 Job Object containment；具体 owner、MCP 取消及身份迁移见 [托管浏览器工具](managed_browser.md)。
+- **代理**：localhost 统一走 `crate::local_http`；外部请求与子进程按通用或 Provider 归属走 `proxy_config`（详见 [`proxy_config.md`](proxy_config.md)）。
+- **内置 Shell 工具**：`buildClaudeSessionEnv()` 在 Windows 显式设置 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`（macOS / Linux 不设），工具目录同时提供 Bash（依赖 Git Bash，支持 `CLAUDE_CODE_GIT_BASH_PATH`）与 PowerShell（SDK 直接调用），权限仍统一走策略校验。禁止用 `cmd.exe` 模拟 Git Bash 或将 Bash 缺失归因于 Node。
 
-## Windows file IO
+## 验证清单
 
-Config/workspace写入沿现有owner的 lock、disk reread/merge、temp write、fsync和atomic rename。
+除针对路径、URL、重解析点、参数转义、进程树、CSP、UTF-8/BOM 与 fsync 重试的单元测试外，Windows 发布前真机烟雾测试应在**无系统 Node / 原生 DLL、从 Explorer 启动、含空格/Unicode 路径与代理组合**下覆盖：
 
-`cmd_fsync_path` 的Windows差异：
-
-- `FlushFileBuffers` 需要可写handle，因此 `opts_for_fsync()` 使用对应权限；
-- Defender/indexer/sync工具可能短暂返回sharing violation或access denied，helper只对精确transient错误做有限退避；
-- parent directory fsync在Windows是no-op，不伪造Unix语义。
-
-不能把所有权限错误都重试，也不能在失败后继续刷新UI为成功。
-
-## Recording、Document 与 Media Worker
-
-Windows microphone/system audio使用 cpal WASAPI；system audio从默认输出设备取得loopback config，不依赖ffmpeg、PowerShell、浏览器capture或虚拟声卡。Recording admission冻结exact device ID，设备变化返回 `RECORDING_DEVICE_CHANGED`，不静默切换。
-
-Document/Media Worker及native inference artifact由resource lock和target manifest拥有：
-
-- executable通过 `spawn_tree()` 进入Job Object；
-- DLL/model只从manifest的绝对resource path加载；
-- 不搜索PATH、系统ONNX Runtime/PDFium或用户cache；
-- document source/output拒绝reparse escape；
-- callback只写bounded buffer/atomic状态，不执行阻塞IO。
-
-详细协议见 [`document_processing.md`](document_processing.md) 和 [`recording_and_speech_recognition.md`](recording_and_speech_recognition.md)。
-
-## Proxy
-
-Localhost Rust HTTP统一走 `crate::local_http` 并显式no-proxy。外部request/subprocess按general或Provider owner走 `proxy_config`；未选择应用代理时继承系统/TUN baseline，不强制direct。完整规则见 [`proxy_config.md`](proxy_config.md)。
-
-## Builtin shell tools
-
-`buildClaudeSessionEnv()` 在 Windows 显式设置 `CLAUDE_CODE_USE_POWERSHELL_TOOL=1`。SDK 的 PowerShell 工具启用不再依赖上游 rollout（MyAgents 的非必要联网策略会关闭该机制）；产品工具目录同时保留 Bash 与 PowerShell，由模型选择，权限仍由既有 policy 裁决。macOS / Linux 不设置此开关。
-
-Bash 工具在 Windows 使用 Git Bash；PowerShell 工具由 SDK 直接执行 PowerShell。NSIS installer 检测并可安装随包 Git installer；开发或自定义环境也可通过 `CLAUDE_CODE_GIT_BASH_PATH` 指定。不能通过 `cmd.exe` 模拟 Git Bash 或把 shell 缺失归因于 Node。
-
-具体Git artifact/version、构建前置和签名以 `build_windows.ps1`、NSIS模板及Windows构建指南为准。
-
-## 验证
-
-确定性测试覆盖path identity、URL conversion、reparse safety、launcher quoting、process tree、CSP/resource URL、UTF-8/BOM、fsync retry policy和runtime locator。
-
-Windows release-like smoke还必须在Explorer启动、无系统Node/native DLL fallback、断网/代理组合和有空格/Unicode安装路径下验证：
-
-- Builtin/External Runtime与Git Bash；
-- Sidecar/Plugin Bridge/Task Detector child-tree cleanup；
-- attachment/widget/Browser child WebView；
-- microphone/WASAPI loopback与workers；
-- NSIS install、updater handoff、Defender/file-lock场景。
+- `builtin` / 外部 Runtime 与 Git Bash / PowerShell；
+- Sidecar、Plugin Bridge、Task Detector 的进程树退出清理；
+- 附件、Widget 与 `BrowserPanel` 子 WebView；
+- WASAPI 麦克风/系统音频与 Document / Media Worker；
+- NSIS 覆盖安装、自动更新 handoff 与杀毒软件文件锁场景。

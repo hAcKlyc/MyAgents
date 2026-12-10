@@ -220,6 +220,10 @@ describe('DSH execution journals with V2 product history', () => {
     state.denyBody = true;
     const session = await birth();
     await admit(session, 'one');
+    expect(session.active.metadata.recentUserQueries).toEqual(['one']);
+    const journal = await disk(session.metadata.id);
+    expect(journal.lastTurnPreview).toBeUndefined();
+    expect(journal.recentUserQueries).toBeUndefined();
     await settle(session, 'one');
     await admit(session, 'two');
     await settle(session, 'two');
@@ -236,6 +240,7 @@ describe('DSH execution journals with V2 product history', () => {
     })).toMatchObject({ success: true });
     expect((await store.getSessionData(session.metadata.id))?.messages.map(row => row.id)).toEqual(['one', 'assistant-one', 'two', 'assistant-two']);
     expect(await restored!.writer.flush()).toBe(true);
+    expect(await disk(session.metadata.id)).toMatchObject({ lastTurnPreview: 'answer two', recentUserQueries: ['one', 'two'] });
   });
 
   it('does not recreate an ordinary missing published V2 file', async () => {
@@ -291,7 +296,10 @@ describe('DSH execution journals with V2 product history', () => {
     if (outcome === 'commit') {
       expect(await store.commitDshForkProduct({ sourceSessionId: session.metadata.id, clientMutationId: 'fork', token: 'token' })).toMatchObject({ success: true });
       expect(store.isHistoryVisibleSession(store.getSessionMetadata(target.id)!)).toBe(true);
-      expect((await store.getSessionData(target.id))?.messages.map(row => row.id)).toEqual(begun.value.targetMessages.map(row => row.id));
+      const fork = await store.getSessionData(target.id);
+      expect(fork?.messages.map(row => row.id)).toEqual(begun.value.targetMessages.map(row => row.id));
+      expect(fork?.transcriptTurns).toEqual([...session.active.writer.projection.turns.values()]);
+      expect(fork?.lastTurnPreview).toBe('answer one');
     } else {
       expect(await store.requestDshForkAbort({ sourceSessionId: session.metadata.id, clientMutationId: 'fork', token: 'token' })).toMatchObject({ success: true });
       expect(await store.abortDshForkProduct({ sourceSessionId: session.metadata.id, clientMutationId: 'fork' })).toMatchObject({ success: true });

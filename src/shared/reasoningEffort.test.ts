@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { PRESET_PROVIDERS } from './config-types';
 
 import {
   coerceReasoningEffortForRuntime,
@@ -7,6 +8,7 @@ import {
   isSdkEffortLevel,
   reasoningEffortChoices,
   reasoningEffortAfterModelChange,
+  reasoningEffortForProviderModel,
   SDK_EFFORT_LEVELS,
   OPENAI_EFFORT_LEVELS,
   CODEX_EFFORT_LEVELS,
@@ -129,5 +131,12 @@ describe('model-advertised reasoning choices', () => {
     expect(reasoningEffortAfterModelChange('ultra', model)).toBe('default');
     expect(reasoningEffortAfterModelChange('default', model)).toBe('default');
     expect(reasoningEffortAfterModelChange('high', { supportedReasoningEfforts: [] })).toBe('default');
+  });
+
+  it('preserves DSH native thinking-off when selecting a different model', () => {
+    const provider = PRESET_PROVIDERS.find(item => item.id === 'deepseek')!;
+    expect(reasoningEffortForProviderModel('off', 'dsh', provider, 'deepseek-flash')).toBe('off');
+    expect(reasoningEffortForProviderModel('xhigh', 'dsh', provider, 'deepseek-flash')).toBe('default');
+    expect(reasoningEffortForProviderModel('max', 'dsh', provider, 'deepseek-flash')).toBe('max');
   });
 });

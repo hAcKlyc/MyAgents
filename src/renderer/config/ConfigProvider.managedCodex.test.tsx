@@ -37,7 +37,6 @@ vi.mock('./services/configStore', () => ({
 vi.mock('./services/appConfigService', () => ({
     loadAppConfig: mocks.loadAppConfig,
     atomicModifyConfig: mocks.atomicModifyConfig,
-    ensureBundledWorkspace: vi.fn(async () => {}),
     ensureManagedCodexProviderDevGateDefault: vi.fn(async () => {}),
     mergePresetCustomModels: vi.fn((providers: unknown[]) => providers),
 }));
@@ -55,6 +54,7 @@ vi.mock('./services/providerService', () => ({
 }));
 
 vi.mock('./services/projectService', () => ({
+    ensureBundledWorkspace: vi.fn(async () => {}),
     loadProjects: mocks.loadProjects,
     saveProjects: vi.fn(async () => {}),
     addProject: vi.fn(),

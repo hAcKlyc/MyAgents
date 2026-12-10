@@ -2,6 +2,7 @@ import {
   assertKnownProductSystemSkillRequirement,
   TASK_ALIGNMENT_SKILL_REQUIREMENT,
 } from "../../shared/systemSkills";
+import { hasLiteralReminderTail, parseLeadingSystemReminder } from "../../shared/systemReminder";
 import { desktopContextOf } from "../../shared/agentMentions";
 import type {
   CapabilityOperationResult,
@@ -26,12 +27,15 @@ export function retryDesktopRequest(
       : undefined);
   if (requiredSystemSkill)
     assertKnownProductSystemSkillRequirement(requiredSystemSkill);
+  const stored = rewind.content ?? "";
+  const reminder = parseLeadingSystemReminder(stored);
+  const visible = reminder.hasReminder && hasLiteralReminderTail(reminder.body) ? reminder.visibleText : stored;
   return {
     requiredSystemSkill,
     sessionId: context.sessionId,
     workspacePath: context.workspacePath,
     scenario: { type: "desktop" },
-    text: rewind.desktopQuery?.visibleText ?? rewind.content ?? "",
+    text: rewind.desktopQuery?.visibleText ?? visible,
     agentMentions: rewind.desktopQuery?.agentMentions,
     queryPrimaryContext: rewind.desktopQuery?.primaryContext,
     model: options.model,

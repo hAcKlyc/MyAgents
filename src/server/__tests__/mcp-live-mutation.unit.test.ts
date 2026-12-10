@@ -159,11 +159,16 @@ describe('live Query MCP mutation ownership', () => {
     expect(isAbortRequested()).toBe(false);
   });
 
-  it('cancels both admission and promotion owners while a mutation fence is pending', async () => {
+  it.each([
+    { visibleText: '<system-reminder>My example</system-reminder>', annotated: true },
+    { visibleText: 'Primary query', annotated: false },
+  ])('cancels both admission and promotion owners with visible input (annotated: $annotated)', async ({ visibleText, annotated }) => {
+    const messageText = '<system-reminder><SIBLING_SESSIONS version="1">Prepared context</SIBLING_SESSIONS></system-reminder>\n' + visibleText;
     const item: MessageQueueItem = {
       id: 'cancel-mutation-fence',
-      message: { role: 'user', content: [{ type: 'text', text: 'run task' }] },
-      messageText: 'run task',
+      message: { role: 'user', content: [{ type: 'text', text: messageText }] },
+      messageText,
+      desktopQuery: annotated ? { visibleText } : undefined,
       wasQueued: false,
       resolve: () => undefined,
       turnOwner: { kind: 'task', id: 'task-1' },
@@ -179,7 +184,7 @@ describe('live Query MCP mutation ownership', () => {
       canceled: false,
     });
 
-    await expect(cancelQueueItem(item.id)).resolves.toMatchObject({ status: 'cancelled' });
+    await expect(cancelQueueItem(item.id)).resolves.toEqual({ status: 'cancelled', cancelledText: visibleText });
     await expect(promotedCancellation).resolves.toBeUndefined();
   });
 });

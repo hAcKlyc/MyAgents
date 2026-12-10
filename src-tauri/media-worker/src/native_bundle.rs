@@ -212,13 +212,13 @@ pub fn verify_native_bundle(
     let worker_path = verify_native_file(
         root,
         &manifest.files.media_worker,
-        "AGPL-3.0-only",
+        "Apache-2.0",
         expected_signing,
     )?;
     let adapter_path = verify_native_file(
         root,
         &manifest.files.adapter,
-        "AGPL-3.0-only",
+        "Apache-2.0",
         expected_signing,
     )?;
     let sherpa_onnx_path = verify_native_file(
@@ -654,8 +654,8 @@ mod tests {
                 "onnxRuntimeUpstreamRevision": ONNX_RUNTIME_REVISION
             },
             "files": {
-                "mediaWorker": native_entry(&worker, "AGPL-3.0-only", signing),
-                "adapter": native_entry(&adapter, "AGPL-3.0-only", signing),
+                "mediaWorker": native_entry(&worker, "Apache-2.0", signing),
+                "adapter": native_entry(&adapter, "Apache-2.0", signing),
                 "sherpaOnnx": native_entry(&sherpa, "Apache-2.0", signing)
             },
             "onnxRuntime": {

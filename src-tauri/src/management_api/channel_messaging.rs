@@ -1,12 +1,15 @@
 use super::*;
 use crate::im::channel_messaging::{
-    media_types, resolve_scope, target_types, transport_target, ChannelTarget,
+    media_types, resolve_scope, target_types, transport_target, ChannelCapability, ChannelTarget,
+    ResolvedChannelScope, ScopeRequest,
 };
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ChannelContextRequest {
     sidecar_id: String,
+    origin_channel_id: Option<String>,
+    origin_session_key: Option<String>,
 }
 
 pub(super) fn caller(
@@ -23,20 +26,68 @@ pub(super) fn caller(
         .ok_or_else(|| "A live Session process is required.".into())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PrimaryWake {
+    sidecar_id: String,
+    agent_id: String,
+    session_id: String,
+    generation: u64,
+}
+
+pub(super) async fn authorize_primary_wake(headers: HeaderMap, Json(wake): Json<PrimaryWake>) -> Json<Value> {
+    let Ok(evidence) = super::binding_evidence::observe(Some(&wake.agent_id), None, true) else {
+        return Json(json!({"ok": false, "accepted": false}));
+    };
+    let dispatch = get_sidecar_state().and_then(|sidecars| {
+        sidecars.lock().ok()?.acquire_session_dispatch(&wake.session_id).ok().flatten()
+    });
+    let accepted = dispatch.as_ref().is_some_and(|dispatch| dispatch.generation() == wake.generation)
+        && request_sidecar_generation(&headers).ok() == Some(wake.generation)
+        && caller(&headers, &wake.sidecar_id).is_ok_and(|source| source.product_session_id == wake.session_id)
+        && im::primary_session::allows_primary_heartbeat(&wake.agent_id, &wake.session_id);
+    Json(json!({"ok": true, "accepted": accepted, "bindingEvidence": evidence}))
+}
+
 pub(super) async fn channel_context_handler(
     headers: HeaderMap,
     Json(request): Json<ChannelContextRequest>,
 ) -> Json<Value> {
     let result = async {
         let source = caller(&headers, &request.sidecar_id)?;
+        let origin = match (
+            request.origin_channel_id.as_deref(),
+            request.origin_session_key.as_deref(),
+        ) {
+            (None, None) => None,
+            (Some(channel), Some(key)) if valid_identity(channel) && valid_identity(key) => {
+                Some((channel, key))
+            }
+            _ => return Err("Origin requires both channelId and sessionKey.".into()),
+        };
         let scope = resolve_scope(
             get_agents(),
             get_im_bots(),
             &source.product_session_id,
             &source.workspace_path,
+            ScopeRequest::TurnContext(origin),
         )
         .await?;
-        Ok::<_, String>(scope.projection())
+        let mut projection = scope.projection();
+        if scope.primary_bindings.is_some() {
+            if let Some(agent_id) = scope.primary_agent_id.as_deref() {
+                projection["primaryAgentId"] = json!(agent_id);
+            }
+            let project_id = crate::session_metadata::local_session_project_binding(&source.product_session_id).flatten();
+            if let Some(manager) = get_sidecar_state().and_then(|shared| shared.lock().ok()) {
+                projection["liveSiblingSessionIds"] = json!(manager
+                    .live_workspace_sessions(&source.workspace_path, project_id.as_deref())
+                    .into_iter()
+                    .filter(|id| id != &source.product_session_id)
+                    .collect::<Vec<_>>());
+            }
+        }
+        Ok::<_, String>(projection)
     }
     .await;
     Json(result.unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error})))
@@ -167,8 +218,9 @@ fn target_format_error(detail: &str) -> String {
     format!("{detail} 发送到其他会话需要 target.id、text、context，目标 Session 接收背景后转达并承接后续对话；本次未投递、未发送。完整用法：myagents im send-message --help（向其他会话发送）。")
 }
 
+#[derive(Clone)]
 struct PreparedAttachment {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     name: String,
     image: bool,
     caption: Option<String>,
@@ -231,7 +283,7 @@ async fn prepare_attachments(
             return Err("Attachment grew beyond the size limit.".into());
         }
         output.push(PreparedAttachment {
-            data,
+            data: Arc::new(data),
             name: path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -278,8 +330,12 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
         get_im_bots(),
         &source.product_session_id,
         &source.workspace_path,
+        ScopeRequest::Strict,
     )
     .await?;
+    if scope.primary_bindings.is_some() {
+        return send_primary_message(&scope, request.request, &source.workspace_path).await;
+    }
     let input = request.request;
     let explicit = input.target.is_some();
     let intent = explicit || input.context.is_some();
@@ -338,8 +394,6 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
             input.attachments.as_deref().unwrap_or_default(),
         )?;
     }
-    let adapter = &owner.adapter;
-    let transport = transport_target(&channel.platform, &target);
     // Read and validate every item before the first side effect.
     let attachments = prepare_attachments(
         input.attachments.unwrap_or_default(),
@@ -360,7 +414,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
             .into_iter()
             .map(|a| im::channel_handoff::HandoffAttachment {
                 mime_type: im::ext_to_mime(&a.name).to_string(),
-                bytes: a.data,
+                bytes: Arc::unwrap_or_clone(a.data),
                 name: a.name,
                 image: a.image,
                 caption: a.caption,
@@ -382,12 +436,125 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
             )
             .await;
     }
+    Ok(send_direct(
+        &owner.adapter,
+        channel,
+        &target,
+        text.as_deref(),
+        attachments,
+    )
+    .await)
+}
+
+async fn send_primary_message(
+    scope: &ResolvedChannelScope,
+    input: MessageInput,
+    workspace: &std::path::Path,
+) -> Result<Value, String> {
+    let text = input.text.as_deref().filter(|text| !text.trim().is_empty());
+    validate_direct_content(text, input.attachments.as_deref().unwrap_or_default())?;
+    let broadcast = input.target.is_none() && input.channel_id.is_none();
+    let targets = if broadcast {
+        scope.primary_live_targets.clone()
+    } else {
+        let channel_id = input
+            .channel_id
+            .as_deref()
+            .or_else(|| {
+                scope
+                    .binding
+                    .as_ref()
+                    .map(|target| target.channel_id.as_str())
+            })
+            .ok_or("Provide a channelId for this target.")?;
+        let channel = scope
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .ok_or("Channel does not belong to this Session's Agent.")?;
+        let target = if input.target.is_some() {
+            resolve_target(input.target, None, None, &channel.platform, channel_id)?
+        } else {
+            let mut matches = scope
+                .primary_live_targets
+                .iter()
+                .filter(|target| target.channel_id == channel_id);
+            let target = matches
+                .next()
+                .ok_or("Channel has no online primary binding. Provide a target.")?;
+            if matches.next().is_some() {
+                return Err("Channel has multiple bound conversations. Provide a target.".into());
+            }
+            target.clone()
+        };
+        vec![target]
+    };
+    if targets.is_empty() {
+        return Err("This primary Session has no online bound conversations.".into());
+    }
+    let attachments = prepare_attachments(input.attachments.unwrap_or_default(), workspace).await?;
+    let results = futures::future::join_all(targets.iter().map(|target| async {
+        let channel = scope
+            .channels
+            .iter()
+            .find(|channel| channel.id == target.channel_id)
+            .ok_or("Channel does not belong to this Session's Agent.")?;
+        validate_media_capability(&channel.platform, &attachments)?;
+        let adapter = scope
+            .live_adapters
+            .get(&target.channel_id)
+            .ok_or("Channel is offline.")?;
+        Ok::<_, String>(send_direct(adapter, channel, target, text, attachments.clone()).await)
+    }))
+    .await;
+    let mut receipts: Vec<_> = targets
+        .into_iter()
+        .zip(results)
+        .map(|(target, result)| {
+            result.unwrap_or_else(|error| {
+                json!({
+                    "status": "failed", "connection": {"channelId": target.channel_id},
+                    "target": target, "items": [], "error": error,
+                })
+            })
+        })
+        .collect();
+    if !broadcast {
+        return Ok(receipts.pop().expect("one explicit destination"));
+    }
+    Ok(primary_broadcast_receipt(receipts))
+}
+
+fn primary_broadcast_receipt(receipts: Vec<Value>) -> Value {
+    let (delivered, failed): (Vec<_>, Vec<_>) = receipts
+        .into_iter()
+        .partition(|receipt| receipt["status"] == "sent");
+    let status = if failed.is_empty() {
+        "sent"
+    } else if !delivered.is_empty() || failed.iter().any(|receipt| receipt["status"] == "partial") {
+        "partial"
+    } else if failed.iter().any(|receipt| receipt["status"] == "unknown") {
+        "unknown"
+    } else {
+        "failed"
+    };
+    json!({"status":status,"connection":null,"target":null,"items":[],"delivered":delivered,"failed":failed})
+}
+
+async fn send_direct(
+    adapter: &im::AnyAdapter,
+    channel: &ChannelCapability,
+    target: &ChannelTarget,
+    text: Option<&str>,
+    attachments: Vec<PreparedAttachment>,
+) -> Value {
+    let transport = transport_target(&channel.platform, target);
     let total = usize::from(text.is_some()) + attachments.len();
     let mut items = Vec::new();
     let mut stopped = false;
     let mut accepted = 0;
     if let Some(text) = text {
-        match send_text(adapter, &target, &transport, &text, None).await {
+        match send_text(adapter, target, &transport, text, None).await {
             Ok(progress) => {
                 accepted += progress.accepted;
                 items.push(
@@ -407,12 +574,12 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
             continue;
         }
         let mut progress = SendProgress::default();
-        let result = match adapter.as_ref() {
+        let result = match adapter {
             im::AnyAdapter::Feishu(feishu) => {
                 // Captions are accepted text chunks on Feishu. Preserve their
                 // receipts even when the subsequent attachment fails.
                 let caption_result = if let Some(caption) = attachment.caption.as_deref() {
-                    match send_text(adapter, &target, &transport, caption, None).await {
+                    match send_text(adapter, target, &transport, caption, None).await {
                         Ok(sent) => {
                             progress = sent;
                             Ok(())
@@ -429,9 +596,13 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
                     Ok(()) => {
                         feishu
                             .send_channel_content(
-                                &target,
+                                target,
                                 None,
-                                Some((attachment.data, &attachment.name, attachment.image)),
+                                Some((
+                                    Arc::unwrap_or_clone(attachment.data),
+                                    &attachment.name,
+                                    attachment.image,
+                                )),
                             )
                             .await
                     }
@@ -442,7 +613,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
                 adapter
                     .send_photo(
                         &transport,
-                        attachment.data,
+                        Arc::unwrap_or_clone(attachment.data),
                         &attachment.name,
                         attachment.caption.as_deref(),
                     )
@@ -452,7 +623,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
                 adapter
                     .send_file(
                         &transport,
-                        attachment.data,
+                        Arc::unwrap_or_clone(attachment.data),
                         &attachment.name,
                         im::ext_to_mime(&attachment.name),
                         attachment.caption.as_deref(),
@@ -483,14 +654,88 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
     } else {
         "failed"
     };
-    Ok(
-        json!({"status":status,"connection":{"channelId":id,"platform":channel.platform.to_string()},"target":target,"items":items}),
-    )
+    json!({"status":status,"connection":{"channelId":channel.id,"platform":channel.platform.to_string()},"target":target,"items":items})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn primary_media_fans_out_with_independent_receipts_and_explicit_target_sends_once() {
+        use axum::routing::post;
+        use im::types::{ChannelDeliveryMode, ImPlatform};
+        let (sent, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let service = axum::Router::new().route(
+            "/send-media",
+            post(move |Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    let destination = body["chatId"].as_str().unwrap().to_owned();
+                    sent.send(destination.clone()).unwrap();
+                    if destination == "offline" {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = Arc::new(im::AnyAdapter::Bridge(Arc::new(
+            im::bridge::BridgeAdapter::new("weixin".into(), listener.local_addr().unwrap().port()),
+        )));
+        let server =
+            tauri::async_runtime::spawn(
+                async move { axum::serve(listener, service).await.unwrap() },
+            );
+        let target = |id: &str| ChannelTarget {
+            channel_id: "bot".into(),
+            target_type: "user".into(),
+            id: id.into(),
+            id_type: "user_id".into(),
+        };
+        let scope = ResolvedChannelScope {
+            channels: vec![ChannelCapability {
+                id: "bot".into(),
+                platform: ImPlatform::OpenClaw("weixin".into()),
+                mode: ChannelDeliveryMode::ToolOnly,
+                name: None,
+                group_activation: None,
+                agent_id: Some("a".into()),
+                health_path: Default::default(),
+            }],
+            primary_bindings: Some(Vec::new()),
+            primary_agent_id: Some("a".into()),
+            primary_live_targets: vec![target("offline"), target("online")],
+            live_adapters: std::collections::HashMap::from([("bot".into(), adapter)]),
+            binding: Some(target("offline")),
+            session_key: None,
+            source_type: None,
+            binding_name: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.png");
+        std::fs::write(&path, b"image").unwrap();
+        let mut input = json!({"attachments":[{"path":path}]});
+        let run = |v| send_primary_message(&scope, serde_json::from_value(v).unwrap(), dir.path());
+        let result = run(input.clone()).await.unwrap();
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["delivered"][0]["target"]["id"], "online");
+        assert_eq!(result["failed"][0]["target"]["id"], "offline");
+        assert_eq!(result["failed"][0]["status"], "unknown");
+        let mut recipients = [calls.try_recv().unwrap(), calls.try_recv().unwrap()];
+        recipients.sort();
+        assert_eq!(recipients, ["offline", "online"]);
+        input["channelId"] = json!("bot");
+        assert!(run(input.clone()).await.is_err());
+        input["target"] = json!({"type":"user","id":"explicit"});
+        let explicit = run(input).await.unwrap();
+        assert_eq!(explicit["status"], "sent");
+        assert_eq!(calls.try_recv().unwrap(), "explicit");
+        assert!(calls.try_recv().is_err());
+        server.abort();
+    }
+
     #[test]
     fn explicit_self_requires_content_and_unbound_missing_fields_explain_handoff() {
         assert!(validate_direct_content(None, &[]).is_err());
@@ -630,7 +875,7 @@ mod tests {
     fn dingtalk_binary_requests_fail_preflight_including_text_and_attachment_batches() {
         for image in [true, false] {
             let attachments = vec![PreparedAttachment {
-                data: vec![1],
+                data: Arc::new(vec![1]),
                 name: "media".into(),
                 image,
                 caption: None,

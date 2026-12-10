@@ -13,6 +13,8 @@ import type { ToolDisplayPayload } from '../../../shared/toolDisplay/filePatch';
 import type { SessionOrigin } from '../../../shared/session-origin';
 import type {
   DispatchGuard,
+  PreparedSiblingBoard,
+  PreparedWorkersUpdate,
   TurnOwner,
   TurnTerminalObserver,
 } from '../../session-core/turn-queue';
@@ -131,6 +133,7 @@ export interface ExternalConfigApplyResult {
 export type ExternalSendResult = {
   queued: boolean;
   error?: string;
+  admissionUnconfirmed?: boolean;
   /** The runtime may have consumed the turn and its process could not be stopped. */
   terminationUnconfirmed?: boolean;
 };
@@ -161,6 +164,8 @@ export interface ExternalMessageOperation {
   deferredDispatchAccepted?: () => void;
   /** Stable Product-minted identity reused by DSH admission and crash recovery. */
   dshClientOperationId?: string;
+  /** Native send started and has not returned an acceptance. */
+  nativeAdmissionPending?: boolean;
   /** Dispatch settlement belongs to every operation, including direct error retries. */
   dispatchAcceptance: Promise<ExternalSendResult>;
   settleDispatchAcceptance: (result: ExternalSendResult) => void;
@@ -206,6 +211,8 @@ export interface ExternalAssistantSnapshotState {
 
 export interface ExternalSendContext {
   channelPrimaryReminder?: boolean;
+  siblingBoard?: PreparedSiblingBoard;
+  workerUpdate?: PreparedWorkersUpdate;
   channelSnapshot?: import('../../session-core/channel-context').ChannelTurnSnapshot | null;
   /** DSH uses the Product Provider picker; external CLIs own their Provider. */
   providerRoute?: import('../../../shared/providerRoute').ProviderRoute;

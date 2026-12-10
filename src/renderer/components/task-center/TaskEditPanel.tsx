@@ -35,6 +35,7 @@ import {
 } from '@/api/taskCenter';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import NotificationConfigEditor from '@/components/task-center/NotificationConfigEditor';
+import { supportsPrimarySession } from '@/config/services/agentConfigService';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { useToast } from '@/components/Toast';
 import { isProjectActiveForUser } from '@/config/types';
@@ -194,7 +195,7 @@ export function TaskEditPanel({
   // Discard-confirmation dialog when the draft is dirty.
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
   const toast = useToast();
-  const { projects, providers } = useConfig();
+  const { config, projects, providers } = useConfig();
 
   // Refs for `focusDoc` — scroll-into-view + caret focus on open. Effect
   // runs on mount only (focusDoc is an intent, not a live mode). For task.md
@@ -592,8 +593,10 @@ export function TaskEditPanel({
 
     const initialNotification = JSON.stringify(task.notification ?? null);
     const nextNotification = JSON.stringify(draft.notification);
-    if (initialNotification !== nextNotification)
-      payload.notification = draft.notification;
+    if (initialNotification !== nextNotification) {
+      payload.notification = { ...draft.notification, primarySession: supportsPrimarySession(config, workspace)
+        ? draft.notification.primarySession : undefined };
+    }
 
     // Bail if nothing changed — stay in edit mode so the user isn't
     // thrown back to read-only with no feedback.
@@ -618,6 +621,7 @@ export function TaskEditPanel({
     task,
     providers,
     workspace,
+    config,
     buildEndConditions,
     isScheduled,
     isRecurring,
@@ -841,6 +845,7 @@ export function TaskEditPanel({
               value={draft.notification}
               onChange={(v) => setDraft((d) => ({ ...d, notification: v }))}
               workspacePath={draft.workspacePath}
+              workspaceId={workspace?.id ?? draft.workspaceId}
             />
           </div>
         </FormSection>

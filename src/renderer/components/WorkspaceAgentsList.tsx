@@ -54,7 +54,9 @@ export default function WorkspaceAgentsList({
 
     const isInTabContext = !!tabState;
 
-    const [loading, setLoading] = useState(true);
+    const [loadState, setLoadState] = useState<'initial' | 'refreshing' | 'ready'>('initial');
+    const loadRequests = useRef({ id: 0 });
+    const refreshing = loadState === 'refreshing';
     const [localAgents, setLocalAgents] = useState<AgentItem[]>([]);
     const [globalRefAgents, setGlobalRefAgents] = useState<AgentItem[]>([]);
     const [allGlobalAgents, setAllGlobalAgents] = useState<AgentItem[]>([]);
@@ -63,14 +65,10 @@ export default function WorkspaceAgentsList({
     const [deleteTarget, setDeleteTarget] = useState<{ name: string; type: 'local' | 'global_ref' } | null>(null);
     const [deleting, setDeleting] = useState(false);
 
-    const isMountedRef = useRef(true);
-    useEffect(() => {
-        isMountedRef.current = true;
-        return () => { isMountedRef.current = false; };
-    }, []);
-
     const loadData = useCallback(async () => {
-        setLoading(true);
+        const requests = loadRequests.current;
+        const requestId = ++requests.id;
+        setLoadState(state => state === 'initial' ? state : 'refreshing');
         try {
             const agentDirParam = (!isInTabContext && agentDir) ? `?agentDir=${encodeURIComponent(agentDir)}` : '';
             const agentDirQs = (!isInTabContext && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
@@ -81,7 +79,7 @@ export default function WorkspaceAgentsList({
                 api.get<{ success: boolean; config: AgentWorkspaceConfig }>(`/api/agents/workspace-config${agentDirParam}`),
             ]);
 
-            if (!isMountedRef.current) return;
+            if (requestId !== requests.id) return;
 
             if (projectRes.success) setLocalAgents(projectRes.agents);
             if (userRes.success) setAllGlobalAgents(userRes.agents);
@@ -94,15 +92,17 @@ export default function WorkspaceAgentsList({
                 }
             }
         } catch {
-            if (!isMountedRef.current) return;
+            if (requestId !== requests.id) return;
             toastRef.current.error(t('agentSettings.workspaceAgents.loadFailed'));
         } finally {
-            if (isMountedRef.current) setLoading(false);
+            if (requestId === requests.id) setLoadState('ready');
         }
     }, [api, isInTabContext, agentDir, t]);
 
     useEffect(() => {
+        const requests = loadRequests.current;
         loadData();
+        return () => { requests.id++; };
     }, [loadData, refreshKey]);
 
     const isEnabled = useCallback((folderName: string, type: 'local' | 'global') => {
@@ -147,14 +147,13 @@ export default function WorkspaceAgentsList({
             if (response.success && response.folderName) {
                 track('agent_add', { scope: 'project' });
                 onSelectAgent(response.folderName, 'project', true);
-                loadData();
             } else {
                 toastRef.current.error(response.error || t('agentSettings.common.createFailed'));
             }
         } catch {
             toastRef.current.error(t('agentSettings.common.createFailed'));
         }
-    }, [api, isInTabContext, agentDir, onSelectAgent, loadData, t]);
+    }, [api, isInTabContext, agentDir, onSelectAgent, t]);
 
     // Import a global agent as a reference
     const handleImportGlobal = useCallback(async (agent: AgentItem) => {
@@ -212,7 +211,7 @@ export default function WorkspaceAgentsList({
         return allGlobalAgents.filter(a => !refNames.has(a.folderName));
     }, [allGlobalAgents, wsConfig]);
 
-    if (loading) {
+    if (loadState === 'initial') {
         return (
             <div className="flex h-48 items-center justify-center">
                 <LoaderIcon className="h-6 w-6 animate-spin text-[var(--ink-muted)]" />
@@ -223,7 +222,7 @@ export default function WorkspaceAgentsList({
     const hasAny = localAgents.length > 0 || globalRefAgents.length > 0;
 
     return (
-        <div className="space-y-6 p-4">
+        <div className="space-y-6 p-4" aria-busy={refreshing}>
             {/* Header */}
             <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -260,6 +259,7 @@ export default function WorkspaceAgentsList({
                                     <AgentRow
                                         key={agent.folderName}
                                         agent={agent}
+                                        disabled={refreshing}
                                         enabled={isEnabled(agent.folderName, 'local')}
                                         onToggle={() => handleToggle(agent.folderName, 'local', isEnabled(agent.folderName, 'local'))}
                                         onClick={() => onSelectAgent(agent.folderName, 'project')}
@@ -281,6 +281,7 @@ export default function WorkspaceAgentsList({
                                     <AgentRow
                                         key={agent.folderName}
                                         agent={agent}
+                                        disabled={refreshing}
                                         enabled={isEnabled(agent.folderName, 'global')}
                                         onToggle={() => handleToggle(agent.folderName, 'global', isEnabled(agent.folderName, 'global'))}
                                         onClick={() => onSelectAgent(agent.folderName, 'user')}
@@ -316,6 +317,7 @@ export default function WorkspaceAgentsList({
                                                 )}
                                             </div>
                                             <button
+                                                disabled={refreshing}
                                                 onClick={() => handleImportGlobal(agent)}
                                                 className="ml-2 shrink-0 rounded-md bg-[var(--button-primary-bg)] px-2 py-1 text-xs font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
                                             >
@@ -350,7 +352,7 @@ export default function WorkspaceAgentsList({
                         }
                     }}
                     onCancel={() => setDeleteTarget(null)}
-                    loading={deleting}
+                    loading={deleting || refreshing}
                 />
             )}
         </div>
@@ -368,6 +370,7 @@ export default function WorkspaceAgentsList({
 // the resting state reads clean. Click on the card body opens the detail.
 function AgentRow({
     agent,
+    disabled,
     enabled,
     onToggle,
     onClick,
@@ -376,6 +379,7 @@ function AgentRow({
     onRemoveRef,
 }: {
     agent: AgentItem;
+    disabled: boolean;
     enabled: boolean;
     onToggle: () => void;
     onClick: () => void;
@@ -403,6 +407,7 @@ function AgentRow({
                     state matches the cleaner SkillCard / CommandCard. */}
                 {isGlobalRef && onRemoveRef && (
                     <button
+                        disabled={disabled}
                         onClick={e => { e.stopPropagation(); onRemoveRef(); }}
                         className="shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] group-hover:opacity-100"
                         title={t('agentSettings.workspaceAgents.removeRef')}
@@ -412,6 +417,7 @@ function AgentRow({
                 )}
                 {!isGlobalRef && onDelete && (
                     <button
+                        disabled={disabled}
                         onClick={e => { e.stopPropagation(); onDelete(); }}
                         className="shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100"
                         title={t('agentSettings.common.delete')}
@@ -420,6 +426,7 @@ function AgentRow({
                     </button>
                 )}
                 <button
+                    disabled={disabled}
                     onClick={e => { e.stopPropagation(); onToggle(); }}
                     className={`relative h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
                         enabled ? 'bg-[var(--accent-warm)]' : 'bg-[var(--ink-muted)]/20'

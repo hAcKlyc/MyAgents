@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Project } from '../types';
+import { DEFAULT_CONFIG, type AppConfig, type Project } from '../types';
 
 const state = vi.hoisted(() => ({
   projects: [] as Project[],
   writes: 0,
+  config: {} as AppConfig,
+  timeline: [] as string[],
   resolvePrimary: vi.fn(async (_name: string, { path }: { path: string }) => path),
 }));
 
@@ -12,14 +14,27 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: state.resolvePrimary }));
 
 vi.mock('./configStore', () => ({
   isBrowserDevMode: () => false,
-  withProjectsLock: <T>(fn: () => Promise<T>) => fn(),
+  withAgentConfigIntentLock: async <T>(fn: () => Promise<T>) => {
+    try { return await fn(); } finally { state.timeline.push('release-intent'); }
+  },
+  withProjectsLock: async <T>(fn: () => Promise<T>) => {
+    try { return await fn(); } finally { state.timeline.push('release-projects'); }
+  },
   ensureConfigDir: async () => undefined,
   getConfigDir: async () => '/cfg',
   PROJECTS_FILE: 'projects.json',
   safeLoadJson: async () => structuredClone(state.projects),
   safeWriteJson: async (_path: string, data: Project[]) => {
+    state.timeline.push('write-projects');
     state.writes += 1;
     state.projects = structuredClone(data);
+  },
+}));
+
+vi.mock('./appConfigService', () => ({
+  atomicModifyConfig: async (modify: (config: AppConfig) => AppConfig) => {
+    state.config = modify(state.config);
+    state.timeline.push('write-config');
   },
 }));
 
@@ -36,7 +51,7 @@ vi.mock('@tauri-apps/api/path', () => ({
   basename: async (path: string) => path.split('/').filter(Boolean).pop() ?? '',
 }));
 
-import { addProject, findBlockingProject, ProjectAlreadyExistsError } from './projectService';
+import { addProject, patchProject, findBlockingProject, ProjectAlreadyExistsError } from './projectService';
 
 function project(overrides: Partial<Project> & Pick<Project, 'id' | 'path'>): Project {
   return {
@@ -124,5 +139,50 @@ describe('findBlockingProject', () => {
 
     expect(findBlockingProject([active, hidden], '/work/app/')).toBe(active);
     expect(findBlockingProject([active, hidden], '/work/old')).toBeUndefined();
+  });
+});
+
+describe('persisted workspace purpose', () => {
+  beforeEach(() => {
+    state.projects = [project({ id: 'p', agentId: 'agent', path: '/work/app', purpose: 'team-ai' })];
+    state.config = { ...DEFAULT_CONFIG, agents: [{
+      id: 'agent', name: 'Agent', enabled: true, permissionMode: 'auto', channels: [],
+      lastActivePrivateTarget: { channelId: 'bot', sessionKey: 'known', lastActiveAt: '2026-12-01T00:00:00Z' },
+    }] };
+    state.timeline = [];
+    state.resolvePrimary.mockReset().mockImplementation(async () => {
+      state.timeline.push('reconcile');
+      return '';
+    });
+  });
+
+  it('arms a newly personal Agent before exposing the mode and reconciles after releasing both locks', async () => {
+    await patchProject('p', { purpose: undefined });
+    expect(state.config.agents![0]).toMatchObject({
+      primaryImAutoBindState: 'armed',
+      lastActivePrivateTarget: { channelId: 'bot', sessionKey: 'known', lastActiveAt: '2026-12-01T00:00:00Z' },
+    });
+    expect(state.config.agents![0].primarySessionImBindings).toBeUndefined();
+    expect(state.projects[0].purpose).toBeUndefined();
+    expect(state.resolvePrimary).toHaveBeenCalledWith('cmd_update_agent_config', { agentId: 'agent', patch: { reconcilePrimaryMode: true } });
+    expect(state.timeline).toEqual(['write-config', 'write-projects', 'release-projects', 'release-intent', 'reconcile']);
+  });
+
+  it('preserves explicit bindings and a consumed opportunity across Team AI membership changes', async () => {
+    const bound = { channelId: 'bot', sessionKey: 'chosen', sourceId: 'chosen' };
+    Object.assign(state.config.agents![0], { primaryImAutoBindState: 'consumed', primarySessionImBindings: [bound] });
+    await patchProject('p', { purpose: undefined });
+    await patchProject('p', { purpose: 'team-ai' });
+    expect(state.config.agents![0]).toMatchObject({ primaryImAutoBindState: 'consumed', primarySessionImBindings: [bound] });
+    expect(state.resolvePrimary).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a failed projection of an already persisted purpose without arming twice', async () => {
+    state.resolvePrimary.mockRejectedValueOnce(new Error('Runner unavailable'));
+    await expect(patchProject('p', { purpose: undefined })).rejects.toThrow('Runner unavailable');
+    expect(state.projects[0].purpose).toBeUndefined();
+    await patchProject('p', { purpose: undefined });
+    expect(state.timeline.filter(event => event === 'write-config')).toHaveLength(1);
+    expect(state.resolvePrimary).toHaveBeenCalledTimes(2);
   });
 });

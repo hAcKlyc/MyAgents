@@ -17,6 +17,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 mod peers;
+pub(crate) mod sync_defaults;
 
 fn agent_config(id: &str) -> Result<AgentConfigRust, String> {
     read_agent_configs_from_disk()
@@ -39,6 +40,7 @@ struct LiveChannel {
     health: Arc<HealthManager>,
     locks: PeerLocks,
     gate: Arc<ChannelModelWorkGate>,
+    consumers: super::ImConsumers,
 }
 async fn live_channel(agents: &ManagedAgents, agent: &str, channel: &str) -> Option<LiveChannel> {
     let guard = agents.lock().await;
@@ -48,6 +50,7 @@ async fn live_channel(agents: &ManagedAgents, agent: &str, channel: &str) -> Opt
         health: bot.health.clone(),
         locks: bot.peer_locks.clone(),
         gate: bot.model_work_gate.clone(),
+        consumers: bot.im_consumers.clone(),
     })
 }
 
@@ -71,21 +74,6 @@ fn stored_peer_profile(agent_id: &str, channel_id: &str, session_key: &str) -> O
         .find(|channel| channel.id == channel_id)?
         .peer_profiles
         .remove(session_key)
-}
-
-/// sessionKeys of a Channel whose Team AI peers own a profile (empty for ordinary Agents).
-pub(super) fn profiled_peer_keys(
-    agent_id: &str,
-    channel_id: &str,
-) -> std::collections::HashSet<String> {
-    if !super::config_store::agent_is_team_ai(agent_id) {
-        return Default::default();
-    }
-    agent_config(agent_id)
-        .ok()
-        .and_then(|cfg| cfg.channels.into_iter().find(|c| c.id == channel_id))
-        .map(|channel| channel.peer_profiles.into_keys().collect())
-        .unwrap_or_default()
 }
 
 /// Replace (`Some`) or delete (`None`) one peer profile. `expected` turns a
@@ -330,7 +318,7 @@ fn configured_peer_name(
 }
 
 async fn metadata(workspace: &str, session: &str) -> Result<Value, String> {
-    crate::session_metadata::cmd_list_session_metadata(Some(workspace.to_string()))
+    crate::session_metadata::cmd_list_session_metadata(Some(workspace.to_string()), None)
         .await?
         .into_iter()
         .find(|m| m["id"].as_str() == Some(session))
@@ -338,11 +326,14 @@ async fn metadata(workspace: &str, session: &str) -> Result<Value, String> {
 }
 
 async fn request_json(port: u16, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    request_url(format!("http://127.0.0.1:{port}{path}"), body).await
+}
+
+async fn request_url(url: impl reqwest::IntoUrl, body: Option<&Value>) -> Result<Value, String> {
     let client = crate::local_http::json_client(Duration::from_secs(60));
-    let url = format!("http://127.0.0.1:{port}{path}");
     let response = match body {
-        Some(body) => client.post(&url).json(body).send().await,
-        None => client.get(&url).send().await,
+        Some(body) => client.post(url).json(body).send().await,
+        None => client.get(url).send().await,
     }
     .map_err(|e| format!("Operation result unconfirmed; refresh: {e}"))?;
     let status = response.status();
@@ -712,7 +703,6 @@ mod tests {
         let newer = json!({"runtime":"builtin","model":"b"});
         write_peer_profile("bot", "k", Some(first.clone()), None).unwrap();
         assert_eq!(stored_peer_profile("agent", "bot", "k"), Some(first.clone()));
-        assert!(profiled_peer_keys("agent", "bot").contains("k"));
         write_peer_profile("bot", "k", Some(newer.clone()), None).unwrap();
         // A stale rejection (observed for `first`) must not delete the newer profile.
         write_peer_profile("bot", "k", None, Some(&first)).unwrap();
@@ -720,7 +710,6 @@ mod tests {
         // Ordinary Agents never read peer profiles; the data is kept for a later re-join.
         projects(None);
         assert_eq!(stored_peer_profile("agent", "bot", "k"), None);
-        assert!(profiled_peer_keys("agent", "bot").is_empty());
         projects(Some("team-ai"));
         assert_eq!(stored_peer_profile("agent", "bot", "k"), Some(newer));
         write_peer_profile("bot", "k", None, None).unwrap();

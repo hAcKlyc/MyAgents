@@ -47,6 +47,7 @@ export function TaskNotificationSummary({
     }
   };
   const deliveries = [...(task.notificationDeliveries ?? [])].reverse();
+  const primary = task.notificationDestination?.primarySession;
   return (
     <div className="space-y-2 min-w-0">
       <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--ink)]">
@@ -65,6 +66,12 @@ export function TaskNotificationSummary({
             targetLabel(task.notification.im))
           : targetLabel(task.notification?.im)}
       </p>
+      {primary && (
+        <p className="text-xs text-[var(--ink-secondary)]">
+          {t(primary === 'unavailable' ? 'notifications.primaryUnavailable'
+            : primary === 'configured' ? 'notifications.primaryOn' : 'notifications.primaryOff')}
+        </p>
+      )}
       <p className="text-xs text-[var(--ink-muted)]">{t("notifications.handoffDescription")}</p>
       {task.notification?.error && (
         <p role="alert" className="text-xs text-[var(--error)]">
@@ -88,7 +95,7 @@ export function TaskNotificationSummary({
                   {new Date(delivery.updatedAt).toLocaleString(i18n.language)}
                 </p>
                 <p className="break-all text-[var(--ink-muted)]">
-                  {delivery.target
+                {delivery.primaryWorkspaceId ? t("notifications.primaryTitle") : delivery.target
                     ? targetLabel({ type: "conversation", ...delivery.target })
                     : targetLabel(delivery.policy.im)}
                 </p>

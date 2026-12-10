@@ -1,3 +1,9 @@
+import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
+import NewChatSplitButton from '@/components/NewChatSplitButton';
+import { runtimeOption } from '@/components/runtimePresentation';
+import { apiGetJson } from '@/api/apiFetch';
+import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
+import { resolveAgentWorkspaceMode } from '../../shared/proactiveAgentPolicy';
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
@@ -5,7 +11,7 @@ import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '..
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
-import { desktopContextOf } from "../../shared/agentMentions";
+import { desktopContextOf, restoreDesktopQueryText } from "../../shared/agentMentions";
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import {
   acceptedAsyncQuestionReplies,
@@ -26,7 +32,6 @@ import {
   GlobeIcon,
   HistoryIcon,
   LoaderIcon,
-  ComposeIcon,
   PanelRightIcon,
   UndoIcon,
   TerminalIcon,
@@ -196,6 +201,7 @@ import {
 import { BrowserPanelContext } from '@/context/BrowserPanelContext';
 import { BROWSER_BLANK_URL } from '@/components/browserConstants';
 import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { isValidProductSessionId } from '../../shared/transcriptFormat';
 import { syncTeamAiPeerProfile } from '@/features/team-ai/client';
 import {
   applyBuiltinBrowserExecutionToolToggle,
@@ -214,7 +220,9 @@ import {
   coerceReasoningEffortForRuntime,
   reasoningEffortChoices,
   reasoningEffortAfterModelChange,
+  reasoningEffortForProviderModel,
 } from '../../shared/reasoningEffort';
+import type { ReasoningEffortSource } from '../../shared/agentConfigMutation';
 import {
   createConcreteProviderRoute,
   hasProviderRouteCredential,
@@ -584,7 +592,8 @@ interface ChatProps {
   /** Native shown/not-minimized lifecycle; focus is intentionally independent. */
   windowPresentation: MainWindowPresentation;
   /** Opens a separate conversation after Rust has retained the source Session. */
-  onNewSession?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
+  onPrepareNewSession: (sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
+  onNewSession: OpenPublishedSession;
   /** Opens a persisted Session through App's canonical new/jump/revive path. */
   onOpenSession?: (
     sessionId: string,
@@ -592,14 +601,15 @@ interface ChatProps {
     historyEntrySource?: HistoryEntrySource,
   ) => void;
   /** Explicit per-row new-tab action; it shares the same canonical App path. */
+  onOpenWorkerSession?: (sessionId: string, projectId: string) => Promise<boolean>;
   onOpenSessionInNewTab?: (sessionId: string, title: string) => void;
   /** Initial message from Launcher for auto-send on workspace open */
   initialMessage?: InitialMessage;
   discussionId?: string;
   startupError?: string | null;
   onRetryStartup?: () => Promise<void | undefined>;
-  /** Called after initialMessage has been consumed */
-  onInitialMessageConsumed?: () => void;
+  /** Passing the expected message claims it before sending to an already-open Session. */
+  onInitialMessageConsumed?: (expected?: InitialMessage) => boolean | void;
   /** How this chat reconciles config with its sidecar: 'push' (push tab config),
    *  'adopt' (adopt the live sidecar's config), or 'pending' (instant flip before
    *  ensure resolved — do NEITHER until the post-ensure resolver decides). See the
@@ -638,10 +648,11 @@ function isCurrentSessionGoal(
 export default function Chat({
   registerFileEditSubmitter,
   windowPresentation,
-  onNewSession,
+  onNewSession, onPrepareNewSession,
   onOpenSession,
   onOpenSessionInNewTab,
-  initialMessage,
+  onOpenWorkerSession,
+  initialMessage: pendingInitialMessage,
   discussionId,
   startupError,
   onRetryStartup,
@@ -657,6 +668,8 @@ export default function Chat({
   sessionNotificationBadgeCounts,
   onOpenHistoryTag,
 }: ChatProps) {
+  const replacementQuery = pendingInitialMessage?.targetSessionId ? pendingInitialMessage : undefined;
+  const initialMessage = replacementQuery ? undefined : pendingInitialMessage;
   // Get state from TabContext (required - Chat must be inside TabProvider)
   const {
     tabId,
@@ -752,6 +765,7 @@ export default function Chat({
     config,
     projects,
     providers,
+    managedCodexRuntimeModels,
     patchProject,
     apiKeys,
     providerVerifyStatus,
@@ -766,6 +780,8 @@ export default function Chat({
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
     : undefined;
+  const isPrimarySession = !!sessionId && sessionId === currentAgent?.primarySessionId &&
+    resolveAgentWorkspaceMode({ purpose: currentProject?.purpose, enabled: currentAgent?.enabled }) === 'personal-proactive';
   const projectDefaults = ordinaryProviderDefaults(currentProject);
   const agentRuntime = resolveEffectiveRuntime(
     currentAgent?.runtime, currentAgent?.runtimePreference, currentAgent?.runtimeConfig?.source,
@@ -3272,6 +3288,7 @@ export default function Chat({
        *  `agent.reasoningEffort` (builtin) / `agent.runtimeConfig.reasoningEffort`
        *  (external) + the session snapshot. */
       reasoningEffort?: string;
+      reasoningEffortSource?: ReasoningEffortSource | null;
       mcpEnabledServers?: string[];
       enabledPluginIds?: string[];
       enabledOfficialToolIds?: OfficialToolId[];
@@ -3285,16 +3302,17 @@ export default function Chat({
         patch.permissionMode !== undefined || patch.mcpEnabledServers !== undefined
       );
       const nextManagedModel = patch.runtimeBackedProviderSelection?.model;
+      const selectedProvider = patch.builtinSelection && providers.find(provider => provider.id === patch.builtinSelection?.providerId);
       const nextEffort = nextManagedModel
         ? reasoningEffortAfterModelChange(
             patch.reasoningEffort ?? reasoningEffort,
             codexModels.find((model) => model.value === nextManagedModel),
           )
-        : undefined;
+        : patch.builtinSelection && selectedProvider && (currentRuntime === 'builtin' || currentRuntime === 'dsh')
+          ? reasoningEffortForProviderModel(reasoningEffort, currentRuntime, selectedProvider, patch.builtinSelection.model)
+          : undefined;
       const effortReset =
         nextEffort === 'default' && reasoningEffort !== 'default';
-      if (nextEffort !== undefined)
-        patch = { ...patch, reasoningEffort: nextEffort };
       const handleExtensionUpdateResponse = (
         response: ExtensionUpdateResponse,
       ): void => {
@@ -3317,7 +3335,9 @@ export default function Chat({
         isExternalRuntime,
         usesProductConfiguration: currentRuntime === 'dsh',
         runtimePreference: agentRuntimePreferenceForRuntime(currentRuntime, currentRuntimeSource),
-        runtimeModelCatalog: nextManagedModel ? codexModels : patch.runtimeModelCatalog,
+        runtimeModelCatalog: nextManagedModel ? (managedCodexRuntimeModels ?? []) : patch.runtimeModelCatalog,
+        reasoningEffortSource: patch.reasoningEffortSource ?? undefined,
+        sessionModelEffort: nextEffort,
         fields: {
           builtinSelection: patch.builtinSelection,
           builtinProviderEnvPolicy: patch.builtinProviderEnvPolicy,
@@ -3338,7 +3358,7 @@ export default function Chat({
         // still wired with a policy hook so future non-Tab surfaces cannot drift.
         patchSnapshot: skipSnapshotWrite ? undefined : patchSnapshot,
         snapshotWriteMode: skipSnapshotWrite ? 'disabled' : 'required',
-        defaultsWriteMode: teamAiWorkspace || cliSessionEdit ? 'disabled' : 'enabled',
+        defaultsWriteMode: teamAiWorkspace || cliSessionEdit || patch.reasoningEffortSource === null ? 'disabled' : 'enabled',
         // Cross-review: Chat's MCP toggle previously did its own
         // `apiPost('/api/mcp/set')` AFTER the helper, leaving the helper's
         // `pushMcpToSidecar` plumbing dead-code. Wire it through so the
@@ -3410,6 +3430,8 @@ export default function Chat({
     [
       reasoningEffort,
       codexModels,
+      managedCodexRuntimeModels,
+      providers,
       skipSnapshotWrite,
       currentProject?.id,
       currentProject?.agentId,
@@ -4341,7 +4363,6 @@ export default function Chat({
               : {
                   builtinSelection: { providerId, model: targetModel },
                   builtinProviderEnvPolicy: 'preserve-provider-env' as const,
-                  permissionMode: effectivePermissionMode,
                 }),
           });
           if (!persisted) return;
@@ -4399,7 +4420,6 @@ export default function Chat({
           : {
               builtinSelection: { providerId, model },
               builtinProviderEnvPolicy: 'clear-stale-provider-env' as const,
-              permissionMode: effectivePermissionMode,
             }),
       });
       if (!persisted) return;
@@ -4434,7 +4454,6 @@ export default function Chat({
       currentProviderForHistory?.subscriptionAuth,
       currentProviderExecutionIntent,
       builtinSnapshotProviderHistoryUnknown,
-      effectivePermissionMode,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4505,7 +4524,6 @@ export default function Chat({
           : {
               builtinSelection: { providerId: currentProviderId, model },
               builtinProviderEnvPolicy: 'preserve-provider-env' as const,
-              permissionMode: effectivePermissionMode,
             }),
       });
       if (!persisted) return;
@@ -4529,7 +4547,6 @@ export default function Chat({
       effectiveSelectedProviderId,
       currentProvider?.id,
       builtinSnapshotProviderHistoryUnknown,
-      effectivePermissionMode,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4595,7 +4612,7 @@ export default function Chat({
   }, [configPending, pushReasoningEffort]);
 
   const handleReasoningEffortChange = useCallback(
-    async (effort: string) => {
+    async (effort: string, updateDefaults = true) => {
       if (guardCronConfigMutation()) return;
       const familyModel = currentRuntime === 'antigravity'
         ? resolveAntigravityModelSelection(antigravityModels, runtimeModel).model
@@ -4614,6 +4631,14 @@ export default function Chat({
       });
       const persisted = await persistTabConfigChange({
         reasoningEffort: effort,
+        reasoningEffortSource: updateDefaults && !waitingForExistingSessionMeta ? {
+          runtime: currentRuntime,
+          runtimeSource: currentRuntimeSource,
+          providerId: managedProviderRuntimeActive ? CODEX_SUBSCRIPTION_PROVIDER_ID
+            : inputUsesExternalRuntimeControls ? undefined : currentProvider?.id,
+          model: inputUsesExternalRuntimeControls ? effectiveRuntimeModel
+            : (selectedModel ?? currentProvider?.primaryModel),
+        } : null,
         ...(normalizedModel ? { runtimeModel: normalizedModel } : {}),
       });
       if (!persisted) return;
@@ -4636,6 +4661,13 @@ export default function Chat({
       currentRuntimeSource,
       antigravityModels,
       runtimeModel,
+      waitingForExistingSessionMeta,
+      managedProviderRuntimeActive,
+      inputUsesExternalRuntimeControls,
+      currentProvider?.id,
+      currentProvider?.primaryModel,
+      effectiveRuntimeModel,
+      selectedModel,
       persistTabConfigChange,
       pushReasoningEffort,
       guardCronConfigMutation,
@@ -4651,6 +4683,7 @@ export default function Chat({
     if (inputUsesExternalRuntimeControls || !effectiveModelProvider) return;
     if (configDispositionRef.current !== 'push') return;
     if (reasoningEffort === 'default') return;
+    if (currentRuntime === 'dsh' && reasoningEffort === 'off') return;
     const choices = reasoningEffortChoices(
       currentRuntime === 'dsh' ? 'dsh' : 'builtin',
       effectiveModelProvider.apiProtocol,
@@ -4662,7 +4695,7 @@ export default function Chat({
       (choices && !choices.includes(reasoningEffort)) ||
       (currentRuntime === 'dsh' && choices === null)
     ) {
-      void handleReasoningEffortChange('default');
+      void handleReasoningEffortChange('default', false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed to protocol-relevant provider fields
   }, [
@@ -4919,6 +4952,47 @@ export default function Chat({
     ],
   );
 
+  useEffect(() => {
+    // A replacement inherits its execution configuration from the restored Session.
+    if (!replacementQuery || !sessionMeta || replacementQuery.targetSessionId !== sessionId ||
+        sessionMeta.id !== sessionId || !isConnected || sendBlocked) return;
+    // Claim the query once at its Tab owner, including across a Chat remount.
+    if (onInitialMessageConsumedRef.current?.(replacementQuery) !== true) return;
+
+    const recoverQuery = () => {
+      if (sessionIdRef.current !== sessionId) return;
+      const input = chatInputRef.current;
+      if (input && !input.getCurrentValue().trim()) {
+        input.setValue(replacementQuery.text);
+        toastRef.current.error(t('shell.toasts.autoSendRestoredDraft'));
+      } else {
+        toastRef.current.error(t('app:tabProvider.sendFailed'));
+      }
+    };
+    if (pinnedProviderUnavailable || builtinSnapshotProviderSelectionIncomplete) {
+      recoverQuery();
+      return;
+    }
+    const usesProductRoute = sessionMeta.runtime === 'builtin' || sessionMeta.runtime === 'dsh';
+    const providerRoute = concreteSessionProviderRoute ?? (
+      usesProductRoute && sessionMeta.providerId && sessionMeta.model
+        ? createConcreteProviderRoute(sessionMeta.providerId, sessionMeta.model)
+        : undefined
+    );
+    scrollToBottom();
+    let submitted = false;
+    void sendMessage(
+      replacementQuery.text, undefined, sessionMeta.permissionMode as PermissionMode | undefined,
+      sessionMeta.model, undefined, undefined, sessionMeta.reasoningEffort, providerRoute,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      () => { submitted = true; },
+    ).then(admitted => { if (!admitted && !submitted) recoverQuery(); }, recoverQuery);
+  }, [
+    replacementQuery, sessionId, sessionMeta, isConnected, sendBlocked,
+    pinnedProviderUnavailable, builtinSnapshotProviderSelectionIncomplete,
+    concreteSessionProviderRoute, scrollToBottom, sendMessage, t,
+  ]);
+
   // Ref-stabilize handleSendMessage for handleRetry (avoids frequent re-creation)
   const handleSendMessageRef = useRef(handleSendMessage);
   handleSendMessageRef.current = handleSendMessage;
@@ -4953,7 +5027,7 @@ export default function Chat({
         ? messagesRef.current.filter(message => message.role === 'assistant').map(message => message.content)
         : [];
       const cancelledText = await cancelQueuedMessage(queueId);
-      if (cancelledText && sessionIdRef.current === cancelledSessionId) {
+      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length) && sessionIdRef.current === cancelledSessionId) {
         const restored = queuedMsg?.asyncQuestionReply
           ? restoreAsyncQuestionAnswerDraft(
               queuedMsg.asyncQuestionReply,
@@ -5130,15 +5204,28 @@ export default function Chat({
       return;
     }
 
-    // A new Session uses the target installed catalog, not this old Session's process.
-    const targetEffort =
-      targetIntent.kind === 'runtime-backed-provider'
-        ? reasoningEffortAfterModelChange(
-            reasoningEffort,
-            newProvider.models?.find((model) => model.model === targetModel),
-          )
-        : reasoningEffort;
     try {
+      const targetIntegratedRuntime = resolveProviderSwitchIntegratedRuntime({
+        targetProvider: newProvider,
+        currentSessionRuntime: currentRuntime,
+        agentRuntimePreference: currentAgent?.runtimePreference,
+        legacyAgentRuntime: currentAgent?.runtime,
+        legacyAgentRuntimeSource: currentAgent?.runtimeConfig?.source,
+        legacyAgentProviderId: currentAgent?.providerId,
+        configuredDefaultIntegratedRuntime: config.defaultIntegratedRuntime,
+      });
+      let installedModel = managedCodexRuntimeModels?.find(model => model.value === targetModel);
+      if (targetIntent.kind === 'runtime-backed-provider' && !installedModel) {
+        // The picker can select a model before the installed catalog has loaded.
+        // Resolve its capabilities from the existing Global catalog, not the old Session.
+        const catalog = await apiGetJson<{ models?: typeof CC_MODELS }>(
+          runtimeModelCatalogPath('codex', 'managed-provider'),
+        ).catch(() => undefined);
+        installedModel = catalog?.models?.find(model => model.value === targetModel);
+      }
+      const targetEffort = targetIntent.kind === 'runtime-backed-provider'
+        ? reasoningEffortAfterModelChange(reasoningEffort, installedModel)
+        : reasoningEffortForProviderModel(reasoningEffort, targetIntegratedRuntime, newProvider, targetModel);
       const sessionTitle = `${newProvider.name} 会话`;
       let openedSessionId: string;
       if (targetIntent.kind === 'runtime-backed-provider') {
@@ -5172,19 +5259,11 @@ export default function Chat({
           providerId: pending.providerId,
           model: targetModel,
           permissionMode: effectivePermissionMode,
-          reasoningEffort,
+          reasoningEffort: targetEffort,
           mcpEnabledServers: workspaceMcpEnabled,
           enabledPluginIds: workspaceEnabledPlugins,
           enabledOfficialToolIds: workspaceOfficialToolEnabled,
-          targetIntegratedRuntime: resolveProviderSwitchIntegratedRuntime({
-            targetProvider: newProvider,
-            currentSessionRuntime: currentRuntime,
-            agentRuntimePreference: currentAgent?.runtimePreference,
-            legacyAgentRuntime: currentAgent?.runtime,
-            legacyAgentRuntimeSource: currentAgent?.runtimeConfig?.source,
-            legacyAgentProviderId: currentAgent?.providerId,
-            configuredDefaultIntegratedRuntime: config.defaultIntegratedRuntime,
-          }),
+          targetIntegratedRuntime,
         });
         const { createSession } = await import('@/api/sessionClient');
         const session = await createSession(agentDir, birth.runtime, {
@@ -5206,11 +5285,11 @@ export default function Chat({
           workspaceId: currentProject.id,
           agentId: currentProject.agentId,
           isExternalRuntime: false,
+          runtimeModelCatalog: targetIntent.kind === 'runtime-backed-provider' && installedModel ? [installedModel] : undefined,
           fields: {
             ...(targetIntent.kind === 'runtime-backed-provider'
               ? {
                   runtimeBackedProviderSelection: targetIntent,
-                  reasoningEffort: targetEffort,
                 }
               : {
                   builtinSelection: {
@@ -5218,7 +5297,6 @@ export default function Chat({
                     model: targetModel,
                   },
                 }),
-            permissionMode: effectivePermissionMode,
           },
           snapshotWriteMode: 'disabled',
           patchProject,
@@ -5276,6 +5354,7 @@ export default function Chat({
     currentProject,
     currentAgent,
     currentRuntime,
+    managedCodexRuntimeModels,
     config.defaultIntegratedRuntime,
     patchProject,
     refreshConfig,
@@ -5345,7 +5424,7 @@ export default function Chat({
         '/api/session/compact',
       ).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
-        toastRef.current.error(`${t('input.operationFailed')}: ${message}`);
+        toastRef.current.error(`${t('app:tabProvider.compactFailed')}: ${message}`);
       });
       return;
     }
@@ -5790,7 +5869,7 @@ export default function Chat({
     if (!msg) return;
     setRewindTarget({
       messageId,
-      content: typeof msg.content === 'string' ? msg.content : '',
+      content: restoreDesktopQueryText(typeof msg.content === 'string' ? msg.content : undefined, msg.desktopQuery),
       attachments: msg.attachments,
       replacesDraft: Boolean(
         chatInputRef.current?.getCurrentValue().trim() ||
@@ -6032,7 +6111,7 @@ export default function Chat({
     if (userMsg.metadata?.clientRequestId && messagesRef.current.some(message =>
       message.role === 'user' && message.deliveryStatus === undefined &&
       message.metadata?.clientRequestId === userMsg.metadata?.clientRequestId)) return;
-    const text = typeof userMsg.content === 'string' ? userMsg.content : '';
+    const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
     await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
@@ -6212,11 +6291,22 @@ export default function Chat({
     )
   );
 
-  // Channel discovery and idle/reset admission belong to Rust. A display
-  // snapshot may lag migration or startup and cannot select a mutation path.
   const handleNewSession = useCallback(
-    () => resetSession({ onNewSidecar: onNewSession }),
-    [onNewSession, resetSession],
+    (selection?: PrimaryRuntimeSelection, handoff = false) => resetSession({
+      open: onNewSession,
+      prepare: async sourceSessionId => {
+        const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
+        if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
+        return {
+          ...target,
+          initialMessage: {
+            targetSessionId: target.newSessionId,
+            text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
+          },
+        };
+      },
+    }),
+    [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
 
   return (
@@ -6275,6 +6365,7 @@ export default function Chat({
                   {agentDir.split(/[/\\]/).filter(Boolean).pop()}
                 </span>
               )}
+              {isPrimarySession && <span className="shrink-0 rounded bg-[var(--accent-warm-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">{t('shell.header.primarySession')}</span>}
               {/* Session title — click to rename */}
               {sessionTitle &&
                 sessionTitle !== 'New Tab' &&
@@ -6298,6 +6389,7 @@ export default function Chat({
               {/* Surface tags (channel/cron/floating-ball pill) — display-only since the menu owns actions */}
               <SessionSurfaceTags
                 channel={surfaces.channel}
+                channels={surfaces.channels}
                 cron={surfaces.cron}
                 floatingBall={
                   !!sessionId &&
@@ -6317,6 +6409,7 @@ export default function Chat({
                   boundChannel={surfaces.channel}
                   availableChannels={availableHandoverChannels}
                   deleteProtected={sessionDeleteProtected}
+                  isPrimarySession={isPrimarySession}
                   favorite={!!sessionMeta?.favorite}
                   userTags={sessionMeta?.userTags}
                   // The inline editor only mounts once a session has a real
@@ -6367,17 +6460,12 @@ export default function Chat({
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {/* New Session button - before History */}
-              <button
-                type="button"
-                onClick={handleNewSession}
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                title={t('shell.header.newChat')}
-              >
-                <ComposeIcon className="h-3.5 w-3.5 flex-shrink-0" />
-                      {!splitFile && (
-                        <span>{t('shell.header.newChatShort')}</span>
-                      )}
-              </button>
+              <NewChatSplitButton compact={!!splitFile} project={currentProject} agent={currentAgent}
+                current={runtimeOption(currentRuntime, currentRuntimeSource)} onNew={handleNewSession}
+                canHandoff={!!sessionId && !isPendingSessionId(sessionId) && isValidProductSessionId(sessionId)}
+                onSelect={sessionId && isActive
+                  ? (selection, handoff) => void handleNewSession(selection, handoff)
+                  : undefined} />
               {/* Developer setting keeps this legacy entry reversible while it is phased out. */}
               {isChatHistoryEntryVisible && (
                 <>
@@ -6939,6 +7027,10 @@ export default function Chat({
               <DirectoryPanel
                 ref={directoryPanelRef}
                 agentDir={agentDir}
+                workerWorkspace={currentProject && currentAgent && currentProject.purpose !== 'team-ai'
+                  ? { agentId: currentAgent.id, projectId: currentProject.id, workers: currentAgent.workerAgents }
+                  : undefined}
+                onOpenWorkerSession={onOpenWorkerSession}
                 projectIcon={currentProject?.icon}
                 projectDisplayName={currentProject?.displayName}
                 provider={effectiveModelProvider}
@@ -7570,6 +7662,7 @@ export default function Chat({
               : (cronOpenPreset ?? cronState.config)
         }
         workspacePath={agentDir}
+        editingTask={Boolean(cronState.task)}
         onConfirm={async (config: CronSettingsResult) => {
           if (composerConfigLockedReason && config.taskKind !== 'goal') {
             toastRef.current.warning(composerConfigLockedReason, 3500);

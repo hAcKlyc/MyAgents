@@ -7,7 +7,7 @@ import {
 import { assertSafeFilePath } from "../utils/safe-file-path";
 import { managementApi } from "../utils/management-api-client";
 
-export async function readChannelScope(): Promise<Record<
+export async function readChannelScope(origin?: { originChannelId: string; originSessionKey: string }): Promise<Record<
   string,
   unknown
 > | null> {
@@ -15,6 +15,7 @@ export async function readChannelScope(): Promise<Record<
   if (!sidecarId) return null;
   const response = await managementApi("/api/im/channel-context", "POST", {
     sidecarId,
+    ...origin,
   });
   if (response.ok !== true)
     throw new Error(String(response.error ?? "Channel context unavailable"));
@@ -22,10 +23,16 @@ export async function readChannelScope(): Promise<Record<
 }
 
 /** Channel prompts require the exact Session binding, not Agent-wide capabilities. */
-export async function readChannelPromptOptions(): Promise<{ channelBound: boolean }> {
-  const scope = await readChannelScope();
+export async function readChannelPromptOptions(): Promise<{ channelBound: boolean; isPrimarySession: boolean }> {
+  return channelPromptOptionsFromScope(await readChannelScope());
+}
+
+export function channelPromptOptionsFromScope(scope?: Record<string, unknown> | null) {
+  const isPrimarySession = scope?.isPrimarySession === true;
+  const configuredBindings = scope?.primaryBindings;
   return {
-    channelBound: !!scope?.defaultTarget,
+    channelBound: !!scope?.defaultTarget || (isPrimarySession && Array.isArray(configuredBindings) && configuredBindings.length > 0),
+    isPrimarySession,
   };
 }
 

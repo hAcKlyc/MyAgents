@@ -453,6 +453,22 @@ impl SidecarManager {
         Some((instance.port, instance.generation))
     }
 
+    pub(crate) fn live_workspace_sessions(
+        &self,
+        workspace: &std::path::Path,
+        project_id: Option<&str>,
+    ) -> Vec<String> {
+        let workspace = crate::cron_task::normalize_path(&workspace.to_string_lossy());
+        self.sidecars.iter().filter_map(|(id, sidecar)| {
+            let owner = sidecar.workspace_birth.as_ref().and_then(|row| row.project_id.as_deref());
+            (sidecar.is_reusable() && if let Some(owner) = owner {
+                Some(owner) == project_id
+            } else {
+                crate::cron_task::normalize_path(&sidecar.workspace_path.to_string_lossy()) == workspace
+            }).then(|| id.clone())
+        }).collect()
+    }
+
     /// Allocate the next instance ID and stash it as this session's current
     /// generation. The ID comes from the process-global atomic counter, so
     /// it is unique for the whole process lifetime — repeated sidecars under
@@ -1168,6 +1184,15 @@ impl SidecarManager {
             return None;
         }
         Some(SessionCompletionClaim::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_ready_global(&mut self, port: u16) {
+        let generation = self.next_instance_generation();
+        self.insert_instance(
+            GLOBAL_SIDECAR_ID.to_owned(),
+            super::types::lifecycle_contract_tests::test_global_instance(port, generation, true),
+        );
     }
 
     #[cfg(test)]
@@ -2057,14 +2082,6 @@ impl SidecarManager {
         self.upgrade_session_id_for_desktop_owner(old_session_id, new_session_id, &owner)
     }
 
-    pub(crate) fn desktop_session_migration_is_admissible(
-        &self,
-        session_id: &str,
-        tab_id: &str,
-    ) -> bool {
-        self.active_session_has_exact_owners(session_id, &[SidecarOwner::Tab(tab_id.to_string())])
-    }
-
     pub fn upgrade_session_id_for_desktop_owner(
         &mut self,
         old_session_id: &str,
@@ -2124,60 +2141,6 @@ impl SidecarManager {
         !old_exists
             && new_exists
             && self.active_session_has_exact_owners(new_session_id, &[owner.clone()])
-    }
-
-    /// Move the current Tab and, when attached, its Channel execution lease.
-    /// A durable peer binding survives restart/idle release without an Agent
-    /// owner. Any other owner must stay on the source identity.
-    pub(crate) fn surface_session_migration_is_admissible(
-        &self,
-        session_id: &str,
-        tab_id: &str,
-        session_key: &str,
-    ) -> bool {
-        self.active_session_has_exact_owners(session_id, &[SidecarOwner::Tab(tab_id.to_string())])
-            || self.active_session_has_exact_owners(
-                session_id,
-                &[
-                    SidecarOwner::Tab(tab_id.to_string()),
-                    SidecarOwner::Agent(session_key.to_string()),
-                ],
-            )
-    }
-
-    pub(crate) fn upgrade_session_id_for_surface_migration(
-        &mut self,
-        old_session_id: &str,
-        new_session_id: &str,
-        tab_id: &str,
-        session_key: &str,
-    ) -> bool {
-        let old_exists = self.sidecars.contains_key(old_session_id)
-            || self.recovering_sidecars.contains_key(old_session_id);
-        let new_exists = self.sidecars.contains_key(new_session_id)
-            || self.recovering_sidecars.contains_key(new_session_id);
-
-        if old_session_id == new_session_id {
-            return new_exists
-                && self.surface_session_migration_is_admissible(
-                    new_session_id,
-                    tab_id,
-                    session_key,
-                );
-        }
-        if !old_exists && new_exists {
-            return self.surface_session_migration_is_admissible(
-                new_session_id,
-                tab_id,
-                session_key,
-            );
-        }
-        if new_exists
-            || !self.surface_session_migration_is_admissible(old_session_id, tab_id, session_key)
-        {
-            return false;
-        }
-        self.upgrade_session_id_unchecked(old_session_id, new_session_id)
     }
 
     /// Check if a session's Sidecar has an owner whose work remains bound to
@@ -2577,109 +2540,6 @@ mod completion_claim_tests {
         assert!(!manager.upgrade_session_id_for_tab("pending-tab-a", "session-real", "tab-a"));
         assert!(manager.sidecars.contains_key("pending-tab-a"));
         assert!(!manager.sidecars.contains_key("session-real"));
-    }
-
-    #[test]
-    fn surface_upgrade_accepts_dormant_channel_binding_without_agent_lease() {
-        for released_after_idle in [false, true] {
-            let mut manager = SidecarManager::new();
-            let key = "agent:a:openclaw:wecom:group:chat";
-            let tab = SidecarOwner::Tab("tab-a".to_string());
-            manager.insert_test_ready_frontend_sidecar("session-a", 32001, tab.clone());
-            if released_after_idle {
-                let agent = SidecarOwner::Agent(key.to_string());
-                assert!(manager.add_session_owner("session-a", agent.clone()));
-                let released = manager.remove_session_owner("session-a", &agent);
-                assert!(released.removed);
-                assert!(!released.stopped);
-            }
-            assert!(manager.surface_session_migration_is_admissible("session-a", "tab-a", key));
-            assert!(manager.upgrade_session_id_for_surface_migration(
-                "session-a",
-                "session-b",
-                "tab-a",
-                key
-            ));
-            assert!(manager.active_session_has_exact_owners("session-b", &[tab.clone()]));
-            assert!(manager.upgrade_session_id_for_surface_migration(
-                "session-b",
-                "session-a",
-                "tab-a",
-                key
-            ));
-            assert!(manager.active_session_has_exact_owners("session-a", &[tab]));
-        }
-    }
-
-    #[test]
-    fn surface_upgrade_preserves_unrelated_owner_identities() {
-        for extra in [
-            SidecarOwner::Tab("other-tab".to_string()),
-            SidecarOwner::Agent("other-peer".to_string()),
-            SidecarOwner::Goal("goal".to_string()),
-            SidecarOwner::Task("task".to_string()),
-            SidecarOwner::Companion("companion".to_string()),
-            SidecarOwner::BackgroundCompletion("turn".to_string()),
-        ] {
-            let mut manager = SidecarManager::new();
-            manager.insert_test_ready_frontend_sidecar(
-                "session-a",
-                32001,
-                SidecarOwner::Tab("tab-a".to_string()),
-            );
-            manager.add_session_owner("session-a", extra.clone());
-            assert!(!manager.upgrade_session_id_for_surface_migration(
-                "session-a",
-                "session-b",
-                "tab-a",
-                "peer"
-            ));
-            assert!(manager.session_has_exact_owner("session-a", &extra));
-            assert!(!manager.sidecars.contains_key("session-b"));
-        }
-    }
-
-    #[test]
-    fn surface_upgrade_rejects_recovering_source_without_changing_identity() {
-        let mut manager = SidecarManager::new();
-        manager.insert_test_ready_frontend_sidecar(
-            "session-a",
-            32001,
-            SidecarOwner::Tab("tab-a".to_string()),
-        );
-        manager.begin_session_sidecar_replacement("session-a");
-        assert!(!manager.upgrade_session_id_for_surface_migration(
-            "session-a",
-            "session-b",
-            "tab-a",
-            "peer",
-        ));
-        assert!(manager.recovering_sidecars.contains_key("session-a"));
-        assert!(!manager.sidecars.contains_key("session-b"));
-    }
-
-    #[test]
-    fn surface_upgrade_requires_exact_tab_and_agent_owners() {
-        let mut manager = SidecarManager::new();
-        let session_key = "agent:a:feishu:private:user";
-        manager.insert_test_ready_frontend_sidecar(
-            "session-a",
-            32001,
-            SidecarOwner::Tab("tab-a".to_string()),
-        );
-        assert!(
-            manager.add_session_owner("session-a", SidecarOwner::Agent(session_key.to_string()))
-        );
-
-        assert!(manager.surface_session_migration_is_admissible("session-a", "tab-a", session_key));
-        assert!(manager.upgrade_session_id_for_surface_migration(
-            "session-a",
-            "session-b",
-            "tab-a",
-            session_key
-        ));
-        assert!(!manager.sidecars.contains_key("session-a"));
-        assert!(manager.sidecars.contains_key("session-b"));
     }
 
     #[test]

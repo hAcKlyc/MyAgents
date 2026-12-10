@@ -105,6 +105,7 @@ function renderTemplate(template: string, vars: Record<string, string>): string 
 // ===== Main entry =====
 
 export interface SystemPromptOptions {
+  workspaceWorkersPrompt?: string;
   workspaceDirectories?: { primaryPath: string; relatedPaths: string[]; unavailablePaths: string[] };
   /**
    * Current runtime driving this session, used to render a runtime-accurate
@@ -113,6 +114,7 @@ export interface SystemPromptOptions {
   runtime?: RuntimeType;
   /** Exact Session binding, independent of the surface that opens it. */
   channelBound?: boolean;
+  isPrimarySession?: boolean;
   /**
    * Append the `myagents` CLI capability hints (cron / IM media) to the
    * prompt. Set by ALL runtime paths in v0.2.11+ — builtin and external —
@@ -162,6 +164,12 @@ const DSH_PRODUCT_IDENTITY = 'You are the active agent in MyAgents, a general-pu
 
 const DSH_CAPABILITY_ROUTING = 'MyAgents capabilities are progressively disclosed. Use the available tool schemas and capability context to select a Skill, tool, or CLI entry point. Load detailed help only when needed. Mentioning a capability does not grant permission to execute it.';
 
+/** Primary status and its Widget/IM surface belong to the persistent process prompt. */
+export function channelPromptFingerprint(options: Pick<SystemPromptOptions, 'channelBound' | 'isPrimarySession'>): string {
+  if (!options.isPrimarySession) return 'ordinary';
+  return options.channelBound ? 'primary-im' : 'primary-desktop';
+}
+
 function buildProductSessionPrompt(scenario: InteractionScenario, options?: SystemPromptOptions): string {
   const parts: string[] = [];
 
@@ -198,7 +206,12 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
     }));
   }
 
-  if (scenario.type === 'im' || scenario.type === 'agent-channel') {
+  if (options?.isPrimarySession) {
+    parts.push(`<myagents-primary-session>
+这是你与用户的主对话。直接回答轻量问题，跟进整体目标，把需要连续执行或耗时的工作交给子会话，让用户能随时在这里继续交流。使用 myagents session start / send 分派任务，用 state / get 核实进展，将结果和需要用户决定的事项带回主对话。收到心跳且没有需要报告的事项时，回复 HEARTBEAT_OK。
+</myagents-primary-session>`);
+  }
+  if (options?.isPrimarySession || scenario.type === 'im' || scenario.type === 'agent-channel') {
     parts.push(TMPL_HEARTBEAT);
   }
 
@@ -217,6 +230,7 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
   // a capability the AI should notice without needing to load the skill doc.
   const sessionInboxSection = buildSessionInboxSection(scenario);
   if (sessionInboxSection) parts.push(sessionInboxSection);
+  if (options?.workspaceWorkersPrompt) parts.push(options.workspaceWorkersPrompt);
 
   // L4: CLI-backed capability hints — universal across runtimes since v0.2.11
   // (both agent-session.ts and external-session.ts pass cliToolsEnabled: true;

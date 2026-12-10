@@ -394,7 +394,7 @@ pub(super) fn task_input_from_cron_config(
         .find(|agent| {
             normalize_path(&agent.resolved_workspace_path) == normalize_path(&config.workspace_path)
         })
-        .map(|agent| agent.id)
+        .map(|agent| crate::im::project_id_for_agent(&agent.id).unwrap_or(agent.id))
         .unwrap_or_else(|| normalize_path(&config.workspace_path));
 
     Ok(crate::task::TaskCreateDirectInput {

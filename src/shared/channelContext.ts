@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { escapeSystemReminderText } from "./systemReminder";
+import { escapeSystemReminderText, LITERAL_TAIL_FRAGMENT } from "./systemReminder";
 import * as prompt from "./channelPrompt";
 
 export const CHANNEL_CONTEXT_TAG = "CHANNEL_CONTEXT";
@@ -219,6 +219,8 @@ export const channelContextDataSchema = z
 export type ChannelContextData = z.infer<typeof channelContextDataSchema>;
 export type ChannelContext = {
   facts: ChannelFacts;
+  isPrimarySession?: boolean;
+  primaryFanout?: 'session-binding' | 'caller-owned';
   data?: ChannelContextData;
   configuredInstructions?: string;
 };
@@ -304,9 +306,11 @@ function promptFacts(facts: ChannelFacts): unknown {
 
 /** Only the effective delivery status varies per turn. Stable semantics live in
  * CHANNEL_PROMPT so a mode change cannot churn the system prefix. */
-export function channelInstruction(facts: ChannelFacts): string {
+export function channelInstruction(facts: ChannelFacts, primaryFanout?: ChannelContext["primaryFanout"]): string {
   const { delivery } = facts;
   if (!delivery.defaultTarget || delivery.mode === null) return "";
+  if (primaryFanout === 'caller-owned') return prompt.CHANNEL_DELIVERY_CALLER_MANAGED;
+  if (primaryFanout === 'session-binding') return '本轮普通回复将同步到启用自动回复的主对话绑定；工具发送模式的绑定只接收显式发送的消息。';
   if (delivery.ordinaryOutput === "suppressed") return prompt.CHANNEL_DELIVERY_SUPPRESSED;
   if (delivery.mode === "tool_only") return prompt.CHANNEL_DELIVERY_TOOL_ONLY;
   if (delivery.ordinaryOutput === "caller_managed") return prompt.CHANNEL_DELIVERY_CALLER_MANAGED;
@@ -433,7 +437,7 @@ export function buildChannelContext(input: ChannelContext, options?: { factsOnly
         `<configured-instructions source="channel-config">${escapeSystemReminderText(configured)}</configured-instructions>`,
       );
     if (!options?.factsOnly) lines.push(
-      "<instruction>", escapeSystemReminderText(channelInstruction(facts)), "</instruction>",
+      "<instruction>", escapeSystemReminderText(channelInstruction(facts, input.primaryFanout)), "</instruction>",
     );
     lines.push(`</${CHANNEL_CONTEXT_TAG}>`);
     return lines.join("\n");
@@ -487,9 +491,17 @@ export function decorateChannelQuery(
   text: string,
   context: ChannelContext,
   hasProductEnvelope: boolean,
+  siblingBoard?: string,
 ): string {
   const channel = buildChannelContext(context);
-  if (!channel) return text;
+  let literalTail = '';
+  if (!channel && !siblingBoard) {
+    if (!context.isPrimarySession || context.facts.execution.source !== 'desktop') return text;
+    const tail = hasProductEnvelope && text.startsWith('<system-reminder>')
+      ? text.slice(text.indexOf('</system-reminder>') + '</system-reminder>'.length) : text;
+    if (!tail.trimStart().startsWith('<system-reminder>')) return text;
+    literalTail = LITERAL_TAIL_FRAGMENT;
+  }
   if (hasProductEnvelope && text.startsWith("<system-reminder>")) {
     const end = text.indexOf("</system-reminder>");
     if (end < 0) throw new Error("Invalid product reminder envelope");
@@ -499,22 +511,22 @@ export function decorateChannelQuery(
       .replace(/^\n/, "");
     // This is projection of a product-owned envelope, not a source/permission
     // decision. Ordinary Session payloads neutralize these structural tags.
-    if (body.startsWith('<myagents-session-event ') && body.includes('<channel-handoff>')) {
+    if (channel && body.startsWith('<myagents-session-event ') && body.includes('<channel-handoff>')) {
       if ((body.match(/<instruction>/g) ?? []).length !== 1 || body.includes('<CHANNEL_CONTEXT')) {
         throw new Error('Invalid Channel handoff instruction structure');
       }
       const instructionEnd = body.indexOf('</instruction>');
       if (instructionEnd < 0) throw new Error('Missing Channel handoff instruction');
       const rendered = body.slice(0, instructionEnd).trimEnd()
-        + '\n' + escapeSystemReminderText(channelInstruction(context.facts))
+        + '\n' + escapeSystemReminderText(channelInstruction(context.facts, context.primaryFanout))
         + '\n</instruction>\n' + buildChannelContext(context, { factsOnly: true })
         + body.slice(instructionEnd + '</instruction>'.length);
-      return `<system-reminder>\n${rendered}\n</system-reminder>${tail ? `\n${tail}` : ''}`;
+      return `<system-reminder>\n${[rendered, siblingBoard].filter(Boolean).join('\n')}\n</system-reminder>${tail ? `\n${tail}` : ''}`;
     }
     const mentions = body.indexOf("<AGENT_MENTIONS>");
     const prefix = mentions < 0 ? body : body.slice(0, mentions).trimEnd();
     const suffix = mentions < 0 ? "" : body.slice(mentions);
-    return `<system-reminder>\n${[prefix, channel, suffix].filter(Boolean).join("\n")}\n</system-reminder>${tail ? `\n${tail}` : ""}`;
+    return `<system-reminder>\n${[prefix, channel, suffix, siblingBoard, literalTail].filter(Boolean).join("\n")}\n</system-reminder>${tail ? `\n${tail}` : ""}`;
   }
-  return `<system-reminder>\n${channel}\n</system-reminder>${text ? `\n${text}` : ""}`;
+  return `<system-reminder>\n${[channel, siblingBoard, literalTail].filter(Boolean).join('\n')}\n</system-reminder>${text ? `\n${text}` : ""}`;
 }

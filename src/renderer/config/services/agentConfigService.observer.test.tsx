@@ -18,10 +18,10 @@ vi.mock('./configStore', async (importOriginal) => {
 
 vi.mock('./projectService', () => ({
   loadProjects: vi.fn(async () => [observerState.project]),
-  patchProject: vi.fn(async (_projectId: string, patch: Partial<Project>) => {
+  patchProjectInIntent: vi.fn(async (_projectId: string, patch: Partial<Project>) => {
     observerState.notificationCountAtProjectWrite = observerState.notifications.length;
     observerState.project = { ...observerState.project, ...patch };
-    return observerState.project;
+    return { project: observerState.project, reconcileMode: false };
   }),
 }));
 

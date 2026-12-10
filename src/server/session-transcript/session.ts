@@ -17,7 +17,7 @@ export interface SessionTranscriptOptions {
   publishMetadata: (metadata: SessionMetadata, patch: Partial<SessionMetadata>, birth: boolean, committed: TranscriptCommitTarget) => Promise<SessionMetadata>;
   prepareReplacement?: (source: TranscriptCommitTarget, target: TranscriptCommitTarget) => Promise<void>;
   contentBoundMetadataKeys?: readonly (keyof SessionMetadata)[];
-  deriveMetadata: (projection: TranscriptProjection) => Pick<SessionMetadata, 'stats' | 'lastMessagePreview'>;
+  deriveMetadata: (projection: TranscriptProjection) => Pick<SessionMetadata, 'stats' | 'lastMessagePreview' | 'lastTurnPreview' | 'recentUserQueries'>;
   onStatus: (status: TranscriptSaveStatus) => void;
   publishMutationIntent: (sourceMetadata: SessionMetadata, intent: PendingConversationMutation) => Promise<void>;
 }
@@ -55,7 +55,7 @@ export class SessionTranscript {
       projection: options.projection, storage: this.file, onStatus: options.onStatus,
     });
     this.writer.subscribeOperations(operation => {
-      // Assistant body/tool deltas cannot change user preview or token totals.
+      // Streaming assistant deltas become eligible only at the terminal boundary.
       // Derive only after membership, user text, or accounting changes.
       if (operation.kind === 'message-create' || operation.kind === 'messages-remove'
         || operation.kind === 'turn-update' || operation.kind === 'message-update'
@@ -129,12 +129,17 @@ export class SessionTranscript {
   private async publishMetadata(committed: TranscriptCommitTarget): Promise<void> {
     this.refreshDerivedMetadata();
     const patch = { ...this.pendingMetadata };
+    const metadata = this.metadata;
     if (committed.revision < this.writer.status.liveRevision) {
       for (const key of this.options.contentBoundMetadataKeys ?? []) delete patch[key];
+      if (!this.birthPublished) {
+        delete metadata.lastTurnPreview;
+        delete metadata.recentUserQueries;
+      }
     }
     if (this.birthPublished && Object.keys(patch).length === 0) return;
     const metadataAtPublication = this.currentMetadata;
-    const updated = await this.options.publishMetadata(this.metadata, patch, !this.birthPublished, committed);
+    const updated = await this.options.publishMetadata(metadata, patch, !this.birthPublished, committed);
     this.birthPublished = true;
     // A body commit acknowledges its snapshot, not newer execution state.
     // SessionStore may have settled/admitted native work while publication awaited IO.

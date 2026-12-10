@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "MyAgents",
-  "version": "0.5.19",
+  "version": "0.6.0",
   "identifier": "com.myagents.app",
   "build": {
     "frontendDist": "../dist",
@@ -25,7 +25,7 @@
   },
   "bundle": {
     "active": true,
-    "license": "AGPL-3.0-only",
+    "license": "Apache-2.0",
     "targets": [
       "dmg",
       "app",
@@ -61,8 +61,8 @@
       "../src-tauri/resources/speech-inference": "speech-inference",
       "../bundled-workspaces": "bundled-workspaces",
       "../LICENSE": "legal/LICENSE",
+      "../NOTICE": "legal/NOTICE",
       "../LICENSING.md": "legal/LICENSING.md",
-      "../COMMERCIAL-LICENSING.md": "legal/COMMERCIAL-LICENSING.md",
       "../TRADEMARKS.md": "legal/TRADEMARKS.md",
       "../THIRD_PARTY_NOTICES.md": "legal/THIRD_PARTY_NOTICES.md",
       "infoplist/en.lproj/InfoPlist.strings": "en.lproj/InfoPlist.strings",

@@ -32,6 +32,7 @@ import { REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
 import { INTERNAL_CLI_FLAGS } from './internalCliFlags';
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
 import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
+import type { SessionHistoryBlock } from '../shared/sessionHistoryBlocks';
 
 // Long loopback operations are bounded by callApi's AbortSignal, including
 // their response body. Do not let Undici's default five-minute timer win first.
@@ -458,6 +459,7 @@ Choose by intent:
   Save an idea or result: record (durable capture without starting AI)
   Durable work, scheduling and run tracking: task readme
   Work together now: agent list → session start (fresh) or send (reuse)
+  Use a workspace Worker Agent (工作 Agent): session workers → session start --worker
   Read or observe without assigning work: session get / state / watch
   agent list includes callable Agents on other devices across all active networks; use --network NAME_OR_CONNECTION_ID to filter;
   copy the complete qualified ID and use the same Session commands.
@@ -497,6 +499,7 @@ Examples:
   myagents agent show <agentId>                # identity + effective defaults
   myagents agent network-diagnose --json      # protocol/devices/connection state
   myagents session list --agent <agentId>      # recent reusable contexts
+  myagents session workers                    # workspace presets (inside a Session)
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
   myagents session get <sessionId> --limit 5 --json
   myagents agent archive <agent-id>
@@ -562,8 +565,10 @@ Run 'myagents <command> --help' for details on a specific command.`;
 
 export function publicCliHelp(positional: string[]): string | undefined {
   const group = positional[0];
+  const commandLine = (command: string) =>
+    `  myagents ${command}${command === 'session workers' ? '  # list Worker Agents (工作 Agent)' : ''}`;
   if (!group) {
-    return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map((command) => `  myagents ${command}`).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
+    return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
   const publicGroups = new Set([
     'status',
@@ -591,7 +596,7 @@ export function publicCliHelp(positional: string[]): string | undefined {
     const matching = EXTERNAL_CLI_PUBLIC_COMMANDS.filter(
       (command) => command === group || command.startsWith(`${group} `),
     );
-    return `${group} — public external CLI commands\n\n${matching.map((command) => `  myagents ${command}`).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
+    return `${group} — public external CLI commands\n\n${matching.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
   return undefined;
 }
@@ -838,13 +843,35 @@ export function adminHttpErrorResult(
 export function commandResultExitCode(result: Record<string, unknown>): 0 | 1 | 2 | 3 {
   if (result.success) return 0;
   if (result.code === 'admission_unconfirmed' || result.code === 'INPUT_VALIDATION_ERROR') return 2;
-  if (result.code === 'MYAGENTS_UNAVAILABLE') return 3;
+  if (result.code === 'MYAGENTS_UNAVAILABLE' || result.code === 'ARGUMENT_INVALID') return 3;
   return 1;
 }
 
 // ---------------------------------------------------------------------------
 // Output formatting
 // ---------------------------------------------------------------------------
+
+function formatSessionHistoryBlocks(blocks: readonly SessionHistoryBlock[]): string {
+  const sections: string[] = [];
+  let tools: string[] = [];
+  const flush = () => {
+    if (tools.length) sections.push(`toolCalls[${tools.join(', ')}]`);
+    tools = [];
+  };
+  for (const block of blocks) {
+    if (block.type === 'tool_call') {
+      const name = /^[A-Za-z0-9_.:/+-]+$/.test(block.name) ? block.name
+        : JSON.stringify(block.name).replace(/[[\],\u007f-\u009f\u2028\u2029]/gu,
+          character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+      tools.push(name);
+    } else if (block.text.trim()) {
+      flush();
+      sections.push(block.text);
+    }
+  }
+  flush();
+  return sections.join('\n\n');
+}
 
 export function printResult(
   group: string,
@@ -1274,6 +1301,17 @@ export function printResult(
     printAgentCurrent(result.data as Record<string, unknown>);
     return;
   }
+  if (group === 'session' && action === 'workers') {
+    const workers = result.workers as Array<Record<string, unknown>>;
+    if (!workers.length) console.log('No Worker Agents (工作 Agent) configured in this workspace.');
+    for (const worker of workers) {
+      console.log(String(worker.name));
+      console.log(`  ${[worker.runtime, worker.runtimeSource, worker.providerName ?? worker.providerId, worker.model ?? 'default model', worker.reasoningEffort ?? 'default effort', worker.permissionMode].filter(Boolean).join(' · ')}`);
+      if (worker.description) console.log(`  ${worker.description}`);
+      console.log(`  myagents session start --worker=${shellQuoteArg(String(worker.name))} --agent ${shellQuoteArg(String(result.agentId))} -p "Describe the task"`);
+    }
+    return;
+  }
   if (group === 'session' && action === 'list') {
     printSessionList(result.data as Array<Record<string, unknown>>, result);
     return;
@@ -1283,7 +1321,7 @@ export function printResult(
     const messages = (session.messages as Array<Record<string, unknown>>) ?? [];
     for (const message of messages) {
       console.log(`${String(message.role)}  ${String(message.id)}`);
-      console.log(String(message.content ?? ''));
+      console.log(Array.isArray(message.blocks) ? formatSessionHistoryBlocks(message.blocks) : String(message.content ?? ''));
       console.log('');
     }
     if (messages.length === 0) console.log('(no readable text messages)');
@@ -2822,7 +2860,8 @@ function printTaskDetail(task: Record<string, unknown>): void {
   console.log(`  IM target:      ${JSON.stringify(notif?.im ?? { type: 'off' })}`);
   console.log(`  Default source: ${notif?.source ?? 'default'}`);
   if (notif?.error) console.log(`  Unavailable:    ${notif.error}`);
-  const destination = task.notificationDestination as { label?: string; availability?: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean } | undefined;
+  const destination = task.notificationDestination as { label?: string; availability?: string; reason?: string; events?: string[]; executionResultsSubscribed?: boolean; primarySession?: string } | undefined;
+  if (destination?.primarySession) console.log(`  Main chat:      ${destination.primarySession}`);
   const events = destination?.events ?? notif?.events;
   if (Array.isArray(events)) console.log(`  Events:         ${events.join(', ') || '(none)'}`);
   if (typeof destination?.executionResultsSubscribed === 'boolean') {
@@ -2830,14 +2869,19 @@ function printTaskDetail(task: Record<string, unknown>): void {
   }
   if (destination) console.log(`  Destination:    ${destination.label} (${destination.availability})${destination.reason ? ` — ${destination.reason}` : ''}`);
   const lastExecution = task.lastExecution as Record<string, unknown> | undefined;
-  const decision = lastExecution?.notification as { reason: string; events: string[]; subscribedEvents: string[]; deliveryId?: string } | undefined;
+  const decision = lastExecution?.notification as { reason: string; events: string[]; subscribedEvents: string[]; deliveryId?: string; primaryDeliveryId?: string } | undefined;
   if (lastExecution) {
     console.log(`  Last execution: ${decision ? `${decision.reason}; events=${decision.events.join(', ')}; subscribed=${decision.subscribedEvents.join(', ') || '(none)'}${decision.deliveryId ? `; delivery=${decision.deliveryId}` : ''}` : 'notification decision not recorded (older execution)'}`);
   }
   const notifications = task.notificationDeliveries as Array<Record<string, unknown>> | undefined;
   if (notifications?.length) {
     const latest = notifications[notifications.length - 1];
-    console.log(`  Latest:         ${latest.state} (${latest.id})${latest.error ? ` — ${latest.error}` : ''}`);
+    console.log(`  Latest:         ${latest.state} (${latest.id})${latest.primaryWorkspaceId ? ' [main chat]' : ''}${latest.error ? ` — ${latest.error}` : ''}`);
+    const latestOtherRoute = notifications.findLast(delivery => Boolean(delivery.primaryWorkspaceId) !== Boolean(latest.primaryWorkspaceId));
+    if (latestOtherRoute) {
+      const route = latestOtherRoute.primaryWorkspaceId ? 'Main chat' : 'IM';
+      console.log(`  ${route} delivery: ${latestOtherRoute.state} (${latestOtherRoute.id})${latestOtherRoute.error ? ` — ${latestOtherRoute.error}` : ''}`);
+    }
   }
 
   // Sessions + source Record
@@ -3405,7 +3449,8 @@ async function main(): Promise<void> {
       || code === 'caller_session_required'
       || code === 'watch_failed'
     ) process.exit(2);
-    if (code === 'MYAGENTS_UNAVAILABLE') process.exit(3);
+    if (action === 'start' && flags.worker !== undefined && code === 'MYAGENTS_UNAVAILABLE') process.exit(2);
+    if (code === 'MYAGENTS_UNAVAILABLE' || code === 'ARGUMENT_INVALID') process.exit(3);
     process.exit(1); // fallback
   }
 
@@ -3582,7 +3627,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'space/issue-list', 'space/issue-get', 'space/issue-comment', 'space/issue-comments', 'space/issue-comment-get',
   'space/issue-status', 'space/issue-claim', 'space/issue-close', 'space/issue-complete', 'space/issue-cancel-claim',
   'space/claim-local-task', 'space/attachment-download', 'space/attachment-add', 'space/attachment-inspect',
-  'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
+  'session/list', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
@@ -6638,6 +6683,9 @@ export function buildRequestBody(
 
   // ===== Agent / Session collaboration (PRD 0.4.3) =====
   if (group === 'session') {
+    if (action === 'workers') {
+      return { agentId: flags.agent ?? flags.agentId };
+    }
     if (action === 'list') {
       const agentId = typeof flags.agent === 'string' && flags.agent.trim()
         ? flags.agent.trim()
@@ -6685,7 +6733,11 @@ export function buildRequestBody(
         : typeof flags.agentId === 'string' && flags.agentId.trim()
           ? flags.agentId.trim()
           : '';
-      if (!agentId) {
+      const worker = typeof flags.worker === 'string' ? flags.worker.trim() : undefined;
+      if (flags.worker !== undefined && !worker) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: '--worker requires a name.' }, 3);
+      }
+      if (!agentId && !worker) {
         return exitAgentCliError(
           flags,
           {
@@ -6730,8 +6782,12 @@ export function buildRequestBody(
         }
         optionalOverrides[key] = raw.trim();
       }
+      if (worker && Object.keys(optionalOverrides).length) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: '--worker cannot be combined with execution override flags.' }, 3);
+      }
       return {
-        agentId,
+        ...(agentId ? { agentId } : {}),
+        ...(worker ? { worker } : {}),
         prompt: resolveSessionPromptText(flags, 'start'),
         replyBack: !flags.noReply,
         ...optionalOverrides,
@@ -7298,6 +7354,7 @@ function buildTaskEndConditions(
  *   --notificationBotChannelId <bot-id>     IM bot id (see `myagents im channels`)
  *   --notificationBotThread <chat-id>       Override bot routing thread / channel
  *   --notificationDesktop true|false        Toggle desktop notification (default true)
+ *   --notificationPrimarySession true|false Send results to the workspace’s main chat
  *   --notificationEvents execution,...     Optional replacement event filter;
  *                                         omit to use the host's defaults/inheritance
  */
@@ -7309,12 +7366,14 @@ function buildNotificationFromFlags(
   const channel = flags.notificationBotChannelId;
   const thread = flags.notificationBotThread;
   const desktop = flags.notificationDesktop;
+  const primary = flags.notificationPrimarySession;
   const events = flags.notificationEvents;
   if (
     target === undefined && targetFile === undefined
     && channel === undefined
     && thread === undefined
     && desktop === undefined
+    && primary === undefined
     && events === undefined
   ) {
     return undefined;
@@ -7327,6 +7386,15 @@ function buildNotificationFromFlags(
     const parsed = raw === 'off' || raw === 'current' ? { type: raw } : JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Notification target must be an object');
     out.im = parsed;
+  }
+  if (primary !== undefined) {
+    if (primary !== 'true' && primary !== 'false' && typeof primary !== 'boolean') {
+      return exitAgentCliError(flags, {
+        code: 'NOTIFICATION_PRIMARY_SESSION_INVALID',
+        error: '--notificationPrimarySession requires true or false.',
+      });
+    }
+    out.primarySession = primary === true || primary === 'true';
   }
   if (desktop !== undefined) {
     // Accept `true` / `false` strings (CLI parser leaves un-quoted bools as

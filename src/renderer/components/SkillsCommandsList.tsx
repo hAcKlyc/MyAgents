@@ -66,7 +66,9 @@ export default function SkillsCommandsList({
 
     // Track if we're in tab context (stable boolean that won't change)
     const isInTabContext = !!tabState;
-    const [loading, setLoading] = useState(true);
+    const [loadState, setLoadState] = useState<'initial' | 'refreshing' | 'ready'>('initial');
+    const loadRequests = useRef({ id: 0 });
+    const refreshing = loadState === 'refreshing';
     const [skills, setSkills] = useState<SkillItem[]>([]);
     const [commands, setCommands] = useState<CommandItem[]>([]);
     const [integrityIssues, setIntegrityIssues] = useState<SkillIntegrityIssue[]>([]);
@@ -91,7 +93,9 @@ export default function SkillsCommandsList({
     // Project scope is the effective project view: local plus global
     // candidates after winner resolution and persisted overrides.
     const loadData = useCallback(async () => {
-        setLoading(true);
+        const requests = loadRequests.current;
+        const requestId = ++requests.id;
+        setLoadState(state => state === 'initial' ? state : 'refreshing');
         try {
             if (scope === 'project') {
                 const response = await api.get<{
@@ -100,6 +104,7 @@ export default function SkillsCommandsList({
                     commands: CommandItem[];
                     integrityIssues?: SkillIntegrityIssue[];
                 }>(buildEndpoint('/api/project-capabilities'));
+                if (requestId !== requests.id) return;
                 if (response.success) {
                     setSkills(response.skills);
                     setCommands(response.commands);
@@ -110,6 +115,7 @@ export default function SkillsCommandsList({
                     api.get<SkillsListResponse>(buildEndpoint(`/api/skills?scope=${scope}`)),
                     api.get<{ success: boolean; commands: CommandItem[] }>(buildEndpoint(`/api/command-items?scope=${scope}`)),
                 ]);
+                if (requestId !== requests.id) return;
                 if (skillsRes.success) {
                     setSkills(skillsRes.skills);
                     setIntegrityIssues(skillsRes.integrityIssues ?? []);
@@ -117,14 +123,14 @@ export default function SkillsCommandsList({
                 if (commandsRes.success) setCommands(commandsRes.commands);
             }
         } catch {
-            toastRef.current.error(tRef.current('agentSettings.common.loadFailed'));
+            if (requestId === requests.id) toastRef.current.error(tRef.current('agentSettings.common.loadFailed'));
         } finally {
-            setLoading(false);
+            if (requestId === requests.id) setLoadState('ready');
         }
     }, [scope, api, buildEndpoint]);
 
     const handleProjectCapabilityToggle = useCallback(async (capabilityId: string, enabled: boolean) => {
-        if (scope !== 'project' || savingCapabilityIds.size > 0) return;
+        if (scope !== 'project' || refreshing || savingCapabilityIds.size > 0) return;
         const previousSkills = skills;
         const previousCommands = commands;
         setSkills(current => current.map(item => item.capabilityId === capabilityId ? { ...item, enabled } : item));
@@ -164,10 +170,12 @@ export default function SkillsCommandsList({
                 return next;
             });
         }
-    }, [agentDir, api, commands, isInTabContext, loadData, savingCapabilityIds.size, scope, skills]);
+    }, [agentDir, api, commands, isInTabContext, loadData, refreshing, savingCapabilityIds.size, scope, skills]);
 
     useEffect(() => {
+        const requests = loadRequests.current;
         loadData();
+        return () => { requests.id++; };
     }, [loadData, refreshKey]);
 
 
@@ -341,7 +349,7 @@ export default function SkillsCommandsList({
         }
     }, [deleteTarget, loadData, api, buildEndpoint]);
 
-    if (loading) {
+    if (loadState === 'initial') {
         return (
             <div className="flex h-full items-center justify-center">
                 <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
@@ -350,7 +358,7 @@ export default function SkillsCommandsList({
     }
 
     return (
-        <div className="p-6">
+        <div className="p-6" aria-busy={refreshing}>
             {/* Skills Section */}
             <div className="mb-8">
                 <div className="mb-4 flex items-center justify-between">
@@ -388,7 +396,7 @@ export default function SkillsCommandsList({
                                 onToggleEnabled={scope === 'project' && skill.capabilityId && !skill.required
                                     ? handleProjectCapabilityToggle
                                     : undefined}
-                                saving={savingCapabilityIds.size > 0}
+                                saving={refreshing || savingCapabilityIds.size > 0}
                             />
                         ))}
                     </div>
@@ -437,7 +445,7 @@ export default function SkillsCommandsList({
                                 onToggleEnabled={scope === 'project' && cmd.capabilityId
                                     ? handleProjectCapabilityToggle
                                     : undefined}
-                                saving={savingCapabilityIds.size > 0}
+                                saving={refreshing || savingCapabilityIds.size > 0}
                             />
                         ))}
                     </div>

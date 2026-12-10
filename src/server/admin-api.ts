@@ -4702,7 +4702,7 @@ emits a warning when you do):
                                           offset/Z required; offset MUST be
                                           +HH:MM, not +HH)
 
-IM / desktop notification:
+Task notifications:
   From an active Channel conversation, omitted IM target returns to that exact Channel + sessionKey (ordinary and Team AI alike). During a Task, it inherits that execution's frozen policy, including off. GUI/global/external CLI without context defaults to off.
   --notificationTarget off|current|<JSON>  Explicit target; current requires an exact host conversation
   --notificationTargetFile <path>          Read the same JSON target from a file
@@ -4710,6 +4710,7 @@ IM / desktop notification:
            {"type":"recent-private","scope":"channel","channelId":"…"};
            {"type":"recent-private","scope":"agent","agentId":"…"}
   --notificationDesktop true|false        Independent desktop toggle
+  --notificationPrimarySession true|false Send Task results to the Agent assistant workspace’s main chat. Defaults on for new Tasks in an Agent assistant workspace, unless inherited from a Task in that workspace. Omit on update to keep the saved setting.
   --notificationEvents <comma-separated events>  Optional filter; explicit lists replace the default/inherited events; [] subscribes to none
   For ordinary delegation without a parent Task, omit --notificationEvents to receive every successful/failed AI execution result through enabled notification targets.
   On create, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
@@ -4846,7 +4847,7 @@ Related:
     effect:
       'Creates a Todo Task in the current workspace. Omit workspace flags normally; pass both only for explicit cross-workspace creation.',
     options:
-      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time\n  --intervalMinutes <n> Fixed interval; --startAt controls the first tick\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
+      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time\n  --intervalMinutes <n> Fixed interval; --startAt controls the first tick\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the Agent assistant workspace’s main chat (default on)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
     mutation:
       'Persists Todo only; does not start AI. A recurring interval without startAt gets its first tick about 2 seconds after task run.',
     output:
@@ -4879,7 +4880,7 @@ Related:
     effect:
       'Updates the existing Task under its authoritative lock; omitted fields stay unchanged.',
     options:
-      '  <taskId>             Required Task id\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride',
+      '  <taskId>             Required Task id\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride\n  --notificationPrimarySession true|false Set main chat delivery (omit to keep the saved setting)',
     mutation: 'Rejected while Running/Verifying; does not start AI.',
     output: 'Authoritative updated Task and docs.',
     example: 'myagents task update <taskId> --intervalMinutes 30 --json',
@@ -5647,6 +5648,7 @@ the target device's original Session and configuration; no cloud execution.
 
 Choose by context intent:
   Fresh context:       session start --agent <agentId> -p "<prompt>"
+  Worker Agent (工作 Agent): session workers → session start --worker <name> -p "<prompt>"
   Reuse known context: session send <sessionId> -p "<prompt>"
   Observe only:        session watch <sessionId>
 
@@ -5659,12 +5661,13 @@ accepted the request, not that work completed. By default the final target turn
 is pushed back as a <myagents-session-event type="send.result"> block. The target
 runs with its own Agent/Session configuration and permissions.
 For scheduled or durable work with run tracking, use task readme instead.
-get reads visible transcript text; state reads the current three-state activity.
+get reads visible text and top-level tool names; state reads the current three-state activity.
 watch observes completion without assigning work or approving it remotely.
 
 Run exact leaf help for flags, output, exit codes, and recovery:
   myagents session list --help
   myagents session start --help
+  myagents session workers --help
   myagents session send --help
   myagents session watch --help
   myagents session state --help
@@ -5703,7 +5706,7 @@ RECOVERY
   Archived Agent history remains readable; hidden targets are rejected and
   identity conflicts fail closed with diagnostics.`,
 
-  'session/get': `myagents session get <sessionId> — Read visible transcript text
+  'session/get': `myagents session get <sessionId> — Read visible transcript and tool names
 
 WHEN TO CALL
   Inspect what was asked and answered in an existing local or remote Session.
@@ -5718,14 +5721,16 @@ OPTIONS
 OUTPUT
   success and session: id, messages, hasMoreBefore, isLive, liveSessionState,
   snapshotRevision. Messages contain id, role, timestamp, content and available
-  turnId/transcriptState. Only visible user/request and assistant text is included;
-  hidden reminder instructions, automatic result/watch events, thinking and tool
-  blocks are omitted. Pagination counts readable messages in chronological order.
+  turnId/transcriptState. content is plain visible text. Assistant messages with
+  named top-level tool calls also have ordered blocks in JSON, or toolCalls[...]
+  lines in plain output. Tool-only messages count toward pagination and have empty
+  content. Cross-device reads use text-only pagination when either device is older.
+  Tool arguments and results, nested calls, thinking and hidden events are omitted.
   Active liveSessionState uses idle/running/waiting_user_action, as session state does.
   waiting_user_action requires the target user to approve, confirm or answer.
   With no live owner, isLive=false and liveSessionState=null; this is absence of
-  live observation. An early turn may have no assistant text yet. This is a text
-  transcript, not a tool-progress feed or proof that a particular request succeeded.
+  live observation. An early turn may have no assistant text yet. A recorded tool
+  name does not prove execution, approval or success.
 IDENTITY / PERMISSIONS
   Read the original target Session; the caller does not adopt or override it.
 EXAMPLE
@@ -5735,7 +5740,18 @@ RECOVERY
   latest page again. Exit 0 means the read succeeded; CLI argument errors exit 2,
   owner/query errors exit nonzero. Use session state for current activity.`,
 
-  'session/start': `myagents session start --agent <agentId> — Start clean work
+  'session/workers': `myagents session workers [--agent <agentId>] [--json]
+
+List saved Worker Agent presets (工作 Agent in the UI) in a local workspace.
+Inside a MyAgents Session, omit --agent to use the current workspace. External
+callers must pass a local Agent ID from myagents agent list. This command never
+starts a Session.`,
+
+  'session/start': `myagents session start — Start clean work
+
+USAGE
+  myagents session start --agent <agentId> -p "<prompt>"
+  myagents session start --worker <name> [--agent <agentId>] -p "<prompt>"
 
 WHEN TO CALL
   When the target Agent should work in a brand-new isolated context. Use send
@@ -5749,7 +5765,9 @@ EFFECT
   modify the target Agent's persisted defaults or IM Channels.
 
 OPTIONS
-  --agent <agentId>          Required target from agent list
+  --agent <agentId>          Target from agent list. Optional for Workers inside their workspace.
+  --worker <name>            Worker Agent (工作 Agent) preset from session workers.
+                             Cannot combine with execution overrides.
   -p, --prompt TEXT          Short single-line prompt; exclusive with --prompt-file
   --prompt-file <path|->     Prompt file or '-' for stdin/heredoc (maximum 1 MB)
   --runtime <runtime>        Optional one-shot runtime for local Agents (builtin|dsh|claude-code|codex|antigravity)
@@ -7406,22 +7424,28 @@ export function handleCronExit(payload: { reason?: string }): AdminResponse {
  * IM bot. Used by AI to nudge itself into the next reasoning cycle when it
  * needs another turn (e.g., long-running task that just produced new state).
  *
- * Only meaningful inside an IM session — there is no "current bot" outside
- * one, so we reject early instead of silently no-oping.
+ * A desktop primary can wake its owning Agent even without an IM connection.
  */
 export async function handleImWake(payload: {
   text?: string;
 }): Promise<AdminResponse> {
-  const ctx = getImMediaContext();
-  if (!ctx) {
-    return {
-      success: false,
-      error:
-        'No IM context in this session. `myagents im wake` only works inside an IM Bot / Agent Channel session.',
-    };
+  let botId = getImMediaContext()?.botId;
+  if (!botId && process.env.MYAGENTS_SIDECAR_ID) {
+    try {
+      const { readChannelScope } = await import('./tools/channel-messaging');
+      const scope = await readChannelScope();
+      if (scope?.isPrimarySession === true && typeof scope.primaryAgentId === 'string') {
+        botId = scope.primaryAgentId;
+      }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  if (!botId) {
+    return { success: false, error: 'Heartbeat wake requires an IM conversation or a personal Agent primary session.' };
   }
   const resp = await managementApi('/api/im/wake', 'POST', {
-    botId: ctx.botId,
+    botId,
     text: payload.text || undefined,
   });
   if (resp.ok) {
@@ -9206,6 +9230,7 @@ export async function handleSessionList(payload: {
         ) ?? null,
       model: session.model ?? null,
       origin: session.origin ?? null,
+      ...(session.workerOrigin ? { workerId: session.workerOrigin.workerId, workerName: session.workerOrigin.workerName } : {}),
     }));
   return {
     success: true,
@@ -9221,7 +9246,7 @@ export async function handleSessionGet(payload: {
   sessionId?: unknown;
   limit?: unknown;
   before?: unknown;
-}): Promise<AdminResponse> {
+}, projection?: import('./session-text-projection').SessionTextPageInput['projection']): Promise<AdminResponse> {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
   if (!sessionId) {
     return { success: false, code: 'SESSION_ID_REQUIRED', error: 'session get requires <sessionId>.' };
@@ -9230,6 +9255,7 @@ export async function handleSessionGet(payload: {
     const { readSessionTextPage } = await import('./session-text-projection');
     return await readSessionTextPage({
       sessionId,
+      ...(projection ? { projection } : {}),
       ...(payload.limit === undefined ? {} : { limit: Number(payload.limit) }),
       ...(typeof payload.before === 'string' && payload.before.trim()
         ? { before: payload.before.trim() }

@@ -18,3 +18,10 @@ export async function detectRuntimeInstallation(runtime: RuntimeType, source?: R
   if (runtime === 'codex' && source === 'managed-provider') return isManagedCodexRuntimeInstalled();
   return isRuntimeSupported(runtime) && (await (await getExternalRuntime(runtime)).detect({ includeVersion: false })).installed;
 }
+
+
+/** Workers need native login and unattended support before an admission receipt. */
+export async function checkWorkerRuntimeLogin(runtime: RuntimeType): Promise<boolean> {
+  const owner = await getExternalRuntime(runtime);
+  return owner.checkUnattendedLogin?.(AbortSignal.timeout(8_000)) ?? true;
+}

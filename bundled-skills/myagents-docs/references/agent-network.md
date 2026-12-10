@@ -38,7 +38,7 @@ Agent 网络是同账号设备间的在线协作能力。开放 Agent 不等于�
 - `session list --agent`：查可复用历史上下文，不证明此刻正在运行。
 - `session start`：在目标 Agent 下创建新的隔离 Session。
 - `session send`：在已知 Session 中继续工作，保留它的上下文。
-- `session get`：分页读取可见用户/协作请求与 assistant 正文，不输出思考、工具参数或隐藏结果控制事件。
+- `session get`：分页读取可见用户及协作请求、助手正文与顶层工具名。纯工具消息也参与分页。跨设备一端为旧版时沿用纯正文分页。思考、工具参数和结果及隐藏控制事件均省略。记录到工具名无法证明已审批、执行或成功。
 - `session state`：按需只读 `idle / running / waiting_user_action`，不启动 AI。
 - `session watch`：一次性观察真实执行轮次；`session watches/unwatch` 管理当前调用方的观察。
 

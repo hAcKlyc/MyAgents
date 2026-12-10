@@ -99,6 +99,8 @@ describe('agentConfigService template Agent defaults', () => {
     });
 
     expect(agent.enabled).toBe(true);
+    expect(agent.primaryImAutoBindState).toBe('armed');
+    expect(buildAgentForProject({ ...sourceProject, purpose: 'team-ai' }, { templates }).primaryImAutoBindState).toBeUndefined();
     expect(agent.name).toBe('From Template');
     expect(agent.icon).toBe('lightning');
     expect(agent.heartbeat).toEqual(templates[0].agentDefaults!.heartbeat);

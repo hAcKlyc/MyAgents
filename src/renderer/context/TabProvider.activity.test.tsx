@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { track } from '@/analytics';
 import * as largeValueRefs from '@/api/largeValueRef';
+import { releaseTabSession } from '@/api/tauriClient';
 import type { SseEventMetadata } from '@/api/SseConnection';
 import {
   createSessionResourceTransitionState,
@@ -56,7 +57,7 @@ const sseHarness = vi.hoisted(() => {
     isActive: vi.fn(() => state.connected),
     getConnectionGeneration: vi.fn(() => state.generation),
   };
-  return { state, connection };
+  return { state, connection, create: vi.fn(() => connection) };
 });
 
 const tauriHarness = vi.hoisted(() => ({
@@ -72,10 +73,9 @@ const composerHarness = vi.hoisted(() => ({
   fileService: { isAvailable: true, listSlashCommands: async () => [] },
 }));
 
-vi.mock('@/api/sessionHandoverClient', () => ({ newDesktopSession: tauriHarness.newDesktopSession }));
 
 vi.mock('@/api/SseConnection', () => ({
-  createSseConnection: () => sseHarness.connection,
+  createSseConnection: sseHarness.create,
 }));
 
 vi.mock('@/config/useConfigData', () => ({
@@ -144,7 +144,7 @@ vi.mock('@/utils/tauriListen', () => ({
   }),
 }));
 
-function Probe({ onSubmitted }: { onSubmitted?: () => void }) {
+function Probe({ onSubmitted, migrationTarget = 'session-migrated-b' }: { onSubmitted?: () => void; migrationTarget?: string }) {
   const {
     sessionId,
     isLoading,
@@ -227,14 +227,14 @@ function Probe({ onSubmitted }: { onSubmitted?: () => void }) {
         const failed = historyMessages.find(message => message.deliveryStatus === 'failed');
         if (failed) void sendMessage('hello', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, failed.id);
       }}>resend failed message</button>
-      <button type="button" onClick={() => void resetSession()}>reset session</button>
+      <button type="button" onClick={() => void resetSession({ prepare: tauriHarness.newDesktopSession, open: async () => false })}>reset session</button>
       <button type="button" onClick={() => void stopResponse()}>stop response</button>
       <button type="button" onClick={() => {
         void retryCurrentSessionRestore('m2').then(result => {
           if (result.restored) setRetryRestoreTargetPresent(result.targetMessagePresent);
         });
       }}>retry restore</button>
-      <button type="button" onClick={() => void adoptMigratedSession('session-migrated-b', { sidecarAlreadyMigrated: true })}>adopt migrated session</button>
+      <button type="button" onClick={() => void adoptMigratedSession(migrationTarget, { sidecarAlreadyMigrated: true })}>adopt migrated session</button>
       <button type="button" onClick={() => void cancelQueuedMessage('queue-stale-cancel')}>cancel stale</button>
       <button type="button" onClick={() => void forceExecuteQueuedMessage('queue-stale-force')}>force stale</button>
       <button type="button" onClick={() => void respondAskUserQuestion(pendingAskUserQuestion?.requestId ?? '', { 0: 'One' }).catch(() => undefined)}>answer question</button>
@@ -494,6 +494,56 @@ describe('TabProvider sub-agent lifecycle projection', () => {
 });
 
 describe('TabProvider session activity ownership', () => {
+  it.each([
+    ['old-primary', 'baseline'],
+    ['pending-source', 'baseline'],
+    ['old-primary', 'superseded'],
+  ] as const)('retires the published predecessor %s on %s', async (source, outcome) => {
+    tauriHarness.proxyFetch.mockImplementation(() => new Promise(() => {}));
+    let status: StatusHandler | undefined;
+    const targetConnection = {
+      ...sseHarness.connection,
+      setStatusHandler: vi.fn((handler: StatusHandler) => { status = handler; }),
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      isActive: vi.fn(() => true),
+    };
+    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'target-published' });
+    function NewPrimaryButton({ adopt }: { adopt: (target: string) => void }) {
+      const { resetSession } = useTabState();
+      return <button onClick={() => void resetSession({ prepare: tauriHarness.newDesktopSession, open: async (_source, target) => {
+        adopt(target.newSessionId); return true;
+      } })}>rotate primary</button>;
+    }
+    function Owner() {
+      const [session, setSession] = useState<string>(source);
+      return <TabProvider tabId="primary-tab" agentDir="/tmp/primary" sessionId={session} claimSessionOpeningTransition={allowSessionOpening}>
+        <NewPrimaryButton adopt={setSession} />
+        <button onClick={() => setSession('pending-unrelated')}>open unrelated</button>
+      </TabProvider>;
+    }
+    render(<Owner />);
+    await waitFor(() => expect(sseHarness.connection.connect).toHaveBeenCalledOnce());
+    sseHarness.create.mockReturnValueOnce(targetConnection);
+    fireEvent.click(screen.getByText('rotate primary'));
+    await waitFor(() => expect(targetConnection.connect).toHaveBeenCalledOnce());
+    expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
+    expect(releaseTabSession).not.toHaveBeenCalled();
+    expect(sseHarness.create).toHaveBeenCalledWith('primary-tab:target-published', expect.anything(), { type: 'tab', id: 'primary-tab' });
+    act(() => status?.('connected'));
+    act(() => sseHarness.state.eventHandler?.('chat:init', { sessionId: 'wrong-session' }, { connectionGeneration: 2 }));
+    expect(releaseTabSession).not.toHaveBeenCalled();
+    expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
+    if (outcome === 'baseline') {
+      act(() => sseHarness.state.eventHandler?.('chat:init', { sessionId: 'target-published', sessionState: 'idle' }, { connectionGeneration: 2 }));
+    } else {
+      fireEvent.click(screen.getByText('open unrelated'));
+    }
+    await waitFor(() => expect(releaseTabSession).toHaveBeenCalledWith(source, 'primary-tab', { preserveWork: true }));
+    expect(sseHarness.connection.disconnect).toHaveBeenCalledOnce();
+    if (outcome === 'baseline') expect(targetConnection.disconnect).not.toHaveBeenCalled();
+  });
+
   it('preserves structured operation error codes across the Tab API boundary', async () => {
     const response = new Response(JSON.stringify({
       success: false,
@@ -545,6 +595,34 @@ describe('TabProvider session activity ownership', () => {
       expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
     },
   );
+
+  it('keeps the original desktop input annotation on a V1 live queued turn', async () => {
+    const sessionId = 'pending-v1-queued-draft';
+    render(<TabProvider tabId="v1-queued-draft" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    const desktopQuery = { visibleText: '<system-reminder>My example</system-reminder>' };
+
+    emit('queue:started', { sessionId, queueId: 'next', userMessage: {
+      id: 'next-user', role: 'user', content: desktopQuery.visibleText,
+      desktopQuery, timestamp: new Date(0).toISOString(),
+    } });
+
+    expect(JSON.parse(screen.getByTestId('history-contracts').textContent!)).toEqual([desktopQuery]);
+  });
+
+  it('settles a quiet heartbeat without badging an inactive tab', async () => {
+    const onUnreadChange = vi.fn();
+    render(<TabProvider tabId="heartbeat" agentDir="/tmp/workspace" sessionId="pending-heartbeat" isActive={false} onUnreadChange={onUnreadChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    emit('chat:message-chunk', 'HEARTBEAT_OK');
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-complete', { silent_heartbeat: true });
+    expect(onUnreadChange).not.toHaveBeenCalled();
+    expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
+    emit('chat:message-complete', {});
+    expect(onUnreadChange).toHaveBeenCalledExactlyOnceWith(true);
+  });
 
   it.each([false, true])('keeps V2 queued execution active when the previous terminal is delayed (mid-turn: %s)', async midTurnBreak => {
     const sessionId = 'pending-delayed-terminal';
@@ -1781,7 +1859,7 @@ describe('TabProvider session activity ownership', () => {
       runtime: 'builtin',
     });
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-refused-upgrade'));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-refused-upgrade', { expectedSourceSessionId: 'pending-refused-upgrade' }));
     expect(readActivity().sessionId).toBe('pending-refused-upgrade');
     expect(tauriHarness.proxyFetch.mock.calls.some(([url]) =>
       url.includes('/sessions/real-refused-upgrade'),
@@ -1812,7 +1890,7 @@ describe('TabProvider session activity ownership', () => {
       runtime: 'builtin',
     });
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-delayed-upgrade'));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('real-delayed-upgrade', { expectedSourceSessionId: 'pending-delayed-upgrade' }));
     expect(readActivity().sessionId).toBe('pending-delayed-upgrade');
 
     await act(async () => {
@@ -1856,7 +1934,7 @@ describe('TabProvider session activity ownership', () => {
       JSON.stringify({ id: 'real-birth', runtime: 'dsh' }),
     ));
     expect(screen.getByTestId('live-runtime-session-id')).toHaveTextContent('real-birth');
-    expect(onSessionIdChange).toHaveBeenCalledWith('real-birth');
+    expect(onSessionIdChange).toHaveBeenCalledWith('real-birth', { expectedSourceSessionId: 'pending-birth-metadata' });
     expect(tauriHarness.proxyFetch.mock.calls.some(([url]) =>
       url === 'http://127.0.0.1:1234/sessions/real-birth?limit=1',
     )).toBe(true);
@@ -2023,7 +2101,6 @@ describe('TabProvider session activity ownership', () => {
   });
 
   it('keeps the live SSE owner when reset upgrades a real session on the same sidecar', async () => {
-    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'session-reset-b', createNewSidecar: false });
     let resolveSessionC!: (response: Response) => void;
     const sessionCResponse = new Promise<Response>((resolve) => {
       resolveSessionC = resolve;
@@ -2063,7 +2140,7 @@ describe('TabProvider session activity ownership', () => {
           onSessionIdChange={onSessionIdChange}
           claimSessionOpeningTransition={allowSessionOpening}
         >
-          <Probe />
+          <Probe migrationTarget="session-reset-b" />
         </TabProvider>,
       );
       return true;
@@ -2077,7 +2154,7 @@ describe('TabProvider session activity ownership', () => {
         onSessionIdChange={onSessionIdChange}
         claimSessionOpeningTransition={allowSessionOpening}
       >
-        <Probe />
+        <Probe migrationTarget="session-reset-b" />
       </TabProvider>,
     );
 
@@ -2086,9 +2163,9 @@ describe('TabProvider session activity ownership', () => {
     sseHarness.connection.disconnect.mockClear();
     sseHarness.connection.connect.mockClear();
 
-    fireEvent.click(screen.getByRole('button', { name: 'reset session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'adopt migrated session' }));
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('session-reset-b', { sidecarAlreadyMigrated: true, newConversation: true }));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('session-reset-b', { sidecarAlreadyMigrated: true }));
     await waitFor(() => expect(readActivity().sessionId).toBe('session-reset-b'));
     expect(sseHarness.connection.disconnect).not.toHaveBeenCalled();
     expect(sseHarness.connection.connect).not.toHaveBeenCalled();
@@ -2129,7 +2206,7 @@ describe('TabProvider session activity ownership', () => {
         onSessionIdChange={onSessionIdChange}
         claimSessionOpeningTransition={allowSessionOpening}
       >
-        <Probe />
+        <Probe migrationTarget="session-reset-b" />
       </TabProvider>,
     );
     await waitFor(() => expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(1));
@@ -2145,7 +2222,7 @@ describe('TabProvider session activity ownership', () => {
         onSessionIdChange={onSessionIdChange}
         claimSessionOpeningTransition={allowSessionOpening}
       >
-        <Probe />
+        <Probe migrationTarget="session-reset-b" />
       </TabProvider>,
     );
     await waitFor(() => expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(1));
@@ -2175,7 +2252,6 @@ describe('TabProvider session activity ownership', () => {
   });
 
   it('moves reset scope before parent adoption without letting connected status relabel it', async () => {
-    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'session-reset-race-b', createNewSidecar: false });
     let resolveAdoption!: (accepted: boolean) => void;
     const adoption = new Promise<boolean>((resolve) => {
       resolveAdoption = resolve;
@@ -2233,16 +2309,16 @@ describe('TabProvider session activity ownership', () => {
         onSessionIdChange={onSessionIdChange}
         claimSessionOpeningTransition={claimSessionOpeningTransition}
       >
-        <Probe />
+        <Probe migrationTarget="session-reset-race-b" />
       </TabProvider>,
     );
 
     await waitFor(() => expect(sseHarness.state.connected).toBe(true));
     sseHarness.connection.disconnect.mockClear();
     sseHarness.connection.connect.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'reset session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'adopt migrated session' }));
 
-    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('session-reset-race-b', { sidecarAlreadyMigrated: true, newConversation: true }));
+    await waitFor(() => expect(onSessionIdChange).toHaveBeenCalledWith('session-reset-race-b', { sidecarAlreadyMigrated: true }));
     expect(readActivity().sessionId).toBe('session-reset-race-b');
 
     act(() => {
@@ -2285,7 +2361,7 @@ describe('TabProvider session activity ownership', () => {
         onSessionIdChange={onSessionIdChange}
         claimSessionOpeningTransition={claimSessionOpeningTransition}
       >
-        <Probe />
+        <Probe migrationTarget="session-reset-race-b" />
       </TabProvider>,
     );
     await act(async () => {
@@ -2579,9 +2655,7 @@ describe('TabProvider session activity ownership', () => {
 
   it.each([
     { boundary: 'migration', format: 1 }, { boundary: 'migration', format: 2 },
-    { boundary: 'reset', format: 1 }, { boundary: 'reset', format: 2 },
-  ])('recovers the first offline IM turn after $boundary (V$format)', async ({ boundary, format }) => {
-    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'session-migrated-b', createNewSidecar: false });
+  ])('recovers the first offline IM turn after $boundary (V$format)', async ({ format }) => {
     let targetReads = 0;
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => {
       const target = url.includes('/sessions/session-migrated-b?');
@@ -2605,7 +2679,7 @@ describe('TabProvider session activity ownership', () => {
       onSessionIdChange={onSessionIdChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
     await waitFor(() => expect(screen.getByTestId('session-loading')).toHaveTextContent('false'));
     await waitFor(() => expect(sseHarness.state.connected).toBe(true));
-    fireEvent.click(screen.getByRole('button', { name: boundary === 'migration' ? 'adopt migrated session' : 'reset session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'adopt migrated session' }));
     await waitFor(() => expect(readActivity().sessionId).toBe('session-migrated-b'));
     // An empty newborn stays on the immediate live path.
     emit('chat:init', { sessionId: 'session-migrated-b', snapshotRevision: 0, sessionState: 'idle' });

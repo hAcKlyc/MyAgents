@@ -1,7 +1,6 @@
 import {
   BanIcon,
   EyeIcon,
-  FileEditIcon,
   LockOpenIcon,
   ShieldCheckIcon,
   ShieldQuestionIcon,
@@ -25,12 +24,12 @@ const PERMISSION_MODE_ICONS: Partial<Record<string, AppIconComponent>> = {
   default: ShieldQuestionIcon,
   manual: ShieldQuestionIcon,
   dontAsk: BanIcon,
-  acceptEdits: FileEditIcon,
+  acceptEdits: ShieldQuestionIcon,
   'accept-edits': ShieldQuestionIcon,
   'dangerously-skip-permissions': LockOpenIcon,
   bypassPermissions: LockOpenIcon,
   suggest: ShieldQuestionIcon,
-  'auto-edit': FileEditIcon,
+  'auto-edit': ShieldQuestionIcon,
   'full-auto': ShieldCheckIcon,
   'no-restrictions': LockOpenIcon,
 };

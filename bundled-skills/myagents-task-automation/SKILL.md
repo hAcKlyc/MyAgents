@@ -146,6 +146,8 @@ myagents task run <taskId> --json
 
 执行 Session 与通知收件人是两个独立选择。普通 Agent 和 Team AI 都默认回发起的 Channel + sessionKey；GUI 或无宿主上下文的 CLI 默认关闭 IM。创建后从 `task get` 核对最终规则、来源和可用性，不能从 prompt 中猜来源 ID。
 
+在 Agent 助理工作区，新普通 Task 默认把命中的结果交给主对话 Agent 响应。优先使用同工作区父 Task 已保存的主对话设置。用 `--notificationPrimarySession true|false` 显式覆盖。更新时省略此参数保留原设置；`--notificationTarget off` 只关闭 IM。通过 `task get` 核对主对话策略和交接，`handed-off` 表示该会话已接纳输入。
+
 普通委托希望每轮执行结束都回报时，通常省略 `--notificationEvents` 即可：没有可继承的父 Task 事件订阅时，默认订阅 `execution,done,blocked,endCondition`，覆盖每轮成功或失败的执行结果。执行 Task 中创建后续 Task 时，省略该参数会继承父 Task 本轮已确定的事件订阅（包括空数组）；更新时省略则保持原值。IM 回报仍需通知目标已启用。
 
 只有需要筛选通知时才显式设置 `--notificationEvents`。显式列表会替换默认或继承的事件订阅；`'[]'` 关闭所有事件。同一次结算命中多个订阅只生成一条通知。

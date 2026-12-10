@@ -1,441 +1,319 @@
 # MyAgents IM 集成架构
 
-> 本文定义 Agent Channel/IM 的 transport、Session 路由、Reply、交互与生命周期边界。OpenClaw loader、SDK shim 和 Bridge HTTP 协议的细节见 [`plugin_bridge_architecture.md`](plugin_bridge_architecture.md)；系统提示词与隐藏消息见 [`system_prompt_architecture.md`](system_prompt_architecture.md) 和 [`system_reminder_protocol.md`](system_reminder_protocol.md)。
+> 本文定义 Agent Channel / IM 的传输边界、Session 路由、回复投递、交互与生命周期规则。OpenClaw 插件加载、SDK shim、加载期兼容补丁、回复协议重试、Bridge MCP 预热及飞书卡片适配的完整实现见 [`plugin_bridge_architecture.md`](plugin_bridge_architecture.md)；系统提示词与逐轮隐藏消息见 [`system_prompt_architecture.md`](system_prompt_architecture.md) 与 [`system_reminder_protocol.md`](system_reminder_protocol.md)。
 
 ## 1. 核心边界
 
-IM 采用“Rust 持有连接，Node Runtime 持有 AI turn”的分层：
+IM 模块遵循「Rust 持有平台连接，Node Runtime 负责 AI 执行」的分层设计：
 
-| 层 | Owner | 职责 |
-|---|---|---|
-| Channel transport | Rust `im/` | 平台连接、入站、出站、重连、白名单、群激活 |
-| Plugin transport | 独立 Node Plugin Bridge | 加载 OpenClaw Channel Plugin，执行插件 reply renderer |
-| Session routing | Rust `SessionRouter` + `SidecarManager` | peer→Product Session、Sidecar ensure/release、buffer |
-| AI turn | Node Sidecar `SessionEngine` | Runtime admission、prompt、工具、transcript 与 terminal |
-| UI | Renderer | 配置 intent、status 与交互投影；不拥有连接或 Session |
+| 层次 | 负责模块 | 职责 |
+| --- | --- | --- |
+| 原生传输层 | Rust `src-tauri/src/im/` | 平台连接、入站/出站、重连、访问控制、群激活 |
+| 插件传输层 | 独立 Node Plugin Bridge | 加载 OpenClaw 渠道插件并执行插件侧回复渲染 |
+| Session 路由层 | Rust `SessionRouter` + `SidecarManager` | peer 到 Product Session 映射、Sidecar 启停租约与消息缓冲 |
+| AI 执行层 | Node Sidecar `SessionEngine` | Runtime 调度、提示词组装、工具调用、记录持久化与终态上报 |
+| 界面层 | Renderer | 配置编辑提交、运行状态与交互展示（不持有连接或 Session） |
 
-Transport 与 AI 生命周期彼此独立。Sidecar crash 时 Rust可以保留连接并缓冲新消息；Channel stop时必须释放其 Sidecar owner 和 Plugin Bridge资源，不能仅靠 config refresh。
+传输层与 AI 进程生命周期相互独立：Sidecar 崩溃时 Rust 可保持平台连接并缓冲新入站消息；渠道停止时必须释放其持有的 Sidecar 租约与 Bridge 资源，不得仅靠刷新配置处理。
 
-当前产品模型是 Agent 拥有多个独立 Channel。legacy standalone IM Bot命令和存储只保留兼容读取/转发；新代码进入 Agent Channel lifecycle，不扩展旧模型。
+当前产品模型为「单个 Agent 拥有多个独立 Channel」。旧版独立 IM Bot 仅保留兼容读取与转发，新能力统一进入 Agent Channel 体系。
 
-## 2. Agent、Project 与 Channel desired state
+## 2. Agent、Project 与 Channel 期望状态
 
-`Project.agentId` 选择 AgentConfig，`Project.path` 提供 Project-backed工作目录。Agent不再以`workspacePath`作为主选择器；legacy path只在兼容修复或真 orphan中使用。
+`Project.agentId` 指定关联的 `AgentConfig`，`Project.path` 提供工作区实际目录；`Agent.workspacePath` 仅用于旧数据兼容修复或孤立 Agent。
 
-Channel 是否应运行由以下事实共同裁决：
+一条 Channel 是否应当运行由三个条件共同决定：
 
 ```text
 channel.enabled
-&& setup / credentials ready
-&& Project 未 archived
+  && 凭据与配置就绪
+  && 所属 Project 未归档
 ```
 
-`agent.enabled`只门控Heartbeat、Memory Update和Memory Evo等主动能力，不控制Channel。关闭主动Agent不能隐式停止Channel；archive则在durable intent提交后显式收敛全部Channel与managed work。unarchive不改写`channel.enabled`，由标准auto-start/monitor重新恢复符合条件的Channel。
-
-启动、停止、热配置、监控重启、proxy replacement和删除共用按`{agentId, channelId}`定位的lifecycle lock。取得锁后必须重读磁盘权威配置，避免旧snapshot启动或并发创建两个实例。
-
-兼容迁移由Rust config owner在admission前、config lock内幂等执行。marker只表示迁移已提交，不得在后续读取时反复覆盖用户对Agent主动能力或Channel开关的修改。
+- `agent.enabled` 仅控制 Heartbeat、Memory Update 与 Memory Evo 等主动能力，不影响 Channel 开关；关闭主动能力不得隐式停掉渠道。
+- 工作区归档在持久化归档意图后显式停止全部 Channel 与托管任务；取消归档不修改 `channel.enabled`，由标准自动启动与监控循环恢复符合条件的渠道。
+- 启动、停止、热配置、监控重启、代理重建与删除共用按 `{ agentId, channelId }` 定位的生命周期锁；取锁后必须重读磁盘最新配置，防止凭过期快照并发拉起重复实例。
+- 历史数据兼容迁移在配置锁内幂等执行，迁移标记只记录已提交状态，不得在后续读取时覆盖用户对主动能力或渠道开关的修改。
+- **Agent 模式与主对话绑定**：`Project.purpose === 'team-ai'` 优先进入 Team AI 模式，其余工作区按 `AgentConfig.enabled` 区分 Agent 助理（个人主动）与普通项目工作区模式。Agent 助理模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 持久化于 `config.json`，由 Rust 同步至在线 Router 与离线状态。旧主动 Agent 迁移有效的 `lastActivePrivateTarget`；新开启且待首次绑定的 Agent 只自动绑定首个全新私聊，其余由用户手动调整。退出 Agent 助理模式会清空主对话指针并保留绑定配置，原会话仅保留最近活跃的一路普通私聊关联（在线与离线规则一致）。
 
 ### 2.1 Project 归属冲突与旧 Bot 迁移
 
-同一 Agent 被多个 Project 显式声明时，隐藏、归档 Project 也计入冲突。运行投影拒绝该 Agent，但不影响其它健康 Agent。发现入口必须同时返回诊断，不能把“不可安全运行”伪装成“没有配置”；CLI list 保留健康条目并显示诊断，设置 → 聊天机器人与工作区通用设置展示冲突路径。
+同一 Agent 被多个 Project 声明时（包含隐藏或已归档的 Project），运行视图拒绝加载该 Agent，但不波及其他健康 Agent。所有发现入口必须同时返回冲突诊断，禁止把不可安全运行的冲突伪装成「未配置」。
 
-旧 `imBotConfigs` 转换由 Renderer 启动维护在既有 intent → projects → config 锁内执行，归属选择只使用共享 `reconcileAgentWorkspaceIdentities`。不能按历史 `Agent.workspacePath` 直接认领已被其它 Project 占用的 Agent。不能明确映射、不能表达相同运行配置、或渠道 ID/凭据归属不明确的旧 Bot 原样保留；不得再按凭据指纹全局清理这些残留。
+旧 `imBotConfigs` 迁移由 Renderer 启动维护在既有 `intent → projects → config` 锁序内执行，归属解析统一复用 `reconcileAgentWorkspaceIdentities`：不得按历史 `Agent.workspacePath` 强行认领已被其他 Project 占用的 Agent；无法明确映射或凭据归属模糊的旧 Bot 原样保留，不再按凭据指纹全局清理。
 
-GUI 只修复“多个其它方面有效的 Project 声明同一 Agent”这一种冲突：用户明确选保留方，提交看到的 claim id/path 快照；服务端持 intent/projects 锁重读校验，先通过 Rust 现有 stop-channels 收敛关联运行，再写 Project 归属。stop 的锁集合来自原始持久渠道 ID 与 live 实例的并集，不能依赖已经因冲突被过滤的运行投影，否则会漏掉尚未发布的启动。
+界面仅提供「多个有效 Project 声明同一 Agent」的单一修复动作：用户选定保留方并提交快照，服务端持锁重读校验后，先对「持久化渠道 ID ∪ 运行中实例 ID」并集调用 Rust 停止渠道（避免漏掉尚未发布完成的启动实例），再更新 Project 归属。保留方配置与渠道不动，其余 Project 撤销冲突声明后走标准初始化（可复用独立旧 Agent，不复制原渠道），目录与历史 Session 不变；重复 ID / 重复路径等其他损坏仅报诊断，不做通用合并。
 
-保留方的 Agent ID、配置和渠道不变；其余 Project 只撤销冲突声明，再走标准出生/协调路径（可复用独立 legacy Agent，不复制原渠道）。目录、Session 和隐藏/归档元数据不动；新配置遵循模板默认值，包括 Mino 主动能力，因此确认框提前说明。Project-first 写入中断沿标准协调恢复，不增加事务日志或恢复 flag；未完成不能报告成功。已有 Session 不热改身份，允许用户重启应用。重复 ID、重复路径等其它损坏只诊断，不做通用合并或重绑定。
+## 3. Channel 生命周期
 
-## 3. Channel lifecycle
-
-用户启用/停用渠道走 `cmd_set_agent_channel_enabled`：在 Agent intent 与配置锁内写盘 `enabled`，释放文件锁后取得既有 Channel lifecycle lock，按当前已提交意图启动或停止连接。配置意图已保存但连接处理失败时返回错误，UI 刷新配置并显示失败，不能静默声称停用完成。停止入口根据「已启用或仍在线/连接中」提供，不能因连接失败而让用户无法取消自动重连；连接状态单独展示，不替代 enabled 意图。内部临时重连与删除仍用 runtime lifecycle 入口，不改写用户的 enabled 意图。
-
-显式启用必须校验本次 `enabled=true` 的候选配置；不能拿旧 `enabled=false` 的运行投影作为启用前提，否则凭据完整的已停止渠道也会被误拒。候选在同一配置锁内校验，失败不写盘；自动恢复仍按当前已提交的 desired state 筛选。
-
-群授权的批准、拒绝和移除同样属于持久配置修改，渠道停止时也可执行。先提交当前配置中的 ID 级意图，再对仍在线的实例更新展示、清理群历史或发送批准通知；缺少在线实例不能否决配置修改。
+用户启停渠道经 `cmd_set_agent_channel_enabled`：先在 Agent 意图锁与配置锁内校验并写盘 `enabled`（显式启用时必须校验本次 `enabled=true` 的候选配置，不可拿旧停用态的运行视图误拒），释放文件锁后再获取 Channel 生命周期锁按已提交意图执行启停。配置已落盘但连接启停失败时明确报错并刷新配置，不可静默宣称完成。只要渠道处于「已启用或仍在线/连接中」即提供停止入口，确保用户随时可终止重连；内部临时重连与删除走运行期入口，不改写 `enabled`。群授权的批准、拒绝与移除在渠道停用时也可离线提交，在线实例再同步更新状态或通知。
 
 ### 3.1 启动
 
-标准启动顺序：
+1. 获取 Channel 生命周期锁并重读磁盘中的 Agent / Project / Channel 配置；
+2. 校验工作区路径、凭据、平台能力与未归档状态；
+3. 创建 Health、缓冲队列、`SessionRouter` 与平台适配器；
+4. OpenClaw 渠道启动独立 Plugin Bridge 并等待插件就绪探针通过；
+5. 发布运行实例，随后启动入站循环、事件消费者、监控协程与可选 Heartbeat；
+6. 仅当当前实例代次仍为期望实例时，向 Renderer 报告 `Online`。
 
-1. 取得Channel lifecycle lock并重读Agent/Project/Channel配置；
-2. 校验workspace、credentials、platform capability与archive gate；
-3. 创建health、buffer、SessionRouter和平台adapter；
-4. 对OpenClaw Channel启动独立Plugin Bridge并完成liveness/readiness检查；
-5. 发布运行实例后启动入站loop、event consumer、monitor与可选Heartbeat runner；
-6. 只有当前generation仍是desired instance时才向Renderer投影Online。
-
-启动中被stop/remove/archive抢占时，新实例不能发布；已创建的adapter、Bridge、consumer和Sidecar owner在同一lifecycle收敛。
+启动中途若被停止、删除或归档抢占，新实例不得发布，已创建的适配器、Bridge、消费者与 Sidecar 租约在同一次生命周期中清理干净。
 
 ### 3.2 停止与恢复
 
-停止顺序为：关闭新admission，等待/终止Channel work，持久化可恢复的health/buffer/session binding，停止平台连接与Bridge，释放所有`Agent(sessionKey)` owners，最后从运行表移除exact generation。
+停止按以下顺序执行：停止接收新消息 → 等待或中止当前渠道工作 → 持久化可恢复的 health / buffer / binding → 停止平台连接与 Bridge → 释放全部 `Agent(sessionKey)` 租约 → 按精确代次从运行表移除。
 
-应用启动与monitor只恢复desired且可运行的Channel。健康检查区分：
+健康检查区分三个正交维度：
+- **进程/循环存活**：决定是否重启替换实例；
+- **上游网关功能状态**：仅产生 degraded / recovered 诊断，不因短暂上游抖动反复重启进程；
+- **AI Sidecar 健康度**：由 `SidecarManager` 独立负责。
 
-- process/loop liveness：决定是否replacement；
-- gateway functional状态：只产生degraded/recovered诊断，不因短暂上游故障反复杀进程；
-- AI Sidecar health：由SidecarManager自己的generation/recovery owner处理。
+### 3.3 通用代理变更
 
-### 3.3 通用代理变化
-
-Rust adapter与Plugin Bridge都属于general request proxy consumer。effective proxy变化时，在Channel model-work gate到达idle边界后复用标准stop/start，以磁盘配置重建transport。连续变化按generation合并到最终intent；不能另建proxy专用进程管理器或复制SessionRouter。
-
-## Team AI 管理投影
-
-Team AI 复用既有 Project、Agent、Channel 和 Session，不另建执行器或数据库。Project service 在 `projects.json` 的写锁内维护 `purpose=team-ai`；创建复用 NewAgentPanel/mino，加入或移出只更新用途。实验室开关只控制侧栏入口，不参与后台执行和配置解析；界面规则见 [App Shell](../design/app_shell.md#team-ai)。
-
-### 聊天身份与历史
-
-已建立会话的管理操作以 `(agentId, channelId, sessionKey)` 定位。`sessionKey` 只在连接内标识群聊或私聊，不能单独用来合并不同 Bot 的聊天。`im/team_ai.rs` 从配置枚举连接，再合并运行中的 Router/Health 或持久化 health，停用的连接也可浏览。
-
-Team AI 的名单包含 Channel 中已绑定的用户、已发现的群和已有会话历史；配置身份不必已有 Session。读 DTO 的 `id` 仅用于 Channel 内界面选择，`sessionKey` 可以为空；没有真实路由时只展示身份、授权与空态，不启动 Session，也不提供依赖路由的配置/会话操作。任务通知选择器只接受非空 `sessionKey`。历史中的 `userId/userUsername` 来自真实私聊入站，保存在既有 health 的 peer history 中，用于将配置用户和聊天路由精确关联；群成员不写成私聊身份。旧数据字段默认空，只按已知 adapter 地址契约归并；原生飞书 open_id 与 p2p chat_id 不相等，缺少对应证据的旧身份不按名称推测，后续消息补齐。不同历史路由保留各自 Session 操作范围，不将 Session ID 混入另一条路由。
-
-面板活动期间监听 Agent/Session 和 IM 配置、绑定、群权限事件，激活与窗口恢复时立即补读，并以 8 秒轮询兜底。每个 Agent 工作区只有一次在途名单读取，连续事件合并为尾随补读，不让慢快照因新通知而持续作废；切换身份或卸载后丢弃旧结果。名单可先于 Session 元数据和执行状态发布，失败保留现有内容并提示。群详情复用 `cmd_approve_group/cmd_reject_group`；Team AI 请求携带 `onlyPending`，在配置锁内核对最新待审核、非开放、非屏蔽状态后写入，防止过期页面撤销别人已处理的授权。拒绝仅移除当前申请与临时群历史，不永久屏蔽，也不删除 Session 历史。前端在 Channel 写入确认后立即投影处理结果；只有写入确认推进本地读取版本，阻止写入前已开始的读取还原旧按钮，普通事件仍只触发合并补读。后续读取失败保留已确认结果并显示刷新错误。
-
-Router 的 `peer_history` 记录已建立关联的 Session ID，与当前绑定一同保存为 health 快照中的 `peerSessionHistory`。这是可重建的历史索引，不存储聊天配置，也不向 Session origin 重复写入绑定。轮换或移除前保留原关联，未提交的候选绑定不进入历史；旧数据没有历史字段时只恢复已知的当前绑定。Session 删除后保留失效引用，不重建会话。
-
-状态读取使用对应进程代次的 dispatch lease，限制单批数量并优先观察当前 Session；浏览不会启动 Session Sidecar 或注册 Tab owner。没有活跃进程与观察失败是两种状态，分别表示未运行和状态未知。最近活动取 Session 元数据 `lastActiveAt`；Router 的 `last_active` 是渠道启动时重置的进程内计时，只用于 Heartbeat 等运行时选择。页面不读取对话正文，关闭页面不释放渠道持有的执行 owner。
-
-### 聊天专属配置
-
-仅 Team AI 使用 `config.json` 中的 `agents[].channels[].peerProfiles[sessionKey]`。它定义此聊天以后新建 Session 的配置，不替代已有 Session 的快照，也不修改 Agent 默认值。配置结构定义在 `src/shared/teamAi.ts::TeamPeerProfile`，Node `src/server/utils/peer-profile.ts` 负责验证、组合与转换；字段包含 Runtime/source、Provider 或 runtime-backed identity、模型、推理强度与工具，不含权限。Rust 保存完整 JSON，随 Channel 删除。普通 Renderer Channel 写入不得修改此字段，由 `channelExecutionConfigChangeError` 检查。
-
-配置统一由 Rust `team_ai::write_peer_profile` 在 config lock 内替换或删除，来源有两种：
-
-- **管理页修改**：`UpdateConfig` 在 peer fence 内，将已存专属配置（没有则用 Agent 模板）交给 Global `/api/im/peer-config/compose` 组合新配置。先保存，再通过目标 Session 的接口应用兼容改动。Runtime 或不兼容模型变更返回 `sessionApply: skipped`，由界面询问是否新建；当前 Session 已使用该配置时返回 `applied`。`UpdateConfig` 本身不创建 Session。
-- **当前会话修改**：`sync_peer_profile` 确认工作区为 Team AI，且 Session 仍是该聊天的当前绑定后，通过 `/api/im/peer-profile` 读取完整 Session 配置并保存。Team AI 私聊 `/model` 和 Chat 的 Session 配置更新都走此入口，不合并陈旧增量。
-
-在线同步先取得 peer fence，写入前非阻塞取得 Channel lifecycle lock，再核对连接代次与绑定；锁不可用时报告未保存。持有 lifecycle lock 时不能等待 peer fence，否则会与会话中的配置重载互相等待。离线同步没有 peer fence，在 lifecycle lock 内检查持久绑定并写入，防止渠道同时启动。
-
-`team_ai::birth_for_peer` 是首条 IM 消息、私聊 `/new` 和管理页新建 Session 的共同入口。它将专属配置传给 Global `POST /sessions`；没有专属配置时使用 Agent 最新模板。Node 确认 Runtime 不存在、Provider 删除或停用、模型已被移除等永久失效情况时，改用 Agent 模板创建并返回 `peerProfile: rejected`，Rust 仅在存储值仍匹配时删除失效配置。凭据、订阅校验、托管 Codex 就绪和 CLI 登录等暂时问题不清除配置；缺失的 MCP/插件仅被过滤。
-
-新建或换绑不改专属配置；`clearProfile` 删除专属配置，恢复以后新建 Session 对 Agent 默认值的继承，当前 Session 不变。移出 Team AI 后忽略已保存的专属配置，重新加入可恢复使用。
-
-### 管理操作与回复
-
-新建、设为当前、修改或恢复配置沿用 Channel model-work gate、peer fence 和 `expectedSessionId` 校验，不调用 Agent 默认配置写入接口。新建 Session 经既有 handover 绑定到指定聊天；历史菜单只允许选择本聊天已关联的 Session。Global 的配置读取和组合接口不写 Session；模型、推理强度和工具的实际更新仍由目标 Session 接口执行。
-
-换绑不停止旧任务。已接纳的 IM 请求仍通过原 ReplySlot 回复原目标；客户端普通结果依当前绑定投递。管理页不改 ReplyRouter、BackgroundCompletion 或通知协议。handover 的 `state_persisted`、平台通知结果和已创建但未绑定的 Session 必须分别反馈，不能把后续失败描述为整体回滚。
+原生适配器与 Plugin Bridge 均消费应用通用代理设置。生效代理变更时，等待当前模型工作门控进入空闲边界后，复用标准 stop/start 按磁盘配置重建传输层；连续变更按代次合并至最终意图，不另建代理专用进程管理器。
 
 ## 4. 入站消息与 SessionRouter
 
-### 4.1 并发与 backpressure
+<a id="41-并发与-backpressure"></a>
+### 4.1 并发与背压
 
-每条消息先取得per-peer串行锁，再取得App级有界并发许可。router lock只覆盖短暂的binding读写，不能跨Sidecar启动就绪、AI执行或平台reply持有。普通入站、命令与Heartbeat统一走`SessionRouter::ensure_sidecar`的prepare → 锁外create → commit；per-peer fence始终保留。恢复中的Sidecar会通过Management API回查Channel上下文并读取同一个router，持锁等待ready会形成循环等待。
+每条入站消息先获取按 peer 隔离的串行锁（`per-peer fence`），再获取 App 级有界并发许可。`SessionRouter` 内部锁仅覆盖短暂的绑定读写，严禁跨 Sidecar 启动就绪、AI 执行或平台回复持有——恢复中的 Sidecar 会通过 Management API 回查同一 Router，持锁等待就绪将造成死锁。普通入站、命令与 Heartbeat 统一走 `SessionRouter::ensure_sidecar` 的「准备 → 锁外创建 → 提交」三段式流程。
 
 ```text
-platform / Plugin Bridge inbound
-  -> authorize + group activation
-  -> per-peer fence
-  -> resolve Product Session binding
-  -> ensure Session Sidecar + event consumer
-  -> register requestId ReplySlot
-  -> POST /api/im/enqueue
-  -> SessionEngine Runtime admission
-  -> /api/im/events
-  -> ReplyRouter -> platform
+平台 / Plugin Bridge 入站
+  → 访问控制与群激活校验
+  → per-peer fence
+  → 解析 Product Session 绑定
+  → ensure Session Sidecar 与事件消费者
+  → 注册 requestId 对应的 ReplySlot
+  → POST /api/im/enqueue
+  → SessionEngine 调度目标 Runtime
+  → /api/im/events 推送
+  → ReplyRouter → 平台发送
 ```
 
-Sidecar暂时不可用时，普通入站消息可以进入bounded durable buffer并在恢复后按peer顺序重放。OpenClaw `requestId/deliveryProtocol`不能写入durable buffer：原Bridge dispatcher只存在于当前进程，发送前的准备失败或明确拒绝必须立即terminal；enqueue已发出但ACK不确定时保留原请求并按§5.1核对结果，不能让已丢失owner的协议请求在重启后重放。
+- **入站串行边界**：IM 渠道的串行等待只持续到消息进入 Rust 有界入站通道，不等待模型终态或平台回复完成；执行排队与追加输入统一由 `SessionEngine` 负责。OpenClaw 飞书、企微、微信与 QQ 插件私有队列的加载期释放机制见 [Plugin Bridge：阶段 4 消息流转](plugin_bridge_architecture.md#阶段-4消息流转)。
+- **离线缓冲限制**：Sidecar 短暂不可用时，原生渠道普通入站可进入有界持久化缓冲并按 peer 顺序重放；OpenClaw 携带 `requestId` / `deliveryProtocol` 的协议请求严禁落盘缓冲（其 dispatcher 仅存于当前 Bridge 进程），准备失败或明确拒绝必须立即以终态结束，入队 ACK 不确定时保留原请求按 §5.1 核对。
+- **多输入合并与终态归属**：普通桌面与 IM 手动输入共用 `AppConfig` 的 `chatQueueResponseMode` 与 Runtime 实际追加能力（Goal、工具面重建等显式 `turnBoundaryOnly` 优先，Inbox 固定实时）。外部 Runtime 的后续 IM 输入仅在拿到原生消费回执后才并入当前轮次：首条请求保留唯一可见回复，其余并入请求在同一终态收到空 `finalPayloads` 后释放各自的 `ReplySlot` 与租约，不发送第二条占位消息。未确认消费的输入不获取回复权，取消由未消费队列处理，明确未消费则保留原队列项等待下一轮。实时输入在尚未开始原生投递前可按 `requestId` 撤销；Runtime 停止时先结束未确认消费的请求再释放上下文（DSH 的 input journal 仅用于恢复消息展示，不延续已停止请求的回复占用）。
 
-IM Channel 的串行边界只到**入站接管**：上一条消息进入 Rust bounded ingress 后，下一条即可继续；不得等待模型 terminal 或平台回复完成。SessionEngine / Runtime 是执行排队、追加输入与交互回答的唯一调度 owner。原生 Channel 直接遵循这一规则；Lark、企微、微信和 QQ 的插件私有队列在目标代码片段匹配时，通过加载期兼容变换接入相同 admission scope。目标缺失时保留上游队列并记录 warning，不能假定已解除串行等待；匹配边界见 [Plugin Bridge 的消息流转章节](plugin_bridge_architecture.md#阶段-4消息流转)。未来需要严格逐项完成的工作流应显式定义工作流依赖，不能由“邮件”等 transport 类型隐式推断。
+### 4.2 Session Key、绑定与空闲回收
 
-普通 Desktop 与 IM 手动输入共用 `chatQueueResponseMode` 和 Runtime 实际 steer 能力；该偏好属于 AppConfig，不是 Session 独立快照。Builtin IM 也读取同一偏好；Goal、工具面 replacement 等显式 `turnBoundaryOnly` 约束优先，Inbox 仍固定 realtime。外部 Runtime 的多个 IM 输入只有在 native consumption receipt 后才加入当前 turn 的 request 集合：第一条请求保留唯一可见回复，其余请求在同一终态收到空 `finalPayloads`，各自释放 ReplySlot/lease。没有文本输出的显式空 terminal 是结算回执，原生与 OpenClaw 通道均不制造第二条占位回复；未提供 `finalPayloads` 的 legacy terminal 保留原行为。未确认消费的输入不取得当前 turn 的回复权，取消由未消费输入 owner 裁决，明确未接纳继续复用原 queue identity 等下一轮。
+私聊与群聊使用稳定且独立的 peer `sessionKey`。执行租约采用 `SidecarOwner::Agent("{channel_id}:{session_key}")`，确保同平台多个 Bot 服务同一联系人时租约互不干扰。IM 与桌面可共享同一 Product Session，双方各自持有并释放自己的租约。
 
-IM 请求的结束通知在所属 operation 上只消费一次；Runtime 停止后先结束未确认消费的 IM 请求，再释放临时上下文。DSH 已持久化的 input journal 仍由原生回执核对，用于恢复消息投影，不延续已停止请求的回复占用。实时输入在串行发送中尚未开始原生投递时，也可按 requestId 撤销。
+- **私聊 `/new` 换新**（仅私聊支持，在 `per-peer fence` 内执行）：
+  1. 读取源 Session 元数据（已有完整快照原样保留，活跃旧版会话由其 Sidecar 冻结当前有效配置）；
+  2. 经 `team_ai::birth_for_peer` 调用 Global `POST /sessions` 创建新 Session（Team AI 优先采用聊天专属配置，否则使用 Agent 最新模板，权限档位固定为该 Runtime 最高无人值守档）；
+  3. 在短锁内校验旧绑定后切换持久化绑定（失败仅回滚本次未提交绑定）；
+  4. 若旧消费者仍有未结束请求，借 `BackgroundCompletion` 留存至原请求终态后退出并释放旧租约，保留历史与其他界面租约；
+  5. `/new` 不预启动新 Runtime，待首条普通消息到达时按需唤醒。
+- **主对话聚合与多私聊绑定**：普通会话保持一对一交接；仅当前 Agent 助理的主对话支持聚合多条显式绑定的私聊（入站任务保留精确 `(channel_id, session_key)`）。主对话的桌面换新、私聊 `/new` 或切换 Runtime 先发布新 Session，再由 `primary_session.rs` 提交主指针并同步绑定视图。解绑先准备可重建的持久路由再撤销在线路由与旧租约；退出助理模式时先停共享路由并保护旧历史，待普通私聊关联落盘后再释放指针，降级时按真实私聊活动时间保留最近活跃一路。桌面端主动的不兼容配置切换允许将当前渠道绑定迁移至新 Session（确认框需明确告知）。
+- **未完成请求保活与 30 分钟空闲回收**：每个 `ReplySlot` 注册前须按精确 Session 与进程代次向 `SidecarManager` 申请独立 `BackgroundCompletion(im-reply:UUID)` 租约（失败即拒绝入队），覆盖排队、推理、工具调用与等待回答全过程，终态或消费者退出时释放。30 分钟空闲计时只产生候选，回收前在锁外取 `per-peer fence` 复核活动时间与 `ReplySlot`（仍有未完成请求则跳过），先将其他界面的已接收执行移交无头 `BackgroundCompletion`，再释放 Agent 租约并停止空消费者。
+- **消费者退出收尾**：取消、代次丢失或任务异常共用退出逻辑——短锁摘取 slots、逐条清理待答交互、向原 dispatcher 交付中断终态、释放独立租约并通知存活 Sidecar 取消。真实终态在执行平台发送前即保存在 `ReplySlot` 中，途中退出时仅对幂等的 OpenClaw 终态重交，原生平台投递结果未知时不重复发消息；短暂 SSE 断线只重连，不当作执行终态。
 
-### 4.2 Session key 与 owner
-
-private和group使用不同、稳定的peer session key。每个binding记录Product Session id、workspace和当前Sidecar信息；Sidecar真正的存活权由`SidecarOwner::Agent(sessionKey)`表达。
-
-IM与Desktop可以共享同一个Product Session，但owner保持独立。Tab关闭只释放Tab，Channel轮换只释放目标Agent owner；两边都不能reset或迁移无关使用方的owner。
-
-peer binding 是持久关联，Agent owner 是当前进程的执行租约：重启恢复或空闲释放后，binding 可以存在而 Agent owner 不存在。桌面「新对话」由 Router 校验当前 binding，SidecarManager 允许当前 Tab 单独、或连同对应 Agent 租约一起迁移；其它 owner 与 recovering 实例仍禁止整进程迁移，但桌面可打开独立新会话，原渠道 binding 保留在 source。忙碌的渠道会话同样保留已有执行与绑定，只有空闲且可迁移的会话才联合移动 Tab 与渠道。离线渠道绑定不会阻止桌面另起对话。所有桌面新对话入口统一经 Rust Session lifecycle，不能根据前端尚未加载或过期的渠道标签选择普通 reset。迁移先在 Node 的 mutation boundary 内校验 source、freeze、reset 并完成新元数据持久化，再发布 Router / Manager target；任何不确定结果须先退休原 writer，才允许 source 恢复，避免超时后的迟到 reset 穿透回滚。当前端口只由 SidecarManager 提供，迁移时按实际 Agent 租约更新 Router 端口：已持有则保留当前端口以继续空闲回收，未持有则为 0，下次 Channel ensure 重新关联执行租约与 consumer。私聊 `/new` 只轮换 binding，不要求旧 Agent 租约仍在；活跃来源从 SidecarManager 获取端口完成 freeze，保留其它使用方和历史。
-
-`/new` 仅支持私聊，在 per-peer fence 内处理：
-
-- 从 SessionStore 读取 source；有完整快照时原样保留，活跃 legacy 由其 Session owner 捕获真实 held 配置；
-- 经 `team_ai::birth_for_peer` 调用 Global `POST /sessions` 创建完整 metadata：Team AI 优先采用聊天专属配置，否则使用 Agent 最新模板。Runtime 策略、Provider 约束和快照编译与桌面同源；新 IM Session 使用该 Runtime 的最高无人值守权限档位；
-- 在 projection → Router 短锁中校验 prior binding，发布已实体化 target，并持久化 peer projection；失败只回滚本次尚未提交的 binding；
-- 旧 consumer 有已接纳 request 时，复用 BackgroundCompletion owner 留到原请求 terminal 后退出，再释放精确 owner；历史与其它 Tab/Task/Goal owner 保留；
-- 命令无需启动目标 Runtime；首条普通消息经标准 ensure 唤醒。
-
-desktop handover、heartbeat、模型选择和 surface migration 复用同一 per-peer fence。桌面主动的不兼容切换仍允许将当前渠道 binding 接管到新 Session，确认框明确告知转移；历史来源 tag 本身不授予 binding 修改权限。
-
-#### 未完成请求与空闲回收
-
-每个 ReplySlot 在注册前，按精确 Session/generation 从 SidecarManager 取得独立 `BackgroundCompletion(im-reply:UUID)` lease；取得失败拒绝准入。lease 覆盖排队、推理、工具和等待用户回答，真实 terminal 或 consumer teardown 完成后释放。UUID 使旧请求的迟到释放不能移除新请求的 owner；空 consumer 不保留 execution lease，也不会阻止桌面空闲迁移。`/new` 只将旧 consumer 标为 retire-when-idle，既有请求 lease 继续负责保活。
-
-30 分钟计时只产生回收候选。collector 锁外取得同一 peer fence，复核 binding/活动时间及 ReplySlot；存在未完成请求即跳过。无 pending 时先把其它 surface 的已接纳执行交给现有 headless BackgroundCompletion，再释放 Agent lease，成功后提交端口投影并停止空 consumer。Router 锁不跨 owner release 或平台 I/O。
-
-consumer 的取消、generation 丢失和 task panic 共用退出收口：短锁摘取 slots，逐 request 清除 interaction，向原 dispatcher 交付中断 terminal，并释放独立 lease；仍存活的 producer 收到显式 cancel。真实执行终态在平台 I/O 前保存在原 ReplySlot；退出发生在投递途中时保留该结果，仅重交幂等的 OpenClaw terminal，原生平台投递结果未知时不重复发送。短暂 SSE 断线只重连，不能当作执行终态。Channel stop 在 Bridge 存活时等待 consumer 收尾；网络不可达或 deadline 到期只记 delivery unknown，不声称提示已送达。
-
+<a id="43-session-配置与默认变更"></a>
 ### 4.3 Session 配置与默认变更
 
-IM 与桌面共享 owned Session 策略。`configSnapshotAt` 后，模型、Runtime/source/binding、effort、permission、MCP ID、plugins 和 official tools 服从该 Session；恢复、普通消息和 heartbeat 不读最新 Agent 模板覆盖它。SidecarManager 对 IM owner 同样优先持久执行身份，冲突 override 直接拒绝，不再按默认 Runtime drift 自动轮换。
+IM 与桌面共享「Session 拥有自身快照」策略：`configSnapshotAt` 之后，模型、Runtime/source、推理强度、权限、MCP、插件与官方工具均以该 Session 快照为准，恢复、普通消息与 Heartbeat 不再读取最新 Agent 模板覆盖它；`SidecarManager` 拒绝与持久化执行身份冲突的覆盖请求。
 
-Agent 默认设置变更只刷新新会话模板，并向所有已建立私聊 binding 发送系统提示（Team AI 中拥有 peer 专属配置的私聊不跟随默认，跳过）；不发群聊，不启动目标 Sidecar、不查询模型目录、不进入 AI queue。已与默认一致的当前 Session 不重复提示。消息从当前 metadata 读取旧模型，提供 `/new`、`/model`；在业务锁释放后由一次性后台任务投递，配置刷新不等待平台，元数据 IPC 使用 5 秒期限。单个读取或发送失败继续其他私聊，不回滚默认，不增加通知 outbox。Channel 关闭或不可达时按 best effort 处理。
-
-旧完整快照原样使用。legacy 活跃实例仅由对应 Session owner freeze；离线数据无法证明完整配置时拒绝恢复并引导 `/new`，保留历史，不能拿当前默认制造旧 snapshot。Cloud registered Agent 的 live-follow 生命周期保持独立。
+- **默认变更与「全部同步」**：修改 Agent 默认配置仅更新未来新建会话的模板，不自动向普通或 Team AI 渠道推送变更。桌面端「全部同步」为显式本地操作：仅按本次变更字段生成目标值，提交前由 Rust 核对当前路由与 Team AI 专属配置（在线渠道走 Router 与 `per-peer fence`，停用渠道在生命周期锁内读 `state.json`）；兼容更新写入 SessionStore 并应用至活跃 `SessionEngine`，不兼容项经用户确认后新建并持久换绑（主对话走主指针入口）。
+- **跨文件锁序**：在线加入主对话、普通路由修改与 SessionStore 持久写统一按 `projects.json.lock → config.json.lock → 渠道 state.json.lock → Session 索引锁` 执行短时 CAS 落盘（Rust Health 写入遵守同序），确保请求超时释放前置锁后仍能拦截过期写入。配置保存与 Runtime 应用结果分开反馈。
+- **旧数据兼容**：已有完整快照原样使用；活跃旧版会话由对应 Sidecar 冻结有效配置；离线数据无法证明完整配置时拒绝恢复并提示 `/new`，绝不拿当前默认模板伪造旧快照。
 
 ### 4.4 私聊模型命令
 
-`/new`、`/model`、`/status`、`/help`、`/start` 为私聊管理命令；群聊识别后静默 terminal，不交给 AI、不写 binding。`/provider`、`/mode` 已移除，私聊仅返回迁移提示；平台注册菜单同步移除。凭据绑定与插件业务指令保留原准入边界。
+`/new`、`/model`、`/status`、`/help`、`/start` 仅在私聊生效（群聊命中后静默结束，不入 AI 也不改绑定）；`/provider` 与 `/mode` 已下线，仅返回迁移提示。
 
-`/model` 从 Node 读取桌面同源 Provider 顺序、启用/删除/自定义模型与 readiness，按供应商分组、模型连续编号，混入真实 Managed Codex catalog。本机 Claude Code/Codex CLI Session 仅显示该 CLI 的模型。无 Runtime 或权限选择菜单。
+`/model` 从 Node 读取与桌面同源的 Provider 顺序、模型清单与就绪状态（含托管 Codex 目录；本机系统 CLI 会话仅展示对应 CLI 模型），按供应商分组并连续编号，不提供 Runtime 或权限选项。每个 peer 仅缓存最近一次成功展示的临时菜单，数字选择绑定该菜单快照；提交前重查可用性并在 SessionStore 写锁内做 CAS 校验：
 
-每个 peer 只保存最后成功展示的临时菜单（Session id、execution observation、条目 identity）；数字绑定该菜单而非重新计算的顺序。选择前重查 availability，在 SessionStore writer 锁内 CAS 校验 observation 与当前 engine binding。兼容选择先写 snapshot，再经 SessionEngine apply；忙时下一轮生效。普通 Agent 随后在 fresh config 锁内写 Agent 默认，释放 peer fence 后触发 Rust 模板刷新；Team AI Agent 改走 session-only 入口并在 fence 内同步该私聊的 peer 专属配置，不写 Agent 默认，菜单、`/help` 与回复文案同步说明作用范围。分阶段失败明确返回已提交内容。
-
-不兼容条目标记“（会启用新会话）”，选择后创建完整 Session，并复用既有 handover 接管该私聊，不二次确认、不修改旧 snapshot、不自动重放未确认写入。`chat:session-config-changed` 仅携带 Session id；打开同一 Session 的 Tab 经自己的代理回读 metadata 更新模型展示。
+- **兼容模型**：先写 Session 快照再经 `SessionEngine` 应用（繁忙时下一轮生效）；普通 Agent 随后在配置锁内同步更新 Agent 默认配置并在释放 `per-peer fence` 后刷新 Rust 模板；Team AI 仅更新该私聊的专属配置，不改 Agent 默认值。
+- **不兼容模型**（标注「会启用新会话」）：直接创建完整新 Session 并复用标准交接切换该私聊，不二次确认、不修改旧快照。
+- 变更后发出仅含 Session ID 的 `chat:session-config-changed`，打开同一会话的桌面 Tab 自行回读刷新。
 
 ## 5. ReplyRouter 与渠道投递
 
-### 5.1 request-scoped reply
+### 5.1 请求级回复（ReplyRouter）
 
-`/api/im/events`按单调sequence提供可重连event stream。`ImEventConsumer`拥有`since=<lastSeq>`重连；`ReplyRouter`拥有`requestId -> ReplySlot`。
+`/api/im/events` 提供单调递增序号的可重连事件流：`ImEventConsumer` 持 `since=<lastSeq>` 断线重连，`ReplyRouter` 维护 `requestId → ReplySlot` 映射。
 
-Native adapter：
+- **原生适配器**：`partial` 节流创建或编辑草稿并做平台分片；`block-end` 定稿当前文本块；终态收尾消息并清理交互与槽位。
+- **OpenClaw 渠道**：`ReplyRouter` 按同一 `requestId` 有序透传至 Bridge，由插件渲染并最终投递；终态固定在 `ReplySlot` 中，每轮最多 3 次交接与 15 秒周期重试、5 分钟渲染上限及 `protocol_dispatch_missing` 规则详见 [Plugin Bridge：回复协议与终态投递边界](plugin_bridge_architecture.md#openclaw-回复协议与终态投递边界)。渠道详情页直接从活跃 `ReplySlot` 派生「回复投递待恢复」提示，不新建持久化投递状态，也不篡改 WebSocket 在线状态。
+- **Producer 终态核对（`ImRequestRegistry`）**：独立于 20,000 条 delta 环形缓冲，保留最多 200 条、最长 6 小时的终态回执（运行中、排队中及取消未完成项不按沉默时长淘汰）。消费者重连、发现序号缺口或每 15 秒核对周期通过 `/api/im/requests` 查询（状态查询与取消入口位于 `src/server/routes/im-request-lifecycle.ts`）。仅对已返回或回执不确定的 enqueue 允许封闭缺失 ID 并阻止迟到 POST 再次执行；先于 enqueue 到达的显式取消也会留下取消回执。enqueue 遭遇网络异常或 5xx 时不得触发缓冲重放（可能已在 Runtime 入队），需保留槽位与租约核对原 `requestId`。
 
-- `partial`创建/编辑draft并执行节流和平台长度限制；
-- `block-end`定稿当前text block；
-- terminal收尾消息、清理pending interaction和slot。
+### 5.2 跨界面会话投递与主对话镜像
 
-OpenClaw reply：
+`ReplySlot` 仅服务触发它的单次 IM 用户请求；请求结束后，桌面端、Inbox 或后台触发的新轮次不得复用旧槽位，而是通过 `TurnChannelDelivery` 明确决定投递路径：
 
-- `deliveryProtocol:'openclaw-reply'`只表示本次request已经注册真实dispatcher；
-- partial传当前raw text block的full snapshot；
-- block-end只是顺序屏障；
-- complete/error/cancelled透传producer-owned terminal；
--插件拥有CardKit/streaming/static fallback和最终平台delivery，Rust只做有序transport。
+| 轮次来源 | 用户消息方向 | 助手回复方向 |
+| --- | --- | --- |
+| Desktop | 绑定渠道 | 绑定渠道 |
+| IM 用户请求 | 无 | `ReplyRouter`（主对话同步镜像至其他绑定） |
+| Session Inbox / 普通后台消息 | 无 | 绑定渠道 |
+| Heartbeat / Agent Channel Goal | 无 | 发起方自行投递 |
+| Task 结果 Inbox | 无 | IM 目标走绑定渠道；仅投主对话时无 |
+| Memory 或显式静默轮次 | 无 | 无 |
 
-每个已注册request必须且只能有一个terminal。命令、白名单拒绝、群激活拒绝等早退也要以空complete或带原因abort结算，不能让dispatcher悬空。
+内置与外部 Runtime 各自捕获完整文本块，成功终态后交给 `src/server/utils/im-mirror.ts`（V1 等写盘完成再发，V2 在内存入队保存后即可发，写盘失败不阻断有效回复）。失败、停止、重试撤回、空文本、思考/工具/子 Agent 块及 `NO_REPLY` 均不投递。
 
-`ImRequestRegistry` 独立于 20,000 项 delta ring 保留最多 200 条、最长 6 小时的 producer terminal receipt。consumer 重连、gap 和既有 15 秒核对周期通过 `/api/im/requests` 核对原 request，不重跑模型。active 继续等待；过期/容量淘汰为 unknown。只有 enqueue 已返回或回执不确定的请求才允许原 registry 封闭缺失 ID，返回“执行状态无法核对”并阻止迟到 POST 再执行。显式取消先于 enqueue 注册到达时，也由同一 registry 留下取消回执，阻止迟到输入启动；已有真实终态保持不变。运行中、排队中及取消尚未完成的 registry entry 不按沉默时长淘汰。状态查询与取消入口在 `src/server/routes/im-request-lifecycle.ts`，仍由既有 SessionEngine 执行取消，不改变客户端停止和排队行为。
-
-enqueue 的未知 HTTP ACK（连接/响应解析失败或 HTTP 5xx）不触发 buffer 重放：保留 slot/lease、核对同一 requestId；5xx 可能发生在 Runtime 已接纳之后，不能推断为拒绝。明确拒绝仍立即收尾。Bridge start/partial 投递失败不会结束执行关联。terminal handoff 是有界、幂等接纳，投递失败与 producer terminal 分别处理。
-
-OpenClaw terminal 首次到达时，ReplySlot 固定该次 outcome、payload 与发送策略。每轮最多三次的有界交接失败后，slot/lease 继续持有原终态，由既有 15 秒核对周期重新交接；等待下次核对不占 router 锁，不重跑 AI、不重发工具媒体。已有终态直接使用本地快照，不再依赖 producer receipt 的容量、TTL 或当前可达性；后来的 partial、policy 或 unknown/error receipt 不能覆盖它。只有 Bridge 接纳终态，或结构化 `protocol_dispatch_missing` 明确证明原 dispatcher 已消失时，才结束正常交接责任；后者记录 delivery unknown，不能声称平台发送成功。Channel stop / generation 丢失仍按既有有界 teardown 收口。
-
-渠道状态从 live ReplySlot 派生未完成交接提示，恢复后自动消失，不另建持久化投递状态，也不修改 WebSocket 的 online / error 事实。已有连接错误优先展示；渠道详情可在 online 状态同时显示回复投递待恢复。
-
-### 5.2 Session binding delivery
-
-ReplySlot只服务产生它的Channel user request。一个request结束后，Desktop、Session Inbox或后台触发的新turn不能复用旧slot。
-
-跨surface投递通过`TurnChannelDelivery`显式选择owner：
-
-| Turn来源 | user方向 | assistant方向 |
-|---|---|---|
-| Desktop | Session binding | Session binding |
-| IM user request | none | ReplyRouter |
-| Session Inbox / 普通后台消息 | none | Session binding |
-| Heartbeat / Agent Channel Goal | none | caller-owned |
-| Task result Inbox | none | Session binding |
-| Memory或明确静默turn | none | none |
-
-builtin/external各自在真实turn owner中capture完整text block，成功terminal后交给`im-mirror.ts`transport。V1保留原有保存完成后的投递顺序；V2在SessionStore内存接纳、排队保存后即可投递，产品写盘失败不改变AI成功结果或阻止投递。失败、停止、被重试撤回、空文本、thinking/tool/subagent和`NO_REPLY`不投递。`SessionOrigin`与`InteractionScenario`只描述归因/prompt，不能推导delivery owner。
+**主对话多渠道镜像**：桌面发出的消息按在线绑定逐路分发；某路 IM 入站及成功回复镜像到其余在线绑定（来源私聊自身仍由原 `ReplySlot` 回复，按精确 `(channel_id, session_key)` 排除回环）。镜像的 IM 用户消息带前缀 `[From: <来源渠道名>的用户消息]`（按当前 Agent 配置的 `channelId` 查渠道名，未命名则取平台标识）。每条绑定独立遵循自身的 `auto` / `tool_only` 设置，单路失败不影响其余在线目标；缺少类型化目标的社区插件仍可接收自动镜像。
 
 ### 5.3 渠道发送模式与显式发送
 
-`ChannelConfig.messageDeliveryMode` 为 `auto | tool_only`，旧配置缺省 auto；UI 通过原配置 patch owner 保存，下一轮执行生效。模式不属于 Session runtime identity，更新不重建 Session。Builtin queue item / External turn lifecycle 在实际 admission 读取 Rust capability projection 并冻结；实时输入复用当前执行轮，排队输入在自己的执行边界冻结。不可按模型 prompt 或可变全局最近请求判断模式。固定渠道 prompt 与逐轮 CHANNEL_CONTEXT 仅属于当前精确绑定的 Session；Agent 的渠道能力非空不构成绑定。assistant owner 为 none 的轮次仍静默，auto 的 caller-owned 轮次由发起方投递，都不能被提示词改写成必须显式发送。
+`ChannelConfig.messageDeliveryMode` 支持 `auto`（默认）与 `tool_only`，通过配置写入口更新，下一轮生效且不重建 Session。模式在轮次实际开始执行时从 Rust 能力视图读取并冻结（实时追加复用当前轮，排队项在自身轮次开始时冻结），不可凭提示词或全局最近请求推断。
 
-发送决策：automatic 只允许 auto；explicit 和必要 control 在两种模式均可用，且仍需通过既有权限/目标校验。普通流式、final、typing/思考占位、失败 fallback、桌面镜像、Heartbeat 和 Goal 待投递都遵循本轮模式。管理命令、权限和必要提问走原控制流程。tool_only 仍结算 request/stream；成功 Heartbeat 以 suppressed 消费 pending snapshot，Goal outbox 固化该轮模式并按无需发送结束；执行失败不被改写为成功。
+- **规则区分**：自动推送（流式、终态、输入占位、失败提示、桌面镜像、Heartbeat、Goal 待投递）仅在 `auto` 模式发送；显式工具调用与必要控制流（管理命令、权限审批、必答提问）在两种模式下均放行（仍须过权限与目标校验）。`tool_only` 仍正常结束请求流、消费 Heartbeat 待发快照与 Goal outbox，不把执行失败改写为成功。
+- **显式发送工具（`myagents im send-message`）**：统一走 Node handler → Rust Management API。Rust 校验调用 Sidecar 代次，按精确在线绑定（离线才读持久绑定）解析默认目标（有歧义即拒绝）；高级 `target` 仅限本 Agent 渠道且已绑定会话不可借 `channelId` 跨连接切换；无绑定会话仅经 `Project.agentId` 找所属 Agent，不凭工作目录反查认领其他 Agent 的 Bot。钉钉显式文本走单次 `send_text_message`（不误用流式开流接口），因无上传能力，`mediaTypes` 为空，混合媒体请求在发送前直接拒绝。附件先过工作区/临时目录规范路径、类型与体积校验；当前会话顺序发送、遇错即停；跨会话先导入目标工作区副本再交给目标 Session，不直接外发。工具能力与 Runtime 生命周期见 [自定义工具指南](sdk_custom_tools_guide.md#统一渠道消息工具)。
 
-`myagents im send-message` 统一经过 Node handler → Rust management API；当前会话走既有 Adapter，其他会话走原 Channel Router → Inbox。Rust 用 sidecar generation 验证调用 Session，按精确 live binding（仅不在线时读取已有 health binding）解析默认目标；歧义拒绝。高级 target 不要求已有 Session，只允许该 Agent 的渠道连接；已绑定 Session 不能用 channelId 切换连接。原生飞书 user/chat 映射 open_id/chat_id。跨会话目标缺少 Session 时，经原 Router 建立正常绑定，保留授权与 Session 隔离。无绑定 Session 只通过 Project.agentId 解析所属 Agent，不能根据共享旧工作目录反查并认领其它 Agent 的 Bot。
+### 5.4 跨会话发送与协议身份归一化
 
-钉钉显式文字走真正的单次 send_text_message，而非只负责开启流的 send_message_returning_id；现有钉钉适配器无二进制上传能力，mediaTypes 为空，混合请求在任何外发前明确拒绝。
+跨会话发送由 Rust `src-tauri/src/im/channel_handoff.rs` 编排，复用 `SessionRouter`、`per-peer fence`、模型工作门控与 Inbox：Management API 校验调用方代次、Agent 归属、参数与附件后，按平台规范化目标——命中当前会话直接发送，命中其他会话则携带正文与上下文交给目标 Session（`accepted` 仅表示 Inbox 入队确认，不代表平台已发成功），后续用户回复继续走原入站 Router。
 
-所有附件先经 workspace/tmp canonical 路径、类型和大小校验；当前会话顺序发送，遇失败或不确定结果停止。跨会话先由工作区 owner 导入副本，再交给目标 Session；不在入口直接外发。sent/failed/unknown/partial 保留逐项回执；工具结果不进入普通镜像，显式发送不改变 auto 轮次后续回答的行为。旧 send-media CLI 仅转发该 handler。能力与 Runtime 的生命周期见 [工具指南](sdk_custom_tools_guide.md#统一渠道消息工具)。
+- **平台目标严格解析（禁止按名字猜测）**：原生飞书 `open_id` 经只读接口换取入站 `p2p chat_id`（失败直接报错，不先发试探消息）；Telegram 经 `getChat` 校验（原生适配器尚不支持 `channel_post`，公开频道直接拒绝）；Bridge 飞书发送地址为 `user:open_id` / `chat:chat_id`，入站 Router 键剥离前缀，目录查询使用无前缀原始 ID，新群须有精确 directory 证据；钉钉、企微、微信、QQ 遵守各自 `type` / `idType` 与 `transport_target` 规范。
+- **协议身份统一与历史键迁移**：在线渠道的路由键、能力视图与跨会话交接流程统一取自适配器已验证的协议身份（OpenClaw 取自 `/status` / `/capabilities` 的 `pluginId`，安装目录 ID 不再参与新 peer 键）。跨会话投递在 `per-peer fence` 内重读当前 Session，不缓存解析期 ID。启动恢复在取得协议身份后、开放入站前统一将历史安装 ID 键与飞书发送前缀归正为规范键（真实入站键优先；仅存旧别名时保留原 Session 改键；多别名无真实入站键可判定时报错不猜测），归正写入 Health 持久化后才放行入站，不删改 Session 历史。Inbox 校验核对 Product Session、连接 UUID、peer ID/类型与私聊/群聊归属，`platform` 仅作环境描述。
 
 ## 6. 权限与结构化提问
 
-Node 消息、Heartbeat 与 Memory route 只能用 `engine.kind === 'builtin'` 区分 Claude Agent SDK 特有逻辑；其它 engine 一律走 SessionEngine 的非 builtin 配置路径。特别是 DSH 的 kind 是 `integrated`，不能再用历史判断 `engine.kind === 'external'`，否则会丢失模型、权限、reasoning 配置，甚至误入 builtin enqueue。
+Node 侧消息、Heartbeat 与 Memory 路由只能用 `engine.kind === 'builtin'` 区分 Claude Agent SDK 专属逻辑，其余引擎（含 `kind === 'integrated'` 的 Integrated DSH 与外部 Runtime）统一走 `SessionEngine` 非 builtin 路径，禁止再以 `engine.kind === 'external'` 判断，以免丢失 DSH 配置或误入 builtin 入队。
 
-### 6.1 Permission request
+### 6.1 权限审批
 
-新 IM Session 固定使用 Runtime 最高自动授权模式，已有 Session 保留权限 snapshot。问答不是权限批准。非自动授权模式下，Runtime permission request经IM event bus交给ReplyRouter。pending按request id保存Sidecar、chat、platform message与过期时间；用户通过原生卡片/按钮或受限文本fallback响应，Rust再POST到Sidecar permission endpoint。
+新创建的 IM Session 固定采用该 Runtime 的最高无人值守权限档位（DSH 为 `full-autonomous`），已有 Session 保留其快照。在非全自动模式下，权限请求经 IM 事件流交由 `ReplyRouter` 登记独立 pending（支持多条并发，不以单槽覆盖）：Telegram 与原生飞书渲染按钮卡片，钉钉与 Bridge 使用明确的「允许」「始终允许」「拒绝」文本指令（不交给模型猜测）。仅当 Sidecar 返回 HTTP 成功且 `success: true` 后才删除 pending 并刷新界面；停止、重置、终态或超时精确作废对应项。
 
-Telegram / 原生飞书提供审批按钮；钉钉 / Bridge 用明确的「允许」「始终允许」「拒绝」文字命令，普通聊天不交给模型猜审批意图。只有 Runtime 返回 HTTP 成功且 `success: true` 后才能删除 pending 和更新 UI。stop、reset、terminal或expiry必须精确使对应request失效。多个pending不能用单槽位覆盖。
+### 6.2 同步提问能力
 
-### 6.2 Host interaction capability
-
-`hostInteraction.askUserQuestion`描述当前Channel host能否承接Runtime的同步结构化提问：
+`hostInteraction.askUserQuestion` 声明当前渠道宿主承接 Runtime 同步结构化提问的能力：
 
 | 值 | 语义 |
-|---|---|
-| `none` | 禁用/取消同步AskUserQuestion，避免Runtime无限等待 |
-| `native-card` | 原生飞书 / Telegram 优先用按钮卡片，必要时文字回答同一个 pending request |
-| `text` | 保证问题、选项的文字投递和原请求回传；adapter 有已接通的原生卡片时可优先呈现卡片 |
+| --- | --- |
+| `none` | 缺省值；拒绝并结束同步提问工具调用，不发 IM 错误也不中断轮次，模型改用普通文字澄清 |
+| `native-card` | 原生飞书 / Telegram 优先发送按钮卡片，同时兼容文字回答同一 pending 请求 |
+| `text` | 钉钉与 OpenClaw Bridge 保证纯文本题目/选项投递与原请求回传（官方飞书插件可用时优先走卡片，详见 [Plugin Bridge：Runtime 同步问答卡片](plugin_bridge_architecture.md#runtime-同步问答卡片官方飞书插件)） |
 
-不支持同步提问时，能力拒绝只结算该工具，不发布 IM error 或中断整轮；普通文本澄清由模型按本轮发送方式发出，用户下一条消息沿用同一 Session。固定渠道提示说明这一区别，真正 IM terminal 仍由 Runtime turn owner 发布。用户主动取消问题与能力不支持是不同意图。
-
-未声明能力仍默认 `none`，旧调用方保持原语义。Rust 当前 Channel 都承接同步问答：原生飞书与 Telegram 声明 `native-card`，钉钉和 OpenClaw Bridge 声明 `text`。Bridge 对已安装官方 `@larksuite/openclaw-lark` 的原生发送与标准交互 dispatcher 接通后，优先发飞书卡片；其它插件或加载不支持时直接发原问题文字。插件自己的异步 AskUserQuestion 工具不替代 Runtime pending owner。
-
-Channel host 能力不覆盖 Runtime 自身的交互限制。`managed-provider` 来源的 Codex 在 IM/Agent Channel 仍禁用结构化用户输入，即使 host 声明 `native-card` 或 `text`，也通过普通文字澄清并等待下一条消息；该限制由 external-session 的 Runtime-aware policy 裁决。系统 CLI 来源的 Codex 不继承这一来源限制。
-
-同步文字问答会展示原题、所有选项和取消方式，用户回复编号、选项名或自己的文本，由既有 QuestionCallback 回到原待答调用；不是另开 AI 轮次。多选可用逗号分隔，多题按行回答。单题单选卡片提供按钮，其它问题使用文字回答。钉钉本次不创建自定义问答模板，走单次 send_message，不能误用只开启 draft 的 send_message_returning_id。
-
-PendingQuestions 在发送平台请求前登记，避免快速回调丢失；卡片不可用则文字呈现，所有发送都失败则请求 Sidecar 取消该问题。只有 Sidecar 确认成功才删除 pending；按钮与文字共用当前请求者校验、取消和失效链路。Telegram callback_data 只放短 ID 与选项序号，选项正文由 pending 问题解析，不受 64 字节回调限制。
-
-敏感问题在IM中fail closed：不能要求用户把secret作为普通聊天文本或fallback答案发送。问题响应只有Sidecar返回成功后才清理pending；同chat多题/多pending的fallback路由必须确定且记录歧义诊断。
+**约束与安全**：
+- 宿主能力不覆盖 Runtime 自身限制：托管 Codex（`managed-provider`）在 IM 渠道下仍禁用结构化输入，由 `external-session` 策略决定改走文字澄清（系统 CLI Codex 无此限制）。
+- `PendingQuestions` 在调用平台发送前登记以防快速回调丢失；卡片失败降级文字，全部发送失败则通知 Sidecar 取消提问。Telegram `callback_data` 仅放短 ID 与选项序号以避开 64 字节上限；钉钉走单次 `send_message`。
+- 敏感问题在 IM 中一律拒绝，禁止引导用户在普通聊天中发送密钥；所有回调须校验原请求者、有效期并在 Sidecar 确认后才清理 pending。
 
 ## 7. 群聊
 
-### 7.1 激活
+### 7.1 激活模式与平台能力
 
 | 模式 | 语义 |
-|---|---|
-| `Mention` | 只有明确@bot或`/ask`触发；其它消息进入bounded group history |
-| `Always` | 每条消息触发；模型可用`NO_REPLY`保持静默 |
+| --- | --- |
+| `Mention` | 默认模式；仅明确 `@bot` 或 `/ask` 触发 AI，其余消息进入有界群历史 |
+| `Always` | 每条消息均触发；模型可回复 `NO_REPLY` 保持静默 |
 
-群消息默认`isMention=false`，除非native adapter或Plugin明确提供证据。平台若只在@bot时才把事件下发，UI与runtime都必须把`Always`标为不可表达，不能伪装支持。
+群消息默认 `isMention = false`，须由适配器或插件提供明确证据。`src/shared/imPlatformCapabilities.json` 是群接收能力的唯一事实表（设置页、Bridge 与 Rust 共用）：微信插件仅私聊；企微、QQ 与钉钉 Stream 平台仅下发 `@` 事件，界面与运行期必须将 `Always` 标为不可用（不改写旧配置，实际生效始终按 `Mention`）；Telegram 与飞书支持全量消息但受平台隐私/权限设置制约。显式入站 `isMention = false` 不会被默认值覆盖。
 
-### 7.2 Prompt context
+### 7.2 Prompt 上下文
 
-Rust 拥有 group activation、pending history 和 group metadata；原生 Adapter 的 `inbound_metadata` 与 Bridge 的 `channel-context` 提取各自可证明的来源事实，经 ImMessage/sourceMetadata 和 request registry 传递。Sidecar 在实际 turn admission 生成 `CHANNEL_CONTEXT version="1"`，私聊和群聊逐条投影。内置 Claude SDK 私聊单条输入中的SDK 原生命令及别名按 [System Reminder](system_reminder_protocol.md#channel-context) 保留原始命令文本。sender/message 随该次输入，配置模式冻结在该执行轮；非 IM 唤起没有当前 sender/message。引用、历史、提及、附件和插件装饰进入有来源的数据字段，用户配置指令单独标记；未知时间不以接收时间冒充。模板、escape、预算、单 envelope 和可见正文规则见 [System Reminder](system_reminder_protocol.md#channel-context)。
+Rust 管理群激活、待注入群历史与群元数据；原生 `inbound_metadata.rs` 与 Bridge `channel-context.ts` 提取可验证来源事实传入 Sidecar，实际轮次开始时渲染 `CHANNEL_CONTEXT version="1"`（私聊与群聊逐条注入；内置 Claude Agent SDK 私聊单条输入保留 SDK 原生命令与别名）。群名称按「用户配置 → 平台/插件提示 → chat ID」降级解析。`groupToolsDeny` 仅作附加禁用层，不替代权限模式或工具自身校验。模板、转义与预算见 [System Reminder：Channel Context](system_reminder_protocol.md#channel-context)。
 
-群名称按“用户配置 → platform/plugin hint → chat id”解析。`groupToolsDeny`只是额外可选禁用层，不替代权限模式、MCP选择或工具自己的安全检查。
+## 8. OpenClaw Plugin Bridge 集成边界
 
-## 8. OpenClaw Plugin Bridge
+OpenClaw 第三方渠道运行在独立 Node 进程中，绝不加载进 Rust 或 AI Sidecar：Rust `BridgeAdapter` 负责进程树、健康探针、发送方注册表与本地 HTTP 通信；Bridge 负责插件加载、OpenClaw 兼容层、按渠道隔离的状态目录（禁用共享 `~/.openclaw`）以及回复渲染。
 
-OpenClaw Channel通过独立Node进程适配，不把第三方插件加载进Rust或AI Sidecar。Rust `BridgeAdapter`拥有进程、health、sender registry和HTTP transport；Bridge拥有plugin import、OpenClaw compat runtime与平台reply dispatcher。
+安装、SDK shim、加载期补丁、回复协议重试、MCP 工具面预热（10 秒软预算 / 30 秒 live map 保护 / 300 秒调用超时）与请求级 `ImBridgeTurnContext` 隔离的完整规范集中在 [`plugin_bridge_architecture.md`](plugin_bridge_architecture.md)。
 
-### 8.1 身份与生命周期
+## 9. Heartbeat、Task 通知与 Goal
 
-安装ID/npm包名/协议Channel ID是不同事实。Rust按安装ID定位目录；Bridge按manifest/registerChannel得到协议ID并构造`cfg.channels.<channelId>`。启动时敏感配置通过environment传递，runtime state按MyAgents Channel隔离，不能回落到共享`~/.openclaw`。
+### 9.1 Heartbeat 路由与执行
 
-安装、loader、shim、health endpoint与process-tree规则只在 [`plugin_bridge_architecture.md`](plugin_bridge_architecture.md) 维护，本文不复制。
+- **Agent 助理模式**：`AgentInstance` 持有单一 Heartbeat 运行器，定时 tick 与 `/api/im/wake` 取得已发布的主对话经 `SessionEngine` 唤醒（携带预期 Session、Sidecar 代次与手动文本，就绪后由 Rust 复核角色、开关与代次）。无在线 IM 绑定时仍可执行；非静默成功回复按各在线绑定渠道的发送设置分发；主对话换新后已入队轮次继续归属原 Session。归档或退出助理模式时停止运行器。
+- **按私聊选址模式（如 Team AI）**：复用 `lastActivePrivateTarget { channelId, sessionKey }`（仅由真实私聊消息或交接更新，群聊不覆盖）。解析顺序：① 已有精确目标时只校验该目标，失效即跳过不回退；② 缺失时可从在线且明确的旧私聊记录一次性初始化；③ 完全无历史时在在线渠道中选最近活跃私聊；④ `/wake` 须带精确目标，渠道运行器不得再次猜测。
 
-### 8.2 MCP tool surface 与 turn context
+### 9.2 Task 通知
 
-Plugin tool schema是Session-level surface；sender/chat/account/owner是request-level identity：
+Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持久化待发记录并由 `src-tauri/src/im/task_notification.rs` 经 Inbox / `SessionEngine` 转述（状态机与重试策略见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)）：
 
-- stable surface identity由Bridge port、plugin和enabled tool groups规范化；
--同一generation只发现一次schema并复用settled result；identity变化才创建新generation；
-- discovery/readiness共享builtin MCP soft grace；live map mutation仍是独立turn-boundary correctness fence；
-- `ImBridgeTurnContext`只在exact request registry中存在，tool callback通过output-owner FIFO解析当前request；
-- request context在runtime terminal后立即不可读，不能被相邻realtime消息覆盖；
-- tool执行budget从真实`/mcp/call-tool`开始，不和surface discovery budget混算。
+- **稳定地址解析**：自动回报使用 `ConversationRef { channelId, sessionKey }`。固定渠道的 `recent-private` 仅在该连接内选私聊，Agent 范围允许跨连接并复用 §9.1 的最近私聊规则（均不经 Heartbeat 队列）。首次解析后由 `TaskStore` 锁定聊天地址与连接归属：目标离线时等待，归属变化时失败，不改投其他联系人。
+- **交接与版本校验**：交接前在 `ChannelOwner` 的 `per-peer fence` 内准备目标 Session 并复用 Inbox 租约；排队与执行前按同一投递授权核对当前配置、Router 与主对话 `PrimaryPeerSessions`（回调复检期间不重取交接方 `per-peer fence`）。换绑使旧队列项失效并由通知作业重新解析同一聊天；`auto` / `tool_only` 均允许交接输入，仅控制外发方式。
+- **绑定文件版本一致性**：Task 与个人 Heartbeat 的最终 Rust 授权附带本地绑定文件版本，Sidecar 入队前比对版本；DSH 准备完原生输入后按 §4.3 文件锁序核对版本并写恢复日志（Rust 授权调用在文件锁外，Native RPC 在提交后发出）。Task 遇未确认原生回执一律按 `unknown` 结束，即便进程随后停止。
 
-request registry的清理权在admission route与runtime之间明确移交：admission前失败由route清理；接纳后由runtime terminal清理；cancel只有在成功移除queued item时接管。任何request都不能有两个terminal emitter。
+### 9.3 Goal 续跑与投递
 
-## 9. Heartbeat、Task 与 Goal
+在 IM / Agent Channel 会话创建的 Goal 仍归属当前 Product Session：通过统一 Goal 门面创建（不建 Task/Cron），续跑恢复原交互场景，仅 `agent-channel` 续跑将成功文本写入 Goal delivery outbox，按稳定 delivery ID 至少一次投递（缺绑定不 ACK，`NO_REPLY` 静默）。主对话下的 Goal 结果按在线绑定分发，普通私聊沿用单目标 outbox。独立新会话 Goal 需另行设计父/回程归属，不混入当前会话 Goal。
 
-### 9.1 private target
-
-Agent 可以连接多个 Channel。`lastActivePrivateTarget { channelId, sessionKey }` 决定 Heartbeat 和手动唤醒的最近私聊目标，只由私聊用户消息或 handover 更新，群聊活动不能覆盖。Task 的默认通知地址不从该字段推断；只有显式选择 Agent 范围的最近私聊时，才复用这里的选址规则。
-
-解析规则：
-
-1. 有exact private target时只验证该目标；失效则跳过，不fallback；
-2. 没有target时，可从仍在线且明确为private的legacy last-active记录一次性seed；
-3. 只有完全没有历史时，才在online Channels中选择最近private session；
-4. wake必须携带exact target，per-Channel runner不得再次猜测。
-
-Task/Cron 通知已从 Heartbeat 的内存 pending 队列迁出，改由 TaskStore 保存待发记录并经 Inbox / SessionEngine 转述，详见下方「Task 通知」。上述最近私聊路由仍供 Heartbeat 使用；Task 只有显式 Agent 自动策略复用其选址判断，不复用 wake 或 pending 队列。入队成功仍不等于平台已接受消息。
-
-### 9.2 Goal
-
-在IM/Agent Channel当前Session创建的Goal仍属于该Product Session：
-
-- 通过统一Goal facade创建，不创建Task/Cron；
-- continuation经SessionEngine恢复原interaction scenario；
-- Runtime promotion时claim，terminal后由Goal owner finalize；
-- 只有`agent-channel` continuation把成功文本写入Goal delivery outbox；
-- outbox按stable delivery id at-least-once投递，缺binding不ACK；
-- `NO_REPLY`保持静默。
-
-detached/new-session Goal需要独立parent/return-target设计，不能混入current-session Goal。
-
+<a id="10-配置与持久化"></a>
 ## 10. 配置与持久化
 
-`config.json` 保存 Agent 的新会话模板、Team AI 聊天专属配置和 Channel 连接配置。Channel 级不拥有独立执行配置；详情与 writer 移除 model/provider/runtime/permission 覆盖，旧字段只读保留以免损坏存量信息，正常解析不采用。Team AI 的 `peerProfiles` 为每个聊天指定新会话配置，不是整个 Channel 的执行配置覆盖，写入规则见「Team AI 管理投影」。连接凭据、白名单、群规则和 toolsDeny 仍由 Channel 实时拥有。所有写入在config lock内fresh read-modify-write；Renderer提交typed intent并在成功后refresh完整snapshot，不能用可能过期的React state覆盖其它Channel。
+`config.json` 持久化 Agent 新会话模板、Team AI 聊天专属配置与 Channel 连接配置。Channel 级不再拥有独立的模型/Provider/Runtime/权限覆盖（旧字段仅只读保留，运行期忽略），但实时拥有凭据、白名单、群规则与 `groupToolsDeny`。所有写入须在配置锁内重读磁盘后合并，Renderer 提交类型化意图并在成功后刷新完整快照。运行时文件（health、有界缓冲、去重记录、peer 绑定）均为可重建派生状态，不得反向覆盖配置或 `SessionStore`；在线时长以当前实例 `started_at` 实时计算。
 
-群聊与绑定用户的展示名保存于同一 Channel 配置：`groupPermissions[].groupName` 与 `userDisplayNames[userId]`。名称只用于展示，授权、群发现去重与路由继续使用 ID；不再把群名当作历史 ID 迁移依据。设置页显示 `名称（ID）`；私聊用户名称未知或等于 ID 时只显示 ID，群聊的未知/同 ID 名称留空并显示 `（ID）`。Rust 在配置锁内按最新已有 ID 合并名字，不创建授权记录，不修改群状态，查询失败/空值不清除旧名字。绑定成功和后续入站更新此元数据，沿 `im:bot-config-changed` 刷新 UI。
+### 10.1 展示名持久化与启动补查
 
-渠道启动时用既有 peer snapshot 补缺失名称；企微另经 Bridge `/peer-names` 查询当前账号的 `wecom-cli message aibot sessions list`，新平台证据更新名称。该接口仅返回最近 20 个会话，无分页，因此旧且不可见的会话保留已有名称或 ID；后续入站可补齐。Bridge 对 `single/group + chat_id` 做唯一精确匹配，不从 `extra_identity_context` 的授权人描述猜测昵称；账号级在途查询去重和超时只约束查询，不启动 Session、不发消息、不定时扫描。
+群聊与绑定用户展示名存于同一渠道配置的 `groupPermissions[].groupName` 与 `userDisplayNames[userId]`，仅作展示（授权、去重与路由始终按 ID，不再拿群名做 ID 迁移）。设置页显示 `名称（ID）`，未知或与 ID 相同则仅示 ID（群聊留空名称示 `（ID）`）。Rust 在配置锁内仅对最新已有 ID 合并名称，不新建授权，不降级群状态，空值或查询失败不清除旧名，变更经 `im:bot-config-changed` 刷新界面。
 
-运行时文件只保存可重建projection，例如health、bounded buffer、dedup与peer binding；它们不能覆盖config或SessionStore。health的uptime snapshot不是实时计时authority，live status由当前instance generation/started-at计算。
+- 原生 Telegram 昵称与 `username` 严格区分（仅 `username` / 数值 ID 参与白名单）；Telegram `chat.title`、钉钉 `conversationTitle` 与飞书接口返回真实群名进入 `hint_group_name`，空名不生成占位。
+- 启动补查统一经 `adapter.peer_names` 仅查已配置 ID：原生渠道总预算 4 秒（Telegram `getChat`、原生飞书接口）；OpenClaw 渠道经 Bridge `/peer-names` 查询（企微受上游接口限制仅返回最近 20 个会话、无分页，不可见旧会话保留已有名称待后续入站补齐，详见 [Plugin Bridge：名称查询](plugin_bridge_architecture.md#渠道上下文身份发送策略与名称查询)）。微信与 QQ 缺失的昵称不猜测；补查不建 Session、不发消息、不改授权。
 
-Channel credential、token、App Secret和provider env不得进入日志、analytics、Tauri event或错误正文。配置持久化方式的现实限制应由credential owner和安全设计统一解决，本文不维护“以后迁移”计划。
+### 10.2 权限模式与黑名单边界
 
-### 10.1 权限模式与黑名单的入口边界
+`src-tauri/src/im/access.rs` 在配置锁内重读最新配置、判定入站权限并合并自动登记：
 
-`im/access.rs` 在同一 `mutate_bot_config` / config lock 内 fresh-read、裁决新消息并合并必要登记。支持权限模式的渠道只存在白名单/自由两种有效策略，`accessMode` 缺失等价 `review`，新建及旧数据一致；打开设置不补写配置。此默认统一覆盖先前按平台保留旧行为的设计：钉钉与空名单 Bridge 也要求新私聊用户绑定。Telegram 继续兼容可信 username（忽略大小写），缺省与显式白名单的 sender qualification 相同；昵称不授权。微信扫码例外见下文。
+- **白名单（`review`）与自由模式（`open`）**：字段缺失等价 `review`（含钉钉与空名单 Bridge；打开设置不补写）。`review` 要求私聊绑定、群批准或已绑定成员例外；`open` 在首条真实有效使用中自动将稳定 sender ID 写入 `allowedUsers`（群有效触发同步批准该群；普通群发言、仅发现群与 `/help`/`/start` 不自动登记）。切换模式只改模式字段，不清空已有资格、封禁或会话。
+- **黑名单优先级**：`blockedUserIds` 对本渠道私聊及全部群生效，`blockedGroupIds` 对该群所有成员生效；命中黑名单先于绑定、群批准与自动登记直接拒绝（Bridge 静默发终态，不入群历史、命令或 AI）。黑名单与白名单资格正交，互不连锁解除；群发现事件不能将已批准群降回待审核。未知模式或损坏集合直接报错拒绝，不放行。
+- **判定时机与防串话**：访问判定发生在分流、媒体聚合与 Session 准备之前，结果写入 `ImMessage.access_admission`（随 `BufferedMessage` 保留），后续缓冲重放、Node 队列与 Runtime 不再复查黑名单。新增封禁只拦截锁序在后的新请求，不撤回已入队请求；旧交互文本回复须精确复核 `pending request ID`、请求者与有效期；Telegram 长消息分片聚合要求发送者 ID 一致。
+- **微信扫码豁免**：`openclaw:weixin` / `openclaw:openclaw-weixin` 在能力表声明 `accessControl: false`，仅展示扫码连接，跳过通用模式/黑白名单判定，也不清除历史配置（普通插件支持扫码不自动获得此豁免）。模式与黑名单均支持离线保存，新入站直接读盘生效。
 
-界面将 `review` 称为“白名单模式”、`open` 称为“自由模式”，持久化值不变。显式 `review` 统一为新私聊需绑定、群批准或已绑定成员例外；显式 `open` 在首条真实使用中将稳定 sender ID 写入原 `allowedUsers`，群有效触发还将原群记录批准。普通群发言、仅发现群、纯 help/start 不登记，平台 Mention/Always 能力仍生效。有效绑定保留；自动登记与绑定享有相同 `senderIsOwner`，没有新增权限等级。切换模式只写模式字段，不重置资格、封禁或 Session。
+<a id="team-ai-管理投影"></a>
+## 11. Team AI 会话管理
 
-`blockedUserIds` 对本 Channel 的私聊及全部群生效，`blockedGroupIds` 对该群全部成员生效；任一命中先于绑定/群批准/自动登记拒绝，Bridge 通过原 dispatcher terminal 静默结算，不进入群历史、命令或 AI。黑名单与资格正交，解除一项不会解除另一项。设置提交 ID intent，绑定、发现和群审批也按最新集合合并；发现事件不能把已批准群降回 pending。缺失字段兼容旧数据，未知模式/损坏集合报错，不开放兜底。
+Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
 
-准入发生在新消息分流、媒体聚合和 Session 准备之前；结果作为 `ImMessage.access_admission` 固化本次 sender qualification、群批准和触发事实，并随 `BufferedMessage` 保留。媒体合并重入沿原受理事实；原缓冲重放/Node 队列/Runtime 启动与执行不再查询黑名单。保存封禁只影响锁顺序在后的新 query，不撤回之前已受理的请求、历史或回复。旧请求的权限/提问沿既有 callback 继续，文本 fallback 固化精确 pending request ID / 类型，并在消费时复核同一请求、requester 和有效期；已消失或过期则静默结算，不能改选其它请求或运行新绑定/命令。Telegram 长消息聚合也要求发送者 ID 相同，不能将被封禁者的分片并入他人的请求。其他人引用的正文照常处理，不做跨发送者内容过滤。
+### 11.1 聊天身份与历史
 
-微信 `openclaw:weixin` / `openclaw:openclaw-weixin` 在共享平台能力表声明 `accessControl: false`：只展示扫码连接，不展示多人权限、私聊名单或群管理；Rust 准入不应用旧通用模式/名单/封禁，也不自动登记或清除这些历史配置，保留既有 sender owner 计算。该路径依赖平台扫码认证，不新增 MyAgents 对不同发送者的身份绑定保证；generic QR 支持本身不意味着其它插件也豁免准入。企微和飞书继续支持两种模式。
+- 管理操作以 `(agentId, channelId, sessionKey)` 精确定位（`sessionKey` 仅在单连接内唯一）。`src-tauri/src/im/team_ai.rs` 从配置枚举渠道并合并在线 Router / Health 或离线持久化快照，停用渠道也可只读浏览。
+- 联系人名单聚合已绑定用户、已发现群与历史会话（尚无真实路由时 `sessionKey` 为空，仅展身份与空态，不可配置或选为任务通知目标）。私聊 `userId` / `userUsername` 来自真实入站并存于 `peer_history` 以便与配置用户精确配对（群成员不写入私聊身份；原生飞书 `open_id` 与 `p2p chat_id` 不同，缺证据时不按名称猜测）。
+- 面板活动期间监听配置与权限事件，窗口激活时补读并配合 8 秒轮询；每工作区同时至多一个在途读取，连续事件合并为尾随补读。群审批通过 `cmd_approve_group` / `cmd_reject_group` 携带 `onlyPending`，在配置锁内核对最新待审核状态防止过期页面覆盖他人处理结果（拒绝仅清当前申请与临时群历史，不永久封禁也不删 Session）。前端在写入确认后推进本地版本防止旧读取覆盖新按钮。
+- `peer_history` 持久化为 health 快照中的 `peerSessionHistory`，仅作可重建历史索引（未提交候选不入历史，删除 Session 后保留失效引用不重建）。状态观测按进程代次限量读取且优先当前 Session，浏览不启动 Sidecar 或注册 Tab 租约，明确区分「未运行」与「观测失败」；最近活动时间取 Session 元数据 `lastActiveAt`（Router 的 `last_active` 仅用于进程内 Heartbeat 选择）。
 
-模式及个人/群封禁可离线保存；保存成功后新入站读取磁盘，不依赖迟到的 Runtime 配置投影。已存在的 Task/Goal/Heartbeat 仍按其自身生命周期执行及发送，默认主动通知对象继续沿当前规则选择。
+### 11.2 聊天专属配置
 
-## 11. 安全不变量
+仅 Team AI 使用 `config.json` 中的 `agents[].channels[].peerProfiles[sessionKey]` 定义该聊天未来新建 Session 的配置（不替代已有 Session 快照，也不修改 Agent 默认值；普通渠道写入受 `channelExecutionConfigChangeError` 保护不可修改该字段）。数据结构定义于 `src/shared/teamAi.ts::TeamPeerProfile`，由 `src/server/utils/peer-profile.ts` 验证与组合（含 Runtime/source、Provider、模型、推理强度与工具，不含权限）。
 
-- 私聊管理命令与普通聊天复用 Rust Channel 的 `access::admit_input` 准入；原生 adapter 只提供可信平台身份，不再用启动名单提前过滤。Telegram 的旧用户名匹配只读 `sender_username`，昵称不能授权。群管理命令仍不开放；平台凭据、扫码登录、群触发能力不随使用模式改变。
-- group默认Mention，未证明mention的事件不能触发AI。
-- 新 IM Session 由 snapshot compiler 固定最高 unattended 权限（DSH 为 `full-autonomous`）；`/mode` 与渠道权限覆盖已移除。已有 snapshot 权限保持原值，桌面主动修改仍按 Session 规则生效，不能在恢复或每轮隐式提权。
-- credentials、prompt正文、tool参数、群history和platform payload不写常规日志。
-- platform/network request使用统一proxy、timeout、rate-limit与retry policy；401/invalid credential停止或降级，不无限重试。
-- QR credential provisioning只由Rust访问HTTPS allowlist并归一化response；Renderer只持短期session handle和展示数据。Provider返回的handle是opaque值，生成与新旧轮询入口共用长度/控制字符校验，禁止按字母数字白名单拒绝或过滤；WeCom query与Feishu form分别按参数编码，不能改变原值。WeCom轮询不跟随重定向，会话码不进入日志或URL错误正文。
-- QR失败提示依据实际操作与终态：生成失败、状态查询失败、拒绝/取消和过期分别展示；刷新次数不能作为错误原因。新建与详情重新扫码共用runner及提示映射，失败不得覆盖既有凭据。
-- Plugin Bridge是受管`ChildTree`；停止/卸载不能按进程名扫描或递归删除未验证目录。
-- Session、workspace和attachment路径经过既有canonical validation；Channel不能扩大Runtime文件权限。
+所有写入统一经 Rust `team_ai::write_peer_profile` 在配置锁内完成：
+- **管理页修改**：`UpdateConfig` 在 `per-peer fence` 内调用 Global `/api/im/peer-config/compose` 组合新配置，先保存再尝试应用兼容改动至当前 Session（Runtime 或不兼容模型返回 `sessionApply: skipped` 提示是否新建，本身不创建 Session）。
+- **当前会话同步**：`sync_peer_profile` 核实工作区为 Team AI 且该 Session 仍为当前绑定后，经 `/api/im/peer-profile` 读取完整快照写回（私聊 `/model` 与对话页配置更新共用）。在线同步须在 `per-peer fence` 内非阻塞尝试取 Channel 生命周期锁（禁止持生命周期锁反等 `per-peer fence`，防死锁）；离线同步在生命周期锁内核对持久绑定后写入。
+- **新建会话与失效清理**：首条消息、私聊 `/new` 与管理页新建共用 `team_ai::birth_for_peer`。遇 Runtime 缺失、Provider 删除停用或模型移除等永久失效时，自动回退 Agent 默认模板创建并返回 `peerProfile: rejected`，Rust 仅在存储值仍匹配时删除失效配置；凭据或就绪类暂时故障不清除配置，缺失 MCP / 插件仅过滤。`clearProfile` 删除专属配置恢复继承；移出 Team AI 后忽略但保留配置，重新加入可恢复。
 
-## 12. 关键实现
+### 11.3 管理操作与回复
+
+新建、设为当前、改配与恢复均遵循模型工作门控、`per-peer fence` 与 `expectedSessionId` 校验（历史切换仅限本聊天已关联 Session）。换绑不停止旧任务：已入队 IM 请求仍经原 `ReplySlot` 回复，交接的持久化状态、平台通知与新建未绑定结果各自独立反馈，不把后续步骤失败误报为整体回滚。
+
+## 12. 安全不变量
+
+- 私聊管理命令与普通消息统一经 `access::admit_input` 校验，原生适配器仅提供可信平台身份（Telegram 旧用户名仅读 `sender_username`，昵称不授权）。
+- 群聊默认 `Mention`，未提供提及证据的事件不得触发 AI。
+- 新建 IM Session 固定为 Runtime 最高无人值守权限档位；已有快照保持原值，恢复或执行期不得隐式提权。
+- 凭据、Prompt 正文、工具参数、群历史与平台原始载荷严禁写入常规日志。
+- 平台请求统一受代理、超时、限流与重试策略约束；401 或无效凭据立即停止或降级，不无限重试。
+- 二维码凭据获取仅由 Rust 访问 HTTPS 白名单并归一化响应，Renderer 只持短期不透明 handle；handle 仅校验长度与控制字符（不按字母数字白名单过滤，企微与飞书按各自参数编码保持原值）；企微轮询禁止跟随重定向，会话码不入日志或错误文本；失败提示区分生成、查询、拒绝与过期，绝不覆盖已有有效凭据。
+- Plugin Bridge 进程按受管 `ChildTree` 停止，不按进程名扫描或误删未校验目录；所有工作区与附件路径均过规范路径校验，不扩大 Runtime 文件权限。
+
+## 13. 关键实现
 
 | 路径 | 职责 |
-|---|---|
-| `src-tauri/src/im/agent_channel.rs` | Channel lifecycle与入站编排 |
-| `src-tauri/src/im/model_commands.rs` | 私聊模型菜单、选择、Session 创建与默认变更通知 |
-| `src/server/routes/im-model-selection.ts` | 同源目录、兼容计划、Session CAS、Engine apply 与默认提交 |
-| `src-tauri/src/im/router.rs` | peer→Session binding与Sidecar owner |
-| `src-tauri/src/im/enqueue.rs` | Rust→Node admission |
-| `src-tauri/src/im/event_consumer.rs` | `/api/im/events` reconnect与dispatch |
-| `src-tauri/src/im/reply_router.rs` | request-scoped reply与interaction |
-| `src-tauri/src/im/{telegram,feishu,dingtalk}.rs` | native adapters |
-| `src-tauri/src/im/bridge.rs` | Plugin Bridge process/transport owner |
-| `src-tauri/src/im/{buffer,group_history,handover}.rs` | buffer、group context与surface handover |
-| `src-tauri/src/im/{health,heartbeat,runtime_change}.rs` | health、private wake与Runtime drift |
-| `src-tauri/src/memory_auto_update.rs` | Memory Update managed task/config owner |
-| `src/server/session-engine/` | Runtime-neutral IM admission与turn result |
-| `src/server/tools/im-bridge-tools.ts` | Bridge MCP surface与request context |
-| `src/server/utils/im-mirror.ts` | Session binding delivery transport |
-| `src/renderer/components/AgentSettings/channels/` | Channel配置intent与status UI |
+| --- | --- |
+| `src-tauri/src/im/agent_channel.rs` | Channel 生命周期、锁协调与入站编排 |
+| `src-tauri/src/im/access.rs` | 白名单/自由模式、黑名单、绑定与群审批入站校验 |
+| `src-tauri/src/im/router.rs` | peer 到 Session 绑定管理与 Sidecar 租约 |
+| `src-tauri/src/im/enqueue.rs` | Rust 到 Node Sidecar 的入队转发 |
+| `src-tauri/src/im/event_consumer.rs` | `/api/im/events` 断线重连、终态核对与分发 |
+| `src-tauri/src/im/reply_router.rs` | 请求级 `ReplySlot` 回复路由与交互管理 |
+| `src-tauri/src/im/session_delivery.rs` | 跨界面会话投递与主对话多渠道绑定分发 |
+| `src-tauri/src/im/channel_handoff.rs` | 跨会话发送目标解析、协议身份核对与 Inbox 交接 |
+| `src-tauri/src/im/task_notification.rs` | Task 通知稳定地址解析、绑定版本校验与交接 |
+| `src-tauri/src/im/team_ai.rs`、`team_ai/sync_defaults.rs` | Team AI 会话名单、专属配置读写与默认设置显式同步 |
+| `src-tauri/src/im/primary_session.rs` | Agent 助理主对话发布、绑定配置与路由同步 |
+| `src-tauri/src/im/model_commands.rs` | 私聊 `/model` 菜单缓存、选择与会话切换 |
+| `src-tauri/src/im/{telegram,feishu,dingtalk}.rs` | 原生平台适配器 |
+| `src-tauri/src/im/bridge.rs` | OpenClaw Plugin Bridge 进程与 HTTP 传输管理 |
+| `src-tauri/src/im/{buffer,group_history,handover,health,heartbeat,runtime_change}.rs` | 离线缓冲、群历史、交接、健康快照、心跳与离线配置兼容校验 |
+| `src/server/session-engine/` | Runtime 无关的 IM 入队调度与终态输出 |
+| `src/server/routes/im-request-lifecycle.ts` | IM 请求状态核对与取消接口 |
+| `src/server/routes/im-model-selection.ts`、`agent-im-sync.ts` | 同源模型选择、默认同步与 Session 写入 |
+| `src/server/utils/peer-profile.ts` | Team AI 聊天专属配置校验、组合与转换 |
+| `src/server/utils/im-mirror.ts` | 跨界面助手/用户消息镜像传输 |
+| `src/server/tools/im-bridge-tools.ts`、`im-bridge/mcp-server.ts` | Bridge MCP 工具面预热、代理与请求上下文 |
+| `src/renderer/components/AgentSettings/channels/` | 渠道配置表单、状态与访问控制界面 |
 
-Product Session owner、删除、恢复与配置snapshot详见 [`session_architecture.md`](session_architecture.md)。
-
-### 渠道名称与实际群接收能力
-
-`src/shared/imPlatformCapabilities.json` 是已接入 adapter/plugin 群消息能力的单一事实表，供设置页、Bridge mention 默认值与 Rust 启动/热更新共用。微信插件仅私聊；企微、QQ 当前插件与钉钉 Stream 仅收到 @ 群事件；Telegram/飞书支持全部消息但必须满足平台隐私/权限设置。未知插件维持现有设置并提示能力依赖平台。旧 `always` 配置不改写，受限渠道的 effective activation 始终为 mention；显式入站 `false` 不会被默认值覆盖。
-
-原生 Telegram 的昵称与 username 分开：昵称用于展示，username/数值 ID 才能参与既有用户白名单判断。Telegram chat.title、钉钉 conversationTitle、飞书 chat API 的实际名称进入 hint_group_name；空名称/接口失败不生成占位群名、不覆盖已知显示名。飞书昵称候选跳过空白后再取下一项。
-
-启动名称补查统一经过 adapter.peer_names，仅查询已配置用户/群：Telegram getChat、原生飞书已有 user/chat API，Bridge 企微会话列表或插件标准 directory.listPeersLive/listGroupsLive。Bridge 目录搜索返回必须按 kind+ID 唯一精确匹配，插件继续持有凭证、账号与分页实现；按账号/目标合并在途查询、限制等待及并发，超时不阻塞入站。原生启动补查总预算 4 秒，慢查询/权限不足保留已知信息，后续入站继续刷新；微信和 QQ 上游缺少的昵称不推测。此路径不创建 Session、不发送聊天消息、不改变授权。
-
-## 跨聊天会话发送的上下文交接
-
-Rust `im/channel_handoff.rs` 复用 Channel Router、peer fence、model-work gate 和 Inbox。Management API 先验证调用 Sidecar generation/Agent scope、参数及全部附件，再比较平台规范化后的会话。当前会话直发，其他会话携带正文和 context 交给目标 Session；后续用户回复继续走原入站 Router。
-
-平台 ID 不能按名字或字符串猜测：原生飞书 open_id 经只读平台接口转换为入站 p2p chat_id；无法读到映射明确失败，不先发探路消息。Telegram 读取 getChat；原生 adapter 尚不接收 channel_post，公开 channel 明确拒绝交接，避免伪造成 group。Bridge 飞书发送地址为 user:open_id / chat:chat_id，入站 Router key 使用已去除前缀的 open_id / chat_id；directory 查询使用原始平台 ID（不带 user:/chat: 传输前缀），新 chat 需精确 directory group 证据，无法判断 p2p 别名时提示改用 open_id。钉钉、企微、微信、QQ 沿既有 type/idType 与 transport_target 规范。名称只作展示，不参与路由或授权。
-
-Router 持久绑定拥有 Session 身份，SidecarManager 拥有进程 generation，目标 turn owner 拥有有效发送模式。直接发送不创建 Inbox；交接 `accepted` 不是平台发送成功。没有新增 raw bypass、发送工具、授权字段、Session 划分或重试机制。
-
-
-Channel 路由使用 Adapter 已验证的协议身份；OpenClaw 从注册后的 `/status` / `/capabilities` 取得 `pluginId`，安装目录 ID 不参与新 peer key。跨会话解析保留 Router 的实际 sessionKey，投递在与入站、`/new` 相同的 peer fence 内重读当前 Session，不缓存解析时的 Session ID。
-
-启动恢复在取得协议身份后、创建 peer owner / consumer 前，统一归正历史安装 ID key 与飞书发送前缀。已有真实入站 key 优先；仅有旧 alias 时保留原 Session ID 并改正 key。多个 alias 无真实入站 key 可裁决时明确失败，不按遍历顺序猜测。归正通过 Health projection 持久化后才开放准入；仅解除重复绑定，不删除或合并 Session metadata/transcript，不重放消息，不影响 Tab/Task/Goal owner。
-
-
-在线 Channel 的 capability/context projection 与 handoff world 同取 Adapter 的已注册协议身份；配置安装 ID 只负责安装与生命周期，离线 capability 保留现有配置投影。精确 live binding 查询同时返回同一快照中的 Adapter，避免另一次扫描拼接身份。Inbox 准入只核对 Product Session、连接 UUID、peer ID/ID 类型与私聊/群聊归属；platform 是环境描述，不是第二套绑定身份，旧消息中的平台别名不构成错投。无需模型填写 Session ID、平台或已有绑定的连接 ID。
-
-
-### Task 通知的稳定地址与发送 owner
-
-Task 自动回报使用 `ConversationRef { channelId, sessionKey }`。`im::task_notification` 从既有配置、health、ChannelOwner 和 Router 解析目标，不新增聊天存储。固定 Channel 的 `recent-private` 只在该连接内选择私聊；Agent 范围允许跨连接，沿用最近私聊的选址规则。两者均不经过 Heartbeat 待发队列或唤醒流程。首次解析后由 TaskStore 固定聊天地址与连接归属；目标离线时等待，归属变化时失败，不改投其他联系人。
-
-交接前在 ChannelOwner 的 peer fence 内初始化当前 Session，复用 Inbox delivery lease。排队后的 `beforeDispatch` 再检查绑定，换绑使旧队列项失效，由 Task 通知作业重新解析同一个聊天。TaskStore 在准确 Session 接纳后记录 handed-off，不调用 IM `channel_send`；目标 Session 使用自己的普通回复/显式工具发送路径。auto/tool_only 只控制外发方式，均允许交接输入。普通 ReplyRouter、显式 handoff、Heartbeat 与 Goal 的生命周期不变。状态与重试规则由 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录) 统一说明。
+Product Session 的创建、删除、恢复与配置快照规则详见 [`session_architecture.md`](session_architecture.md)。

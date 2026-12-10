@@ -12,6 +12,12 @@ vi.mock('@/hooks/useDeliveryChannels', () => ({
     resolveDelivery: vi.fn(),
   }),
 }));
+vi.mock('@/hooks/useConfig', () => ({
+  useConfig: () => ({
+    config: { agents: [{ id: 'assistant', enabled: true }] },
+    projects: [{ id: 'assistant-project', path: '/assistant', agentId: 'assistant' }],
+  }),
+}));
 
 const legacyLoopConfig: CronInitialConfig = {
   taskKind: 'cron',
@@ -27,6 +33,19 @@ const legacyLoopConfig: CronInitialConfig = {
 describe('CronTaskSettingsModal taskKind', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('en-US');
+  });
+
+  it('shows the create default for staged schedules and keeps the chosen off setting', () => {
+    const onConfirm = vi.fn();
+    render(<CronTaskSettingsModal isOpen initialConfig={legacyLoopConfig} workspacePath="/assistant"
+      onClose={vi.fn()} onConfirm={onConfirm} />);
+    const primary = screen.getByRole('switch', { name: 'Send to main chat' });
+    expect(primary).toBeChecked();
+    fireEvent.click(primary);
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({
+      notification: expect.objectContaining({ primarySession: false }),
+    }));
   });
 
   it('keeps a legacy Loop ordinary when explicit Goal state is absent', () => {

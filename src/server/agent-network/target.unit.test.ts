@@ -164,13 +164,27 @@ describe("network reads use original identity/history owners and closed projecti
       sessionId: "session",
       limit: 5,
       before: "older",
-    });
+    }, 'text');
     expect(
       await handleNetworkTargetRead({
         method: "shell.run",
         params: { command: "arbitrary" },
       }),
     ).toMatchObject({ success: false });
+  });
+  it('reads the ordered wire projection only from a locally negotiated opt-in', async () => {
+    const result = {
+      id: 'session', messages: [{ id: 'tool-1', role: 'assistant', timestamp: '2026-12-09',
+        blocks: [{ type: 'tool_call', name: 'Bash' }] }],
+      isLive: true, liveSessionState: 'running', snapshotRevision: 7, hasMoreBefore: true,
+    };
+    mocks.get.mockResolvedValue({ success: true, session: result });
+    const operation = { method: 'session.get', params: { localAgentId: 'agent', localSessionId: 'session', limit: 1 } };
+    await expect(handleNetworkTargetRead({ operation, sessionHistoryBlocks: true }))
+      .resolves.toEqual({ success: true, data: { method: 'session.get', result } });
+    expect(mocks.get).toHaveBeenCalledWith({ sessionId: 'session', limit: 1, before: undefined }, 'history-wire');
+    await expect(handleNetworkTargetRead({ ...operation, params: { ...operation.params, sessionHistoryBlocks: true } }))
+      .resolves.toMatchObject({ success: false });
   });
   it("uses the original watch event formatter for idle and error without registering a work turn", async () => {
     const request = {

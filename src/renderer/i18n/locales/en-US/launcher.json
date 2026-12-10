@@ -85,6 +85,11 @@
     "deleteActivityUnavailable": "Unable to confirm whether this chat is still running. It was kept; try again in a moment."
   },
   "workspaceCard": {
+    "mainChat": "Primary chat",
+    "emptyPrimary": "Start a conversation",
+    "openPrimary": "Open primary chat with {{name}}",
+    "toggleSessions": "Show or hide sessions for {{name}}",
+    "openPrimaryFailed": "Could not open the primary chat.",
     "more": "More",
     "pin": "Pin",
     "unpin": "Unpin",

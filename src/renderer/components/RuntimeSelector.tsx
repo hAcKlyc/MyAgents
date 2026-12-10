@@ -2,6 +2,7 @@
 // Used by the Launcher and Agent settings; a Chat Session's Runtime is read-only.
 
 import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   CheckIcon,
   ChevronUpIcon,
@@ -76,7 +77,9 @@ interface RuntimeSelectorProps {
   onDetectAgain?: () => void;
   systemCliUpdates?: SystemCliUpdates;
   onChange: (runtime: RuntimeOption) => void;
-  variant?: 'launcher' | 'panel';
+  variant?: 'launcher' | 'panel' | 'new-chat';
+  beforeOptions?: ReactNode;
+  optionDisabledReason?: (option: RuntimeOption) => string | undefined;
   onOpenSettings?: () => void;
   onOpenChange?: (open: boolean) => void;
   onNavigateToProvider?: () => void;
@@ -85,6 +88,7 @@ interface RuntimeSelectorProps {
   onDisabledClick?: () => void;
   distributionPolicy?: AgentRuntimeDistributionPolicy;
   integratedOnly?: boolean;
+  allowUnavailable?: boolean;
 }
 
 export default memo(function RuntimeSelector({
@@ -97,13 +101,14 @@ export default memo(function RuntimeSelector({
   onDetectAgain,
   systemCliUpdates,
   onChange,
-  variant = 'launcher',
+  variant = 'launcher', beforeOptions, optionDisabledReason,
   onOpenSettings, onOpenChange, onNavigateToProvider,
   disabled = false,
   disabledReason,
   onDisabledClick,
   distributionPolicy = AGENT_RUNTIME_DISTRIBUTION_POLICY,
   integratedOnly = false,
+  allowUnavailable = false,
 }: RuntimeSelectorProps) {
   const { t } = useTranslation('chat');
   const [open, setMenuOpen] = useState(false);
@@ -123,6 +128,8 @@ export default memo(function RuntimeSelector({
   }, [disabled, open, setOpen]);
 
   const menuOpen = open && !disabled;
+  const isNewChat = variant === 'new-chat';
+  const newChatTitle = isNewChat ? t('shell.header.newWithRuntime') : undefined;
 
   // Register with close layer system so Cmd+W dismisses dropdown before closing Tab
   useCloseLayer(() => {
@@ -155,30 +162,35 @@ export default memo(function RuntimeSelector({
         }}
         className={`${variant === 'panel'
           ? 'flex w-full min-w-0 items-center justify-between gap-3 rounded-lg border border-[var(--line)] bg-transparent px-3 py-2 text-sm text-[var(--ink)] [--runtime-icon-surface:var(--paper-elevated)]'
-          : 'inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] [--runtime-icon-surface:var(--paper)]'
+          : isNewChat ? 'inline-flex items-center self-stretch rounded-r-lg px-1.5 text-[var(--ink-muted)]' : 'inline-flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] [--runtime-icon-surface:var(--paper)]'
         } transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] ${disabled
           ? 'cursor-not-allowed opacity-50'
           : 'hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] hover:[--runtime-icon-surface:var(--hover-bg)]'
         }`}
-        title={disabled ? disabledReason : `Runtime: ${currentName}`}
+        aria-label={newChatTitle}
+        title={disabled ? disabledReason : newChatTitle ?? `Runtime: ${currentName}`}
       >
-        <span className="flex min-w-0 items-center gap-3">
+        {!isNewChat && <span className="flex min-w-0 items-center gap-3">
           <RuntimeIcon type={value} size={16} />
           {variant === 'panel' && <span className="truncate">{currentName}</span>}
-        </span>
+        </span>}
         <ChevronUpIcon className={`h-3 w-3 shrink-0 text-[var(--ink-muted)] transition-transform ${menuOpen ? '' : 'rotate-180'}`} />
       </button>
       <Popover
         open={menuOpen}
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
-        placement="top-start"
+        placement={isNewChat ? 'bottom-end' : 'top-start'}
         preserveTabOrder={false}
         maxHeight="min(540px, 75dvh)"
-        className="w-88 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2"
+        className={`${isNewChat ? 'w-[26rem]' : 'w-88'} max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl py-2`}
       >
         <div className="flex items-center justify-between gap-2 px-3 pb-1 pt-1">
-          <span className="text-xs font-semibold text-[var(--ink-muted)]">{t('runtime.header')}</span>
+          {isNewChat ? (
+            <span className="min-w-0 text-base font-semibold text-[var(--ink)]">{newChatTitle}</span>
+          ) : (
+            <span className="text-xs font-semibold text-[var(--ink-muted)]">{t('runtime.header')}</span>
+          )}
           {onOpenSettings && (
             <button
               type="button"
@@ -190,6 +202,7 @@ export default memo(function RuntimeSelector({
             </button>
           )}
         </div>
+        {beforeOptions}
         {follow && (
           <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]"
             aria-pressed={follow.selected} onClick={() => { setOpen(false); follow.onSelect(); }}>
@@ -199,9 +212,11 @@ export default memo(function RuntimeSelector({
         {availableOptions.map(({ type, group }, index) => {
           const isManaged = type === 'managed-codex';
           const detection = isManaged ? undefined : detections[type];
-          const available = isManaged ? managed.selectable : type === 'builtin' ||
-            !!(detection?.installed && detection.reason !== 'protocol-mismatch');
-          const selected = !follow?.selected && type === value;
+          const reason = optionDisabledReason?.(type);
+          const ready = isManaged ? managed.selectable : type === 'builtin'
+            || !!(detection?.installed && detection.reason !== 'protocol-mismatch');
+          const available = !reason && (ready || allowUnavailable);
+          const selected = isNewChat ? undefined : !follow?.selected && type === value;
           const name = RUNTIME_PRESENTATION[type].name;
           const cli = type === 'claude-code' || type === 'antigravity' || type === 'codex' ? type : undefined;
           const installation = cli && systemCliUpdates?.versions?.[cli];
@@ -215,12 +230,17 @@ export default memo(function RuntimeSelector({
               className={`flex min-w-0 items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${withUpdate ? 'flex-1' : `w-full ${selectedStyle}`}`}
               onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
               {content}
+              {!ready && allowUnavailable && (
+                <span className="shrink-0 text-xs text-[var(--ink-muted)]">
+                  {managedAction ?? t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}
+                </span>
+              )}
               {selected && <CheckIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
             </button>
           );
           const installGuide = cli && !detecting && !detectionFailed && detection?.installed === false
             ? CLI_INSTALL_GUIDES[cli] : undefined;
-          const managedAction = isManaged && !available
+          const managedAction = isManaged && !ready
             ? t(managed.reason === 'provider-disabled' ? 'runtime.enable' :
                 managed.reason === 'runtime-downloading' ? 'runtime.downloading' :
                 managed.reason === 'auth-logging-in' ? 'runtime.loggingIn' :
@@ -268,7 +288,7 @@ export default memo(function RuntimeSelector({
                 <div className="flex w-full items-center gap-2 px-3">
                   <button type="button" disabled title={name} className="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 py-3 text-left opacity-40">
                     {content}
-                    {!installGuide && !managedAction && <span className="shrink-0 text-xs">{t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}</span>}
+                    {!installGuide && !managedAction && <span className="shrink-0 text-xs">{reason ?? t(detecting ? 'runtime.detecting' : detectionFailed ? 'runtime.detectFailed' : 'runtime.notInstalled')}</span>}
                   </button>
                   {installGuide && (
                     <a

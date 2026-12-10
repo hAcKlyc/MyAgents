@@ -39,6 +39,7 @@ import { useToast } from './Toast';
 import { useConfig } from '@/hooks/useConfig';
 import ConfirmDialog from './ConfirmDialog';
 import { NotificationConfigEditor } from './task-center/NotificationConfigEditor';
+import { supportsPrimarySession } from '@/config/services/agentConfigService';
 import type { NotificationConfig } from '@/../shared/types/task';
 import TaskRunHistory from './scheduled-tasks/TaskRunHistory';
 import ScheduleTypeTabs from './scheduled-tasks/ScheduleTypeTabs';
@@ -105,6 +106,7 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
     useEffect(() => () => { isMountedRef.current = false; }, []);
     const project = useMemo(() => projects.find(p => workspacePathsEqual(p.path, task.workspacePath)), [projects, task.workspacePath]);
     const isManagedTask = isManagedScheduledJob(task);
+    const canNotifyPrimary = !isManagedTask && supportsPrimarySession(config, project);
     const agent = useMemo(
         () => project?.agentId ? config.agents?.find(a => a.id === project.agentId) : undefined,
         [config.agents, project?.agentId],
@@ -182,14 +184,15 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
             const updatedTask = await cronClient.updateCronTaskFields(task.id, {
                 name: editName.trim() || undefined, prompt: editPrompt.trim(),
                 ...scheduleFields,
-                endConditions, notification: editNotification,
+                endConditions,
+                notification: { ...editNotification, primarySession: canNotifyPrimary ? editNotification.primarySession : undefined },
             });
             if (!isMountedRef.current) return;
             onUpdated?.(updatedTask);
             toast.success(t('cron.detail.updateSuccess')); onClose(); // Close to refresh — cron:task-updated event triggers parent list reload
         } catch (err) { if (!isMountedRef.current) return; toast.error(t('cron.detail.updateFailed', { message: err instanceof Error ? err.message : String(err) })); }
         finally { if (isMountedRef.current) setIsSaving(false); }
-    }, [task.id, editName, editPrompt, editSchedule, editInterval, editEndMode, editDeadline, editMaxExec, editAiCanExit, editNotification, isAtSchedule, toast, onClose, onUpdated, t]);
+    }, [task.id, editName, editPrompt, editSchedule, editInterval, editEndMode, editDeadline, editMaxExec, editAiCanExit, editNotification, canNotifyPrimary, isAtSchedule, toast, onClose, onUpdated, t]);
 
     const handleDelete = useCallback(async () => {
         setIsDeleting(true); try { await onDelete(task.id); onClose(); } catch { /* caller handles */ } finally { if (isMountedRef.current) { setIsDeleting(false); setShowDeleteConfirm(false); } }
@@ -405,6 +408,7 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
                                     <SectionHeader icon={BellIcon}>{t('cron.detail.sectionNotifications')}</SectionHeader>
                                     <div className="mt-2 flex flex-wrap gap-2">
                                         <DetailTag label={task.notifyEnabled ? t('cron.detail.notificationOn') : t('cron.detail.notificationOff')} />
+                                        {canNotifyPrimary && <DetailTag label={t(task.notification?.primarySession ? 'notifications.primaryOn' : 'notifications.primaryOff')} />}
                                         {(() => {
                                             const target = task.notification?.im;
                                             if (!target || target.type === 'off' || target.type === 'current') return <DetailTag label={t('notifications.off')} />;

@@ -5,11 +5,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { join, basename } from '@tauri-apps/api/path';
 
 import type { Project } from '../types';
+import { atomicModifyConfig } from './appConfigService';
 import { notifyConfigChanged, type ConfigChangeNotification } from './configEvents';
-import { isProjectArchived, isSystemPresetProject } from '../types';
+import { DEFAULT_SYSTEM_PRESET_WORKSPACE_ID, getSystemPresetProjectMetadataPatch, isProjectArchived, isSystemPresetProject } from '../types';
+import { freshPrimaryImAutoBindPatch } from '../../../shared/proactiveAgentPolicy';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
 import {
     isBrowserDevMode,
+    isLockBusyError,
+    withAgentConfigIntentLock,
     withProjectsLock,
     ensureConfigDir,
     getConfigDir,
@@ -203,14 +207,8 @@ export async function addProject(
 }
 
 export async function updateProject(project: Project): Promise<void> {
-    return withProjectsLock(async () => {
-        const projects = await loadProjects();
-        const index = projects.findIndex((p) => p.id === project.id);
-        if (index >= 0) {
-            projects[index] = project;
-            await saveProjects(projects);
-        }
-    });
+    const change = await withAgentConfigIntentLock(() => writeProjectChange(project.id, () => project));
+    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId);
 }
 
 export function applyProjectPatch(project: Project, updates: Partial<Omit<Project, 'id'>>): Project {
@@ -267,17 +265,58 @@ export function applyProjectUnarchiveIntent(
     return { project, projects: nextProjects };
 }
 
-export async function patchProject(projectId: string, updates: Partial<Omit<Project, 'id'>>, options: { notification: ConfigChangeNotification } = { notification: 'immediate' }): Promise<Project | null> {
+export async function reconcileProjectAgentMode(agentId: string): Promise<void> {
+    if (!isBrowserDevMode()) await invoke('cmd_update_agent_config', { agentId, patch: { reconcilePrimaryMode: true } });
+}
+
+async function writeProjectChange(
+    projectId: string,
+    modify: (current: Project) => Project,
+    options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
+    purposeIntent = false,
+): Promise<{ project: Project | null; reconcileMode: boolean }> {
     return withProjectsLock(async () => {
         const projects = await loadProjects();
-        const index = projects.findIndex((p) => p.id === projectId);
-        if (index >= 0) {
-            projects[index] = applyProjectPatch(projects[index], updates);
-            await saveProjects(projects, options);
-            return projects[index];
+        const index = projects.findIndex(p => p.id === projectId);
+        if (index < 0) return { project: null, reconcileMode: false };
+        const previous = projects[index];
+        const project = modify(previous);
+        const modeChanged = previous.purpose !== project.purpose;
+        if (modeChanged && previous.purpose === 'team-ai' && project.agentId) {
+            // Commit the dormant entry state while Team AI still owns routing. A crash
+            // between files then cannot make a newly personal Agent look like an upgrade.
+            await atomicModifyConfig(config => ({
+                ...config,
+                agents: config.agents?.map(agent => agent.id === project.agentId && agent.enabled
+                    ? { ...agent, ...freshPrimaryImAutoBindPatch(agent) }
+                    : agent),
+            }), { notification: 'deferred' });
         }
-        return null;
+        projects[index] = project;
+        await saveProjects(projects, options);
+        return { project, reconcileMode: modeChanged || purposeIntent };
     });
+}
+
+/** For compound writes the caller owns the intent lock and projects the final
+ * mode after releasing it, including when Agent identity is established later. */
+export function patchProjectInIntent(
+    projectId: string,
+    updates: Partial<Omit<Project, 'id'>>,
+    options: { notification: ConfigChangeNotification },
+): Promise<{ project: Project | null; reconcileMode: boolean }> {
+    return writeProjectChange(projectId, project => applyProjectPatch(project, updates), options, 'purpose' in updates);
+}
+
+export async function patchProject(
+    projectId: string,
+    updates: Partial<Omit<Project, 'id'>>,
+    options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
+): Promise<Project | null> {
+    const write = () => patchProjectInIntent(projectId, updates, options);
+    const change = 'purpose' in updates ? await withAgentConfigIntentLock(write) : await write();
+    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId);
+    return change.project;
 }
 
 export async function archiveProject(
@@ -350,4 +389,64 @@ export async function touchProject(projectId: string): Promise<Project | null> {
         console.log('[configService] Project touched:', projectId);
         return updatedProject;
     });
+}
+
+// ============= Bundled Workspace =============
+
+let _bundledWorkspaceChecked = false;
+
+export async function ensureBundledWorkspace(): Promise<boolean> {
+    if (_bundledWorkspaceChecked) return false;
+    _bundledWorkspaceChecked = true;
+
+    if (isBrowserDevMode()) return false;
+
+    try {
+        const result = await invoke<{ path: string; is_new: boolean }>('cmd_initialize_bundled_workspace');
+        const projects = await loadProjects();
+        const found = projects.find(p => workspacePathsEqual(p.path, result.path));
+
+        if (found) {
+            const metadataPatch = getSystemPresetProjectMetadataPatch(found, DEFAULT_SYSTEM_PRESET_WORKSPACE_ID);
+            if (Object.keys(metadataPatch).length > 0) {
+                try {
+                    await patchProject(found.id, metadataPatch);
+                } catch (e) {
+                    if (isLockBusyError(e)) throw e;
+                    console.warn('[configService] Failed to repair bundled workspace metadata:', e);
+                }
+            }
+            return result.is_new;
+        }
+
+        const project = await addProject(result.path);
+        // Set Mino icon and display name for the bundled workspace
+        try {
+            const metadataPatch = getSystemPresetProjectMetadataPatch(project, DEFAULT_SYSTEM_PRESET_WORKSPACE_ID);
+            await patchProject(project.id, metadataPatch);
+        } catch (e) {
+            if (isLockBusyError(e)) throw e;
+            console.warn('[configService] Failed to set bundled workspace icon:', e);
+        }
+
+        if (result.is_new && !project.hidden) {
+            await atomicModifyConfig(config => config.defaultWorkspacePath
+                ? config
+                : { ...config, defaultWorkspacePath: result.path }, { notification: 'deferred' });
+            console.log('[configService] Bundled workspace initialized:', result.path);
+            return result.is_new;
+        }
+
+        console.log(result.is_new
+            ? '[configService] Bundled workspace initialized without default selection:'
+            : '[configService] Bundled workspace recovered into projects:', result.path);
+        return true;
+    } catch (err) {
+        if (isLockBusyError(err)) {
+            _bundledWorkspaceChecked = false;
+            throw err;
+        }
+        console.warn('[configService] ensureBundledWorkspace failed:', err);
+        return false;
+    }
 }

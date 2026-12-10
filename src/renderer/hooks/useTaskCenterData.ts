@@ -19,11 +19,13 @@ import {
     refresh,
     ensureWorkspaceSessions,
     registerPassiveWorkspaceSessionDemand,
+    setSidebarOpenSessionDemand,
     setSidebarWorkspaceSessionDemand,
     TASK_CENTER_FRESHNESS_TTL_MS,
     type TaskCenterData,
 } from '@/hooks/taskCenterStore';
 import type { SessionMetadata } from '@/api/sessionClient';
+import type { Project } from '@/config/types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 
 export type {
@@ -60,20 +62,30 @@ export function useTaskCenterData({ isActive }: UseTaskCenterDataOptions): TaskC
 
 /**
  * App-shell projection of the Task Center authority. It subscribes passively,
- * demand-loads only expanded workspaces, and escalates to a one-shot full load
- * only while the global search overlay is open.
+ * reads open Chat ownership and the workspace histories requested by the tree.
+ * Global search can request a one-shot full load.
  */
 export function useGlobalSidebarTaskCenterData(
     workspacePaths: readonly string[],
     searchOpen: boolean,
+    projects: readonly Project[],
+    openSessions: ReadonlyMap<string, string>,
 ): TaskCenterData {
     const data = useSyncExternalStore(subscribePassive, getSnapshot);
     const workspaceKey = workspacePaths.join('\n');
 
     useEffect(() => {
-        setSidebarWorkspaceSessionDemand(workspacePaths);
-        return () => setSidebarWorkspaceSessionDemand([]);
-    }, [workspaceKey, workspacePaths]);
+        setSidebarWorkspaceSessionDemand(workspacePaths, projects);
+    }, [workspacePaths, projects]);
+
+    useEffect(() => {
+        setSidebarOpenSessionDemand(openSessions);
+    }, [openSessions]);
+
+    useEffect(() => () => {
+        setSidebarOpenSessionDemand(new Map());
+        setSidebarWorkspaceSessionDemand([], []);
+    }, []);
 
     useEffect(() => {
         if (!searchOpen) return;

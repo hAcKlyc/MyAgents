@@ -1,8 +1,9 @@
-import { getDefaultRuntimePermissionMode } from '../../../shared/types/runtime';
-import { resolveAgentConfigMutation, type AgentConfigMutation } from '../../../shared/agentConfigMutation';
+import { MAX_WORKER_AGENTS, normalizeWorkerAgent, type WorkerAgentDraft } from '../../../shared/workerAgents';
+import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
+import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
-import { getEffectiveModelAliases, isProjectArchived } from '../types';
+import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived, isProjectVisibleToUser } from '../types';
 import {
   channelExecutionConfigChangeError,
   type AgentConfig,
@@ -24,7 +25,8 @@ import {
 } from './appConfigService';
 import {
   loadProjects,
-  patchProject,
+  patchProjectInIntent,
+  reconcileProjectAgentMode,
   saveProjects,
 } from './projectService';
 import { withAgentConfigIntentLock, withProjectsLock } from './configStore';
@@ -38,8 +40,11 @@ import {
   type ResolvedAgentWorkspaceProjection,
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
-import { buildProactiveAgentTogglePatch } from '../../../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
+import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
+import { reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
+import { projectProvidersForRuntime } from '../../../shared/runtimeProviderProjection';
 
 export {
   buildAgentForProject,
@@ -98,6 +103,11 @@ export function getProjectAgent(
   const matches = projects.filter(project => workspacePathsEqual(project.path, workspacePath));
   if (matches.length !== 1 || !matches[0].agentId) return undefined;
   return getAgentById(config, matches[0].agentId);
+}
+
+export function supportsPrimarySession(config: AppConfig, project: Project | undefined | null): boolean {
+  const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
+  return !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent?.enabled }) === 'personal-proactive';
 }
 
 async function resolvePersistedAgentWorkspace(
@@ -399,7 +409,11 @@ export async function reconcilePersistedAgentWorkspaceIdentitiesLocked(
 export async function reconcilePersistedAgentWorkspaceIdentities(
   options: PersistedAgentWorkspaceIdentityOptions = {},
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
-  return withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
+  const result = await withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
+  for (const agent of result.createdAgents) {
+    if (agent.enabled) await reconcileProjectAgentMode(agent.id);
+  }
+  return result;
 }
 
 // ============= Persistence Helpers =============
@@ -533,14 +547,49 @@ interface AgentConfigDiskPatchResult {
   previous?: AgentConfig;
   updated?: AgentConfig;
   configChanged: boolean;
+  defaultIntegratedRuntime?: AppConfig['defaultIntegratedRuntime'];
   effectivePatch: Partial<Omit<AgentConfig, 'id'>>;
   resolvedMcpJson?: string;
+}
+
+function agentExecution(agent: AgentConfig, config: AppConfig): ReasoningEffortSource {
+  const managed = agentUsesManagedCodexProvider(agent);
+  const runtime = resolveEffectiveRuntime(agent.runtime, agent.runtimePreference, agent.runtimeConfig?.source,
+    agent.providerId, undefined, config.defaultIntegratedRuntime);
+  const productProvider = runtime === 'builtin' || runtime === 'dsh';
+  return {
+    runtime,
+    runtimeSource: runtimeSourceForRuntimeType(runtime, managed ? 'managed-provider' : agent.runtimeConfig?.source),
+    providerId: managed ? CODEX_SUBSCRIPTION_PROVIDER_ID : productProvider ? (agent.providerId || config.defaultProviderId) : undefined,
+    model: (managed ? managedCodexAgentModel(agent) : productProvider ? agent.model : agent.runtimeConfig?.model) || undefined,
+  };
+}
+
+async function effectiveProviderCatalog(config: AppConfig) {
+  const { getAllProviders } = await import('./providerService');
+  const catalog = await getAllProviders(config, { persistRepairs: false });
+  return applyProviderEnablementAndOrder(applyProviderModelOverrides(catalog, config), config);
+}
+
+async function matchesReasoningEffortSource(agent: AgentConfig, config: AppConfig, source: ReasoningEffortSource) {
+  const current = agentExecution(agent, config);
+  if (current.runtime !== source.runtime || current.runtimeSource !== source.runtimeSource) return false;
+  if (current.runtime !== 'builtin' && current.runtime !== 'dsh') {
+    return current.providerId === source.providerId && current.model === source.model;
+  }
+  const { resolveBuiltinSelection } = await import('./providerService');
+  const providers = projectProvidersForRuntime(await effectiveProviderCatalog(config), current.runtime, agent.providerId);
+  const workspace = (await loadProjects()).find(project => project.agentId === agent.id);
+  const selection = resolveBuiltinSelection({ agent, workspace }, config, providers,
+    config.providerApiKeys ?? {}, config.providerVerifyStatus ?? {});
+  return !!selection && selection.provider.id === source.providerId && selection.model === source.model;
 }
 
 async function persistAgentConfigPatch(
   agentId: string,
   patch: AgentConfigMutation,
   notification: ConfigChangeNotification = 'immediate',
+  modeIntent: 'edit' | 'restore' = 'edit',
 ): Promise<AgentConfigDiskPatchResult> {
   if (patch.enabled === true) {
     const currentConfig = await loadAppConfig();
@@ -596,11 +645,14 @@ async function persistAgentConfigPatch(
     }
   }
 
-  await atomicModifyConfig(config => {
+  const committedConfig = await atomicModifyConfig(async config => {
     let nextConfig = config;
     let agents = [...(nextConfig.agents || [])];
     const idx = agents.findIndex(a => a.id === agentId);
     if (idx < 0) return nextConfig;
+    const source = patch.reasoningEffortSource;
+    const changesProductModel = 'model' in patch || 'providerId' in patch;
+    if (source && !await matchesReasoningEffortSource(agents[idx], config, source)) return config;
     if ('mcpEnabledServers' in patch) {
       const mcpResolution = resolveAgentMcpSelectionForConfig(
         nextConfig,
@@ -616,6 +668,7 @@ async function persistAgentConfigPatch(
     agents[idx] = {
       ...agents[idx],
       ...patch,
+      ...(modeIntent === 'edit' && patch.enabled === true && !previous.enabled ? freshPrimaryImAutoBindPatch(previous) : {}),
       id: agentId,
       // Persist resolved MCP JSON alongside mcpEnabledServers
       ...(resolvedMcpJson !== undefined || 'mcpEnabledServers' in patch
@@ -626,6 +679,20 @@ async function persistAgentConfigPatch(
         ? { providerEnvJson: resolvedProviderEnvJson ?? undefined }
         : {}),
     };
+    if (changesProductModel && patch.reasoningEffort === undefined && previous.reasoningEffort && previous.reasoningEffort !== 'default') {
+      const target = agentExecution(agents[idx], nextConfig);
+      if (target.providerId && (target.runtime === 'builtin' || target.runtime === 'dsh')) {
+        const provider = (await effectiveProviderCatalog(nextConfig)).find(item => item.id === target.providerId);
+        const model = target.model ?? provider?.primaryModel;
+        if (provider && model) {
+          const effort = reasoningEffortForProviderModel(previous.reasoningEffort, target.runtime, provider, model);
+          if (effort !== previous.reasoningEffort) {
+            patch.reasoningEffort = effort;
+            agents[idx].reasoningEffort = effort;
+          }
+        }
+      }
+    }
     updated = agents[idx];
     const next = {
       ...nextConfig,
@@ -638,7 +705,10 @@ async function persistAgentConfigPatch(
   const effectivePatch = shouldUpdateProviderEnv
     ? { ...patch, providerEnvJson: resolvedProviderEnvJson ?? undefined }
     : patch;
-  return { previous, updated, configChanged, effectivePatch, resolvedMcpJson };
+  return {
+    previous, updated, configChanged, effectivePatch, resolvedMcpJson,
+    defaultIntegratedRuntime: committedConfig.defaultIntegratedRuntime,
+  };
 }
 
 function restoreAgentFieldsIfUnchanged(
@@ -682,33 +752,41 @@ async function projectLiveAgentConfigPatch(
   }
 }
 
-interface AgentProjectMirrorTarget {
-  projectId: string;
-  projectPatch: Partial<Omit<Project, 'id'>>;
+interface AgentProjectIntentTarget {
+  agentId: string;
+  mirror?: { projectId: string; projectPatch: Partial<Omit<Project, 'id'>> };
 }
 
 async function persistAgentProjectIntent(
-  agentId: string,
   agentPatch: AgentConfigMutation,
-  resolveTarget: () => Promise<AgentProjectMirrorTarget | undefined>,
+  resolveTarget: () => Promise<AgentProjectIntentTarget | undefined>,
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' },
   notificationSource: 'patchAgentConfig' | 'patchAgentProjectConfig',
 ): Promise<AgentConfig | undefined> {
   let result: AgentConfigDiskPatchResult | undefined;
   let projectCommitted = false;
+  let reconcileMode = false;
   try {
     await withAgentConfigIntentLock(async () => {
       const target = await resolveTarget();
+      if (!target) return;
+      const { agentId, mirror } = target;
       result = await persistAgentConfigPatch(
         agentId,
         agentPatch,
-        target ? 'deferred' : 'immediate',
+        mirror ? 'deferred' : 'immediate',
       );
-      if (!result.updated || !target) return;
+      const { previous, updated, defaultIntegratedRuntime } = result;
+      if (!updated) return;
+      if (!mirror) {
+        if (previous) recordCommittedAgentImDefaults(previous, updated, defaultIntegratedRuntime);
+        return;
+      }
       try {
-        const updatedProject = await patchProject(target.projectId, { ...target.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
-        if (!updatedProject) throw new Error(`Project '${target.projectId}' not found`);
+        const change = await patchProjectInIntent(mirror.projectId, { ...mirror.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
+        if (!change.project) throw new Error(`Project '${mirror.projectId}' not found`);
         projectCommitted = true;
+        reconcileMode = change.reconcileMode;
       } catch (error) {
         let rolledBack = false;
         if (result.previous) {
@@ -741,6 +819,7 @@ async function persistAgentProjectIntent(
           ? `Agent configuration was not changed because its Project mirror could not be saved: ${reason}`
           : `Project mirror save failed after Agent configuration changed: ${reason}`);
       }
+      if (previous) recordCommittedAgentImDefaults(previous, updated, defaultIntegratedRuntime);
     });
   } catch (error) {
     if (result?.configChanged) notifyConfigChanged(notificationSource);
@@ -753,7 +832,8 @@ async function persistAgentProjectIntent(
     // both disk authorities have reached their final state.
     notifyConfigChanged(notificationSource);
   }
-  await projectLiveAgentConfigPatch(agentId, agentPatch, result, options);
+  if (reconcileMode && result.effectivePatch.enabled === undefined) await reconcileProjectAgentMode(result.updated.id);
+  await projectLiveAgentConfigPatch(result.updated.id, agentPatch, result, options);
   return result.updated;
 }
 
@@ -769,30 +849,50 @@ export async function patchAgentConfig(
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   if (!touchesProjectMirroredAgentField(patch)) {
-    const result = await withAgentConfigIntentLock(() => persistAgentConfigPatch(agentId, patch));
-    await projectLiveAgentConfigPatch(agentId, patch, result, options);
-    return result.updated;
+    return persistAgentProjectIntent(patch, async () => ({ agentId }), options, 'patchAgentConfig');
   }
 
   return persistAgentProjectIntent(
-    agentId,
     patch,
     async () => {
       // Resolve the association only after joining the cross-process intent
       // lock. Caller-held React state is a replica and may already be stale.
       const [config, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
       const agent = getAgentById(config, agentId);
-      if (!agent) return undefined;
+      if (!agent) return { agentId };
       const project = projects.find(candidate => candidate.agentId === agentId);
-      if (!project) return undefined;
-      return {
-        projectId: project.id,
-        projectPatch: projectMirrorPatchFromAgentPatch(patch),
-      };
+      if (!project) return { agentId };
+      return { agentId, mirror: { projectId: project.id, projectPatch: projectMirrorPatchFromAgentPatch(patch) } };
     },
     options,
     'patchAgentConfig',
   );
+}
+
+/** Revalidate the ordinary source when committing the admitted Runtime default. */
+export async function saveOrdinarySessionRuntimeDefault(
+  sourceSessionId: string,
+  projectId: string | undefined,
+  expectedAgentId: string | undefined,
+  patch: AgentConfigMutation,
+): Promise<void> {
+  await persistAgentProjectIntent(patch, async () => {
+    const [config, projects] = await Promise.all([loadAppConfig(), loadProjects()]);
+    const primary = config.agents?.find(agent => agent.primarySessionId === sourceSessionId);
+    const project = projectId ? projects.find(candidate => candidate.id === projectId)
+      : primary && projects.find(candidate => candidate.agentId === primary.id);
+    if ((projectId && !project) || (project && isProjectArchived(project)) || (expectedAgentId && project?.agentId !== expectedAgentId)) {
+      throw new Error('The source workspace changed.');
+    }
+    if (primary && project?.agentId === primary.id &&
+      resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: primary.enabled }) === 'personal-proactive') {
+      throw new Error('The primary Session changed.');
+    }
+    if (!project?.agentId || project.purpose === 'team-ai' || !getAgentById(config, project.agentId)) return undefined;
+    const mirror = touchesProjectMirroredAgentField(patch)
+      ? { projectId: project.id, projectPatch: projectMirrorPatchFromAgentPatch(patch) } : undefined;
+    return { agentId: project.agentId, mirror };
+  }, {}, 'patchAgentConfig');
 }
 
 /**
@@ -848,12 +948,41 @@ export async function patchAgentProjectConfig(
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   return persistAgentProjectIntent(
-    agentId,
     agentPatch,
-    async () => ({ projectId, projectPatch }),
+    async () => ({ agentId, mirror: { projectId, projectPatch } }),
     options,
     'patchAgentProjectConfig',
   );
+}
+
+export async function saveWorkspaceWorker(projectId: string, agentId: string, workerId: string | undefined, draft: WorkerAgentDraft | null): Promise<void> {
+  await withAgentConfigIntentLock(async () => {
+    const project = (await loadProjects()).find(candidate => candidate.id === projectId && candidate.agentId === agentId);
+    if (!project || !isProjectVisibleToUser(project) || isProjectArchived(project)) throw new Error('workspaceUnavailable');
+    await atomicModifyConfig(config => {
+      const agent = config.agents?.find(candidate => candidate.id === agentId);
+      if (!agent) throw new Error('workspaceUnavailable');
+      const workers = agent.workerAgents ?? [];
+      const previous = workers.find(worker => worker.id === workerId);
+      if (workerId && !previous) throw new Error('workerUnavailable');
+      if (draft && !previous && workers.length >= MAX_WORKER_AGENTS) throw new Error('workerLimit');
+
+      const now = new Date().toISOString();
+      const updated = draft && normalizeWorkerAgent(draft, workers, {
+        id: previous?.id ?? crypto.randomUUID(),
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+      });
+      const workerAgents = previous
+        ? workers.flatMap(worker => worker.id === previous.id ? (updated ? [updated] : []) : [worker])
+        : updated ? [...workers, updated] : workers;
+      return {
+        ...config,
+        agents: config.agents?.map(candidate => candidate === agent ? { ...agent, workerAgents } : candidate),
+      };
+    });
+  });
+  notifyConfigChanged('saveWorkspaceWorker');
 }
 
 export async function modifyAgentChannelConfig(
@@ -1004,11 +1133,13 @@ export async function stopAgentChannelsForLifecycle(agent: AgentConfig): Promise
 }
 
 /** Archive/unarchive projection; deliberately bypasses the user batch policy. */
-export function setAgentEnabledForLifecycle(
+export async function setAgentEnabledForLifecycle(
   agentId: string,
   enabled: boolean,
 ): Promise<AgentConfig | undefined> {
-  return patchAgentConfig(agentId, { enabled });
+  const result = await withAgentConfigIntentLock(() => persistAgentConfigPatch(agentId, { enabled }, 'immediate', 'restore'));
+  await projectLiveAgentConfigPatch(agentId, { enabled }, result, {});
+  return result.updated;
 }
 
 /**

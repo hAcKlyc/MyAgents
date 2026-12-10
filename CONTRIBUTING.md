@@ -52,14 +52,13 @@ Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 6. Push and create a Pull Request
 
 By submitting a contribution, you confirm that you created it or have the
-right to submit it, and that it may be distributed as part of MyAgents under
-the project's community license and separate commercial licenses. If a
-Contributor License Agreement is requested for your contribution, it must be
-completed before merge.
+right to submit it, and that under Section 5 of the Apache License 2.0 your
+contribution is licensed under the terms of `Apache-2.0` without any additional
+terms or conditions.
 
 Do not submit third-party code, prompts, assets, generated material, or other
-content unless its source and license are documented and compatible with both
-distribution paths. See [LICENSING.md](LICENSING.md).
+content unless its source and license are documented and compatible with
+`Apache-2.0`. See [LICENSING.md](LICENSING.md).
 
 ### Development Setup
 
@@ -149,13 +148,11 @@ Feel free to open an issue or reach out at myagents.io@gmail.com
    - `chore:` 维护任务
 6. 推送并创建 Pull Request
 
-提交贡献即表示你确认该内容由你创作，或你拥有提交该内容的充分权利，并同意项目方可以在
-MyAgents 的社区许可证和单独商业许可证下分发该贡献。如果项目要求签署贡献者许可协议
-（CLA），必须在合并前完成。
+提交贡献即表示你确认该内容由你创作，或你拥有提交该内容的充分权利，并依据 Apache License 2.0
+第 5 条按 `Apache-2.0` 许可条款提交该贡献，不附加额外限制条件。
 
-请勿提交来源或授权不明确的第三方代码、Prompt、素材、生成内容或其他材料。引入第三方内容
-时必须记录来源和许可证，并确认其与两条发行路径兼容。参见
-[LICENSING.md](LICENSING.md)。
+请勿提交来源或授权不明确的第三方代码、Prompt、素材、生成内容或其他材料。引入第三方内容时必须
+记录来源和许可证，并确认其与 `Apache-2.0` 兼容。参见 [LICENSING.md](LICENSING.md)。
 
 ### 开发环境设置
 

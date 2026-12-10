@@ -54,6 +54,11 @@ describe('Agent execution edits at the config writer', () => {
     expect(patch).toEqual({ runtimeConfig: { ...agent.runtimeConfig, reasoningEffort: 'high' } });
     expect(patch).not.toHaveProperty('runtimeConfigPatch');
   });
+  it('keeps a newly selected integrated model when replacing a legacy Codex carrier', () => {
+    const current: AgentConfig = { ...agent, providerId: 'codex-sub', model: 'gpt-legacy' };
+    expect(resolveAgentConfigMutation(current, { runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' }))
+      .toMatchObject({ runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro', providerEnvJson: undefined });
+  });
   it('keeps historical model, permission, and effort when reselecting Managed Codex', () => {
     const current: AgentConfig = {
       ...agent, runtime: 'builtin', providerId: 'codex-sub', model: 'gpt-fixture',

@@ -322,16 +322,19 @@ export default function ChannelDetailView({
     // Poll bot status (skip while toggling to avoid overwriting optimistic update)
     const togglingRef = useRef(toggling);
     togglingRef.current = toggling;
+    const statusRequests = useRef({ id: 0 });
 
     useEffect(() => {
         if (!isTauriEnvironment()) return;
 
+        const requests = statusRequests.current;
         const fetchStatus = async () => {
             if (togglingRef.current) return;
+            const request = ++requests.id;
             try {
                 const { invoke } = await import('@tauri-apps/api/core');
                 const status = await invoke<ChannelStatusData | null>('cmd_agent_channel_status', { agentId: agent.id, channelId });
-                if (isMountedRef.current && !togglingRef.current) {
+                if (request === requests.id && !togglingRef.current) {
                     setBotStatus(status);
                     if (status?.botUsername) {
                         const ch = channelRef.current;
@@ -361,14 +364,15 @@ export default function ChannelDetailView({
                         }
                     }
                 }
-            } catch {
-                if (isMountedRef.current && !togglingRef.current) setBotStatus(null);
-            }
+            } catch { /* A failed read does not change the last known status. */ }
         };
 
         fetchStatus();
         const interval = setInterval(fetchStatus, 5000);
-        return () => clearInterval(interval);
+        return () => {
+            requests.id++;
+            clearInterval(interval);
+        };
     }, [channelId, agent.id]); // eslint-disable-line react-hooks/exhaustive-deps -- agent.channels excluded to prevent poll resets on every config change; channelRef tracks latest
 
     // Listen for user-bound events
@@ -449,6 +453,7 @@ export default function ChannelDetailView({
                 toastRef.current.error(t('agentSettings.channelDetail.operationFailed', { message: String(err) }));
             }
         } finally {
+            statusRequests.current.id++;
             if (isMountedRef.current) {
                 setToggling(false);
                 onChanged();

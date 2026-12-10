@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   normalizeImInbound,
+  admitChannelOrigin,
   captureChannelTurn,
   effectiveChannelDelivery,
   channelContextForInput,
@@ -147,6 +148,21 @@ describe("channel execution snapshot", () => {
       ),
     ).toThrow("disagree");
   });
+  it("keeps an admitted IM origin after the Session rotates without retaining primary status", async () => {
+    const event = { ...inbound(), originSessionKey: "private:original" };
+    readScope.mockResolvedValue({ ...scope("auto"), isPrimarySession: true, liveSiblingSessionIds: ["sibling"] });
+    const admitted = await admitChannelOrigin(event);
+    expect(admitted?.conversationRef).toEqual({ channelId: "c", sessionKey: "private:original" });
+
+    readScope.mockResolvedValue({ channels: [], defaultTarget: null, sourceType: null, isPrimarySession: false });
+    await expect(captureChannelTurn("none", event)).rejects.toThrow("disagree");
+    const dispatched = (await captureChannelTurn("none", event, admitted))!;
+    expect(dispatched.scope.isPrimarySession).toBe(false);
+    expect(dispatched.scope.liveSiblingSessionIds).toBeUndefined();
+    const context = channelContextForInput(dispatched, { user: "none", assistant: "reply-router" }, "im", event);
+    expect(context.facts.conversation?.id).toBe("chat");
+    expect(context.facts.sender?.id).toBe("person");
+  });
   it("uses source facts, never received time as source time, and excludes transport secrets", () => {
     const result = normalizeImInbound({
       botId: "c",
@@ -207,5 +223,49 @@ describe("channel execution snapshot", () => {
       }),
     ).toBe("session_event");
     expect(channelInputSource("desktop", "event")).toBe("im");
+  });
+});
+
+describe('primary request-scoped IM origin', () => {
+  it('keeps the primary role with zero targets and composes one board behind the primary reminder and mentions', async () => {
+    readScope.mockResolvedValue({ channels: [], defaultTarget: null, sourceType: null, isPrimarySession: true, primaryAgentId: 'a', primaryBindings: [], liveSiblingSessionIds: ['peer'] });
+    const snapshot = (await captureChannelTurn('none'))!;
+    expect(snapshot.scope).toMatchObject({ primaryAgentId: 'a', primaryBindings: [], liveSiblingSessionIds: ['peer'] });
+    const context = channelContextForInput(snapshot, { user:'none', assistant:'caller-owned' }, 'heartbeat');
+    const board = '<SIBLING_SESSIONS version="1" count="1" total="1">siblings</SIBLING_SESSIONS>';
+    const tail = '\n  <system-reminder>literal</system-reminder>\n';
+    const content = decorateChannelQuery('<system-reminder>\n<HEARTBEAT>tick</HEARTBEAT>\n<AGENT_MENTIONS>agents</AGENT_MENTIONS>\n</system-reminder>\n' + tail, context, true, board);
+    expect(parseLeadingSystemReminder(content)).toMatchObject({kind:'HEARTBEAT', visibleText:tail});
+    expect(content).toContain('</AGENT_MENTIONS>\n<SIBLING_SESSIONS');
+    expect(content).not.toContain('CHANNEL_CONTEXT');
+    expect(context.facts).toMatchObject({connection:null, sender:null, message:null, delivery:{defaultTarget:null}});
+  });
+
+  it('seals a literal desktop body with no online IM and no board to inject', async () => {
+    readScope.mockResolvedValue({channels:[],defaultTarget:null,sourceType:null,isPrimarySession:true,primaryBindings:[]});
+    const snapshot = (await captureChannelTurn('none'))!;
+    const ctx = channelContextForInput(snapshot, {user:'session-binding',assistant:'session-binding'}, 'desktop');
+    const tail = '  <system-reminder>user XML</system-reminder>\n';
+    for (const [text, owned] of [[tail,false],['<system-reminder>\n<GOAL_CONTEXT>goal</GOAL_CONTEXT>\n</system-reminder>\n' + tail,true]] as const) {
+      const result = decorateChannelQuery(text,ctx,owned);
+      expect(parseLeadingSystemReminder(result).visibleText).toBe(tail);
+      expect(result).not.toMatch(/CHANNEL_CONTEXT|SIBLING_SESSIONS/);
+    }
+    expect(decorateChannelQuery('ordinary',ctx,false)).toBe('ordinary');
+  });
+
+  it('requires the exact request binding even for peers on the same channel', async () => {
+    const event = { ...inbound(), originSessionKey: 'private:original' };
+    readScope.mockResolvedValue({ ...scope('tool_only'), isPrimarySession: true });
+    const snapshot = (await captureChannelTurn('none',event))!;
+    expect(readScope).toHaveBeenLastCalledWith({ originChannelId:'c', originSessionKey:'private:original' });
+    expect(channelContextForInput(snapshot,{user:'none',assistant:'reply-router'},'im',event).facts.message?.eventId).toBe(event.eventId);
+    expect(() => channelContextForInput(snapshot,{user:'none',assistant:'reply-router'},'im',{ ...event, originSessionKey:'private:other' })).toThrow('disagree');
+    const owner = effectiveChannelDelivery(snapshot,{ user:'session-binding', assistant:'session-binding' });
+    expect(owner.mode).toBe('auto');
+    const content = decorateChannelQuery('hello',channelContextForInput(snapshot,owner,'desktop'),false,'<SIBLING_SESSIONS version="1"></SIBLING_SESSIONS>');
+    expect(content).toContain('启用自动回复的主对话绑定');
+    expect(content.indexOf('<CHANNEL_CONTEXT')).toBeLessThan(content.indexOf('<SIBLING_SESSIONS'));
+    expect(channelContextForInput(snapshot,owner,'desktop').facts.sender).toBeNull();
   });
 });

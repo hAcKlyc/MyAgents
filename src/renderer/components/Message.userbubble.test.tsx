@@ -22,6 +22,24 @@ function userMsg(
 }
 
 describe('Message — user bubble spacing', () => {
+  it('hides a completed primary heartbeat row and keeps the same text in ordinary turns', () => {
+    const assistant = userMsg('HEARTBEAT_OK', { role: 'assistant' });
+    const { container, rerender } = render(<Message message={{ ...assistant, silentHeartbeat: true }} />);
+    expect(container.firstChild).toBeNull();
+    rerender(<Message message={assistant} />);
+    expect(container).toHaveTextContent('HEARTBEAT_OK');
+  });
+
+  it('hides a sibling board without a badge and keeps literal XML from the user tail', () => {
+    const board = '<system-reminder>\n<SIBLING_SESSIONS version="1" count="1" total="1">private peer title</SIBLING_SESSIONS>\n</system-reminder>';
+    const {container, rerender} = render(<Message message={userMsg(board)} />);
+    expect(container.firstChild).toBeNull();
+    rerender(<Message message={userMsg(board + '\n<system-reminder>literal user</system-reminder>')} />);
+    expect(container.querySelector('article')).toHaveTextContent('<system-reminder>literal user</system-reminder>');
+    expect(container).not.toHaveTextContent('private peer title');
+    expect(container).not.toHaveTextContent('SIBLING_SESSIONS');
+  });
+
   it.each(['sending', 'failed'] as const)('keeps a %s user bubble visible without native rewind', status => {
     const { container } = render(<Message message={userMsg('hello', { deliveryStatus: status })} onRewind={vi.fn()} />);
     expect(container.querySelector('article')).toHaveTextContent('hello');

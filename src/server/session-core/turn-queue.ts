@@ -13,6 +13,10 @@ export type QueueAdmissionAction =
 
 export type RealtimeHandoff = 'sdk-inflight' | 'local-queue';
 
+export type PreparedSiblingBoard = { text?: string; commit(): void };
+
+export type PreparedWorkersUpdate = { text: string; sent(): void; commit(): void; cancel(): void; uncertain(): void };
+
 export type QueueLocation = 'message' | 'pending-mid-turn' | 'turn-boundary' | 'in-flight';
 
 export type DesktopDeliveryMode = 'realtime' | 'turn';
@@ -40,12 +44,16 @@ export type DispatchGuardResult = {
   code?: string;
   /** Synchronous lease check immediately before admission side effects commit. */
   validateAtCommit?: () => DispatchGuardResult;
+  /** Check the same binding evidence under its file locks for durable admission. */
+  withBindingAuthority?: <T>(commit: () => Promise<T>) => Promise<T>;
   /** Durable claim rollback that must settle before rejection is published. */
   rollbackBeforeReject?: Promise<void>;
 };
 
 export type DispatchGuard = (() => Promise<DispatchGuardResult>) & {
   cancel?: () => void | Promise<void>;
+  /** Re-read a live routing decision after runtime preparation and before admission. */
+  recheckBeforeAdmission?: () => Promise<DispatchGuardResult>;
 };
 
 export type TurnOwner = {

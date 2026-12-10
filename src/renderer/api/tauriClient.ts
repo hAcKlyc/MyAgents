@@ -1322,9 +1322,10 @@ export async function deleteSessionIfUnowned(
 export async function releaseTabSession(
     sessionId: string,
     tabId: string,
+    options?: { preserveWork: boolean },
 ): Promise<boolean> {
     if (!isTauri()) return false;
-    return await invoke<boolean>('cmd_release_tab_session', { sessionId, tabId });
+    return await invoke<boolean>('cmd_release_tab_session', { sessionId, tabId, ...options });
 }
 
 export interface UserSchedulerLifecycleSnapshot {

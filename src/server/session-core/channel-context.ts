@@ -25,6 +25,10 @@ const channelSchema = z.object({
   mediaTypes: z.array(z.enum(["image", "file"])),
 });
 const scopeSchema = z.object({
+  isPrimarySession: z.boolean().optional(),
+  primaryAgentId: z.string().min(1).optional(),
+  primaryBindings: z.array(z.object({channelId: z.string(), sessionKey: z.string(), sourceId: z.string().optional()})).optional(),
+  liveSiblingSessionIds: z.array(z.string()).optional(),
   conversationRef: z.object({ channelId: z.string().min(1), sessionKey: z.string().min(1) }).nullable().optional(),
   channels: z.array(channelSchema),
   defaultTarget: channelTargetSchema.nullable(),
@@ -36,6 +40,7 @@ const scopeSchema = z.object({
 export const channelInboundSchema = z
   .object({
     channelId: z.string().min(1),
+    originSessionKey: z.string().min(1).optional(),
     accountId: z.string().nullable(),
     self: channelActorSchema.nullable(),
     sender: channelActorSchema,
@@ -59,6 +64,7 @@ export type ChannelInbound = z.infer<typeof channelInboundSchema>;
  * transport credentials and arbitrary plugin properties cannot enter prompts. */
 export function normalizeImInbound(input: {
   botId?: string;
+  originSessionKey?: string;
   requestId: string;
   senderId?: string;
   senderName?: string;
@@ -132,6 +138,7 @@ export function normalizeImInbound(input: {
     });
   return channelInboundSchema.parse({
     channelId: input.botId,
+    originSessionKey: input.originSessionKey,
     accountId: input.accountId || null,
     self: string("selfId")
       ? {
@@ -174,6 +181,10 @@ export type ChannelTurnSnapshot = {
   timezone: string;
   askUserQuestion: AskUserQuestionHostCapability;
 };
+type ChannelScope = ChannelTurnSnapshot["scope"];
+export type AdmittedChannelOrigin = Pick<ChannelScope, "defaultTarget" | "conversationRef" | "sourceType" | "bindingName"> & {
+  channel: ChannelScope["channels"][number];
+};
 
 export function channelInputSource(
   source: string | undefined,
@@ -199,13 +210,27 @@ export function channelInputSource(
 
 export async function captureChannelTurn(
   askUserQuestion: AskUserQuestionHostCapability,
+  inbound?: ChannelInbound,
+  admitted?: AdmittedChannelOrigin,
 ): Promise<ChannelTurnSnapshot | null> {
-  const scope = await readChannelScope();
+  const scope = await readChannelScope(inbound?.originSessionKey
+    ? { originChannelId: inbound.channelId, originSessionKey: inbound.originSessionKey }
+    : undefined);
   if (!scope) return null;
   const parsed = scopeSchema.parse(scope);
-  // Agent-wide send capabilities do not establish this Session's conversation.
-  if (!parsed.defaultTarget) return null;
-  if (!parsed.channels.some((channel) => channel.channelId === parsed.defaultTarget!.channelId))
+  // A rotation can remove the live route while a previously accepted input
+  // still owns its exact origin. Resolve the current primary role separately.
+  if (inbound?.originSessionKey && (!parsed.defaultTarget || parsed.conversationRef?.channelId !== inbound.channelId
+    || parsed.conversationRef?.sessionKey !== inbound.originSessionKey)) {
+    if (!admitted) throw new Error("channel_context_invalid: IM event and Session binding disagree");
+    const { channel, defaultTarget, conversationRef, sourceType, bindingName } = admitted;
+    if (!parsed.channels.some(candidate => candidate.channelId === channel.channelId)) {
+      parsed.channels.push(channel);
+    }
+    Object.assign(parsed, { defaultTarget, conversationRef, sourceType, bindingName });
+  }
+  if (!parsed.defaultTarget && !parsed.isPrimarySession) return null;
+  if (parsed.defaultTarget && !parsed.channels.some((channel) => channel.channelId === parsed.defaultTarget!.channelId))
     throw new Error("channel_context_invalid: binding has no matching connection");
   return {
     scope: parsed,
@@ -215,6 +240,16 @@ export async function captureChannelTurn(
   };
 }
 
+export async function admitChannelOrigin(inbound: ChannelInbound): Promise<AdmittedChannelOrigin | undefined> {
+  if (!inbound.originSessionKey) return undefined;
+  const snapshot = await captureChannelTurn("none", inbound);
+  if (!snapshot) return undefined;
+  const { channels, defaultTarget, conversationRef, sourceType, bindingName } = snapshot.scope;
+  const channel = channels.find(candidate => candidate.channelId === inbound.channelId);
+  if (!channel) throw new Error("channel_context_invalid: binding has no matching connection");
+  return { channel, defaultTarget, conversationRef, sourceType, bindingName };
+}
+
 export function effectiveChannelDelivery(
   snapshot: ChannelTurnSnapshot | null,
   owner: TurnChannelDelivery,
@@ -222,7 +257,8 @@ export function effectiveChannelDelivery(
   const channel = snapshot?.scope.channels.find(
     (channel) => channel.channelId === snapshot.scope.defaultTarget?.channelId,
   );
-  return { ...owner, mode: channel?.mode ?? "auto" };
+  // Rust applies each automatic primary destination's policy independently.
+  return { ...owner, mode: snapshot?.scope.isPrimarySession && owner.assistant !== 'reply-router' ? 'auto' : channel?.mode ?? 'auto' };
 }
 
 export function channelContextForInput(
@@ -236,7 +272,8 @@ export function channelContextForInput(
   const channel = scope.channels.find(
     (channel) => channel.channelId === binding?.channelId,
   );
-  if (source === "im" && (!inbound || inbound.channelId !== binding?.channelId))
+  if (source === "im" && (!inbound || inbound.channelId !== binding?.channelId
+    || (scope.isPrimarySession && (!inbound.originSessionKey || scope.conversationRef?.channelId !== inbound.channelId || scope.conversationRef?.sessionKey !== inbound.originSessionKey))))
     throw new Error(
       "channel_context_invalid: IM event and Session binding disagree",
     );
@@ -304,7 +341,7 @@ export function channelContextForInput(
       ordinaryOutput:
         !channel ? "not_forwarded"
           : delivery.assistant === "none" ? "suppressed"
-          : delivery.mode === "tool_only" ? "not_forwarded"
+          : channel.mode === "tool_only" ? "not_forwarded"
           : delivery.assistant === "caller-owned" ? "caller_managed"
           : "forwarded",
       defaultTarget: binding,
@@ -317,6 +354,9 @@ export function channelContextForInput(
   };
   return {
     facts,
+    isPrimarySession: scope.isPrimarySession,
+    primaryFanout: scope.isPrimarySession && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
+      ? delivery.assistant : undefined,
     data: isIm ? inbound!.data : emptyChannelContextData(),
     configuredInstructions: isIm ? inbound!.configuredInstructions : undefined,
   };

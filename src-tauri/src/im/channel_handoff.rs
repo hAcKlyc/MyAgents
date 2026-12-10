@@ -9,7 +9,7 @@ use super::{
     model_commands,
     peer_names::{PeerDisplayName, PeerKind, PeerNameTargets},
     router::SessionRouter,
-    state::{ChannelModelWorkGate, PeerLocks},
+    state::{ChannelModelWorkGate, ImConsumers, PeerLocks},
     types::{ImPlatform, ImSourceType},
     AnyAdapter, ImBotInstance, ManagedAgents, ManagedImBots,
 };
@@ -26,6 +26,7 @@ pub(crate) struct ChannelOwner {
     pub adapter: Arc<AnyAdapter>,
     router: Arc<Mutex<SessionRouter>>,
     health: Arc<HealthManager>,
+    consumers: ImConsumers,
     peer_locks: PeerLocks,
     gate: Arc<ChannelModelWorkGate>,
 }
@@ -35,6 +36,7 @@ impl From<&ImBotInstance> for ChannelOwner {
             adapter: bot.adapter.clone(),
             router: bot.router.clone(),
             health: bot.health.clone(),
+            consumers: bot.im_consumers.clone(),
             peer_locks: bot.peer_locks.clone(),
             gate: bot.model_work_gate.clone(),
         }
@@ -102,9 +104,32 @@ fn lark_group_name(id: &str, names: &[PeerDisplayName]) -> Result<String, String
         .ok_or_else(|| "Cannot resolve this Lark chat_id to an inbound group. For a private conversation use the user's open_id; no message was sent.".into())
 }
 
+fn notification_peer_snapshot(router: &SessionRouter, key: &str) -> Option<super::types::PeerSession> {
+    let key = router.channel_owner().map_or_else(
+        || std::borrow::Cow::Borrowed(key),
+        |(agent, _)| super::router::canonical_agent_peer_key(agent, key),
+    );
+    router.peer_session_snapshot(&key)
+}
+
 impl ChannelOwner {
     pub(crate) async fn notification_peer(&self, key: &str) -> Option<super::types::PeerSession> {
-        self.router.lock().await.peer_session_snapshot(key)
+        let router = self.router.lock().await;
+        notification_peer_snapshot(&router, key)
+    }
+
+    pub(crate) async fn current_notification_peer(&self, key: &str) -> Result<Option<super::types::PeerSession>, String> {
+        let Some(_work) = self.gate.try_enter() else { return Ok(None); };
+        let router = self.router.lock().await;
+        let Some((agent_id, channel_id)) = router.channel_owner() else {
+            return Ok(notification_peer_snapshot(&router, key));
+        };
+        let agent = super::primary_session::read_agent(agent_id)?;
+        if !agent.channels.iter().any(|channel| channel.id == channel_id) {
+            return Ok(None);
+        }
+        let primary = super::session_delivery::PrimaryPeerSessions::for_current_agent(agent)?;
+        Ok(notification_peer_snapshot(&router, key).filter(|peer| primary.accepts(channel_id, key, &peer.session_id)))
     }
 
     pub(crate) async fn latest_notification_private(&self) -> Option<String> {
@@ -117,41 +142,30 @@ impl ChannelOwner {
         &self, app: &tauri::AppHandle, manager: &ManagedSidecarManager,
         store: &crate::task::TaskStore, task_id: &str,
         delivery: &crate::task::notification::NotificationDelivery,
-    ) -> Result<DeliverOutcome, String> {
-        use crate::task::notification::DeliveryState;
+    ) -> Result<Option<DeliverOutcome>, String> {
         let address = delivery.target.as_ref().ok_or("Missing notification target")?;
-        let attempt = delivery.attempt_id.as_deref().ok_or("Missing notification attempt")?;
         let _work = self.gate.try_enter().ok_or("Channel is restarting")?;
-        let fence = self.peer_locks.lock().await.entry(address.session_key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
-        let _fence = fence.lock().await;
-        model_commands::ensure_peer_snapshot(&self.router, &self.health, manager, &address.session_key).await?;
-        SessionRouter::ensure_sidecar(&self.router, &address.session_key, app, manager).await?;
-        let peer = self.notification_peer(&address.session_key).await.ok_or("Notification conversation no longer exists")?;
-        let same_session = delivery.execution_session_id.as_deref() == Some(&peer.session_id);
-        let status_only = !delivery.events.iter().any(|e| e == "execution");
-        store.mutate_notification(task_id, &delivery.id, Some(attempt), |d| {
-            if d.state != DeliveryState::Waiting { return Err("Notification is no longer waiting".into()); }
-            d.state = DeliveryState::Preparing;
-            d.target_session_id = Some(peer.session_id.clone());
-            Ok(())
-        }).await?;
-        let mut message = PendingInboxMessage::new_request(
-            delivery.execution_session_id.clone().unwrap_or_else(|| peer.session_id.clone()),
-            "Task result".into(), peer.session_id.clone(), delivery.result.clone(), false,
+        let session_key = delivery.agent_id.as_deref().map_or_else(
+            || std::borrow::Cow::Borrowed(address.session_key.as_str()),
+            |agent_id| super::router::canonical_agent_peer_key(agent_id, &address.session_key),
         );
-        message.kind = crate::inbox::InboxMessageKind::Event;
-        message.message_id = attempt.to_string();
-        message.session_event = Some(json!({
-            "version":1,"type":"task.result","eventId":attempt,"createdAt":chrono::Utc::now().to_rfc3339(),
-            "sourceSessionId":delivery.execution_session_id,"targetSessionId":peer.session_id,
-            "taskId":task_id,"deliveryId":delivery.id,"attemptId":attempt,
-            "conversation":address,"title":delivery.title,"payload":delivery.result,
-            "statusOnly":status_only,"sameSession":same_session
-        }));
-        Ok(match prepare_existing_delivery(app, manager, message, peer.workspace_path).await {
-            Ok(prepared) => prepared.admit(app, None, || Ok(())).await,
-            Err(outcome) => outcome,
-        })
+        let fence = self.peer_locks.lock().await.entry(session_key.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        let _fence = fence.lock().await;
+        if let Some(agent_id) = delivery.agent_id.as_deref() {
+            if let Some(current) = super::primary_session::primary_peer_session(agent_id, &address.channel_id, &session_key) {
+                let current = current.ok_or("Waiting for the bound primary chat to be published")?;
+                super::primary_session::project_bound_peer(
+                    &self.router, &self.health, &self.consumers, manager,
+                    &address.channel_id, &session_key, &current,
+                ).await?;
+            }
+        }
+        model_commands::ensure_peer_snapshot(&self.router, &self.health, manager, &session_key).await?;
+        SessionRouter::ensure_sidecar(&self.router, &session_key, app, manager).await?;
+        let peer = self.current_notification_peer(&session_key).await?.ok_or("Notification conversation no longer has a current route")?;
+        crate::task::notification_worker::deliver_result_to_session(
+            app, manager, store, task_id, delivery, &peer.session_id, peer.workspace_path,
+        ).await
     }
 
     pub async fn source_world(
@@ -522,10 +536,11 @@ mod tests {
                 router: Arc::new(Mutex::new(SessionRouter::new_for_agent(
                     PathBuf::from("/synthetic"),
                     "a".into(),
-                ))),
+                ).with_channel_id("bot".into()))),
                 health: Arc::new(HealthManager::new(PathBuf::from(
                     "/nonexistent/channel-test-health",
                 ))),
+                consumers: ImConsumers::default(),
                 peer_locks: Arc::new(Mutex::new(Default::default())),
                 gate: ChannelModelWorkGate::new(),
             };
@@ -607,10 +622,12 @@ mod tests {
             };
             let scope = super::super::channel_messaging::resolve_scope_from_channels(
                 vec![channel],
-                &[bound],
-                &std::collections::HashMap::from([("bot".into(), owner.adapter.clone())]),
+                (&[bound], &std::collections::HashMap::from([("bot".into(), owner.adapter.clone())])),
                 "new-session",
                 std::path::Path::new("/synthetic"),
+                None,
+                super::super::channel_messaging::ScopeRequest::TurnContext(None),
+                &Default::default(),
             )
             .unwrap()
             .projection();
@@ -628,6 +645,10 @@ mod tests {
                 scope["defaultTarget"]["idType"],
                 world["conversation"]["idType"]
             );
+            owner.router.lock().await.stage_primary_session_binding(
+                "agent:a:telegram:private:legacy", "primary", None,
+            );
+            assert_eq!(owner.notification_peer("im:telegram:private:legacy").await.unwrap().session_id, "primary");
             server.abort();
         }
     }

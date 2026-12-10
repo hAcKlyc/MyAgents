@@ -82,6 +82,30 @@ describe('Claude plugin CLI', () => {
 });
 
 describe('Session observation CLI', () => {
+  it('groups adjacent tool names in text, escapes names, and prints a single unmodified JSON response', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const result = { success: true, session: { id: 'session-full', hasMoreBefore: true, messages: [
+        { id: 'm1', role: 'assistant', content: 'Read.\n\nDone.', blocks: [
+          { type: 'text', text: 'Read.' }, { type: 'tool_call', name: 'Bash' },
+          { type: 'text', text: ' ' }, { type: 'tool_call', name: 'Bash' },
+          { type: 'text', text: 'Done.' }, { type: 'tool_call', name: 'mcp__server__read' },
+        ] },
+        { id: 'm2', role: 'assistant', content: '', blocks: [{ type: 'tool_call', name: 'bad],\n\u001b' }] },
+      ] } };
+      printResult('session', 'get', result, false);
+      expect(log.mock.calls.map(call => call[0])).toEqual([
+        'assistant  m1', 'Read.\n\ntoolCalls[Bash, Bash]\n\nDone.\n\ntoolCalls[mcp__server__read]', '',
+        'assistant  m2', 'toolCalls["bad\\u005d\\u002c\\n\\u001b"]', '',
+        'Earlier: myagents session get session-full --before m1',
+      ]);
+      log.mockClear();
+      printResult('session', 'get', result, true);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0][0])).toEqual(result);
+    } finally { log.mockRestore(); }
+  });
+
   it('prints the wrapped observation receipt in JSON and human output', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const result = { success: true, data: { watches: [{ watchId: 'watch', targetSessionId: 'target', cancelled: true }] } };
@@ -331,6 +355,15 @@ describe('myagents CLI port authority', () => {
 });
 
 describe('CLI help and Session list output', () => {
+  it('uses the UI label for Worker Agent discovery in CLI help', () => {
+    expect(TOP_HELP).toContain('Worker Agent (工作 Agent): session workers → session start --worker');
+    expect(publicCliHelp([])).toContain('session workers  # list Worker Agents (工作 Agent)');
+    expect(publicCliHelp(['session'])).toContain('session workers  # list Worker Agents (工作 Agent)');
+    for (const action of ['workers', 'start']) {
+      expect(publicCliHelp(['session', action])).toContain('工作 Agent');
+    }
+  });
+
   it('routes capability discovery by intent for both local and network collaboration', () => {
     expect(TOP_HELP).toContain('Choose by intent');
     expect(TOP_HELP).toContain('Durable work, scheduling and run tracking: task readme');
@@ -801,6 +834,16 @@ describe('myagents CLI Sidecar capability diagnostics', () => {
 });
 
 describe('myagents CLI Task notification updates', () => {
+  it('sets independent main chat flags on creation and update', () => {
+    const input = { taskMdContent: 'Check the release', notificationPrimarySession: 'true' };
+    expect(buildRequestBody('task', 'create-direct', ['review'], input)).toMatchObject({
+      notification: { version: 1, primarySession: true },
+    });
+    expect(buildRequestBody('task', 'update', ['t'], { notificationPrimarySession: 'false' })).toEqual({
+      id: 't', notificationPatch: { version: 1, primarySession: false },
+    });
+  });
+
   it('accepts exact targets, explicit off/current, empty events and receipt-only operations', () => {
     for (const target of ['off', 'current', '{"type":"conversation","channelId":"c","sessionKey":"group:one"}']) {
       expect(buildRequestBody('task', 'update', ['t'], { notificationTarget: target, notificationEvents: '[]' })).toMatchObject({ notificationPatch: { version: 1, events: [], im: target.startsWith('{') ? JSON.parse(target) : { type: target } } });
@@ -2942,6 +2985,11 @@ describe('internal CLI command admission', () => {
   ])('rejects silently ignored options before dispatch', (positional, flags) => {
     expect(validateInternalCliInvocation(positional as string[], flags)).toMatchObject({ code: 'UNKNOWN_FLAG' });
   });
+  it('keeps a flag-like Worker name as a value', () => {
+    const { flags } = parseArgs(['session', 'start', '--worker=--review', '-p', 'Review']);
+    expect(buildRequestBody('session', 'start', [], flags)).toMatchObject({ worker: '--review', prompt: 'Review' });
+  });
+
   it('admits one-shot local session start overrides and forwards them cleanly in buildRequestBody', () => {
     const parsed = parseArgs([
       'session',

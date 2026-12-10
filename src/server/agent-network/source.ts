@@ -13,6 +13,7 @@ import {
 } from "@myagents/agent-network-protocol";
 import { managementApi } from "../utils/management-api-client";
 import { networkAddress } from "../../shared/agentNetworkRouting";
+import { sessionHistoryText } from "../../shared/sessionHistoryBlocks";
 type SourceKind = "internal-session" | "external-cli";
 type Request = z.infer<typeof sourceRequestSchema>;
 
@@ -124,6 +125,9 @@ export function networkOutcome(
       session: {
         ...outcome.result,
         id: qualifySession(agent, outcome.result.id),
+        messages: outcome.result.messages.map(message => 'blocks' in message
+          ? { ...message, content: sessionHistoryText(message.blocks) }
+          : message),
       },
     };
   if (outcome.method === 'session.state') return {

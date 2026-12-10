@@ -85,6 +85,11 @@
     "deleteActivityUnavailable": "暂时无法确认该对话是否仍在运行，已保留对话，请稍后重试"
   },
   "workspaceCard": {
+    "mainChat": "主对话",
+    "emptyPrimary": "开始主对话",
+    "openPrimary": "打开 {{name}} 的主对话",
+    "toggleSessions": "展开或收起 {{name}} 的会话列表",
+    "openPrimaryFailed": "打开主对话失败",
     "more": "更多",
     "pin": "置顶",
     "unpin": "取消置顶",

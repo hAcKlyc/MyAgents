@@ -1,3 +1,4 @@
+import type { WorkerAgentConfig } from '../workerAgents';
 import { providerRequiresClaudeSdk } from '../integrated-runtimes/provider-constraints';
 // Agent architecture types (v0.1.41)
 // Agent = upgraded workspace with pluggable I/O channels
@@ -142,6 +143,14 @@ export interface ChannelConfig {
   setupCompleted?: boolean;
 }
 
+export interface PrimaryImBinding {
+  channelId: string;
+  sessionKey: string;
+  sourceId?: string;
+}
+
+export type PrimaryImAutoBindState = 'pending_legacy_migration' | 'armed' | 'consumed';
+
 /**
  * Agent configuration — an upgraded workspace with AI config and channels
  */
@@ -189,6 +198,9 @@ export interface AgentConfig {
   // Active message routing
   lastActiveChannel?: LastActiveChannel;
   lastActivePrivateTarget?: LastActivePrivateTarget;
+  primarySessionId?: string | null;
+  primarySessionImBindings?: PrimaryImBinding[];
+  primaryImAutoBindState?: PrimaryImAutoBindState;
 
   // Agent Runtime (v0.1.59)
   runtime?: RuntimeType;           // 'builtin' | 'claude-code' | 'codex', defaults to 'builtin'
@@ -198,6 +210,7 @@ export interface AgentConfig {
 
   // Runtime
   setupCompleted?: boolean;
+  workerAgents?: WorkerAgentConfig[];
 }
 
 function resolveAgentChannelProviderId(agent: AgentConfig, _channel: ChannelConfig): string | undefined {

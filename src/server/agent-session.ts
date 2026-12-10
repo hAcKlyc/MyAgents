@@ -1,8 +1,9 @@
+import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor, type PreparedWorkersUpdate } from './session-engine/workspace-workers-cursor';
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
 import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from './session-core/channel-context';
-import { readChannelPromptOptions } from './tools/channel-messaging';
-import { desktopContextOf } from '../shared/agentMentions';
+import { channelPromptOptionsFromScope, readChannelPromptOptions } from './tools/channel-messaging';
+import { desktopContextOf, restoreDesktopQueryText } from '../shared/agentMentions';
 import { buildTurnProviderAnalytics } from './session-core/turn-analytics';
 import { selectBuiltinRewindBoundary } from './session-core/builtin-rewind-boundary';
 import { createBuiltinInterruptController } from './builtin-session/interrupt';
@@ -154,6 +155,7 @@ import {
 import type { OfficialToolId } from '../shared/official-tools';
 import { prepareSessionTranscriptMutation, activateSessionTranscript, claimPreparedSessionForTurnAdmission, commitPreparedSessionForFirstUserTurn, migratePendingSessionIdentity, resolvePendingConversationMutation, saveSessionMetadata, publishForkSession, assertCompleteSessionForkSource, updateSessionTitleFromMessage, updateSessionMetadata, updateSessionMetadataForBinding, getSessionMetadata, loadSessionTranscript } from './SessionStore';
 import { TranscriptPresentation } from './session-transcript/presentation';
+import type { ProductTranscriptContent } from './session-transcript/content';
 import { projectTranscriptToolInput, toStoredTranscriptMessage, type TranscriptObject } from '../shared/sessionTranscript';
 import { firePostTurnTitleHook } from './turn-hooks';
 import { createSessionMetadata, type SessionMetadata, type SessionMessage, type MessageAttachment, type SessionSource, type TurnAnalyticsSource } from './types/session';
@@ -214,10 +216,10 @@ import {
   getPendingProductSessionMaterialization as getPendingDesktopMaterialization,
   isLazySessionMaterializationAllowed,
   preparePendingProductSession,
-  publishCurrentProductSessionMetadata,
   resetProductSessionMaterializationState as resetSessionMaterializationState,
   rollbackPendingProductSession,
   setCurrentProductSessionId,
+  prepareSiblingBoardForBinding,
   getPendingProductWorkspace,
   setCurrentProductSessionContext,
   setLazySessionMaterializationAllowed,
@@ -795,6 +797,7 @@ function stripUnsupportedModalityBlocks(
 }
 
 let agentDir = '';
+let appliedBuiltinChannelPrompt: string | undefined;
 let appliedBuiltinWorkspaceRoots: readonly string[] = [];
 let hasInitialPrompt = false;
 let sessionState: SessionState = 'idle';
@@ -1069,6 +1072,7 @@ async function surfaceBuiltinUserMessage(
         content: surface.message.content,
         timestamp: surface.message.timestamp,
         attachments: surface.message.attachments,
+        desktopQuery: surface.message.desktopQuery,
       },
     });
   }
@@ -1130,6 +1134,7 @@ async function surfaceInFlightQueueItem(
   if (product && (!isCurrentQueryAuthority(authority) || getBuiltinProductContent() !== product
     || getInFlightQueueId() !== queueId)) return;
 
+  getPendingOutputOwnerByQueueId(queueId)?.sourceItem?.workerUpdate?.commit();
   consumePendingInboxInput(queueId, options.joinsCurrentTurn === true);
 
   const userMessage: MessageWire = {
@@ -1169,6 +1174,7 @@ async function surfaceInFlightQueueItem(
       content: userMessage.content,
       timestamp: userMessage.timestamp,
       attachments: userMessage.attachments,
+      desktopQuery: userMessage.desktopQuery,
     },
   });
 
@@ -1193,7 +1199,11 @@ function dropInFlightQueueItem(
   if (!queueId) return null;
   const requestId = getInFlightMetadata()?.requestId;
   const inboxInput = getPendingOutputOwnerByQueueId(queueId)?.sourceItem;
-  if (inboxInput) pushInboxAbortReplyForQueuedItem(inboxInput, 'input_not_consumed', reason);
+  if (inboxInput) {
+    if (imTerminal === 'failed') inboxInput.workerUpdate?.uncertain();
+    else inboxInput.workerUpdate?.cancel();
+    pushInboxAbortReplyForQueuedItem(inboxInput, 'input_not_consumed', reason);
+  }
   removePendingOutputOwnerByQueueId(queueId);
   if (requestId) {
     if (imTerminal === 'failed') {
@@ -1543,30 +1553,31 @@ async function setCurrentSessionId(next: string): Promise<void> {
   if (changing) resetBuiltinLiveRevision();
 }
 
-// Product identity is shared with Integrated DSH, but SDK content ownership
-// is not. A dormant SDK facade must never subscribe to another adapter's writer.
-configureBuiltinTranscriptBinding(() => getCurrentRuntimeType() === 'builtin' ? getCurrentProductSessionId() : '');
-
 let builtinTranscriptPresentation: TranscriptPresentation | undefined;
 
-function getBuiltinTranscriptPresentation(): TranscriptPresentation | undefined {
-  const product = getBuiltinProductContent();
-  if (!product) return undefined;
-  if (builtinTranscriptPresentation?.content !== product) {
-    builtinTranscriptPresentation = new TranscriptPresentation(product, operation => {
-      const projected = toClientTranscriptOperation(operation);
-      if (projected) broadcast('chat:transcript-operation', {
-        sessionId: product.writer.status.sessionId, generation: product.writer.status.generation,
-        instanceId: product.writer.status.instanceId, operation: projected,
-      });
-    }, target => {
-      stageSessionBoundAssistantBlock(() => {
-        const text = product.readBlock(target)?.text;
-        return typeof text === 'string' ? text : undefined;
-      });
+function bindBuiltinTranscriptPresentation(product: ProductTranscriptContent): void {
+  builtinTranscriptPresentation = new TranscriptPresentation(product, operation => {
+    const projected = toClientTranscriptOperation(operation);
+    if (projected) broadcast('chat:transcript-operation', {
+      sessionId: product.writer.status.sessionId, generation: product.writer.status.generation,
+      instanceId: product.writer.status.instanceId, operation: projected,
     });
-  }
-  return builtinTranscriptPresentation;
+  }, target => {
+    stageSessionBoundAssistantBlock(() => {
+      const text = product.readBlock(target)?.text;
+      return typeof text === 'string' ? text : undefined;
+    });
+  });
+}
+
+// The SDK facade must never bind a writer owned by another adapter.
+configureBuiltinTranscriptBinding(
+  () => getCurrentRuntimeType() === 'builtin' ? getCurrentProductSessionId() : '',
+  bindBuiltinTranscriptPresentation,
+);
+
+function getBuiltinTranscriptPresentation(): TranscriptPresentation | undefined {
+  return getBuiltinProductContent() ? builtinTranscriptPresentation : undefined;
 }
 
 function broadcast(event: string, data: unknown): void {
@@ -2334,7 +2345,7 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
 }
 
 // ===== Interaction Scenario (unified system prompt) =====
-import { buildSystemPromptAppend, type InteractionScenario } from './system-prompt';
+import { buildSystemPromptAppend, channelPromptFingerprint, type InteractionScenario } from './system-prompt';
 import { assertSessionPrimaryDirectory, bindWorkspaceBirth, resolveSessionWorkspaceDirectories, sameWorkspaceDirectories, type SessionWorkspaceBirth } from './utils/session-workspace-directories';
 import {
   channelInteractionDenyReason,
@@ -3904,6 +3915,7 @@ function schedulePreWarm(delayMs = 500): void {
   if (lifecycleState.preWarmTimer) clearTimeout(lifecycleState.preWarmTimer);
   if (!agentDir) return;
   if (lifecycleState.preWarmDisabled) return;
+  if (!isLazySessionMaterializationAllowed() && !getCurrentProductSessionMetadata()) return;
   // Only the SDK adapter owns this pre-warm. Integrated DSH also owns its
   // own process; "not an external CLI" does not imply "builtin SDK".
   if (getCurrentRuntimeType() !== 'builtin') return;
@@ -5396,7 +5408,7 @@ async function commitPreparedSessionAfterUserMessagePersist(
 export async function claimPreparedMaterializationForTurnAdmission(
   messageText: string,
   origin?: SessionOrigin,
-): Promise<boolean> {
+): Promise<'claimed' | 'already-committed' | null> {
   const pendingMaterialization = getPendingDesktopMaterialization();
   const targetSessionId = pendingMaterialization?.targetSessionId ?? sessionId;
   const visibleText = resolveVisibleUserTurnText(messageText)?.trim();
@@ -5413,18 +5425,18 @@ export async function claimPreparedMaterializationForTurnAdmission(
   );
 
   if (claim.status === 'claimed' || claim.status === 'already-committed') {
-    return true;
+    return claim.status;
   }
   // A genuinely lazy pending session has no metadata until the first admitted
   // user turn. That is distinct from a renderer-prepared target disappearing:
   // the latter still has an in-process transaction and must fail closed.
   if (claim.status === 'not-found' && !pendingMaterialization) {
-    return true;
+    return 'already-committed';
   }
   console.warn(
     `[agent] prepared turn-admission claim refused target=${targetSessionId} source=${pendingMaterialization?.priorSessionId ?? '-'} status=${claim.status}`,
   );
-  return false;
+  return null;
 }
 
 async function persistMessagesToStorageAndCommitPreparedFirstUserTurn(
@@ -5883,19 +5895,6 @@ export async function materializePendingDesktopSession(
       console.log(`[agent] committed pending desktop materialization ${prepared.priorSessionId} → ${prepared.targetSessionId} (snapshot=${prepared.snapshotKind}, reusedLiveSdk=${prepared.reusingNativeSession})`);
     },
   });
-}
-
-export async function materializeCurrentSessionMetadataForPublishedReset(scenario: SessionMaterializationScenario = 'agent-channel'): Promise<void> {
-  const result = await publishCurrentProductSessionMetadata((targetSessionId) => {
-    const { meta, snapshotKind } = createMetadataForSessionId(
-      targetSessionId,
-      'New Chat',
-      scenario,
-    );
-    if (!isLiveFollowScenario(scenario)) Object.assign(meta, buildOwnedFreezeSnapshotPatch());
-    return { metadata: meta, snapshotKind };
-  });
-  console.log(`[agent] session ${result.sessionId} persisted to SessionStore (published reset, snapshot=${result.snapshotKind})`);
 }
 
 /** Localize SDK/system error transcriptState.messages for IM end-users */
@@ -10406,7 +10405,7 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       if (!item.deferVisibleAdmission) broadcast('queue:cancelled', { queueId });
       console.log(`[agent] Queue item ${queueId} cancelled from queueState.messageQueue (wasQueued=${item.wasQueued})`);
       settleCancelledInputActivity();
-      return { status: 'cancelled', cancelledText: item.messageText };
+      return { status: 'cancelled', cancelledText: restoreDesktopQueryText(item.messageText, item.desktopQuery) };
     }
     case 'pending-mid-turn': {
       const pending = removed.pending!;
@@ -10419,7 +10418,10 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       settleCancelledInputActivity();
       return {
         status: 'cancelled',
-        cancelledText: typeof pending.userMessage.content === 'string' ? pending.userMessage.content : '',
+        cancelledText: restoreDesktopQueryText(
+          typeof pending.userMessage.content === 'string' ? pending.userMessage.content : undefined,
+          pending.sourceItem.desktopQuery,
+        ),
       };
     }
     case 'turn-boundary': {
@@ -10451,16 +10453,17 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       if (!invisibleAdmission) broadcast('queue:cancelled', { queueId });
       console.log(`[agent] Queue item ${queueId} cancelled from queueState.turnBoundaryQueue`);
       settleCancelledInputActivity();
-      return { status: 'cancelled', cancelledText: turnBoundary.messageText };
+      return { status: 'cancelled', cancelledText: restoreDesktopQueryText(turnBoundary.messageText, turnBoundary.desktopQuery) };
     }
     case 'in-flight': {
       const meta = getInFlightMetadata();
       const cancelResult = await cancelSdkAsyncMessage(queueId);
       const settlement = decideInFlightCancelSettlement(cancelResult);
       if (settlement.cancelled) {
-        const cancelledText = meta?.messageText ?? '';
+        const cancelledText = restoreDesktopQueryText(meta?.messageText, meta?.desktopQuery);
         const sourceItem = getCurrentTurnSourceItem();
         if (sourceItem?.id === queueId) await notifyQueuedTurnStopped(sourceItem);
+        getPendingOutputOwnerByQueueId(queueId)?.sourceItem?.workerUpdate?.cancel();
         if (settlement.removePendingRequest) removePendingOutputOwnerByQueueId(queueId);
         if (settlement.clearSlot) {
           clearInFlightSlot();
@@ -10493,7 +10496,7 @@ export async function cancelQueueItem(queueId: string): Promise<QueueCancelResul
       broadcast('queue:cancelled', { queueId });
     }
     settleCancelledInputActivity();
-    return { status: 'cancelled', cancelledText: source.messageText };
+    return { status: 'cancelled', cancelledText: restoreDesktopQueryText(source.messageText, source.desktopQuery) };
   }
 
   console.log(`[agent] Queue item ${queueId} not found — already consumed or never existed`);
@@ -11139,7 +11142,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let deferredRewindResult: BuiltinSdkResultMessage | null = null;
   let queryExitFailed = false;
   let preparedProvider: PreparedProvider | undefined;
-  let recoveredRejectedReloadAnchor = false;
+  let needsQueuedInputReplay = false;
 
   const recoverRejectedReloadAnchor = (rawError: string): boolean => {
     if (lifecycleState.abortRequested || sessionId !== queryProductSessionId
@@ -11156,7 +11159,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const source = getCurrentTurnSourceItem();
     abortPersistentSession({ notifyPendingRequests: false });
     if (source) unshiftMessage({ ...source, resolve: () => {} });
-    recoveredRejectedReloadAnchor = true;
+    needsQueuedInputReplay = true;
     console.warn(`[agent] inferred reload anchor ${rejected} rejected by SDK; retrying with native selected head`);
     schedulePreWarm();
     return true;
@@ -11411,7 +11414,14 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     );
     console.log(`[agent] starting query with model: ${configState.currentModel ?? 'default'}, permissionMode: ${configState.currentPermissionMode} -> SDK: ${sdkPermissionMode}, MCP: ${mcpStatus}, cleanupPeriodDays: ${claudeTranscriptCleanupPeriodDays}, ${resumeFrom ? `resume: ${resumeFrom}` : `sessionId: ${effectiveSdkSessionId}`}${effectiveResumeAt ? `, resumeSessionAt: ${effectiveResumeAt}` : ''}${forkMode ? `, FORK mode (forkPoint: ${forkResumeAt}${rewindResumeAt && rewindResumeAt !== forkResumeAt ? `, rewind→${rewindResumeAt}` : ''})` : ''}`);
 
-    const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace);
+    const workerMetadata = getCurrentProductSessionMetadata();
+    const workersCursor = createWorkspaceWorkersCursor({
+      projectId: workerMetadata ? workerMetadata.projectId : getPendingProductWorkspace(agentDir).projectId,
+      metadata: workerMetadata,
+      scenario: currentScenario,
+    }, Boolean(resumeFrom || forkMode || effectiveResumeAt));
+    const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace,
+      () => { needsQueuedInputReplay = true; }, workersCursor);
 
     // Set session cron context so the im-cron tool can create tasks for non-IM sessions
     // IM sessions set imCronContext separately (in the IM message handler in index.ts)
@@ -11441,8 +11451,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     }
 
     // Build disallowed tools list: group deny + channel-incompatible UI tools
+    const workerUnattended = Boolean(getCurrentProductSessionMetadata()?.workerOrigin);
     const disallowedToolsList = [...currentGroupToolsDeny];
     disallowedToolsList.push(...getChannelInteractionDisallowedTools(currentScenario));
+    if (workerUnattended) disallowedToolsList.push(...PLAN_MODE_HOST_INTERACTION_TOOLS);
 
     // SDK 0.2.84 bug: NA() returns "firstParty" for ANY non-bedrock/vertex/foundry provider,
     // causing xd7() to enable thinking for all non-claude-3 models on third-party APIs.
@@ -11510,6 +11522,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const workspaceDirectories = resolveSessionWorkspaceDirectories(agentDir,
       getCurrentProductSessionMetadata() ?? (currentScenario.type === 'registeredAgent' ? {} : getPendingProductWorkspace(agentDir)));
     appliedBuiltinWorkspaceRoots = workspaceDirectories.relatedPaths;
+    const channelPrompt = await readChannelPromptOptions();
+    appliedBuiltinChannelPrompt = channelPromptFingerprint(channelPrompt);
     const commonQueryOptions = {
       ...(configState.currentProviderEnv?.endpointSource ? { abortController: bindingController } : {}),
       enableFileCheckpointing: true,
@@ -11611,10 +11625,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           // those got dropped in favour of `myagents` CLI calls so builtin needs the
           // same prompt now. Single CLI, single source of truth across all runtimes.
           cliToolsEnabled: true,
-          ...await readChannelPromptOptions(),
+          ...channelPrompt,
           userCliToolsEnabled: cliToolRegistryEnabled,
           enabledOfficialToolIds,
           workspaceDirectories,
+          workspaceWorkersPrompt: workersCursor?.systemPrompt,
         }),
       },
       cwd: agentDir,
@@ -11624,6 +11639,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       toolConfig: {
         askUserQuestion: { previewFormat: 'html' as const },
       },
+      ...(workerUnattended ? { permissionPrompts: 'none' as const } : {}),
       mcpServers: sdkMcpServersInitial,
       // Keep server credentials and large configurations off the native command line.
       mcpServersDelivery: 'initialize' as const,
@@ -11996,6 +12012,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                 hookSpecificOutput: { hookEventName: 'PreToolUse' as const,
                   permissionDecision: 'deny' as const, permissionDecisionReason: mcpCheck.reason },
               };
+              if (workerUnattended && (PLAN_MODE_HOST_INTERACTION_TOOLS as readonly string[]).includes(pre.tool_name)) {
+                return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+                  permissionDecisionReason: 'Worker Agents cannot wait for user interaction.' } };
+              }
               if (shouldHardDenyChannelInteractionTool(pre.tool_name, currentScenario)) {
                 const reason = pre.tool_name === 'AskUserQuestion'
                   ? channelInteractionDenyReason(currentScenario)
@@ -12070,6 +12090,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
               const permInput = input as PermissionRequestHookInput;
               const agentId = permInput.agent_id;
               const toolName = permInput.tool_name;
+              if (workerUnattended) return {};
+
               // Confirmed background sub-agent iff the SDK gave us an agent_id that
               // matches a currently-running background task (task_id === agent_id).
               // lifecycle's exact-Query registry is populated from task_started on
@@ -14055,16 +14077,16 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const turnBoundaryQueueLength = getTurnBoundaryQueue().length;
     if ((messageQueueLength > 0 || turnBoundaryQueueLength > 0) && !lifecycleState.processing && lifecycleState.query === null) {
       const hasOnlyTurnBoundaryQueue = messageQueueLength === 0 && turnBoundaryQueueLength > 0;
-      if (recoveredRejectedReloadAnchor && (lifecycleState.preWarmDisabled
+      if (needsQueuedInputReplay && (lifecycleState.preWarmDisabled
         || lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES)) {
-        // No speculative pre-warm is available, but this rejected inferred
-        // anchor still has one admitted input to replay against the native head.
+        // The rejected inferred anchor or stale primary role retired a healthy
+        // Query before SDK dispatch. Its queued input still needs a real send.
         setTimeout(() => {
           if (sessionId !== queryProductSessionId || isSessionActive()
             || (getMessageQueue().length === 0 && getTurnBoundaryQueue().length === 0)) return;
           resetAbortFlag();
           startStreamingSession().catch(error => {
-            console.error('[agent] failed to restart after inferred anchor rejection', error);
+            console.error('[agent] failed to replay queued input on replacement Query', error);
           });
         }, 0);
       } else if (lifecycleState.preWarmDisabled || lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES) {
@@ -14159,6 +14181,8 @@ async function* messageGenerator(
   preparedProvider: PreparedProvider,
   rewindInputGate?: RewoundQueryInputGate,
   inputTrace?: BuiltinInputTrace,
+  requestInputReplay?: () => void,
+  workersCursor?: WorkspaceWorkersCursor,
 ): AsyncGenerator<SDKUserMessage> {
   // (v0.2.12) Mid-turn injection restored.
   //
@@ -14499,67 +14523,100 @@ async function* messageGenerator(
       });
       continue;
     }
+    let workerUpdate: PreparedWorkersUpdate | undefined;
     try {
       if (item.channelSnapshot === undefined) {
-        const activeSnapshot = item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;
-        item.channelSnapshot = activeSnapshot !== undefined ? activeSnapshot : await captureChannelTurn(
+        const request = item.requestId ? imRequestRegistry.get(item.requestId) : undefined;
+        const inbound = request?.channelInbound;
+        const activeSnapshot = !inbound && item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;
+        item.channelSnapshot = activeSnapshot !== undefined && !activeSnapshot?.scope.isPrimarySession ? activeSnapshot : await captureChannelTurn(
           currentScenario.type === 'im' || currentScenario.type === 'agent-channel'
-            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none',
+            ? currentScenario.hostInteraction?.askUserQuestion ?? 'none' : 'none', inbound, request?.admittedChannel,
         );
-        item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
-        if (item.channelSnapshot) {
-          const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
-          const inbound = item.requestId ? imRequestRegistry.get(item.requestId)?.channelInbound : undefined;
-          const context = channelContextForInput(item.channelSnapshot, item.channelDelivery, source, inbound);
-          const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder || item.inputSource === 'inbox';
-          const content = item.message.content;
-          const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
-          // An IM group or combined media message is not a direct session command.
-          const directInput = source === 'desktop' || (source === 'im'
-            && item.channelSnapshot.scope.sourceType === 'private'
-            && (inbound?.data?.parts.length ?? 0) <= 1 && !inbound?.data?.reply
-            && !inbound?.data?.attachments.length);
-          const commandName = directInput && !ownedEnvelope && Array.isArray(content) && content.length === 1
-            && !item.attachments?.length && textBlock?.type === 'text'
-            && textBlock.text === item.messageText
-            ? /^\/([^\s]+)/u.exec(textBlock.text)?.[1]
-            : undefined;
-          let preserveCommand = false;
-          if (promotedQuery && commandName) {
-            // This reads the SDK's initialized catalog and latest commands_changed push.
-            const commands = await Promise.race([
-              promotedQuery.supportedCommands().catch(() => []),
-              ...(promotionCancellation ? [promotionCancellation.then(() => [])] : []),
-            ]);
-            if (isPromotedItemCanceled(item.id) || lifecycleState.abortRequested) {
-              await rejectPromotedMessageBeforeDispatch(item, {
-                accepted: false,
-                code: 'dispatch_canceled',
-                error: 'Queue item was cancelled before Claude command dispatch',
-                rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
-              });
-              continue;
-            }
-            if (lifecycleState.query !== promotedQuery) {
-              item.channelSnapshot = undefined;
-              requeuePromotedItemBeforeSdkDispatch(item);
-              traceBuiltinInputProgress('input-retired', inputTrace);
-              return;
-            }
-            preserveCommand = isSdkBuiltinCommand(commandName, commands);
+        if (promotedQuery && appliedBuiltinChannelPrompt !== undefined &&
+          channelPromptFingerprint(channelPromptOptionsFromScope(item.channelSnapshot?.scope)) !== appliedBuiltinChannelPrompt) {
+          scheduleDeferredRestart('capabilities');
+          if (!isTurnInFlight() && !hasQueryBackgroundWork(promotedQuery)) {
+            requestInputReplay?.();
+            item.channelSnapshot = undefined;
+            requeuePromotedItemBeforeSdkDispatch(item);
+            applyDeferredRestartIfNeeded();
+            return;
           }
+        }
+        item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
+        const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
+        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder || item.inputSource === 'inbox';
+        const content = item.message.content;
+        const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
+        // An IM group or combined media message is not a direct session command.
+        const directInput = source === 'desktop' || (source === 'im'
+          && item.channelSnapshot?.scope.sourceType === 'private'
+          && (inbound?.data?.parts.length ?? 0) <= 1 && !inbound?.data?.reply
+          && !inbound?.data?.attachments.length);
+        const commandName = directInput && !ownedEnvelope && Array.isArray(content) && content.length === 1
+          && !item.attachments?.length && textBlock?.type === 'text'
+          && textBlock.text === item.messageText
+          ? /^\/([^\s]+)/u.exec(textBlock.text)?.[1]
+          : undefined;
+        let preserveCommand = false;
+        if (promotedQuery && commandName) {
+          // This reads the SDK's initialized catalog and latest commands_changed push.
+          const commands = await Promise.race([
+            promotedQuery.supportedCommands().catch(() => []),
+            ...(promotionCancellation ? [promotionCancellation.then(() => [])] : []),
+          ]);
+          if (isPromotedItemCanceled(item.id) || lifecycleState.abortRequested) {
+            await rejectPromotedMessageBeforeDispatch(item, {
+              accepted: false,
+              code: 'dispatch_canceled',
+              error: 'Queue item was cancelled before Claude command dispatch',
+              rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+            });
+            continue;
+          }
+          if (lifecycleState.query !== promotedQuery) {
+            item.channelSnapshot = undefined;
+            requeuePromotedItemBeforeSdkDispatch(item);
+            traceBuiltinInputProgress('input-retired', inputTrace);
+            return;
+          }
+          preserveCommand = isSdkBuiltinCommand(commandName, commands);
+        }
+        const originalText = item.messageText;
+        let appendedChannelReminder: string | undefined;
+        if (item.channelSnapshot) {
+          const context = channelContextForInput(item.channelSnapshot, item.channelDelivery, source, inbound);
+          item.siblingBoard = !preserveCommand && item.channelSnapshot.scope.isPrimarySession
+            ? await prepareSiblingBoardForBinding(getCurrentProductSessionId(), item.channelSnapshot.scope.liveSiblingSessionIds ?? [])
+            : undefined;
+          const board = item.siblingBoard?.text;
           if (preserveCommand && Array.isArray(content)) {
             // Claude parses the final text block as the command. Earlier blocks
             // accompany its expansion without becoming command arguments.
             const reminder = decorateChannelQuery('', context, false);
             if (reminder) content.unshift({ type: 'text', text: reminder });
           } else {
-            item.messageText = decorateChannelQuery(item.messageText, context, ownedEnvelope);
+            item.messageText = decorateChannelQuery(item.messageText, context, ownedEnvelope, board);
             if (Array.isArray(content)) {
-              if (textBlock?.type === 'text') textBlock.text = decorateChannelQuery(textBlock.text, context, ownedEnvelope);
-              else content.push({ type: 'text', text: decorateChannelQuery('', context, false) });
+              if (textBlock?.type === 'text') textBlock.text = decorateChannelQuery(textBlock.text, context, ownedEnvelope, board);
+              else appendedChannelReminder = decorateChannelQuery('', context, false, board);
             }
           }
+        }
+        if (!preserveCommand) {
+          workerUpdate = workersCursor?.prepare();
+          const hasEnvelope = ownedEnvelope || item.messageText !== originalText;
+          if (workerUpdate) {
+            item.messageText = appendWorkspaceWorkersUpdate(item.messageText, workerUpdate, hasEnvelope);
+            if (Array.isArray(content)) {
+              if (textBlock?.type === 'text') textBlock.text = appendWorkspaceWorkersUpdate(textBlock.text, workerUpdate, hasEnvelope);
+              else appendedChannelReminder = appendWorkspaceWorkersUpdate(appendedChannelReminder ?? '', workerUpdate, Boolean(appendedChannelReminder));
+            }
+          }
+        }
+        if (appendedChannelReminder && Array.isArray(content)) content.push({ type: 'text', text: appendedChannelReminder });
+        if (item.channelSnapshot || workerUpdate) {
           const inFlight = getInFlightMetadata();
           if (getInFlightQueueId() === item.id && inFlight) {
             inFlight.messageText = item.messageText;
@@ -14612,7 +14669,8 @@ async function* messageGenerator(
     }
 
     setCommittingTurnAdmissionQueueId(item.id);
-    if (!await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin)) {
+    const materialized = await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin);
+    if (!materialized) {
       setCommittingTurnAdmissionQueueId(null);
       await rejectPromotedMessageBeforeDispatch(item, {
         accepted: false,
@@ -14622,6 +14680,24 @@ async function* messageGenerator(
       continue;
     }
 
+    // A routing verdict can expire while the prepared Session claim waits on
+    // storage. Make the last owner check after preparation, before user input.
+    if (item.beforeDispatch?.recheckBeforeAdmission) {
+      if (materialized === 'already-committed') setCommittingTurnAdmissionQueueId(null);
+      try {
+        guardResult = await item.beforeDispatch.recheckBeforeAdmission();
+      } catch (error) {
+        guardResult = { accepted: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (!guardResult.accepted || isPromotedItemCanceled(item.id)) {
+        setCommittingTurnAdmissionQueueId(null);
+        await rejectPromotedMessageBeforeDispatch(item, guardResult.accepted
+          ? { accepted: false, code: 'dispatch_canceled', error: 'Queue item was cancelled' }
+          : guardResult);
+        continue;
+      }
+      setCommittingTurnAdmissionQueueId(item.id);
+    }
     if (guardResult?.validateAtCommit) {
       let commitResult: DispatchGuardResult;
       try {
@@ -14860,6 +14936,10 @@ async function* messageGenerator(
     console.log(`[messageGenerator] Yielding message, wasQueued=${item.wasQueued}, queueId=${item.id}, requestId=${item.requestId ?? '-'} summary=${JSON.stringify(summarizeSensitiveSdkMessage({ type: 'user', message: yieldedMessage }))}`);
     if (rewindInputGate) rewoundTurnYielded = true;
     traceBuiltinInputProgress('sdk-yield', inputTrace);
+    item.siblingBoard?.commit();
+    item.workerUpdate = workerUpdate;
+    if (item.wasQueued) workerUpdate?.sent();
+    else workerUpdate?.commit();
     yield {
       type: 'user' as const,
       message: yieldedMessage,

@@ -1,164 +1,108 @@
 # Task Provider Routing
 
-Task 是唯一持久化权威；Cron 名称只保留兼容 API/CLI。本文定义 Task、Session 与 Provider 配置各自拥有哪一段生命周期。
+> Task 是定时自动化与任务中心执行的唯一持久化实体；Cron 仅保留兼容接口与命令名。本文定义 Task、Session 与 Provider 配置的作用域边界、校验不变量、MCP 三态以及新 Session 初始化路由规则。Task 状态机、调度器、Trigger、评论、Legacy 迁移全表与 Goal 边界见 [`task_center.md`](task_center.md)。
 
-## 1. 三个配置 Scope
-
-```text
-Agent/workspace config
-  live template for future Sessions
-
-Session config
-  one runtime conversation's durable identity/config
-
-Task config
-  initialization policy for a new execution Session
-  + permission policy for each Task turn
-```
-
-核心规则：
-
-1. **已有 Session 只有一份配置权威。** Task 投递到已有/preselected Session 时，runtime、provider、model、reasoning 与 MCP 全部继承 Session 当前状态。
-2. **Task override 只初始化新 Session。** `new-session` 每次创建时使用；`single-session` 只在其专属 Session 首次 materialize 时使用。
-3. **不做 task-turn snapshot/restore。** 临时覆盖再恢复会与用户/Goal/其他 owner 并发写同一 Session，属于错误 scope。
-4. **permission 是每轮执行 policy。** 它不改写 Session runtime identity；空值按对应 runtime 最大权限解析。
-5. **Goal 不读取 Task routing。** Goal 属于当前 Session，始终跟随该 Session。
-
-## 2. 持久化边界
-
-TaskStore 可以保存：
-
-- `runtime` / `runtimeConfig`
-- Integrated Runtime 的 `providerId + model`
-- `permissionMode`
-- `mcpEnabledServers` 三态 override
-
-TaskStore 不保存：
-
-- apiKey、baseUrl、auth token 或 materialized `ProviderEnv`
-- Session 当前 provider/runtime/MCP 的副本
-- Goal 配置
-
-`providerId` 是 durable intent。真正 credential 在创建新 Integrated Session 时由 Sidecar 从最新 `config.json` live resolve，因此 key rotation 不要求重存 Task。
-
-### Provider/runtime 不变式
-
-Rust `validate_task_execution_routing()` 在所有 create/update/migration 入口统一守门；Node 只做 CLI 早期提示与 dry-run parity，不能代替 merged-state authority：
-
-| 条件 | 结果 |
-|---|---|
-| `providerId` 存在但 `model` 缺失 | 拒绝 |
-| external runtime 与 builtin `providerId` 同时存在 | 拒绝 |
-| `providerId` 存在、runtime 缺失 | Rust 保存时按任务目标供应商钉选。Anthropic 官方 API/Sub 使用 SDK，便携供应商跟随工作区内置偏好。工作区选择外部或托管运行环境时，使用配置中的默认内置引擎。未知、禁用或协议不兼容的供应商返回校验错误。 |
-| `runtimeConfig.source=managed-provider` 且 runtime 不是 `codex` | 拒绝 |
-| DSH 显式 source 不是 `integrated`，或其他 runtime 声明 `integrated` | 拒绝 |
-| legacy credential env | 不复制；迁移 Task 标为 Blocked 并要求重选 |
-
-External runtime 自己拥有 provider，Task 只可保存该 runtime 支持的 model/config。Cron compatibility 更新在同一 Task control lock 内读取最新 Task，先对 routing patch 做无写入的 merged-state 校验，再开始 Running Task 的 stop→update→restart；因此无效或与并发最新状态冲突的 routing patch 不会先把 Task 停掉。
-
-### MCP 三态
-
-| 值 | 新 Session 初始化语义 |
-|---|---|
-| 字段缺失 / `None` | 跟随 Agent/workspace effective MCP |
-| `[]` | 显式无 MCP |
-| `[id...]` | 只启用指定 MCP |
-
-删除 custom MCP identity 时，只删除列表里的该 id；列表变空仍保存 `[]`。只有显式 `clearMcpOverride` 才回到 follow Agent。
-
-## 3. 执行流程
+## 1. 三层配置作用域
 
 ```text
-TaskScheduler reads current Task
--> task_execution resolves target Session
--> existing Session: keep Session config
-   new Session: initialize from Task/Agent policy
--> ensure SidecarOwner::Task
--> Rust POST /cron/execute-sync (compatibility transport name)
--> routes/scheduled-turns.ts validates the request and maps the response
--> task-turn-orchestrator.ts owns Task preparation and execution lifecycle
--> SessionEngine selector chooses builtin/integrated/external adapter
--> adapter.prepareScheduledTurn binds the Session and applies runtime-native initial config
--> runInjectedTurn enqueues the complete canonical task.md with per-turn permission
--> adapter acceptance invokes onDispatched(queueId, sessionId) exactly once
--> TaskApplication persists the Session relation and flushes pending Task comments
--> wait for real terminal result
--> persist Task outcome/history
--> release Task owner on terminal/stop/delete
+Agent / Workspace 配置
+  -> 未来新 Session 的实时模板
+
+Session 配置快照
+  -> 单个对话会话的持久化执行身份与配置
+
+Task 配置
+  -> 新建执行 Session 的初始化覆盖策略
+  -> + 每轮 Task 执行的权限策略
 ```
 
-`/cron/execute-sync` 是为兼容历史保留的接口名，不代表业务仍归 CronTask。Payload 不再传 `providerEnv`、`providerIntent` 或 Task-Cron 反向引用。
+核心原则：
 
-`routes/scheduled-turns.ts` 只处理 JSON 解析、字段校验、HTTP 状态和响应结构。Task 的 Session 准备、dispatch guard、reminder/exit 处理与终态判定属于 `task-turn-orchestrator.ts`；Builtin/Integrated/External 的 Session binding、配置和 MCP 准备属于各自 adapter 的 `prepareScheduledTurn()`。Route 不直接实现 Runtime 分支。
+1. **已有 Session 只服从自身配置快照**：Task 投递到已有或预选的 Session 时，Runtime、Provider、模型、推理强度与 MCP 全部继承该 Session 当前状态。
+2. **Task 覆盖仅在新建时生效**：`new-session` 每次新建执行 Session 时应用；`single-session` 仅在其专属 Session 首次创建时应用。
+3. **禁止单轮临时覆盖再回滚**：Task 与用户、Goal 及其他入口可能并发使用同一 Session，临时改写再恢复会产生竞态。
+4. **权限是每轮执行策略**：不改写 Session 的 Runtime 身份；留空时按目标 Runtime 的最高权限解析。
+5. **Goal 独立于 Task 路由**：Goal 属于当前 Session，始终跟随该 Session 配置，不读取 Task 路由（Goal 边界见 [`task_center.md`](task_center.md) §8）。
 
-对已有 Session，Node 如果无法切换到 payload 指定的 Session，必须 fail closed；禁止退回“当前碰巧打开的 Session”继续执行。
+## 2. 持久化边界与校验不变量
 
-`dispatchOrigin` 只记录 provenance，不能选择不同 Prompt 或 executor Skill；手动与 AI 讨论后创建的 ordinary Task 共用这条路径。admission callback 是 queue 接纳后的回执，不替代既有 dispatch guard；回执持久化失败由 terminal settlement 幂等补偿，不能重放已经接纳的 Turn。
+### 存储字段边界
 
-## 4. 新 Session 初始化
+| 分类 | 内容 |
+| --- | --- |
+| `TaskStore` 保存 | `runtime` / `runtimeConfig`、内置/集成 Runtime 的 `providerId + model`、`permissionMode`、`mcpEnabledServers` 三态覆盖 |
+| `TaskStore` 禁止保存 | `apiKey`、`baseUrl`、`auth token` 或解析后的 `ProviderEnv`；目标 Session 的配置副本；Goal 配置 |
 
-创建 execution Session 时按以下来源解析：
+`providerId` 仅表达持久化路由意图，真实凭据在创建新内置或 DSH Session 时由 Sidecar 从最新 `config.json` 实时解析，确保密钥轮换无需重存 Task。
 
-1. Task 显式 runtime/provider/model/MCP override。
-2. 缺失项跟随 Agent/workspace 当前配置。
-3. builtin `providerId` 在 Sidecar 从当前 config materialize credential。
-4. 生成 Session metadata/config snapshot，之后由 Session 自己拥有。
+### Provider / Runtime 校验不变量
 
-Provider materialization 失败时，SessionEngine admission 使用调用点已经掌握的来源给出恢复入口：
-Task 显式 override 指向 canonical `task update`，新 Session 继承值指向 Project-linked Agent，
-已有 Session 指向其冻结快照。该来源只用于当前错误渲染，不新增持久化字段；Provider disabled
-也不自动迁移 durable intent 或 fallback 到其它 Provider。恢复文案会随既有 prepare 结果保留到
-最终 dispatch materialization，覆盖 admission 后 Provider 状态变化的并发窗口。
+Rust `validate_task_execution_routing()` 在所有 create、update 与启动迁移入口统一把关（Node 侧仅作 CLI 早期提示与 dry-run 校验，不能替代合并后状态校验）：
 
-DSH Task 准入与首次原生启动共用已冻结的 Provider 路由和本地凭据解析。路由、模型、本地 API key 或受管订阅授权确定无效时返回 `configuration_failed`。代理 lease、OAuth 刷新及模型请求仍在原生执行阶段处理，网络错误沿用调度器原有重试策略。无具体模型的普通 Provider 模板先在有效目录中取用户首选模型，再创建具体路由。
+| 校验条件 | 处理结果 |
+| --- | --- |
+| 指定了 `providerId` 但缺少 `model` | 拒绝 |
+| 外部 Runtime（Claude Code / Codex / Antigravity）与内置 `providerId` 同时出现 | 拒绝 |
+| 指定了 `providerId` 但未指定 `runtime` | Rust 保存时按目标 Provider 自动绑定：官方 Anthropic API/订阅绑定 `builtin`（Claude Agent SDK）；通用 API 供应商跟随工作区内置引擎偏好（工作区选外部或托管环境时使用全局默认内置引擎）；未知、禁用或协议不兼容供应商直接拒绝 |
+| `runtimeConfig.source = 'managed-provider'` 且 `runtime !== 'codex'` | 拒绝 |
+| `runtime = 'dsh'` 显式 `source` 不是 `integrated`，或其他 Runtime 声明 `integrated` | 拒绝 |
+| 历史 Cron 携带旧 `provider_env` 凭据快照 | 不复制凭据；迁移后标记 `Blocked` 要求用户重选 |
 
-DSH Task 在 TaskStore 保存时把模型归到 Product 路由字段。历史记录仅有 `runtimeConfig.model` 时，在新建会话时并入同一路由。若历史两处值冲突，新会话返回配置错误，可在 Task 里重新选择模型；已经冻结的会话继续使用自身路由。
+外部 Runtime 自行管理 Provider，Task 仅保存该 Runtime 支持的模型与参数。Cron 兼容更新入口在同一 Task control 锁内先对合并后的路由配置做无写入校验，校验通过后才对 `Running` Task 执行 `stop → update → restart`，防止非法或冲突补丁误停运行中任务。
 
-从这一刻开始，Agent 或 Task 配置的后续修改不会隐式改写该 Session。若用户编辑专属 single-session Task 配置，调用方应通过既有 Session 配置路径显式更新其基线；不能在每个 tick 重放 Task snapshot。
+### MCP 三态覆盖
 
-## 5. 已有 Session 与 Goal
+| `mcpEnabledServers` 取值 | 新 Session 初始化语义 |
+| --- | --- |
+| 缺失 / `None` | 跟随 Agent / 工作区当前有效 MCP |
+| `[]` | 显式不启用任何 MCP |
+| `[id, ...]` | 仅启用指定 MCP 列表 |
 
-Task 和 Goal 可同时关联同一 Session，因为它们职责不同：
+删除某个自定义 MCP 配置时，仅从列表中移除该 ID；若列表变空仍保留 `[]`（表示显式空集合），唯有显式调用 `clearMcpOverride` 才恢复为跟随 Agent。
 
-- Task 只负责在时间点投递一个 Turn。
-- Goal 只负责 Session 的长期目标状态与 continuation。
-- Runtime queue 负责实际 Turn 排序；双方不得各自维护并行消息队列。
+## 3. 路由执行边界
 
-Task prompt 可以显式要求 AI 在目标 Session 调 `myagents goal create`；这种组合仍通过
-Session queue 和现有 CLI 完成。Task Store、Task Scheduler 与 Goal Store 不持有彼此引用。
+调度器经兼容接口 `POST /cron/execute-sync`（不传递 `providerEnv`、`providerIntent` 或反向引用）将执行请求发往 Node Sidecar：
 
-## 6. Legacy 迁移
+1. `src/server/routes/scheduled-turns.ts` 仅负责 JSON 解析、参数校验与 HTTP 响应映射，不包含 Runtime 分支；
+2. `src/server/session-engine/task-turn-orchestrator.ts` 负责 Task 的 Session 准备、派发门禁、reminder/exit 处理与终态判定；
+3. `SessionEngine` selector 选定 `builtin` / `integrated`（DSH）/ `external` adapter，由对应 adapter 的 `prepareScheduledTurn()` 绑定 Session 并应用原生初始配置；
+4. 对已有 Session，若 Node 无法切换到请求指定的 Session，必须校验失败即拒绝，严禁退回「当前碰巧打开的 Session」；
+5. `dispatchOrigin` 仅作来源审计，不切换 Prompt 或执行器；首轮接收回调（`onDispatched`）仅在队列实际接纳后触发，回执写盘失败由终态阶段幂等补齐，不重放已接收轮次。
 
-普通 legacy Cron 在 backend startup 迁移到 TaskStore：
+## 4. 新 Session 初始化与 DSH / Provider 路由解析
 
-- `providerId + model` 可验证时保留。
-- subscription 只有 model 完整时映射为 builtin subscription identity。
-- external runtime 丢弃无意义的 builtin provider 字段。
-- frozen `provider_env` 不复制，Task 进入 Blocked。
-- MCP 三态、runtime config、permission、Session 策略尽量保留。
+新建执行 Session 按以下优先级解析配置：
 
-迁移后旧 `cron_tasks.json` 只读，执行路径不再解析 legacy `ProviderIntent`。
+1. Task 显式指定的 `runtime` / `providerId` / `model` / `mcpEnabledServers` 覆盖；
+2. 缺失字段跟随 Agent / 工作区当前配置；
+3. Claude Agent SDK（`builtin`）与 Integrated DSH 的 `providerId` 在 Sidecar 从最新 `config.json` 解析连接参数与凭据；
+4. 生成 Session 元数据与配置快照——此后该 Session 独立拥有配置，Agent 或 Task 后续修改不会隐式回写（若需调整专属 `single-session` 基线，须经既有 Session 配置更新入口显式修改）。
 
-## 7. 禁止项
+关键解析细节：
 
-| 禁止 | 原因 | 正确路径 |
-|---|---|---|
-| Task/Cron store 持久化 credential env | 泄密且 key rotation 失效 | 只存 identity，创建 Session 时 live resolve |
-| 每个 tick 覆盖已有 Session config | 多 owner 竞态、用户设置被回滚 | 已有 Session 继承自身配置 |
-| Task 同时持有 external runtime 与 builtin provider | 路由语义冲突 | Rust validator 拒绝 |
-| 因 `/cron/execute-sync` 的历史名称而把业务归到 CronTask | 重新产生两个权威来源 | 业务始终归 Task |
-| Goal 复制 Task provider/runtime/MCP | Goal 不是 TaskRun | 读取当前 Session |
+- **可诊断错误来源**：凭据或路由解析失败时，`SessionEngine` 附带来源指引（Task 覆盖指向 `myagents task update`、新会话继承指向对应 Agent、已有会话指向其冻结快照），该来源只用于错误文案渲染，不新增持久化字段；Provider 禁用时不自动切换或回退其他 Provider。
+- **DSH 路由与模型字段归一化**：DSH Task 的入队与首次原生启动共用冻结后的 Provider 路由与本地凭据校验（无效模型、禁用 Provider、缺 API key 或失效订阅返回 `configuration_failed`；代理连接与 OAuth 刷新在实际运行期处理）。保存时模型统一归入产品路由字段；若历史记录仅含 `runtimeConfig.model` 则在新建会话时并入，若两处冲突则报错要求重选。无具体模型的普通 Provider 模板优先选取有效目录中的用户首选模型。
+- **Legacy Cron 路由迁移**：启动迁移时保留可验证的 `providerId + model`、完整模型的订阅身份、MCP 三态与权限，剥离外部 Runtime 上无意义的内置 Provider 字段，拒迁旧凭据快照（转 `Blocked`）。完整迁移表见 [`task_center.md`](task_center.md) §5。
 
-## 8. 关键文件
+## 5. 禁止项
 
-- `src-tauri/src/task.rs`：持久 schema、validation、mutation
-- `src-tauri/src/task_application.rs`：Task create/status/delete/run/rerun 应用操作
-- `src-tauri/src/task_scheduler.rs`：timer 与 run trigger
-- `src-tauri/src/task_execution.rs`：Session/Sidecar execution use case
-- `src-tauri/src/sidecar/cron_execute.rs`：Rust -> Node sync transport
-- `src/server/routes/scheduled-turns.ts`：`/cron/execute-sync` 的请求校验与响应映射
-- `src/server/session-engine/task-turn-orchestrator.ts`：Task scheduled turn 生命周期
-- `src/server/session-engine/builtin-adapter.ts`、`integrated-adapter.ts`、`external-adapter.ts`：Runtime 原生 `prepareScheduledTurn()`
-- `src/server/session-engine/selector.ts`：builtin/integrated/external adapter 选择
-- `src/server/utils/admin-config.ts`：provider config resolver
-- `src/renderer/components/task-center/editors/TaskAdvancedConfigEditor.tsx`：UI 配对编辑
+| 禁止做法 | 风险 | 正确做法 |
+| --- | --- | --- |
+| 在 Task/Cron 存储中持久化凭据环境变量 | 泄密且密钥轮换失效 | 仅存 `providerId + model`，创建 Session 时实时解析 |
+| 每次触发覆盖已有 Session 配置 | 与用户/Goal 并发冲突，冲掉用户设置 | 已有 Session 继承自身快照 |
+| Task 同时持有外部 Runtime 与内置 `providerId` | 路由语义冲突 | 由 `validate_task_execution_routing()` 拒绝 |
+| 按 `/cron/execute-sync` 历史路径名把业务放回 CronTask | 产生双数据源 | 业务统一归 `TaskStore` 与 `TaskApplication` |
+| 让 Goal 复制或读取 Task 路由配置 | 破坏作用域隔离 | Goal 始终跟随当前 Session |
+
+## 6. 关键文件
+
+- `src-tauri/src/task.rs`：Task 持久化 schema、`validate_task_execution_routing()` 与事务变更
+- `src-tauri/src/task_application.rs`：Task 创建、更新、启停与删除应用层入口
+- `src-tauri/src/task_scheduler.rs` / `task_execution.rs`：调度器与 Session/Sidecar 执行编排
+- `src-tauri/src/sidecar/cron_execute.rs`：Rust → Node 同步传输层
+- `src/server/routes/scheduled-turns.ts`：`/cron/execute-sync` 请求校验与响应映射
+- `src/server/session-engine/task-turn-orchestrator.ts`：定时轮次生命周期协调
+- `src/server/session-engine/selector.ts`、`builtin-adapter.ts`、`external-adapter.ts`：Runtime 分流与 `prepareScheduledTurn()`（DSH 使用 `external-adapter` 的 `integrated` 实例）
+- `src/server/utils/admin-config.ts`：Provider 配置与凭据解析
+- `src/renderer/components/task-center/editors/TaskAdvancedConfigEditor.tsx`：前端路由与高级配置编辑器

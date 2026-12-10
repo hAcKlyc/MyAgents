@@ -12,12 +12,6 @@ const mocks = vi.hoisted(() => ({
     forkAtAssistantMessage: vi.fn<(messageId: string, options?: { targetSessionId?: string }) => Promise<Record<string, unknown>>>(
       async () => ({ success: true, newSessionId: 'forked' }),
     ),
-    transitionDesktopSession: vi.fn(async (_workspacePath: string, options: { targetSessionId: string }): Promise<{
-      success: boolean; sessionId?: string; error?: string; sourceUnchanged?: true;
-    }> => ({
-      success: true,
-      sessionId: options.targetSessionId,
-    })),
   },
   retryLastExternalUserMessageAtSelector: vi.fn<(userMessageId: string) => Promise<Record<string, unknown>>>(
     async () => ({ success: true, content: 'retry text' }),
@@ -47,41 +41,17 @@ describe('handleSessionOperationRoute', () => {
     mocks.engine.rewindToUserMessage.mockResolvedValue({ success: true, content: 'removed' });
     mocks.retryLastExternalUserMessageAtSelector.mockResolvedValue({ success: true, content: 'retry text' });
     mocks.engine.forkAtAssistantMessage.mockResolvedValue({ success: true, newSessionId: 'forked' });
-    mocks.engine.transitionDesktopSession.mockImplementation(async (_workspacePath, options) => ({
-      success: true,
-      sessionId: options.targetSessionId,
-    }));
-  });
-
-  it('distinguishes a completed pre-reset refusal from uncertain transition failure', async () => {
-    const request = () => new Request('http://local/api/session/new-conversation', {
-      method: 'POST',
-      body: JSON.stringify({
-        sourceSessionId: 'source', targetSessionId: 'f7cd3447-b444-46a6-94bb-d549bfdcd9bd',
-        channelBound: true,
-      }),
-    });
-    mocks.engine.transitionDesktopSession.mockResolvedValueOnce({
-      success: false, sourceUnchanged: true, error: 'busy',
-    });
-    const refused = await handleSessionOperationRoute('/api/session/new-conversation', request(), { workspacePath: '/workspace' });
-    expect(refused?.status).toBe(409);
-    expect(await refused?.json()).toMatchObject({ sourceUnchanged: true });
-    mocks.engine.transitionDesktopSession.mockRejectedValueOnce(new Error('publication failed'));
-    const uncertain = await handleSessionOperationRoute('/api/session/new-conversation', request(), { workspacePath: '/workspace' });
-    expect(uncertain?.status).toBe(500);
-    expect(await uncertain?.json()).not.toHaveProperty('sourceUnchanged');
   });
 
   it('retries a selected MCP through the facade and preserves busy responses', async () => {
     const request = () => new Request('http://local/api/mcp/retry', {
       method: 'POST', body: JSON.stringify({ serverId: 'playwright' }),
     });
-    const accepted = await handleSessionOperationRoute('/api/mcp/retry', request(), { workspacePath: '/workspace' });
+    const accepted = await handleSessionOperationRoute('/api/mcp/retry', request());
     expect(accepted?.status).toBe(200);
     expect(mocks.engine.retryMcpServer).toHaveBeenCalledWith('playwright');
     mocks.engine.retryMcpServer.mockResolvedValueOnce({ success: false, status: 409, errorCode: 'session_busy' });
-    const busy = await handleSessionOperationRoute('/api/mcp/retry', request(), { workspacePath: '/workspace' });
+    const busy = await handleSessionOperationRoute('/api/mcp/retry', request());
     expect(busy?.status).toBe(409);
     expect(await busy?.json()).toEqual({ success: false, errorCode: 'session_busy' });
   });
@@ -89,9 +59,7 @@ describe('handleSessionOperationRoute', () => {
   it('admits MCP recovery through the production Session gate and real handler only', async () => {
     const composed = (role: 'session' | 'global') => composeSidecarRequestHandler(
       resolveSidecarComposition(role, false),
-      async request => await handleSessionOperationRoute(new URL(request.url).pathname, request, {
-        workspacePath: '/workspace',
-      }) ?? new Response('Not Found', { status: 404 }),
+      async request => await handleSessionOperationRoute(new URL(request.url).pathname, request) ?? new Response('Not Found', { status: 404 }),
     );
     const request = (method = 'POST', body = '{"serverId":"playwright"}') => new Request('http://local/api/mcp/retry', {
       method, ...(method === 'POST' ? { body } : {}),
@@ -118,14 +86,14 @@ describe('handleSessionOperationRoute', () => {
     for (const body of ['bad json', '{}', '{"serverId":42}']) {
       const result = await handleSessionOperationRoute('/api/mcp/retry', new Request('http://local/api/mcp/retry', {
         method: 'POST', body,
-      }), { workspacePath: '/workspace' });
+      }));
       expect(result?.status).toBe(400);
     }
     expect(mocks.engine.retryMcpServer).not.toHaveBeenCalled();
     mocks.engine.retryMcpServer.mockRejectedValueOnce(new Error('Bearer SECRET /private/path'));
     const result = await handleSessionOperationRoute('/api/mcp/retry', new Request('http://local/api/mcp/retry', {
       method: 'POST', body: '{"serverId":"playwright"}',
-    }), { workspacePath: '/workspace' });
+    }));
     expect(await result?.json()).toEqual({ success: false, errorCode: 'retry_failed' });
   });
 
@@ -133,18 +101,15 @@ describe('handleSessionOperationRoute', () => {
     const response = await handleSessionOperationRoute(
       '/chat/reset',
       new Request('http://local/chat/reset', { method: 'POST' }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(409);
-    expect(mocks.engine.transitionDesktopSession).not.toHaveBeenCalled();
   });
 
   it('routes native context compaction through the active SessionEngine', async () => {
     const response = await handleSessionOperationRoute(
       '/api/session/compact',
       new Request('http://local/api/session/compact', { method: 'POST' }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(200);
@@ -156,7 +121,6 @@ describe('handleSessionOperationRoute', () => {
     const response = await handleSessionOperationRoute(
       '/chat/rewind',
       new Request('http://local/chat/rewind', { method: 'POST', body: '{}' }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(400);
@@ -178,7 +142,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ userMessageId: 'user-1' }),
       }),
-      { workspacePath: '/workspace' },
     );
     const retry = await handleSessionOperationRoute(
       '/chat/external-retry',
@@ -186,7 +149,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ userMessageId: 'user-2' }),
       }),
-      { workspacePath: '/workspace' },
     );
     const fork = await handleSessionOperationRoute(
       '/sessions/fork',
@@ -194,7 +156,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ messageId: 'assistant-1', targetSessionId }),
       }),
-      { workspacePath: '/workspace' },
     );
 
     expect(await readJson(rewind as Response)).toEqual({
@@ -217,7 +178,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ messageId: 'assistant-1', targetSessionId: '../bad' }),
       }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(400);
@@ -233,7 +193,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ userMessageId: 'missing' }),
       }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(200);
@@ -253,7 +212,6 @@ describe('handleSessionOperationRoute', () => {
         method: 'POST',
         body: JSON.stringify({ messageId: 'assistant-1' }),
       }),
-      { workspacePath: '/workspace' },
     );
 
     expect(response?.status).toBe(400);
@@ -263,88 +221,18 @@ describe('handleSessionOperationRoute', () => {
     });
   });
 
-  it('migrates a bound surface to the Rust-proven target identity', async () => {
-    const targetSessionId = '6d57334a-44d8-4fe1-a4f2-cd57fc8beb85';
-    const response = await handleSessionOperationRoute(
-      '/api/session/new-conversation',
-      new Request('http://local/api/session/new-conversation', {
-        method: 'POST',
-        body: JSON.stringify({ sourceSessionId: 'source', channelBound: true, targetSessionId }),
-      }),
-      { workspacePath: '/workspace' },
-    );
 
-    expect(response?.status).toBe(200);
-    expect(await readJson(response as Response)).toEqual({ sessionId: targetSessionId });
-    expect(mocks.engine.transitionDesktopSession).toHaveBeenCalledWith('/workspace', {
-      sourceSessionId: 'source', channelBound: true, targetSessionId,
-      metadataBirthPending: false,
-    });
-  });
-
-  it('passes birth-pending state during bound surface migration', async () => {
-    const targetSessionId = 'e8c1e529-8458-4361-a24a-02f5c278203e';
-    const response = await handleSessionOperationRoute(
-      '/api/session/new-conversation',
-      new Request('http://local/api/session/new-conversation', {
-        method: 'POST',
-        body: JSON.stringify({ sourceSessionId: 'source', channelBound: true, targetSessionId, metadataBirthPending: true }),
-      }),
-      { workspacePath: '/workspace' },
-    );
-
-    expect(response?.status).toBe(200);
-    expect(await readJson(response as Response)).toEqual({ sessionId: targetSessionId });
-    expect(mocks.engine.transitionDesktopSession).toHaveBeenCalledWith('/workspace', {
-      sourceSessionId: 'source', channelBound: true, targetSessionId,
-      metadataBirthPending: true,
-    });
-  });
-
-  it('passes explicit unindexed state during bound surface migration', async () => {
-    const targetSessionId = 'af131598-00c6-4b7b-b4fb-c039cb0f0496';
-    const response = await handleSessionOperationRoute(
-      '/api/session/new-conversation',
-      new Request('http://local/api/session/new-conversation', {
-        method: 'POST',
-        body: JSON.stringify({ sourceSessionId: 'source', channelBound: true, targetSessionId, metadataBirthPending: false, metadataIndexed: false }),
-      }),
-      { workspacePath: '/workspace' },
-    );
-
-    expect(response?.status).toBe(200);
-    expect(await readJson(response as Response)).toEqual({ sessionId: targetSessionId });
-    expect(mocks.engine.transitionDesktopSession).toHaveBeenCalledWith('/workspace', {
-      sourceSessionId: 'source', channelBound: true, targetSessionId,
-      metadataBirthPending: false,
-      metadataIndexed: false,
-    });
-  });
-
-  it('rejects surface migration without a Rust-generated UUID target', async () => {
-    const response = await handleSessionOperationRoute(
-      '/api/session/new-conversation',
-      new Request('http://local/api/session/new-conversation', {
-        method: 'POST',
-        body: JSON.stringify({ sourceSessionId: 'source', channelBound: true, targetSessionId: 'not-a-uuid' }),
-      }),
-      { workspacePath: '/workspace' },
-    );
-
-    expect(response?.status).toBe(400);
-    expect(mocks.engine.transitionDesktopSession).not.toHaveBeenCalled();
-  });
 });
 
 it('passes a stable fork target and reconciles only its matching published source', async () => {
   const targetSessionId = 'e94d808a-f990-43a0-9e31-e01199a267f7';
   await handleSessionOperationRoute('/sessions/fork', new Request('http://local/sessions/fork', {
     method: 'POST', body: JSON.stringify({ messageId: 'a', targetSessionId }),
-  }), { workspacePath: '/workspace' });
+  }));
   expect(mocks.engine.forkAtAssistantMessage).toHaveBeenCalledWith('a', { targetSessionId });
   vi.mocked(getSessionMetadata).mockReturnValue({ id: targetSessionId, agentDir: '/workspace', title: 'fork',
     createdAt: 't', lastActiveAt: 't', forkOrigin: { sessionId: 'source', messageId: 'a' } });
-  const query = () => handleSessionOperationRoute('/sessions/fork', new Request(`http://local/sessions/fork?targetSessionId=${targetSessionId}`), { workspacePath: '/workspace' });
+  const query = () => handleSessionOperationRoute('/sessions/fork', new Request(`http://local/sessions/fork?targetSessionId=${targetSessionId}`));
   expect(await (await query())?.json()).toMatchObject({ success: true, newSessionId: targetSessionId });
   vi.mocked(getSessionMetadata).mockReturnValue({ ...getSessionMetadata(targetSessionId)!, materializationState: 'prepared' });
   expect(await (await query())?.json()).toEqual({ success: false, pending: true });
@@ -355,7 +243,7 @@ it('forwards retry send choices and rejects malformed choices before history mut
   mocks.engine.retryUserMessage.mockClear();
   const send = (body: unknown) => handleSessionOperationRoute('/chat/retry', new Request('http://local/chat/retry', {
     method: 'POST', body: JSON.stringify(body),
-  }), { workspacePath: '/workspace' });
+  }));
   expect((await send({ userMessageId: 'u', model: 42 }))?.status).toBe(400);
   expect((await send({ userMessageId: 'u', reasoningEffort: {} }))?.status).toBe(400);
   expect(mocks.engine.retryUserMessage).not.toHaveBeenCalled();

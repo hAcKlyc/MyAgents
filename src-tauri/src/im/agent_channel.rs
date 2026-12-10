@@ -1,12 +1,13 @@
 use super::router::peer_binding_source_requires_freeze;
 use super::*;
-use crate::sidecar::{release_session_sidecar, SidecarOwner};
+use crate::sidecar::release_session_sidecar;
+use tauri::Manager;
 
 static CHANNEL_LIFECYCLE_LOCKS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn short_session_id(value: &str) -> String {
+pub(super) fn short_session_id(value: &str) -> String {
     value.chars().take(8).collect()
 }
 
@@ -29,6 +30,43 @@ pub(super) fn agent_channel_lifecycle_lock(agent_id: &str, channel_id: &str) -> 
     lifecycle_lock(format!("agent:{agent_id}:channel:{channel_id}"))
 }
 
+pub(super) fn primary_mutation_lock(agent_id: &str) -> Arc<Mutex<()>> {
+    lifecycle_lock(format!("agent:{agent_id}:primary"))
+}
+
+/// Keep Agent -> peer order for role selection. A busy peer waits without
+/// pinning the Agent fence, then rechecks its role before accepting work.
+async fn admit_private_peer<F>(
+    primary: Arc<Mutex<()>>,
+    peer: &Arc<Mutex<()>>,
+    rotate: bool,
+    mut prepare: impl FnMut() -> F,
+) -> Result<(Option<tokio::sync::OwnedMutexGuard<()>>, Option<String>), String>
+where
+    F: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    loop {
+        {
+            let _primary = primary.lock().await;
+            let target = prepare().await?;
+            if rotate && target.is_some() {
+                return Ok((None, target));
+            }
+            if let Ok(guard) = peer.clone().try_lock_owned() {
+                return Ok((Some(guard), target));
+            }
+        }
+        // The peer might have changed roles while this operation queued.
+        drop(peer.lock().await);
+    }
+}
+
+async fn private_peer_lock(locks: &PeerLocks, session_key: &str) -> Arc<Mutex<()>> {
+    locks.lock().await.entry(session_key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 pub(super) fn legacy_bot_lifecycle_lock(bot_id: &str) -> Arc<Mutex<()>> {
     lifecycle_lock(format!("legacy:{bot_id}"))
 }
@@ -43,17 +81,14 @@ fn agent_channel_ids_for_stop(
     channel_ids
 }
 
-async fn lock_agent_channels_for_stop(
+pub(super) async fn lock_agent_channel_lifecycles(
     agent_id: &str,
     channel_ids: &[String],
 ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-    let locks = channel_ids
-        .iter()
-        .map(|channel_id| agent_channel_lifecycle_lock(agent_id, channel_id))
-        .collect::<Vec<_>>();
-    let mut guards = Vec::with_capacity(locks.len());
-    for lock in locks {
-        guards.push(lock.lock_owned().await);
+    let channel_ids = channel_ids.iter().collect::<std::collections::BTreeSet<_>>();
+    let mut guards = Vec::with_capacity(channel_ids.len());
+    for channel_id in channel_ids {
+        guards.push(agent_channel_lifecycle_lock(agent_id, channel_id).lock_owned().await);
     }
     guards
 }
@@ -191,7 +226,7 @@ where
         enqueue::retire_im_consumer(consumers, manager, session_key).await;
     }
     if let Some(old_session_id) = old_session_id.as_deref() {
-        let owner = SidecarOwner::Agent(session_key.to_string());
+        let owner = router.lock().await.sidecar_owner(session_key);
         if let Err(error) = release_session_sidecar(manager, old_session_id, &owner).await {
             // Binding is committed. A teardown failure must not rebind to an already-retired consumer.
             let rolled_back = false;
@@ -219,6 +254,44 @@ where
     Ok(new_session_id)
 }
 
+fn mirror_primary_peer_input<R: Runtime>(
+    app: &AppHandle<R>, session_id: &str, channel_id: &str, session_key: &str,
+    message: &ImMessage, images: &[serde_json::Value],
+) {
+    use super::session_delivery::{deliver_mirror_to_bindings, MirrorRole};
+    let app = app.clone();
+    let (session_id, channel_id, session_key) =
+        (session_id.to_string(), channel_id.to_string(), session_key.to_string());
+    let text = message.text.clone();
+    let platform = message.platform.clone();
+    let images: Vec<_> = images.iter().filter_map(|image| serde_json::from_value(image.clone()).ok()).collect();
+    tauri::async_runtime::spawn(async move {
+        let agents = app.try_state::<ManagedAgents>();
+        let bots = app.try_state::<ManagedImBots>();
+        let _ = deliver_mirror_to_bindings(
+            agents.as_deref(), bots.as_deref(), &session_id, MirrorRole::ImUser(&platform),
+            &text, &images, Some((&channel_id, &session_key)), super::types::ChannelDeliveryMode::Auto,
+        ).await;
+    });
+}
+
+fn mirror_primary_peer_reply<R: Runtime>(
+    app: &AppHandle<R>, session_id: &str, channel_id: &str, session_key: &str, text: String,
+) {
+    use super::session_delivery::{deliver_mirror_to_bindings, MirrorRole};
+    let app = app.clone();
+    let (session_id, channel_id, session_key) =
+        (session_id.to_string(), channel_id.to_string(), session_key.to_string());
+    tauri::async_runtime::spawn(async move {
+        let agents = app.try_state::<ManagedAgents>();
+        let bots = app.try_state::<ManagedImBots>();
+        let _ = deliver_mirror_to_bindings(
+            agents.as_deref(), bots.as_deref(), &session_id, MirrorRole::Assistant,
+            &text, &[], Some((&channel_id, &session_key)), super::types::ChannelDeliveryMode::Auto,
+        ).await;
+    });
+}
+
 /// Stop one exact Agent Channel runtime through its lifecycle owner.
 ///
 /// The durable config writer must commit deletion/disablement first. Acquiring
@@ -232,16 +305,28 @@ pub(crate) async fn stop_agent_channel_runtime(
     channel_id: &str,
 ) -> Result<bool, String> {
     let lifecycle_lock = agent_channel_lifecycle_lock(agent_id, channel_id);
-    let _lifecycle_guard = lifecycle_lock.lock().await;
+    let lifecycle_guard = lifecycle_lock.lock().await;
 
-    stop_agent_channel_with_lock_held(
+    let stopped = stop_agent_channel_with_lock_held(
         app_handle,
         agent_state,
         sidecar_manager,
         agent_id,
         channel_id,
     )
-    .await
+    .await?;
+    drop(lifecycle_guard);
+    let removed = super::config_store::read_agent_configs_from_disk().iter()
+        .find(|agent| agent.id == agent_id)
+        .and_then(|agent| agent.primary_session_im_bindings.as_deref().map(|bindings| (agent, bindings)))
+        .is_some_and(|(agent, bindings)| {
+            !agent.channels.iter().any(|channel| channel.id == channel_id)
+                && bindings.iter().any(|binding| binding.channel_id == channel_id)
+        });
+    if removed {
+        super::primary_session::reconcile_agent_mode(app_handle, agent_id).await?;
+    }
+    Ok(stopped)
 }
 
 /// Caller holds the exact Channel lifecycle lock, including durable intent.
@@ -252,31 +337,14 @@ pub(super) async fn stop_agent_channel_with_lock_held(
     agent_id: &str,
     channel_id: &str,
 ) -> Result<bool, String> {
-    let (bot_instance, heartbeat_handle) = {
-        let mut agents_guard = agent_state.lock().await;
-        if let Some(agent) = agents_guard.get_mut(agent_id) {
-            let instance = agent
-                .channels
-                .remove(channel_id)
-                .map(|channel| channel.bot_instance);
-            let heartbeat = if agent.channels.is_empty() {
-                agent.heartbeat_wake_tx = None;
-                agent.heartbeat_config = None;
-                agent.memory_evolution_config = None;
-                agent.heartbeat_handle.take()
-            } else {
-                None
-            };
-            (instance, heartbeat)
-        } else {
-            (None, None)
-        }
+    let bot_instance = {
+        let mut agents = agent_state.lock().await;
+        agents
+            .get_mut(agent_id)
+            .and_then(|agent| agent.channels.remove(channel_id))
+            .map(|channel| channel.bot_instance)
     };
-
-    if let Some(handle) = heartbeat_handle {
-        handle.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
+    super::config_store::reconcile_agent_heartbeat_runner(app_handle, agent_id).await;
 
     let stopped = bot_instance.is_some();
     if let Some(instance) = bot_instance {
@@ -322,7 +390,7 @@ pub(crate) async fn stop_agent_channels_runtime(
             .unwrap_or_default()
     };
     let channel_ids = agent_channel_ids_for_stop(durable_ids, live_ids);
-    let _lifecycle_guards = lock_agent_channels_for_stop(agent_id, &channel_ids).await;
+    let _lifecycle_guards = lock_agent_channel_lifecycles(agent_id, &channel_ids).await;
 
     let maybe_agent = {
         let mut guard = agent_state.lock().await;
@@ -848,6 +916,8 @@ pub(super) async fn restart_agent_channel_instance<R: Runtime>(
             bot_instance: new_instance,
         },
     );
+    drop(agents);
+    super::primary_session::sync_started_channel(app_handle, agent_id, channel_id).await;
     Ok(true)
 }
 
@@ -943,6 +1013,12 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
         r.restore_peer_history(previous.peer_session_history);
         let prev_sessions = previous.active_sessions;
         r.restore_sessions(&prev_sessions).await;
+        if agent_id.as_deref().is_some_and(|agent| super::primary_session::restore_primary_bindings(&mut r, agent, &bot_id, &prev_sessions)) {
+            let _projection = health.lock_active_sessions_projection().await;
+            if let Err(error) = health.persist_active_sessions_snapshot(r.active_sessions(), r.peer_history()).await {
+                ulog_warn!("[primary-session] Could not persist restored private routes: {}", error);
+            }
+        }
         Arc::new(Mutex::new(r))
     };
 
@@ -1935,14 +2011,36 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
 
                     if command == Some("/new") {
                         adapter_for_reply.ack_processing(&chat_id, &message_id).await;
-                        let peer_lock = {
-                            let mut locks = peer_locks_for_loop.lock().await;
-                            locks
-                                .entry(session_key.clone())
-                                .or_insert_with(|| Arc::new(Mutex::new(())))
-                                .clone()
+                        let primary_link = agent_link_for_loop.read().await.clone();
+                        let peer_lock = private_peer_lock(&peer_locks_for_loop, &session_key).await;
+                        let _peer_guard = if let Some(link) = primary_link.as_ref() {
+                            let admission = admit_private_peer(
+                                primary_mutation_lock(&link.agent_id), &peer_lock, true,
+                                || super::primary_session::prepare_private_peer(
+                                    &app_clone, &link.agent_id, &link.channel_id, &session_key,
+                                    &chat_id, &router_clone, &health_clone, true,
+                                ),
+                            ).await;
+                            match admission {
+                                Ok((guard, None)) => guard,
+                                result => {
+                                    model_menus.remove(&session_key);
+                                    adapter_for_reply.ack_clear(&chat_id, &message_id).await;
+                                    let reply = match result {
+                                        Ok((_, Some(session_id))) => {
+                                            super::primary_session::sync_current_live_bindings(&app_clone, &link.agent_id, &session_id).await;
+                                            format!("✅ 已创建新对话 ({})", short_session_id(&session_id))
+                                        }
+                                        Err(error) => format!("创建新对话失败：{error}"),
+                                        Ok((_, None)) => unreachable!(),
+                                    };
+                                    let _ = send_immediate_reply(adapter_for_reply.as_ref(), &msg, &reply).await;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            Some(peer_lock.lock_owned().await)
                         };
-                        let _peer_guard = peer_lock.lock().await;
                         let runtime = runtime_for_loop.read().await.clone();
                         let (client, workspace, owner) = { let router = router_clone.lock().await; (router.http_client().clone(), router.peer_session_workspace(&session_key).unwrap_or_else(|| router.default_workspace_path()), router.channel_owner().map(|(a, c)| (a.to_string(), c.to_string()))) };
                         let result = match super::team_ai::birth_for_peer(&client, &manager_clone, &workspace.to_string_lossy(), owner.as_ref().map(|(a, c)| (a.as_str(), c.as_str())), &session_key).await {
@@ -2001,12 +2099,27 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             let _ = send_immediate_reply(adapter_for_reply.as_ref(), &msg, "当前渠道未绑定 Agent，无法选择模型。").await;
                             continue;
                         };
+                        if arg.is_empty() {
+                            let primary_fence = primary_mutation_lock(&link.agent_id).lock_owned().await;
+                            let prepared = super::primary_session::prepare_private_peer(
+                                &app_clone, &link.agent_id, &link.channel_id, &session_key,
+                                &chat_id, &router_clone, &health_clone, false,
+                            ).await;
+                            drop(primary_fence);
+                            if let Err(error) = prepared {
+                                let _ = send_immediate_reply(adapter_for_reply.as_ref(), &msg, &error).await;
+                                continue;
+                            }
+                        }
                         let (client, session_id, workspace) = {
                             let router = router_clone.lock().await;
                             (router.http_client().clone(), router.get_peer_session(&session_key).filter(|peer| peer.metadata_indexed).map(|peer| peer.session_id.clone()), router.peer_session_workspace(&session_key).unwrap_or_else(|| router.default_workspace_path()).to_string_lossy().to_string())
                         };
                         if arg.is_empty() {
-                            if session_id.is_some() {
+                            let primary = super::primary_session::primary_peer_session(
+                                &link.agent_id, &link.channel_id, &session_key,
+                            );
+                            if primary.is_none() && session_id.is_some() {
                                 let lock = { let mut locks = peer_locks_for_loop.lock().await; locks.entry(session_key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone() };
                                 let fence = lock.lock().await;
                                 let result = model_commands::ensure_peer_snapshot(&router_clone, &health_clone, &manager_clone, &session_key).await;
@@ -2016,6 +2129,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                     continue;
                                 }
                             }
+                            let session_id = primary.unwrap_or(session_id);
                             match model_commands::read_menu(&client, &manager_clone, &link.agent_id, session_id.as_deref()).await {
                                 Ok((menu, reply)) => {
                                     if send_immediate_reply(adapter_for_reply.as_ref(), &msg, &reply).await.is_ok() { model_menus.insert(session_key.clone(), menu); }
@@ -2306,15 +2420,30 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             msg.text.len(),
                         );
 
-                        // 1. Acquire per-peer lock FIRST (serialize requests to same Sidecar).
-                        let peer_lock = {
-                            let mut locks = task_locks.lock().await;
-                            locks
-                                .entry(session_key.clone())
-                                .or_insert_with(|| Arc::new(Mutex::new(())))
-                                .clone()
+                        let primary_link = if msg.source_type == ImSourceType::Private {
+                            task_agent_link.read().await.clone()
+                        } else {
+                            None
                         };
-                        let _peer_guard = peer_lock.lock().await;
+                        let peer_lock = private_peer_lock(&task_locks, &session_key).await;
+                        let (_peer_guard, primary_target) = if let Some(link) = primary_link.as_ref() {
+                            match admit_private_peer(
+                                primary_mutation_lock(&link.agent_id), &peer_lock, false,
+                                || super::primary_session::prepare_private_peer(
+                                    &task_app, &link.agent_id, &link.channel_id, &session_key,
+                                    &chat_id, &task_router, &task_health, false,
+                                ),
+                            ).await {
+                                Ok(admission) => admission,
+                                Err(error) => {
+                                    let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
+                                        "session_snapshot_unavailable", &error).await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            (Some(peer_lock.clone().lock_owned().await), None)
+                        };
 
                         // 2. Acquire global semaphore (rate limit across all peers)
                         let _permit = match task_sem.clone().acquire_owned().await {
@@ -2337,6 +2466,25 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                         // Processing indicators start at the admitted turn policy event.
 
 
+                        if let Some(link) = primary_link.as_ref() {
+                            if let Some(target) = primary_target.as_deref() {
+                                if let Err(error) = super::primary_session::project_bound_peer(
+                                    &task_router, &task_health, &task_consumers, &task_manager,
+                                    &link.channel_id, &session_key, target,
+                                ).await {
+                                    let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
+                                        "session_snapshot_unavailable", &error).await;
+                                    return;
+                                }
+                            } else if let Err(error) = super::primary_session::clear_unlisted_primary_route(
+                                &task_router, &task_health, &task_consumers, &task_manager,
+                                &link.agent_id, &link.channel_id, &session_key,
+                            ).await {
+                                let _ = abort_immediate_reply(task_adapter.as_ref(), &task_bot_id, &msg,
+                                    "session_snapshot_unavailable", &error).await;
+                                return;
+                            }
+                        }
                         if let Err(error) = model_commands::ensure_peer_snapshot(&task_router, &task_health, &task_manager, &session_key).await {
                             let _ = abort_immediate_reply(task_adapter.as_ref(),
                                     &task_bot_id, &msg, "session_snapshot_unavailable", &error).await;
@@ -2410,7 +2558,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             let admitted_session_id = sidecar_session_id_initial.clone();
                             let source_type_cap = msg.source_type.clone();
                             let model_work_gate = Arc::clone(&task_model_work_gate);
-                            Arc::new(move |req_id: String, _outcome: reply_router::TerminalOutcome| {
+                            Arc::new(move |req_id: String, _: reply_router::TerminalOutcome| {
                                 let terminal_work_guard = model_work_gate.begin_handoff();
                                 let router = Arc::clone(&router);
                                 let app = app.clone();
@@ -2486,6 +2634,16 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                 "channel_stopped", "渠道已停止，请重新发送。").await;
                             return;
                         }
+                        let on_visible_completion = primary_link.as_ref().map(|link| {
+                            let app = task_app.clone();
+                            let channel_id = link.channel_id.clone();
+                            let session_key = session_key.clone();
+                            let session_id = sidecar_session_id_initial.clone();
+                            let listener: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+                                mirror_primary_peer_reply(&app, &session_id, &channel_id, &session_key, text);
+                            });
+                            listener
+                        });
                         let reply_router_arc = match ensure_im_consumer(
                             &task_consumers,
                             &task_manager,
@@ -2493,12 +2651,17 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             port,
                             &sidecar_session_id_initial,
                             sidecar_generation_initial,
+                            Some(super::enqueue::RetiredPeer {
+                                router: task_router.clone(), lock: peer_lock.clone(), key: session_key.clone(),
+                                consumers: Arc::downgrade(&task_consumers),
+                            }),
                             request_id.clone(),
                             Arc::clone(&task_adapter),
                             Arc::clone(&task_pending_approvals),
                             Arc::clone(&task_pending_questions),
                             task_stream_client.clone(),
                             on_terminal,
+                            on_visible_completion,
                         )
                         .await
                         {
@@ -2585,6 +2748,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                     &task_stream_client,
                                     port,
                                     &buf_msg,
+                                    &session_key,
                                     None,
                                     Some(&task_bot_id),
                                     task_bot_name.as_deref(),
@@ -2597,6 +2761,10 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                                 match result {
                                     Ok(_) => {
                                         reply_router_arc.lock().await.finish_admission(&buf_request_id);
+                                        if let Some(link) = primary_link.as_ref() {
+                                            mirror_primary_peer_input(&task_app, &sidecar_session_id_initial, &link.channel_id,
+                                                &session_key, &buf_msg, &[]);
+                                        }
                                         let birth_consumed = {
                                             let mut router_guard = task_router.lock().await;
                                             router_guard.mark_metadata_birth_consumed_if_session(
@@ -2727,6 +2895,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             &task_stream_client,
                             port,
                             &msg,
+                            &session_key,
                             images,
                             Some(&task_bot_id),
                             task_bot_name.as_deref(),
@@ -2739,6 +2908,10 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                         {
                             Ok(_session_hint) => {
                                 reply_router_arc.lock().await.finish_admission(&request_id);
+                                if let Some(link) = primary_link.as_ref() {
+                                    mirror_primary_peer_input(&task_app, &sidecar_session_id_initial, &link.channel_id,
+                                        &session_key, &msg, &image_payloads);
+                                }
                                 let birth_consumed = {
                                     let mut router_guard = task_router.lock().await;
                                     router_guard.mark_metadata_birth_consumed_if_session(
@@ -3340,6 +3513,29 @@ fn merge_media_group(mut messages: Vec<ImMessage>) -> ImMessage {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn busy_private_peer_does_not_hold_the_agent_admission_fence() {
+        let primary = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let a = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let b = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let active = a.lock().await;
+        let second_waiting = tokio::sync::Notify::new();
+        let queued_a = super::admit_private_peer(primary.clone(), &a, false, || async {
+            second_waiting.notify_one();
+            Ok(None)
+        });
+        let admission_b = async {
+            second_waiting.notified().await;
+            let (guard, _) = super::admit_private_peer(primary, &b, false, || async { Ok(None) }).await.unwrap();
+            assert!(guard.is_some());
+            drop(active);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let (a, ()) = tokio::join!(queued_a, admission_b);
+            assert!(a.unwrap().0.is_some());
+        }).await.unwrap();
+    }
+
     #[test]
     fn refreshed_group_name_cannot_transfer_approval_to_another_id() {
         use super::super::peer_names::{merge_peer_names, PeerDisplayName, PeerKind};
@@ -3579,6 +3775,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channel_lifecycle_locks_use_one_order_for_reversed_and_duplicate_ids() {
+        let agent = "primary-binding-reload-race";
+        let first = agent_channel_lifecycle_lock(agent, "a").lock_owned().await;
+        let second = agent_channel_lifecycle_lock(agent, "b");
+        let ids = ["b".into(), "a".into(), "b".into()];
+        let acquire = lock_agent_channel_lifecycles(agent, &ids);
+        tokio::pin!(acquire);
+        assert!(futures::poll!(&mut acquire).is_pending());
+        assert!(second.try_lock().is_ok(), "reverse input must wait for a before taking b");
+        drop(first);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), acquire).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn all_stop_waits_for_a_durable_channel_start_lock() {
         let agent_id = "issue-496-start-race";
         let channel_id = "starting-channel";
@@ -3589,7 +3799,7 @@ mod tests {
         let stop_waiter = tauri::async_runtime::spawn({
             let channel_ids = vec![channel_id.to_string()];
             async move {
-                let _guards = lock_agent_channels_for_stop(agent_id, &channel_ids).await;
+                let _guards = lock_agent_channel_lifecycles(agent_id, &channel_ids).await;
                 let _ = acquired_tx.send(());
             }
         });
@@ -3703,7 +3913,7 @@ mod tests {
         manager.lock().unwrap().insert_test_ready_frontend_sidecar(
             &indexed_id,
             port,
-            SidecarOwner::Tab("desktop-tab".to_string()),
+            crate::sidecar::SidecarOwner::Tab("desktop-tab".to_string()),
         );
         let indexed_dir = tempfile::tempdir().expect("indexed health tempdir");
         let indexed_health = Arc::new(HealthManager::new(indexed_dir.path().join("state.json")));

@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AgentItem } from '../../shared/agentTypes';
@@ -69,5 +69,21 @@ describe('WorkspaceAgentsList capability identity', () => {
     const icon = card?.querySelector('[data-capability-type-icon="agent"]');
 
     expect(icon?.nextElementSibling).toBe(title);
+  });
+
+  it('keeps current Sub-Agent cards visible until the updated list arrives', async () => {
+    const props = { scope: 'project' as const, agentDir: '/workspace', onSelectAgent: vi.fn() };
+    const { rerender } = render(<WorkspaceAgentsList {...props} refreshKey={0} />);
+    const title = await screen.findByText(localAgent.name);
+    let finish!: (value: { success: true; agents: AgentItem[] }) => void;
+    apiMocks.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+
+    rerender(<WorkspaceAgentsList {...props} refreshKey={1} />);
+    expect(screen.getByText(localAgent.name)).toBe(title);
+    expect(title.closest('[aria-busy]')).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => finish({ success: true, agents: [localAgent] }));
+    expect(screen.getByText(localAgent.name)).toBe(title);
+    expect(title.closest('[aria-busy]')).toHaveAttribute('aria-busy', 'false');
   });
 });

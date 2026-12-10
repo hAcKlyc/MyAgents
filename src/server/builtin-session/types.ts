@@ -17,6 +17,8 @@ import type { ProviderEnv } from '../provider-types';
 import type {
   DispatchGuard,
   DesktopDeliveryMode,
+  PreparedSiblingBoard,
+  PreparedWorkersUpdate,
   TurnOwner,
   TurnTerminalObserver,
 } from '../session-core/turn-queue';
@@ -92,6 +94,7 @@ export type MessageWire = {
   turnId?: string;
   transcriptState?: 'streaming' | 'complete' | 'interrupted';
   messageKind?: 'diagnostic';
+  silentHeartbeat?: true;
   sdkUuid?: string;
   sdkInputUuid?: string;
   attachments?: MessageWireAttachment[];
@@ -135,6 +138,8 @@ export type BuiltinRestartReason =
 export type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 
 export type MessageQueueItem = {
+  siblingBoard?: PreparedSiblingBoard;
+  workerUpdate?: PreparedWorkersUpdate;
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;
   channelPrimaryReminder?: boolean;
   surfacedUserMessageId?: string;

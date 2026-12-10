@@ -76,3 +76,17 @@ export function workspacePathsEqual(
 ): boolean {
   return normalizeWorkspacePathIdentity(a ?? '') === normalizeWorkspacePathIdentity(b ?? '');
 }
+
+/** Index path-only Project references without guessing an owner of a shared directory. */
+export function indexUniqueProjectIdsByWorkspacePath(
+  projects: readonly { id: string; path: string }[],
+): ReadonlyMap<string, string | null> {
+  const ids = new Map<string, string | null>();
+  for (const { id, path } of projects) {
+    const key = normalizeWorkspacePathIdentity(path);
+    if (!key) continue;
+    const current = ids.get(key);
+    ids.set(key, current === undefined || current === id ? id : null);
+  }
+  return ids;
+}

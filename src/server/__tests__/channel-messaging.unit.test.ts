@@ -28,8 +28,14 @@ describe("unified channel send capability", () => {
   ])("projects capabilities from the current Session binding: $bound", async ({ channels, defaultTarget, bound }) => {
     vi.stubEnv("MYAGENTS_SIDECAR_ID", "sidecar");
     api.mockResolvedValueOnce({ ok: true, channels, defaultTarget });
-    expect(await readChannelPromptOptions()).toEqual({ channelBound: bound });
+    expect(await readChannelPromptOptions()).toEqual({ channelBound: bound, isPrimarySession: false });
     expect(api).toHaveBeenCalledExactlyOnceWith("/api/im/channel-context", "POST", { sidecarId: "sidecar" });
+  });
+
+  it('keeps the static IM prompt for a primary with only offline configured bindings', async () => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID','sidecar');
+    api.mockResolvedValue({ok:true,isPrimarySession:true,defaultTarget:null,primaryBindings:[{channelId:'c',sessionKey:'p'}]});
+    expect(await readChannelPromptOptions()).toEqual({channelBound:true,isPrimarySession:true});
   });
 
   it('explains malformed cross-conversation targets before contacting any transport', async () => {

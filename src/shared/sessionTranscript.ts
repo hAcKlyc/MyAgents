@@ -306,7 +306,7 @@ export function projectTranscriptToolInput(tool: TranscriptObject): TranscriptOb
 /** Assign product block identities once when importing an existing message. */
 export function fromStoredTranscriptMessage(message: SessionMessage): TranscriptMessage {
   let content: TranscriptContent = message.content;
-  if (message.content.startsWith('[')) {
+  if (message.role === 'assistant' && message.content.startsWith('[')) {
     try {
       const parsed: unknown = JSON.parse(message.content);
       if (Array.isArray(parsed) && parsed.every(value => value && typeof value === 'object' && typeof value.type === 'string')) {

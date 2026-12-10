@@ -20,7 +20,7 @@ The native speech bundle is built from the exact revisions recorded in
 - hclust-cpp, already in the locked native graph, performs both local and
   global complete-link clustering; HDBSCAN is no longer shipped;
 - MyAgents media Worker, ABI v2 adapter and controlled sherpa raw-activity /
-  exclusive-speech embedding extension, under AGPL-3.0-only.
+  exclusive-speech embedding extension, under Apache-2.0.
 
 The adjacent `legal/` inventory contains the exact license files copied from
 the source trees used for the build. The bundle manifest hashes every native

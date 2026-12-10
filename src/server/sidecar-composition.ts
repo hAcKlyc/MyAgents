@@ -121,6 +121,7 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/provider/verify',
   '/api/process/graceful-shutdown',
   '/api/session/messages',
+  '/api/session/worker-activity',
   '/api/session-tags',
   '/api/workspace/directories',
   '/api/subscription/status',
@@ -208,6 +209,7 @@ const COMMON_ADMIN_ROUTES = new Set([
   // what lets the authenticated Global Host serve ordinary local programs.
   'session/list',
   'session/start',
+  'session/workers',
   'session/send',
   'session/get',
   'session/state',
@@ -247,7 +249,8 @@ export function classifySidecarRequest(request: Request): SidecarCapability | nu
   // Team AI peer projections and config composition read persisted authority and
   // return data only. Session writes still belong to the addressed Session.
   if (method === 'GET' && pathname === '/api/im/peer-profile') return 'common';
-  if (method === 'POST' && (pathname === '/api/im/peer-config' || pathname === '/api/im/peer-config/compose')) return 'common';
+  if (method === 'POST' && (pathname === '/api/im/peer-config' || pathname === '/api/im/peer-config/compose'
+    || pathname === '/api/im/agent-default-sync')) return 'common';
 
   const sessionsCapability = classifySessionsRoute(pathname, method);
   if (sessionsCapability) return sessionsCapability;

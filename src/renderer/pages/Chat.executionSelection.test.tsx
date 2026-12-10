@@ -31,10 +31,13 @@ const mocks = vi.hoisted(() => ({
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
   get: vi.fn(),
+  getInstalledManagedModels: vi.fn(),
   post: vi.fn<TabContextValue["apiPost"]>(
     async <T,>() => ({ success: true }) as T,
   ),
   patchSession: vi.fn(),
+  patchAgentConfig: vi.fn(async () => undefined),
+  patchAgentProjectConfig: vi.fn(async () => undefined),
   patchProject: vi.fn(async () => undefined),
   toast: { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() },
   noop: vi.fn(),
@@ -57,6 +60,21 @@ const mocks = vi.hoisted(() => ({
 // actual send callback and the picker props wired to its user-action handlers.
 vi.mock("@/hooks/useConfig", () => ({ useConfig: () => mocks.config }));
 vi.mock("@/api/sessionClient", () => ({ updateSession: mocks.patchSession }));
+vi.mock("@/api/apiFetch", async (original) => {
+  const api = await original<typeof import("@/api/apiFetch")>();
+  return {
+    ...api,
+    apiGetJson: (path: string, options?: Parameters<typeof api.apiGetJson>[1]) =>
+      path === "/api/runtime/models?type=codex&source=managed-provider"
+        ? mocks.getInstalledManagedModels()
+        : api.apiGetJson(path, options),
+  };
+});
+vi.mock("@/config/services/agentConfigService", async (original) => ({
+  ...(await original<typeof import("@/config/services/agentConfigService")>()),
+  patchAgentConfig: mocks.patchAgentConfig,
+  patchAgentProjectConfig: mocks.patchAgentProjectConfig,
+}));
 vi.mock("@/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/components/Toast", () => ({ useToast: () => mocks.toast }));
 vi.mock("@/context/FileActionContext", () => ({
@@ -260,6 +278,9 @@ function Harness({
   wakeFailed = false,
   agentError = null,
   historyMessages,
+  queuedMessages,
+  cancelQueuedMessage,
+  resetSession,
   retryCurrentSessionRestore,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
@@ -277,6 +298,9 @@ function Harness({
   wakeFailed?: boolean;
   agentError?: TabContextValue["agentError"];
   historyMessages?: TabContextValue["historyMessages"];
+  queuedMessages?: TabContextValue["queuedMessages"];
+  cancelQueuedMessage?: TabContextValue["cancelQueuedMessage"];
+  resetSession?: TabContextValue["resetSession"];
   retryCurrentSessionRestore?: TabContextValue["retryCurrentSessionRestore"];
 }) {
   const defaults = useContext(TabContext);
@@ -306,6 +330,9 @@ function Harness({
           agentError,
           setAgentError: mocks.setAgentError,
           ...(historyMessages ? { historyMessages, messages: historyMessages } : {}),
+          ...(queuedMessages ? { queuedMessages } : {}),
+          ...(cancelQueuedMessage ? { cancelQueuedMessage } : {}),
+          ...(resetSession ? { resetSession } : {}),
           ...(retryCurrentSessionRestore ? { retryCurrentSessionRestore } : {}),
           sendMessage: mocks.send,
           apiGet: mocks.get,
@@ -315,6 +342,8 @@ function Harness({
         <Chat
           windowPresentation={{ surfaceAvailable: true, generation: 0 }}
           sidecarConfigDisposition="pending"
+          onPrepareNewSession={async () => ({ newSessionId: 'replacement' })}
+          onNewSession={async () => true}
           {...props}
         />
       </TabContext.Provider>
@@ -336,6 +365,7 @@ beforeEach(() => {
   mocks.messageList = null;
   mocks.realPicker = false;
   mocks.publishMetadata = null;
+  mocks.getInstalledManagedModels.mockResolvedValue({ models: [] });
   mocks.config = {
     config: { ...DEFAULT_CONFIG },
     projects: [
@@ -381,6 +411,86 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  function renderHistoricalBuiltin() {
+    const provider = {
+      ...apiProvider,
+      models: apiProvider.models.map(model => model.model === "explicit-api-model" ? {
+        ...model, supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      } : model),
+    };
+    mocks.config.providers = [provider];
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.config.agents = [{
+      id: "agent", name: "Agent", enabled: true, channels: [], runtime: "builtin",
+      providerId: provider.id, model: "explicit-api-model", reasoningEffort: "xhigh", permissionMode: "auto",
+    }];
+    const metadata = {
+      ...ownedMetadata("mimo-v2.5"), runtime: "builtin" as const, runtimeSource: undefined,
+      providerId: provider.id, providerExecutionIdentity: undefined, reasoningEffort: "max", permissionMode: "fullAgency",
+    };
+    mocks.patchSession.mockImplementation(async (_id: string, patch: Partial<SessionMetadata>) => ({ ...metadata, ...patch }));
+    render(<Harness runtime="builtin" source={null} metadata={metadata} sidecarConfigDisposition="push" />);
+    return metadata;
+  }
+
+  it("qualifies an effort edit with the historical Session's execution context", async () => {
+    const metadata = renderHistoricalBuiltin();
+    await waitFor(() => expect(mocks.input?.selectedModel).toBe(metadata.model));
+
+    await act(async () => { await mocks.input?.onReasoningEffortChange?.("high"); });
+
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, { reasoningEffort: "high" }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("agent", {
+      reasoningEffort: "high", reasoningEffortSource: { runtime: "builtin", providerId: "old-api", model: "mimo-v2.5" },
+    });
+  });
+
+  it("saves the effort resolved for a new model without copying the history's permission", async () => {
+    const metadata = renderHistoricalBuiltin();
+    await waitFor(() => expect(mocks.input?.selectedModel).toBe(metadata.model));
+
+    await act(async () => { await mocks.input?.onBuiltinModelSelect?.({ providerId: "old-api", model: "explicit-api-model" }); });
+
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, {
+      model: "explicit-api-model",
+      providerId: "old-api",
+      providerRoute: { kind: "provider", providerId: "old-api", model: "explicit-api-model" },
+      providerEnvJson: null,
+      providerExecutionIdentity: null,
+      reasoningEffort: "default",
+    }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith("agent", {
+      providerId: "old-api", model: "explicit-api-model",
+    }, "workspace", { providerId: "old-api", model: "explicit-api-model" });
+  });
+
+  it("shows the localized failure when DSH rejects native compaction", async () => {
+    render(<Harness runtime="dsh" source="integrated" />);
+    mocks.post.mockRejectedValueOnce(new Error("Session unavailable"));
+
+    act(() => { mocks.input?.onSlashAction?.("compact"); });
+
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(
+      `${i18n.t("app:tabProvider.compactFailed")}: Session unavailable`,
+    ));
+    expect(mocks.post).toHaveBeenCalledWith("/api/session/compact");
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("updates the primary badge in the current Chat when the workspace changes its primary", () => {
+    mocks.config.projects[0].agentId = "personal";
+    const personal = { id: "personal", name: "Agent", enabled: true, channels: [],
+      permissionMode: "auto" as const, primarySessionId: "session-selection" };
+    mocks.config.config.agents = [personal];
+    const view = render(<Harness metadata={ownedMetadata()} />);
+    const badge = screen.getByText(/^(Primary chat|主对话)$/);
+    const workspace = screen.getByText("workspace", { exact: true });
+    expect(workspace.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    mocks.config.config.agents = [{ ...personal, primarySessionId: "next" }];
+    view.rerender(<Harness metadata={ownedMetadata()} />);
+    expect(screen.queryByText(/^(Primary chat|主对话)$/)).not.toBeInTheDocument();
+  });
+
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
     const get = mocks.get.getMockImplementation()!;
@@ -402,6 +512,37 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.patchProject).not.toHaveBeenCalled();
   });
 
+  it("uses the installed catalog when confirming a named model from an unpinned Managed Codex Session", async () => {
+    const target = "session-native";
+    const installed = { value: target, displayName: "Installed", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] };
+    const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined, reasoningEffort: "high" };
+    const launch = vi.fn(async () => "fresh-session");
+    mocks.config.projects[0].agentId = "managed";
+    mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
+    mocks.getInstalledManagedModels.mockResolvedValue({ models: [installed] });
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{ ...installed, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] })
+      : path === "/api/session/config"
+        ? Promise.resolve({ ...snapshot, success: true, model: null })
+        : get(path));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="adopt" onLaunchRuntimeBackedProviderSession={launch} />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(target));
+
+    await act(async () => { await mocks.input?.onBuiltinModelSelect?.({ providerId: "codex-sub", model: target }); });
+    fireEvent.click(await screen.findByRole("button", { name: i18n.t("chat:shell.providerSwitch.codexTarget.confirm") }));
+
+    await waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      reasoningEffort: "default",
+    }), expect.anything()));
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("managed", {
+      runtimeBackedProviderSelection: {
+        ...identity, model: target,
+        modelCapabilities: { supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+      },
+    });
+  });
+
   it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {
     const launch = { text: "## 用户反馈\n\nhelper native default", managedCodex: true };
     const consumed = vi.fn();
@@ -415,6 +556,100 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send).toHaveBeenCalledOnce();
     expect(mocks.send.mock.calls[0][0]).toBe(launch.text);
     expect(mocks.send.mock.calls[0][3]).toBeUndefined();
+  });
+
+  it("sends a replacement query once after the matching Session restores and reconnects", async () => {
+    const query: InitialMessage = {
+      targetSessionId: "session-selection",
+      text: '请先运行 `myagents session get "source-session" --limit 20` 读取上一会话的记录，再接手我尚未完成的工作。',
+    };
+    const snapshot = { ...ownedMetadata(), reasoningEffort: "high" as const };
+    const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const launch = { text: "previous launcher message" };
+    const view = render(<Harness sessionId="source-session" initialMessage={launch} onInitialMessageConsumed={vi.fn()} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    mocks.send.mockClear();
+
+    const target = (connected: boolean, restoring = false) => <Harness active={false}
+      connected={connected} restoring={restoring} initialMessage={query} onInitialMessageConsumed={claim} />;
+    view.rerender(target(true, true));
+    act(() => mocks.publishMetadata?.({ ...snapshot, id: "source-session" }));
+    view.rerender(target(true));
+    expect(claim).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+
+    view.rerender(target(false));
+    act(() => mocks.publishMetadata?.(snapshot));
+    expect(claim).not.toHaveBeenCalled();
+    view.rerender(target(true));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(claim).toHaveBeenCalledWith(query);
+    expect(mocks.send.mock.calls[0]?.slice(0, 8)).toEqual([
+      query.text, undefined, "auto-edit", chosenModel, undefined, undefined, "high", undefined,
+    ]);
+
+    view.rerender(target(false));
+    view.rerender(target(true));
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("disarms the previous Tab's menu and creates a plain query from the exact replacement source", async () => {
+    const language = i18n.language;
+    await i18n.changeLanguage("zh-CN");
+    try {
+      const open = vi.fn().mockResolvedValue(true);
+      const prepare = vi.fn().mockResolvedValue({ newSessionId: "target-session" });
+      const resetSession: TabContextValue["resetSession"] = async ({ prepare, open }) =>
+        open("source-session", await prepare("source-session"));
+      const tab = (active: boolean) => <Harness active={active} sessionId="source-session"
+        resetSession={resetSession} onPrepareNewSession={prepare} onNewSession={open} />;
+      const view = render(tab(true));
+      const showMenu = () => fireEvent.click(screen.getByRole("button", { name: "选择运行环境创建新对话" }));
+      const handoff = () => screen.getByRole("radio", { name: "接续当前会话" });
+      showMenu();
+      fireEvent.click(handoff());
+      view.rerender(tab(false));
+      expect(screen.queryByRole("radio", { name: "接续当前会话" })).not.toBeInTheDocument();
+      view.rerender(tab(true));
+      showMenu();
+      expect(screen.getByRole("radio", { name: "空白对话" })).toBeChecked();
+      fireEvent.click(handoff());
+      fireEvent.click(screen.getByTitle("MyAgents (Claude Agent SDK)"));
+      await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith("source-session", {
+        newSessionId: "target-session",
+        initialMessage: {
+          targetSessionId: "target-session",
+          text: '请先运行 `myagents session get "source-session" --limit 20` 读取上一会话的记录，再接手我尚未完成的工作。',
+        },
+      }));
+      expect(prepare).toHaveBeenCalledWith("source-session", expect.anything(), false,
+        { runtime: "builtin", runtimeSource: undefined, providerId: "old-api", model: "mimo-v2.5" });
+    } finally {
+      await act(async () => { await i18n.changeLanguage(language); });
+    }
+  });
+
+  it("takes the handoff provider from the restored DSH Session when the previous picker is stale", async () => {
+    const model = "dsh-model";
+    const targetProvider = {
+      ...apiProvider, id: "dsh-provider", models: [{ ...apiProvider.models[0], model }],
+    };
+    mocks.config.providers.push(targetProvider);
+    mocks.config.apiKeys[targetProvider.id] = "test-only";
+    const snapshot: SessionMetadata = {
+      ...ownedMetadata(), runtime: "dsh", runtimeSource: "integrated",
+      configSnapshotAt: undefined, providerExecutionIdentity: undefined,
+      providerId: targetProvider.id, model, permissionMode: "approval-required",
+    };
+    const view = render(<Harness runtime="builtin" source={null} sessionId="source-session" />);
+    expect(mocks.input?.provider?.id).toBe(apiProvider.id);
+    const query = { targetSessionId: snapshot.id, text: "read the source session" };
+    const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    view.rerender(<Harness runtime="dsh" source="integrated" initialMessage={query} onInitialMessageConsumed={claim} />);
+    act(() => mocks.publishMetadata?.(snapshot));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBe(model);
+    expect(mocks.send.mock.calls[0]?.[7]).toEqual({ kind: "provider", providerId: targetProvider.id, model });
   });
 
   it.each([
@@ -1371,6 +1606,84 @@ describe("Chat execution selection (#685)", () => {
     expect(resend).toBeEnabled();
     expect(mocks.messageList?.onFork).toBeTypeOf("function");
     expect(mocks.messageList?.exitPlanResponseBlocked).toBe(false);
+  });
+
+  it.each([
+    {
+      name: "historical primary query",
+      content: '<system-reminder>\n<SIBLING_SESSIONS version="1">Private session context</SIBLING_SESSIONS>\n</system-reminder>\nTranscript question',
+      expectedDraft: "Transcript question",
+    },
+    {
+      name: "annotated query with literal markup",
+      content: "<system-reminder><AGENT_MENTIONS>Private context</AGENT_MENTIONS></system-reminder>\nNormalized content",
+      desktopQuery: { visibleText: "<system-reminder>Typed example</system-reminder>" },
+      expectedDraft: "<system-reminder>Typed example</system-reminder>",
+    },
+    {
+      name: "visible session request",
+      content: '<system-reminder><myagents-session-event type="send.request"><payload>Visible request</payload><event-summary>Private context</event-summary></myagents-session-event></system-reminder>',
+      expectedDraft: "Visible request",
+    },
+  ])("restores only visible user text after rewind for $name", async ({ content, desktopQuery, expectedDraft }) => {
+    mocks.realPicker = true;
+    const historyMessages: TabContextValue["historyMessages"] = [
+      {
+        id: "user-turn",
+        role: "user",
+        content,
+        timestamp: new Date(0),
+        desktopQuery,
+      },
+      { id: "assistant-turn", role: "assistant", content: "Previous reply", timestamp: new Date(1) },
+    ];
+    const view = render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} />);
+
+    act(() => { mocks.messageList?.onRewind?.("user-turn"); });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.codexRewind.confirm") }));
+
+    await waitFor(() => expect(view.container.querySelector("textarea")).toHaveValue(expectedDraft));
+    expect(mocks.post).toHaveBeenCalledWith("/chat/rewind", { userMessageId: "user-turn" });
+  });
+
+  it("resends the original input of an undelivered prepared query", async () => {
+    const historyMessages: TabContextValue["historyMessages"] = [{
+      id: "failed-turn",
+      role: "user",
+      content: "<system-reminder><AGENT_MENTIONS>Private context</AGENT_MENTIONS></system-reminder>\nQuestion",
+      timestamp: new Date(0),
+      desktopQuery: { visibleText: "Question" },
+      deliveryStatus: "failed",
+    }];
+    render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} agentError="Turn not delivered" />);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.agentError.resend") }));
+
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("Question");
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("failed-turn");
+  });
+
+  it("restores an attachment when cancellation succeeds with empty text", async () => {
+    mocks.realPicker = true;
+    const cancelQueuedMessage = vi.fn(async () => "");
+    const queuedMessages: TabContextValue["queuedMessages"] = [{
+      queueId: "image-turn",
+      timestamp: 0,
+      text: "",
+      images: [{ id: "image", name: "photo.png", preview: "data:image/png;base64,AA==" }],
+    }];
+    const view = render(<Harness
+      metadata={ownedMetadata()}
+      queuedMessages={queuedMessages}
+      cancelQueuedMessage={cancelQueuedMessage}
+    />);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.queue.cancelQueued") }));
+
+    expect(await screen.findByRole("button", { name: "photo.png" })).toBeVisible();
+    expect(view.container.querySelector("textarea")).toHaveValue("");
+    expect(cancelQueuedMessage).toHaveBeenCalledWith("image-turn");
   });
 
   it("dismisses startup overlay and hides dead retry when a deferred-then-parked tab wake fails", () => {

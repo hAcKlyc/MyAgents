@@ -3905,13 +3905,13 @@ On a remote or headless machine? Use `codex login --device-auth` instead.";
         fs::copy("/bin/sleep", &executable).unwrap();
         // The platform signature on /bin/sleep does not authorize running
         // the copied binary from a temporary package directory.
-        let signature = std::process::Command::new("/usr/bin/codesign")
+        let signature = crate::process_cmd::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-"])
             .arg(&executable)
             .output()
             .unwrap();
         assert!(signature.status.success(), "{:?}", signature);
-        let mut child = std::process::Command::new(&executable)
+        let mut child = crate::process_cmd::new(&executable)
             .arg("30")
             .spawn()
             .unwrap();

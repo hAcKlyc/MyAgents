@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CLIENT_HISTORY_AUXILIARY_MAX_BYTES,
+  deriveTurnSummary,
   isHumanUserMessage,
   resolveLastVisibleTurnPreview,
   resolveVisibleUserTurnText,
@@ -72,6 +73,24 @@ describe('session-message-preview', () => {
       { content: '<system-reminder><myagents-space-issue>issue</myagents-space-issue></system-reminder>Visible issue' },
       { kind: 'registered-agent', surface: 'space_issue_delivery', context: { spaceId: 'space-1', registeredAgentId: 'ra-1' } },
     )).toBe(false);
+  });
+
+  it('uses the visible send.request body and skips runtime command output in turn summaries', () => {
+    const user = (content: string): SessionMessage => ({ ...msg(content), role: 'user' });
+    const request = '<system-reminder><myagents-session-event type="send.request" source_label="Source"><payload>visible request</payload></myagents-session-event></system-reminder>';
+    const rows = [user('normal question'), user(request)];
+    const summary = { lastTurnPreview: 'visible request', recentUserQueries: ['normal question'] };
+    expect(deriveTurnSummary(rows)).toEqual(summary);
+    expect(deriveTurnSummary([user(request + 'visible tail')], summary)).toEqual({ ...summary, lastTurnPreview: 'visible tail' });
+    for (const output of [
+      '<system-reminder><LOCAL_COMMAND_OUTPUT>runtime</LOCAL_COMMAND_OUTPUT></system-reminder><local-command-stdout>cost</local-command-stdout>',
+      '<local-command-stdout>cost</local-command-stdout>',
+      '<local-command-stderr>error</local-command-stderr>',
+    ]) {
+      expect(deriveTurnSummary([...rows, user(output)])).toEqual(summary);
+    }
+    const literal = 'explain <local-command-stdout>';
+    expect(deriveTurnSummary([user(literal)])).toEqual({ lastTurnPreview: literal, recentUserQueries: [literal] });
   });
 
   it.each(['rest', 'replay-array', 'replay-string'] as const)('preserves every answer block under tool pressure through %s (#665)', (path) => {

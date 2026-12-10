@@ -45,7 +45,6 @@ const tauriHarness = vi.hoisted(() => ({
   newDesktopSession: vi.fn(),
 }));
 
-vi.mock('@/api/sessionHandoverClient', () => ({ newDesktopSession: tauriHarness.newDesktopSession }));
 
 vi.mock('@/api/SseConnection', () => ({
   createSseConnection: () => sseHarness.connection,
@@ -104,7 +103,7 @@ function HistoryProbe() {
 
 function ResetControl() {
   const { resetSession } = useTabState();
-  return <button type="button" onClick={() => void resetSession()}>reset</button>;
+  return <button type="button" onClick={() => void resetSession({ prepare: tauriHarness.newDesktopSession, open: async () => false })}>reset</button>;
 }
 
 function TitleHarness({ initialTitle = 'New Chat' }: { initialTitle?: string }) {
@@ -352,7 +351,7 @@ describe('TabProvider session title projection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'reset' }));
 
     await waitFor(() => expect(tauriHarness.newDesktopSession).toHaveBeenCalledWith(
-      { oldSessionId: 'pending-title', tabId: 'tab-title' },
+      'pending-title',
     ));
     await waitFor(() => expect(screen.getByTestId('session-title').textContent).toBe('已有标题'));
 

@@ -18,6 +18,7 @@ import {
   type TransientProviderTextRetryDecision,
 } from '../session-core/turn-result-policy';
 import { decideInFlightActionOnResult } from '../utils/inflight-terminal';
+import { isSilentPrimaryHeartbeat } from '../utils/heartbeat-response';
 import type { ProviderEnv } from '../provider-types';
 import type { InFlightMetadata, TurnProviderAnalytics } from './types';
 import {
@@ -181,7 +182,7 @@ export type BuiltinTurnLifecycle = {
   completeTurn: (
     durationMs?: number,
     terminalError?: string,
-    afterPersist?: () => void,
+    afterPersist?: (silentHeartbeat?: true) => void,
     terminalKind?: 'complete' | 'cancelled',
     completedAt?: string,
   ) => boolean;
@@ -241,7 +242,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
   const completeTurn = (
     durationMs?: number,
     terminalError?: string,
-    afterPersist?: () => void,
+    afterPersist?: (silentHeartbeat?: true) => void,
     terminalKind: 'complete' | 'cancelled' = 'complete',
     completedAt = terminalKind === 'complete' && !terminalError ? new Date().toISOString() : undefined,
   ): boolean => {
@@ -249,11 +250,17 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     const turnStartTime = getCurrentTurnStartTime();
     const settledDurationMs = durationMs
       ?? (turnStartTime ? Date.now() - turnStartTime : undefined);
+    const silentHeartbeat = terminalKind === 'complete' && !terminalError
+      && isSilentPrimaryHeartbeat(getCurrentTurnSourceItem()?.activityFacts, getCurrentTurnText())
+      ? true : undefined;
     const product = getBuiltinProductContent();
     if (product) {
       stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(),
         toolCount: getCurrentTurnToolCount(), durationMs: settledDurationMs });
-      product.finishTurn(terminalKind === 'cancelled' ? 'stopped' : (terminalError ? 'error' : 'complete'), { completedAt });
+      product.finishTurn(terminalKind === 'cancelled' ? 'stopped' : (terminalError ? 'error' : 'complete'), {
+        completedAt,
+        ...(silentHeartbeat ? { silentHeartbeat } : {}),
+      });
     }
     let confirmedQueueTurnKeepStreaming = false;
     let surfaceNextInput: (() => void) | undefined;
@@ -314,6 +321,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
       toolCount: turnToolCount,
       durationMs: settledDurationMs,
       completedAt,
+      silentHeartbeat,
     });
 
     const terminalOutcome = snapshotCurrentTurnTerminalOutcome(
@@ -373,7 +381,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         throw err;
       });
     if (afterPersist) {
-      lastTurnEndPersist = lastTurnEndPersist.then(() => afterPersist());
+      lastTurnEndPersist = lastTurnEndPersist.then(() => afterPersist(silentHeartbeat));
     }
     if (!outputOwnerClaimedByCancellation && !terminalError) {
       // Reserve delivery order now; the owner implementation releases the
@@ -843,7 +851,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
       forceSurfaced = completeTurn(
         durationMs,
         terminalError,
-        () => {
+        (silentHeartbeat) => {
           if (isAbortResult) {
             const completionTerminal = capturedCompletionTerminal;
             if (!forceSurfaced) {
@@ -864,7 +872,10 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
             }
             deps.broadcast(
               'chat:message-complete',
-              withSessionCompletionTerminal(completionEvent, completionTerminal),
+              withSessionCompletionTerminal(
+                { ...completionEvent, ...(silentHeartbeat ? { silent_heartbeat: silentHeartbeat } : {}) },
+                completionTerminal,
+              ),
             );
             void deps.broadcastBuiltinContextUsage();
           }

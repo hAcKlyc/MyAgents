@@ -92,6 +92,11 @@ describe('stripSystemWrapper', () => {
     expect(stripSystemWrapper(reminder)).toBe('');
     expect(deriveSessionTitle(reminder)).toBe('');
   });
+
+  it('does not use a hidden Task result event as a cold chat title', () => {
+    const reminder = '<system-reminder>\n<myagents-session-event\n  version="1"\n  type="task.result">\n<payload>Done</payload>\n</myagents-session-event>\n</system-reminder>';
+    expect(deriveSessionTitle(reminder)).toBe('');
+  });
 });
 
 describe('deriveSessionTitle', () => {

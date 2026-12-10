@@ -3,7 +3,9 @@ import {
   FLOATING_BALL_CONTEXT_TAG,
   GOAL_CONTEXT_TAG,
   GOAL_CONTINUATION_TAG,
+  SESSION_EVENT_TAG,
   parseLeadingSystemReminder,
+  hasLiteralReminderTail,
 } from './systemReminder';
 
 /**
@@ -36,11 +38,14 @@ export function stripSystemWrapper(raw: string): string {
   const reminder = parseLeadingSystemReminder(text);
   const isCronReminder = reminder.hasReminder && reminder.kind === 'CRON_TASK';
   if (reminder.hasReminder) {
+    if (hasLiteralReminderTail(reminder.body)) return reminder.visibleText.replace(/\s+/g, ' ').trim();
     const isPureGoalReminder = !reminder.visibleText && (
       reminder.kind === GOAL_CONTINUATION_TAG
       || reminder.kind === GOAL_CONTEXT_TAG
     );
     if (isPureGoalReminder) return '';
+    if (!reminder.visibleText && reminder.kind === SESSION_EVENT_TAG
+        && /^\s*<myagents-session-event\b[^>]*\btype="task\.result"/.test(reminder.body)) return '';
     if (!reminder.visibleText && reminder.kind === FLOATING_BALL_CONTEXT_TAG) return '';
     text = reminder.visibleText || reminder.body;
   }

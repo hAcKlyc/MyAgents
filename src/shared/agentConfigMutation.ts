@@ -1,25 +1,34 @@
 import { parseAgentRuntimePreference, resolveAgentRuntimePreference, runtimeTypeForAgentRuntimePreference, type AgentRuntimePreference } from './integrated-runtimes/identity';
 import type { AgentConfig } from './types/agent';
-import { buildRuntimeChangePatch, getDefaultRuntimePermissionMode, projectPermissionModeForRuntime, type RuntimeConfig, type RuntimeModelInfo } from './types/runtime';
+import { buildRuntimeChangePatch, getDefaultRuntimePermissionMode, projectPermissionModeForRuntime, type RuntimeConfig, type RuntimeModelInfo, type RuntimeSource, type RuntimeType } from './types/runtime';
 import { providerRequiresClaudeSdk } from './integrated-runtimes/provider-constraints';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from './config-types';
 import { agentDefaultsForRuntimeBackedProvider, createRuntimeBackedProviderIdentity, agentUsesManagedCodexProvider, migrateManagedCodexAgentRuntimeConfig, type RuntimeBackedProviderIdentity } from './providerExecution';
 
-import { reasoningEffortAfterModelChange } from './reasoningEffort';
+import { reasoningEffortAfterModelChange, type ModelReasoningCapabilities } from './reasoningEffort';
 import { resolveAntigravityModelSelection } from './antigravityModelCatalog';
+
+export interface ReasoningEffortSource {
+  runtime: RuntimeType;
+  runtimeSource?: RuntimeSource;
+  providerId?: string;
+  model?: string;
+}
 
 /** Field intent, resolved only by the config writer against its locked latest record. */
 export type AgentConfigMutation = Partial<Omit<AgentConfig, 'id'>> & {
+  /** Only a standalone effort edit in this execution context can update defaults. */
+  reasoningEffortSource?: ReasoningEffortSource;
   runtimeConfigPatch?: {
     preference: AgentRuntimePreference;
     fields: Partial<RuntimeConfig>;
     modelCatalog?: readonly RuntimeModelInfo[];
   };
-  runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity;
+  runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity & { modelCapabilities?: ModelReasoningCapabilities };
 };
 
 export function resolveAgentConfigMutation(current: AgentConfig, mutation: AgentConfigMutation): Partial<Omit<AgentConfig, 'id'>> {
-  const { runtimeConfigPatch, runtimeBackedProviderSelection, ...patch } = mutation;
+  const { runtimeConfigPatch, runtimeBackedProviderSelection, reasoningEffortSource: _source, ...patch } = mutation;
   const previous = resolveAgentRuntimePreference({ ...current, runtimeSource: current.runtimeConfig?.source });
   if (runtimeConfigPatch
       && (previous?.family !== runtimeConfigPatch.preference.family || previous.id !== runtimeConfigPatch.preference.id)) {
@@ -28,9 +37,11 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
   const historicalManaged = previous?.family === 'managed-provider'
     && parseAgentRuntimePreference(current.runtimePreference)?.family !== 'managed-provider';
   if (runtimeBackedProviderSelection) {
+    const { modelCapabilities } = runtimeBackedProviderSelection;
+    const priorEffort = previous?.family === 'managed-provider' ? current.runtimeConfig?.reasoningEffort : undefined;
     Object.assign(patch, agentDefaultsForRuntimeBackedProvider(runtimeBackedProviderSelection, current.runtimeConfig, {
       permissionMode: mutation.permissionMode,
-      reasoningEffort: mutation.reasoningEffort,
+      reasoningEffort: mutation.reasoningEffort ?? (modelCapabilities ? reasoningEffortAfterModelChange(priorEffort, modelCapabilities) : undefined),
     }));
     delete patch.reasoningEffort;
   } else if (patch.runtime !== undefined && !Object.hasOwn(patch, 'runtimeConfig')) {
@@ -41,8 +52,10 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
     }
     Object.assign(patch, next);
     if (current.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
-      patch.providerId = undefined;
-      patch.model = undefined;
+      if (!patch.providerId || patch.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID) {
+        patch.providerId = undefined;
+        patch.model = undefined;
+      }
       patch.providerEnvJson = undefined;
     }
   } else if (patch.providerId !== undefined && patch.providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID

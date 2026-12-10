@@ -139,21 +139,33 @@ impl Default for SseProxyState {
 }
 
 impl SseProxyState {
-    /// A Tab uses its id as its SSE namespace. Capture the exact subscription
-    /// at park admission, since the same Tab may navigate to another Session.
-    pub(crate) async fn tab_subscription(&self, tab_id: &str) -> Option<u64> {
-        self.connections.lock().await.get(tab_id).map(|entry| entry.generation)
+    /// A rotating Tab can hold both physical connections until the new Session's baseline.
+    /// A pending birth can also keep its initial hint through an in-place identity migration.
+    pub(crate) async fn tab_subscription(&self, tab_id: &str, session_id: &str) -> Option<u64> {
+        let connections = self.connections.lock().await;
+        let owner = SidecarOwner::Tab(tab_id.to_string());
+        let mut candidates = connections.values().filter(|entry| entry.owner == owner);
+        let first = candidates.next()?;
+        if candidates.clone().next().is_none() {
+            return Some(first.generation);
+        }
+        std::iter::once(first)
+            .chain(candidates)
+            .find(|entry| entry.session_id_hint == session_id)
+            .map(|entry| entry.generation)
     }
 
     pub(crate) async fn stop_parked_tab(&self, tab_id: &str, expected: u64) {
         let mut connections = self.connections.lock().await;
-        if let Some(connection) = connections.get(tab_id) {
-            if connection.generation == expected {
-                if let Some(mut old) = connections.remove(tab_id) {
-                    old.stop();
-                }
+        let owner = SidecarOwner::Tab(tab_id.to_string());
+        connections.retain(|_, entry| {
+            if entry.owner == owner && entry.generation == expected {
+                entry.stop();
+                false
+            } else {
+                true
             }
-        }
+        });
     }
 
     /// A new main Renderer cannot adopt an old JS listener. Retire only its
@@ -332,10 +344,20 @@ pub async fn stop_sse_proxy(
 ) -> Result<(), String> {
     let mut connections = state.connections.lock().await;
 
-    if let Some(expected) = expected_subscription_generation {
-        if !connections.get(&connection_key).is_some_and(|entry| entry.generation == expected) {
-            return Ok(());
-        }
+    // Explicit Tab teardown retires every transport for this logical owner, including
+    // an overlapping published-Session connection. Instance disconnect stays generation-scoped.
+    if expected_subscription_generation.is_none() {
+        let tab_owner = SidecarOwner::Tab(connection_key.clone());
+        connections.retain(|_, entry| {
+            if entry.owner == tab_owner {
+                entry.stop();
+                false
+            } else {
+                true
+            }
+        });
+    } else if !connections.get(&connection_key).is_some_and(|entry| Some(entry.generation) == expected_subscription_generation) {
+        return Ok(());
     }
     if let Some(mut conn) = connections.remove(&connection_key) {
         conn.stop();
@@ -1949,12 +1971,33 @@ mod tests {
     #[tokio::test]
     async fn late_park_retirement_preserves_the_tabs_new_subscription() {
         let state = active_test_state("tab-test", 1).await;
-        let old = state.tab_subscription("tab-test").await.unwrap();
+        let old = state.tab_subscription("tab-test", "session-test").await.unwrap();
         state.connections.lock().await.get_mut("tab-test").unwrap().generation = 2;
         state.stop_parked_tab("tab-test", old).await;
-        assert_eq!(state.tab_subscription("tab-test").await, Some(2));
+        assert_eq!(state.tab_subscription("tab-test", "session-test").await, Some(2));
         state.stop_parked_tab("tab-test", 2).await;
-        assert_eq!(state.tab_subscription("tab-test").await, None);
+        assert_eq!(state.tab_subscription("tab-test", "session-test").await, None);
+    }
+
+    #[tokio::test]
+    async fn rotating_tab_keeps_distinct_transports_and_parks_only_the_exact_source() {
+        let state = active_test_state("tab-test", 1).await;
+        let target = SseConnection::new(2, "published".into(), SidecarOwner::Tab("tab-test".into()));
+        target.running.store(true, Ordering::SeqCst);
+        state.connections.lock().await.insert("tab-test:published".into(), target);
+        let app = tauri::test::mock_app();
+        let (manager, binding) = detached_test_completion_authority();
+        for (key, generation) in [("tab-test", 1), ("tab-test:published", 2)] {
+            assert!(emit_sse_event_if_current(
+                app.handle(), &manager, &binding, &state, key, generation, generation,
+                "chat:init".into(), "{}".into(),
+            ).await);
+        }
+        assert_eq!(state.tab_subscription("tab-test", "published").await, Some(2));
+        assert_eq!(state.tab_subscription("tab-test", "session-test").await, Some(1));
+        state.stop_parked_tab("tab-test", 1).await;
+        assert!(state.connections.lock().await.contains_key("tab-test:published"));
+        assert!(!state.connections.lock().await.contains_key("tab-test"));
     }
 
     #[tokio::test]

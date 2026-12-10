@@ -757,7 +757,7 @@ export async function prepareDocumentProcessing(options) {
       buildFingerprint,
       worker: resourceFile(
         join(stageRoot, workerName),
-        'AGPL-3.0-only',
+        'Apache-2.0',
         `MyAgents/${appVersion}`,
         'current MyAgents source tree',
         nativeSigning,

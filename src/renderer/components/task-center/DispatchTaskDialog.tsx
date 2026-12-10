@@ -32,6 +32,7 @@ import { useToast } from '@/components/Toast';
 import { isProjectActiveForUser } from '@/config/types';
 import { taskCreateDirect, taskRun } from '@/api/taskCenter';
 import NotificationConfigEditor from '@/components/task-center/NotificationConfigEditor';
+import { supportsPrimarySession } from '@/config/services/agentConfigService';
 import { splitWithTagHighlights } from '@/utils/parseThoughtTags';
 import { workspacePathsEqual } from '@/../shared/workspacePath';
 import type { TaskCreateIntent, TaskCreateMode, TaskDiscussionRequest } from '@/../shared/taskDiscussion';
@@ -60,15 +61,6 @@ import {
 } from './editors/PanelChrome';
 import { extractErrorMessage } from './errors';
 
-// The v0.1.69 UI no longer exposes per-event subscription; every new task
-// gets the standard three-event set (done / blocked / endCondition) which
-// covers virtually all observed use cases. Backend contract unchanged —
-// `events` is still carried on the NotificationConfig payload.
-const DEFAULT_EVENTS: NonNullable<NotificationConfig['events']> = [
-  'done',
-  'blocked',
-  'endCondition',
-];
 const CREATE_MODES = ['smart', 'manual'] as const;
 
 interface Props {
@@ -98,7 +90,7 @@ export function DispatchTaskDialog({
   const isFromThought = !!thought;
   const { t } = useTranslation('task');
   const toast = useToast();
-  const { projects, providers } = useConfig();
+  const { config, projects, providers } = useConfig();
   const { sessions } = useTaskCenterData({ isActive: true });
   useCloseLayer(() => {
     onClose();
@@ -168,7 +160,6 @@ export function DispatchTaskDialog({
   // Notification — uses the shared editor so dispatch / edit stay aligned.
   const [notification, setNotification] = useState<NotificationConfig>({
     desktop: true,
-    events: DEFAULT_EVENTS,
   });
 
   // Advanced overrides (PRD 0.2.4 §需求 4 / PRD 0.2.9) — undefined means "follow Agent".
@@ -191,6 +182,7 @@ export function DispatchTaskDialog({
     () => visibleProjects.find((p) => workspacePathsEqual(p.path, workspacePath)) ?? null,
     [workspacePath, visibleProjects],
   );
+  const canNotifyPrimary = supportsPrimarySession(config, workspace);
 
   const projectOptions = useMemo(
     () =>
@@ -349,7 +341,7 @@ export function DispatchTaskDialog({
         mcpEnabledServers: advMcpEnabledServers,
         sourceRecordId: thought?.id,
         tags: thought?.tags ?? [],
-        notification,
+        notification: { ...notification, primarySession: canNotifyPrimary ? notification.primarySession : undefined },
       });
       // PRD §8.2: `once` dispatches should fire immediately — the user
       // just asked to "立即执行", they shouldn't also have to click a
@@ -391,6 +383,7 @@ export function DispatchTaskDialog({
     trigger,
     thought,
     notification,
+    canNotifyPrimary,
     providers,
     toast,
     onDispatched,
@@ -662,6 +655,8 @@ export function DispatchTaskDialog({
               value={notification}
               onChange={setNotification}
               workspacePath={workspace?.path}
+              workspaceId={workspace?.id}
+              defaultPrimarySession
             />
           </FormSection>
           </>

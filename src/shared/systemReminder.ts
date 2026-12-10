@@ -95,6 +95,12 @@ function leadingReminderKind(body: string): string | undefined {
   return match?.[1];
 }
 
+export const LITERAL_TAIL_FRAGMENT = '<LITERAL_TAIL version="1"/>';
+
+export function hasLiteralReminderTail(body: string): boolean {
+  return body.includes('<CHANNEL_CONTEXT version="1">') || body.includes('<SIBLING_SESSIONS version="1"') || body.includes('<WORKSPACE_WORKERS_UPDATE version="1"') || body.includes(LITERAL_TAIL_FRAGMENT);
+}
+
 function parseSingleLeadingSystemReminder(raw: string | null | undefined): ParsedLeadingSystemReminder {
   const text = raw ?? '';
   const leadingTrimmed = text.trimStart();
@@ -124,7 +130,7 @@ function parseSingleLeadingSystemReminder(raw: string | null | undefined): Parse
   const tail = leadingTrimmed.slice(closeIdx + SYSTEM_REMINDER_CLOSE.length);
   // The versioned channel composer guarantees a single envelope. Its tail is
   // literal user content, including whitespace and XML-looking messages.
-  const visibleText = body.includes('<CHANNEL_CONTEXT version="1">')
+  const visibleText = hasLiteralReminderTail(body)
     ? tail.replace(/^\n/, '') : tail.trim();
   return {
     hasReminder: true,
@@ -137,7 +143,7 @@ function parseSingleLeadingSystemReminder(raw: string | null | undefined): Parse
 
 export function parseLeadingSystemReminder(raw: string | null | undefined): ParsedLeadingSystemReminder {
   const outer = parseSingleLeadingSystemReminder(raw);
-  if (!outer.hasReminder || outer.body.includes('<CHANNEL_CONTEXT version="1">')) return outer;
+  if (!outer.hasReminder || hasLiteralReminderTail(outer.body)) return outer;
 
   let visibleText = outer.visibleText;
   for (let depth = 0; depth < 8; depth += 1) {

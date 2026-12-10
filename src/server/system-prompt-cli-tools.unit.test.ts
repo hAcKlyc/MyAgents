@@ -26,7 +26,7 @@ describe('buildCliToolsAppend', () => {
     expect(text).toContain('description, deviceName and isLocal');
     expect(text).toContain('ma-agent:1');
     expect(text).toContain('ma-session:1');
-    expect(text).toContain('visible requests and answers');
+    expect(text).toContain('visible requests, answers and recorded top-level tool names');
     expect(text).toContain('idle/running/waiting_user_action');
     expect(text).toContain('not an existing Session');
     expect(text).toContain('Never approve remotely');

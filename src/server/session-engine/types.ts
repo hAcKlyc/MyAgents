@@ -139,13 +139,15 @@ export type InboxMessageRequest = {
   queueId?: string;
   /** Final prepared-session claim at the Runtime dispatch boundary. */
   beforeDispatch?: DispatchGuard;
+  /** Keep a local notification out of an active IM turn and suppress its automatic mirror. */
+  sessionOnly?: boolean;
 };
 
 export type InboxAdmissionResult = {
   queued: boolean;
   error?: string;
   terminationUnconfirmed?: boolean;
-  dispatchAcceptance?: Promise<{ accepted: boolean; error?: string }>;
+  dispatchAcceptance?: Promise<{ accepted: boolean; error?: string; admissionUnconfirmed?: boolean }>;
 };
 
 export type InjectedTurnRequest = {
@@ -505,14 +507,4 @@ export interface SessionEngine {
   updateDesktopInteractionScenario(
     scenario: Extract<InteractionScenario, { type: 'desktop' }>,
   ): Promise<{ success: boolean; skipped?: string; error?: string }>;
-  transitionDesktopSession(
-    workspacePath: string,
-    options: {
-      sourceSessionId: string;
-      targetSessionId: string;
-      channelBound: boolean;
-      metadataBirthPending?: boolean;
-      metadataIndexed?: boolean;
-    },
-  ): Promise<{ success: boolean; sessionId?: string; error?: string; sourceUnchanged?: true; errorCode?: 'session_busy' }>;
 }

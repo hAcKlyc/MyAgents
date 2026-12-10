@@ -1,514 +1,206 @@
 # MyAgents Windows 构建与测试指南
 
-setup / build 分工、业务构建去重与缓存失效规则见 [构建资源准备与复用](../tech_docs/build_resource_preparation.md)。
-
-本文档描述 MyAgents Windows 版本的构建流程、发布流程以及测试注意事项。
+本文档说明 Windows（x86_64）版本的环境初始化、开发/正式构建、R2 发布与真机安装验收步骤。通用资源缓存、DSH / 原生推理 / Cuse 准备策略见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)，Windows 系统架构边界见 [Windows 平台架构](../tech_docs/windows_platform.md)。
 
 ---
 
 ## 概览
 
-MyAgents Windows 版本支持 **x86_64 (64位)** 架构，提供两种分发格式：
+MyAgents Windows 仅交付 **x86_64（64 位）**，提供两种格式：
 
-| 格式 | 文件 | 用途 |
-|------|------|------|
-| **NSIS 安装包** | `MyAgents_x.x.x_x64-setup.exe` | 标准安装，有向导界面 |
-| **便携版** | `MyAgents_x.x.x_x86_64-portable.zip` | 解压即用，无需安装 |
+| 格式 | 文件名 | 用途 |
+| --- | --- | --- |
+| **NSIS 安装包** | `MyAgents_{VERSION}_x64-setup.exe` | 标准安装向导 |
+| **便携版** | `MyAgents_{VERSION}_x86_64-portable.zip` | 解压即用，无需安装 |
 
-### 存储位置
+### R2 存储布局
 
-与 macOS 版本共用 Cloudflare R2 存储：
+与 macOS 共用 Cloudflare R2 存储桶：
 
-```
+```text
 myagents-releases/
 ├── update/
 │   ├── darwin-aarch64.json     # macOS ARM (Tauri Updater)
 │   ├── darwin-x86_64.json      # macOS Intel (Tauri Updater)
 │   ├── windows-x86_64.json     # Windows x64 (Tauri Updater)
-│   ├── latest.json             # macOS 网站下载 API
-│   └── latest_win.json         # Windows 网站下载 API
+│   ├── latest.json             # macOS 官网下载 API
+│   └── latest_win.json         # Windows 官网下载 API
 └── releases/
     └── v{VERSION}/
-        ├── MyAgents_{VERSION}_x64-setup.exe       # NSIS 安装包
-        ├── MyAgents_{VERSION}_x86_64-portable.zip # 便携版
-        ├── MyAgents_{VERSION}_x86_64.nsis.zip     # 自动更新包
-        └── MyAgents_{VERSION}_x86_64.nsis.zip.sig # 更新签名
+        ├── MyAgents_{VERSION}_x64-setup.exe        # NSIS 安装包
+        ├── MyAgents_{VERSION}_x86_64-portable.zip  # 便携版
+        ├── MyAgents_{VERSION}_x86_64.nsis.zip      # 自动更新包（上传时由 publish_windows.ps1 重命名）
+        └── MyAgents_{VERSION}_x86_64.nsis.zip.sig  # 更新签名（上传时由 publish_windows.ps1 重命名）
 ```
+
+> 本地构建产物中的自动更新包文件名为 `MyAgents_{VERSION}_x64-setup.nsis.zip(.sig)`，`publish_windows.ps1` 上传至 R2 时自动重命名为 `MyAgents_{VERSION}_x86_64.nsis.zip(.sig)`。
 
 ---
 
 ## 环境准备
 
-### 系统要求
+### 系统与软件要求
 
-- Windows 10/11 (x64)
-- PowerShell 5.1+ (推荐 PowerShell 7)
+- Windows 10 / 11（x64），PowerShell 5.1+（推荐 PowerShell 7）
 
-### 必需软件
+| 软件 | 用途 | 获取方式 |
+| --- | --- | --- |
+| **Rust（rustup）** | 编译 Tauri 后端（由根目录 `rust-toolchain.toml` 锁定版本） | https://rustup.rs |
+| **Node.js / npm** | 前端构建、Node bundle 打包与依赖安装 | https://nodejs.org |
+| **CMake 3.28+** | 构建离线语音原生依赖 | https://cmake.org/download/ |
+| **Visual Studio Build Tools** | MSVC 编译器（勾选「Desktop development with C++」：MSVC v143 + Windows 10/11 SDK） | https://visualstudio.microsoft.com/visual-cpp-build-tools/ |
+| **rclone** | 上传发布产物到 R2（仅发布需要） | https://rclone.org |
 
-| 软件 | 用途 | 安装方式 |
-|------|------|---------|
-| **Rust** | 编译 Tauri 后端 | https://rustup.rs（必须使用 rustup；仓库 `rust-toolchain.toml` 固定实际 toolchain） |
-| **Node.js / npm** | 前端构建、Node bundle 打包、依赖安装 | https://nodejs.org |
-| **CMake 3.28+** | 构建离线 speech native 依赖 | https://cmake.org/download/ |
-| **Visual Studio Build Tools** | MSVC 编译器 | 见下方说明 |
-| **rclone** | 发布到 R2 (仅发布时需要) | https://rclone.org |
+### 初始化环境
 
-### Visual Studio Build Tools 安装
-
-1. 下载 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-2. 运行安装程序
-3. 选择 **"Desktop development with C++"** 工作负载
-4. 确保勾选以下组件：
-   - MSVC v143 (或最新版本)
-   - Windows 10/11 SDK
-
-### 环境初始化
-
-首次 clone 仓库后运行：
+首次克隆仓库后执行：
 
 ```powershell
 .\setup_windows.ps1
 ```
 
-此脚本会：
-1. 检查基础依赖，并按 `rust-toolchain.toml` 准备 Rust toolchain、`rustfmt` / `clippy`、`x86_64-pc-windows-msvc` target
-2. 自动加载已安装的 MSVC x64 编译环境，再根据 exact prepared cache 提前检查 CMake 3.28+/MSVC 等原生推理构建工具；缺失时在下载或安装项目依赖前给出修复命令，不自动安装原生构建工具
-3. 下载 bundled Node.js v24 运行时、Git 安装包和 VC++ Runtime DLL
-4. 使用已验证的 bundled Node.js/npm 安装前端/后端依赖 (`npm install`)
-5. 下载 Rust crates（`cargo fetch`）
-6. 准备 x64 离线文档 Worker、OCR、ONNX Runtime 与 PDFium；资源缓存跨 `npm run clean` 复用
+脚本按顺序完成：
 
-### Git 安装包（构建必需）
-
-NSIS 安装程序会内置 Git for Windows，需要手动放置安装包：
-
-1. 下载 Git for Windows：https://git-scm.com/downloads/win
-2. 将安装包重命名为 `Git-Installer.exe`
-3. 放置到 `src-tauri/nsis/Git-Installer.exe`
-
-> **注意**：此文件已加入 `.gitignore`，不会提交到仓库
+1. 校验基础工具，按 `rust-toolchain.toml` 准备 Rust 工具链、`rustfmt` / `clippy` 与 `x86_64-pc-windows-msvc` target；
+2. 加载已安装的 MSVC x64 编译环境，按缓存预检 CMake 3.28+ 与 MSVC（缺失时提前给出修复提示，不自动安装系统编译工具）；
+3. 下载内置 Node.js v24、Git for Windows 安装包（经 Authenticode 校验后落地至 `src-tauri/nsis/Git-Installer.exe`）与 VC++ Runtime DLL；
+4. 使用已验证的内置 Node / npm 执行 `npm install` 与 `cargo fetch`；
+5. 准备 x64 离线文档 Worker、OCR、ONNX Runtime 与 PDFium（缓存位于 `src-tauri/resources/`，跨 `npm run clean` 复用）。
 
 ---
 
 ## 构建流程
 
-### build_dev_win.ps1
+### 开发构建（`build_dev_win.ps1`）
 
-**用途**：快速打一个带 DevTools 的 Windows debug 构建，用于真机功能验证；默认不生成安装包。
-
-**运行方式**：
+快速生成带 DevTools（`VITE_DEBUG_MODE=true`）的 Windows Debug 可执行文件，默认不打安装包：
 
 ```powershell
 .\build_dev_win.ps1
+# 产物：src-tauri/target/x86_64-pc-windows-msvc/debug/myagents.exe
 ```
 
-默认产物：
-
-```
-src-tauri/target/x86_64-pc-windows-msvc/debug/myagents.exe
-```
-
-如果需要验证安装器、NSIS hook、VC++ Runtime app-local 部署或安装后启动行为，再显式构建 Debug NSIS：
+需要验证 NSIS 安装器钩子、VC++ Runtime 应用内分发或安装后启动行为时，加 `-BundleNsis`：
 
 ```powershell
 .\build_dev_win.ps1 -BundleNsis
 ```
 
-`build_dev_win.ps1` 会清理 `debug/resources` 缓存、启用 `VITE_DEBUG_MODE=true`、构建 web/Sidecar/Plugin Bridge/CLI 一次，并在 Tauri build 阶段禁用重复的 `beforeBuildCommand`；这条路径用于快速测试，不替代正式发布构建。
+测试本地 DSH 改动时，显式传入官方本地 handoff 路径（默认拉取 `dsh-release.json` 绑定的 Release）：
 
-DSH Dev 默认拉取 `src/shared/integrated-runtimes/dsh-release.json` 指定的 Release；需要试本地 DSH 改动时可显式用 `-DshSource local -DshHandoff C:\absolute\path\to\handoff` 指向官方本地交付物。正式版 `build_windows.ps1` 使用同一版本和对应平台资产；若对应 Release 不可用则在下载时失败。
+```powershell
+.\build_dev_win.ps1 -DshSource local -DshHandoff C:\absolute\path\to\handoff
+```
 
-两条 Windows 构建路径都会在 Tauri snapshot 前调用 `scripts/prepare-native-inference.mjs x86_64-pc-windows-msvc`，统一准备 document/speech capability。Sherpa 的锁定源码包只展开构建所需的根 `CMakeLists.txt`、`LICENSE`、`cmake/` 与 `sherpa-onnx/`；上游仓库其它目录中的 symlink 不会在 Windows 上落盘，不需要启用 Developer Mode、管理员权限或长路径开关。正式安装器验证除既有文档转换外，还必须检查 `speech-inference/v1` 的签名 manifest、media Worker/sherpa native inventory、与 `document-processing/v1` 共享的 ONNX Runtime identity，以及无系统 ORT/ffmpeg/Python 时的 WASAPI microphone/loopback、转录与 Job Object 取消。
-
-Sherpa 的附加宏通过 `CMAKE_CXX_FLAGS_INIT` 传入，不能覆盖 `CMAKE_CXX_FLAGS`，否则会丢失 MSVC 默认的 `/EHsc`，引发标准库 C4530 警告并破坏异常展开语义。Windows 构建还会在 CMake 配置完成、编译开始前，为锁定 hclust 源码的 `STDC FENV_ACCESS` pragma 添加 MSVC 条件保护；MSVC 原本就忽略该指令，保护只消除 C4068，保留浮点环境检查。补丁 helper 和准备脚本都参与构建指纹，修复后旧 speech 缓存不会被复用。
-
-### build_windows.ps1
-
-**运行方式**：
+### 正式构建（`build_windows.ps1`）
 
 ```powershell
 .\build_windows.ps1
 ```
 
-**可选参数**：
+常用参数：`-SkipTypeCheck`（跳过 TypeScript 类型检查）、`-SkipPortable`（跳过便携版 ZIP）。
 
-| 参数 | 说明 |
-|------|------|
-| `-SkipTypeCheck` | 跳过 TypeScript 类型检查 |
-| `-SkipPortable` | 跳过便携版 ZIP 生成 |
+**7 步流程：**
 
-**构建流程**（7 步）：
+1. **加载环境配置**：读取 `.env` 中的签名密钥（与 macOS 共用 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，自动更新必需）。
+2. **检查依赖与原生推理预检**：校验 Rust 工具链、npm、Git 安装包并初始化 MSVC，预检 CMake 3.28+ / MSVC。
+3. **校验生产 CSP**：检查 `src-tauri/tauri.conf.json` 中的 Windows IPC 等规则。
+4. **TypeScript 类型检查**（可由 `-SkipTypeCheck` 跳过）。
+5. **准备并构建业务产物**：准备内置 Node、Claude Agent SDK（`ensure_claude_sdk_package.ps1 -Stage`）、DSH Release 资产、tsx / sharp 运行时，执行 `npm run build:assets` 构建前端与 Node bundles（随后在 Tauri 阶段关闭重复的 `beforeBuildCommand`）。
+6. **准备原生资源并构建 Tauri 应用（Release）**：调用 `prepare-cuse-bundle.mjs x86_64-pc-windows-msvc`（拉取并校验最新 Cuse Skill+CLI 至 `bundled-skills/cuse/`）与 `prepare-native-inference.mjs x86_64-pc-windows-msvc`（准备文档与语音推理资源；Sherpa 源码仅展开必要子目录，不依赖 Windows Developer Mode 或长路径开关），生成 NSIS 安装包与更新包，并在 `[6.5/7]` 阶段打包便携版 ZIP（除非传入 `-SkipPortable`）。
+7. **恢复开发配置**：还原临时备份的 Tauri 配置文件并输出产物摘要。
 
-1. **加载环境配置** - 从 `.env` 读取签名密钥
-2. **检查依赖与原生推理 preflight** - 验证 Rust/rustup、npm，补齐固定 Rust components/Windows target，初始化 MSVC 环境，并在下载、清理或构建前检查 CMake 3.28+/MSVC
-3. **配置生产 CSP** - 更新安全策略
-4. **TypeScript 类型检查** - 确保代码无类型错误
-5. **构建前端和服务端** - 打包服务端代码、复制 SDK 依赖、构建前端
-6. **构建 Tauri 应用** - 生成 NSIS 安装包
-7. **创建便携版** - 打包 ZIP 文件
+> 原生推理构建细节（Sherpa `CMAKE_CXX_FLAGS_INIT`、hclust MSVC pragma 保护等）详见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)；Cuse 打包契约见 [Cuse bundle](../tech_docs/cuse_bundle.md)。
 
-**构建产物位置**：
+**本地构建产物目录**（`src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`）：
 
+```text
+├── MyAgents_{VERSION}_x64-setup.exe
+├── MyAgents_{VERSION}_x86_64-portable.zip
+├── MyAgents_{VERSION}_x64-setup.nsis.zip
+└── MyAgents_{VERSION}_x64-setup.nsis.zip.sig
 ```
-src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/
-├── MyAgents_x.x.x_x64-setup.exe       # NSIS 安装包
-├── MyAgents_x.x.x_x86_64-portable.zip # 便携版
-├── MyAgents_x.x.x_x64-setup.nsis.zip  # 自动更新包
-└── MyAgents_x.x.x_x64-setup.nsis.zip.sig  # 更新签名
-```
-
-**环境变量**：
-
-| 变量 | 用途 | 必需 |
-|------|------|------|
-| `TAURI_SIGNING_PRIVATE_KEY` | Tauri 更新签名私钥 | 自动更新需要 |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 私钥密码 | 自动更新需要 |
-
-> **注意**：签名密钥与 macOS 版本共用。
 
 ---
 
 ## 发布流程
 
-### publish_windows.ps1
+### 桌面端发布（`publish_windows.ps1`）
 
-**前置条件**：
-
-1. 已运行 `build_windows.ps1` 完成构建
-2. `.env` 中配置了 R2 凭证
-3. 已安装 rclone
-
-**运行方式**：
+**前置条件：** 已完成 `build_windows.ps1`；`.env` 已配置 R2 凭证；已安装 `rclone`；已在 GitHub 创建同版本 Release（供附加 NSIS 安装包）。
 
 ```powershell
 .\publish_windows.ps1
 ```
 
-**发布流程**（7 步）：
+**7 步流程：** 加载配置 → 检查 rclone → 物料完整性检查 → 生成 `windows-x86_64.json` 与 `latest_win.json` → 上传前确认 → 上传安装包/便携版/重命名后的 `.nsis.zip(.sig)` 到 R2 → 上传更新清单，最后调用 `upload_github_release_win.ps1` 附加 NSIS 安装包（若仅 GitHub 上传失败，可单独重跑该脚本）。
 
-1. **加载配置** - 读取 R2 凭证
-2. **检查 rclone** - 确保上传工具可用
-3. **物料完整性检查** - 验证所有文件存在
-4. **生成更新清单** - 创建 `windows-x86_64.json` (Tauri Updater) 和 `latest_win.json` (网站下载 API)
-5. **上传确认** - 显示文件列表，等待确认
-6. **上传构建产物** - 上传到 R2
-7. **上传更新清单** - 上传 JSON 文件
+**`.env` 所需变量：** `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`、`R2_ACCOUNT_ID`；可选 `CF_ZONE_ID`、`CF_API_TOKEN`（刷新 CDN 缓存）及 `MANAGED_CODEX_WINDOWS_PUBLISHER`（默认 `OpenAI OpCo, LLC`）。
 
-`publish_windows.ps1` 只发布 Windows 桌面 App 和自动更新清单，不上传 Managed Codex Runtime，也不上传「浏览器」Chromium 资源。
+### 托管 Codex Runtime（`publish_managed_codex_runtime.ps1`）
 
-### publish_managed_codex_runtime.ps1
-
-**用途**：单独发布 Windows 平台的 Managed Codex Runtime 资源。它上传同一个 runtime set 下的 `win32-x64` manifest/artifact，和 macOS 的 `publish_managed_codex_runtime.sh` 共同补齐跨平台 runtime set。
+单独向 R2 上传 `win32-x64` 平台分片，与 macOS 的 `publish_managed_codex_runtime.sh` 共同补齐同一 `runtimeSet`（派生自唯一版本锁 `src\shared\managed-codex-runtime.json::version`）：
 
 ```powershell
 .\publish_managed_codex_runtime.ps1 -Yes
 ```
 
-默认读取唯一权威锁 `src\shared\managed-codex-runtime.json::version`，并固定派生 `runtimeSet = codex-<version>`；升级时只改这个值，Rust、TypeScript、打包器和两端发布脚本都会自动派生相同版本，正式发布入口不接受版本 / set 覆盖。脚本会拒绝覆盖已存在的同平台 manifest；确实需要重发时显式加 `-ForceRepublish`。客户端按版本目录安装，旧 Sidecar 继续使用旧 exe，新 Sidecar 才切新版，因此不会尝试覆盖 Windows 正在运行的 `codex.exe`。
+脚本默认拒绝覆盖已存在的同平台 manifest（重发须显式传 `-ForceRepublish`）。升级版本时须同步核对 `scripts/package-managed-codex-policy.js` 与 `src/server/__tests__/fixtures/managed-codex-native-files.json`；Windows 真机发布必须校验 OpenAI 原生文件及语音 host / DLL 的 Authenticode 签名（`vcruntime140.dll` 校验 Microsoft Corporation 签名，`rg.exe` 为唯一允许的未签名辅助工具）。
 
-升级时同时核对官方包的精确原生文件清单，更新 `scripts/package-managed-codex-policy.js` 与从官方包提取的 `src/server/__tests__/fixtures/managed-codex-native-files.json`。Windows 语音 host 与依赖 DLL 也必须检查 Authenticode：OpenAI 文件要求上游 OpenAI publisher，`vcruntime140.dll` 保留 Microsoft Corporation 的有效签名，`rg.exe` 是唯一允许的 unsigned helper。不能把整个语音目录或所有 DLL 当成免检资源。实际 Windows 签名验证在 Windows 发布机执行，macOS 上的 inventory 验证不能替代它。
+### 托管浏览器（`win32-x64`）
 
-**环境变量**：
-
-| 变量 | 用途 |
-|------|------|
-| `R2_ACCESS_KEY_ID` | Cloudflare R2 Access Key |
-| `R2_SECRET_ACCESS_KEY` | Cloudflare R2 Secret Key |
-| `R2_ACCOUNT_ID` | Cloudflare Account ID |
-| `CF_ZONE_ID` | Cloudflare Zone ID (可选，用于清除 CDN 缓存) |
-| `CF_API_TOKEN` | Cloudflare API Token (可选) |
-| `MANAGED_CODEX_WINDOWS_PUBLISHER` | 可选，Windows Authenticode publisher 断言；默认 `OpenAI OpCo, LLC` |
-
-### 「浏览器」Runtime（Windows x64）
-
-Windows 不再运行 Browser packager 或向 R2 上传 Chromium，`build_windows.ps1` / `publish_windows.ps1` 也不会下载 Chrome 或把它放进 installer。`src\shared\managed-browser-runtime.json` 的 `win32-x64` 项锁定当前 Playwright Core registry 对应的官方 Chrome for Testing URL、archive size、SHA-256、archive root 与 `chrome.exe` 路径。升级该锁后，必须用 Windows release-like App 验证首次安装、更新进度、重启恢复和真实有头窗口；官方 exact artifact 不可读、摘要不匹配或 smoke 失败时，不能发布锁定它的 App 版本。
+Windows 不运行浏览器打包脚本，也不向 R2 上传 Chromium。客户端按 `src\shared\managed-browser-runtime.json` 锁定的官方 Chrome for Testing 产物按需下载；升级该版本锁后须在 Windows Release 形态安装包上完成首次安装、更新与有头窗口验收。详见 [托管浏览器工具](../tech_docs/managed_browser.md)。
 
 ---
 
-## 测试清单
+## 安装与功能验收清单
 
-### 一、环境初始化测试
+### 安装与运行
 
-```powershell
-.\setup_windows.ps1
-```
+- [ ] **NSIS 安装包**：中英文安装向导正常、支持自定义路径（含中文/空格路径）、创建桌面与开始菜单快捷方式、系统“添加或删除程序”可正常卸载。
+- [ ] **便携版 ZIP**：解压后可直接运行 `myagents.exe`（Cargo 包名小写，主二进制即 `myagents.exe`）。
+- [ ] **启动与标题栏**：窗口无系统边框且自定义标题栏按钮正常；Sidecar 进程就绪（`Get-Process -Name node` 可见）。
+- [ ] **核心功能**：新建/切换 Tab、AI 对话、Provider/Model 配置、MCP 安装与调用、离线文档/OCR 与语音转写（无系统 ORT / ffmpeg / Python）。
+- [ ] **数据目录**：应用数据落在 `%USERPROFILE%\.myagents\`（`ls $env:USERPROFILE\.myagents` 可见），WebView2 数据目录独立存放。
+- [ ] **进程清理**：关闭单个 Tab 仅停止对应 Sidecar；彻底退出应用后 `Get-Process -Name node` 无 MyAgents 残留进程。
 
-- [ ] 依赖检查正确识别已安装/未安装的组件
-- [ ] Rust toolchain/components/Windows target 准备完成
-- [ ] bundled Node.js 运行时下载成功
-- [ ] 前端/后端依赖安装成功
-- [ ] Rust crates 下载完成
+### 覆盖安装与自动更新
 
-### 二、构建测试
-
-```powershell
-.\build_windows.ps1
-```
-
-- [ ] 版本同步检查正常
-- [ ] 服务端代码打包成功
-- [ ] SDK 依赖复制完整
-- [ ] Tauri 构建成功
-- [ ] 生成 NSIS 安装包
-- [ ] 生成便携版 ZIP
-- [ ] 生成更新包和签名文件
-
-### 三、安装包测试
-
-**NSIS 安装包**：
-
-- [ ] 安装向导正常显示（中文/英文）
-- [ ] 可选择安装路径
-- [ ] 安装完成后创建桌面/开始菜单快捷方式
-- [ ] 从"添加/删除程序"卸载正常
-
-**便携版 ZIP**：
-
-- [ ] 解压后直接运行 `myagents.exe`（Cargo 包名是小写，主二进制即 `myagents.exe`）
-
-### 四、应用功能测试
-
-**启动**：
-
-- [ ] 应用正常启动，无崩溃
-- [ ] 窗口标题栏显示正常
-- [ ] Sidecar 进程正常启动
-
-**验证 Sidecar**：
-```powershell
-Get-Process | Where-Object { $_.ProcessName -eq "node" }
-```
-
-**核心功能**：
-
-- [ ] 新建 Tab / 切换 Tab
-- [ ] 发送消息，AI 正常响应
-- [ ] 配置 Provider / Model
-- [ ] MCP 服务器安装和使用
-
-**进程管理**：
-
-- [ ] 关闭应用后，所有子进程被清理
-- [ ] 多 Tab 场景下，关闭单个 Tab 只杀对应 Sidecar
-
-**验证进程清理**（关闭应用后执行）：
-```powershell
-Get-Process | Where-Object { $_.ProcessName -eq "node" }
-# 应该返回空
-```
-
-**数据存储**：
-
-- [ ] 配置保存在 `%APPDATA%\MyAgents\` 目录
-
-**验证数据目录**：
-```powershell
-ls $env:APPDATA\MyAgents
-```
-
-### 五、自动更新测试
-
-> 需要先运行 `publish_windows.ps1` 发布到 R2
-
-- [ ] 应用启动后检测到更新提示
-- [ ] 更新下载和安装正常
-
-**验证更新清单**：
-```powershell
-# Tauri Updater (客户端自动更新)
-curl -s https://download.myagents.io/update/windows-x86_64.json
-
-# 网站下载 API
-curl -s https://download.myagents.io/update/latest_win.json
-```
+- [ ] **覆盖与重装**：保留用户数据时覆盖安装或同版本重装，验证 NSIS 先清理旧 `nodejs/` 再写入新版资源，新版 Node / npm / npx 可正常运行且工作区/配置/会话完整保留。
+- [ ] **应用内自动更新**：验证 `https://download.myagents.io/update/windows-x86_64.json` 与 `latest_win.json` 可访问，签名包后台下载、重启后保留待安装状态、点击安装后旧进程树清理并成功升级（完整机制见 [自动更新架构](../tech_docs/auto_update.md#windows-installer-handoff)）。
 
 ---
 
-## 注意事项
+## 平台注意事项
 
-### 窗口标题栏
-
-当前配置使用 `titleBarStyle: "Overlay"`，这是 macOS 风格。在 Windows 上需要额外配置：
-
-- 自定义标题栏按钮需要 Tauri 权限：`core:window:allow-minimize`、`core:window:allow-close`
-- 这些权限已在 `src-tauri/capabilities/default.json` 中配置
-
-### WebView2 依赖
-
-- Windows 10 (20H2+) 和 Windows 11 已预装 WebView2
-- NSIS 安装包会在需要时自动下载安装 WebView2
-- 便携版需要系统已有 WebView2（现代 Windows 默认已有）
-
-### 代码签名
-
-当前 Windows 版本**未签名**，用户首次运行时会看到 SmartScreen 警告：
-
-> "Windows 已保护你的电脑"
-
-用户需要点击"更多信息" → "仍要运行"。
-
-后续如需消除此警告，需购买 Windows 代码签名证书（EV 证书可直接获得信任）。
-
-### 路径问题
-
-测试时注意以下场景：
-
-- 用户名包含中文字符
-- 路径包含空格
-- 安装在非默认目录
+- **自定义标题栏**：`src-tauri/tauri.conf.json` 中 `"windows": []`，Windows 主窗口由 `src-tauri/src/lib.rs` 在启动时调用 `window.set_decorations(false)` 关闭系统标题栏，最小化/关闭等权限配置于 `src-tauri/capabilities/default.json`。
+- **WebView2**：Windows 10（20H2+）与 Windows 11 已预装；NSIS 安装器在缺失时通过引导程序自动补装，便携版依赖系统已有 WebView2。
+- **代码签名**：当前 Tauri 配置的 Windows Authenticode 证书指纹为空（可能触发 SmartScreen 提示）；Tauri Updater 的 `.sig` 为独立的 Minisign 签名，验收时分别核对。
 
 ---
 
-## 故障排查
+## 常见故障排查
 
-### 构建问题
+| 症状 | 原因与处理 |
+| --- | --- |
+| `error: linker 'link.exe' not found` | 安装 Visual Studio Build Tools 并勾选「Desktop development with C++」 |
+| `npm` 找不到或识别失败 | 确认已安装 Node.js 并重新打开 PowerShell 刷新 PATH |
+| `can't find crate for core` / `rustfmt` 缺失 | 执行 `.\scripts\ensure_rust_toolchain.ps1 -Targets x86_64-pc-windows-msvc` |
+| 前端构建 OOM | `build_windows.ps1` 默认设 `NODE_OPTIONS=--max-old-space-size=4096`，按需调高 |
+| PowerShell 脚本中文乱码 | 仓库 `.ps1` 文件统一使用带 UTF-8 BOM 编码保存 |
+| 安装后启动立即退出 | 检查是否缺少 WebView2 Runtime 或安装目录 `resources\nodejs\node.exe` |
+| Sidecar 启动失败 | 查看日志，或执行 `Get-Process -Name node` 与 `netstat -ano \| findstr "31415"` 排查端口占用 |
+| `rclone` 上传报 `AccessDenied` | 核对 `.env` 中的 R2 凭证与存储桶权限 |
 
-**Rust 编译失败**
-
-```
-error: linker `link.exe` not found
-```
-
-解决：确保已安装 Visual Studio Build Tools 并选择了 C++ 工作负载。
-
-**Node.js / npm 找不到**
-
-```
-npm : 无法将"npm"项识别为 cmdlet...
-```
-
-解决：
-1. 确认 Node.js 已安装：https://nodejs.org
-2. 重新打开 PowerShell 以刷新 PATH
-
-**Rust target / component 缺失**
-
-```
-can't find crate for `core`
-target may not be installed
-component 'rustfmt' is unavailable/not installed
-```
-
-解决：
-
-```powershell
-.\scripts\ensure_rust_toolchain.ps1 -Targets x86_64-pc-windows-msvc
-```
-
-**前端构建 OOM**
-
-```
-FATAL ERROR: Reached heap limit Allocation failed
-```
-
-解决：`build_windows.ps1` 已设置 `NODE_OPTIONS=--max-old-space-size=4096`，如仍不够可增大此值。
-
-**PowerShell 脚本中文乱码**
-
-解决：所有 `.ps1` 脚本已添加 UTF-8 BOM，如手动创建脚本需确保编码正确。
-
-**tauri.conf.json 解析错误**
-
-```
-Error: Invalid JSON
-```
-
-可能原因：Node.js 写入文件时添加了 BOM。解决方法见 `build_windows.ps1` 中的 BOM 移除逻辑。
-
-### 运行问题
-
-**应用启动后立即退出**
-
-可能原因：
-1. WebView2 未安装 - 安装 [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
-2. bundled Node.js 运行时缺失 - 检查安装目录 resources 下是否包含 `nodejs\node.exe`
-
-**Sidecar 启动失败**
-
-检查日志文件，或在 PowerShell 中查看进程：
-
-```powershell
-# 检查是否有 Node sidecar 进程
-Get-Process | Where-Object { $_.ProcessName -eq "node" }
-
-# 检查端口占用
-netstat -ano | findstr "31415"
-```
-
-### 升级体验问题
-
-**安装新版本时提示必须先卸载旧版本**
-
-**问题描述**：
-从 v0.1.6 升级到 v0.1.7 时，双击安装包后提示"建议卸载现有版本"，用户必须手动卸载后才能安装新版本。
-
-**根本原因**：
-Tauri NSIS 安装程序的默认行为会在检测到旧版本时推荐卸载。
-
-**解决方案**：
-
-1. **配置 allowDowngrades**（已在 v0.1.7 实施）
-
-   在 `src-tauri/tauri.conf.json` 中显式设置：
-   ```json
-   {
-     "bundle": {
-       "windows": {
-         "allowDowngrades": true,
-         "nsis": {
-           "installMode": "currentUser",
-           "languages": ["SimpChinese", "English"]
-         }
-       }
-     }
-   }
-   ```
-
-   效果：安装提示中应该提供"不卸载，继续"选项。
-
-2. **使用自动更新（推荐）**
-
-   最佳体验是不要手动安装，使用内置的自动更新功能：
-   - 应用启动时自动检测更新
-   - 后台下载更新包
-   - 提示用户"重启以更新"
-   - 自动安装，无需手动操作
-
-   详见 [自动更新系统](../tech_docs/auto_update.md)
-
-3. **验证测试步骤**
-
-   ```powershell
-   # 1. 确保已安装旧版本
-   # 2. 双击新版本安装包
-   # 3. 查看安装提示是否有"不卸载，继续"或"继续安装"按钮
-   # 4. 选择继续安装（不卸载）
-   # 5. 验证安装后版本号和用户数据是否保留
-   ```
-
-**注意事项**：
-- 覆盖安装后，用户数据（Projects、Providers）应该保留在 `%APPDATA%\MyAgents`
-- 如遇到 WebView 缓存问题，可清理 `%LOCALAPPDATA%\MyAgents\EBWebView`
-
-### 发布问题
-
-**rclone 上传失败**
-
-```
-ERROR : Failed to copy: AccessDenied
-```
-
-解决：检查 `.env` 中的 R2 凭证是否正确。
+更多构建期排障见 [构建问题排查指南](./build_troubleshooting.md)。
 
 ---
 
 ## 相关文档
 
-- [macOS 构建与发布指南](./build_and_release_guide.md) - macOS 版本构建流程
-- [自动更新系统](../tech_docs/auto_update.md) - 更新机制详解
-- [Node.js Sidecar 打包](../tech_docs/bundled_node.md) - 运行时打包机制
-
-## Cuse 内置桌面操作 Skill
-
-`build_windows.ps1` 与 `build_dev_win.ps1` 在打包前调用 `prepare-cuse-bundle.mjs x86_64-pc-windows-msvc`，获取最新完整 Skill+CLI 到 `bundled-skills/cuse/`；不恢复旧 MCP sidecar。下载/校验失败终止构建，客户端更新覆盖内容并保留用户全局关闭状态。详见 [Cuse bundle](../tech_docs/cuse_bundle.md)。
+- [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)
+- [macOS 构建与发布指南](./build_and_release_guide.md)
+- [Windows 平台架构](../tech_docs/windows_platform.md)
+- [Windows WebView2 跨端验证契约](../tech_docs/windows_cross_platform_review.md)
+- [自动更新架构](../tech_docs/auto_update.md)
+- [Bundled Node.js 运行时架构](../tech_docs/bundled_node.md)

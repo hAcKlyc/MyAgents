@@ -6,6 +6,7 @@
  * Atomicity is guaranteed by write-to-tmp → rename pattern.
  */
 
+import type { WorkerAgentConfig } from '../../shared/workerAgents';
 import {
   readFileSync,
   writeFileSync,
@@ -205,6 +206,7 @@ export interface AdminAppConfig {
 
 /** Minimal Agent config shape for admin operations */
 export interface AgentConfigSlim {
+  workerAgents?: WorkerAgentConfig[];
   mcpEnabledServers?: string[];
   mcpServersJson?: string;
   id: string;
@@ -291,6 +293,11 @@ function readConfigFile(path: string, requireExisting = false): AdminAppConfig {
   normalizeConfigMcpSelections(config);
   promoteAgentMcpJsonToGlobal(config);
   return config;
+}
+
+// Birth authorization must use the current authority, even when a recovery copy exists.
+export function loadCurrentConfig(): AdminAppConfig {
+  return readConfigFile(getConfigPath(), true);
 }
 
 export function loadConfig(): AdminAppConfig {

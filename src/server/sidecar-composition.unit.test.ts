@@ -74,6 +74,7 @@ describe('Sidecar production composition', () => {
     ['GET', '/api/im/peer-profile', 'common'],
     ['POST', '/api/im/peer-config', 'common'],
     ['POST', '/api/im/peer-config/compose', 'common'],
+    ['POST', '/api/im/agent-default-sync', 'common'],
     ['POST', '/api/im/session-tools', 'session'],
     ['POST', '/api/im/session-effort', 'session'],
     ['POST', '/api/im/session-model-selection', 'session'],

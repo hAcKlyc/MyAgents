@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { SiblingBoardCursor } from './sibling-session-board';
 
 import { isPendingSessionId } from '../../shared/constants';
 import { originFromMaterializationScenario, type SessionOrigin } from '../../shared/session-origin';
@@ -47,6 +48,11 @@ export type ProductSessionMaterializationResult = {
 // Session bootstrap (initializeAgent) or an explicit adapter reset selects an
 // identity.
 export let currentProductSessionId = '';
+let primaryBoard = new SiblingBoardCursor();
+export function prepareSiblingBoardForBinding(sessionId: string, liveIds: readonly string[]) {
+  return primaryBoard.prepare(sessionId, liveIds);
+}
+
 let allowLazySessionMaterialization = true;
 let pendingDesktopMaterialization: PendingProductSessionMaterialization | null = null;
 let pendingWorkspace: { sessionId: string; path: string; snapshot: SessionWorkspaceSnapshot } | undefined;
@@ -83,6 +89,7 @@ export function getCurrentProductSessionMetadata(): SessionMetadata | null {
 
 export async function setCurrentProductSessionId(nextSessionId: string): Promise<void> {
   if (currentProductSessionId && currentProductSessionId !== nextSessionId) await releaseSessionTranscriptForBinding(currentProductSessionId);
+  if (currentProductSessionId !== nextSessionId) primaryBoard = new SiblingBoardCursor();
   currentProductSessionId = nextSessionId;
   publishCurrentProductSessionEnv();
 }
@@ -549,23 +556,4 @@ export async function freezeCurrentProductSessionMetadata(options: {
   await saveSessionMetadata(metadata);
   allowLazySessionMaterialization = false;
   return { success: true, sessionId: targetSessionId, metadata };
-}
-
-export async function publishCurrentProductSessionMetadata(
-  createMetadata: (sessionId: string) => { metadata: SessionMetadata; snapshotKind: string },
-): Promise<{ sessionId: string; metadata: SessionMetadata; snapshotKind: string }> {
-  const targetSessionId = currentProductSessionId;
-  const existing = getCurrentProductSessionMetadata();
-  const result = existing
-    ? { sessionId: targetSessionId, metadata: existing, snapshotKind: 'existing' }
-    : { sessionId: targetSessionId, ...createMetadata(targetSessionId) };
-  if (!existing) await saveSessionMetadata(result.metadata);
-  // saveSessionMetadata admits V2 birth to the active writer. A published
-  // identity must also be visible to Rust Task/Goal readers before success.
-  const active = getActiveSessionTranscript(targetSessionId);
-  if (active && !await active.writer.flushForMutation()) {
-    throw new Error('Session metadata could not be published');
-  }
-  allowLazySessionMaterialization = false;
-  return result;
 }

@@ -26,6 +26,21 @@ pub fn remote_deadline(method: &str, layer: &str) -> Option<u64> {
     BUDGETS["remoteDeadlines"][method][layer].as_u64()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InnerAlpn {
+    pub legacy: &'static str,
+    pub session_get_blocks: &'static str,
+}
+
+pub fn inner_alpn() -> &'static InnerAlpn {
+    static INNER_ALPN: LazyLock<InnerAlpn> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schemas/innerAlpn.json")))
+            .expect("artifact inner ALPN identifiers")
+    });
+    &INNER_ALPN
+}
+
 macro_rules! validator {
     ($name:ident, $file:expr) => {
         static $name: LazyLock<jsonschema::Validator> = LazyLock::new(|| {

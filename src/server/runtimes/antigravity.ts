@@ -486,6 +486,7 @@ class AntigravitySession implements RuntimeProcess {
     readonly scenario: SessionStartOptions["scenario"],
     readonly productSessionId: string,
     readonly skipPermissions: boolean,
+    readonly workerUnattended: boolean,
     private readonly brainDirectory: string,
     private readonly authRetryDelaysMs: readonly number[] = ANTIGRAVITY_AUTH_RETRY_DELAYS_MS,
   ) {
@@ -519,6 +520,7 @@ class AntigravitySession implements RuntimeProcess {
       else this.receiveUpdate(params.update);
     });
     app.onRequest("session/request_permission", ({ params, signal }) => {
+      if (this.workerUnattended) return { outcome: { outcome: "cancelled" } };
       if (
         params.sessionId !== this.sessionId ||
         !["desktop", "im", "agent-channel"].includes(this.scenario.type) ||
@@ -606,6 +608,7 @@ class AntigravitySession implements RuntimeProcess {
       });
     });
     app.onRequest("elicitation/create", ({ params, signal }) => {
+      if (this.workerUnattended) return { action: "decline" };
       if (
         !(
           this.scenario.type === "desktop" ||
@@ -1792,6 +1795,7 @@ export class AntigravityRuntime implements AgentRuntime {
       options.scenario,
       options.sessionId,
       skipPermissions,
+      Boolean(options.workerUnattended),
       antigravityBrainDirectory(env),
       this.authRetryDelaysMs,
     );
@@ -1817,6 +1821,7 @@ export class AntigravityRuntime implements AgentRuntime {
       return {
         accepts: next => !s.exited && !s.connection.signal.aborted &&
           !s.requiresPermissionModeRestart(next.permissionMode) &&
+          s.workerUnattended === Boolean(next.workerUnattended) &&
           next.envPolicy?.proxy === options.envPolicy?.proxy &&
           next.scenario.type === options.scenario.type,
         stop: () => this.stopSession(s),

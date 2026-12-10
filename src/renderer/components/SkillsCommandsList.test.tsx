@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandItem, SkillItem } from '../../shared/skillsTypes';
@@ -77,6 +77,25 @@ describe('SkillsCommandsList project capability controls', () => {
       skills: [requiredSkill, { ...optionalSkill, enabled: false }],
       commands: [globalCommand],
     });
+  });
+
+  it('keeps the same cards on refresh and discards an older result', async () => {
+    const props = { scope: 'project' as const, agentDir: '/workspace', onSelectSkill: vi.fn(), onSelectCommand: vi.fn() };
+    const { rerender } = render(<SkillsCommandsList {...props} refreshKey={0} />);
+    const skill = await screen.findByText('review');
+    const command = screen.getByText('ship');
+    const pending: ((value: { success: true; skills: SkillItem[]; commands: CommandItem[] }) => void)[] = [];
+    apiMocks.get.mockImplementation(() => new Promise(resolve => pending.push(resolve)));
+
+    rerender(<SkillsCommandsList {...props} refreshKey={1} />);
+    rerender(<SkillsCommandsList {...props} refreshKey={2} />);
+    expect(screen.getByText('review')).toBe(skill);
+    expect(screen.getByText('ship')).toBe(command);
+
+    await act(async () => pending[1]({ success: true, skills: [optionalSkill], commands: [globalCommand] }));
+    await act(async () => pending[0]({ success: true, skills: [], commands: [] }));
+    expect(screen.getByText('review')).toBe(skill);
+    expect(screen.getByText('ship')).toBe(command);
   });
 
   it('loads project and global cards once, hides required switches, and persists an exact toggle', async () => {

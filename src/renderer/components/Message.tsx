@@ -38,6 +38,7 @@ import {
   SESSION_EVENT_TAG,
   SPACE_ISSUE_CONTEXT_TAG,
   TASK_COMMENT_TAG,
+  hasLiteralReminderTail,
   parseLeadingSystemReminder,
   parseSessionSendRequestDisplay,
 } from '../../shared/systemReminder';
@@ -336,6 +337,8 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     return () => cancelAnimationFrame(rafId);
   }, [message.role, userExpanded, userOverflows, USER_COLLAPSE_HEIGHT, notifyRowLayoutChanged]);
 
+  if (message.role === 'assistant' && message.silentHeartbeat) return null;
+
   if (message.role === 'user') {
     const rawUserContent = typeof message.content === 'string' ? message.content : '';
 
@@ -363,7 +366,8 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     const displaySource = reminder.hasReminder
       ? (reminder.visibleText || sessionSendRequest?.payload || '')
       : rawUserContent;
-    const userContent = reminder.body.includes('<CHANNEL_CONTEXT version="1">') ? displaySource : displaySource
+    const literalReminderTail = hasLiteralReminderTail(reminder.body);
+    const userContent = literalReminderTail ? displaySource : displaySource
       .replace(/<\/?system-reminder>/g, '')
       .replace(/<\/?HEARTBEAT>/g, '')
       .replace(/<\/?MEMORY_UPDATE>/g, '')
@@ -454,7 +458,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                 )}
                 {hasText && (
                   <div className="user-message-content text-[var(--ink)]">
-                    <Markdown preserveNewlines allowSetextHeadings={false}>{userContent}</Markdown>
+                    <Markdown preserveNewlines allowSetextHeadings={false} literalReminderTail={literalReminderTail}>{userContent}</Markdown>
                   </div>
                 )}
               </div>

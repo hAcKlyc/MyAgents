@@ -1,132 +1,126 @@
 # Multi-Agent Runtime 架构
 
-> 本文定义 builtin、DSH、Claude Code、Codex 与 Antigravity 如何接入同一 Product Session。Runtime 的安装版本、完整 RPC schema 和字段枚举以锁文件、生成类型与实现为准，不在本文维护副本。
+> 本文说明内置 Claude Agent SDK（`builtin`）、Integrated DSH、Claude Code、Codex 与 Antigravity CLI 如何接入统一的 Product Session。各 Runtime 的安装版本、完整 RPC schema 与字段枚举以锁文件、生成类型和源码为准，本文不另抄副本。
 
 ## 1. 总体边界
 
 ```text
 routes
   -> session-engine/selector.ts
-      -> builtin-adapter.ts  -> agent-session.ts       -> Claude Agent SDK
-      -> integrated-adapter.ts -> DSH RuntimeProcessHost -> native DSH
-      -> external-adapter.ts -> external-session.ts    -> AgentRuntime
-                                                         |- Claude Code CLI
-                                                         |- Codex app-server
-                                                         `- Antigravity CLI (ACP)
+      -> builtin-adapter.ts  -> agent-session.ts -> Claude Agent SDK
+      -> external-adapter.ts -> external-session.ts -> AgentRuntime
+                                                      |- Integrated DSH (RuntimeProcessHost)
+                                                      |- Claude Code CLI
+                                                      |- Codex app-server
+                                                      `- Antigravity CLI (ACP)
 ```
 
-`SessionEngine` 是 route 面向当前 Session Runtime 的唯一 facade。Route 只做请求校验和响应映射，不自行判断 builtin/integrated/external，也不直接 import Runtime owner。
+`SessionEngine` 是路由层访问当前 Session Runtime 的唯一入口。Route handler 只负责请求校验与响应映射，不得自行分支判断 builtin / integrated / external，也不得直接引入具体 Runtime 模块。
 
-Runtime 抽象统一的是产品行为，不是 mutable state：
+Runtime 抽象统一的是产品行为，而不是共享可变状态：
 
-- Product Session identity、metadata 与 transcript 仍由 Session 层拥有；
-- builtin 独立拥有 SDK Query 状态；Integrated DSH 与 external Runtime 复用 external-session 的 queue/config/transcript owners，各 adapter 拥有自己的原生执行状态；
-- `src/server/session-core/` 只共享无副作用 policy；
-- 不为某个 Runtime 不支持的能力建立伪对称 stub；adapter 返回明确 capability/unsupported 结果。
+- Product Session 身份、元数据与产品历史由 Session 层管理；
+- `builtin` 独立维护 SDK Query 状态；Integrated DSH 与外部 Runtime 复用 `external-session` 的队列、配置与历史模块，各 adapter 各自管理底层原生执行状态；
+- `src/server/session-core/` 只放无副作用的纯策略逻辑；
+- 某 Runtime 不支持的能力应通过 capability 或明确错误表达，不做伪对称的空实现。
 
-Session identity、恢复与配置 snapshot 见 [`session_architecture.md`](session_architecture.md)。
+Product Session 身份、恢复、配置快照及 Fork / Rewind / Retry 通用产品规则见 [`session_architecture.md`](session_architecture.md)。
 
-## 2. SessionEngine 契约
+## 2. SessionEngine 接口规范
 
-`src/server/session-engine/` 统一承担以下产品语义：
+`src/server/session-engine/` 统一承载以下产品操作：
 
-- desktop、IM、Inbox 与 scheduled turn 的 admission；
-- stop by exact domain owner and queue id；
-- live state、stream replay、latest result、completion terminal 与 config snapshot 读取；
-- Rewind、Fork、Retry、desktop reset 与已证明的 surface migration；
-- model、permission、reasoning、MCP、Agent、Plugin 与 interaction scenario 配置入口；
-- 按 adapter 能力提供 pre-warm、diagnostics 与 native compact。
+- 桌面、IM、Inbox 与定时任务轮次的入队与接收；
+- 按精确业务持有者（domain owner）和 `queueId` 执行停止；
+- 实时状态、流式重放、最新结果、终态摘要与配置快照读取；
+- Rewind、Fork、Retry 与 Runtime 侧的 Product Session 绑定；
+- 模型、权限、推理强度、MCP、Agent、Plugin 与交互场景配置；
+- 按 adapter 能力提供 pre-warm、运行期诊断与原生上下文压缩（compact）。
 
-`product-session-binding.ts` 是 Product Session prepare/commit/rollback 的事务入口。adapter 只能在完成自身 Runtime 清理和绑定后提交产品 identity；SDK UUID、Codex thread id 等 native identity 不进入这里。
+`product-session-binding.ts` 是 Product Session `prepare / commit / rollback` 的事务入口。adapter 必须先完成底层 Runtime 准备再提交产品绑定，原生 Session / thread ID 始终与 Product Session ID 分离。桌面「新对话」由 App 与 Rust 发布新 Session 并交接原 Tab，见 [Session §4.4](session_architecture.md#44-rewindforkretry-与-reload-anchor)。
 
-`runInjectedTurn()` 等同步入口必须等待真实 terminal settlement，并使用 adapter 的成功分类。`isBusy() === false` 或进程退出都不等于 turn 成功。
+`runInjectedTurn()` 等同步入口必须等待真实的终态结果，并读取 adapter 的成功分类：`isBusy() === false` 或进程退出均不代表 turn 成功。跨 Runtime 的读取接口一律返回不可变快照，REST 恢复、后台完成态、通知及 Task / Goal 不得猜测 Runtime 类型或读取内部状态。
 
-所有跨 Runtime read API 返回 immutable snapshot。REST restore、BackgroundCompletion、通知与 Task/Goal 不再猜 Runtime 类型，也不读取 owner internal。
-
-## 3. 中性合同
+## 3. 统一接口与事件规范
 
 ### 3.1 `AgentRuntime`
 
-外部 Runtime 实现 `src/server/runtimes/types.ts` 中的 `AgentRuntime`：检测与模型发现、启动/恢复、发送、权限响应、停止，以及可选的 steer/config/native operation。接口只描述 transport 能力，Session lifecycle 由 external-session owner 编排。
+外部与集成 Runtime 实现 `src/server/runtimes/types.ts` 中的 `AgentRuntime`：安装检测与模型发现、启动/恢复、消息发送、权限响应、停止，以及可选的同轮插入（steer）、配置应用与原生操作。该接口只封装传输与协议能力，Session 生命周期由 `external-session` 编排。
 
 ### 3.2 `UnifiedEvent`
 
-各协议先归一化为 `UnifiedEvent`，再由 external session 转为产品事件和 transcript：
+各底层协议先归一化为 `UnifiedEvent`，再由 `external-session` 转为产品事件与历史记录：
 
-| 类别 | 产品语义 |
-|---|---|
-| text / thinking | 流式内容块 |
-| tool use / result | 工具生命周期与附件 |
-| permission / question | 结构化交互请求 |
-| session / turn terminal | 进程、turn 与成功状态 |
-| usage | turn token 与 context snapshot |
-| runtime tool catalog | 当前 generation 实际加载的工具目录 |
-| diagnostics | auth、env、MCP、extension 等运行状态 |
-| agent plan | Runtime 原生计划的 transient UI 投影 |
+| 事件类别 | 产品语义 |
+| --- | --- |
+| text / thinking | 流式正文与思考块 |
+| tool use / result | 工具调用生命周期与附件 |
+| permission / question | 审批与结构化提问请求 |
+| session / turn terminal | 进程、轮次与最终成功状态 |
+| usage | 轮次 token 用量与上下文占用快照 |
+| runtime tool catalog | 当前进程实例实际加载的工具目录 |
+| diagnostics | 鉴权、环境、MCP、扩展等运行状态 |
+| agent plan | Runtime 原生计划的临时 UI 视图 |
 
-协议 delta 不写原始正文日志；成功 terminal 后只输出有界、脱敏的 assistant summary。新增 Runtime 事件应先进入这个中性合同，不在 Renderer 建协议专属分支。
+协议增量内容不写入原始正文日志；成功结束后只输出有界、脱敏的摘要。新增 Runtime 事件应先纳入 `UnifiedEvent`，不在前端为单个协议新增专属分支。
 
-### 3.3 类型归属
+### 3.3 中性类型归属
 
-跨 Runtime 或跨进程的类型放在最窄的中性模块：
+跨 Runtime 或跨进程共享的类型放在最窄的无副作用模块中：
 
 - `src/shared/types/runtime.ts`：`RuntimeType` 与共享展示类型；
-- `src/server/provider-types.ts`：Server provider identity/env 类型；
-- `src/shared/types/tool-input.ts`：Renderer/Sidecar 共用的工具输入；
-- `src/server/session-core/`：queue、terminal、activity、MCP 与 config pure policy。
+- `src/server/provider-types.ts`：服务端 Provider 身份与环境类型；
+- `src/shared/types/tool-input.ts`：前后端共用的工具输入结构；
+- `src/server/session-core/`：队列、终态、活跃度、MCP 与配置纯策略。
 
-中性类型不拥有进程、SessionStore、SSE 或文件系统副作用。
+## 4. Runtime 身份与来源
 
-## 4. Runtime identity 与来源
+外部 Runtime 除 `RuntimeType` 外还携带 `runtimeSource`：
 
-外部 Runtime 除 `RuntimeType` 外还带 `runtimeSource`：
+| 来源 | 管理方 |
+| --- | --- |
+| `system-cli` | 用户自行安装、登录和配置的本机 CLI |
+| `managed-provider` | MyAgents 管理的二进制、安装清单、登录态与受管扩展 |
 
-| Source | Authority |
-|---|---|
-| `system-cli` | 用户安装、登录并配置的本机 CLI |
-| `managed-provider` | MyAgents 管理二进制、安装、登录与可投影扩展 |
+同为 Codex，两种来源也不能共用进程或混用配置。Rust 在每次 Sidecar ensure 开始时解析一次完整 `RuntimeIdentity(runtime + source)`，复用校验与进程启动使用同一份快照，中途不重新读取 Agent 配置。
 
-同为 Codex，两个 source 也不能复用进程或混用配置。Rust 在一次 Sidecar ensure attempt 开始时解析完整 `RuntimeIdentity(runtime + source)`；复用校验与 spawn 使用同一快照，不能在中间重新读取 Agent 配置。
+显式选择系统 CLI 优先于 Provider 兼容映射。托管 Provider 的就绪状态由自身开关、安装清单与认证态决定，独立于系统 CLI 检测。
 
-显式 system CLI 选择优先于 provider compatibility projection。Managed provider 的 readiness 由自己的 provider gate、安装清单与认证状态裁决，独立于 system CLI 的检测和安装。
+托管 Codex（Managed Codex，界面名 `MyAgents (Codex)`）的 Agent 偏好为 `{ family: 'managed-provider', id: 'managed-codex' }`，兼容字段为 `runtime: 'codex'` 与 `runtimeConfig.source: 'managed-provider'`；模型、权限与推理强度保存在 `runtimeConfig`。切换运行环境保留普通 Provider 偏好，SDK 与 DSH 的模型列表仅展示各自支持的普通 Provider。CLI 中 `--providerId codex-sub` 继续作为托管来源别名，`--runtime codex` 选择系统 CLI。
 
-MyAgents (Codex) 的 Agent 偏好是 `{ family: 'managed-provider', id: 'managed-codex' }`，兼容字段为 `runtime: 'codex'` 和 `runtimeConfig.source: 'managed-provider'`。模型、权限和推理强度属于 runtimeConfig。切换运行环境保留普通 Provider 偏好，SDK 和 DSH 的模型列表仅提供各自可用的普通 Provider。CLI 的 `--providerId codex-sub` 继续作为托管来源的别名，`--runtime codex` 选择系统 CLI。
+启动期 v2 配置迁移在配置锁内按有效旧身份转换 Agent，保留只读历史渠道设置并清理全局 `codex-sub` 默认值，随后在 Project 锁内清除唯一归属托管 Agent 的旧 `codex-sub` 模型组合；两步均成功后写入版本标记，重试从已转换状态继续。TS 与 Rust 在迁移前共用相同的旧身份识别规则。
 
-启动时 v2 迁移在配置锁内按有效旧身份转换 Agent，保留只读的历史渠道设置，清理全局 codex-sub 默认值，再在 Project 锁内清除唯一归属于托管 Agent 的旧 codex-sub 模型组合。两个步骤成功后标记版本，重试从已经转换的配置继续。TS 与 Rust 在迁移前使用相同的旧身份规则。
+全局模型目录使用 Rust 当前探测的系统 CLI 路径与匹配 PATH，缓存随启动目标版本失效；已有会话继续读取自身运行时目录。拥有配置快照的桌面 / Task / IM Session 持久化完整执行身份与配置，Agent Channel 的模型、Provider、权限与 MCP 同样服从该 Session；默认重载不改写旧会话，显式切模经 `SessionEngine` 在空闲或下一轮生效。埋点与执行身份校验必须携带完整 `source`，避免混淆托管与系统用量。
 
-桌面全局型号目录使用 Rust 当前探测出的系统 CLI 路径和匹配的 PATH，型号缓存随该启动目标的版本变化。已有会话的目录继续由会话运行时提供。
+Claude SDK 与 DSH 的权限菜单文案可以相似，底层参数键各自独立。Agent 配置写入器在切换内置运行环境时，于同一次原子写中清理 `runtimeConfig` 与外来 `permissionMode`（未显式指定时回落到目标默认值）；读取旧配置时跳过外来权限值，菜单展示与请求发送使用同一解析结果。
 
-owned desktop/Task/IM Session 持久化完整执行 identity 与配置 snapshot；Agent Channel 的 model/provider/permission/MCP 选择同样服从 Session。默认 reload 不改旧会话，也不触发 drift rotation；显式模型选择经 SessionEngine operation 应用，忙时下一轮生效。Analytics 和真实执行身份检查须携带完整 source，不能把 managed 与 system usage 合并。
-
-Claude SDK 与 DSH 的权限展示名称可以相同，传参词汇仍各自独立。Agent 配置 writer 切换内置运行环境时，在同一次原子写入中清理 `runtimeConfig` 和不属于目标运行环境的顶层 `permissionMode`；未显式选择目标权限时使用目标默认值。已有旧配置由 Renderer 与服务端按当前运行环境读取，跳过外来权限值；菜单显示与发送使用同一个解析结果，不按文案转换 key。
-
-Managed Runtime 的目标下载版本以 `src/shared/managed-codex-runtime.json` 为唯一锁定源；当前进程使用安装器已经原子发布并校验的 installed identity。更新下载期间不得因为目标锁变化而阻断现有健康版本或已有 Session。
+托管 Codex 的目标下载版本以 `src/shared/managed-codex-runtime.json` 为唯一锁定源，运行期以安装器原子发布并校验后的 `installed.json` 为准；下载更新期间不阻断现有健康版本或运行中会话。
 
 ### Launcher 系统 CLI 更新
 
-Launcher 先用 `cmd_detect_runtimes` 发现安装，运行环境菜单打开后再用 `cmd_system_cli_versions` 异步读取外部 CLI 版本。版本读取失败不改变安装状态。Rust 的 `system_cli_update` 持有用户主动触发的原生更新进程，使用与发现一致的绝对入口和 PATH。更新请求校验实际安装身份，原生 Claude 验证入口经过安装器管理的启动器，npm Codex 验证 shim 与 `npm root -g` 属于同一安装，原生 Antigravity 由其 updater 替换实际入口。其他无法定位写入目标的安装由对应 CLI 的终端入口管理。
+Launcher 先通过 `cmd_detect_runtimes` 探测安装路径，打开运行环境菜单后再经 `cmd_system_cli_versions` 异步读取版本号（读取失败不改变安装状态）。用户触发更新时，Rust `system_cli_update` 使用与探测一致的绝对入口和 PATH 启动原生更新进程，并按安装类型校验写入目标：原生 Claude 验证安装器启动器，npm Codex 验证 shim 与 `npm root -g` 归属同一安装，原生 Antigravity 由自身 updater 替换入口；其余无法定位写入目标的安装交由终端自行更新。
 
-结果以更新后的同一启动入口为准。Claude Code 和 Antigravity 明确返回已最新且版本一致时可显示该状态。Codex 更新的成功退出可能包含同版本的 npm 安装，使用版本对比判断结果。菜单关闭不取消更新。App 退出通过已有进程准入与终止流程处理，不改动既有聊天的 Runtime binding。
+更新结果以同一启动入口的更新后版本为准：Claude Code 与 Antigravity 返回已最新且版本一致时显示最新；Codex 退出码为 0 时可能重装了同版本，需以版本对比判定结果。关闭菜单不取消更新，应用退出走既有进程终止流程，不改动现有会话的 Runtime 绑定。
 
-### Integrated DSH identity
+### Integrated DSH 身份
 
-打包时的 DSH 来源由 [构建资源准备](build_resource_preparation.md#integrated-dsh-构建来源) 选定。Release lock 是正式包的 authority；显式本地 Dev 构建从已验证 handoff 派生一次性 effective lock。两种来源都在打包前冻结相同的 TypeScript/Rust 运行身份，不进入 Agent 设置或 Session 可变配置。
+打包时的 DSH 来源按 [构建资源准备](build_resource_preparation.md#integrated-dsh-构建来源) 确定：正式包以 Release 锁为准，显式本地 Dev 构建由已验证 handoff 派生一次性 effective lock；两种来源在打包前统一冻结 TypeScript 与 Rust 运行身份。
 
-DSH 是受控分发的 Integrated Runtime。`shared/integrated-runtimes/resolver.ts` 结合 distribution policy、Agent `runtimePreference`、Provider constraint 与 readiness，解析 `EffectiveRuntimeBinding`。产品发行版始终开放 Runtime 选择；Agent 未明确选择时，新 ordinary-provider Session 使用 allowlisted `config.defaultIntegratedRuntime` 或构建默认，明确选择则优先。通用设置中的“Agent 功能设置”配置此默认值，仅影响新 Session，不将显示的默认值自动写回 Agent。 Rust 按工作区的 `Project.agentId` 解析新 Session 身份时也必须保留明确的 builtin 结果；`None` 只表示无法确定 Agent 身份，不能用来表示 SDK，否则调用方会再次套用全局默认。已有 Session 优先读取 frozen `runtimeBinding`，未知组合只允许历史读取，不能静默回退 builtin。
+`src/shared/integrated-runtimes/resolver.ts` 结合发行策略、Agent `runtimePreference`、Provider 约束与就绪状态解析 `EffectiveRuntimeBinding`。正式发行版始终开放 Runtime 选择：普通 API Provider 上，Agent 明确选择优先，未指定时使用白名单内的 `config.defaultIntegratedRuntime` 或构建默认（仅影响新 Session，不自动写回 Agent）。Rust 按 `Project.agentId` 解析新 Session 身份时必须保留显式 `builtin` 结果，`None` 仅表示无法确定 Agent 身份，不可误用为 SDK 标记。已有 Session 优先读取冻结的 `runtimeBinding`，未知组合仅允许读取历史，不得静默回退到 SDK。
 
-`SessionEngine` selector 将 DSH 交给 integrated adapter，其实现复用 external-session 的队列、交互、transcript 和配置 owner；调用方判断 SDK 专属路径时使用 `engine.kind === 'builtin'`，不能把所有非 external engine 当作 SDK。
+`SessionEngine` selector 将 DSH 交给 `integrated` adapter（内部复用 `external-session` 基础设施）。调用方识别 SDK 专属路径时必须判断 `engine.kind === 'builtin'`，不可将所有非 `external` 引擎都当成 SDK。
 
 ## 5. 各 Runtime 协议
 
-### 5.1 builtin Claude Agent SDK
+### 5.1 Builtin Claude Agent SDK
 
-builtin 直接调用 SDK，并通过常驻 `messageGenerator()` 复用一个 Query。`agent-session.ts` 是 public facade；真实 lifecycle、queue、turn、config 与 transcript owners 位于 `src/server/builtin-session/`。
+`builtin` 直接调用 Claude Agent SDK，通过常驻 `messageGenerator()` 复用单个 Query。`src/server/agent-session.ts` 作为公共入口，状态按职责拆分到 `src/server/builtin-session/`。
 
-SDK `system_init`、terminal、MCP status 与 background task 都必须绑定 exact Query authority。旧 Query 或旧 generation 的迟到事件不能更新当前 Session。MCP startup observation 是 soft gate；MCP map mutation/replacement 是 turn-boundary correctness fence。详细规则见 [`session_architecture.md`](session_architecture.md)。
+SDK 的 `system_init`、终态、MCP 状态与后台任务均绑定到精确的 Query 实例，旧 Query 或旧进程实例的迟到事件一律丢弃。MCP 启动观察为软门禁，MCP 变更与重建为轮次边界的正确性栅栏。详规见 [`session_architecture.md`](session_architecture.md)。
 
 ### 5.2 Claude Code
 
-Claude Code 使用 `-p` 模式与 NDJSON stdio。每个 turn 启动一个进程，后续 turn 通过 native session id resume：
+Claude Code 采用 `-p` 模式与 NDJSON stdio，每轮启动独立进程，后续轮次以原生 session ID resume：
 
 ```text
 stdin user message
@@ -135,304 +129,251 @@ stdin user message
 -> process exit
 ```
 
-每个 `claude -p` 子进程独立解析 NDJSON，包括并行标题生成。只有当前主进程能提交 Session 的续接 ID。`result.is_error` 为真时按失败结算，即使 subtype 为 success。权限模式使用 CLI 当前支持的 native vocabulary；产品权限只在 Runtime boundary 做可证明的映射。
+每个 `claude -p` 子进程（含并行标题生成）独立解析 NDJSON，仅主进程可提交续接 ID。`result.is_error` 为真时一律按失败处理，即便 `subtype` 为 `success`。权限模式使用 CLI 原生参数，并在 Runtime 边界与产品权限做显式映射。
 
-系统 Claude Code CLI 的权限菜单与快捷键轮换只提供 Accept Edits、Bypass Permissions、Don't Ask。Manual、Auto、Plan 仍属于支持的运行参数，已有会话保留原权限并显示实际模式；隐藏菜单项不修改持久化权限。
+系统 Claude Code CLI 的权限菜单与快捷键轮换提供 Accept Edits、Bypass Permissions、Don't Ask；Manual、Auto、Plan 仍作为合法运行参数保留，已有会话继续按原权限执行并如实展示，菜单隐藏项不改写已持久化权限。
 
-每次启动主进程时，通过 `--settings` 将 Session 当前可用的关联目录写入原生 `permissions.additionalDirectories` 和 `permissions.workingDirectoriesAsGiven`。有 SessionStart hook 时复用其设置文件，否则以内联设置传入。主目录继续作为进程 cwd。
+每次主进程启动通过 `--settings` 将当前 Session 可用的关联目录写入原生 `permissions.additionalDirectories` 与 `permissions.workingDirectoriesAsGiven`（存在 SessionStart hook 时复用该设置文件，否则内联传入），主目录仍作为进程 `cwd`。
 
-真实 Claude Code 2.1.310 在 init 前中止时没有 stdout Session ID。在未登录环境中，新建与并行标题进程可输出各自的 init，恢复和压缩请求可能直接返回执行错误，工具审批未能进入。故保留 SessionStart hook。每次主进程启动生成独立设置文件，Sidecar 按启动标识校验回调，退出或启动失败时注销并清理文件。共享的只读 forwarder 通过 Sidecar `process.execPath` 启动，不从外部 CLI 的 PATH 寻找 Node。生成的 command 使用 Bash 安全参数引用并声明 `shell: bash`（Windows 使用产品已有 Git Bash）；保留 2.1.119/2.1.138 的旧 command-hook 支持，不依赖 2.1.139 新增的 `args`。外部 Runtime 与 AI Shell 的环境策略保持独立。
+由于部分 CLI 版本在 `init` 前中止时不会向 stdout 输出 Session ID，MyAgents 保留 SessionStart hook：每次主进程启动生成独立设置文件，Sidecar 按启动标识校验回调并在退出或失败时清理。只读 forwarder 固定由 Sidecar 的 `process.execPath` 启动，不从外部 PATH 查找 Node；hook 命令使用安全的 Bash 引号与 `shell: bash`（Windows 走内置 Git Bash），兼容旧 command-hook 形态而不依赖新版本专属 `args` 字段。外部 Runtime 与 AI Shell 的环境策略保持独立。
 
-IM/Agent Channel 通过 `native-card` 或 `text` 承接同步 `AskUserQuestion` 时，启动策略必须保留 stdio permission channel。full-agency 对普通工具可以 fast-path，但不能用 bypass mode 吞掉结构化提问。
+当 IM / Agent Channel 经 `native-card` 或 `text` 承接同步 `AskUserQuestion` 时，必须保留 stdio 权限通道；高权限模式可对普通工具快速放行，但不可用 bypass 吞掉结构化提问。
 
+<a id="53-codex"></a>
 ### 5.3 Codex
 
-Codex 使用 JSON-RPC 2.0 app-server。同一活跃进程跨轮复用，进程释放后用原生 thread ID 恢复，详见 [后台 Chat Tab 休眠](./session_architecture.md#后台-chat-tab-休眠)。adapter 拥有 initialize、thread start/resume/read/fork、turn start/steer/interrupt、权限请求与订阅关联。
+Codex 使用 JSON-RPC 2.0 `app-server`，同一活跃进程跨轮复用，进程释放后以原生 thread ID 恢复（详见 [后台 Chat Tab 休眠](./session_architecture.md#后台-chat-tab-休眠)）。adapter 负责 `initialize`、`thread/start|resume|read|fork`、`turn/start|steer|interrupt`、权限请求与订阅关联。
 
-原生 `webSearch.results`（standalone 搜索的 opaque JSON）必须保留在既有 `WebSearch` tool-result 的 `{results, answer}` 中；`answer` 保留 query/action 摘要，不能用查询顺序或 `openPage.url` 猜测 `ref_id` 的来源。无 results 的 hosted/旧协议保留原摘要。assistant 的 delta / nativeText 与产品 transcript 保留原文；引用的可读投影属于展示层，不改写 native history 或流式 offset。
+#### 模型目录、推理强度与配置
 
-完成 initialize 后，模型目录、Skills 配置与扫描、原生 config/read 并行；Skills 扫描仍等待根目录配置完成，原生配置读取失败仍阻止 Session 启动。Managed Codex 的推理档位以实际 app-server `model/list` 返回的 `supportedReasoningEfforts` / `defaultReasoningEffort` 为权威，完整读取分页并透传到 RuntimeModelInfo 与 Provider 模型目录。聊天使用 Tab API 读取本 Session 已有进程的能力，不能借用 Global Sidecar 对新安装版本的目录。启动器与 Agent 配置使用安装版本的目录；刷新失败不改写用户选择。
+- `initialize` 完成后并行拉取模型目录、Skills 配置/扫描与原生 `config/read`（Skills 扫描等待根目录配置，原生配置读取失败阻断启动）。
+- 托管 Codex 的推理档位以当前 `app-server` 的分页 `model/list` 返回的 `supportedReasoningEfforts` / `defaultReasoningEffort` 为准；聊天窗通过 Tab API 读取本 Session 活跃进程目录，不借用 Global Sidecar 目录；启动器与 Agent 设置使用已安装版本目录，刷新失败不改写用户选择。
+- 托管 Provider 的可执行前提为「已启用、安装可用、鉴权有效」，不要求模型目录非空。目录属于 ConfigProvider 临时发现状态：同安装/账号刷新失败保留上次结果，身份变化清空旧目录；未选具体模型时仍可创建新会话（冻结托管绑定、`runtimeSource` 与 `codex-sub`，由 `app-server` 采用原生默认模型），仅选中具体模型时冻结模型与 `providerExecutionIdentity`。
+- Agent 设置将托管 Codex 的具体模型、权限与推理强度写入 `runtimeConfig`，工具选择沿用 Agent MCP 配置。新建桌面会话省略 `model` 时继承 Agent，传 `null` 时由 CLI 选默认模型，传具体 ID 时冻结模型；切换模型保留仍受支持的推理档位（目录缺失时保留现值）。
+- 推理强度存储保留原始字符串及 `default` 哨兵，不对未来档位做固定枚举过滤。系统 Codex 清除已下发覆盖时必须显式下发默认档位（优先原生配置，其次模型目录；省略字段会保留旧值；无法确定默认值时返回可操作错误）。
+- 系统 Codex 使用同一可执行文件、工作目录和环境运行 `codex mcp list --json` 判定原生有效服务名；追加项经独立启动参数传入，遇名称冲突或目录不可确认时在对应工具行发布跳过原因。
 
-Managed Provider 的可执行前提是启用、安装可用与鉴权有效，不包括模型目录非空。目录属于 ConfigProvider 的临时发现状态：同一安装 / 账号刷新失败保留已发现模型，身份变化丢弃旧目录，输入框模型菜单展示加载 / 错误并提供显式刷新。保存的 Agent、Workspace、Provider 默认模型与 Session 执行模型不因目录失败而清空或替换；未选具体模型时仍可出生，Session 冻结 managed binding、来源和 codex-sub，由 app-server 使用原生默认模型。仅用户选择具体模型时，Session 才保存模型及对应的 providerExecutionIdentity。
+#### 权限、沙箱与关联目录
 
-Agent 设置将托管 Codex 的具体模型、权限和推理强度写入该 Agent 的 `runtimeConfig`，工具选择沿用 Agent 的 MCP 配置，新桌面会话在出生时采纳这套设置。「默认模型」会清除具体模型选择，原生目录标记默认项时显示其名称。桌面出生请求省略 `model` 时继承 Agent，传 `null` 时由 CLI 选默认模型，传具体 ID 时冻结该模型及对应的执行身份。换模型时保留仍受支持的推理档位，目录缺失时保留现有选择。
+托管 Codex 与系统 Codex 共用相同的权限预设与原生参数映射：
 
-推理强度存储保留原始字符串及 `default` sentinel，Codex transport 不使用固定枚举过滤未来档位。Managed Codex 在当前进程内解析每轮有效 effort，显式支持值原样传递，默认或已知不支持值使用模型默认。系统 Codex 同样使用原生模型目录，用户的显式档位通过 `turn/start` 应用。清除已下发的覆盖时，系统 CLI 优先采用原生配置为当前模型提供的可用默认档位，否则采用模型目录的默认值。尚未覆盖的原生默认值可以省略。清除覆盖时必须显式发送默认档位，因为省略字段会保留旧值。无法获知确切默认值时返回可操作的错误。用户主动切换模型时，UI 一并保存兼容档位或恢复默认。能力加载本身不写回 Agent/Session。
+| 菜单文案 | 持久化模式 | `approvalPolicy` | `sandbox` | `approvalsReviewer` |
+| --- | --- | --- | --- | --- |
+| 请求批准 | `auto-edit` | `on-request` | `workspace-write` | `user` |
+| 帮我批准 | `full-auto` | `on-request` | `workspace-write` | `auto_review` |
+| 完全访问权限 | `no-restrictions` | `never` | `danger-full-access` | `user`（无原生审批请求） |
+| 历史只读会话 | `suggest` | `untrusted` | `read-only` | `user` |
 
-系统 Codex 使用同一可执行文件、工作目录和环境运行 `codex mcp list --json` 裁决原生有效服务名。追加项在独立 app-server 启动参数中投影，原生名称冲突或目录无法确认时，当前代次在对应工具行发布跳过原因。
+新交互会话未指定权限时默认 `full-auto`。历史 `suggest` 与旧产品 `plan` 继续以只读恢复，打开菜单不改写历史值；升级前托管来源显式保存的 `auto-edit` 转为人工审核，用户可改选「帮我批准」。`thread/start`、`thread/resume` 与每轮 `turn/start` 均显式传入 `approvalsReviewer`，并由 `thread/start|resume` 的回执确认生效值（未启用请求的 `auto_review` 时报不支持）。
 
-内置 MyAgents (Codex) 与系统 Codex CLI 共用相同的权限预设。下表按 app-server 收到的原生参数列出。
+进程内保存当前实例的工作区沙箱基线：从 `config/read` 读取网络、额外可写根和临时目录排除规则，并以 `thread/start|resume` 返回的有效 `workspaceWrite` 策略校准，从完全访问切回时仍沿用该基线。不得用 `thread/resume` 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 `networkAccess=false`。未获批 `command/exec` 代理探针受网络限制只表示需要审批，不能据此判整个 Codex 不可用。MyAgents Host Tool 的审批仍归客户端 dispatcher，不受原生 `auto_review` 绕过。
 
-| 两种来源的菜单 | 持久化模式 | approvalPolicy | sandbox | approvalsReviewer |
-|---|---|---|---|---|
-| 请求批准 | auto-edit | on-request | workspace-write | user |
-| 帮我批准 | full-auto | on-request | workspace-write | auto_review |
-| 完全访问权限 | no-restrictions | never | danger-full-access | user（无原生审批请求） |
-| 历史只读会话 | suggest | untrusted | read-only | user |
+存在可用关联目录时，托管与系统 Codex 均在初始化时声明 `experimentalApi`，以便在 `thread/start|resume` 与 `turn/start` 传入 `runtimeWorkspaceRoots`；`experimentalRawEvents` 独立控制，仅用于托管 Codex 新线程。`requiredHumanApproval` 为独立实验能力，当前未接入强制真人单次交互前不声明此能力，避免原生 `prompt-user` 降级放行。
 
-新交互会话没有指定权限时使用 full-auto。历史 suggest 或旧产品 plan 继续以只读模式恢复，三个可选项均不会在打开菜单时改写历史值。升级前托管来源显式保存的 auto-edit 会切换为人工审核，用户可选择「帮我批准」使用原生自动审核。thread/start、thread/resume 与每轮 turn/start 显式传 reviewer；thread/start 和 thread/resume 的原生配置回报用于确认有效值。原生响应未启用请求的 auto_review 时会报告不支持。turn/start ACK 仅确认 turn 接纳。
+#### 轮次、交互、搜索与工具
 
-现有 Process 保存该 generation 的 workspace sandbox：从原生 config/read 读取 network/额外 writable roots/tmp exclusions，再以 thread/start/resume 返回的 workspaceWrite 有效策略校准；从 Full Access 切回时仍使用该配置。只读规划保持旧网络限制。不得用 thread/resume 配置尚无 rollout 的预热 thread，也不得逐轮硬编码 networkAccess=false 覆盖原生配置。未获批 command/exec 代理探针受网络限制只表示需要审批，不能据此显示整个 Codex 不可用。MyAgents Host Tool 自有审批仍属于客户端 dispatcher，不因原生 auto_review 绕过。
+- 一个 Session Sidecar 最终只绑定一个 root thread；RPC 响应与通知可能乱序，必须按 `threadId`、`turnId` 与消息 ID 关联。
+- `agentMessage.phase`（`commentary` / `partial_answer` / `final_answer`）仅描述文本阶段；文本块在 `item/completed` 关闭，主轮次以 `turn/completed` 与子 Agent 终态门禁共同结束。原始 `additional_tools` item 是工具目录而非工具调用。
+- 原生 `webSearch.results`（standalone 搜索的不透明 JSON）保留在 `WebSearch` tool-result 的 `{ results, answer }` 中，`answer` 保留查询摘要，不用顺序或 `openPage.url` 猜测引用来源；assistant 原文与产品历史保持不改写，引用可读转换仅发生在展示层。
+- Server → Client 请求采用显式白名单，未知请求校验失败即拒绝；升级二进制时从实际 schema 重新生成 `managed-codex-protocol.json` 快照，原生文件清单以实际 npm 平台包为准。审批与结构化提问可并发，后端按 `requestId` 保存多项，前端按 FIFO 队列展示。
+- 非阻塞问题来自 root `agentMessage` 的 `delivery: "async"` / `questions`，在 item 完成时校验并随 `text_stop` 写入该 text block 的 `asyncQuestions`（不从 Markdown 猜测）。回答经普通 `sendDesktopMessage` 附带 `asyncQuestionReply` 提交，只有被真正接收的用户消息才算已回答（HTTP queued 或 steer RPC ack 均不算）；`turn/start` 回答在原生发送成功后写入历史并复用 `dispatchAcceptance` 保证 user → assistant 顺序，实时回答须收到原生 user echo，取消或失败释放队列项并恢复问题关联。子 Agent 事件保持嵌套 trace，不升级为主对话问题卡片。
+- 工具与子 Agent item（命令、文件修改、MCP、动态工具、搜索、读图/生图与 collab-agent）统一映射为标准内容块与附件管道，原始载荷不越过 adapter，也不写入日志。
 
-会话存在可用的关联目录时，托管和系统 Codex 都在连接初始化时声明 `experimentalApi`，以便 `thread/start`、`thread/resume` 和 `turn/start` 使用 `runtimeWorkspaceRoots`。目录范围仍以当前会话的快照和原生回执为准。`experimentalRawEvents` 独立控制，仅用于托管 Codex 的新线程。
+#### Codex 原生分支（Rewind / Fork / Retry）
 
-一个 Session Sidecar 最终只绑定一个 root thread。RPC response 和 notification 可乱序到达，turn owner 必须按 thread、turn 与 caller message identity 关联，不能仅凭“收到 completed”提交错误 turn。
+通用产品契约见 [Session §4.4](session_architecture.md#44-rewindforkretry-与-reload-anchor)。Codex adapter 在 mutation lease 内处理原生历史边界：
 
-`agentMessage.phase` 的 `commentary`、`partial_answer` 和 `final_answer` 只描述文本阶段；即使完成一段回答，后面仍可能有工具或其它文本。文本块在 `item/completed` 关闭，主轮次只由对应 `turn/completed` 与既有子 Agent 结算 gate 结束。原始 `additional_tools` item 是工具目录，不是工具调用，不进入产品工具 trace 或改变子 Agent 关联。
-
-Codex Rewind/Fork/Retry 由 external owner 在 mutation lease 内编排，依赖现有 native binding 与 Runtime branching 能力：
-
-- root `turn/start` 关联 Product user message id；成功 terminal 后持久化 native turn anchor；
-- Rewind 有目标 turn anchor 时请求 `before-turn`，保留紧邻目标的原生终态轮次（completed、interrupted 或 failed），包括其中已有的文本和工具记录；目标失败而没有 anchor 时，空保留前缀使用 fresh thread，非空前缀必须以紧邻目标的 assistant anchor 请求 `through-turn`。没有精确边界就返回失败，不能因 turn 失败而假设它没有 native 输出或工具副作用；
-- Rewind 保留 Product Session id，提交产品截断和 replacement native binding；Fork 用 `through-turn` 建立新 Product Session；
-- 创建非空 native branch 后，Runtime adapter 必须确认 source app-server 退出才交出 replacement identity；`thread/unsubscribe` 只解除订阅，不能证明 native writer 已释放。Fork 的源 Session 保留原 native identity，下一轮仍可 resume；
-- fresh-thread 不需要先创建空 native 分支。若产品 Rewind 已提交，随后 source 停止或 Runtime restore 失败，返回已提交并需恢复的结果，不能伪报未执行；source 停止无法确认时由现有 Sidecar restart 路径接管。
-
-Retry 在同一 lease 内完成上述回溯与普通 desktop admission，不再只截断产品记录。停止 source 时保留期间新入队的请求；自身 replay 通过现有队列排序进入队首后才释放 lease。公共操作与响应契约见 [Session §4.4](session_architecture.md#44-rewindforkretry-与-reload-anchor)。
-
-不得用 experimental rollback、Renderer mirror 或猜测的 previous-turn id 替代 native history。产品 transcript 仍由 SessionStore 拥有，不从 Codex rollout 反向重建。
-
-Codex Server → Client request 使用显式 allowlist。升级 app-server 时以当前 binary 生成的 schema 核对请求和 notification；未知 request fail closed。approval 与 structured question 可并发，后端按 request id 持有多个 pending，Renderer 以 FIFO queue 投影，不能使用单槽位覆盖。
-
-`requiredHumanApproval` 是独立的实验能力，不能因为 raw events 启用了 `experimentalApi` 就一起声明。当前 Host 未接入 `humanCommand` 的强制真人、单次决策交互，因此不声明此能力；原生 `prompt-user` 规则在没有支持该能力的连接时拒绝执行，不降级为自动或会话级批准。升级时同步更新从实际 binary schema 提取的 `managed-codex-protocol.json` 测试快照；原生文件清单以实际 npm 平台包为准，不能从上游其他发行包的更新说明推断。
-
-非阻塞问题来自 root `agentMessage` 的 `delivery: "async"` / `questions`，不是 permission RPC。Adapter 在 item 完成时校验结构，使用 thread/item identity，随 `text_stop` 写入既有 text block 的 `asyncQuestions`；文字仍用于纯文本消费者，旧历史不按 Markdown 猜测结构。已关闭文本块不能继续接后续 delta，聊天与 Companion 共用该边界。
-
-回答走普通 `sendDesktopMessage`，仅附加 `asyncQuestionReply` 关联。定义属于 Session transcript，待发状态属于现有 operation queue，已回答以真正受理的 user message 为准；HTTP queued 或 Codex steer RPC ack 都不代表已回答。普通 turn/start 回答在原生 send 成功后才进入 transcript，提前到达的 terminal 复用每个消息操作（直接发送及排队共有）的 dispatchAcceptance 保持 user → assistant 写入顺序；realtime 回答必须收到 native user echo，回合结束时只有 RPC ack 的回答释放为可重试。取消恢复输入同时恢复问题关联。Ingress 和排队后的 dispatch gate 校验同一 Session 的来源与重复回答；取消/失败释放队列项，历史与 reconnect snapshot 保留定义、关联和队列投影。子 Agent 事件保持嵌套 trace，不升级为主会话问题卡片。
-
-工具与子 Agent item 在 adapter 内映射为标准 tool/content blocks：command、file change、MCP、dynamic tool、web search、image view/generation 与 collab-agent 都走同一 transcript/attachment pipeline。raw protocol payload 不越过 adapter，也不写日志。
+- root `turn/start` 关联产品用户消息 ID，成功终态后持久化原生 turn anchor；
+- **Rewind**：目标有 anchor 时请求 `before-turn`（保留紧邻目标的原生终态轮次，含 `completed` / `interrupted` / `failed`）；目标失败无 anchor 时，空前缀改用新 thread，非空前缀以紧邻的 assistant anchor 请求 `through-turn`，缺少精确边界则直接报错；
+- **Fork**：以 `through-turn` 创建新 Product Session，源 Session 保留原原生身份；
+- 创建非空原生分支后，adapter 必须确认源 `app-server` 进程完全退出再交出新身份（`thread/unsubscribe` 不能证明写入者已释放）；空前缀新建 thread 无需先建空分支。若产品层已提交但后续停源或恢复失败，必须如实返回「已提交需恢复」，不能伪报未执行；
+- **Retry**：在同一 lease 内完成 Rewind 与普通入队，保留期间新入队消息并将重放排至队首后释放 lease。不得用实验性 rollback 或猜测前序 turn ID 替代原生历史。
 
 ### 5.4 Integrated DSH
 
-`integrated-runtimes/dsh/runtime.ts` 通过 `RuntimeProcessHost` 和生成 client 连接一个 DSH generation。 DSH transport/process failure 必须发送 `session_complete` 给共享 lifecycle owner，释放该 generation 的 running/process 状态；只发送 error status 会阻止下一条 query 的原生恢复。Runtime 独占原生 Session/Turn、DSH 工具流水线、permission revision 与子 Agent 生命周期；Host 的 `SessionStore` 独占 Product transcript、冻结 identity 和 mutation/input journal。原生 receipt 决定输入是否被消费；legacy Session 仍等待 Product durable commit，V2 则更新 canonical projection 并保留执行恢复 journal，正文由后台 writer 提交。RPC 成功本身不能推断 DSH 输入已进入对话。
+Integrated DSH 通过 `src/server/integrated-runtimes/dsh/runtime.ts` 与 `RuntimeProcessHost` 连接单个 Session 专属的 DSH 进程实例：
 
-结构化 `systemContext` 分别传入 global/root contributions，主项目指令由 Runtime 的 DSH 指令插件加载。Skills/MCP 等扩展由同一次 Product capability inventory 编译为声明式快照；子 Agent 由 DSH 原生工具创建。runtime-neutral `product-extensions` dispatcher 供 DSH reverse ports 与 Managed Codex 共用。DSH extension replacement 在原生事务边界更新，当前状态通过既有 SSE 和组件诊断投影。
+- **职责边界**：DSH Runtime 独占原生 Session / Turn、DSH 工具管线、权限版本链、子 Agent 与 Shell Jobs；Host 的 `SessionStore` 与 `external-session` 负责产品历史、冻结绑定、队列编排与恢复日志。
+- **扩展与上下文**：结构化 `DshSystemContextSnapshot` 按 global / root 分段投送，扩展由共享 `product-extensions` 编译并经 `DshAttachmentRegistry` 引用下发，与托管 Codex 共享宿主工具分发器。
+- **进程与恢复**：传输或进程异常必须向共享生命周期模块发送 `session_complete` 以释放运行状态；权限变更先存期望值，在下一轮 `config/apply` 确认生效后才发送 `turn/start`；Fork / Rewind / Retry / Delete 走原生事务与 receipt 对账。
 
-Fork/rewind/delete/retry/compact 走 SessionEngine 的 adapter operation；丢失回包由既有 Product journal 与原生 receipts 对账。Root/child 权限与 AskUser 复用产品交互。Agent 树来自 DSH 原生目录，个人任务按 Agent Session 读取，共享任务单独读取；客户端的中断按钮只中断当前轮次，给可延续子 Agent 发消息即可再次工作。官方 Shell/Jobs 组件拥有平台命令执行，Host 仅声明执行环境和处理权限。
-
-DSH 权限选择先存为 Session 的期望模式；当前 turn 使用 admission 时冻结的模式，不因设置变化中断。下一条 query 启动前，adapter 在原生 `config/apply` 边界同时落实 Product 权限、DSH sandbox 与 approval policy，确认有效后才发送 `turn/start`；应用失败则阻止这条 query，不能沿用旧权限执行。
-
-详细协议、制品边界与恢复规则见 [DSH 集成指南](./myagents_dsh_integrated_runtime.md)。
+完整协议、持久化、网络凭据、扩展与联合变更规范见 [`myagents_dsh_integrated_runtime.md`](./myagents_dsh_integrated_runtime.md)。
 
 ### 5.5 Antigravity CLI
 
-新建与恢复会话共用同一份目录快照。仅当 ACP 初始化声明 `sessionCapabilities.additionalDirectories` 时，adapter 才向 `session/new` 和 `session/resume` 传入可用的关联目录。旧 CLI 继续使用主目录作为原生 cwd，由场景提示词提供已配置目录的信息。
+Antigravity CLI 作为 `system-cli` 接入，用户在终端安装 `agy` 并完成登录。桌面探测仅解析可执行路径以便启动页即时展示，版本号为可选元数据；实际会话通过 `agy acp --process-per-session` 与 ACP `initialize` 校验。
 
-选择器中的 Antigravity CLI 使用 `system-cli`。用户在终端安装、运行 `agy` 并登录一次。桌面发现仅解析系统 CLI 路径，允许启动页立即展示已安装的外部 Runtime。CLI 版本是可选元数据，超时只省略版本，真实会话启动通过 `agy acp --process-per-session` 和 `initialize` 验证 worker 与 ACP 版本。Global Sidecar 的 Antigravity 模型发现合并并发请求，并缓存非空目录 60 秒。无活跃 ACP 进程时（起始页与尚未唤醒的对话页），模型菜单读取 `agy models` 并按与 ACP 一致的规则将多档推理强度变体折叠为「模型家族 + `supportedReasoningEfforts`」（单变体与非强度后缀条目保持原样）；已完成 initialize 的未绑定进程仍使用按目标 Session、代次隔离的临时目录。会话绑定后以本 Session worker 回报的 `configOptions`（`model` 与 `thought_level`）为运行期权威，推理档位只展示当前模型的已确认选项，同时兼容历史保存的扁平模型 ID（如 `gemini-4-neon-high`）的展示高亮与配置下发。返回临时查询结果前再次检查 Session 和 ACP 代次，若首轮已完成绑定，使用 ACP 目录（含空目录）。仅提供扁平 ID 的旧 worker 继续接收原生 ID，用户选择的模型家族与档位由 adapter 映射到原生变体。目录未报告默认模型时，先通过显式选模确定可用档位。macOS Dev 已验证 Antigravity CLI 1.5.14。
+- **目录与环境**：新建与恢复共用目录快照；仅当 ACP `initialize` 声明 `sessionCapabilities.additionalDirectories` 时才向 `session/new` / `session/resume` 传入关联目录，否则以主目录为 `cwd` 并在系统提示词说明配置目录。启动前按用户 Shell PATH 解析 `agy`，并向子进程注入内部 CLI 环境（`~/.myagents/bin` 置顶、`PWD`、`MYAGENTS_PORT`、`MYAGENTS_SESSION_ID`、`MYAGENTS_INTERNAL_CLI_TOKEN`）。
+- **模型与推理档位**：Global Sidecar 合并并发模型发现请求并缓存非空目录 60 秒。无活跃 ACP 进程时读取 `agy models`，按与 ACP 一致的规则将推理强度变体折叠为「模型家族 + `supportedReasoningEfforts`」；会话绑定后以本 Session worker 返回的 `configOptions`（`model` 与 `thought_level`）为准，同时兼容历史扁平模型 ID 的高亮与下发（旧扁平 worker 由 adapter 反向映射原生变体）。未绑定进程的临时查询返回前复检 Session 与进程代次，若首轮已绑定则以 ACP 目录为准。
+- **会话与权限**：每会话独立启动一个 ACP 进程。原生会话可能先于首条产品消息建立，首次接收时将原生 ID 与产品会话一并落盘；恢复失败保留原绑定与历史，历史缺失绑定时只读并明确报错。桌面权限菜单提供「请求批准」（`accept-edits`）、「帮我批准」（`auto`）与「完全访问权限」（`--dangerously-skip-permissions`）：前两项通过 ACP `mode` 切换，完全访问为启动参数，进出时在轮次边界重启进程并以同一原生 Session ID 恢复。新交互会话默认「请求批准」，历史 `default` / `plan` 按原值恢复；新 IM 与未显式指定权限的后台任务 / Goal 默认解析为 `dangerously-skip-permissions`。启动与恢复均重新下发显式模型、推理档位与权限（桌面与新 Inbox 会话必须应用显式档位后才放行执行）。
+- **工具、Skills 与 MCP**：工具选择在新建会话时写入快照，聊天菜单保持只读（因恢复首轮可能尚未就绪工作区原生 MCP 且 ACP 缺少就绪确认）。追加 MCP 前综合 CLI 全局清单、已启用插件与工作区 MCP 文件做冲突检查，遇无法识别插件来源时跳过追加；选配或凭据变更在空闲边界换进程恢复。ACP 未回报工具目录时保留 `state: "unreported"`，全部本地转换失败记为 `terminal_status`。Skills 方面，Host 不修改工作区或 `~/.gemini`，而是在启动/恢复时经 `_meta.antigravity.systemPrompt.append` 注入精简 `<myagents-skills>` 索引，并按规范路径与名称去重 CLI 已原生加载的目录。
+- **轮次、交互与子 Agent**：
+  - `realtime` 模式与 Inbox 实时投递在同一 ACP 会话并发发送 `session/prompt`，旧 prompt 让出并累加增量用量，新 prompt 观察到进展、被后续 steer 接替或正常结束时确认消费；若处于等待审批/问答或存在未结束子 Agent 后台工作，则返回不可 steer 并降级到 turn-boundary 队列（未消费即停止发出 `user_message_cancelled`）。遇原生临时鉴权警告并以 `end_turn` 结束且无后继时，按有界退避在同一会话续跑并合并用量。
+  - 审批与问答保留 CLI 选项 ID 与文案，支持可无损往返的标量表单；无交互入口时结束请求。工具以原生语义展示，ACP 活动输出按替换快照更新，原生 Read 正文按当前原生会话与调用 ID 从 CLI 持久化记录读取。
+  - 子 Agent 按 `invoke_subagent` 调用 ID 对齐原生子会话与报告；父 prompt 返回后继续消费同一连接上的后续内容，收到 `usage_update` 且按完成步骤确认报告后发 `background_work_settled`。IM / Task / Goal 轮次若中间 `end_turn` 仍有未完成子 Agent，保持 `ReplySlot` 与 `runInjectedTurn` 打开直至全部收尾；显式停止、超时或进程退出时立即清理。
+  - watchdog 由外部 Session 统一管理：工具、子 Agent 活动与可观察的原生后台任务进度可延长活跃窗口（最长 60 分钟无进展）；仅凭无法核实的任务 ID 不延长超时。
+  - 历史与精确 Fork / Rewind / Retry / Compact 均受能力声明门控。账号级验证命令：`MYAGENTS_TEST_AGY=1 npm run test:credentialed -- src/server/runtimes/antigravity.credentialed.test.ts`。
 
-每个使用中的 Session 由 adapter 启动一个 `agy acp --process-per-session`，通过 ACP stdio 直接通信。权限、原生工具执行和登录归 CLI 所有。Sidecar 通过 `session/new` 或 `session/resume` 传入 cwd、当前 MCP 和追加的场景指令，分别保留产品 ID 和原生 ID。原生会话可能先于产品首条消息建立，首次接纳必须把该 ID 和产品会话一并落盘。恢复失败保留原绑定和产品历史；已有历史但缺失绑定时仍可阅读，继续发送会收到明确错误。启动与恢复均重新下发显式模型、推理强度和权限模式。
+## 6. External Session 编排层
 
-Antigravity 的工具选择随新会话建立并固化到 Session 快照，聊天菜单只读。CLI 1.5.18 恢复后的首轮可能尚未提供工作区原生 MCP，ACP 缺少首轮前的原生目录就绪确认，聊天中暂缓工具切换。追加工具前，用 CLI 的全局 MCP 和已启用插件清单，再沿 Skills 共用的工作区发现范围读取项目 MCP。空插件清单和不带 MCP 的本地插件可继续追加。遇到无法识别的插件发现来源时，跳过追加并沿用原生工具。
+`src/server/runtimes/external-session.ts` 是公共入口，内部状态按职责拆分到 `src/server/runtimes/external-session/`：
 
-桌面权限菜单提供「请求批准」(`accept-edits`)、「帮我批准」(`auto`) 和「完全访问权限」(`--dangerously-skip-permissions`)。前两项通过 ACP 的 `mode` 更新。完全访问权限属于 CLI 启动参数，进入或退出时由 Session 在轮次边界替换进程，用同一个原生 Session ID 恢复。新交互会话默认请求批准，历史 `default` / `plan` 仍按保存值执行。新 IM 会话和未显式指定权限的后台任务 / Goal 与其它 Runtime 一致，解析为最高无人值守权限 `dangerously-skip-permissions`，且不回改已有持久 Session 快照。
+| 模块 | 职责 |
+| --- | --- |
+| `lifecycle.ts` | 进程启动、pre-warm、停止与进程代次管理 |
+| `operation-queue.ts` | 消息与配置操作的 FIFO 队列及 steer 降级 |
+| `turn-lifecycle.ts` | 轮次晋级、运行中状态、终态与收尾门禁 |
+| `runtime-config.ts` | 期望配置、生效配置与来源过滤策略 |
+| `transcript-persistence.ts` | 用户写入、助手提交、游标与内容转换；联合历史变更经 facade 调 SessionStore |
+| `content-blocks.ts` | V1 内容块与共享展示规则（V2 由 SessionStore 实时视图持有） |
+| `interactive.ts` | 审批、问答、IM / Inbox / watch 关联，以及按 `requestId` 读取渠道事实与发布本轮发送策略 |
+| `extensions.ts` | 托管 Codex 扩展编译与版本管理 |
+| `runtime-diagnostics.ts` | 运行期与扩展组件诊断聚合、去重日志与状态快照 |
 
-启动 `agy acp` 前先按用户 Shell PATH 解析 `agy` 可执行文件，随后向子进程注入当前 Session 的内部 CLI 环境（`~/.myagents/bin` 优先于 `PATH`、`PWD`、`MYAGENTS_PORT`、`MYAGENTS_SESSION_ID`、`MYAGENTS_INTERNAL_CLI_TOKEN`），确保桌面、IM 与后台任务轮次均可稳定调用 `myagents` CLI。
+Route 与 `SessionEngine` adapter 只调用 `external-session.ts` 公共入口，不直接引用上述内部文件。
 
-| 产品交互 | Antigravity 行为 |
-|---|---|
-| 发送、停止、立即发送 | prompt 写入后确认派发，普通桌面排队消息也在此时进入聊天与历史。运行中遵循 `chatQueueResponseMode`：`realtime` 模式（及 Inbox 实时投递）通过同会话并发 `session/prompt` 实时插入当前轮，旧 prompt 让出所有权并累计其 delta 用量，新 prompt 在观察到后续原生进展、被更晚 steer 接替或正常终结时才确认消费（已看到前一 prompt 正常让出时，原生因等待审批或问答明确拒绝尚未确认消费的桌面输入时，原队列条目降级至下一轮。未消费即停止的输入发出 `user_message_cancelled`）；若当前正在等待审批或问答、或存在未结算子 Agent 后台工作，明确返回不可 steer 并按原顺序降级至 turn-boundary 队列。`turn` 模式直接进入现有队列。停止由原生 cancel 结束当前轮；普通停止和指定排队项优先发送分别复用现有队列语义。若当前 prompt 以原生格式临时鉴权警告和 `end_turn` 结束且没有接手的后继 prompt，adapter 在同一原生会话按有界退避续跑；整个产品轮次合计用量。 |
-| 审批与问答 | 保留 CLI 提供的选项 ID、类型和文案。共享审批卡投影操作、目录及可用的文件 diff。支持可无损往返的标量表单。后台无交互入口时结束请求。 |
-| 工具与附件 | 用原生工具语义在既有 Shell、Read/Edit、搜索、子 Agent 与通用卡展示。ACP 活动输出是替换快照，按原调用更新内容和状态。1.5.14 Read 的正文按当前 native conversation 与原工具调用 ID，从 CLI 持久化的实际结果投影。 |
-| 子 Agent | 按当前 worker 已观察的 invoke_subagent 调用 ID，把原生子会话、内部工具与回复、报告、终态对齐到委派卡。父 prompt 返回后仍处理同一 ACP Session 的新内容，使用既有外部 Session 协作接纳与 V2 投影。收到 usage_update 后结算该次父续答，按已完成父回复的原生步骤顺序确认该轮消费了哪些报告。全部子任务结算及报告得到确认后发射 `background_work_settled` 并释放后台工作。IM 与 Task / Goal 轮次若在中间 `end_turn` 仍有未结算子 Agent，保持 `ReplySlot` 与 `runInjectedTurn` 绑定打开，直到全部子 Agent 结算与最终父续答完成再统一收口；显式停止、watchdog 超时或进程异常退出时立即清理并终止，不悬空。 |
-| 会话级 MCP | 综合原生全局清单、工作区 MCP 文件及启用插件的命名空间检查冲突，再通过 ACP 追加 stdio 和协商支持的远程传输。选择或凭据变化在空闲边界替换进程并恢复同一原生会话。无选中 MCP 时 `dispatch` 结算为 `settled/ready`。ACP 接受配置但未回报工具目录时保留 `state: "unreported"`。全部本地投影失败时标记 `terminal_status`。 |
-| Skills 投影 | `agy 1.5.14` 仅原生发现工作区内 `.agents/skills`（及 `.agent/`、`_agents/`、`_agent/`）并跳过指向工作区外的符号链接。Host 不污染用户仓库或全局 `~/.gemini`，在启动/恢复会话时通过 `_meta.antigravity.systemPrompt.append` 注入精简 `<myagents-skills>` 渐进披露索引（名称、摘要与规范 `SKILL.md` 绝对路径），并严格按规范路径与名称排除 `agy` 已原生加载的目录，同时遵循 `project-capabilities.ts` 的启用/禁用选择与必需系统 Skill 策略。 |
-| 历史与命令 | 产品拥有 transcript，CLI 拥有执行上下文。原生命令、标题和计划投影至现有界面。精确 Fork、Rewind、历史 Retry 和手动压缩依照能力门控。 |
+### 6.1 入队校验与序列化
 
-watchdog 由外部 Session owner 统一结算。Antigravity adapter 报告当前工具与子 Agent 的活动，以及可观察的原生后台任务进度。工作活跃时允许最长 60 分钟无进展。后台任务记录不可用时，已知任务 ID 本身不延长 watchdog，独立的工具和子 Agent 活动仍有效。桌面会话与新 Inbox 会话必须应用显式档位后才接纳执行。其他入口仍可按历史兼容处理已不可用的持久档位。
+所有入口均先构造含产品用户消息、配置快照、`queueId` 与调用方元数据的 operation，并遵循统一顺序：
 
-后台父回复直接作为助手段持久化。子状态、读取结果和步骤来自 CLI 拥有的原生记录，父回复内容继续来自同一 ACP 连接。PromptResponse 的 Antigravity 1.5.14 用量是本轮增量，usage_update 是上下文占用。普通测试使用替代 ACP 子进程和临时工作区。带账号验证用 `MYAGENTS_TEST_AGY=1 npm run test:credentialed -- src/server/runtimes/antigravity.credentialed.test.ts`，覆盖真实写入审批、取消后磁盘无副作用、换进程恢复和会话级 MCP 撤销。
+1. 等待进行中的启动或 pre-warm；
+2. 在常驻进程内串行化活跃 turn；
+3. 等待上一 turn 的执行终态（V1 仍等待产品落盘收尾，V2 不等待后台磁盘 IO）；
+4. 对 Task / Goal 等执行精确业务派发认领；
+5. 写入传输层前再次校验进程代次与取消令牌。
 
-## 6. External Session owner
+通过前置门禁之前，不得提前显示伪用户气泡、写入历史或启动 watchdog。传输写入开始后的异常仅代表回执不明：必须尝试精确停止，未确认终止前保留进程、队列绑定与业务持有权，严禁自动重放。
 
-`src/server/runtimes/external-session.ts` 是 public facade。状态按职责拆入同名目录：
+Codex 正常输入的 `turn/start` 与 `turn/steer` 等待匹配响应，由 Session watchdog、Stop 或进程退出终止等待，不设独立的 15 秒 RPC 超时（初始化、控制与查询 RPC 仍保留有限超时；stdin 写入失败立即报错）。watchdog 同时监控运行中 turn 与尚未结束的发送派发（含占用 `externalSendTail` 的尾部发送），忽略普通排队与空闲/预热进程，并防止清理后的残留回调二次触发终态或通知。Codex 自动标题独立获取进程句柄，受自身 30 秒业务时限与 `stopSession` 约束。
 
-| Owner | 职责 |
-|---|---|
-| `lifecycle.ts` | process/start/pre-warm/stop 与 generation |
-| `operation-queue.ts` | message 与 config operation 的 FIFO、steer fallback |
-| `turn-lifecycle.ts` | promotion、running、terminal 与 finalization gate |
-| `runtime-config.ts` | desired/effective config 与 source filtering |
-| `transcript-persistence.ts` | user append、assistant commit、cursor 与产品内容投影；联合历史 mutation 由 facade 调用 SessionStore |
-| `content-blocks.ts` | V1 内容块与共用展示 policy；V2 内容由 SessionStore projection 持有 |
-| `interactive.ts` | permissions、questions、IM/Inbox/watch association；按 requestId 读取渠道入站事实与发布本轮发送策略 |
-| `extensions.ts` | Managed Codex extension projection |
+V1 与 V2 历史写入边界详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
 
-facade 负责组装 owner，不重新保存同一份 mutable state。Route 和 SessionEngine adapter 不直接 import这些内部模块。
+<a id="62-realtime-与-turn-boundary-queue"></a>
+### 6.2 实时插入与轮次边界队列
 
-### 6.1 admission 与序列化
+桌面与 IM 手动输入共享 `AppConfig.chatQueueResponseMode`，决定运行中是尝试同轮插入（`realtime`）还是排队到轮次边界（`turn`）。能否插入由 `AgentRuntime` 静态能力与当前进程实例的动态目标共同判定，不硬编码 Runtime 名称。原生 steer 明确返回「未接收」时按原顺序降级到 turn-boundary 队列；超时或进程退出等不确定错误禁止自动重放。同轮插入不切换模型、权限或推理配置。
 
-每个 ingress 先创建包含 Product user message、config snapshot、queue id 与 caller metadata 的 operation。所有路径共享同一 admission order：
+可信 Inbox 输入固定走 `realtime`（不读取手动偏好，也不按文本标签猜测来源），运行中可越过等待下一轮的手动消息与配置项，同消费时机的输入保持 FIFO：
 
-1. 等待正在进行的 start/pre-warm；
-2. 在持久进程中序列化 active turn；
-3. 等待上一 turn 的真实执行结算；V1 仍保留原 transcript finalization 等待，V2 不等待产品 IO；
-4. 对 Task/Goal 等执行 exact domain dispatch claim；
-5. 在 transport 前再次验证 process generation 与 cancellation token。
+- `builtin` 走 SDK 异步队列；DSH 走 `turn/followUp`；Codex 走 `turn/steer`；Antigravity 走同会话并发 `session/prompt`；
+- 均以原生消费回执作为上屏和轮次归属依据，RPC ack 不能代替消费确认；同轮多个已消费请求各自保留 Inbox 回复关联并共享终态结果，reply / watch 通知不触发自动回复。
 
-guard accepted 之前不展示伪 user bubble、不写 transcript、不启动 watchdog。transport write 开始后的 error 只表示 acknowledgement 不确定；必须尝试 exact stop，未确认终止时保留 process、queue binding 和 domain owner，不能自动重放。
+Task 直接执行、定时轮次与 Goal 等显式 `turnBoundaryOnly` 工作固定走轮次边界：`runInjectedTurn` 只领取自身轮次的终态，External adapter 通过 `enqueueExternalIndependentTurn` 接入，同时在空闲或出错状态下保留直接启动与恢复路径。`ManualTurnContract` 在编译期要求独立 `turnOwner` / `onTerminal` 必须搭配 `turnBoundaryOnly: true`。强制发送、取消与 Stop 均按精确 `queueId` 操作，不影响无关后续排队项。Task 结果事件的 Inbox 接入见 [Session Task 结果事件](session_architecture.md#task-结果事件)，IM 并发边界见 [IM 集成 §4.1](im_integration_architecture.md#41-并发与-backpressure)。
 
-Codex 产品输入的 `turn/start` 和 `turn/steer` 等待 matching response，由现有 Session watchdog、Stop 和进程退出结束等待，不使用独立的 15 秒 RPC 期限。初始化、控制和查询 RPC 仍有各自的有限等待；真实 stdin 写入失败直接结束对应请求。原生接收准备可以超过 15 秒，宿主没有收到响应不等于输入未被接收。
+<a id="channel-execution-contract"></a>
+### 6.3 配置变更与 Channel 执行规范
 
-watchdog 监控已开始的 turn 以及尚未结束的发送 dispatch。消费事件、turn terminal 和 RPC response 可以乱序：主轮已完成但发送仍占用 `operation-queue` 的 `externalSendTail` 时，继续既有监控；dispatch 结束后收束。Session owner 复用自己的发送状态，不读取 adapter 的 RPC pending 表。清理完成后残留的 dispatch/进程不能再次结算已终结的 turn，也不能生成第二次完成/停止通知。普通排队和 idle/prewarm 不因此取得 watchdog。
+模型、权限、推理强度与能力变更先经来源感知配置策略过滤，再封装为配置 operation：活跃轮次保持初始快照，配置 operation 在下一轮边界先于后续消息生效；IM 同步不覆盖已有会话快照；需要换代的配置仅在空闲边界替换进程；原生配置 RPC 失败则阻止用旧配置启动排队消息；重复或等价配置直接跳过，避免无意义重启预热进程。
 
-Codex 自动标题先取得进程句柄，再调用 `sendMessage`，由标题自身的 30 秒业务期限与 `stopSession` 清理。迟到的启动只释放进程，不补发标题输入。共享 `initialTurn` 合同及 Codex 该兼容入口的有限等待保留；普通产品输入和标题不使用该入口。
+**渠道执行与消息发送**：`builtin` 队列项与 `external-session` 生命周期分别持有本轮冻结的渠道配置快照。固定渠道提示与逐轮 `CHANNEL_CONTEXT` 共用共享模板：同轮实时输入复用当前模式，排队或 steer 降级后的下一轮重新捕获；成功终态携带冻结模式供 Heartbeat / Goal 与普通镜像使用，不回读最新渠道配置覆盖旧结果。全部内置与外部 Runtime（`builtin`、Integrated DSH、托管 Codex、系统 Codex、Claude Code 与 Antigravity CLI）均通过 `myagents im send-message` 发送渠道文本与媒体，不注册独立 MCP / Host 工具，不改动会话 Runtime 或 MCP 配置，也不要求 `/new`。统一处理与上下文规则见 [`cli_architecture.md`](cli_architecture.md) 与 [`im_integration_architecture.md`](im_integration_architecture.md)。
 
-V1 保留 user append、成功 terminal/附件/finalization gate 内提交 assistant 的原行为。V2 在接纳和 native 内容事件中更新 canonical projection，后台持续保存；下一 turn 和同步 caller 只依赖执行结算，最新结果读 live projection。完整帧、retraction 和 Codex nativeText 按原产品目标确认；细节见 [`session_transcript_v2.md`](session_transcript_v2.md)。
-
-### 6.2 realtime 与 turn-boundary queue
-
-Desktop 与 IM 手动输入共用 AppConfig 的 `chatQueueResponseMode`，决定 busy 时尝试 same-turn steer 还是排到 turn boundary。是否可 steer 由 `AgentRuntime` 静态能力与当前 process generation 的动态 target共同决定，不硬编码 Runtime 名称。
-
-native steer 明确返回“未接收”时，同一个 operation 可以按原 admission order降级到 turn-boundary queue；timeout、process exit 等不确定错误不能自动重放。same-turn steer 不应用新的 model/permission/reasoning snapshot。
-
-SessionEngine 的可信 Inbox ingress 固定 realtime，不读取手动 query 设置，也不根据正文的 `system-reminder` 标签判断来源。原 operation queue 在 running 时选择可实时消费的输入，可越过等待下一轮的手动消息与配置 operation；配置仍只在 boundary 生效。同消费时机的输入保持接纳顺序。builtin 使用 SDK async queue，DSH 使用 `turn/followUp`，Codex 使用 `turn/steer`，Antigravity 使用同会话并发 `session/prompt`；native 消费回执才上屏并关联到实际轮次，RPC ack 不能代替消费确认。多个同轮已消费的请求各自保留 Inbox 回复关联，共享 terminal 结果；reply/watch notification 不注册自动回复。
-
-Task 的直接执行、scheduled turn 以及 Goal 等显式 `turnBoundaryOnly` 工作保持 turn-level admission；`runInjectedTurn` 固定取得自己轮次的 terminal。External adapter 通过 `enqueueExternalIndependentTurn` 接纳，独立时机与人工输入的设置解析分开，再复用同一完整 admission 流程。不能替换成无条件入队：idle/error 下仍须保留直接启动和恢复路径。Task 结果交接走普通 Inbox 接纳路径，以准确 dispatch acceptance 结算；见 [Session 的 Task 结果事件](session_architecture.md#task-结果事件)。
-
-Desktop/IM 的 `ManualTurnContract` 在编译期要求独立 `turnOwner` / `onTerminal` 搭配 `turnBoundaryOnly: true`；普通 IM request 的结束回执不属于此独立轮次契约。Builtin/External 使用同一人工偏好解析，IM 不因渠道来源而强制等待下一轮。Task Comment 等通过 Inbox 投递的事件遵循 Inbox 策略。用户显式 force-start、取消与 Stop 都由 operation queue 按 exact queue id重排或结算，不能清除无关后续项。IM 的同轮请求归属与结束通知见 [IM 入站与执行边界](im_integration_architecture.md#41-并发与-backpressure)。
-
-### 6.3 配置变更
-
-model、permission、reasoning 与 capability changes 都先进入 source-aware config policy，再成为 operation：
-
-- active turn 保持其 admission snapshot；
-- config operation 在下一个 turn boundary 先于后续 message 应用；
-- IM sync 不覆盖 owned Session snapshot；
-- 需要 replacement 的变化只在 idle boundary 换代，当前 turn 不受影响；
-- native config RPC 失败时阻止使用旧配置启动已排队消息。
-
-重复 hydration 或相同 effective config 必须 no-op。不能把“收到一次 POST”当配置真的变化，否则 adopt 已预热 Session 会被无意义重启。
-
+<a id="64-pre-warm"></a>
 ### 6.4 pre-warm
 
-Session lifecycle owner 串行预热与真实发送，持有当前目标的进程和握手 promise。首轮凭最新的 Product Session 配置接管同一进程；目标、进程级权限或环境变化时退休旧进程。配置更新、关闭 Tab 和恢复另一 Session 均通过这个 owner。各 Runtime 的预热终点如下。
+Session 生命周期模块串行化预热与真实发送，持有当前目标的进程与握手 Promise。首轮凭最新 Product Session 配置直接接管同一进程；若目标、进程级权限或环境发生变化，则回收旧进程。各 Runtime 预热终点如下：
 
 | Runtime | 预热终点 | 首轮或恢复 |
-|---|---|---|
-| Codex | app-server 与 thread 已建立 | 首个真实 turn 提交 Product metadata 和输入 |
-| Antigravity | 新建目标停在 ACP initialize | 首轮以当前模型、权限和 MCP 调用 session/new；已有原生 ID 的历史会话继续走 resume |
-| Integrated DSH | 已有规范 UUID 的空闲目标停在 runtime/status，含恢复、空 Tab 重置和显式预建 | 首轮编译 Provider/Profile、配置扩展并 create/resume。已有待对账的原生操作由原恢复入口接管。普通 pending-* 目标在首轮启动 |
-| Claude Code | 每轮新建进程 | 启动当前主进程的 CLI 与 hook |
+| --- | --- | --- |
+| Codex | `app-server` 与 thread 已就绪 | 首个真实轮次提交产品元数据与输入 |
+| Antigravity | 新建目标停在 ACP `initialize` | 首轮按当前模型、权限与 MCP 调 `session/new`；已有原生 ID 走 `session/resume` |
+| Integrated DSH | 已有规范 UUID 的空闲目标可停在 `runtime/status`（含恢复与预建） | 首轮编译 Provider / Profile、下发扩展并 `create` / `resume`；存在未对账操作由恢复入口接管；`pending-*` 在首轮启动 |
+| Claude Code | 每轮独立进程 | 启动当轮 CLI 与 hook |
 
-未绑定的预热进程不产生原生历史、Product 消息、running 状态或 per-turn watchdog。`isBusy()` 只表达 turn activity。预热失败后真实发送可再次启动。
+未绑定预热进程不产生原生历史、产品消息、running 状态或 per-turn watchdog；`isBusy()` 仅反映轮次活跃度。预热失败后真实发送仍可正常启动。
 
-## 7. Managed Codex 扩展
+## 7. 托管 Codex 扩展与工作区能力
 
-Managed Codex 由 MyAgents 拥有 app-server launch config，所以可以把 Product capability 投影进去；system-cli Codex 继续由用户配置拥有，不接管。
+### 7.1 托管 Codex 扩展安装与下发
 
-Rust 安装器在 `~/.myagents/runtimes/codex/` 发布通过验证的版本，并以 `installed.json` 决定后续启动使用的包。新包发布成功后和应用启动时，安装器在同一个安装锁下回收历史版本，保留当前版本和语义版本号最高的两个历史包。仍被进程引用的版本会延后回收，切换前的版本也会保留到下一轮清理，以容纳已解析路径但尚未启动的进程。登录与会话数据位于独立的 `CODEX_HOME`。
+托管 Codex 由 MyAgents 控制 `app-server` 启动配置，因此可将产品能力编译注入；系统 Codex 维持用户自有配置。Rust 安装器在 `~/.myagents/runtimes/codex/` 发布通过校验的版本，以 `installed.json` 指向当前生效包，并在发布成功与启动时于同一安装锁下清理旧版本（保留当前版本、版本号最高的两个历史包、进程仍引用的包以及切换前版本，避免竞态）；登录与会话数据存于独立 `CODEX_HOME`。
 
-`external-session/extensions.ts` 从当前权威配置编译 immutable snapshot，并用 desired/effective revision 管理 process generation：无进程等待下次启动，active turn 延后到 idle，idle 时安全 replacement。旧 generation 的结果不能回写新 revision。
+`external-session/extensions.ts` 从当前配置编译不可变快照，以期望/生效版本号管理进程换代（无进程等待下次启动，活跃中延后至空闲，空闲时安全重建），旧实例结果不可回写新版本：
 
-| Product capability | 投影 |
-|---|---|
-| Skills | enabled winner 的临时精确目录、extra roots 与 native read-back |
-| Commands | admission 时展开为 Runtime prompt；transcript 保留用户原始命令 |
-| Agents | native agent config，只映射能忠实表达的字段 |
-| external MCP | 从服务端 definition 编译 launch config |
-| in-process MCP / IM bridge | generation-bound dynamic tool dispatcher |
-| Plugins | 只编译 manifest 声明且当前 Runtime 可表达的组件 |
+| 产品能力 | 注入方式 |
+| --- | --- |
+| Skills | 已启用胜出者的精确临时目录、extra roots 与原生回读校验 |
+| Commands | 接收时展开为 Runtime prompt，历史保留用户原始命令 |
+| Agents | 原生 agent 配置（仅映射可忠实表达的字段） |
+| 外部 MCP | 从服务端配置编译启动参数 |
+| 进程内 MCP / IM 桥接 | 绑定进程实例的动态工具分发器 |
+| Plugins | 仅编译 manifest 声明且当前 Runtime 可表达的组件 |
 
-Renderer 对 MCP 只提交 ID intent；Sidecar 必须重新读取 command/env/url definition。secret 只进入进程环境或 apply fingerprint，不进入 argv、revision、diagnostics 或日志。
+前端对 MCP 仅提交 ID 意图，Sidecar 重新读取实际定义；密钥只进入进程环境或应用指纹，不写入 `argv`、版本号、诊断或日志。单个组件损坏或不受支持仅排除该组件并上报结构化诊断，不影响基础 Runtime；但携带 `ProductSystemSkillRequirement` 的轮次会严格核对应用内置候选、内容摘要、清单版本与原生回读，不满足时拒绝该轮次。
 
-单个 Skill/MCP/Agent/Plugin 无法解析或不受支持时，只排除该组件并产生结构化诊断；基础 Runtime generation 仍可用。只有顶层 Runtime 无法启动/应用时才阻断 Chat。依赖 `ProductSystemSkillRequirement` 的 turn 是明确例外：它必须核对 exact app-owned candidate、内容 digest、inventory revision 与 native read-back，已知不可用时拒绝该依赖 turn，但不使普通会话失效。
+动态工具目录绑定原生 thread 与进程代次：无效、重复或过期调用仅失败该调用。托管 Codex 的宿主工具调用与审批同样受原生 `dynamicToolCall` item terminal 约束：当原生协议支持取消单个 cell 而保留主轮次时，adapter 按当前进程内的 `threadId + turnId + callId` 精确匹配，调用 `abortPendingHostCall` 取消信号、释放审批并丢弃迟到结果；子线程、旧轮次或其他 item 不可误释放，原生失败结果以 `status` / `success` / `contentItems` 表达。
 
-动态工具目录绑定 native thread birth 和 process generation。未知、已删除、参数无效、重复或 stale tool call 只失败该调用；不得因 catalog 漂移清空 transcript、制造空 thread 或建立第二套 Agent loop。
+工作区 Skill 解析默认依次合并 `.claude/skills` 与 `.agents/skills`（同名有效目录以前者优先，无效项不遮蔽后项）。托管 Codex 按精确路径禁用未入围的 `.agents/skills` 候选，选中项交由原生解析器加载；全局兼容同步继续只维护 `.claude/skills`。
 
-Managed Codex 的 Host 调用与审批也受原生 `dynamicToolCall` item terminal 约束。Codex 0.163 可取消单个 Code Mode cell 而保留 root turn；adapter 必须按当前 process 内的 `threadId + turnId + callId` 精确匹配，复用 `abortPendingHostCall` 取消 signal、释放审批并丢弃迟到结果。子线程、旧 turn 或其他 item 的完成不能释放当前调用；已经正常响应的调用不重复结算。原生 item wire 的失败结果以 `status` / `success` / `contentItems` 表达，不从底层 event 猜测额外字段。
+### 7.2 通用 Skill、Command 与斜杠菜单
 
-Project Skill resolver 默认依次合并 `.claude/skills` 与 `.agents/skills`；相同有效 folder 由前者获胜，invalid candidate 不遮蔽后根。Managed Codex 按 exact native path 禁用未进入 effective inventory 的 `.agents/skills` 候选，选中项仍由原生 parser 读取。全局兼容投影继续只维护 `.claude/skills`，不建立第二套用户级目录。
+`AgentConfig.capabilitySelection` 是项目级能力选择的唯一持久化配置。`project-capabilities.ts` 扫描项目与用户候选，按规范名取「项目优先于全局」的胜出者并应用禁用规则，单项损坏不影响整个工作区。
 
-## 8. Skill、Command 与工具能力
+Command 的选择 ID、展示名与调用名彼此独立：调用名由相对路径稳定派生，修改 frontmatter 或标题不改变调用方式。`.claude` 符号链接仅作系统 CLI 兼容目录，不是配置数据源；外部进程记录启动时的能力版本，后续接收发现版本变更时在空闲边界重建。
 
-`AgentConfig.capabilitySelection` 是项目选择的持久化 authority。`project-capabilities.ts` 扫描 Project 与用户候选，按 canonical name 选择 project > global winner，再应用 disabled intent。局部候选损坏只淘汰该候选，不阻断 workspace。
+斜杠菜单严格按当前 Runtime 真实能力展示：`/goal` 为通用产品动作；Claude SDK 原生命令仅在 `builtin` 展示；托管 Codex 仅展示已适配的原生命令；不支持的命令直接隐藏，不伪造提示词。`runtime_tool_catalog` 仅反映当前进程实际加载的工具，不反写工作区配置。
 
-Command 的 selection identity、展示名与 invocation name 是三种不同事实。invocation name 由 source-relative path稳定派生；修改 frontmatter/H1 不得改变调用协议。设置、Sidebar、slash menu 与 Managed Codex compiler消费同一个 capability snapshot。
+## 8. 诊断、环境与模型发现
 
-`.claude` symlink 是 system CLI 的兼容投影，不是选择 authority。外部 process记录启动时采用的 capability revision；下一次 admission 发现 revision 改变时在 idle boundary replacement，不依赖本 Sidecar 是否刚好执行了文件写入。
+外部 Runtime 的进程环境可能与用户终端不同，启动与 CLI 诊断共用 `resolveAgentEnvPolicy(workspacePath)`：
 
-slash menu 按真实 Runtime capability投影：
+| `proxyPolicy` | 语义 |
+| --- | --- |
+| `myagents` | 按 MyAgents 网络代理中为该系统 CLI 配置的规则生成代理变量 |
+| `terminal` | 使用 Shell warmup 捕获的终端代理变量 |
 
-- `/goal` 是 Runtime-neutral 产品动作；
-- Claude SDK native commands 只在 builtin 显示；
-- Managed Codex只显示已经适配的 native command；
-- unsupported command 隐藏，而不是发送一段模拟 prompt；
-- `runtime_tool_catalog` 只描述当前 generation 实际加载的工具，不反向成为 workspace 配置 authority。
+未知或旧值回落到安全默认；诊断快照只暴露代理是否存在、PATH 前缀、cwd、shell 与结构化 RPC 状态，绝不输出密钥或完整环境。外部 CLI 查找遵循用户 Shell PATH 顺序，详见 [Bundled Node 的 Runtime locator 与 PATH](bundled_node.md#runtime-locator-与-path)。
 
-## 9. 诊断与环境
+Codex 在会话启动后异步采集认证、特性、MCP 与应用状态并通过 `runtime_diagnostics` 发布；单项 RPC 失败不阻断首轮，仅生产者标记的顶层阻断项显示聊天横幅。工具目录暂时查询失败时保留上一份健康快照，明确失败或取消才撤回对应服务，广播前均校验进程代次。
 
-外部 Runtime 的实际环境可能与用户交互式终端不同。所有启动与 CLI diagnose共用 `resolveAgentEnvPolicy(workspacePath)`：
+Codex 进程退出必须清空当前可调用工具目录，但不改写会话期望的 MCP 列表：主动停止/回收在退出前记录意图并展示为 `stopped`，非预期退出或协议故障标记为 `failed / MCP_RUNTIME_EXITED`（不以退出码 0 判正常；外层 watchdog 与发送失败也必须传递故障意图）。`stopped` 可随下轮自动启动或显式启动，`failed` 可经 `POST /api/mcp/retry`（仅 Session 角色开放）复用 mutation lease 与空闲 pre-warm 重试，且不重发已取消消息；启动失败时发布当前期望集合的无工具 failed 快照，不回退旧 ready 目录。
 
-| proxy policy | 语义 |
-|---|---|
-| `myagents` | 按 MyAgents 网络代理范围中该系统 CLI 的选择构建 proxy 环境 |
-| `terminal` | 使用 shell warmup 捕获的交互式终端 proxy 变量 |
+Codex 模型与推理档位均来自原生分页 `model/list`：已有会话查询自身活跃 `app-server`，无活跃会话时才临时启动已安装 CLI 查询并按「来源 + 可执行文件修订 + 原生 home + PATH」缓存 5 分钟。Rust 安装探测以规范路径、mtime 与大小生成不透明 revision（系统 Codex 额外纳入原生 `auth.json` 元数据），revision 变化即清缓存，同安装刷新失败保留上次结果。
 
-未知或旧字面量回落到安全默认，不能通过类型断言绕过 resolver。诊断 snapshot 只暴露有效 proxy presence、PATH 前缀、cwd、shell 和结构化 RPC 状态，不记录 secret 或完整环境。
+DSH、Codex 与 Antigravity 共用 `runtimeSupportsPrewarm()`。DSH 压缩走 `session/compact`；无独立块生命周期的 reasoning 增量由 Host 补齐起止边界，保持与正文/工具的正确顺序。
 
-Codex 在 Session 启动后异步收集 auth、feature、MCP 与 app 状态，并通过 `runtime_diagnostics` 投影。单个诊断 RPC 失败不阻断首轮；只有 producer 明确标记的顶层阻断状态显示 Chat banner。Renderer 不按失败数量或组件状态自行提升 severity。
+## 9. Context 用量
 
-Runtime tool catalog 是独立的可变 capability snapshot；只包含当前 native Runtime 已确认可用的工具。查询暂时失败保留仍健康的上一 snapshot，明确 failed/cancelled 才撤回对应 server。广播前必须校验 process generation，避免退出进程的迟到诊断污染新 Session。
+Context 指示器展示最近一次主模型 API 调用的输入侧占用，而非整轮累计 token（避免工具循环重复累加导致严重高估）：
 
-Codex process 退出必须清空当前可调用目录，但不改 Session 的 desired MCP 选择。主动 stop/recycle 在 exact process teardown 前记录 intent，effective MCP 投影为 `stopped`；非预期退出及协议故障清理仍为 `failed / MCP_RUNTIME_EXITED`，不能仅凭 exit code 0 判断正常。`stopped` 环境可随下一条消息启动，也可显式启动；`failed` 可显式重试，两者共用 SessionEngine 的 MCP retry、既有 mutation lease 与 idle prewarm，不重发已取消消息。`POST /api/mcp/retry` 属于 Session role，Global role 不接纳。Renderer 等待真实 owner snapshot，不把请求接受视为工具 ready；重连失败在当前工具行显示有界原因。
+| Runtime / 协议系列 | 占用 token 归一化方式 |
+| --- | --- |
+| Anthropic（`builtin` / Claude Code） | `ordinary input + cache read + cache creation` |
+| OpenAI（Codex） | Runtime 已包含 cached 的 input 总量，不再重复相加 |
+| Integrated DSH | 原生 `usage` / `context` / terminal summary 直接给出归一化后的 `contextOccupiedTokens` 与 `runtimeContextWindow` |
+| Antigravity CLI | ACP `usage_update` 上报的 `used`（占用）与 `size`（窗口） |
 
-外层 Session 的 watchdog、启动后 send 失败也必须把 failure teardown intent 传给 adapter，不能让调用 `stopSession` 本身成为“用户停止”的证据。显式 MCP retry 在 invalidation 后、首份 native snapshot 前启动失败时，由持有 mutation lease 的 Session owner 发布当前 desired 集合的无工具 failed snapshot；不恢复旧 ready 目录，也不覆盖已有 native 失败/授权诊断。
+上下文窗口分母优先级：Runtime 自报窗口 → 模型注册表 → 产品默认值（`200,000`）。OpenAI Bridge 须先将总 input 拆分为互斥的普通/缓存读/缓存写字段，防止下游重复计算。
 
-CLI 诊断命令与真实 Session 启动使用同一个 env resolver 和 adapter probe。命令入口见 [`cli_architecture.md`](cli_architecture.md)。
+外部 adapter 仅在 `UnifiedEvent` 显式携带 `contextOccupiedTokens` 时才广播上下文用量，缺失时宁可不展示，不拿累计值猜测。轮次结束时的快照同步写入 Session 元数据供重开恢复，并校验来源与当前 Runtime 一致。
 
-外部 CLI 选择遵循用户 Shell 的 PATH 顺序；检测、查询与启动等待同一次异步环境发现，并以子进程实际 env 解析绝对路径。平台目录只用于兜底，不抢占用户版本管理器。顺序、超时和平台边界见 [Bundled Node 的 Runtime locator 与 PATH](bundled_node.md#runtime-locator-与-path)。
+原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。
 
-Codex 模型和推理强度来自原生 `model/list`（含分页），不维护静态模型白名单。已有 Codex Session 查询自己的活跃 app-server，包含 `system-cli` 和 `managed-provider`；没有活跃对应 Session 时才临时启动已安装 CLI 查询。临时查询的五分钟缓存按 Runtime source、解析后 executable/文件 revision、原生 home 与 PATH 区分，安装来源变化不会沿用另一份 CLI 的目录。
+## 10. 安全与日志边界
 
-Launcher 打开模型菜单时查询目录。Rust 的安装探测以规范可执行文件路径、修改时间和大小生成不透明 revision；系统 Codex 还纳入其原生 home 中 `auth.json` 的文件元数据。revision 改变时界面立即清除旧目录，同一安装查询失败时继续显示上一次成功结果。托管 Codex 的账号与安装状态由 ConfigProvider 观测。
+- 二进制、RPC schema 与 CLI 参数必须以当前安装版本的类型或生成物为准，不凭记忆维护；
+- prompt、工具增量、原始 NDJSON / JSON-RPC、Provider 错误正文与密钥禁止写入常规日志，仅记录长度、哈希、枚举与不可逆摘要；
+- 外部 watchdog 只监控活跃轮次与未完成发送，不干扰合法空闲或预热进程；
+- 路径、附件、MCP 模板与子进程环境统一使用共享安全 helper；
+- restore、pre-warm、send 三个入口均校验 Runtime 一致性，防止跨 Runtime 混入原生历史；
+- 外部终态只认 adapter 的真实成功结果，Task / Goal / Heartbeat 严禁复用旧助手文本。
 
-DSH、Codex 与 Antigravity 共用 `runtimeSupportsPrewarm()`，先建立 Product Session/config owner 再预热。DSH compact 使用 `session/compact`；reasoning delta 若无独立 block lifecycle，由 Host 补齐 start/stop 后投影，保持与 text/tool 的顺序。
-
-## 10. Context 用量
-
-Context 指示器展示最近一次主模型 API 调用的 input-side 占用，不是整个 turn 的累计 token。否则工具循环会重复计算上下文并严重高估。
-
-| 系列 | 归一化 |
-|---|---|
-| Anthropic（builtin / Claude Code） | ordinary input + cache read + cache creation |
-| OpenAI（Codex） | Runtime 已包含 cached 的 input total，不再重复相加 |
-
-分母优先使用 Runtime 报告的窗口，其次模型注册表，最后产品默认值。OpenAI Bridge 必须先把 total input 拆成与 Anthropic 互斥的 ordinary/read/create 分区，防止下游重复计算 cache。
-
-external adapter 只在 UnifiedEvent 显式给出 `contextOccupiedTokens` 时广播 context usage；缺失时宁可不显示，也不拿 running total/turn total 猜测。turn settlement 的同一 snapshot同时写入 Session metadata供重开恢复，并校验 source 与 Session Runtime 一致。
-
-native compact 是 capability，不是所有 Runtime 的共同功能。builtin 走 SDK command；Managed Codex 走 SessionEngine native compact operation并隔离 control turn事件；DSH 走 `session/compact`；没有等价语义的 Runtime 不展示入口。
-
-## 11. 安全与日志
-
-- Runtime binary、RPC schema 与 CLI flags 必须从当前安装版本的类型/生成物核对，不凭记忆维护。
-- prompt、tool delta、raw NDJSON/JSON-RPC、provider error body 与 secret 不进入常规日志；只记录长度、hash、枚举与不可逆摘要。
-- per-turn watchdog 只覆盖 active turn，不能杀死合法 idle pre-warm process。
-- path、attachment、MCP template 与 subprocess env 使用共享安全 helper，不在 adapter 复制一套校验。
-- Runtime mismatch 在 restore/pre-warm/send 三个入口都要检查，防止 native history 串入另一 Runtime。
-- external terminal 只以 adapter 的真实 success result为成功；stale assistant text 不能被 Task/Goal/Heartbeat 复用。
-
-## 12. 关键实现
+## 11. 关键实现
 
 | 路径 | 职责 |
-|---|---|
-| `src/server/session-engine/` | Runtime selector、adapters 与产品级 facade |
-| `src/server/session-core/` | 跨 Runtime pure policy |
-| `src/server/runtimes/types.ts` | `AgentRuntime`、`UnifiedEvent` 与中性 capability |
-| `src/server/runtimes/factory.ts` | Runtime detection 与工厂 |
+| --- | --- |
+| `src/server/session-engine/` | Runtime 选择器、adapters 与统一产品入口 |
+| `src/server/session-core/` | 跨 Runtime 纯策略模块 |
+| `src/server/runtimes/types.ts` | `AgentRuntime`、`UnifiedEvent` 与能力定义 |
+| `src/server/runtimes/factory.ts` | Runtime 探测与实例工厂 |
 | `src/server/runtimes/claude-code.ts` | Claude Code NDJSON adapter |
-| `src/server/runtimes/codex.ts` | Codex app-server adapter |
-| `src/server/runtimes/external-session.ts` | external public facade |
-| `src/server/runtimes/external-session/` | external lifecycle、queue、turn、config、content、interactive 与 extension owners |
-| `src/server/project-capabilities.ts` | Project/global Skill 与 Command winner snapshot |
-| `src/shared/managed-codex-runtime.json` | Managed Codex target version lock |
-| `src/shared/contextUsage.ts` | Context usage归一化 pure policy |
-| `src/renderer/components/RuntimeDiagnosticsBanner.tsx` | Runtime 诊断投影 |
+| `src/server/runtimes/codex.ts` | Codex `app-server` adapter |
+| `src/server/runtimes/antigravity.ts` | Antigravity ACP adapter、模型折叠与子 Agent 对齐 |
+| `src/server/integrated-runtimes/dsh/` | Integrated DSH 进程宿主、协议接入、扩展编译与原生历史 |
+| `src/server/runtimes/external-session.ts` | 外部与集成 Runtime 公共外观层 |
+| `src/server/runtimes/external-session/` | 生命周期、队列、轮次、配置、内容、交互、扩展与诊断模块 |
+| `src/server/project-capabilities.ts` | 工作区 / 全局 Skill 与 Command 合并快照 |
+| `src/shared/managed-codex-runtime.json` | 托管 Codex 目标版本锁 |
+| `src/shared/contextUsage.ts` | Context 用量归一化纯函数 |
+| `src/renderer/components/RuntimeDiagnosticsBanner.tsx` | Runtime 诊断横幅展示 |
 
-工具附件的 current wire、落盘与展示规则见 [`tool_attachment_pipeline.md`](tool_attachment_pipeline.md)。
-
-## Channel execution contract
-
-Runtime selector/SessionEngine 路由不变；Builtin queue item 和 External lifecycle 是本轮渠道配置快照 owner。固定 system 能力与逐输入 CHANNEL_CONTEXT 共用 shared 模板，实时输入复用该轮 mode，排队/拒绝 steer 后的下一轮重新捕获。成功 terminal 携带 frozen mode 给 Heartbeat/Goal owner；普通镜像使用同一策略，不读最新 Channel 配置覆盖旧结果。
-
-统一发送通过现有 MyAgents CLI，handler 与上下文规则见 [自定义工具指南](sdk_custom_tools_guide.md#统一渠道消息工具)。Builtin、Managed Codex 新旧 thread、DSH、Claude Code 和系统 Codex 均运行 `myagents im send-message`；不额外注册 MCP/host tool，不修改 Session runtime/MCP authority，也不要求 /new。
+工具附件传输、落盘与展示规范见 [`tool_attachment_pipeline.md`](tool_attachment_pipeline.md)。

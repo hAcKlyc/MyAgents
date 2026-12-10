@@ -9,7 +9,7 @@ description: >-
   "接个 X 工具进来"（→ mcp）、"配 X 模型/Provider"（→ model）、"在飞书/钉钉/Telegram 里跟我聊"（→ agent channel）、
   "装个 X 插件 / 装个 X skill"（→ plugin / skill）、"处理 Space Issue / 下载附件 / 回复 Issue"（→ space）、
   "把图发到 IM 里"（→ im send-media）、"用已配置的读图模型理解图片"（→ vision analyze）、"持续执行直到目标完成"（→ goal）、
-  "做个图表/仪表盘"
+  "查看工作 Agent / 让工作 Agent 处理"（→ session workers / session start --worker）、"做个图表/仪表盘"
   （→ widget readme）、"看下我有啥任务/定时/Runtime/版本"（→ list / status / version）、"改下应用设置"（→ config）。
   即使用户没说"用 MyAgents 做"几个字，只要意图能映射到上述能力之一，就该走这个 skill。
   反向边界：纯业务任务（立即写代码、查资料、读文件）不归这里；只有需要操作 MyAgents 产品状态或未来自动化时才使用本 Skill。
@@ -492,6 +492,10 @@ myagents im readme                                      # 拉 IM 工具完整文
 Memory Evo 三项主动能力，不会关闭由 `channel.enabled` 独立控制的 Channel，
 也不会取消身份或妨碍显式发起 Session。一个 Agent 可以拥有多个相互隔离的 Session。
 
+「工作 Agent」（Worker Agent）是本地工作区里可按别名派发的执行预设。
+用户提到界面里的「工作 Agent」时，用 `myagents session workers` 确认可用预设，再用
+`myagents session start --worker <name> -p "<prompt>"` 派发。Session 内默认使用当前工作区。
+
 ```bash
 # 先发现 Agent，并确认哪个是当前 CLI 调用方
 myagents agent list
@@ -517,7 +521,7 @@ myagents session start --agent <agentId> -p "<prompt>" --no-reply
 # 只观察另一个 Session；不注入新工作
 myagents session watch <sessionId>
 myagents session state <sessionId> --json                # idle / running / waiting_user_action；不启动 AI
-myagents session get <sessionId> --limit 5 --json         # 分页读取可见正文
+myagents session get <sessionId> --limit 5 --json         # 分页读取正文和顶层工具名
 myagents session watches --json                         # 仅当前调用方的观察
 myagents session unwatch <watchId>                       # 或 --all；不停止目标工作
 myagents agent --help                                        # Agent identity 完整契约
@@ -535,7 +539,7 @@ myagents session --help                                      # 完整用法 / EX
 - AI 身份(from label)系统会自动从你所在 session 元数据推导——你不需要也不应该手动指定
 - 只使用 discovery 返回的完整 ID，不猜 ID，不用名称或 workspace path 充当 selector。远端使用完整 `ma-agent:1:...` / `ma-session:1:...`，不截短
 - 同账号远端设备必须入网、在线且开放目标 Agent；`enabled`、IM Channel 与网络开放互相独立。发现结果 `complete=false` 时不要把缺项当作不存在
-- `session get` 默认最近 5 条按旧到新返回；`before` 排除锚点，用当前页第一条 message id 向前翻页。只读可见正文，不含工具、思考与隐藏控制事件
+- `session get` 默认最近 5 条按旧到新返回；`before` 排除锚点，用当前页第一条 message id 向前翻页。同机或跨设备双方新版时返回可见正文和顶层工具名，纯工具消息也占一条。JSON 的 `content` 仍是正文，`blocks` 保留调用位置。任一端旧版时回到原纯正文分页。工具参数、结果、子 Agent 内部调用、思考和隐藏控制事件均省略。记录到工具名无法证明已审批、执行或成功。
 
 **异步语义与一次性覆盖(关键):**
 - `start` / `send` CLI 成功只表示首条请求已接纳，**不表示工作完成**

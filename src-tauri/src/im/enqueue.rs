@@ -1,3 +1,5 @@
+use std::{collections::hash_map::Entry, sync::atomic::Ordering};
+
 use super::*;
 
 // ===== IM Pipeline v2 — Pattern C helpers =====
@@ -35,12 +37,14 @@ pub(super) async fn ensure_im_consumer<A>(
     sidecar_port: u16,
     sidecar_session_id: &str,
     sidecar_generation: u64,
+    retired_peer: Option<RetiredPeer>,
     initial_replay_request_id: String,
     adapter: Arc<A>,
     pending_approvals: PendingApprovals,
     pending_questions: PendingQuestions,
     stream_client: Client,
     on_terminal: Arc<dyn Fn(String, reply_router::TerminalOutcome) + Send + Sync>,
+    on_visible_completion: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Option<reply_router::SharedReplyRouter>
 where
     A: adapter::ImStreamAdapter + Send + Sync + 'static,
@@ -103,13 +107,17 @@ where
     let cancel: event_consumer::CancelFlag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let retire_when_idle: event_consumer::CancelFlag =
         Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_owner_on_retire = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reply_router = reply_router::shared_router(pending_approvals, pending_questions);
-    reply_router.lock().await.set_lifecycle(
+    let mut replies = reply_router.lock().await;
+    replies.set_visible_completion_listener(on_visible_completion);
+    replies.set_lifecycle(
         Arc::clone(&cancel),
         sidecar_manager.clone(),
         sidecar_session_id.to_string(),
         sidecar_generation,
     );
+    drop(replies);
     let join = event_consumer::spawn_consumer(
         stream_client,
         sidecar_port,
@@ -122,13 +130,17 @@ where
             retire_when_idle: Arc::clone(&retire_when_idle),
             manager: sidecar_manager.clone(),
             generation: sidecar_generation,
+            retired_peer,
+            release_owner_on_retire: Arc::clone(&release_owner_on_retire),
         },
         on_terminal,
     );
     guard.insert(
         session_key.to_string(),
         ImConsumerHandle {
+            peer_key: session_key.to_string(),
             retire_when_idle,
+            release_owner_on_retire,
             cancel,
             reply_router: Arc::clone(&reply_router),
             sidecar_port,
@@ -149,14 +161,97 @@ pub(super) async fn retire_im_consumer(
 ) {
     let mut guard = consumers.lock().await;
     if let Some(handle) = guard.remove(session_key) {
-        handle
-            .retire_when_idle
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let key = format!(
-            "retired:{session_key}:{}:{}",
-            handle.sidecar_session_id, handle.sidecar_generation
-        );
-        guard.insert(key, handle);
+        store_retired_consumer(&mut guard, handle);
+    }
+}
+
+fn store_retired_consumer(
+    consumers: &mut HashMap<String, ImConsumerHandle>,
+    handle: ImConsumerHandle,
+) {
+    handle.retire_when_idle.store(true, Ordering::SeqCst);
+    // A peer can be linked again to the same session generation before the
+    // previous consumer drains. Keep both tasks registered until they settle.
+    let key = format!("retired:{:p}", Arc::as_ptr(&handle.cancel));
+    consumers.insert(key, handle);
+}
+
+fn has_live_consumer(
+    consumers: &HashMap<String, ImConsumerHandle>,
+    key: &str,
+    session_id: &str,
+) -> bool {
+    consumers.values().any(|handle| {
+        handle.peer_key == key
+            && handle.sidecar_session_id == session_id
+            && !handle.cancel.load(Ordering::SeqCst)
+    })
+}
+
+/// The exiting consumer releases the exact old route only after its ReplySlots
+/// have settled. The peer fence prevents releasing a route reattached meanwhile.
+pub(super) struct RetiredPeer {
+    pub router: Arc<Mutex<SessionRouter>>,
+    pub lock: Arc<Mutex<()>>,
+    pub key: String,
+    pub consumers: std::sync::Weak<Mutex<HashMap<String, ImConsumerHandle>>>,
+}
+
+impl RetiredPeer {
+    pub async fn release(self, manager: &ManagedSidecarManager, session_id: &str) {
+        let _peer = self.lock.lock().await;
+        let owner = {
+            let router = self.router.lock().await;
+            if router.get_peer_session(&self.key).is_some_and(|peer| peer.session_id == session_id) {
+                return;
+            }
+            router.sidecar_owner(&self.key)
+        };
+        if let Some(consumers) = self.consumers.upgrade() {
+            let guard = consumers.lock().await;
+            if has_live_consumer(&guard, &self.key, session_id) {
+                return;
+            }
+        }
+        if let Err(error) = crate::sidecar::release_session_sidecar(manager, session_id, &owner).await {
+            ulog_warn!("[im] Retired peer release failed: {}", error);
+        }
+    }
+}
+
+pub(super) async fn retire_primary_consumer(
+    consumers: &ImConsumers,
+    manager: &ManagedSidecarManager,
+    channel_id: &str,
+    session_key: &str,
+    old_session: &str,
+) {
+    let mut guard = consumers.lock().await;
+    if let Entry::Occupied(entry) = guard.entry(session_key.to_owned()) {
+        if entry.get().sidecar_session_id == old_session {
+            let handle = entry.remove();
+            handle.release_owner_on_retire.store(true, Ordering::SeqCst);
+            let closing = handle.cancel.load(Ordering::SeqCst);
+            if handle
+                .reply_router
+                .try_lock()
+                .is_ok_and(|replies| replies.slot_count() == 0)
+            {
+                handle.cancel.store(true, Ordering::SeqCst);
+            }
+            store_retired_consumer(&mut guard, handle);
+            if !closing {
+                return;
+            }
+        }
+    }
+    if has_live_consumer(&guard, session_key, old_session) {
+        return;
+    }
+    drop(guard);
+    let owner = super::channel_sidecar_owner(Some(channel_id), session_key);
+    if let Err(error) = crate::sidecar::release_session_sidecar(manager, old_session, &owner).await {
+        ulog_warn!("[im] Old primary binding release failed: {}", error);
     }
 }
 
@@ -215,7 +310,7 @@ pub(super) async fn collect_idle_im_sessions(
             ulog_warn!("[im] Idle handoff failed: {}", error);
             continue;
         }
-        let owner = crate::sidecar::SidecarOwner::Agent(key.clone());
+        let owner = router.lock().await.sidecar_owner(&key);
         if let Err(error) =
             crate::sidecar::release_session_sidecar(manager, &session_id, &owner).await
         {
@@ -240,6 +335,7 @@ pub(super) async fn enqueue_to_sidecar(
     client: &Client,
     port: u16,
     msg: &ImMessage,
+    session_key: &str,
     images: Option<&Vec<serde_json::Value>>,
     bot_id: Option<&str>,
     bot_name: Option<&str>,
@@ -289,6 +385,7 @@ pub(super) async fn enqueue_to_sidecar(
         "message": msg.text,
         "source": source,
         "sourceId": msg.chat_id,
+        "originSessionKey": session_key,
         "senderName": msg.sender_name,
         "requestId": msg.request_id,
         "senderId": msg.sender_id,
@@ -395,6 +492,60 @@ mod tests {
     use axum::{routing::post, Json, Router};
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test]
+    async fn repeated_unbind_waits_for_every_consumer_of_the_same_route() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let consumers = ImConsumers::default();
+        let manager = crate::sidecar::create_sidecar_manager();
+        let peer_key = "telegram:private:peer";
+        let session_id = "old-primary";
+        let owner = super::super::channel_sidecar_owner(Some("channel"), peer_key);
+        manager.lock().unwrap().insert_test_ready_frontend_sidecar(session_id, 32101, owner);
+        let generation = manager.lock().unwrap().generation_for(session_id).unwrap();
+        let router = Arc::new(tokio::sync::Mutex::new(
+            SessionRouter::new(PathBuf::from("/tmp")).with_channel_id("channel".into()),
+        ));
+        let peer_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let retired_peer = || RetiredPeer {
+            router: router.clone(),
+            lock: peer_lock.clone(),
+            key: peer_key.into(),
+            consumers: Arc::downgrade(&consumers),
+        };
+        let mut cancelled = Vec::new();
+        for _ in 0..2 {
+            let reply_router = reply_router::shared_router(Default::default(), Default::default());
+            let blocked_reply = reply_router.clone().lock_owned().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            cancelled.push(cancel.clone());
+            consumers.lock().await.insert(peer_key.into(), ImConsumerHandle {
+                peer_key: peer_key.into(),
+                retire_when_idle: Default::default(),
+                release_owner_on_retire: Default::default(),
+                cancel,
+                reply_router,
+                sidecar_port: 32101,
+                sidecar_session_id: session_id.into(),
+                sidecar_generation: generation,
+                _join: tauri::async_runtime::spawn(async {}),
+            });
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                retire_primary_consumer(&consumers, &manager, "channel", peer_key, session_id),
+            ).await.expect("retirement must not wait for the platform reply");
+            drop(blocked_reply);
+        }
+        assert_eq!(consumers.lock().await.len(), 2);
+        cancelled[0].store(true, Ordering::SeqCst);
+        retired_peer().release(&manager, session_id).await;
+        assert!(manager.lock().unwrap().is_live(session_id, generation));
+
+        cancelled[1].store(true, Ordering::SeqCst);
+        retired_peer().release(&manager, session_id).await;
+        assert!(!manager.lock().unwrap().is_live(session_id, generation));
+    }
+
     fn ask_cap(platform: ImPlatform) -> String {
         HostInteractionCapability::for_platform(&platform).ask_user_question
     }
@@ -481,6 +632,7 @@ mod tests {
                 &client,
                 port,
                 &message,
+                "fixture:group",
                 None,
                 None,
                 None,

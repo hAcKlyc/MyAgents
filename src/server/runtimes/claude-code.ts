@@ -15,7 +15,7 @@ import { CC_PERMISSION_MODES } from '../../shared/types/runtime';
 import { isSdkEffortLevel } from '../../shared/reasoningEffort';
 import type { AgentRuntime, RuntimeDetectionOptions, RuntimeConfigCapabilities, RuntimeProcess, SessionStartOptions, UnifiedEvent, UnifiedEventCallback, ResolvedImagePayload } from './types';
 import { augmentedProcessEnv, resolveCommand, stripAnsi } from './env-utils';
-import { detectCliInstallation } from './cli-installation';
+import { cliStatus, detectCliInstallation } from './cli-installation';
 import { ensureDirSync } from '../utils/fs-utils';
 import { ensureShellPath } from '../utils/shell';
 import { killWithEscalation } from './utils/kill-with-escalation';
@@ -292,6 +292,17 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     return detectCliInstallation(resolveCommand('claude', env), env, options);
   }
 
+  async checkUnattendedLogin(signal: AbortSignal): Promise<boolean> {
+    await ensureShellPath();
+    const env = augmentedProcessEnv('claude-code');
+    const command = resolveCommand('claude', env);
+    const installed = await detectCliInstallation(command, env);
+    const version = installed.version?.match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+    const supportsUnattended = version && (version[0] > 2 || (version[0] === 2
+      && (version[1] > 1 || (version[1] === 1 && version[2] >= 259))));
+    return Boolean(supportsUnattended && await cliStatus([command, 'auth', 'status'], env, signal));
+  }
+
   async queryModels(): Promise<RuntimeModelInfo[]> {
     // Return cached if fresh
     if (modelCache && Date.now() - modelCache.timestamp < MODEL_CACHE_TTL_MS) {
@@ -365,6 +376,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     }
 
     // Permission mode
+    if (options.workerUnattended) args.push('--permission-prompts', 'none');
     if (isHeadlessAutomation && !options.permissionMode) {
       // Headless automation: no human to approve → bypass
       // MUST pass --allow-dangerously-skip-permissions BEFORE --dangerously-skip-permissions
@@ -379,7 +391,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         // bypassPermissions requires these two flags — even in desktop mode
         args.push('--allow-dangerously-skip-permissions');
         args.push('--dangerously-skip-permissions');
-      } else {
+      } else if (!options.workerUnattended) {
         // Non-bypass modes: delegate permission prompts to MyAgents via stdio
         args.push('--permission-prompt-tool', 'stdio');
       }
@@ -503,6 +515,11 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     // Track process exit — only emit session_complete if NDJSON parser didn't already
     let sessionCompleteEmitted = false;
     const wrappedOnEvent: UnifiedEventCallback = (event) => {
+      if (options.workerUnattended && event.kind === 'permission_request') {
+        void this.respondPermission(handle, event.requestId, 'deny', 'Worker Agents cannot wait for user interaction.')
+          .catch(() => this.stopSession(handle));
+        return;
+      }
       if (event.kind === 'session_complete') sessionCompleteEmitted = true;
       onEvent(event);
     };
@@ -512,7 +529,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     // all buffered data before deciding whether to emit a fallback session_complete.
     const readerDone = withLogContext(
       { runtime: 'claude-code' },
-      () => this.readEvents(proc.stdout!, wrappedOnEvent, handle),
+      () => this.readEvents(proc.stdout!, wrappedOnEvent, handle, options.workerUnattended),
     );
 
     proc.exited.then(async (code) => {
@@ -621,6 +638,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     stdout: ReadableStream<Uint8Array>,
     onEvent: UnifiedEventCallback,
     handle: ClaudeCodeProcess,
+    workerUnattended = false,
   ): Promise<void> {
     const parser = new ClaudeCodeStreamParser();
     const reader = stdout.getReader();
@@ -646,6 +664,17 @@ export class ClaudeCodeRuntime implements AgentRuntime {
         for (const line of lines) {
           if (!line.trim()) continue;
           lineCount++;
+          if (workerUnattended && line.includes('"elicitation"')) {
+            const frame = parseClaudeCodeFrame(line);
+            if (frame?.type === 'control_request' && typeof frame.request_id === 'string'
+              && (frame.request as { subtype?: string } | undefined)?.subtype === 'elicitation') {
+              await handle.writeLine(JSON.stringify({
+                type: 'control_response',
+                response: { subtype: 'success', request_id: frame.request_id, response: { action: 'decline' } },
+              }));
+              continue;
+            }
+          }
           // Raw NDJSON is transport. With --include-partial-messages it can
           // contain text/thinking/tool deltas, so diagnostics begin only after
           // parseLine() has reduced the frame to a semantic event summary.
@@ -739,6 +768,14 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
 }
 
+function parseClaudeCodeFrame(line: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
 /** Native block indexes, provenance and usage are scoped to one stdout stream. */
 export class ClaudeCodeStreamParser {
   // Track content_block_index → toolUseId for associating input_json_delta with tool blocks
@@ -751,12 +788,8 @@ export class ClaudeCodeStreamParser {
   private lastMainAssistantUsage: { inputTokens: number; cacheReadTokens: number; cacheCreationTokens: number } | null = null;
 
   parseLine(line: string): UnifiedEvent | UnifiedEvent[] | null {
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return null;
-    }
+    const msg = parseClaudeCodeFrame(line);
+    if (!msg) return null;
 
     switch (msg.type) {
       case 'stream_event': {

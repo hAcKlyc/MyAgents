@@ -37,7 +37,7 @@
 //! `tauri/unstable` enabled (needed for child webviews) so we hit the
 //! regression. Tracking: tauri-apps/wry#1175, tauri-apps/tauri#10194.
 //!
-//! See `specs/tech_docs/macos_arrow_key_leak_investigation.md` for the
+//! See `specs/tech_docs/macos_webview_input_guard.md` for the
 //! full investigation log and the C0-control-codepoint discovery.
 
 #![cfg(target_os = "macos")]

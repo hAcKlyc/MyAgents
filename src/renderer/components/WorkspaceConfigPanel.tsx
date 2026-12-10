@@ -31,7 +31,7 @@ import { WorkspaceGeneralTab } from './AgentSettings';
 import type { CapabilityInitialSelect } from '../../shared/skillsTypes';
 import type { ChannelType } from '../../shared/types/agent';
 import { useConfig } from '@/hooks/useConfig';
-import { workspacePathsEqual } from '../../shared/workspacePath';
+import { normalizeWorkspacePathIdentity, workspacePathsEqual } from '../../shared/workspacePath';
 
 interface WorkspaceConfigPanelProps {
     agentDir: string;
@@ -94,6 +94,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     if (!openingProjectId && matchingProject) setOpeningProjectId(matchingProject.id);
     const stableProjectId = projectId ?? openingProjectId;
     const agentDir = projects.find(project => project.id === stableProjectId)?.path ?? openingPath;
+    const workspaceIdentity = normalizeWorkspacePathIdentity(agentDir);
     // Stabilize toast reference to avoid unnecessary effect re-runs
     const toastRef = useRef(toast);
 
@@ -315,13 +316,13 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                                 />
                             )}
                             {activeTab === 'system-prompts' && (
-                                <SystemPromptsPanel ref={systemPromptsRef} agentDir={agentDir} onRequestInit={workspacePathsEqual(agentDir, openingPath) ? onRequestInit : undefined} />
+                                <SystemPromptsPanel key={workspaceIdentity} ref={systemPromptsRef} agentDir={agentDir} onRequestInit={workspacePathsEqual(agentDir, openingPath) ? onRequestInit : undefined} />
                             )}
                             {activeTab === 'introduction' && (
                                 <IntroductionPanel ref={introductionRef} agentDir={agentDir} />
                             )}
                             {activeTab === 'skills' && (
-                                <div className="h-full overflow-auto">
+                                <div key={workspaceIdentity} className="h-full overflow-auto">
                                     <SkillsCommandsList
                                         scope="project"
                                         agentDir={agentDir}

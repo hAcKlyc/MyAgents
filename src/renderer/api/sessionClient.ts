@@ -2,6 +2,7 @@
  * Frontend API client for Session management
  */
 
+import type { WorkerOrigin } from '../../shared/workerAgents';
 import { apiFetch, apiGetJson, apiPostJson } from './apiFetch';
 import {
     deleteSessionIfUnowned,
@@ -53,6 +54,7 @@ export interface MessageUsage {
 }
 
 export interface SessionMetadata {
+  workerOrigin?: WorkerOrigin;
     transcriptFormat?: 2;
     id: string;
     agentDir: string;
@@ -85,6 +87,10 @@ export interface SessionMetadata {
     userTags?: string[];
     /** Preview of the last user message (truncated, for Task Center display) */
     lastMessagePreview?: string;
+    /** Latest visible user text or successful assistant reply, up to 80 characters. */
+    lastTurnPreview?: string;
+    /** Last five visible user queries in transcript order, up to 30 characters each. */
+    recentUserQueries?: string[];
     /** How the title was set: default (first message truncation), auto (AI-generated), user (manually renamed) */
     titleSource?: 'default' | 'auto' | 'user';
     /** Fork source — present on first open after a fork, consumed and cleared */
@@ -187,14 +193,15 @@ function sortSessionsByLastActive(data: SessionMetadata[]): SessionMetadata[] {
 }
 
 /**
- * Get all sessions, optionally filtered by agentDir
+ * Read Session metadata globally, by workspace, or for known Session IDs.
  */
-export async function getSessions(agentDir?: string): Promise<SessionMetadata[]> {
+export async function getSessions(agentDir?: string, sessionIds?: readonly string[]): Promise<SessionMetadata[]> {
     if (isTauri()) {
         try {
             const { invoke } = await import('@tauri-apps/api/core');
             const sessions = await invoke<SessionMetadata[]>('cmd_list_session_metadata', {
                 agentDir: agentDir ?? null,
+                ...(sessionIds ? { sessionIds } : {}),
             });
             return sortSessionsByLastActive(sessions);
         } catch (error) {
@@ -206,7 +213,8 @@ export async function getSessions(agentDir?: string): Promise<SessionMetadata[]>
         ? `/sessions?agentDir=${encodeURIComponent(agentDir)}`
         : '/sessions';
     const result = await apiGetJson<{ success: boolean; sessions: SessionMetadata[] }>(endpoint);
-    return sortSessionsByLastActive(result.sessions ?? []);
+    const sessions = result.sessions ?? [];
+    return sortSessionsByLastActive(sessionIds ? sessions.filter(session => sessionIds.includes(session.id)) : sessions);
 }
 
 /**
@@ -228,6 +236,7 @@ export async function createSession(
         enabledOfficialToolIds?: OfficialToolId[];
         origin?: SessionOrigin;
         prepareForFirstUserMessage?: boolean;
+        validateRuntimeSelection?: boolean;
         materializationSourceSessionId?: string;
         projectId?: string;
     },
@@ -235,6 +244,7 @@ export async function createSession(
 ): Promise<SessionMetadata> {
     const payload = {
             agentDir,
+            ...(!owner && opts?.projectId ? { projectId: opts.projectId } : {}),
             ...(runtime ? { runtime } : {}),
             ...(opts?.runtimeSource ? { runtimeSource: opts.runtimeSource } : {}),
             ...(opts?.providerExecutionIdentity ? { providerExecutionIdentity: opts.providerExecutionIdentity } : {}),
@@ -247,6 +257,7 @@ export async function createSession(
             ...(opts?.enabledOfficialToolIds !== undefined ? { enabledOfficialToolIds: opts.enabledOfficialToolIds } : {}),
             ...(opts?.origin !== undefined ? { origin: opts.origin } : {}),
             ...(opts?.prepareForFirstUserMessage ? { prepareForFirstUserMessage: true } : {}),
+            ...(opts?.validateRuntimeSelection ? { validateRuntimeSelection: true } : {}),
             ...(opts?.materializationSourceSessionId !== undefined ? { materializationSourceSessionId: opts.materializationSourceSessionId } : {}),
             // PRD 0.2.34 §14 D14：桌面渠道创建时由服务端原子地种「最宽松权限 per
             // runtime」（getMaxPermissionForRuntime），避免创建后再 PATCH 的吞错窗口。

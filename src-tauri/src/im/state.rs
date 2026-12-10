@@ -55,7 +55,9 @@ pub(crate) type PeerLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 /// /api/im/enqueue for a session_key, and is cancelled when the session_key
 /// is no longer active (Sidecar shutdown / peer eviction).
 pub(crate) struct ImConsumerHandle {
+    pub(crate) peer_key: String,
     pub(crate) retire_when_idle: event_consumer::CancelFlag,
+    pub(crate) release_owner_on_retire: event_consumer::CancelFlag,
     pub(crate) cancel: event_consumer::CancelFlag,
     pub(crate) reply_router: reply_router::SharedReplyRouter,
     /// Sidecar port the consumer is currently bound to (used to detect Sidecar
@@ -932,8 +934,10 @@ pub struct AgentInstance {
     pub last_active_private_target: Arc<tokio::sync::RwLock<Option<LastActivePrivateTarget>>>,
     // Agent-level heartbeat (shared across channels)
     pub heartbeat_handle: Option<tauri::async_runtime::JoinHandle<()>>,
-    pub heartbeat_wake_tx: Option<mpsc::Sender<types::WakeReason>>,
-    pub heartbeat_config: Option<Arc<tokio::sync::RwLock<types::HeartbeatConfig>>>,
+    /// Manual wake with optional text for the next primary heartbeat.
+    pub heartbeat_wake_tx: Option<mpsc::Sender<Option<String>>>,
+    pub heartbeat_config: Option<watch::Sender<types::HeartbeatConfig>>,
+    pub heartbeat_mode: Option<types::AgentWorkspaceMode>,
     // Agent-level hot-reloadable AI config (shared defaults)
     pub current_model: Arc<tokio::sync::RwLock<Option<String>>>,
     pub current_provider_env: Arc<tokio::sync::RwLock<Option<serde_json::Value>>>,
@@ -944,6 +948,35 @@ pub struct AgentInstance {
     // Long-term memory evolution (v0.2.49)
     pub memory_evolution_config:
         Option<Arc<tokio::sync::RwLock<Option<types::MemoryEvolutionConfig>>>>,
+}
+
+impl AgentInstance {
+    pub(super) fn new(config: &AgentConfigRust, permission_mode: String) -> Self {
+        Self {
+            agent_id: config.id.clone(),
+            config: config.clone(),
+            channels: HashMap::new(),
+            last_active_channel: Arc::new(RwLock::new(config.last_active_channel.clone())),
+            last_active_private_target: Arc::new(RwLock::new(
+                config.last_active_private_target.clone(),
+            )),
+            heartbeat_handle: None,
+            heartbeat_wake_tx: None,
+            heartbeat_config: None,
+            heartbeat_mode: None,
+            current_model: Arc::new(RwLock::new(config.model.clone())),
+            current_provider_env: Arc::new(RwLock::new(
+                config
+                    .provider_env_json
+                    .as_ref()
+                    .and_then(|s| serde_json::from_str(s).ok()),
+            )),
+            permission_mode: Arc::new(RwLock::new(permission_mode)),
+            mcp_servers_json: Arc::new(RwLock::new(config.mcp_servers_json.clone())),
+            runtime_config: Arc::new(RwLock::new(config.runtime_config.clone())),
+            memory_evolution_config: None,
+        }
+    }
 }
 
 /// Managed state for the Agent subsystem (agent_id → instance)

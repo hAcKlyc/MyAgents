@@ -41,6 +41,7 @@
     "settings": "Settings",
     "workspaces": "Agent Workspaces",
     "workspaceSection": "Agent Workspaces",
+    "projectWorkspaces": "Project Workspaces",
     "workspaceViewOptions": "Workspace and session view options",
     "allSessions": "All sessions",
     "favoriteSessions": "Favorites only",

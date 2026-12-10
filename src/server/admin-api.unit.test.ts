@@ -299,6 +299,13 @@ describe('current Runtime configuration ownership', () => {
 });
 
 describe('admin-api help registry', () => {
+  it('identifies the Worker Agent UI label in Session help', async () => {
+    const { handleHelp } = await import('./admin-api');
+    for (const path of [['session'], ['session', 'workers'], ['session', 'start']]) {
+      expect(handleHelp({ path }).data).toMatchObject({ text: expect.stringContaining('工作 Agent') });
+    }
+  });
+
   it('lists config unset and all MCP env actions in group help', async () => {
     const { handleHelp } = await import('./admin-api');
     const config = String((handleHelp({ path: ['config'] }).data as { text?: string })?.text ?? '');
@@ -448,7 +455,10 @@ describe('admin-api help registry', () => {
     expect(get).toContain('--limit <1..500>');
     expect(get).toContain('--before <messageId>');
     expect(get).toContain('liveSessionState=null');
-    expect(get).toContain('hidden reminder instructions');
+    expect(get).toContain('hidden events are omitted');
+    expect(get).toContain('toolCalls[...]');
+    expect(get).toContain('Tool-only messages count toward pagination');
+    expect(get).toContain('text-only pagination when either device is older');
     for (const path of [
       ['session', 'get', 'session-id'], ['skill', 'info', 'skill-name'],
       ['record', 'get', 'record-id'], ['task', 'comments', 'task-id'],
@@ -4660,6 +4670,17 @@ describe('admin-api Agent / Session discovery', () => {
     expect(JSON.stringify(result)).not.toContain('do-not-expose');
     expect(JSON.stringify(result)).not.toContain('enabled');
   });
+  it('wakes only the exact Agent of the desktop primary when no IM conversation exists', async () => {
+    const { handleImWake } = await import('./admin-api');
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,isPrimarySession:true,primaryAgentId:'agent-id',channels:[],defaultTarget:null})
+      .mockResolvedValueOnce({ok:true});
+    expect(await handleImWake({text:'check progress'})).toMatchObject({success:true});
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/im/wake','POST',{botId:'agent-id',text:'check progress'});
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,isPrimarySession:false,primaryAgentId:'other',channels:[],defaultTarget:null});
+    expect(await handleImWake({})).toMatchObject({success:false});
+    expect(managementApiMocks.managementApi.mock.calls.filter(([path]) => path === '/api/im/wake')).toHaveLength(1);
+  });
+
   it('separates registered channel platforms from plugin installation types in discovery', async () => {
     const channel = { id: 'wecom-connection', type: 'openclaw:wecom-openclaw-plugin', name: 'WeCom', enabled: true, botToken: 'never-disclose' };
     writeJson(join(scratch, '.myagents', 'config.json'), { agents: [{ id: 'agent-one', name: 'One', channels: [channel] }] });

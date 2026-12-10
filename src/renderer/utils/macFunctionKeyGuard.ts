@@ -44,7 +44,7 @@
 // WebView2 (Win) and webkit2gtk (Linux) don't have the leak, so the
 // codepoint check fast-paths out on every keystroke off macOS.
 //
-// See `specs/tech_docs/macos_arrow_key_leak_investigation.md` for the
+// See `specs/tech_docs/macos_webview_input_guard.md` for the
 // current guard architecture and shared codepoint policy.
 
 let installed = false;

@@ -1019,6 +1019,8 @@ async fn connect(
                                     Err(error)=>return Err(error),
                                 };
                                 let manager=manager.clone();let op_id=invocation.op_id.clone();let return_route_id=invocation.return_route_id.clone();
+                                let session_history_blocks = incoming_calls.channel(&op_id)
+                                    .is_some_and(|channel| pairs.supports_session_history_blocks(channel));
                                 let prepared=prepared_targets.remove(&op_id).ok_or_else(||NetworkError::new("TARGET_PREPARATION_MISSING"))?;
                                 let retained=match target_returns.register(&invocation,&permit,prepared.identity.local_session_id.as_deref()) {
                                     Ok(retained)=>retained,
@@ -1060,7 +1062,7 @@ async fn connect(
                                             if Instant::now()>=deadline {return Err("PERMIT_EXPIRED".into());}Ok(())
                                         }).await;
                                         allocation=reserved;outcome
-                                    } else { match local_owner::read(&manager,&invocation.operation,memory).await {
+                                    } else { match local_owner::read(&manager,&invocation.operation,session_history_blocks,memory).await {
                                         Ok((outcome, reserved)) => { allocation=Some(reserved); outcome }, Err(error) => error_outcome(error)
                                     }};
                                     let expects_return=match &outcome {

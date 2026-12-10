@@ -1,6 +1,6 @@
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
-import { normalizeImInbound } from './session-core/channel-context';
+import { admitChannelOrigin, normalizeImInbound } from './session-core/channel-context';
 import type { AskUserQuestionAnswers } from '../shared/types/askUserQuestion';
 import {
   appendFileSync,
@@ -342,6 +342,7 @@ import {
   isProjectArchived,
   isProjectVisibleToUser,
   type McpServerDefinition,
+  type Provider,
   type BackgroundAgentPermissionMode,
 } from '../shared/config-types';
 import { workspacePathsEqual } from '../shared/workspacePath';
@@ -640,6 +641,8 @@ import { deleteProductSessionWithRuntime } from './session-engine/dsh-delete';
 import { sessionUserTagFailureStatus } from './session-user-tag-http';
 import {
   findProjectAgentByWorkspacePath,
+  getAllEffectiveProviders,
+  getProviderSelectionError,
   loadConfig,
   resolveProviderEnv,
   resolveWorkspaceConfig,
@@ -652,6 +655,7 @@ import {
 import { createGlobalSkillInventorySnapshot } from './global-skill-inventory';
 import { isManagedSymlink } from './utils/project-user-config-sync';
 import { managementApi } from './utils/management-api-client';
+import { bindingCommitEvidence } from './utils/binding-commit';
 import { snapshotForOwnedSession, snapshotForImSession } from './utils/session-snapshot';
 import { completePeerProfileSnapshot, resolvePeerProfileBirth, type PeerProfile } from './utils/peer-profile';
 import {
@@ -727,6 +731,7 @@ import { handleSessionReadRoute } from './routes/session-read';
 import { handleChatStreamRoute } from './routes/chat-stream';
 import { handleSessionConfigRoute } from './routes/session-config';
 import { handleImModelRoute } from './routes/im-model-selection';
+import { AGENT_IM_SYNC_PATH, handleAgentImSync } from './routes/agent-im-sync';
 import { handleTeamSessionConfigRoute } from './routes/team-session-config';
 import { handleSessionOperationRoute } from './routes/session-operations';
 import {
@@ -738,9 +743,11 @@ import type { ImagePayload } from './runtimes/types';
 import { rehomeImagePayloadsForSession } from './runtimes/image-payload';
 import {
   VALID_RUNTIMES,
+  runtimeSourceForRuntimeType,
   isRuntimePermissionMode,
   getMaxPermissionForRuntime,
 } from '../shared/types/runtime';
+import { isProviderModelCompatibleWithRuntime } from '../shared/runtimeProviderProjection';
 import { runtimeTypeForBinding } from '../shared/integrated-runtimes/identity';
 import { coerceRuntimeBirthReasoningEffort } from '../shared/runtimeBirthFields';
 import type {
@@ -768,7 +775,7 @@ import {
   buildCronEventRelayMessage,
   neutralizeSystemReminderStructuralTags,
 } from './utils/cron-event-relay';
-import { stripHeartbeatToken } from './utils/heartbeat-response';
+import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, heartbeatReminderOpen, heartbeatScenario, heartbeatDeliveryResult } from './utils/heartbeat-response';
 
 type PermissionMode = 'auto' | 'plan' | 'fullAgency' | 'custom';
 
@@ -1468,7 +1475,13 @@ async function routeAdminApi(
   // Strip the prefix for matching
   const route = pathname.replace('/api/admin/', '');
   const sourceKind = caller.kind === 'external-cli' ? 'external-cli' : 'internal-session';
-  if (['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
+  if (route === 'session/workers') {
+    const { handleAdminSessionWorkers } = await import('./inbox/worker-agents');
+    return handleAdminSessionWorkers(payload.agentId,
+      sourceKind === 'internal-session' ? getRuntimeSessionIdForRequest() : undefined);
+  }
+  if (!(route === 'session/start' && payload.worker !== undefined)
+    && ['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
     const { routeNetworkRequest } = await import('./agent-network/source');
     const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal);
     if (networkResult) return networkResult;
@@ -3417,13 +3430,7 @@ async function main() {
         return runtimeRouteResponse;
       }
 
-      const sessionOperationRouteResponse = await handleSessionOperationRoute(
-        pathname,
-        request,
-        {
-          workspacePath: currentAgentDir,
-        },
-      );
+      const sessionOperationRouteResponse = await handleSessionOperationRoute(pathname, request);
       if (sessionOperationRouteResponse) {
         return sessionOperationRouteResponse;
       }
@@ -3880,6 +3887,8 @@ async function main() {
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
+          /** Rust marks an explicit selection separately from an inherited primary snapshot. */
+          validateRuntimeSelection?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
           providerId?: string;
           model?: string | null;
@@ -4122,6 +4131,29 @@ async function main() {
           baseSnapshot.reasoningEffort = payloadReasoningEffort;
         if (appliedPeerProfile) {
           Object.assign(baseSnapshot, completePeerProfileSnapshot(baseSnapshot, appliedPeerProfile));
+        }
+        if (payload.validateRuntimeSelection === true) {
+          // Check both the requested owner and the resulting snapshot. Managed Codex
+          // canonicalizes its provider fields above, which can mask an invalid request.
+          const source = runtimeValue && runtimeSourceForRuntimeType(runtimeValue, runtimeSourceValue);
+          if (!runtimeValue || snapshotRuntime !== runtimeValue || baseSnapshot.runtimeSource !== source
+            || (payload.runtimeSource != null && payload.runtimeSource !== source)
+            || (payload.providerId !== undefined && payload.providerId !== baseSnapshot.providerId)
+            || (payload.model != null && payload.model !== baseSnapshot.model)) {
+            return jsonResponse({ success: false, error: 'The selected Runtime and execution identity do not match.' }, 409);
+          }
+          if (snapshotRuntime === 'builtin' || snapshotRuntime === 'dsh') {
+            const record = getAllEffectiveProviders(birthConfig).find(item => item.id === baseSnapshot.providerId);
+            const provider = record as unknown as Provider | undefined;
+            if (!record || !provider?.models?.some(item => item.model === baseSnapshot.model)
+              || !isProviderModelCompatibleWithRuntime(snapshotRuntime, provider, baseSnapshot.model)) {
+              return jsonResponse({ success: false, error: 'The selected Provider and model are unavailable for this Runtime.' }, 409);
+            }
+            const unavailable = getProviderSelectionError(record, birthConfig);
+            if (unavailable) return jsonResponse({ success: false, error: unavailable }, 409);
+          } else if (source === 'system-cli' && baseSnapshot.providerId !== undefined) {
+            return jsonResponse({ success: false, error: 'A System CLI Session cannot select a Product Provider.' }, 409);
+          }
         }
         if (payload.mcpEnabledServers !== undefined)
           baseSnapshot.mcpEnabledServers = payload.mcpEnabledServers;
@@ -5423,6 +5455,9 @@ async function main() {
 
       // ============= END PROVIDER VERIFICATION API =============
 
+      if (pathname === AGENT_IM_SYNC_PATH && request.method === 'POST') {
+        return await handleAgentImSync(request, sidecarRole === 'session');
+      }
       const teamConfigResponse = await handleTeamSessionConfigRoute(pathname, request);
       if (teamConfigResponse) return teamConfigResponse;
       const imModelRouteResponse = await handleImModelRoute(pathname, request);
@@ -10410,6 +10445,7 @@ async function main() {
             // ID to route events.
             requestId: string;
             receivedAt?: string;
+            originSessionKey?: string;
             sourceMetadata?: Record<string, unknown>;
             sourceType?: 'group';
             groupName?: string;
@@ -10633,9 +10669,8 @@ async function main() {
               surface: 'channel_message',
             };
 
-            // Source facts are stored per request; execution/mode is added by
-            // the Runtime owner at dispatch, after any queue wait.
             requestEntry.channelInbound = normalizeImInbound(payload);
+            requestEntry.admittedChannel = await admitChannelOrigin(requestEntry.channelInbound);
             const finalMessage = payload.message || '';
 
             if (engine.kind === 'builtin') {
@@ -10952,6 +10987,9 @@ async function main() {
 
         try {
           const payload = (await request.json()) as {
+            surface?: 'primary-desktop' | 'primary-im';
+            primaryTarget?: { agentId: string; sessionId: string; generation: number };
+            manualTexts?: string[];
             prompt: string;
             source: string;
             sourceId: string;
@@ -10985,6 +11023,35 @@ async function main() {
           if (!payload.prompt) {
             return respondAfterDrain({ status: 'silent', reason: 'empty' });
           }
+
+          const primaryHeartbeat = payload.surface === 'primary-desktop' || payload.surface === 'primary-im';
+          const target = payload.primaryTarget;
+          const sidecarId = process.env.MYAGENTS_SIDECAR_ID;
+          const ownsWake = () => Boolean(target && sidecarId && !request.signal.aborted
+            && target.sessionId === getRuntimeSessionIdForRequest()
+            && String(target.generation) === process.env.MYAGENTS_SIDECAR_GENERATION);
+          if (primaryHeartbeat && !ownsWake()) {
+            return respondAfterDrain({ status: 'silent', reason: 'primary_changed' });
+          }
+          let primaryRejected = false;
+          const primaryChanged = () => {
+            primaryRejected = true;
+            return { accepted: false, code: 'primary_changed', error: 'Primary heartbeat target changed' };
+          };
+          const checkPrimary = async () => {
+            const reply = ownsWake()
+              ? await managementApi('/api/im/wake/authorize', 'POST', { ...target, sidecarId }, { parentSignal: request.signal })
+              : null;
+            if (reply?.ok !== true || reply.accepted !== true || !ownsWake()) return primaryChanged();
+            return bindingCommitEvidence(reply.bindingEvidence, primaryChanged, ownsWake);
+          };
+          const beforeDispatch = primaryHeartbeat
+            ? Object.assign(async () => ({ accepted: ownsWake() }), { recheckBeforeAdmission: checkPrimary })
+            : undefined;
+          const manualEvents = primaryHeartbeat && Array.isArray(payload.manualTexts)
+            ? payload.manualTexts.filter(text => typeof text === 'string').map(content => ({
+              event: 'manual_wake', content, timestamp: Date.now(),
+            })) : [];
 
           // --- Gate: Read HEARTBEAT.md from workspace root ---
           // The actual checklist lives in HEARTBEAT.md, not in config.
@@ -11117,7 +11184,8 @@ description: >
           if (
             !heartbeatMdContent &&
             drainedEvents.length === 0 &&
-            bodyCronEvents.length === 0
+            bodyCronEvents.length === 0 &&
+            manualEvents.length === 0
           ) {
             console.log(
               '[im/heartbeat] Skipped: HEARTBEAT.md is empty and no pending events',
@@ -11128,6 +11196,7 @@ description: >
             });
           }
 
+          const ackMaxChars = payload.ackMaxChars ?? DEFAULT_HEARTBEAT_ACK_MAX_CHARS;
           let enrichedPrompt: string;
           let alreadyWrappedSystemReminder = false;
 
@@ -11135,7 +11204,7 @@ description: >
             // Cron event prompt: completely replaces standard heartbeat prompt.
             // It already contains the hidden <system-reminder><HEARTBEAT> payload
             // plus a user-visible tail for the chat bubble.
-            enrichedPrompt = buildCronEventRelayMessage(effectiveCronEvents);
+            enrichedPrompt = buildCronEventRelayMessage(effectiveCronEvents, { ackMaxChars, primaryHeartbeat });
             alreadyWrappedSystemReminder = true;
             // Push back non-cron events so they aren't lost — next heartbeat cycle will pick them up
             for (const e of otherEvents) {
@@ -11144,8 +11213,9 @@ description: >
           } else {
             // Standard heartbeat prompt (from Rust)
             enrichedPrompt = payload.prompt;
-            if (otherEvents.length > 0) {
-              const eventLines = otherEvents
+            const events = [...otherEvents, ...manualEvents];
+            if (events.length > 0) {
+              const eventLines = events
                 .map(
                   (e) =>
                     `[System Event: ${neutralizeSystemReminderStructuralTags(e.event)}] ${neutralizeSystemReminderStructuralTags(e.content)}`,
@@ -11159,7 +11229,7 @@ description: >
           // Cron relay messages already carry that envelope and keep the visible
           // bubble text outside it.
           if (!alreadyWrappedSystemReminder) {
-            enrichedPrompt = `<system-reminder>\n<HEARTBEAT>\n${enrichedPrompt}\n</HEARTBEAT>\n</system-reminder>`;
+            enrichedPrompt = `<system-reminder>\n${heartbeatReminderOpen(ackMaxChars, primaryHeartbeat)}\n${enrichedPrompt}\n</HEARTBEAT>\n</system-reminder>`;
           }
 
           // Inject heartbeat prompt as user message. Ordinary heartbeat turns are
@@ -11169,8 +11239,6 @@ description: >
           // Heartbeat is unattended — bypass all permissions so tool use doesn't block.
           // Pass current model + providerEnv for consistency (undefined is also safe —
           // enqueueUserMessage treats it as "keep current provider" via pit-of-success semantics).
-          let text = '';
-
           const engine = getSessionEngine();
           const heartbeatMeta = engine.getCurrentSessionContext().sessionMeta;
           if (!heartbeatMeta?.configSnapshotAt) return respondAfterDrain({ status: 'error', reason: 'session_snapshot_required' }, 409);
@@ -11180,16 +11248,7 @@ description: >
             prompt: enrichedPrompt,
             sessionId: getRuntimeSessionIdForRequest(),
             workspacePath: agentDir,
-            scenario: {
-              type: 'agent-channel',
-              platform: payload.source?.split('_')[0] ?? 'unknown',
-              sourceType: payload.source?.includes('group')
-                ? 'group'
-                : 'private',
-              hostInteraction: normalizeHostInteractionCapability(
-                payload.hostInteraction,
-              ),
-            },
+            scenario: heartbeatScenario(payload),
             metadataBirthPending: payload.metadataBirthPending === true,
             permissionMode: heartbeatConfig.permissionMode,
             model: heartbeatConfig.model,
@@ -11206,10 +11265,20 @@ description: >
               surface: 'channel_heartbeat',
             },
             assistantChannelDelivery: 'caller-owned',
+            beforeDispatch,
             timeoutMs: 300000,
             pollMs: 500,
           });
           messageEnqueued = turnResult.enqueued === true;
+          if (!messageEnqueued && primaryHeartbeat && (primaryRejected || !ownsWake())) {
+            if (!effectiveCronEvents.length) {
+              for (const event of otherEvents) pushSystemEvent(event);
+            }
+            return respondAfterDrain({ status: 'silent', reason: 'primary_changed' });
+          }
+          if (effectiveCronEvents.length) {
+            for (const event of manualEvents) pushSystemEvent(event);
+          }
           if (!turnResult.success) {
             return respondAfterDrain({
               status: 'error',
@@ -11220,32 +11289,10 @@ description: >
                   : 'Heartbeat failed'),
             });
           }
-          if (turnResult.channelDeliveryMode === 'tool_only') {
-            return respondAfterDrain({ status: 'suppressed', reason: 'tool_only' });
-          }
-          if (
-            engine.kind === 'builtin' &&
-            turnResult.assistantMessagePresent === false
-          ) {
-            return respondAfterDrain({
-              status: 'silent',
-              reason: 'no_response',
-            });
-          }
-          text = turnResult.text ?? '';
-
-          // Guard: message was enqueued but assistant response is empty → AI failed to respond
-          // (SDK wraps API errors as synthetic assistant messages with empty content in messages[])
-          if (!text.trim()) {
-            return respondAfterDrain({
-              status: 'error',
-              text: 'AI did not respond',
-            });
-          }
-
-          // Check HEARTBEAT_OK
-          const ackMaxChars = payload.ackMaxChars ?? 300;
-          const result = stripHeartbeatToken(text, ackMaxChars);
+          const result = heartbeatDeliveryResult(
+            turnResult.text ?? '', ackMaxChars, payload.surface, turnResult.channelDeliveryMode,
+            engine.kind === 'builtin' && turnResult.assistantMessagePresent === false,
+          );
 
           // Note: when cron events were drained, a 'silent' result here means the AI
           // received the cron prompt but still replied with HEARTBEAT_OK (or empty
@@ -11604,11 +11651,8 @@ description: >
         request.method === 'POST'
       ) {
         try {
-          const input = (await request.json()) as {
-            sessionId: string;
-            limit?: number;
-            before?: string;
-            projection?: 'text' | 'activity';
+          const input = (await request.json()) as Omit<import('./session-text-projection').SessionTextPageInput, 'projection'> & {
+            projection?: import('./session-text-projection').SessionTextPageInput['projection'] | 'activity';
           };
           if (input.projection === 'activity') {
             const { readLocalSessionActivity } = await import('./session-observation');
@@ -11617,7 +11661,7 @@ description: >
           const { readLocalSessionTextPage } = await import(
             './session-text-projection'
           );
-          return jsonResponse(await readLocalSessionTextPage(input));
+          return jsonResponse(await readLocalSessionTextPage({ ...input, projection: input.projection }));
         } catch (error) {
           const code =
             error instanceof Error && 'code' in error
@@ -11632,6 +11676,19 @@ description: >
             400,
           );
         }
+      }
+
+      if (pathname === '/api/session/worker-activity' && request.method === 'POST') {
+        const body = await request.json().catch(() => null) as { sessionIds?: unknown } | null;
+        if (!Array.isArray(body?.sessionIds) || body.sessionIds.length > 24
+          || body.sessionIds.some(id => typeof id !== 'string')) {
+          return jsonResponse({ error: 'Expected up to 24 Session IDs.' }, 400);
+        }
+        const { readSessionActivity } = await import('./session-observation');
+        const candidates = [...new Set<string>(body.sessionIds)]
+          .filter(id => getSessionMetadata(id)?.workerOrigin);
+        const states = await Promise.all(candidates.map(id => readSessionActivity(id, request.signal).catch(() => null)));
+        return jsonResponse({ running: states.flatMap(state => state?.state === 'running' ? [state.sessionId] : []) });
       }
 
       // POST /api/inbox/start — Fresh Session admission. Unlike ordinary

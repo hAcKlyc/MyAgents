@@ -1,6 +1,7 @@
 // ConfigProvider — single source of truth for app config state
 // Dual Context pattern: data (changes often) vs actions (stable references)
 import React, { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { observeAgentImDefaults } from './agentImSyncChanges';
 
 import {
     type AppConfig,
@@ -20,7 +21,7 @@ import {
     MANAGED_CODEX_REQUIRED_RUNTIME,
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
-    applyProviderPrimaryModels,
+    applyProviderModelOverrides,
     getManagedCodexProviderReadiness,
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
@@ -33,9 +34,7 @@ import {
     notifyConfigChanged,
     loadAppConfig,
     atomicModifyConfig,
-    ensureBundledWorkspace,
     ensureManagedCodexProviderDevGateDefault,
-    mergePresetCustomModels,
 } from './services/appConfigService';
 import {
     getAllProviders,
@@ -52,12 +51,15 @@ import {
     type DiscoveredModel,
 } from './services/modelDiscoveryService';
 import {
+    ensureBundledWorkspace,
     loadProjects,
     projectCatalogChanged,
     saveProjects,
     addProject as addProjectService,
     updateProject as updateProjectService,
     patchProject as patchProjectService,
+    patchProjectInIntent,
+    reconcileProjectAgentMode,
     hideSystemPresetProject,
     touchProject as touchProjectService,
     type AddProjectExistingPolicy,
@@ -311,6 +313,14 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
     const [providerVerifyStatus, setProviderVerifyStatus] = useState<Record<string, ProviderVerifyStatus>>({});
     const [isLoading, setIsLoading] = useState(true);
+    useEffect(() => {
+        if (isLoading) return;
+        // Read settled Agent settings for IM sync. A Tab refresh can publish the
+        // first half of a mirrored write before its Project save or rollback.
+        void withAgentConfigIntentLock(async () => {
+            observeAgentImDefaults(await loadAppConfig());
+        }).catch(error => console.warn('[ConfigProvider] Could not observe Agent defaults:', error));
+    }, [config.agents, config.defaultIntegratedRuntime, isLoading]);
     const [error, setError] = useState<string | null>(null);
     const [managedCodexRuntimeUpdateInFlight, setManagedCodexRuntimeUpdateInFlight] = useState(
         () => managedCodexRuntimeUpdateRequest !== null,
@@ -343,12 +353,15 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Platform availability is a read-only projection, never a config migration.
         const catalog = withManagedCodexProviderCatalog(rawProviders, readinessConfig, managedCodexRuntimeModels)
             .filter(provider => !getPlatformHiddenProviderIds().includes(provider.id));
-        const merged = mergePresetCustomModels(catalog, config.presetCustomModels, config.presetRemovedModels);
+        const withPrimaryOverrides = applyProviderModelOverrides(catalog, {
+            presetCustomModels: config.presetCustomModels,
+            presetRemovedModels: config.presetRemovedModels,
+            providerPrimaryModels: config.providerPrimaryModels,
+        });
         const providerOrderSettings = {
             providerOrder: config.providerOrder,
             disabledProviderIds: config.disabledProviderIds,
         };
-        const withPrimaryOverrides = applyProviderPrimaryModels(merged, config.providerPrimaryModels);
         return applyManagedCodexProviderReadiness(
             applyProviderEnablementAndOrder(withPrimaryOverrides, providerOrderSettings),
             readinessConfig,
@@ -962,6 +975,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         let project!: Project;
         let identityResult!: Awaited<ReturnType<typeof reconcilePersistedAgentWorkspaceIdentitiesLocked>>;
         let catalogChanged = false;
+        let reconcileMode = false;
         await withAgentConfigIntentLock(async () => {
             const before = await loadProjects();
             project = await addProjectService(path, { notification: 'deferred', onExisting: options.onExisting });
@@ -977,7 +991,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
                 metadataPatch.hiddenAt = undefined;
             }
             if (Object.keys(metadataPatch).length > 0) {
-                project = await patchProjectService(project.id, metadataPatch, { notification: 'deferred' }) ?? project;
+                const change = await patchProjectInIntent(project.id, metadataPatch, { notification: 'deferred' });
+                project = change.project ?? project;
+                reconcileMode = change.reconcileMode;
             }
 
             identityResult = await reconcilePersistedAgentWorkspaceIdentitiesLocked({
@@ -992,6 +1008,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Otherwise only a real Project catalog change (e.g. unhiding) needs fanout.
         if (catalogChanged && !identityResult.changed) notifyConfigChanged('addProject');
 
+        const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled).map(agent => agent.id));
+        if (reconcileMode && project.agentId) modeAgentIds.add(project.agentId);
+        for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId);
         for (const createdAgent of identityResult.createdAgents) {
             if (createdAgent.memoryAutoUpdate?.enabled) {
                 try {
@@ -1012,8 +1031,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             }
         }
 
+        const finalConfig = modeAgentIds.size ? await loadAppConfig() : identityResult.config;
         if (acceptLocalDiskWrite()) {
-            setConfig(identityResult.config);
+            setConfig(finalConfig);
             setProjects([
                 project,
                 ...identityResult.projects.filter((item) => item.id !== project.id),

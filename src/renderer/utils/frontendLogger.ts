@@ -23,6 +23,7 @@ import { listenWithCleanup } from './tauriListen';
 // Store original console methods
 const originalConsole = {
   log: console.log.bind(console),
+  info: console.info.bind(console),
   error: console.error.bind(console),
   warn: console.warn.bind(console),
   debug: console.debug.bind(console),
@@ -434,6 +435,12 @@ export function initFrontendLogger(): void {
     createAndDispatch('info', args);
   };
 
+  // Override console.info
+  console.info = (...args: unknown[]) => {
+    originalConsole.info(...args);
+    createAndDispatch('info', args);
+  };
+
   // Override console.error
   console.error = (...args: unknown[]) => {
     originalConsole.error(...args);
@@ -482,6 +489,7 @@ export function restoreFrontendLogger(): void {
   rustLogAbort = null;
 
   console.log = originalConsole.log;
+  console.info = originalConsole.info;
   console.error = originalConsole.error;
   console.warn = originalConsole.warn;
   console.debug = originalConsole.debug;

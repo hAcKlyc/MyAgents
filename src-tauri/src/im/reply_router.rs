@@ -44,6 +44,26 @@ fn terminal_text(data: Option<&Value>) -> Option<&str> {
     })
 }
 
+/// Only the producer's terminal has the complete, visible response for this
+/// request. Partial blocks can be retracted or attributed to a merged input.
+fn successful_terminal_text(event: &Value) -> Option<String> {
+    if event["type"] != "complete" || event["reconciled"] == true {
+        return None;
+    }
+    let data = &event["data"];
+    let text = match data.get("finalPayloads").and_then(Value::as_array) {
+        Some(payloads) => payloads
+            .iter()
+            .filter(|payload| payload["isError"] != true)
+            .filter_map(|payload| payload["text"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        None => data.as_str()?.to_owned(),
+    };
+    (!matches!(text.trim(), "" | "NO_REPLY" | "<NO_REPLY>")).then_some(text)
+}
+
 /// Each admission has a unique lease, so late cleanup can never release a
 /// newly registered request's owner (even in the same process generation).
 struct ReplyLease {
@@ -161,6 +181,7 @@ pub struct ReplyRouter {
     lifecycle: Option<ReplyLifecycle>,
     pending_approvals: PendingApprovals,
     pending_questions: PendingQuestions,
+    on_visible_completion: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl ReplyRouter {
@@ -173,7 +194,12 @@ impl ReplyRouter {
             lifecycle: None,
             pending_approvals,
             pending_questions,
+            on_visible_completion: None,
         }
+    }
+
+    pub(super) fn set_visible_completion_listener(&mut self, listener: Option<Arc<dyn Fn(String) + Send + Sync>>) {
+        self.on_visible_completion = listener;
     }
 
     /// Pre-register a slot when /api/im/enqueue accepts the request.
@@ -300,11 +326,16 @@ impl ReplyRouter {
         }
         // Preserve producer authority before any cancellable delivery await.
         // Shutdown may interrupt transport, but cannot replace this outcome.
-        if matches!(event_type, "complete" | "error" | "cancelled") {
-            self.slots
-                .get_mut(&request_id)?
-                .producer_terminal
-                .get_or_insert_with(|| event.clone());
+        if is_terminal {
+            let slot = self.slots.get_mut(&request_id)?;
+            if slot.producer_terminal.is_none() {
+                slot.producer_terminal = Some(event.clone());
+                if let Some(listener) = &self.on_visible_completion {
+                    if let Some(text) = successful_terminal_text(event) {
+                        listener(text);
+                    }
+                }
+            }
         }
         // Retried receipts (including a later registry-expired error) must
         // never replace the original outcome, payload or delivery policy.
@@ -2301,6 +2332,8 @@ mod tests {
                 ConsumerLifetime {
                     cancel: cancel.clone(),
                     retire_when_idle: retired,
+                    retired_peer: None,
+                    release_owner_on_retire: Default::default(),
                     manager: manager.clone(),
                     generation,
                 },
@@ -2425,12 +2458,14 @@ mod tests {
                 port,
                 "session",
                 generation,
+                None,
                 "r".into(),
                 adapter.clone(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 crate::local_http::sse_client(),
                 Arc::new(|_, _| {}),
+                None,
             )
             .await
             .unwrap();
@@ -2539,6 +2574,7 @@ mod tests {
             1,
             "session",
             generation,
+            None,
             "r1".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
@@ -2547,6 +2583,7 @@ mod tests {
             Arc::new(move |id, _| {
                 let _ = tx.send(id);
             }),
+            None,
         )
         .await
         .unwrap();
@@ -2617,12 +2654,14 @@ mod tests {
             1,
             "session",
             old_generation,
+            None,
             "old".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             crate::local_http::sse_client(),
             callback.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -2648,12 +2687,14 @@ mod tests {
             1,
             "session",
             generation,
+            None,
             "new".into(),
             adapter.clone(),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(HashMap::new())),
             crate::local_http::sse_client(),
             callback,
+            None,
         )
         .await
         .unwrap();
@@ -2694,6 +2735,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_successful_live_request_carries_final_mirror_text() {
+        let mut replies = ReplyRouter::new(
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let adapter = RecordingAdapter::default();
+        let (mirror, mut received) = tokio::sync::mpsc::unbounded_channel();
+        replies.set_visible_completion_listener(Some(Arc::new(move |text| {
+            mirror.send(text).unwrap();
+        })));
+        let cases = [
+            (
+                "first",
+                "complete",
+                json!([{"text":"first block"},{"text":"final block"}]),
+                Some("first block\n\nfinal block"),
+            ),
+            ("merged", "complete", json!([]), None),
+            ("cancel", "cancelled", json!([{"text":"cancelled"}]), None),
+            ("error", "error", json!([{"text":"error"}]), None),
+            ("silent", "complete", json!([{"text":"<NO_REPLY>"}]), None),
+        ];
+        for (id, _, _, _) in &cases {
+            replies.register(
+                (*id).into(),
+                "chat".into(),
+                (*id).into(),
+                ImSourceType::Private,
+                None,
+                None,
+                None,
+            );
+            replies
+                .set_pending_delivery_mode(id, super::super::types::ChannelDeliveryMode::ToolOnly);
+        }
+        for (id, kind, payload, expected) in cases {
+            replies
+                .dispatch(
+                    &json!({"requestId":id,"type":kind,"data":{"finalPayloads":payload}}),
+                    &adapter,
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(received.try_recv().ok().as_deref(), expected, "{id}");
+        }
+        assert!(adapter.sent_messages().is_empty());
+    }
+
+    #[tokio::test]
     async fn recovered_terminal_uses_canonical_text_instead_of_a_truncated_native_draft() {
         let mut replies = ReplyRouter::new(
             Arc::new(Mutex::new(HashMap::new())),
@@ -2716,6 +2807,7 @@ mod tests {
                 0,
             )
             .await;
+        replies.set_visible_completion_listener(Some(Arc::new(|_| panic!("recovered output must not be mirrored"))));
         assert!(replies.dispatch(&json!({"requestId":"r","type":"complete","reconciled":true,"data":{"finalPayloads":[{"text":"full canonical answer"}]}}), &adapter, 0).await.is_some());
         assert!(adapter
             .sent_messages()
@@ -2832,6 +2924,7 @@ mod tests {
                 port,
                 "session",
                 generation,
+                None,
                 "r".into(),
                 adapter,
                 Default::default(),
@@ -2840,6 +2933,7 @@ mod tests {
                 Arc::new(move |id, _| {
                     tx.send(id).unwrap();
                 }),
+                None,
             )
             .await
             .unwrap();

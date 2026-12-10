@@ -1,5 +1,6 @@
 import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN } from '../../shared/systemReminder';
 import { neutralizeInboxStructuralTags, sanitizeInboxLabel } from '../inbox/sanitize-label';
+import { heartbeatReminderOpen } from './heartbeat-response';
 
 export interface CronRelayEvent {
   event: string;
@@ -12,6 +13,8 @@ export interface CronRelayEvent {
 
 export interface CronRelayMessageOptions {
   now?: string;
+  ackMaxChars?: number;
+  primaryHeartbeat?: boolean;
 }
 
 const VISIBLE_CRON_RELAY_NOTICE = '[System]收到来自系统投送的信息';
@@ -100,7 +103,7 @@ export function buildCronEventRelayMessage(
 
   return [
     SYSTEM_REMINDER_OPEN,
-    '<HEARTBEAT>',
+    heartbeatReminderOpen(options.ackMaxChars, options.primaryHeartbeat),
     '<instruction>',
     instruction,
     '</instruction>',

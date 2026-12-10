@@ -797,6 +797,40 @@ pub struct PeerSessionHistory {
     pub user_username: Option<String>,
     pub workspace_path: String,
     pub session_ids: Vec<String>,
+    /// Last observed inbound IM activity, independent of Session rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl PeerSessionHistory {
+    pub(super) fn from_active(peer: &ImActiveSession) -> Self {
+        Self {
+            session_key: peer.session_key.clone(),
+            source_type: peer.source_type.clone(),
+            source_id: peer.source_id.clone().unwrap_or_else(|| {
+                super::router::parse_session_key(&peer.session_key).1
+            }),
+            source_display_name: peer.source_display_name.clone(),
+            user_id: None,
+            user_username: None,
+            workspace_path: peer.workspace_path.clone(),
+            session_ids: if peer.metadata_indexed || !peer.metadata_birth_pending {
+                vec![peer.session_id.clone()]
+            } else {
+                Vec::new()
+            },
+            last_active: peer.last_observed_activity(),
+        }
+    }
+}
+
+impl ImActiveSession {
+    /// A legacy route with completed turns predates durable peer activity.
+    pub(super) fn last_observed_activity(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        (self.message_count > 0)
+            .then(|| self.last_active.parse().ok())
+            .flatten()
+    }
 }
 
 /// Health state for persistence (written to im_state.json)
@@ -838,7 +872,7 @@ impl Default for ImHealthState {
 /// Heartbeat configuration for periodic autonomous checks.
 /// The actual checklist content lives in HEARTBEAT.md in the workspace root,
 /// not in this config — the config only controls timing and behavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatConfig {
     /// Enable/disable heartbeat (default: true)
@@ -1272,6 +1306,79 @@ pub struct LastActivePrivateTarget {
     pub last_active_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrimaryImBinding {
+    pub channel_id: String,
+    pub session_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimaryImAutoBindState {
+    PendingLegacyMigration,
+    Armed,
+    Consumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentWorkspaceMode {
+    Standard,
+    PersonalProactive,
+    TeamAi,
+}
+
+pub fn resolve_agent_workspace_mode(purpose: Option<&str>, enabled: bool) -> AgentWorkspaceMode {
+    match (purpose, enabled) {
+        (Some("team-ai"), _) => AgentWorkspaceMode::TeamAi,
+        (_, true) => AgentWorkspaceMode::PersonalProactive,
+        (_, false) => AgentWorkspaceMode::Standard,
+    }
+}
+
+/// Return a state transition and optional binding to add. Peer source types
+/// come from router/health records, never inferred from session-key spelling.
+pub fn plan_legacy_primary_im_migration(
+    agent: &AgentConfigRust,
+    peers: impl IntoIterator<Item = (ImSourceType, PrimaryImBinding)>,
+) -> Option<(PrimaryImAutoBindState, Option<PrimaryImBinding>)> {
+    use PrimaryImAutoBindState::*;
+    if matches!(agent.primary_im_auto_bind_state, Some(Armed | Consumed)) {
+        return None;
+    }
+    let mut first: Option<PrimaryImBinding> = None;
+    let mut ambiguous = false;
+    for (source_type, binding) in peers {
+        if source_type != ImSourceType::Private
+            || !agent.channels.iter().any(|c| c.id == binding.channel_id)
+        {
+            continue;
+        }
+        if agent
+            .last_active_private_target
+            .as_ref()
+            .is_some_and(|last| {
+                last.channel_id == binding.channel_id
+                    && super::router::canonical_agent_peer_key(&agent.id, &last.session_key) == binding.session_key
+            })
+        {
+            return Some((Consumed, Some(binding)));
+        }
+        if let Some(previous) = &first {
+            ambiguous |= previous.channel_id != binding.channel_id
+                || previous.session_key != binding.session_key;
+        } else {
+            first = Some(binding);
+        }
+    }
+    match first {
+        Some(binding) if !ambiguous => Some((Consumed, Some(binding))),
+        _ => Some((Armed, None)),
+    }
+}
+
 /// Complete Agent-level heartbeat delivery target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeartbeatTarget {
@@ -1332,6 +1439,13 @@ pub struct AgentConfigRust {
     #[serde(default)]
     pub last_active_private_target: Option<LastActivePrivateTarget>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_session_im_bindings: Option<Vec<PrimaryImBinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_im_auto_bind_state: Option<PrimaryImAutoBindState>,
+
     // Agent Runtime compatibility projection. runtimePreference is authoritative.
     #[serde(default)]
     pub runtime: Option<String>,
@@ -1382,6 +1496,13 @@ fn runtime_from_preference(
     }
 }
 
+/// Discard process- and model-specific settings on a Runtime identity change.
+pub(crate) fn clear_runtime_specific_config(config: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in ["source", "model", "permissionMode", "reasoningEffort", "additionalArgs"] {
+        config.remove(key);
+    }
+}
+
 pub(crate) fn project_runtime_for_provider(
     preference: Option<&RuntimePreferenceRust>,
     provider_id: Option<&str>,
@@ -1421,15 +1542,7 @@ pub(crate) fn project_runtime_for_provider(
             let mut config = runtime_config
                 .and_then(|value| value.as_object().cloned())
                 .unwrap_or_default();
-            for key in [
-                "source",
-                "model",
-                "permissionMode",
-                "reasoningEffort",
-                "additionalArgs",
-            ] {
-                config.remove(key);
-            }
+            clear_runtime_specific_config(&mut config);
             return (
                 runtime,
                 (!config.is_empty()).then_some(serde_json::Value::Object(config)),
@@ -1440,15 +1553,7 @@ pub(crate) fn project_runtime_for_provider(
     let mut config = runtime_config
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    for key in [
-        "source",
-        "model",
-        "permissionMode",
-        "reasoningEffort",
-        "additionalArgs",
-    ] {
-        config.remove(key);
-    }
+    clear_runtime_specific_config(&mut config);
     config.insert(
         "source".to_string(),
         serde_json::Value::String("managed-provider".to_string()),
@@ -1494,29 +1599,12 @@ pub(crate) fn max_permission_for_runtime(runtime: Option<&str>) -> &'static str 
     }
 }
 
-fn deserialize_nullable_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<serde_json::Value>>, D::Error>
+fn deserialize_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
-}
-
-fn deserialize_nullable_runtime_preference<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<RuntimePreferenceRust>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<RuntimePreferenceRust>::deserialize(deserializer).map(Some)
-}
-
-fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Agent-level status (aggregates all channel statuses)
@@ -1742,28 +1830,30 @@ impl ChannelConfigRust {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfigPatch {
+    #[serde(default)]
+    pub reconcile_primary_mode: bool,
     pub name: Option<String>,
     pub icon: Option<String>,
     pub enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub provider_id: Option<Option<String>>,
     pub model: Option<String>,
     /// Tri-state patch field: missing = do not change, null = clear,
     /// string = replace. Renderer sends null when switching away from a
     /// provider-backed route; treating that as "absent" leaves hot Agent/IM
     /// instances with stale provider credentials.
-    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub provider_env_json: Option<Option<String>>,
     pub permission_mode: Option<String>,
     pub mcp_enabled_servers: Option<Vec<String>>,
     pub mcp_servers_json: Option<String>,
     pub runtime: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_nullable_runtime_preference")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub runtime_preference: Option<Option<RuntimePreferenceRust>>,
     /// Tri-state patch field: missing = do not change, null = clear,
     /// object = replace. Tauri JSON command patches need this distinction;
     /// `Option<Value>` would deserialize both missing and null to `None`.
-    #[serde(default, deserialize_with = "deserialize_nullable_value")]
+    #[serde(default, deserialize_with = "deserialize_nullable")]
     pub runtime_config: Option<Option<serde_json::Value>>,
     pub heartbeat_config_json: Option<String>,
     pub memory_auto_update_config_json: Option<String>,
@@ -1839,12 +1929,110 @@ mod tests {
             channels: vec![],
             last_active_channel: None,
             last_active_private_target: None,
+            primary_session_id: None,
+            primary_session_im_bindings: None,
+            primary_im_auto_bind_state: None,
             runtime: Some("builtin".to_string()),
             runtime_config: None,
             runtime_preference: None,
             runtime_selection_available: true,
             default_integrated_runtime: None,
             setup_completed: Some(true),
+        }
+    }
+
+    #[test]
+    fn workspace_mode_matches_shared_policy() {
+        use AgentWorkspaceMode::*;
+        for purpose in [None, Some("other")] {
+            assert_eq!(resolve_agent_workspace_mode(purpose, false), Standard);
+            assert_eq!(
+                resolve_agent_workspace_mode(purpose, true),
+                PersonalProactive
+            );
+        }
+        for enabled in [false, true] {
+            assert_eq!(
+                resolve_agent_workspace_mode(Some("team-ai"), enabled),
+                TeamAi
+            );
+        }
+    }
+
+    #[test]
+    fn primary_config_round_trip() {
+        use serde_json::json;
+        let mut row = json!({"id":"a","name":"Agent","enabled":true});
+        let legacy: AgentConfigRust = serde_json::from_value(row.clone()).unwrap();
+        let legacy = serde_json::to_value(legacy).unwrap();
+        let fields = [
+            "primarySessionId",
+            "primarySessionImBindings",
+            "primaryImAutoBindState",
+        ];
+        for key in fields {
+            assert!(legacy.get(key).is_none());
+        }
+        row[fields[0]] = json!("session");
+        row[fields[1]] = json!([{"channelId":"c","sessionKey":"p"},{"channelId":"d","sessionKey":"q","sourceId":"address"}]);
+        for state in ["pending_legacy_migration", "armed", "consumed"] {
+            row[fields[2]] = json!(state);
+            let config: AgentConfigRust = serde_json::from_value(row.clone()).unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            for key in fields {
+                assert_eq!(row[key], saved[key]);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_migration_uses_owned_private_peer_identity_once() {
+        use PrimaryImAutoBindState::*;
+        let mut agent = base_agent();
+        agent.channels.push(base_channel());
+        let binding = |channel: &str, peer: &str| PrimaryImBinding {
+            channel_id: channel.into(),
+            session_key: peer.into(),
+            source_id: Some(peer.into()),
+        };
+        let a = binding("channel-1", "a");
+        let b = binding("channel-1", "b");
+        let peers = [
+            (ImSourceType::Group, binding("channel-1", "group")),
+            (ImSourceType::Private, binding("foreign", "outside")),
+            (ImSourceType::Private, a.clone()),
+            (ImSourceType::Private, a.clone()),
+            (ImSourceType::Private, b.clone()),
+        ];
+        let plan = |agent: &AgentConfigRust, n: usize| {
+            plan_legacy_primary_im_migration(agent, peers[..n].iter().cloned())
+        };
+        for state in [None, Some(PendingLegacyMigration)] {
+            agent.primary_im_auto_bind_state = state;
+            for (channel, key) in [
+                ("channel-1", "group"),
+                ("foreign", "outside"),
+                ("channel-1", "stale"),
+            ] {
+                agent.last_active_private_target = Some(LastActivePrivateTarget {
+                    channel_id: channel.into(),
+                    session_key: key.into(),
+                    last_active_at: String::new(),
+                });
+                assert_eq!(plan(&agent, 2), Some((Armed, None)));
+                assert_eq!(plan(&agent, 4), Some((Consumed, Some(a.clone()))));
+                assert_eq!(plan(&agent, 5), Some((Armed, None)));
+            }
+            agent
+                .last_active_private_target
+                .as_mut()
+                .unwrap()
+                .session_key = "b".into();
+            assert_eq!(plan(&agent, 5), Some((Consumed, Some(b.clone()))));
+        }
+        for state in [Armed, Consumed] {
+            agent.primary_im_auto_bind_state = Some(state);
+            assert_eq!(plan(&agent, 5), None);
         }
     }
 

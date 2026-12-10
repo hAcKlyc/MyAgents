@@ -80,6 +80,8 @@ export interface SessionMessage {
     runtimeOperationAnchor?: RuntimeOperationAnchor;
     completionState?: 'partial';
     terminalStatus?: 'stopped' | 'error';
+    /** Completed primary Heartbeat acknowledgement hidden from desktop chat. */
+    silentHeartbeat?: true;
     attachments?: MessageAttachment[];
     /** Usage info (only for assistant messages) */
     usage?: MessageUsage;

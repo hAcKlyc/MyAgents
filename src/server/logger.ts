@@ -1,8 +1,8 @@
 /**
- * Unified Logger - Intercepts console.log/error/warn and forwards to SSE
+ * Unified Logger - Intercepts console.log/info/error/warn/debug and forwards to SSE
  * 
  * This module provides automatic log forwarding from the Node Sidecar to the frontend.
- * All console.log/error/warn calls are intercepted and sent via SSE events.
+ * All console.log/info/error/warn/debug calls are intercepted and sent via SSE events.
  * 
  * Fixes applied based on ChatGPT/Gemini feedback:
  * 1. Debug logging to trace clients.length and broadcast calls
@@ -52,6 +52,7 @@ export function getLogHistory(): LogEntry[] {
 // ==================== Original Console Methods ====================
 const originalConsole = {
     log: console.log.bind(console),
+    info: console.info.bind(console),
     error: console.error.bind(console),
     warn: console.warn.bind(console),
     debug: console.debug.bind(console),
@@ -78,7 +79,7 @@ export function setStdioBrokenProbe(probe: () => boolean, marker: () => void): v
     stdioBrokenRef = probe;
     markStdioBrokenRef = marker;
 }
-function safeOriginal(method: 'log' | 'error' | 'warn' | 'debug', args: unknown[]): void {
+function safeOriginal(method: 'log' | 'info' | 'error' | 'warn' | 'debug', args: unknown[]): void {
     if (stdioBrokenRef()) return;
     try {
         originalConsole[method](...args);
@@ -199,6 +200,11 @@ export function initLogger(getSseClients: () => ReturnType<typeof createSseClien
         createAndBroadcast('info', args);
     };
 
+    console.info = (...args: unknown[]) => {
+        safeOriginal('info', args);
+        createAndBroadcast('info', args);
+    };
+
     console.error = (...args: unknown[]) => {
         createAndBroadcast('error', args);
     };
@@ -223,6 +229,7 @@ export function initLogger(getSseClients: () => ReturnType<typeof createSseClien
  */
 export function restoreConsole(): void {
     console.log = originalConsole.log;
+    console.info = originalConsole.info;
     console.error = originalConsole.error;
     console.warn = originalConsole.warn;
     console.debug = originalConsole.debug;

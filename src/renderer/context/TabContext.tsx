@@ -1,3 +1,4 @@
+import type { OpenPublishedSession, PrepareNewDesktopSession } from '@/context/desktopSessionTransition';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { AsyncQuestionReply } from '../../shared/asyncUserQuestions';
 /**
@@ -35,6 +36,8 @@ import type { McpEffectiveSnapshot } from '../../shared/mcpEffectiveState';
 type ChatProviderEnv = { providerId?: string; providerName?: string; baseUrl?: string; apiKey?: string; authType?: 'auth_token' | 'api_key' | 'both' | 'auth_token_clear_api_key'; apiProtocol?: 'anthropic' | 'openai'; maxOutputTokens?: number; maxOutputTokensParamName?: 'max_tokens' | 'max_completion_tokens' | 'max_output_tokens'; upstreamFormat?: 'chat_completions' | 'responses'; modelAliases?: { fable?: string; sonnet?: string; opus?: string; haiku?: string } };
 
 export interface AdoptMigratedSessionOptions {
+    /** Session attachment that emitted this birth, when known. */
+    expectedSourceSessionId?: string;
     /** Explicit reset creates a new conversation; ordinary Session birth does not. */
     newConversation?: boolean;
     /**
@@ -225,7 +228,7 @@ export interface TabContextValue extends TabState {
     retryCurrentSessionRestore: (targetMessageId?: string) => Promise<CurrentSessionRestoreResult>;
     /** Prepend the next page of older messages. Safe to call repeatedly — guarded internally. */
     loadOlderMessages: (options?: LoadOlderMessagesOptions) => Promise<void>;
-    resetSession: (options?: { onNewSidecar?: (sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean> }) => Promise<boolean>;
+    resetSession: (options: { open: OpenPublishedSession; prepare: PrepareNewDesktopSession }) => Promise<boolean>;
     /** Adopt the identity already committed by Rust's desktop-new lifecycle.
      * No backend reset or owner rekey is performed by this projection helper. */
     adoptMigratedSession: (newSessionId: string, options?: AdoptMigratedSessionOptions) => Promise<boolean>;

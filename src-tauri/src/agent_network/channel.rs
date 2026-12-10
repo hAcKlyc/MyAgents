@@ -6,7 +6,7 @@ use super::jwt::VerifiedPeer;
 use super::NetworkError;
 use myagents_agent_network_protocol::{
     encode_object, encode_tls_frame, BusinessObject, ChannelHello, DeviceScope, ObjectDecoder,
-    ReceiveSequence,
+    Outcome, ReceiveSequence,
 };
 use rustls::RootCertStore;
 use std::time::Instant;
@@ -17,12 +17,14 @@ pub(crate) struct PairSequences {
     outgoing: u64,
 }
 impl PairSequences {
-    fn next(&mut self) -> Result<u64, NetworkError> {
-        self.outgoing = self
-            .outgoing
+    pub(crate) fn next_value(&self) -> Result<u64, NetworkError> {
+        self.outgoing
             .checked_add(1)
             .filter(|value| *value <= 9_007_199_254_740_991)
-            .ok_or_else(|| NetworkError::new("CHANNEL_SEQUENCE_EXHAUSTED"))?;
+            .ok_or_else(|| NetworkError::new("CHANNEL_SEQUENCE_EXHAUSTED"))
+    }
+    fn next(&mut self) -> Result<u64, NetworkError> {
+        self.outgoing = self.next_value()?;
         Ok(self.outgoing)
     }
 }
@@ -110,6 +112,21 @@ impl Channel {
     pub(crate) fn ready(&self) -> bool {
         self.crypto_ready() && self.relay_ready
     }
+    pub(crate) fn supports_session_history_blocks(&self) -> bool {
+        self.ready() && self.tls.supports_session_history_blocks()
+    }
+    fn validate_response_format(&self, object: &BusinessObject) -> Result<(), NetworkError> {
+        let BusinessObject::Response(response) = object else { return Ok(()) };
+        let Outcome::Get { result } = &response.outcome else { return Ok(()) };
+        if !self.supports_session_history_blocks()
+            && result["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| message.get("blocks").is_some())
+            })
+        {
+            return Err(NetworkError::new("PROTOCOL_INVALID"));
+        }
+        Ok(())
+    }
     pub(crate) fn mark_relay_ready(&mut self) -> Result<(), NetworkError> {
         if !self.crypto_ready() {
             return Err(NetworkError::new("CHANNEL_NOT_READY"));
@@ -180,6 +197,7 @@ impl Channel {
                         return Err(NetworkError::new("CHANNEL_SCOPE_MISMATCH"));
                     }
                 }
+                self.validate_response_format(&object)?;
                 business.push(object);
             }
         }
@@ -196,6 +214,7 @@ impl Channel {
         if matches!(object, BusinessObject::Hello(_)) {
             return Err(NetworkError::new("PROTOCOL_INVALID"));
         }
+        self.validate_response_format(&object)?;
         object.set_sequence(sequences.next()?);
         self.write_object(&object)
     }

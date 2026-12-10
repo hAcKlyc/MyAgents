@@ -420,6 +420,16 @@ export function applyProviderPrimaryModels(providers: Provider[], overrides?: Re
   });
 }
 
+export function applyProviderModelOverrides(
+  providers: Provider[],
+  config: Pick<AppConfig, 'presetCustomModels' | 'presetRemovedModels' | 'providerPrimaryModels'>,
+): Provider[] {
+  return applyProviderPrimaryModels(
+    mergePresetCustomModels(providers, config.presetCustomModels, config.presetRemovedModels),
+    config.providerPrimaryModels,
+  );
+}
+
 /**
  * Get display string for provider models (for compact UI display)
  * @param maxLength Maximum length before truncation (default 35)

@@ -28,6 +28,19 @@ function normalizeMarkdownFileUrl(value: string): string | null {
   return new URL(candidate).href;
 }
 
+/** Literal control tags in the user's visible tail remain text when raw HTML is parsed.
+ * Markdown code spans and fenced blocks have their own AST nodes and stay untouched. */
+export function remarkLiteralReminderTags() {
+  return (tree: Root) => {
+    const escape = (node: Nodes) => {
+      if (node.type === 'html') {
+        node.value = node.value.replace(/<(\/?system-reminder)>/g, '&lt;$1&gt;');
+      } else if ('children' in node) node.children.forEach(escape);
+    };
+    escape(tree);
+  };
+}
+
 /** Preserve the parser's native link spelling before mdast→hast URI encoding.
  * Metadata is local to this render's VFile; it never changes navigation policy. */
 function remarkOriginalReferences() {

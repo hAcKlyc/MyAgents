@@ -307,6 +307,9 @@ impl Incoming {
     pub(crate) fn admitted_until(&self, op: &str) -> Option<Instant> {
         self.entries.get(op).and_then(|entry| entry.admitted_until)
     }
+    pub(crate) fn channel(&self, op: &str) -> Option<&str> {
+        self.entries.get(op).map(|entry| entry.channel.as_str())
+    }
     pub(crate) fn control_op(&self, control: &str) -> Option<String> {
         self.entries.iter().find_map(|(op, entry)| {
             matches!(&entry.phase, Phase::Permit { control_id, .. } if control_id == control)

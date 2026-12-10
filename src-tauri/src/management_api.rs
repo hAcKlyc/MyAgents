@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use crate::cron_task::{
     self, CronDelivery, CronSchedule, CronTask, CronTaskConfig, ProviderIntent, TaskProviderEnv,
 };
-use crate::im::adapter::{ImAdapter, ImStreamAdapter};
+use crate::im::adapter::ImStreamAdapter;
 use crate::im::bridge;
 use crate::im::types::MediaType;
 use crate::im::{self, ManagedAgents, ManagedImBots};
@@ -29,8 +29,9 @@ use crate::session_goal::{
 };
 use crate::task;
 use crate::thought;
-use crate::{ulog_debug, ulog_error, ulog_info, ulog_warn};
+use crate::{ulog_error, ulog_info, ulog_warn};
 
+mod binding_evidence;
 mod channel_messaging;
 mod task_notifications;
 use channel_messaging::{channel_context_handler, send_channel_message_handler};
@@ -276,6 +277,7 @@ pub async fn start_management_api() -> Result<u16, String> {
         )
         .route("/api/im/channels", get(list_im_channels_handler))
         .route("/api/im/wake", post(wake_bot_handler))
+        .route("/api/im/wake/authorize", post(channel_messaging::authorize_primary_wake))
         .route("/api/im/send-media", post(send_media_handler))
         .route("/api/im/send-message", post(send_channel_message_handler))
         .route("/api/im/channel-context", post(channel_context_handler))
@@ -510,6 +512,8 @@ struct SessionTextPageRequest {
 enum SessionReadProjection {
     #[default]
     Text,
+    History,
+    HistoryWire,
     Activity,
 }
 
@@ -3168,6 +3172,14 @@ async fn list_im_channels_handler() -> Json<serde_json::Value> {
 }
 
 async fn wake_bot_handler(Json(payload): Json<WakeRequest>) -> Json<serde_json::Value> {
+    if let Some(agents) = get_agents() {
+        if let Some(result) = im::config_store::wake_primary_agent(&agents, &payload.bot_id, payload.text.clone()).await {
+            return Json(match result {
+                Ok(()) => serde_json::json!({ "ok": true }),
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            });
+        }
+    }
     let refs = match find_bot_refs(&payload.bot_id).await {
         Some(refs) => refs,
         None => return Json(serde_json::json!({ "ok": false, "error": "Bot not found" })),
@@ -4070,7 +4082,7 @@ async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Val
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_policy(t.notification.as_ref()),
+                    notification_destination: im::task_notification::describe_task_policy(&t),
                     task: t,
                     docs,
                     execution_state: execution.as_ref().map(|value| value.state),
@@ -4246,7 +4258,7 @@ async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateA
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_policy(task.notification.as_ref()),
+                    notification_destination: im::task_notification::describe_task_policy(&task),
                     task,
                     docs,
                     execution_state: execution.as_ref().map(|value| value.state),
@@ -5329,7 +5341,7 @@ struct TaskIdApiRequest {
 // Sidecar calls this AFTER persisting a desktop user message and AFTER each
 // AI text block completes. Rust looks up which IM channel currently binds
 // `sessionId` (via `peer_sessions[*].session_id == sessionId`) and forwards
-// the text (with `👤 桌面端用户消息` prefix for `role: user`, plain for
+// the text (with `[From: 桌面端用户消息]` prefix for `role: user`, plain for
 // `role: assistant`) plus any inline images.
 //
 // Tool calls / canUseTool / partial chunks are NOT mirrored (the Sidecar
@@ -5347,194 +5359,29 @@ struct MirrorRequest {
     text: Option<String>,
     /// Optional inline images (base64 PNG/JPG). Sent after the text body.
     /// Each entry: { mimeType: "image/png" | "image/jpeg", dataBase64 }.
-    images: Option<Vec<MirrorImage>>,
+    images: Option<Vec<im::session_delivery::MirrorImage>>,
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MirrorImage {
-    mime_type: String,
-    data_base64: String,
-}
-
-const DESKTOP_USER_PREFIX: &str = "[From: 桌面端用户消息]";
-const MIRROR_IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
 
 async fn mirror_to_channel_handler(Json(req): Json<MirrorRequest>) -> Json<serde_json::Value> {
-    if !req.channel_delivery_mode.allows_automatic() {
-        return Json(serde_json::json!({ "mirrored": false, "reason": "tool_only" }));
-    }
-    let resolved = match im::session_delivery::find_channel_for_session(
-        get_agents(),
-        get_im_bots(),
-        &req.session_id,
-    )
-    .await
-    {
-        Some(t) => t,
-        None => {
-            // Session has no channel binding — silent no-op (this is the
-            // common case for pure-desktop sessions; we don't want noisy logs).
-            return Json(serde_json::json!({ "mirrored": false }));
-        }
+    use im::session_delivery::{deliver_mirror_to_bindings, MirrorRole};
+    let role = if req.role == "user" {
+        MirrorRole::DesktopUser
+    } else {
+        MirrorRole::Assistant
     };
-    let adapter = std::sync::Arc::clone(&resolved.adapter);
-    let chat_id = resolved.chat_id.clone();
-    let channel_id = resolved.channel_id.clone();
-
-    // ----- Body text (with prefix for user role) -----
-    //
-    // PRD 0.2.14 — visual parity with native IM AI replies:
-    //   * assistant role → `push_text_preferring_stream`. Adapters whose
-    //     channels have a streaming protocol (Bridge plugins with
-    //     `streaming: true` like OpenClaw Lark CardKit, Dingtalk AI Card)
-    //     deliver the mirror via `start_stream → finalize_stream`, landing
-    //     on the SAME visual surface as a live AI reply (CardKit /
-    //     interactive card on Feishu via Bridge, AI Card on Dingtalk).
-    //     Adapters that don't support streaming fall through to
-    //     `send_message` (post-type bubble on native Feishu, plain text on
-    //     Telegram). This is the helper documented at adapter.rs:244-289
-    //     specifically for "out-of-band pushes that should match live
-    //     reply style."
-    //   * user role → plain `send_message`. The user-mirror has a `[From: …]`
-    //     prefix and is conceptually a "system note about an external user
-    //     event" — landing as a plain bubble is the desired visual
-    //     (confirmed by dogfood: the user said the user-mirror bubble was
-    //     correct, only the assistant-mirror needed CardKit treatment).
-    let body = req.text.unwrap_or_default();
-    let mut text_failed = false;
-    let mut sent_text = false;
-    if !body.is_empty() {
-        let result = match req.role.as_str() {
-            "user" => {
-                let payload = format!("{}\n{}", DESKTOP_USER_PREFIX, body);
-                adapter.send_message(&chat_id, &payload).await
-            }
-            _ => im::session_delivery::push_assistant_text(&resolved, &body).await,
-        };
-        match result {
-            Ok(_) => sent_text = true,
-            Err(e) => {
-                ulog_warn!(
-                    "[mirror] send_message failed channel={} session={}: {}",
-                    channel_id,
-                    &req.session_id[..8.min(req.session_id.len())],
-                    e
-                );
-                text_failed = true;
-            }
-        }
-    }
-
-    // ----- Optional images (PNG/JPG only, 5MB cap each) -----
-    //
-    // Pre-decode size guard (review-by-codex M2): a 50MB base64 string
-    // decodes to ~37.5MB binary which is rejected by `MIRROR_IMAGE_MAX_BYTES`
-    // — but only AFTER we've already done the expensive `base64::decode`
-    // allocation. Cap on the *encoded* length first so an attacker can't
-    // amplify ~7x memory before being rejected.
-    //
-    // Formula: padded base64 inflates to `4 * ceil(bytes / 3)` chars.
-    // MUST stay byte-for-byte equivalent to the Node-side
-    // `MIRROR_IMAGE_MAX_BASE64_CHARS` in agent-session.ts:toMirrorImages
-    // — otherwise the boundary 5 MiB image is accepted on one side and
-    // rejected on the other (review-by-codex F4).
-    const MIRROR_IMAGE_MAX_BASE64_LEN: usize = ((MIRROR_IMAGE_MAX_BYTES + 2) / 3) * 4 + 64;
-
-    let mut sent_images = 0usize;
-    let mut skipped_images = 0usize;
-    if let Some(images) = req.images {
-        // Capture total before consuming — needed so the break-on-error
-        // path below can attribute the remaining unprocessed images to
-        // `skipped_images` (review-by-codex F5). Without this, an early
-        // break leaves the response's `imagesSkipped` undercounting and
-        // hides "we silently dropped half the upload" from observability.
-        let total_images = images.len();
-        for (idx, img) in images.into_iter().enumerate() {
-            // Whitelist MIME — the spec said PNG/JPG only.
-            let (ext, ok_mime) = match img.mime_type.as_str() {
-                "image/png" => ("png", true),
-                "image/jpeg" | "image/jpg" => ("jpg", true),
-                _ => ("bin", false),
-            };
-            if !ok_mime {
-                skipped_images += 1;
-                continue;
-            }
-            // Cheap encoded-size check BEFORE the decode allocation.
-            if img.data_base64.len() > MIRROR_IMAGE_MAX_BASE64_LEN {
-                ulog_debug!(
-                    "[mirror] skip oversize image[{}] base64Len={}",
-                    idx,
-                    img.data_base64.len()
-                );
-                skipped_images += 1;
-                continue;
-            }
-            let bytes = match base64_decode(&img.data_base64) {
-                Some(b) => b,
-                None => {
-                    skipped_images += 1;
-                    continue;
-                }
-            };
-            if bytes.len() > MIRROR_IMAGE_MAX_BYTES {
-                skipped_images += 1;
-                continue;
-            }
-            let filename = format!("desktop-mirror-{}.{}", idx, ext);
-            // Caption only on first image when paired with user text — keeps
-            // the prefix visible alongside the visual.
-            let caption = if req.role == "user" && !sent_text && idx == 0 {
-                Some(DESKTOP_USER_PREFIX.to_string())
-            } else {
-                None
-            };
-            match adapter
-                .send_photo(&chat_id, bytes, &filename, caption.as_deref())
-                .await
-            {
-                Ok(_) => sent_images += 1,
-                Err(e) => {
-                    let remaining = total_images.saturating_sub(idx + 1);
-                    ulog_warn!(
-                        "[mirror] send_photo[{}] failed channel={}: {} — aborting, attributing {} remaining as skipped",
-                        idx,
-                        channel_id,
-                        e,
-                        remaining,
-                    );
-                    skipped_images += 1 + remaining;
-                    // Break-on-transport-error (review-by-codex M4):
-                    // adapter.send_photo failures are dominated by transport-
-                    // class problems (network drop, expired auth, rate limit).
-                    // Continuing the loop hammers the same dead leg N more
-                    // times; better to surface what we sent and let the caller
-                    // (or user) retry. Format-class errors are already
-                    // filtered upstream by MIME whitelist + size cap, so
-                    // here the failure is almost always transport. Remaining
-                    // images counted into `skipped_images` so the response's
-                    // `imagesSkipped` field stays observability-accurate.
-                    break;
-                }
-            }
-        }
-    }
-
-    Json(serde_json::json!({
-        "mirrored": sent_text || sent_images > 0,
-        "textSent": sent_text,
-        "textFailed": text_failed,
-        "imagesSent": sent_images,
-        "imagesSkipped": skipped_images,
-    }))
-}
-
-/// Standalone base64 decoder — keeps mirror handler dependency-free of any
-/// crate not already pulled in by management_api.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD.decode(s.trim()).ok()
+    Json(
+        deliver_mirror_to_bindings(
+            get_agents(),
+            get_im_bots(),
+            &req.session_id,
+            role,
+            req.text.as_deref().unwrap_or_default(),
+            req.images.as_deref().unwrap_or_default(),
+            None,
+            req.channel_delivery_mode,
+        )
+        .await,
+    )
 }
 
 // ========================================================================

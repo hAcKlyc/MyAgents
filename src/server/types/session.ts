@@ -1,3 +1,4 @@
+import type { WorkerOrigin } from '../../shared/workerAgents';
 import type {
   SessionMessage,
   MessageUsage,
@@ -53,6 +54,7 @@ export interface SessionMetadata {
   agentDir: string;
   /** Stable product ownership even after this Session's primary directory changes role. */
   projectId?: string | null;
+  workerOrigin?: WorkerOrigin;
   /** The additional canonical roots fixed at Session birth. */
   relatedWorkspacePaths?: string[];
   title: string;
@@ -84,6 +86,10 @@ export interface SessionMetadata {
   userTags?: string[];
   /** Preview of the last user message (truncated, for Task Center display) */
   lastMessagePreview?: string;
+  /** Latest visible user text or successful assistant reply, up to 80 characters. */
+  lastTurnPreview?: string;
+  /** Last five visible user queries in transcript order, up to 30 characters each. */
+  recentUserQueries?: string[];
   /** How the title was set: default (first message truncation), auto (AI-generated), user (manually renamed) */
   titleSource?: 'default' | 'auto' | 'user';
   /** #296 — number of auto-title GENERATION attempts made for this session.

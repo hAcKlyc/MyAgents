@@ -1,7 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionMetadata } from '../types/session';
+import { createLegacySession } from '../__tests__/fixtures/session-store';
+import type { SessionMessage, SessionMetadata } from '../types/session';
 import { transcriptMessages } from '../../shared/sessionTranscript';
 
 const testState = vi.hoisted(() => ({ home: '', failMetadata: false, failSyncStorage: false, beforeTranscriptPublish: undefined as undefined | (() => Promise<void>) }));
@@ -50,6 +51,165 @@ async function create(patch: Partial<SessionMetadata> = {}) {
 }
 
 describe('SessionStore V2 ownership and compatibility', () => {
+  it.each(['V1', 'V2'])('persists visible turn summaries across append, fork and rewind (%s)', async format => {
+    const { createSessionMetadata } = await import('../types/session');
+    const metadata = format === 'V1' ? await createLegacySession(store, '/workspace') : (await create()).metadata;
+    const user = (id: string, content: string): SessionMessage => ({ id, role: 'user', timestamp: 't', content });
+    const assistant = (id: string, content: string): SessionMessage => ({
+      id, role: 'assistant', timestamp: 't', completedAt: 't', content,
+    });
+    const append = async (rows: SessionMessage[]) => {
+      const { cursor } = await store.loadSessionTranscript(metadata.id);
+      expect((await store.appendSessionMessages(metadata.id, cursor, rows)).ok).toBe(true);
+    };
+    const prefix = [user('first', '<system-reminder>context</system-reminder>\nfirst  question'),
+      assistant('answer', JSON.stringify([{ type: 'thinking', thinking: 'private' }, { type: 'text', text: 'first' }, { type: 'text', text: 'answer' }]))];
+    await append(prefix);
+    const firstSummary = { lastTurnPreview: 'first answer', recentUserQueries: ['first question'] };
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject(firstSummary);
+    await append([
+      ...['HEARTBEAT', 'MEMORY_UPDATE'].map(tag => user(tag, `<system-reminder><${tag}>hidden</${tag}></system-reminder>`)),
+      user('empty', '    '), user('raw', '<HEARTBEAT>hidden</HEARTBEAT>'),
+      ...['HEARTBEAT_OK', 'NO_REPLY', '<NO_REPLY>', ' '].map((text, i) => assistant(`ack-${i}`, text)),
+      { ...assistant('failure', 'error text'), terminalStatus: 'error' },
+      { ...assistant('partial', 'partial reply'), completionState: 'partial' },
+      { ...assistant('diagnostic', 'diagnostic'), messageKind: 'diagnostic' },
+    ]);
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject(firstSummary);
+    const literal = '[{"type":"text","text":"hi"}]';
+    await append([user('literal', literal)]);
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject({ lastTurnPreview: literal, recentUserQueries: ['first question', literal] });
+    await append([user('relay', '<system-reminder><HEARTBEAT>relay</HEARTBEAT></system-reminder>visible event')]);
+    const relaySummary = { lastTurnPreview: 'visible event', recentUserQueries: ['first question', literal] };
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject(relaySummary);
+    const rewindIndex = (await store.loadSessionTranscript(metadata.id)).messages.length;
+    const long = '😀'.repeat(90);
+    await append(['q1', 'q2', 'q3', 'q4', 'q5', long].map((text, i) => user(`query-${i}`, text)));
+    const queries = ['q2', 'q3', 'q4', 'q5', '😀'.repeat(30)];
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject({ lastTurnPreview: '😀'.repeat(80), recentUserQueries: queries });
+    await append([assistant('long-answer', 'a'.repeat(90))]);
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject({ lastTurnPreview: 'a'.repeat(80), recentUserQueries: queries });
+
+    const fork = createSessionMetadata('/workspace');
+    await store.publishForkSession(fork, prefix, metadata.id);
+    expect(store.getSessionMetadata(fork.id)).toMatchObject(firstSummary);
+    const { cursor } = await store.loadSessionTranscript(metadata.id);
+    expect((await store.mutateSessionTranscript(metadata.id, cursor, {
+      kind: 'builtin-rewind', targetMessageId: 'query-0', targetMessageCount: rewindIndex,
+    })).ok).toBe(true);
+    const active = store.getActiveSessionTranscript(metadata.id);
+    if (active) expect(await active.writer.flush()).toBe(true);
+    const index: SessionMetadata[] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+    expect(index.find(row => row.id === metadata.id)).toMatchObject(relaySummary);
+  });
+
+  it.each(['V1', 'V2'])('uses heartbeat delivery rules across separate %s appends', async format => {
+    const metadata = format === 'V1' ? await createLegacySession(store, '/workspace') : (await create()).metadata;
+    let { cursor } = await store.loadSessionTranscript(metadata.id);
+    const append = async (id: string, role: SessionMessage['role'], content: string) => {
+      const result = await store.appendSessionMessages(metadata.id, cursor, [{
+        id, role, content, timestamp: 't', ...(role === 'assistant' ? { completedAt: 't' } : {}),
+      }]);
+      if (!result.ok) throw new Error(result.error);
+      cursor = result.cursor;
+    };
+    const heartbeat = '<system-reminder><HEARTBEAT>check</HEARTBEAT></system-reminder>';
+    await append('question', 'user', 'normal question');
+    await append('answer', 'assistant', 'previous answer');
+    for (const [index, body] of ['all clear', 'a'.repeat(300), 'b'.repeat(301)].entries()) {
+      await append(`heartbeat-${index}`, 'user', heartbeat);
+      if (index === 1) ({ cursor } = await store.loadSessionTranscript(metadata.id));
+      await append(`ack-${index}`, 'assistant', `HEARTBEAT_OK ${body}`);
+      expect(store.getSessionMetadata(metadata.id)).toMatchObject({
+        lastTurnPreview: body.length > 300 ? body.slice(0, 80) : 'previous answer',
+        recentUserQueries: ['normal question'],
+      });
+    }
+    const split = (left: string, right: string) => JSON.stringify([
+      { type: 'text', text: left }, { type: 'text', text: right },
+    ]);
+    for (const [i, reply] of [
+      split('HEARTBEAT_OK ' + 'a'.repeat(150), 'a'.repeat(150)),
+      split('HEARTBEAT_', 'OK all clear'),
+    ].entries()) {
+      await append(`split-input-${i}`, 'user', heartbeat);
+      await append(`split-answer-${i}`, 'assistant', reply);
+      expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBe('b'.repeat(80));
+    }
+    await append('long-split-input', 'user', heartbeat);
+    await append('long-split-answer', 'assistant', split('HEARTBEAT_OK short', 'alert' + 'c'.repeat(301)));
+    expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBe(('shortalert' + 'c'.repeat(301)).slice(0, 80));
+    const { heartbeatReminderOpen } = await import('../utils/heartbeat-response');
+    await append('custom', 'user', `<system-reminder>${heartbeatReminderOpen(0)}check</HEARTBEAT></system-reminder>`);
+    await append('custom-ack', 'assistant', 'HEARTBEAT_OK short alert');
+    expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBe('short alert');
+    await append('normal', 'user', 'explain the token');
+    await append('literal', 'assistant', 'HEARTBEAT_OK all clear');
+    expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBe('HEARTBEAT_OK all clear');
+  });
+
+  it.each(['active', 'cold'])('preserves legacy V2 turn evidence in a fork from the %s source', async source => {
+    const { createSessionMetadata } = await import('../types/session');
+    const { metadata, active } = await create();
+    const prefix: SessionMessage[] = [
+      { id: 'u', role: 'user', turnId: 'first', content: 'question', timestamp: 't' },
+      { id: 'a', role: 'assistant', turnId: 'first', content: 'older answer', timestamp: 't' },
+    ];
+    for (const message of prefix) active.writer.observe({ kind: 'message-create', message });
+    active.writer.observe({ kind: 'turn-update', turn: { id: 'first', rootUserMessageId: 'u', startedAt: 't', status: 'complete' } });
+    const expected = { lastTurnPreview: 'older answer', recentUserQueries: ['question'] };
+    expect(active.metadata).toMatchObject(expected);
+    active.writer.observe({ kind: 'message-create', message: { ...prefix[0], id: 'later', turnId: 'later', content: 'later question' } });
+    active.writer.observe({ kind: 'turn-update', turn: { id: 'later', rootUserMessageId: 'later', startedAt: 't', status: 'complete' } });
+    expect(await active.writer.flush()).toBe(true);
+    if (source === 'cold') await store.releaseSessionTranscriptForBinding(metadata.id);
+
+    const fork = createSessionMetadata('/workspace');
+    await store.publishForkSession(fork, prefix, metadata.id);
+    expect(store.getSessionMetadata(fork.id)).toMatchObject(expected);
+    const reopened = await store.activateSessionTranscript(fork.id);
+    owned.push(fork.id);
+    expect(reopened?.metadata).toMatchObject(expected);
+    expect([...reopened!.writer.projection.turns.keys()]).toEqual(['first']);
+  });
+
+  it.each(['V1', 'V2'])('seeds missing summary fields from an older %s transcript', async format => {
+    const metadata = format === 'V1' ? await createLegacySession(store, '/workspace') : (await create()).metadata;
+    const source = await store.loadSessionTranscript(metadata.id);
+    const first = { id: 'old', role: 'user' as const, content: 'old query', timestamp: 't' };
+    expect((await store.appendSessionMessages(metadata.id, source.cursor, [first])).ok).toBe(true);
+    await store.releaseSessionTranscriptForBinding(metadata.id);
+    const path = join(testState.home, '.myagents', 'sessions.json');
+    const rows: SessionMetadata[] = JSON.parse(await readFile(path, 'utf8'));
+    delete rows[0].recentUserQueries;
+    delete rows[0].lastTurnPreview;
+    await writeFile(path, JSON.stringify(rows));
+    expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBeUndefined();
+    const restored = await store.loadSessionTranscript(metadata.id);
+    expect((await store.appendSessionMessages(metadata.id, restored.cursor, [{ ...first, id: 'new', content: 'new query' }])).ok).toBe(true);
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject({
+      lastTurnPreview: 'new query', recentUserQueries: ['old query', 'new query'],
+    });
+  });
+
+  it('publishes a newer query only after its own body revision is durable', async () => {
+    const { metadata, active } = await create();
+    const append = active.file.append.bind(active.file);
+    let firstPublication: SessionMetadata | undefined;
+    vi.spyOn(active.file, 'append').mockImplementationOnce(async (...args) => {
+      active.writer.observe({ kind: 'message-create', message: { id: 'later', role: 'user', content: 'later', timestamp: 't' } });
+      await append(...args);
+      [firstPublication] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+    });
+    expect(await active.writer.flush()).toBe(true);
+    expect(firstPublication?.id).toBe(metadata.id);
+    expect(firstPublication?.lastTurnPreview).toBeUndefined();
+    expect(firstPublication?.recentUserQueries).toBeUndefined();
+    expect(await active.writer.flush()).toBe(true);
+    const [latest] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+    expect(latest).toMatchObject({ lastTurnPreview: 'later', recentUserQueries: ['later'] });
+  });
+
   it('does not create product directories during cold identity and empty transcript reads', async () => {
     testState.failSyncStorage = true;
     expect(store.getAllSessionMetadata()).toEqual([]);
@@ -173,7 +333,9 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const content = new ProductTranscriptContent(active.writer);
     content.admitUser({ id: 'u', role: 'user', content: 'query', timestamp: 't' });
     content.append(content.block('text', 'text', { text: '' }), 'text', 'partial');
+    expect(active.metadata.lastTurnPreview).toBe('query');
     content.finishTurn(status);
+    expect(active.metadata.lastTurnPreview).toBe(status === 'complete' ? 'partial' : 'query');
     expect(await active.writer.flush()).toBe(true);
     await store.releaseSessionTranscriptForBinding(metadata.id);
     const { readLatestSessionResult } = await import('../session-observation');

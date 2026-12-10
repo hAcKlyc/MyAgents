@@ -16,19 +16,6 @@ export function bindWorkspaceBirth(sessionId: string, snapshot: SessionWorkspace
   initialBirth = { sessionId, snapshot };
 }
 
-export function resolveWorkspaceBirthForReset(
-  currentPrimary: string,
-  projectId: SessionWorkspaceSnapshot['projectId'],
-): SessionWorkspaceBirth | undefined {
-  if (projectId === undefined) return undefined;
-  if (projectId === null) return { agentDir: currentPrimary, projectId: null };
-  const birth = resolveWorkspaceBirthForProject(projectId);
-  if (!birth || !workspacePathsEqual(birth.agentDir, currentPrimary)) {
-    throw new Error('Agent primary directory changed. Open a new conversation again.');
-  }
-  return birth;
-}
-
 export function resolveWorkspaceBirthForProject(projectId: string): SessionWorkspaceBirth | undefined {
   const project = loadProjects().find(candidate => candidate.id === projectId
     && isProjectVisibleToUser(candidate) && !isProjectArchived(candidate));

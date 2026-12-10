@@ -17,6 +17,7 @@ export interface TabChromeModel {
   contextualSubtitle?: boolean;
   isGenerating?: boolean;
   hasUnread?: boolean;
+  closeDisabled?: boolean;
   recordingState?: 'recording' | 'paused';
 }
 

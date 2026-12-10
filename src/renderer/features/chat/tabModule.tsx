@@ -1,3 +1,5 @@
+import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
+import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
 import { lazy, memo, Suspense } from 'react';
 
 import { useTranslation } from 'react-i18next';
@@ -48,8 +50,10 @@ export interface ChatRenderBinding {
     title: string,
     historyEntrySource?: HistoryEntrySource,
   ) => Promise<void>;
+  onOpenWorkerSession?: (sessionId: string, projectId: string) => Promise<boolean>;
   onOpenHistoryTag?: (tag: string) => void;
-  onNewSession: (tabId: string, sourceSessionId: string, workspacePath?: string, workspaceProjectId?: string) => Promise<boolean>;
+  onPrepareNewSession: (tabId: string, sourceSessionId: string, project: Project | undefined, primary: boolean, selection?: PrimaryRuntimeSelection) => Promise<PreparedDesktopSession>;
+  onNewSession: (tabId: string, ...args: Parameters<OpenPublishedSession>) => Promise<boolean>;
   onLaunchRuntimeBackedProviderSession: (
     project: Project,
     sessionBirthHint: LaunchSessionBirthHint & {
@@ -71,7 +75,7 @@ export interface ChatRenderBinding {
   ) => Promise<boolean>;
   onUpdateSessionId: (tabId: string, newSessionId: string, options?: AdoptMigratedSessionOptions) => Promise<boolean>;
   claimSessionOpeningTransition: (sessionId: string, ownerId: string) => (() => void) | null;
-  onClearInitialMessage: (tabId: string) => void;
+  onClearInitialMessage: (tabId: string, expected?: InitialMessage) => boolean;
   onSidecarConfigAdopted: (tabId: string) => void;
   onFilePreviewIntentConsumed: (tabId: string, intentId: string) => void;
   sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
@@ -123,13 +127,15 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onOpenSessionInNewTab={(sessionId, title) =>
               binding.onOpenHistorySession(tab.id, sessionId, title, 'chat_dropdown_new_tab')
             }
-            onNewSession={(sourceSessionId, workspacePath, workspaceProjectId) => binding.onNewSession(tab.id, sourceSessionId, workspacePath, workspaceProjectId)}
+            onOpenWorkerSession={binding.onOpenWorkerSession}
+            onPrepareNewSession={(...args) => binding.onPrepareNewSession(tab.id, ...args)}
+            onNewSession={(...args) => binding.onNewSession(tab.id, ...args)}
             onLaunchRuntimeBackedProviderSession={binding.onLaunchRuntimeBackedProviderSession}
             startupError={binding.startupError?.(tab.id)}
             onRetryStartup={async () => { await binding.onRetryStartup?.(tab.id); }}
             discussionId={tab.discussionId}
             initialMessage={tab.initialMessage}
-            onInitialMessageConsumed={() => binding.onClearInitialMessage(tab.id)}
+            onInitialMessageConsumed={expected => binding.onClearInitialMessage(tab.id, expected)}
             sidecarConfigDisposition={tab.sidecarConfigDisposition}
             onSidecarConfigAdopted={() => binding.onSidecarConfigAdopted(tab.id)}
             pendingFilePreview={tab.pendingFilePreview}

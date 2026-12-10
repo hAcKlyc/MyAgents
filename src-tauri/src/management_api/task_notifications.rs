@@ -27,6 +27,7 @@ pub(super) async fn creation_context(
         get_im_bots(),
         &source.product_session_id,
         &source.workspace_path,
+        im::channel_messaging::ScopeRequest::TurnContext(None),
     )
     .await?;
     let allowed_channels: Vec<_> = scope.channels.iter().map(|c| c.id.clone()).collect();
@@ -37,22 +38,24 @@ pub(super) async fn creation_context(
     {
         return Err("Notification source is outside the Session's Agent".into());
     }
-    let parent_policy = match context.task_id {
-        Some(task_id) => Some(
-            crate::task_scheduler::get_task_scheduler()
+    let (parent_policy, parent_workspace_id) = match context.task_id {
+        Some(task_id) => {
+            let (workspace, policy) = crate::task_scheduler::get_task_scheduler()
                 .notification_policy_for_execution(
                     &task_id,
                     &context.queue_id,
                     &source.product_session_id,
                 )
-                .await?,
-        ),
-        None => None,
+                .await?;
+            (Some(policy), Some(workspace))
+        }
+        None => (None, None),
     };
     Ok(CreationContext {
         conversation: context.conversation,
         parent_policy,
         allowed_channels: Some(allowed_channels),
+        parent_workspace_id,
     })
 }
 
@@ -69,6 +72,8 @@ pub(super) struct Receipt {
     error: Option<String>,
     #[serde(default)]
     outcome: Option<String>,
+    #[serde(default)]
+    include_binding_evidence: bool,
 }
 
 async fn checked_record(
@@ -98,17 +103,39 @@ async fn checked_record(
 pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) -> Json<Value> {
     let result = async {
         let d = checked_record(&headers, &request).await?;
+        if let Some(project_id) = d.primary_workspace_id.as_deref() {
+            let evidence = request.include_binding_evidence.then(||
+                super::binding_evidence::observe(d.agent_id.as_deref(), None, false)).transpose()?;
+            let agent = im::primary_session::personal_agent_for_project(project_id)
+                .filter(|agent| Some(&agent.id) == d.agent_id.as_ref());
+            return Ok(match agent {
+                None => json!({"ok":true,"accepted":false,"code":"failed","error":task::notification::PRIMARY_UNAVAILABLE}),
+                Some(agent) if agent.primary_session_id != d.target_session_id => json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Primary chat changed before dispatch"}),
+                Some(_) => json!({"ok":true,"accepted":true,"bindingEvidence":evidence}),
+            });
+        }
         let address = d.target.ok_or("Notification target missing")?;
+        let evidence = request.include_binding_evidence.then(|| {
+            let state = d.agent_id.as_deref().map_or_else(
+                || im::health::bot_health_path(&address.channel_id),
+                |agent| im::health::agent_channel_health_path(agent, &address.channel_id),
+            );
+            let keys = im::router::peer_binding_keys(d.agent_id.as_deref(), &address.session_key);
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            super::binding_evidence::observe(d.agent_id.as_deref(), Some(&super::binding_evidence::PeerEvidence {
+                state, channel_id: &address.channel_id, keys: &keys,
+            }), false)
+        }).transpose()?;
         let channel = im::task_notification::channel(&address.channel_id)?;
         if channel.agent_id != d.agent_id { return Err("Notification Channel ownership changed".into()); }
         let owner = match im::channel_handoff::channel_owner(get_agents(), get_im_bots(), &address.channel_id).await {
             Ok(owner) => owner,
             Err(error) => return Ok(json!({"ok":true,"accepted":false,"code":"offline","error":error})),
         };
-        if owner.notification_peer(&address.session_key).await.is_none_or(|p| Some(p.session_id) != d.target_session_id) {
+        if owner.current_notification_peer(&address.session_key).await?.is_none_or(|p| Some(p.session_id) != d.target_session_id) {
             return Ok(json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Notification binding changed before dispatch"}));
         }
-        Ok::<_, String>(json!({"ok":true,"accepted":true}))
+        Ok::<_, String>(json!({"ok":true,"accepted":true,"bindingEvidence":evidence}))
     }.await;
     Json(result.unwrap_or_else(|error| json!({"ok":false,"accepted":false,"error":error})))
 }

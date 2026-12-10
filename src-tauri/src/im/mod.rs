@@ -25,6 +25,7 @@ mod inbound_metadata;
 mod model_commands;
 mod peer_names;
 mod platform_capabilities;
+pub(crate) mod primary_session;
 pub mod reply_router;
 pub mod router;
 pub mod runtime_change;
@@ -35,6 +36,17 @@ pub mod telegram;
 pub mod types;
 mod util;
 pub(crate) use util::ext_to_mime;
+
+pub(crate) fn channel_sidecar_owner(channel_id: Option<&str>, session_key: &str) -> crate::sidecar::SidecarOwner {
+    crate::sidecar::SidecarOwner::Agent(channel_sidecar_key(channel_id, session_key))
+}
+
+fn channel_sidecar_key(channel_id: Option<&str>, session_key: &str) -> String {
+    match channel_id {
+        Some(channel_id) => format!("{channel_id}:{session_key}"),
+        None => session_key.to_string(),
+    }
+}
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

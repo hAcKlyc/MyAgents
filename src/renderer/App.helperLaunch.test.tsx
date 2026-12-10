@@ -1,3 +1,5 @@
+import type { PreparedDesktopSession } from '@/context/desktopSessionTransition';
+import { transitionDesktopSession } from '@/context/desktopSessionTransition';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../shared/systemSkills";
 import { composeQueryReminder } from "../shared/agentMentions";
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -6,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
+import { MAX_TABS } from '@/types/tab';
 import type { SessionMetadata } from '@/api/sessionClient';
+import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
 import { useTabStateOptional } from '@/context/TabContext';
@@ -25,10 +29,13 @@ const mocks = vi.hoisted(() => {
     path: '/Users/me/.myagents',
     displayName: 'MA Helper',
     agentId: 'helper-agent',
+    purpose: undefined as 'team-ai' | undefined,
   };
   const agent = {
     id: 'helper-agent',
     name: 'MA Helper',
+    enabled: true,
+    primarySessionId: undefined as string | undefined,
     workspacePath: project.path,
     providerId: undefined as string | undefined,
     model: undefined as string | undefined,
@@ -58,6 +65,7 @@ const mocks = vi.hoisted(() => {
       provider,
       model: 'mimo-v2.5-pro',
     })),
+    patchAgentConfig: vi.fn(async (_agent: string, _patch: unknown) => undefined),
     createSession: vi.fn(async () => ({
       id: 'prepared-managed-session',
       agentDir: project.path,
@@ -249,7 +257,10 @@ vi.mock('@/api/SseConnection', () => ({
 }));
 
 vi.mock('@/api/apiFetch', () => ({
-  apiGetJson: vi.fn(async () => ({ success: true })),
+  apiGetJson: vi.fn(async (path: string) => {
+    const id = /^\/sessions\/([^?]+)/.exec(path)?.[1];
+    return { success: true, session: id ? { id, title: 'Metadata', agentDir: '/published-workspace', projectId: 'published-project' } : undefined };
+  }),
 }));
 
 vi.mock('@/api/cronTaskClient', () => ({
@@ -538,8 +549,17 @@ vi.mock('@/config/configService', () => ({
 }));
 
 vi.mock('@/config/services/agentConfigService', () => ({
+  saveOrdinarySessionRuntimeDefault: vi.fn(async (source: string, _project: string, _agent: string, patch: unknown) => {
+    if (mocks.agent.primarySessionId === source) throw new Error('Primary Session changed');
+    if (mocks.project.purpose !== 'team-ai') await mocks.patchAgentConfig(mocks.agent.id, patch);
+  }),
   getProjectAgent: vi.fn(() => mocks.agent),
   getAgentById: vi.fn(() => mocks.agent),
+  supportsPrimarySession: vi.fn(() => false),
+}));
+
+vi.mock('@/api/sessionHandoverClient', () => ({
+  newDesktopSession: (args: Record<string, unknown>) => tauriCoreMocks.invoke('cmd_new_desktop_session', args),
 }));
 
 import App from './App';
@@ -569,6 +589,8 @@ describe('App helper launch', () => {
     mocks.listeners.clear();
     tauriCoreMocks.invoke.mockImplementation(async () => undefined);
     mocks.sessionSidecarFetch.mockReset();
+    mocks.project.purpose = undefined;
+    mocks.agent.primarySessionId = undefined;
     mocks.agent.runtime = 'builtin';
     mocks.agent.runtimePreference = undefined;
     mocks.agent.providerId = undefined;
@@ -648,7 +670,11 @@ describe('App helper launch', () => {
     const props = mocks.chatProps.at(-1);
     if (!props) throw new Error('Chat props were not captured');
     return props as {
-      onNewSession: (sourceSessionId: string) => Promise<boolean>;
+      initialMessage?: InitialMessage;
+      onInitialMessageConsumed: (expected?: InitialMessage) => boolean;
+      onNewSession: (sourceSessionId: string, target: PreparedDesktopSession) => Promise<boolean>;
+      onPrepareNewSession: (sourceId: string, project: typeof mocks.project & { purpose?: 'team-ai' }, primary: boolean,
+        selection?: Record<string, unknown>) => Promise<PreparedDesktopSession>;
       onLaunchRuntimeBackedProviderSession: (
         project: typeof mocks.project,
         sessionBirthHint: {
@@ -680,6 +706,7 @@ describe('App helper launch', () => {
       onOpenTaskCenter: () => void;
       onOpenSpace: () => void;
       teamSpaceAvailable: boolean;
+      onOpenPrimarySession: (project: typeof mocks.project) => Promise<void>;
       onOpenWorkspace: (
         project: typeof mocks.project,
         initialMessage?: unknown,
@@ -701,13 +728,187 @@ describe('App helper launch', () => {
     expect(source.sessionId).toMatch(/^pending-/);
     mocks.ensureSessionSidecar.mockClear();
     await act(async () => {
-      expect(await latestChatProps().onNewSession(source.sessionId!)).toBe(true);
+      expect(await latestChatProps().onNewSession(source.sessionId!, { newSessionId: 'ordinary-replacement', workspacePath: mocks.project.path })).toBe(true);
     });
     const target = latestTabbarProps().tabs.find(tab => tab.id === source.id)!;
     expect(target.sessionId).not.toBe(source.sessionId);
     expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith(
       target.sessionId, mocks.project.path, 'tab', source.id,
     );
+  });
+
+  it('opens an already published primary in the original Tab and leaves source release to its target SSE', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    await act(async () => {
+      expect(await latestChatProps().onNewSession(source.sessionId!, { newSessionId: 'published' })).toBe(true);
+    });
+    expect(latestTabbarProps().tabs.find(tab => tab.id === source.id)?.sessionId).toBe('published');
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('published', '/published-workspace', 'tab', source.id);
+    expect(mocks.releaseTabSession).not.toHaveBeenCalledWith(source.sessionId, source.id);
+  });
+
+  it.each(['ordinary', 'team-ai', 'primary'] as const)('replaces the same Runtime Tab and respects the %s default owner', async mode => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const selection = { runtime: 'codex', runtimeSource: 'system-cli' };
+    if (mode === 'primary') mocks.agent.primarySessionId = source.sessionId!;
+    if (mode === 'team-ai') mocks.project.purpose = 'team-ai';
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_new_desktop_session'
+      ? mode === 'primary'
+        ? { kind: 'primary', sessionId: 'rotated-runtime-session' }
+        : { kind: 'ordinary', workspaceProjectId: mocks.project.id }
+      : undefined);
+    let handoff: InitialMessage | undefined;
+    await act(async () => {
+      const chat = latestChatProps();
+      const target = await chat.onPrepareNewSession(source.sessionId!, mocks.project, mode === 'primary', selection);
+      if (mode !== 'team-ai') {
+        handoff = {
+          text: `Read the previous session with myagents session get "${source.sessionId}" --limit 20.`,
+          targetSessionId: target.newSessionId,
+        };
+      }
+      expect(await chat.onNewSession(source.sessionId!, { ...target, initialMessage: handoff })).toBe(true);
+    });
+    expect(latestTabbarProps().tabs).toEqual([
+      expect.objectContaining({ id: source.id, sessionId: mode === 'primary' ? 'rotated-runtime-session' : 'prepared-managed-session' }),
+    ]);
+    expect(latestChatProps().initialMessage).toBe(handoff);
+    if (handoff) {
+      const chat = latestChatProps();
+      const query = handoff;
+      await act(async () => {
+        expect(chat.onInitialMessageConsumed({ ...query })).toBe(false);
+        expect(chat.onInitialMessageConsumed(query)).toBe(true);
+        expect(chat.onInitialMessageConsumed(query)).toBe(false);
+      });
+      expect(latestChatProps().initialMessage).toBeUndefined();
+    }
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith('cmd_new_desktop_session', {
+      oldSessionId: source.sessionId, tabId: source.id,
+      newChat: { expectedPrimary: mode === 'primary', runtimeSelection: selection },
+    });
+    if (mode === 'ordinary') {
+      expect(mocks.patchAgentConfig).toHaveBeenCalledWith(mocks.agent.id, { runtime: 'codex' });
+      expect(mocks.createSession.mock.invocationCallOrder.at(-1)!).toBeLessThan(mocks.patchAgentConfig.mock.invocationCallOrder[0]);
+    } else {
+      expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+    }
+  });
+
+  it('leaves the source and default intact when an ordinary replacement cannot be published', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_new_desktop_session'
+      ? { kind: 'ordinary', workspaceProjectId: mocks.project.id }
+      : undefined);
+    mocks.createSession.mockRejectedValueOnce(new Error('Birth rejected'));
+    await act(async () => {
+      await expect(latestChatProps().onPrepareNewSession(source.sessionId!, mocks.project, false,
+        { runtime: 'codex', runtimeSource: 'system-cli' })).rejects.toThrow('Birth rejected');
+    });
+    expect(latestTabbarProps().tabs).toEqual([expect.objectContaining({ id: source.id, sessionId: source.sessionId })]);
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it('discards an ordinary replacement before saving defaults if its Sidecar cannot attach', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const chat = latestChatProps();
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_new_desktop_session'
+      ? { kind: 'ordinary', workspaceProjectId: mocks.project.id }
+      : undefined);
+    mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('Target startup failed'));
+    await act(async () => {
+      expect(await transitionDesktopSession(
+        source.sessionId!,
+        sourceId => chat.onPrepareNewSession(sourceId, mocks.project, false,
+          { runtime: 'codex', runtimeSource: 'system-cli' }),
+        chat.onNewSession,
+        vi.fn(),
+      )).toBe(false);
+    });
+    expect(latestTabbarProps().tabs).toEqual([expect.objectContaining({ id: source.id, sessionId: source.sessionId })]);
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+    expect(mocks.deleteSession).toHaveBeenCalledWith('prepared-managed-session');
+  });
+
+  it('saves the accepted Managed Codex model with the ordinary Runtime default', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const chat = latestChatProps();
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_new_desktop_session'
+      ? { kind: 'ordinary', workspaceProjectId: mocks.project.id }
+      : undefined);
+    const identity = {
+      kind: 'runtime-backed-provider', providerId: 'codex-sub',
+      runtime: 'codex', runtimeSource: 'managed-provider', model: 'gpt-5.5',
+    } as const;
+    const metadata = {
+      id: 'prepared-managed-session', agentDir: mocks.project.path, title: 'Prepared',
+      createdAt: '2026-06-27T00:00:00.000Z', lastActiveAt: '2026-06-27T00:00:00.000Z',
+      providerExecutionIdentity: identity,
+    };
+    mocks.createSession.mockResolvedValueOnce(metadata);
+    await act(async () => {
+      const replacement = await chat.onPrepareNewSession(source.sessionId!, mocks.project, false, identity);
+      expect(await chat.onNewSession(source.sessionId!, replacement)).toBe(true);
+    });
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith(mocks.agent.id, { runtimeBackedProviderSelection: identity });
+  });
+
+  it('lazily opens the published primary and focuses its existing Tab on repeated sidebar clicks', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_ensure_primary_session' ? { sessionId: 'shared-primary' } : undefined);
+    for (let click = 0; click < 2; click++) {
+      await act(async () => { await latestSidebarProps().onOpenPrimarySession(mocks.project); });
+    }
+    const primaryTabs = latestTabbarProps().tabs.filter(tab => tab.sessionId === 'shared-primary');
+    expect(primaryTabs).toHaveLength(1);
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('shared-primary', '/published-workspace', 'tab', primaryTabs[0].id);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it('leaves a stale primary in place and replaces a valid primary even when tabs are full', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
+    const chat = latestChatProps();
+    const selection = { runtime: 'codex', runtimeSource: 'system-cli' };
+    tauriCoreMocks.invoke.mockImplementation(async cmd => {
+      if (cmd !== 'cmd_new_desktop_session') return undefined;
+      if (mocks.agent.primarySessionId !== source.sessionId) throw new Error('stale_primary');
+      return { kind: 'primary', sessionId: 'rotated-runtime-session' };
+    });
+    mocks.agent.primarySessionId = 'already-rotated';
+    await act(async () => {
+      await expect(chat.onPrepareNewSession(source.sessionId!, mocks.project, true, selection)).rejects.toThrow('stale_primary');
+    });
+    expect(latestTabbarProps().tabs).toHaveLength(1);
+    mocks.agent.primarySessionId = source.sessionId!;
+    for (let i = 1; i < MAX_TABS; i++) {
+      await act(async () => { await latestSidebarProps().onOpenSession({ id: `other-${i}`, agentDir: mocks.project.path, title: 'Other' }, mocks.project); });
+    }
+    await act(async () => {
+      const target = await chat.onPrepareNewSession(source.sessionId!, mocks.project, true, selection);
+      expect(await chat.onNewSession(source.sessionId!, target)).toBe(true);
+    });
+    expect(latestTabbarProps().tabs).toHaveLength(MAX_TABS);
+    expect(latestTabbarProps().tabs.find(tab => tab.id === source.id)?.sessionId).toBe('rotated-runtime-session');
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
   });
 
   it('keeps the source attached when preparing its replacement conversation fails', async () => {
@@ -721,37 +922,12 @@ describe('App helper launch', () => {
     mocks.releaseTabSession.mockClear();
     mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('startup failed'));
     await act(async () => {
-      await expect(latestChatProps().onNewSession(source.sessionId!)).rejects.toThrow('startup failed');
+      await expect(latestChatProps().onNewSession(source.sessionId!, { newSessionId: 'replacement' })).rejects.toThrow('startup failed');
     });
     expect(latestTabbarProps().tabs.find(tab => tab.id === source.id)?.sessionId).toBe(source.sessionId);
     expect(mocks.releaseTabSession).not.toHaveBeenCalledWith(source.sessionId, source.id);
   });
 
-  it('opens the independent conversation before the recovering source owner release settles', async () => {
-    render(<App />);
-    await screen.findByTestId('launcher-page');
-    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
-    await waitFor(() => expect(mocks.chatProps.length).toBeGreaterThan(0));
-    const source = latestTabbarProps().tabs.find(tab => tab.view === 'chat')!;
-    let finishRelease!: (stopped: boolean) => void;
-    mocks.releaseTabSession.mockImplementationOnce(() => new Promise<boolean>(resolve => { finishRelease = resolve; }));
-    let completed = false;
-    let operation!: Promise<boolean>;
-    try {
-      await act(async () => {
-        operation = latestChatProps().onNewSession(source.sessionId!);
-        void operation.then(() => { completed = true; });
-      });
-      await waitFor(() => expect(completed).toBe(true));
-      const target = latestTabbarProps().tabs.find(tab => tab.id === source.id)!;
-      expect(target.sessionId).not.toBe(source.sessionId);
-      expect(mocks.releaseTabSession).toHaveBeenCalledWith(source.sessionId, source.id);
-      await act(async () => { finishRelease(false); await operation; });
-      expect(latestTabbarProps().tabs.find(tab => tab.id === source.id)?.sessionId).toBe(target.sessionId);
-    } finally {
-      await act(async () => { finishRelease?.(false); await operation; });
-    }
-  });
 
   function latestTabbarProps() {
     const props = mocks.tabbarProps.at(-1);
@@ -3228,6 +3404,30 @@ describe('App helper launch', () => {
       expect.stringMatching(/^tab-/),
     );
     await expect(second).resolves.toBe(true);
+  });
+
+  it('does not replace a pending source that finishes rekeying while a published replacement is queued', async () => {
+    render(<App />);
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const chat = latestChatProps();
+    const provider = [...mocks.tabProviderProps].reverse().find(props => typeof props.onSessionIdChange === 'function') as {
+      sessionId: string;
+      onSessionIdChange: (id: string, options: { expectedSourceSessionId: string }) => Promise<boolean>;
+    };
+    let finishUpgrade!: (ok: boolean) => void;
+    mocks.upgradeSessionId.mockReturnValueOnce(new Promise(resolve => { finishUpgrade = resolve; }));
+    let upgrade!: Promise<boolean>;
+    let replace!: Promise<boolean>;
+    act(() => { upgrade = provider.onSessionIdChange('materialized', { expectedSourceSessionId: provider.sessionId }); });
+    await waitFor(() => expect(mocks.upgradeSessionId).toHaveBeenCalledOnce());
+    act(() => { replace = chat.onNewSession(provider.sessionId, { newSessionId: 'replacement', workspacePath: '/published-workspace' }); });
+    await act(async () => {
+      finishUpgrade(true);
+      expect(await upgrade).toBe(true);
+      expect(await replace).toBe(false);
+    });
+    expect(latestTabbarProps().tabs[0].sessionId).toBe('materialized');
+    expect(mocks.ensureSessionSidecar).not.toHaveBeenCalledWith('replacement', expect.anything(), 'tab', expect.anything());
   });
 
   it('lets an earlier deletion terminate a pending creator before it can adopt that identity', async () => {

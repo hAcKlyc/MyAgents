@@ -26,7 +26,7 @@
  * conversation continues regardless.
  */
 
-import { parseLeadingSystemReminder, stripLeadingSystemReminder } from '../../shared/systemReminder';
+import { hasLiteralReminderTail, parseLeadingSystemReminder, stripLeadingSystemReminder } from '../../shared/systemReminder';
 import type { ResolvedImagePayload } from '../runtimes/types';
 import { cancellableFetch } from './cancellation';
 import { managementRequestHeaders } from './management-api-client';
@@ -55,7 +55,7 @@ export interface MirrorPayload {
  */
 export function visibleDesktopMirrorText(content: string): string {
     const parsed = parseLeadingSystemReminder(content);
-    if (parsed.hasReminder && parsed.body.includes('<CHANNEL_CONTEXT version="1">')) return parsed.visibleText;
+    if (parsed.hasReminder && hasLiteralReminderTail(parsed.body)) return parsed.visibleText;
     let visibleContent = content;
     for (let i = 0; i < 8; i += 1) {
         const stripped = stripLeadingSystemReminder(visibleContent);

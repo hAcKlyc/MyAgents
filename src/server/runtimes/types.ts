@@ -86,6 +86,7 @@ export interface SessionStartOptions {
   workspacePath: string;
   relatedWorkspacePaths?: readonly string[];
   initialTurn?: RuntimeInitialTurn;
+  workerUnattended?: boolean;
   /** Session owner receiving the native continuation ID from a CLI lifecycle hook. */
   onNativeSessionId?: (id: string) => void;
   systemPromptAppend?: string;
@@ -570,6 +571,7 @@ export interface AgentRuntime {
 
   /** Check if the CLI is installed and get version info */
   detect(options?: RuntimeDetectionOptions): Promise<RuntimeDetection>;
+  checkUnattendedLogin?(signal: AbortSignal): Promise<boolean>;
 
   /** Read-only resources plus the supplied lifecycle-owned process, if any. */
   inspectRuntime?(process?: RuntimeProcess): Promise<import('../../shared/types/runtime').RuntimeInspection>;
@@ -643,6 +645,8 @@ export interface AgentRuntime {
     options?: {
       clientUserMessageId?: string;
       clientOperationId?: string;
+      /** Complete Product admission after asynchronous native input preparation. */
+      beforeDispatch?: () => Promise<void>;
       /** Recovered roots remain turn-boundary-only until their exact terminal settles. */
       allowRealtimeSteer?: boolean;
     },
