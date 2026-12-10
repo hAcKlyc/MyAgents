@@ -3,7 +3,7 @@ name = "myagents-media-worker"
 version = "0.4.10"
 edition = "2024"
 rust-version = "1.92"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 publish = false
 
 [lib]

@@ -6254,7 +6254,7 @@ function SettingsPage({
                 </div>
               </div>
 
-              {/* Open-source and commercial licensing */}
+              {/* Open-source licensing */}
               <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
                 <h3 className="text-base font-medium text-[var(--ink)]">
                   {tSettings('about.licensingTitle')}
@@ -6280,12 +6280,6 @@ function SettingsPage({
                     className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-[var(--ink)] transition-colors hover:bg-[var(--hover-bg)]"
                   >
                     {tSettings('about.thirdPartyNotices')}
-                  </ExternalLink>
-                  <ExternalLink
-                    href="mailto:myagents.io@gmail.com"
-                    className="rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]"
-                  >
-                    {tSettings('about.commercialLicensing')}
                   </ExternalLink>
                 </div>
               </div>

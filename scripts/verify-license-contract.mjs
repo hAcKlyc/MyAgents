@@ -8,13 +8,13 @@ const root = resolve(import.meta.dirname, '..');
 const read = (path) => normalizeTextLineEndings(readFileSync(resolve(root, path), 'utf8'));
 const json = (path) => JSON.parse(read(path));
 
-const expectedLicense = 'AGPL-3.0-only';
+const expectedLicense = 'Apache-2.0';
 const expectedEmail = 'myagents.io@gmail.com';
-const canonicalLicenseSha256 = '0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0';
+const canonicalLicenseSha256 = 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4';
 const legalFiles = [
   'LICENSE',
+  'NOTICE',
   'LICENSING.md',
-  'COMMERCIAL-LICENSING.md',
   'TRADEMARKS.md',
   'THIRD_PARTY_NOTICES.md',
 ];
@@ -38,7 +38,9 @@ const tauri = json('src-tauri/tauri.conf.json');
 const cargo = read('src-tauri/Cargo.toml');
 const cargoLock = read('src-tauri/Cargo.lock');
 const license = read('LICENSE');
+const notice = read('NOTICE');
 const readme = read('README.md');
+const readmeEn = read('README.en.md');
 const settingsPage = read('src/renderer/pages/settings/SettingsPage.tsx');
 const settingsZh = read('src/renderer/i18n/locales/zh-CN/settings.json');
 const settingsEn = read('src/renderer/i18n/locales/en-US/settings.json');
@@ -64,16 +66,16 @@ requireEqual(
 requireContains('Cargo package version', cargo, `version = "${expectedVersion}"`);
 requireContains('Cargo package license', cargo, `license = "${expectedLicense}"`);
 requireContains('Cargo.lock root package version', cargoLock, `name = "myagents"\nversion = "${expectedVersion}"`);
-requireContains('AGPL license text', license, 'GNU AFFERO GENERAL PUBLIC LICENSE');
-requireContains('AGPL version text', license, 'Version 3, 19 November 2007');
+requireContains('Apache license text', license, 'Apache License');
+requireContains('Apache version text', license, 'Version 2.0, January 2004');
 requireEqual(
-  'standard AGPLv3 text SHA-256',
+  'standard Apache-2.0 text SHA-256',
   createHash('sha256').update(license).digest('hex'),
   canonicalLicenseSha256,
 );
+requireContains('NOTICE attribution', notice, 'MyAgents');
 requireContains('README license identifier', readme, expectedLicense);
-requireContains('README commercial contact', readme, expectedEmail);
-requireContains('Settings commercial contact', settingsPage, `mailto:${expectedEmail}`);
+requireContains('README.en.md license identifier', readmeEn, expectedLicense);
 requireContains('Settings version-pinned source revision', settingsPage, '`v${appVersion}`');
 requireContains('Settings license link', settingsPage, '/blob/${sourceRevision}/LICENSE');
 requireContains('Settings third-party notices link', settingsPage, '/blob/${sourceRevision}/THIRD_PARTY_NOTICES.md');
@@ -98,14 +100,11 @@ for (const path of legalFiles) {
   );
 }
 
-for (const path of ['LICENSING.md', 'COMMERCIAL-LICENSING.md', 'TRADEMARKS.md']) {
-  requireContains(`${path} commercial contact`, read(path), expectedEmail);
+for (const path of ['LICENSING.md', 'TRADEMARKS.md', 'THIRD_PARTY_NOTICES.md']) {
   requireContains(`${path} English section`, read(path), '## English');
   requireContains(`${path} Chinese section`, read(path), '## 中文');
 }
-
-requireContains('THIRD_PARTY_NOTICES.md English section', read('THIRD_PARTY_NOTICES.md'), '## English');
-requireContains('THIRD_PARTY_NOTICES.md Chinese section', read('THIRD_PARTY_NOTICES.md'), '## 中文');
+requireContains('TRADEMARKS.md contact email', read('TRADEMARKS.md'), expectedEmail);
 
 if (failures.length > 0) {
   console.error('License contract verification failed:\n');

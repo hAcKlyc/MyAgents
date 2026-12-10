@@ -67,13 +67,13 @@ async function speechFixture() {
     mediaWorker: nativeEntry(
       worker,
       'myagents-media-worker',
-      'AGPL-3.0-only',
+      'Apache-2.0',
       expected.signingKind,
     ),
     adapter: nativeEntry(
       adapter,
       'native/myagents-speech-adapter',
-      'AGPL-3.0-only',
+      'Apache-2.0',
       expected.signingKind,
     ),
     sherpaOnnx: nativeEntry(

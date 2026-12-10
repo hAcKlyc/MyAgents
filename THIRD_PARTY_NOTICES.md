@@ -4,9 +4,8 @@
 
 MyAgents includes, distributes, or integrates with third-party software, SDKs,
 runtimes, Skills, plugins, assets, and online services. The adoption of
-`AGPL-3.0-only` for MyAgents-owned components does not alter the licenses or
-terms applicable to those third-party materials, and a MyAgents commercial
-license does not automatically license them.
+`Apache-2.0` for MyAgents-owned components does not alter the licenses or
+terms applicable to those third-party materials.
 
 ### Principal separately licensed components
 
@@ -55,8 +54,7 @@ law. The original third-party license or terms prevail in all cases.
 ## 中文
 
 MyAgents 包含、分发或集成第三方软件、SDK、运行时、Skills、插件、素材和在线服务。MyAgents 自有
-组件采用 `AGPL-3.0-only` 不会改变适用于这些第三方材料的许可或条款，MyAgents 商业许可
-也不会自动授权这些材料。
+组件采用 `Apache-2.0` 不会改变适用于这些第三方材料的许可或条款。
 
 ### 主要独立授权组件
 

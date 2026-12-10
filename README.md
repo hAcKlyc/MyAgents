@@ -6,7 +6,7 @@
 
 [中文](README.md) · [English](README.en.md) · [官网与下载](https://myagents.io) · [Releases](https://github.com/hAcKlyc/MyAgents/releases) · [贡献指南](CONTRIBUTING.md)
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![macOS](https://img.shields.io/badge/macOS-13.0+-black.svg)](https://myagents.io)
 [![Windows](https://img.shields.io/badge/Windows-10+-blue.svg)](https://myagents.io)
 
@@ -177,11 +177,9 @@ MyAgents 客户端免费开源。你使用的模型订阅、API 或外部工具�
 
 ## 许可证
 
-MyAgents 采用 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）。个人和企业都可以免费使用或商业使用；分发修改版或通过网络向用户提供修改版时，须完整履行 AGPL 义务（包括在适用时提供对应源码）。
+MyAgents 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）开源许可。个人和企业均可自由免费使用、修改、分发与商业使用；再分发时请保留许可证副本与 [NOTICE](NOTICE) 归属声明。
 
-如需在不履行 AGPL 开源义务的前提下进行闭源修改、嵌入、OEM、分发或托管，请联系 [myagents.io@gmail.com](mailto:myagents.io@gmail.com) 获取单独的商业许可证。
-
-完整条款见 [LICENSING.md](LICENSING.md)，商业许可概要见 [COMMERCIAL-LICENSING.md](COMMERCIAL-LICENSING.md)，第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+完整说明见 [LICENSING.md](LICENSING.md)，商标规范见 [TRADEMARKS.md](TRADEMARKS.md)，第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 

@@ -1,6 +1,6 @@
 # MyAgents — Desktop AI Agent
 
-内置 Claude Agent SDK 与 Integrated DSH，并支持外部 Runtime 的桌面端通用 Agent 产品。开源（AGPL-3.0-only）并提供商业授权；提交遵循 Conventional Commits；严禁提交密钥、令牌或用户隐私数据。
+内置 Claude Agent SDK 与 Integrated DSH，并支持外部 Runtime 的桌面端通用 Agent 产品。采用 Apache-2.0 开源许可；提交遵循 Conventional Commits；严禁提交密钥、令牌或用户隐私数据。
 
 ## 文档分工与查询顺序
 

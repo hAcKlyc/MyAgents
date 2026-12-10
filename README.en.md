@@ -6,7 +6,7 @@
 
 [中文](README.md) · [English](README.en.md) · [Website & Download](https://myagents.io) · [Releases](https://github.com/hAcKlyc/MyAgents/releases) · [Contributing](CONTRIBUTING.md)
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![macOS](https://img.shields.io/badge/macOS-13.0+-black.svg)](https://myagents.io)
 [![Windows](https://img.shields.io/badge/Windows-10+-blue.svg)](https://myagents.io)
 
@@ -179,9 +179,9 @@ Contributions, documentation improvements, and issue reports are welcome.
 
 ## License
 
-MyAgents is available under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). Individuals and companies may use it for free, including commercially, when they comply with the AGPL. A separate commercial license is required for closed-source modification, embedding, OEM distribution, proprietary distribution, or hosted offerings that do not comply with the AGPL. Contact [myagents.io@gmail.com](mailto:myagents.io@gmail.com).
+MyAgents is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`). Individuals and companies may freely use, modify, and distribute it, including commercially, provided that copies of the license and the [NOTICE](NOTICE) attribution file are retained.
 
-See [LICENSING.md](LICENSING.md) for details, [COMMERCIAL-LICENSING.md](COMMERCIAL-LICENSING.md) for a commercial licensing overview, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for independently licensed components.
+See [LICENSING.md](LICENSING.md) for details, [TRADEMARKS.md](TRADEMARKS.md) for trademark guidelines, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for independently licensed components.
 
 ---
 

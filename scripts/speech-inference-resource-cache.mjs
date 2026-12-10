@@ -223,13 +223,13 @@ export function validatePreparedSpeechBundle(root, expected) {
       !validNativeFile(
         root,
         manifest.files.mediaWorker,
-        'AGPL-3.0-only',
+        'Apache-2.0',
         expected.signingKind,
       ) ||
       !validNativeFile(
         root,
         manifest.files.adapter,
-        'AGPL-3.0-only',
+        'Apache-2.0',
         expected.signingKind,
       ) ||
       !validNativeFile(

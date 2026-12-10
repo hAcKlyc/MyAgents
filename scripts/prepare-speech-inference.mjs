@@ -932,13 +932,13 @@ export async function prepareSpeechInference(options, documentResult) {
     const files = {
       mediaWorker: nativeFile(
         workerDestination,
-        'AGPL-3.0-only',
+        'Apache-2.0',
         `MyAgents/${appVersion}`,
         'current MyAgents source tree',
       ),
       adapter: nativeFile(
         adapterDestination,
-        'AGPL-3.0-only',
+        'Apache-2.0',
         `MyAgents/${appVersion}; adapter ABI ${speechLock.adapterAbiVersion}`,
         'current MyAgents source tree',
       ),
