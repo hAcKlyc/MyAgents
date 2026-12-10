@@ -75,3 +75,23 @@ it('contains telemetry failures while ordinary logging continues', () => {
   console.log('ordinary log still works');
   expect(snapshotFrontendLogs().some(entry => entry.message.includes('ordinary log still works'))).toBe(true);
 });
+
+it('captures console.info as info level and restores console.info cleanly', () => {
+  setRendererLogLabel(null);
+  initFrontendLogger();
+
+  console.info('[test] renderer info message');
+
+  expect(snapshotFrontendLogs()).toContainEqual(
+    expect.objectContaining({
+      source: 'react',
+      level: 'info',
+      message: '[test] renderer info message',
+    }),
+  );
+
+  restoreFrontendLogger();
+  clearFrontendLogs();
+  console.info('[test] after restore');
+  expect(snapshotFrontendLogs()).toHaveLength(0);
+});

@@ -42,7 +42,7 @@ MyAgents 通过统一日志系统汇聚三端日志：
 
 关键不变量：
 
-- **单一落盘责任与 `console.info` 提醒**：Rust 直接写盘（`log:rust` 仅用于 UI 展示，防止日志回环）。Sidecar logger 初始化后，`console.log / warn / error / debug` 与 `sendLog()` 均由 Node `UnifiedLogger.ts` 落盘，**`console.info` 未被前端或 Sidecar logger 接管，严禁用于记录需要留存排障的诊断信息**。已被 Node 落盘的 `console.warn / error` 不再镜像到 stderr（避免 Rust 侧重复写入 `[bun-err]`），Rust 仅捕获原生/运行时崩溃及 logger 初始化前输出；stdout 仅用于启动握手，Rust 检测到 `[Logger] Unified logging initialized` 后即停止捕获。Plugin Bridge 不初始化 Node UnifiedLogger，其 stdout / stderr 仍由 Rust 桥接管理方落盘。
+- **单一落盘责任**：Rust 直接写盘（`log:rust` 仅用于 UI 展示，防止日志回环）。Sidecar logger 初始化后，`console.log / info / warn / error / debug` 与 `sendLog()` 均由 Node `UnifiedLogger.ts` 落盘。已被 Node 落盘的 `console.warn / error` 不再镜像到 stderr（避免 Rust 侧重复写入 `[bun-err]`），Rust 仅捕获原生/运行时崩溃及 logger 初始化前输出；stdout 仅用于启动握手，Rust 检测到 `[Logger] Unified logging initialized` 后即停止捕获。Plugin Bridge 不初始化 Node UnifiedLogger，其 stdout / stderr 仍由 Rust 桥接管理方落盘。
 - **测试隔离**：Rust 单元测试进程不写入真实的 `~/.myagents/logs/unified-*.log`，避免合成故障污染本机排障日志。
 - **关联字段**：统一日志支持 `sessionId / tabId / ownerId / requestId / turnId / runtime` 关联过滤。Renderer HTTP 请求通过 `x-myagents-log-session-id` 传递界面关联 Session（不参与 Global / Session 路由或 CLI 权限校验）；CLI 请求继续使用 `x-myagents-session-id` 作为执行身份与日志关联回退，禁止把界面关联写入该身份头。
 
@@ -50,7 +50,7 @@ MyAgents 通过统一日志系统汇聚三端日志：
 
 Renderer 与 Server 共享 [`LogEntry`](../../src/shared/types/log.ts)（`src/renderer/types/log.ts` 为纯类型转发）。
 
-1. **`frontendLogger.ts`（React 拦截）**：在 `main.tsx` 初始化，拦截 `console.log / warn / error / debug`（不拦截 `console.info`），分发至窗口缓冲与持久化队列，未就绪时有界缓存、失败退避；内部诊断走原始 `console` 防递归。
+1. **`frontendLogger.ts`（React 拦截）**：在 `main.tsx` 初始化，拦截 `console.log / info / warn / error / debug`，分发至窗口缓冲与持久化队列，未就绪时有界缓存、失败退避；内部诊断走原始 `console` 防递归。
 2. **`UnifiedLogger.ts`（Node 持久化）**：提供 `appendUnifiedLog()` 与 `appendUnifiedLogBatch()`，按本地日期写入统一日志；Global Sidecar 启动及运行期间按 [`log-retention.ts`](../../src/server/log-retention.ts) 清理统一日志与会话日志。
 3. **`AgentLogger.ts`（会话日志）**：首次写入时创建 `{YYYY-MM-DD}-{sessionId}.log`，独立于统一日志。
 4. **崩溃日志（`~/.myagents/logs/crash/*.log`，不属于统一日志）**：仅在 `uncaughtException`、`unhandledRejection` 或异常 stdio 时懒创建（文件名含时间戳 + PID + nonce，单文件上限 50 MB，30 天轮转）；正常启动与退出不创建 crash 目录。目录清理由常驻 Tauri 进程统一在启动及每小时执行：最长保留 30 天、最多 20 个 `.log`、删除超 50 MB 历史文件、目录总上限 200 MB（超限从最旧文件删起）。
@@ -76,11 +76,12 @@ Renderer 与 Server 共享 [`LogEntry`](../../src/shared/types/log.ts)（`src/re
 ```ts
 // ✅ 自动被拦截并持久化
 console.log('[MyComponent] info');
+console.info('[MyComponent] info');
 console.warn('[MyComponent] warning');
 console.error('[MyComponent] error');
 console.debug('[MyComponent] debug');
 
-// ❌ 不要调用 console.info（未被拦截），也不要直接调 frontendLogger 内部方法
+// ❌ 不要直接调 frontendLogger 内部方法
 ```
 
 ### 2. 日志前缀与关键诊断标签

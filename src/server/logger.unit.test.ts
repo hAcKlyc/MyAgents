@@ -6,6 +6,7 @@ vi.mock('./UnifiedLogger', () => ({
 
 const nativeConsole = {
   log: console.log,
+  info: console.info,
   error: console.error,
   warn: console.warn,
   debug: console.debug,
@@ -13,6 +14,7 @@ const nativeConsole = {
 
 afterEach(() => {
   console.log = nativeConsole.log;
+  console.info = nativeConsole.info;
   console.error = nativeConsole.error;
   console.warn = nativeConsole.warn;
   console.debug = nativeConsole.debug;
@@ -49,5 +51,41 @@ describe('Node unified logger stdio ownership', () => {
     ]);
 
     logger.restoreConsole();
+  });
+
+  it('intercepts console.info into unified logs as info level and restores it cleanly', async () => {
+    const rawLog = vi.fn();
+    const rawInfo = vi.fn();
+    console.log = rawLog;
+    console.info = rawInfo;
+
+    const send = vi.fn();
+    const logger = await import('./logger');
+    const { appendUnifiedLog } = await import('./UnifiedLogger');
+    logger.initLogger(() => [{ send } as never]);
+
+    console.info('[test] sidecar info message');
+
+    expect(rawInfo).toHaveBeenCalledWith('[test] sidecar info message');
+    expect(vi.mocked(appendUnifiedLog)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'bun',
+        level: 'info',
+        message: '[test] sidecar info message',
+      }),
+    );
+    expect(send).toHaveBeenCalledWith(
+      'chat:log',
+      expect.objectContaining({
+        source: 'bun',
+        level: 'info',
+        message: '[test] sidecar info message',
+      }),
+    );
+
+    logger.restoreConsole();
+    vi.mocked(appendUnifiedLog).mockClear();
+    console.info('[test] after restore');
+    expect(vi.mocked(appendUnifiedLog)).not.toHaveBeenCalled();
   });
 });
