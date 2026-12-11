@@ -6,7 +6,20 @@ import type { ProviderRoute } from '../../shared/providerRoute';
 // AgentRuntime abstraction types (v0.1.59)
 // Defines the interface that all runtime implementations must satisfy
 
-import type { RuntimeType, RuntimeModelInfo, RuntimePermissionMode, RuntimeDetection, RuntimeDiagnostics, RuntimeEnvPolicy, RuntimeExtensionDiagnostics, RuntimePermissionRuleMutationResult, RuntimePermissionRulesSnapshot, RuntimeSource } from '../../shared/types/runtime';
+import {
+  isRuntimeModelCatalogErrorCode,
+  type RuntimeType,
+  type RuntimeModelCatalogErrorCode,
+  type RuntimeModelInfo,
+  type RuntimePermissionMode,
+  type RuntimeDetection,
+  type RuntimeDiagnostics,
+  type RuntimeEnvPolicy,
+  type RuntimeExtensionDiagnostics,
+  type RuntimePermissionRuleMutationResult,
+  type RuntimePermissionRulesSnapshot,
+  type RuntimeSource,
+} from '../../shared/types/runtime';
 import type { McpServerDefinition } from '../../shared/config-types';
 import type { DshSystemContextSnapshot, InteractionScenario } from '../system-prompt';
 import type { ModelUsageEntry } from '../types/session';
@@ -206,6 +219,31 @@ export function isRuntimeSteerUnavailableError(error: unknown): error is Runtime
       typeof error === 'object'
       && error !== null
       && (error as { code?: unknown }).code === 'runtime_steer_unavailable'
+    );
+}
+
+export class RuntimeModelQueryError extends Error {
+  readonly errorCode: RuntimeModelCatalogErrorCode;
+  readonly exitCode?: number;
+
+  constructor(
+    message: string,
+    errorCode: RuntimeModelCatalogErrorCode,
+    exitCode?: number,
+  ) {
+    super(message);
+    this.name = 'RuntimeModelQueryError';
+    this.errorCode = errorCode;
+    if (exitCode !== undefined) this.exitCode = exitCode;
+  }
+}
+
+export function isRuntimeModelQueryError(error: unknown): error is RuntimeModelQueryError {
+  return error instanceof RuntimeModelQueryError
+    || (
+      typeof error === 'object'
+      && error !== null
+      && isRuntimeModelCatalogErrorCode((error as { errorCode?: unknown }).errorCode)
     );
 }
 
@@ -585,6 +623,14 @@ export interface AgentRuntime {
     catalogTarget?: SystemCliCatalogTarget;
     signal?: AbortSignal;
   }): Promise<RuntimeModelInfo[]>;
+
+  /**
+   * Read a display-only snapshot after an unbound discovery error.
+   */
+  readModelCatalogFallback?(
+    error: unknown,
+    options?: Parameters<AgentRuntime['queryModels']>[0],
+  ): Promise<RuntimeModelInfo[] | null>;
 
   /** Get the permission modes supported by this runtime */
   getPermissionModes(): RuntimePermissionMode[];

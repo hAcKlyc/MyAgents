@@ -29,13 +29,13 @@ export type ModelReasoningCapabilities = Pick<RuntimeModelInfo, 'supportedReason
 export function reasoningEffortAfterModelChange(
   value: string | null | undefined,
   model: ModelReasoningCapabilities | undefined,
+  options?: { requireConfirmedSupport?: boolean },
 ): string {
   const effort = normalizeReasoningEffort(value);
   if (!effort) return REASONING_EFFORT_DEFAULT;
-  return model?.supportedReasoningEfforts !== undefined
-    && !model.supportedReasoningEfforts.some(option => option.reasoningEffort === effort)
-    ? REASONING_EFFORT_DEFAULT
-    : effort;
+  const supported = model?.supportedReasoningEfforts;
+  if (!supported) return options?.requireConfirmedSupport ? REASONING_EFFORT_DEFAULT : effort;
+  return supported.some(option => option.reasoningEffort === effort) ? effort : REASONING_EFFORT_DEFAULT;
 }
 
 /** Claude Agent SDK `EffortLevel` — also exactly the Claude Code CLI

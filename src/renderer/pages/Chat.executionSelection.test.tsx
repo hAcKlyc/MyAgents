@@ -954,6 +954,32 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.input?.runtimeModels).toEqual([]);
   });
 
+  it("keeps the Antigravity cache warning on disconnect and drops the rows after a failed reconnect", async () => {
+    const get = mocks.get.getMockImplementation()!;
+    const catalog = vi.fn().mockResolvedValueOnce({
+      models: [{ value: "cached", displayName: "Cached" }],
+      degraded: true,
+      warningCode: "account_ineligible_location",
+    }).mockRejectedValue(new Error("Disconnected"));
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=antigravity&")
+      ? catalog() : get(path));
+
+    const harness = (connected: boolean) =>
+      <Harness runtime="antigravity" source="system-cli" connected={connected} sidecarConfigDisposition="push" />;
+    const view = render(harness(true));
+    await waitFor(() => expect(mocks.input?.runtimeModelsDegradedWarning?.code).toBe("account_ineligible_location"));
+    expect(mocks.input?.runtimeModels).toHaveLength(1);
+
+    view.rerender(harness(false));
+    expect(mocks.input?.runtimeModels).toHaveLength(1);
+    expect(mocks.input?.runtimeModelsDegradedWarning?.code).toBe("account_ineligible_location");
+
+    view.rerender(harness(true));
+    await waitFor(() => expect(mocks.input?.runtimeModelsError).toBe(true));
+    expect(mocks.input?.runtimeModels).toEqual([]);
+    expect(mocks.input?.runtimeModelsDegradedWarning).toBeNull();
+  });
+
   it("persists a legacy Antigravity model and explicit default as a family, then refreshes native effort", async () => {
     const metadata = {
       ...ownedMetadata(),
@@ -968,7 +994,7 @@ describe("Chat execution selection (#685)", () => {
     );
     const get = mocks.get.getMockImplementation()!;
     let currentReasoningEffort = "medium";
-    mocks.get.mockImplementation((path: string) => path === "/api/runtime/models?type=antigravity"
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models?type=antigravity&")
       ? Promise.resolve({
           models: [{
             value: "model-a",

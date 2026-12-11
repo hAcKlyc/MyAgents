@@ -11208,6 +11208,48 @@ describe('external SessionEngine with fake runtime', () => {
     expect(discovery).toHaveBeenLastCalledWith(expect.objectContaining({ process: expect.any(FakeRuntimeProcess) }));
   });
 
+  it('keeps cached Antigravity rows display-only and reads the current ACP catalog once bound', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
+    const { RuntimeModelQueryError } = await import('./types');
+    const error = new RuntimeModelQueryError('fixture eligibility failure', 'account_ineligible_location', 1);
+    const rows = [{ value: 'gemini-fixture', displayName: 'Gemini Fixture' }];
+    const fallback = vi.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce(null);
+    (harness.runtime as AgentRuntime).readModelCatalogFallback = fallback;
+    const discovery = vi.spyOn(harness.runtime, 'queryModels').mockRejectedValue(error);
+    const display = { allowFallback: true, throwOnError: true, inventoryRevision: 'fixture-rev' };
+
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).resolves.toEqual({
+      models: rows, degraded: true, warningCode: 'account_ineligible_location', warning: error.message,
+    });
+
+    // A second discovery cannot reuse the degraded response after the shared file is invalidated.
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).rejects.toBe(error);
+    expect(discovery).toHaveBeenCalledTimes(2);
+    expect(fallback).toHaveBeenCalledTimes(2);
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(harness.externalSession.queryRuntimeModels('antigravity')).resolves.toEqual([]);
+      await expect(harness.externalSession.queryRuntimeModels('antigravity', { throwOnError: true })).rejects.toBe(error);
+      await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', { throwOnError: true })).rejects.toBe(error);
+      expect(errSpy.mock.calls).toContainEqual([
+        expect.stringContaining('errorCode=account_ineligible_location exitCode=1'),
+        expect.not.stringContaining(error.message),
+      ]);
+    } finally {
+      errSpy.mockRestore();
+    }
+
+    discovery.mockResolvedValueOnce([]);
+    await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-bound-live-catalog', join(harness.home, 'workspace'), 'hello'), permissionMode: 'default',
+    });
+    await expect(harness.engine.waitIdle(2000, 10)).resolves.toBe(true);
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).resolves.toEqual({ models: [] });
+    expect(discovery).toHaveBeenLastCalledWith(expect.objectContaining({ process: expect.any(FakeRuntimeProcess) }));
+    expect(fallback).toHaveBeenCalledTimes(2);
+  });
+
   it('logs Antigravity tool categories while delivering the full tool card', async () => {
     const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity' });
     const sent = await harness.engine.sendDesktopMessage({

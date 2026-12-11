@@ -1,9 +1,10 @@
-import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
+import type { RuntimeModelInfo, RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 import { elapsedMs, emitPerfTrace, nowMs } from '../utils/perf-trace';
+import { isRuntimeModelQueryError } from './types';
 
 interface InFlightModelQuery {
   controller: AbortController;
-  promise: Promise<unknown[]>;
+  promise: Promise<RuntimeModelInfo[]>;
   subscribers: number;
   settled: boolean;
 }
@@ -11,7 +12,8 @@ interface InFlightModelQuery {
 const inFlightModelQueries = new Map<string, InFlightModelQuery>();
 // The app-wide Antigravity discovery catalog is separate from each live ACP session.
 const antigravityCatalogTtlMs = 60_000;
-let antigravityCatalog: { scope: string; models: unknown[]; expiresAt: number } | undefined;
+let antigravityCatalog: { scope: string; models: RuntimeModelInfo[]; expiresAt: number } | undefined;
+let antigravityCatalogGeneration = 0;
 
 function modelQueryKey(runtimeType: RuntimeType, runtimeSource?: RuntimeSource): string {
   return `${runtimeType}:${runtimeSource ?? 'system-cli'}`;
@@ -19,22 +21,40 @@ function modelQueryKey(runtimeType: RuntimeType, runtimeSource?: RuntimeSource):
 
 export async function queryRuntimeModelsSingleFlight(
   runtimeType: RuntimeType,
-  queryer: (signal: AbortSignal) => Promise<unknown[]>,
+  queryer: (signal: AbortSignal) => Promise<RuntimeModelInfo[]>,
   runtimeSource?: RuntimeSource,
   signal?: AbortSignal,
   cacheScope?: string,
-): Promise<unknown[]> {
+  options?: { forceRefresh?: boolean },
+): Promise<RuntimeModelInfo[]> {
   if (runtimeType === 'builtin') return [];
   if (signal?.aborted) throw signal.reason ?? new Error('Runtime model query aborted');
 
   const scope = cacheScope ?? (process.env.MYAGENTS_SIDECAR_ROLE === 'global' ? 'global' : undefined);
   const cacheAntigravityCatalog = runtimeType === 'antigravity' && scope !== undefined;
-  if (cacheAntigravityCatalog && antigravityCatalog?.scope === scope && Date.now() < antigravityCatalog.expiresAt) {
+  const key = JSON.stringify([modelQueryKey(runtimeType, runtimeSource), scope]);
+  if (options?.forceRefresh) {
+    if (cacheAntigravityCatalog) {
+      antigravityCatalogGeneration += 1;
+      if (antigravityCatalog?.scope === scope) {
+        antigravityCatalog = undefined;
+      }
+    }
+    // Detach any pre-existing in-flight query so an explicit retry truly probes
+    // fresh CLI state instead of joining a stale attempt; existing subscribers
+    // on the detached entry still settle normally.
+    inFlightModelQueries.delete(key);
+  }
+  if (
+    !options?.forceRefresh &&
+    cacheAntigravityCatalog &&
+    antigravityCatalog?.scope === scope &&
+    Date.now() < antigravityCatalog.expiresAt
+  ) {
     emitPerfTrace({ trace: 'runtime', phase: 'model_list_cache_hit', runtime: runtimeType, status: 'ok' });
     return antigravityCatalog.models;
   }
 
-  const key = JSON.stringify([modelQueryKey(runtimeType, runtimeSource), scope]);
   const existing = inFlightModelQueries.get(key);
   if (existing) {
     emitPerfTrace({
@@ -55,6 +75,7 @@ export async function queryRuntimeModelsSingleFlight(
     detail: { source: runtimeSource ?? 'system-cli' },
   });
 
+  const queryGeneration = antigravityCatalogGeneration;
   const controller = new AbortController();
   const entry: InFlightModelQuery = {
     controller,
@@ -64,7 +85,7 @@ export async function queryRuntimeModelsSingleFlight(
     try {
       const models = await queryer(controller.signal);
       controller.signal.throwIfAborted();
-      if (cacheAntigravityCatalog && models.length > 0) {
+      if (cacheAntigravityCatalog && models.length > 0 && queryGeneration === antigravityCatalogGeneration) {
         antigravityCatalog = { scope, models, expiresAt: Date.now() + antigravityCatalogTtlMs };
       }
       emitPerfTrace({
@@ -78,6 +99,14 @@ export async function queryRuntimeModelsSingleFlight(
       });
       return models;
     } catch (error) {
+      if (
+        runtimeType === 'antigravity' &&
+        queryGeneration === antigravityCatalogGeneration &&
+        isRuntimeModelQueryError(error) && error.errorCode === 'auth_required'
+      ) {
+        antigravityCatalog = undefined;
+        antigravityCatalogGeneration += 1;
+      }
       emitPerfTrace({
         trace: 'runtime',
         phase: 'model_list_done',
@@ -109,9 +138,9 @@ function subscribeToModelQuery(
   key: string,
   entry: InFlightModelQuery,
   signal?: AbortSignal,
-): Promise<unknown[]> {
+): Promise<RuntimeModelInfo[]> {
   entry.subscribers += 1;
-  return new Promise<unknown[]>((resolve, reject) => {
+  return new Promise<RuntimeModelInfo[]>((resolve, reject) => {
     let active = true;
     const release = (): void => {
       if (!active) return;
@@ -128,11 +157,11 @@ function subscribeToModelQuery(
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     void entry.promise.then(
-      models => {
+      value => {
         if (!active) return;
         signal?.removeEventListener('abort', onAbort);
         release();
-        resolve(models);
+        resolve(value);
       },
       error => {
         if (!active) return;
@@ -150,4 +179,5 @@ export function __resetRuntimeModelSingleFlightForTest(): void {
   }
   inFlightModelQueries.clear();
   antigravityCatalog = undefined;
+  antigravityCatalogGeneration = 0;
 }

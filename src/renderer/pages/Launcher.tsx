@@ -313,7 +313,7 @@ export default function Launcher({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const runtimeModelCatalog = useRuntimeModelCatalog(
     !usesManagedCodexProvider && (launcherRuntime === 'codex' || launcherRuntime === 'antigravity') ? launcherRuntime : undefined,
-    modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision,
+    modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision, { allowFallback: true },
   );
   const launcherRuntimeModels = usesManagedCodexProvider
     ? managedCodexRuntimeModels
@@ -612,8 +612,9 @@ export default function Launcher({
       setLauncherSelectedModel(model);
       const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
       const modelCapabilities = launcherRuntimeModels.find(item => model ? item.value === model : item.isDefault);
+      const requireConfirmedSupport = model !== launcherSelectedModel && Boolean(runtimeModelCatalog.degradedWarning);
       const nextEffort = usesNativeEffort
-        ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities)
+        ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities, { requireConfirmedSupport })
         : launcherReasoningEffort;
       setLauncherReasoningEffort(nextEffort);
       if (nextEffort !== launcherReasoningEffort) toastRef.current.info(t('chat:input.reasoningModelReset'));
@@ -625,7 +626,7 @@ export default function Launcher({
           runtimePreference: launcherPreference,
           runtimeModelCatalog: usesNativeEffort ? launcherRuntimeModels : undefined,
           fields: isExternalRuntime
-            ? { runtimeModel: model ?? null }
+            ? { runtimeModel: model ?? null, ...(nextEffort !== launcherReasoningEffort ? { reasoningEffort: nextEffort } : {}) }
             : { builtinModel: model ?? null },
           patchProject,
           patchAgentConfig,
@@ -641,6 +642,8 @@ export default function Launcher({
       launcherReasoningEffort,
       launcherRuntimeModels,
       launcherRuntime,
+      launcherSelectedModel,
+      runtimeModelCatalog.degradedWarning,
       t,
     ],
   );
@@ -1127,6 +1130,8 @@ export default function Launcher({
           }
           runtimeModelsLoading={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'loading' : runtimeModelCatalog.loading}
           runtimeModelsError={usesManagedCodexProvider ? managedCodexModelCatalogStatus === 'error' : runtimeModelCatalog.error}
+          runtimeModelsErrorDetail={usesManagedCodexProvider ? null : runtimeModelCatalog.errorDetail}
+          runtimeModelsDegradedWarning={usesManagedCodexProvider ? null : runtimeModelCatalog.degradedWarning}
           onModelMenuOpenChange={setModelMenuOpen}
           onRuntimeModelsRetry={usesManagedCodexProvider ? refreshProviders : runtimeModelCatalog.retry}
           runtimePermissionModes={

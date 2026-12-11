@@ -54,6 +54,7 @@ import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../../shared/official-tools';
 import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '../../../shared/antigravityModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { ANTIGRAVITY_FULL_ACCESS } from '../../../shared/types/runtime';
 import { retainFocusOnMouseDown } from '@/utils/focusRetention';
 import { detectExcessiveRepetition } from '@/utils/excessiveRepetition';
@@ -206,6 +207,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   runtimeModels,
   runtimeModelsLoading = false,
   runtimeModelsError = false,
+  runtimeModelsErrorDetail = null,
+  runtimeModelsDegradedWarning = null,
   onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimeSupportsImageInput,
@@ -2086,68 +2089,78 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 closeOnEscape={!showEffortSubmenu}
               >
                 {isExternalRuntime && runtimeModels ? (
-                  <div ref={modelListRef} data-model-list className="relative min-h-0 overflow-y-auto py-1">
+                  <>
                     <div className="px-3 pb-0.5 pt-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]/60">
                       {t('input.runtimeModelHeader', {
                         runtime: runtime === 'claude-code' ? 'CLAUDE CODE' : runtime?.toUpperCase(),
                       })}
                     </div>
-                    {runtimeModelsError ? (
-                      <div className="flex items-start justify-between gap-2 px-3 py-2 text-sm text-[var(--ink-muted)]">
-                        <span role="status">{t(selectedModel ? 'input.modelCatalogFailed' : 'input.runtimeModelCatalogFailed')}</span>
-                        {onRuntimeModelsRetry && <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={onRuntimeModelsRetry}>
+                    {(runtimeModelsError || runtimeModelsDegradedWarning) && (
+                      <div className="flex shrink-0 items-start justify-between gap-2 px-3 py-2 text-sm text-[var(--ink-muted)]">
+                        <span role="status">
+                          {formatRuntimeModelCatalogNotice({
+                            failure: runtimeModelsError ? runtimeModelsErrorDetail : runtimeModelsDegradedWarning,
+                            degraded: !runtimeModelsError,
+                            hasSelectedModel: Boolean(selectedModel),
+                            t,
+                          })}
+                        </span>
+                        {onRuntimeModelsRetry && <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={(e) => { e.stopPropagation(); onRuntimeModelsRetry(); }}>
                           {t('input.refreshModelCatalog')}
                         </button>}
                       </div>
-                    ) : runtimeModels.length === 0 && (runtimeModelsLoading ? (
-                      <div role="status" className="flex items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)]">
-                        <LoaderIcon aria-hidden="true" className="h-4 w-4 animate-spin" />
-                        {t('input.modelCatalogLoading')}
-                      </div>
-                    ) : (
-                      <div className="px-3 py-2 text-sm text-[var(--ink-muted)]">{t('input.modelCatalogEmpty')}</div>
-                    ))}
-                    {usesCliSessionSettings && onModelChange && (
-                      <button type="button" aria-pressed={!selectedModel}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onModelChange();
-                          setShowModelMenu(false);
-                        }}
-                        className="w-full rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-                        {t('input.modelDefault')}
-                      </button>
                     )}
-                    {runtimeModels.map(model => {
-                      const isSelected = runtime === 'antigravity'
-                        ? (antigravitySelection?.model
-                            ? antigravitySelection.model.value === model.value
-                            : false)
-                        : selectedModel === model.value;
-                      return (
-                        <button
-                          ref={isSelected ? selectedModelRowRef : undefined}
-                          data-selected-model-row={isSelected ? '' : undefined}
-                          key={model.value}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onModelChange?.(model.value);
+                    <div ref={modelListRef} data-model-list className="relative min-h-0 overflow-y-auto py-1">
+                      {!runtimeModelsError && !runtimeModelsDegradedWarning && runtimeModels.length === 0 && (runtimeModelsLoading ? (
+                        <div role="status" className="flex items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)]">
+                          <LoaderIcon aria-hidden="true" className="h-4 w-4 animate-spin" />
+                          {t('input.modelCatalogLoading')}
+                        </div>
+                      ) : (
+                        <div className="px-3 py-2 text-sm text-[var(--ink-muted)]">{t('input.modelCatalogEmpty')}</div>
+                      ))}
+                      {usesCliSessionSettings && onModelChange && (
+                        <button type="button" aria-pressed={!selectedModel}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onModelChange();
                             setShowModelMenu(false);
                           }}
-                          className={`w-full rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
-                            isSelected
-                              ? 'bg-[var(--accent)]/10 font-medium text-[var(--accent)]'
-                              : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
-                          }`}
-                        >
-                          {model.displayName}
+                          className="w-full rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                          {t('input.modelDefault')}
                         </button>
-                      );
-                    })}
-                    <ModelSelectionScrollSync listRef={modelListRef} selectedRowRef={selectedModelRowRef}
-                      selectionKey={`${runtime ?? 'external'}:${selectedModel ?? 'default'}`} modelSource={runtimeModels} />
-                  </div>
+                      )}
+                      {runtimeModels.map(model => {
+                        const isSelected = runtime === 'antigravity'
+                          ? (antigravitySelection?.model
+                              ? antigravitySelection.model.value === model.value
+                              : false)
+                          : selectedModel === model.value;
+                        return (
+                          <button
+                            ref={isSelected ? selectedModelRowRef : undefined}
+                            data-selected-model-row={isSelected ? '' : undefined}
+                            key={model.value}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onModelChange?.(model.value);
+                              setShowModelMenu(false);
+                            }}
+                            className={`w-full rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
+                              isSelected
+                                ? 'bg-[var(--accent)]/10 font-medium text-[var(--accent)]'
+                                : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
+                            }`}
+                          >
+                            {model.displayName}
+                          </button>
+                        );
+                      })}
+                      <ModelSelectionScrollSync listRef={modelListRef} selectedRowRef={selectedModelRowRef}
+                        selectionKey={`${runtime ?? 'external'}:${selectedModel ?? 'default'}`} modelSource={runtimeModels} />
+                    </div>
+                  </>
                 ) : (() => {
                   const availableProviders = (availableProviderIdSet
                     ? (providers ?? []).filter(p => availableProviderIdSet.has(p.id))

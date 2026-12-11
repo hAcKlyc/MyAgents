@@ -1413,6 +1413,44 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByRole('textbox')).toHaveValue('my draft');
   });
 
+  it('shows actionable location-ineligibility copy when Antigravity model discovery fails with account_ineligible_location', async () => {
+    await i18n.changeLanguage('zh-CN');
+    renderInput({
+      runtime: 'antigravity',
+      selectedModel: 'gemini-4-neon',
+      runtimeModels: [],
+      runtimeModelsError: true,
+      runtimeModelsErrorDetail: { code: 'account_ineligible_location' },
+      onRuntimeModelsRetry: vi.fn(),
+    });
+    fireEvent.click(screen.getByTitle('切换模型'));
+    expect(screen.getByRole('status')).toHaveTextContent('当前 Google 账号归属地区暂不支持 Antigravity');
+  });
+
+  it('shows degraded ACP cache notice while keeping cached Antigravity models selectable', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onModelChange = vi.fn();
+    const retry = vi.fn();
+    renderInput({
+      runtime: 'antigravity',
+      selectedModel: 'gemini-4-neon',
+      runtimeModels: [
+        { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isDefault: true },
+        { value: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+      ],
+      runtimeModelsError: false,
+      runtimeModelsDegradedWarning: { code: 'account_ineligible_location' },
+      onModelChange,
+      onRuntimeModelsRetry: retry,
+    });
+    fireEvent.click(screen.getByTitle('切换模型'));
+    expect(screen.getByRole('status')).toHaveTextContent('实时刷新受限（账号归属地区不支持），当前展示上次可用的模型列表。');
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+    expect(retry).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: 'Claude Opus 5.5' }));
+    expect(onModelChange).toHaveBeenCalledWith('claude-opus-5-5');
+  });
+
   it('cycles Antigravity permissions only from the focused composer and warns on full access', async () => {
     await i18n.changeLanguage('zh-CN');
     const onPermissionModeChange = vi.fn();

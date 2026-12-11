@@ -64,6 +64,7 @@ import {
 } from '@/config/types';
 import type {
   RuntimeType,
+  RuntimeModelCatalogFailure,
   RuntimeModelInfo,
   RuntimePermissionMode,
 } from '../../../shared/types/runtime';
@@ -142,6 +143,8 @@ interface BrandSectionProps {
   runtimeModels?: RuntimeModelInfo[];
   runtimeModelsLoading?: boolean;
   runtimeModelsError?: boolean;
+  runtimeModelsErrorDetail?: RuntimeModelCatalogFailure | null;
+  runtimeModelsDegradedWarning?: RuntimeModelCatalogFailure | null;
   onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimePermissionModes?: RuntimePermissionMode[];
@@ -207,6 +210,8 @@ export default memo(function BrandSection({
   runtimeModels,
   runtimeModelsLoading,
   runtimeModelsError,
+  runtimeModelsErrorDetail,
+  runtimeModelsDegradedWarning,
   onModelMenuOpenChange,
   onRuntimeModelsRetry,
   runtimePermissionModes,
@@ -750,6 +755,8 @@ export default memo(function BrandSection({
                 runtimeModels={runtimeModels}
                 runtimeModelsLoading={runtimeModelsLoading}
                 runtimeModelsError={runtimeModelsError}
+                runtimeModelsErrorDetail={runtimeModelsErrorDetail}
+                runtimeModelsDegradedWarning={runtimeModelsDegradedWarning}
                 onModelMenuOpenChange={onModelMenuOpenChange}
                 onRuntimeModelsRetry={onRuntimeModelsRetry}
                 runtimePermissionModes={runtimePermissionModes}

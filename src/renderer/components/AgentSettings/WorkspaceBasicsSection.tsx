@@ -17,7 +17,7 @@ import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortAfterModelChange, reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
 import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
@@ -29,6 +29,7 @@ import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
 import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexAgentPermission } from '../../../shared/providerExecution';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
@@ -89,13 +90,31 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const usesNativeModelSettings = usesManagedCodexProvider || systemModelRuntime !== undefined;
   const systemCatalog = useRuntimeModelCatalog(systemModelRuntime,
     openPopup === 'model' || openPopup === 'effort', 'system-cli',
-    systemModelRuntime ? runtimeDetection.detections[systemModelRuntime].revision : undefined);
+    systemModelRuntime ? runtimeDetection.detections[systemModelRuntime].revision : undefined, { allowFallback: true });
   const nativeCatalog = usesManagedCodexProvider ? {
     models: managedCodexRuntimeModels,
     loading: managedCodexModelCatalogStatus === 'loading',
     error: managedCodexModelCatalogStatus === 'error',
+    errorDetail: null,
+    degradedWarning: null,
     retry: refreshProviders,
   } : systemCatalog;
+  const nativeCatalogNotice = (nativeCatalog.error || nativeCatalog.degradedWarning) ? (
+    <div className="flex shrink-0 items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+      <span role="status">
+        {formatRuntimeModelCatalogNotice({
+          failure: nativeCatalog.error ? nativeCatalog.errorDetail : nativeCatalog.degradedWarning,
+          degraded: !nativeCatalog.error,
+          t: tChat,
+        })}
+      </span>
+      <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
+        {tChat('input.refreshModelCatalog')}
+      </button>
+    </div>
+  ) : nativeCatalog.loading ? (
+    <p role="status" className="px-2 py-2 text-xs text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</p>
+  ) : null;
   const nativeModels = nativeCatalog.models;
   const nativeDefaultModel = nativeModels.find(model => model.isDefault);
   const nativeModel = usesManagedCodexProvider ? managedCodexAgentModel(agent) : agentRuntimeConfig?.model;
@@ -218,10 +237,17 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, [currentRuntime, isAntigravity, preference, saveAgentConfig, toast, tChat]);
 
   const handleNativeModelSelect = useCallback((model?: string) => {
-    void saveAgentConfig({ runtimeConfigPatch: { preference, fields: { model }, modelCatalog: nativeModels } })
-      .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+    const cachedSelection = Boolean(nativeCatalog.degradedWarning) && model !== nativeModel;
+    const reasoningEffort = cachedSelection
+      ? reasoningEffortAfterModelChange(nativeEffort, nativeModels.find(item => item.value === model), { requireConfirmedSupport: true })
+      : undefined;
+    void saveAgentConfig({ runtimeConfigPatch: {
+      preference,
+      fields: { model, ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) },
+      modelCatalog: nativeModels,
+    } }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [nativeModels, preference, saveAgentConfig, toast, tChat]);
+  }, [nativeCatalog.degradedWarning, nativeEffort, nativeModel, nativeModels, preference, saveAgentConfig, toast, tChat]);
 
   // #324 — Product-configured runtimes persist effort on AgentConfig.
   const handleEffortSelect = useCallback((effort: string) => {
@@ -487,24 +513,18 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           </span>
           <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
         </button>
-        <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="w-[320px] max-w-[calc(100vw-16px)] space-y-0.5 overflow-y-auto rounded-xl p-1">
-          {nativeCatalog.loading && (
-            <div role="status" className="px-2 py-2 text-sm text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</div>
-          )}
-          {nativeCatalog.error && (
-            <div className="flex items-start justify-between gap-2 px-2 py-2 text-sm text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
-              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
-            </div>
-          )}
-          <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-            {defaultModelLabel}
-          </button>
-          {nativeModels.map(model => (
-            <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-              {model.displayName}
+        <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="flex w-[320px] max-w-[calc(100vw-16px)] flex-col rounded-xl p-1">
+          {nativeCatalogNotice}
+          <div className="min-h-0 space-y-0.5 overflow-y-auto">
+            <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+              {defaultModelLabel}
             </button>
-          ))}
+            {nativeModels.map(model => (
+              <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                {model.displayName}
+              </button>
+            ))}
+          </div>
         </Popover>
       </div>
       )}
@@ -527,39 +547,31 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           onClose={() => setOpenPopup(null)}
           anchorRef={effortButtonRef}
           placement="bottom-start"
-          className="max-h-[300px] w-[280px] overflow-y-auto overscroll-contain rounded-xl p-2"
+          className="flex max-h-[300px] w-[280px] flex-col rounded-xl p-2"
         >
-          {usesNativeModelSettings && nativeCatalog.loading && (
-            <p role="status" className="px-3 py-2 text-xs text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</p>
-          )}
-          {usesNativeModelSettings && nativeCatalog.error && (
-            <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
-              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
-                {tChat('input.refreshModelCatalog')}
+          {usesNativeModelSettings && nativeCatalogNotice}
+          <div className="min-h-0 overflow-y-auto overscroll-contain">
+            {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
+              <button
+                key={level}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
+                  effectiveReasoningEffort === level
+                    ? 'bg-[var(--accent-warm-muted)] text-[var(--accent-warm)]'
+                    : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
+                }`}
+                onClick={() => handleEffortSelect(level)}
+              >
+                <span className="shrink-0 text-sm font-medium">{level === 'default' ? defaultEffortLabel : level}</span>
+                <span title={usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description : undefined} className="ml-3 min-w-0 truncate text-xs text-[var(--ink-muted)]">
+                  {usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? '' : t(`agentSettings.reasoning.descriptions.${level}`, {
+                    defaultValue: REASONING_EFFORT_DESCRIPTIONS[level] ?? '',
+                  })}
+                </span>
               </button>
+            ))}
+            <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
+              {t('agentSettings.basics.reasoningSupportHint')}
             </div>
-          )}
-          {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
-            <button
-              key={level}
-              className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
-                effectiveReasoningEffort === level
-                  ? 'bg-[var(--accent-warm-muted)] text-[var(--accent-warm)]'
-                  : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
-              }`}
-              onClick={() => handleEffortSelect(level)}
-            >
-              <span className="shrink-0 text-sm font-medium">{level === 'default' ? defaultEffortLabel : level}</span>
-              <span title={usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description : undefined} className="ml-3 min-w-0 truncate text-xs text-[var(--ink-muted)]">
-                {usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? '' : t(`agentSettings.reasoning.descriptions.${level}`, {
-                  defaultValue: REASONING_EFFORT_DESCRIPTIONS[level] ?? '',
-                })}
-              </span>
-            </button>
-          ))}
-          <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
-            {t('agentSettings.basics.reasoningSupportHint')}
           </div>
         </Popover>
       </div>

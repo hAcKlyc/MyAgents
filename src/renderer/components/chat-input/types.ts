@@ -12,6 +12,7 @@ import type { SessionGoal } from '@/types/sessionGoal';
 import type { SlashCommand } from '../SlashCommandMenu';
 import type { OfficialToolDefinition, OfficialToolId } from '../../../shared/official-tools';
 import type {
+  RuntimeModelCatalogFailure,
   RuntimeModelInfo,
   RuntimePermissionMode,
   RuntimeType,
@@ -148,6 +149,8 @@ export interface SimpleChatInputProps {
   runtimeModels?: RuntimeModelInfo[];
   runtimeModelsLoading?: boolean;
   runtimeModelsError?: boolean;
+  runtimeModelsErrorDetail?: RuntimeModelCatalogFailure | null;
+  runtimeModelsDegradedWarning?: RuntimeModelCatalogFailure | null;
   onModelMenuOpenChange?: (open: boolean) => void;
   onRuntimeModelsRetry?: () => void;
   runtimeSupportsImageInput?: boolean;

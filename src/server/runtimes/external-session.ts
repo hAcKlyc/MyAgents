@@ -75,6 +75,7 @@ import type {
   ResolvedImagePayload,
 } from './types';
 import {
+  isRuntimeModelQueryError,
   isRuntimeSteerUnavailableError,
   RuntimeConversationBranchError,
   RuntimeSteerUnavailableError,
@@ -10135,21 +10136,22 @@ export async function prewarmExternalSession(options: {
   return { prewarmed: true };
 }
 
-/**
- * Query models for a given runtime type
- */
-export async function queryRuntimeModels(
+export interface QueryRuntimeModelsOptions {
+  runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
+  signal?: AbortSignal;
+  throwOnError?: boolean;
+  inventoryRevision?: string;
+  desktopInventory?: boolean;
+  installationOnly?: boolean;
+  forceRefresh?: boolean;
+}
+
+async function resolveRuntimeModelCatalog(
   runtimeType: RuntimeType,
-  options: {
-    runtimeSource?: import('../../shared/types/runtime').RuntimeSource;
-    signal?: AbortSignal;
-    throwOnError?: boolean;
-    inventoryRevision?: string;
-    desktopInventory?: boolean;
-    installationOnly?: boolean;
-  } = {},
-): Promise<unknown[]> {
-  if (runtimeType === 'builtin') return [];
+  options: QueryRuntimeModelsOptions,
+  allowFallback: boolean,
+): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
+  if (runtimeType === 'builtin') return { models: [] };
   const runtimeSource =
     runtimeType === 'antigravity' ? 'system-cli' : runtimeType === 'codex' ? options.runtimeSource ?? 'system-cli' : undefined;
   const sessionCatalog = !options.installationOnly && (runtimeType === 'codex' || runtimeType === 'antigravity') &&
@@ -10193,11 +10195,29 @@ export async function queryRuntimeModels(
           runtimeType,
           async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal, catalogTarget }),
           runtimeSource, options.signal, discoveryScope,
+          options.forceRefresh ? { forceRefresh: true } : undefined,
         );
-    let result: unknown[];
+    let result: import('../../shared/types/runtime').RuntimeModelCatalogResult;
     let failure: { error: unknown } | undefined;
-    try { result = await query; }
-    catch (error) { failure = { error }; result = []; }
+    try {
+      result = { models: await query };
+    } catch (error) {
+      failure = { error };
+      result = { models: [] };
+      if (allowFallback && !bound && !options.signal?.aborted && isRuntimeModelQueryError(error)) {
+        const runtime = await getExternalRuntime(runtimeType);
+        const models = await runtime.readModelCatalogFallback?.(error, {
+          runtimeSource, signal: options.signal, catalogTarget,
+        });
+        if (models?.length) {
+          console.warn(
+            `[external-session] Model query failed for ${runtimeType} (errorCode=${error.errorCode} exitCode=${error.exitCode ?? 'none'}); using cached catalog count=${models.length}`,
+          );
+          failure = undefined;
+          result = { models, degraded: true, warningCode: error.errorCode, warning: error.message };
+        }
+      }
+    }
 
     if (sessionCatalog && isExternalLifecycleStarting()) await waitForLifecycle();
     verifyProduct();
@@ -10208,18 +10228,46 @@ export async function queryRuntimeModels(
       const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
       verifyProduct();
       if (readOwner()?.process !== latest.process) throw changed();
-      return models;
+      return { models };
     }
     if (failure) throw failure.error;
     return result;
   } catch (err) {
     if (!options.signal?.aborted) {
-      console.error(`[external-session] Failed to query models for ${runtimeType}:`,
-        runtimeType === 'antigravity' ? summarizeExternalRuntimeMessageForLog(err) : err);
+      if (runtimeType === 'antigravity') {
+        const errorCode = isRuntimeModelQueryError(err) ? err.errorCode : undefined;
+        const exitCode = isRuntimeModelQueryError(err) ? err.exitCode : undefined;
+        const meta = [
+          ...(errorCode ? [`errorCode=${errorCode}`] : []),
+          ...(exitCode !== undefined ? [`exitCode=${exitCode}`] : []),
+        ].join(' ');
+        console.error(
+          `[external-session] Failed to query models for ${runtimeType}${meta ? ` (${meta})` : ''}:`,
+          summarizeExternalRuntimeMessageForLog(err),
+        );
+      } else {
+        console.error(`[external-session] Failed to query models for ${runtimeType}:`, err);
+      }
     }
     if (options.throwOnError) throw err;
-    return [];
+    return { models: [] };
   }
+}
+
+/** Desktop model pickers may display a degraded snapshot with its warning. */
+export function queryRuntimeModelCatalog(
+  runtimeType: RuntimeType,
+  { allowFallback = false, ...options }: QueryRuntimeModelsOptions & { allowFallback?: boolean } = {},
+): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
+  return resolveRuntimeModelCatalog(runtimeType, options, allowFallback);
+}
+
+/** Live-only directory for validation, CLI diagnostics and IM selection. */
+export async function queryRuntimeModels(
+  runtimeType: RuntimeType,
+  options: QueryRuntimeModelsOptions = {},
+): Promise<unknown[]> {
+  return (await resolveRuntimeModelCatalog(runtimeType, options, false)).models;
 }
 
 /**
