@@ -254,77 +254,24 @@ export function classifyAntigravityModelsCliError(
 export interface AntigravityAcpCatalogSnapshotInput {
   families: readonly { value: string; name: string }[];
   availableModels: readonly RawAntigravityModelEntry[];
-  defaultModel?: string;
   currentModel?: string;
-  liveReasoningEfforts?: readonly { reasoningEffort: string; description?: string }[];
-  defaultReasoningEffort?: string;
+  liveReasoningEfforts?: RuntimeModelInfo['supportedReasoningEfforts'];
 }
 
-/**
- * Extract a session-neutral model catalog from a live ACP session so it can be
- * cached across Sidecar processes as a fallback when `agy models` fails.
- * Intentionally omits session-scoped `isCurrent` and `currentReasoningEffort`.
- */
+/** Project confirmed ACP capabilities without publishing the session's selection as a default. */
 export function extractAntigravityCatalogSnapshot(
   input: AntigravityAcpCatalogSnapshotInput,
 ): RuntimeModelInfo[] {
-  const normalizedFlat = normalizeAntigravityFlatModels(input.availableModels);
-  const flatByValue = new Map<string, RuntimeModelInfo>(
-    normalizedFlat.map((entry) => [entry.value, entry]),
-  );
-  const defaultFamilyId = input.defaultModel
-    ? splitAntigravityFlatModelId(input.defaultModel)?.familyId ?? input.defaultModel
-    : undefined;
-
-  if (input.families.length > 0) {
-    const result: RuntimeModelInfo[] = [];
-    for (const family of input.families) {
-      const value = family.value.trim();
-      const displayName = family.name.trim();
-      if (!value || !displayName) continue;
-      const flatMatch = flatByValue.get(value);
-      const isCurrentModel = value === input.currentModel;
-      const efforts =
-        isCurrentModel && input.liveReasoningEfforts && input.liveReasoningEfforts.length > 0
-          ? input.liveReasoningEfforts.map((option) => ({
-              reasoningEffort: option.reasoningEffort,
-              ...(option.description ? { description: option.description } : {}),
-            }))
-          : flatMatch?.supportedReasoningEfforts?.map((option) => ({
-              reasoningEffort: option.reasoningEffort,
-              ...(option.description ? { description: option.description } : {}),
-            }));
-      const defaultEffort =
-        isCurrentModel && input.defaultReasoningEffort !== undefined
-          ? input.defaultReasoningEffort
-          : flatMatch?.defaultReasoningEffort;
-      result.push({
-        value,
-        displayName,
-        ...(value === input.defaultModel || value === defaultFamilyId ? { isDefault: true } : {}),
-        ...(efforts && efforts.length > 0 ? { supportedReasoningEfforts: efforts } : {}),
-        ...(defaultEffort !== undefined ? { defaultReasoningEffort: defaultEffort } : {}),
-      });
-    }
-    return result;
+  if (input.families.length === 0) {
+    return normalizeAntigravityFlatModels(input.availableModels);
   }
 
-  return normalizedFlat.map((entry) => ({
-    value: entry.value,
-    displayName: entry.displayName,
-    ...(entry.value === input.defaultModel || entry.value === defaultFamilyId
-      ? { isDefault: true }
-      : {}),
-    ...(entry.supportedReasoningEfforts?.length
-      ? {
-          supportedReasoningEfforts: entry.supportedReasoningEfforts.map((option) => ({
-            reasoningEffort: option.reasoningEffort,
-            ...(option.description ? { description: option.description } : {}),
-          })),
-        }
-      : {}),
-    ...(entry.defaultReasoningEffort !== undefined
-      ? { defaultReasoningEffort: entry.defaultReasoningEffort }
+  return input.families.map(({ value, name }): RuntimeModelInfo => ({
+    value,
+    displayName: name,
+    // Modern ACP only reports thought_level options for the selected family.
+    ...(value === input.currentModel && input.liveReasoningEfforts?.length
+      ? { supportedReasoningEfforts: input.liveReasoningEfforts }
       : {}),
   }));
 }

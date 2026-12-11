@@ -27,7 +27,7 @@ export function runtimeModelCatalogPath(
   runtime: RuntimeType,
   source?: RuntimeSource,
   inventoryRevision?: string,
-  options?: { refresh?: boolean },
+  options?: { refresh?: boolean; allowFallback?: boolean },
 ): string {
   const params = new URLSearchParams({ type: runtime });
   if (runtime === 'codex') {
@@ -35,6 +35,7 @@ export function runtimeModelCatalogPath(
   }
   if (inventoryRevision) params.set('inventoryRevision', inventoryRevision);
   if (options?.refresh) params.set('refresh', '1');
+  if (runtime === 'antigravity' && options?.allowFallback) params.set('fallback', '1');
   return `/api/runtime/models?${params.toString()}`;
 }
 

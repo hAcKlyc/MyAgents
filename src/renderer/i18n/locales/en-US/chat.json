@@ -31,7 +31,7 @@
     "modelCatalogLoading": "Loading models…",
     "modelCatalogFailed": "Could not load models. Your selected model can still be used.",
     "modelCatalogErrors": {
-      "auth_required": "Antigravity is not signed in. Run agy login in your terminal and try again.",
+      "auth_required": "Antigravity is not signed in. Run agy in your terminal, complete sign-in, and try again.",
       "account_ineligible_location": "Your Google account region is not eligible for Antigravity. Check your account country setting or switch accounts.",
       "account_ineligible_verification": "Your Google account requires verification before models can be loaded.",
       "account_ineligible": "Your Google account is not eligible for Antigravity. Check your account status or switch accounts.",
@@ -39,12 +39,12 @@
       "timeout": "Timed out loading Antigravity models. Check your network or proxy settings and try again."
     },
     "modelCatalogDegraded": {
-      "default": "Live refresh failed; showing models from your last session.",
-      "account_ineligible_location": "Live refresh blocked by account region; showing models from your last session.",
-      "account_ineligible_verification": "Live refresh requires account verification; showing models from your last session.",
-      "account_ineligible": "Live refresh failed eligibility check; showing models from your last session.",
-      "network_error": "Live refresh failed due to a network or proxy error; showing models from your last session.",
-      "timeout": "Live refresh timed out; showing models from your last session."
+      "default": "Live refresh failed; showing the last available model list.",
+      "account_ineligible_location": "Live refresh blocked by account region; showing the last available model list.",
+      "account_ineligible_verification": "Live refresh requires account verification; showing the last available model list.",
+      "account_ineligible": "Live refresh failed eligibility check; showing the last available model list.",
+      "network_error": "Live refresh failed due to a network or proxy error; showing the last available model list.",
+      "timeout": "Live refresh timed out; showing the last available model list."
     },
     "modelCatalogEmpty": "No models discovered yet.",
     "refreshModelCatalog": "Reload",

@@ -1444,7 +1444,7 @@ describe('SimpleChatInput send paths', () => {
       onRuntimeModelsRetry: retry,
     });
     fireEvent.click(screen.getByTitle('切换模型'));
-    expect(screen.getByRole('status')).toHaveTextContent('实时刷新受限（账号归属地区不支持），当前展示上次会话的模型列表。');
+    expect(screen.getByRole('status')).toHaveTextContent('实时刷新受限（账号归属地区不支持），当前展示上次可用的模型列表。');
     fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
     expect(retry).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole('button', { name: 'Claude Opus 5.5' }));

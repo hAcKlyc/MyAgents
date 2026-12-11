@@ -50,7 +50,6 @@ import {
   ANTIGRAVITY_PERMISSION_MODES,
   getDefaultRuntimePermissionMode,
   type RuntimeEnvPolicy,
-  type RuntimeModelCatalogResult,
   type RuntimeModelInfo,
 } from "../../shared/types/runtime";
 import {
@@ -60,7 +59,7 @@ import {
   splitAntigravityFlatModelId,
 } from "../../shared/antigravityModelCatalog";
 import {
-  clearAntigravityModelCache,
+  invalidateAntigravityModelCache,
   computeAntigravityBinaryFingerprint,
   readAntigravityModelCache,
   writeAntigravityModelCache,
@@ -1726,6 +1725,12 @@ function session(process: RuntimeProcess) {
   return process;
 }
 
+class AntigravityModelDiscoveryError extends RuntimeModelQueryError {
+  constructor(error: RuntimeModelQueryError, readonly binaryFingerprint: string | null) {
+    super(error.message, error.errorCode, error.exitCode);
+  }
+}
+
 export class AntigravityRuntime implements AgentRuntime {
   readonly type = "antigravity";
   private readonly authRetryDelaysMs: readonly number[];
@@ -1751,11 +1756,6 @@ export class AntigravityRuntime implements AgentRuntime {
   async queryModels(
     options?: Parameters<AgentRuntime["queryModels"]>[0],
   ): Promise<RuntimeModelInfo[]> {
-    return (await this.queryModelCatalog(options)).models;
-  }
-  async queryModelCatalog(
-    options?: Parameters<AgentRuntime["queryModels"]>[0],
-  ): Promise<RuntimeModelCatalogResult> {
     if (options?.process) {
       const s = session(options.process);
       options.signal?.throwIfAborted();
@@ -1771,21 +1771,21 @@ export class AntigravityRuntime implements AgentRuntime {
             name: model.name,
           }));
       const defaultReasoningEffort = s.getDefaultThoughtLevel();
-      return {
-        models: modelOptions.map((model) => ({
-          value: model.value,
-          displayName: model.name,
-          ...(model.value === s.defaultModel ? { isDefault: true } : {}),
-          ...(model.value === currentModel ? {
-            isCurrent: true,
-            ...(liveReasoningEfforts.length ? { supportedReasoningEfforts: liveReasoningEfforts } : {}),
-            ...(currentReasoningEffort !== undefined ? { currentReasoningEffort } : {}),
-            ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
-          } : {}),
-        })),
-      };
+      return modelOptions.map((model) => ({
+        value: model.value,
+        displayName: model.name,
+        ...(model.value === s.defaultModel ? { isDefault: true } : {}),
+        ...(model.value === currentModel ? {
+          isCurrent: true,
+          ...(liveReasoningEfforts.length ? { supportedReasoningEfforts: liveReasoningEfforts } : {}),
+          ...(currentReasoningEffort !== undefined ? { currentReasoningEffort } : {}),
+          ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+        } : {}),
+      }));
     }
     const resolved = await executable(options?.envPolicy, options?.catalogTarget);
+    const binaryFingerprint = await computeAntigravityBinaryFingerprint(resolved.path);
+    const observedAt = performance.timeOrigin + performance.now();
     try {
       const { output } = await queryCli(
         "models",
@@ -1798,45 +1798,36 @@ export class AntigravityRuntime implements AgentRuntime {
         return value && displayName ? [{ value, displayName }] : [];
       });
       const models = normalizeAntigravityFlatModels(rawEntries);
-      if (models.length > 0) {
-        const fingerprint = await computeAntigravityBinaryFingerprint(resolved.path);
-        if (fingerprint) {
-          await writeAntigravityModelCache({
-            binaryFingerprint: fingerprint,
-            models,
-            cachePath: this.modelCachePath,
-          });
-        }
+      if (binaryFingerprint && models.length > 0) {
+        await writeAntigravityModelCache({
+          binaryFingerprint,
+          models,
+          observedAt,
+          cachePath: this.modelCachePath,
+        });
       }
-      return { models };
+      return models;
     } catch (error) {
-      if (options?.signal?.aborted) throw error;
-      if (isRuntimeModelQueryError(error)) {
-        if (error.errorCode === "auth_required") {
-          await clearAntigravityModelCache(this.modelCachePath);
-          throw error;
-        }
-        const fingerprint = await computeAntigravityBinaryFingerprint(resolved.path);
-        if (fingerprint) {
-          const cached = await readAntigravityModelCache({
-            binaryFingerprint: fingerprint,
-            cachePath: this.modelCachePath,
-          });
-          if (cached && cached.length > 0) {
-            console.warn(
-              `[antigravity] Live model query failed (errorCode=${error.errorCode} exitCode=${error.exitCode ?? "none"}); falling back to cached ACP catalog count=${cached.length}`,
-            );
-            return {
-              models: cached,
-              degraded: true,
-              warningCode: error.errorCode,
-              warning: error.message,
-            };
-          }
-        }
+      if (options?.signal?.aborted || !isRuntimeModelQueryError(error)) throw error;
+      if (error.errorCode === "auth_required") {
+        await invalidateAntigravityModelCache(observedAt, this.modelCachePath);
       }
-      throw error;
+      throw new AntigravityModelDiscoveryError(error, binaryFingerprint);
     }
+  }
+
+  async readModelCatalogFallback(
+    error: unknown,
+    options?: Parameters<AgentRuntime["queryModels"]>[0],
+  ): Promise<RuntimeModelInfo[] | null> {
+    if (!(error instanceof AntigravityModelDiscoveryError) || error.errorCode === "auth_required") return null;
+    options?.signal?.throwIfAborted();
+    const { path } = await executable(options?.envPolicy, options?.catalogTarget);
+    const binaryFingerprint = await computeAntigravityBinaryFingerprint(path);
+    if (!binaryFingerprint || binaryFingerprint !== error.binaryFingerprint) return null;
+    const models = await readAntigravityModelCache({ binaryFingerprint, cachePath: this.modelCachePath });
+    options?.signal?.throwIfAborted();
+    return models;
   }
   async startSession(options: SessionStartOptions, emit: UnifiedEventCallback) {
     const ready = await this.prewarmUnbound(options);
@@ -1848,6 +1839,8 @@ export class AntigravityRuntime implements AgentRuntime {
     const skipPermissions = options.permissionMode === ANTIGRAVITY_FULL_ACCESS;
     const args = [path, "acp", "--process-per-session"];
     if (skipPermissions) args.push("--dangerously-skip-permissions");
+    const binaryFingerprint = await computeAntigravityBinaryFingerprint(path);
+    const catalogObservedAt = performance.timeOrigin + performance.now();
     const child = spawn(args, {
       env,
       cwd: options.workspacePath,
@@ -1894,7 +1887,7 @@ export class AntigravityRuntime implements AgentRuntime {
           next.envPolicy?.proxy === options.envPolicy?.proxy &&
           next.scenario.type === options.scenario.type,
         stop: () => this.stopSession(s),
-        bind: (next, emit) => this.bindSession(s, caps, path, env, next, emit),
+        bind: (next, emit) => this.bindSession(s, caps, path, env, { binaryFingerprint, observedAt: catalogObservedAt }, next, emit),
       };
     } catch (error) {
       await this.stopSession(s);
@@ -1906,6 +1899,7 @@ export class AntigravityRuntime implements AgentRuntime {
     caps: AgentCapabilities,
     path: string,
     env: Record<string, string | undefined>,
+    catalogObservation: { binaryFingerprint: string | null; observedAt: number },
     options: SessionStartOptions,
     emit: UnifiedEventCallback,
   ): Promise<AntigravitySession> {
@@ -2017,30 +2011,6 @@ export class AntigravityRuntime implements AgentRuntime {
       s.config = opened.configOptions ?? [];
       s.defaultModel = s.getCurrentModel();
       s.captureDefaultThoughtLevel();
-      const catalogSnapshot = extractAntigravityCatalogSnapshot({
-        families: s.modelFamilies(),
-        availableModels: (s.models?.availableModels ?? []).map((model) => ({
-          value: model.modelId,
-          displayName: model.name,
-        })),
-        defaultModel: s.defaultModel,
-        currentModel: s.getCurrentModel(),
-        liveReasoningEfforts: s.selectOptions("thought_level").map((option) => ({
-          reasoningEffort: option.value,
-          description: option.name,
-        })),
-        defaultReasoningEffort: s.getDefaultThoughtLevel(),
-      });
-      if (catalogSnapshot.length > 0) {
-        const fingerprint = await computeAntigravityBinaryFingerprint(path);
-        if (fingerprint) {
-          await writeAntigravityModelCache({
-            binaryFingerprint: fingerprint,
-            models: catalogSnapshot,
-            cachePath: this.modelCachePath,
-          });
-        }
-      }
       phase = "session/config";
       if (options.model) await this.setModel(s, options.model);
       if (options.reasoningEffort) {
@@ -2105,6 +2075,26 @@ export class AntigravityRuntime implements AgentRuntime {
           emit({ kind: "mcp_runtime_replacement_required", serverId });
       });
       void s.connection.closed.then(unsubscribe);
+      if (catalogObservation.binaryFingerprint) {
+        const models = extractAntigravityCatalogSnapshot({
+          families: s.modelFamilies(),
+          availableModels: (s.models?.availableModels ?? []).map((model) => ({
+            value: model.modelId,
+            displayName: model.name,
+          })),
+          currentModel: s.getCurrentModel(),
+          liveReasoningEfforts: s.selectOptions("thought_level").map((option) => ({
+            reasoningEffort: option.value,
+            description: option.name,
+          })),
+        });
+        void writeAntigravityModelCache({
+          binaryFingerprint: catalogObservation.binaryFingerprint,
+          models,
+          observedAt: catalogObservation.observedAt,
+          cachePath: this.modelCachePath,
+        });
+      }
       if (options.initialTurn)
         await s.prompt(options.initialTurn.message, options.initialTurn.images);
       return s;

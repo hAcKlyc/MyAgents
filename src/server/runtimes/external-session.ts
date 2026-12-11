@@ -10146,22 +10146,10 @@ export interface QueryRuntimeModelsOptions {
   forceRefresh?: boolean;
 }
 
-async function readRuntimeCatalogFromAdapter(
-  runtime: AgentRuntime,
-  options: Parameters<AgentRuntime['queryModels']>[0],
-): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
-  if (runtime.queryModelCatalog) {
-    return runtime.queryModelCatalog(options);
-  }
-  return { models: await runtime.queryModels(options) };
-}
-
-/**
- * Query models and optional degradation metadata for a given runtime type.
- */
-export async function queryRuntimeModelCatalog(
+async function resolveRuntimeModelCatalog(
   runtimeType: RuntimeType,
-  options: QueryRuntimeModelsOptions = {},
+  options: QueryRuntimeModelsOptions,
+  allowFallback: boolean,
 ): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
   if (runtimeType === 'builtin') return { models: [] };
   const runtimeSource =
@@ -10202,17 +10190,34 @@ export async function queryRuntimeModelCatalog(
         ? `${getCurrentBoundSessionId() || process.env.MYAGENTS_SESSION_ID || 'unbound'}:${generation}:${options.inventoryRevision ?? ''}`
         : sessionRole ? undefined : options.inventoryRevision);
     const query = bound
-      ? readRuntimeCatalogFromAdapter(bound.runtime, { runtimeSource, process: bound.process, signal: options.signal })
+      ? bound.runtime.queryModels({ runtimeSource, process: bound.process, signal: options.signal })
       : queryRuntimeModelsSingleFlight(
           runtimeType,
-          async signal => readRuntimeCatalogFromAdapter(await getExternalRuntime(runtimeType), { runtimeSource, signal, catalogTarget }),
+          async signal => (await getExternalRuntime(runtimeType)).queryModels({ runtimeSource, signal, catalogTarget }),
           runtimeSource, options.signal, discoveryScope,
           options.forceRefresh ? { forceRefresh: true } : undefined,
         );
     let result: import('../../shared/types/runtime').RuntimeModelCatalogResult;
     let failure: { error: unknown } | undefined;
-    try { result = await query; }
-    catch (error) { failure = { error }; result = { models: [] }; }
+    try {
+      result = { models: await query };
+    } catch (error) {
+      failure = { error };
+      result = { models: [] };
+      if (allowFallback && !bound && !options.signal?.aborted && isRuntimeModelQueryError(error)) {
+        const runtime = await getExternalRuntime(runtimeType);
+        const models = await runtime.readModelCatalogFallback?.(error, {
+          runtimeSource, signal: options.signal, catalogTarget,
+        });
+        if (models?.length) {
+          console.warn(
+            `[external-session] Model query failed for ${runtimeType} (errorCode=${error.errorCode} exitCode=${error.exitCode ?? 'none'}); using cached catalog count=${models.length}`,
+          );
+          failure = undefined;
+          result = { models, degraded: true, warningCode: error.errorCode, warning: error.message };
+        }
+      }
+    }
 
     if (sessionCatalog && isExternalLifecycleStarting()) await waitForLifecycle();
     verifyProduct();
@@ -10220,10 +10225,10 @@ export async function queryRuntimeModelCatalog(
     if (sessionCatalog && (latest?.process !== bound?.process || generation !== getExternalRuntimeGeneration())) {
       if (runtimeType !== 'antigravity' || !latest) throw changed();
       // Even an empty directory published by this bound ACP worker is authoritative.
-      const catalog = await readRuntimeCatalogFromAdapter(latest.runtime, { runtimeSource, process: latest.process, signal: options.signal });
+      const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
       verifyProduct();
       if (readOwner()?.process !== latest.process) throw changed();
-      return catalog;
+      return { models };
     }
     if (failure) throw failure.error;
     return result;
@@ -10249,14 +10254,20 @@ export async function queryRuntimeModelCatalog(
   }
 }
 
-/**
- * Query models for a given runtime type
- */
+/** Desktop model pickers may display a degraded snapshot with its warning. */
+export function queryRuntimeModelCatalog(
+  runtimeType: RuntimeType,
+  { allowFallback = false, ...options }: QueryRuntimeModelsOptions & { allowFallback?: boolean } = {},
+): Promise<import('../../shared/types/runtime').RuntimeModelCatalogResult> {
+  return resolveRuntimeModelCatalog(runtimeType, options, allowFallback);
+}
+
+/** Live-only directory for validation, CLI diagnostics and IM selection. */
 export async function queryRuntimeModels(
   runtimeType: RuntimeType,
   options: QueryRuntimeModelsOptions = {},
 ): Promise<unknown[]> {
-  return (await queryRuntimeModelCatalog(runtimeType, options)).models;
+  return (await resolveRuntimeModelCatalog(runtimeType, options, false)).models;
 }
 
 /**

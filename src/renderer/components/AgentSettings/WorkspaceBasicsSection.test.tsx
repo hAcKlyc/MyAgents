@@ -269,7 +269,7 @@ describe('Workspace basics menus', () => {
       await user.click(screen.getByRole('button', { name: '重新加载' }));
 
       expect(
-        await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次会话的模型列表。/),
+        await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次可用的模型列表。/),
       ).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Claude Opus 5.5' })).toBeInTheDocument();
       expect(fetchSpy.mock.calls[1]?.[0]).toContain('refresh=1');

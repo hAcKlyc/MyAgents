@@ -10,7 +10,6 @@ import {
   isRuntimeModelCatalogErrorCode,
   type RuntimeType,
   type RuntimeModelCatalogErrorCode,
-  type RuntimeModelCatalogResult,
   type RuntimeModelInfo,
   type RuntimePermissionMode,
   type RuntimeDetection,
@@ -626,12 +625,12 @@ export interface AgentRuntime {
   }): Promise<RuntimeModelInfo[]>;
 
   /**
-   * Query available models together with optional degradation metadata (e.g.
-   * when live CLI discovery failed and fell back to a cached ACP catalog).
+   * Read a display-only snapshot after an unbound discovery error.
    */
-  queryModelCatalog?(
+  readModelCatalogFallback?(
+    error: unknown,
     options?: Parameters<AgentRuntime['queryModels']>[0],
-  ): Promise<RuntimeModelCatalogResult>;
+  ): Promise<RuntimeModelInfo[] | null>;
 
   /** Get the permission modes supported by this runtime */
   getPermissionModes(): RuntimePermissionMode[];

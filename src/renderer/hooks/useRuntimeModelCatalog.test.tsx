@@ -54,7 +54,7 @@ it('surfaces structured errorCode, degraded ACP warningCode, and sends refresh=1
     }));
 
   const { result, rerender } = renderHook(
-    ({ revision }) => useRuntimeModelCatalog('antigravity', true, 'system-cli', revision),
+    ({ revision }) => useRuntimeModelCatalog('antigravity', true, 'system-cli', revision, { allowFallback: true }),
     { initialProps: { revision: 'rev-1' } },
   );
 
@@ -64,20 +64,20 @@ it('surfaces structured errorCode, degraded ACP warningCode, and sends refresh=1
     message: 'region blocked',
   });
   expect(result.current.degradedWarning).toBeNull();
-  expect(api.mock.calls[0]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1');
+  expect(api.mock.calls[0]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1&fallback=1');
 
   result.current.retry();
   await waitFor(() => expect(result.current.degradedWarning?.code).toBe('account_ineligible_location'));
   expect(result.current.error).toBe(false);
   expect(result.current.models).toEqual([{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }]);
-  expect(api.mock.calls[1]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1&refresh=1');
+  expect(api.mock.calls[1]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1&refresh=1&fallback=1');
 
   rerender({ revision: 'rev-2' });
   await waitFor(() => expect(result.current.degradedWarning).toBeNull());
-  expect(api.mock.calls[2]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-2');
+  expect(api.mock.calls[2]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-2&fallback=1');
 });
 
-it('clears previously cached models when retry fails with auth_required', async () => {
+it.each(['auth_required', 'network_error'])('clears previous fallback models after a hard %s error', async (errorCode) => {
   const api = vi.mocked(apiFetch);
   api.mockReset();
   api
@@ -87,17 +87,17 @@ it('clears previously cached models when retry fails with auth_required', async 
       warningCode: 'account_ineligible_location',
     }))
     .mockResolvedValueOnce(Response.json(
-      { error: 'Please login', errorCode: 'auth_required' },
+      { error: 'The live query failed', errorCode },
       { status: 500 },
     ));
 
   const { result } = renderHook(
-    () => useRuntimeModelCatalog('antigravity', true, 'system-cli', 'rev-1'),
+    () => useRuntimeModelCatalog('antigravity', true, 'system-cli', 'rev-1', { allowFallback: true }),
   );
 
   await waitFor(() => expect(result.current.models).toHaveLength(1));
   result.current.retry();
-  await waitFor(() => expect(result.current.errorDetail?.code).toBe('auth_required'));
+  await waitFor(() => expect(result.current.errorDetail?.code).toBe(errorCode));
   expect(result.current.models).toEqual([]);
   expect(result.current.degradedWarning).toBeNull();
 });

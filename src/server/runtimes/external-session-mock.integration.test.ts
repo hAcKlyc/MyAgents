@@ -11208,66 +11208,46 @@ describe('external SessionEngine with fake runtime', () => {
     expect(discovery).toHaveBeenLastCalledWith(expect.objectContaining({ process: expect.any(FakeRuntimeProcess) }));
   });
 
-  it('forwards degraded Antigravity catalog metadata, keeps bound ACP non-degraded, and logs structured errorCode without raw stderr', async () => {
+  it('keeps cached Antigravity rows display-only and reads the current ACP catalog once bound', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'ready' }], { runtimeType: 'antigravity' });
     const { RuntimeModelQueryError } = await import('./types');
+    const error = new RuntimeModelQueryError('fixture eligibility failure', 'account_ineligible_location', 1);
+    const rows = [{ value: 'gemini-fixture', displayName: 'Gemini Fixture' }];
+    const fallback = vi.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce(null);
+    (harness.runtime as AgentRuntime).readModelCatalogFallback = fallback;
+    const discovery = vi.spyOn(harness.runtime, 'queryModels').mockRejectedValue(error);
+    const display = { allowFallback: true, throwOnError: true, inventoryRevision: 'fixture-rev' };
 
-    // 1. Unbound query forwards degraded ACP fallback metadata intact.
-    (harness.runtime as AgentRuntime).queryModelCatalog = vi.fn()
-      .mockResolvedValueOnce({
-        models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isDefault: true }],
-        degraded: true,
-        warningCode: 'account_ineligible_location',
-        warning: '当前 Google 账号归属地区暂不支持 Antigravity，请检查账号地区设置或切换账号',
-      })
-      .mockRejectedValueOnce(
-        new RuntimeModelQueryError(
-          '当前 Google 账号归属地区暂不支持 Antigravity，请检查账号地区设置或切换账号',
-          'account_ineligible_location',
-          1,
-        ),
-      )
-      .mockResolvedValueOnce({
-        models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isCurrent: true }],
-      });
-
-    await expect(
-      harness.externalSession.queryRuntimeModelCatalog('antigravity', { throwOnError: true }),
-    ).resolves.toEqual({
-      models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isDefault: true }],
-      degraded: true,
-      warningCode: 'account_ineligible_location',
-      warning: '当前 Google 账号归属地区暂不支持 Antigravity，请检查账号地区设置或切换账号',
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).resolves.toEqual({
+      models: rows, degraded: true, warningCode: 'account_ineligible_location', warning: error.message,
     });
 
-    // 2. Failure logs stable errorCode + exitCode + hashed summary without raw error text.
+    // A second discovery cannot reuse the degraded response after the shared file is invalidated.
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).rejects.toBe(error);
+    expect(discovery).toHaveBeenCalledTimes(2);
+    expect(fallback).toHaveBeenCalledTimes(2);
+
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await expect(
-        harness.externalSession.queryRuntimeModelCatalog('antigravity', { throwOnError: true, forceRefresh: true }),
-      ).rejects.toMatchObject({ errorCode: 'account_ineligible_location', exitCode: 1 });
-      const call = errSpy.mock.calls.find(([msg]) =>
-        typeof msg === 'string' && msg.includes('Failed to query models for antigravity'),
-      );
-      expect(call?.[0]).toContain('errorCode=account_ineligible_location');
-      expect(call?.[0]).toContain('exitCode=1');
-      expect(String(call?.[1])).toContain('"present":true');
-      expect(String(call?.[1])).not.toContain('归属地区');
+      await expect(harness.externalSession.queryRuntimeModels('antigravity')).resolves.toEqual([]);
+      await expect(harness.externalSession.queryRuntimeModels('antigravity', { throwOnError: true })).rejects.toBe(error);
+      await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', { throwOnError: true })).rejects.toBe(error);
+      expect(errSpy.mock.calls).toContainEqual([
+        expect.stringContaining('errorCode=account_ineligible_location exitCode=1'),
+        expect.not.stringContaining(error.message),
+      ]);
     } finally {
       errSpy.mockRestore();
     }
 
-    // 3. Once bound to an active ACP process, returns authoritative non-degraded live catalog.
+    discovery.mockResolvedValueOnce([]);
     await harness.engine.sendDesktopMessage({
-      ...desktopRequest('agy-bound-live-catalog', join(harness.home, 'workspace'), 'hello'),
-      permissionMode: 'default',
+      ...desktopRequest('agy-bound-live-catalog', join(harness.home, 'workspace'), 'hello'), permissionMode: 'default',
     });
     await expect(harness.engine.waitIdle(2000, 10)).resolves.toBe(true);
-    const liveCatalog = await harness.externalSession.queryRuntimeModelCatalog('antigravity', { throwOnError: true });
-    expect(liveCatalog).toEqual({
-      models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isCurrent: true }],
-    });
-    expect(liveCatalog.degraded).toBeUndefined();
+    await expect(harness.externalSession.queryRuntimeModelCatalog('antigravity', display)).resolves.toEqual({ models: [] });
+    expect(discovery).toHaveBeenLastCalledWith(expect.objectContaining({ process: expect.any(FakeRuntimeProcess) }));
+    expect(fallback).toHaveBeenCalledTimes(2);
   });
 
   it('logs Antigravity tool categories while delivering the full tool card', async () => {

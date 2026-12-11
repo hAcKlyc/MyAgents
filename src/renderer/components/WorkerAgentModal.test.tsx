@@ -125,6 +125,7 @@ it('shows Antigravity location-ineligibility copy and degraded ACP cache notice 
       runtimeSource: 'system-cli',
       runtimePreference: agentRuntimePreferenceForRuntime('antigravity'),
       permissionMode: 'dangerously-skip-permissions',
+      reasoningEffort: 'high',
       createdAt: '2026-12-11',
       updatedAt: '2026-12-11',
     };
@@ -134,11 +135,15 @@ it('shows Antigravity location-ineligibility copy and degraded ACP cache notice 
     expect(await screen.findByText(/当前 Google 账号归属地区暂不支持 Antigravity/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
 
-    expect(await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次会话的模型列表。/)).toBeInTheDocument();
+    expect(await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次可用的模型列表。/)).toBeInTheDocument();
     const cachedOption = (await screen.findByText('Claude Opus 5.5')).closest('button')!;
+    expect(screen.getByRole('button', { name: '重新加载' }).closest('[data-model-list]')).toBeNull();
     fireEvent.click(cachedOption);
     expect(screen.getByRole('button', { name: 'Claude Opus 5.5' })).toBeInTheDocument();
-    expect(fetchSpy.mock.calls[1]?.[0]).toContain('refresh=1');
+    expect(fetchSpy.mock.calls[1]?.[0]).toContain('refresh=1&fallback=1');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith('project', 'agent', 'agy-worker',
+      expect.objectContaining({ model: 'claude-opus-5-5', reasoningEffort: undefined })));
   } finally {
     fetchSpy.mockRestore();
   }

@@ -1,21 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  renameSync,
-  rmSync,
-  unlinkSync,
-  writeSync,
-} from 'node:fs';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
 import { withFileLock } from '../utils/file-lock';
 import { getHomeDirOrNull } from '../utils/platform';
 
-const CACHE_FILE_VERSION = 1;
+const CACHE_FILE_VERSION = 2;
 const CACHE_LOCK_TIMEOUT_MS = 2_000;
 const CACHE_LOCK_STALE_MS = 15_000;
 export const ANTIGRAVITY_MODEL_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -24,8 +14,8 @@ const MAX_CACHE_BYTES = 512 * 1024;
 
 interface AntigravityModelCacheFile {
   version: typeof CACHE_FILE_VERSION;
-  binaryFingerprint: string;
-  updatedAt: number;
+  binaryFingerprint: string | null;
+  observedAt: number;
   models: RuntimeModelInfo[];
 }
 
@@ -45,7 +35,7 @@ export async function computeAntigravityBinaryFingerprint(
     const resolvedPath = await realpath(executablePath).catch(() => executablePath);
     const info = await stat(resolvedPath);
     if (!info.isFile()) return null;
-    return `${resolvedPath}|${info.size}|${Math.trunc(info.mtimeMs)}`;
+    return `${resolvedPath}|${info.size}|${info.mtimeMs}`;
   } catch {
     return null;
   }
@@ -92,22 +82,16 @@ function sanitizeCachedModel(raw: unknown): RuntimeModelInfo | null {
   return model;
 }
 
-function writeFileAtomicSynced(targetPath: string, content: string): void {
-  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
-  let fd: number | undefined;
+async function readCacheFile(path: string): Promise<AntigravityModelCacheFile | null> {
   try {
-    fd = openSync(tmpPath, 'w', 0o600);
-    writeSync(fd, content, 0, 'utf-8');
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = undefined;
-    renameSync(tmpPath, targetPath);
-  } catch (error) {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-    try { unlinkSync(tmpPath); } catch { /* ignore */ }
-    throw error;
+    const info = await stat(path);
+    if (!info.isFile() || info.size === 0 || info.size > MAX_CACHE_BYTES) return null;
+    const file = JSON.parse(await readFile(path, 'utf-8')) as Partial<AntigravityModelCacheFile> | null;
+    if (file?.version !== CACHE_FILE_VERSION || !Array.isArray(file.models)) return null;
+    if (typeof file.observedAt !== 'number' || !Number.isFinite(file.observedAt)) return null;
+    return file as AntigravityModelCacheFile;
+  } catch {
+    return null;
   }
 }
 
@@ -119,87 +103,72 @@ export async function readAntigravityModelCache(params: {
 }): Promise<RuntimeModelInfo[] | null> {
   const path = resolveAntigravityModelCachePath(params.cachePath);
   if (!path || !params.binaryFingerprint) return null;
-  try {
-    const info = await stat(path);
-    if (!info.isFile() || info.size === 0 || info.size > MAX_CACHE_BYTES) return null;
-    const raw = await readFile(path, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const file = parsed as Partial<AntigravityModelCacheFile>;
-    if (file.version !== CACHE_FILE_VERSION) return null;
-    if (file.binaryFingerprint !== params.binaryFingerprint) return null;
-    const now = params.now ?? Date.now();
-    const ttlMs = params.ttlMs ?? ANTIGRAVITY_MODEL_CACHE_TTL_MS;
-    if (
-      typeof file.updatedAt !== 'number' ||
-      !Number.isFinite(file.updatedAt) ||
-      now - file.updatedAt > ttlMs ||
-      file.updatedAt - now > MAX_FUTURE_CLOCK_SKEW_MS
-    ) {
-      return null;
-    }
-    if (!Array.isArray(file.models)) return null;
-    const models = file.models
-      .map(sanitizeCachedModel)
-      .filter((item): item is RuntimeModelInfo => item !== null);
-    return models.length > 0 ? models : null;
-  } catch {
-    return null;
-  }
+  const file = await readCacheFile(path);
+  if (file?.binaryFingerprint !== params.binaryFingerprint) return null;
+  const age = (params.now ?? Date.now()) - file.observedAt;
+  if (age > (params.ttlMs ?? ANTIGRAVITY_MODEL_CACHE_TTL_MS) || age < -MAX_FUTURE_CLOCK_SKEW_MS) return null;
+  const models = file.models
+    .map(sanitizeCachedModel)
+    .filter((model): model is RuntimeModelInfo => model !== null);
+  return models.length > 0 ? models : null;
 }
 
 export async function writeAntigravityModelCache(params: {
   binaryFingerprint: string;
   models: readonly RuntimeModelInfo[];
+  observedAt: number;
   cachePath?: string;
-  now?: number;
 }): Promise<void> {
-  const path = resolveAntigravityModelCachePath(params.cachePath);
-  if (!path || !params.binaryFingerprint) return;
-  const sanitized = params.models
+  const models = params.models
     .map(sanitizeCachedModel)
-    .filter((item): item is RuntimeModelInfo => item !== null);
-  if (sanitized.length === 0) return;
-
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    await withFileLock(
-      {
-        lockPath: `${path}.lock`,
-        timeoutMs: CACHE_LOCK_TIMEOUT_MS,
-        staleMs: CACHE_LOCK_STALE_MS,
-      },
-      async () => {
-        const payload: AntigravityModelCacheFile = {
-          version: CACHE_FILE_VERSION,
-          binaryFingerprint: params.binaryFingerprint,
-          updatedAt: params.now ?? Date.now(),
-          models: sanitized,
-        };
-        writeFileAtomicSynced(path, JSON.stringify(payload, null, 2));
-      },
-    );
-  } catch {
-    // Best-effort cache write: never disrupt ACP session binding or live queries.
-  }
+    .filter((model): model is RuntimeModelInfo => model !== null);
+  if (!params.binaryFingerprint || models.length === 0) return;
+  await storeObservation(params.cachePath, {
+    version: CACHE_FILE_VERSION,
+    binaryFingerprint: params.binaryFingerprint,
+    observedAt: params.observedAt,
+    models,
+  });
 }
 
-export async function clearAntigravityModelCache(cachePath?: string): Promise<void> {
+export async function invalidateAntigravityModelCache(
+  observedAt: number,
+  cachePath?: string,
+): Promise<void> {
+  // Keep the observation in the same file so an earlier query in another
+  // Sidecar cannot restore models after this authentication failure.
+  await storeObservation(cachePath, {
+    version: CACHE_FILE_VERSION,
+    binaryFingerprint: null,
+    observedAt,
+    models: [],
+  });
+}
+
+async function storeObservation(cachePath: string | undefined, next: AntigravityModelCacheFile): Promise<void> {
   const path = resolveAntigravityModelCachePath(cachePath);
   if (!path) return;
   try {
-    mkdirSync(dirname(path), { recursive: true });
+    await mkdir(dirname(path), { recursive: true });
     await withFileLock(
-      {
-        lockPath: `${path}.lock`,
-        timeoutMs: CACHE_LOCK_TIMEOUT_MS,
-        staleMs: CACHE_LOCK_STALE_MS,
-      },
+      { lockPath: `${path}.lock`, timeoutMs: CACHE_LOCK_TIMEOUT_MS, staleMs: CACHE_LOCK_STALE_MS },
       async () => {
-        rmSync(path, { force: true });
+        const previous = await readCacheFile(path);
+        if (previous && previous.observedAt - Date.now() <= MAX_FUTURE_CLOCK_SKEW_MS) {
+          if (previous.observedAt > next.observedAt) return;
+          if (previous.observedAt === next.observedAt && previous.binaryFingerprint === null) return;
+        }
+        const tmp = `${path}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(tmp, JSON.stringify(next), { mode: 0o600, flush: true });
+          await rename(tmp, path);
+        } catch (error) {
+          await rm(tmp, { force: true }).catch(() => undefined);
+          throw error;
+        }
       },
     );
   } catch {
-    // Best-effort cache invalidation.
+    // A model catalog is disposable. Its IO cannot fail a live query or session.
   }
 }

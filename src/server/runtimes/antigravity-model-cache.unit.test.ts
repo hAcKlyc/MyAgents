@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  clearAntigravityModelCache,
+  invalidateAntigravityModelCache,
   computeAntigravityBinaryFingerprint,
   readAntigravityModelCache,
   resolveAntigravityModelCachePath,
@@ -36,7 +36,7 @@ describe('antigravity-model-cache', () => {
     await writeAntigravityModelCache({
       binaryFingerprint: fingerprint!,
       cachePath,
-      now: 1_000,
+      observedAt: 1_000,
       models: [
         {
           value: 'gemini-4-neon',
@@ -88,7 +88,7 @@ describe('antigravity-model-cache', () => {
     ).toBeNull();
 
     // Explicit clear removes cache.
-    await clearAntigravityModelCache(cachePath);
+    await invalidateAntigravityModelCache(2_000, cachePath);
     expect(
       await readAntigravityModelCache({
         binaryFingerprint: fingerprint!,
@@ -121,7 +121,7 @@ describe('antigravity-model-cache', () => {
       writeAntigravityModelCache({
         binaryFingerprint: fingerprint,
         cachePath,
-        now: 10_000 + index,
+        observedAt: 10_000 + index,
         models: [
           { value: `model-${index}`, displayName: `Model ${index}`, isDefault: true },
         ],
@@ -135,6 +135,38 @@ describe('antigravity-model-cache', () => {
       now: 11_000,
     });
     expect(cached).toHaveLength(1);
-    expect(cached?.[0]?.value).toMatch(/^model-[0-5]$/);
+    expect(cached?.[0]?.value).toBe('model-5');
+  });
+
+  it('keeps the most recent observation across reversed completion order and invalidation', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'myagents-agy-cache-ordered-'));
+    const cachePath = join(tempDir, 'cache.json');
+    const binaryFingerprint = '/bin/agy|10|100';
+    const rows = [{ value: 'current', displayName: 'Current' }];
+    const read = () => readAntigravityModelCache({ binaryFingerprint, cachePath, now: 40 });
+    const save = (observedAt: number) => writeAntigravityModelCache({
+      binaryFingerprint, cachePath, observedAt, models: rows,
+    });
+
+    await invalidateAntigravityModelCache(20, cachePath);
+    await save(10);
+    await expect(read()).resolves.toBeNull();
+
+    await save(30);
+    await invalidateAntigravityModelCache(25, cachePath);
+    await expect(read()).resolves.toEqual(rows);
+  });
+
+  it('rebuilds v1 snapshots that could contain unverified ACP capabilities', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'myagents-agy-cache-v1-'));
+    const cachePath = join(tempDir, 'cache.json');
+    const binaryFingerprint = '/bin/agy|10|100';
+    await writeFile(cachePath, JSON.stringify({
+      version: 1,
+      binaryFingerprint,
+      updatedAt: 10,
+      models: [{ value: 'model-a', displayName: 'Model A', isDefault: true }],
+    }));
+    await expect(readAntigravityModelCache({ binaryFingerprint, cachePath, now: 20 })).resolves.toBeNull();
   });
 });

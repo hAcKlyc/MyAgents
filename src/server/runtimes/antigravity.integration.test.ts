@@ -10,6 +10,7 @@ import {
   type UnifiedEvent,
 } from "./types";
 import { AntigravityRuntime } from "./antigravity";
+import { computeAntigravityBinaryFingerprint, readAntigravityModelCache } from "./antigravity-model-cache";
 
 // Keep real SDK framing, pipes and process teardown. Only substitute the external executable.
 const fixture = `
@@ -1621,7 +1622,6 @@ it("falls back to cached ACP catalog when agy models fails eligibility, clears o
   await chmod(fakeAgy, 0o755);
   const catalogTarget = { executable: fakeAgy, searchPath: workDir, revision: "rev-1" };
   let cliMode: "ineligible" | "auth" | "ok" = "ineligible";
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
   vi.spyOn(envUtils, "resolveCommand").mockImplementation((cmd) => (cmd === "agy" ? fakeAgy : cmd));
 
   vi.spyOn(subprocess, "spawn").mockImplementation((argv, options) => {
@@ -1651,11 +1651,15 @@ it("falls back to cached ACP catalog when agy models fails eligibility, clears o
 
   const adapter = new AntigravityRuntime({ modelCachePath: cachePath });
 
-  // 1. Cold start without cache surfaces structured eligibility errorCode.
-  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
-    errorCode: "account_ineligible_location",
-    exitCode: 1,
-  });
+  const failedDiscovery = () => adapter.queryModels({ catalogTarget }).then(
+    () => { throw new Error("Expected the live catalog to fail"); },
+    (error: unknown) => error,
+  );
+
+  // Live-only discovery reports the structured error even when a snapshot exists.
+  const eligibility = await failedDiscovery();
+  expect(eligibility).toMatchObject({ errorCode: "account_ineligible_location", exitCode: 1 });
+  await expect(adapter.readModelCatalogFallback(eligibility, { catalogTarget })).resolves.toBeNull();
 
   // 2. Starting a real ACP session persists the session-neutral catalog snapshot.
   processHandle = await adapter.startSession(
@@ -1666,17 +1670,11 @@ it("falls back to cached ACP catalog when agy models fails eligibility, clears o
   processHandle = undefined;
 
   // 3. Subsequent unbound query hitting eligibility error falls back cleanly to cached ACP catalog.
-  const degraded = await adapter.queryModelCatalog({ catalogTarget });
-  expect(degraded).toMatchObject({
-    degraded: true,
-    warningCode: "account_ineligible_location",
-  });
-  expect(degraded.models).toEqual([
+  expect(await failedDiscovery()).toMatchObject({ errorCode: "account_ineligible_location" });
+  await expect.poll(() => adapter.readModelCatalogFallback(eligibility, { catalogTarget })).toEqual([
     {
       value: "model-a",
       displayName: "model-a",
-      isDefault: true,
-      defaultReasoningEffort: "high",
       supportedReasoningEfforts: [
         { reasoningEffort: "medium", description: "medium" },
         { reasoningEffort: "high", description: "high" },
@@ -1685,26 +1683,26 @@ it("falls back to cached ACP catalog when agy models fails eligibility, clears o
     {
       value: "model-b",
       displayName: "model-b",
-      defaultReasoningEffort: "low",
-      supportedReasoningEfforts: [
-        { reasoningEffort: "low", description: "Low" },
-        { reasoningEffort: "high", description: "High" },
-      ],
     },
   ]);
-  expect(warn).toHaveBeenCalledWith(expect.stringContaining("errorCode=account_ineligible_location"));
+  processHandle = await adapter.startSession(
+    { workspacePath: workDir, sessionId: "product-cache-model-b", scenario: { type: "desktop" }, model: "model-b" },
+    () => undefined,
+  );
+  await expect(adapter.queryModels({ process: processHandle })).resolves.toContainEqual(expect.objectContaining({
+    value: "model-b",
+    supportedReasoningEfforts: [{ reasoningEffort: "low", description: "low" }],
+  }));
+  await adapter.stopSession(processHandle);
+  processHandle = undefined;
 
   // 4. Changing the agy binary invalidates the cached catalog.
   await writeFile(fakeAgy, "#!/bin/sh\necho agy-v2-upgraded-binary\n");
-  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
-    errorCode: "account_ineligible_location",
-  });
+  await expect(adapter.readModelCatalogFallback(await failedDiscovery(), { catalogTarget })).resolves.toBeNull();
 
   // 5. Re-populate via live agy models success, then verify auth_required clears cache and never falls back.
   cliMode = "ok";
-  const recovered = await adapter.queryModelCatalog({ catalogTarget });
-  expect(recovered.degraded).toBeUndefined();
-  expect(recovered.models).toEqual([
+  await expect(adapter.queryModels({ catalogTarget })).resolves.toEqual([
     {
       value: "model-a",
       displayName: "Model A",
@@ -1716,12 +1714,88 @@ it("falls back to cached ACP catalog when agy models fails eligibility, clears o
     },
   ]);
 
+  // A failed probe from before the upgrade cannot serve the replacement's cached rows.
+  await expect(adapter.readModelCatalogFallback(eligibility, { catalogTarget })).resolves.toBeNull();
+
   cliMode = "auth";
-  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
-    errorCode: "auth_required",
-  });
+  const auth = await failedDiscovery();
+  expect(auth).toMatchObject({ errorCode: "auth_required" });
+  await expect(adapter.readModelCatalogFallback(auth, { catalogTarget })).resolves.toBeNull();
   cliMode = "ineligible";
-  await expect(adapter.queryModelCatalog({ catalogTarget })).rejects.toMatchObject({
-    errorCode: "account_ineligible_location",
+  await expect(adapter.readModelCatalogFallback(await failedDiscovery(), { catalogTarget })).resolves.toBeNull();
+});
+
+
+it("does not publish an old ACP worker's rows under a replacement executable", async () => {
+  directory = await mkdtemp(join(tmpdir(), "MyAgents-agy-catalog-upgrade-"));
+  const workDir = directory;
+  const fakeAgy = join(workDir, "agy");
+  const cachePath = join(workDir, "catalog.json");
+  await writeFile(fakeAgy, "#!/bin/sh\n# original\n");
+  await chmod(fakeAgy, 0o755);
+  const oldFingerprint = (await computeAntigravityBinaryFingerprint(fakeAgy))!;
+  vi.spyOn(envUtils, "resolveCommand").mockImplementation(cmd => cmd === "agy" ? fakeAgy : cmd);
+  vi.spyOn(subprocess, "spawn").mockImplementation((argv, options) => argv[1] === "models"
+    ? originalSpawn([process.execPath, "-e", "console.error('Eligibility check failed');process.exitCode=1"], options)
+    : originalSpawn([process.execPath, "-e", fixture], options));
+  const adapter = new AntigravityRuntime({ modelCachePath: cachePath });
+  const config = { workspacePath: workDir, sessionId: "catalog-upgrade", scenario: { type: "desktop" as const } };
+  const ready = await adapter.prewarmUnbound(config);
+  try {
+    await writeFile(fakeAgy, "#!/bin/sh\n# replacement executable\n");
+    processHandle = await ready.bind(config, () => undefined);
+    await expect.poll(() => readAntigravityModelCache({ binaryFingerprint: oldFingerprint, cachePath }))
+      .toEqual(expect.arrayContaining([expect.objectContaining({ value: "model-a" })]));
+
+    const catalogTarget = { executable: fakeAgy, searchPath: workDir, revision: "upgraded" };
+    const error: unknown = await adapter.queryModels({ catalogTarget }).catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ errorCode: "account_ineligible" });
+    await expect(adapter.readModelCatalogFallback(error, { catalogTarget })).resolves.toBeNull();
+  } finally {
+    await ready.stop();
+    processHandle = undefined;
+  }
+});
+
+it("does not restore cached rows when an older CLI discovery finishes after auth failure", async () => {
+  directory = await mkdtemp(join(tmpdir(), "MyAgents-agy-catalog-auth-race-"));
+  const fakeAgy = join(directory, "agy");
+  const cachePath = join(directory, "catalog.json");
+  const releasePath = join(directory, "release");
+  await writeFile(fakeAgy, "#!/bin/sh\n");
+  await chmod(fakeAgy, 0o755);
+  const catalogTarget = { executable: fakeAgy, searchPath: directory, revision: "fixture" };
+  const started = Promise.withResolvers<void>();
+  let probe = 0;
+  vi.spyOn(subprocess, "spawn").mockImplementation((_, options) => {
+    probe += 1;
+    if (probe === 1) {
+      started.resolve();
+      return originalSpawn([process.execPath, "-e", `
+        const fs = require("node:fs");
+        const timer = setInterval(() => {
+          if (!fs.existsSync(process.argv[1])) return;
+          console.log("past-model\\tPast Model");
+          clearInterval(timer);
+        }, 10);
+      `, releasePath], options);
+    }
+    const error = probe === 2 ? "You are not logged in." : "Eligibility check failed";
+    return originalSpawn([process.execPath, "-e", "console.error(process.argv[1]);process.exitCode=1", error], options);
   });
+
+  // Separate adapters share the same cache file, as Global and Session Sidecars do.
+  const older = new AntigravityRuntime({ modelCachePath: cachePath });
+  const newer = new AntigravityRuntime({ modelCachePath: cachePath });
+  const pending = older.queryModels({ catalogTarget });
+  await started.promise;
+  try {
+    await expect(newer.queryModels({ catalogTarget })).rejects.toMatchObject({ errorCode: "auth_required" });
+  } finally {
+    await writeFile(releasePath, "");
+    await expect(pending).resolves.toEqual([{ value: "past-model", displayName: "Past Model" }]);
+  }
+  const error: unknown = await newer.queryModels({ catalogTarget }).catch((failure: unknown) => failure);
+  expect(error).toMatchObject({ errorCode: "account_ineligible" });
+  await expect(newer.readModelCatalogFallback(error, { catalogTarget })).resolves.toBeNull();
 });

@@ -3397,6 +3397,7 @@ async function main() {
               inventoryRevision: url.searchParams.get('inventoryRevision') ?? undefined,
               desktopInventory: true,
               forceRefresh,
+              allowFallback: url.searchParams.get('fallback') === '1',
             },
           );
           return jsonResponse({

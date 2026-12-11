@@ -154,7 +154,7 @@ describe('antigravityModelCatalog', () => {
     });
   });
 
-  it('extracts a session-neutral ACP catalog snapshot with full family efforts and no isCurrent', () => {
+  it('extracts a session-neutral ACP catalog snapshot with only confirmed efforts and no session selections', () => {
     const snapshot = extractAntigravityCatalogSnapshot({
       families: [
         { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
@@ -166,36 +166,27 @@ describe('antigravityModelCatalog', () => {
         { value: 'claude-opus-5-5-medium', displayName: 'Claude Opus 5.5 (Medium)' },
         { value: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)' },
       ],
-      defaultModel: 'gemini-4-neon',
       currentModel: 'gemini-4-neon',
       liveReasoningEfforts: [
         { reasoningEffort: 'low', description: 'Low' },
         { reasoningEffort: 'high', description: 'High' },
         { reasoningEffort: 'xhigh', description: 'Extra' },
       ],
-      defaultReasoningEffort: 'high',
     });
 
     expect(snapshot).toEqual([
       {
         value: 'gemini-4-neon',
         displayName: 'Gemini 4 Neon',
-        isDefault: true,
         supportedReasoningEfforts: [
           { reasoningEffort: 'low', description: 'Low' },
           { reasoningEffort: 'high', description: 'High' },
           { reasoningEffort: 'xhigh', description: 'Extra' },
         ],
-        defaultReasoningEffort: 'high',
-      },
+        },
       {
         value: 'claude-opus-5-5',
         displayName: 'Claude Opus 5.5',
-        supportedReasoningEfforts: [
-          { reasoningEffort: 'medium', description: 'Medium' },
-          { reasoningEffort: 'high', description: 'High' },
-        ],
-        defaultReasoningEffort: 'medium',
       },
     ]);
     expect(snapshot.every((item) => item.isCurrent === undefined && item.currentReasoningEffort === undefined)).toBe(true);
