@@ -25,6 +25,7 @@
 
 - TCP 快速探测失败后按 `sidecar/health.rs` 的有界退避重试；TCP 连通后立即发起首次 HTTP readiness 探测，随后按 `20 / 40 / 80 / 150 / 250 ms` 轮询，单次 HTTP 与 sleep 共用同一截止时间。
 - 进程存活检测使用非阻塞 `try_wait()`，不额外增加固定 sleep。
+- 分配候选端口时仅尝试绑定 IPv4 回环地址，不监听、不启用地址复用。macOS 上允许地址复用时，已有通配监听可能与回环监听重叠，导致新进程启动前的健康探测命中其他服务。该检测不在进程启动期间持有端口。
 - `/health/ready` 成功响应须包含 `state: ready`。单次 404 不能判定就绪。仅当 `/health` 成功返回 `status: ok` 且下一次 `/health/ready` 仍为 404 时，兼容仅支持 `/health` 的旧版。探测共用原超时预算。
 - TCP 连通只表示进程存活。Global 初次启动与监控重建均在管理器锁外等待 `/health/ready`，通过后再校验进程代次与持有者并发布 `healthy` 与 CLI 端口；Session 同样在各自生命周期入口等待 readiness，避免把 TCP 连通当路由可用导致启动期一次性请求收到 503。
 

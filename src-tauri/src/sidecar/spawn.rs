@@ -2,9 +2,26 @@ use super::*;
 
 // ============= Core Functions =============
 
-/// Check if a port is available
+/// Probe without listening or enabling SO_REUSEADDR. On macOS a std
+/// TcpListener can bind a more specific address over a wildcard listener.
+/// Startup probes would then reach that other service before Node binds.
 pub(super) fn is_port_available(port: u16) -> bool {
-    std::net::TcpListener::bind(format!("127.0.0.1:{}", port)).is_ok()
+    tokio::net::TcpSocket::new_v4()
+        .and_then(|socket| socket.bind(([127, 0, 0, 1], port).into()))
+        .is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn sidecar_skips_reusable_wildcard_port() {
+    // Only bind an ephemeral socket. Never expose a listening service.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(([0, 0, 0, 0], 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    assert!(!is_port_available(port));
+    drop(socket);
+    assert!(is_port_available(port));
 }
 
 /// Normalize a path for use with external processes.

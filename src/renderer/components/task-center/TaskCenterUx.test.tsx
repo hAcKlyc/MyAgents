@@ -13,11 +13,17 @@ import { TaskSessionsList } from './TaskSessionsList';
 import { TaskStatusBadge } from './TaskStatusBadge';
 import { TaskListPanel } from './TaskListPanel';
 import { TaskItemActions } from './views/TaskItemActions';
-import { __setTaskCenterSessionsForTest } from '@/hooks/taskCenterStore';
+import { actions, __setTaskCenterSessionsForTest } from '@/hooks/taskCenterStore';
 
 const taskApiMocks = vi.hoisted(() => ({
   getSessions: vi.fn(),
+  deleteSession: vi.fn(),
   taskGetRunStats: vi.fn(),
+  taskGet: vi.fn(),
+  context: vi.fn(),
+  comments: vi.fn(),
+  createComment: vi.fn(),
+  info: vi.fn(),
   taskCreateDirect: vi.fn(),
   taskList: vi.fn(),
   taskRun: vi.fn(),
@@ -38,6 +44,7 @@ vi.mock('@/api/sessionClient', async (importOriginal) => {
   return {
     ...actual,
     getSessions: taskApiMocks.getSessions,
+    deleteSession: taskApiMocks.deleteSession,
   };
 });
 
@@ -46,6 +53,10 @@ vi.mock('@/api/taskCenter', async (importOriginal) => {
   return {
     ...actual,
     taskGetRunStats: taskApiMocks.taskGetRunStats,
+    taskGet: taskApiMocks.taskGet,
+    taskGetCommentContext: taskApiMocks.context,
+    taskListComments: taskApiMocks.comments,
+    taskCreateUserComment: taskApiMocks.createComment,
     taskCreateDirect: taskApiMocks.taskCreateDirect,
     taskList: taskApiMocks.taskList,
     taskRun: taskApiMocks.taskRun,
@@ -92,7 +103,7 @@ vi.mock('@/hooks/useConfig', () => ({
 
 
 vi.mock('@/components/Toast', () => ({
-  useToast: () => ({ success: vi.fn(), error: vi.fn() }),
+  useToast: () => ({ success: vi.fn(), error: vi.fn(), info: taskApiMocks.info }),
 }));
 vi.mock('@/components/task-center/NotificationConfigEditor', () => ({
   default: () => <div>任务通知配置</div>,
@@ -100,17 +111,20 @@ vi.mock('@/components/task-center/NotificationConfigEditor', () => ({
 vi.mock('./views/TaskListRow', () => ({
   TaskListRow: ({
     task,
+    sessionPath,
     onRun,
     onRerun,
     onDelete,
   }: {
     task?: Task;
+    sessionPath?: string | null;
     onRun?: () => void;
     onRerun?: () => void;
     onDelete?: () => void;
   }) => (
     <div>
       <span>{task?.name}</span>
+      {sessionPath && <button type="button">查看会话详情</button>}
       <button type="button" onClick={onDelete}>删除测试任务</button>
       <button type="button" title="更多操作">
         更多操作
@@ -425,6 +439,89 @@ describe('Task Center UX refinements', () => {
     );
     expect(timestamp).toHaveClass('whitespace-nowrap', 'tabular-nums');
     expect(taskApiMocks.getSessions).toHaveBeenCalledWith();
+  });
+
+  it('returns to the latest timeline when the notification comment is gone', async () => {
+    const linked = task();
+    taskApiMocks.taskList.mockResolvedValue([linked]);
+    taskApiMocks.taskGet.mockResolvedValue(linked);
+    taskApiMocks.context.mockRejectedValue(new Error('comment not found'));
+    taskApiMocks.comments.mockResolvedValue({ items: [] });
+    taskApiMocks.createComment.mockResolvedValue({
+      id: 'new', body: '收到', author: { kind: 'user' }, createdAt: Date.now(),
+    });
+    const consume = vi.fn();
+    render(<TaskListPanel onCreateTask={vi.fn()} onRouteConsumed={consume} pendingRoute={{
+      generation: 4,
+      route: { version: 1, name: 'task.comment', params: { taskId: linked.id, commentId: 'missing' } },
+    }} />);
+    await waitFor(() => expect(consume).toHaveBeenCalledExactlyOnceWith(4));
+    expect(taskApiMocks.info).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(taskApiMocks.comments).toHaveBeenCalled());
+    // jsdom lacks the reading viewport's scrolling API.
+    const viewport = screen.getByRole('main').querySelector<HTMLElement>('.overflow-y-auto')!;
+    viewport.scrollTo = vi.fn();
+    fireEvent.change(screen.getByPlaceholderText('补充信息或回复 Agent…'), { target: { value: '收到' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送评论' }));
+    expect(await screen.findAllByText('收到')).toHaveLength(1);
+    expect(taskApiMocks.context).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes a deleted session shortcut without switching tabs or reloading the page', async () => {
+    const id = 'foreground-session';
+    taskApiMocks.taskList.mockResolvedValue([task({ sessionIds: [id], status: 'done' })]);
+    taskApiMocks.getSessions.mockResolvedValueOnce([{ id, agentDir: '/work' }]);
+    taskApiMocks.deleteSession.mockResolvedValueOnce({ deleted: true });
+    render(<TaskListPanel onCreateTask={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /已完成\s*1/ }));
+    await screen.findByRole('button', { name: '查看会话详情' });
+    await act(async () => { await actions.deleteSession(id); });
+    expect(screen.queryByRole('button', { name: '查看会话详情' })).toBeNull();
+    expect(taskApiMocks.getSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides an obsolete Agent task shortcut while checking the returning tab', async () => {
+    const linked = task({ sessionIds: ['removed'] });
+    taskApiMocks.taskList.mockResolvedValue([linked]);
+    taskApiMocks.getSessions.mockResolvedValueOnce([{ id: 'removed', agentDir: '/work' }]).mockResolvedValueOnce([]);
+    const panel = (active: boolean) => (
+      <OverlayOwnerActiveContext.Provider value={active}>
+        <TaskListPanel workspaceId={linked.workspaceId} workspacePath={linked.workspacePath} onCreateTask={vi.fn()} />
+      </OverlayOwnerActiveContext.Provider>
+    );
+    const { rerender } = render(panel(true));
+    await screen.findByRole('button', { name: '查看会话详情' });
+    rerender(panel(false));
+    rerender(panel(true));
+    expect(screen.queryByRole('button', { name: '查看会话详情' })).toBeNull();
+    await waitFor(() => expect(taskApiMocks.getSessions).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole('button', { name: '查看会话详情' })).toBeNull();
+    expect(screen.getByText(linked.name)).toBeVisible();
+  });
+
+  it('rechecks all drawer links when a session is deleted in another tab', async () => {
+    const session = { id: 'session-1', agentDir: '/work', title: 'Prior run' };
+    taskApiMocks.getSessions.mockResolvedValueOnce([session]).mockResolvedValueOnce([]);
+    const onLatestResolved = vi.fn();
+    const onAvailableSessions = vi.fn();
+    const linked = task({ sessionIds: [session.id], lastExecution: { sessionId: session.id, at: 100, success: true, trigger: 'manual', durationMs: 20 } });
+    const drawer = (active: boolean) => (
+      <OverlayOwnerActiveContext.Provider value={active}>
+        <TaskSessionsList task={linked} onLatestResolved={onLatestResolved} onAvailableSessions={onAvailableSessions} />
+      </OverlayOwnerActiveContext.Provider>
+    );
+    const { rerender } = render(drawer(true));
+    await screen.findByText(session.title);
+    expect(onLatestResolved).toHaveBeenLastCalledWith(session);
+    expect(onAvailableSessions).toHaveBeenLastCalledWith(new Set([session.id]));
+    rerender(drawer(false));
+    expect(onLatestResolved).toHaveBeenLastCalledWith(null);
+    expect(onAvailableSessions).toHaveBeenLastCalledWith(new Set());
+    rerender(drawer(true));
+    expect(screen.queryByText(session.title)).not.toBeInTheDocument();
+    await screen.findByText('相关 session 记录已不存在');
+    expect(onLatestResolved).toHaveBeenLastCalledWith(null);
+    expect(onAvailableSessions).toHaveBeenLastCalledWith(new Set());
   });
 
   it('reveals Task execution sessions five at a time with compact row typography', async () => {

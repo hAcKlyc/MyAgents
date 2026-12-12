@@ -119,6 +119,26 @@ describe("TaskCommentTimeline", () => {
     expect(focus).toHaveBeenCalledWith({ preventScroll: true });
   });
 
+  it("waits for each notification context before focusing a row already in the timeline", async () => {
+    mocks.list.mockResolvedValueOnce({ items: [agentComment] });
+    const onTargetReady = vi.fn();
+    const { rerender } = render(<TaskCommentTimeline task={task()} />);
+    await screen.findByText(agentComment.body);
+    for (const generation of [1, 2]) {
+      let finish!: () => void;
+      mocks.context.mockReturnValueOnce(new Promise(resolve => {
+        finish = () => resolve({ items: [agentComment], targetCommentId: agentComment.id });
+      }));
+      rerender(<TaskCommentTimeline task={task()} targetCommentId={agentComment.id}
+        targetGeneration={generation} onTargetReady={onTargetReady} />);
+      expect(onTargetReady).toHaveBeenCalledTimes(generation - 1);
+      await act(async () => { finish(); });
+      await waitFor(() => expect(onTargetReady).toHaveBeenCalledTimes(generation));
+      expect(document.activeElement).toContainElement(screen.getByText(agentComment.body));
+      expect(document.activeElement).not.toBe(document.body);
+    }
+  });
+
   it("keeps reply-quote navigation in the reading viewport", async () => {
     mocks.list.mockResolvedValueOnce({ items: [agentComment, {
       ...agentComment, id: "reply", body: "收到", replyToCommentId: agentComment.id,
@@ -449,6 +469,32 @@ describe("TaskCommentTimeline", () => {
       after: agentComment.id,
       limit: 50,
     });
+  });
+
+  it("lets a new notification finish while the earlier submission settles", async () => {
+    const created = { ...agentComment, id: "created", body: "刚刚发出" };
+    let submit!: () => void;
+    let finish!: () => void;
+    mocks.create.mockReturnValueOnce(new Promise(resolve => { submit = () => resolve(created); }));
+    mocks.list.mockResolvedValue({ items: [agentComment] });
+    const pending = new Promise(resolve => {
+      finish = () => resolve({ items: [agentComment, created], targetCommentId: agentComment.id });
+    });
+    mocks.context.mockReturnValueOnce(pending).mockReturnValueOnce(pending);
+    const onTargetReady = vi.fn();
+    const { rerender } = render(<TaskCommentTimeline task={task()} />);
+    await screen.findByText(agentComment.body);
+    fireEvent.change(screen.getByPlaceholderText("补充信息或回复 Agent…"), { target: { value: created.body } });
+    fireEvent.click(screen.getByRole("button", { name: "发送评论" }));
+    rerender(<TaskCommentTimeline task={task()} targetCommentId={agentComment.id} onTargetReady={onTargetReady} />);
+    act(() => mocks.commentChanged?.({ payload: { taskId: "task-1" } }));
+    await act(async () => { submit(); });
+    expect(onTargetReady).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(mocks.context).toHaveBeenCalledTimes(2);
+    expect(onTargetReady).toHaveBeenCalledExactlyOnceWith(true);
+    expect(screen.getByText(agentComment.body).closest('[tabindex="-1"]')).toHaveFocus();
+    expect(screen.getAllByText(created.body)).toHaveLength(1);
   });
 
   it("does not let the old around page overwrite a comment sent after exact navigation", async () => {

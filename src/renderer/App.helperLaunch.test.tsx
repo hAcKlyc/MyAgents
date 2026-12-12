@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
 import { MAX_TABS } from '@/types/tab';
-import type { SessionMetadata } from '@/api/sessionClient';
+import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
@@ -1514,6 +1514,20 @@ describe('App helper launch', () => {
       expect.stringMatching(/^tab-/),
     );
     expect(screen.getByTestId('tab-provider')).toBeInTheDocument();
+  });
+
+  it.each(['missing', 'unavailable'])('does not launch a %s task conversation by path', async (reason) => {
+    render(<App />);
+    if (reason === 'unavailable') vi.mocked(getSessions).mockRejectedValueOnce(new Error('read failed'));
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
+        detail: { sessionId: 'removed', workspacePath: mocks.project.path, historyEntrySource: 'task_run_history' },
+      }));
+    });
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith('关联对话加载失败'));
+    expect(getSessions).toHaveBeenCalledWith(undefined, ['removed']);
+    expect(mocks.reconcileSessionTabActivation).not.toHaveBeenCalled();
+    expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
   });
 
   it('admits only one custom-event open transition for the same Session', async () => {

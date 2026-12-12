@@ -1,5 +1,5 @@
 import type { ListTarget } from '@/features/task-center/tabContract';
-import { getSessions } from '@/api/sessionClient';
+import { useTaskSessionLinks } from './useTaskSessionLinks';
 import { compareTasks, filterTasks, matchesProject, type TaskFilter, type TaskSort } from './taskProjection';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderIcon, PlusIcon } from '@/components/icons';
@@ -459,16 +459,9 @@ export function TaskListPanel({
   const rows = buckets[filter];
   const page = (filter === 'done' || filter === 'archived') && !query.trim() ? rows.slice(0, finishedVisibleCount) : rows;
   // Resolve the shortcuts in a single metadata query for the displayed page.
-  const sessionKey = JSON.stringify([...new Set(page.flatMap(row => row.kind === 'task' ? row.task.sessionIds.slice(-1) : []))].sort());
-  const [sessionPaths, setSessionPaths] = useState(new Map<string, string>());
-  useEffect(() => {
-    if (refreshKey === '0' || sessionKey === '[]') return;
-    let live = true;
-    void getSessions(undefined, JSON.parse(sessionKey)).then(items => {
-      if (live) setSessionPaths(new Map(items.map(s => [s.id, s.agentDir])));
-    }).catch(() => { if (live) setSessionPaths(new Map()); });
-    return () => { live = false; };
-  }, [sessionKey, refreshKey]);
+  const sessionIds = [...new Set(page.flatMap(row => row.kind === 'task' ? row.task.sessionIds.slice(-1) : []))].sort();
+  const { sessions } = useTaskSessionLinks(sessionIds, refreshKey);
+  const sessionPaths = useMemo(() => new Map(sessions.map(s => [s.id, s.agentDir])), [sessions]);
   const create = <button type="button" onClick={() => onCreateTask(selectedWorkspace?.path)}
     className="flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--ink)] px-3 text-sm font-medium text-[var(--paper)] hover:opacity-85">
     <PlusIcon className="size-4" />{t('tasks.newTask')}
@@ -596,14 +589,18 @@ export function TaskListPanel({
             requestAnimationFrame(() => (focusReturn.current?.isConnected ? focusReturn.current : listRef.current)?.focus({ preventScroll: true }));
             setSelectedTaskStartEditing(false);
             setTargetCommentId(null);
-            if (targetRouteGeneration !== null) onRouteConsumed?.(targetRouteGeneration);
+            if (targetRouteGeneration !== null && pendingRoute?.generation === targetRouteGeneration) onRouteConsumed?.(targetRouteGeneration);
             setTargetRouteGeneration(null);
           }}
           targetCommentId={targetCommentId}
+          targetGeneration={targetRouteGeneration}
           onTargetCommentReady={found => {
-            if (!found) toastRef.current.info(t('comments.commentNotFound'));
+            if (!found) {
+              setTargetCommentId(null);
+              setTargetRouteGeneration(null);
+              toastRef.current.info(t('comments.commentNotFound'));
+            }
             if (targetRouteGeneration !== null) onRouteConsumed?.(targetRouteGeneration);
-            setTargetRouteGeneration(null);
           }}
           onChanged={(next) => {
             void reload();

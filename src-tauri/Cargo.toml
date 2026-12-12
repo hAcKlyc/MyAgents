@@ -63,7 +63,7 @@ tauri-plugin-deep-link = "2"
 tauri-plugin-global-shortcut = "2"
 reqwest = { version = "0.13.1", features = ["stream", "json", "blocking", "multipart", "socks", "form"] }
 futures-util = "0.3.31"
-tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 futures = "0.3"

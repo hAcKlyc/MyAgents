@@ -71,7 +71,7 @@ import { useHelperAgentModelDefaults } from '@/hooks/useHelperAgentModelDefaults
 import { useConfig } from '@/hooks/useConfig';
 import { useSpaceBuildCapability } from '@/hooks/useSpaceBuildCapability';
 import { useTabSwipeGesture } from '@/hooks/useTabSwipeGesture';
-import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot } from '@/hooks/taskCenterStore';
+import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot, isSessionDeleted } from '@/hooks/taskCenterStore';
 import { isProjectVisibleToUser, type Project } from '@/config/types';
 import {
   type Tab,
@@ -4315,7 +4315,16 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       const { sessionId, workspacePath, preview, historyEntrySource } =
         event.detail ?? {};
       if (!sessionId || !workspacePath) return;
-      const metadata = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
+      // Task history keeps its execution IDs after a conversation is deleted.
+      // Never recreate that session from the task's fallback workspace path.
+      const fromTask = historyEntrySource === 'task_run_history';
+      const metadata = await (fromTask ? getSessions(undefined, [sessionId]) : getSessions())
+        .then(sessions => sessions.find(session => session.id === sessionId))
+        .catch(() => undefined);
+      if (fromTask && (!metadata || isSessionDeleted(sessionId))) {
+        toastRef.current.error(t('task:summary.sessionFailure'));
+        return;
+      }
       const sessionWorkspace = metadata?.agentDir ?? workspacePath;
       const pendingFilePreview: FilePreviewIntent | undefined = preview?.path
         ? {
@@ -4350,7 +4359,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB,
         handler,
       );
-  }, [handleOpenTargetSession]);
+  }, [handleOpenTargetSession, t]);
 
   // Listen for JUMP_TO_TAB custom event (Session singleton constraint)
   useEffect(() => {

@@ -91,6 +91,7 @@ interface Props {
   startEditing?: boolean;
   /** Deep links can open the drawer around one exact comment. */
   targetCommentId?: string | null;
+  targetGeneration?: number | null;
   onTargetCommentReady?: (found: boolean) => void;
   onLeaveSettings?: () => void;
   onClose: () => void;
@@ -102,6 +103,7 @@ export function TaskDetailOverlay({
   inWorkspace,
   startEditing = false,
   targetCommentId = null,
+  targetGeneration,
   onTargetCommentReady,
   onClose, onLeaveSettings,
   onChanged,
@@ -710,7 +712,11 @@ export function TaskDetailOverlay({
                 availableSessions={availableSessions}
                 task={task}
                 targetCommentId={targetCommentId}
-                onTargetReady={onTargetCommentReady}
+                targetGeneration={targetGeneration}
+                onTargetReady={found => {
+                  if (found) setShowMobileProperties(false);
+                  onTargetCommentReady?.(found);
+                }}
                 agentLabel={agentLabel}
 
               >

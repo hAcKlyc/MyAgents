@@ -35,6 +35,7 @@ import { extractErrorMessage } from "./errors";
 interface Props {
   task: Task;
   targetCommentId?: string | null;
+  targetGeneration?: number | null;
   onTargetReady?: (found: boolean) => void;
   agentLabel?: string | null;
   availableSessions?: ReadonlySet<string>;
@@ -59,6 +60,7 @@ function mergeReplyParents(
 export function TaskCommentTimeline({
   task,
   targetCommentId,
+  targetGeneration,
   onTargetReady,
   agentLabel,
   availableSessions,
@@ -84,6 +86,11 @@ export function TaskCommentTimeline({
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
+  // A second notification may address the same comment in an already open drawer.
+  const targetKey = targetCommentId ? `${targetGeneration ?? ""}:${targetCommentId}` : null;
+  const [loadedTarget, setLoadedTarget] = useState<string | null>(null);
+  const currentTarget = useRef(targetKey);
+  useLayoutEffect(() => { currentTarget.current = targetKey; }, [targetKey]);
   const notifiedTargetRef = useRef<string | null>(null);
   const loadSequenceRef = useRef(0);
   const onTargetReadyRef = useRef(onTargetReady);
@@ -151,15 +158,15 @@ export function TaskCommentTimeline({
   }, [resizeTextarea]);
 
   useEffect(() => {
-    if (loading || !targetCommentId) return;
-    if (notifiedTargetRef.current === targetCommentId) return;
+    if (loading || !targetCommentId || loadedTarget !== targetKey) return;
+    if (notifiedTargetRef.current === targetKey) return;
     const target = itemRefs.current.get(targetCommentId);
     scrollToComment(targetCommentId, "center");
     target?.focus({ preventScroll: true });
     if (!target) return;
-    notifiedTargetRef.current = targetCommentId;
+    notifiedTargetRef.current = targetKey;
     onTargetReadyRef.current?.(true);
-  }, [loading, targetCommentId, comments, scrollToComment]);
+  }, [loading, targetCommentId, targetKey, loadedTarget, comments, scrollToComment]);
 
   useEffect(() => {
     if (!targetCommentId) notifiedTargetRef.current = null;
@@ -168,11 +175,13 @@ export function TaskCommentTimeline({
   const load = useCallback(async (preferLatest = false) => {
     const sequence = ++loadSequenceRef.current;
     setLoading(true);
+    setLoadedTarget(null);
     setError(null);
     try {
       if (targetCommentId && !preferLatest) {
         const page = await taskGetCommentContext(task.id, targetCommentId);
         if (sequence !== loadSequenceRef.current) return;
+        setLoadedTarget(targetKey);
         setComments(page.items);
         setNextBefore(page.previousBefore);
         setNextAfter(page.nextAfter);
@@ -195,10 +204,11 @@ export function TaskCommentTimeline({
     } finally {
       if (sequence === loadSequenceRef.current) setLoading(false);
     }
-  }, [targetCommentId, task.id]);
+  }, [targetCommentId, targetKey, task.id]);
 
   useEffect(() => {
     void load();
+    return () => { loadSequenceRef.current++; };
   }, [load]);
 
   useEffect(() => {
@@ -211,7 +221,7 @@ export function TaskCommentTimeline({
           // ordinary timeline updates. Reload the newest page instead of
           // snapping back to the old around-window forever.
           const targetResolved = Boolean(
-            targetCommentId && notifiedTargetRef.current === targetCommentId,
+            targetKey && notifiedTargetRef.current === targetKey,
           );
           void load(targetResolved);
         }
@@ -219,7 +229,7 @@ export function TaskCommentTimeline({
       ac.signal,
     );
     return () => ac.abort();
-  }, [load, targetCommentId, task.id]);
+  }, [load, targetKey, task.id]);
 
   const byId = useMemo(
     () => new Map(comments.map((comment) => [comment.id, comment])),
@@ -286,19 +296,21 @@ export function TaskCommentTimeline({
         body: submitted,
         replyToCommentId: replyTo?.id,
       });
-      // Invalidate an event-triggered reload that may have started before the
-      // invoke returned. The mutation response is the authoritative optimistic
-      // row and must not be overwritten by the stale around page.
-      loadSequenceRef.current += 1;
-      setLoading(false);
+      setBody("");
+      setReplyTo(null);
+      // A notification owns its context read and scroll, even if an older
+      // submission settles first. Only supersede ordinary timeline refreshes.
+      const pendingTarget = currentTarget.current && currentTarget.current !== notifiedTargetRef.current;
+      if (!pendingTarget) {
+        loadSequenceRef.current += 1;
+        setLoading(false);
+      }
       setComments((current) => [
         ...current.filter((item) => item.id !== comment.id),
         comment,
       ]);
-      setBody("");
-      setReplyTo(null);
       requestAnimationFrame(() => {
-        scrollToComment(comment.id, "nearest");
+        if (!pendingTarget && currentTarget.current === targetKey) scrollToComment(comment.id, "nearest");
       });
     } catch (submitError) {
       // Persistence failures retain the draft. A persisted-but-rejected
@@ -307,7 +319,7 @@ export function TaskCommentTimeline({
     } finally {
       setSending(false);
     }
-  }, [body, replyTo?.id, sending, task.id, scrollToComment]);
+  }, [body, replyTo?.id, sending, task.id, targetKey, scrollToComment]);
 
   const retry = useCallback(
     async (comment: TaskComment) => {

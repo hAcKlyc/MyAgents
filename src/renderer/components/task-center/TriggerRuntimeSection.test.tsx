@@ -207,6 +207,26 @@ describe('TriggerRuntimeSection', () => {
     expect(detailApiMocks.taskRunNow).not.toHaveBeenCalled();
   });
 
+  it('uncovers the focused notification comment under narrow properties', () => {
+    vi.stubGlobal('innerWidth', 790);
+    try {
+      const task = commandTask();
+      detailApiMocks.taskGet.mockResolvedValue(task);
+      const view = (target?: string) => (
+        <TaskDetailOverlay task={task} targetCommentId={target} onClose={vi.fn()} />
+      );
+      const { rerender } = render(view());
+      const toggle = screen.getByRole('button', { name: '任务信息' });
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      rerender(view('comment-exact'));
+      fireEvent.click(screen.getByRole('button', { name: 'comment target: comment-exact' }));
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('renders Task detail as one accessible Drawer and passes the exact comment target', async () => {
     const task = {
       ...commandTask(),

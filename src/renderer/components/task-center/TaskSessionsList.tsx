@@ -5,11 +5,9 @@
 // Session has accepted the first Task turn. This keeps Task ↔ Session
 // relations durable without exposing speculative, pre-admission rows.
 //
-// Clicking a row fires `OPEN_SESSION_IN_NEW_TAB`, routed by App.tsx to a
-// freshly pre-seeded Chat tab (never hijacks the active tab). Clicking
-// also closes this detail overlay so the user immediately lands in the
-// chat they asked for.
-//
+// App owns session navigation. Keep the source drawer and draft mounted,
+// then revalidate session links when the owner tab becomes active again.
+
 // Visual language follows Task Detail hierarchy (specs/design/task_center.md §6):
 // `rounded-lg hover:bg-[var(--hover-bg)]` row with a timestamp column on
 // the left and truncated title on the right. Timestamp column is 94px
@@ -20,18 +18,14 @@ import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRightIcon, ClockIcon } from '@/components/icons';
 
-import { getSessions, type SessionMetadata } from '@/api/sessionClient';
+import type { SessionMetadata } from '@/api/sessionClient';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
 import type { Task } from '@/../shared/types/task';
+import { useTaskSessionLinks } from './useTaskSessionLinks';
 import { getSessionDisplayText } from '@/utils/sessionDisplay';
 
 interface Props {
   task: Task;
-  /**
-   * Called right before dispatching OPEN_SESSION_IN_NEW_TAB, so the parent
-   * TaskDetailOverlay can dismiss itself — otherwise the user clicks a row
-   * and nothing visible happens until they manually close the overlay.
-   */
   onBeforeOpen?: () => void;
   onAvailableSessions?: (ids: Set<string>) => void;
   onLatestResolved?: (session: SessionMetadata | null) => void;
@@ -54,49 +48,21 @@ function formatTimestamp(iso: string | number | undefined): string {
 
 export function TaskSessionsList({ task, onBeforeOpen, onLatestResolved, onAvailableSessions }: Props) {
   const { t } = useTranslation('task');
-  const [sessions, setSessions] = useState<SessionMetadata[]>([]);
-  const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const sessionIdsKey = task.sessionIds.join(',');
+  const refresh = useMemo(() => ({ sessionIdsKey, retry }), [sessionIdsKey, retry]);
+  const { sessions: all, loading, failed } = useTaskSessionLinks(undefined, refresh);
   const [visibleCount, setVisibleCount] = useState(MAX_VISIBLE);
 
-  // An existing Task can span multiple primary directories. Match by its saved Session IDs.
-  const sessionIdsKey = task.sessionIds.join(',');
+  const sessions = useMemo(() => {
+    const ids = new Set(task.sessionIds);
+    return all.filter(session => ids.has(session.id)).sort((a, b) =>
+      new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime() || b.id.localeCompare(a.id)
+    );
+  }, [all, task.sessionIds]);
   useEffect(() => {
-    let cancelled = false;
-    void getSessions()
-      .then((all) => {
-        if (cancelled) return;
-        const idSet = new Set(sessionIdsKey.split(',').filter(Boolean));
-        const matched = all.filter((s) => idSet.has(s.id));
-        // Sort by lastActiveAt desc so newest executions surface first.
-        // Tie-break on session id for deterministic rendering when two
-        // executions land in the same second.
-        matched.sort((a, b) => {
-          const ta = new Date(a.lastActiveAt).getTime();
-          const tb = new Date(b.lastActiveAt).getTime();
-          if (tb !== ta) return tb - ta;
-          return a.id < b.id ? 1 : -1;
-        });
-        setFailed(false);
-        setSessions(matched);
-        onAvailableSessions?.(new Set(all.map(item => item.id)));
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          console.warn('[TaskSessionsList] fetch sessions failed', err);
-          setFailed(true);
-          setSessions([]);
-          onAvailableSessions?.(new Set());
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [sessionIdsKey, retry, onAvailableSessions]);
+    onAvailableSessions?.(new Set(all.map(session => session.id)));
+  }, [all, onAvailableSessions]);
   useEffect(() => {
     onLatestResolved?.(sessions.find(s => s.id === task.lastExecution?.sessionId && task.sessionIds.includes(s.id)) ?? null);
   }, [sessions, task.sessionIds, task.lastExecution?.sessionId, onLatestResolved]);
