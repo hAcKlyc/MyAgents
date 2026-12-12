@@ -119,6 +119,7 @@ import { useTabState, useTabActive } from '@/context/TabContext';
 import { resolveSessionRestorePresentation } from '@/context/sessionRestoreGuards';
 import { useChatScrollController } from '@/hooks/useChatScrollController';
 import { useChatScrollModel } from '@/hooks/useChatScrollModel';
+import { readChatViewport } from '@/utils/chatScrollGeometry';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
 import { useProjectCapabilities } from '@/hooks/useProjectCapabilities';
 import {
@@ -577,7 +578,7 @@ const SessionTitleEditor = forwardRef<
         />
       ) : (
         <span
-          className="block truncate cursor-pointer px-1.5 py-0.5 text-sm font-medium text-[var(--ink-subtle)] hover:text-[var(--ink)] transition-colors"
+          className="block truncate cursor-pointer px-1.5 py-0.5 text-sm font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] transition-colors"
           onClick={() => setEditing(true)}
           title={t('shell.sessionTitle.renameTitle')}
         >
@@ -5816,7 +5817,7 @@ export default function Chat({
     onStartupItemsRendered(rows);
     const scroller = scrollerRef.current;
     if (!historyTrace || !isActive || isViewportRecoveryFenced || reportedHistoryTrace.current === historyTrace || !scroller) return;
-    const viewport = scroller.getBoundingClientRect();
+    const viewport = readChatViewport(scroller);
     if (viewport.height <= 0) return;
     if (!historyTargetId || !rows.some(row => row.id === historyTargetId)) return;
     const rect = scroller.querySelector(`[data-chat-search-scope][data-message-id="${CSS.escape(historyTargetId)}"]`)?.getBoundingClientRect();
@@ -6408,7 +6409,7 @@ export default function Chat({
           data-chat-conversation
         >
           {/* Compact header - single row */}
-          <div className="relative z-10 flex h-12 flex-shrink-0 items-center justify-between bg-[var(--paper-elevated)] px-4 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-3 after:bg-gradient-to-b after:from-[var(--paper-elevated)] after:to-[var(--paper-elevated-a0)]">
+          <div data-chat-header className="relative z-10 flex shrink-0 items-center justify-between px-4">
             <div className="flex min-w-0 items-center gap-2">
               {/* Project name */}
               {agentDir && (
@@ -6590,10 +6591,11 @@ export default function Chat({
             </div>
           </div>
 
-          {/* Content area with relative positioning for floating input */}
+          {/* The conversation clips the scroller above the header. Keep this
+              inner box at the readable origin for overlays and drag targets. */}
           <div
             ref={chatContentRef}
-            className="relative flex flex-1 flex-col overflow-hidden"
+            className="relative flex min-h-0 flex-1 flex-col"
             {...dragHandlers}
           >
             {/* In-page text finder — Cmd/Ctrl+F */}
@@ -6660,26 +6662,28 @@ export default function Chat({
               would just duplicate it. notice/info-severity reasons (max_turns,
               prompt_too_long, etc.) still render alongside agentError since they
               carry actionable signals agentError doesn't. */}
-            <TerminalReasonBanner
-              reason={agentError ? null : lastTerminalReason}
-              onDismiss={() => setLastTerminalReason(null)}
-              onNewSession={handleNewSession}
-              onDiagnose={handleDiagnoseTerminalReason}
-            />
+            <div data-chat-notices className="contents">
+              <TerminalReasonBanner
+                reason={agentError ? null : lastTerminalReason}
+                onDismiss={() => setLastTerminalReason(null)}
+                onNewSession={handleNewSession}
+                onDiagnose={handleDiagnoseTerminalReason}
+              />
 
-            {/* Issue #194 — external-runtime self-diagnostic banner. Only renders
-              for actionable auth/runtime/extension failures. Normal lifecycle
-              and isolated diagnostic failures stay in diagnostics/logs. */}
-            <RuntimeDiagnosticsBanner
-              diagnostics={runtimeDiagnostics}
-              onDiagnose={handleDiagnoseRuntimeDiagnostics}
-            />
+              {/* Issue #194 — external-runtime self-diagnostic banner. Only renders
+                for actionable auth/runtime/extension failures. Normal lifecycle
+                and isolated diagnostic failures stay in diagnostics/logs. */}
+              <RuntimeDiagnosticsBanner
+                diagnostics={runtimeDiagnostics}
+                onDiagnose={handleDiagnoseRuntimeDiagnostics}
+              />
 
-            {discussionId && <TaskDiscussionRecovery discussionId={discussionId} messages={historyMessages} active={!showStartupOverlay || !!agentError || !!startupError} onRetryStartup={startupError ? onRetryStartup : undefined} onRestore={input => {
-              initialMessageConsumedRef.current = true;
-              onInitialMessageConsumedRef.current?.();
-              chatInputRef.current?.setValue(input.text, { primaryContext: input.primaryContext, requiredSystemSkill: input.requiredSystemSkill });
-            }} />}
+              {discussionId && <TaskDiscussionRecovery discussionId={discussionId} messages={historyMessages} active={!showStartupOverlay || !!agentError || !!startupError} onRetryStartup={startupError ? onRetryStartup : undefined} onRestore={input => {
+                initialMessageConsumedRef.current = true;
+                onInitialMessageConsumedRef.current?.();
+                chatInputRef.current?.setValue(input.text, { primaryContext: input.primaryContext, requiredSystemSkill: input.requiredSystemSkill });
+              }} />}
+            </div>
 
             {agentError &&
               (() => {
@@ -6709,7 +6713,7 @@ export default function Chat({
                   lastUserMsg.deliveryStatus === 'failed' || currentRuntime !== 'antigravity'
                 );
                 return (
-                  <div className="relative z-10 flex-shrink-0 border-b border-[var(--line)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink)]">
+                  <div data-chat-notices className="relative z-10 flex-shrink-0 border-b border-[var(--line)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink)]">
                     <div className="mx-auto flex max-w-3xl items-start gap-2">
                       <WarningIcon className="mt-0.5 h-4 w-4 flex-shrink-0 text-[var(--accent)]" />
                       <div className="flex-1">

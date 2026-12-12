@@ -1134,10 +1134,11 @@
       "noProviders": "还没有可用的供应商 —— 请先到「设置 → 模型供应商」添加 API Key 或完成订阅登录。",
       "openProviderSettings": "打开模型供应商设置 →",
       "runtimeChanged": "已切换为 {{label}}，新开 Tab 后生效",
-      "cliSessionSettingsNotice": "会话使用本机 {{runtime}} 及其登录账号。这里设置新会话的默认值。所选工具会追加到 CLI 自有工具中。",
-      "externalRuntimeNotice": "当前 Agent 工作区的运行环境已设置为 {{runtime}}。无论你在 MyAgents 客户端或通过绑定的聊天机器人与 AI 对话，均将直接调用本机已安装的 {{runtime}} 来执行，效果等同于在终端中使用。因此供应商配置、支持的模型、MCP 工具、权限规则等均由 {{runtime}} 自身管理，如需调整请在其设置中修改。",
-      "proxyMyAgents": "跟随 MyAgents 网络代理设置",
-      "proxyTerminal": "跟随本机终端设置",
+      "runtimeHelp": "运行环境说明",
+      "cliSessionSettingsNotice": "使用本机 {{runtime}} 和已登录的账号。所选工具会追加到 CLI 自带的工具中。",
+      "externalRuntimeNotice": "桌面端和已绑定渠道的对话都使用本机 {{runtime}}。请在 {{runtime}} 中配置供应商、模型、MCP 工具和权限。",
+      "proxyMyAgents": "跟随 MyAgents 设置",
+      "proxyTerminal": "跟随本机终端",
       "defaultValue": "默认",
       "noToolsSummary": "未启用工具",
       "noPluginsSummary": "未启用插件",
@@ -1145,8 +1146,7 @@
       "enabled": "已启用",
       "disabled": "已禁用",
       "runningChannelsHint": "有运行中的 Channel，请先停止",
-      "newChats": "新对话配置",
-      "newChatsHint": "不影响已有对话"
+      "newChats": "新对话配置"
     },
     "permission": {
       "auto": "请求批准",

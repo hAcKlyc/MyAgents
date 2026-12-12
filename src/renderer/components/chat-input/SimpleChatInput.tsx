@@ -1417,8 +1417,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
         <div className={`relative border border-[var(--line)] bg-[var(--paper-elevated)] shadow-md ${
           hasStatusBar
-            ? 'rounded-b-2xl rounded-t-none border-t-0'  // StatusBar visible: no top rounded, no top border
-            : 'rounded-2xl'  // Normal: fully rounded
+            ? 'rounded-b-workspace rounded-t-none border-t-0'
+            : 'rounded-workspace'
         }`}>
           {/* Clickable area for focus - covers input area but not toolbar */}
           <div

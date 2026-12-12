@@ -222,8 +222,10 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.getByText('New chat defaults')).toBeInTheDocument();
     expect(screen.getByText('Runtime')).toBeInTheDocument();
     expect(screen.getByText('Network proxy')).toBeInTheDocument();
-    expect(screen.getByText('Follow MyAgents proxy settings')).toBeInTheDocument();
-    expect(screen.getByText('Follow local terminal settings')).toBeInTheDocument();
+    expect(screen.queryByText('Existing chats stay unchanged')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'About this runtime' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Network proxy Follow MyAgents settings' })).toBeInTheDocument();
+    expect(screen.queryByText('Follow local terminal')).not.toBeInTheDocument();
     expect(screen.getByRole('group', { name: 'Agent mode' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: 'Agent assistant' })).toBeChecked();
 

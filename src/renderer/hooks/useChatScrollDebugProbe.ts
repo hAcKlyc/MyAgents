@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { ListItem, ListRange } from 'react-virtuoso';
 
+import { readChatViewport } from '@/utils/chatScrollGeometry';
 import type { Message as MessageType } from '@/types/chat';
 
 const DEBUG_STORAGE_KEY = 'myagents:chat-scroll-debug';
@@ -16,7 +17,7 @@ function isProbeEnabled(): boolean {
 }
 
 function topAnchor(scroller: HTMLElement): { messageId: string; offset: number } | null {
-  const scrollerRect = scroller.getBoundingClientRect();
+  const scrollerRect = readChatViewport(scroller);
   const scopes = Array.from(scroller.querySelectorAll<HTMLElement>(MESSAGE_SCOPE_SELECTOR));
   for (const scope of scopes) {
     const rect = scope.getBoundingClientRect();
@@ -29,7 +30,7 @@ function topAnchor(scroller: HTMLElement): { messageId: string; offset: number }
 }
 
 function visibleRowHeights(scroller: HTMLElement): Array<{ messageId: string; height: number }> {
-  const scrollerRect = scroller.getBoundingClientRect();
+  const scrollerRect = readChatViewport(scroller);
   return Array.from(scroller.querySelectorAll<HTMLElement>(MESSAGE_SCOPE_SELECTOR))
     .flatMap((scope) => {
       const rect = scope.getBoundingClientRect();

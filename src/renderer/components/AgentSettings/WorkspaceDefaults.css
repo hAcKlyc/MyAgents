@@ -25,7 +25,8 @@
 .workspace-defaults > :is(.workspace-runtime, .workspace-choice):is(:hover, :has(button[aria-expanded="true"])) {
   background: var(--hover-bg);
 }
-.workspace-defaults > :is(.workspace-runtime, .workspace-choice) button {
+.workspace-defaults > .workspace-runtime > div > button:first-child,
+.workspace-defaults > .workspace-choice > button {
   position: static;
   min-height: 3rem;
   padding: 0;
@@ -34,10 +35,30 @@
   color: var(--ink);
   font-weight: 600;
 }
-.workspace-defaults > :is(.workspace-runtime, .workspace-choice) button::after {
+.workspace-defaults > .workspace-runtime > div > button:first-child::after,
+.workspace-defaults > .workspace-choice > button::after {
   content: '';
   position: absolute;
   inset: 0;
+}
+/* A pressed transform would move the containing block for ::after from
+   the row to the button, losing clicks on the label before mouseup. */
+.workspace-defaults > .workspace-runtime > div > button:first-child:active,
+.workspace-defaults > .workspace-choice > button[aria-expanded]:active {
+  transform: none;
+}
+.workspace-defaults > .workspace-runtime > div > button:first-child:focus-visible,
+.workspace-defaults > .workspace-choice > button:focus-visible {
+  outline-offset: -2px;
+}
+/* Leave room for a separate help button beside the name, with the selector
+   still covering the row and its chevron aligned to the other fields. */
+.workspace-runtime-with-help > button:first-child {
+  width: auto;
+}
+.workspace-runtime-with-help > button:first-child > svg:last-child {
+  position: absolute;
+  right: 1rem;
 }
 .workspace-defaults > div.workspace-choice button {
   min-height: 2.75rem;
@@ -55,6 +76,9 @@
 .workspace-defaults:lang(en) {
   --workspace-field-label-width: 5rem;
 }
+.workspace-defaults:lang(en):has(> .workspace-proxy) > :not(.workspace-effort, .workspace-tools) {
+  --workspace-field-label-width: 6.25rem;
+}
 .workspace-defaults:lang(en) > .workspace-effort > label {
   width: max-content;
 }
@@ -64,7 +88,7 @@
     --workspace-field-label-width: 3.75rem;
   }
   /* A model without an effort selector occupies the whole row. */
-  .workspace-defaults > .workspace-choice {
+  .workspace-defaults > .workspace-choice:not(.workspace-proxy) {
     grid-column: auto;
   }
   .workspace-defaults > .workspace-model:not(:has(+ .workspace-effort)) {

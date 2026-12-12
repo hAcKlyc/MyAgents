@@ -7,7 +7,7 @@ import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import './WorkspaceDefaults.css';
-import { CheckIcon, ChevronDownIcon } from '@/components/icons';
+import { CheckIcon, ChevronDownIcon, InfoIcon } from '@/components/icons';
 import { useConfig } from '@/hooks/useConfig';
 import { useAvailableProviders } from '@/hooks/useAvailableProviders';
 import { getAllMcpServers, getEnabledMcpServerIds } from '@/config/configService';
@@ -36,6 +36,8 @@ import {
   ordinaryProviderDefaults, projectProvidersForRuntime,
 } from '@/utils/runtimeProviderProjection';
 
+const choiceOptionClass = 'flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent-warm-muted)] aria-pressed:text-[var(--accent-warm)]';
+
 interface WorkspaceBasicsSectionProps {
   project: Project | undefined;
   agent: AgentConfig | undefined;
@@ -51,7 +53,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const credentialedProviders = useAvailableProviders();
   const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
-  const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'mcp' | null>(null);
+  const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'mcp' | 'runtimeHelp' | 'proxy' | null>(null);
   useCloseLayer(() => { if (!openPopup) return false; setOpenPopup(null); return true; }, openPopup ? 260 : -1);
   const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
   const [globalEnabledMcp, setGlobalEnabledMcp] = useState<string[]>([]);
@@ -59,6 +61,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const effortButtonRef = useRef<HTMLButtonElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
+  const runtimeHelpRef = useRef<HTMLButtonElement>(null);
 
   const runtimeDetection = useRuntimeDetections();
   // Unset Agents follow the root default; explicit choices remain authoritative.
@@ -305,14 +308,27 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
 
   return (
     <section>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-1">
-        <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.basics.newChats')}</h3>
-        <span className="text-xs text-[var(--ink-muted)]">{t('agentSettings.basics.newChatsHint')}</span>
-      </div>
+      <h3 className="mb-3 text-base font-semibold text-[var(--ink)]">{t('agentSettings.basics.newChats')}</h3>
       <div className="workspace-defaults overflow-hidden rounded-xl border border-[var(--line)] text-sm">
         {runtimeSelectorAvailable && (
           <WorkspaceRuntimeField compact value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
-            detection={runtimeDetection} onChange={handleRuntimeChange} />
+            detection={runtimeDetection} onChange={handleRuntimeChange}
+            help={usesSystemCli && (
+              <>
+                <button type="button" ref={runtimeHelpRef} aria-expanded={openPopup === 'runtimeHelp'}
+                  aria-label={t('agentSettings.basics.runtimeHelp')}
+                  className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]"
+                  onClick={() => setOpenPopup(openPopup === 'runtimeHelp' ? null : 'runtimeHelp')}>
+                  <InfoIcon className="size-4" />
+                </button>
+                <Popover open={openPopup === 'runtimeHelp'} anchorRef={runtimeHelpRef} onClose={() => setOpenPopup(null)}
+                  placement="bottom-start" className="max-w-[min(20rem,85vw)] px-3 py-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  {t(systemModelRuntime ? 'agentSettings.basics.cliSessionSettingsNotice' : 'agentSettings.basics.externalRuntimeNotice', {
+                    runtime: currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code' : 'Codex',
+                  })}
+                </Popover>
+              </>
+            )} />
         )}
 
         {/* Product provider/model configuration is shared by Builtin and DSH. */}
@@ -381,7 +397,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
                   key={level}
                   type="button"
                   aria-pressed={effectiveReasoningEffort === level}
-                  className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent-warm-muted)] aria-pressed:text-[var(--accent-warm)]"
+                  className={choiceOptionClass}
                   onClick={() => handleEffortSelect(level)}
                 >
                   {level === 'default' ? defaultEffortLabel : level}
@@ -451,25 +467,22 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
           </div>
         )}
 
-        {runtimeSelectorAvailable && usesSystemCli && (
-          <>
-            {agent && <WorkspaceProxy agent={agent} preference={preference} />}
-            <p className="bg-[var(--paper-inset)] px-4 py-2.5 text-xs leading-relaxed text-[var(--ink-muted)]">
-              {t(systemModelRuntime ? 'agentSettings.basics.cliSessionSettingsNotice' : 'agentSettings.basics.externalRuntimeNotice', {
-                runtime: currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code' : 'Codex',
-              })}
-            </p>
-          </>
+        {runtimeSelectorAvailable && usesSystemCli && agent && (
+          <WorkspaceProxy agent={agent} preference={preference} open={openPopup === 'proxy'}
+            onOpenChange={open => setOpenPopup(open ? 'proxy' : null)} />
         )}
       </div>
     </section>
   );
 }
 
-function WorkspaceProxy({ agent, preference }: {
+function WorkspaceProxy({ agent, preference, open, onOpenChange }: {
   agent: AgentConfig;
   preference: ReturnType<typeof agentRuntimePreferenceForRuntime>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 }) {
+  const anchor = useRef<HTMLButtonElement>(null);
   const { t } = useTranslation('settings');
   const { t: tChat } = useTranslation('chat');
   const toast = useToast();
@@ -485,37 +498,39 @@ function WorkspaceProxy({ agent, preference }: {
     rawPolicy === 'terminal' ? 'terminal' : 'myagents';
 
   const onSelect = (next: 'myagents' | 'terminal') => {
+    onOpenChange(false);
+    anchor.current?.focus({ preventScroll: true });
+    if (next === proxyMode) return;
     void patchAgentConfig(agent.id, { runtimeConfigPatch: { preference, fields: { envPolicy: { proxy: next } } } })
       .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
   };
 
-  const proxyOptions = [
-    { value: 'myagents', label: t('agentSettings.basics.proxyMyAgents') },
-    { value: 'terminal', label: t('agentSettings.basics.proxyTerminal') },
-  ] as const;
+  const labels = {
+    myagents: t('agentSettings.basics.proxyMyAgents'),
+    terminal: t('agentSettings.basics.proxyTerminal'),
+  };
   const groupLabel = t('agentSettings.basics.networkProxy');
 
   return (
-    <div className="flex items-center gap-2 px-4 py-1.5">
+    <div className="workspace-choice workspace-proxy">
       <span className={workspaceFieldLabelClass}>{groupLabel}</span>
-      <div role="radiogroup" aria-label={groupLabel}
-        className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
-        {proxyOptions.map(({ value, label }) => (
-          <label key={value} className="relative min-w-0">
-            <input
-              type="radio"
-              name={`proxy-policy-${agent.id}`}
-              value={value}
-              checked={proxyMode === value}
-              onChange={() => onSelect(value)}
-              className="peer sr-only"
-            />
-            <span className="flex h-full min-h-8 cursor-pointer items-center justify-center break-words rounded-[var(--radius-sm)] px-2.5 py-1 text-center text-sm leading-snug text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-1 peer-focus-visible:outline-[var(--accent)]">
-              {label}
-            </span>
-          </label>
+      <button type="button" ref={anchor} aria-expanded={open} aria-label={`${groupLabel} ${labels[proxyMode]}`}
+        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+        onClick={() => onOpenChange(!open)}>
+        <span>{labels[proxyMode]}</span>
+        <ChevronDownIcon className="size-3.5 shrink-0 text-[var(--ink-subtle)]" />
+      </button>
+      <Popover open={open} onClose={() => onOpenChange(false)} anchorRef={anchor} placement="bottom-start"
+        className="w-56 max-w-[calc(100vw-16px)] rounded-xl p-1.5">
+        {(['myagents', 'terminal'] as const).map(value => (
+          <button key={value} type="button" aria-pressed={proxyMode === value}
+            className={choiceOptionClass}
+            onClick={() => onSelect(value)}>
+            {labels[value]}
+            {proxyMode === value && <CheckIcon aria-hidden="true" className="size-4 shrink-0" />}
+          </button>
         ))}
-      </div>
+      </Popover>
     </div>
   );
 }

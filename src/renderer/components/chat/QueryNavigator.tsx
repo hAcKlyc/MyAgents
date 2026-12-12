@@ -4,6 +4,7 @@
 
 import { memo, useLayoutEffect, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { Message } from '../../types/chat';
+import { chatViewportElement } from '../../utils/chatScrollGeometry';
 import { parseLeadingSystemReminder } from '../../../shared/systemReminder';
 
 /** Minimum user queries to show the navigator */
@@ -124,7 +125,7 @@ const QueryNavigator = memo(function QueryNavigator({
         }
       },
       {
-        root: container,
+        root: chatViewportElement(container),
         rootMargin: '0px 0px -60% 0px',
         threshold: 0,
       },

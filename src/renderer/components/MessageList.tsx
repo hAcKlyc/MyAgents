@@ -413,7 +413,12 @@ const VirtuosoFooter = memo(function VirtuosoFooter({
 function MessageListFooter({ context }: { context?: MessageListContext }) {
   return context ? <VirtuosoFooter {...context.footer} /> : null;
 }
-const VIRTUOSO_COMPONENTS = { Footer: MessageListFooter };
+// Let Virtuoso measure the space before the first message. The scroller
+// extends upward by the same amount, preserving the scroll range and tail.
+function MessageListHeader() {
+  return <div aria-hidden="true" style={{ height: 'var(--chat-header-overlap, 0px)' }} />;
+}
+const VIRTUOSO_COMPONENTS = { Header: MessageListHeader, Footer: MessageListFooter };
 
 // ── No custom Scroller/List components ──
 // Tested: custom Scroller (py-3 padding) and List (mx-auto max-w-3xl) break Virtuoso's
@@ -974,7 +979,8 @@ const MessageList = memo(function MessageList({
     <MessageListPresentationContext.Provider value={canLayoutVirtualList}>
     <div
       ref={viewportRootRef}
-        className="relative flex-1 markdown-wide-surface"
+      data-chat-readable-viewport
+      className="relative min-h-0 flex-1 markdown-wide-surface"
       data-streaming={isStreaming || undefined}
       data-viewport-phase={
         isViewportRecoveryFenced
@@ -1043,8 +1049,13 @@ const MessageList = memo(function MessageList({
         skipAnimationFrameInResizeObserver={
           !canLayoutVirtualList || !isLargeRowShrinking
         }
-        className="h-full"
         style={{
+          position: 'absolute',
+          zIndex: 0,
+          insetInline: 0,
+          bottom: 0,
+          height: 'calc(100% + var(--chat-header-overlap, 0px))',
+          scrollPaddingTop: 'var(--chat-header-overlap, 0px)',
           overscrollBehavior: 'none',
           scrollbarGutter: 'stable',
           overflowAnchor: 'none',

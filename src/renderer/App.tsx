@@ -5044,7 +5044,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             historyTagIntent={historyTagIntent}
             onHistoryTagIntentConsumed={handleHistoryTagIntentConsumed}
           />
-          <div className="flex min-w-0 flex-1 flex-col" data-tab-workspace>
+          <div className="flex min-w-0 flex-1 flex-col bg-[var(--global-sidebar-bg)]" data-tab-workspace>
             {/* Chrome-style titlebar with tabs */}
             <CustomTitleBar
               updateReady={updateReady}
@@ -5069,7 +5069,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             {/* Tab content - only Chat views need TabProvider for sidecar communication */}
             <div
               ref={contentRef}
-              className="relative flex-1 overflow-hidden"
+              className="relative flex-1 overflow-hidden rounded-workspace bg-[var(--paper)]"
               data-tab-content-workspace
             >
               {tabs.map((tab) => (

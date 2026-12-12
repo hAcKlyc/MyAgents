@@ -1134,10 +1134,11 @@
       "noProviders": "No available providers yet. Add an API key or complete subscription login in Settings → Model Providers first.",
       "openProviderSettings": "Open Model Provider settings →",
       "runtimeChanged": "Switched to {{label}}. New tabs will use it.",
-      "cliSessionSettingsNotice": "Sessions use the local {{runtime}} and its signed-in account. Set defaults for new sessions here. Selected tools are added to the tools configured in the CLI.",
-      "externalRuntimeNotice": "This Agent workspace now uses {{runtime}}. Conversations from MyAgents or bound Channels will call the locally installed {{runtime}} directly, just like using it in a terminal. Provider settings, supported models, MCP tools, and permission rules are managed by {{runtime}} itself. Change them in that runtime's own settings.",
-      "proxyMyAgents": "Follow MyAgents proxy settings",
-      "proxyTerminal": "Follow local terminal settings",
+      "runtimeHelp": "About this runtime",
+      "cliSessionSettingsNotice": "Chats use the local {{runtime}} and its signed-in account. Selected tools are added to the CLI’s own tools.",
+      "externalRuntimeNotice": "Desktop chats and bound channels use the local {{runtime}}. Configure providers, models, MCP tools, and permissions in {{runtime}}.",
+      "proxyMyAgents": "Follow MyAgents settings",
+      "proxyTerminal": "Follow local terminal",
       "defaultValue": "Default",
       "noToolsSummary": "No tools enabled",
       "noPluginsSummary": "No plugins enabled",
@@ -1145,8 +1146,7 @@
       "enabled": "Enabled",
       "disabled": "Disabled",
       "runningChannelsHint": "Stop running Channels first",
-      "newChats": "New chat defaults",
-      "newChatsHint": "Existing chats stay unchanged"
+      "newChats": "New chat defaults"
     },
     "permission": {
       "auto": "Ask for approval",

@@ -1,5 +1,5 @@
 import { useCloseLayer } from '@/hooks/useCloseLayer';
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { ChevronRightIcon, ChevronDownIcon } from '@/components/icons';
@@ -83,8 +83,9 @@ export function permissionText(mode: string | null | undefined, t: TFunction<'se
     description: t(`agentSettings.permission.${value}Description`) };
 }
 
-export function WorkspaceRuntimeField({ value, detection, onChange, allowUnavailable, compact }: {
+export function WorkspaceRuntimeField({ value, detection, onChange, allowUnavailable, compact, help }: {
   compact?: boolean;
+  help?: ReactNode;
   value: RuntimeOption;
   detection: ReturnType<typeof useRuntimeDetections>;
   onChange: (value: RuntimeOption) => void;
@@ -95,10 +96,11 @@ export function WorkspaceRuntimeField({ value, detection, onChange, allowUnavail
   return (
     <div className={compact ? 'workspace-runtime' : 'flex items-center gap-3'}>
       <span className={workspaceFieldLabelClass}>{t('agentSettings.basics.runtime')}</span>
-      <div className="min-w-0 flex-1">
+      <div className={help ? 'workspace-runtime-with-help flex min-w-0 flex-1 items-center gap-1 pr-6' : 'min-w-0 flex-1'}>
         <RuntimeSelector managedCodexConfig={config} value={value} detections={detection.detections}
           detecting={detection.detecting} detectionFailed={detection.detectionFailed} onDetectAgain={detection.retry}
           onChange={onChange} variant="panel" allowUnavailable={allowUnavailable} />
+        {help}
       </div>
     </div>
   );

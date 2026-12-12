@@ -32,7 +32,7 @@ function GoalDraftStatusBar({ onSettings, onCancel }: GoalDraftStatusBarProps) {
   const { t } = useTranslation('task');
 
   return (
-    <div className="flex items-center justify-between gap-3 rounded-t-lg border border-b-0 border-[var(--heartbeat-border)] bg-[var(--heartbeat-bg)] px-3 py-2">
+    <div className="flex items-center justify-between gap-3 border border-b-0 border-[var(--heartbeat-border)] bg-[var(--heartbeat-bg)] px-3 py-2 first:rounded-t-workspace">
       <div className="flex min-w-0 items-center gap-2">
         <FlagIcon className="h-4 w-4 shrink-0 text-[var(--heartbeat)]" />
         <span className="shrink-0 text-sm font-medium text-[var(--heartbeat)]">
@@ -121,7 +121,7 @@ function GoalRuntimeStatusBar({
 
   return (
     <div
-      className="flex items-center justify-between gap-3 border border-b-0 px-3 py-2 first:rounded-t-lg"
+      className="flex items-center justify-between gap-3 border border-b-0 px-3 py-2 first:rounded-t-workspace"
       style={{
         borderColor: `color-mix(in srgb, ${color} 24%, transparent)`,
         backgroundColor: `color-mix(in srgb, var(--paper) 92%, ${color})`,

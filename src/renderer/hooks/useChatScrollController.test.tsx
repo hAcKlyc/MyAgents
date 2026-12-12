@@ -141,6 +141,36 @@ describe('useChatScrollController', () => {
     expect(isCurrent?.()).toBe(false);
   });
 
+  it('anchors and navigates below the translucent header without shifting the tail', () => {
+    const viewport = document.createElement('div');
+    viewport.dataset.chatReadableViewport = '';
+    const scroller = document.createElement('div');
+    viewport.append(scroller);
+    controls.scrollerRef.current = scroller;
+    setRect(viewport, { top: 88, bottom: 640 });
+    setRect(scroller, { top: 72, bottom: 640 });
+    for (const [id, top] of [['behind', 72], ['visible', 90]] as const) {
+      const row = document.createElement('div');
+      row.dataset.chatSearchScope = '';
+      row.dataset.messageId = id;
+      setRect(row, { top, bottom: top + 14 });
+      scroller.append(row);
+    }
+    const { result } = renderHook(() => useChatScrollController({
+      messages: [msg('behind'), msg('visible'), msg('later')], isActive: true,
+    }));
+    act(() => result.current.onViewportAdmissionChanged(true, 0));
+    expect(result.current.captureAnchor('reading')).toMatchObject({
+      messageId: 'visible', offsetFromViewportTop: 2,
+    });
+    act(() => result.current.scrollToQuery('later'));
+    expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 2, offset: -16 }));
+    act(() => { result.current.scrollToMessage('later', { align: 'center' }); });
+    expect(controls.scrollToIndex).toHaveBeenLastCalledWith(expect.objectContaining({ index: 2, offset: -8 }));
+    act(() => { result.current.scrollToMessage('later', { align: 'end' }); });
+    expect(controls.scrollToIndex.mock.lastCall?.[0].offset ?? 0).toBe(0);
+  });
+
   it('positions only the requested query after measurement settles under its latest index', () => {
     const scroller = document.createElement('div');
     Object.defineProperties(scroller, { scrollHeight: { value: 1200 }, clientHeight: { value: 270 } });

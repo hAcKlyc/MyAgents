@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -89,6 +89,8 @@ describe('Workspace basics menus', () => {
     { family: 'managed-provider', id: 'managed-codex' },
   ] as const)('orders model, reasoning effort, permissions and tools for $id', async runtimePreference => {
     render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} />);
+    expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '运行环境说明' })).not.toBeInTheDocument();
     const labels = ['模型', '推理强度', '权限', '工具'];
     const rows = await Promise.all(labels.map(async label =>
       (await screen.findByText(label)).parentElement,
@@ -204,7 +206,26 @@ describe('Workspace basics menus', () => {
       { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
   });
 
-  it('uses two short proxy options and saves the chosen policy only for system Codex', async () => {
+  it.each(['codex', 'antigravity', 'claude-code'] as const)('keeps the local %s notice behind runtime help', async runtime => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={project} agent={{
+      ...agent, runtime, runtimePreference: { family: 'external', id: runtime },
+    }} />);
+    const help = screen.getByRole('button', { name: '运行环境说明' });
+    const notice = /使用本机 (Codex|Antigravity CLI|Claude Code)/;
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    expect(screen.queryByText('不影响已有对话')).not.toBeInTheDocument();
+    await user.click(help);
+    expect(await screen.findByText(notice)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '网络代理 跟随 MyAgents 设置' }));
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '跟随 MyAgents 设置', pressed: true })).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('button', { name: '跟随本机终端' })).not.toBeInTheDocument();
+    expect(mocks.patchAgent).not.toHaveBeenCalled();
+  });
+
+  it('saves a changed proxy policy only for system Codex and closes the menu', async () => {
     const user = userEvent.setup();
     mocks.patchAgent.mockResolvedValueOnce(undefined);
     const codexAgent: AgentConfig = {
@@ -212,13 +233,15 @@ describe('Workspace basics menus', () => {
       runtimeConfig: { source: 'system-cli', envPolicy: { proxy: 'terminal' } },
     };
     const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} />);
-    const group = await screen.findByRole('radiogroup', { name: '网络代理' });
-    const myagents = within(group).getByRole('radio', { name: '跟随 MyAgents 网络代理设置' });
-    const terminal = within(group).getByRole('radio', { name: '跟随本机终端设置' });
-    expect(within(group).getAllByRole('radio')).toEqual([myagents, terminal]);
-    expect(terminal).toBeChecked();
-
-    await user.click(myagents);
+    const trigger = screen.getByRole('button', { name: '网络代理 跟随本机终端' });
+    await user.click(trigger);
+    await user.click(await screen.findByRole('button', { name: '跟随本机终端', pressed: true }));
+    expect(mocks.patchAgent).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await user.click(trigger);
+    await user.click(await screen.findByRole('button', { name: '跟随 MyAgents 设置', pressed: false }));
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
     expect(mocks.patchAgent).toHaveBeenCalledWith(codexAgent.id, {
       runtimeConfigPatch: { preference: codexAgent.runtimePreference, fields: { envPolicy: { proxy: 'myagents' } } },
     });
@@ -229,7 +252,7 @@ describe('Workspace basics menus', () => {
     };
     rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} />);
     expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
-    expect(screen.queryByRole('radiogroup', { name: '网络代理' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^网络代理/ })).not.toBeInTheDocument();
   });
 
   it.each(['managed-provider', 'system-cli'] as const)('uses native Codex permissions for %s', async source => {
