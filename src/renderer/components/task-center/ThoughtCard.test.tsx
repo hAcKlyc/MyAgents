@@ -43,6 +43,28 @@ describe('ThoughtCard', () => {
     expect(changed).toHaveBeenCalledWith(null);
   });
 
+  it.each(['取消', '删除'])('respects keyboard focus on %s in the delete confirmation', async action => {
+    const user = userEvent.setup();
+    remove.mockClear();
+    const changed = vi.fn();
+    render(<ThoughtCard thought={THOUGHT} onChanged={changed} />);
+    await user.click(screen.getByTitle('更多操作'));
+    await user.click(screen.getByRole('button', { name: '删除' }));
+    const target = screen.getByRole('button', { name: action });
+    await user.tab();
+    expect(screen.getByRole('button', { name: '取消' })).toHaveFocus();
+    if (action === '删除') await user.tab();
+    expect(target).toHaveFocus();
+    await user.keyboard('{Control>}{Enter}{/Control}');
+    expect(remove).not.toHaveBeenCalled();
+    expect(target).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const expected = action === '取消' ? 0 : 1;
+    expect(remove).toHaveBeenCalledTimes(expected);
+    expect(changed).toHaveBeenCalledTimes(expected);
+  });
+
   it('enters inline editing from the whole card with one click', async () => {
     const user = userEvent.setup();
     render(<ThoughtCard thought={THOUGHT} onChanged={vi.fn()} />);
