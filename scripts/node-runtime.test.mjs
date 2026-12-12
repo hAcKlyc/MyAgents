@@ -26,7 +26,7 @@ function fixture(t) {
 function unixTree(root, npmVersion = versions.npm) {
   put(join(root, 'bin/node'), `#!/bin/sh\necho v${versions.node}\n`, true);
   for (const [cmd, cli] of [['npm', 'npm-cli'], ['npx', 'npx-cli']]) {
-    put(join(root, 'bin', cmd), '#!/bin/sh\nexit 0\n', true);
+    put(join(root, 'bin', cmd), `#!/bin/sh\necho ${npmVersion}\n`, true);
     put(join(root, 'lib/node_modules/npm/bin', `${cli}.js`), '');
   }
   put(join(root, 'lib/node_modules/npm/package.json'), JSON.stringify({ version: npmVersion, dependencies: { version: '4.29.0' } }, null, 2));
@@ -107,11 +107,11 @@ test('Windows setup and builds check prerequisites and install dependencies befo
     const preflight = source.indexOf('--check-prerequisites');
     const download = source.indexOf('download_nodejs.ps1');
     const activate = source.indexOf('Use-BundledNodeBuildTools');
-    const install = source.indexOf('& npm install');
+    const install = source.indexOf(name === 'build_windows.ps1' ? '& npm ci' : '& npm install');
     const prepareResource = source.indexOf(name === 'setup_windows.ps1' ? 'prepare-cliproxy.mjs' : 'prepare-dsh-runtime.mjs');
     assert.ok(helper >= 0 && helper < msvc && msvc < preflight, `${name}: MSVC must be ready before preflight`);
-    assert.ok(preflight < activate, `${name}: native prerequisites must be checked before dependency installation`);
-    assert.ok(download >= 0 && download < activate && activate < install, `${name}: bundled Node must be active before npm install`);
+    assert.ok(preflight >= 0 && preflight < install, `${name}: native prerequisites must be checked before dependency installation`);
+    assert.ok(download >= 0 && download < activate && activate < install, `${name}: bundled Node must be active before dependency installation`);
     assert.ok(install < prepareResource, `${name}: project dependencies must be installed before resource downloads use Undici`);
   }
 });
@@ -162,11 +162,110 @@ for (const scenario of ['empty', 'valid-cache', 'wrong-npm', 'missing-npx', 'old
   });
 }
 
+test('macOS host tools stay separate when Intel staging changes', { skip: process.platform === 'win32' }, t => {
+  const root = fixture(t);
+  const cache = arch => join(root, `src-tauri/resources/nodejs-cache/darwin-${arch}-v${versions.node}`);
+  for (const arch of ['arm64', 'x64']) {
+    const dir = cache(arch);
+    unixTree(dir);
+    put(join(dir, '.myagents-nodejs-version'), versions.node);
+    put(join(dir, '.myagents-nodejs-platform'), 'darwin');
+    put(join(dir, '.myagents-nodejs-arch'), arch);
+  }
+  const staging = join(root, 'src-tauri/resources/nodejs');
+  put(join(staging, 'marker'), 'unchanged');
+  put(join(root, 'tools/uname'), '#!/bin/sh\n[ "$1" = "-s" ] && echo Darwin || echo arm64\n', true);
+  put(join(root, 'tools/file'), '#!/bin/sh\nsed "s/^x64$/x86_64/" "$(dirname "$1")/../.myagents-nodejs-arch"\n', true);
+  put(join(root, 'tools/curl'), '#!/bin/sh\necho unexpected download >&2\nexit 1\n', true);
+  const run = (...args) => spawnSync('/bin/bash', [join(root, 'scripts/download_nodejs.sh'), ...args], {
+    encoding: 'utf8', env: { PATH: `${join(root, 'tools')}:/usr/bin:/bin` },
+  });
+  const host = run('--host-bin');
+  assert.equal(host.status, 0, host.stderr);
+  assert.equal(host.stdout.trim(), join(cache('arm64'), 'bin'));
+  assert.equal(readFileSync(join(staging, 'marker'), 'utf8'), 'unchanged');
+
+  const target = run('--target', 'x64');
+  assert.equal(target.status, 0, target.stdout + target.stderr);
+  assert.equal(readFileSync(join(staging, '.myagents-nodejs-arch'), 'utf8').trim(), 'x64');
+  assert.equal(readFileSync(join(host.stdout.trim(), '../.myagents-nodejs-arch'), 'utf8').trim(), 'arm64');
+
+  put(join(cache('arm64'), 'bin/node'), '#!/bin/sh\necho v24.19.0\n', true);
+  const wrongVersion = run('--host-bin');
+  assert.equal(wrongVersion.status, 1);
+  assert.equal(wrongVersion.stdout, '');
+  assert.match(wrongVersion.stderr, /Host build tools do not match/);
+
+  chmodSync(join(cache('arm64'), 'bin/npm'), 0o644);
+  const unusableCache = run('--host-bin');
+  assert.equal(unusableCache.status, 1);
+  assert.equal(unusableCache.stdout, '');
+  assert.match(unusableCache.stderr, /unexpected download/);
+});
+
 // Optional local PowerShell path allows running the Windows preparation logic
 // on macOS too. Network, archive extraction and robocopy are isolated fixtures;
 // this does not replace Windows OS / real long-path copying acceptance.
 const powershell = process.env.MYAGENTS_TEST_PWSH || (process.platform === 'win32' ? 'powershell.exe' : 'pwsh');
 const hasPowershell = spawnSync(powershell, ['-NoProfile', '-Command', 'exit 0']).status === 0;
+test('Windows installer resources validate Git and require both app-local VC++ DLLs', { skip: !hasPowershell }, t => {
+  const root = fixture(t);
+  const runner = join(root, 'verify-installer-resources.ps1');
+  put(runner, String.raw`param([string]$Repo, [string]$Root)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Repo 'scripts/windows-build-environment.ps1')
+
+function Get-AuthenticodeSignature {
+    param($LiteralPath)
+    return @{ Status = (Get-Content -LiteralPath $LiteralPath -Raw) }
+}
+function Invoke-WebRequest {
+    param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
+    $script:Downloads += 1
+    Set-Content -LiteralPath $OutFile -Value $script:DownloadSignature -NoNewline
+}
+$Downloads = 0
+$git = Join-Path $Root 'src-tauri/nsis/Git-Installer.exe'
+New-Item -ItemType Directory -Path (Split-Path $git) -Force | Out-Null
+Set-Content -LiteralPath $git -Value 'Valid' -NoNewline
+Get-GitInstaller -ProjectDir $Root
+if ($Downloads -ne 0) { throw 'Valid Git installer should be reused' }
+
+Set-Content -LiteralPath $git -Value 'HashMismatch' -NoNewline
+$DownloadSignature = 'NotSigned'
+try {
+    Get-GitInstaller -ProjectDir $Root
+    throw 'Expected invalid download to fail'
+} catch {
+    if ($_ -notlike '*Downloaded artifact validation failed*') { throw }
+}
+if ((Get-Content -LiteralPath $git -Raw) -ne 'HashMismatch') { throw 'Invalid download replaced the cache' }
+$DownloadSignature = 'Valid'
+Get-GitInstaller -ProjectDir $Root
+if ($Downloads -ne 2 -or (Get-Content -LiteralPath $git -Raw) -ne 'Valid') { throw 'Signed download did not repair Git installer' }
+
+$env:SystemRoot = Join-Path $Root 'windows'
+$system32 = Join-Path $env:SystemRoot 'System32'
+New-Item -ItemType Directory -Path $system32 | Out-Null
+Set-Content -LiteralPath (Join-Path $system32 'vcruntime140.dll') -Value 'base'
+try {
+    Get-VCRuntime -ProjectDir $Root
+    throw 'Expected missing runtime to fail'
+} catch {
+    if ($_ -notlike '*vcruntime140_1.dll not found*') { throw }
+}
+Set-Content -LiteralPath (Join-Path $system32 'vcruntime140_1.dll') -Value 'companion'
+Get-VCRuntime -ProjectDir $Root
+Remove-Item -LiteralPath $system32 -Recurse -Force
+Get-VCRuntime -ProjectDir $Root
+`);
+  const result = spawnSync(powershell, ['-NoProfile', '-File', runner, repo, root], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  for (const [dll, contents] of [['vcruntime140.dll', 'base'], ['vcruntime140_1.dll', 'companion']]) {
+    assert.equal(readFileSync(join(root, 'src-tauri/resources', dll), 'utf8').trim(), contents);
+  }
+});
+
 for (const scenario of ['valid', 'wrong-npm', 'missing-npx', 'bad-download', 'copy-failure']) {
   test(`Windows preparation with isolated IO: ${scenario}`, { skip: !hasPowershell }, (t) => {
     const root = fixture(t);

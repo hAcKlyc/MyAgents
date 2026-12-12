@@ -12,6 +12,7 @@
 #   ./scripts/download_nodejs.sh              # Download for current platform only
 #   ./scripts/download_nodejs.sh --target arm64|x64  # Download specific macOS arch
 #   ./scripts/download_nodejs.sh --all        # Populate all macOS caches, stage host arch
+#   ./scripts/download_nodejs.sh --host-bin   # Prepare macOS host cache, print its bin path
 #   ./scripts/download_nodejs.sh --clean      # Remove staged runtime and all caches first
 
 set -e
@@ -118,6 +119,8 @@ check_npm() {
         npm_dir="${dir}/node_modules/npm"
         bin_dir="$dir"
         suffix=".cmd"
+    elif [[ ! -x "${bin_dir}/npm" || ! -x "${bin_dir}/npx" ]]; then
+        return 1
     fi
     [[ -f "${npm_dir}/package.json" && -f "${npm_dir}/bin/npm-cli.js" && -f "${npm_dir}/bin/npx-cli.js" ]] || return 1
     [[ -f "${bin_dir}/npm${suffix}" && -f "${bin_dir}/npx${suffix}" ]] || return 1
@@ -138,6 +141,9 @@ check_existing() {
     local node_bin
     node_bin=$(node_bin_for_dir "$dir" "$platform")
 
+    if [[ "$platform" != "win" && ! -x "$node_bin" ]]; then
+        return 1
+    fi
     if [[ -f "$node_bin" ]]; then
         case "$dir" in
             "$CACHE_ROOT"/*)
@@ -437,6 +443,25 @@ download_windows() {
 # ========================================
 # Main
 # ========================================
+
+# Host tools must survive changes to target staging during a cross-build.
+if [[ "$1" == "--host-bin" ]]; then
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        log_error "--host-bin requires macOS" >&2
+        exit 1
+    fi
+    HOST_ARCH=$(normalize_arch "$(uname -m)")
+    download_macos "$HOST_ARCH" "false" >&2
+    HOST_BIN="$(cache_dir_for "darwin" "$HOST_ARCH")/bin"
+    HOST_NODE_VERSION=$("$HOST_BIN/node" --version)
+    HOST_NPM_VERSION=$(PATH="$HOST_BIN:$PATH" "$HOST_BIN/npm" --version)
+    if [[ "$HOST_NODE_VERSION" != "v${NODE_VERSION}" || "$HOST_NPM_VERSION" != "$NPM_VERSION" ]]; then
+        log_error "Host build tools do not match Node $NODE_VERSION / npm $NPM_VERSION" >&2
+        exit 1
+    fi
+    printf '%s\n' "$HOST_BIN"
+    exit 0
+fi
 
 echo ""
 echo -e "${CYAN}╔═══════════════════════════════════════════╗${NC}"

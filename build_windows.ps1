@@ -31,30 +31,6 @@ try {
     Write-Host ""
 
     # ========================================
-    # 版本同步检查
-    # ========================================
-    $PkgJson = Get-Content "package.json" -Raw | ConvertFrom-Json
-    $PkgVersion = $PkgJson.version
-
-    $CargoToml = Get-Content "src-tauri\Cargo.toml" -Raw
-    $CargoVersionMatch = [regex]::Match($CargoToml, 'version = "([^"]+)"')
-    $CargoVersion = if ($CargoVersionMatch.Success) { $CargoVersionMatch.Groups[1].Value } else { "" }
-
-    if ($PkgVersion -ne $Version -or $PkgVersion -ne $CargoVersion) {
-        Write-Host "版本号不一致:" -ForegroundColor Yellow
-        Write-Host "  package.json:    $PkgVersion" -ForegroundColor Cyan
-        Write-Host "  tauri.conf.json: $Version" -ForegroundColor Cyan
-        Write-Host "  Cargo.toml:      $CargoVersion" -ForegroundColor Cyan
-        Write-Host ""
-        $sync = Read-Host "是否同步版本号到 $PkgVersion? (y/N)"
-        if ($sync -eq "y" -or $sync -eq "Y") {
-            & node "$ProjectDir\scripts\sync-version.js"
-            $Version = $PkgVersion
-            Write-Host ""
-        }
-    }
-
-    # ========================================
     # 加载环境变量
     # ========================================
     Write-Host "[1/7] 加载环境配置..." -ForegroundColor Blue
@@ -84,24 +60,10 @@ try {
         Write-Host "  警告: .env 文件不存在，将使用默认配置" -ForegroundColor Yellow
     }
 
-    # 检查 Tauri 签名密钥
-    $TauriSigningKey = [Environment]::GetEnvironmentVariable("TAURI_SIGNING_PRIVATE_KEY", "Process")
-    if (-not $TauriSigningKey) {
-        Write-Host ""
-        Write-Host "=========================================" -ForegroundColor Yellow
-        Write-Host "  警告: TAURI_SIGNING_PRIVATE_KEY 未设置" -ForegroundColor Yellow
-        Write-Host "  自动更新功能将不可用!" -ForegroundColor Yellow
-        Write-Host "=========================================" -ForegroundColor Yellow
-        Write-Host ""
-        $continue = Read-Host "是否继续构建? (Y/n)"
-        if ($continue -eq "n" -or $continue -eq "N") {
-            Write-Host "构建已取消" -ForegroundColor Red
-            throw "用户取消构建"
-        }
+    if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+        throw "TAURI_SIGNING_PRIVATE_KEY 未设置，请在 .env 中配置更新签名私钥"
     }
-    else {
-        Write-Host "  OK - Tauri 签名私钥已配置" -ForegroundColor Green
-    }
+    Write-Host "  OK - Tauri 签名私钥已配置" -ForegroundColor Green
     Write-Host ""
 
     # ========================================
@@ -111,9 +73,6 @@ try {
     # API_KEY / ENDPOINT 非空 (src/renderer/analytics/config.ts)。.env 是 gitignored，
     # 不会随 git checkout 过来——若这台 Windows 构建机没填好 .env，Vite 会把这三个变量
     # 编译成空字符串，整个 Windows 包**完全不上报统计**，平台分布看板里 Windows 凭空消失。
-    # build_macos.sh 在 .env 缺失时直接 exit，所以 mac 包从不会静默掉这个；Windows 这条
-    # 之前是"警告 + 继续"，于是出现过 Windows 包带着 analytics OFF 发版。这里改成显式确认，
-    # 与上面的签名私钥检查同一套交互（Fork / 自建无需上报者直接回车继续）。
     Write-Host "[1.5/7] 检查统计上报配置..." -ForegroundColor Blue
     $AnalyticsEnabled = [Environment]::GetEnvironmentVariable("VITE_ANALYTICS_ENABLED", "Process")
     $AnalyticsKey = [Environment]::GetEnvironmentVariable("VITE_ANALYTICS_API_KEY", "Process")
@@ -199,7 +158,6 @@ try {
     Refresh-ProcessPath
     $depOk = $true
     if (-not (Test-Command "rustup --version" "https://rustup.rs")) { $depOk = $false }
-    if (-not (Test-Command "npm --version" "https://nodejs.org")) { $depOk = $false }
     if (-not (Test-Command "cmake --version" "https://cmake.org/download/")) { $depOk = $false }
 
     # Rust toolchain/components/target 必须与 rust-toolchain.toml 和 CI 对齐。
@@ -223,8 +181,37 @@ try {
 
     Initialize-MsvcBuildEnvironment
 
+    # Use the pinned runtime for all Node-based release tasks, including preflight.
+    & "$ProjectDir\scripts\download_nodejs.ps1"
+    Use-BundledNodeBuildTools -ProjectDir $ProjectDir
+
+    # ========================================
+    # 版本同步检查
+    # ========================================
+    $PkgJson = Get-Content "package.json" -Raw | ConvertFrom-Json
+    $PkgVersion = $PkgJson.version
+
+    $CargoToml = Get-Content "src-tauri\Cargo.toml" -Raw
+    $CargoVersionMatch = [regex]::Match($CargoToml, 'version = "([^"]+)"')
+    $CargoVersion = if ($CargoVersionMatch.Success) { $CargoVersionMatch.Groups[1].Value } else { "" }
+
+    if ($PkgVersion -ne $Version -or $PkgVersion -ne $CargoVersion) {
+        Write-Host "版本号不一致:" -ForegroundColor Yellow
+        Write-Host "  package.json:    $PkgVersion" -ForegroundColor Cyan
+        Write-Host "  tauri.conf.json: $Version" -ForegroundColor Cyan
+        Write-Host "  Cargo.toml:      $CargoVersion" -ForegroundColor Cyan
+        Write-Host ""
+        $sync = Read-Host "是否同步版本号到 $PkgVersion? (y/N)"
+        if ($sync -eq "y" -or $sync -eq "Y") {
+            & node "$ProjectDir\scripts\sync-version.js"
+            if ($LASTEXITCODE -ne 0) { throw "版本同步失败" }
+            $Version = $PkgVersion
+            Write-Host ""
+        }
+    }
+
     # The prepare owner is the only source of target/cache-specific native
-    # prerequisites. Check before downloads, npm install, cleanup, or builds.
+    # prerequisites. Check before installing dependencies or preparing target resources.
     Write-Host "  检查原生推理构建依赖..." -ForegroundColor Cyan
     & node "$ProjectDir\scripts\prepare-native-inference.mjs" "x86_64-pc-windows-msvc" --check-prerequisites
     if ($LASTEXITCODE -ne 0) {
@@ -232,71 +219,6 @@ try {
     }
     Write-Host "  OK - 原生推理构建依赖检查完成" -ForegroundColor Green
     Write-Host ""
-
-    # Setup and release builds share the same pinned runtime preparation.
-    & "$ProjectDir\scripts\download_nodejs.ps1"
-    Use-BundledNodeBuildTools -ProjectDir $ProjectDir
-
-    $gitInstallerPath = "src-tauri\nsis\Git-Installer.exe"
-    Write-Host "  检查 Git installer... " -NoNewline
-    if (Test-Path $gitInstallerPath) {
-        Write-Host "OK" -ForegroundColor Green
-    } else {
-        Write-Host "MISSING" -ForegroundColor Red
-        Write-Host "    请先运行 .\setup_windows.ps1 下载 Git 安装包" -ForegroundColor Yellow
-        $depOk = $false
-    }
-
-    # VC++ Runtime DLL (app-local deployment for bundled Node.js + native modules)
-    $resDir = "src-tauri\resources"
-    $vcDlls = @("vcruntime140.dll", "vcruntime140_1.dll")
-    Write-Host "  检查 VC++ Runtime DLL... " -NoNewline
-    $allPresent = $true
-    foreach ($dll in $vcDlls) {
-        if (-not (Test-Path (Join-Path $resDir $dll))) { $allPresent = $false; break }
-    }
-    if ($allPresent) {
-        Write-Host "OK" -ForegroundColor Green
-    } else {
-        # Auto-extract from system if not present (dev machine always has MSVC)
-        $systemDll = "$env:SystemRoot\System32\vcruntime140.dll"
-        if (Test-Path $systemDll) {
-            if (-not (Test-Path $resDir)) { New-Item -ItemType Directory -Path $resDir -Force | Out-Null }
-            foreach ($dll in $vcDlls) {
-                $src = "$env:SystemRoot\System32\$dll"
-                if (Test-Path $src) {
-                    Copy-Item $src (Join-Path $resDir $dll) -Force
-                }
-            }
-            Write-Host "OK (auto-extracted)" -ForegroundColor Green
-        } else {
-            Write-Host "MISSING" -ForegroundColor Red
-            Write-Host "    请先运行 .\setup_windows.ps1 提取 VC++ Runtime DLL" -ForegroundColor Yellow
-            $depOk = $false
-        }
-    }
-
-    if (-not $depOk) {
-        throw "缺少构建必需文件，请运行 .\setup_windows.ps1"
-    }
-
-    Write-Host "  OK - 依赖检查通过" -ForegroundColor Green
-    Write-Host ""
-
-    # package.json/package-lock.json are the dependency authority; node_modules
-    # is derived state and may be stale after switching branches. Keep the
-    # release build self-contained by letting npm reconcile it before any Node
-    # consumer runs. A current tree is a fast no-op.
-    Write-Host "  对齐 Node.js 项目依赖..." -ForegroundColor Cyan
-    & npm install --no-audit --no-fund
-    if ($LASTEXITCODE -ne 0) {
-        throw "Node.js 项目依赖安装失败"
-    }
-    Write-Host "  OK - Node.js 项目依赖已就绪" -ForegroundColor Green
-    Write-Host ""
-
-    & node "$ProjectDir\scripts\integrated-runtimes\prepare-dsh-runtime.mjs" --source release --target win32-x64
-    if ($LASTEXITCODE -ne 0) { throw "MyAgents-dsh Release 准备失败" }
 
     # ========================================
     # 验证 CSP 配置（不再覆盖）
@@ -346,6 +268,36 @@ try {
         Write-Host "  OK - CSP 配置完整 (包含 Windows IPC 支持)" -ForegroundColor Green
     }
     Write-Host ""
+
+    Get-GitInstaller -ProjectDir $ProjectDir
+    Get-VCRuntime -ProjectDir $ProjectDir
+
+    Write-Host "  安装锁定的 Node.js 项目依赖..." -ForegroundColor Cyan
+    & npm ci --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "Node.js 项目依赖安装失败" }
+    & node "$ProjectDir\scripts\verify-claude-sdk-wrapper.mjs"
+    if ($LASTEXITCODE -ne 0) { throw "Claude Agent SDK wrapper 校验失败" }
+    Write-Host ""
+
+    # ========================================
+    # TypeScript 类型检查
+    # ========================================
+    if (-not $SkipTypeCheck) {
+        Write-Host "[4/7] TypeScript 类型检查..." -ForegroundColor Blue
+        & npm run typecheck
+        if ($LASTEXITCODE -ne 0) {
+            throw "TypeScript 检查失败，请修复后重试"
+        }
+        Write-Host "  OK - TypeScript 检查通过" -ForegroundColor Green
+        Write-Host ""
+    }
+    else {
+        Write-Host "[4/7] 跳过 TypeScript 类型检查" -ForegroundColor Yellow
+        Write-Host ""
+    }
+
+    & node "$ProjectDir\scripts\integrated-runtimes\prepare-dsh-runtime.mjs" --source release --target win32-x64
+    if ($LASTEXITCODE -ne 0) { throw "MyAgents-dsh Release 准备失败" }
 
     # ========================================
     # 清理旧构建（包括缓存的 resources）
@@ -398,23 +350,6 @@ try {
 
     Write-Host "  OK - 清理完成（含 resources 缓存）" -ForegroundColor Green
     Write-Host ""
-
-    # ========================================
-    # TypeScript 类型检查
-    # ========================================
-    if (-not $SkipTypeCheck) {
-        Write-Host "[4/7] TypeScript 类型检查..." -ForegroundColor Blue
-        & npm run typecheck
-        if ($LASTEXITCODE -ne 0) {
-            throw "TypeScript 检查失败，请修复后重试"
-        }
-        Write-Host "  OK - TypeScript 检查通过" -ForegroundColor Green
-        Write-Host ""
-    }
-    else {
-        Write-Host "[4/7] 跳过 TypeScript 类型检查" -ForegroundColor Yellow
-        Write-Host ""
-    }
 
     # ========================================
     # 构建前端和服务端
@@ -525,19 +460,9 @@ try {
     }
 
     # ========================================
-    # 恢复配置
-    # ========================================
-    Write-Host "[7/7] 恢复开发配置..." -ForegroundColor Blue
-
-    if (Test-Path "$TauriConfPath.bak") {
-        Move-Item "$TauriConfPath.bak" $TauriConfPath -Force
-        Write-Host "  OK - 配置已恢复" -ForegroundColor Green
-    }
-    Write-Host ""
-
-    # ========================================
     # 显示构建产物
     # ========================================
+    Write-Host "[7/7] 输出构建产物..." -ForegroundColor Blue
     $bundleDir = "src-tauri\target\x86_64-pc-windows-msvc\release\bundle"
     $nsisDir = Join-Path $bundleDir "nsis"
 
@@ -577,7 +502,7 @@ try {
         Write-Host "  OK - 自动更新签名已生成" -ForegroundColor Green
     }
     else {
-        Write-Host "  警告: 未生成自动更新签名 (TAURI_SIGNING_PRIVATE_KEY 未设置)" -ForegroundColor Yellow
+        Write-Host "  警告: 未在输出目录找到自动更新签名 (.sig)" -ForegroundColor Yellow
     }
 
     Write-Host ""
@@ -601,12 +526,6 @@ try {
     }
     Write-Host ""
 
-    # 尝试恢复配置
-    $TauriConfPath = Join-Path $ProjectDir "src-tauri\tauri.conf.json"
-    if (Test-Path "$TauriConfPath.bak") {
-        Move-Item "$TauriConfPath.bak" $TauriConfPath -Force
-        Write-Host "已恢复 tauri.conf.json" -ForegroundColor Yellow
-    }
 } finally {
     if ($buildAssetsConfig -and (Test-Path $buildAssetsConfig)) { Remove-Item $buildAssetsConfig -Force }
 }

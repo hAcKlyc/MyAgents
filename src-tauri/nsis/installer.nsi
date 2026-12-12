@@ -641,7 +641,7 @@ Section GitForWindows
       ${If} $UpdateMode <> 1
         ; Extract bundled Git installer to temp directory
         ; Git installer is bundled in the NSIS installer (no network required)
-        ; To update Git version: replace nsis/Git-Installer.exe and update setup_windows.ps1
+        ; To update Git version: replace nsis/Git-Installer.exe and update scripts/windows-build-environment.ps1
         ; Current version: Git for Windows 2.52.0
         Delete "$TEMP\Git-Installer.exe"
         DetailPrint "$(gitInstalling)"

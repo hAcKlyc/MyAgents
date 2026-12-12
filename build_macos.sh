@@ -26,28 +26,6 @@ echo -e "${CYAN}╚════════════════════�
 echo ""
 
 # ========================================
-# 版本同步检查
-# ========================================
-PKG_VERSION=$(grep '"version"' "${PROJECT_DIR}/package.json" | head -1 | sed 's/.*"version": "\([^"]*\)".*/\1/')
-TAURI_VERSION=$(grep '"version"' "${PROJECT_DIR}/src-tauri/tauri.conf.json" | head -1 | sed 's/.*"version": "\([^"]*\)".*/\1/')
-CARGO_VERSION=$(grep '^version = ' "${PROJECT_DIR}/src-tauri/Cargo.toml" | head -1 | sed 's/version = "\([^"]*\)".*/\1/')
-
-if [ "$PKG_VERSION" != "$TAURI_VERSION" ] || [ "$PKG_VERSION" != "$CARGO_VERSION" ]; then
-    echo -e "${YELLOW}⚠ 版本号不一致:${NC}"
-    echo -e "  package.json:      ${CYAN}${PKG_VERSION}${NC}"
-    echo -e "  tauri.conf.json:   ${CYAN}${TAURI_VERSION}${NC}"
-    echo -e "  Cargo.toml:        ${CYAN}${CARGO_VERSION}${NC}"
-    echo ""
-    read -p "是否同步版本号到 ${PKG_VERSION}? (y/N) " -n 1 -r
-    echo ""
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        node "${PROJECT_DIR}/scripts/sync-version.js"
-        VERSION="$PKG_VERSION"  # 更新显示的版本号
-        echo ""
-    fi
-fi
-
-# ========================================
 # 加载环境变量 (签名配置)
 # ========================================
 echo -e "${BLUE}[1/7] 加载签名配置...${NC}"
@@ -74,37 +52,12 @@ if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
 fi
 
 if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-    echo -e "${YELLOW}╔═══════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${YELLOW}║ 警告: TAURI_SIGNING_PRIVATE_KEY 未设置                     ║${NC}"
-    echo -e "${YELLOW}║ 自动更新功能将不可用!                                      ║${NC}"
-    echo -e "${YELLOW}║                                                           ║${NC}"
-    echo -e "${YELLOW}║ 如需启用自动更新，请在 .env 中添加:                         ║${NC}"
-    echo -e "${YELLOW}║   TAURI_SIGNING_PRIVATE_KEY=<私钥内容>                     ║${NC}"
-    echo -e "${YELLOW}║   TAURI_SIGNING_PRIVATE_KEY_PASSWORD=<密码>                ║${NC}"
-    echo -e "${YELLOW}╚═══════════════════════════════════════════════════════════╝${NC}"
-    echo ""
-    read -p "是否继续构建? (Y/n) " -n 1 -r
-    echo ""
-    if [[ $REPLY =~ ^[Nn]$ ]]; then
-        echo -e "${RED}构建已取消${NC}"
-        exit 1
-    fi
-else
-    echo -e "  ${GREEN}✓ Tauri 签名私钥已配置${NC}"
+    echo -e "${RED}错误: TAURI_SIGNING_PRIVATE_KEY 未设置，请在 .env 中配置更新签名私钥${NC}"
+    exit 1
 fi
+echo -e "  ${GREEN}✓ Tauri 签名私钥已配置${NC}"
 
 echo -e "  签名身份: ${CYAN}${APPLE_SIGNING_IDENTITY}${NC}"
-echo ""
-
-# ========================================
-# 清理残留进程
-# ========================================
-echo -e "${BLUE}[准备] 清理残留进程...${NC}"
-pkill -f "node.*src/server/index.ts" 2>/dev/null || true
-pkill -f "node.*server-dist.js" 2>/dev/null || true
-pkill -f "MyAgents.app" 2>/dev/null || true
-sleep 1
-echo -e "${GREEN}✓ 进程已清理${NC}"
 echo ""
 
 # 架构选择
@@ -148,7 +101,6 @@ check_dependency() {
 echo -e "${BLUE}[2/7] 检查依赖...${NC}"
 check_dependency "rustc" "请安装 Rust: https://rustup.rs"
 check_dependency "rustup" "请通过 rustup 安装 Rust: https://rustup.rs"
-check_dependency "npm" "请安装 Node.js: https://nodejs.org"
 check_dependency "codesign" "需要 Xcode Command Line Tools"
 check_dependency "lipo" "需要 Xcode Command Line Tools"
 check_dependency "otool" "需要 Xcode Command Line Tools"
@@ -163,6 +115,32 @@ echo -e "${GREEN}  ✓ mino 内置工作区模板已就绪${NC}"
 # Rust toolchain/components/target 必须与 rust-toolchain.toml 和 CI 对齐。
 "${PROJECT_DIR}/scripts/ensure_rust_toolchain.sh" "${BUILD_TARGETS[@]}"
 
+# Target staging changes in the build loop. Run host tools from the stable cache.
+HOST_NODE_BIN=$("${PROJECT_DIR}/scripts/download_nodejs.sh" --host-bin)
+export PATH="${HOST_NODE_BIN}:$PATH"
+
+# ========================================
+# 版本同步检查
+# ========================================
+PKG_VERSION=$(grep '"version"' "${PROJECT_DIR}/package.json" | head -1 | sed 's/.*"version": "\([^"]*\)".*/\1/')
+TAURI_VERSION=$(grep '"version"' "${PROJECT_DIR}/src-tauri/tauri.conf.json" | head -1 | sed 's/.*"version": "\([^"]*\)".*/\1/')
+CARGO_VERSION=$(grep '^version = ' "${PROJECT_DIR}/src-tauri/Cargo.toml" | head -1 | sed 's/version = "\([^"]*\)".*/\1/')
+
+if [ "$PKG_VERSION" != "$TAURI_VERSION" ] || [ "$PKG_VERSION" != "$CARGO_VERSION" ]; then
+    echo -e "${YELLOW}⚠ 版本号不一致:${NC}"
+    echo -e "  package.json:      ${CYAN}${PKG_VERSION}${NC}"
+    echo -e "  tauri.conf.json:   ${CYAN}${TAURI_VERSION}${NC}"
+    echo -e "  Cargo.toml:        ${CYAN}${CARGO_VERSION}${NC}"
+    echo ""
+    read -p "是否同步版本号到 ${PKG_VERSION}? (y/N) " -n 1 -r
+    echo ""
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        node "${PROJECT_DIR}/scripts/sync-version.js"
+        VERSION="$PKG_VERSION"  # 更新显示的版本号
+        echo ""
+    fi
+fi
+
 # Fail before TypeScript/app builds or large source downloads when a selected
 # target has a cold document-resource cache but lacks its source-build tools.
 # The prepare owner keeps this target/cache-aware; build_macos does not mirror
@@ -174,13 +152,48 @@ done
 echo -e "${GREEN}✓ 依赖检查通过${NC}"
 echo ""
 
-# CSP 验证（tauri.conf.json 中已包含跨平台完整 CSP，无需覆写）
-echo -e "${BLUE}[3/7] 验证 CSP 配置...${NC}"
-echo -e "${GREEN}✓ 使用 tauri.conf.json 中的跨平台 CSP（含 Windows 兼容指令）${NC}"
+echo -e "${BLUE}[3/7] 安装锁定的 Node.js 项目依赖...${NC}"
+cd "${PROJECT_DIR}"
+# Use the locked Sharp binary without probing Homebrew for a system libvips.
+SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm ci --no-audit --no-fund
+node "${PROJECT_DIR}/scripts/verify-claude-sdk-wrapper.mjs"
+echo ""
+
+# TypeScript 类型检查
+echo -e "${BLUE}[4/7] TypeScript 类型检查...${NC}"
+if ! npm run typecheck; then
+    echo -e "${RED}✗ TypeScript 检查失败，请修复后重试${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ TypeScript 检查通过${NC}"
+echo ""
+
+echo -e "${BLUE}[5/7] 准备目标架构的 Claude SDK...${NC}"
+REQUIRED_SDK_ARCHES=()
+for TARGET in "${BUILD_TARGETS[@]}"; do
+    if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+        REQUIRED_SDK_ARCHES+=("arm64")
+    else
+        REQUIRED_SDK_ARCHES+=("x64")
+    fi
+done
+
+"${PROJECT_DIR}/scripts/ensure_claude_sdk_package.sh" "${REQUIRED_SDK_ARCHES[@]}"
+
+echo ""
+# ========================================
+# 清理残留进程
+# ========================================
+echo -e "${BLUE}[准备] 清理残留进程...${NC}"
+pkill -f "node.*src/server/index.ts" 2>/dev/null || true
+pkill -f "node.*server-dist.js" 2>/dev/null || true
+pkill -f "MyAgents.app" 2>/dev/null || true
+sleep 1
+echo -e "${GREEN}✓ 进程已清理${NC}"
 echo ""
 
 # 清理旧构建
-echo -e "${BLUE}[准备] 清理旧构建...${NC}"
+echo -e "${BLUE}[6/7] 清理旧构建...${NC}"
 rm -rf "${PROJECT_DIR}/dist"
 
 for TARGET in "${BUILD_TARGETS[@]}"; do
@@ -189,61 +202,6 @@ done
 
 echo -e "${GREEN}✓ 清理完成${NC}"
 echo ""
-
-# TypeScript 类型检查
-echo -e "${BLUE}[4/7] TypeScript 类型检查...${NC}"
-cd "${PROJECT_DIR}"
-node "${PROJECT_DIR}/scripts/verify-claude-sdk-wrapper.mjs"
-if ! npm run typecheck; then
-    echo -e "${RED}✗ TypeScript 检查失败，请修复后重试${NC}"
-    exit 1
-fi
-echo -e "${GREEN}✓ TypeScript 检查通过${NC}"
-echo ""
-
-# npm optionalDependencies are platform-filtered. A previous cross-arch repair
-# (for example installing the x64 Claude SDK on an arm64 host) can leave the
-# root node_modules with @esbuild/darwin-x64 while the current Node process is
-# arm64. esbuild then fails before Tauri build starts. Repair the host-Node
-# esbuild binary up front; later cross-arch SDK installs are done in temp dirs
-# and copied into place, so they no longer mutate the root dependency tree.
-ensure_host_esbuild() {
-    if node -e "require('esbuild').transformSync('let x = 1', { loader: 'js' })" >/dev/null 2>&1; then
-        return
-    fi
-
-    local NODE_ARCH ESBUILD_VERSION ESBUILD_PKG
-    NODE_ARCH=$(node -p "process.arch")
-    case "$NODE_ARCH" in
-        arm64|x64) ;;
-        *)
-            echo -e "${RED}✗ 不支持的 Node 架构: ${NODE_ARCH}${NC}"
-            exit 1
-            ;;
-    esac
-
-    ESBUILD_VERSION=$(node -p "require('./node_modules/esbuild/package.json').version" 2>/dev/null || true)
-    if [ -z "$ESBUILD_VERSION" ]; then
-        echo -e "${RED}✗ 无法读取 node_modules/esbuild/package.json，请先运行 npm install${NC}"
-        exit 1
-    fi
-
-    ESBUILD_PKG="@esbuild/darwin-${NODE_ARCH}@${ESBUILD_VERSION}"
-    echo -e "  ${YELLOW}⚠ esbuild native binary 与当前 Node(${NODE_ARCH}) 不匹配，正在修复 ${ESBUILD_PKG}...${NC}"
-    npm install --no-save --no-audit --no-fund --ignore-scripts \
-        --os=darwin --cpu="$NODE_ARCH" \
-        "$ESBUILD_PKG"
-
-    if ! node -e "require('esbuild').transformSync('let x = 1', { loader: 'js' })" >/dev/null 2>&1; then
-        echo -e "${RED}✗ esbuild native binary 修复后仍不可用${NC}"
-        exit 1
-    fi
-    echo -e "  ${GREEN}✓ esbuild native binary 已匹配当前 Node(${NODE_ARCH})${NC}"
-}
-
-# 构建前端和服务端
-echo -e "${BLUE}[5/7] 构建前端和服务端...${NC}"
-ensure_host_esbuild
 
 # DSH is a native runtime. Assets are built after selecting each target's
 # exact release handoff inside the target loop below.
@@ -255,9 +213,6 @@ BUILD_ASSETS_CONFIG='{"build":{"beforeBuildCommand":null}}'
 SDK_DEST="src-tauri/resources/claude-agent-sdk"
 rm -rf "${SDK_DEST}"
 mkdir -p "${SDK_DEST}"
-
-echo -e "${GREEN}✓ 前端和服务端构建完成${NC}"
-echo ""
 
 # Node.js staging 目录（每个构建目标在循环中按架构从 cache 同步）
 NODEJS_DIR="${PROJECT_DIR}/src-tauri/resources/nodejs"
@@ -383,19 +338,6 @@ prepare_sharp_runtime() {
     echo -e "  ${GREEN}✓ sharp-runtime 就绪 (darwin-${ARCH}, ${SHARP_SIGNED_COUNT} 个原生文件)${NC}"
 }
 
-echo -e "${BLUE}[6/7] 准备目标架构的 Claude SDK...${NC}"
-REQUIRED_SDK_ARCHES=()
-for TARGET in "${BUILD_TARGETS[@]}"; do
-    if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
-        REQUIRED_SDK_ARCHES+=("arm64")
-    else
-        REQUIRED_SDK_ARCHES+=("x64")
-    fi
-done
-
-"${PROJECT_DIR}/scripts/ensure_claude_sdk_package.sh" "${REQUIRED_SDK_ARCHES[@]}"
-
-echo ""
 echo -e "${BLUE}[7/7] 构建 Tauri 应用 (Release + 签名 + 公证)...${NC}"
 echo -e "${YELLOW}这可能需要 5-10 分钟 (包含公证等待时间)...${NC}"
 

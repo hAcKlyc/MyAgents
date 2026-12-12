@@ -36,9 +36,11 @@
 
 ### 各平台 setup / SDK / 原生资源分工
 
-- **Setup 与构建共用 helper**：`setup.sh` / `setup_windows.ps1` 准备开发依赖与主机资源；Linux 的 `--install-deps`、`--prepare`、Debug 与 Release 共用 `build_linux.sh`。平台脚本在执行 `npm install` / `npm rebuild` 前，必须先切换到脚本所在仓库根目录，防止跨目录调用误操作其他工作区。
+- **Setup 与构建共用 helper**：`setup.sh` / `setup_windows.ps1` 准备开发依赖与主机资源；Linux 的 `--install-deps`、`--prepare`、Debug 与 Release 共用 `build_linux.sh`。平台脚本在安装或重建 npm 依赖前，必须先切换到脚本所在仓库根目录，防止跨目录调用误操作其他工作区。
+- **macOS 与 Windows 正式构建**：以 `scripts/node-runtime.json` 的固定 Node/npm 执行一次根目录 `npm ci`，随后校验 SDK JS wrapper 与 TypeScript。Mac 从主机架构缓存运行构建工具，目标 staging 可在循环中切换。两边都在结束残留进程和清理旧产物前检查更新签名私钥、工具链及适用的本地依赖。
+- **Windows 安装器资源**：setup 与正式构建共用 `windows-build-environment.ps1`。复用 Git 安装器前检查 Authenticode，失效时重新下载并验签。两份 VC++ Runtime DLL 都须就绪，缺失时从 System32 复制。
 - **Claude Agent SDK 原生包**：
-  - macOS：setup / Dev / Release 共用 `scripts/ensure_claude_sdk_package.sh`（同时核对根 manifest、lock 中八个平台原生包版本、Mach-O 完整性与原始签名）；正式构建按目标复制至 staging 并对打包副本签名，不改写 `node_modules`。
+  - macOS：setup / Dev / Release 共用 `scripts/ensure_claude_sdk_package.sh`（同时核对根 manifest、lock 中八个平台原生包版本、Mach-O 完整性与原始签名）；正式构建按目标复制至 staging 并对打包副本签名，签名只作用于 staging。
   - Windows：Dev 与 Release 共用 `scripts/ensure_claude_sdk_package.ps1 -Stage`，先复制并核对 SHA-256 与 PE/Authenticode 签名，再替换 staging。
   - Linux：`build_linux.sh` 调用 `stage-claude-sdk-linux.mjs` 核对根 manifest、lock、已安装包版本与 x64 ELF 身份，版本不符立即报错。
 - **离线文档与语音原生推理（`prepare-native-inference.mjs`）**：

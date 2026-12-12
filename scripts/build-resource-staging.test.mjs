@@ -339,7 +339,8 @@ test('Windows dev and release stage the validated Claude SDK package before Taur
   for (const [name, source] of [['build_dev_win.ps1', buildDevWindows], ['build_windows.ps1', buildWindows]]) {
     const stageAt = source.indexOf('ensure_claude_sdk_package.ps1" -Arch x64 -Stage');
     assert.notEqual(stageAt, -1, `${name} must stage the validated SDK binary`);
-    assert.ok(stageAt > source.indexOf('npm install'), `${name} must install dependencies first`);
+    const installAt = source.indexOf(name === 'build_windows.ps1' ? '& npm ci' : '& npm install');
+    assert.ok(installAt >= 0 && installAt < stageAt, `${name} must install dependencies first`);
     assert.ok(stageAt < source.indexOf('npm run tauri:build:prepared'), `${name} must stage before Tauri`);
   }
 });
@@ -355,6 +356,72 @@ test('macOS dev and release verify the installed SDK wrapper before bundling it'
     assert.ok(cleanupAt >= 0 && verifyAt < cleanupAt, `${name} must reject a stale wrapper before removing SDK staging`);
   }
 });
+
+test('formal releases finish local preflight before stopping processes and deleting outputs', () => {
+  const releases = [
+    {
+      source: buildMacos,
+      steps: ['if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]', '--host-bin', 'npm ci', 'verify-claude-sdk-wrapper.mjs',
+        'npm run typecheck', 'ensure_claude_sdk_package.sh', 'pkill -f', 'rm -rf "${PROJECT_DIR}/dist"'],
+    },
+    {
+      source: buildWindows,
+      steps: ['IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)', 'Use-BundledNodeBuildTools',
+        'Get-GitInstaller -ProjectDir', 'Get-VCRuntime -ProjectDir', 'npm ci', 'verify-claude-sdk-wrapper.mjs',
+        'npm run typecheck', '$appProcesses = Get-Process', '$dirsToClean = @('],
+    },
+  ];
+  for (const { source, steps } of releases) {
+    let previous = -1;
+    for (const step of steps) {
+      const position = source.indexOf(step);
+      assert.ok(position > previous, `missing or out of order: ${step}`);
+      previous = position;
+    }
+    assert.equal(source.match(/\bnpm ci\b/g)?.length, 1);
+    assert.doesNotMatch(source, /\bnpm install\b/);
+  }
+  assert.doesNotMatch(buildWindows, /TauriConfPath\.bak/);
+});
+
+for (const failure of ['npm-ci', 'wrapper', 'typecheck', 'native-sdk']) {
+  test(`macOS release retains old outputs on ${failure} failure`, { skip: process.platform === 'win32' }, t => {
+    const root = mkdtempSync(join(tmpdir(), 'myagents-release-preflight-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const put = (relative, contents) => {
+      const path = join(root, relative);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, contents, { mode: 0o755 });
+    };
+    const bundle = 'src-tauri/target/x86_64-apple-darwin/release/bundle/old.dmg';
+    const script = body => `#!/bin/sh\n${body}\n`;
+    const failAt = step => `[ "$FAILURE" != "${step}" ] || exit 42`;
+    put('build_macos.sh', buildMacos);
+    put('.env', 'APPLE_SIGNING_IDENTITY=fixture\nTAURI_SIGNING_PRIVATE_KEY=fixture\n');
+    put('package.json', '{ "version": "1.0.0" }');
+    put('src-tauri/tauri.conf.json', '{ "version": "1.0.0" }');
+    put('src-tauri/Cargo.toml', 'version = "1.0.0"');
+    put('bundled-workspaces/mino/CLAUDE.md', '');
+    put('dist/old-output', 'old');
+    put(bundle, 'old');
+    for (const tool of ['rustc', 'rustup', 'codesign', 'lipo', 'otool', 'sleep']) put(`tools/${tool}`, script('exit 0'));
+    put('tools/pkill', script('touch "$FIXTURE_ROOT/process-would-stop"'));
+    put('scripts/ensure_rust_toolchain.sh', script('exit 0'));
+    put('scripts/download_nodejs.sh', script('[ "$1" = "--host-bin" ] && printf "%s\\n" "$FIXTURE_ROOT/host/bin"'));
+    put('scripts/ensure_claude_sdk_package.sh', script(failAt('native-sdk')));
+    put('host/bin/node', script(`case "$1" in *verify-claude-sdk-wrapper.mjs) ${failAt('wrapper')} ;; esac`));
+    put('host/bin/npm', script(`case "$1" in ci) [ "$SHARP_IGNORE_GLOBAL_LIBVIPS" = 1 ] || exit 77; ${failAt('npm-ci')} ;; run) ${failAt('typecheck')} ;; *) exit 77 ;; esac`));
+
+    const result = spawnSync('/bin/bash', [join(root, 'build_macos.sh')], {
+      cwd: tmpdir(), input: '2\n', encoding: 'utf8', timeout: 10_000,
+      env: { FIXTURE_ROOT: root, FAILURE: failure, HOME: root, PATH: `${join(root, 'tools')}:/usr/bin:/bin` },
+    });
+    assert.equal(result.status, failure === 'typecheck' ? 1 : 42, result.stdout + result.stderr);
+    assert.equal(existsSync(join(root, 'process-would-stop')), false);
+    assert.equal(readFileSync(join(root, 'dist/old-output'), 'utf8'), 'old');
+    assert.equal(readFileSync(join(root, bundle), 'utf8'), 'old');
+  });
+}
 
 test('macOS release prepares and validates Sharp inside each target build', () => {
   const prepareCall = 'prepare_sharp_runtime "$NODE_TARGET_ARCH"';
@@ -526,7 +593,7 @@ test('native prerequisite preflight runs before expensive or destructive entry-p
       'prepare-native-inference.mjs" "x86_64-pc-windows-msvc" --check-prerequisites',
     toolchain:
       '& "$ProjectDir\\scripts\\ensure_rust_toolchain.ps1" -Targets',
-    expensiveBoundary: '& "$ProjectDir\\scripts\\download_nodejs.ps1"',
+    expensiveBoundary: '& npm ci',
     label: 'Windows release build',
   });
 

@@ -63,7 +63,7 @@ myagents-releases/
 
 1. 校验基础工具，按 `rust-toolchain.toml` 准备 Rust 工具链、`rustfmt` / `clippy` 与 `x86_64-pc-windows-msvc` target；
 2. 加载已安装的 MSVC x64 编译环境，按缓存预检 CMake 3.28+ 与 MSVC（缺失时提前给出修复提示，不自动安装系统编译工具）；
-3. 下载内置 Node.js v24、Git for Windows 安装包（经 Authenticode 校验后落地至 `src-tauri/nsis/Git-Installer.exe`）与 VC++ Runtime DLL；
+3. 下载内置 Node.js v24 和 Git for Windows 安装包（经 Authenticode 校验后落地至 `src-tauri/nsis/Git-Installer.exe`），从 System32 补齐 VC++ Runtime DLL；
 4. 使用已验证的内置 Node / npm 执行 `npm install` 与 `cargo fetch`；
 5. 准备 x64 离线文档 Worker、OCR、ONNX Runtime 与 PDFium（缓存位于 `src-tauri/resources/`，跨 `npm run clean` 复用）。
 
@@ -102,13 +102,13 @@ myagents-releases/
 
 **7 步流程：**
 
-1. **加载环境配置**：读取 `.env` 中的签名密钥（与 macOS 共用 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，自动更新必需）。
-2. **检查依赖与原生推理预检**：校验 Rust 工具链、npm、Git 安装包并初始化 MSVC，预检 CMake 3.28+ / MSVC。
-3. **校验生产 CSP**：检查 `src-tauri/tauri.conf.json` 中的 Windows IPC 等规则。
-4. **TypeScript 类型检查**（可由 `-SkipTypeCheck` 跳过）。
-5. **准备并构建业务产物**：准备内置 Node、Claude Agent SDK（`ensure_claude_sdk_package.ps1 -Stage`）、DSH Release 资产、tsx / sharp 运行时，执行 `npm run build:assets` 构建前端与 Node bundles（随后在 Tauri 阶段关闭重复的 `beforeBuildCommand`）。
+1. **加载环境配置**：读取 `.env` 中的签名密钥。正式构建必需配置 `TAURI_SIGNING_PRIVATE_KEY`，有密码时同时配置 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
+2. **检查依赖与原生推理预检**：校验 Rust 工具链，初始化 MSVC，准备仓库锁定的 Node/npm 并执行 CMake 3.28+ / MSVC 等原生预检。
+3. **校验 CSP 与安装器资源**：检查 `src-tauri/tauri.conf.json` 中的 Windows IPC 等规则，准备已验签的 Git 安装器与两份 VC++ Runtime DLL。
+4. **安装依赖与预检**：执行 `npm ci`，校验 Claude Agent SDK JS wrapper 并运行 TypeScript 类型检查（`-SkipTypeCheck` 只跳过类型检查）。
+5. **准备并构建业务产物**：准备 DSH Release 资产后停止残留进程并清理旧产物。执行 `npm run build:assets` 构建前端与 Node bundles，准备 Claude Agent SDK 原生包（`ensure_claude_sdk_package.ps1 -Stage`）及 tsx / sharp 资源。
 6. **准备原生资源并构建 Tauri 应用（Release）**：调用 `prepare-cuse-bundle.mjs x86_64-pc-windows-msvc`（拉取并校验最新 Cuse Skill+CLI 至 `bundled-skills/cuse/`）与 `prepare-native-inference.mjs x86_64-pc-windows-msvc`（准备文档与语音推理资源；Sherpa 源码仅展开必要子目录，不依赖 Windows Developer Mode 或长路径开关），生成 NSIS 安装包与更新包，并在 `[6.5/7]` 阶段打包便携版 ZIP（除非传入 `-SkipPortable`）。
-7. **恢复开发配置**：还原临时备份的 Tauri 配置文件并输出产物摘要。
+7. **输出产物摘要**：构建钩子的覆盖只对当次 Tauri 调用生效。
 
 > 原生推理构建细节（Sherpa `CMAKE_CXX_FLAGS_INIT`、hclust MSVC pragma 保护等）详见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)；Cuse 打包契约见 [Cuse bundle](../tech_docs/cuse_bundle.md)。
 

@@ -29,9 +29,12 @@ test('Browser Host owns every Playwright package it imports directly', () => {
 });
 
 test('Windows build entrypoints reconcile root dependencies before typecheck', () => {
-  for (const relativePath of ['build_windows.ps1', 'build_dev_win.ps1']) {
+  for (const [relativePath, installCommand] of [
+    ['build_windows.ps1', 'npm ci'],
+    ['build_dev_win.ps1', 'npm install'],
+  ]) {
     const script = readFileSync(join(repoRoot, relativePath), 'utf8');
-    const installIndex = script.indexOf('npm install --no-audit --no-fund');
+    const installIndex = script.indexOf(installCommand);
     const typecheckIndex = script.indexOf('npm run typecheck');
     assert.ok(installIndex >= 0, `${relativePath} must reconcile root dependencies`);
     assert.ok(typecheckIndex > installIndex, `${relativePath} must install before typecheck`);

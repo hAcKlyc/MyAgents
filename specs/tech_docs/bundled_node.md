@@ -16,6 +16,7 @@ MyAgents 随应用内置单一 Node.js v24，用于 Sidecar、Plugin Bridge、MC
 核心规则：
 - macOS / Linux 构建在每个目标前从对应缓存重建 staging 并核对版本、平台与架构（读取已校验 metadata，不要求主机运行目标二进制）。
 - Windows 的 setup、开发与正式构建共用 `scripts/download_nodejs.ps1`，核验 staging 中的 Node 与 npm/npx 版本，不匹配时重新下载官方 ZIP 并用 `robocopy` 复制深层依赖。
+- macOS 正式构建通过 `download_nodejs.sh --host-bin` 选择主机缓存中的 Node/npm；Windows 正式构建使用已验证的 x64 staging。两边以固定工具链执行根目录 `npm ci`。
 - npm 随官方 Node 包整组获取，禁止通过 `npm/latest` 或独立升级覆盖；缓存复用与校验必须读取 npm 自身的 `package.json` 及 npm/npx 入口。
 - Windows NSIS 在覆盖安装、自动更新与卸载时先完整清理旧 `nodejs/` 目录，避免旧 npm 残留依赖遮蔽新版（详见 [`auto_update.md#windows-installer-handoff`](auto_update.md#windows-installer-handoff)）。
 

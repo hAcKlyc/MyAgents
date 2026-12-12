@@ -53,9 +53,9 @@ myagents-releases/
 
 **构建流程：**
 
-1. **加载 `.env`** 中的 Apple 签名/公证与 Tauri 更新签名密钥（缺少 `TAURI_SIGNING_PRIVATE_KEY` 时会提示告警，产物将无法使用自动更新）。
-2. **依赖与工具链检查**：核对 Rust（经 `rustup` 读取 `rust-toolchain.toml`）、Node.js 与 `codesign`；若任一目标未命中原生推理缓存，额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang（原因与缓存规则见 [构建资源准备](../tech_docs/build_resource_preparation.md#当前入口职责)）。
-3. **TypeScript 检查与 SDK 校验**：调用 `scripts/ensure_claude_sdk_package.sh` 校验并按需补装所选架构的 Claude Agent SDK 原生包。
+1. **加载 `.env`** 中的 Apple 签名/公证与 Tauri 更新签名密钥。正式构建必需配置 `TAURI_SIGNING_PRIVATE_KEY`。
+2. **依赖与工具链检查**：核对 Rust（经 `rustup` 读取 `rust-toolchain.toml`）与 `codesign`，从主机缓存准备仓库锁定的 Node/npm。若任一目标未命中原生推理缓存，额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang（原因与缓存规则见 [构建资源准备](../tech_docs/build_resource_preparation.md#当前入口职责)）。
+3. **安装依赖与预检**：用 `npm ci` 从锁文件安装依赖，依次校验 Claude Agent SDK JS wrapper、TypeScript 和所选目标的 SDK 原生包。预检通过后才停止残留进程并清理旧产物。
 4. **按目标循环构建**：
    - 准备当次目标的 Node、DSH（从 `src/shared/integrated-runtimes/dsh-release.json` 绑定的 GitHub Release 下载校验；本地 Dev 测试改动可用 `./build_dev.sh --dsh-source local --dsh-handoff /absolute/path`）、Cuse Skill+CLI（`prepare-cuse-bundle.mjs`）、CLIProxy（`prepare-cliproxy.mjs`）与文档/语音原生推理（`prepare-native-inference.mjs`）；
    - 执行 `npm run build:assets` 生成绑定该目标 DSH 身份的业务 bundle，并在 Tauri 构建时关闭重复钩子；
@@ -71,7 +71,8 @@ myagents-releases/
 | `APPLE_SIGNING_IDENTITY` | Apple Developer ID Application 证书名 | ✅ |
 | `APPLE_TEAM_ID` | Apple 开发者团队 ID | ✅ |
 | `APPLE_API_ISSUER` / `APPLE_API_KEY` / `APPLE_API_KEY_PATH` | App Store Connect 公证 API 凭据 | ✅ |
-| `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Tauri 自动更新签名私钥与密码 | 自动更新需要 |
+| `TAURI_SIGNING_PRIVATE_KEY` | Tauri 自动更新签名私钥 | ✅ |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Tauri 更新签名私钥密码 | 私钥设有密码时填写 |
 
 ---
 

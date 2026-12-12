@@ -11,7 +11,6 @@ $PSNativeCommandUseErrorActionPreference = $false
 try {
     $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
     Set-Location $ProjectDir
-    . (Join-Path $ProjectDir "scripts\download-build-file.ps1")
     . (Join-Path $ProjectDir 'scripts\windows-build-environment.ps1')
 
     Write-Host "`n=========================================" -ForegroundColor Blue
@@ -151,79 +150,8 @@ try {
         return $false
     }
 
-    function Get-GitInstaller {
-        # Git for Windows version - update this when upgrading
-        # Also update version comment in: src-tauri/nsis/installer.nsi (search "Current version: Git for Windows")
-        # Download page: https://git-scm.com/downloads/win
-        $GitVersion = "2.52.0"
-        $GitUrl = "https://github.com/git-for-windows/git/releases/download/v$GitVersion.windows.1/Git-$GitVersion-64-bit.exe"
-
-        $NsisDir = Join-Path $ProjectDir "src-tauri\nsis"
-        if (-not (Test-Path $NsisDir)) {
-            New-Item -ItemType Directory -Path $NsisDir -Force | Out-Null
-        }
-
-        $GitFile = Join-Path $NsisDir "Git-Installer.exe"
-
-        Write-Host "下载 Git for Windows (v$GitVersion)..." -ForegroundColor Blue
-
-        # Existence alone accepted partial downloads from older setup runs.
-        $ValidInstaller = { param($Path) (Get-AuthenticodeSignature -LiteralPath $Path).Status -eq 'Valid' }
-        if (-not (Test-Path -LiteralPath $GitFile -PathType Leaf) -or -not (& $ValidInstaller $GitFile)) {
-            Write-Host "  下载 Git 安装包..." -ForegroundColor Cyan
-            try {
-                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                Get-BuildDownload -Uri $GitUrl -OutFile $GitFile -Validate $ValidInstaller
-                Write-Host "  OK - Git installer downloaded" -ForegroundColor Green
-            } catch {
-                Write-Host "  下载失败: $_" -ForegroundColor Red
-                Write-Host "  请手动下载: $GitUrl" -ForegroundColor Yellow
-                Write-Host "  并保存到: $GitFile" -ForegroundColor Yellow
-                throw "Git installer download failed"
-            }
-        } else {
-            Write-Host "  OK - Git installer (already exists)" -ForegroundColor Green
-        }
-        Write-Host "OK - Git installer ready" -ForegroundColor Green
-    }
-
     function Get-NodeJSBinary {
         & "$ProjectDir\scripts\download_nodejs.ps1"
-    }
-
-    function Get-VCRuntime {
-        $ResourcesDir = Join-Path $ProjectDir "src-tauri\resources"
-        if (-not (Test-Path $ResourcesDir)) {
-            New-Item -ItemType Directory -Path $ResourcesDir -Force | Out-Null
-        }
-
-        Write-Host "提取 VC++ Runtime DLL (app-local deployment)..." -ForegroundColor Blue
-
-        # Native binaries (SDK Claude, etc.) on Windows may require VCRUNTIME140.dll.
-        # App-local deployment: copy DLLs into resources/ so end users don't need to install
-        # VC++ Redistributable separately.
-        $dlls = @("vcruntime140.dll", "vcruntime140_1.dll")
-        foreach ($dll in $dlls) {
-            $destFile = Join-Path $ResourcesDir $dll
-            $systemFile = Join-Path $env:SystemRoot "System32\$dll"
-
-            if (-not (Test-Path $destFile)) {
-                if (Test-Path $systemFile) {
-                    Copy-Item -Path $systemFile -Destination $destFile -Force
-                    Write-Host "  OK - $dll" -ForegroundColor Green
-                } else {
-                    # vcruntime140_1.dll may not exist on older MSVC versions, only warn
-                    if ($dll -eq "vcruntime140.dll") {
-                        throw "$dll not found in $env:SystemRoot\System32. Please install Visual C++ Build Tools."
-                    } else {
-                        Write-Host "  SKIP - $dll (not found, optional)" -ForegroundColor Yellow
-                    }
-                }
-            } else {
-                Write-Host "  OK - $dll (already exists)" -ForegroundColor Green
-            }
-        }
-        Write-Host "OK - VC++ Runtime ready" -ForegroundColor Green
     }
 
     # Main
@@ -314,10 +242,10 @@ try {
     Use-BundledNodeBuildTools -ProjectDir $ProjectDir
 
     Write-Host "`nStep 3/7: 下载 Git 安装包 (用于 NSIS 打包)" -ForegroundColor Blue
-    Get-GitInstaller
+    Get-GitInstaller -ProjectDir $ProjectDir
 
     Write-Host "`nStep 4/7: 提取 VC++ Runtime DLL" -ForegroundColor Blue
-    Get-VCRuntime
+    Get-VCRuntime -ProjectDir $ProjectDir
 
     Write-Host "`nStep 5/7: 安装前端/后端依赖" -ForegroundColor Blue
     & npm install

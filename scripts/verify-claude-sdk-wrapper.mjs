@@ -31,13 +31,13 @@ export function verifyClaudeSdkWrapper(root) {
   }
   const installed = readJson(join(project, 'node_modules', PACKAGE, 'package.json'));
   if (installed.name !== PACKAGE || installed.version !== expected) {
-    throw new Error(`Installed Claude Agent SDK wrapper is not ${expected}; run npm install in this checkout`);
+    throw new Error(`Installed Claude Agent SDK wrapper is not ${expected}; reinstall dependencies in this checkout`);
   }
   console.log(`Claude Agent SDK wrapper ${expected} matches the project lock`);
   return expected;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
+if (import.meta.main) {
   try {
     verifyClaudeSdkWrapper(resolve(import.meta.dirname, '..'));
   } catch (error) {

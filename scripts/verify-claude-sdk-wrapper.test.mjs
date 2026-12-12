@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -22,6 +23,16 @@ test('SDK wrapper verification rejects a stale installed package after a version
   const installedPath = join(root, 'node_modules', name, 'package.json');
   put(installedPath, { name, version: '0.3.281' });
   assert.throws(() => verifyClaudeSdkWrapper(root), /not 0\.3\.284/);
+  if (process.platform !== 'win32') {
+    mkdirSync(join(root, 'scripts'));
+    const file = join(root, 'scripts/verify-claude-sdk-wrapper.mjs');
+    copyFileSync(join(import.meta.dirname, 'verify-claude-sdk-wrapper.mjs'), file);
+    const link = join(root, 'verify.mjs');
+    symlinkSync(file, link);
+    const result = spawnSync(process.execPath, [link], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /not 0\.3\.284/);
+  }
   put(installedPath, { name, version: '0.3.284' });
   assert.equal(verifyClaudeSdkWrapper(root), '0.3.284');
 });
