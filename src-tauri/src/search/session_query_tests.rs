@@ -27,7 +27,7 @@ fn fixture(bodies: &[&str]) -> (tempfile::TempDir, Arc<SessionIndex>, Vec<Value>
     write_metadata(temp.path(), &metadata);
     let index =
         Arc::new(SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap());
-    index.index_all_sessions(temp.path()).unwrap();
+    index.reconcile(None).unwrap();
     (temp, index, metadata)
 }
 
@@ -362,7 +362,7 @@ fn session_schema_upgrade_preserves_file_schema_version() {
     drop(index);
     fs::write(temp.path().join("index/.schema_version"), "3").unwrap();
     let reopened = SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap();
-    reopened.index_all_sessions(temp.path()).unwrap();
+    reopened.reconcile(None).unwrap();
     assert_eq!(reopened.search("needle", 20).unwrap().total_count, 1);
     assert_eq!(
         fs::read_to_string(temp.path().join("index/.schema_version")).unwrap(),

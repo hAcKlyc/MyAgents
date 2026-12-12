@@ -1,43 +1,25 @@
-//! Filesystem watcher that keeps the session search index in sync with
-//! on-disk state.
-//!
-//! # Why a watcher instead of call-site notifications
-//!
-//! MyAgents session files are written by the Bun Sidecar while the search
-//! index lives in Rust. The obvious alternative — have Bun POST to Rust on
-//! every save — has two problems:
-//!
-//! 1. **There is no Bun → Rust channel.** Rust proxies HTTP *to* Bun, not
-//!    the other way around. Wiring a reverse channel would add process
-//!    coupling for a cross-cutting concern.
-//! 2. **It relies on every writer remembering.** Today it's one Sidecar;
-//!    tomorrow it's the CLI, a migration, a crash recovery pass. Anything
-//!    that forgets to notify silently orphans the index.
-//!
-//! Watching the filesystem makes the correct behavior the default: *any*
-//! process that touches `~/.myagents/sessions/` flows through to the index
-//! with zero coupling. Same "pit of success" pattern as `local_http` and
-//! `process_cmd`.
-//!
-//! # Debouncing
-//!
-//! During an active conversation, each message append writes the JSONL.
-//! A sliding 5-second debounce means we only reindex after the user has
-//! been idle for 5 seconds — reindex cost scales with *conversations*,
-//! not *messages*.
+//! Observe authoritative files written by SessionStore, regardless of which
+//! Sidecar or runtime initiated a change. Register before reading the initial
+//! state so writes during the scan reach the same event queue.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
-use notify_debouncer_full::{new_debouncer, notify::RecursiveMode, DebounceEventResult};
+use notify_debouncer_full::{
+    new_debouncer,
+    notify::{RecommendedWatcher, RecursiveMode},
+    DebounceEventResult, Debouncer, RecommendedCache,
+};
 
 use crate::perf_trace::{elapsed_ms, emit_perf_trace, trace_start, PerfTrace, PerfTraceName};
-use crate::utils::bom::strip_bom;
 use crate::{ulog_error, ulog_info, ulog_warn};
 
-use super::session_indexer::SessionIndex;
+use super::session_indexer::{IndexStats, SessionIndex};
 
 /// Sliding-window debounce: every new event resets the timer, and the batch
 /// is flushed only after this much quiet time. 5s is a compromise between
@@ -45,197 +27,173 @@ use super::session_indexer::SessionIndex;
 /// index during active typing".
 const DEBOUNCE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Baseline snapshot of a session's sessions.json entry, used to detect
-/// metadata-only changes (title edits, manual JSON edits) that wouldn't
-/// otherwise fire a JSONL write event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SessionSnapshot {
-    title: String,
-    last_active_at: String,
-    transcript_format: Option<serde_json::Value>,
-    materialization_state: Option<serde_json::Value>,
-}
+type Subscription = (
+    Debouncer<RecommendedWatcher, RecommendedCache>,
+    std::sync::mpsc::Receiver<DebounceEventResult>,
+);
 
-/// Spawn the session index filesystem watcher on a dedicated background
-/// thread. Runs for the lifetime of the process; the OS tears it down on
-/// exit along with every other daemon thread.
-///
-/// MUST be called after the initial `index_all_sessions` pass so the
-/// baseline snapshot matches the index's starting state. Otherwise the
-/// very first debounce tick would treat every pre-existing session as
-/// "changed" and trigger a second full reindex.
-pub fn spawn_session_watcher(data_dir: PathBuf, session_index: Arc<SessionIndex>) {
-    std::thread::Builder::new()
-        .name("search-session-watcher".to_string())
-        .spawn(move || {
-            if let Err(e) = run_watcher(data_dir, session_index) {
-                ulog_error!("[search] session watcher terminated: {}", e);
-            }
-        })
-        .expect("failed to spawn session watcher thread");
-}
-
-fn run_watcher(data_dir: PathBuf, session_index: Arc<SessionIndex>) -> Result<(), String> {
-    let sessions_dir = data_dir.join("sessions");
-    let sessions_v2_dir = data_dir.join("sessions-v2");
-    let sessions_file = data_dir.join("sessions.json");
-
-    // Ensure the watched directories exist — notify backends return ENOENT
-    // on a fresh install otherwise.
-    std::fs::create_dir_all(&sessions_dir)
-        .map_err(|e| format!("create sessions dir failed: {}", e))?;
-    std::fs::create_dir_all(&sessions_v2_dir)
-        .map_err(|e| format!("create sessions-v2 dir failed: {}", e))?;
-
-    // Seed the baseline from sessions.json BEFORE starting the watcher so
-    // the first tick's diff is against an accurate picture.
-    let mut snapshot = read_snapshot(&sessions_file);
-
-    let (tx, rx) = std::sync::mpsc::channel::<DebounceEventResult>();
+pub(super) fn subscribe(data: &Path) -> Result<Subscription, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
     let mut debouncer = new_debouncer(DEBOUNCE_WINDOW, None, tx)
-        .map_err(|e| format!("create debouncer failed: {}", e))?;
+        .map_err(|e| format!("create debouncer failed: {e}"))?;
+    for dir in [
+        data.join("sessions"),
+        data.join("sessions-v2"),
+        data.to_owned(),
+    ] {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        debouncer
+            .watch(&dir, RecursiveMode::NonRecursive)
+            .map_err(|e| format!("watch {dir:?}: {e}"))?;
+    }
+    Ok((debouncer, rx))
+}
 
-    // Watch per-session JSONL files.
-    debouncer
-        .watch(&sessions_dir, RecursiveMode::NonRecursive)
-        .map_err(|e| format!("watch sessions dir failed: {}", e))?;
-    debouncer
-        .watch(&sessions_v2_dir, RecursiveMode::NonRecursive)
-        .map_err(|e| format!("watch sessions-v2 dir failed: {}", e))?;
+/// Keep the same subscription from before the first read through steady
+/// state. Only this thread applies batches, including the startup scans.
+pub(super) fn spawn_session_watcher(
+    data: PathBuf,
+    index: Arc<SessionIndex>,
+    readiness: Arc<AtomicU8>,
+) {
+    let worker_ready = readiness.clone();
+    let result = std::thread::Builder::new()
+        .name("search-session-watcher".to_string())
+        .spawn(move || loop {
+            let start = std::time::Instant::now();
+            match subscribe(&data) {
+                Ok((_debouncer, rx)) => {
+                    let _ = finish_startup(&index, &worker_ready, index.reconcile(None), start);
+                    watch_batches(&index, &worker_ready, rx);
+                    ulog_error!("[search] session watcher disconnected");
+                }
+                Err(e) => {
+                    ulog_error!("[search] session watcher unavailable: {}", e);
+                    // Keep validated startup search available even when the
+                    // OS has exhausted watch resources.
+                    if worker_ready.load(Ordering::Acquire) == 0 {
+                        let _ = finish_startup(&index, &worker_ready, index.reconcile(None), start);
+                    }
+                }
+            }
+            // As in the sidebar watcher, re-arm only on OS failure. The
+            // successful subscription always rechecks the downtime window.
+            std::thread::sleep(Duration::from_secs(2));
+        });
+    if let Err(error) = result {
+        readiness.store(2, Ordering::Release);
+        ulog_error!("[search] Cannot spawn session watcher: {}", error);
+    }
+}
 
-    // Watch sessions.json. Most platforms only allow watching directories,
-    // so we watch the parent data_dir non-recursively and filter by path.
-    debouncer
-        .watch(&data_dir, RecursiveMode::NonRecursive)
-        .map_err(|e| format!("watch data dir failed: {}", e))?;
-
+fn watch_batches(
+    index: &SessionIndex,
+    ready: &AtomicU8,
+    rx: std::sync::mpsc::Receiver<DebounceEventResult>,
+) {
     ulog_info!(
-        "[search] session watcher started (debounce={:?}, dir={:?})",
-        DEBOUNCE_WINDOW,
-        sessions_dir
+        "[search] session watcher started (debounce={:?})",
+        DEBOUNCE_WINDOW
     );
-
-    // Block until the channel closes (debouncer dropped → happens on app
-    // exit). We intentionally never break out of this loop ourselves.
     loop {
-        session_index.prune_searches();
+        index.prune_searches();
         let result = match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let events = match result {
-            Ok(events) => events,
+        let started = trace_start();
+        let changed = match result {
+            Ok(events) if events.iter().any(|e| e.event.need_rescan()) => None,
+            Ok(events) => {
+                let Some(ids) = changed_files(events.iter().flat_map(|e| &e.event.paths)) else {
+                    continue;
+                };
+                Some(ids)
+            }
             Err(errors) => {
-                for e in errors {
-                    ulog_warn!("[search] watcher event error: {}", e);
+                for error in errors {
+                    ulog_warn!("[search] watcher event error: {}", error);
                 }
-                continue;
+                None
             }
         };
-        let trace_started = trace_start();
-
-        // Partition paths into per-session deltas. Use a HashSet so repeated
-        // events for the same session within one tick collapse to a single
-        // reindex. Dedup is important — a message append can fire multiple
-        // events (create+modify on some platforms).
-        let mut changed: HashSet<String> = HashSet::new();
-        let mut deleted: HashSet<String> = HashSet::new();
-        let mut sessions_json_changed = false;
-
-        for event in events {
-            for path in &event.event.paths {
-                // Match structurally rather than by absolute-path equality:
-                // on macOS, notify may report APFS firmlink paths (e.g.
-                // /System/Volumes/Data/Users/...) while we watched via
-                // /Users/..., so `path.parent() == sessions_dir` would
-                // silently miss every event.
-                match classify_path(path) {
-                    Classified::SessionFile(id) => {
-                        if path.exists() {
-                            changed.insert(id);
-                        } else {
-                            deleted.insert(id);
-                        }
-                    }
-                    Classified::SessionsJson => {
-                        sessions_json_changed = true;
-                    }
-                    Classified::Other => {}
-                }
-            }
-        }
-
-        // sessions.json diff catches title edits and metadata-only deletes
-        // that don't touch any JSONL file. Always compare snapshots — a
-        // missing/unreadable sessions.json produces an empty map, which
-        // is the correct "everything gone" signal.
-        if sessions_json_changed {
-            let new_snapshot = read_snapshot(&sessions_file);
-            for (id, meta) in &new_snapshot {
-                match snapshot.get(id) {
-                    Some(prev) if prev == meta => {}
-                    _ => {
-                        changed.insert(id.clone());
-                    }
-                }
-            }
-            for id in snapshot.keys() {
-                if !new_snapshot.contains_key(id) {
-                    deleted.insert(id.clone());
-                }
-            }
-            snapshot = new_snapshot;
-        }
-
-        // Apply deletes first so a delete+readd sequence within one tick
-        // (rare but possible: rename) doesn't leave a dangling delete
-        // clobbering a fresh reindex.
-        let deleted_count = deleted.len() as u64;
-        let changed_count = changed.len() as u64;
-        let mut error_count = 0u64;
-        for id in deleted {
-            // Rename/replace may report removal of the previous inode. The
-            // final authority path wins over an intermediate remove event.
-            if sessions_dir.join(format!("{id}.jsonl")).exists()
-                || sessions_v2_dir.join(format!("{id}.jsonl")).exists()
-            {
-                changed.insert(id);
-                continue;
-            }
-            changed.remove(&id);
-            if let Err(e) = session_index.delete_session(&id) {
-                error_count += 1;
-                ulog_warn!("[search] delete_session({}) failed: {}", id, e);
-            }
-        }
-
-        for id in changed {
-            if let Err(e) = session_index.reindex_session(&id, &sessions_dir) {
-                error_count += 1;
-                ulog_warn!("[search] reindex_session({}) failed: {}", id, e);
-            }
-        }
-        let duration_ms = elapsed_ms(trace_started);
-        if changed_count + deleted_count == 0 && error_count == 0 && duration_ms < 500.0 {
+        if ready.load(Ordering::Acquire) != 1 {
+            let _ = finish_startup(index, ready, index.reconcile(None), started);
             continue;
         }
-        emit_perf_trace(
-            PerfTrace::new(PerfTraceName::BackgroundJob, "search_watcher_batch")
-                .duration_ms(duration_ms)
-                .count(changed_count + deleted_count)
-                .status(if error_count == 0 { "ok" } else { "error" })
-                .detail("changed", changed_count)
-                .detail("deleted", deleted_count)
-                .detail("errors", error_count),
-        );
+        match index.reconcile(changed.as_ref()) {
+            Ok(stats) => {
+                let duration = elapsed_ms(started);
+                let updated = (stats.rebuilt + stats.updated) as u64;
+                if updated == 0 && stats.deleted + stats.errors == 0 && duration < 500.0 {
+                    continue;
+                }
+                emit_perf_trace(
+                    PerfTrace::new(PerfTraceName::BackgroundJob, "search_watcher_batch")
+                        .duration_ms(duration)
+                        .count(updated + stats.deleted as u64)
+                        .status(if stats.errors == 0 { "ok" } else { "error" })
+                        .detail("changed", updated)
+                        .detail("deleted", stats.deleted)
+                        .detail("errors", stats.errors),
+                );
+            }
+            Err(error) => {
+                // The failed tick may be the only notification for
+                // a changed file. Revalidate all rows on recovery.
+                ready.store(2, Ordering::Release);
+                ulog_warn!("[search] watcher batch failed: {}", error);
+            }
+        }
     }
+}
 
-    // The channel only closes when the debouncer is dropped. We explicitly
-    // keep it alive for the entire loop above; this line is unreachable
-    // under normal operation and just documents ownership.
-    drop(debouncer);
-    Ok(())
+/// Changes to already scanned rows may still be inside the OS or the 5s
+/// debounce window. Recheck authoritative bytes before opening the gate.
+/// Events queued during either pass are subsequently applied idempotently.
+pub(super) fn finish_startup(
+    index: &SessionIndex,
+    readiness: &AtomicU8,
+    baseline: Result<IndexStats, String>,
+    start: std::time::Instant,
+) -> Result<usize, String> {
+    let result = baseline.and_then(|first| {
+        let last = index.reconcile(None)?;
+        Ok(first.rebuilt + last.rebuilt)
+    });
+    match &result {
+        Ok(count) => {
+            readiness.store(1, Ordering::Release);
+            ulog_info!(
+                "[search] Background indexing complete: {} sessions rebuilt in {:.3}s",
+                count,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        Err(error) => {
+            readiness.store(2, Ordering::Release);
+            ulog_error!("[search] Background indexing failed: {}", error);
+        }
+    }
+    result
+}
+
+// Use final authority state for delete/rename sequences. A metadata-only
+// event still requires reconciliation, even with no touched session files.
+fn changed_files<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<HashSet<String>> {
+    let mut changed = HashSet::new();
+    let mut metadata = false;
+    for path in paths {
+        match classify_path(path) {
+            Classified::SessionFile(id) => {
+                changed.insert(id);
+            }
+            Classified::SessionsJson => metadata = true,
+            Classified::Other => {}
+        }
+    }
+    (metadata || !changed.is_empty()).then_some(changed)
 }
 
 /// Result of classifying a path reported by the watcher. We only react to
@@ -264,60 +222,23 @@ fn classify_path(path: &Path) -> Classified {
         return Classified::SessionsJson;
     }
 
-    // `.../sessions/<id>.jsonl` — must be directly under a directory
-    // literally named `sessions`, and the id cannot be empty.
-    if let Some(id) = file_name.strip_suffix(".jsonl") {
-        if crate::session_transcript::is_valid_session_id(id)
-            && matches!(
-                path.parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("sessions" | "sessions-v2")
-            )
-        {
-            return Classified::SessionFile(id.to_string());
-        }
+    // A legacy .json file also conflicts with a V2 binding.
+    let parent = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str());
+    let id = match parent {
+        Some("sessions") => file_name
+            .strip_suffix(".jsonl")
+            .or_else(|| file_name.strip_suffix(".json")),
+        Some("sessions-v2") => file_name.strip_suffix(".jsonl"),
+        _ => None,
+    };
+    if let Some(id) = id.filter(|id| crate::session_transcript::is_valid_session_id(id)) {
+        return Classified::SessionFile(id.to_string());
     }
 
     Classified::Other
-}
-
-fn read_snapshot(sessions_file: &Path) -> HashMap<String, SessionSnapshot> {
-    let content = match std::fs::read_to_string(sessions_file) {
-        Ok(s) => s,
-        Err(_) => return HashMap::new(),
-    };
-    let parsed: Vec<serde_json::Value> = match serde_json::from_str(strip_bom(&content)) {
-        Ok(v) => v,
-        Err(_) => return HashMap::new(),
-    };
-    let mut out = HashMap::new();
-    for session in parsed {
-        let id = match session.get("id").and_then(|v| v.as_str()) {
-            Some(id) => id.to_string(),
-            None => continue,
-        };
-        let title = session
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let last_active_at = session
-            .get("lastActiveAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        out.insert(
-            id,
-            SessionSnapshot {
-                title,
-                last_active_at,
-                transcript_format: session.get("transcriptFormat").cloned(),
-                materialization_state: session.get("materializationState").cloned(),
-            },
-        );
-    }
-    out
 }
 
 #[cfg(test)]
@@ -345,19 +266,77 @@ mod tests {
     }
 
     #[test]
-    fn prepared_commit_and_format_changes_invalidate_snapshot() {
+    fn metadata_alone_requests_a_diff_and_file_events_coalesce() {
+        let paths = [
+            PathBuf::from("/data/sessions.json"),
+            PathBuf::from("/data/sessions-v2/a.jsonl"),
+            PathBuf::from("/data/sessions/a.jsonl"),
+        ];
+        assert_eq!(changed_files(paths[..1].iter()), Some(HashSet::new()));
+        assert_eq!(
+            changed_files(paths.iter()),
+            Some(HashSet::from(["a".to_string()]))
+        );
+    }
+
+    #[test]
+    fn queued_legacy_replacement_and_metadata_repair_use_the_final_authority() {
+        use notify_debouncer_full::notify::Event;
+        use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
-        std::fs::write(
-            &path,
-            r#"[{"id":"s","title":"x","transcriptFormat":2,"materializationState":"prepared"}]"#,
-        )
-        .unwrap();
-        let prepared = read_snapshot(&path);
-        std::fs::write(&path, r#"[{"id":"s","title":"x","transcriptFormat":2}]"#).unwrap();
-        let committed = read_snapshot(&path);
-        assert_ne!(prepared, committed);
-        std::fs::write(&path, r#"[{"id":"s","title":"x","transcriptFormat":null}]"#).unwrap();
-        assert_ne!(committed, read_snapshot(&path));
+        let data = dir.path();
+        let files = data.join("sessions");
+        std::fs::create_dir(&files).unwrap();
+        let path = files.join("legacy.jsonl");
+        let metadata = data.join("sessions.json");
+        let write_meta = |title: &str| {
+            std::fs::write(
+                &metadata,
+                json!([{"id":"legacy","title":title,"agentDir":"/workspace"}]).to_string(),
+            )
+            .unwrap();
+        };
+        let message = |text: &str| json!({"id":"1","role":"user","content":text}).to_string();
+        write_meta("beforetitle");
+        std::fs::write(&path, message("bodybefore")).unwrap();
+        let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
+        let ready = AtomicU8::new(0);
+        finish_startup(&index, &ready, index.reconcile(None), trace_start()).unwrap();
+        assert_eq!(index.search("bodybefore", 20).unwrap().total_count, 1);
+
+        let tick = |paths: Vec<PathBuf>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let events = paths
+                .into_iter()
+                .map(|p| {
+                    notify_debouncer_full::DebouncedEvent::new(
+                        Event::default().add_path(p),
+                        trace_start(),
+                    )
+                })
+                .collect();
+            tx.send(Ok(events)).unwrap();
+            drop(tx);
+            watch_batches(&index, &ready, rx);
+        };
+        // A queued remove and create for the same path can arrive after
+        // verification. A same-length replacement must win.
+        std::fs::write(&path, message("bodynewest")).unwrap();
+        tick(vec![path.clone(), path.clone()]);
+        assert_eq!(index.search("bodybefore", 20).unwrap().total_count, 0);
+        assert_eq!(index.search("bodynewest", 20).unwrap().total_count, 1);
+        std::fs::write(&metadata, "invalid").unwrap();
+        std::fs::write(&path, message("afterfailure")).unwrap();
+        tick(vec![path]);
+        assert_eq!(ready.load(Ordering::Acquire), 2);
+        write_meta("beforetitle");
+        tick(vec![metadata.clone()]);
+        assert_eq!(ready.load(Ordering::Acquire), 1);
+        assert_eq!(index.search("afterfailure", 20).unwrap().total_count, 1);
+        write_meta("aftertitle");
+        tick(vec![metadata]);
+        assert_eq!(index.search("beforetitle", 20).unwrap().total_count, 0);
+        assert_eq!(index.search("aftertitle", 20).unwrap().total_count, 1);
+        assert_eq!(index.doc_count().unwrap(), 2);
     }
 }

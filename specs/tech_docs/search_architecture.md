@@ -62,7 +62,8 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 | `schema.rs` | Tantivy Schema 定义与各索引版本号 |
 | `session_query.rs` | Session 分组、排序快照、取消与分页（`SessionIndex` 子模块） |
 | `tokenizer.rs` | 中英混合分词器：`JiebaTokenizer → RemoveLongFilter(40) → LowerCaser` |
-| `session_indexer.rs` | Session 索引构建、更新、删除与查询 |
+| `session_indexer.rs` | Session 索引对账、批量提交与损坏恢复 |
+| `session_source.rs` | 校验来源摘要，判定复用、增量或重建 |
 | `record_indexer.rs` | Record 全量基线重建、增量更新/删除、按 `record_id` 去重查询 |
 | `file_indexer.rs` | 工作区文件索引：懒加载、磁盘 manifest 与增量刷新 |
 | `watcher.rs` | `notify-debouncer-full` 文件系统监听（5 秒滑动去抖） |
@@ -112,19 +113,18 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 
 ## Session 索引与分页策略
 
-### 启动初始化顺序（必须严格遵守）
+### 启动与增量对账
 
-```text
-Tauri setup()
-  └─> SearchEngine::new(data_dir)          // 打开/创建 Tantivy 索引
-  └─> start_background_indexing()
-        └─> tauri::async_runtime::spawn    // 禁止使用 tokio::spawn
-              └─> index_all_sessions()     // tokio::task::spawn_blocking 扫描 sessions.json + JSONL
-              └─> spawn_session_watcher()  // 必须在 index_all_sessions 完成后启动
-```
+`SearchEngine::start_background_indexing` 启动已有的 `search-session-watcher` 常驻线程。该线程按以下顺序处理 Session 索引，文件 IO 和 Tantivy 提交都在主线程之外执行。
 
-- **使用 `tauri::async_runtime::spawn`**：`.setup()` 在 macOS 上经 ObjC 调用，panic 无法跨 FFI 栈展开而直接中止进程。
-- **Watcher 晚于全量索引启动**：确保 watcher 的 `sessions.json` 基线快照与已建索引一致，否则首个 tick 会把所有已有会话当新增重复重建。
+1. 先订阅数据目录、`sessions/` 和 `sessions-v2/`，保留同一接收端直至进入日常监听。
+2. `SessionIndex::reconcile(None)` 读取一次 `sessions.json`，按可见性、格式、标题等元数据与文件内容逐会话核对已提交的索引。失去来源或可见性的文档在该批次删除。
+3. 初扫结束后再做一次全量内容校验，覆盖初扫期间已写入、仍处于 OS 通知或去抖窗口的变化。完成前查询返回 `[search-indexing]`。元数据解析失败会阻止就绪，恢复后重新对账。
+4. 开放查询并继续消费排队和后续事件。对账期间再次写入的变化仍由同一监听器处理。重复通知只复核当前来源，已生效的变更无需再提交。
+
+每个有变化的批次只做一次 Tantivy commit 和 reader reload。提交的 payload 保存每个会话的元数据摘要、字节数和 SHA-256，摘要由索引读取的同一份字节流生成。缺少摘要的旧索引或校验失败的 payload 会触发一次派生索引重建。V1 的旧 `.offset` 文件不再作为游标依据。标题、格式或已索引前缀发生变化时整会话重建，V2 追加仅在完整前缀校验通过且内存投影仍在时按消息 ID 更新。V2 解码仍受连续批次和完整 baseline 约束，损坏尾部参与摘要，修复后重新校验。
+
+无变化重启仍需读取历史字节，耗时受总数据量和磁盘影响。使用 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- benchmark_session_startup --ignored --nocapture` 在临时目录测量 350 个合成会话的首次建库、无变化重启、三处离线修改及独立进程首次查询。
 
 ### 读写并发、锁文件与损坏自愈
 
@@ -149,7 +149,8 @@ Node `SessionStore` 负责写权威文件，Rust `watcher.rs` 以 `notify-deboun
 
 - 非递归监听 `sessions_dir`、`sessions_v2_dir` 与 `data_dir`；
 - 按路径结构分类（`.../sessions/<id>.jsonl`、`.../sessions-v2/<id>.jsonl`、`.../sessions.json`），避免 macOS APFS firmlink 路径导致绝对路径等值判断失效；
-- 每个 tick 内按会话去重，检测 `sessions.json` 纯元数据变更，且先执行 delete 再 reindex 防止 rename 序列被陈旧删除覆盖。
+- 每批按会话去重，以已提交的摘要作为元数据基线。改名、删除与替换按磁盘最终状态对账，事件顺序不决定结果。
+- OS 要求重扫或事件报错时核对全部文件。订阅失败或断开时由同一线程重新注册，成功后补扫中断窗口。
 
 **与侧栏导航 watcher 的边界**：`src-tauri/src/session_metadata.rs` 另持有 300 ms 去抖的应用级 watcher，负责向 `GlobalSidebar` 广播 `session:metadata-changed { agentDirs }`。两者仅共用权威输入文件、不合并生命周期：搜索索引允许较长去抖且依赖 Tantivy 初始化，而导航刷新需低延迟且在搜索索引损坏时仍须正常工作。
 
@@ -200,7 +201,7 @@ Node `SessionStore` 负责写权威文件，Rust `watcher.rs` 以 `notify-deboun
 |------|------|------|
 | 修改 schema 后启动 panic | 磁盘索引与新 schema 不匹配 | 递增对应索引的 schema 版本触发重建 |
 | 中文搜索零命中 | 未用 `"chinese"` 分词器或注册晚于 writer | 使用 `chinese_text_options()` 且先 register 再建 writer |
-| 启动后全部会话被重复重建 | watcher 早于全量索引启动 | 保持 `start_background_indexing` 内的先后顺序 |
+| 初扫期间的写入未命中 | 扫描后才注册监听，或另取一份未提交的元数据基线 | 先订阅，按已提交摘要对账，就绪前复核 |
 | macOS watcher 收不到事件 | APFS firmlink 路径不等于监听路径 | `classify_path` 按路径结构匹配 |
 | 摘要切片崩溃 | 字节偏移落在中文/emoji 字符中间 | 使用 `floor/ceil_char_boundary` |
 | 升级后工作区索引全部丢失 | 更换了不稳定哈希算法 | 固定使用 64-bit FNV-1a |

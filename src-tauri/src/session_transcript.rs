@@ -582,7 +582,9 @@ impl Transcript {
         Ok(touched)
     }
 
-    fn read_tail(&mut self, reader: &mut impl BufRead) -> Result<HashSet<String>> {
+    /// Resume only immediately after verifying the entire accepted prefix
+    /// (search digest) or the generation and last batch (`extend_file`).
+    pub(crate) fn read_tail(&mut self, reader: &mut impl BufRead) -> Result<HashSet<String>> {
         self.tail = Tail::Clean;
         let mut touched = HashSet::new();
         loop {

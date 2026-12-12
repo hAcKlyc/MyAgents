@@ -85,6 +85,8 @@ cron = "0.15"
 portable-pty = "0.8"
 tantivy = "0.22"
 tantivy-jieba = "0.11"
+# Already locked through rustls. Use accelerated SHA-256 for streaming history checks.
+ring = "0.17"
 unicode-normalization = "0.1"
 notify-debouncer-full = "0.6"
 sysinfo = { version = "0.33", default-features = false, features = ["disk", "system"] }

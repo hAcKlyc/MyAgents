@@ -81,7 +81,7 @@ impl SearchEngine {
     }
 
     /// Start background indexing of existing sessions.
-    /// Reads `sessions.json` and indexes any sessions not yet in the index.
+    /// The session watcher owns both initial reconciliation and later changes.
     ///
     /// MUST use `tauri::async_runtime::spawn` — this is called from Tauri's
     /// `.setup()` callback which runs on the main thread without a Tokio reactor.
@@ -158,54 +158,7 @@ impl SearchEngine {
             ulog_error!("[search] RecordStore unavailable; Record index observer not started");
         }
 
-        tauri::async_runtime::spawn(async move {
-            ulog_info!("[search] Starting background session indexing...");
-            let start = std::time::Instant::now();
-
-            let sessions_file = data_dir.join("sessions.json");
-            let have_sessions_file = sessions_file.exists();
-
-            if have_sessions_file {
-                // `index_all_sessions` is synchronous + disk/CPU-bound. Run on a
-                // blocking worker so we don't pin a Tokio reactor thread and so
-                // the user search path stays responsive.
-                let indexer = session_index.clone();
-                let dir_for_index = data_dir.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || indexer.index_all_sessions(&dir_for_index))
-                        .await;
-
-                match result {
-                    Ok(Ok(count)) => {
-                        readiness.store(1, Ordering::Release);
-                        ulog_info!(
-                            "[search] Background indexing complete: {} sessions indexed in {:.1}s",
-                            count,
-                            start.elapsed().as_secs_f64()
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        readiness.store(2, Ordering::Release);
-                        ulog_error!("[search] Background indexing failed: {}", e);
-                    }
-                    Err(e) => {
-                        readiness.store(2, Ordering::Release);
-                        ulog_error!("[search] Background indexing task panicked: {}", e);
-                    }
-                }
-            } else {
-                readiness.store(1, Ordering::Release);
-                ulog_info!("[search] No sessions.json found, skipping initial indexing");
-            }
-
-            // Start the filesystem watcher AFTER the initial pass so its
-            // baseline snapshot matches the index's starting state. The
-            // watcher runs on its own std thread for the rest of the
-            // process lifetime and keeps the index in sync with any
-            // future session writes, deletes, or title edits — no
-            // matter which process authored them.
-            watcher::spawn_session_watcher(data_dir, session_index);
-        });
+        watcher::spawn_session_watcher(data_dir, session_index, readiness);
     }
 
     pub async fn search_sessions(
