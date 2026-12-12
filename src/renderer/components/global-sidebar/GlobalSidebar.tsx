@@ -2073,17 +2073,17 @@ function WorkspaceTree({
                           type="button"
                           aria-current={isActivePrimary ? 'page' : undefined}
                           data-global-sidebar-session-row
-                          className="global-sidebar-row global-sidebar-resource-row relative flex h-8 w-full items-center gap-2 rounded-lg pl-3 text-left text-sm text-[var(--ink-secondary)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+                          className="global-sidebar-row global-sidebar-resource-row relative flex h-7.5 w-full items-center gap-2 rounded-lg pl-4 text-left text-[var(--ink-secondary)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
                           onClick={() => onOpenPrimarySession(project)}
                         >
                           <MessageIcon className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span className="global-sidebar-label">{tLauncher('workspaceCard.mainChat')}</span>
+                          <span className="global-sidebar-label global-sidebar-session-title">{tLauncher('workspaceCard.mainChat')}</span>
                         </button>
                       )}
                       {workspaceSessionState?.isLoading && visibleSessions.length === 0 ? (
                         <div className="space-y-1 py-1" data-global-sidebar-session-placeholder>
                           {[0, 1, 2].map((item) => (
-                            <div key={item} className="h-8" aria-hidden="true" />
+                            <div key={item} className="h-7.5" aria-hidden="true" />
                           ))}
                         </div>
                       ) : (
@@ -2138,7 +2138,7 @@ function WorkspaceTree({
                             <button
                               type="button"
                               onClick={() => onLoadMore(project, sessions.length)}
-                              className="flex h-8 w-full items-center gap-2 rounded-lg pl-3 pr-3 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                              className="flex h-7.5 w-full items-center gap-2 rounded-lg pl-4 pr-3 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                             >
                               <ChevronDownIcon className="h-3.5 w-3.5" />
                               {t('globalSidebar.loadMore')}
@@ -2438,7 +2438,7 @@ function SessionRow({
     <div
       role="treeitem"
       aria-current={active ? 'page' : undefined}
-      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-8 select-none items-center pl-3 pr-1 transition-colors ${
+      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-7.5 select-none items-center pl-4 pr-1 transition-colors ${
         active ? 'text-[var(--ink)]' : 'text-[var(--ink-secondary)]'
       }`}
       data-menu-open={menuOpen || undefined}
@@ -2469,7 +2469,7 @@ function SessionRow({
           tooltipLabel={fullTitle}
           contentIsTruncated={displayTitle !== fullTitle}
           delayMs={1_000}
-          className="global-sidebar-label min-w-0 flex-1 truncate text-sm"
+          className="global-sidebar-label global-sidebar-session-title min-w-0 flex-1 truncate"
           data-global-sidebar-session-title
         />
         {session.favorite && <StarIcon className="h-3 w-3 shrink-0 text-[var(--accent)]" fill="currentColor" />}
@@ -2508,7 +2508,7 @@ function SessionRow({
             ref={menuRef}
             type="button"
             onClick={() => setMenu(!menuOpen)}
-            className="global-sidebar-action-button flex items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+            className="flex h-7.5 w-[var(--global-sidebar-action-size)] shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
             aria-label={tLauncher('rightRail.more')}
           >
             <MoreIcon className="h-3.5 w-3.5" />

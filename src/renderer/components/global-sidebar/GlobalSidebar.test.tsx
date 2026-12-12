@@ -619,7 +619,7 @@ describe('GlobalSidebar rail flyout', () => {
     const placeholder = region.querySelector('[data-global-sidebar-session-placeholder]')!;
     expect(placeholder.children).toHaveLength(3);
     for (const row of Array.from(placeholder.children)) {
-      expect(row).toHaveClass('h-8');
+      expect(row).toHaveClass('h-7.5');
       expect(row).not.toHaveClass('animate-pulse', 'bg-[var(--paper-inset)]/60');
       expect(row).toHaveAttribute('aria-hidden', 'true');
     }
@@ -1740,7 +1740,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(branch).toHaveClass('grid-rows-[1fr]', 'duration-200', 'motion-reduce:transition-none');
     expect(workspaceChevron).toHaveClass('rotate-90');
     expect(branch.querySelector('.ml-6')).toHaveClass('border-l', 'pl-1.5');
-    expect(screen.getByText('Animated session')).toHaveClass('text-sm');
+    expect(screen.getByText('Animated session')).toHaveClass('global-sidebar-session-title');
 
     fireEvent.click(workspaceToggle);
     expect(branch).toHaveAttribute('data-state', 'closed');
@@ -1967,8 +1967,8 @@ describe('GlobalSidebar rail flyout', () => {
     expect(firstSession).toHaveTextContent('Telegram');
     expect(firstSession).toHaveTextContent(String(i18n.t('app:sessionTags.cron')));
     const firstSessionRow = firstSession.closest('[data-global-sidebar-session-row]');
-    expect(firstSessionRow).toHaveClass('h-8');
-    expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).toHaveClass('text-sm');
+    expect(firstSessionRow).toHaveClass('h-7.5', 'pl-4');
+    expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).toHaveClass('global-sidebar-session-title');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).not.toHaveClass('text-xs');
     expect(screen.getByText('Telegram')).toHaveClass('text-xs', 'font-medium');
     expect(firstSession).toHaveClass('w-full');
@@ -1978,6 +1978,7 @@ describe('GlobalSidebar rail flyout', () => {
     const sessionDate = firstSessionRow?.querySelector('[data-global-sidebar-session-date]');
     expect(sessionDate).toHaveClass('text-xs');
     const sessionMore = firstSessionRow?.querySelector('[data-global-sidebar-session-action-overlay] button');
+    expect(sessionMore).toHaveClass('h-7.5', 'w-[var(--global-sidebar-action-size)]');
     expect(sessionDate).not.toHaveClass('opacity-0');
     fireEvent.click(sessionMore!);
     expect(sessionDate).toHaveClass('opacity-0');

@@ -539,10 +539,20 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+.global-sidebar-session-title {
+  font-size: calc((var(--text-xs) + var(--text-sm)) / 2);
+  line-height: var(--text-sm--line-height);
+}
+
+[data-global-sidebar-session-row][aria-current='page'] .global-sidebar-session-title {
+  font-weight: 500;
+}
+
 .global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page']::before {
   position: absolute;
   inset-block: var(--space-2);
-  inset-inline-start: var(--space-1);
+  /* Center the 2px marker on the branch's 1px rule across its 6px padding. */
+  inset-inline-start: calc(-1 * var(--space-1-5) - 1.5px);
   width: 2px;
   border-radius: var(--radius-full);
   background-color: var(--accent);
