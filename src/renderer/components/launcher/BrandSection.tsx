@@ -679,8 +679,7 @@ export default memo(function BrandSection({
             title={resolvedTheme.hero.productName}
           />
         </h1>
-        {/* 品牌 slogan 的 15px/17px 是 DESIGN.md §3.3 立档的展示型字号（display 用途），
-                    不属于正文 Type Scale；这是全仓唯一豁免点（PRD 0.2.34）。 */}
+        {/* 品牌标语沿用主题的展示字号，见 DESIGN.md §3.3。 */}
         <p className="theme-launcher-hero-slogan">
           {resolvedTheme.hero.slogans[sloganLocale]}
         </p>
