@@ -2,7 +2,7 @@ import type { AgentConfig } from '../../shared/types/agent';
 import type { Provider } from '../../shared/config-types';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import { resolveAgentConfigMutation, mutationForAgentModelSelection, type AgentModelSelection } from '../../shared/agentConfigMutation';
-import { canReuseSessionAcrossProviderExecutionBoundary, createRuntimeBackedProviderIdentity, toProviderExecutionIntent } from '../../shared/providerExecution';
+import { canReuseSessionAcrossProviderExecutionBoundary, createRuntimeBackedProviderIdentity, MANAGED_CODEX_EXECUTION_BOUNDARY, toProviderExecutionIntent } from '../../shared/providerExecution';
 import { isPerModelProtocolProvider, resolveModelProtocol, resolveProviderForModel } from '../../shared/provider-model-routing';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { projectProvidersForRuntime, isProviderModelCompatibleWithRuntime, resolveProviderSwitchIntegratedRuntime, platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
@@ -62,6 +62,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
     const providers = projectProvidersForRuntime(getAllEffectiveProviders(config, managedModels as import('../../shared/types/runtime').RuntimeModelInfo[] | undefined)
       .filter(provider => !platformHiddenProviderIds(process.platform).includes(provider.id)) as unknown as Provider[], runtime);
     const currentProvider = current.providerExecutionIdentity
+      ?? (managed ? MANAGED_CODEX_EXECUTION_BOUNDARY : undefined)
       ?? (current.providerId && current.model ? { kind: 'builtin-provider' as const, route: createConcreteProviderRoute(current.providerId, current.model) } : undefined);
     // A runtime-backed identity (Managed Codex) carries the provider id instead of `providerId`.
     const currentProviderId = current.providerExecutionIdentity?.providerId ?? current.providerId;
@@ -75,7 +76,14 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
         if (isPerModelProtocolProvider(provider) && !resolveModelProtocol(provider, model)) continue;
         const routeProvider = resolveProviderForModel(provider, model.model);
         const nextEnv = baseEnv && { ...baseEnv, apiProtocol: routeProvider.apiProtocol, upstreamFormat: routeProvider.upstreamFormat, baseUrl: routeProvider.config?.baseUrl ?? baseEnv.baseUrl };
-        const requiresNewSession = !!metadata && !managed && !canReuseSessionAcrossProviderExecutionBoundary({ currentIntent: currentProvider, nextIntent, currentProviderEnv: currentEnv ? { ...currentEnv, model: current.model } : undefined, nextProviderEnv: nextEnv ? { ...nextEnv, model: model.model } : undefined, legacyCurrentProviderUnknown: !currentProvider && !currentEnv });
+        const requiresNewSession = !!metadata && !canReuseSessionAcrossProviderExecutionBoundary({
+          currentIntent: currentProvider,
+          nextIntent,
+          currentProviderEnv: currentEnv ? { ...currentEnv, model: current.model } : undefined,
+          nextProviderEnv: nextEnv ? { ...nextEnv, model: model.model } : undefined,
+          // A native SDK subscription has no third-party environment, even when unpinned.
+          legacyCurrentProviderUnknown: !currentProviderId && !currentEnv,
+        });
         options.push({ selection: { kind: 'product-provider', providerId: provider.id, model: model.model }, group: provider.name, name: model.modelName, isCurrent: currentProviderId === provider.id && current.model === model.model, requiresNewSession, capabilities: model });
       }
     }

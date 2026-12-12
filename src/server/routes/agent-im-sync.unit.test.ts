@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMetadata } from '../types/session';
+import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { withFileLock } from '../utils/file-lock';
 
@@ -90,6 +91,54 @@ describe('syncing Agent defaults to a bound Session', () => {
       birth: { peerProfile: { model: 'new', mcpEnabledServers: ['my-tools'] } },
     });
     expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'codex-live'])('carries the managed model choice (%s) into the replacement primary chat', async model => {
+    const { snapshotForImSession } = await vi.importActual<typeof import('../utils/session-snapshot')>('../utils/session-snapshot');
+    mocks.target.mockImplementation(snapshotForImSession);
+    mocks.config.mockReturnValue({ agents: [{
+      id: 'agent', enabled: true, primarySessionId: existing.id,
+      runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
+      providerId: 'provider', model: 'old', runtimeConfig: { source: 'managed-provider', model },
+    }] });
+    const fields = ['runtime', 'model'];
+    const plan = await (await request(fields)).json();
+    expect(plan).toMatchObject({ changes: true, replace: true });
+    const { birth } = await (await request(fields, plan.token)).json();
+    expect(birth.peerProfile).toMatchObject({ runtime: 'codex', runtimeSource: 'managed-provider', providerId: 'codex-sub' });
+    expect(birth.peerProfile.model).toBe(model);
+    expect(birth.peerProfile.providerExecutionIdentity).toEqual(model
+      ? expect.objectContaining({ providerId: 'codex-sub', model }) : undefined);
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['builtin', undefined], ['dsh', 'integrated'], ['codex', 'managed-provider'],
+    ['codex', 'system-cli'], ['claude-code', 'system-cli'], ['antigravity', 'system-cli'],
+  ] as const)('syncs an explicit Agent model to a default %s/%s primary without replacement', async (runtime, runtimeSource) => {
+    const { snapshotForImSession } = await vi.importActual<typeof import('../utils/session-snapshot')>('../utils/session-snapshot');
+    mocks.target.mockImplementation(snapshotForImSession);
+    const integrated = runtime === 'builtin' || runtime === 'dsh';
+    const providerId = integrated ? 'provider' : runtimeSource === 'managed-provider' ? 'codex-sub' : undefined;
+    const current = { ...existing, runtime, runtimeSource, providerId, model: undefined };
+    mocks.get.mockReturnValue(current);
+    mocks.update.mockImplementation(async (_id, patch, guard) => guard(current) ? { ...current, ...patch } : null);
+    mocks.config.mockReturnValue({ agents: [{
+      id: 'agent', enabled: true, primarySessionId: current.id, runtime,
+      runtimePreference: agentRuntimePreferenceForRuntime(runtime, runtimeSource),
+      providerId: 'provider', model: integrated ? 'new' : 'dormant',
+      runtimeConfig: integrated ? undefined : { source: runtimeSource, model: 'new' },
+    }] });
+    mocks.catalog.mockResolvedValue({ options: [{
+      selection: providerId ? { kind: 'product-provider', providerId, model: 'new' }
+        : { kind: 'external-cli', runtime, runtimeSource, model: 'new' },
+      requiresNewSession: false,
+    }] });
+    const plan = await (await request(['model'])).json();
+    expect(plan).toMatchObject({ changes: true, replace: false });
+    expect(await (await request(['model'], plan.token, true)).json()).toEqual({ status: 'deferred' });
+    expect(mocks.update.mock.calls[0].slice(0, 2)).toEqual([current.id, expect.objectContaining({ model: 'new' })]);
+    expect(mocks.apply).toHaveBeenCalledWith(expect.objectContaining({ model: 'new' }));
   });
 
   it('rejects a stale plan when the selected Agent settings or the Session change', async () => {

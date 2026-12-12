@@ -236,11 +236,13 @@ import {
 import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeBackedProvider,
+  MANAGED_CODEX_EXECUTION_BOUNDARY,
   managedCodexAgentModel, managedCodexAgentPermission,
   projectManagedCodexPermissionToRuntime,
   runtimeBackedProviderPermissionMode,
   toProviderExecutionIntent,
   type RuntimeBackedProviderIdentity,
+  type ProviderExecutionBoundary,
   type ProviderExecutionIntent,
 } from '../../shared/providerExecution';
 import type { SessionOrigin } from '../../shared/session-origin';
@@ -378,13 +380,13 @@ function buildProviderExecutionIntent(
 }
 
 function isRuntimeBackedIntent(
-  intent: ProviderExecutionIntent | undefined,
+  intent: ProviderExecutionBoundary | undefined,
 ): boolean {
   return intent?.kind === 'runtime-backed-provider';
 }
 
 function isCodexSubscriptionIntent(
-  intent: ProviderExecutionIntent | undefined,
+  intent: ProviderExecutionBoundary | undefined,
 ): boolean {
   return (
     intent?.kind === 'runtime-backed-provider' &&
@@ -404,7 +406,7 @@ function buildProviderSwitchDialogCopy(
   args: {
     currentProvider?: Pick<Provider, 'id' | 'name'>;
     targetProvider?: Pick<Provider, 'id' | 'name'>;
-    currentIntent?: ProviderExecutionIntent;
+    currentIntent?: ProviderExecutionBoundary;
     targetIntent?: ProviderExecutionIntent;
     targetModel?: string;
     targetProviderId?: string;
@@ -905,13 +907,14 @@ export default function Chat({
     selectedProviderAvailable,
     fallbackProvider,
   });
+  // A retired model can invalidate the picker selection without changing
+  // which provider owns the history. Never substitute the Agent's defaults.
   const currentProviderForHistory = sessionSnapshotOwnsConfig
-    ? selectedProviderExact
+    ? selectedProviderExact ?? providerUiProviders.find(provider => provider.id === sessionMeta.providerId)
     : currentProvider;
-  const builtinSnapshotProviderHistoryUnknown =
+  const integratedSnapshotProviderHistoryUnknown =
     sessionSnapshotOwnsConfig &&
-    sessionSnapshotRuntime === 'builtin' &&
-    !!sessionMeta?.model &&
+    (sessionSnapshotRuntime === 'dsh' || (sessionSnapshotRuntime === 'builtin' && !!sessionMeta.model)) &&
     !currentProviderForHistory;
   const builtinSnapshotProviderSelectionIncomplete =
     sessionSnapshotOwnsConfig &&
@@ -1471,12 +1474,18 @@ export default function Chat({
       return undefined;
     }
   }, [currentProvider, selectedModel]);
-  const currentProviderExecutionIntent = useMemo(
+  const historyUsesManagedCodex = sessionSnapshotOwnsConfig
+    ? sessionSnapshotIsManagedProvider
+    : managedProviderRuntimeActive;
+  const currentProviderBoundary = useMemo(
     () =>
       sessionMeta?.providerExecutionIdentity ??
-      buildProviderExecutionIntent(currentProviderForHistory, selectedModel),
+      (historyUsesManagedCodex
+        ? MANAGED_CODEX_EXECUTION_BOUNDARY
+        : buildProviderExecutionIntent(currentProviderForHistory, selectedModel)),
     [
       sessionMeta?.providerExecutionIdentity,
+      historyUsesManagedCodex,
       currentProviderForHistory,
       selectedModel,
     ],
@@ -4078,7 +4087,6 @@ export default function Chat({
             (sidecarRuntime === 'codex' && !sidecarIsManagedProvider);
           const latestSnapshot = sessionMetaRef.current;
           const latestOwnedSnapshot =
-            (sidecarIsManagedProvider || sidecarUsesCliSettings) &&
             latestSnapshot?.id === adoptingSessionId &&
             latestSnapshot.configSnapshotAt
               ? latestSnapshot
@@ -4095,15 +4103,16 @@ export default function Chat({
             session: config,
             runtime: sidecarRuntime,
           });
-          const adoptedModel = preferChangedSnapshotValue(
-            managedProviderSnapshotModel(
-              adoptingSnapshot ?? {}, adoptingSnapshot?.model,
-            ),
-            managedProviderSnapshotModel(
-              latestOwnedSnapshot ?? {}, latestOwnedSnapshot?.model,
-            ),
-            managedProviderSnapshotModel(config, config.model ?? undefined),
+          // A provider and its model form one selection. During adoption a
+          // user can switch providers with the same model ID or clear a pin.
+          const beforeModel = managedProviderSnapshotModel(adoptingSnapshot ?? {}, adoptingSnapshot?.model);
+          const latestModel = managedProviderSnapshotModel(latestOwnedSnapshot ?? {}, latestOwnedSnapshot?.model);
+          const selectionChanged = latestOwnedSnapshot && (
+            latestModel !== beforeModel || latestOwnedSnapshot.providerId !== adoptingSnapshot?.providerId
           );
+          const adoptedModel = selectionChanged
+            ? latestModel
+            : managedProviderSnapshotModel(config, config.model ?? undefined);
           const ownedCliConfig = sidecarUsesCliSettings ? latestOwnedSnapshot : undefined;
           const adoptedPermission = sidecarIsManagedProvider
             ? preferChangedSnapshotValue(
@@ -4123,7 +4132,7 @@ export default function Chat({
           if (sidecarUsesCliSettings) {
             const selectedModel = ownedCliConfig ? ownedCliConfig.model : adoptedModel;
             setRuntimeModel(coerceExternalRuntimeModelForUi(selectedModel, sidecarRuntime));
-          } else if (adoptedModel) {
+          } else if (adoptedModel || selectionChanged) {
             if (sidecarUsesProviderPicker) {
               setSelectedModel(adoptedModel);
             } else {
@@ -4144,7 +4153,7 @@ export default function Chat({
                 !sidecarUsesProviderPicker,
                 config.providerId,
               );
-          if (adoptedProviderId !== undefined) {
+          if (!selectionChanged && adoptedProviderId !== undefined) {
             setSelectedProviderId(adoptedProviderId);
           }
           if (ownedCliConfig) {
@@ -4390,18 +4399,18 @@ export default function Chat({
             targetModel,
           );
           const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-            currentIntent: currentProviderExecutionIntent,
+            currentIntent: currentProviderBoundary,
             nextIntent,
             currentProviderEnv: currentProviderHistoryEnv,
             nextProviderEnv: currentProviderForHistory
               ? toProviderHistoryEnv(currentProviderForHistory, targetModel)
               : undefined,
-            legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+            legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
           });
           if (
             !canResumeProviderHistory &&
             (messagesRef.current.length > 0 ||
-              isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+              isRuntimeBackedIntent(currentProviderBoundary) ||
               isRuntimeBackedIntent(nextIntent))
           ) {
             setPendingProviderSwitch({ providerId, model: targetModel });
@@ -4438,13 +4447,13 @@ export default function Chat({
       const model = targetModel ?? newProvider?.primaryModel;
       const nextIntent = buildProviderExecutionIntent(newProvider, model);
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-        currentIntent: currentProviderExecutionIntent,
+        currentIntent: currentProviderBoundary,
         nextIntent,
         currentProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
           : undefined,
         nextProviderEnv: toProviderHistoryEnv(newProvider, model),
-        legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+        legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
       });
 
       // Existing SDK transcripts only need a new tab when crossing provider-history
@@ -4453,7 +4462,7 @@ export default function Chat({
       if (
         !canResumeProviderHistory &&
         (messagesRef.current.length > 0 ||
-          isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+          isRuntimeBackedIntent(currentProviderBoundary) ||
           isRuntimeBackedIntent(nextIntent))
       ) {
         setPendingProviderSwitch({ providerId, model });
@@ -4502,8 +4511,8 @@ export default function Chat({
       currentProviderForHistory?.config.baseUrl,
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
-      currentProviderExecutionIntent,
-      builtinSnapshotProviderHistoryUnknown,
+      currentProviderBoundary,
+      integratedSnapshotProviderHistoryUnknown,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4544,7 +4553,7 @@ export default function Chat({
         model,
       );
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-        currentIntent: currentProviderExecutionIntent,
+        currentIntent: currentProviderBoundary,
         nextIntent,
         currentProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
@@ -4552,14 +4561,14 @@ export default function Chat({
         nextProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, model)
           : undefined,
-        legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+        legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
       });
       const currentProviderId =
         effectiveSelectedProviderId ?? currentProvider?.id;
       if (
         !canResumeProviderHistory &&
         (messagesRef.current.length > 0 ||
-          isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+          isRuntimeBackedIntent(currentProviderBoundary) ||
           isRuntimeBackedIntent(nextIntent)) &&
         currentProviderId
       ) {
@@ -4593,10 +4602,10 @@ export default function Chat({
       currentProviderForHistory?.config.baseUrl,
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
-      currentProviderExecutionIntent,
+      currentProviderBoundary,
       effectiveSelectedProviderId,
       currentProvider?.id,
-      builtinSnapshotProviderHistoryUnknown,
+      integratedSnapshotProviderHistoryUnknown,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -5193,7 +5202,7 @@ export default function Chat({
     return buildProviderSwitchDialogCopy(t, {
       currentProvider: currentProviderForHistory ?? currentProvider,
       targetProvider,
-      currentIntent: currentProviderExecutionIntent,
+      currentIntent: currentProviderBoundary,
       targetIntent,
       targetModel,
       targetProviderId: pendingProviderSwitch.providerId,
@@ -5203,7 +5212,7 @@ export default function Chat({
     providers,
     currentProviderForHistory,
     currentProvider,
-    currentProviderExecutionIntent,
+    currentProviderBoundary,
     t,
   ]);
 

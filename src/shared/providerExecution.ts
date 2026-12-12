@@ -24,17 +24,22 @@ export type {
   ProviderExecutionConstraint,
 } from './integrated-runtimes/provider-constraints';
 
-export type RuntimeBackedProviderIdentity = {
-  kind: 'runtime-backed-provider';
-  providerId: typeof CODEX_SUBSCRIPTION_PROVIDER_ID;
-  runtime: 'codex';
-  runtimeSource: 'managed-provider';
-  model: string;
-};
+// Managed Codex owns the history even when it chooses the model itself.
+export const MANAGED_CODEX_EXECUTION_BOUNDARY = {
+  kind: 'runtime-backed-provider',
+  providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+  runtime: 'codex',
+  runtimeSource: 'managed-provider',
+} as const;
+
+// Only a concrete selection can be persisted as a model identity.
+export type RuntimeBackedProviderIdentity = typeof MANAGED_CODEX_EXECUTION_BOUNDARY & { model: string };
 
 export type ProviderExecutionIntent =
   | { kind: 'builtin-provider'; route: ProviderRoute }
   | RuntimeBackedProviderIdentity;
+
+export type ProviderExecutionBoundary = ProviderExecutionIntent | typeof MANAGED_CODEX_EXECUTION_BOUNDARY;
 
 export type ProviderExecutionHistoryFamily =
   | 'builtin:anthropic'
@@ -111,14 +116,15 @@ export function migrateManagedCodexAgentRuntimeConfig(
 /** A managed thread can let Codex choose its model; only concrete models have a model identity. */
 export function managedCodexSessionIdentity(model?: string | null) {
   const concreteModel = nonEmpty(model);
+  const { runtime, runtimeSource, providerId } = MANAGED_CODEX_EXECUTION_BOUNDARY;
   return {
-    runtime: 'codex' as const,
-    runtimeSource: 'managed-provider' as const,
+    runtime,
+    runtimeSource,
     runtimeBinding: createManagedCodexBinding(),
-    providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
+    providerId,
     model: concreteModel,
     providerExecutionIdentity: concreteModel
-      ? createRuntimeBackedProviderIdentity({ providerId: CODEX_SUBSCRIPTION_PROVIDER_ID, model: concreteModel })
+      ? createRuntimeBackedProviderIdentity({ providerId, model: concreteModel })
       : undefined,
   };
 }
@@ -171,13 +177,7 @@ export function createRuntimeBackedProviderIdentity(args: {
   if (!model) {
     throw new Error('Runtime-backed provider identity requires a model');
   }
-  return {
-    kind: 'runtime-backed-provider',
-    providerId: CODEX_SUBSCRIPTION_PROVIDER_ID,
-    runtime: 'codex',
-    runtimeSource: 'managed-provider',
-    model,
-  };
+  return { ...MANAGED_CODEX_EXECUTION_BOUNDARY, model };
 }
 
 /** Agent defaults may still use the historical product aliases. New selections use native Codex modes. */
@@ -284,7 +284,7 @@ function builtinFamilyFromHistory(
 }
 
 export function getProviderExecutionHistoryFamily(args: {
-  intent?: ProviderExecutionIntent;
+  intent?: ProviderExecutionBoundary;
   providerHistoryEnv?: ProviderHistoryEnv;
   policy?: ProviderHistoryPolicy;
 }): ProviderExecutionHistoryFamily {
@@ -295,7 +295,7 @@ export function getProviderExecutionHistoryFamily(args: {
 }
 
 export function canReuseSessionAcrossProviderExecutionBoundary(args: {
-  currentIntent?: ProviderExecutionIntent;
+  currentIntent?: ProviderExecutionBoundary;
   nextIntent?: ProviderExecutionIntent;
   currentProviderEnv?: ProviderHistoryEnv;
   nextProviderEnv?: ProviderHistoryEnv;

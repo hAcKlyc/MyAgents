@@ -16,6 +16,7 @@ import {
   getProviderExecutionHistoryFamily,
   isAnthropicSubscriptionProviderIntent,
   isRuntimeBackedProvider,
+  MANAGED_CODEX_EXECUTION_BOUNDARY,
   projectManagedCodexPermissionToRuntime,
   runtimeConfigForRuntimeBackedProvider,
   toProviderExecutionIntent,
@@ -174,6 +175,16 @@ describe('provider execution identity', () => {
         apiProtocol: 'anthropic',
       },
     })).toBe(false);
+  });
+
+  it('recognizes Managed Codex history before a model is pinned and keeps other owners separate', () => {
+    const currentIntent = MANAGED_CODEX_EXECUTION_BOUNDARY;
+    const codex = toProviderExecutionIntent(MANAGED_CODEX_PROVIDER, 'gpt-5.5-codex');
+    const builtin = toProviderExecutionIntent(apiProvider('deepseek'), 'deepseek-v4');
+    expect(getProviderExecutionHistoryFamily({ intent: currentIntent })).toBe('runtime-backed:codex-sub');
+    expect(canReuseSessionAcrossProviderExecutionBoundary({ currentIntent, nextIntent: codex })).toBe(true);
+    expect(canReuseSessionAcrossProviderExecutionBoundary({ currentIntent, nextIntent: builtin })).toBe(false);
+    expect(canReuseSessionAcrossProviderExecutionBoundary({ nextIntent: codex })).toBe(false);
   });
 
   it('allows Managed Codex to change between its own models inside the same session family', () => {

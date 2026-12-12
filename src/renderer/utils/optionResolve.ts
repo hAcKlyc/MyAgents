@@ -13,6 +13,7 @@ import {
 } from '../../shared/providerHistory';
 import {
   canReuseSessionAcrossProviderExecutionBoundary,
+  type ProviderExecutionBoundary,
   type ProviderExecutionIntent,
 } from '../../shared/providerExecution';
 import {
@@ -236,7 +237,7 @@ export function toProviderHistoryEnv(
  * mechanism; when the current boundary is unknown, do not invent a boundary.
  */
 export function canResumeProviderHistoryForSwitch(args: {
-  currentIntent?: ProviderExecutionIntent;
+  currentIntent?: ProviderExecutionBoundary;
   nextIntent?: ProviderExecutionIntent;
   currentProviderEnv?: ProviderHistoryEnv;
   nextProviderEnv?: ProviderHistoryEnv;
