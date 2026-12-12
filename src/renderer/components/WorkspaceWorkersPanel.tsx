@@ -96,10 +96,12 @@ export default function WorkspaceWorkersPanel({ agentId, projectId, agentDir, wo
     <section className="flex shrink-0 flex-col">
       <div className="flex w-full shrink-0 items-center px-3 py-2">
         <button type="button" aria-expanded={expanded} onClick={() => { setSelectedId(undefined); onToggle(); }}
+          aria-label={workers.length ? t('workers.titleWithCount', { count: workers.length }) : undefined}
           className="flex min-w-0 flex-1 items-center gap-2 text-sm text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]">
           {expanded ? <ChevronDownIcon className="h-3 w-3 shrink-0" /> : <ChevronRightIcon className="h-3 w-3 shrink-0" />}
-          <HelperIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-          <span className="truncate font-semibold">{workers.length ? t('workers.titleWithCount', { count: workers.length }) : t('workers.title')}</span>
+          <HelperIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+          <span className="truncate font-medium">{t('workers.title')}</span>
+          {workers.length > 0 && <span className="shrink-0 text-xs font-normal tabular-nums text-[var(--ink-muted)]">({workers.length})</span>}
         </button>
         <button type="button" onClick={() => setDialog({})}
           className="ml-2 shrink-0 rounded-md px-1.5 py-0.5 text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]">
@@ -117,7 +119,7 @@ export default function WorkspaceWorkersPanel({ agentId, projectId, agentDir, wo
           ))}
         </div>
       ) : (
-        <p className="px-4 pb-2 text-xs text-[var(--ink-muted)]">{t('workers.empty')}</p>
+        <p className="pb-3 pl-13.5 pr-4 text-xs text-[var(--ink-muted)]">{t('workers.empty')}</p>
       ))}
       {dialog && <WorkerAgentModal projectId={projectId} agentId={agentId} workers={workers} worker={dialog.worker} onClose={() => setDialog(undefined)} />}
       {menu && <ContextMenu {...menu} onClose={() => setMenu(undefined)} items={[

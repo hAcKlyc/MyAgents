@@ -3237,7 +3237,7 @@ const DirectoryPanel = memo(
                       {projectDisplayName || folderName}
                     </span>
                     {gitBranch && (
-                      <span className="flex max-w-[45%] shrink-0 items-center gap-0.5 overflow-hidden whitespace-nowrap rounded-md bg-[var(--accent-warm-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--ink-muted)]">
+                      <span className="flex max-w-[45%] shrink-0 items-center gap-0.5 overflow-hidden whitespace-nowrap rounded-full bg-[var(--paper)] px-1.5 py-0.5 text-xs text-[var(--ink-muted)]">
                         <GitBranchIcon className="h-3 w-3 shrink-0" />
                         <span className="min-w-0 truncate">{gitBranch}</span>
                       </span>

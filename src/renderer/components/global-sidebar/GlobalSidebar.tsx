@@ -115,7 +115,7 @@ import {
 } from '@/utils/globalSidebarPreference';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { formatTime, relativeTime, getSessionDisplayText } from '@/utils/taskCenterUtils';
-import { getFullSessionDisplayText } from '@/utils/sessionDisplay';
+import { formatMessagePreview, getFullSessionDisplayText } from '@/utils/sessionDisplay';
 import { copyPlainText } from '@/utils/clipboard';
 import { openExternal } from '@/utils/openExternal';
 import { OverflowNameTooltip } from '@/components/workspace-tree/OverflowNameTooltip';
@@ -2237,6 +2237,7 @@ function WorkspaceRow({
   const menuRef = useRef<HTMLButtonElement | null>(null);
   const displayName = project.displayName || project.name;
   const activityTime = primaryActivity(primary);
+  const excerpt = primary?.lastTurnPreview || primary?.lastMessagePreview;
 
   const setMenu = useCallback((open: boolean) => {
     setMenuOpen(open);
@@ -2296,7 +2297,9 @@ function WorkspaceRow({
                 </time>
               )}
             </span>
-            <span className="w-full truncate text-xs text-[var(--ink-muted)]">{primaryPreview(primary) || tLauncher('workspaceCard.emptyPrimary')}</span>
+            <span className="w-full truncate text-xs text-[var(--ink-muted)]">
+              {(excerpt && formatMessagePreview(excerpt)) || primaryPreview(primary) || tLauncher('workspaceCard.emptyPrimary')}
+            </span>
           </button>
         </>
       ) : (

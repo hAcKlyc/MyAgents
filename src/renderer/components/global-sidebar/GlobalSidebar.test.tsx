@@ -1059,6 +1059,17 @@ describe('GlobalSidebar rail flyout', () => {
     expect(bound).toHaveAttribute('aria-current', 'page');
   });
 
+  it('cleans Markdown only in the primary conversation preview', () => {
+    mocks.forcedRail = false;
+    mocks.projects = [{ id: 'a', agentId: 'a', name: 'Mino', path: '/work/a' }];
+    mocks.config.agents = [{ id: 'a', enabled: true, primarySessionId: 'primary' }];
+    const session = { id: 'primary', projectId: 'a', title: 'New Chat', lastTurnPreview: '当前模型是 **GPT-6**', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' };
+    mocks.taskData.sessions = [session];
+    renderSidebar();
+    expect(screen.getByText('当前模型是 GPT-6')).toBeInTheDocument();
+    expect(session.lastTurnPreview).toBe('当前模型是 **GPT-6**');
+  });
+
   it('restores the retired main conversation to ordinary history and its deletion menu', () => {
     mocks.forcedRail = false;
     mocks.projects = [{ id: 'a', agentId: 'a', name: 'Mino', path: '/work/a' }];

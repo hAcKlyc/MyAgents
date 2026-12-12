@@ -42,7 +42,9 @@ const nl=String.fromCharCode(10),fence=String.fromCharCode(96).repeat(3);
 const mixedHistory=Array.from({length:300},(_,i)=>mk('h'+i,i%20!==1?'Short user message '+i:[
  '## Report '+i,'| Column A | Column B |','| --- | --- |',
  Array(40).fill('| cell | table content |').join(nl),fence+'typescript',
- Array(60).fill('const value = 123;').join(nl),fence,
+ // Alternate report lengths. The first report outside the initial overscan
+ // must exceed the height seed cap even with accurately seeded user rows.
+ Array(historyScenario && i % 40 === 21 ? 90 : 60).fill('const value = 123;').join(nl),fence,
 ].join(nl),i%20!==1?'user':'assistant'));
 const history=seedMode?mixedHistory:Array.from({length:25},(_,i)=>mk('h'+i,('History paragraph '+i+' with stable lines. ').repeat(15)));
 function Fixture(){

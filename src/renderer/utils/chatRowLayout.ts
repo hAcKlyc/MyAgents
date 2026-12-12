@@ -12,7 +12,11 @@ export interface RowLayoutContract {
   fingerprint: string;
 }
 
-const MIN_ROW_HEIGHT = 96;
+const MIN_ROW_HEIGHT = 72;
+// Message owns the vertical rhythm. Hidden user actions still reserve their
+// full hit area. Short Markdown paragraphs have no outer margins.
+const USER_ROW_CHROME = 4 + 2 * 10 + 32;
+const ASSISTANT_ROW_CHROME = 36 + 40;
 const MAX_ROW_HEIGHT = 2600;
 const USER_COLLAPSE_VIEWPORT_RATIO = 0.5;
 const USER_COLLAPSE_CONFIDENCE_MULTIPLIER = 1.35;
@@ -58,7 +62,7 @@ function estimateMarkdownHeight(text: string): {
   const headingCount = (stripped.match(/^#{1,6}\s+/gm) ?? []).length;
   const listLines = (stripped.match(/^\s*(?:[-*+]|\d+\.)\s+/gm) ?? []).length;
   const height =
-    28 +
+    (proseLines > 1 ? 28 : 0) +
     proseLines * PROSE_LINE_HEIGHT +
     fencedLineTotal * CODE_LINE_HEIGHT +
     fenceLines.length * 46 +
@@ -113,13 +117,15 @@ function estimateContentBlocks(blocks: ContentBlock[]): {
   containsLongCodeBlock: boolean;
   canGrow: boolean;
 } {
-  let height = 68;
+  let height = ASSISTANT_ROW_CHROME;
   let containsHeavyMarkdown = false;
   let containsLongCodeBlock = false;
   let canGrow = false;
   let contiguousProcessBlocks = 0;
 
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
+    // Contiguous tool/thinking rows share a single group in Message.
+    if (index > 0 && (block.type === 'text' || !contiguousProcessBlocks)) height += 12;
     if (block.type === 'text') {
       const textEstimate = estimateMarkdownHeight(block.text ?? '');
       height += textEstimate.height;
@@ -165,11 +171,11 @@ function computeMessageRowHeight(message: MessageType, viewportHeight: number): 
   if (message.role === 'user') {
     const text = typeof message.content === 'string' ? message.content : '';
     const markdown = estimateMarkdownHeight(text);
-    const naturalHeight = 72 + markdown.height + attachmentHeight;
+    const naturalHeight = USER_ROW_CHROME + markdown.height + attachmentHeight;
     const collapseThreshold = userCollapseThreshold(safeViewportHeight);
     const likelyUserCollapsed = naturalHeight > collapseThreshold * USER_COLLAPSE_CONFIDENCE_MULTIPLIER;
     const estimatedHeight = likelyUserCollapsed
-      ? collapseThreshold + 96 + Math.min(attachmentHeight, 220)
+      ? collapseThreshold + USER_ROW_CHROME + 24 + Math.min(attachmentHeight, 220)
       : naturalHeight;
     return {
       messageId: message.id,
@@ -186,7 +192,7 @@ function computeMessageRowHeight(message: MessageType, viewportHeight: number): 
     const markdown = estimateMarkdownHeight(message.content);
     return {
       messageId: message.id,
-      estimatedHeight: clampHeight(80 + markdown.height + attachmentHeight),
+      estimatedHeight: clampHeight(ASSISTANT_ROW_CHROME + markdown.height + attachmentHeight),
       growthClass: message.streamingTextActive ? 'can-grow' : 'fixed-ish',
       containsHeavyMarkdown: markdown.containsHeavyMarkdown,
       containsLongCodeBlock: markdown.containsLongCodeBlock,

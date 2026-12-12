@@ -290,8 +290,8 @@ export default memo(function AgentCapabilitiesPanel({
                         className="flex min-w-0 flex-1 items-center gap-2 text-sm text-[var(--ink)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                     >
                         {isExpanded ? <ChevronDownIcon className="h-3 w-3 shrink-0" /> : <ChevronRightIcon className="h-3 w-3 shrink-0" />}
-                        <HelperIcon className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-                        <span className="truncate font-semibold">{t('agentSettings.capabilities.title')}</span>
+                        <CapabilitiesIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                        <span className="truncate font-medium">{t('agentSettings.capabilities.title')}</span>
                     </button>
                     <button
                         type="button"
@@ -302,11 +302,9 @@ export default memo(function AgentCapabilitiesPanel({
                     </button>
                 </div>
                 {isExpanded && (
-                    <div className="px-4 pb-3 text-center">
-                        <p className="text-sm text-[var(--ink-muted)]">
-                            {t('agentSettings.capabilities.emptyDescription')}
-                        </p>
-                    </div>
+                    <p className="pb-3 pl-13.5 pr-4 text-xs text-[var(--ink-muted)]">
+                        {t('agentSettings.capabilities.emptyDescription')}
+                    </p>
                 )}
             </div>
         );
@@ -324,11 +322,13 @@ export default memo(function AgentCapabilitiesPanel({
                     type="button"
                     onClick={toggleExpand}
                     aria-expanded={isExpanded}
+                    aria-label={t('agentSettings.capabilities.titleWithCount', { count: totalCount })}
                     className="flex min-w-0 flex-1 items-center gap-2 text-sm text-[var(--ink)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 >
                     {isExpanded ? <ChevronDownIcon className="h-3 w-3 shrink-0" /> : <ChevronRightIcon className="h-3 w-3 shrink-0" />}
-                    <HelperIcon className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-                    <span className="truncate font-semibold">{t('agentSettings.capabilities.titleWithCount', { count: totalCount })}</span>
+                    <CapabilitiesIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                    <span className="truncate font-medium">{t('agentSettings.capabilities.title')}</span>
+                    <span className="shrink-0 text-xs font-normal tabular-nums text-[var(--ink-muted)]">({totalCount})</span>
                 </button>
                 <button
                     type="button"

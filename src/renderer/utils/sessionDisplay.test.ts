@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 
-import { getFullSessionDisplayText, getSessionDisplayText } from './sessionDisplay';
+import { formatMessagePreview, getFullSessionDisplayText, getSessionDisplayText } from './sessionDisplay';
+
+describe('formatMessagePreview', () => {
+  it.each([
+    ['我是 Mino ⚡，当前用的是 **GPT-6**。', '我是 Mino ⚡，当前用的是 GPT-6。'],
+    ['当前用的是 **GP', '当前用的是 GP'],
+    ['## 结果\n- [报告](https://example.org/a(b))\n- `report_v2.md`', '结果 报告 report_v2.md'],
+    ['[更新日志](https://exam', '更新日志'],
+    ['```ts\nconst rate = 2 * 3;\n```', 'const rate = 2 * 3;'],
+    ['```js const n = 2 ** 3; ```', 'const n = 2 ** 3;'],
+    ['__状态__ *完成* UPDATE_MEMORY.md', '状态 完成 UPDATE_MEMORY.md'],
+  ])('renders a single line for %s', (excerpt, expected) => {
+    expect(formatMessagePreview(excerpt)).toBe(expected);
+  });
+});
 
 describe('getSessionDisplayText', () => {
   it('uses the session title for every surface when it is meaningful', () => {

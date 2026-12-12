@@ -103,7 +103,7 @@ const StickyAncestorRow = memo(function StickyAncestorRow({
       >
         <ChevronRightIcon className="h-3 w-3 rotate-90 transition-transform" />
       </button>
-      <FileIcon name={ancestor.name} nodeKind="directory" expanded />
+      <FileIcon name={ancestor.name} nodeKind="directory" className="saturate-75" expanded />
       <OverflowNameTooltip
         label={ancestor.name}
         className="min-w-0 flex-1 truncate text-left"

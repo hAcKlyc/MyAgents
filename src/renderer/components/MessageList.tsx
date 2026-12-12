@@ -816,10 +816,11 @@ const MessageList = memo(function MessageList({
         // correction shifted scroll anchors enough that short user bubbles got
         // visually clipped instead of merely positioned slightly off — they
         // disappeared while neighbouring items merged. flow-root keeps the
-        // measurement fix without the clipping.
+        // measurement fix without the clipping. Keep a nonzero minimum for
+        // hidden reminders that render null, without padding visible turns.
         return (
           <div
-            className="mx-auto max-w-3xl px-3 py-1 flow-root"
+            className="mx-auto min-h-2 max-w-3xl px-4 flow-root"
             data-chat-search-scope=""
             data-message-id={message.id}
           >

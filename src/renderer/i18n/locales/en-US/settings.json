@@ -5,7 +5,7 @@
     "create": "Create",
     "createTitle": "Create Worker Agent",
     "edit": "Edit",
-    "empty": "Configure different runtimes & models for your main Agent to dispatch in parallel.",
+    "empty": "Add a Worker Agent to share the work.",
     "intro": "Configure dedicated helpers for your main Agent. Each Worker Agent can use its own runtime, model, and permissions.",
     "name": "Name",
     "namePlaceholder": "Give this Agent a nickname",

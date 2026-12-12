@@ -5,7 +5,7 @@
     "create": "创建",
     "createTitle": "创建工作 Agent",
     "edit": "编辑",
-    "empty": "配置不同运行环境与模型，让主 Agent 按需并行派发任务",
+    "empty": "创建工作 Agent，分担主 Agent 的任务",
     "intro": "为当前主 Agent 配置专属帮手，每个工作 Agent 都可独立指定运行环境、模型与权限。",
     "name": "别名",
     "namePlaceholder": "给他起个小名",
