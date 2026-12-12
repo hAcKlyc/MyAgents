@@ -7,6 +7,7 @@ import { apiFetch, apiGetJson } from '@/api/apiFetch';
 import type { Project } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
 import { pickLocalFolder } from '@/utils/pickLocalFolder';
+import { workspaceFieldLabelClass } from './WorkspaceExecutionFields';
 
 type DirectoryAction = 'add' | 'promote' | 'remove';
 
@@ -66,7 +67,7 @@ export default function WorkspaceDirectories({ project, agentDir }: { project?: 
 
   return (
     <div className="flex items-start gap-3">
-      <span className="w-16 shrink-0 pt-1.5 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.workspace')}</span>
+      <span className={`${workspaceFieldLabelClass} pt-1.5`}>{t('agentSettings.basics.workspace')}</span>
       <div className="min-w-0 flex-1 text-sm text-[var(--ink-subtle)]">
         <div className="flex min-w-0 items-center gap-2 rounded-lg px-3 py-1">
           <FolderIcon className="h-4 w-4 shrink-0" />

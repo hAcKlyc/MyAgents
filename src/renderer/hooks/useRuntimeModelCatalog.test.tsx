@@ -34,3 +34,70 @@ it('keeps the same CLI directory through reopen and failed refresh, then clears 
   finish(Response.json({ models: [{ value: 'new-model' }] }));
   await waitFor(() => expect(result.current.models).toEqual([{ value: 'new-model' }]));
 });
+
+it('surfaces structured errorCode, degraded ACP warningCode, and sends refresh=1 only on explicit retry', async () => {
+  const api = vi.mocked(apiFetch);
+  api.mockReset();
+  api
+    .mockResolvedValueOnce(Response.json(
+      { error: 'region blocked', errorCode: 'account_ineligible_location' },
+      { status: 500 },
+    ))
+    .mockResolvedValueOnce(Response.json({
+      models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }],
+      degraded: true,
+      warningCode: 'account_ineligible_location',
+      warning: 'region blocked',
+    }))
+    .mockResolvedValueOnce(Response.json({
+      models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }],
+    }));
+
+  const { result, rerender } = renderHook(
+    ({ revision }) => useRuntimeModelCatalog('antigravity', true, 'system-cli', revision, { allowFallback: true }),
+    { initialProps: { revision: 'rev-1' } },
+  );
+
+  await waitFor(() => expect(result.current.error).toBe(true));
+  expect(result.current.errorDetail).toEqual({
+    code: 'account_ineligible_location',
+    message: 'region blocked',
+  });
+  expect(result.current.degradedWarning).toBeNull();
+  expect(api.mock.calls[0]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1&fallback=1');
+
+  result.current.retry();
+  await waitFor(() => expect(result.current.degradedWarning?.code).toBe('account_ineligible_location'));
+  expect(result.current.error).toBe(false);
+  expect(result.current.models).toEqual([{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }]);
+  expect(api.mock.calls[1]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-1&refresh=1&fallback=1');
+
+  rerender({ revision: 'rev-2' });
+  await waitFor(() => expect(result.current.degradedWarning).toBeNull());
+  expect(api.mock.calls[2]?.[0]).toBe('/api/runtime/models?type=antigravity&inventoryRevision=rev-2&fallback=1');
+});
+
+it.each(['auth_required', 'network_error'])('clears previous fallback models after a hard %s error', async (errorCode) => {
+  const api = vi.mocked(apiFetch);
+  api.mockReset();
+  api
+    .mockResolvedValueOnce(Response.json({
+      models: [{ value: 'gemini-4-neon', displayName: 'Gemini 4 Neon' }],
+      degraded: true,
+      warningCode: 'account_ineligible_location',
+    }))
+    .mockResolvedValueOnce(Response.json(
+      { error: 'The live query failed', errorCode },
+      { status: 500 },
+    ));
+
+  const { result } = renderHook(
+    () => useRuntimeModelCatalog('antigravity', true, 'system-cli', 'rev-1', { allowFallback: true }),
+  );
+
+  await waitFor(() => expect(result.current.models).toHaveLength(1));
+  result.current.retry();
+  await waitFor(() => expect(result.current.errorDetail?.code).toBe(errorCode));
+  expect(result.current.models).toEqual([]);
+  expect(result.current.degradedWarning).toBeNull();
+});

@@ -6,6 +6,7 @@ import { useConfig } from '@/hooks/useConfig';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, type Provider } from '@/config/types';
 import { saveWorkspaceWorker } from '@/config/services/agentConfigService';
 import { agentRuntimePreferenceForRuntime, runtimeTypeForAgentRuntimePreference } from '../../shared/integrated-runtimes/identity';
@@ -48,7 +49,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
   const provider = availableProviders.find(candidate => candidate.id === draft.providerId);
   const systemRuntime = !managed && !integrated ? runtime : undefined;
   const catalog = useRuntimeModelCatalog(systemRuntime, modelOpen || Boolean(draft.model || draft.reasoningEffort),
-    'system-cli', systemRuntime ? detection.detections[systemRuntime].revision : undefined);
+    'system-cli', systemRuntime ? detection.detections[systemRuntime].revision : undefined, { allowFallback: true });
   const models = managed ? managedCodexRuntimeModels : catalog.models;
   const selectedNativeModel = models.find(candidate => candidate.value === draft.model);
   const effortModel = draft.model ? selectedNativeModel : models.find(item => item.isDefault);
@@ -106,7 +107,11 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
     setDraft(previous => {
       const effort = integrated && nextProvider
         ? reasoningEffortForProviderModel(previous.reasoningEffort, runtime, nextProvider, model)
-        : reasoningEffortAfterModelChange(previous.reasoningEffort, models.find(item => item.value === model));
+        : reasoningEffortAfterModelChange(
+          previous.reasoningEffort,
+          models.find(item => item.value === model),
+          { requireConfirmedSupport: model !== previous.model && Boolean(catalog.degradedWarning) },
+        );
       return {
         ...previous,
         providerId: nextProvider?.id ?? previous.providerId,
@@ -139,7 +144,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         <WorkspaceRuntimeField value={option} detection={detection} onChange={changeRuntime} allowUnavailable />
         {unavailable && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('workers.runtimeUnavailable')}</p>}
         {integrated ? (
-          <WorkspaceProviderModelField modal open={modelOpen} onOpenChange={setModelOpen}
+          <WorkspaceProviderModelField open={modelOpen} onOpenChange={setModelOpen}
             providers={providerChoices} providerId={draft.providerId} modelId={draft.model}
             summary={providerName && selectedModelName ? `${providerName} / ${selectedModelName}` : undefined}
             onSelect={(providerId, model) => {
@@ -153,16 +158,27 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
             <span className={`truncate ${selectedModelName ? '' : 'text-[var(--ink-muted)]'}`}>{selectedModelName ?? chat('input.selectModel')}</span>
             <ChevronRightIcon className="h-3.5 w-3.5 shrink-0" />
           </button>
-          <Popover open={modelOpen} onClose={() => setModelOpen(false)} anchorRef={anchor} matchAnchorWidth maxHeight="19rem">
+          <Popover open={modelOpen} onClose={() => setModelOpen(false)} anchorRef={anchor}
+            matchAnchorWidth maxHeight="19rem" className="flex flex-col">
+            {modelLoading && <p role="status" className="px-2 py-2 text-xs">{chat('input.modelCatalogLoading')}</p>}
+            {(modelError || (!managed && catalog.degradedWarning)) && (
+              <div className="flex shrink-0 items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+                <span role="status">
+                  {formatRuntimeModelCatalogNotice({
+                    failure: modelError ? catalog.errorDetail : catalog.degradedWarning,
+                    degraded: !modelError,
+                    t: chat,
+                  })}
+                </span>
+                <button type="button" className="shrink-0 text-[var(--accent)] hover:underline"
+                  onClick={managed ? refreshProviders : catalog.retry}>{chat('input.refreshModelCatalog')}</button>
+              </div>
+            )}
             <GroupedModelList flat selectedGroupId={option} selectedModelId={draft.model}
               groups={[{ id: option, name: t('agentSettings.basics.model'), models: models.map(item => ({
                 id: item.value, name: item.displayName, select: () => { applyModel(item.value); setModelOpen(false); },
               })) }]}
-              onDismiss={() => setModelOpen(false)}>
-              {modelLoading && <p role="status" className="px-2 py-2 text-xs">{chat('input.modelCatalogLoading')}</p>}
-              {modelError && <button type="button" className="px-2 py-2 text-xs text-[var(--accent)]"
-                onClick={managed ? refreshProviders : catalog.retry}>{chat('input.refreshModelCatalog')}</button>}
-            </GroupedModelList>
+              onDismiss={() => setModelOpen(false)} />
           </Popover>
         </div>}
         {(effort.length > 0 || selectedEffort) && <div className="flex items-center gap-3">

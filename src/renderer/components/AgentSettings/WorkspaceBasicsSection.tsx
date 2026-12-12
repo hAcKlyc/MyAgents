@@ -17,18 +17,19 @@ import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortAfterModelChange, reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
 import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
-import { permissionText, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
+import { permissionText, workspaceFieldLabelClass, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
 import { Popover } from '../ui/Popover';
 import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
 import { agentUsesManagedCodexProvider, managedCodexAgentModel, managedCodexAgentPermission } from '../../../shared/providerExecution';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
+import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
@@ -89,13 +90,31 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const usesNativeModelSettings = usesManagedCodexProvider || systemModelRuntime !== undefined;
   const systemCatalog = useRuntimeModelCatalog(systemModelRuntime,
     openPopup === 'model' || openPopup === 'effort', 'system-cli',
-    systemModelRuntime ? runtimeDetection.detections[systemModelRuntime].revision : undefined);
+    systemModelRuntime ? runtimeDetection.detections[systemModelRuntime].revision : undefined, { allowFallback: true });
   const nativeCatalog = usesManagedCodexProvider ? {
     models: managedCodexRuntimeModels,
     loading: managedCodexModelCatalogStatus === 'loading',
     error: managedCodexModelCatalogStatus === 'error',
+    errorDetail: null,
+    degradedWarning: null,
     retry: refreshProviders,
   } : systemCatalog;
+  const nativeCatalogNotice = (nativeCatalog.error || nativeCatalog.degradedWarning) ? (
+    <div className="flex shrink-0 items-start justify-between gap-2 px-2 py-2 text-xs text-[var(--ink-muted)]">
+      <span role="status">
+        {formatRuntimeModelCatalogNotice({
+          failure: nativeCatalog.error ? nativeCatalog.errorDetail : nativeCatalog.degradedWarning,
+          degraded: !nativeCatalog.error,
+          t: tChat,
+        })}
+      </span>
+      <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
+        {tChat('input.refreshModelCatalog')}
+      </button>
+    </div>
+  ) : nativeCatalog.loading ? (
+    <p role="status" className="px-2 py-2 text-xs text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</p>
+  ) : null;
   const nativeModels = nativeCatalog.models;
   const nativeDefaultModel = nativeModels.find(model => model.isDefault);
   const nativeModel = usesManagedCodexProvider ? managedCodexAgentModel(agent) : agentRuntimeConfig?.model;
@@ -218,10 +237,17 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }, [currentRuntime, isAntigravity, preference, saveAgentConfig, toast, tChat]);
 
   const handleNativeModelSelect = useCallback((model?: string) => {
-    void saveAgentConfig({ runtimeConfigPatch: { preference, fields: { model }, modelCatalog: nativeModels } })
-      .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+    const cachedSelection = Boolean(nativeCatalog.degradedWarning) && model !== nativeModel;
+    const reasoningEffort = cachedSelection
+      ? reasoningEffortAfterModelChange(nativeEffort, nativeModels.find(item => item.value === model), { requireConfirmedSupport: true })
+      : undefined;
+    void saveAgentConfig({ runtimeConfigPatch: {
+      preference,
+      fields: { model, ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) },
+      modelCatalog: nativeModels,
+    } }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [nativeModels, preference, saveAgentConfig, toast, tChat]);
+  }, [nativeCatalog.degradedWarning, nativeEffort, nativeModel, nativeModels, preference, saveAgentConfig, toast, tChat]);
 
   // #324 — Product-configured runtimes persist effort on AgentConfig.
   const handleEffortSelect = useCallback((effort: string) => {
@@ -350,10 +376,10 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 [--workspace-field-label-width:4rem]">
       {/* Name + Icon — single row: [label] [icon] [input] */}
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.name')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.name')}</label>
         <button
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
             openPopup === 'icon'
@@ -422,40 +448,32 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
                 .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
             };
 
-            const radio = (
-              value: 'myagents' | 'terminal',
-              label: string,
-              hint: string,
-            ) => (
-              <label
-                key={value}
-                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed transition-colors ${
-                  proxyMode === value
-                    ? 'border-[var(--accent-warm)] bg-[var(--accent-warm-subtle)]'
-                    : 'border-[var(--line)] hover:border-[var(--line-strong)]'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name={`proxy-policy-${agent.id}`}
-                  value={value}
-                  checked={proxyMode === value}
-                  onChange={() => onSelect(value)}
-                  className="mt-0.5 shrink-0"
-                />
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--ink)]">{label}</div>
-                  <div className="text-[var(--ink-muted)]">{hint}</div>
-                </div>
-              </label>
-            );
+            const proxyOptions = [
+              { value: 'myagents', label: t('agentSettings.basics.proxyMyAgents') },
+              { value: 'terminal', label: t('agentSettings.basics.proxyTerminal') },
+            ] as const;
+            const groupLabel = t('agentSettings.basics.networkProxy');
 
             return (
-              <div className="flex items-start gap-3">
-                <label className="w-16 shrink-0 pt-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.networkProxy')}</label>
-                <div className="flex-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {radio('myagents', t('agentSettings.basics.proxyMyAgents'), t('agentSettings.basics.proxyMyAgentsHint'))}
-                  {radio('terminal', t('agentSettings.basics.proxyTerminal'), t('agentSettings.basics.proxyTerminalHint'))}
+              <div className="flex items-center gap-3">
+                <span className={workspaceFieldLabelClass}>{groupLabel}</span>
+                <div role="radiogroup" aria-label={groupLabel}
+                  className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
+                  {proxyOptions.map(({ value, label }) => (
+                    <label key={value} className="relative min-w-0">
+                      <input
+                        type="radio"
+                        name={`proxy-policy-${agent.id}`}
+                        value={value}
+                        checked={proxyMode === value}
+                        onChange={() => onSelect(value)}
+                        className="peer sr-only"
+                      />
+                      <span className="flex h-full min-h-8 cursor-pointer items-center justify-center break-words rounded-[var(--radius-sm)] px-2.5 py-1 text-center text-sm leading-snug text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-1 peer-focus-visible:outline-[var(--accent)]">
+                        {label}
+                      </span>
+                    </label>
+                  ))}
                 </div>
               </div>
             );
@@ -473,7 +491,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {usesNativeModelSettings && agent && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.model')}</label>
         <button
           type="button"
           ref={modelButtonRef}
@@ -487,31 +505,25 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           </span>
           <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
         </button>
-        <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="w-[320px] max-w-[calc(100vw-16px)] space-y-0.5 overflow-y-auto rounded-xl p-1">
-          {nativeCatalog.loading && (
-            <div role="status" className="px-2 py-2 text-sm text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</div>
-          )}
-          {nativeCatalog.error && (
-            <div className="flex items-start justify-between gap-2 px-2 py-2 text-sm text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
-              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>{tChat('input.refreshModelCatalog')}</button>
-            </div>
-          )}
-          <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-            {defaultModelLabel}
-          </button>
-          {nativeModels.map(model => (
-            <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-              {model.displayName}
+        <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="flex w-[320px] max-w-[calc(100vw-16px)] flex-col rounded-xl p-1">
+          {nativeCatalogNotice}
+          <div className="min-h-0 space-y-0.5 overflow-y-auto">
+            <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+              {defaultModelLabel}
             </button>
-          ))}
+            {nativeModels.map(model => (
+              <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                {model.displayName}
+              </button>
+            ))}
+          </div>
         </Popover>
       </div>
       )}
 
       {(usesProductConfiguration || usesNativeModelSettings) && visibleReasoningEffortChoices !== null && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.reasoningEffort')}</label>
         <button
           ref={effortButtonRef}
           aria-expanded={openPopup === 'effort'}
@@ -527,39 +539,31 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
           onClose={() => setOpenPopup(null)}
           anchorRef={effortButtonRef}
           placement="bottom-start"
-          className="max-h-[300px] w-[280px] overflow-y-auto overscroll-contain rounded-xl p-2"
+          className="flex max-h-[300px] w-[280px] flex-col rounded-xl p-2"
         >
-          {usesNativeModelSettings && nativeCatalog.loading && (
-            <p role="status" className="px-3 py-2 text-xs text-[var(--ink-muted)]">{tChat('input.modelCatalogLoading')}</p>
-          )}
-          {usesNativeModelSettings && nativeCatalog.error && (
-            <div className="flex items-start justify-between gap-2 px-3 py-2 text-xs text-[var(--ink-muted)]">
-              <span role="status">{tChat('input.runtimeModelCatalogFailed')}</span>
-              <button type="button" className="shrink-0 text-[var(--accent)] hover:underline" onClick={nativeCatalog.retry}>
-                {tChat('input.refreshModelCatalog')}
+          {usesNativeModelSettings && nativeCatalogNotice}
+          <div className="min-h-0 overflow-y-auto overscroll-contain">
+            {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
+              <button
+                key={level}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
+                  effectiveReasoningEffort === level
+                    ? 'bg-[var(--accent-warm-muted)] text-[var(--accent-warm)]'
+                    : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
+                }`}
+                onClick={() => handleEffortSelect(level)}
+              >
+                <span className="shrink-0 text-sm font-medium">{level === 'default' ? defaultEffortLabel : level}</span>
+                <span title={usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description : undefined} className="ml-3 min-w-0 truncate text-xs text-[var(--ink-muted)]">
+                  {usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? '' : t(`agentSettings.reasoning.descriptions.${level}`, {
+                    defaultValue: REASONING_EFFORT_DESCRIPTIONS[level] ?? '',
+                  })}
+                </span>
               </button>
+            ))}
+            <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
+              {t('agentSettings.basics.reasoningSupportHint')}
             </div>
-          )}
-          {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
-            <button
-              key={level}
-              className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
-                effectiveReasoningEffort === level
-                  ? 'bg-[var(--accent-warm-muted)] text-[var(--accent-warm)]'
-                  : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
-              }`}
-              onClick={() => handleEffortSelect(level)}
-            >
-              <span className="shrink-0 text-sm font-medium">{level === 'default' ? defaultEffortLabel : level}</span>
-              <span title={usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description : undefined} className="ml-3 min-w-0 truncate text-xs text-[var(--ink-muted)]">
-                {usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? '' : t(`agentSettings.reasoning.descriptions.${level}`, {
-                  defaultValue: REASONING_EFFORT_DESCRIPTIONS[level] ?? '',
-                })}
-              </span>
-            </button>
-          ))}
-          <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
-            {t('agentSettings.basics.reasoningSupportHint')}
           </div>
         </Popover>
       </div>
@@ -572,7 +576,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {(usesProductConfiguration || usesNativeModelSettings) && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">
+        <label className={workspaceFieldLabelClass}>
           {t('agentSettings.basics.tools')}
         </label>
         <button
@@ -630,7 +634,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
        *  empty "未启用插件" row for users who haven't installed any. */}
       {(usesProductConfiguration || usesManagedCodexProvider) && visiblePlugins.length > 0 && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.plugins')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.plugins')}</label>
         <button
           className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
           onClick={() => setOpenPopup(openPopup === 'plugins' ? null : 'plugins')}

@@ -102,3 +102,49 @@ it('shows an unselected native model and adjusts effort only when the selected m
   await waitFor(() => expect(save).toHaveBeenCalledWith('project', 'agent', 'coding',
     expect.objectContaining({ model: 'codex-other', reasoningEffort: undefined })));
 });
+
+it('shows Antigravity location-ineligibility copy and degraded ACP cache notice while keeping models selectable', async () => {
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(
+      { error: 'region blocked', errorCode: 'account_ineligible_location' },
+      { status: 500 },
+    ))
+    .mockResolvedValueOnce(Response.json({
+      models: [
+        { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', isDefault: true },
+        { value: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+      ],
+      degraded: true,
+      warningCode: 'account_ineligible_location',
+    }));
+  try {
+    const worker: WorkerAgentConfig = {
+      id: 'agy-worker',
+      name: 'AGY Worker',
+      runtime: 'antigravity',
+      runtimeSource: 'system-cli',
+      runtimePreference: agentRuntimePreferenceForRuntime('antigravity'),
+      permissionMode: 'dangerously-skip-permissions',
+      reasoningEffort: 'high',
+      createdAt: '2026-12-11',
+      updatedAt: '2026-12-11',
+    };
+    render(<WorkerAgentModal projectId="project" agentId="agent" worker={worker} workers={[worker]} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '选择模型' }));
+
+    expect(await screen.findByText(/当前 Google 账号归属地区暂不支持 Antigravity/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+
+    expect(await screen.findByText(/实时刷新受限（账号归属地区不支持），当前展示上次可用的模型列表。/)).toBeInTheDocument();
+    const cachedOption = (await screen.findByText('Claude Opus 5.5')).closest('button')!;
+    expect(screen.getByRole('button', { name: '重新加载' }).closest('[data-model-list]')).toBeNull();
+    fireEvent.click(cachedOption);
+    expect(screen.getByRole('button', { name: 'Claude Opus 5.5' })).toBeInTheDocument();
+    expect(fetchSpy.mock.calls[1]?.[0]).toContain('refresh=1&fallback=1');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith('project', 'agent', 'agy-worker',
+      expect.objectContaining({ model: 'claude-opus-5-5', reasoningEffort: undefined })));
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
