@@ -2,7 +2,7 @@
   "name": "myagents",
   "description": "MyAgents - Desktop Claude Code for everyone. AI-powered productivity, not just for developers.",
   "type": "module",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=24.14.0",
