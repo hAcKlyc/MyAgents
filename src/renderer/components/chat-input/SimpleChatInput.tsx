@@ -566,10 +566,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (atPosition === null || text[atPosition] !== '@' || end < atPosition + 1) return;
     const token = option.kind === 'agent' ? agentMentionToken(option.value.agent.selector)
       : option.kind === 'file' ? `@${option.value.path}` : option.value.content;
-    const next = `${text.slice(0, atPosition)}${token} ${text.slice(end)}`;
+    // The picker also opens mid-word. Keep the selected Agent a standalone
+    // token for both draft pruning and server-side discovery on send/retry.
+    const prefix = text.slice(0, atPosition);
+    const separator = option.kind === 'agent' && /\S$/u.test(prefix) ? ' ' : '';
+    const next = `${prefix}${separator}${token} ${text.slice(end)}`;
     if (option.kind === 'agent') setAgentMentions(previous => [...previous.filter(item => item.agent.selector !== option.value.agent.selector), option.value]);
     setInputValue(next); setShowFileSearch(false); setAtPosition(null);
-    const caret = atPosition + token.length + 1;
+    const caret = atPosition + separator.length + token.length + 1;
     requestAnimationFrame(() => { textareaRef.current?.focus(); textareaRef.current?.setSelectionRange(caret, caret); });
   };
 

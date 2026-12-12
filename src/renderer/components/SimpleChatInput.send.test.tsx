@@ -303,6 +303,22 @@ describe('SimpleChatInput send paths', () => {
     expect(onSend).toHaveBeenLastCalledWith('no mention', undefined, undefined, undefined, expect.any(Function));
   });
 
+  it('keeps an Agent chosen immediately after prose in the submitted query', async () => {
+    const agent = { selector: 'local', name: 'Review Agent', isLocal: true, deviceId: null, deviceName: null, platform: null, description: 'Reviewer', source: null };
+    workspaceMocks.discovery.mockResolvedValue({ items: [agent], complete: true, networkStatus: 'connecting', authGeneration: 0, principalId: null, networkId: null });
+    const onSend = vi.fn().mockResolvedValue(false);
+    renderInput({ value: '请帮忙', onSend });
+    const input = screen.getByRole('textbox') as HTMLTextAreaElement;
+    input.focus();
+    fireEvent.change(input, { target: { value: '请@帮忙', selectionStart: 2 } });
+    fireEvent.click(await screen.findByText('Review Agent'));
+    const prefix = '请 @Agent-id:local ';
+    await waitFor(() => expect(input.selectionStart).toBe(prefix.length));
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith(prefix + '帮忙', undefined, undefined,
+      { agentMentions: [{ agent, authGeneration: 0, principalId: null, networkId: null }] }, expect.any(Function)));
+  });
+
   it('keeps Runtime selection out of the Chat composer', async () => {
     await i18n.changeLanguage('zh-CN');
     renderInput({ runtime: 'dsh', mode: 'chat' });
