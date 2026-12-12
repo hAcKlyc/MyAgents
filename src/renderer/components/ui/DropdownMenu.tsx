@@ -117,6 +117,8 @@ export function DropdownMenu({
           setOpen(!open);
         }}
         title={triggerTitle}
+        aria-label={triggerTitle}
+        aria-expanded={open}
         className={`flex items-center justify-center text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:opacity-50 ${triggerCls}`}
       >
         <MoreIcon className={iconCls} />

@@ -910,6 +910,7 @@
       "fileDeleted": "文件已删除",
       "templateApplied": "模板已应用到当前工作区",
       "addRule": "新建规则",
+      "deleteRule": "删除规则",
       "renameRule": "重命名规则"
     },
     "templateApply": {

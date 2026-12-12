@@ -910,6 +910,7 @@
       "fileDeleted": "File deleted",
       "templateApplied": "Template applied to this workspace",
       "addRule": "New rule",
+      "deleteRule": "Delete rule",
       "renameRule": "Rename rule"
     },
     "templateApply": {

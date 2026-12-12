@@ -26,6 +26,8 @@ import { apiGetJson as globalApiGet, apiPostJson as globalApiPost, apiPutJson as
 import { FileIcon } from '@/components/file-icon';
 import { useTabApiOptional } from '@/context/TabContext';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
+import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
 import { useToast } from '@/components/Toast';
 import Markdown from '@/components/Markdown';
 import MonacoEditor from '@/components/MonacoEditor';
@@ -119,6 +121,13 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
         const [renameValue, setRenameValue] = useState('');
         const renameInputRef = useRef<HTMLInputElement>(null);
 
+        const [menuOpen, setMenuOpen] = useState(false);
+        useCloseLayer(() => {
+            if (!menuOpen) return false;
+            setMenuOpen(false);
+            return true;
+        }, menuOpen ? 260 : -1);
+
         // Delete confirmation
         const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
@@ -154,8 +163,11 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
 
         // Load file content for the active file
         // Uses a request counter to discard stale responses from overlapping calls
+        const previewRef = useRef<HTMLDivElement>(null);
+        const previewTop = useRef(0);
         const loadRequestIdRef = useRef(0);
         const loadFileContent = useCallback(async (file: FileId) => {
+            previewTop.current = 0;
             const requestId = ++loadRequestIdRef.current;
             setLoading(true);
             setError(null);
@@ -214,7 +226,13 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
         }, [activeFile, error, isEditing, loadFileContent]);
 
         // Edit mode
+        const attachPreview = useCallback((node: HTMLDivElement | null) => {
+            previewRef.current = node;
+            if (node) node.scrollTop = previewTop.current;
+        }, []);
+
         const handleEdit = useCallback(() => {
+            previewTop.current = previewRef.current?.scrollTop ?? 0;
             setEditContent(content);
             setIsEditing(true);
         }, [content]);
@@ -418,14 +436,35 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
             setRenamingFile(null);
             setNewFileName('');
         };
-        const actionClass = 'rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]';
+        const fileActions: DropdownMenuItem[] = [];
+        if (!isEditing) {
+            fileActions.push({
+                icon: <FilePlusIcon className="size-4" />,
+                label: t('agentSettings.systemPrompts.addRule'),
+                onClick: () => setIsCreating(true),
+            });
+            if (!isClaudeMd) fileActions.push({
+                icon: <TextSelectIcon className="size-4" />,
+                label: t('agentSettings.systemPrompts.renameRule'),
+                onClick: () => {
+                    setRenamingFile(activeFilename);
+                    setRenameValue(activeFilename.replace(/\.md$/, ''));
+                },
+            });
+        }
+        const deleteActions: DropdownMenuItem[] = isClaudeMd ? [] : [{
+            icon: <TrashIcon className="size-4" />,
+            label: t('agentSettings.systemPrompts.deleteRule'),
+            danger: true,
+            onClick: () => setDeleteTarget(activeFilename),
+        }];
 
         return (
             <div className="flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)] pb-6">
                 {fileSlot ? createPortal(files, fileSlot) : fileSlot === undefined && files}
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
+                <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
                     {isCreating || renamingFile ? (
-                        <form className="flex w-full items-center gap-2 text-sm"
+                        <form className="flex h-8 w-full items-center gap-2 text-sm"
                             onSubmit={event => {
                                 event.preventDefault();
                                 if (isCreating) void handleCreateSubmit();
@@ -444,10 +483,10 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                         cancelNaming();
                                     }
                                 }}
-                                className="min-w-0 flex-1 rounded-lg border border-[var(--line)] px-2 py-1.5" />
+                                className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--line)] px-2" />
                             <span className="text-[var(--ink-muted)]">.md</span>
-                            <button type="button" className={actionClass} onClick={cancelNaming}>{t('agentSettings.common.cancel')}</button>
-                            <button type="submit" className="rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-[var(--button-primary-text)]">
+                            <button type="button" className="h-8 rounded-lg px-2 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]" onClick={cancelNaming}>{t('agentSettings.common.cancel')}</button>
+                            <button type="submit" className="h-8 rounded-lg bg-[var(--button-primary-bg)] px-3 text-[var(--button-primary-text)]">
                                 {isCreating ? t('agentSettings.common.create') : t('agentSettings.common.save')}
                             </button>
                         </form>
@@ -456,46 +495,21 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                             <FileIcon name={activeFilename} size="regular" />
                             <span className="truncate text-sm font-semibold text-[var(--ink)]" title={activeFilename}>{activeFilename}</span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1">
-                            {!isEditing && <>
-                                <button type="button" className={actionClass}
-                                    title={t('agentSettings.systemPrompts.addRule')} aria-label={t('agentSettings.systemPrompts.addRule')}
-                                    onClick={() => setIsCreating(true)}>
-                                    <FilePlusIcon className="size-4" />
-                                </button>
-                                {!isClaudeMd && <>
-                                    <button type="button" className={actionClass}
-                                        aria-label={t('agentSettings.systemPrompts.renameRule')} title={t('agentSettings.systemPrompts.renameRule')}
-                                        onClick={() => {
-                                            setRenamingFile(activeFilename);
-                                            setRenameValue(activeFilename.replace(/\.md$/, ''));
-                                        }}>
-                                        <TextSelectIcon className="size-4" />
-                                    </button>
-                                    <button type="button" className={actionClass}
-                                        aria-label={t('agentSettings.common.delete')} title={t('agentSettings.common.delete')}
-                                        onClick={() => setDeleteTarget(activeFilename)}>
-                                        <TrashIcon className="size-4" />
-                                    </button>
-                                </>}
-                            </>}
+                        {/* Keep the document origin fixed across read, edit and naming modes. */}
+                        <div className="flex h-8 shrink-0 items-center gap-1">
+                            <DropdownMenu
+                                size="md"
+                                open={menuOpen}
+                                onOpenChange={setMenuOpen}
+                                disabled={saving}
+                                sections={[{ items: fileActions }, { items: deleteActions }]}
+                            />
                             {isEditing ? (
                                 <>
-                                    {/* Delete button — only for rule files, shown in edit mode */}
-                                    {!isClaudeMd && (
-                                        <button
-                                            type="button"
-                                            onClick={() => setDeleteTarget(activeFile.type === 'rule' ? activeFile.filename : null)}
-                                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
-                                        >
-                                            <TrashIcon className="h-3.5 w-3.5" />
-                                            {t('agentSettings.common.delete')}
-                                        </button>
-                                    )}
                                     <button
                                         type="button"
                                         onClick={handleCancel}
-                                        className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+                                        className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
                                     >
                                         <CloseIcon className="h-3.5 w-3.5" />
                                         {t('agentSettings.common.cancel')}
@@ -504,7 +518,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                         type="button"
                                         onClick={handleSave}
                                         disabled={saving}
-                                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
+                                        className="flex h-8 items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
                                     >
                                         {saving ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <SaveIcon className="h-3.5 w-3.5" />}
                                         {t('agentSettings.common.save')}
@@ -514,7 +528,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                 <button
                                     type="button"
                                     onClick={handleEdit}
-                                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
+                                    className="flex h-8 items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 text-sm font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
                                 >
                                     <EditIcon className="h-3.5 w-3.5" />
                                     {t('agentSettings.common.edit')}
@@ -623,7 +637,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                             />
                         </div>
                     ) : (
-                        <div key={activeFilename} className="h-full overflow-auto pt-5">
+                        <div key={activeFilename} ref={attachPreview} className="h-full overflow-auto pt-4">
                             {content ? (
                                 // ai-message-content = 聊天正文同一 prose 上下文（16px/1.7），
                                 // 替代 typography plugin 的 prose（其自带字阶与产品字阶冲突，
