@@ -1,3 +1,4 @@
+import { ChannelConnectionStatus, ChannelPlatformIcon, getChannelPlatformLabel } from '../channelPlatform';
 import { imPlatformCapabilities } from '../../../../shared/imPlatformCapabilities';
 // Channel detail view — adapted from ImBotDetail for Agent+Channel architecture.
 // Keeps: credentials, binding, groups, platform-specific options, start/stop, enable/disable.
@@ -13,9 +14,6 @@ import {
   TrashIcon,
 } from '@/components/icons';
 import QRCode from 'qrcode';
-import telegramIcon from '../../ImSettings/assets/telegram.png';
-import feishuIcon from '../../ImSettings/assets/feishu.jpeg';
-import dingtalkIcon from '../../ImSettings/assets/dingtalk.svg';
 import { track } from '@/analytics';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { isTauriEnvironment } from '@/utils/browserMock';
@@ -36,6 +34,7 @@ import {
 import BotTokenInput from '../../ImSettings/components/BotTokenInput';
 import FeishuCredentialInput from '../../ImSettings/components/FeishuCredentialInput';
 import DingtalkCredentialInput from '../../ImSettings/components/DingtalkCredentialInput';
+import ChannelModeRow from './ChannelModeRow';
 import ChannelAccessPanel, { ChannelUserList } from './ChannelAccessPanel';
 import { mutateChannelAccess } from '@/config/services/agentConfigService';
 import BindQrPanel from '../../ImSettings/components/BindQrPanel';
@@ -179,17 +178,11 @@ function FeishuPermissionsButton() {
     const [expanded, setExpanded] = useState(false);
     const [copied, setCopied] = useState(false);
     return (
-        <div className="flex flex-col gap-2">
-            <button
-                type="button"
-                onClick={() => setExpanded(!expanded)}
-                className="flex items-center gap-1.5 self-start rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-            >
-                <ChevronDownIcon className={`h-3 w-3 transition-transform ${expanded ? '' : '-rotate-90'}`} />
-                {t('agentSettings.channelDetail.feishuPermissionsJson')}
-            </button>
+        <div className="border-t border-[var(--line-subtle)]">
+            <ChannelDisclosure title={t('agentSettings.channelDetail.feishuPermissionsJson')}
+                expanded={expanded} onToggle={() => setExpanded(!expanded)} />
             {expanded && (
-                <div className="relative rounded-lg border border-[var(--line)] bg-[var(--paper-inset)] p-3">
+                <div className="relative mx-4 mb-4 rounded-lg border border-[var(--line)] bg-[var(--paper-inset)] p-3">
                     <button
                         type="button"
                         onClick={async () => {
@@ -211,6 +204,27 @@ function FeishuPermissionsButton() {
                 </div>
             )}
         </div>
+    );
+}
+
+function ChannelDisclosure({ title, expanded, onToggle, controls, summary, pending }: {
+    title: string;
+    expanded: boolean;
+    onToggle: () => void;
+    controls?: string;
+    summary?: string;
+    pending?: string;
+}) {
+    return (
+        <h3>
+            <button type="button" aria-expanded={expanded} aria-controls={controls} onClick={onToggle}
+                className="flex w-full items-center gap-2 px-4 py-3.5 text-left text-sm font-semibold text-[var(--ink)] hover:bg-[var(--hover-bg)] focus-visible:outline-offset-[-2px]">
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{title}</span>
+                {summary && <span className="max-w-[45%] truncate text-xs font-normal text-[var(--ink-muted)]" title={summary}>{summary}</span>}
+                {pending && <span className="text-xs font-medium text-[var(--warning)]">{pending}</span>}
+                <ChevronDownIcon className={`size-4 shrink-0 text-[var(--ink-muted)] transition-transform ${expanded ? '' : '-rotate-90'}`} />
+            </button>
+        </h3>
     );
 }
 
@@ -271,7 +285,7 @@ export default function ChannelDetailView({
                     ? !!channel.openclawPluginId
                     : !!channel.botToken
         : false;
-    const hasUsers = (channel?.allowedUsers?.length ?? 0) > 0;
+    const userCount = new Set([...(channel?.allowedUsers ?? []), ...(channel?.blockedUserIds ?? [])]).size;
 
     // Auto-collapse: default collapsed when filled, expanded when empty
     const isCredentialsExpanded = credentialsExpanded ?? !hasCredentials;
@@ -495,7 +509,8 @@ export default function ChannelDetailView({
         ),
         [installedPlugin?.manifest?.configSchema?.properties, promoted?.defaultConfig],
     );
-    const supportsAccessControl = channel ? imPlatformCapabilities(channel.type).accessControl : true;
+    const capabilities = channel && imPlatformCapabilities(channel.type);
+    const supportsAccessControl = capabilities?.accessControl ?? true;
     const isQrLoginPlugin = !supportsAccessControl || promoted?.authType === 'qrLogin' || installedPlugin?.supportsQrLogin === true;
     const isDualConfigPlugin = promoted?.authType === 'dualConfig';
     const credentialQrProvider = isDualConfigPlugin ? promoted?.credentialQrProvider : undefined;
@@ -672,74 +687,50 @@ export default function ChannelDetailView({
         );
     }
 
-    // Platform icon for header
-    const detailPlatformIcon = (() => {
-        if (channel.type === 'telegram') return telegramIcon;
-        if (channel.type === 'feishu') return feishuIcon;
-        if (channel.type === 'dingtalk') return dingtalkIcon;
-        const promoted = findPromotedByPlatform(channel.type);
-        if (promoted) return promoted.icon;
-        return undefined;
-    })();
-
-    const platformLabel = channel.type === 'telegram' ? 'Telegram'
-        : channel.type === 'feishu' ? '飞书'
-        : channel.type === 'dingtalk' ? '钉钉'
-        : findPromotedByPlatform(channel.type)?.name || channel.type;
-
-    // Status summary for header
-    const statusText = botStatus?.status === 'online' ? t('agentSettings.channelDetail.statusRunning')
-        : botStatus?.status === 'connecting' ? t('agentSettings.channelDetail.statusConnecting')
-        : botStatus?.status === 'error' ? t('agentSettings.channelDetail.statusError')
-        : t('agentSettings.channelDetail.statusStopped');
-    const statusColor = botStatus?.status === 'online' ? 'var(--success)'
-        : botStatus?.status === 'connecting' ? 'var(--warning)'
-        : botStatus?.status === 'error' ? 'var(--error)'
-        : 'var(--ink-subtle)';
-    const uptimeText = botStatus && botStatus.uptimeSeconds > 0
-        ? (botStatus.uptimeSeconds >= 3600
-            ? `${Math.floor(botStatus.uptimeSeconds / 3600)}h`
-            : botStatus.uptimeSeconds >= 60
-                ? `${Math.floor(botStatus.uptimeSeconds / 60)}m`
-                : '<1m')
-        : undefined;
+    const platformLabel = getChannelPlatformLabel(channel.type);
+    const displayName = resolveChannelDisplayName(channel, botStatus, platformLabel);
+    const uptime = botStatus?.uptimeSeconds ?? 0;
+    const uptimeText = uptime >= 3600
+        ? t('agentSettings.channelDetail.uptimeHours', { count: Math.floor(uptime / 3600) })
+        : uptime >= 60 ? t('agentSettings.channelDetail.uptimeMinutes', { count: Math.floor(uptime / 60) })
+        : uptime > 0 ? t('agentSettings.channelDetail.justStarted') : undefined;
     const sessionCount = botStatus?.activeSessions?.length ?? 0;
+    const groupPerms = channel.groupPermissions ?? [];
+    const pendingCount = groupPerms.filter(g => g.status === 'pending').length;
+    const approvedCount = groupPerms.filter(g => g.status === 'approved').length;
+    const showGroups = groupsExpanded ?? (groupPerms.length > 0);
+    const mentionOnly = capabilities?.groups === 'mention';
+    const groupMode = mentionOnly ? 'mention' : (channel.groupActivation ?? 'mention');
+    const deliveryMode = channel.messageDeliveryMode ?? 'auto';
+    const credentialTitle = isOpenClaw
+        ? (promoted?.setupGuide?.credentialTitle || t('agentSettings.channelDetail.pluginConfig'))
+        : channel.type === 'feishu' ? t('agentSettings.channelDetail.credentialTitleFeishu')
+        : channel.type === 'dingtalk' ? t('agentSettings.channelDetail.credentialTitleDingtalk')
+        : t('agentSettings.channelDetail.credentialTitleTelegram');
 
     return (
-        <div className="space-y-6">
-            {/* Header: icon + name + status + start/stop */}
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                    {detailPlatformIcon && (
-                        <img src={detailPlatformIcon} alt={platformLabel} className="h-8 w-8 rounded-lg" />
-                    )}
-                    <div>
-                        <div className="flex items-center gap-2">
-                            <h2 className="text-lg font-semibold text-[var(--ink)]">
-                                {resolveChannelDisplayName(channel, botStatus, platformLabel)}
-                            </h2>
-                            <div className="flex items-center gap-1.5">
-                                <div className="h-1.5 w-1.5 rounded-full" style={{ background: statusColor }} />
-                                <span className="text-xs" style={{ color: statusColor }}>{statusText}</span>
-                            </div>
-                            {uptimeText && (
-                                <span className="text-xs text-[var(--ink-subtle)]">{uptimeText}</span>
-                            )}
-                            {sessionCount > 0 && (
-                                <span className="text-xs text-[var(--ink-subtle)]">
-                                    {t('agentSettings.channelDetail.sessionCount', { count: sessionCount })}
-                                </span>
-                            )}
+        <div className="space-y-4">
+            <header className="sticky top-0 z-[1] flex items-center gap-3 border-b border-[var(--line-subtle)] bg-[var(--paper-elevated)] py-4 pr-8">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <span aria-hidden="true" className="shrink-0"><ChannelPlatformIcon type={channel.type} className="size-9" /></span>
+                    <div className="min-w-0">
+                        <h2 title={displayName} className="truncate text-xl font-semibold leading-6 text-[var(--ink)]">
+                            {displayName}
+                        </h2>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--ink-muted)]">
+                            {displayName !== platformLabel && <span>{platformLabel}</span>}
+                            <ChannelConnectionStatus status={botStatus?.status} enabled={channel.enabled} />
+                            {uptimeText && <span>{uptimeText}</span>}
+                            {sessionCount > 0 && <span>{t('agentSettings.channelDetail.sessionCount', { count: sessionCount })}</span>}
                         </div>
-                        <p className="text-xs text-[var(--ink-muted)]">{platformLabel} Channel</p>
                     </div>
                 </div>
                 <button
                     onClick={toggleChannel}
                     disabled={toggling || (!shouldStop && (pluginMissing || !hasCredentials))}
-                    className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-colors ${
+                    className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
                         shouldStop
-                            ? 'bg-[var(--error-bg)] text-[var(--error)] hover:brightness-95'
+                            ? 'border border-[var(--line)] text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]'
                             : 'bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]'
                     } disabled:opacity-50`}
                 >
@@ -752,7 +743,7 @@ export default function ChannelDetailView({
                     )}
                     {shouldStop ? t('agentSettings.channelDetail.stop') : t('agentSettings.channelDetail.start')}
                 </button>
-            </div>
+            </header>
 
             {botStatus?.errorMessage && (
                 <div role="alert" className="rounded-xl border border-[var(--warning)]/30 bg-[var(--warning)]/5 px-4 py-3 text-sm text-[var(--warning)]">
@@ -773,29 +764,17 @@ export default function ChannelDetailView({
                 </div>
             )}
 
-            {/* Platform credentials / Plugin config */}
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                <button
-                    type="button"
-                    onClick={() => setCredentialsExpanded(!isCredentialsExpanded)}
-                    className="flex w-full items-center justify-between p-5"
-                >
-                    <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-semibold text-[var(--ink)]">
-                            {isOpenClaw
-                                ? (findPromotedByPlatform(channel.type)?.setupGuide?.credentialTitle || t('agentSettings.channelDetail.pluginConfig'))
-                                : channel.type === 'feishu' ? t('agentSettings.channelDetail.credentialTitleFeishu') : channel.type === 'dingtalk' ? t('agentSettings.channelDetail.credentialTitleDingtalk') : t('agentSettings.channelDetail.credentialTitleTelegram')}
-                        </h3>
-                        {!isCredentialsExpanded && hasCredentials && (
-                            <span className="text-xs text-[var(--success)]">
-                                {isOpenClaw ? t('agentSettings.channelDetail.configured') : botUsername ? t('agentSettings.channelDetail.verified', { name: botUsername }) : t('agentSettings.channelDetail.configured')}
-                            </span>
-                        )}
-                    </div>
-                    <ChevronDownIcon className={`h-4 w-4 text-[var(--ink-muted)] transition-transform ${isCredentialsExpanded ? '' : '-rotate-90'}`} />
-                </button>
+            <section className="overflow-hidden rounded-xl border border-[var(--line)]">
+                <ChannelDisclosure
+                    title={credentialTitle}
+                    expanded={isCredentialsExpanded}
+                    onToggle={() => setCredentialsExpanded(!isCredentialsExpanded)}
+                    summary={isCredentialsExpanded || !hasCredentials ? undefined : !isOpenClaw && botUsername
+                        ? t('agentSettings.channelDetail.verified', { name: botUsername })
+                        : t('agentSettings.channelDetail.configured')}
+                />
                 {isCredentialsExpanded && (
-                    <div className="px-5 pb-5">
+                    <div className="px-4 pb-4">
                         {isOpenClaw && isDualConfigPlugin ? (
                             /* dualConfig: existing summary by default, with explicit re-provision/edit actions */
                             <div className="space-y-4">
@@ -809,24 +788,28 @@ export default function ChannelDetailView({
                                                     ? (val ? '••••••••••••' : t('agentSettings.channelDetail.notConfigured'))
                                                     : (displayValue || t('agentSettings.channelDetail.notConfigured'));
                                                 return (
-                                                    <div key={key} className="flex items-center justify-between">
-                                                        <span className="text-sm text-[var(--ink-muted)]">{key}</span>
-                                                        <span className={`text-sm font-mono ${val ? 'text-[var(--ink)]' : 'text-[var(--ink-subtle)]'}`}>{masked}</span>
+                                                    <div key={key} className="flex items-center justify-between gap-3">
+                                                        <span className="shrink-0 text-sm text-[var(--ink-muted)]">
+                                                            {t(`agentSettings.channelDetail.configFields.${key}`, {
+                                                                defaultValue: openclawSchemaProperties[key]?.title?.trim() || key,
+                                                            })}
+                                                        </span>
+                                                        <span className={`min-w-0 break-all text-right font-mono text-sm ${val ? 'text-[var(--ink)]' : 'text-[var(--ink-subtle)]'}`}>{masked}</span>
                                                     </div>
                                                 );
                                             })}
                                         </div>
-                                        <div className="flex gap-2">
+                                        <div className="flex flex-wrap justify-end gap-2">
                                             <button
                                                 onClick={startCredentialQrRescan}
                                                 disabled={!credentialQrProvider}
-                                                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                                                className="flex items-center gap-1.5 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
                                             >
                                                 {t('agentSettings.channelDetail.rescan')}
                                             </button>
                                             <button
                                                 onClick={() => setDualDetailMode('edit')}
-                                                className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                                                className="flex items-center gap-1.5 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
                                             >
                                                 {t('agentSettings.channelDetail.editCredentials')}
                                             </button>
@@ -946,12 +929,8 @@ export default function ChannelDetailView({
                         )}
                     </div>
                 )}
-            </div>
-
-            {/* Feishu permissions JSON — quick access for existing configurations */}
-            {(channel.type === 'feishu' || channel.openclawPluginId === 'openclaw-lark') && (
-                <FeishuPermissionsButton />
-            )}
+                {(channel.type === 'feishu' || channel.openclawPluginId === 'openclaw-lark') && <FeishuPermissionsButton />}
+            </section>
 
             {/* OpenClaw Tool Groups (e.g. feishu) */}
             {isOpenClaw && channel.openclawPluginId && (
@@ -964,29 +943,18 @@ export default function ChannelDetailView({
                 />
             )}
 
-            {supportsAccessControl && <ChannelAccessPanel channel={channel} refresh={async () => { await refreshConfig(); onChanged(); }} />}
-
-            {/* User binding — all platforms including OpenClaw (Rust handles BIND codes) */}
-            {(
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                <button
-                    type="button"
-                    onClick={() => setBindingExpanded(!isBindingExpanded)}
-                    aria-expanded={isBindingExpanded}
-                    aria-controls={`channel-users-${channelId}`}
-                    className="flex w-full items-center justify-between p-5"
-                >
-                    <div className="flex items-center gap-2">
-                        <h3 className="text-sm font-semibold text-[var(--ink)]">{t('agentSettings.channelDetail.userManagement')}</h3>
-                        {!isBindingExpanded && supportsAccessControl && hasUsers && (
-                            <span className="text-xs text-[var(--ink-muted)]">
-                                {t('agentSettings.channelDetail.usersCount', { count: channel.allowedUsers!.length })}
-                            </span>
-                        )}
-                    </div>
-                    <ChevronDownIcon className={`h-4 w-4 text-[var(--ink-muted)] transition-transform ${isBindingExpanded ? '' : '-rotate-90'}`} />
-                </button>
-                    <div hidden={!isBindingExpanded} id={`channel-users-${channelId}`} className="space-y-5 px-5 pb-5">
+            <div className="divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)]">
+                {supportsAccessControl && <ChannelAccessPanel channel={channel} refresh={async () => { await refreshConfig(); onChanged(); }} />}
+                <section>
+                    <ChannelDisclosure
+                        title={t(supportsAccessControl ? 'agentSettings.channelDetail.userManagement' : 'agentSettings.channelDetail.account')}
+                        expanded={isBindingExpanded}
+                        onToggle={() => setBindingExpanded(!isBindingExpanded)}
+                        controls={`channel-users-${channelId}`}
+                        summary={!isBindingExpanded && supportsAccessControl && userCount
+                            ? t('agentSettings.channelDetail.usersCount', { count: userCount }) : undefined}
+                    />
+                    <div hidden={!isBindingExpanded} id={`channel-users-${channelId}`} className="space-y-4 px-4 pb-4">
                         {/* QR Login section for plugins that use QR authentication (e.g. WeChat) */}
                         {isRunning && isQrLoginPlugin && (
                             <div className="space-y-3">
@@ -996,17 +964,19 @@ export default function ChannelDetailView({
                                         if (savedAccountId) {
                                             return (
                                                 <>
-                                                    <div className="flex items-center gap-2">
-                                                        <span className="h-2 w-2 rounded-full bg-[var(--accent-success)]" />
-                                                        <span className="text-sm font-medium text-[var(--ink)]">{t('agentSettings.channelDetail.loggedIn')}</span>
+                                                    <div className="flex w-full flex-wrap items-center justify-between gap-3">
+                                                        <div className="min-w-0 flex-1 basis-40">
+                                                            <p className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink)]">
+                                                                <span className="size-1.5 rounded-full bg-[var(--success)]" />
+                                                                {t('agentSettings.channelDetail.loggedIn')}
+                                                            </p>
+                                                            <p className="mt-1 select-text break-all font-mono text-xs text-[var(--ink-muted)]">{savedAccountId}</p>
+                                                        </div>
+                                                        <button type="button" onClick={startDetailQrLogin}
+                                                            className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]">
+                                                            {t('agentSettings.channelDetail.rescan')}
+                                                        </button>
                                                     </div>
-                                                    <p className="text-xs text-[var(--ink-muted)] font-mono">{savedAccountId}</p>
-                                                    <button
-                                                        onClick={startDetailQrLogin}
-                                                        className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-elevated)] hover:text-[var(--ink)]"
-                                                    >
-                                                        {t('agentSettings.channelDetail.rescan')}
-                                                    </button>
                                                 </>
                                             );
                                         }
@@ -1028,7 +998,7 @@ export default function ChannelDetailView({
                                         </div>
                                     )}
                                     {qrStatus === 'connected' && (
-                                        <p className="text-sm font-medium text-[var(--accent-success)]">{t('agentSettings.channelDetail.loginSuccess')}</p>
+                                        <p className="text-sm font-medium text-[var(--success)]">{t('agentSettings.channelDetail.loginSuccess')}</p>
                                     )}
                                     {qrStatus === 'error' && (
                                         <button
@@ -1047,7 +1017,7 @@ export default function ChannelDetailView({
                                 embedded
                                 bindCode={botStatus.bindCode}
                                 hasWhitelistUsers={(channel.allowedUsers?.length ?? 0) > 0}
-                                platformName={channel.type === 'dingtalk' ? '钉钉' : channel.type === 'feishu' ? '飞书' : (channel.name || t('agentSettings.channelDetail.pluginBot'))}
+                                platformName={platformLabel}
                             />
                         )}
                         {channel.accessMode !== 'open' && isRunning && channel.type === 'telegram' && botStatus?.bindUrl && (
@@ -1062,148 +1032,91 @@ export default function ChannelDetailView({
                             <h3 className="text-sm font-semibold text-[var(--ink)]">{t(channel.type === 'telegram' ? 'agentSettings.imComponents.quickBindTitle' : isQrLoginPlugin ? 'agentSettings.channelDetail.scanLogin' : 'agentSettings.imComponents.bindCodeTitle')}</h3>
                             <p className="text-xs text-[var(--ink-muted)]">{t('agentSettings.channelDetail.bindingUnavailable')}</p>
                         </div>}
-                        {supportsAccessControl && <div className={channel.accessMode !== 'open' ? 'border-t border-[var(--line)] pt-5' : undefined}>
+                        {supportsAccessControl && <div className="not-first:border-t not-first:border-[var(--line-subtle)] not-first:pt-3">
                             <ChannelUserList channel={channel} refresh={async () => { await refreshConfig(); onChanged(); }} />
                         </div>}
                     </div>
+                </section>
+
+                {capabilities && capabilities.groups !== 'none' && (
+                    <section>
+                        <ChannelDisclosure
+                            title={t('agentSettings.channelDetail.groupManagement')}
+                            expanded={showGroups}
+                            onToggle={() => setGroupsExpanded(!showGroups)}
+                            controls={`channel-groups-${channelId}`}
+                            summary={!showGroups && approvedCount ? t('agentSettings.channelDetail.groupsCount', { count: approvedCount }) : undefined}
+                            pending={pendingCount ? t('agentSettings.channelDetail.pendingCount', { count: pendingCount }) : undefined}
+                        />
+                        <div hidden={!showGroups} id={`channel-groups-${channelId}`} className="space-y-4 px-4 pb-4">
+                            <ChannelModeRow<GroupActivation>
+                                title={t('agentSettings.channelDetail.groupActivation')}
+                                description={mentionOnly
+                                    ? t('agentSettings.channelDetail.platformMentionOnlyDescription')
+                                    : groupMode === 'mention' ? t('agentSettings.channelDetail.mentionOnlyDescription')
+                                    : t('agentSettings.channelDetail.alwaysDescription')}
+                                value={groupMode}
+                                options={[
+                                    { value: 'mention', label: t('agentSettings.channelDetail.mentionMode') },
+                                    { value: 'always', label: t('agentSettings.channelDetail.alwaysMode'), disabled: mentionOnly },
+                                ]}
+                                onChange={async mode => {
+                                    if (mentionOnly && mode === 'always') return;
+                                    await patchChannel({ groupActivation: mode });
+                                }}
+                            />
+                            {capabilities.prerequisite && <p className="text-xs text-[var(--ink-muted)]">{t(`agentSettings.channelDetail.groupPrerequisite_${capabilities.prerequisite}`)}</p>}
+                            <GroupPermissionList
+                                permissions={groupPerms}
+                                blockedGroupIds={channel.blockedGroupIds}
+                                openAccess={channel.accessMode === 'open'}
+                                onBlockChange={async (groupId, blocked) => {
+                                    await mutateChannelAccess(channelId, { kind: 'setGroupBlocked', groupId, blocked });
+                                    await refreshConfig(); onChanged();
+                                }}
+                                onApprove={async (groupId) => {
+                                    if (!isTauriEnvironment()) return;
+                                    const { invoke } = await import('@tauri-apps/api/core');
+                                    await invoke('cmd_approve_group', { botId: channelId, groupId });
+                                }}
+                                onReject={async (groupId) => {
+                                    if (!isTauriEnvironment()) return;
+                                    const { invoke } = await import('@tauri-apps/api/core');
+                                    await invoke('cmd_reject_group', { botId: channelId, groupId });
+                                }}
+                                onRemove={async (groupId) => {
+                                    if (!isTauriEnvironment()) return;
+                                    const { invoke } = await import('@tauri-apps/api/core');
+                                    await invoke('cmd_remove_group', { botId: channelId, groupId });
+                                }}
+                            />
+                        </div>
+                    </section>
+                )}
             </div>
-            )}
 
-            {/* Group Permissions */}
-            {(() => {
-                const capabilities = imPlatformCapabilities(channel.type);
-                if (capabilities.groups === 'none') return null;
-                const groupPerms = channel.groupPermissions ?? [];
-                const hasGroups = groupPerms.length > 0;
-                const pendingCount = groupPerms.filter(g => g.status === 'pending').length;
-                const approvedCount = groupPerms.filter(g => g.status === 'approved').length;
-                const isGroupsExpanded_ = groupsExpanded ?? (pendingCount > 0 || hasGroups);
-                return (
-                    <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                        <button
-                            type="button"
-                            onClick={() => setGroupsExpanded(!isGroupsExpanded_)}
-                            aria-expanded={isGroupsExpanded_}
-                            aria-controls={`channel-groups-${channelId}`}
-                            className="flex w-full items-center justify-between p-5"
-                        >
-                            <div className="flex items-center gap-2">
-                                <h3 className="text-sm font-semibold text-[var(--ink)]">{t('agentSettings.channelDetail.groupManagement')}</h3>
-                                {!isGroupsExpanded_ && hasGroups && (
-                                    <span className="text-xs text-[var(--ink-muted)]">
-                                        {approvedCount > 0 && t('agentSettings.channelDetail.groupsCount', { count: approvedCount })}
-                                        {pendingCount > 0 && approvedCount > 0 && ' · '}
-                                        {pendingCount > 0 && t('agentSettings.channelDetail.pendingCount', { count: pendingCount })}
-                                    </span>
-                                )}
-                                {pendingCount > 0 && (
-                                    <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--warning)] px-1.5 text-xs font-bold text-[var(--on-warning)]">
-                                        {pendingCount}
-                                    </span>
-                                )}
-                            </div>
-                            <ChevronDownIcon className={`h-4 w-4 text-[var(--ink-muted)] transition-transform ${isGroupsExpanded_ ? '' : '-rotate-90'}`} />
-                        </button>
-                            <div hidden={!isGroupsExpanded_} id={`channel-groups-${channelId}`} className="space-y-4 px-5 pb-5">
-                                {/* Group activation mode */}
-                                {(() => {
-                                    const mentionOnly = capabilities.groups === 'mention';
-                                    const effectiveMode: GroupActivation = mentionOnly ? 'mention' : (channel.groupActivation ?? 'mention');
-                                    return (
-                                        <div className="flex items-center justify-between">
-                                            <div>
-                                                <p className="text-sm font-medium text-[var(--ink)]">{t('agentSettings.channelDetail.groupActivation')}</p>
-                                                <p className="text-xs text-[var(--ink-muted)]">
-                                                    {mentionOnly
-                                                        ? t('agentSettings.channelDetail.platformMentionOnlyDescription')
-                                                        : effectiveMode === 'mention'
-                                                            ? t('agentSettings.channelDetail.mentionOnlyDescription')
-                                                            : t('agentSettings.channelDetail.alwaysDescription')}
-                                                </p>
-                                            </div>
-                                            <div className="flex rounded-lg bg-[var(--paper-inset)] p-0.5">
-                                                {(['mention', 'always'] as GroupActivation[]).map(mode => {
-                                                    const disabled = mentionOnly && mode === 'always';
-                                                    const selected = effectiveMode === mode;
-                                                    return (
-                                                        <button
-                                                            key={mode}
-                                                            disabled={disabled}
-                                                            title={disabled ? t('agentSettings.channelDetail.platformMentionOnlyDescription') : undefined}
-                                                            onClick={async () => {
-                                                                if (disabled) return;
-                                                                await patchChannel({ groupActivation: mode });
-                                                            }}
-                                                            className={`rounded-md px-3 py-1 text-xs font-medium transition-all ${
-                                                                disabled
-                                                                    ? 'cursor-not-allowed text-[var(--ink-muted)] opacity-40'
-                                                                    : selected
-                                                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                                                                        : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                                                            }`}
-                                                        >
-                                                            {mode === 'mention' ? t('agentSettings.channelDetail.mentionMode') : t('agentSettings.channelDetail.alwaysMode')}
-                                                        </button>
-                                                    );
-                                                })}
-                                            </div>
-                                        </div>
-                                    );
-                                })()}
-                                {capabilities.prerequisite && <p className="text-xs text-[var(--ink-muted)]">{t(`agentSettings.channelDetail.groupPrerequisite_${capabilities.prerequisite}`)}</p>}
-                                {/* Group list */}
-                                <GroupPermissionList
-                                    permissions={groupPerms}
-                                    blockedGroupIds={channel.blockedGroupIds}
-                                    openAccess={channel.accessMode === 'open'}
-                                    onBlockChange={async (groupId, blocked) => {
-                                        await mutateChannelAccess(channelId, { kind: 'setGroupBlocked', groupId, blocked });
-                                        await refreshConfig(); onChanged();
-                                    }}
-                                    onApprove={async (groupId) => {
-                                        if (!isTauriEnvironment()) return;
-                                        const { invoke } = await import('@tauri-apps/api/core');
-                                        await invoke('cmd_approve_group', { botId: channelId, groupId });
-                                    }}
-                                    onReject={async (groupId) => {
-                                        if (!isTauriEnvironment()) return;
-                                        const { invoke } = await import('@tauri-apps/api/core');
-                                        await invoke('cmd_reject_group', { botId: channelId, groupId });
-                                    }}
-                                    onRemove={async (groupId) => {
-                                        if (!isTauriEnvironment()) return;
-                                        const { invoke } = await import('@tauri-apps/api/core');
-                                        await invoke('cmd_remove_group', { botId: channelId, groupId });
-                                    }}
-                                />
-                            </div>
-                    </div>
-                );
-            })()}
-
-            <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">{t('agentSettings.channelDetail.deliveryTitle')}</h3>
-                <div className="flex gap-2" role="group" aria-label={t('agentSettings.channelDetail.deliveryTitle')}>
-                    {(['auto', 'tool_only'] as const).map(mode => (
-                        <button type="button" key={mode} disabled={deliverySaving}
-                            aria-pressed={(channel.messageDeliveryMode ?? 'auto') === mode}
-                            className={`rounded-lg border px-3 py-2 text-sm ${(channel.messageDeliveryMode ?? 'auto') === mode ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-[var(--line)] text-[var(--ink)]'} disabled:opacity-50`}
-                            onClick={async () => {
-                                setDeliverySaving(true);
-                                setDeliveryError(null);
-                                try { await patchChannel({ messageDeliveryMode: mode }); }
-                                catch (error) { setDeliveryError(String(error)); }
-                                finally { setDeliverySaving(false); }
-                            }}>
-                            {t(`agentSettings.channelDetail.delivery_${mode}`)}
-                        </button>
-                    ))}
-                </div>
-                <p className="text-xs text-[var(--ink-muted)]">{t(`agentSettings.channelDetail.deliveryDescription_${channel.messageDeliveryMode ?? 'auto'}`)}</p>
+            <section className="space-y-4 rounded-xl border border-[var(--line)] p-4">
+                <ChannelModeRow<typeof deliveryMode>
+                    title={t('agentSettings.channelDetail.deliveryTitle')}
+                    description={t(`agentSettings.channelDetail.deliveryDescription_${deliveryMode}`)}
+                    value={deliveryMode}
+                    options={[
+                        { value: 'auto', label: t('agentSettings.channelDetail.delivery_auto') },
+                        { value: 'tool_only', label: t('agentSettings.channelDetail.delivery_tool_only') },
+                    ]}
+                    disabled={deliverySaving}
+                    onChange={async mode => {
+                        setDeliverySaving(true);
+                        setDeliveryError(null);
+                        try { await patchChannel({ messageDeliveryMode: mode }); }
+                        catch (error) { setDeliveryError(String(error)); }
+                        finally { setDeliverySaving(false); }
+                    }}
+                />
                 {deliveryError && <p role="alert" className="text-xs text-[var(--error)]">{deliveryError}</p>}
                 {/* DingTalk AI Card Config */}
                 {channel.type === 'dingtalk' && (
-                    <div className="border-t border-[var(--line)] pt-5">
+                    <div className="border-t border-[var(--line-subtle)] pt-4">
                         <DingtalkCardConfig
                             useAiCard={channel.dingtalkUseAiCard ?? false}
                             cardTemplateId={channel.dingtalkCardTemplateId ?? ''}
@@ -1219,8 +1132,8 @@ export default function ChannelDetailView({
 
                 {/* Telegram Draft Streaming */}
                 {channel.type === 'telegram' && (
-                    <div className="border-t border-[var(--line)] pt-5">
-                        <div className="flex items-center justify-between">
+                    <div className="border-t border-[var(--line-subtle)] pt-4">
+                        <div className="flex items-center justify-between gap-3">
                             <div>
                                 <p className="text-sm font-medium text-[var(--ink)]">{t('agentSettings.channelDetail.draftStreamingTitle')}</p>
                                 <p className="text-xs text-[var(--ink-muted)] mt-0.5">
@@ -1230,12 +1143,13 @@ export default function ChannelDetailView({
                             <button
                                 type="button"
                                 role="switch"
+                                aria-label={t('agentSettings.channelDetail.draftStreamingTitle')}
                                 aria-checked={channel.telegramUseDraft ?? true}
                                 onClick={async () => {
                                     await patchChannel({ telegramUseDraft: !(channel.telegramUseDraft ?? true) });
                                 }}
-                                className={`relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                                    (channel.telegramUseDraft ?? true) ? 'bg-[var(--accent)]' : 'bg-[var(--ink-muted)]/30'
+                                className={`relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                                    (channel.telegramUseDraft ?? true) ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
                                 }`}
                             >
                                 <span
@@ -1250,14 +1164,10 @@ export default function ChannelDetailView({
 
             </section>
 
-            {/* Danger zone */}
-            <div className="rounded-xl border border-[var(--error)]/20 bg-[var(--error-bg)]/50 p-5">
-                <h3 className="mb-3 text-sm font-semibold text-[var(--error)]">{t('agentSettings.channelDetail.dangerZone')}</h3>
-                <button
-                    onClick={() => setShowDeleteConfirm(true)}
-                    className="flex items-center gap-2 rounded-lg bg-[var(--error-bg)] px-4 py-2 text-sm font-medium text-[var(--error)] transition-colors hover:brightness-95"
-                >
-                    <TrashIcon className="h-4 w-4" />
+            <div className="flex justify-end">
+                <button type="button" onClick={() => setShowDeleteConfirm(true)}
+                    className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-[var(--error)] transition-colors hover:bg-[var(--error-bg)]">
+                    <TrashIcon className="size-4" />
                     {t('agentSettings.channelDetail.deleteChannel')}
                 </button>
             </div>
@@ -1265,7 +1175,7 @@ export default function ChannelDetailView({
             {/* Delete confirmation dialog */}
             {showDeleteConfirm && (
                 <ConfirmDialog
-                    title={t('agentSettings.channelDetail.deleteConfirmTitle')}
+                    title={t('agentSettings.channelDetail.deleteConfirmTitle', { name: displayName })}
                     message={t('agentSettings.channelDetail.deleteConfirmMessage')}
                     confirmText={t('agentSettings.channelDetail.deleteConfirm')}
                     cancelText={t('agentSettings.channelDetail.cancel')}

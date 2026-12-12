@@ -9,7 +9,9 @@ import {
   SaveIcon,
   EditIcon,
   CloseIcon,
-  PlusIcon,
+  FilePlusIcon,
+  FolderOpenIcon,
+  TextSelectIcon,
   AlertIcon,
   LoaderIcon,
   TrashIcon,
@@ -17,6 +19,7 @@ import {
   FolderArchiveIcon,
 } from '@/components/icons';
 import { useCallback, useEffect, useEffectEvent, useState, useImperativeHandle, forwardRef, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
 import { apiGetJson as globalApiGet, apiPostJson as globalApiPost, apiPutJson as globalApiPut, apiDelete as globalApiDelete } from '@/api/apiFetch';
@@ -30,6 +33,8 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import TemplateApplyDialog from '@/components/TemplateApplyDialog';
 
 interface SystemPromptsPanelProps {
+    fileSlot?: HTMLElement | null;
+    onFileSelected?: () => void;
     agentDir: string;
     /** Optional callback for the empty-state "智能生成 (/init)" card. Sends `/init` to the
      *  current Tab's chat session. Caller is expected to also close the settings overlay
@@ -52,7 +57,7 @@ interface RuleContentResponse {
 }
 
 const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelProps>(
-    function SystemPromptsPanel({ agentDir, onRequestInit }, ref) {
+    function SystemPromptsPanel({ agentDir, onRequestInit, fileSlot, onFileSelected }, ref) {
         const { t } = useTranslation('settings');
         const toast = useToast();
         // Stabilize toast reference to avoid unnecessary effect re-runs (project convention)
@@ -120,18 +125,13 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
         // Empty-state "从模板库添加" dialog
         const [templateDialogOpen, setTemplateDialogOpen] = useState(false);
 
-        // Double-submit guard for inline inputs (Enter + blur race)
+        // Guard against repeated submits while the file list refreshes
         const submittingRef = useRef(false);
-
-        // Custom tooltip for [+] button (fixed positioning to avoid overflow clip)
-        const [addTipPos, setAddTipPos] = useState<{ x: number; y: number } | null>(null);
-        const addTipTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-        const addBtnRef = useRef<HTMLButtonElement>(null);
 
         // Expose isEditing to parent
         useImperativeHandle(ref, () => ({
-            isEditing: () => isEditing
-        }), [isEditing]);
+            isEditing: () => isEditing || isCreating || !!renamingFile
+        }), [isEditing, isCreating, renamingFile]);
 
         // Helper to build endpoint with optional agentDir
         const buildEndpoint = useCallback((path: string, extraParams?: string) => {
@@ -180,12 +180,12 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                         setEditContent(res.content);
                         setExists(res.exists);
                     } else {
-                        setError(res.error || 'Failed to load file');
+                        setError(res.error || tRef.current('agentSettings.common.readFileFailed'));
                     }
                 }
             } catch (err) {
                 if (!isMountedRef.current || requestId !== loadRequestIdRef.current) return;
-                setError(err instanceof Error ? err.message : 'Failed to load file');
+                setError(err instanceof Error ? err.message : tRef.current('agentSettings.common.readFileFailed'));
             } finally {
                 if (isMountedRef.current && requestId === loadRequestIdRef.current) {
                     setLoading(false);
@@ -280,9 +280,10 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                 const res = await api.post<{ success: boolean; filename?: string; error?: string }>(endpoint, { name: filename });
                 if (!isMountedRef.current) return;
                 if (res.success) {
+                    await loadRuleFiles();
+                    if (!isMountedRef.current) return;
                     setIsCreating(false);
                     setNewFileName('');
-                    await loadRuleFiles();
                     // Switch to new file
                     const actualFilename = res.filename || filename;
                     setActiveFile({ type: 'rule', filename: actualFilename });
@@ -318,8 +319,9 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                 if (!isMountedRef.current) return;
                 if (res.success) {
                     const actualFilename = res.filename || newFilename;
-                    setRenamingFile(null);
                     await loadRuleFiles();
+                    if (!isMountedRef.current) return;
+                    setRenamingFile(null);
                     // If renaming the active file, update active
                     if (activeFile.type === 'rule' && activeFile.filename === renamingFile) {
                         setActiveFile({ type: 'rule', filename: actualFilename });
@@ -343,9 +345,10 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                 if (!isMountedRef.current) return;
                 if (res.success) {
                     toastRef.current.success(tRef.current('agentSettings.systemPrompts.fileDeleted'));
+                    await loadRuleFiles();
+                    if (!isMountedRef.current) return;
                     setDeleteTarget(null);
                     setIsEditing(false);
-                    await loadRuleFiles();
                     // If deleted the active file, switch to CLAUDE.md
                     if (activeFile.type === 'rule' && activeFile.filename === deleteTarget) {
                         setActiveFile({ type: 'claude-md' });
@@ -370,169 +373,112 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
         const activeFilename = activeFile.type === 'claude-md' ? 'CLAUDE.md' : activeFile.filename;
         const isClaudeMd = activeFile.type === 'claude-md';
 
-        if (error && !loading) {
+        // Keep file selection, pending edits and request ordering in one editor.
+        // Only its navigation is placed in the settings sidebar.
+        const fileButton = (file: FileId) => {
+            const filename = file.type === 'claude-md' ? 'CLAUDE.md' : file.filename;
+            const active = file.type === 'claude-md' ? isClaudeMd : activeFile.type === 'rule' && activeFile.filename === file.filename;
             return (
-                <div className="flex h-full flex-col items-center justify-center gap-4 p-8">
-                    <AlertIcon className="h-12 w-12 text-[var(--error)]" />
-                    <p className="text-sm text-[var(--ink-muted)]">{error}</p>
-                </div>
+                <button type="button" key={filename} title={filename} aria-current={active ? 'true' : undefined}
+                    className="flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] aria-[current=true]:bg-[var(--paper-elevated)] aria-[current=true]:font-semibold aria-[current=true]:text-[var(--accent-warm)]"
+                    onClick={() => {
+                        onFileSelected?.();
+                        if (isCreating || renamingFile) toastRef.current.warning(t('agentSettings.panel.unsavedWarning'));
+                        else handleSwitchFile(file);
+                    }}
+                    onDoubleClick={() => {
+                        if (file.type === 'rule' && !isEditing && !isCreating && !renamingFile) {
+                            setRenamingFile(filename);
+                            setRenameValue(filename.replace(/\.md$/, ''));
+                        }
+                    }}>
+                    <FileIcon name={filename} />
+                    <span className="truncate">{filename}</span>
+                </button>
             );
-        }
+        };
+        const files = (
+            <div className="py-1 pl-5">
+                {fileButton({ type: 'claude-md' })}
+                {ruleFiles.length > 0 && (
+                    <div role="group" aria-label="rules">
+                        <div className="flex items-center gap-2 px-2 py-1.5 text-sm text-[var(--ink-muted)]">
+                            <FolderOpenIcon className="size-4" />rules
+                        </div>
+                        <div className="ml-4 border-l border-[var(--line-strong)] pl-1.5">
+                            {ruleFiles.map(filename => fileButton({ type: 'rule', filename }))}
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+        const cancelNaming = () => {
+            if (submittingRef.current) return;
+            setIsCreating(false);
+            setRenamingFile(null);
+            setNewFileName('');
+        };
+        const actionClass = 'rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]';
 
         return (
-            <div className="flex h-full flex-col">
-                {/* File Tab Bar */}
-                <div className="flex flex-shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--line)] bg-[var(--paper-inset)]/50 px-4 py-1.5">
-                    {/* CLAUDE.md tab - always first, not deletable */}
-                    <button
-                        type="button"
-                        onClick={() => handleSwitchFile({ type: 'claude-md' })}
-                        className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                            isClaudeMd
-                                ? 'bg-[var(--paper)] text-[var(--accent-warm)] shadow-sm'
-                                : 'text-[var(--ink-muted)] hover:bg-[var(--paper)] hover:text-[var(--ink)]'
-                        }`}
-                    >
-                        <FileIcon name="CLAUDE.md" />
-                        CLAUDE.md
-                    </button>
-
-                    {/* Separator */}
-                    {ruleFiles.length > 0 && (
-                        <div className="mx-1 h-4 w-px shrink-0 bg-[var(--line)]" />
-                    )}
-
-                    {/* Rule file tabs */}
-                    {ruleFiles.map(filename => {
-                        const isActive = activeFile.type === 'rule' && activeFile.filename === filename;
-                        const isRenaming = renamingFile === filename;
-
-                        if (isRenaming) {
-                            return (
-                                <div key={filename} className="flex shrink-0 items-center gap-0.5 rounded-md bg-[var(--paper)] px-2 py-1 shadow-sm">
-                                    <input
-                                        ref={renameInputRef}
-                                        type="text"
-                                        value={renameValue}
-                                        onChange={e => setRenameValue(e.target.value)}
-                                        onKeyDown={e => {
-                                            if (isImeComposingEvent(e)) return;
-                                            if (e.key === 'Enter') handleRenameSubmit();
-                                            if (e.key === 'Escape') setRenamingFile(null);
-                                        }}
-                                        onBlur={handleRenameSubmit}
-                                        className="w-24 bg-transparent text-xs text-[var(--ink)] outline-none"
-                                    />
-                                    <span className="text-xs text-[var(--ink-muted)]">.md</span>
-                                </div>
-                            );
-                        }
-
-                        return (
-                            <div
-                                key={filename}
-                                className={`group flex shrink-0 items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                                    isActive
-                                        ? 'bg-[var(--paper)] text-[var(--accent-warm)] shadow-sm'
-                                        : 'cursor-pointer text-[var(--ink-muted)] hover:bg-[var(--paper)] hover:text-[var(--ink)]'
-                                }`}
-                                onClick={() => handleSwitchFile({ type: 'rule', filename })}
-                                onDoubleClick={(e) => {
-                                    e.stopPropagation();
-                                    if (isEditing) {
-                                        toastRef.current.warning(tRef.current('agentSettings.panel.unsavedWarning'));
-                                        return;
-                                    }
-                                    setRenamingFile(filename);
-                                    setRenameValue(filename.replace(/\.md$/, ''));
-                                }}
-                            >
-                                <FileIcon name={filename} />
-                                <span className="max-w-[120px] truncate">{filename}</span>
-                            </div>
-                        );
-                    })}
-
-                    {/* New file inline input — disabled during editing */}
-                    {isCreating ? (
-                        <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-[var(--paper)] px-2 py-1 shadow-sm">
-                            <input
-                                ref={newFileInputRef}
-                                type="text"
-                                value={newFileName}
-                                onChange={e => setNewFileName(e.target.value)}
+            <div className="flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)] pb-6">
+                {fileSlot ? createPortal(files, fileSlot) : fileSlot === undefined && files}
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
+                    {isCreating || renamingFile ? (
+                        <form className="flex w-full items-center gap-2 text-sm"
+                            onSubmit={event => {
+                                event.preventDefault();
+                                if (isCreating) void handleCreateSubmit();
+                                else void handleRenameSubmit();
+                            }}>
+                            <input ref={isCreating ? newFileInputRef : renameInputRef} type="text"
+                                aria-label={t('agentSettings.systemPrompts.newRulePlaceholder')}
+                                placeholder={t('agentSettings.systemPrompts.newRulePlaceholder')}
+                                value={isCreating ? newFileName : renameValue}
+                                onChange={e => (isCreating ? setNewFileName : setRenameValue)(e.target.value)}
                                 onKeyDown={e => {
                                     if (isImeComposingEvent(e)) return;
-                                    if (e.key === 'Enter') handleCreateSubmit();
                                     if (e.key === 'Escape') {
-                                        setIsCreating(false);
-                                        setNewFileName('');
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        cancelNaming();
                                     }
                                 }}
-                                onBlur={() => {
-                                    if (newFileName.trim()) {
-                                        handleCreateSubmit();
-                                    } else {
-                                        setIsCreating(false);
-                                        setNewFileName('');
-                                    }
-                                }}
-                                placeholder={t('agentSettings.systemPrompts.newRulePlaceholder')}
-                                className="w-20 bg-transparent text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)]/50 outline-none"
-                            />
-                            <span className="text-xs text-[var(--ink-muted)]">.md</span>
-                        </div>
-                    ) : (
-                        <div className="relative shrink-0">
-                            <button
-                                ref={addBtnRef}
-                                type="button"
-                                onClick={() => {
-                                    if (isEditing) {
-                                        toastRef.current.warning(tRef.current('agentSettings.panel.unsavedWarning'));
-                                        return;
-                                    }
-                                    setIsCreating(true);
-                                    setAddTipPos(null);
-                                }}
-                                onMouseEnter={() => {
-                                    addTipTimer.current = setTimeout(() => {
-                                        const rect = addBtnRef.current?.getBoundingClientRect();
-                                        if (rect) {
-                                            setAddTipPos({ x: rect.left + rect.width / 2, y: rect.bottom + 6 });
-                                        }
-                                    }, 400);
-                                }}
-                                onMouseLeave={() => {
-                                    if (addTipTimer.current) clearTimeout(addTipTimer.current);
-                                    setAddTipPos(null);
-                                }}
-                                className="flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper)] hover:text-[var(--ink)]"
-                            >
-                                <PlusIcon className="h-3.5 w-3.5" />
+                                className="min-w-0 flex-1 rounded-lg border border-[var(--line)] px-2 py-1.5" />
+                            <span className="text-[var(--ink-muted)]">.md</span>
+                            <button type="button" className={actionClass} onClick={cancelNaming}>{t('agentSettings.common.cancel')}</button>
+                            <button type="submit" className="rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-[var(--button-primary-text)]">
+                                {isCreating ? t('agentSettings.common.create') : t('agentSettings.common.save')}
                             </button>
-                            {addTipPos && (
-                                <div
-                                    className="fixed z-50 -translate-x-1/2 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 shadow-lg"
-                                    style={{ left: addTipPos.x, top: addTipPos.y }}
-                                >
-                                    <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                                        {t('agentSettings.systemPrompts.ruleTooltip')}
-                                    </p>
-                                </div>
-                            )}
-                        </div>
-                    )}
-                </div>
-
-                {/* Action Bar */}
-                {!loading && (exists || isEditing) && (
-                    <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--paper-inset)]/30 px-6 py-2">
-                        <div className="flex items-center gap-2">
+                        </form>
+                    ) : <>
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
                             <FileIcon name={activeFilename} size="regular" />
-                            <span className="text-sm font-medium text-[var(--ink)]">{activeFilename}</span>
+                            <span className="truncate text-sm font-semibold text-[var(--ink)]" title={activeFilename}>{activeFilename}</span>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                            {!isEditing && <>
+                                <button type="button" className={actionClass}
+                                    title={t('agentSettings.systemPrompts.addRule')} aria-label={t('agentSettings.systemPrompts.addRule')}
+                                    onClick={() => setIsCreating(true)}>
+                                    <FilePlusIcon className="size-4" />
+                                </button>
+                                {!isClaudeMd && <>
+                                    <button type="button" className={actionClass}
+                                        aria-label={t('agentSettings.systemPrompts.renameRule')} title={t('agentSettings.systemPrompts.renameRule')}
+                                        onClick={() => {
+                                            setRenamingFile(activeFilename);
+                                            setRenameValue(activeFilename.replace(/\.md$/, ''));
+                                        }}>
+                                        <TextSelectIcon className="size-4" />
+                                    </button>
+                                    <button type="button" className={actionClass}
+                                        aria-label={t('agentSettings.common.delete')} title={t('agentSettings.common.delete')}
+                                        onClick={() => setDeleteTarget(activeFilename)}>
+                                        <TrashIcon className="size-4" />
+                                    </button>
+                                </>}
+                            </>}
                             {isEditing ? (
                                 <>
                                     {/* Delete button — only for rule files, shown in edit mode */}
@@ -540,7 +486,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                         <button
                                             type="button"
                                             onClick={() => setDeleteTarget(activeFile.type === 'rule' ? activeFile.filename : null)}
-                                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
+                                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
                                         >
                                             <TrashIcon className="h-3.5 w-3.5" />
                                             {t('agentSettings.common.delete')}
@@ -549,7 +495,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                     <button
                                         type="button"
                                         onClick={handleCancel}
-                                        className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+                                        className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
                                     >
                                         <CloseIcon className="h-3.5 w-3.5" />
                                         {t('agentSettings.common.cancel')}
@@ -558,39 +504,39 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                         type="button"
                                         onClick={handleSave}
                                         disabled={saving}
-                                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
+                                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
                                     >
                                         {saving ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <SaveIcon className="h-3.5 w-3.5" />}
                                         {t('agentSettings.common.save')}
                                     </button>
                                 </>
-                            ) : (
+                            ) : !loading && exists && !error && (
                                 <button
                                     type="button"
                                     onClick={handleEdit}
-                                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
+                                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
                                 >
                                     <EditIcon className="h-3.5 w-3.5" />
                                     {t('agentSettings.common.edit')}
                                 </button>
                             )}
                         </div>
-                    </div>
-                )}
+                    </>}
+                </div>
 
                 {/* Content Area */}
-                <div className="flex-1 overflow-hidden">
+                <div className="min-h-0 flex-1 overflow-auto">
                     {loading ? (
                         <div className="flex h-full items-center justify-center">
                             <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
                         </div>
+                    ) : error ? (
+                        <div role="alert" className="flex items-center gap-2 py-6 text-sm text-[var(--error)]">
+                            <AlertIcon className="size-5" />{error}
+                        </div>
                     ) : !exists && !isEditing ? (
                         isClaudeMd ? (
-                            // CLAUDE.md empty state — 3 visually identical cards (matches the
-                            // SkillCard treatment: paper-elevated bg, rounded-xl, hover:shadow-sm,
-                            // no border). Primary action is signaled by the "推荐" pill, not by
-                            // a different card surface.
-                            <div className="flex h-full flex-col items-center justify-center gap-6 p-6">
+                            <div className="flex min-h-full flex-col items-center justify-center gap-6 py-6">
                                 <div className="text-center">
                                     <p className="text-lg font-semibold text-[var(--ink)]">
                                         {t('agentSettings.systemPrompts.emptyTitle')}
@@ -604,7 +550,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                         <button
                                             type="button"
                                             onClick={onRequestInit}
-                                            className="group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-4 py-3.5 text-left transition-shadow hover:shadow-sm"
+                                            className="group flex cursor-pointer flex-col gap-1.5 rounded-xl border border-[var(--line)] px-4 py-3.5 text-left hover:bg-[var(--hover-bg)]"
                                         >
                                             <div className="flex items-center gap-2">
                                                 <CapabilitiesIcon className="h-4 w-4 shrink-0 text-amber-500" />
@@ -621,7 +567,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                     <button
                                         type="button"
                                         onClick={() => setTemplateDialogOpen(true)}
-                                        className="group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-4 py-3.5 text-left transition-shadow hover:shadow-sm"
+                                        className="group flex cursor-pointer flex-col gap-1.5 rounded-xl border border-[var(--line)] px-4 py-3.5 text-left hover:bg-[var(--hover-bg)]"
                                     >
                                         <div className="flex items-center gap-2">
                                             <FolderArchiveIcon className="h-4 w-4 shrink-0 text-amber-500" />
@@ -634,7 +580,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                                     <button
                                         type="button"
                                         onClick={handleEdit}
-                                        className="group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-4 py-3.5 text-left transition-shadow hover:shadow-sm"
+                                        className="group flex cursor-pointer flex-col gap-1.5 rounded-xl border border-[var(--line)] px-4 py-3.5 text-left hover:bg-[var(--hover-bg)]"
                                     >
                                         <div className="flex items-center gap-2">
                                             <EditIcon className="h-4 w-4 shrink-0 text-amber-500" />
@@ -648,7 +594,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                             </div>
                         ) : (
                             // Rule file empty state — single create button (no /init or template options)
-                            <div className="flex h-full flex-col items-center justify-center gap-4 p-6">
+                            <div className="flex min-h-full flex-col items-center justify-center gap-4 py-6">
                                 <FileIcon name={activeFilename} size="display" />
                                 <div className="text-center">
                                     <p className="text-sm font-medium text-[var(--ink-muted)]">
@@ -677,7 +623,7 @@ const SystemPromptsPanel = forwardRef<SystemPromptsPanelRef, SystemPromptsPanelP
                             />
                         </div>
                     ) : (
-                        <div className="h-full overflow-auto bg-[var(--paper-elevated)] p-6">
+                        <div key={activeFilename} className="h-full overflow-auto pt-5">
                             {content ? (
                                 // ai-message-content = 聊天正文同一 prose 上下文（16px/1.7），
                                 // 替代 typography plugin 的 prose（其自带字阶与产品字阶冲突，

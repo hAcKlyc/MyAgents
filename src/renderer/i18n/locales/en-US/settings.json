@@ -743,16 +743,36 @@
     "panel": {
       "title": "Agent Settings",
       "tabs": {
-        "general": "General",
-        "systemPrompts": "System Prompt",
+        "general": "Overview",
+        "systemPrompts": "Instructions & rules",
         "introduction": "Guide",
-        "skills": "Skills"
+        "skills": "Skills & commands",
+        "tasks": "Automations",
+        "memory": "Memory & heartbeat"
       },
       "unsavedWarning": "Save or cancel editing first",
       "backToList": "Back to list",
       "closeEsc": "Close (Esc)",
       "footer": "Press Esc to close · Changes take effect immediately",
-      "agentNotFound": "Agent not found (ID: {{id}})"
+      "agentNotFound": "Agent not found (ID: {{id}})",
+      "proactive": "Proactive intelligence",
+      "content": "Content & capabilities",
+      "editProfile": "Edit name and icon for {{name}}",
+      "help": "Show help",
+      "navigation": "Settings navigation",
+      "closeNav": "Close navigation",
+      "capabilities": {
+        "skill": "Skills",
+        "command": "Slash commands",
+        "agent": "Subagents",
+        "plugins": "Plugins"
+      },
+      "newSkill": "New skill",
+      "newCommand": "New command",
+      "newAgent": "New subagent",
+      "skillHint": "The agent uses skills as needed. System skills are always on.",
+      "commandHint": "Type / in a chat to run a workflow.",
+      "agentHint": "Delegate individual tasks to subagents."
     },
     "common": {
       "name": "Name",
@@ -864,13 +884,14 @@
       "preloadSkillsEmpty": "Leave empty to preload no Skills. Added Skills are injected into the Agent context.",
       "permissionMode": "Permission mode",
       "maxTurns": "Max turns",
-      "maxTurnsPlaceholder": "Leave empty to use the default"
+      "maxTurnsPlaceholder": "Leave empty to use the default",
+      "skillsBadge": "Skills ({{count}})"
     },
     "systemPrompts": {
       "claudeSaveSuccess": "CLAUDE.md saved",
       "ruleSaveSuccess": "{{filename}} saved",
       "newRulePlaceholder": "File name",
-      "ruleTooltip": "Rule files are automatically included in the system prompt.",
+      "ruleTooltip": "Instructions and rules are loaded into the system prompt automatically.",
       "emptyTitle": "No CLAUDE.md yet",
       "emptyDescription": "The system prompt defines how the Agent behaves in this workspace. Choose how to start:",
       "generateTitle": "Generate with AI",
@@ -887,7 +908,9 @@
       "deleteTitle": "Delete Rule File",
       "deleteMessage": "Delete {{filename}}? This cannot be undone.",
       "fileDeleted": "File deleted",
-      "templateApplied": "Template applied to this workspace"
+      "templateApplied": "Template applied to this workspace",
+      "addRule": "New rule",
+      "renameRule": "Rename rule"
     },
     "templateApply": {
       "back": "Back",
@@ -911,7 +934,8 @@
       "manualTitle": "Create Manually",
       "manualDescription": "Write INTRODUCTION.md yourself and start from a blank editor.",
       "deleteTitle": "Delete Guide",
-      "deleteMessage": "Delete the guide? New chats will no longer show this content. {{filename}} will be removed from the workspace."
+      "deleteMessage": "Delete the guide? New chats will no longer show this content. {{filename}} will be removed from the workspace.",
+      "hint": "The guide appears on the welcome screen for new chats. Only users see it."
     },
     "skillCommandList": {
       "skillImportSuccess": "Skill imported",
@@ -1016,7 +1040,7 @@
       "install": "Install"
     },
     "primaryBindings": {
-      "title": "Primary chat connections",
+      "title": "Main chat links",
       "add": "Add",
       "empty": "No linked private chats",
       "noCandidates": "No private chats available to add",
@@ -1034,8 +1058,9 @@
         "team-ai": "Team agent"
       },
       "modeDescriptions": {
-        "standard": "Work on a project across one or more folders. Start separate chats as needed to write code, research and analyze a topic, organize documents, or work with files. You can also connect chatbots and schedule tasks.",
-        "personal-proactive": "Your all-in-one personal assistant. With memory, your assistant learns your preferences as you work together and gets better over time. Turn on Heartbeat to have it proactively follow up on what matters to you. Pick up where you left off from the desktop or a linked messaging app, and coordinate your work through one main chat."
+        "standard": "Start a separate chat for each project task.",
+        "personal-proactive": "Remembers your preferences and follows up proactively.",
+        "team-ai": "Manage team chats in Team AI."
       },
       "leaveTeamTitle": "Remove from Team AI",
       "leaveTeamMessage": "Changing the mode removes this workspace from Team AI.",
@@ -1043,7 +1068,10 @@
       "proactiveDescription": "Enable heartbeat, nightly memory updates, and long-term memory evolution together so AI can continuously maintain this workspace.",
       "enabled": "Proactive Agent Mode enabled",
       "disabled": "Proactive Agent Mode disabled",
-      "operationFailed": "Operation failed"
+      "operationFailed": "Operation failed",
+      "switchMode": "Switch to {{mode}}?",
+      "enableAssistant": "Enable heartbeat and memory maintenance. Linked private chats will share the main desktop chat. Existing chats will be kept.",
+      "disableAssistant": "Heartbeat and memory maintenance will stop. Private chats will no longer share the main chat. Existing chats and automations will be kept."
     },
     "imSync": {
       "prompt_one": "Agent settings changed. Sync to {{count}} chat?",
@@ -1076,13 +1104,14 @@
       "directories": {
         "primary": "Primary",
         "add": "Add folder",
-        "expand": "Show more ({{count}})",
+        "expand": "Linked folders ({{count}})",
         "collapse": "Show fewer",
         "promote": "Set as primary",
         "remove": "Remove",
         "actions": "More actions for {{path}}",
         "saved": "Workspace folders updated for new chats.",
-        "primaryConflict": "This folder is already the primary folder of another Agent."
+        "primaryConflict": "This folder is already the primary folder of another Agent.",
+        "manage": "Manage folders"
       },
       "runtime": "Runtime",
       "networkProxy": "Network proxy",
@@ -1109,13 +1138,14 @@
       "proxyMyAgents": "Follow MyAgents proxy settings",
       "proxyTerminal": "Follow local terminal settings",
       "defaultValue": "Default",
-      "reasoningSupportHint": "Requires provider support; actual behavior depends on the provider",
       "noToolsSummary": "No tools enabled",
       "noPluginsSummary": "No plugins enabled",
       "noGlobalTools": "No global MCP tools are enabled yet. Enable them in system settings first.",
       "enabled": "Enabled",
       "disabled": "Disabled",
-      "runningChannelsHint": "Stop running Channels first"
+      "runningChannelsHint": "Stop running Channels first",
+      "newChats": "New chat defaults",
+      "newChatsHint": "Existing chats stay unchanged"
     },
     "permission": {
       "auto": "Ask for approval",
@@ -1125,25 +1155,12 @@
       "planDescription": "Agent only researches information and discusses plans with you",
       "fullAgencyDescription": "Unrestricted computer and internet access; no approval needed"
     },
-    "reasoning": {
-      "descriptions": {
-        "default": "Follow provider",
-        "minimal": "Lightest",
-        "low": "Light",
-        "medium": "Balanced",
-        "high": "Deep",
-        "xhigh": "Deeper",
-        "max": "Deepest"
-      }
-    },
     "channels": {
       "title": "Channels",
-      "add": "Add",
-      "empty": "No Channels added yet. Click Add above to add a Channel.",
+      "add": "Add channel",
+      "empty": "No channels yet",
       "running": "Running",
       "stopped": "Stopped",
-      "stop": "Stop",
-      "start": "Start",
       "platformSelectTitle": "Choose platform",
       "platformSelectDescription": "Choose the chat platform to connect",
       "telegramDescription": "Use an AI Agent remotely through Telegram Bot",
@@ -1161,11 +1178,18 @@
       "installFailed": "Install failed: {{message}}",
       "uninstallConfirmTitle": "Uninstall plugin",
       "uninstallConfirmMessage": "Uninstall \"{{name}}\"?",
-      "uninstallConfirm": "Uninstall"
+      "uninstallConfirm": "Uninstall",
+      "online": "Online",
+      "onlineCount": "{{online}} / {{total}} online",
+      "bound": "Linked to main chat",
+      "independent": "Separate chats",
+      "last": "Last message {{time}}",
+      "disconnected": "Disconnected",
+      "close": "Close channel settings"
     },
     "tasks": {
-      "title": "Scheduled Tasks",
-      "empty": "No running scheduled tasks.",
+      "title": "Running tasks ({{count}})",
+      "empty": "Create a task for this agent to run on a schedule.",
       "unnamed": "Untitled task",
       "deleted": "Scheduled task deleted",
       "deleteFailed": "Delete failed: {{message}}",
@@ -1175,12 +1199,13 @@
       "stopFailed": "Stop failed: {{message}}",
       "onlineCount": "{{online}}/{{total}} online",
       "channelCount_one": "{{count}} channel",
-      "channelCount_other": "{{count}} channels"
+      "channelCount_other": "{{count}} channels",
+      "emptyTitle": "No automations are running"
     },
     "memory": {
       "title": "Memory Update",
-      "descriptionPrefix": "At night, automatically read instructions from",
-      "descriptionSuffix": "and run memory maintenance on active sessions.",
+      "descriptionPrefix": "During the scheduled window, follow",
+      "descriptionSuffix": "to update memory from active chats.",
       "createdFile": "Created UPDATE_MEMORY.md",
       "fileError": "Cannot read or write UPDATE_MEMORY.md. Check the workspace path.",
       "taskReconcileFailed": "Memory update settings could not be fully applied: {{message}}",
@@ -1206,9 +1231,8 @@
     },
     "heartbeat": {
       "title": "Heartbeat",
-      "descriptionPrefix": "Heartbeat lets the Agent wake on an interval and check",
-      "descriptionMiddle": "for tasks. Empty files are skipped. You can edit",
-      "descriptionSuffix": "directly.",
+      "descriptionPrefix": "Periodically check",
+      "descriptionSuffix": "for tasks. Skip empty checklists.",
       "interval": "Heartbeat interval",
       "intervalMinutes": "{{count}} min",
       "intervalHours": "{{count}} hr",
@@ -1216,7 +1240,9 @@
       "minutes": "min",
       "activeHours": "Active hours",
       "activeHoursDescription": "Run heartbeat only within this time range",
-      "to": "to"
+      "to": "to",
+      "startTime": "Start time",
+      "endTime": "End time"
     },
     "toolsCard": {
       "mcpTitle": "MCP Tools",
@@ -1288,6 +1314,13 @@
       "uninstallConfirm": "Uninstall"
     },
     "channelDetail": {
+      "uptimeHours_one": "Up for {{count}} hour",
+      "uptimeHours_other": "Up for {{count}} hours",
+      "uptimeMinutes_one": "Up for {{count}} minute",
+      "uptimeMinutes_other": "Up for {{count}} minutes",
+      "justStarted": "Just started",
+      "account": "Account",
+      "bindCodeHint": "Send this code to the bot in a private {{platform}} chat to link your account.",
       "deliveryTitle": "Message delivery",
       "delivery_auto": "Automatic",
       "delivery_tool_only": "Tool only",
@@ -1311,7 +1344,6 @@
       "pluginUninstalledTitle": "Plugin uninstalled",
       "pluginUninstalledDescription": "The community plugin required by this Channel has been uninstalled, so the Channel cannot start. Reinstall the plugin or delete this Channel.",
       "pluginConfig": "Plugin configuration",
-      "pluginBot": "Plugin Bot",
       "configured": "Configured",
       "verified": "Verified: {{name}}",
       "notConfigured": "Not configured",
@@ -1334,6 +1366,8 @@
       "missingCredentials": "Configure app credentials first",
       "operationFailed": "Operation failed: {{message}}",
       "configFields": {
+        "botId": "Bot ID",
+        "secret": "Secret",
         "streaming": "Streaming replies"
       },
       "numberRequired": "Enter a valid number",
@@ -1384,10 +1418,9 @@
       "overridesDescription": "Empty options inherit the Agent defaults. Set values here to apply only to this Channel.",
       "permissionMode": "Permission mode",
       "restoreDefault": "Restore default",
-      "dangerZone": "Danger zone",
       "deleteChannel": "Delete Channel",
-      "deleteConfirmTitle": "Delete Channel",
-      "deleteConfirmMessage": "Delete this Channel? This cannot be undone.",
+      "deleteConfirmTitle": "Delete channel “{{name}}”?",
+      "deleteConfirmMessage": "This agent will no longer be able to send or receive messages through this channel. This cannot be undone.",
       "deleteConfirm": "Delete",
       "platformMentionOnlyDescription": "This channel only receives group messages that @mention the bot. All messages is not supported.",
       "groupPrerequisite_telegram": "To receive all messages, make the bot a group admin, or disable privacy mode in BotFather and re-add it to the group.",
@@ -1700,7 +1733,7 @@
       "mode": "Permission mode",
       "review": "Whitelist mode",
       "open": "Open mode",
-      "reviewDescription": "Send the code below to bind and join the whitelist.",
+      "reviewDescription": "Users must send a code to join the allowlist before chatting privately.",
       "openDescription": "No binding required. Start chatting.",
       "users": "Private chat users",
       "blocked": "Blocked",
@@ -1714,7 +1747,7 @@
       "discovered": "Discovered, not used yet",
       "groups": "Groups",
       "saved": "Saved",
-      "reviewDescriptionQr": "Scan the QR code below to bind and join the whitelist."
+      "reviewDescriptionQr": "Users must scan a QR code to join the allowlist before chatting privately."
     }
   },
   "resourceDetail": {

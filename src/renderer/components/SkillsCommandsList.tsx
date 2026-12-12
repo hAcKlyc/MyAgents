@@ -25,6 +25,8 @@ import type { SkillIntegrityIssue } from '../../shared/skillIntegrity';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 
 interface SkillsCommandsListProps {
+    header?: React.ReactNode;
+    section?: 'skill' | 'command';
     scope: 'user' | 'project';
     agentDir?: string;
     onSelectSkill: (name: string, scope: 'user' | 'project', isNewSkill?: boolean) => void;
@@ -33,6 +35,8 @@ interface SkillsCommandsListProps {
 }
 
 export default function SkillsCommandsList({
+    header,
+    section,
     scope,
     agentDir,
     onSelectSkill,
@@ -350,114 +354,105 @@ export default function SkillsCommandsList({
     }, [deleteTarget, loadData, api, buildEndpoint]);
 
     if (loadState === 'initial') {
-        return (
-            <div className="flex h-full items-center justify-center">
-                <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
+        return <>
+            {header}
+            <div className="flex h-48 items-center justify-center">
+                <LoaderIcon className="size-6 animate-spin text-[var(--ink-muted)]" />
             </div>
-        );
+        </>;
     }
 
+    const listClass = header ? 'divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)] [&>div]:rounded-none [&>div:hover]:bg-[var(--hover-bg)] [&>div>p]:min-h-0 [&>div>p]:text-xs' : 'grid grid-cols-2 gap-3';
+    const renderHeader = (kind: 'skill' | 'command') => {
+        const skill = kind === 'skill';
+        const Icon = skill ? CapabilitiesIcon : TerminalIcon;
+        const total = skill ? skills.length : commands.length;
+        const enabled = skill ? skills.filter(item => item.enabled).length : commands.filter(item => item.enabled !== false).length;
+        const count = scope === 'project' ? t('agentSettings.skillCommandList.enabledCount', { enabled, total }) : total;
+        const title = skill
+            ? (scope === 'project' ? t('agentSettings.skillCommandList.projectSkillsTitle') : t('agentSettings.skillCommandList.skillsTitle'))
+            : (scope === 'project' ? t('agentSettings.skillCommandList.projectCommandsTitle') : t('agentSettings.skillCommandList.commandsTitle'));
+        return <>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                {header ?? (
+                    <div className="flex items-center gap-2">
+                        <Icon className="size-5 text-[var(--ink-muted)]" />
+                        <h3 className="text-base font-semibold text-[var(--ink)]">{title}</h3>
+                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">{count}</span>
+                    </div>
+                )}
+                <button type="button" onClick={() => skill ? setShowNewSkillDialog(true) : setShowNewCommandDialog(true)}
+                    className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]">
+                    <PlusIcon className="size-4" />
+                    {header ? t(skill ? 'agentSettings.panel.newSkill' : 'agentSettings.panel.newCommand') : t('agentSettings.common.new')}
+                </button>
+            </div>
+            {header && <div className="mb-3 flex flex-wrap items-center justify-between gap-1 text-[var(--ink-muted)]">
+                <p className="text-sm">{t(skill ? 'agentSettings.panel.skillHint' : 'agentSettings.panel.commandHint')}</p>
+                <span className="text-xs">{count}</span>
+            </div>}
+        </>;
+    };
+
     return (
-        <div className="p-6" aria-busy={refreshing}>
-            {/* Skills Section */}
-            <div className="mb-8">
-                <div className="mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <CapabilitiesIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">
-                            {scope === 'project' ? t('agentSettings.skillCommandList.projectSkillsTitle') : t('agentSettings.skillCommandList.skillsTitle')}
-                        </h3>
-                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                            {scope === 'project'
-                                ? t('agentSettings.skillCommandList.enabledCount', { enabled: skills.filter(item => item.enabled).length, total: skills.length })
-                                : skills.length}
-                        </span>
-                    </div>
-                    <button
-                        type="button"
-                        onClick={() => setShowNewSkillDialog(true)}
-                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]"
-                    >
-                        <PlusIcon className="h-4 w-4" />
-                        {t('agentSettings.common.new')}
-                    </button>
+        <div className={header ? undefined : 'p-6'} aria-busy={refreshing}>
+            {(!section || section === 'skill') && (
+                <div className={section ? undefined : 'mb-8'}>
+                    {renderHeader('skill')}
+                    <SkillIntegrityIssuesPanel issues={integrityIssues} />
+
+                    {/* Skills List */}
+                    {skills.length > 0 ? (
+                        <div className={listClass}>
+                            {skills.map(skill => (
+                                <SkillCard
+                                    key={`${skill.scope}-${skill.folderName}`}
+                                    skill={skill}
+                                    onClick={() => onSelectSkill(skill.folderName, skill.scope)}
+                                    onToggleEnabled={scope === 'project' && skill.capabilityId && !skill.required
+                                        ? handleProjectCapabilityToggle
+                                        : undefined}
+                                    saving={refreshing || savingCapabilityIds.size > 0}
+                                />
+                            ))}
+                        </div>
+                    ) : (
+                        <EmptyState
+                            icon={<CapabilitiesIcon className="h-12 w-12" />}
+                            title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectSkills') : t('agentSettings.skillCommandList.emptySkills')}
+                            description={t('agentSettings.skillCommandList.emptySkillsDescription')}
+                        />
+                    )}
                 </div>
+            )}
 
-                <SkillIntegrityIssuesPanel issues={integrityIssues} />
-
-                {/* Skills List */}
-                {skills.length > 0 ? (
-                    <div className="grid grid-cols-2 gap-3">
-                        {skills.map(skill => (
-                            <SkillCard
-                                key={`${skill.scope}-${skill.folderName}`}
-                                skill={skill}
-                                onClick={() => onSelectSkill(skill.folderName, skill.scope)}
-                                onToggleEnabled={scope === 'project' && skill.capabilityId && !skill.required
-                                    ? handleProjectCapabilityToggle
-                                    : undefined}
-                                saving={refreshing || savingCapabilityIds.size > 0}
-                            />
-                        ))}
-                    </div>
-                ) : (
-                    <EmptyState
-                        icon={<CapabilitiesIcon className="h-12 w-12" />}
-                        title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectSkills') : t('agentSettings.skillCommandList.emptySkills')}
-                        description={t('agentSettings.skillCommandList.emptySkillsDescription')}
-                    />
-                )}
-
-            </div>
-
-            {/* Commands Section */}
-            <div>
-                <div className="mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <TerminalIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">
-                            {scope === 'project' ? t('agentSettings.skillCommandList.projectCommandsTitle') : t('agentSettings.skillCommandList.commandsTitle')}
-                        </h3>
-                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                            {scope === 'project'
-                                ? t('agentSettings.skillCommandList.enabledCount', { enabled: commands.filter(item => item.enabled !== false).length, total: commands.length })
-                                : commands.length}
-                        </span>
-                    </div>
-                    <button
-                        type="button"
-                        onClick={() => setShowNewCommandDialog(true)}
-                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]"
-                    >
-                        <PlusIcon className="h-4 w-4" />
-                        {t('agentSettings.common.new')}
-                    </button>
+            {(!section || section === 'command') && (
+                <div className={section ? undefined : 'mb-8'}>
+                    {renderHeader('command')}
+                    {/* Commands List */}
+                    {commands.length > 0 ? (
+                        <div className={listClass}>
+                            {commands.map(cmd => (
+                                <CommandCard
+                                    key={`${cmd.scope}-${cmd.fileName}`}
+                                    command={cmd}
+                                    onClick={() => onSelectCommand(cmd.fileName, cmd.scope)}
+                                    onToggleEnabled={scope === 'project' && cmd.capabilityId
+                                        ? handleProjectCapabilityToggle
+                                        : undefined}
+                                    saving={refreshing || savingCapabilityIds.size > 0}
+                                />
+                            ))}
+                        </div>
+                    ) : (
+                        <EmptyState
+                            icon={<TerminalIcon className="h-12 w-12" />}
+                            title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectCommands') : t('agentSettings.skillCommandList.emptyCommands')}
+                            description={t('agentSettings.skillCommandList.emptyCommandsDescription')}
+                        />
+                    )}
                 </div>
-
-                {/* Commands List */}
-                {commands.length > 0 ? (
-                    <div className="grid grid-cols-2 gap-3">
-                        {commands.map(cmd => (
-                            <CommandCard
-                                key={`${cmd.scope}-${cmd.fileName}`}
-                                command={cmd}
-                                onClick={() => onSelectCommand(cmd.fileName, cmd.scope)}
-                                onToggleEnabled={scope === 'project' && cmd.capabilityId
-                                    ? handleProjectCapabilityToggle
-                                    : undefined}
-                                saving={refreshing || savingCapabilityIds.size > 0}
-                            />
-                        ))}
-                    </div>
-                ) : (
-                    <EmptyState
-                        icon={<TerminalIcon className="h-12 w-12" />}
-                        title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectCommands') : t('agentSettings.skillCommandList.emptyCommands')}
-                        description={t('agentSettings.skillCommandList.emptyCommandsDescription')}
-                    />
-                )}
-
-            </div>
+            )}
 
             {/* New Skill Dialog - Choice Mode */}
             {showNewSkillDialog && (
@@ -605,16 +600,16 @@ export function SkillCard({ skill, onClick, onToggleEnabled, saving = false }: {
     const isDisabled = skill.enabled === false;
     return (
         <div
-            className={`group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
-            onClick={onClick}
+            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
         >
             {/* Top row — type identity on the left, state and controls on the right. */}
             <div className="flex items-center gap-2">
                 <CapabilitiesIcon data-capability-type-icon="skill" className="h-3.5 w-3.5 shrink-0 text-amber-500" />
                 <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                    <h4 className="min-w-0 truncate text-sm font-semibold text-[var(--ink)]">
+                    <button type="button" onClick={onClick} title={skill.name}
+                        className="min-w-0 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
                         {skill.name}
-                    </h4>
+                    </button>
                     {skill.author && (
                         <span data-capability-author className="shrink-0 text-xs text-[var(--ink-muted)]">
                             {skill.author}
@@ -680,15 +675,15 @@ export function CommandCard({ command, onClick, onToggleEnabled, saving = false 
     const isDisabled = command.enabled === false;
     return (
         <div
-            className={`group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
-            onClick={onClick}
+            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
         >
             <div className="flex items-center gap-2">
                 <TerminalIcon data-capability-type-icon="command" className="h-3.5 w-3.5 shrink-0 text-sky-500" />
                 <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                    <h4 className="min-w-0 truncate text-sm font-semibold text-[var(--ink)]">
+                    <button type="button" onClick={onClick} title={command.name}
+                        className="min-w-0 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
                         {command.name}
-                    </h4>
+                    </button>
                     {command.author && (
                         <span data-capability-author className="shrink-0 text-xs text-[var(--ink-muted)]">
                             {command.author}

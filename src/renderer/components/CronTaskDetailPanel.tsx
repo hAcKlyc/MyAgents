@@ -58,6 +58,7 @@ import {
 } from '@/utils/cronTaskI18n';
 
 interface CronTaskDetailPanelProps {
+    aboveSettings?: boolean;
     task: CronTask;
     botInfo?: { name: string; platform: string };
     onClose: () => void;
@@ -95,10 +96,9 @@ function Checkbox({ checked, onChange, label }: { checked: boolean; onChange: (v
     );
 }
 
-export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, onResume, onStop, onUpdated, onOpenSession }: CronTaskDetailPanelProps) {
+export default function CronTaskDetailPanel({ aboveSettings = false, task, botInfo, onClose, onDelete, onResume, onStop, onUpdated, onOpenSession }: CronTaskDetailPanelProps) {
     const { t, i18n } = useTranslation('task');
     const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
-    useCloseLayer(() => { onClose(); return true; }, 50);
 
     const toast = useToast();
     const { config, projects } = useConfig();
@@ -152,11 +152,19 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
     const { getChannelInfo } = useDeliveryChannels(task.workspacePath);
     const isAtSchedule = editSchedule?.kind === 'at';
 
+    useCloseLayer(() => {
+        if (aboveSettings && isEditing) setIsEditing(false);
+        else onClose();
+        return true;
+    }, aboveSettings ? 210 : 50);
+
     useEffect(() => {
+        // Settings already dispatches Escape through the close-layer stack.
+        if (aboveSettings) return;
         const handler = (e: KeyboardEvent) => { if (isImeComposingEvent(e)) return; if (e.key === 'Escape') { if (isEditing) setIsEditing(false); else onClose(); } };
         document.addEventListener('keydown', handler);
         return () => document.removeEventListener('keydown', handler);
-    }, [onClose, isEditing]);
+    }, [aboveSettings, onClose, isEditing]);
 
     const startEditing = useCallback(() => {
         setEditName(task.name || ''); setEditPrompt(task.prompt);
@@ -244,7 +252,7 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
             {showStopConfirm && <ConfirmDialog title={t('cron.detail.stopTitle')} message={t('cron.detail.stopMessage', { name: displayName })} confirmText={t('cron.detail.stopConfirm')} cancelText={t('cron.detail.cancelConfirm')} confirmVariant="danger" loading={isStopping} onConfirm={handleStop} onCancel={() => setShowStopConfirm(false)} />}
             {showSyncConfirm && <ConfirmDialog title={t('cron.detail.syncTitle')} message={t('cron.detail.syncMessage')} confirmText={t('cron.detail.syncConfirm')} cancelText={t('cron.detail.cancelConfirm')} loading={isSyncing} onConfirm={handleSyncToAgent} onCancel={() => setShowSyncConfirm(false)} />}
 
-            <OverlayBackdrop onClose={onClose} className="z-50" style={{ animation: 'overlayFadeIn 200ms ease-out' }}>
+            <OverlayBackdrop portal={aboveSettings} onClose={onClose} className={aboveSettings ? 'z-[210]' : 'z-50'} style={{ animation: 'overlayFadeIn 200ms ease-out' }}>
                 <div className="flex h-[80vh] w-full max-w-lg flex-col rounded-2xl bg-[var(--paper-elevated)] shadow-lg"
                     style={{ animation: 'overlayPanelIn 250ms ease-out' }}>
 

@@ -95,6 +95,11 @@ describe('SkillDetailPanel source and ownership controls', () => {
 
     expect(await screen.findByText('全局')).toBeInTheDocument();
     expect(screen.getByTitle(path)).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    const advanced = screen.getByRole('button', { name: '高级设置' });
+    expect(advanced).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(advanced);
+    expect(advanced).toHaveAttribute('aria-expanded', 'true');
     fireEvent.click(screen.getByRole('button', { name: '编辑' }));
     expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument();
     expect(screen.getByTestId('monaco-editor')).toBeInTheDocument();
@@ -164,7 +169,8 @@ describe('SkillDetailPanel source and ownership controls', () => {
       />,
     );
 
-    expect(await screen.findAllByText('prompt-writer')).toHaveLength(2);
+    expect(await screen.findByRole('heading', { name: 'prompt-writer' })).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument();
 
     await act(async () => {
@@ -181,7 +187,7 @@ describe('SkillDetailPanel source and ownership controls', () => {
       await olderResponse;
     });
 
-    expect(screen.getAllByText('prompt-writer')).toHaveLength(2);
+    expect(screen.getByText('prompt-writer')).toBeInTheDocument();
     expect(screen.queryByText('global-review')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();

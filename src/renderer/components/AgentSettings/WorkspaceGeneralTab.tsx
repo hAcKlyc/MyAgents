@@ -1,26 +1,23 @@
-// WorkspaceGeneralTab — the "通用" tab in WorkspaceConfigPanel
-// Flat layout: section titles + dividers, no outer card borders
-
 import { useState, useCallback, useEffect, useId, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useConfig } from '@/hooks/useConfig';
+import { useWorkspaceSettingsTarget } from './useWorkspaceSettingsTarget';
 import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
-import { getAgentById, setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
-import { workspacePathsEqual } from '../../../shared/workspacePath';
+import { setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
+import WorkspaceDirectories from './WorkspaceDirectories';
+import AgentImSyncPrompt from './AgentImSyncPrompt';
 import WorkspaceBasicsSection from './WorkspaceBasicsSection';
 import AgentChannelsSection from './sections/AgentChannelsSection';
 import AgentHeartbeatSection from './sections/AgentHeartbeatSection';
 import AgentMemoryUpdateSection from './sections/AgentMemoryUpdateSection';
 import AgentMemoryEvolutionSection from './sections/AgentMemoryEvolutionSection';
 import PrimaryImBindingsSection from './sections/PrimaryImBindingsSection';
-import { resolveAgentWorkspaceMode, type AgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
+import type { AgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import AgentTasksSection from './sections/AgentTasksSection';
-import { CapabilitiesIcon, FolderIcon, HeartPulseIcon, SlidersIcon, TeamIcon } from '@/components/icons';
+import { CapabilitiesIcon, FolderIcon, TeamIcon } from '@/components/icons';
 import type { ChannelType } from '../../../shared/types/agent';
 import AgentIdentityConflicts from './AgentIdentityConflicts';
-import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
 
 const workspaceModes = [
   { mode: 'standard', Icon: FolderIcon },
@@ -29,6 +26,8 @@ const workspaceModes = [
 ] as const;
 
 interface WorkspaceGeneralTabProps {
+  onCreateTask?: () => void;
+  page?: 'general' | 'tasks' | 'memory';
   agentDir: string;
   projectId?: string;
   initialAddChannelPlatform?: ChannelType;
@@ -36,20 +35,18 @@ interface WorkspaceGeneralTabProps {
 }
 
 export default function WorkspaceGeneralTab({
+  page = 'general',
+  onCreateTask,
   agentDir,
   projectId,
   initialAddChannelPlatform,
   onInitialAddChannelPlatformConsumed,
 }: WorkspaceGeneralTabProps) {
   const { t } = useTranslation('settings');
-  const { config, projects, patchProject, refreshConfig } = useConfig();
-  const project = projects.find(p => projectId ? p.id === projectId : workspacePathsEqual(p.path, agentDir));
-  const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
-  const mode = resolveAgentWorkspaceMode({ purpose: project?.purpose, enabled: agent?.enabled });
+  const { project, agent, mode, identityError, patchProject, refreshConfig } = useWorkspaceSettingsTarget(agentDir, projectId);
   const modeGroup = useId();
-  const modeDescriptionId = mode !== 'team-ai' ? `${modeGroup}-description` : undefined;
   const [pendingMode, setPendingMode] = useState<Exclude<AgentWorkspaceMode, 'team-ai'> | null>(null);
-  const { statuses, refresh: refreshStatuses } = useAgentStatuses(!!agent);
+  const { statuses, loading, refresh: refreshStatuses } = useAgentStatuses(page === 'general' && !!agent);
   const toast = useToast();
   const toastRef = useRef(toast);
   toastRef.current = toast;
@@ -103,10 +100,7 @@ export default function WorkspaceGeneralTab({
   }, [project, agent, toggling, patchProject, refreshConfig, refreshStatuses, t]);
 
   const status = agent ? statuses[agent.id] : undefined;
-  const identityError = agent && resolveAgentWorkspaceProjections(projects, config.agents ?? []).diagnostics
-    .some(item => item.agentIds.includes(agent.id));
-
-  if (identityError) return <div className="overflow-auto px-8 py-6"><AgentIdentityConflicts agentId={agent.id} /></div>;
+  if (identityError && agent) return <div className="h-full overflow-auto px-8 py-6"><AgentIdentityConflicts agentId={agent.id} /></div>;
 
   if (!project) {
     return (
@@ -116,111 +110,73 @@ export default function WorkspaceGeneralTab({
     );
   }
 
+  const inset = 'h-full overflow-auto px-[clamp(1rem,5.4cqw,2.5rem)] pb-8';
+  if (page === 'tasks') return (
+    <div className={inset}>
+      <AgentTasksSection key={project.path} workspacePath={project.path} onCreateTask={onCreateTask} />
+    </div>
+  );
+
+  if (page === 'memory') return agent && mode === 'personal-proactive' ? (
+    <div className={inset}>
+      <div className="space-y-5 divide-y divide-[var(--line)] [&>div]:pb-5">
+        <AgentHeartbeatSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+        <AgentMemoryUpdateSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+        <AgentMemoryEvolutionSection agent={agent} workspaceId={project.id} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+      </div>
+    </div>
+  ) : null;
+
   return (
-    <div className="h-full overflow-auto px-8 py-6">
-      <div className="mx-auto max-w-2xl space-y-6 pb-8">
-        {/* Card 1: Basic settings */}
-        <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          <h3 className="flex items-center gap-2 text-base font-medium text-[var(--ink)]">
-            <SlidersIcon className="h-[18px] w-[18px] text-[var(--ink-muted)]" />
-            {t('agentSettings.general.basicsTitle')}
-          </h3>
-          <div className="mt-4">
-            <WorkspaceBasicsSection project={project} agent={agent} agentDir={agentDir} />
-          </div>
-        </div>
-
-        {/* Card 2: Channels — independent from Proactive Agent mode */}
-        <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          {agent && (
-            <AgentChannelsSection
-              agent={agent}
-              status={status}
-              onAgentChanged={handleAgentChanged}
-              initialAddPlatform={initialAddChannelPlatform}
-              onInitialAddPlatformConsumed={onInitialAddChannelPlatformConsumed}
-            />
-          )}
-        </div>
-
-        {/* Card 3: Proactive Agent mode */}
-        <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          <fieldset disabled={toggling} aria-describedby={modeDescriptionId} className="min-w-0">
-            <legend className="flex items-center gap-2 text-base font-medium text-[var(--ink)]">
-              <HeartPulseIcon className="h-[18px] w-[18px] text-[var(--heartbeat)]" />
-              {t('agentSettings.general.modeTitle')}
-            </legend>
-            <div className="mt-3 inline-flex max-w-full flex-wrap gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
+    <div className={inset}>
+      <div className="space-y-6 [@media(max-height:760px)]:space-y-4">
+        <section>
+          <fieldset disabled={toggling} className="min-w-0">
+            <legend className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.general.modeTitle')}</legend>
+            <div className={`mt-3 grid gap-3 ${mode === 'team-ai' ? '@min-[36rem]:grid-cols-3' : '@min-[31rem]:grid-cols-2'}`}>
               {workspaceModes
                 .filter(({ mode: item }) => item !== 'team-ai' || project.purpose === 'team-ai')
                 .map(({ mode: item, Icon }) => (
-                  <label key={item} className="relative">
-                    <input
-                      className="peer sr-only"
-                      type="radio"
-                      name={modeGroup}
-                      checked={mode === item}
-                      onChange={() => {
-                        if (item === 'team-ai' || item === mode) return;
-                        if (mode === 'team-ai') setPendingMode(item);
-                        else void changeMode(item);
-                      }}
-                    />
-                    <span className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] px-2.5 py-1 text-sm text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent)] peer-disabled:cursor-wait peer-disabled:opacity-50">
-                      <Icon className={`h-3.5 w-3.5 shrink-0 ${mode === item ? 'text-[var(--accent)]' : ''}`} />
-                      {t(`agentSettings.general.modes.${item}`)}
+                  <label key={item} className="relative min-w-0">
+                    <input type="radio" className="peer sr-only" name={modeGroup} checked={mode === item}
+                      aria-label={t(`agentSettings.general.modes.${item}`)} aria-describedby={`${modeGroup}-${item}`}
+                      onChange={() => { if (item !== 'team-ai' && item !== mode) setPendingMode(item); }} />
+                    <span className="flex h-full cursor-pointer flex-col justify-center gap-1 rounded-xl border border-[var(--line)] px-4 py-3 hover:border-[var(--line-strong)] peer-checked:border-[var(--accent-warm)] peer-checked:bg-[var(--accent-warm-subtle)] peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--accent)] peer-disabled:cursor-wait peer-disabled:opacity-50 [@media(max-height:760px)]:py-2">
+                      <span className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
+                        <Icon className={`size-4 shrink-0 ${mode === item ? 'text-[var(--accent-warm)]' : 'text-[var(--ink-muted)]'}`} />
+                        {t(`agentSettings.general.modes.${item}`)}
+                        <span className={`ml-auto size-4 shrink-0 rounded-full ${mode === item ? 'border-5 border-[var(--accent-warm)] bg-[var(--paper-elevated)]' : 'border border-[var(--line-strong)]'}`} />
+                      </span>
+                      <span id={`${modeGroup}-${item}`} className="text-xs text-pretty text-[var(--ink-muted)]">
+                        {t(`agentSettings.general.modeDescriptions.${item}`)}
+                      </span>
                     </span>
                   </label>
                 ))}
             </div>
           </fieldset>
-
-          {modeDescriptionId && (
-            <div className="mt-3 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-4 py-3">
-              <p className="text-sm font-medium text-[var(--ink)]">{t(`agentSettings.general.modes.${mode}`)}</p>
-              <p id={modeDescriptionId} className="mt-1.5 text-sm leading-relaxed text-[var(--ink-muted)]">
-                {t(`agentSettings.general.modeDescriptions.${mode}`)}
-              </p>
-            </div>
-          )}
-
-          {mode === 'personal-proactive' && agent && (
-            <div className="mt-6 border-t border-[var(--line)] pt-5">
-              <PrimaryImBindingsSection key={agent.id} agent={agent} onAgentChanged={handleAgentChanged} />
-            </div>
-          )}
-
-          {agent?.enabled && (
-            <>
-              <div className="mt-6 border-t border-[var(--line)] pt-5">
-                <AgentHeartbeatSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
-              </div>
-
-              <div className="mt-6 border-t border-[var(--line)] pt-5">
-                <AgentMemoryUpdateSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
-              </div>
-
-              <div className="mt-6 border-t border-[var(--line)] pt-5">
-                <AgentMemoryEvolutionSection
-                  agent={agent}
-                  workspaceId={project.id}
-                  workspacePath={project.path}
-                  onAgentChanged={handleAgentChanged}
-                />
-              </div>
-            </>
-          )}
-        </div>
-
-        {/* Card 4: Tasks — independent from Proactive Agent mode */}
-        <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-          <AgentTasksSection workspacePath={project.path} />
-        </div>
+          <WorkspaceDirectories project={project} agentDir={agentDir} />
+        </section>
+        <WorkspaceBasicsSection project={project} agent={agent} />
+        {agent && (
+          <section key={agent.id} className="space-y-4">
+            <AgentChannelsSection agent={agent} status={status} statusLoading={loading} showBindings={mode === 'personal-proactive'} onAgentChanged={handleAgentChanged}
+              initialAddPlatform={initialAddChannelPlatform} onInitialAddPlatformConsumed={onInitialAddChannelPlatformConsumed} />
+            {mode === 'personal-proactive' && (
+              <PrimaryImBindingsSection agent={agent} onAgentChanged={handleAgentChanged} />
+            )}
+            <AgentImSyncPrompt agentId={agent.id} channels={agent.channels} />
+          </section>
+        )}
       </div>
       {pendingMode && (
         <ConfirmDialog
-          title={t('agentSettings.general.leaveTeamTitle')}
-          message={t('agentSettings.general.leaveTeamMessage')}
+          title={mode === 'team-ai' ? t('agentSettings.general.leaveTeamTitle')
+            : t('agentSettings.general.switchMode', { mode: t(`agentSettings.general.modes.${pendingMode}`) })}
+          message={[mode === 'team-ai' && t('agentSettings.general.leaveTeamMessage'),
+            pendingMode === 'personal-proactive' ? t('agentSettings.general.enableAssistant')
+              : mode === 'personal-proactive' && t('agentSettings.general.disableAssistant')].filter(Boolean).join(' ')}
+          confirmVariant="primary"
           onConfirm={() => {
             const target = pendingMode;
             setPendingMode(null);

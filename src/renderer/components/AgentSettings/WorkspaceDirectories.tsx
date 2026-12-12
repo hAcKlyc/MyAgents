@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FolderIcon, PlusIcon } from '@/components/icons';
+import { FolderOpenIcon, FolderIcon, PlusIcon, ChevronDownIcon } from '@/components/icons';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useToast } from '@/components/Toast';
 import { apiFetch, apiGetJson } from '@/api/apiFetch';
 import type { Project } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
+import { shortenPathForDisplay } from '@/utils/pathDetection';
 import { pickLocalFolder } from '@/utils/pickLocalFolder';
-import { workspaceFieldLabelClass } from './WorkspaceExecutionFields';
 
 type DirectoryAction = 'add' | 'promote' | 'remove';
 
@@ -16,6 +17,12 @@ export default function WorkspaceDirectories({ project, agentDir }: { project?: 
   const { refreshConfig } = useConfig();
   const toast = useToast();
   const [expanded, setExpanded] = useState(false);
+  const [menuPath, setMenuPath] = useState<string>();
+  useCloseLayer(() => {
+    if (!menuPath) return false;
+    setMenuPath(undefined);
+    return true;
+  }, menuPath ? 260 : -1);
   const [busy, setBusy] = useState(false);
   const [unavailable, setUnavailable] = useState<string[]>([]);
   const [savedAt, setSavedAt] = useState<number>();
@@ -66,46 +73,42 @@ export default function WorkspaceDirectories({ project, agentDir }: { project?: 
   }
 
   return (
-    <div className="flex items-start gap-3">
-      <span className={`${workspaceFieldLabelClass} pt-1.5`}>{t('agentSettings.basics.workspace')}</span>
-      <div className="min-w-0 flex-1 text-sm text-[var(--ink-subtle)]">
-        <div className="flex min-w-0 items-center gap-2 rounded-lg px-3 py-1">
-          <FolderIcon className="h-4 w-4 shrink-0" />
-          <span className="truncate" title={primary}>{primary}</span>
-          {project && <>
-            <span className="shrink-0 rounded bg-[var(--paper-inset)] px-1.5 py-0.5 text-xs">
-              {t('agentSettings.basics.directories.primary')}
-            </span>
-            <button type="button" disabled={busy} onClick={() => void update('add')}
-              className="ml-auto flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[var(--ink)] hover:bg-[var(--paper-inset)] disabled:opacity-50">
-              <PlusIcon className="h-3.5 w-3.5" />{t('agentSettings.basics.directories.add')}
-            </button>
-          </>}
-        </div>
-        {expanded && related.map(path => (
+    <div className="mt-1 text-sm text-[var(--ink-muted)]">
+      <button type="button" disabled={busy} aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+        className="flex min-h-9 w-full items-center gap-2 rounded-lg px-1.5 text-left hover:bg-[var(--hover-bg)]">
+        <FolderOpenIcon className="size-4 shrink-0" />
+        <span className="shrink-0">{t('agentSettings.basics.directories.primary')}</span>
+        <span dir="rtl" className="min-w-0 flex-1 truncate text-left font-medium text-[var(--ink)]" title={primary}><bdi>{shortenPathForDisplay(primary)}</bdi></span>
+        <span className="shrink-0 text-xs">{related.length
+          ? t('agentSettings.basics.directories.expand', { count: related.length })
+          : t('agentSettings.basics.directories.manage')}</span>
+        <ChevronDownIcon className={`size-3.5 shrink-0 ${expanded ? 'rotate-180' : ''}`} />
+      </button>
+      {expanded && <div className="mt-1 rounded-xl border border-[var(--line)] p-1">
+        {related.map(path => (
           <div key={path} className="group flex min-w-0 items-center gap-2 rounded-lg px-3 py-1 hover:bg-[var(--paper-inset)]">
             <FolderIcon className="h-4 w-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate" title={path}>{path}</span>
+            <span className="min-w-0 flex-1 truncate" title={path}>{shortenPathForDisplay(path)}</span>
             {unavailable.includes(path) && <span className="shrink-0 text-xs text-[var(--ink-muted)]">
               {t('agentSettings.basics.unavailable')}
             </span>}
             <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-              <DropdownMenu disabled={busy} title={t('agentSettings.basics.directories.actions', { path })} sections={[
+              <DropdownMenu disabled={busy} open={menuPath === path}
+                onOpenChange={open => setMenuPath(open ? path : undefined)}
+                title={t('agentSettings.basics.directories.actions', { path })} sections={[
                 { items: [{ label: t('agentSettings.basics.directories.promote'), disabled: unavailable.includes(path), onClick: () => void update('promote', path) }] },
                 { items: [{ label: t('agentSettings.basics.directories.remove'), danger: true, onClick: () => void update('remove', path) }] },
               ]} />
             </div>
           </div>
         ))}
-        {related.length > 0 && (
-          <button aria-expanded={expanded} type="button" onClick={() => setExpanded(value => !value)}
-            className="rounded-md px-3 py-1.5 text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]">
-            {expanded ? t('agentSettings.basics.directories.collapse') : t('agentSettings.basics.directories.expand', { count: related.length })}
-          </button>
-        )}
-        <div role="status" className="px-3 text-xs text-[var(--ink-muted)]">
-          {savedAt !== undefined && t('agentSettings.basics.directories.saved')}
-        </div>
+        <button type="button" disabled={busy} onClick={() => void update('add')}
+          className="flex items-center gap-1 rounded-md px-3 py-1.5 text-[var(--ink)] hover:bg-[var(--paper-inset)] disabled:opacity-50">
+          <PlusIcon className="size-4" />{t('agentSettings.basics.directories.add')}
+        </button>
+      </div>}
+      <div role="status" className="px-3 text-xs text-[var(--ink-muted)]">
+        {savedAt !== undefined && t('agentSettings.basics.directories.saved')}
       </div>
     </div>
   );

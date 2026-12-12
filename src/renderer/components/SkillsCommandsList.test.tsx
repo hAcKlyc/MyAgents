@@ -116,7 +116,7 @@ describe('SkillsCommandsList project capability controls', () => {
     expect(apiMocks.get).toHaveBeenCalledWith('/api/project-capabilities?agentDir=%2Fworkspace');
     expect(requiredCard?.querySelector('[role="switch"]')).toBeNull();
     expect(reviewCard?.querySelector('[role="switch"]')).not.toBeNull();
-    const requiredTitle = screen.getByText('myagents-cli');
+    const requiredTitle = screen.getByRole('button', { name: 'myagents-cli' });
     const systemStatus = screen.getByText('系统');
     const commandTitle = screen.getByText('ship');
     const commandCard = commandTitle.closest('.group');
@@ -128,7 +128,7 @@ describe('SkillsCommandsList project capability controls', () => {
     expect(commandTitle.nextElementSibling).toBe(commandAuthor);
     expect(commandAuthor).not.toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
 
-    fireEvent.click(requiredCard!);
+    fireEvent.click(requiredTitle);
     expect(onSelectSkill).toHaveBeenCalledWith('myagents-cli', 'user');
 
     fireEvent.click(reviewCard!.querySelector('[role="switch"]')!);

@@ -549,34 +549,36 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
         // Preview mode
         if (!isEditing) {
             return (
-                <div className="flex h-full flex-col">
+                <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
                     {/* Header */}
-                    <div className="border-b border-[var(--line)] px-6 py-4">
+                    <div className={agentDir ? 'border-b border-[var(--line)] pb-3' : 'border-b border-[var(--line)] px-6 py-4'}>
                         <div className="flex items-center justify-between">
                             <div className="min-w-0 flex-1">
-                                <h2 className="truncate text-lg font-semibold text-[var(--ink)]">{agentName}</h2>
-                                {description && (
-                                    <p className="mt-1 text-sm text-[var(--ink-muted)]">{description}</p>
-                                )}
+                                <h3 title={agentName} className="truncate text-base font-semibold text-[var(--ink)]">{agentName}</h3>
                             </div>
                             <div className="ml-4 flex items-center gap-2">
                                 <button
                                     onClick={() => handleEdit()}
-                                    className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-dark-text)] hover:bg-[var(--button-dark-bg-hover)]"
                                 >
                                     <EditIcon className="h-3.5 w-3.5" />
                                     {t('agentSettings.common.edit')}
                                 </button>
                                 <button
                                     onClick={() => setShowDeleteConfirm(true)}
-                                    className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--error)] hover:bg-[var(--error-bg)] hover:text-[var(--error)]"
+                                    title={t('agentSettings.common.delete')}
+                                    aria-label={t('agentSettings.common.delete')}
+                                    className="rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--error-bg)] hover:text-[var(--error)]"
                                 >
                                     <TrashIcon className="h-3.5 w-3.5" />
                                 </button>
                             </div>
                         </div>
+                    </div>
+                    <div className={`flex-1 overflow-y-auto overscroll-contain py-4 ${agentDir ? '' : 'px-6'}`}>
+                        {description && <p className="select-text whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink-muted)] [overflow-wrap:anywhere]">{description}</p>}
                         {/* Badges */}
-                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <div className="my-3 flex flex-wrap items-center gap-2 empty:hidden">
                             {model && isAnthropicProvider && (
                                 <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
                                     {t('agentSettings.agentDetail.modelBadge', { model })}
@@ -594,13 +596,11 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                             )}
                             {skillsTags.length > 0 && (
                                 <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                                    Skills: {skillsTags.length}
+                                    {t('agentSettings.agentDetail.skillsBadge', { count: skillsTags.length })}
                                 </span>
                             )}
                         </div>
-                    </div>
-                    {/* Body preview */}
-                    <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-4">
+                        {/* Body preview */}
                         {body ? (
                             <div className="ai-message-content text-[var(--ink)]" onClick={() => handleEdit('body')}>
                                 <Markdown>{body}</Markdown>
@@ -630,9 +630,9 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
 
         // Edit mode
         return (
-            <div className="flex h-full flex-col">
+            <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
                 {/* Edit Header */}
-                <div className="border-b border-[var(--line)] px-6 py-3">
+                <div className={agentDir ? 'border-b border-[var(--line)] pb-3' : 'border-b border-[var(--line)] px-6 py-3'}>
                     <div className="flex items-center justify-between">
                         <span className="text-sm font-medium text-[var(--ink-muted)]">{t('agentSettings.agentDetail.editSubAgent')}</span>
                         <div className="flex items-center gap-2">
@@ -656,7 +656,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 </div>
 
                 {/* Edit Form */}
-                <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-4 space-y-4">
+                <div className={`flex-1 space-y-4 overflow-y-auto overscroll-contain py-4 ${agentDir ? '' : 'px-6'}`}>
                     {/* Name */}
                     <div>
                         <label className="mb-1 block text-sm font-medium text-[var(--ink-muted)]">{t('agentSettings.common.name')}</label>

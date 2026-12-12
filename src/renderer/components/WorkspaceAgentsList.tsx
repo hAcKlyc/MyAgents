@@ -21,6 +21,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import type { AgentItem, AgentWorkspaceConfig } from '../../shared/agentTypes';
 
 interface WorkspaceAgentsListProps {
+    header?: React.ReactNode;
     scope: 'user' | 'project';
     agentDir?: string;
     onSelectAgent: (name: string, scope: 'user' | 'project', isNewAgent?: boolean) => void;
@@ -29,6 +30,7 @@ interface WorkspaceAgentsListProps {
 }
 
 export default function WorkspaceAgentsList({
+    header,
     agentDir,
     onSelectAgent,
     refreshKey = 0,
@@ -212,32 +214,35 @@ export default function WorkspaceAgentsList({
     }, [allGlobalAgents, wsConfig]);
 
     if (loadState === 'initial') {
-        return (
+        return <>
+            {header}
             <div className="flex h-48 items-center justify-center">
-                <LoaderIcon className="h-6 w-6 animate-spin text-[var(--ink-muted)]" />
+                <LoaderIcon className="size-6 animate-spin text-[var(--ink-muted)]" />
             </div>
-        );
+        </>;
     }
 
+    const listClass = header ? 'divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)] [&>div]:rounded-none [&>div:hover]:bg-[var(--hover-bg)] [&>div>p]:min-h-0 [&>div>p]:text-xs' : 'grid grid-cols-2 gap-3';
     const hasAny = localAgents.length > 0 || globalRefAgents.length > 0;
 
     return (
-        <div className="space-y-6 p-4" aria-busy={refreshing}>
+        <div className={header ? 'space-y-4' : 'space-y-6 p-4'} aria-busy={refreshing}>
             {/* Header */}
-            <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                {header ?? <div className="flex items-center gap-2">
                     <HelperIcon className="h-5 w-5 text-[var(--ink-muted)]" />
                     <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.workspaceAgents.title')}</h3>
-                </div>
+                </div>}
                 <button
                     onClick={handleCreateAgent}
                     className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
                 >
                     <PlusIcon className="h-4 w-4" />
-                    {t('agentSettings.common.new')}
+                    {header ? t('agentSettings.panel.newAgent') : t('agentSettings.common.new')}
                 </button>
             </div>
 
+            {header && <p className="text-sm text-[var(--ink-muted)]">{t('agentSettings.panel.agentHint')}</p>}
             {!hasAny && availableForImport.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-8 text-center">
                     <HelperIcon className="mx-auto h-10 w-10 text-[var(--ink-muted)]/30" />
@@ -254,7 +259,7 @@ export default function WorkspaceAgentsList({
                             <h4 className="mb-2 text-sm font-medium text-[var(--ink-muted)]">
                                 {t('agentSettings.workspaceAgents.localAgents', { count: localAgents.length })}
                             </h4>
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className={listClass}>
                                 {localAgents.map(agent => (
                                     <AgentRow
                                         key={agent.folderName}
@@ -276,7 +281,7 @@ export default function WorkspaceAgentsList({
                             <h4 className="mb-2 text-sm font-medium text-[var(--ink-muted)]">
                                 {t('agentSettings.workspaceAgents.globalRefAgents', { count: globalRefAgents.length })}
                             </h4>
-                            <div className="grid grid-cols-2 gap-3">
+                            <div className={listClass}>
                                 {globalRefAgents.map(agent => (
                                     <AgentRow
                                         key={agent.folderName}
@@ -390,14 +395,14 @@ function AgentRow({
     const { t } = useTranslation('settings');
     return (
         <div
-            className={`group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${enabled ? '' : 'opacity-55'}`}
-            onClick={onClick}
+            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${enabled ? '' : 'opacity-55'}`}
         >
             <div className="flex items-center gap-2">
                 <HelperIcon data-capability-type-icon="agent" className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-                <h4 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--ink)]">
+                <button type="button" onClick={onClick} title={agent.name}
+                    className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
                     {agent.name}
-                </h4>
+                </button>
                 {isGlobalRef && (
                     <span className="shrink-0 rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs font-medium tracking-[0.04em] text-[var(--ink-muted)]">
                         {t('agentSettings.capabilities.scopeUser')}
@@ -409,7 +414,7 @@ function AgentRow({
                     <button
                         disabled={disabled}
                         onClick={e => { e.stopPropagation(); onRemoveRef(); }}
-                        className="shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] group-hover:opacity-100"
+                        className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] group-hover:opacity-100 group-focus-within:opacity-100"
                         title={t('agentSettings.workspaceAgents.removeRef')}
                     >
                         <XIcon className="h-3.5 w-3.5" />
@@ -419,17 +424,20 @@ function AgentRow({
                     <button
                         disabled={disabled}
                         onClick={e => { e.stopPropagation(); onDelete(); }}
-                        className="shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100"
+                        className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100 group-focus-within:opacity-100"
                         title={t('agentSettings.common.delete')}
                     >
                         <TrashIcon className="h-3.5 w-3.5" />
                     </button>
                 )}
                 <button
+                    role="switch"
+                    aria-checked={enabled}
+                    aria-label={agent.name}
                     disabled={disabled}
-                    onClick={e => { e.stopPropagation(); onToggle(); }}
+                    onClick={onToggle}
                     className={`relative h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
-                        enabled ? 'bg-[var(--accent-warm)]' : 'bg-[var(--ink-muted)]/20'
+                        enabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
                     }`}
                 >
                     <span

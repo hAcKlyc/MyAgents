@@ -1,5 +1,7 @@
 // Shared Channel platform identity: label + logo. Used by Agent channel settings
 // and the Team AI page so every surface shows the same brand mark for a Bot.
+import { useTranslation } from 'react-i18next';
+import type { ChannelStatusData } from '@/hooks/useAgentStatuses';
 import telegramIcon from '../ImSettings/assets/telegram.png';
 import feishuIcon from '../ImSettings/assets/feishu.jpeg';
 import dingtalkIcon from '../ImSettings/assets/dingtalk.svg';
@@ -28,4 +30,25 @@ export function ChannelPlatformIcon({ type, className = 'h-5 w-5' }: { type: str
   const label = getChannelPlatformLabel(type);
   if (!src) return <MessageIcon className={`${className} text-[var(--ink-muted)]`} aria-label={label} />;
   return <img src={src} alt={label} className={`${className} rounded object-cover`} />;
+}
+
+export function ChannelConnectionStatus({ status, enabled, loading }: {
+  status?: ChannelStatusData['status'];
+  enabled?: boolean;
+  loading?: boolean;
+}) {
+  const { t } = useTranslation('settings');
+  const text = loading && !status ? '…'
+    : status === 'online' ? t('agentSettings.channels.online')
+    : status === 'connecting' ? t('agentSettings.channelDetail.statusConnecting')
+    : status === 'error' ? t('agentSettings.channelDetail.statusError')
+    : enabled ? t('agentSettings.channels.disconnected') : t('agentSettings.channelDetail.statusStopped');
+  const color = status === 'online' ? 'text-[var(--success)]'
+    : status === 'connecting' ? 'text-[var(--warning)]'
+    : status === 'error' ? 'text-[var(--error)]' : 'text-[var(--ink-muted)]';
+  return (
+    <span className={`flex shrink-0 items-center gap-1.5 text-xs ${color}`}>
+      <span className="size-1.5 rounded-full bg-current" />{text}
+    </span>
+  );
 }

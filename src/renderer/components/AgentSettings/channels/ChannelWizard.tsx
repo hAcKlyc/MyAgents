@@ -1,5 +1,6 @@
 // Channel creation wizard — adapted from ImBotWizard for Agent+Channel architecture.
 // Removes workspace step (Agent already has one), uses cmd_start_agent_channel.
+import { ChannelPlatformIcon } from '../channelPlatform';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftIcon,
@@ -52,9 +53,6 @@ import dingtalkStep1CredentialsImg from '../../ImSettings/assets/dingtalk_step1_
 import dingtalkStep2AddRobotImg from '../../ImSettings/assets/dingtalk_step2_add_robot.png';
 import dingtalkStep2StreamModeImg from '../../ImSettings/assets/dingtalk_step2_stream_mode.png';
 import dingtalkStep2PublishImg from '../../ImSettings/assets/dingtalk_step2_publish.png';
-import telegramIcon from '../../ImSettings/assets/telegram.png';
-import feishuIcon from '../../ImSettings/assets/feishu.jpeg';
-import dingtalkIcon from '../../ImSettings/assets/dingtalk.svg';
 import { findPromotedByPlatform } from '../../ImSettings/promotedPlugins';
 import OpenClawScalarField from './OpenClawScalarField';
 import {
@@ -926,15 +924,6 @@ export default function ChannelWizard({
                 ? t('agentSettings.channelWizard.platform.feishu')
                 : t('agentSettings.channelWizard.platform.telegram');
 
-    // Platform icon for header
-    const platformIcon = (() => {
-        if (platform === 'telegram') return telegramIcon;
-        if (platform === 'feishu') return feishuIcon;
-        if (platform === 'dingtalk') return dingtalkIcon;
-        if (promoted) return promoted.icon;
-        return undefined;
-    })();
-
     const stepLabel = (() => {
         if (isQrLogin) {
             if (step === 1) return t('agentSettings.channelWizard.steps.qrLogin');
@@ -969,7 +958,7 @@ export default function ChannelWizard({
         nextLoading?: boolean;
         nextIcon?: React.ReactNode;
     }) => (
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
             {props.onBack ? (
                 <button
                     onClick={props.onBack}
@@ -1051,13 +1040,11 @@ export default function ChannelWizard({
     return (
         <div className="space-y-6">
             {/* Header: platform badge + title + step indicator */}
-            <div className="space-y-4">
-                <div className="flex items-center gap-3">
-                    {platformIcon && (
-                        <img src={platformIcon} alt={platformLabel} className="h-8 w-8 rounded-lg" />
-                    )}
+            <div className="sticky top-0 z-[1] space-y-4 bg-[var(--paper-elevated)] pt-6 pb-2">
+                <div className="flex items-center gap-3 pr-10 [overflow-wrap:anywhere]">
+                    <span aria-hidden="true" className="shrink-0"><ChannelPlatformIcon type={platform} className="size-8" /></span>
                     <div>
-                        <h2 className="text-lg font-semibold text-[var(--ink)]">
+                        <h2 className="text-xl font-semibold text-[var(--ink)]">
                             {t('agentSettings.channelWizard.header.title', { platform: platformLabel })}
                         </h2>
                         <p className="text-xs text-[var(--ink-muted)]">
@@ -1078,12 +1065,12 @@ export default function ChannelWizard({
             {/* Step 1: QR Login (for plugins that use QR code authentication) */}
             {step === 1 && isQrLogin && (
                 <div className="space-y-6">
-                    {/* Action bar — must use handleCancel to stop Bridge + remove config */}
-                    {renderActionBar({
-                        onNext: () => { qrAbortRef.current = true; handleCancel(); },
-                        nextLabel: t('agentSettings.channelWizard.nav.cancel'),
-                        nextIcon: undefined,
-                    })}
+                    <div className="flex justify-end">
+                        <button type="button" onClick={handleCancel}
+                            className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]">
+                            {t('agentSettings.channelWizard.nav.cancel')}
+                        </button>
+                    </div>
 
                     {/* Plugin info card */}
                     <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">

@@ -88,7 +88,7 @@ describe('Workspace basics menus', () => {
     { family: 'integrated', id: 'dsh' },
     { family: 'managed-provider', id: 'managed-codex' },
   ] as const)('orders model, reasoning effort, permissions and tools for $id', async runtimePreference => {
-    render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} agentDir={project.path} />);
+    render(<WorkspaceBasicsSection project={project} agent={{ ...agent, runtimePreference }} />);
     const labels = ['模型', '推理强度', '权限', '工具'];
     const rows = await Promise.all(labels.map(async label =>
       (await screen.findByText(label)).parentElement,
@@ -102,7 +102,7 @@ describe('Workspace basics menus', () => {
     const user = userEvent.setup();
     render(<WorkspaceBasicsSection project={project} agent={{
       ...agent, runtime, runtimePreference: { family: 'external', id: runtime },
-    }} agentDir={project.path} />);
+    }} />);
     for (const label of ['模型', '推理强度', '权限', '工具']) {
       expect(await screen.findByText(label)).toBeVisible();
     }
@@ -118,7 +118,7 @@ describe('Workspace basics menus', () => {
     ['未启用工具', 'Test Tool', 336],
   ] as const)('opens %s below its own row and keeps the trigger usable', async (triggerName, optionName, top) => {
     const user = userEvent.setup();
-    const { container } = render(<WorkspaceBasicsSection project={project} agent={agent} agentDir={project.path} />);
+    const { container } = render(<WorkspaceBasicsSection project={project} agent={agent} />);
     const trigger = screen.getByRole('button', { name: triggerName });
     await user.click(trigger);
     const option = await screen.findByText(optionName, { exact: true });
@@ -140,12 +140,32 @@ describe('Workspace basics menus', () => {
 
   it('writes the chosen workspace model through the Agent settings owner', async () => {
     const user = userEvent.setup();
-    render(<WorkspaceBasicsSection project={project} agent={agent} agentDir={project.path} />);
+    render(<WorkspaceBasicsSection project={project} agent={agent} />);
     await user.click(screen.getByRole('button', { name: 'Test Provider / Test Model' }));
     expect(mocks.patch).not.toHaveBeenCalled();
     await user.click(await screen.findByRole('button', { name: 'Test Model' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('test-agent',
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
+  });
+
+  it('shows only the effort labels and preserves native selection and saving', async () => {
+    const user = userEvent.setup();
+    mocks.managedCodexRuntimeModels = [{
+      value: 'native', displayName: 'Native', isDefault: true,
+      supportedReasoningEfforts: [
+        { reasoningEffort: 'low', description: 'Short reasoning' },
+        { reasoningEffort: 'high', description: 'Long reasoning' },
+      ],
+    }];
+    render(<WorkspaceBasicsSection project={project} agent={managedAgent} />);
+    await user.click(screen.getByRole('button', { name: 'high' }));
+    expect(await screen.findByRole('button', { name: 'high', pressed: true })).toBeVisible();
+    expect(screen.getByRole('button', { name: '默认', pressed: false })).toBeVisible();
+    expect(screen.queryByText(/Short reasoning|Long reasoning|需服务商支持/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'low', pressed: false }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { reasoningEffort: 'low' } },
+    }));
   });
 
   it('shows the native Codex default and saves a selected model with compatible effort', async () => {
@@ -154,7 +174,7 @@ describe('Workspace basics menus', () => {
       { value: 'codex-other', displayName: 'Other Codex', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
       { value: 'codex-default', displayName: 'Native Codex', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
     ];
-    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={managedAgent} />);
     await user.click(screen.getByRole('button', { name: '默认模型（Native Codex）' }));
     expect(mocks.patchAgent).not.toHaveBeenCalled();
     expect(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: true })).toBeVisible();
@@ -164,7 +184,7 @@ describe('Workspace basics menus', () => {
     }));
     rerender(<WorkspaceBasicsSection project={project} agent={{
       ...managedAgent, runtimeConfig: { ...managedAgent.runtimeConfig, model: 'codex-other' },
-    }} agentDir={project.path} />);
+    }} />);
     await user.click(screen.getByRole('button', { name: 'Other Codex' }));
     await user.click(await screen.findByRole('button', { name: '默认模型（Native Codex）', pressed: false }));
     await waitFor(() => expect(mocks.patchAgent).toHaveBeenLastCalledWith(managedAgent.id, {
@@ -175,7 +195,7 @@ describe('Workspace basics menus', () => {
   it('uses the managed Agent tool selection when the old Project mirror still has tools', async () => {
     const user = userEvent.setup();
     render(<WorkspaceBasicsSection project={{ ...project, mcpEnabledServers: ['test-tool'] }}
-      agent={managedAgent} agentDir={project.path} />);
+      agent={managedAgent} />);
     await user.click(screen.getByRole('button', { name: '未启用工具' }));
     const tool = await screen.findByRole('checkbox', { name: 'Test Tool' });
     expect(tool).not.toBeChecked();
@@ -191,7 +211,7 @@ describe('Workspace basics menus', () => {
       ...agent, runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
       runtimeConfig: { source: 'system-cli', envPolicy: { proxy: 'terminal' } },
     };
-    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} />);
     const group = await screen.findByRole('radiogroup', { name: '网络代理' });
     const myagents = within(group).getByRole('radio', { name: '跟随 MyAgents 网络代理设置' });
     const terminal = within(group).getByRole('radio', { name: '跟随本机终端设置' });
@@ -207,7 +227,7 @@ describe('Workspace basics menus', () => {
       ...codexAgent, runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
       runtimeConfig: { ...codexAgent.runtimeConfig, source: 'managed-provider' },
     };
-    rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
+    rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} />);
     expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
     expect(screen.queryByRole('radiogroup', { name: '网络代理' })).not.toBeInTheDocument();
   });
@@ -222,7 +242,7 @@ describe('Workspace basics menus', () => {
         : { family: 'external', id: 'codex' },
       runtimeConfig: { source, permissionMode: 'suggest' },
     };
-    render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
+    render(<WorkspaceBasicsSection project={project} agent={codexAgent} />);
     await user.click(screen.getByRole('button', { name: '权限 Suggest' }));
     expect(screen.queryByRole('button', { name: /^Suggest.*只读/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^请求批准.*工作区内自动执行/ })).toBeInTheDocument();
@@ -235,7 +255,7 @@ describe('Workspace basics menus', () => {
 
   it('switches between rows and keeps tools open for multiple selections until an outside click', async () => {
     const user = userEvent.setup();
-    render(<WorkspaceBasicsSection project={project} agent={agent} agentDir={project.path} />);
+    render(<WorkspaceBasicsSection project={project} agent={agent} />);
     const model = screen.getByRole('button', { name: 'Test Provider / Test Model' });
     const tools = screen.getByRole('button', { name: '未启用工具' });
     await user.click(model);
@@ -272,7 +292,7 @@ describe('Workspace basics menus', () => {
         runtimePreference: { family: 'external', id: 'antigravity' },
         runtimeConfig: { source: 'system-cli' },
       };
-      render(<WorkspaceBasicsSection project={project} agent={agyAgent} agentDir={project.path} />);
+      render(<WorkspaceBasicsSection project={project} agent={agyAgent} />);
       await user.click(screen.getByRole('button', { name: '默认模型' }));
 
       expect(await screen.findByText(/当前 Google 账号归属地区暂不支持 Antigravity/)).toBeInTheDocument();

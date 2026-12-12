@@ -135,15 +135,15 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
     <>
       <div className="space-y-4">
         {/* Header + Toggle */}
-        <div className="flex items-center justify-between">
+        <div className="flex items-start justify-between gap-4">
           <div>
-            <h3 className="text-base font-medium text-[var(--ink)]">{t('agentSettings.memory.title')}</h3>
-            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+            <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.memory.title')}</h3>
+            <p className="mt-1 text-sm leading-relaxed text-[var(--ink-muted)]">
               {t('agentSettings.memory.descriptionPrefix')}{' '}
               <button
                 type="button"
                 onClick={handleOpenFile}
-                className="rounded bg-[var(--paper-inset)] px-1 py-0.5 text-[var(--accent)] hover:underline cursor-pointer"
+                className="rounded bg-[var(--accent-warm-subtle)] px-1 py-0.5 font-mono text-xs text-[var(--accent-warm)] hover:underline cursor-pointer"
               >
                 UPDATE_MEMORY.md
               </button>
@@ -152,7 +152,7 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
           </div>
           <button
             type="button"
-            role="switch"
+            role="switch" aria-label={t('agentSettings.memory.title')}
             aria-checked={enabled}
             onClick={handleToggle}
             className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
@@ -180,17 +180,17 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
             </button>
 
             {moreSettingsOpen && (
-              <div className="mt-4 space-y-4 pl-0">
+              <div className="mt-3 space-y-4 rounded-xl border border-[var(--line)] p-4">
                 {/* Interval */}
                 <div>
                   <label className="block text-sm font-medium text-[var(--ink)] mb-2">{t('agentSettings.memory.interval')}</label>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     {INTERVAL_OPTIONS.map(hours => (
                       <button
-                        key={hours}
+                        key={hours} aria-pressed={intervalHours === hours}
                         type="button"
                         onClick={() => updateConfig({ intervalHours: hours })}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                        className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
                           intervalHours === hours
                             ? 'bg-[var(--accent)] text-[var(--on-accent)]'
                             : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:bg-[var(--paper-hover)]'
@@ -210,16 +210,16 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
                       type="time"
                       value={windowStart}
                       onChange={e => updateConfig({ updateWindowStart: e.target.value })}
-                      className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                     />
                     <span className="text-xs text-[var(--ink-muted)]">—</span>
                     <input
                       type="time"
                       value={windowEnd}
                       onChange={e => updateConfig({ updateWindowEnd: e.target.value })}
-                      className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                      className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                     />
-                    <span className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)]">
+                    <span className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)]">
                       {config?.updateWindowTimezone || agent.heartbeat?.activeHours?.timezone || 'Asia/Shanghai'}
                     </span>
                   </div>

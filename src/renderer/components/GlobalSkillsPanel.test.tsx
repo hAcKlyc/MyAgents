@@ -86,7 +86,7 @@ describe('GlobalSkillsPanel required skill controls', () => {
     const onDetailChange = vi.fn();
     render(<GlobalSkillsPanel onDetailChange={onDetailChange} />);
 
-    const requiredTitle = await screen.findByText('myagents-cli');
+    const requiredTitle = await screen.findByRole('button', { name: 'myagents-cli' });
     const optionalTitle = screen.getByText('prompt-writer');
     const requiredCard = requiredTitle.closest('.group');
     const optionalCard = optionalTitle.closest('.group');
@@ -105,7 +105,7 @@ describe('GlobalSkillsPanel required skill controls', () => {
     expect(author).not.toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
     expect(systemStatus).toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
 
-    fireEvent.click(requiredCard!);
+    fireEvent.click(requiredTitle);
     await waitFor(() => expect(onDetailChange).toHaveBeenLastCalledWith(true));
   });
 

@@ -135,7 +135,7 @@ export default memo(function RuntimeSelector({
   useCloseLayer(() => {
     if (menuOpen) { setOpen(false); return true; }
     return false;
-  }, menuOpen ? 10 : -1);
+  }, menuOpen ? (variant === 'panel' ? 260 : 10) : -1);
 
   const managed = getManagedCodexProviderReadiness(managedCodexConfig ?? {});
   const availableOptions = RUNTIME_OPTIONS.filter(({ type, group }) => {

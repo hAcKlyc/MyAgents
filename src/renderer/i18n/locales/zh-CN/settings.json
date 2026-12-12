@@ -743,16 +743,36 @@
     "panel": {
       "title": "Agent 设置",
       "tabs": {
-        "general": "通用",
-        "systemPrompts": "系统提示词",
+        "general": "总览",
+        "systemPrompts": "指令与规则",
         "introduction": "使用指南",
-        "skills": "技能 Skills"
+        "skills": "技能与命令",
+        "tasks": "自动化任务",
+        "memory": "记忆与主动感知"
       },
       "unsavedWarning": "请先保存或取消编辑",
       "backToList": "返回列表",
       "closeEsc": "关闭 (Esc)",
       "footer": "按 Esc 关闭 · 配置修改会立即生效",
-      "agentNotFound": "Agent 未找到 (ID: {{id}})"
+      "agentNotFound": "Agent 未找到 (ID: {{id}})",
+      "proactive": "主动智能",
+      "content": "内容与能力",
+      "editProfile": "编辑 {{name}} 的名称与头像",
+      "help": "查看说明",
+      "navigation": "设置导航",
+      "closeNav": "收起导航",
+      "capabilities": {
+        "skill": "技能",
+        "command": "斜杠命令",
+        "agent": "子 Agent",
+        "plugins": "插件"
+      },
+      "newSkill": "新建技能",
+      "newCommand": "新建命令",
+      "newAgent": "新建子 Agent",
+      "skillHint": "Agent 会按需调用技能。系统技能始终启用。",
+      "commandHint": "在对话中输入 / 调用常用工作流程。",
+      "agentHint": "把独立任务交给子 Agent 处理。"
     },
     "common": {
       "name": "名称",
@@ -864,13 +884,14 @@
       "preloadSkillsEmpty": "留空则不预加载 Skill。添加后 Skill 完整内容将注入 Agent 上下文",
       "permissionMode": "权限模式",
       "maxTurns": "最大轮数",
-      "maxTurnsPlaceholder": "留空使用默认值"
+      "maxTurnsPlaceholder": "留空使用默认值",
+      "skillsBadge": "{{count}} 个技能"
     },
     "systemPrompts": {
       "claudeSaveSuccess": "CLAUDE.md 保存成功",
       "ruleSaveSuccess": "{{filename}} 保存成功",
       "newRulePlaceholder": "文件名",
-      "ruleTooltip": "添加的规则文件均会自动加载到系统提示词 System Prompt 里面",
+      "ruleTooltip": "所有指令和规则会自动加载到系统提示词中。",
       "emptyTitle": "还没有 CLAUDE.md",
       "emptyDescription": "系统提示词决定 Agent 在工作区里的行为风格——选一种方式开始：",
       "generateTitle": "智能生成",
@@ -887,7 +908,9 @@
       "deleteTitle": "删除规则文件",
       "deleteMessage": "确认删除 {{filename}}？此操作不可恢复。",
       "fileDeleted": "文件已删除",
-      "templateApplied": "模板已应用到当前工作区"
+      "templateApplied": "模板已应用到当前工作区",
+      "addRule": "新建规则",
+      "renameRule": "重命名规则"
     },
     "templateApply": {
       "back": "返回",
@@ -911,7 +934,8 @@
       "manualTitle": "手动创建",
       "manualDescription": "自己写一份 INTRODUCTION.md，进入编辑器从空白开始",
       "deleteTitle": "删除使用指南",
-      "deleteMessage": "确定删除使用指南？删除后，用户打开新对话时将不再看到使用指南内容。文件 {{filename}} 将从工作区中移除。"
+      "deleteMessage": "确定删除使用指南？删除后，用户打开新对话时将不再看到使用指南内容。文件 {{filename}} 将从工作区中移除。",
+      "hint": "使用指南显示在新对话的欢迎页，仅供用户阅读。"
     },
     "skillCommandList": {
       "skillImportSuccess": "技能导入成功",
@@ -1016,7 +1040,7 @@
       "install": "安装"
     },
     "primaryBindings": {
-      "title": "主对话 IM 绑定",
+      "title": "主对话绑定",
       "add": "添加",
       "empty": "暂无绑定的私聊",
       "noCandidates": "暂无可添加的私聊",
@@ -1034,8 +1058,9 @@
         "team-ai": "团队 Agent"
       },
       "modeDescriptions": {
-        "standard": "围绕一个项目开展工作，可包含多个文件夹。你可以按需开启独立对话，让 Agent 写代码、做调研分析、整理文档或处理文件，也可以接入聊天机器人、设置定时任务。",
-        "personal-proactive": "适合你的「全能个人助理」。Ta 有记忆，能在协作中逐步了解你的偏好，不断进化变强。开启心跳后，Ta 还能按设定主动跟进你关心的事。你可以在桌面或已绑定的聊天软件里接着聊，让 Ta 通过同一个主对话帮你统筹各项工作。"
+        "standard": "围绕同一项目，按任务开启独立对话",
+        "personal-proactive": "记住你的偏好，主动跟进你关心的事",
+        "team-ai": "在 Team AI 中管理团队会话"
       },
       "leaveTeamTitle": "移出 Team AI",
       "leaveTeamMessage": "切换模式会将此工作区移出 Team AI。",
@@ -1043,7 +1068,10 @@
       "proactiveDescription": "统一开启心跳感知、夜间记忆更新和长期记忆进化，让 AI 持续感知并维护工作区。",
       "enabled": "主动 Agent 模式已开启",
       "disabled": "主动 Agent 模式已关闭",
-      "operationFailed": "操作失败"
+      "operationFailed": "操作失败",
+      "switchMode": "切换到{{mode}}？",
+      "enableAssistant": "开启心跳感知和记忆维护。桌面和绑定的私聊将共享主对话，已有对话会保留。",
+      "disableAssistant": "心跳感知和记忆维护将停止，私聊不再共享主对话。已有对话和自动化任务会保留。"
     },
     "imSync": {
       "prompt_one": "Agent 设置已变更，是否同步到 {{count}} 个对话？",
@@ -1076,13 +1104,14 @@
       "directories": {
         "primary": "主目录",
         "add": "添加目录",
-        "expand": "展示更多（{{count}}）",
+        "expand": "{{count}} 个关联目录",
         "collapse": "收起",
         "promote": "设置为主目录",
         "remove": "删除",
         "actions": "{{path}} 的更多操作",
         "saved": "工作区目录已更新，对新会话生效。",
-        "primaryConflict": "该目录已是另一个 Agent 的主目录。"
+        "primaryConflict": "该目录已是另一个 Agent 的主目录。",
+        "manage": "管理目录"
       },
       "runtime": "运行环境",
       "networkProxy": "网络代理",
@@ -1109,13 +1138,14 @@
       "proxyMyAgents": "跟随 MyAgents 网络代理设置",
       "proxyTerminal": "跟随本机终端设置",
       "defaultValue": "默认",
-      "reasoningSupportHint": "需服务商支持该参数，以实际生效为准",
       "noToolsSummary": "未启用工具",
       "noPluginsSummary": "未启用插件",
       "noGlobalTools": "尚未启用全局 MCP 工具。请先在系统设置中启用。",
       "enabled": "已启用",
       "disabled": "已禁用",
-      "runningChannelsHint": "有运行中的 Channel，请先停止"
+      "runningChannelsHint": "有运行中的 Channel，请先停止",
+      "newChats": "新对话配置",
+      "newChatsHint": "不影响已有对话"
     },
     "permission": {
       "auto": "请求批准",
@@ -1125,25 +1155,12 @@
       "planDescription": "Agent 仅研究信息并与你讨论规划",
       "fullAgencyDescription": "无限制使用电脑与互联网，无需审批"
     },
-    "reasoning": {
-      "descriptions": {
-        "default": "跟随服务商",
-        "minimal": "最浅",
-        "low": "较浅",
-        "medium": "均衡",
-        "high": "较深",
-        "xhigh": "深度",
-        "max": "最深"
-      }
-    },
     "channels": {
-      "title": "聊天机器人 Channels",
-      "add": "添加",
-      "empty": "尚未添加任何 Channel。点击上方「添加」来添加 IM 渠道。",
+      "title": "消息渠道",
+      "add": "添加渠道",
+      "empty": "还没有消息渠道",
       "running": "运行中",
       "stopped": "已停止",
-      "stop": "停止",
-      "start": "启动",
       "platformSelectTitle": "选择平台",
       "platformSelectDescription": "选择要接入的聊天平台",
       "telegramDescription": "通过 Telegram Bot 远程使用 AI Agent",
@@ -1161,11 +1178,18 @@
       "installFailed": "安装失败: {{message}}",
       "uninstallConfirmTitle": "卸载插件",
       "uninstallConfirmMessage": "确定要卸载「{{name}}」吗？",
-      "uninstallConfirm": "卸载"
+      "uninstallConfirm": "卸载",
+      "online": "在线",
+      "onlineCount": "{{online}} / {{total}} 在线",
+      "bound": "已绑定主对话",
+      "independent": "独立私聊",
+      "last": "最近收发 {{time}}",
+      "disconnected": "未连接",
+      "close": "关闭渠道设置"
     },
     "tasks": {
-      "title": "定时任务",
-      "empty": "暂无运行中的定时任务。",
+      "title": "运行中（{{count}}）",
+      "empty": "新建任务，让 Agent 按计划执行。",
       "unnamed": "未命名任务",
       "deleted": "定时任务已删除",
       "deleteFailed": "删除失败: {{message}}",
@@ -1175,12 +1199,13 @@
       "stopFailed": "停止失败: {{message}}",
       "onlineCount": "{{online}}/{{total}} 在线",
       "channelCount_one": "{{count}} 渠道",
-      "channelCount_other": "{{count}} 渠道"
+      "channelCount_other": "{{count}} 渠道",
+      "emptyTitle": "没有运行中的自动化任务"
     },
     "memory": {
-      "title": "记忆更新 Memory",
-      "descriptionPrefix": "在夜间自动读取",
-      "descriptionSuffix": "中的指令，对各活跃 session 执行记忆维护。",
+      "title": "记忆更新",
+      "descriptionPrefix": "在设定时段按",
+      "descriptionSuffix": "中的指令整理活跃对话的记忆。",
       "createdFile": "已创建 UPDATE_MEMORY.md",
       "fileError": "无法读写 UPDATE_MEMORY.md，请检查工作区路径",
       "taskReconcileFailed": "自动记忆设置未能完整应用：{{message}}",
@@ -1194,21 +1219,20 @@
       "lessThanHourAgo": "不到 1 小时前",
       "hoursAgo": "{{count}} 小时前",
       "daysAgo": "{{count}} 天前",
-      "sessionsUpdated_one": "{{count}} 个 session 已更新",
-      "sessionsUpdated_other": "{{count}} 个 session 已更新"
+      "sessionsUpdated_one": "已更新 {{count}} 个对话",
+      "sessionsUpdated_other": "已更新 {{count}} 个对话"
     },
     "memoryEvolution": {
-      "title": "长期记忆进化 Evo",
-      "description": "基于记忆自动学习、修剪与浓缩更新；会按周期派生后台 session 执行维护。",
+      "title": "长期记忆进化",
+      "description": "定期在后台提炼长期记忆，合并重复内容，清理过时信息。",
       "taskError": "长期记忆进化任务配置失败",
       "lastRunSuccess": "上次执行成功 · {{time}}",
       "lastRunFailure": "上次执行失败 · {{time}}"
     },
     "heartbeat": {
-      "title": "心跳感知 Heartbeat",
-      "descriptionPrefix": "心跳感知赋予 Agent 按心跳间隔时间苏醒，检查一下心跳清单",
-      "descriptionMiddle": "里面的任务，如果为空则会跳过。你可以直接编辑心跳清单",
-      "descriptionSuffix": "的内容。",
+      "title": "心跳感知",
+      "descriptionPrefix": "定期检查",
+      "descriptionSuffix": "中的任务，清单为空时跳过。",
       "interval": "心跳间隔",
       "intervalMinutes": "{{count}} 分钟",
       "intervalHours": "{{count}} 小时",
@@ -1216,7 +1240,9 @@
       "minutes": "分钟",
       "activeHours": "活跃时段",
       "activeHoursDescription": "仅在指定时间范围内执行心跳",
-      "to": "至"
+      "to": "至",
+      "startTime": "开始时间",
+      "endTime": "结束时间"
     },
     "toolsCard": {
       "mcpTitle": "MCP 工具",
@@ -1288,19 +1314,26 @@
       "uninstallConfirm": "卸载"
     },
     "channelDetail": {
+      "uptimeHours_one": "已运行 {{count}} 小时",
+      "uptimeHours_other": "已运行 {{count}} 小时",
+      "uptimeMinutes_one": "已运行 {{count}} 分钟",
+      "uptimeMinutes_other": "已运行 {{count}} 分钟",
+      "justStarted": "刚刚启动",
+      "account": "登录账号",
+      "bindCodeHint": "在{{platform}}中私聊机器人，发送此口令即可绑定。",
       "deliveryTitle": "消息发送方式",
       "delivery_auto": "自动回推",
       "delivery_tool_only": "仅工具发送",
       "deliveryDescription_auto": "回答自动发送到渠道，也可使用工具发送。",
-      "deliveryDescription_tool_only": "仅通过工具发送消息；审批和管理交互照常显示。 不影响接收任务或其他会话的信息。第三方插件兼容补丁失效时渠道仍可用，但可能出现插件自动消息；详情见日志。",
+      "deliveryDescription_tool_only": "仅通过工具发送消息。审批、管理及任务和其他会话的消息接收不受影响。第三方插件兼容补丁失效时，渠道仍可用，但插件可能自动发消息。详情见日志。",
       "pluginLabel": "插件: {{name}}",
       "noExtraConfig": "此插件无需额外配置",
       "inputPlaceholder": "输入 {{key}}",
-      "restartRequired": "修改配置后需重启 Channel 才能生效",
+      "restartRequired": "修改配置后需重启渠道才能生效",
       "feishuPermissionsJson": "飞书权限 JSON",
       "copied": "已复制",
       "copy": "复制",
-      "channelNotFound": "Channel 配置未找到",
+      "channelNotFound": "渠道配置未找到",
       "backToList": "返回列表",
       "statusRunning": "运行中",
       "statusConnecting": "连接中",
@@ -1309,9 +1342,8 @@
       "sessionCount_one": "{{count}} 个会话",
       "sessionCount_other": "{{count}} 个会话",
       "pluginUninstalledTitle": "插件已卸载",
-      "pluginUninstalledDescription": "此 Channel 依赖的社区插件已被卸载，无法启动。请重新安装插件或删除此 Channel。",
+      "pluginUninstalledDescription": "此渠道依赖的社区插件已被卸载，无法启动。请重新安装插件或删除此渠道。",
       "pluginConfig": "插件配置",
-      "pluginBot": "插件 Bot",
       "configured": "已配置",
       "verified": "已验证: {{name}}",
       "notConfigured": "未配置",
@@ -1319,8 +1351,8 @@
       "editCredentials": "编辑凭证",
       "qrAlt": "扫码登录",
       "qrFailed": "获取二维码失败",
-      "credentialsUpdatedRestartFailed": "新凭证已保存，但 Channel 重启失败：{{message}}。请返回后手动启动。",
-      "credentialsUpdatedRestartFailedInline": "新凭证已保存，但 Channel 重启失败。请返回后手动启动。",
+      "credentialsUpdatedRestartFailed": "新凭证已保存，但渠道重启失败：{{message}}。请返回后手动启动。",
+      "credentialsUpdatedRestartFailedInline": "新凭证已保存，但渠道重启失败。请返回后手动启动。",
       "loadingQr": "正在获取二维码...",
       "scanWithApp": "请使用 App 扫描",
       "scanWithNamedApp": "请使用 {{app}} App 扫描二维码",
@@ -1328,17 +1360,19 @@
       "back": "返回",
       "userBound": "用户 {{name}} 已通过二维码绑定",
       "groupPending": "群聊「{{name}}」待审核",
-      "stopped": "Channel 已停止",
-      "started": "Channel 已启动",
+      "stopped": "渠道已停止",
+      "started": "渠道已启动",
       "missingBotToken": "请先配置 Bot Token",
       "missingCredentials": "请先配置应用凭证",
       "operationFailed": "操作失败: {{message}}",
       "configFields": {
+        "botId": "Bot ID",
+        "secret": "Secret",
         "streaming": "流式回复"
       },
       "numberRequired": "请输入有效数字",
       "integerRequired": "请输入整数",
-      "deleted": "Channel 已删除",
+      "deleted": "渠道已删除",
       "deleteFailed": "删除失败: {{message}}",
       "defaultInheritAgent": "默认 (继承 Agent)",
       "gettingQr": "正在获取二维码...",
@@ -1356,9 +1390,9 @@
       "credentialTitleFeishu": "飞书应用凭证",
       "credentialTitleDingtalk": "钉钉应用凭证",
       "credentialTitleTelegram": "Telegram Bot",
-      "duplicateFeishu": "该飞书应用凭证已被其他 Channel 使用",
-      "duplicateDingtalk": "该钉钉应用凭证已被其他 Channel 使用",
-      "duplicateBotToken": "该 Bot Token 已被其他 Channel 使用",
+      "duplicateFeishu": "该飞书应用凭证已被其他渠道使用",
+      "duplicateDingtalk": "该钉钉应用凭证已被其他渠道使用",
+      "duplicateBotToken": "该 Bot Token 已被其他渠道使用",
       "userBinding": "用户绑定",
       "usersCount_one": "{{count}} 个用户",
       "usersCount_other": "{{count}} 个用户",
@@ -1381,13 +1415,12 @@
       "draftStreamingDescription": "逐字显示回复，异常时可关闭。修改后需重启渠道。",
       "overridesTitle": "配置覆盖",
       "customized": "已自定义",
-      "overridesDescription": "以下选项为空时将继承 Agent 的默认配置。设置后仅对此 Channel 生效。",
+      "overridesDescription": "以下选项为空时将继承 Agent 的默认配置。设置后仅对此渠道生效。",
       "permissionMode": "权限模式",
       "restoreDefault": "恢复默认",
-      "dangerZone": "危险操作",
-      "deleteChannel": "删除 Channel",
-      "deleteConfirmTitle": "删除 Channel",
-      "deleteConfirmMessage": "确定要删除此 Channel 吗？此操作不可撤销。",
+      "deleteChannel": "删除渠道",
+      "deleteConfirmTitle": "删除渠道「{{name}}」？",
+      "deleteConfirmMessage": "删除后，此 Agent 将无法再通过该渠道收发消息。此操作不可撤销。",
       "deleteConfirm": "删除",
       "platformMentionOnlyDescription": "此渠道仅接收 @机器人 的群消息，不支持全部消息",
       "groupPrerequisite_telegram": "接收全部消息需要将 Bot 设为群管理员，或在 BotFather 关闭隐私模式后重新加入群聊。",
@@ -1399,7 +1432,7 @@
     "channelWizard": {
       "toast": {
         "userBound": "用户 {{name}} 已绑定",
-        "channelStarted": "Channel 启动成功，请完成用户绑定",
+        "channelStarted": "渠道启动成功，请完成用户绑定",
         "startFailed": "启动失败: {{message}}",
         "scanLoginSuccess": "扫码登录成功",
         "verificationFailed": "验证失败: {{message}}"
@@ -1408,9 +1441,9 @@
         "feishuCredentials": "请输入 App ID 和 App Secret",
         "dingtalkCredentials": "请输入 Client ID 和 Client Secret",
         "botToken": "请输入 Bot Token",
-        "duplicateFeishu": "该飞书应用凭证已被其他 Channel 使用",
-        "duplicateDingtalk": "该钉钉应用凭证已被其他 Channel 使用",
-        "duplicateBotToken": "该 Bot Token 已被其他 Channel 使用"
+        "duplicateFeishu": "该飞书应用凭证已被其他渠道使用",
+        "duplicateDingtalk": "该钉钉应用凭证已被其他渠道使用",
+        "duplicateBotToken": "该 Bot Token 已被其他渠道使用"
       },
       "qr": {
         "startingPlugin": "正在启动插件...",
@@ -1452,11 +1485,11 @@
         "next": "下一步",
         "finish": "完成",
         "starting": "启动中…",
-        "startChannel": "启动 Channel"
+        "startChannel": "启动渠道"
       },
       "header": {
-        "title": "添加 {{platform}} Channel",
-        "stepIndicator": "步骤 {{step}}/{{total}}: {{label}}"
+        "title": "添加 {{platform}} 渠道",
+        "stepIndicator": "第 {{step}} / {{total}} 步 · {{label}}"
       },
       "dual": {
         "modeLabel": "机器人配置方式",
@@ -1501,10 +1534,10 @@
       "openclaw": {
         "credentialsEntered": "已填入 {{name}} 凭证",
         "larkBotProvisioned": "飞书机器人已创建，应用凭证已就绪",
-        "larkProvisionedNextHint": "扫码创建流程已完成机器人能力与应用配置，点击上方「启动 Channel」验证并连接。",
-        "larkNextHint": "按照下面 3 步在飞书开放平台完成权限、事件订阅、添加机器人能力，全部完成后点上方「启动 Channel」验证并启动。",
+        "larkProvisionedNextHint": "扫码创建流程已完成机器人能力与应用配置，点击上方「启动渠道」验证并连接。",
+        "larkNextHint": "按照下面 3 步在飞书开放平台完成权限、事件订阅、添加机器人能力，全部完成后点上方「启动渠道」验证并启动。",
         "confirmTitle": "确认配置",
-        "confirmDescription": "确认以上设置完成后，点击「启动 Channel」",
+        "confirmDescription": "确认以上设置完成后，点击「启动渠道」",
         "configItems": "配置项",
         "configItemsCount": "{{count}} 个"
       },
@@ -1700,21 +1733,21 @@
       "mode": "权限模式",
       "review": "白名单模式",
       "open": "自由模式",
-      "reviewDescription": "使用的用户发送下方的口令完成绑定加入白名单",
+      "reviewDescription": "用户需发送口令加入白名单后才能私聊。",
       "openDescription": "无需绑定，直接使用。",
       "users": "私聊用户",
       "blocked": "已拉黑",
       "block": "拉黑",
       "unblock": "解除拉黑",
       "remove": "移除",
-      "removeDescription": "移除后可再次使用；禁止使用请拉黑。",
+      "removeDescription": "移除后用户仍可发消息。如需阻止，请选择拉黑。",
       "emptyUsers": "暂无用户",
       "stableIdRequired": "拉黑需使用 Telegram 数字 ID。",
       "savedRefreshFailed": "已保存，但配置刷新失败：",
       "discovered": "已发现，尚未使用",
       "groups": "群聊",
       "saved": "已保存",
-      "reviewDescriptionQr": "使用的用户扫描下方二维码完成绑定加入白名单"
+      "reviewDescriptionQr": "用户需扫码加入白名单后才能私聊。"
     }
   },
   "resourceDetail": {

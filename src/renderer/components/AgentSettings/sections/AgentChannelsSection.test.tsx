@@ -5,10 +5,6 @@ import type { AgentConfig, ChannelType } from '../../../../shared/types/agent';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { dismissTopmost } from '@/utils/closeLayer';
 import AgentChannelsSection from './AgentChannelsSection';
-import { startAndEnableAgentChannel, stopAndDisableAgentChannel } from '@/config/services/agentConfigService';
-
-const toastError = vi.hoisted(() => vi.fn());
-vi.mock('@/components/Toast', () => ({ useToast: () => ({ error: toastError }) }));
 
 vi.mock('@/components/OverlayBackdrop', () => ({
   default: ({ children, className }: { children: ReactNode; className?: string }) => (
@@ -39,11 +35,8 @@ vi.mock('../channels/ChannelWizard', () => ({
   ),
 }));
 
-vi.mock('../channels/ChannelDetailView', () => ({ default: () => null }));
-
-vi.mock('@/config/services/agentConfigService', () => ({
-  startAndEnableAgentChannel: vi.fn(),
-  stopAndDisableAgentChannel: vi.fn(),
+vi.mock('../channels/ChannelDetailView', () => ({
+  default: ({ channelId }: { channelId: string }) => <div>detail-{channelId}</div>,
 }));
 
 const agent: AgentConfig = {
@@ -164,32 +157,29 @@ describe('AgentChannelsSection direct entry', () => {
   });
 });
 
-
-describe('AgentChannelsSection lifecycle intent', () => {
-  it('offers stop for enabled but disconnected channels and refreshes even when stop rejects', async () => {
+describe('AgentChannelsSection overview', () => {
+  it('exposes a single detail link for each channel regardless of its connection or enabled state', () => {
     const onAgentChanged = vi.fn();
-    vi.mocked(stopAndDisableAgentChannel).mockRejectedValueOnce('shutdown failed');
-    render(<AgentChannelsSection agent={{ ...agent, channels: [
-      { id: 'failed-channel', type: 'telegram', enabled: true },
-    ] }} onAgentChanged={onAgentChanged} />);
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: /停止|Stop/u })));
-    expect(stopAndDisableAgentChannel).toHaveBeenCalledWith('agent-1', 'failed-channel');
-    expect(onAgentChanged).toHaveBeenCalledTimes(1);
-    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('shutdown failed'));
-  });
-
-  it('refreshes persisted intent and shows startup failure instead of silently leaving Start', async () => {
-    function Harness() {
-      const [enabled, setEnabled] = useState(false);
-      return <AgentChannelsSection agent={{ ...agent, channels: [
-        { id: 'failed-start', type: 'telegram', enabled },
-      ] }} onAgentChanged={() => setEnabled(true)} />;
-    }
-    vi.mocked(startAndEnableAgentChannel).mockRejectedValueOnce('invalid test credentials');
-    render(<Harness />);
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: /启动|Start/u })));
-    expect(startAndEnableAgentChannel).toHaveBeenCalledWith('agent-1', 'failed-start');
-    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('invalid test credentials'));
-    expect(screen.getByRole('button', { name: /停止|Stop/u })).toBeEnabled();
+    render(<AgentChannelsSection
+      agent={{ ...agent, channels: [
+        { id: 'a', type: 'telegram', enabled: true, name: 'Assistant' },
+        { id: 'b', type: 'telegram', enabled: false, name: 'Archive' },
+      ], primarySessionImBindings: [{ channelId: 'a', sessionKey: 'chat' }] }}
+      status={{ agentId: agent.id, agentName: agent.name, enabled: true, channels: [{
+        channelId: 'a', channelType: 'telegram', status: 'online', lastMessageAt: new Date().toISOString(),
+        uptimeSeconds: 20, activeSessions: [], restartCount: 0, bufferedMessages: 0,
+      }] }}
+      showBindings onAgentChanged={onAgentChanged}
+    />);
+    const active = screen.getByRole('button', { name: /Assistant.*已绑定主对话.*在线.*最近收发/u });
+    const stopped = screen.getByRole('button', { name: /Archive.*独立私聊.*已停止/u });
+    expect(screen.queryByRole('button', { name: /^(启动|停止|Start|Stop)$/u })).not.toBeInTheDocument();
+    expect(stopped).not.toHaveTextContent('最近收发');
+    fireEvent.click(active);
+    expect(screen.getByRole('dialog')).toHaveTextContent('detail-a');
+    expect(onAgentChanged).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(stopped);
+    expect(screen.getByRole('dialog')).toHaveTextContent('detail-b');
   });
 });

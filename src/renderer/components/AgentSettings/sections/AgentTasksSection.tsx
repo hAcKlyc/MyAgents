@@ -1,5 +1,6 @@
 // Agent tasks section — display cron tasks associated with this agent, clickable to open detail
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { ClockIcon, PlusIcon, ChevronRightIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 import { getWorkspaceCronTasks, deleteCronTask, startCronTask, stopCronTask } from '@/api/cronTaskClient';
 import type { CronTask } from '@/types/cronTask';
@@ -46,9 +47,10 @@ function cronStatusDotColor(status: string): string {
 
 interface AgentTasksSectionProps {
   workspacePath: string;
+  onCreateTask?: () => void;
 }
 
-export default function AgentTasksSection({ workspacePath }: AgentTasksSectionProps) {
+export default function AgentTasksSection({ workspacePath, onCreateTask }: AgentTasksSectionProps) {
   const { t } = useTranslation('settings');
   const { t: tTask } = useTranslation('task');
   const [tasks, setTasks] = useState<CronTask[]>([]);
@@ -148,49 +150,65 @@ export default function AgentTasksSection({ workspacePath }: AgentTasksSectionPr
   );
   const locale = currentSupportedLocale();
 
+  const createButton = onCreateTask && (
+    <button type="button" onClick={onCreateTask}
+      className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]">
+      <PlusIcon className="size-4" />{tTask('tasks.newTask')}
+    </button>
+  );
+
   return (
     <div className="space-y-3">
-      <h3 className="text-base font-medium text-[var(--ink)]">
-        {t('agentSettings.tasks.title')}
-      </h3>
-
       {activeTasks.length === 0 ? (
-        <p className="text-xs text-[var(--ink-subtle)]">
-          {t('agentSettings.tasks.empty')}
-        </p>
-      ) : (
-        <div className="space-y-2">
-          {activeTasks.map(task => (
-            <button
-              key={task.id}
-              type="button"
-              onClick={() => setSelectedTask(task)}
-              className="flex w-full items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 text-left transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--hover-bg)]"
-            >
-              <div
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ background: cronStatusDotColor(task.status) }}
-              />
-              <div className="min-w-0 flex-1">
-                <span className="text-sm font-medium truncate text-[var(--ink)]">
-                  {task.name || t('agentSettings.tasks.unnamed')}
-                </span>
-                <div className="text-xs text-[var(--ink-subtle)]">
-                  {formatTaskSchedule(task, tTask, locale)} · {cronStatusText(task.status, tTask)}
-                </div>
-              </div>
-              {task.lastExecutedAt && (
-                <span className="shrink-0 text-xs text-[var(--ink-subtle)]">
-                  {formatRelativeTime(task.lastExecutedAt)}
-                </span>
-              )}
-            </button>
-          ))}
+        <div className="flex flex-col items-center gap-2 rounded-xl border border-[var(--line)] px-4 py-12 text-center">
+          <ClockIcon className="mb-1 size-6 text-[var(--ink-muted)]" />
+          <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.tasks.emptyTitle')}</h3>
+          {onCreateTask && <p className="mb-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.tasks.empty')}</p>}
+          {createButton}
         </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-[var(--ink)]">
+              {t('agentSettings.tasks.title', { count: activeTasks.length })}
+            </h3>
+            {createButton}
+          </div>
+          <div className="divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)]">
+            {activeTasks.map(task => (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => setSelectedTask(task)}
+                className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[var(--hover-bg)]"
+              >
+                <div
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ background: cronStatusDotColor(task.status) }}
+                />
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold text-[var(--ink)]">
+                    {task.name || t('agentSettings.tasks.unnamed')}
+                  </span>
+                  <div className="text-xs text-[var(--ink-subtle)]">
+                    {formatTaskSchedule(task, tTask, locale)} · {cronStatusText(task.status, tTask)}
+                  </div>
+                </div>
+                {task.lastExecutedAt && (
+                  <span className="shrink-0 text-xs text-[var(--ink-subtle)]">
+                    {formatRelativeTime(task.lastExecutedAt)}
+                  </span>
+                )}
+                <ChevronRightIcon className="size-4 shrink-0 text-[var(--ink-muted)]" />
+              </button>
+            ))}
+          </div>
+        </>
       )}
 
       {selectedTask && (
         <CronTaskDetailPanel
+          aboveSettings
           task={selectedTask}
           onClose={() => setSelectedTask(null)}
           onDelete={handleDelete}

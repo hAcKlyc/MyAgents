@@ -1,5 +1,7 @@
+import { Popover } from '@/components/ui/Popover';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDownIcon } from '@/components/icons';
@@ -56,6 +58,13 @@ export default function HeartbeatConfigCard({
     );
 
     const [tzOpen, setTzOpen] = useState(false);
+    const timezoneButton = useRef<HTMLButtonElement>(null);
+    useCloseLayer(() => {
+        if (!tzOpen) return false;
+        setTzOpen(false);
+        timezoneButton.current?.focus({ preventScroll: true });
+        return true;
+    }, tzOpen ? 260 : -1);
     const [moreSettingsOpen, setMoreSettingsOpen] = useState(false);
 
     const update = useCallback(
@@ -192,39 +201,28 @@ export default function HeartbeatConfigCard({
         <>
         <div className={flat ? '' : 'rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5'}>
             {/* Header with toggle */}
-            <div className={`flex items-center justify-between${config.enabled ? ' mb-4' : ''}`}>
+            <div className={`flex items-start justify-between gap-4${config.enabled ? ' mb-4' : ''}`}>
                 <div>
-                    <h3 className="text-base font-medium text-[var(--ink)]">{t('agentSettings.heartbeat.title')}</h3>
-                    <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                    <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.heartbeat.title')}</h3>
+                    <p className="mt-1 text-sm leading-relaxed text-[var(--ink-muted)]">
                         {t('agentSettings.heartbeat.descriptionPrefix')}{' '}
                         {workspacePath ? (
                             <button
                                 type="button"
                                 onClick={handleOpenHeartbeatFile}
-                                className="rounded bg-[var(--paper-inset)] px-1 py-0.5 text-[var(--accent)] hover:underline cursor-pointer"
+                                className="rounded bg-[var(--accent-warm-subtle)] px-1 py-0.5 font-mono text-xs text-[var(--accent-warm)] hover:underline cursor-pointer"
                             >
                                 HEARTBEAT.md
                             </button>
                         ) : (
-                            <code className="rounded bg-[var(--paper-inset)] px-1 py-0.5 text-[var(--accent)]">HEARTBEAT.md</code>
-                        )}
-                        {' '}{t('agentSettings.heartbeat.descriptionMiddle')}{' '}
-                        {workspacePath ? (
-                            <button
-                                type="button"
-                                onClick={handleOpenHeartbeatFile}
-                                className="rounded bg-[var(--paper-inset)] px-1 py-0.5 text-[var(--accent)] hover:underline cursor-pointer"
-                            >
-                                HEARTBEAT.md
-                            </button>
-                        ) : (
-                            <code className="rounded bg-[var(--paper-inset)] px-1 py-0.5 text-[var(--accent)]">HEARTBEAT.md</code>
+                            <code className="rounded bg-[var(--accent-warm-subtle)] px-1 py-0.5 font-mono text-xs text-[var(--accent-warm)]">HEARTBEAT.md</code>
                         )}
                         {' '}{t('agentSettings.heartbeat.descriptionSuffix')}
                     </p>
                 </div>
                 <button
                     type="button"
+                    role="switch" aria-checked={config.enabled} aria-label={t('agentSettings.heartbeat.title')}
                     onClick={toggleEnabled}
                     className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
                         config.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
@@ -251,7 +249,7 @@ export default function HeartbeatConfigCard({
                     </button>
 
                     {moreSettingsOpen && (
-                        <div className="mt-4 space-y-4">
+                        <div className="mt-3 space-y-4 rounded-xl border border-[var(--line)] p-4">
                             {/* Interval */}
                             <div>
                                 <p className="mb-2 text-sm font-medium text-[var(--ink)]">{t('agentSettings.heartbeat.interval')}</p>
@@ -275,8 +273,9 @@ export default function HeartbeatConfigCard({
                                             // blurs and commits the draft normally. See
                                             // issue #310.
                                             onMouseDown={retainFocusOnMouseDown}
+                                            aria-pressed={config.intervalMinutes === preset.value}
                                             onClick={() => selectPreset(preset.value)}
-                                            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                                            className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
                                                 config.intervalMinutes === preset.value
                                                     ? 'bg-[var(--accent)] text-[var(--on-accent)]'
                                                     : 'bg-[var(--paper-inset)] text-[var(--ink-secondary)] hover:bg-[var(--ink-faint)]'
@@ -319,6 +318,7 @@ export default function HeartbeatConfigCard({
                                     </div>
                                     <button
                                         type="button"
+                                        role="switch" aria-checked={!!config.activeHours} aria-label={t('agentSettings.heartbeat.activeHours')}
                                         onClick={toggleActiveHours}
                                         className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
                                             config.activeHours ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
@@ -336,51 +336,44 @@ export default function HeartbeatConfigCard({
                                     <div className="mt-2 flex flex-wrap items-center gap-2">
                                         <input
                                             type="time"
+                                            aria-label={t('agentSettings.heartbeat.startTime')}
                                             value={config.activeHours.start}
                                             onChange={e => updateActiveHours({ start: e.target.value })}
-                                            className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                                            className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                                         />
                                         <span className="text-xs text-[var(--ink-muted)]">{t('agentSettings.heartbeat.to')}</span>
                                         <input
                                             type="time"
+                                            aria-label={t('agentSettings.heartbeat.endTime')}
                                             value={config.activeHours.end}
                                             onChange={e => updateActiveHours({ end: e.target.value })}
-                                            className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                                            className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                                         />
                                         {/* Custom timezone dropdown */}
                                         <div className="relative">
                                             <button
                                                 type="button"
+                                                ref={timezoneButton} aria-expanded={tzOpen}
                                                 onClick={() => setTzOpen(!tzOpen)}
-                                                className="flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-xs text-[var(--ink)] hover:border-[var(--line-strong)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                                                className="flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] hover:border-[var(--line-strong)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                                             >
                                                 <span>{selectedTz?.label || config.activeHours.timezone}</span>
                                                 <ChevronDownIcon className="h-3 w-3 text-[var(--ink-subtle)]" />
                                             </button>
-                                            {tzOpen && (
-                                                <>
-                                                    <div className="fixed inset-0 z-40" onMouseDown={(e) => { if (e.target === e.currentTarget) setTzOpen(false); }} />
-                                                    <div className="absolute left-0 top-8 z-50 w-56 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-1 shadow-lg">
-                                                        {COMMON_TIMEZONES.map(tz => (
-                                                            <button
-                                                                key={tz.value}
-                                                                type="button"
-                                                                onClick={() => {
-                                                                    updateActiveHours({ timezone: tz.value });
-                                                                    setTzOpen(false);
-                                                                }}
-                                                                className={`flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                                                                    config.activeHours?.timezone === tz.value
-                                                                        ? 'bg-[var(--accent-warm-muted)] text-[var(--accent)]'
-                                                                        : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
-                                                                }`}
-                                                            >
-                                                                {tz.label}
-                                                            </button>
-                                                        ))}
-                                                    </div>
-                                                </>
-                                            )}
+                                            <Popover open={tzOpen} anchorRef={timezoneButton} placement="bottom-start"
+                                                onClose={() => setTzOpen(false)} className="w-60 overflow-y-auto rounded-xl p-1">
+                                                {COMMON_TIMEZONES.map(tz => (
+                                                    <button key={tz.value} type="button" aria-pressed={config.activeHours?.timezone === tz.value}
+                                                        onClick={() => {
+                                                            updateActiveHours({ timezone: tz.value });
+                                                            setTzOpen(false);
+                                                            timezoneButton.current?.focus({ preventScroll: true });
+                                                        }}
+                                                        className="block w-full rounded-lg px-2.5 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent-warm-muted)] aria-pressed:text-[var(--accent-warm)]">
+                                                        {tz.label}
+                                                    </button>
+                                                ))}
+                                            </Popover>
                                         </div>
                                     </div>
                                 )}
