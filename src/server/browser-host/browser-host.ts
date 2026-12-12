@@ -105,13 +105,25 @@ function jsonError(status: number, code: string, message: string): Response {
   });
 }
 
-function browserConnectionError(error: unknown): { status: number; code: string; message: string } {
+// Only product-controlled diagnostics may cross the Host boundary. Native
+// errors can include workspace paths, import URLs and capability material.
+const initializationFailures = {
+  BROWSER_ARTIFACT_ROOT_INVALID: 'Check workspace permissions and the .myagents/browser-artifacts directory',
+  BROWSER_CONTROL_LOAD_FAILED: 'Could not load bundled Playwright control modules. Check the MyAgents installation',
+  BROWSER_BACKEND_INIT_FAILED: 'Playwright MCP backend initialization failed before Chromium launch',
+  BROWSER_TRANSPORT_FAILED: 'Could not connect the browser MCP transport',
+};
+
+class BrowserInitializationError extends Error {
+  constructor(readonly code: keyof typeof initializationFailures, cause: unknown) {
+    super(initializationFailures[code], { cause });
+  }
+}
+
+function browserCloseError(error: unknown): { status: number; code: string; message: string } {
   const message = error instanceof Error ? error.message : '';
   const messageCode = /^(BROWSER_[A-Z_]+):/.exec(message)?.[1];
   const code = error instanceof Error && error.name !== 'Error' ? error.name : (messageCode ?? '');
-  if (code === 'BROWSER_CONTEXT_CLOSE_FAILED') {
-    return { status: 500, code, message: 'The browser could not be closed safely' };
-  }
   if (code === 'BROWSER_IDENTITY_CHECKPOINT_FAILED') {
     return { status: 503, code, message: 'Browser login state could not be confirmed' };
   }
@@ -119,9 +131,9 @@ function browserConnectionError(error: unknown): { status: number; code: string;
     return { status: 503, code, message: 'Browser resources are not ready' };
   }
   return {
-    status: 503,
-    code: 'BROWSER_CONNECTION_FAILED',
-    message: 'Browser MCP connection could not start',
+    status: 500,
+    code: 'BROWSER_CONTEXT_CLOSE_FAILED',
+    message: 'The browser could not be closed safely',
   };
 }
 
@@ -270,11 +282,15 @@ export class PlaywrightBrowserHost {
       try {
         connection = await this.createConnection(token, binding);
       } catch (error) {
-        const failure = browserConnectionError(error);
-        console.warn(
-          `[browser-host] connection=failed code=${failure.code} error=${error instanceof Error ? error.name : 'unknown'}`,
-        );
-        return jsonError(failure.status, failure.code, failure.message);
+        const failure = error instanceof BrowserInitializationError
+          ? error
+          : new BrowserInitializationError('BROWSER_TRANSPORT_FAILED', error);
+        const cause = failure.cause;
+        const reason = cause instanceof Error && 'code' in cause && typeof cause.code === 'string'
+          && ['EACCES', 'EPERM', 'ENOENT', 'ELOOP', 'ENOTDIR', 'ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND'].includes(cause.code)
+          ? ` reason=${cause.code}` : '';
+        console.warn(`[browser-host] connection=failed code=${failure.code}${reason} ${failure.message}`);
+        return jsonError(503, failure.code, failure.message);
       }
     } else {
       return jsonError(400, 'BROWSER_CONNECTION_REQUIRED', 'MCP session id is required');
@@ -322,7 +338,7 @@ export class PlaywrightBrowserHost {
           try {
             await this.dependencies.registry.closeSessionContext(connection.binding.productSessionId);
           } catch (error) {
-            const failure = browserConnectionError(error);
+            const failure = browserCloseError(error);
             return jsonError(failure.status, failure.code, failure.message);
           }
         } else {
@@ -372,29 +388,13 @@ export class PlaywrightBrowserHost {
     token: string,
     binding: VerifiedBrowserCapability,
   ): Promise<HostConnection> {
-    const compiled = compileBrowserRuntimeSettings(
-      binding.productSessionId,
-      binding.workspacePath,
-    );
-    const abortController = new AbortController();
-    this.dependencies.registry.retainConnection(binding.productSessionId);
-    let server: Server;
+    let compiled: ReturnType<typeof compileBrowserRuntimeSettings>;
     try {
-      const { createConnection } = await import('@playwright/mcp');
-      server = await createConnection(
-        compiled.connectionConfig,
-        () => this.dependencies.registry.getContext(
-          connection.binding,
-          // An HTTP abort can arrive before the lazy factory registers a
-          // Registry waiter. Preserve that cancellation through acquisition.
-          AbortSignal.any([abortController.signal, ...connection.activeToolSignals]),
-        ),
-      );
+      compiled = compileBrowserRuntimeSettings(binding.productSessionId, binding.workspacePath);
     } catch (error) {
-      this.dependencies.registry.releaseConnection(binding.productSessionId);
-      throw error;
+      throw new BrowserInitializationError('BROWSER_ARTIFACT_ROOT_INVALID', error);
     }
-    bindAuthorizedWorkspaceRoot(server, binding.workspacePath);
+    const abortController = new AbortController();
     let assignedSessionId: string | null = null;
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
@@ -411,6 +411,26 @@ export class PlaywrightBrowserHost {
         void this.closeConnection(sessionId);
       },
     });
+    this.dependencies.registry.retainConnection(binding.productSessionId);
+    let server: Server;
+    let phase: keyof typeof initializationFailures = 'BROWSER_CONTROL_LOAD_FAILED';
+    try {
+      const { createConnection } = await import('@playwright/mcp');
+      phase = 'BROWSER_BACKEND_INIT_FAILED';
+      server = await createConnection(
+        compiled.connectionConfig,
+        () => this.dependencies.registry.getContext(
+          connection.binding,
+          // An HTTP abort can arrive before the lazy factory registers a
+          // Registry waiter. Preserve that cancellation through acquisition.
+          AbortSignal.any([abortController.signal, ...connection.activeToolSignals]),
+        ),
+      );
+      bindAuthorizedWorkspaceRoot(server, binding.workspacePath);
+    } catch (error) {
+      this.dependencies.registry.releaseConnection(binding.productSessionId);
+      throw new BrowserInitializationError(phase, error);
+    }
     const connection: HostConnection = {
       token,
       binding,
