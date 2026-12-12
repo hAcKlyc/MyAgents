@@ -1,5 +1,5 @@
 {
-  "version": "0.177.1",
+  "version": "0.177.3",
   "source": "Extracted from the pinned darwin-arm64 npm binary: codex app-server generate-json-schema --experimental --out <dir>",
   "serverRequestMethods": [
     "item/commandExecution/requestApproval",
