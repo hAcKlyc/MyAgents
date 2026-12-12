@@ -739,6 +739,7 @@
     "placeholder": "Add context or reply to the Agent…",
     "send": "Send comment",
     "notificationTarget": "Comment opened from notification",
+    "navigationDeferred": "The requested task will open when you close this panel.",
     "taskNotFound": "This task no longer exists",
     "commentNotFound": "This comment no longer exists; showing the latest task activity",
     "admission": {

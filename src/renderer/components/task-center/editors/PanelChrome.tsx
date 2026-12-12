@@ -12,7 +12,8 @@
 // Spacing constants are exported so callers compose with `${SECTION_GAP}`
 // instead of pasting `space-y-7` and slowly drifting apart again.
 
-import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
+import { dismissTopmost } from '@/utils/closeLayer';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -202,19 +203,23 @@ export function PanelFooter({
 /** Esc closes / Cmd|Ctrl+Enter submits. Exempts the input being focused
  *  via IME composition (composing CJK should not trigger submit). */
 export function usePanelKeys(opts: {
+  zIndex: number;
   onClose?: () => void;
   onSubmit?: () => void;
   /** When true, Cmd/Ctrl+Enter is ignored. */
   disabled?: boolean;
 }): void {
   const { onClose, onSubmit, disabled } = opts;
-  const ownerActive = useOverlayOwnerActive();
+  const isTopmost = useCloseLayer(() => {
+    onClose?.();
+    return true;
+  }, opts.zIndex, { deferNavigation: true });
   useEffect(() => {
-    if (!ownerActive) return;
     const handler = (e: KeyboardEvent) => {
-      if (isImeComposingEvent(e)) return;
-      if (e.key === 'Escape' && onClose) {
-        onClose();
+      if (e.defaultPrevented || isImeComposingEvent(e) || (e.key !== 'Escape' && e.key !== 'Enter') || !isTopmost()) return;
+      if (e.key === 'Escape' && onClose && dismissTopmost()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         return;
       }
       if (
@@ -224,12 +229,13 @@ export function usePanelKeys(opts: {
         (e.metaKey || e.ctrlKey)
       ) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onSubmit();
       }
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [onClose, onSubmit, disabled, ownerActive]);
+  }, [onClose, onSubmit, disabled, isTopmost]);
 }
 
 // ─────────────────────────────────────────────────────────────────────────

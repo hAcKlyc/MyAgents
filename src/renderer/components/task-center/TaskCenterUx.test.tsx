@@ -5,13 +5,14 @@ import type { SessionMetadata } from '@/api/sessionClient';
 import type { Task } from '@/../shared/types/task';
 
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
-import { dismissTopmost } from '@/utils/closeLayer';
+import { dismissTopmost, registerCloseLayer } from '@/utils/closeLayer';
 import { DispatchTaskDialog } from './DispatchTaskDialog';
 import { TaskEditPanel } from './TaskEditPanel';
 import { TaskDocBlock } from './TaskDocBlock';
 import { TaskSessionsList } from './TaskSessionsList';
 import { TaskStatusBadge } from './TaskStatusBadge';
 import { TaskListPanel } from './TaskListPanel';
+import TaskCenter from '@/pages/TaskCenter';
 import { TaskItemActions } from './views/TaskItemActions';
 import { actions, __setTaskCenterSessionsForTest } from '@/hooks/taskCenterStore';
 
@@ -52,6 +53,7 @@ vi.mock('@/api/taskCenter', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/taskCenter')>();
   return {
     ...actual,
+    taskCenterAvailable: () => true,
     taskGetRunStats: taskApiMocks.taskGetRunStats,
     taskGet: taskApiMocks.taskGet,
     taskGetCommentContext: taskApiMocks.context,
@@ -67,6 +69,15 @@ vi.mock('@/api/taskCenter', async (importOriginal) => {
     taskUpdate: taskApiMocks.taskUpdate,
     taskWriteDoc: taskApiMocks.taskWriteDoc,
   };
+});
+
+vi.mock('@/components/WorkspaceConfigPanel', async () => {
+  const { useCloseLayer } = await import('@/hooks/useCloseLayer');
+  function Settings({ onClose }: { onClose: () => void }) {
+    useCloseLayer(() => { onClose(); return true; }, 200, { deferNavigation: true });
+    return <input aria-label="设置草稿" />;
+  }
+  return { default: Settings };
 });
 
 vi.mock('@/analytics', () => ({
@@ -112,18 +123,24 @@ vi.mock('./views/TaskListRow', () => ({
   TaskListRow: ({
     task,
     sessionPath,
+    onEdit,
+    onWorkspace,
     onRun,
     onRerun,
     onDelete,
   }: {
     task?: Task;
     sessionPath?: string | null;
+    onEdit?: () => void;
+    onWorkspace?: () => void;
     onRun?: () => void;
     onRerun?: () => void;
     onDelete?: () => void;
   }) => (
     <div>
       <span>{task?.name}</span>
+      {onEdit && <button onClick={onEdit}>编辑测试任务</button>}
+      <button onClick={onWorkspace}>查看工作区</button>
       {sessionPath && <button type="button">查看会话详情</button>}
       <button type="button" onClick={onDelete}>删除测试任务</button>
       <button type="button" title="更多操作">
@@ -441,6 +458,53 @@ describe('Task Center UX refinements', () => {
     expect(taskApiMocks.getSessions).toHaveBeenCalledWith();
   });
 
+  it('keeps workspace settings mounted until the owner closes them before revealing a linked task', async () => {
+    const current = task();
+    const other = task({ id: 'other', name: '另一任务' });
+    taskApiMocks.taskList.mockResolvedValue([current]);
+    taskApiMocks.taskGet.mockResolvedValue(other);
+    taskApiMocks.comments.mockResolvedValue({ items: [] });
+    const consume = vi.fn();
+    const { rerender } = render(<TaskCenter isActive tabId="tasks" />);
+    fireEvent.click(await screen.findByText('查看工作区'));
+    const draft = await screen.findByLabelText('设置草稿');
+    fireEvent.change(draft, { target: { value: '未保存正文' } });
+    rerender(<TaskCenter isActive tabId="tasks" target={{ id: other.id, generation: 5 }} onTargetConsumed={consume} />);
+    expect(screen.getByLabelText('设置草稿')).toHaveValue('未保存正文');
+    expect(consume).not.toHaveBeenCalled();
+    expect(taskApiMocks.taskGet).not.toHaveBeenCalled();
+    act(() => { dismissTopmost(); });
+    await waitFor(() => expect(consume).toHaveBeenCalledExactlyOnceWith('tasks', 5));
+    expect(screen.getByText(other.name)).toBeVisible();
+  });
+
+  it.each(['task-1', 'task-2'])('waits for the dirty guard before navigating to a comment on %s', async taskId => {
+    const current = task({ status: 'stopped', executionMode: 'once' });
+    taskApiMocks.taskList.mockResolvedValue([current]);
+    taskApiMocks.taskGet.mockImplementation(async id => ({ ...current, id }));
+    taskApiMocks.comments.mockResolvedValue({ items: [] });
+    taskApiMocks.context.mockRejectedValue(new Error('comment not found'));
+    const consume = vi.fn();
+    const { rerender } = render(<TaskListPanel onCreateTask={vi.fn()} />);
+    fireEvent.click(await screen.findByText('编辑测试任务'));
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '未保存的修改' } });
+    rerender(<TaskListPanel onCreateTask={vi.fn()} onRouteConsumed={consume} pendingRoute={{
+      generation: 8, route: { version: 1, name: 'task.comment', params: { taskId, commentId: 'comment-8' } },
+    }} />);
+    expect(taskApiMocks.info).toHaveBeenCalledWith('关闭当前面板后，将打开目标任务。');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await screen.findByRole('button', { name: '继续编辑' });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('button', { name: '继续编辑' })).toBeNull();
+    expect(screen.getByDisplayValue('未保存的修改')).toBeVisible();
+    expect(taskApiMocks.context).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+    act(() => { dismissTopmost(); });
+    fireEvent.click(await screen.findByRole('button', { name: '放弃' }));
+    await waitFor(() => expect(consume).toHaveBeenCalledExactlyOnceWith(8));
+    expect(taskApiMocks.context).toHaveBeenCalledExactlyOnceWith(taskId, 'comment-8');
+  });
+
   it('returns to the latest timeline when the notification comment is gone', async () => {
     const linked = task();
     taskApiMocks.taskList.mockResolvedValue([linked]);
@@ -589,6 +653,48 @@ describe('Task Center UX refinements', () => {
     expect(
       screen.queryByText('/Users/zhihu/.myagents/tasks/task-1/task.md'),
     ).not.toBeInTheDocument();
+  });
+
+  it.each(['Escape', 'submit'])('keeps %s available with an idle chat selection menu', async action => {
+    const unregister = registerCloseLayer(() => false, 300);
+    try {
+      const cancel = vi.fn();
+      render(<TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
+        onSaved={vi.fn()} onCancel={cancel} onError={vi.fn()} />);
+      const doc = await screen.findByDisplayValue('# Task body');
+      if (action === 'Escape') {
+        fireEvent.keyDown(doc, { key: 'Escape' });
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } else {
+        fireEvent.change(doc, { target: { value: '新的任务内容' } });
+        fireEvent.keyDown(doc, { key: 'Enter', ctrlKey: true });
+        await waitFor(() => expect(taskApiMocks.taskUpdate).toHaveBeenCalledTimes(1));
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  it.each(['Escape', 'close-layer', 'submit'])('routes %s only to the top creation dialog over a reactivated editor', async action => {
+    const close = vi.fn();
+    render(
+      <>
+        <DispatchTaskDialog initialMode="manual" defaultWorkspacePath="/Users/me/mino"
+          onClose={close} onDispatched={vi.fn()} onDiscuss={vi.fn()} />
+        <TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
+          onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />
+      </>,
+    );
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '未保存的修改' } });
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+    if (action === 'close-layer') act(() => { dismissTopmost(); });
+    else if (action === 'submit') fireEvent.keyDown(document, { key: 'Enter', metaKey: true });
+    else fireEvent.keyDown(document, { key: 'Escape' });
+    await act(async () => {});
+    expect(close).toHaveBeenCalledTimes(action === 'submit' ? 0 : 1);
+    expect(screen.queryByRole('button', { name: '继续编辑' })).toBeNull();
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+    expect(taskApiMocks.taskWriteDoc).not.toHaveBeenCalled();
   });
 
   it('starts the manual create form with one canonical task document and workspace configuration', async () => {

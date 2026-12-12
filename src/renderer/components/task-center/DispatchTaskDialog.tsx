@@ -25,7 +25,6 @@ import {
 import CustomSelect from '@/components/CustomSelect';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
-import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useConfig } from '@/hooks/useConfig';
 import { useTaskCenterData } from '@/hooks/useTaskCenterData';
 import { useToast } from '@/components/Toast';
@@ -96,11 +95,6 @@ export function DispatchTaskDialog({
   const requestClose = useCallback(() => {
     if (!busy) onClose();
   }, [busy, onClose]);
-  useCloseLayer(() => {
-    requestClose();
-    return true;
-  }, 210);
-
   const visibleProjects = useMemo(
     () => projects.filter(isProjectActiveForUser),
     [projects],
@@ -434,6 +428,7 @@ export function DispatchTaskDialog({
   // Esc closes, Cmd/Ctrl+Enter submits. Disabled flag mirrors the primary
   // button so a half-filled form can't be submitted via shortcut.
   usePanelKeys({
+    zIndex: 210,
     onClose: requestClose,
     onSubmit: handlePrimary,
     disabled: errors.length > 0 || busy,

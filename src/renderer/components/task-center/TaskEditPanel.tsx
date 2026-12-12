@@ -40,7 +40,6 @@ import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { useToast } from '@/components/Toast';
 import { isProjectActiveForUser } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
-import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useTaskCenterData } from '@/hooks/useTaskCenterData';
 import CustomSelect from '@/components/CustomSelect';
 import { matchesProject } from './taskProjection';
@@ -418,13 +417,6 @@ export function TaskEditPanel({
     onCancel();
   }, [saving, isDirty, onCancel]);
 
-  // The edit sheet is a distinct close layer above the detail Drawer. Cmd/Ctrl+W
-  // must unwind through the dirty guard instead of closing the whole Drawer.
-  useCloseLayer(() => {
-    requestCancel();
-    return true;
-  }, 230);
-
   const confirmDiscard = useCallback(() => {
     setShowDiscardConfirm(false);
     onCancel();
@@ -638,7 +630,8 @@ export function TaskEditPanel({
   // confirm dialog is itself an overlay layer (z-300 via ConfirmDialog),
   // so its own Esc handling is independent and won't double-close.
   usePanelKeys({
-    onClose: requestCancel,
+    zIndex: 207, // Inside detail (205), below the global creation portal (210).
+    onClose: showDiscardConfirm ? undefined : requestCancel,
     onSubmit: () => void handleSave(),
     disabled: errors.length > 0 || saving || showDiscardConfirm,
   });

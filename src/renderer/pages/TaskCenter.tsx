@@ -64,7 +64,6 @@ export default function TaskCenter({
   onStartRecording,
 }: Props) {
   const [settings, setSettings] = useState<{ path: string; id: string } | null>(null);
-  if (settings && (target || pendingRoute)) setSettings(null);
   const { t } = useTranslation('task');
   const { config, updateConfig } = useConfig();
   const [recordingRequestBusy, setRecordingRequestBusy] = useState(false);

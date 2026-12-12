@@ -53,7 +53,7 @@ describe.each(imeEvents)('text-input actions respect IME %j', ime => {
 });
 
 function PanelKeys({ submit, close }: { submit: () => void; close: () => void }) {
-  usePanelKeys({ onSubmit: submit, onClose: close });
+  usePanelKeys({ zIndex: 210, onSubmit: submit, onClose: close });
   return <input aria-label="Panel text" />;
 }
 function PopoverInput({ close }: { close: () => void }) {

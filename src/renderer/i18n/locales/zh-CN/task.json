@@ -739,6 +739,7 @@
     "placeholder": "补充信息或回复 Agent…",
     "send": "发送评论",
     "notificationTarget": "来自通知的目标评论",
+    "navigationDeferred": "关闭当前面板后，将打开目标任务。",
     "taskNotFound": "任务不存在或已被删除",
     "commentNotFound": "该评论不存在，已打开任务最新内容",
     "admission": {

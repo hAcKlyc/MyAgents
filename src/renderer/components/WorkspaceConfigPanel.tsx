@@ -223,7 +223,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
         else if (detailView.type !== 'none') handleBackFromDetail();
         else handleClose();
         return true;
-    }, 200);
+    }, 200, { deferNavigation: true });
 
     useEffect(() => {
         if (!ownerActive) return;

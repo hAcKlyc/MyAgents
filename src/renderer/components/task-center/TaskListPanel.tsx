@@ -1,7 +1,9 @@
 import type { ListTarget } from '@/features/task-center/tabContract';
 import { useTaskSessionLinks } from './useTaskSessionLinks';
 import { compareTasks, filterTasks, matchesProject, type TaskFilter, type TaskSort } from './taskProjection';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
+import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { FolderIcon, PlusIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
@@ -82,6 +84,12 @@ export function TaskListPanel({
   onCreateTask,
 }: Props) {
   const toast = useToast();
+  const ownerActive = useOverlayOwnerActive();
+  const covered = useSyncExternalStore(subscribeNavigationGuard, navigationDeferred);
+  // A settings panel can open its own newly created task. Only external
+  // navigation to the underlying global list must wait for that panel.
+  const blocked = !workspacePath && covered;
+  const deferredNotice = useRef<string | null>(null);
   const { t } = useTranslation('task');
   const toastRef = useRef(toast);
   useEffect(() => {
@@ -131,7 +139,16 @@ export function TaskListPanel({
   useEffect(() => {
     const params = pendingRoute?.route.name === 'task.comment' ? pendingRoute.route.params : null;
     const taskId = target?.id ?? params?.taskId;
-    if (!taskId) return;
+    if (!taskId || !ownerActive) return;
+    if (blocked || (!workspacePath && navigationDeferred())) {
+      const intent = target ? `task:${target.generation}` : `comment:${pendingRoute?.generation}`;
+      if (deferredNotice.current !== intent) {
+        deferredNotice.current = intent;
+        toastRef.current.info(t('comments.navigationDeferred'));
+      }
+      return;
+    }
+    deferredNotice.current = null;
     let cancelled = false;
     const consume = () => {
       if (target) onTargetConsumed?.(tabId ?? '', target.generation);
@@ -143,7 +160,7 @@ export function TaskListPanel({
     setTargetRouteGeneration(null);
     void taskGet(taskId)
       .then(fresh => {
-        if (cancelled) return;
+        if (cancelled || (!workspacePath && navigationDeferred())) return;
         if (!fresh || fresh.deleted || fresh.status === 'deleted' || isManagedScheduledJob(fresh) ||
             !inWorkspace(fresh)) {
           setSelectedTask(null);
@@ -169,7 +186,7 @@ export function TaskListPanel({
     return () => {
       cancelled = true;
     };
-  }, [onRouteConsumed, pendingRoute, routeRetryNonce, t, target, tabId, onTargetConsumed, inWorkspace]);
+  }, [ownerActive, blocked, workspacePath, onRouteConsumed, pendingRoute, routeRetryNonce, t, target, tabId, onTargetConsumed, inWorkspace]);
 
   const reload = useCallback(async () => {
     if (reloadInflightRef.current) {
@@ -224,14 +241,14 @@ export function TaskListPanel({
   const intentAutofocus = pendingIntent?.autofocusSearch ?? false;
   const intentConsumed = pendingIntent?.consumed ?? false;
   useEffect(() => {
-    if (!intentAutofocus || intentNonce === 0 || intentConsumed) return;
+    if (!ownerActive || blocked || !intentAutofocus || intentNonce === 0 || intentConsumed) return;
     const raf = requestAnimationFrame(() => {
       if (!searchInputRef.current) return;
       searchInputRef.current.focus();
       onSearchIntentConsumed?.(intentNonce);
     });
     return () => cancelAnimationFrame(raf);
-  }, [intentAutofocus, intentConsumed, intentNonce, onSearchIntentConsumed]);
+  }, [ownerActive, blocked, intentAutofocus, intentConsumed, intentNonce, onSearchIntentConsumed]);
 
 
   // Lifecycle projections are transient, so every Task mutation event refetches
@@ -592,7 +609,7 @@ export function TaskListPanel({
             if (targetRouteGeneration !== null && pendingRoute?.generation === targetRouteGeneration) onRouteConsumed?.(targetRouteGeneration);
             setTargetRouteGeneration(null);
           }}
-          targetCommentId={targetCommentId}
+          targetCommentId={pendingRoute && (blocked || !ownerActive) ? null : targetCommentId}
           targetGeneration={targetRouteGeneration}
           onTargetCommentReady={found => {
             if (!found) {

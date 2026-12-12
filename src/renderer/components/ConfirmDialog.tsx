@@ -47,7 +47,7 @@ export default function ConfirmDialog({
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('common');
     // Cmd+W dismissal: z-[300] matches the component's CSS z-index
-    useCloseLayer(() => { onCancel(); return true; }, 300);
+    useCloseLayer(() => { onCancel(); return true; }, 300, { deferNavigation: true });
 
     // Support both old and new props
     const finalConfirmText = confirmText || confirmLabel || t('actions.confirm');
