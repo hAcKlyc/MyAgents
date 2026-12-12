@@ -456,13 +456,13 @@ describe('SimpleChatInput send paths', () => {
       name: 'Claude Code',
       runtime: 'claude-code' as const,
       modes: CC_PERMISSION_MODES,
-      expectedIcons: ['file-edit', 'lock-open', 'ban'],
+      expectedIcons: ['shield-question', 'lock-open', 'ban'],
     },
     {
       name: 'Codex',
       runtime: 'codex' as const,
       modes: CODEX_PERMISSION_MODES,
-      expectedIcons: ['file-edit', 'shield-check', 'lock-open'],
+      expectedIcons: ['shield-question', 'shield-check', 'lock-open'],
     },
   ])('maps $name permission boundaries to the shared line icon vocabulary', async ({ runtime, modes, expectedIcons }) => {
     await i18n.changeLanguage('zh-CN');
