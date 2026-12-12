@@ -542,6 +542,7 @@ impl SessionIndexState {
             .map_err(|e| tantivy_error("reload V2 index", e))?;
         let bytes = transcript.valid_bytes;
         let revision = transcript.revision;
+        let clean_tail = transcript.tail == session_transcript::Tail::Clean;
         let tail = format!("{:?}", transcript.tail);
         // Only a committed index owns the new cursor. Eviction is safe: a
         // subsequent observation rebuilds from the authoritative file.
@@ -554,9 +555,15 @@ impl SessionIndexState {
             }
             cursors.push_back((session_id.to_owned(), transcript));
         }
+        // Startup already reports aggregate count/time, and the watcher
+        // reports changed batches. Retain details for slow or partial reads.
+        let duration_ms = elapsed_ms(started);
+        if clean_tail && duration_ms < 500.0 {
+            return Ok(());
+        }
         emit_perf_trace(
             PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_v2")
-                .duration_ms(elapsed_ms(started))
+                .duration_ms(duration_ms)
                 .session_id(Some(session_id))
                 .count(touched.len() as u64)
                 .size_bytes(bytes)

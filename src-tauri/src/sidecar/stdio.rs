@@ -40,7 +40,16 @@ pub(crate) fn classify_sidecar_stderr(line: &str) -> SidecarStderrLevel {
     // openclaw plugin reached for an SDK method the bridge doesn't
     // implement. They are expected (the shim is intentionally partial)
     // but worth keeping visible at WARN level for plugin developers.
-    if head.starts_with("[sdk-shim]") {
+    // Node emits the diagnostic and its trace hint on separate lines. Match
+    // the runtime prefix exactly so embedded user text cannot demote errors.
+    let experimental_warning = head
+        .strip_prefix("(node:")
+        .and_then(|rest| rest.split_once(") ExperimentalWarning: "))
+        .is_some_and(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    if head.starts_with("[sdk-shim]")
+        || experimental_warning
+        || head == "(Use `node --trace-warnings ...` to show where the warning was created)"
+    {
         return SidecarStderrLevel::Warn;
     }
     SidecarStderrLevel::Error
@@ -49,6 +58,27 @@ pub(crate) fn classify_sidecar_stderr(line: &str) -> SidecarStderrLevel {
 #[cfg(test)]
 mod stderr_classifier_tests {
     use super::*;
+
+    #[test]
+    fn node_experimental_warnings_and_hints_are_not_failures() {
+        for line in [
+            "(node:57645) ExperimentalWarning: stripTypeScriptTypes is an experimental feature and might change at any time",
+            "(Use `node --trace-warnings ...` to show where the warning was created)",
+        ] {
+            assert!(matches!(classify_sidecar_stderr(line), SidecarStderrLevel::Warn));
+        }
+        for line in [
+            "(node:57645) UnhandledPromiseRejection: failed",
+            "Error: (node:57645) ExperimentalWarning: nested",
+            "(node:abc) ExperimentalWarning: invalid",
+            "Error: use --trace-warnings",
+        ] {
+            assert!(matches!(
+                classify_sidecar_stderr(line),
+                SidecarStderrLevel::Error
+            ));
+        }
+    }
 
     #[test]
     fn anchored_prefixes_demote_only_when_at_line_start() {

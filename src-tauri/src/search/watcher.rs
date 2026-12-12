@@ -216,9 +216,13 @@ fn run_watcher(data_dir: PathBuf, session_index: Arc<SessionIndex>) -> Result<()
                 ulog_warn!("[search] reindex_session({}) failed: {}", id, e);
             }
         }
+        let duration_ms = elapsed_ms(trace_started);
+        if changed_count + deleted_count == 0 && error_count == 0 && duration_ms < 500.0 {
+            continue;
+        }
         emit_perf_trace(
             PerfTrace::new(PerfTraceName::BackgroundJob, "search_watcher_batch")
-                .duration_ms(elapsed_ms(trace_started))
+                .duration_ms(duration_ms)
                 .count(changed_count + deleted_count)
                 .status(if error_count == 0 { "ok" } else { "error" })
                 .detail("changed", changed_count)
