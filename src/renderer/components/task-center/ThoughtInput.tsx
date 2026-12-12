@@ -22,6 +22,7 @@ import {
 } from 'react';
 import { HashIcon, MicIcon, EditIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
+import { navigationDeferred } from '@/utils/closeLayer';
 import { thoughtCreate } from '@/api/taskCenter';
 import Tip from '@/components/Tip';
 import { Popover } from '@/components/ui/Popover';
@@ -32,6 +33,13 @@ import {
   tagBodyEndOffset,
 } from '@/utils/parseThoughtTags';
 import type { Thought } from '@/../shared/types/thought';
+
+// A tab can reactivate underneath an App-level dialog. Check at the time
+// of the focus/keyboard action, including after the layout frame.
+export function recordInputBlocked(): boolean {
+  return navigationDeferred() || Array.from(document.querySelectorAll('[aria-modal="true"], [data-overlay-backdrop]'))
+    .some(dialog => dialog.getClientRects().length > 0);
+}
 
 export interface ThoughtInputHandle {
   /** Programmatically focus the textarea. Mirrors SimpleChatInputHandle so
@@ -260,7 +268,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
-        focus: () => textareaRef.current?.focus(),
+        focus: () => { if (!recordInputBlocked()) textareaRef.current?.focus(); },
       }),
       [],
     );
@@ -298,7 +306,9 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       // Defer one frame so the focus lands after the tab's layout pass
       // and the textarea is actually part of the visible tree (the
       // hidden-tab branch uses `content-visibility: hidden`).
-      const raf = requestAnimationFrame(() => textareaRef.current?.focus());
+      const raf = requestAnimationFrame(() => {
+        if (!recordInputBlocked()) textareaRef.current?.focus();
+      });
       return () => cancelAnimationFrame(raf);
     }, [autoFocus]);
 
@@ -432,7 +442,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
     const submitting = useRef(false);
     const handleSubmit = useCallback(async () => {
       const content = value.trim();
-      if (!content || interactionBusy || submitting.current) return;
+      if (!content || interactionBusy || submitting.current || recordInputBlocked()) return;
       submitting.current = true;
       setBusy(true);
       setError(null);
@@ -445,7 +455,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
         setTagMenu(null);
         onCreated?.(t);
         if (variant === 'compact') requestAnimationFrame(() => {
-          if (textareaRef.current?.getClientRects().length && document.activeElement === document.body) textareaRef.current.focus();
+          if (textareaRef.current?.getClientRects().length && document.activeElement === document.body && !recordInputBlocked()) textareaRef.current.focus();
         });
       } catch (e) {
         setError(String(e));
@@ -460,7 +470,8 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
         // Skip all custom key handling during IME composition — otherwise
         // pressing Enter to commit a pinyin candidate would instead pick a
         // tag suggestion (or submit).
-        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if ((tagMenu || e.key === 'Enter') && recordInputBlocked()) return;
 
         if (tagMenu && filteredTags.length > 0) {
           if (e.key === 'ArrowDown') {

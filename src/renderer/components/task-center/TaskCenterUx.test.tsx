@@ -7,6 +7,8 @@ import type { Task } from '@/../shared/types/task';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { dismissTopmost, registerCloseLayer } from '@/utils/closeLayer';
 import { DispatchTaskDialog } from './DispatchTaskDialog';
+import { SidebarOrderDialog, type NavItem } from '../global-sidebar/SidebarOrderDialog';
+import { DEFAULT_NAV_ORDER, type NavId } from '@/utils/globalSidebarPreference';
 import { TaskEditPanel } from './TaskEditPanel';
 import { TaskDocBlock } from './TaskDocBlock';
 import { TaskSessionsList } from './TaskSessionsList';
@@ -653,6 +655,25 @@ describe('Task Center UX refinements', () => {
     expect(
       screen.queryByText('/Users/zhihu/.myagents/tasks/task-1/task.md'),
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps sidebar customization above a task editor on tab reactivation', async () => {
+    const close = vi.fn();
+    const items = Object.fromEntries<NavItem>(DEFAULT_NAV_ORDER.map(label => [
+      label, { label, icon: null, open: vi.fn() },
+    ])) as Record<NavId, NavItem>;
+    render(<>
+      <SidebarOrderDialog order={[...DEFAULT_NAV_ORDER]} items={items} onClose={close}
+        onSave={() => true} onChange={vi.fn()} />
+      <TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
+        onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />
+    </>);
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '未保存的修改' } });
+    fireEvent.keyDown(document, { key: 'Enter', metaKey: true });
+    await act(async () => {});
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+    act(() => { dismissTopmost(); });
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it.each(['Escape', 'submit'])('keeps %s available with an idle chat selection menu', async action => {

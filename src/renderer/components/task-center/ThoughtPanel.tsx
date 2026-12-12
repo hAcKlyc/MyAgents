@@ -1,10 +1,8 @@
-// ThoughtPanel — left column of Task Center: Thought stream.
-// Owns its own section header (icon + label + search toggle) so the search
-// box is collapsed by default and matches the "最近历史" / "工作区文件管理"
-// interaction pattern.
+// Records tab: fixed composer with an independently scrolling history.
 
+import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import CustomSelect from '@/components/CustomSelect';
 import type { ListTarget } from '@/features/task-center/tabContract';
 import { thoughtGet } from '@/api/taskCenter';
@@ -23,8 +21,8 @@ import {
   taskCenterAvailable,
 } from '@/api/taskCenter';
 import { SearchPill } from './SearchPill';
-import { ThoughtInput } from './ThoughtInput';
-import { ThoughtCard } from './ThoughtCard';
+import { ThoughtInput, recordInputBlocked } from './ThoughtInput';
+import { ThoughtCard, type NoteEdit } from './ThoughtCard';
 import { AudioRecordCard } from './AudioRecordCard';
 import { ThoughtBulkBar } from './ThoughtBulkBar';
 import ConfirmDialog from '@/components/ConfirmDialog';
@@ -85,6 +83,17 @@ export function ThoughtPanel({
   onStartRecording,
   recordingBusy = false,
 }: Props) {
+  // Rows unmount when scrolling or revealing a source in another archive
+  // scope. Only this records tab owns unsaved edits, keyed by stable id.
+  const [edits, setEdits] = useState(() => new Map<string, NoteEdit>());
+  const changeEdit = useCallback((id: string, edit?: NoteEdit) => {
+    setEdits(previous => {
+      const next = new Map(previous);
+      if (edit) next.set(id, edit);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
   const [thoughts, setThoughts] = useState<Thought[]>([]);
   const [audioRecords, setAudioRecords] = useState<RecordSummary[]>([]);
   const [kindFilter, setKindFilter] = useState<'all' | 'text' | 'audio'>('all');
@@ -202,8 +211,9 @@ export function ThoughtPanel({
     if (refreshKey !== '0') void reload();
   }, [reload, refreshKey]);
 
+  const covered = useSyncExternalStore(subscribeNavigationGuard, navigationDeferred);
   useEffect(() => {
-    if (!target || refreshKey === '0') return;
+    if (!target || refreshKey === '0' || covered || navigationDeferred()) return;
     let live = true;
     void thoughtGet(target.id).then(note => {
       if (!live) return;
@@ -215,13 +225,13 @@ export function ThoughtPanel({
       if (live) onTargetConsumed?.(tabId ?? '', target.generation);
     });
     return () => { live = false; };
-  }, [refreshKey, target, tabId, onTargetConsumed, reveal, reload, t, toast]);
+  }, [covered, refreshKey, target, tabId, onTargetConsumed, reveal, reload, t, toast]);
 
   useEffect(() => {
     if (refreshKey === '0') return;
     const shortcut = (event: KeyboardEvent) => {
       if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || isImeComposingEvent(event)) return;
-      if (Array.from(document.querySelectorAll('[aria-modal="true"]')).some(dialog => dialog.getClientRects().length > 0) || (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]'))) return;
+      if (recordInputBlocked() || (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]'))) return;
       const key = event.key.toLowerCase();
       if (key !== 'f' && key !== '/') return;
       event.preventDefault();
@@ -351,17 +361,18 @@ export function ThoughtPanel({
   // mode" affordances). Listener only attaches while in select mode so
   // we don't compete with other Escape consumers (e.g. open dialogs).
   useEffect(() => {
-    if (!selectMode) return;
+    if (!selectMode || refreshKey === '0') return;
     const handler = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
-      if (e.key === 'Escape' && !confirmDeleteOpen) {
-        e.stopPropagation();
+      if (e.key === 'Escape' && !e.defaultPrevented && !confirmDeleteOpen && !recordInputBlocked()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         exitSelectMode();
       }
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [selectMode, confirmDeleteOpen, exitSelectMode]);
+  }, [selectMode, refreshKey, confirmDeleteOpen, exitSelectMode]);
 
   // Resetting selection on filter change avoids "I selected 5 thoughts
   // then switched to #维护 and now my action bar says '5 selected' but
@@ -799,6 +810,8 @@ export function ThoughtPanel({
                 {item.kind === 'text' ? (
                   <ThoughtCard
                     thought={item.thought}
+                    edit={edits.get(item.thought.id)}
+                    onEditChange={next => changeEdit(item.thought.id, next)}
                     onChanged={(next) =>
                       handleCardChanged(item.thought.id, next)
                     }

@@ -45,7 +45,7 @@ export function SidebarOrderDialog({ order, items, onChange, onClose, onSave }: 
     if (drag) cancelDrag();
     else onClose();
     return true;
-  }, 230);
+  }, 230, { deferNavigation: true });
   useEffect(() => { list.current?.querySelector<HTMLElement>('[data-entry]')?.focus(); }, []);
   return (
     <OverlayBackdrop portal className="z-[230] p-4" onClose={onClose}>

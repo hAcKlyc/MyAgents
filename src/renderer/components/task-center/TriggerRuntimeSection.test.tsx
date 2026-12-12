@@ -157,8 +157,11 @@ describe('TriggerRuntimeSection', () => {
       <TaskDetailOverlay task={task} onClose={onClose} />
     </OverlayOwnerActiveContext.Provider>;
     const view = render(tree(true));
+    fireEvent.click(screen.getByTitle('更多操作'));
+    expect(screen.getByTitle('更多操作')).toHaveAttribute('aria-expanded', 'true');
     view.rerender(tree(false));
     view.rerender(tree(true));
+    expect(screen.getByTitle('更多操作')).toHaveAttribute('aria-expanded', 'false');
     const cleanup = registerCloseLayer(closeSettings, 200);
     try {
       fireEvent.keyDown(document, { key: 'Escape' });
@@ -179,6 +182,21 @@ describe('TriggerRuntimeSection', () => {
     fireEvent.click(screen.getByRole('button', { name: '立即执行 AI' }));
     fireEvent.click(screen.getByRole('button', { name: '立刻执行' }));
     await waitFor(() => expect(detailApiMocks.taskRunNow).toHaveBeenCalledExactlyOnceWith(task.id));
+  });
+
+  it('dismisses the actual overflow menu before the detail drawer', async () => {
+    const task = commandTask();
+    detailApiMocks.taskGet.mockResolvedValue(task);
+    const onClose = vi.fn();
+    render(<TaskDetailOverlay task={task} onClose={onClose} />);
+    const more = screen.getByTitle('更多操作');
+    fireEvent.click(more);
+    expect(more).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(more).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
   it('confirms a run-now from the menu without changing the schedule or rerunning the lifecycle', async () => {

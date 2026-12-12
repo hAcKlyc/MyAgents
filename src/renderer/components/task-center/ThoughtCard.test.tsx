@@ -3,7 +3,13 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Thought } from '@/../shared/types/thought';
-import { ThoughtCard } from './ThoughtCard';
+import { useState, type ComponentProps } from 'react';
+import { ThoughtCard as Card, type NoteEdit } from './ThoughtCard';
+
+function ThoughtCard(props: Omit<ComponentProps<typeof Card>, 'onEditChange'>) {
+  const [edit, setEdit] = useState<NoteEdit>();
+  return <Card {...props} edit={edit} onEditChange={setEdit} />;
+}
 
 const remove = vi.hoisted(() => vi.fn());
 vi.mock('@/api/taskCenter', () => ({ thoughtDelete: remove }));

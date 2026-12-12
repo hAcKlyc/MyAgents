@@ -1,6 +1,6 @@
 // TaskItemActions — single "…" overflow button that carries every action
 // available on a task row (run / stop / rerun / open detail / delete).
-// Shared by both the card and list views.
+// Shared by the global list and workspace settings.
 //
 // Prior iteration had a separate primary-action button next to the "…" —
 // that meant the per-status button changed shape under the user's cursor
@@ -18,10 +18,29 @@ import {
   StopIcon,
   TrashIcon,
 } from '@/components/icons';
+import { useEffect, useState } from 'react';
+import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
+import { registerCloseLayer } from '@/utils/closeLayer';
 import { useTranslation } from 'react-i18next';
 
-import { DropdownMenu, type DropdownMenuItem, type DropdownMenuSection } from '@/components/ui/DropdownMenu';
+import { DropdownMenu, type DropdownMenuProps, type DropdownMenuItem, type DropdownMenuSection } from '@/components/ui/DropdownMenu';
 import type { Task, TaskExecutionState, TaskStatus } from '@/../shared/types/task';
+
+// Escape and Cmd+W must dismiss the menu before its drawer or settings panel.
+export function TaskActionMenu({ zIndex = 204, ...props }: DropdownMenuProps) {
+  const [open, setOpen] = useState(false);
+  const active = useOverlayOwnerActive();
+  // Reset during the transition: the next activation may target another task.
+  if (open && !active) setOpen(false);
+  useEffect(() => {
+    if (!open || !active) return;
+    return registerCloseLayer(() => {
+      setOpen(false);
+      return true;
+    }, zIndex);
+  }, [open, active, zIndex]);
+  return <DropdownMenu {...props} zIndex={zIndex} open={open} onOpenChange={setOpen} />;
+}
 
 export interface TaskItemActionsProps {
   variant: 'task' | 'legacy';
@@ -113,7 +132,7 @@ export function TaskItemActions({
     { items: destructiveGroup },
   ];
 
-  return <DropdownMenu sections={sections} size="sm" disabled={busy} minWidth={140} />;
+  return <TaskActionMenu sections={sections} size="sm" disabled={busy} minWidth={140} />;
 }
 
 interface PrimaryAction {

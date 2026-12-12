@@ -6,6 +6,9 @@ import { ThoughtPanel } from './ThoughtPanel';
 
 const mocks = vi.hoisted(() => ({
   thoughtList: vi.fn(),
+  thoughtCreate: vi.fn(),
+  thoughtDelete: vi.fn(),
+  thoughtGet: vi.fn(),
   recordList: vi.fn(),
   searchRecords: vi.fn(),
 }));
@@ -16,6 +19,9 @@ vi.mock('@/api/taskCenter', async (importOriginal) => {
     ...actual,
     taskCenterAvailable: () => false,
     thoughtList: mocks.thoughtList,
+    thoughtCreate: mocks.thoughtCreate,
+    thoughtDelete: mocks.thoughtDelete,
+    thoughtGet: mocks.thoughtGet,
     recordList: mocks.recordList,
   };
 });
@@ -30,10 +36,11 @@ vi.mock('@/hooks/useConfig', () => ({
 }));
 
 vi.mock('@/components/Toast', () => ({
-  useToast: () => ({ success: vi.fn(), error: vi.fn() }),
+  useToast: () => testToast,
 }));
 
-vi.mock('./ThoughtInput', () => ({ ThoughtInput: () => <div /> }));
+const testToast = { success: vi.fn(), error: vi.fn(), info: vi.fn() };
+const NOTE = { id: 'note', content: '访谈摘要', createdAt: 1, updatedAt: 1, tags: [], images: [], convertedTaskIds: [] };
 
 vi.mock('react-virtuoso', () => ({
   Virtuoso: ({
@@ -109,6 +116,55 @@ describe('ThoughtPanel Record search', () => {
       total: 1,
       queryTimeMs: 2,
     });
+  });
+
+  it('never focuses or submits the composer behind a delete confirmation', async () => {
+    mocks.thoughtList.mockResolvedValue([NOTE]);
+    mocks.recordList.mockResolvedValue([]);
+    const view = render(<ThoughtPanel />);
+    await screen.findByText(NOTE.content);
+    const composer = screen.getByPlaceholderText('此刻的想法是…');
+    fireEvent.change(composer, { target: { value: '保留草稿' } });
+    fireEvent.click(screen.getByTitle('更多操作'));
+    fireEvent.click(screen.getByRole('button', { name: '删除' }));
+    fireEvent.keyDown(document, { key: '/', metaKey: true });
+    expect(composer).not.toHaveFocus();
+    view.rerender(<ThoughtPanel autoFocusInput />);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    expect(composer).not.toHaveFocus();
+    fireEvent.keyDown(composer, { key: 'Enter', metaKey: true });
+    expect(mocks.thoughtCreate).not.toHaveBeenCalled();
+    expect(mocks.thoughtDelete).not.toHaveBeenCalled();
+    expect(composer).toHaveValue('保留草稿');
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  });
+
+  it('does not clear selection in a background records tab on Escape', async () => {
+    const view = render(<ThoughtPanel refreshKey="1" />);
+    await screen.findByText(AUDIO_RECORD.title);
+    fireEvent.click(screen.getByTitle('更多操作'));
+    fireEvent.click(screen.getByRole('button', { name: '多选' }));
+    view.rerender(<ThoughtPanel refreshKey="0" />);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: '删除' })).toBeEnabled();
+    view.rerender(<ThoughtPanel refreshKey="1" />);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull();
+  });
+
+  it('restores inline drafts by note id after navigating to an archived source and back', async () => {
+    const archived = { ...NOTE, id: 'archived', archived: true, content: '另一条来源' };
+    mocks.recordList.mockResolvedValue([]);
+    mocks.thoughtList.mockImplementation(async ({ archived: scope }) => [scope === 'archived' ? archived : NOTE]);
+    mocks.thoughtGet.mockImplementation(async id => id === archived.id ? archived : NOTE);
+    const view = render(<ThoughtPanel />);
+    fireEvent.click(await screen.findByText(NOTE.content));
+    fireEvent.change(screen.getByDisplayValue(NOTE.content), { target: { value: '保留本地编辑' } });
+    view.rerender(<ThoughtPanel target={{ id: archived.id, generation: 1 }} />);
+    await screen.findByText(archived.content);
+    expect(screen.queryByDisplayValue('保留本地编辑')).toBeNull();
+    view.rerender(<ThoughtPanel target={{ id: NOTE.id, generation: 2 }} />);
+    expect(await screen.findByDisplayValue('保留本地编辑')).toBeVisible();
   });
 
   it('uses the existing Record index and opens a hit at its media time', async () => {

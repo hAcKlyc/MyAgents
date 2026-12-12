@@ -1,4 +1,4 @@
-// ThoughtCard — single thought row rendered in the left-column stream.
+// ThoughtCard — a text note in the records timeline.
 // Supports inline edit, an overflow "更多" menu for destructive actions,
 // and a "dispatch to task" split-button entry.
 //
@@ -10,6 +10,7 @@
 //     `EDIT_MAX_HEIGHT_PX`, beyond which it scrolls internally. This keeps
 //     a single oversized draft from eating the whole panel.
 
+import { recordInputBlocked } from './ThoughtInput';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { locateInList } from '@/features/task-center/navigation';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -35,8 +36,16 @@ import { findHighlightRanges, renderTextWithHighlights } from '@/utils/highlight
 import { relativeTime } from '@/utils/taskCenterUtils';
 import { isSupportedLocale } from '@/../shared/i18n';
 
+export interface NoteEdit {
+  text: string;
+  saving?: boolean;
+  error?: string;
+}
+
 interface Props {
   thought: Thought;
+  edit?: NoteEdit;
+  onEditChange: (next?: NoteEdit) => void;
   onChanged: (t: Thought | null) => void;
   onDispatch?: (t: Thought) => void;
   /** Open a new task-discussion Chat tab. The selected workspace is the one
@@ -74,6 +83,8 @@ function isCardControl(target: EventTarget | null): boolean {
 
 export function ThoughtCard({
   thought,
+  edit,
+  onEditChange,
   onChanged,
   onDispatch,
   onDiscuss,
@@ -85,9 +96,11 @@ export function ThoughtCard({
   onEnterSelectMode,
 }: Props) {
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(thought.content);
-  const [busy, setBusy] = useState(false);
+  const editing = !!edit;
+  const draft = edit?.text ?? thought.content;
+  const focusOnEntry = useRef(false);
+  const [mutating, setBusy] = useState(false);
+  const busy = mutating || edit?.saving;
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [hasOverflow, setHasOverflow] = useState(false);
@@ -118,6 +131,8 @@ export function ThoughtCard({
     if (!editing) return;
     const el = editRef.current;
     if (!el) return;
+    if (focusOnEntry.current && !recordInputBlocked()) el.focus({ preventScroll: true });
+    focusOnEntry.current = false;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, EDIT_MAX_HEIGHT_PX)}px`;
   }, [draft, editing]);
@@ -127,27 +142,22 @@ export function ThoughtCard({
   // measurement here.
 
   const handleSave = useCallback(async () => {
+    if (busy || recordInputBlocked()) return;
     if (draft.trim() === thought.content.trim()) {
-      setEditing(false);
+      onEditChange();
       setExpanded(false);
       return;
     }
-    setBusy(true);
-    setError(null);
+    onEditChange({ text: draft, saving: true });
     try {
       const updated = await thoughtUpdate({ id: thought.id, content: draft });
       onChanged(updated);
-      setEditing(false);
-      // Return to collapsed state so the effect re-measures against the new
-      // content; otherwise `hasOverflow` can stay stale from the pre-edit
-      // body length.
+      onEditChange();
       setExpanded(false);
     } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
+      onEditChange({ text: draft, error: String(e) });
     }
-  }, [draft, thought.content, thought.id, onChanged]);
+  }, [busy, draft, thought.content, thought.id, onChanged, onEditChange]);
 
   const handleDelete = useCallback(async () => {
     setShowMenu(false);
@@ -181,24 +191,25 @@ export function ThoughtCard({
 
   const handleEditKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (isImeComposingEvent(e)) return;
+      if (busy || e.defaultPrevented || isImeComposingEvent(e) || recordInputBlocked()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        setDraft(thought.content);
-        setEditing(false);
+        onEditChange();
       } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         void handleSave();
       }
     },
-    [thought.content, handleSave],
+    [busy, onEditChange, handleSave],
   );
 
   const enterEdit = useCallback(() => {
-    setDraft(thought.content);
-    setEditing(true);
+    if (busy || recordInputBlocked()) return;
+    focusOnEntry.current = true;
+    setError(null);
+    onEditChange({ text: thought.content });
     setExpanded(true); // opening edit always shows the full body
-  }, [thought.content]);
+  }, [busy, onEditChange, thought.content]);
 
   const convertedCount = thought.convertedTaskIds?.length ?? 0;
 
@@ -414,9 +425,9 @@ export function ThoughtCard({
         <textarea
           ref={editRef}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onEditChange({ text: e.target.value })}
           onKeyDown={handleEditKeyDown}
-          autoFocus
+          readOnly={busy}
           rows={2}
           style={{
             minHeight: '2.75rem',
@@ -474,7 +485,7 @@ export function ThoughtCard({
         </button>
       )}
 
-      {error && <div className="mt-2 text-xs text-[var(--error)]">{error}</div>}
+      {(edit?.error || error) && <div className="mt-2 text-xs text-[var(--error)]">{edit?.error || error}</div>}
 
       {/* Inline edit action bar — only in edit mode. Sits at the bottom
           so the edit flow reads top-down: textarea → save/cancel. */}
@@ -491,10 +502,7 @@ export function ThoughtCard({
         <div className="mt-3 flex items-center justify-end gap-1">
           <button
             type="button"
-            onClick={() => {
-              setDraft(thought.content);
-              setEditing(false);
-            }}
+            onClick={() => onEditChange()}
             disabled={busy}
             className="rounded-[var(--radius-md)] px-2 py-1 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
           >

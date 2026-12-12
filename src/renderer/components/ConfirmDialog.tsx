@@ -47,7 +47,7 @@ export default function ConfirmDialog({
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('common');
     // Cmd+W dismissal: z-[300] matches the component's CSS z-index
-    useCloseLayer(() => { onCancel(); return true; }, 300, { deferNavigation: true });
+    const isTopmost = useCloseLayer(() => { if (!loading) onCancel(); return true; }, 300, { deferNavigation: true });
 
     // Support both old and new props
     const finalConfirmText = confirmText || confirmLabel || t('actions.confirm');
@@ -56,16 +56,17 @@ export default function ConfirmDialog({
 
     // Keyboard: Enter to confirm (unless disabled), Escape to cancel
     const handleKeyDown = useCallback((e: KeyboardEvent) => {
-        if (isImeComposingEvent(e)) return;
-        if (loading) return;
-        if (e.key === 'Enter' && !disableEnterShortcut) {
+        if (e.defaultPrevented || isImeComposingEvent(e) || loading || !isTopmost()) return;
+        if (e.key === 'Enter' && !disableEnterShortcut && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+            e.stopImmediatePropagation();
             e.preventDefault();
             onConfirm();
         } else if (e.key === 'Escape') {
+            e.stopImmediatePropagation();
             e.preventDefault();
             onCancel();
         }
-    }, [loading, disableEnterShortcut, onConfirm, onCancel]);
+    }, [loading, disableEnterShortcut, onConfirm, onCancel, isTopmost]);
 
     useEffect(() => {
         if (!ownerActive) return;
@@ -79,7 +80,7 @@ export default function ConfirmDialog({
     // body level — observed 2026-05-08 with SessionHistoryDropdown.
     return createPortal(
         <OverlayBackdrop onClose={loading ? undefined : onCancel} className="z-[300] px-4">
-            <div className="glass-panel w-full max-w-sm">
+            <div role="alertdialog" aria-modal="true" aria-label={title} className="glass-panel w-full max-w-sm">
                 <div className="border-b border-[var(--line)] px-5 py-4">
                     <div className="break-words text-lg font-semibold text-[var(--ink)]">{title}</div>
                 </div>

@@ -27,10 +27,10 @@ import { TaskNotificationSummary } from './TaskNotificationSummary';
 import ConfirmDialog from "@/components/ConfirmDialog";
 import OverlayBackdrop from "@/components/OverlayBackdrop";
 import {
-  DropdownMenu,
   type DropdownMenuItem,
   type DropdownMenuSection,
 } from "@/components/ui/DropdownMenu";
+import { TaskActionMenu } from "./views/TaskItemActions";
 import { useCloseLayer } from "@/hooks/useCloseLayer";
 import { useConfig } from "@/hooks/useConfig";
 import { useToast } from "@/components/Toast";
@@ -889,7 +889,7 @@ function OverflowMenu({
   ];
 
   return (
-    <DropdownMenu
+    <TaskActionMenu
       sections={sections}
       size="md"
       disabled={busy}
