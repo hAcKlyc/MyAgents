@@ -144,7 +144,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         <WorkspaceRuntimeField value={option} detection={detection} onChange={changeRuntime} allowUnavailable />
         {unavailable && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('workers.runtimeUnavailable')}</p>}
         {integrated ? (
-          <WorkspaceProviderModelField modal open={modelOpen} onOpenChange={setModelOpen}
+          <WorkspaceProviderModelField open={modelOpen} onOpenChange={setModelOpen}
             providers={providerChoices} providerId={draft.providerId} modelId={draft.model}
             summary={providerName && selectedModelName ? `${providerName} / ${selectedModelName}` : undefined}
             onSelect={(providerId, model) => {

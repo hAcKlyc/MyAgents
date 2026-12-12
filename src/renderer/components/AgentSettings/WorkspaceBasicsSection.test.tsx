@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -184,13 +184,24 @@ describe('Workspace basics menus', () => {
       { mcpEnabledServers: ['test-tool'] }, project.id, { mcpEnabledServers: ['test-tool'] }));
   });
 
-  it('exposes the proxy row only for system Codex when switching sources', async () => {
+  it('uses two short proxy options and saves the chosen policy only for system Codex', async () => {
+    const user = userEvent.setup();
+    mocks.patchAgent.mockResolvedValueOnce(undefined);
     const codexAgent: AgentConfig = {
       ...agent, runtime: 'codex', runtimePreference: { family: 'external', id: 'codex' },
       runtimeConfig: { source: 'system-cli', envPolicy: { proxy: 'terminal' } },
     };
     const { rerender } = render(<WorkspaceBasicsSection project={project} agent={codexAgent} agentDir={project.path} />);
-    expect(await screen.findByRole('radio', { name: /^跟随终端/ })).toBeChecked();
+    const group = await screen.findByRole('radiogroup', { name: '网络代理' });
+    const myagents = within(group).getByRole('radio', { name: '跟随 MyAgents 网络代理设置' });
+    const terminal = within(group).getByRole('radio', { name: '跟随本机终端设置' });
+    expect(within(group).getAllByRole('radio')).toEqual([myagents, terminal]);
+    expect(terminal).toBeChecked();
+
+    await user.click(myagents);
+    expect(mocks.patchAgent).toHaveBeenCalledWith(codexAgent.id, {
+      runtimeConfigPatch: { preference: codexAgent.runtimePreference, fields: { envPolicy: { proxy: 'myagents' } } },
+    });
 
     const managedAgent: AgentConfig = {
       ...codexAgent, runtimePreference: { family: 'managed-provider', id: 'managed-codex' },
@@ -198,8 +209,7 @@ describe('Workspace basics menus', () => {
     };
     rerender(<WorkspaceBasicsSection project={project} agent={managedAgent} agentDir={project.path} />);
     expect(screen.queryByText('网络代理')).not.toBeInTheDocument();
-    expect(screen.queryByRole('radio', { name: /^跟随终端/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('radio', { name: /^MyAgents 代理/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('radiogroup', { name: '网络代理' })).not.toBeInTheDocument();
   });
 
   it.each(['managed-provider', 'system-cli'] as const)('uses native Codex permissions for %s', async source => {

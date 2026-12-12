@@ -23,7 +23,7 @@ import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
 import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
 import WorkspaceIcon from '../launcher/WorkspaceIcon';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
-import { permissionText, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
+import { permissionText, workspaceFieldLabelClass, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
 import { Popover } from '../ui/Popover';
 import type { RuntimeConfig } from '../../../shared/types/runtime';
 import { ANTIGRAVITY_FULL_ACCESS, getDefaultRuntimePermissionMode, getRuntimePermissionModes, isAgentRuntimeSelectorAvailable, projectPermissionModeForRuntime, resolveAgentRuntimeSelection, resolveEffectiveRuntime } from '../../../shared/types/runtime';
@@ -376,10 +376,10 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 [--workspace-field-label-width:4rem]">
       {/* Name + Icon — single row: [label] [icon] [input] */}
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.name')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.name')}</label>
         <button
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
             openPopup === 'icon'
@@ -448,40 +448,32 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
                 .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
             };
 
-            const radio = (
-              value: 'myagents' | 'terminal',
-              label: string,
-              hint: string,
-            ) => (
-              <label
-                key={value}
-                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed transition-colors ${
-                  proxyMode === value
-                    ? 'border-[var(--accent-warm)] bg-[var(--accent-warm-subtle)]'
-                    : 'border-[var(--line)] hover:border-[var(--line-strong)]'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name={`proxy-policy-${agent.id}`}
-                  value={value}
-                  checked={proxyMode === value}
-                  onChange={() => onSelect(value)}
-                  className="mt-0.5 shrink-0"
-                />
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--ink)]">{label}</div>
-                  <div className="text-[var(--ink-muted)]">{hint}</div>
-                </div>
-              </label>
-            );
+            const proxyOptions = [
+              { value: 'myagents', label: t('agentSettings.basics.proxyMyAgents') },
+              { value: 'terminal', label: t('agentSettings.basics.proxyTerminal') },
+            ] as const;
+            const groupLabel = t('agentSettings.basics.networkProxy');
 
             return (
-              <div className="flex items-start gap-3">
-                <label className="w-16 shrink-0 pt-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.networkProxy')}</label>
-                <div className="flex-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {radio('myagents', t('agentSettings.basics.proxyMyAgents'), t('agentSettings.basics.proxyMyAgentsHint'))}
-                  {radio('terminal', t('agentSettings.basics.proxyTerminal'), t('agentSettings.basics.proxyTerminalHint'))}
+              <div className="flex items-center gap-3">
+                <span className={workspaceFieldLabelClass}>{groupLabel}</span>
+                <div role="radiogroup" aria-label={groupLabel}
+                  className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
+                  {proxyOptions.map(({ value, label }) => (
+                    <label key={value} className="relative min-w-0">
+                      <input
+                        type="radio"
+                        name={`proxy-policy-${agent.id}`}
+                        value={value}
+                        checked={proxyMode === value}
+                        onChange={() => onSelect(value)}
+                        className="peer sr-only"
+                      />
+                      <span className="flex h-full min-h-8 cursor-pointer items-center justify-center break-words rounded-[var(--radius-sm)] px-2.5 py-1 text-center text-sm leading-snug text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-1 peer-focus-visible:outline-[var(--accent)]">
+                        {label}
+                      </span>
+                    </label>
+                  ))}
                 </div>
               </div>
             );
@@ -499,7 +491,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {usesNativeModelSettings && agent && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.model')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.model')}</label>
         <button
           type="button"
           ref={modelButtonRef}
@@ -531,7 +523,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {(usesProductConfiguration || usesNativeModelSettings) && visibleReasoningEffortChoices !== null && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.reasoningEffort')}</label>
         <button
           ref={effortButtonRef}
           aria-expanded={openPopup === 'effort'}
@@ -584,7 +576,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
 
       {(usesProductConfiguration || usesNativeModelSettings) && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">
+        <label className={workspaceFieldLabelClass}>
           {t('agentSettings.basics.tools')}
         </label>
         <button
@@ -642,7 +634,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
        *  empty "未启用插件" row for users who haven't installed any. */}
       {(usesProductConfiguration || usesManagedCodexProvider) && visiblePlugins.length > 0 && (
       <div className="relative flex items-center gap-3">
-        <label className="w-16 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.plugins')}</label>
+        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.plugins')}</label>
         <button
           className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
           onClick={() => setOpenPopup(openPopup === 'plugins' ? null : 'plugins')}

@@ -12,10 +12,11 @@ import type { RuntimeOption } from '../runtimePresentation';
 import { PermissionModeIcon, PermissionModeMenuContent, type PermissionModeMenuItem } from '../PermissionModeMenu';
 import { Popover } from '../ui/Popover';
 
+export const workspaceFieldLabelClass = 'w-[var(--workspace-field-label-width,5rem)] shrink-0 text-sm text-[var(--ink-muted)]';
 export const executionInputClass = 'min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] hover:border-[var(--line-strong)]';
 
 export function WorkspaceProviderModelField({
-  open, onOpenChange, providers, providerId, modelId, summary, providerUnavailable, onSelect, modal,
+  open, onOpenChange, providers, providerId, modelId, summary, providerUnavailable, onSelect,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -25,7 +26,6 @@ export function WorkspaceProviderModelField({
   summary?: string;
   providerUnavailable?: boolean;
   onSelect: (providerId: string, model: string) => void;
-  modal?: boolean;
 }) {
   const { t } = useTranslation('settings');
   const { t: chat } = useTranslation('chat');
@@ -37,7 +37,7 @@ export function WorkspaceProviderModelField({
   });
   return (
     <div className="relative flex items-center gap-3">
-      <label className={`${modal ? 'w-20' : 'w-16'} shrink-0 text-sm text-[var(--ink-muted)]`}>{t('agentSettings.basics.model')}</label>
+      <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.model')}</label>
       <button type="button" ref={anchor} aria-expanded={open}
         className={`${executionInputClass} flex items-center justify-between gap-2 text-left`}
         onClick={() => onOpenChange(!open)}>
@@ -90,7 +90,7 @@ export function WorkspaceRuntimeField({ value, detection, onChange, allowUnavail
   const { config } = useConfig();
   return (
     <div className="flex items-center gap-3">
-      <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.runtime')}</span>
+      <span className={workspaceFieldLabelClass}>{t('agentSettings.basics.runtime')}</span>
       <div className="min-w-0 flex-1">
         <RuntimeSelector managedCodexConfig={config} value={value} detections={detection.detections}
           detecting={detection.detecting} detectionFailed={detection.detectionFailed} onDetectAgain={detection.retry}
@@ -112,7 +112,7 @@ export function WorkspacePermissionField({ items, value, onChange }: {
   const label = t('agentSettings.basics.permission');
   return (
     <div className="relative flex items-center gap-3">
-      <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{label}</span>
+      <span className={workspaceFieldLabelClass}>{label}</span>
       <button type="button" ref={anchor} aria-label={`${label} ${value.label}`} aria-expanded={open}
         className={`${executionInputClass} flex items-center justify-between text-left`} onClick={() => setOpen(!open)}>
         <span className="flex items-center gap-1.5">
