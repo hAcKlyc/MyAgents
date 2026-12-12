@@ -114,6 +114,13 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     },
     settings: { ...updater, onNavigationConsumed: vi.fn() },
     capabilities: { ...updater, onNavigationConsumed: vi.fn(), onOpenToolMarket: vi.fn() },
+    records: {
+      activeRecordingSnapshot: null,
+      onStartRecording: startRecordingSpy,
+      onOpenRecord: vi.fn(),
+      onSearchIntentConsumed: vi.fn(),
+      onRouteConsumed: vi.fn(),
+    },
     taskcenter: {
       activeRecordingSnapshot: null,
       onStartRecording: startRecordingSpy,

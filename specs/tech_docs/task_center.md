@@ -2,6 +2,12 @@
 
 > Task 是所有定时自动化与任务中心执行的唯一持久化实体。Cron 仅保留兼容命令名与旧数据只读迁移，不再作为 Task 的并行副本。
 
+## 桌面列表的职责
+
+- `features/task-center/tabModule.tsx` 注册两个单实例列表 `records` 与 `taskcenter`。旧任务中心恢复为任务列表。音频详情仍为按 recordId 去重的 `record`。定位意图按代次消费，不持久化临时输入或来源会话。
+- `TaskListPanel` 在全局和 Agent 设置复用。设置传入工作区身份，跨页跳转由页面层组合。两处共用 `taskProjection.ts` 与详情抽屉。侧栏计数采用相同的待恢复判断，不读取页面筛选。软删除持久化成功后也发送 `task:status-changed`，各入口重新读取权威快照。
+- 列表只读任务快照与调度投影，不逐行读取文档、执行统计或会话。历史结果取 lastExecution，下次时间取 nextExecutionAt。详情单独读取统计与会话元数据，禁止用会话数量推断执行次数。
+
 ## 1. 数据归属
 
 `~/.myagents/` 下有两个当前持久化 Store：

@@ -1,3 +1,4 @@
+import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } from '../../../shared/agentWorkspaceIdentity';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -53,6 +54,7 @@ import SessionTagBadge from '@/components/SessionTagBadge';
 import TabActivityIndicator from '@/components/TabActivityIndicator';
 import Tip from '@/components/Tip';
 import {
+  NotebookIcon,
   ArchiveIcon,
   BellIcon,
   CapabilitiesIcon,
@@ -94,6 +96,9 @@ import {
 } from '@/config/services/projectService';
 import { useConfig } from '@/hooks/useConfig';
 import { useSessionDeletion } from '@/context/SessionDeletionContext';
+import { SidebarOrderDialog, type NavItem } from './SidebarOrderDialog';
+import { useTaskAttention } from './useTaskAttention';
+import { normalizeNavOrder, type NavId } from '@/utils/globalSidebarPreference';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useGlobalSidebarTaskCenterData, type SessionTag, type TaskCenterData } from '@/hooks/useTaskCenterData';
 import { ensureWorkspaceSessions } from '@/hooks/taskCenterStore';
@@ -101,7 +106,7 @@ import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import type { Tab, InitialMessage } from '@/types/tab';
 import { isSupportedLocale } from '../../../shared/i18n';
 import { isAutomationHistoryOrigin } from '../../../shared/session-origin';
-import { indexUniqueProjectIdsByWorkspacePath, normalizeWorkspacePathIdentity, workspacePathsEqual } from '../../../shared/workspacePath';
+import { indexUniqueProjectIdsByWorkspacePath, normalizeWorkspacePathIdentity } from '../../../shared/workspacePath';
 import { resolveGlobalSidebarProjectId } from '@/utils/globalSidebarProjection';
 import { isPendingSessionId } from '../../../shared/constants';
 import {
@@ -196,6 +201,7 @@ interface GlobalSidebarProps {
   teamSpaceAvailable: boolean;
   onNewTab: () => void;
   onOpenTaskCenter: () => void;
+  onOpenRecords?: () => void;
   onCreateTask: () => void;
   onOpenSpace: () => void;
   onOpenAgentNetwork?: () => void;
@@ -351,8 +357,8 @@ function SidebarNavButton({
   );
 }
 
-function SidebarMore({ expanded, activeView, teamSpaceAvailable, onTeam, onBot, onTeamAi }: {
-  expanded: boolean; activeView: string | undefined; teamSpaceAvailable: boolean; onTeam: () => void; onBot: () => void; onTeamAi?: () => void;
+function SidebarMore({ expanded, items, ids, onCustomize, onCreateTask, attention }: {
+  expanded: boolean; items: Record<NavId, NavItem>; ids: NavId[]; onCustomize: () => void; onCreateTask: () => void; attention: number;
 }) {
   const { t } = useTranslation(['app', 'settings']);
   const [open, setOpen] = useState(false);
@@ -372,12 +378,13 @@ function SidebarMore({ expanded, activeView, teamSpaceAvailable, onTeam, onBot, 
     if (menu.current) { menu.current.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus(); keyboard.current = false; }
   };
   const close = () => { cancel(); setOpen(false); };
-  return <div ref={anchor} className="relative" onPointerEnter={show} onPointerLeave={hide}
+  return <div ref={anchor} data-sidebar-more className="relative" onPointerEnter={show} onPointerLeave={hide}
     onKeyDown={event => { if (event.key === 'ArrowRight') { event.preventDefault(); enter(); } }}>
-    <SidebarNavButton expanded={expanded} active={activeView === 'space'}
+    <SidebarNavButton expanded={expanded} active={ids.some(id => items[id].active)}
       icon={<MoreIcon className="h-4 w-4" />} label={t('globalSidebar.more')} tooltipDisabled={open} hasPopup="menu" ariaExpanded={open}
       onClick={enter} />
-    <Popover open={open} onClose={close} anchorRef={anchor} placement="right-start" className="min-w-40 p-1">
+    {attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className="pointer-events-none absolute right-1 top-1 size-2 rounded-full bg-[var(--accent)]" />}
+    <Popover open={open} onClose={close} anchorRef={anchor} placement="right-start" className="min-w-52 p-1">
       <div ref={setMenuRef} role="menu" aria-label={t('globalSidebar.more')} onPointerEnter={cancel} onPointerLeave={hide}
         onKeyDown={event => {
           if (isImeComposingEvent(event)) return;
@@ -390,18 +397,21 @@ function SidebarMore({ expanded, activeView, teamSpaceAvailable, onTeam, onBot, 
             event.preventDefault(); event.stopPropagation(); close(); anchor.current?.querySelector<HTMLButtonElement>('button')?.focus();
           }
         }}>
-        {teamSpaceAvailable && <button type="button" role="menuitem" onClick={() => { close(); onTeam(); }}
-          className="flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] focus:bg-[var(--hover-bg)]">
-          <TeamIcon className="h-4 w-4 text-[var(--ink-muted)]" /><span className="global-sidebar-label">{t('globalSidebar.team')}</span>
-        </button>}
-        <button type="button" role="menuitem" onClick={() => { close(); onBot(); }}
-          className="flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] focus:bg-[var(--hover-bg)]">
-          <MessageIcon className="h-4 w-4 text-[var(--ink-muted)]" /><span className="global-sidebar-label">{t('sidebar.nav.bots', { ns: 'settings' })}</span>
+        {ids.map(id => {
+          const item = items[id];
+          return <div key={id} className="flex items-center">
+            <button type="button" role="menuitem" disabled={item.disabled} aria-current={item.active ? 'page' : undefined} onClick={() => { close(); item.open(); }}
+              className={'flex h-9 flex-1 items-center gap-2 rounded-md px-3 text-sm hover:bg-[var(--hover-bg)] focus:bg-[var(--hover-bg)] disabled:opacity-50 ' + (item.active ? 'bg-[var(--paper-inset)] text-[var(--accent)]' : 'text-[var(--ink)]')}>
+              {item.icon}<span className="global-sidebar-label">{item.label}</span>
+              {id === 'tasks' && attention > 0 && <span className="ml-auto text-xs text-[var(--accent)]">{attention}</span>}
+            </button>
+            {id === 'tasks' && <button role="menuitem" aria-label={t('globalSidebar.createTask')} onClick={() => { close(); onCreateTask(); }} className="rounded-md p-2 hover:bg-[var(--hover-bg)]"><PlusIcon className="size-4" /></button>}
+          </div>;
+        })}
+        {ids.length > 0 && <div className="mx-2 my-1 border-t border-[var(--line-subtle)]" />}
+        <button type="button" role="menuitem" className="flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm hover:bg-[var(--hover-bg)] focus:bg-[var(--hover-bg)]" onClick={() => { close(); onCustomize(); }}>
+          <SettingsIcon className="size-4 text-[var(--ink-muted)]" />{t('globalSidebar.customize')}
         </button>
-        {onTeamAi && <button type="button" role="menuitem" onClick={() => { close(); onTeamAi(); }}
-          className="flex h-9 w-full items-center gap-2 rounded-md px-3 text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] focus:bg-[var(--hover-bg)]">
-          <AtIcon className="h-4 w-4 text-[var(--ink-muted)]" /><span className="global-sidebar-label">{t('tabs.teamAi')}</span>
-        </button>}
       </div>
     </Popover>
   </div>;
@@ -498,7 +508,7 @@ export default memo(function GlobalSidebar({
   sessionNotificationBadgeCounts,
   teamSpaceAvailable,
   onNewTab,
-  onOpenTaskCenter,
+  onOpenTaskCenter, onOpenRecords,
   onCreateTask,
   onOpenSpace,
   onOpenAgentNetwork,
@@ -570,14 +580,20 @@ export default memo(function GlobalSidebar({
   const [recentlyCreatedWorkspaceKey, setRecentlyCreatedWorkspaceKey] = useState<string | null>(null);
   const [projectToRemove, setProjectToRemove] = useState<Project | null>(null);
   const [removingProject, setRemovingProject] = useState(false);
-  const [agentWorkspacePath, setAgentWorkspacePath] = useState<string | null>(null);
+  // A task can open a conversation in another tab. Keep the originating
+  // settings and drafts mounted, but never reuse them for a different project.
+  const [agentSettings, setAgentSettings] = useState<Array<{ path: string; projectId: string; owner: string }>>([]);
+  const settingsVisible = agentSettings.some(entry => entry.owner === activeTab?.id);
+  const openSettings = agentSettings.filter(entry => tabs.some(tab => tab.id === entry.owner));
+  if (openSettings.length !== agentSettings.length) setAgentSettings(openSettings);
+  const dismissSettings = (owner: string) => setAgentSettings(current => current.filter(entry => entry.owner !== owner));
   const [pendingDeleteSession, setPendingDeleteSession] = useState<SessionMetadata | null>(null);
   const [statsSession, setStatsSession] = useState<SessionMetadata | null>(null);
   const pinInFlightRef = useRef(new Set<string>());
   const archiveInFlightRef = useRef(new Set<string>());
   const childLayerOpen = newAgentPanelOpen
     || projectToRemove !== null
-    || agentWorkspacePath !== null
+    || settingsVisible
     || pendingDeleteSession !== null
     || statsSession !== null;
   const childLayerOpenRef = useRef(childLayerOpen);
@@ -1180,6 +1196,36 @@ export default memo(function GlobalSidebar({
   }, [closeFlyout, closeNotificationCenter, historyTagIntent]);
 
   const activeView = activeTab?.view;
+  const attention = useTaskAttention();
+  const [draft, setDraft] = useState<NavId[] | null>(null);
+  const items: Record<NavId, NavItem> = {
+    tasks: { label: t('globalSidebar.tasks'), icon: <TasksIcon className="size-4" />, active: activeView === 'taskcenter', open: handleOpenTaskCenter },
+    capabilities: { label: t('globalSidebar.capabilities'), icon: <CapabilitiesIcon className="size-4" />, active: activeView === 'capabilities', open: () => onOpenCapabilities() },
+    agentnetwork: { label: t('globalSidebar.agentNetwork'), icon: <RadioIcon className="size-4" />, active: activeView === 'agentnetwork', disabled: !onOpenAgentNetwork, open: () => onOpenAgentNetwork?.() },
+    records: { label: t('tabs.records'), icon: <NotebookIcon className="size-4" />, active: activeView === 'records' || activeView === 'record', open: () => onOpenRecords?.() },
+    space: { label: t('globalSidebar.team'), icon: <TeamIcon className="size-4" />, active: activeView === 'space', available: teamSpaceAvailable, open: onOpenSpace },
+    bot: { label: t('sidebar.nav.bots', { ns: 'settings' }), icon: <MessageIcon className="size-4" />, open: () => onOpenSettings('agent') },
+    teamai: { label: t('tabs.teamAi'), icon: <AtIcon className="size-4" />, active: activeView === 'teamai', available: config.teamAiPanelEnabled === true && !!onOpenTeamAi, open: () => onOpenTeamAi?.() },
+    more: { label: t('globalSidebar.more'), icon: <MoreIcon className="size-4" />, open: () => setDraft(normalizeNavOrder(preference.navOrder)) },
+  };
+  const order = (draft ?? normalizeNavOrder(preference.navOrder)).filter(id => items[id].available !== false);
+  const divider = order.indexOf('more');
+  const overflow = order.slice(divider + 1);
+  const dismissOrder = () => {
+    setDraft(null);
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('[data-sidebar-more] button')?.focus());
+  };
+  const saveOrder = () => {
+    if (!draft) return false;
+    const next = { ...preferenceRef.current, navOrder: draft };
+    try {
+      if (!saveGlobalSidebarPreference(window.localStorage, next)) return false;
+    } catch { return false; }
+    preferenceRef.current = next;
+    setPreference(next);
+    dismissOrder();
+    return true;
+  };
   const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
   const activeProjectId = resolveGlobalSidebarProjectId(activeTab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
   const searchAvailable = isTauriEnvironment();
@@ -1234,7 +1280,9 @@ export default memo(function GlobalSidebar({
       onTogglePin={handleTogglePin}
       onAgentSettings={(project, origin) => {
         rememberChildLayerOrigin(origin);
-        setAgentWorkspacePath(project.path);
+        const owner = activeTabIdRef.current;
+        if (owner) setAgentSettings(current => [...current.filter(entry => entry.owner !== owner),
+          { path: project.path, projectId: project.id, owner }]);
       }}
       onArchive={handleArchive}
       onUnarchive={handleUnarchive}
@@ -1362,16 +1410,13 @@ export default memo(function GlobalSidebar({
             label={t('globalSidebar.newChat')}
             onClick={onNewTab}
           />
-          <div className="group/task-create relative">
-            <SidebarNavButton
-              expanded={expanded}
-              active={activeView === 'taskcenter'}
-              icon={<TasksIcon className="h-4 w-4" />}
-              label={t('globalSidebar.tasks')}
-              onClick={handleOpenTaskCenter}
-            />
-            {expanded && (
-              <span className="absolute right-1 top-1">
+          {order.slice(0, divider).map(id => {
+            const item = items[id];
+            return <div key={id} className="group/task-create relative">
+              <SidebarNavButton expanded={expanded} active={item.active} disabled={item.disabled} icon={item.icon} label={item.label} onClick={item.open} />
+              {id === 'tasks' && attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className={'pointer-events-none absolute right-1 text-xs text-[var(--accent)] ' + (expanded ? 'top-1.5 pr-1 group-hover/task-create:opacity-0 group-focus-within/task-create:opacity-0' : 'top-0')}>{attention}</span>}
+              {id === 'tasks' && (
+              <span className={expanded ? "absolute right-1 top-1" : "absolute -right-1 top-0 scale-75"}>
                 <Tip
                   label={t('globalSidebar.createTask')}
                   position="right"
@@ -1390,25 +1435,11 @@ export default memo(function GlobalSidebar({
                 </Tip>
               </span>
             )}
-          </div>
-
-          <SidebarNavButton
-            expanded={expanded}
-            active={activeView === 'capabilities'}
-            icon={<CapabilitiesIcon className="h-4 w-4" />}
-            label={t('globalSidebar.capabilities')}
-            onClick={() => onOpenCapabilities()}
-          />
-          <SidebarNavButton
-            expanded={expanded}
-            active={activeView === 'agentnetwork'}
-            disabled={!onOpenAgentNetwork}
-            icon={<RadioIcon className="h-4 w-4" />}
-            label={t('globalSidebar.agentNetwork')}
-            onClick={() => onOpenAgentNetwork?.()}
-          />
-          <SidebarMore onTeamAi={config.teamAiPanelEnabled === true ? onOpenTeamAi : undefined} key={activeView ?? 'launcher'} expanded={expanded} activeView={activeView}
-            teamSpaceAvailable={teamSpaceAvailable} onTeam={onOpenSpace} onBot={() => onOpenSettings('agent')} />
+          </div>;
+          })}
+          <SidebarMore key={activeView} expanded={expanded} items={items} ids={overflow}
+            onCreateTask={onCreateTask} onCustomize={items.more.open} attention={overflow.includes('tasks') ? attention : 0} />
+          {draft && <SidebarOrderDialog items={items} order={draft} onChange={setDraft} onClose={dismissOrder} onSave={saveOrder} />}
         </nav>
 
         <div className="relative min-h-0 flex-1" data-global-sidebar-workspace-shell>
@@ -1659,24 +1690,27 @@ export default memo(function GlobalSidebar({
         />
       )}
 
-      {agentWorkspacePath && (
-        <Suspense fallback={null}>
-          <WorkspaceConfigPanel
-            agentDir={agentWorkspacePath}
-            initialTab="agent"
-            onClose={() => {
-              setAgentWorkspacePath(null);
-              restoreChildLayerFocus();
-            }}
-            onRequestInit={() => {
-              const project = activeProjects.find((candidate) => workspacePathsEqual(candidate.path, agentWorkspacePath));
-              setAgentWorkspacePath(null);
-              childLayerReturnFocusRef.current = null;
-              if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
-            }}
-          />
-        </Suspense>
-      )}
+      {openSettings.map(({ owner, path, projectId }) => (
+        <OverlayOwnerActiveContext.Provider key={JSON.stringify([owner, projectId])} value={owner === activeTab?.id}>
+          <Suspense fallback={null}>
+            <WorkspaceConfigPanel
+              agentDir={path}
+              projectId={projectId}
+              initialTab="agent"
+              onClose={() => {
+                dismissSettings(owner);
+                if (activeTabIdRef.current === owner) restoreChildLayerFocus();
+              }}
+              onRequestInit={() => {
+                const project = activeProjects.find(candidate => candidate.id === projectId);
+                dismissSettings(owner);
+                childLayerReturnFocusRef.current = null;
+                if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
+              }}
+            />
+          </Suspense>
+        </OverlayOwnerActiveContext.Provider>
+      ))}
 
       {searchOpen && (
         <HistorySearchOverlayFrame onClose={handleSearchClose}>

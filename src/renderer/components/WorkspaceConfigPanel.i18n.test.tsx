@@ -125,13 +125,12 @@ vi.mock('@/config/configService', async (importOriginal) => {
   };
 });
 
-vi.mock('@/api/cronTaskClient', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/cronTaskClient')>();
-  return {
-    ...actual,
-    getWorkspaceCronTasks: (...args: unknown[]) => mocks.getWorkspaceCronTasks(...args),
-  };
-});
+vi.mock('@/api/taskCenter', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/taskCenter')>(),
+  taskCenterAvailable: () => false,
+  taskList: () => mocks.getWorkspaceCronTasks(),
+  taskReadDoc: async () => 'Check progress',
+}));
 
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
@@ -234,8 +233,8 @@ describe('WorkspaceConfigPanel i18n', () => {
     await userEvent.setup().click(screen.getByRole('button', { name: 'Automations' }));
     expect(screen.getByRole('heading', { name: 'Automations' })).toBeInTheDocument();
     expect(screen.queryByText('New chat defaults')).not.toBeInTheDocument();
-    await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledWith('/Users/me/mino'));
-    expect(await screen.findByRole('heading', { name: 'No automations are running' })).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledOnce());
+    expect(await screen.findByText('Current')).toBeInTheDocument();
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();
     expect(screen.queryByText('基础设置')).not.toBeInTheDocument();
   });
@@ -325,22 +324,25 @@ describe('WorkspaceConfigPanel i18n', () => {
     const onClose = vi.fn();
     mocks.getWorkspaceCronTasks.mockResolvedValue([{
       id: 'task', workspacePath: mocks.workspacePath, status: 'running', name: 'Daily check',
-      intervalMinutes: 30, endConditions: {}, prompt: 'Check progress', executionCount: 0,
+      intervalMinutes: 30, endConditions: {}, executionMode: 'recurring', description: 'Check progress', executionCount: 0,
+      sessionIds: [], tags: [], statusHistory: [], workspaceId: 'workspace-1', createdAt: 1, updatedAt: 1,
+    }, {
+      id: 'old', workspacePath: mocks.workspacePath, status: 'blocked', name: 'Stale task',
+      sessionIds: [], tags: [], statusHistory: [], workspaceId: 'replaced-project', createdAt: 1, updatedAt: 1,
     }]);
     render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={onClose} />);
     await user.click(screen.getByRole('button', { name: 'Automations' }));
-    await user.click(await screen.findByRole('button', { name: /Daily check/ }));
-    await user.click(screen.getByRole('button', { name: 'Edit' }));
-    expect(screen.getByText('Edit scheduled task')).toBeInTheDocument();
-    await user.keyboard('{Escape}');
-    expect(screen.getByText('Check progress')).toBeInTheDocument();
+    const task = await screen.findByRole('button', { name: /Daily check/ });
+    expect(screen.queryByText('Stale task')).not.toBeInTheDocument();
+    await user.click(task);
+    expect((await screen.findAllByText('Check progress')).length).toBeGreaterThan(0);
     await user.keyboard('{Escape}');
     expect(screen.queryByText('Check progress')).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
     const openTask = vi.fn();
     window.addEventListener(CUSTOM_EVENTS.OPEN_TASK_CREATE, openTask, { once: true });
     await user.click(screen.getByRole('button', { name: 'New task' }));
-    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
     expect(openTask.mock.calls[0][0].detail).toMatchObject({ initialMode: 'manual', defaultWorkspacePath: mocks.workspacePath });
   });
 });

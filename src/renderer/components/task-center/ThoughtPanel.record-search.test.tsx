@@ -165,7 +165,8 @@ describe('ThoughtPanel Record search', () => {
     mocks.recordList.mockRejectedValueOnce(
       new Error('archived records unavailable'),
     );
-    fireEvent.click(screen.getByRole('button', { name: '已归档' }));
+    fireEvent.click(screen.getByText('全部记录'));
+    fireEvent.click(await screen.findByText('已归档'));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/暂时未能加载/);
     expect(screen.queryByText(AUDIO_RECORD.title)).not.toBeInTheDocument();

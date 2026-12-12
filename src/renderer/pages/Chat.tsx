@@ -1,3 +1,4 @@
+import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
@@ -7558,6 +7559,7 @@ export default function Chat({
 
       {/* Workspace Config Panel */}
       {showWorkspaceConfig && sessionProjectId !== null && (
+        <OverlayOwnerActiveContext.Provider value={isActive}>
         <WorkspaceConfigPanel
           agentDir={agentDir}
           projectId={sessionProjectId ?? undefined}
@@ -7574,6 +7576,7 @@ export default function Chat({
           initialSelect={workspaceConfigInitialSelect}
           onRequestInit={handleRequestInitFromSettings}
         />
+        </OverlayOwnerActiveContext.Provider>
       )}
 
       {/* Provider / Model History-Boundary Confirm Dialog */}

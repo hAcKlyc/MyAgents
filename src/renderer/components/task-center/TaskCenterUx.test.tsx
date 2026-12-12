@@ -12,7 +12,6 @@ import { TaskDocBlock } from './TaskDocBlock';
 import { TaskSessionsList } from './TaskSessionsList';
 import { TaskStatusBadge } from './TaskStatusBadge';
 import { TaskListPanel } from './TaskListPanel';
-import { TaskCardItem } from './views/TaskCardItem';
 import { TaskItemActions } from './views/TaskItemActions';
 import { __setTaskCenterSessionsForTest } from '@/hooks/taskCenterStore';
 
@@ -169,6 +168,7 @@ describe('Task Center UX refinements', () => {
     const confirm = vi.spyOn(window, 'confirm').mockImplementation(() => Promise.resolve(false) as unknown as boolean);
     try {
       render(<TaskListPanel onCreateTask={vi.fn()} />);
+      fireEvent.click(screen.getByRole('button', { name: /已完成/ }));
       fireEvent.click(await screen.findByRole('button', { name: '删除测试任务' }));
       expect(taskApiMocks.taskDelete).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole('button', { name: '取消' }));
@@ -202,44 +202,14 @@ describe('Task Center UX refinements', () => {
     __setTaskCenterSessionsForTest([]);
   });
 
-  it('defaults the task panel to list view when no preference is stored', async () => {
-    window.localStorage.removeItem('myagents:task-center:view');
-
+  it.each([null,'card'])('always renders the list and ignores the old preference %s', async value => {
+    if (value) window.localStorage.setItem('myagents:task-center:view', value);
+    else window.localStorage.removeItem('myagents:task-center:view');
+    taskApiMocks.taskList.mockResolvedValue([task({ name: '列表任务' })]);
     render(<TaskListPanel onCreateTask={vi.fn()} />);
-
-    await waitFor(() => {
-      expect(screen.getByTitle(/列表视图|List view/)).toHaveAttribute(
-        'aria-pressed',
-        'true',
-      );
-    });
-    expect(screen.getByTitle(/卡片视图|Card view/)).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-  });
-
-  it('keeps an explicit card preference and persists a later list choice', async () => {
-    window.localStorage.setItem('myagents:task-center:view', 'card');
-
-    render(<TaskListPanel onCreateTask={vi.fn()} />);
-
-    await waitFor(() => {
-      expect(screen.getByTitle(/卡片视图|Card view/)).toHaveAttribute(
-        'aria-pressed',
-        'true',
-      );
-    });
-
-    fireEvent.click(screen.getByTitle(/列表视图|List view/));
-
-    expect(window.localStorage.getItem('myagents:task-center:view')).toBe(
-      'list',
-    );
-    expect(screen.getByTitle(/列表视图|List view/)).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    expect(await screen.findByText('列表任务')).toBeVisible();
+    expect(screen.queryByTitle(/列表视图|卡片视图|List view|Card view/)).toBeNull();
+    expect(window.localStorage.getItem('myagents:task-center:view')).toBe(value);
   });
 
   it('separates recoverable work and reveals completed rows ten at a time', async () => {
@@ -255,29 +225,19 @@ describe('Task Center UX refinements', () => {
     taskApiMocks.taskList.mockResolvedValueOnce([
       task({ id: 'active', name: '正在运行任务', status: 'running' }),
       task({ id: 'stopped', name: '等待恢复任务', status: 'stopped' }),
+      task({ id: 'blocked', name: '受阻任务', status: 'blocked' }),
       ...completed,
       task({ id: 'planned', name: '尚未启动任务', status: 'todo' }),
     ]);
 
     render(<TaskListPanel onCreateTask={vi.fn()} />);
 
-    const active = await screen.findByText('进行中');
-    const recovery = screen.getByText('待恢复');
-    const finished = screen.getByText('已完成');
-    const planned = screen.getByText('规划中');
-    expect(
-      active.compareDocumentPosition(recovery) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      recovery.compareDocumentPosition(finished) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(
-      finished.compareDocumentPosition(planned) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(screen.getByText('等待恢复任务')).toBeInTheDocument();
+    expect(await screen.findByText('等待恢复任务')).toBeInTheDocument();
+    expect(screen.getByText('尚未启动任务')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /待恢复\s*1/ }));
+    expect(screen.getByText('受阻任务')).toBeVisible();
+    expect(screen.queryByText('等待恢复任务')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /已完成/ }));
     expect(screen.getByText('已完成任务 10')).toBeInTheDocument();
     expect(screen.queryByText('已完成任务 11')).not.toBeInTheDocument();
 
@@ -305,6 +265,7 @@ describe('Task Center UX refinements', () => {
 
     render(<TaskListPanel onCreateTask={vi.fn()} />);
 
+    fireEvent.click(screen.getByRole('button', { name: /已完成/ }));
     await screen.findByText('归档报告 10');
     expect(screen.queryByText('归档报告 11')).not.toBeInTheDocument();
     const search = screen.getByPlaceholderText(/搜索任务|Search tasks/);
@@ -391,62 +352,6 @@ describe('Task Center UX refinements', () => {
       source: 'desktop',
       run_count: 5,
     });
-  });
-
-  it('does not render latest status messages on task cards', () => {
-    render(
-      <TaskCardItem
-        task={task({
-          executionMode: 'once',
-          statusHistory: [
-            {
-              from: 'running',
-              to: 'blocked',
-              at: Date.parse('2026-06-27T11:12:00+08:00'),
-              actor: 'system',
-              source: 'crash',
-              message: '上次运行被应用重启中断，调度器将在下次计划时间继续',
-            },
-          ],
-        })}
-        onOpen={vi.fn()}
-      />,
-    );
-
-    expect(
-      screen.queryByText(/上次运行被应用重启中断/),
-    ).not.toBeInTheDocument();
-  });
-
-  it('keeps exact lifecycle status out of cards while retaining the execution category', () => {
-    render(
-      <TaskCardItem
-        task={task({ executionMode: 'once', status: 'running' })}
-        onOpen={vi.fn()}
-      />,
-    );
-
-    expect(screen.queryByText('进行中')).not.toBeInTheDocument();
-    expect(screen.getAllByText('一次性')).not.toHaveLength(0);
-  });
-
-  it('marks command Detector tasks in the normal task list surface', () => {
-    render(
-      <TaskCardItem
-        task={task({
-          trigger: {
-            source: { type: 'time' },
-            detector: {
-              type: 'command',
-              command: { executable: 'node', args: ['detector.js'] },
-            },
-          },
-        })}
-        onOpen={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('命令感知')).toBeInTheDocument();
   });
 
   it('projects a failed stop separately from the persisted stopped status', () => {
@@ -559,7 +464,7 @@ describe('Task Center UX refinements', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('shows the canonical Task path with a home-relative prefix and no redundant heading', async () => {
+  it('shows task.md with the full path on demand', async () => {
     const taskWithDocs = task({
       docs: {
         dir: '/Users/zhihu/.myagents/tasks/task-1',
@@ -579,9 +484,10 @@ describe('Task Center UX refinements', () => {
 
     expect(
       await screen.findByRole('button', {
-        name: '~/.myagents/tasks/task-1/task.md',
+        name: 'task.md',
       }),
-    ).toBeInTheDocument();
+    ).toHaveAttribute('title', '~/.myagents/tasks/task-1/task.md');
+    expect(screen.getByText('任务内容')).toBeVisible();
     expect(screen.queryByText('task.md · 执行 Prompt')).not.toBeInTheDocument();
     expect(
       screen.queryByText('/Users/zhihu/.myagents/tasks/task-1/task.md'),
@@ -758,6 +664,18 @@ describe('Task Center UX refinements', () => {
       expect.objectContaining(outcome === 'follow' ? { clearMcpOverride: true } : { mcpEnabledServers: [] })));
   });
 
+  it('requires explicit reassignment when a different project now uses the old path', async () => {
+    render(<TaskEditPanel task={task({ workspaceId: 'removed', status: 'stopped' })}
+      onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />);
+    await screen.findByDisplayValue('# Task body');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '选择工作区' }));
+    fireEvent.click(screen.getByRole('button', { name: 'mino' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(taskApiMocks.taskUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'workspace-1' })));
+  });
+
   it('persists workspace reassignment as one pair and normalizes hidden once-only state', async () => {
     const onSaved = vi.fn();
     render(
@@ -845,6 +763,27 @@ describe('Task Center UX refinements', () => {
       'aria-selected',
       'true',
     );
+  });
+
+  it('keeps the same creation dialog alive until the submitted run settles', async () => {
+    const onClose = vi.fn();
+    const onDispatched = vi.fn();
+    let finish!: () => void;
+    taskApiMocks.taskCreateDirect.mockResolvedValue(task());
+    taskApiMocks.taskRun.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    render(<DispatchTaskDialog defaultWorkspacePath="/Users/me/mino" initialMode="manual"
+      onClose={onClose} onDispatched={onDispatched} onDiscuss={vi.fn()} />);
+    const name = screen.getByPlaceholderText(/例如: 升级/);
+    fireEvent.change(name, { target: { value: '整理交付清单' } });
+    fireEvent.change(screen.getByPlaceholderText(/AI 执行时看到的 prompt/), { target: { value: '清单' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(taskApiMocks.taskRun).toHaveBeenCalled());
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.mouseDown(name.closest('[data-overlay-backdrop]')!);
+    act(() => expect(dismissTopmost()).toBe(true));
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(onDispatched).toHaveBeenCalledOnce();
   });
 
   it('submits the manual task.md directly as the canonical task document', async () => {

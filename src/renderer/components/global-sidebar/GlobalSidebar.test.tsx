@@ -2,6 +2,14 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('@/components/WorkspaceConfigPanel', async () => {
+  const { useOverlayOwnerActive } = await import('@/context/OverlayOwnerActiveContext');
+  return { default: function TestSettings({ projectId }: { projectId: string }) {
+    const active = useOverlayOwnerActive();
+    return <input hidden={!active} aria-label={'draft-' + projectId} />;
+  } };
+});
+
 const mocks = vi.hoisted(() => ({
   config: { defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; primarySessionId?: string}> },
   projects: [] as Array<Record<string, unknown>>,
@@ -698,6 +706,33 @@ describe('GlobalSidebar rail flyout', () => {
       fireEvent.mouseLeave(button.parentElement!);
       expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     }
+  });
+
+  it('isolates settings by source tab and project while retaining the first draft', async () => {
+    vi.useRealTimers();
+    mocks.projects.push({ id: 'a', name: 'Alpha', path: '/work/a' }, { id: 'b', name: 'Beta', path: '/work/b' });
+    const other: Tab = { id: 'other', view: 'launcher', title: 'Other' };
+    const tabs = [launcherTab, other];
+    const { rerender } = renderSidebar({ tabs });
+    fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
+    function open(name: string) {
+      fireEvent.contextMenu(screen.getByText(name).closest('[data-global-sidebar-workspace-row]')!);
+      fireEvent.click(screen.getByText(String(i18n.t('launcher:workspaceCard.agentSettings'))));
+    }
+    open('Alpha');
+    const draft = await screen.findByLabelText('draft-a');
+    fireEvent.change(draft, { target: { value: 'keep' } });
+    rerender(sidebar({ tabs, activeTab: other }));
+    expect(draft).not.toBeVisible();
+    if (!screen.queryByText('Beta')) fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
+    open('Beta');
+    expect(await screen.findByLabelText('draft-b')).toBeVisible();
+    rerender(sidebar({ tabs, activeTab: launcherTab }));
+    expect(draft).toBeVisible();
+    expect(draft).toHaveValue('keep');
+    expect(screen.getByLabelText('draft-b')).not.toBeVisible();
+    rerender(sidebar({ tabs: [other], activeTab: other }));
+    expect(draft).not.toBeInTheDocument();
   });
 
   it('opens a workspace context menu without allowing right-click text selection', () => {
@@ -2234,7 +2269,10 @@ describe('Agent network and Space navigation', () => {
     more.focus(); fireEvent.keyDown(more, { key: 'ArrowRight' });
     const space = await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) });
     expect(more).toHaveAttribute('aria-expanded', 'true');
-    await vi.waitFor(() => expect(space).toHaveFocus());
+    const records = screen.getByRole('menuitem', { name: '记录' });
+    await vi.waitFor(() => expect(records).toHaveFocus());
+    fireEvent.keyDown(records, { key: 'ArrowDown' });
+    expect(space).toHaveFocus();
     const bot = screen.getByRole('menuitem', { name: '聊天机器人 Bot' });
     fireEvent.keyDown(space, { key: 'ArrowDown' });
     expect(bot).toHaveFocus();
@@ -2262,7 +2300,7 @@ describe('Agent network and Space navigation', () => {
     expect(onOpenAgentNetwork).toHaveBeenCalledOnce();
     fireEvent.pointerEnter(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) }));
     expect(await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();
-    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot']);
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['记录', String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot', '自定义侧栏']);
     expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:globalSidebar.agentNetwork')) })).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveAttribute('aria-expanded', 'true');

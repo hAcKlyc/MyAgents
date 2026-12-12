@@ -3769,6 +3769,7 @@ impl TaskStore {
             }
         }
 
+        emit_task_event("task:updated", serde_json::json!({ "taskId": updated.id }));
         Ok(updated)
     }
 
@@ -4530,6 +4531,20 @@ impl TaskStore {
                 error
             );
         }
+        // A soft delete is a persisted terminal transition. Other mounted lists
+        // and the sidebar recovery count cannot rely on the caller's local state.
+        emit_task_event(
+            "task:status-changed",
+            serde_json::json!({
+                "taskId": id,
+                "from": from.as_str(),
+                "to": TaskStatus::Deleted.as_str(),
+                "at": now,
+                "actor": actor.as_str(),
+                "source": source.map(|value| value.as_str()),
+                "message": "deleted",
+            }),
+        );
         ulog_info!("[task] soft-deleted id={}", id);
         Ok(())
     }
@@ -5627,6 +5642,7 @@ pub async fn cmd_task_read_doc(
     state: tauri::State<'_, ManagedTaskStore>,
     id: String,
     doc: String,
+    report_missing: Option<bool>,
 ) -> Result<String, String> {
     state.ensure_legacy_verify_merged(&id).await?;
     let task = state.get_ordinary(&id).await?;
@@ -5634,7 +5650,13 @@ pub async fn cmd_task_read_doc(
     let path = task_docs_dir(&task.id)?.join(filename);
     match fs::read_to_string(&path) {
         Ok(content) => Ok(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if report_missing.unwrap_or(false) {
+                Err("TASK_DOC_MISSING".to_string())
+            } else {
+                Ok(String::new())
+            }
+        }
         Err(e) => Err(format!("read {}: {}", filename, e)),
     }
 }

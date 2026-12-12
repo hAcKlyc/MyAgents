@@ -10,6 +10,8 @@
 //     `EDIT_MAX_HEIGHT_PX`, beyond which it scrolls internally. This keeps
 //     a single oversized draft from eating the whole panel.
 
+import ConfirmDialog from '@/components/ConfirmDialog';
+import { locateInList } from '@/features/task-center/navigation';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -82,6 +84,7 @@ export function ThoughtCard({
   onToggleSelect,
   onEnterSelectMode,
 }: Props) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(thought.content);
   const [busy, setBusy] = useState(false);
@@ -95,6 +98,8 @@ export function ThoughtCard({
 
   const viewRef = useRef<HTMLDivElement>(null);
   const editRef = useRef<HTMLTextAreaElement>(null);
+  const links = useRef<HTMLButtonElement>(null);
+  const [linksOpen, setLinksOpen] = useState(false);
   const menuAnchorRef = useRef<HTMLButtonElement>(null);
   const discussAnchorRef = useRef<HTMLButtonElement>(null);
 
@@ -233,7 +238,7 @@ export function ThoughtCard({
       tabIndex={editing ? undefined : 0}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      className={`group relative rounded-[var(--radius-lg)] bg-[var(--paper-elevated)] p-4 outline-none transition-shadow hover:shadow-sm focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
+      className={`group relative rounded-[14px] bg-[var(--paper-inset)]/55 p-4 outline-none transition-colors hover:bg-[var(--paper-inset)]/80 focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
         !editing ? 'cursor-pointer' : ''
       } ${selected ? 'ring-1 ring-[var(--accent-warm)] bg-[var(--accent-warm-subtle)]' : ''}`}
     >
@@ -258,11 +263,19 @@ export function ThoughtCard({
       <div className="mb-2 flex h-5 items-center justify-between gap-2">
         <span className="min-w-0 truncate text-xs text-[var(--ink-muted)]/60">
           {relativeTime(thought.updatedAt, locale)}
-          {convertedCount > 0 && (
-            <span className="ml-2 text-[var(--accent-warm)]">
+          {convertedCount > 0 && !selectMode && !editing && <>
+            <button ref={links} className="ml-2 text-[var(--accent-warm)] hover:underline"
+              onClick={() => convertedCount === 1 ? locateInList('taskcenter', thought.convertedTaskIds[0]) : setLinksOpen(!linksOpen)}>
               {t('thoughts.derivedTasks', { count: convertedCount })}
-            </span>
-          )}
+            </button>
+            <Popover anchorRef={links} open={linksOpen} onClose={() => setLinksOpen(false)} placement="bottom-start" className="max-h-60 overflow-auto p-1">
+              {thought.convertedTaskIds.map((id, i) => <button key={id}
+                onClick={() => { setLinksOpen(false); locateInList('taskcenter', id); }}
+                className="block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]">
+                {t('records.linkTask', { index: i + 1 })}
+              </button>)}
+            </Popover>
+          </>}
         </span>
         {!editing && !selectMode && (
           <div className="flex shrink-0 items-center gap-1">
@@ -385,7 +398,7 @@ export function ThoughtCard({
               </button>
               <button
                 type="button"
-                onClick={() => void handleDelete()}
+                onClick={() => { setShowMenu(false); setConfirmDelete(true); }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-[var(--error)] hover:bg-[var(--error-bg)]"
               >
                 <TrashIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -465,6 +478,15 @@ export function ThoughtCard({
 
       {/* Inline edit action bar — only in edit mode. Sits at the bottom
           so the edit flow reads top-down: textarea → save/cancel. */}
+      {confirmDelete && <ConfirmDialog
+        title={t('thoughts.deleteConfirmTitle')}
+        message={t('thoughts.deleteConfirmMessage', { count: 1 })}
+        confirmText={t('common.delete')}
+        cancelText={t('common.cancel')}
+        confirmVariant="danger" loading={busy}
+        onConfirm={() => { setConfirmDelete(false); void handleDelete(); }}
+        onCancel={() => setConfirmDelete(false)}
+      />}
       {editing && (
         <div className="mt-3 flex items-center justify-end gap-1">
           <button

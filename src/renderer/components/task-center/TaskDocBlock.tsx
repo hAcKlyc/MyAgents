@@ -70,7 +70,9 @@ export function TaskDocBlock({
   // the new snapshot. Avoids a `setLoaded(false)` call inside the
   // effect (lint: react-hooks/set-state-in-effect).
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
-  const loadKey = `${task.id}|${doc}|${String(reloadKey ?? '')}`;
+  const [retry, setRetry] = useState(0);
+  const [failure, setFailure] = useState<string | null>(null);
+  const loadKey = `${retry}|${task.id}|${doc}|${String(reloadKey ?? '')}`;
   const loaded = loadedFor === loadKey;
 
   // Collapse state:
@@ -87,8 +89,9 @@ export function TaskDocBlock({
     let cancelled = false;
     void (async () => {
       try {
-        const body = await taskReadDoc(task.id, doc);
+        const body = await taskReadDoc(task.id, doc, true);
         if (cancelled) return;
+        setFailure(null);
         setContent(body);
         setLoadedFor(loadKey);
         // Fresh content → collapse again so jumping to a new task
@@ -96,7 +99,8 @@ export function TaskDocBlock({
         setExpanded(false);
       } catch (e) {
         if (cancelled) return;
-        onError(extractErrorMessage(e));
+        setFailure(extractErrorMessage(e));
+        setContent('');
         setLoadedFor(loadKey);
       }
     })();
@@ -157,7 +161,7 @@ export function TaskDocBlock({
   // hideWhenEmpty short-circuit: a loaded but empty progress.md renders
   // nothing; an unloaded one renders the loading placeholder so users
   // see the block during initial fetch (prevents jumpy layout).
-  if (hideWhenEmpty && loaded && !content) return null;
+  if (hideWhenEmpty && loaded && !failure && !content) return null;
 
   const showCollapseAffordance = collapsible && loaded && !!content && overflows;
   const showFade = showCollapseAffordance && !expanded;
@@ -165,6 +169,7 @@ export function TaskDocBlock({
   return (
     <section className="min-w-0">
       <div className="mb-2 flex min-w-0 items-center gap-2">
+        {doc === 'task' && <h3 className="shrink-0 text-sm font-semibold">{t('summary.body')}</h3>}
         <button
           type="button"
           disabled={!path}
@@ -172,7 +177,7 @@ export function TaskDocBlock({
           className="min-w-0 flex-1 truncate text-left font-mono text-xs text-[var(--ink-muted)]/70 enabled:hover:text-[var(--ink)] enabled:hover:underline"
           title={displayPath}
         >
-          {displayPath}
+          {doc}.md
         </button>
         <button
           type="button"
@@ -189,6 +194,10 @@ export function TaskDocBlock({
         <div className="rounded-[var(--radius-lg)] border border-[var(--line-subtle)] bg-[var(--paper)] p-3 text-xs text-[var(--ink-muted)]">
           {t('docBlock.loading')}
         </div>
+      ) : failure ? (
+        <div role="alert" className="break-words text-xs text-[var(--error)]">{failure === 'TASK_DOC_MISSING' ? t('docBlock.missing') : failure}
+          <button onClick={() => setRetry(n => n + 1)} className="ml-2 underline">{t('comments.retryLoad')}</button>
+        </div>
       ) : content ? (
         <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--radius-lg)] border border-[var(--line-subtle)] bg-[var(--paper)]">
           <div
@@ -199,7 +208,7 @@ export function TaskDocBlock({
             // animates rather than snaps.
             className="relative overflow-hidden transition-[max-height] duration-200 ease-out"
             style={{
-              maxHeight: showCollapseAffordance && !expanded ? COLLAPSED_MAX_PX : 9999,
+              maxHeight: showCollapseAffordance && !expanded ? COLLAPSED_MAX_PX : undefined,
             }}
           >
             <div ref={contentRef} className="min-w-0 max-w-full p-4">

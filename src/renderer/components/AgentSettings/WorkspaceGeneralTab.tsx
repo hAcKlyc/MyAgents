@@ -26,7 +26,8 @@ const workspaceModes = [
 ] as const;
 
 interface WorkspaceGeneralTabProps {
-  onCreateTask?: () => void;
+  onLeaveSettings?: () => void;
+  onCreateTask?: (onCreated: (task: import('@/../shared/types/task').Task) => boolean) => void;
   page?: 'general' | 'tasks' | 'memory';
   agentDir: string;
   projectId?: string;
@@ -36,7 +37,7 @@ interface WorkspaceGeneralTabProps {
 
 export default function WorkspaceGeneralTab({
   page = 'general',
-  onCreateTask,
+  onCreateTask, onLeaveSettings,
   agentDir,
   projectId,
   initialAddChannelPlatform,
@@ -113,7 +114,7 @@ export default function WorkspaceGeneralTab({
   const inset = 'h-full overflow-auto px-[clamp(1rem,5.4cqw,2.5rem)] pb-8';
   if (page === 'tasks') return (
     <div className={inset}>
-      <AgentTasksSection key={project.path} workspacePath={project.path} onCreateTask={onCreateTask} />
+      <AgentTasksSection workspaceId={project.id} onLeaveSettings={onLeaveSettings} key={project.path} workspacePath={project.path} onCreateTask={onCreateTask} />
     </div>
   );
 

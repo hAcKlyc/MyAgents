@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
+import { registerCloseLayer } from '@/utils/closeLayer';
 import type { Task } from '@/../shared/types/task';
 import { TaskDetailOverlay, TriggerRuntimeSection } from './TaskDetailOverlay';
 
@@ -30,7 +32,7 @@ vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({ config: { agents: [] }, projects: [] }),
 }));
 vi.mock('@/hooks/useAgentStatuses', () => ({ useAgentStatuses: () => ({ statuses: [] }) }));
-vi.mock('@/hooks/useCloseLayer', () => ({ useCloseLayer: vi.fn() }));
+
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn() }),
 }));
@@ -40,7 +42,7 @@ vi.mock('@/components/OverlayBackdrop', () => ({
   default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
 vi.mock('./TaskSessionsList', () => ({ TaskSessionsList: () => <div /> }));
-vi.mock('./SummaryCard', () => ({ SummaryCard: () => <div /> }));
+vi.mock('./SummaryCard', () => ({ SummaryCard: ({ trigger }: { trigger?: React.ReactNode }) => <div>{trigger}</div> }));
 vi.mock('./TaskDocBlock', () => ({
   TaskDocBlock: ({ doc }: { doc: string }) => <div>doc:{doc}</div>,
 }));
@@ -138,6 +140,47 @@ beforeEach(() => {
 });
 
 describe('TriggerRuntimeSection', () => {
+  it('leaves the Agent drawer when an updated task belongs to another workspace', async () => {
+    const task = commandTask();
+    const onClose = vi.fn();
+    detailApiMocks.taskGet.mockResolvedValue({ ...task, workspaceId: 'another' });
+    render(<TaskDetailOverlay task={task} inWorkspace={next => next.workspaceId === task.workspaceId} onClose={onClose} />);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  });
+
+  it('dismisses the drawer before settings when the owner tab is restored', () => {
+    const task = commandTask();
+    const onClose = vi.fn();
+    const closeSettings = vi.fn(() => true);
+    detailApiMocks.taskGet.mockResolvedValue(task);
+    const tree = (active: boolean) => <OverlayOwnerActiveContext.Provider value={active}>
+      <TaskDetailOverlay task={task} onClose={onClose} />
+    </OverlayOwnerActiveContext.Provider>;
+    const view = render(tree(true));
+    view.rerender(tree(false));
+    view.rerender(tree(true));
+    const cleanup = registerCloseLayer(closeSettings, 200);
+    try {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(closeSettings).not.toHaveBeenCalled();
+    } finally { cleanup(); }
+  });
+
+  it('requires the same confirmation from the command panel and keeps cancel side-effect free', async () => {
+    const task = { ...commandTask(), triggerState: undefined };
+    detailApiMocks.taskGet.mockResolvedValue(task);
+    detailApiMocks.taskRunNow.mockResolvedValue(undefined);
+    render(<TaskDetailOverlay task={task} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '立即执行 AI' }));
+    expect(screen.getByText('立刻执行一次？')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(detailApiMocks.taskRunNow).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '立即执行 AI' }));
+    fireEvent.click(screen.getByRole('button', { name: '立刻执行' }));
+    await waitFor(() => expect(detailApiMocks.taskRunNow).toHaveBeenCalledExactlyOnceWith(task.id));
+  });
+
   it('confirms a run-now from the menu without changing the schedule or rerunning the lifecycle', async () => {
     const task = { ...commandTask(), triggerState: undefined };
     detailApiMocks.taskGet.mockResolvedValue(task);
@@ -155,7 +198,12 @@ describe('TriggerRuntimeSection', () => {
     detailApiMocks.taskGet.mockResolvedValue(task);
     render(<TaskDetailOverlay task={task} onClose={vi.fn()} />);
     fireEvent.click(screen.getByTitle('更多操作'));
-    expect(screen.getByRole('button', { name: '立刻执行' })).toBeDisabled();
+    if (executionState === 'stop_failed') {
+      expect(screen.getByTitle('更多操作')).toBeDisabled();
+      expect(screen.queryByRole('button', { name: '立刻执行' })).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByRole('button', { name: '立刻执行' })).toBeDisabled();
+    }
     expect(detailApiMocks.taskRunNow).not.toHaveBeenCalled();
   });
 

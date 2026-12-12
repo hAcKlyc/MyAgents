@@ -311,8 +311,8 @@ export function taskDelete(id: string): Promise<void> {
 export type TaskDocName = 'task' | 'verify' | 'progress';
 
 /** Read canonical task.md or a retained legacy document. Missing legacy files return "". */
-export function taskReadDoc(id: string, doc: TaskDocName): Promise<string> {
-  return inv('cmd_task_read_doc', { id, doc });
+export function taskReadDoc(id: string, doc: TaskDocName, reportMissing = false): Promise<string> {
+  return inv('cmd_task_read_doc', { id, doc, reportMissing });
 }
 
 /**

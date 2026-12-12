@@ -1,5 +1,6 @@
 {
   "tabs": {
+    "records": "记录",
     "allTabs": "所有标签页",
     "openTabs": "打开的标签页",
     "genericTab": "标签页",
@@ -24,6 +25,17 @@
     "editProfile": "编辑账号资料"
   },
   "globalSidebar": {
+    "customize": "自定义侧栏",
+    "orderHint": "拖动排序，横线下的功能收进「更多」。",
+    "resetNav": "恢复默认",
+    "navSave": "保存",
+    "navFailure": "未能保存侧栏布局，请重试。",
+    "cancel": "取消",
+    "upNav": "上移 {{label}}",
+    "downNav": "下移 {{label}}",
+    "created": "任务已创建，请关闭一个标签页后查看",
+    "view": "查看",
+    "needsAttention": "{{count}} 个任务待恢复",
     "resize": "调整侧边栏宽度",
     "resizeHint": "拖动调整宽度，双击或按 Enter 恢复默认",
     "resizeSaveFailed": "宽度已调整，但未能保存，下次启动可能恢复原设置",

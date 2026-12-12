@@ -703,6 +703,7 @@ describe('App helper launch', () => {
       onNewTab: () => void;
       onOpenCapabilities: () => void;
       onOpenSettings: () => void;
+      onOpenRecords: () => void;
       onOpenTaskCenter: () => void;
       onOpenSpace: () => void;
       teamSpaceAvailable: boolean;
@@ -1693,7 +1694,7 @@ describe('App helper launch', () => {
       );
       expect(fallback).toEqual(
         expect.objectContaining({
-          view: 'taskcenter',
+          view: 'records',
         }),
       );
       expect(fallback).not.toHaveProperty('sessionId');
@@ -1705,7 +1706,7 @@ describe('App helper launch', () => {
     expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
   });
 
-  it('collapses multiple deleted Record restore fallbacks into one Task Center', async () => {
+  it('collapses multiple deleted Record restore fallbacks into one Records list', async () => {
     localStorage.clear();
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
@@ -1721,14 +1722,14 @@ describe('App helper launch', () => {
     fireEvent.click(await screen.findByTestId('restore-session'));
 
     await waitFor(() => {
-      const taskTabs = latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter');
+      const taskTabs = latestTabbarProps().tabs.filter((tab) => tab.view === 'records');
       expect(taskTabs).toHaveLength(1);
       expect(taskTabs[0]?.id).toBe('missing-record-a');
       expect(latestTabbarProps().activeTabId).toBe('missing-record-a');
     });
   });
 
-  it('does not add a deleted Record fallback beside an already-open Task Center', async () => {
+  it('does not add a deleted Record fallback beside an already-open Records list', async () => {
     localStorage.clear();
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
@@ -1737,12 +1738,12 @@ describe('App helper launch', () => {
       activeTabId: 'missing-record',
     };
     render(<App />);
-    act(() => latestSidebarProps().onOpenTaskCenter());
-    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter')).toHaveLength(1));
+    act(() => latestSidebarProps().onOpenRecords());
+    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'records')).toHaveLength(1));
 
     fireEvent.click(await screen.findByTestId('restore-session'));
 
-    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter')).toHaveLength(1));
+    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'records')).toHaveLength(1));
     expect(latestTabbarProps().tabs.some((tab) => tab.id === 'missing-record')).toBe(false);
   });
 
@@ -2747,24 +2748,24 @@ describe('App helper launch', () => {
     expect(latestTabbarProps().tabs.some((tab) => tab.view === 'space')).toBe(false);
   });
 
-  it('reuses Task Center for the active recording stop surface when the tab strip is full', async () => {
+  it('keeps the records draft mounted when capture needs a stop surface at capacity', async () => {
     render(<App />);
-    act(() => latestSidebarProps().onOpenTaskCenter());
-    await waitFor(() => expect(latestTabbarProps().tabs.some((tab) => tab.view === 'taskcenter')).toBe(true));
+    act(() => latestSidebarProps().onOpenRecords());
+    await waitFor(() => expect(latestTabbarProps().tabs.some((tab) => tab.view === 'records')).toBe(true));
     for (let index = latestTabbarProps().tabs.length; index < 12; index += 1) {
       act(() => latestTabbarProps().onNewTab());
     }
     expect(latestTabbarProps().tabs).toHaveLength(12);
-    const taskCenter = latestTabbarProps().tabs.find((tab) => tab.view === 'taskcenter')!;
-    act(() => latestTabbarProps().onSelectTab(taskCenter.id));
+    const records = latestTabbarProps().tabs.find((tab) => tab.view === 'records')!;
+    act(() => latestTabbarProps().onSelectTab(records.id));
     await waitFor(() => expect(mocks.taskCenterProps.length).toBeGreaterThan(0));
 
     await act(async () => {
       await latestTaskCenterProps().onStartRecording({ microphone: true, system: true });
     });
 
-    expect(latestTabbarProps().tabs).toHaveLength(12);
-    expect(latestTabbarProps().tabs.some((tab) => tab.view === 'taskcenter')).toBe(false);
+    expect(latestTabbarProps().tabs).toHaveLength(13);
+    expect(latestTabbarProps().tabs).toContainEqual(expect.objectContaining({ id: records.id, view: 'records' }));
     expect(latestTabbarProps().tabs).toContainEqual(
       expect.objectContaining({ view: 'record', recordId: 'active-record' }),
     );

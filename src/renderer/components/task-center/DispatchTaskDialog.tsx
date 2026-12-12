@@ -92,10 +92,14 @@ export function DispatchTaskDialog({
   const toast = useToast();
   const { config, projects, providers } = useConfig();
   const { sessions } = useTaskCenterData({ isActive: true });
+  const [busy, setBusy] = useState(false);
+  const requestClose = useCallback(() => {
+    if (!busy) onClose();
+  }, [busy, onClose]);
   useCloseLayer(() => {
-    onClose();
+    requestClose();
     return true;
-  }, 200);
+  }, 210);
 
   const visibleProjects = useMemo(
     () => projects.filter(isProjectActiveForUser),
@@ -169,8 +173,6 @@ export function DispatchTaskDialog({
   const [advRuntimeConfig, setAdvRuntimeConfig] = useState<RuntimeConfig | undefined>(undefined);
   const [advPermissionMode, setAdvPermissionMode] = useState<string | undefined>(undefined);
   const [advMcpEnabledServers, setAdvMcpEnabledServers] = useState<string[] | undefined>(undefined);
-
-  const [busy, setBusy] = useState(false);
 
   // Keep runMode aligned with PRD §9.2 defaults when the user flips modes.
   useEffect(() => {
@@ -432,13 +434,13 @@ export function DispatchTaskDialog({
   // Esc closes, Cmd/Ctrl+Enter submits. Disabled flag mirrors the primary
   // button so a half-filled form can't be submitted via shortcut.
   usePanelKeys({
-    onClose,
+    onClose: requestClose,
     onSubmit: handlePrimary,
     disabled: errors.length > 0 || busy,
   });
 
   return (
-    <OverlayBackdrop onClose={onClose} className="z-[200]">
+    <OverlayBackdrop portal onClose={requestClose} className="z-[210]">
       <div
         role="dialog"
         aria-modal="true"
@@ -472,7 +474,7 @@ export function DispatchTaskDialog({
               ))}
             </div>
           )}
-          onClose={onClose}
+          onClose={requestClose}
           closeTitle={t('dispatch.closeEsc')}
         />
 
@@ -665,7 +667,7 @@ export function DispatchTaskDialog({
 
         <PanelFooter
           error={errors[0] ?? null}
-          onCancel={onClose}
+          onCancel={requestClose}
           onSubmit={() => void handlePrimary()}
           busy={busy}
           disabled={errors.length > 0}

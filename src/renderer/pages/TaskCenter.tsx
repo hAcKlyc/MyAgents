@@ -1,7 +1,5 @@
-// TaskCenter — single-instance tab combining Thought stream (left) and Task list (right).
-// PRD §5 / §6.
-
-import { useCallback, useState } from 'react';
+import type { ListTarget } from '@/features/task-center/tabContract';
+import { lazy, Suspense, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { ThoughtPanel } from '@/components/task-center/ThoughtPanel';
@@ -21,7 +19,14 @@ import type {
   RecordingSourceSelection,
 } from '@/../shared/types/record';
 
+const WorkspaceConfigPanel = lazy(() => import('@/components/WorkspaceConfigPanel'));
+
 interface Props {
+  recordsOnly?: boolean;
+  tabId?: string;
+  target?: ListTarget;
+  onWorkspaceFilter?: (id: string, path?: string) => void;
+  onTargetConsumed?: (tabId: string, generation: number) => void;
   isActive?: boolean;
   /** Canonical Session id of the Chat tab from which Task Center was opened. */
   currentSessionId?: string | null;
@@ -48,7 +53,7 @@ interface Props {
 }
 
 export default function TaskCenter({
-  isActive,
+  isActive, recordsOnly, target, onWorkspaceFilter, onTargetConsumed, tabId,
   pendingIntent,
   onSearchIntentConsumed,
   currentSessionId,
@@ -58,6 +63,8 @@ export default function TaskCenter({
   activeRecordingSnapshot,
   onStartRecording,
 }: Props) {
+  const [settings, setSettings] = useState<{ path: string; id: string } | null>(null);
+  if (settings && (target || pendingRoute)) setSettings(null);
   const { t } = useTranslation('task');
   const { config, updateConfig } = useConfig();
   const [recordingRequestBusy, setRecordingRequestBusy] = useState(false);
@@ -187,20 +194,16 @@ export default function TaskCenter({
     [],
   );
 
-  const handleCreateTask = useCallback(() => {
+  const handleCreateTask = useCallback((defaultWorkspacePath?: string) => {
     const request: TaskCreateRequest = {
       initialMode: 'smart',
-      source: 'task-center',
+      source: 'task-center', defaultWorkspacePath,
       currentSessionId: currentSessionId ?? null,
     };
     window.dispatchEvent(
       new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CREATE, { detail: request }),
     );
   }, [currentSessionId]);
-
-  // The DispatchTaskDialog returns the full Task, but for Phase 4 we only need
-  // to know "something changed" to re-fetch both panels. Future Phase 5 hook:
-  // pass the task down so the newly created one can be highlighted/scrolled to.
 
   if (!taskCenterAvailable()) {
     return (
@@ -232,39 +235,15 @@ export default function TaskCenter({
           onOpenSpeechSettings={handleOpenSpeechSettings}
         />
       )}
-      {/* Page title — v0.1.69 polish:
-            • breadcrumb "沉淀想法 › 派发任务 › 让 AI 执行" removed
-              (it was scene-setting copy, redundant once the user is in
-              the tab)
-            • title bumped to 20px (type-scale §2.2 --text-xl) so it
-              reads as the page heading it is, a tier above the 14px
-              section headers inside the panels below
-            • bottom border removed; vertical breathing room (pt/pb)
-              replaces the hairline as the divider, continuing the
-              "layout over rules" direction set in the review  */}
-      <div className="flex shrink-0 items-center px-5 pt-5 pb-3">
-        <h1 className="text-xl font-semibold text-[var(--ink)]">
-          {t('center.title')}
-        </h1>
-      </div>
-
-      {/* Two-column body — each panel renders its own section header
-          (icon + label + collapsible 🔍 search toggle). */}
-      <div className="flex min-w-0 flex-1 overflow-hidden">
-        {/* Left: Thought stream */}
-        <div className="flex w-[480px] min-w-0 max-w-full shrink-0 flex-col overflow-hidden">
+      <OverlayOwnerActiveContext.Provider value={isActive !== false}>
+        {recordsOnly ? (
+          <div className="mx-auto flex min-h-0 w-full max-w-[908px] flex-1 flex-col px-8 pt-6">
           <ThoughtPanel
             onDispatchThought={handleDispatch}
             onDiscussThought={handleDiscuss}
             onDiscussAudioRecord={handleDiscussAudio}
             refreshKey={isActive ? '1' : '0'}
-            // Suppress thought-input autofocus when the user arrived via
-            // the Launcher 「我的任务」 search icon — in that flow the
-            // caret belongs in the TaskListPanel search field, not the
-            // ThoughtInput. Both would otherwise `requestAnimationFrame`
-            // a focus call on the same tick, the right panel's effect
-            // wins by render order but the user sees a momentary caret
-            // flicker on the thought input. (v0.1.69 cross-review W4)
+            target={target} onTargetConsumed={onTargetConsumed} tabId={tabId}
             autoFocusInput={!!isActive && !pendingIntent?.autofocusSearch}
             onOpenRecord={onOpenRecord}
             activeRecordingSnapshot={activeRecordingSnapshot}
@@ -273,28 +252,26 @@ export default function TaskCenter({
             }
             recordingBusy={recordingRequestBusy}
           />
-        </div>
-
-        {/* Divider — weaker line-subtle (6% ink) so the two panels feel
-            like a continuous surface rather than two pages cut apart.
-            A full --line (10%) reads heavier than the card borders, which
-            made the split feel over-emphasized. */}
-        <div className="w-px bg-[var(--line-subtle)]" />
-
-        {/* Right: Task list */}
-        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <OverlayOwnerActiveContext.Provider value={isActive !== false}>
+          </div>
+        ) : (
+          <div className="mx-auto flex min-h-0 w-full max-w-[1192px] flex-1 flex-col px-8 pt-6">
             <TaskListPanel
+              onWorkspaceFilter={onWorkspaceFilter}
+              target={target} onTargetConsumed={onTargetConsumed} tabId={tabId}
               refreshKey={isActive ? '1' : '0'}
               pendingIntent={pendingIntent ?? null}
               onSearchIntentConsumed={onSearchIntentConsumed}
               pendingRoute={pendingRoute ?? null}
               onRouteConsumed={onRouteConsumed}
               onCreateTask={handleCreateTask}
+              onWorkspace={(path, id) => setSettings({ path, id })}
             />
-          </OverlayOwnerActiveContext.Provider>
-        </div>
-      </div>
+          </div>
+        )}
+        {settings && <Suspense fallback={null}>
+          <WorkspaceConfigPanel agentDir={settings.path} projectId={settings.id} initialTab="tasks" onClose={() => setSettings(null)} />
+        </Suspense>}
+      </OverlayOwnerActiveContext.Provider>
     </div>
   );
 }

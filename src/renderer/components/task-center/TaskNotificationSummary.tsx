@@ -78,11 +78,12 @@ export function TaskNotificationSummary({
           {task.notification.error}
         </p>
       )}
+      {deliveries[0]?.error && <p className="break-words text-xs text-[var(--error)]">{deliveries[0].error}</p>}
       {!!deliveries.length && (
         <details className="text-xs">
           <summary className="cursor-pointer text-[var(--ink-secondary)]">
             {t("notifications.latestDelivery")} ·{" "}
-            {t(`notifications.states.${deliveries[0].state}`)}
+            {t(`notifications.states.${deliveries[0].state}`)} · {new Date(deliveries[0].updatedAt).toLocaleString(i18n.language)}
           </summary>
           <div className="mt-2 max-h-72 overflow-y-auto space-y-3">
             {deliveries.map((delivery) => (

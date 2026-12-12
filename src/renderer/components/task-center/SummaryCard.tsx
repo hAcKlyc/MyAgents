@@ -28,13 +28,15 @@ import {
   type ScheduleSummary,
 } from '@/utils/scheduleSummary';
 import { relativeTime } from '@/utils/taskCenterUtils';
-import { workspacePathsEqual } from '@/../shared/workspacePath';
+import { matchesProject } from './taskProjection';
 import type { Task, TaskExecutionMode, TaskRunStats } from '@/../shared/types/task';
 import { isSupportedLocale } from '@/../shared/i18n';
 
 interface Props {
   task: Task;
   stats: TaskRunStats | null;
+  trigger?: ReactNode;
+  onOpenLatest?: () => void;
 }
 
 type IconComp = ComponentType<{ className?: string }>;
@@ -45,30 +47,29 @@ const MODE_META: Record<TaskExecutionMode, { icon: IconComp; labelKey: string }>
   loop: { icon: HeartIcon, labelKey: 'badges.category.loop' },
 };
 
-export function SummaryCard({ task, stats }: Props) {
+export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
   const { t, i18n } = useTranslation('task');
   const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
-  const { projects } = useConfig();
+  const { projects, config } = useConfig();
   const { statuses } = useAgentStatuses();
   const workspace = useMemo(
-    () => projects.find(p => p.id === task.workspaceId)
-      ?? projects.find(p => workspacePathsEqual(p.path, task.workspacePath)) ?? null,
-    [projects, task.workspaceId, task.workspacePath],
+    () => projects.find(project => matchesProject(task, project)) ?? null,
+    [projects, task],
   );
   // Agent names are keyed by the Rust `agent.id` UUID on workspaces;
   // resolve to a human-readable name so the preview doesn't show a raw
-  // `2c381cc2-…` string. Falls back to the id if the agent was deleted.
+  // `2c381cc2-…` string. Keep IDs in the expanded diagnostics only.
   const agentLabel = useMemo(() => {
     const id = workspace?.agentId;
     if (!id) return null;
-    return statuses[id]?.agentName ?? id;
-  }, [workspace?.agentId, statuses]);
+    return config?.agents?.find(agent => agent.id === id)?.name || statuses[id]?.agentName || null;
+  }, [workspace?.agentId, statuses, config?.agents]);
 
   const [schedule, setSchedule] = useState<ScheduleSummary | null>(null);
   // Prefer the Rust-computed next fire (from `stats.nextExecutionAt`) so
   // the overlay and the scheduler agree on what "下次触发" means — avoids
   // cron-parser / tz drift between the two layers.
-  const nextExecutionAt = stats?.nextExecutionAt;
+  const nextExecutionAt = task.nextExecutionAt === undefined ? stats?.nextExecutionAt : task.nextExecutionAt;
   useEffect(() => {
     let cancelled = false;
     void summarizeSchedule(task, nextExecutionAt, locale).then((s) => {
@@ -90,30 +91,8 @@ export function SummaryCard({ task, stats }: Props) {
       task.endConditions?.aiCanExit === false
     );
 
-  // Compact "最近" line combines last-run time + success/failure +
-  // duration into one dd, so a task with all three doesn't eat three
-  // separate rows.
-  const lastRunCell: ReactNode | null = (() => {
-    if (!task.lastExecutedAt) return null;
-    return (
-      <span className="flex flex-wrap items-center gap-x-2">
-        <span>{relativeTime(task.lastExecutedAt, locale)}</span>
-        {stats?.lastSuccess === true && (
-          <span className="text-[var(--success)]">{t('summary.succeeded')}</span>
-        )}
-        {stats?.lastSuccess === false && (
-          <span className="text-[var(--error)]">{t('summary.failed')}</span>
-        )}
-        {stats?.lastDurationMs != null && (
-          <span className="text-[var(--ink-muted)]">
-            {t('summary.duration')}
-            {(stats.lastDurationMs / 1000).toFixed(1)}s
-          </span>
-        )}
-      </span>
-    );
-  })();
-
+  const last = task.lastExecution;
+  const existing = task.runMode === 'single-session' && !!(task.preselectedSessionId || task.sessionIds.length);
   const endConditionCell: ReactNode | null = showEndConditions
     ? (() => {
         const bits: string[] = [];
@@ -136,25 +115,16 @@ export function SummaryCard({ task, stats }: Props) {
 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const toggleDetails = useCallback(() => setDetailsOpen((v) => !v), []);
-  const hasExecutionOverride = task.providerId !== undefined
-    || task.model !== undefined
-    || task.permissionMode !== undefined
-    || task.runtime !== undefined
-    || task.runtimeConfig !== undefined
-    || task.mcpEnabledServers !== undefined;
-
   return (
     <div className="min-w-0">
-      {/* Headline — the single most important line, visually distinct
-          from the key/value table below so the user scans schedule
-          first, details second. */}
+      <h3 className="mb-3 text-sm font-semibold">{t('summary.overview')}</h3>
       <div className="flex items-start gap-2.5">
         <ScheduleIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-warm)]" />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium leading-snug text-[var(--ink)]">
             {schedule?.title ?? `${t(modeMeta.labelKey)} · ${t('summary.computing')}`}
           </div>
-          {schedule?.next && (
+          {schedule?.next && !task.trigger && task.status === 'running' && (
             <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
               {schedule.next}
               {schedule.timezone && (
@@ -167,24 +137,29 @@ export function SummaryCard({ task, stats }: Props) {
         </div>
       </div>
 
-      {/* Key/value grid — the heart of the summary. Every row follows
-          the same dt/dd rhythm: label in ink-muted, value in ink. The
-          grid's `grid-cols-[auto_1fr]` keeps every label column the
-          same width (aligned gutter), no prose-style mish-mash.
-          Entries are rendered only when meaningful — new tasks don't
-          show empty 「最近执行 —」 stubs.
-          Removed rows (v0.1.69 polish): 「工作区」(redundant with
-          Agent), 「调度器」(internal CronTask state, not a user fact). */}
-      <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1.5 border-t border-[var(--line-subtle)] pt-3 text-xs">
-        {agentLabel && <MetaRow k="Agent" v={agentLabel} />}
-        {(stats?.executionCount ?? 0) > 0 && (
-          <MetaRow
-            k={t('summary.executionCount')}
-            v={t('summary.executionCountValue', { count: stats!.executionCount })}
-          />
-        )}
-        {lastRunCell && <MetaRow k={t('summary.lastRun')} v={lastRunCell} />}
+      <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+        {task.trigger?.detector.type === 'command' && <MetaRow k={t('summary.nextCheck')} v={nextExecutionAt ? new Date(nextExecutionAt).toLocaleString(locale) : '—'} />}
+        {task.executionState && <MetaRow k={t('tasks.filters.current')} v={t(`tasks.rowState.${task.executionState === 'running' ? 'executing' : task.executionState}`)} />}
+        <MetaRow k={t('summary.executionCount')} v={t('summary.executionCountValue', { count: stats?.executionCount ?? task.executionCount ?? 0 })} />
         {endConditionCell && <MetaRow k={t('summary.endConditions')} v={endConditionCell} />}
+        <MetaRow k={t('summary.lastRun')} v={last ? <div>
+          <div className="flex flex-wrap gap-x-2">
+            <span className={last.success ? 'text-[var(--success)]' : 'text-[var(--error)]'}>{t(last.success ? 'summary.succeeded' : 'summary.failed')}</span>
+            <time title={new Date(last.at).toLocaleString(locale)}>{relativeTime(last.at, locale)}</time>
+            <span className="text-[var(--ink-muted)]">{(last.durationMs / 1000).toFixed(1)}s</span>
+          </div>
+          {last.error && <p className="mt-1 break-words text-xs text-[var(--error)]">{last.error}</p>}
+          {onOpenLatest && <button onClick={onOpenLatest} className="mt-1 text-xs text-[var(--accent)] hover:underline">{t('summary.recentLink')}</button>}
+        </div> : t('tasks.noRun')} />
+      </dl>
+      {task.executionError && <p className="mt-2 break-words text-xs text-[var(--error)]">{task.executionError}</p>}
+      {trigger}
+      <h3 className="mb-3 mt-5 border-t border-[var(--line-subtle)] pt-5 text-sm font-semibold">{t('summary.configuration')}</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+        <MetaRow k={t('summary.workspace')} v={workspace?.displayName || workspace?.name || t('summary.unknownWorkspace')} />
+        {agentLabel && agentLabel !== (workspace?.displayName || workspace?.name) && <MetaRow k="Agent" v={agentLabel} />}
+        {task.runMode && <MetaRow k={t('summary.runMode')} v={t(task.runMode === 'single-session' ? 'summary.runModeSingle' : 'summary.runModeNew')} />}
+        <MetaRow k={t('summary.modelOverride')} v={existing ? t('summary.existing') : task.model || t('summary.followAgent')} />
         {task.tags.length > 0 && (
           <MetaRow
             k={t('summary.tags')}
@@ -225,23 +200,14 @@ export function SummaryCard({ task, stats }: Props) {
         <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1.5 border-t border-[var(--line-subtle)] pt-2 text-xs">
           <MetaRow k={t('summary.createdAt')} v={new Date(task.createdAt).toLocaleString(locale)} />
           <MetaRow k={t('summary.updatedAt')} v={new Date(task.updatedAt).toLocaleString(locale)} />
-          <MetaRow
-            k={t('summary.workspace')}
-            v={workspace?.displayName ?? workspace?.name ?? t('summary.unknownWorkspace')}
-          />
-          {workspace?.path && <MetaRow k={t('summary.workspacePath')} v={workspace.path} mono />}
-          {task.runMode && (
-            <MetaRow
-              k={t('summary.runMode')}
-              v={task.runMode === 'single-session' ? t('summary.runModeSingle') : t('summary.runModeNew')}
-            />
-          )}
+          {task.workspacePath && <MetaRow k={t('summary.workspacePath')} v={task.workspacePath} mono />}
+          {task.cronTimezone && <MetaRow k="TZ" v={task.cronTimezone} />}
+          <MetaRow k="ID" v={task.id} mono />
           {task.runMode === 'single-session' && task.preselectedSessionId && (
             <MetaRow k={t('trigger.targetSession')} v={task.preselectedSessionId} mono />
           )}
-          {!hasExecutionOverride && (
-            <MetaRow k={t('summary.executionOverrides')} v={t('summary.followAgent')} />
-          )}
+          {task.permissionMode === undefined && <MetaRow k={t('summary.permissionOverride')} v={t('summary.maximum')} />}
+          {task.mcpEnabledServers === undefined && <MetaRow k={t('summary.mcpOverride')} v={t(existing ? 'summary.existing' : 'summary.inheritedTools')} />}
           {task.providerId !== undefined && (
             <MetaRow
               k={t('summary.providerOverride')}
@@ -249,7 +215,7 @@ export function SummaryCard({ task, stats }: Props) {
               mono
             />
           )}
-          {task.model !== undefined && (
+          {task.model !== undefined && existing && (
             <MetaRow
               k={t('summary.modelOverride')}
               v={task.model || t('summary.explicitEmpty')}
@@ -308,7 +274,7 @@ function MetaRow({
       <dd
         className={`min-w-0 text-[var(--ink)] ${
           mono ? 'font-mono' : ''
-        } ${typeof v === 'string' ? 'truncate' : ''}`}
+        } break-words [overflow-wrap:anywhere]`}
       >
         {v}
       </dd>

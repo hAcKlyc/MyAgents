@@ -26,7 +26,7 @@ function task(overrides: Partial<Task> = {}): Task {
 }
 
 describe('Task list presentation', () => {
-  it('uses the bucket for status and overlays the Session action in the date slot', () => {
+  it('shows schedule and status with a separate session action', () => {
     const onOpen = vi.fn();
     const { container } = render(
       <TaskListRow
@@ -39,8 +39,9 @@ describe('Task list presentation', () => {
     );
 
     expect(screen.queryByText('进行中')).not.toBeInTheDocument();
-    expect(screen.getByText('周期')).toBeInTheDocument();
-    expect(container.querySelector('[data-task-running-indicator]')).not.toBeNull();
+    expect(screen.getByText('周期执行')).toBeVisible();
+    expect(screen.getByText('已启用')).toBeVisible();
+    expect(screen.getByText('暂无记录')).toBeVisible();
 
     const sessionButton = screen.getByRole('button', { name: '查看会话详情' });
     expect(sessionButton.parentElement).toHaveClass(
@@ -49,16 +50,8 @@ describe('Task list presentation', () => {
       'group-focus:opacity-100',
       'focus-within:opacity-100',
     );
-    expect(sessionButton.parentElement?.parentElement).toHaveClass(
-      'absolute',
-      'inset-0',
-    );
-    const dateSlot = sessionButton.parentElement?.parentElement?.parentElement;
-    expect(dateSlot).toHaveClass(
-      'relative',
-      'w-[88px]',
-    );
-    expect(dateSlot?.firstElementChild).toHaveClass('group-focus:opacity-0');
+    fireEvent.click(sessionButton);
+    expect(onOpen).not.toHaveBeenCalled();
 
     const row = container.firstElementChild;
     expect(row).toHaveAttribute('role', 'button');
@@ -68,14 +61,16 @@ describe('Task list presentation', () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
-  it('only shows the breathing indicator for a running task', () => {
-    const { container } = render(
-      <TaskListRow
-        task={task({ status: 'stopped' })}
-        onOpen={vi.fn()}
-      />,
-    );
-
-    expect(container.querySelector('[data-task-running-indicator]')).toBeNull();
+  it('keeps the prior settled result visible while running a command', () => {
+    render(<TaskListRow task={task({
+      executionState: 'running',
+      trigger: { source: { type: 'time' }, detector: { type: 'command', command: { executable: 'node', args: ['check.js'] } } },
+      lastExecution: { at: Date.now(), durationMs: 200, trigger: 'scheduled', success: false },
+      statusHistory: [{ from: 'running', to: 'blocked', actor: 'system', source: 'crash', at: 12, message: 'interruption details' }],
+    })} onOpen={vi.fn()} />);
+    expect(screen.getByText(/命令触发/)).toBeVisible();
+    expect(screen.getByText('执行中')).toBeVisible();
+    expect(screen.getByText('失败')).toBeVisible();
+    expect(screen.queryByText('interruption details')).not.toBeInTheDocument();
   });
 });

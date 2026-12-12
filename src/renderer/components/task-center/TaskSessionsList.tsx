@@ -1,4 +1,4 @@
-// TaskSessionsList — "任务执行" section inside Task Detail overlay.
+// TaskSessionsList — "关联对话" section inside Task Detail overlay.
 //
 // Renders the sessions on which a task has actually executed. Population is
 // driven by the execution adapter's admission callback, after the target
@@ -33,6 +33,8 @@ interface Props {
    * and nothing visible happens until they manually close the overlay.
    */
   onBeforeOpen?: () => void;
+  onAvailableSessions?: (ids: Set<string>) => void;
+  onLatestResolved?: (session: SessionMetadata | null) => void;
 }
 
 const MAX_VISIBLE = 5;
@@ -50,9 +52,11 @@ function formatTimestamp(iso: string | number | undefined): string {
   return sameYear ? `${mm}-${dd} ${hh}:${mi}` : `${d.getFullYear()}-${mm}-${dd} ${hh}:${mi}`;
 }
 
-export function TaskSessionsList({ task, onBeforeOpen }: Props) {
+export function TaskSessionsList({ task, onBeforeOpen, onLatestResolved, onAvailableSessions }: Props) {
   const { t } = useTranslation('task');
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(true);
   const [visibleCount, setVisibleCount] = useState(MAX_VISIBLE);
 
@@ -74,12 +78,16 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
           if (tb !== ta) return tb - ta;
           return a.id < b.id ? 1 : -1;
         });
+        setFailed(false);
         setSessions(matched);
+        onAvailableSessions?.(new Set(all.map(item => item.id)));
       })
       .catch((err) => {
         if (!cancelled) {
           console.warn('[TaskSessionsList] fetch sessions failed', err);
+          setFailed(true);
           setSessions([]);
+          onAvailableSessions?.(new Set());
         }
       })
       .finally(() => {
@@ -88,7 +96,10 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [sessionIdsKey]);
+  }, [sessionIdsKey, retry, onAvailableSessions]);
+  useEffect(() => {
+    onLatestResolved?.(sessions.find(s => s.id === task.lastExecution?.sessionId && task.sessionIds.includes(s.id)) ?? null);
+  }, [sessions, task.sessionIds, task.lastExecution?.sessionId, onLatestResolved]);
 
   const visible = useMemo(
     () => sessions.slice(0, visibleCount),
@@ -118,12 +129,15 @@ export function TaskSessionsList({ task, onBeforeOpen }: Props) {
         <div className="py-3 text-xs text-[var(--ink-muted)]/60">
           {t('sessions.loading')}
         </div>
+      ) : failed ? (
+        <button onClick={() => setRetry(n => n + 1)} className="text-xs text-[var(--error)]">{t('summary.sessionFailure')} · {t('comments.retryLoad')}</button>
       ) : sessions.length === 0 ? (
         <div className="py-3 text-xs text-[var(--ink-muted)]/60">
-          {task.sessionIds.length === 0 ? t('sessions.emptyNeverRun') : t('sessions.emptyMissing')}
+          {task.sessionIds.length === 0 ? t('sessions.emptyUnlinked') : t('sessions.emptyMissing')}
         </div>
       ) : (
         <div className="space-y-0.5">
+          {task.sessionIds.length > sessions.length && <div className="text-xs text-[var(--ink-muted)]">{t('summary.missingSessions', { count: task.sessionIds.length - sessions.length })}</div>}
           {visible.map((session) => (
             <button
               key={session.id}

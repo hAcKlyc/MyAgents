@@ -43,6 +43,7 @@ import { useConfig } from '@/hooks/useConfig';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useTaskCenterData } from '@/hooks/useTaskCenterData';
 import CustomSelect from '@/components/CustomSelect';
+import { matchesProject } from './taskProjection';
 import { workspacePathsEqual } from '@/../shared/workspacePath';
 import type {
   EndConditions,
@@ -286,8 +287,9 @@ export function TaskEditPanel({
     [projects],
   );
   const workspace = useMemo(
-    () => visibleProjects.find(project => project.id === draft.workspaceId)
-      ?? visibleProjects.find(project => workspacePathsEqual(project.path, draft.workspacePath)) ?? null,
+    () => visibleProjects.find(project => matchesProject(
+      { workspaceId: draft.workspaceId, workspacePath: draft.workspacePath }, project,
+    )) ?? null,
     [draft.workspaceId, draft.workspacePath, visibleProjects],
   );
   const projectOptions = useMemo(
@@ -711,7 +713,7 @@ export function TaskEditPanel({
 
         <FormSection icon={HelperIcon} title={t('dispatch.workspace')}>
           <CustomSelect
-            value={workspace?.path ?? draft.workspacePath}
+            value={workspace?.path ?? ''}
             options={projectOptions}
             onChange={(workspacePath) => {
               const selected = visibleProjects.find((project) =>

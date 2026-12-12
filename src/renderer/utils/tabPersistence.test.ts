@@ -33,7 +33,18 @@ function recordTab(over: Partial<RecordTab> = {}): RecordTab {
 }
 
 describe('serializeTabs', () => {
-  it('keeps only chat tabs with a real session + workspace', () => {
+  it('restores each list once, without persisting pending navigation or duplicating audio details', () => {
+    const state = serializeTabs([
+      { id: 'r', view: 'records', title: 'Records', target: { id: 'note', generation: 1 } },
+      { id: 'r2', view: 'records', title: 'Records' },
+      { id: 't', view: 'taskcenter', title: 'Tasks', target: { id: 'draft', generation: 2 } },
+      recordTab({ id: 'audio' }), recordTab({ id: 'duplicate' }),
+    ], 'r')!;
+    expect(state.tabs.map(tab => tab.view)).toEqual(['records', 'taskcenter', 'record']);
+    expect(JSON.stringify(state)).not.toContain('target');
+  });
+
+  it('keeps valid chat and single-instance list tabs', () => {
     const tabs: Tab[] = [
       chatTab({ id: 'a', sessionId: 'sid-a' }),
       { id: 'b', view: 'launcher', title: 'New Tab' },
@@ -44,7 +55,7 @@ describe('serializeTabs', () => {
     ];
     const state = serializeTabs(tabs, 'a');
     expect(state).not.toBeNull();
-    expect(state!.tabs.map((t) => t.id)).toEqual(['a']);
+    expect(state!.tabs.map((t) => t.id)).toEqual(['a', 'd']);
   });
 
   it('whitelists fields — no runtime-only fields leak to disk', () => {

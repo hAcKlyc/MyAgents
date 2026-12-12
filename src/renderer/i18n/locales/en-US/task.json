@@ -77,6 +77,17 @@
     "deleteAudioConfirmMessage": "This permanently deletes {{count}} selected record(s), including every selected audio record's audio, transcript, notes, and highlights. This cannot be undone."
   },
   "records": {
+    "scope": {"all":"All records","text":"Notes","audio":"Recordings","archived":"Archived"},
+    "savedNote": "Note saved",
+    "reveal": "View",
+    "inputHint": "What’s on your mind?",
+    "resumeRecording": "Back to recording",
+    "tagFilter": "All tags",
+    "limitedSearch": "Transcript search unavailable. Searching notes, titles and tags.",
+    "sourceMissing": "Source note unavailable",
+    "sourceNote": "View source note",
+    "linkTask": "Linked task {{index}}",
+    "closedTabs": "Close a tab and try again",
     "title": "Records",
     "searchPlaceholder": "Search records…",
     "kind": {
@@ -228,13 +239,25 @@
     "mutationFailed": "Record action failed: {{message}}"
   },
   "tasks": {
+    "filters": {"current":"Current","attention":"Needs attention","done":"Completed","archived":"Archived"},
+    "orderBy": {"priority":"Default order","next":"Next trigger","workspace":"Workspace"},
+    "rowState": {"todo":"Planning","running":"Enabled","verifying":"Verifying","blocked":"Blocked","stopped":"Stopped","done":"Completed","archived":"Archived","checking":"Checking","executing":"Running","stopping":"Stopping","stop_failed":"Stop failed"},
+    "plan": {"once":"One-time","scheduled":"Scheduled","recurring":"Recurring","loop":"Goal","command":"Command trigger","legacy":"Legacy · Read only","external":"Attached"},
+    "lastRun": "Last run",
+    "noRun": "No runs",
+    "passed": "Success",
+    "failedRun": "Failed",
+    "checkAt": "Check",
+    "nameAndPlan": "Task and schedule",
+    "emptyFilter": "No matching tasks",
+    "loadFailure": "Couldn’t load tasks",
     "title": "Tasks",
     "new": "New",
     "newTask": "New task",
     "searchPlaceholder": "Search tasks...",
     "allWorkspaces": "All workspaces",
     "missingWorkspaceLabel": "{{name}} (missing)",
-    "empty": "No tasks yet. Capture a record in the left panel, then click Dispatch to create one.",
+    "empty": "No tasks yet.",
     "loadFailedRetry": "Load failed. Try again later.",
     "autoUpgradeSuccess": "Automatically upgraded {{count}} legacy scheduled task(s) to the new task model",
     "autoUpgradeFailed": "{{count}} legacy task(s) failed to auto-upgrade: {{message}}. Open the detail panel and click \"Upgrade to new task\" to retry manually.",
@@ -327,7 +350,7 @@
     "modes": {
       "once": {
         "label": "Run now",
-        "description": "Start immediately after creation; the task appears in the task list."
+        "description": "Run immediately after creation. Track progress in Task Center."
       },
       "scheduled": {
         "label": "Scheduled once",
@@ -701,6 +724,7 @@
     "invalidCron": "Invalid Cron expression"
   },
   "comments": {
+    "viewConversation": "View conversation",
     "title": "Comments",
     "loading": "Loading comments…",
     "loadEarlier": "Load earlier comments",
@@ -738,7 +762,7 @@
     "deleteMessage": "Delete task \"{{name}}\"? This cannot be undone. Workspace scripts and their external state are not deleted.",
     "editing": "Editing",
     "drawerLabel": "Task details",
-    "properties": "Properties",
+    "properties": "Task info",
     "closeTitle": "Close (Esc / Cmd+W)",
     "runNow": "Run now",
     "stop": "Stop",
@@ -796,6 +820,16 @@
     }
   },
   "summary": {
+    "overview": "Execution",
+    "configuration": "Configuration",
+    "recentLink": "Open run conversation",
+    "nextCheck": "Next check",
+    "existing": "Existing conversation",
+    "maximum": "Runtime maximum",
+    "inheritedTools": "Workspace default",
+    "body": "Task content",
+    "sessionFailure": "Couldn’t load linked conversations",
+    "missingSessions": "{{count}} linked conversations unavailable",
     "computing": "Computing...",
     "succeeded": "Succeeded",
     "failed": "Failed",
@@ -832,6 +866,7 @@
     "sessionCount": "Linked sessions"
   },
   "docBlock": {
+    "missing": "Task file not found",
     "openDocsDir": "Open folder",
     "openDocsDirTitle": "Open this task's document folder in the file manager",
     "loading": "Loading...",
@@ -848,9 +883,9 @@
     "unknownStatus": "Unknown status"
   },
   "sessions": {
-    "title": "Task runs",
+    "title": "Linked conversations",
     "loading": "Loading...",
-    "emptyNeverRun": "Not run yet",
+    "emptyUnlinked": "No linked conversations",
     "emptyMissing": "Linked session records no longer exist",
     "openTitle": "Open this run's session ({{id}})",
     "expandMore": "Show more"

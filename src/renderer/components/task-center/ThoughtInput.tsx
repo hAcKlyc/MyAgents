@@ -78,18 +78,14 @@ const VARIANTS: Record<
   }
 > = {
   compact: {
-    pxPerLine: 23, // text-sm 14px × leading-relaxed 1.625 ≈ 22.75px（改字号必同步此几何常量）
+    pxPerLine: 24,
     verticalPaddingPx: 12,
-    textareaClass: 'text-sm leading-relaxed',
-    // Resting `shadow-xs` so the input reads as quietly elevated above
-    // the thought stream below; lifts to `shadow-sm` on hover / focus to
-    // signal the active write surface. Same idiom as SettingsHelperInbox.
-    cardClass:
-      'rounded-2xl shadow-xs hover:shadow-sm focus-within:shadow-sm transition-shadow duration-150',
+    textareaClass: 'text-base leading-6',
+    cardClass: 'rounded-[16px] transition-colors focus-within:border-[var(--ink-muted)]',
     focusClass: '',
     outerPaddingClass: '',
-    innerPaddingClass: 'px-3 pt-3',
-    toolbarPaddingClass: 'px-2 pb-2 pt-1',
+    innerPaddingClass: 'px-4 pt-3',
+    toolbarPaddingClass: 'px-3 pb-2 pt-1',
     toolbarButtonPaddingClass: 'p-1.5',
   },
   launcher: {
@@ -169,6 +165,7 @@ interface Props {
   /** Launcher-only audio creation action. Text persistence stays independent. */
   onStartRecording?: () => void | Promise<void>;
   recordingBusy?: boolean;
+  recordingActive?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
   /**
@@ -211,7 +208,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
     {
       onCreated,
       onStartRecording,
-      recordingBusy = false,
+      recordingBusy = false, recordingActive = false,
       // Guide-style placeholder — tells new users both *what* to write and
       // *how* to tag it, so the empty state doesn't look like dead space.
       // DESIGN.md §5.2 rules the placeholder color (--ink-muted) which is already
@@ -432,9 +429,11 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       recomputeTagMenu(next, newPos);
     }, [recomputeTagMenu, value]);
 
+    const submitting = useRef(false);
     const handleSubmit = useCallback(async () => {
       const content = value.trim();
-      if (!content || interactionBusy) return;
+      if (!content || interactionBusy || submitting.current) return;
+      submitting.current = true;
       setBusy(true);
       setError(null);
       try {
@@ -442,12 +441,16 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
           { content },
           variant === 'launcher' ? 'launcher_input' : 'task_center',
         );
-        setValue('');
+        setValue(current => current === value ? '' : current);
         setTagMenu(null);
         onCreated?.(t);
+        if (variant === 'compact') requestAnimationFrame(() => {
+          if (textareaRef.current?.getClientRects().length && document.activeElement === document.body) textareaRef.current.focus();
+        });
       } catch (e) {
         setError(String(e));
       } finally {
+        submitting.current = false;
         setBusy(false);
       }
     }, [interactionBusy, onCreated, value, variant]);
@@ -684,7 +687,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
                 >
                   <MicIcon className="h-4 w-4" />
                   <span>
-                    {recordingBusy
+                    {recordingActive ? t('records.resumeRecording') : recordingBusy
                       ? t('records.startingRecording')
                       : t('records.startRecording')}
                   </span>

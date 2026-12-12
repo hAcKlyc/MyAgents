@@ -43,7 +43,7 @@ interface WorkspaceConfigPanelProps {
     /** External refresh key from parent - when changed, triggers list refresh */
     refreshKey?: number;
     /** Initial tab to show when opening */
-    initialTab?: Tab;
+    initialTab?: Tab | 'tasks';
     /** When set on first mount, open the matching item's detail view directly.
      *  Project-scoped items only — global items are routed through the Settings page. */
     initialSelect?: CapabilityInitialSelect;
@@ -150,7 +150,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     }, [toast]);
 
     // Map legacy 'agent' tab to 'general' for backward compat (Settings page passes 'agent')
-    const resolvedInitialTab: Tab = initialTab === 'agent' ? 'general' : (initialTab ?? 'general');
+    const resolvedInitialTab: Tab | 'tasks' = initialTab === 'agent' ? 'general' : (initialTab ?? 'general');
     const [tab, setActiveTab] = useState<Page>(initialSelect?.scope === 'project' ? 'skills' : resolvedInitialTab);
     const activeTab = tab === 'memory' && !assistant ? 'general' : tab;
     if (activeTab !== tab) setActiveTab(activeTab);
@@ -385,10 +385,12 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                             <>
                                 {(activeTab === 'general' || activeTab === 'tasks' || activeTab === 'memory') && (
                                     <WorkspaceGeneralTab
-                                        onCreateTask={() => {
-                                            // The application owns the task dialog and its discussion handoff.
-                                            const detail: TaskCreateRequest = { source: 'sidebar', initialMode: 'manual', defaultWorkspacePath: agentDir };
-                                            onClose();
+                                        onLeaveSettings={onClose}
+                                        onCreateTask={(onCreated) => {
+                                            const detail: TaskCreateRequest & import('@/features/task-center/navigation').TaskCreateReturn = {
+                                                source: 'sidebar', initialMode: 'manual', defaultWorkspacePath: agentDir,
+                                                onCreated, onLeaveSettings: onClose,
+                                            };
                                             window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CREATE, { detail }));
                                         }}
                                         page={activeTab} agentDir={agentDir} projectId={stableProjectId}

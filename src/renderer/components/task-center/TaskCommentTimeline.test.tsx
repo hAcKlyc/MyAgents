@@ -253,7 +253,7 @@ describe("TaskCommentTimeline", () => {
       "STRONG",
     );
     const identity = screen.getByRole("button", {
-      name: /Agent\(mino\).*session-/,
+      name: /Agent\(mino\).*查看对话/,
     });
     expect(screen.getByText("Agent(mino)")).toHaveClass("text-sm");
     fireEvent.click(identity);
@@ -285,7 +285,7 @@ describe("TaskCommentTimeline", () => {
     render(<TaskCommentTimeline task={task()} agentLabel="Agent" />);
 
     expect(
-      await screen.findByRole("button", { name: /Agent\(Agent\).*session-/ }),
+      await screen.findByRole("button", { name: /Agent\(Agent\).*查看对话/ }),
     ).toBeInTheDocument();
   });
 

@@ -133,7 +133,7 @@ export function AudioRecordCard({
       tabIndex={selectMode && active ? undefined : 0}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      className={`group relative w-full min-w-0 max-w-full overflow-hidden rounded-[var(--radius-lg)] bg-[var(--paper-elevated)] p-4 outline-none transition-shadow hover:shadow-sm focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
+      className={`group relative w-full min-w-0 max-w-full overflow-hidden rounded-[14px] bg-[var(--paper-inset)]/55 p-4 outline-none transition-colors hover:bg-[var(--paper-inset)]/80 focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
         !selectMode || !active ? 'cursor-pointer' : ''
       } ${selected ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]' : ''}`}
     >

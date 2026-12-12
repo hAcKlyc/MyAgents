@@ -5,6 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Thought } from '@/../shared/types/thought';
 import { ThoughtCard } from './ThoughtCard';
 
+const remove = vi.hoisted(() => vi.fn());
+vi.mock('@/api/taskCenter', () => ({ thoughtDelete: remove }));
+
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({ projects: [] }),
 }));
@@ -20,6 +23,20 @@ const THOUGHT: Thought = {
 };
 
 describe('ThoughtCard', () => {
+  it('confirms a single note deletion and keeps cancel side-effect free', async () => {
+    const user = userEvent.setup();
+    const changed = vi.fn();
+    render(<ThoughtCard thought={THOUGHT} onChanged={changed} />);
+    for (const action of ['取消', '删除']) {
+      await user.click(screen.getByTitle('更多操作'));
+      await user.click(screen.getByRole('button', { name: '删除' }));
+      expect(remove).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: action }));
+    }
+    expect(remove).toHaveBeenCalledExactlyOnceWith(THOUGHT.id);
+    expect(changed).toHaveBeenCalledWith(null);
+  });
+
   it('enters inline editing from the whole card with one click', async () => {
     const user = userEvent.setup();
     render(<ThoughtCard thought={THOUGHT} onChanged={vi.fn()} />);

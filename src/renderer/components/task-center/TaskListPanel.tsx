@@ -1,15 +1,8 @@
-// TaskListPanel — right column of Task Center: task cards + filter bar.
-// Four sections: active (running/verifying), recovery (stopped/blocked),
-// finished (done/archived), and pending (todo). PRD §7.2.
-//
-// Two render modes: a 2-column card view and a dense single-line list view
-// (default, optimized for quick scan / filter). The choice is persisted in
-// localStorage so returning users see their last-picked view.
-//
-// Unmigrated historical Cron rows remain visible as read-only diagnostics.
-
+import type { ListTarget } from '@/features/task-center/tabContract';
+import { getSessions } from '@/api/sessionClient';
+import { compareTasks, filterTasks, matchesProject, type TaskFilter, type TaskSort } from './taskProjection';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { TasksIcon, FolderIcon, PlusIcon } from '@/components/icons';
+import { FolderIcon, PlusIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -30,17 +23,16 @@ import { listenWithCleanup } from '@/utils/tauriListen';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { isProjectActiveForUser } from '@/config/types';
 import { isManagedScheduledJob } from '@/../shared/managedScheduledJob';
-import type { Task, TaskStatus } from '@/../shared/types/task';
+import type { Task } from '@/../shared/types/task';
 import type { PendingAppRoute } from '@/../shared/appRoute';
 import { normalizeWorkspacePathIdentity, workspacePathsEqual } from '@/../shared/workspacePath';
 import { LegacyCronOverlay } from './LegacyCronOverlay';
 import { TaskDetailOverlay } from './TaskDetailOverlay';
-import { TaskCardItem } from './views/TaskCardItem';
 import { TaskListRow } from './views/TaskListRow';
 import { SearchPill } from './SearchPill';
 import { extractErrorMessage } from './errors';
 import { shouldAddOrphanWorkspacePath } from './taskListPanelWorkspace';
-import { ViewToggle, type TaskView } from './views/ViewToggle';
+
 import type { LegacyCronRow } from './views/types';
 
 /** Union of what the right-column list renders — a real Task or a legacy cron. */
@@ -50,7 +42,15 @@ type TaskCardLike =
 
 interface Props {
   highlightTaskId?: string | null;
-  onCreateTask: () => void;
+  onCreateTask: (workspace?: string) => void;
+  onWorkspaceFilter?: (tabId: string, path?: string) => void;
+  onLeaveSettings?: () => void;
+  workspacePath?: string;
+  workspaceId?: string;
+  onWorkspace?: (path: string, id: string) => void;
+  target?: ListTarget;
+  onTargetConsumed?: (tabId: string, generation: number) => void;
+  tabId?: string;
   /** Bumped by parent to trigger re-fetch (tab activation, post-dispatch). */
   refreshKey?: unknown;
   /** Intent forwarded from `App.tsx`'s `OPEN_TASK_CENTER` event handler.
@@ -69,29 +69,11 @@ interface Props {
   onRouteConsumed?: (generation: number) => void;
 }
 
-type Bucket = 'pending' | 'active' | 'recovery' | 'finished';
-
-// Buckets are a read-only information architecture projection, not a second
-// lifecycle model. Keep interrupted work out of the literal “进行中” group,
-// while preserving `todo` as work that has not started yet.
-const BUCKET_STATUSES: Record<Bucket, TaskStatus[]> = {
-  active: ['running', 'verifying'],
-  recovery: ['stopped', 'blocked'],
-  pending: ['todo'],
-  finished: ['done', 'archived'],
-};
-
-const VIEW_STORAGE_KEY = 'myagents:task-center:view';
 const FINISHED_LIST_PAGE_SIZE = 10;
-
-function loadStoredView(): TaskView {
-  if (typeof window === 'undefined') return 'list';
-  const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
-  return raw === 'card' ? 'card' : 'list';
-}
+const filters: TaskFilter[] = ['current', 'attention', 'done', 'archived'];
 
 export function TaskListPanel({
-  highlightTaskId,
+  highlightTaskId, workspacePath, workspaceId, onWorkspaceFilter, onLeaveSettings, onWorkspace, target, tabId, onTargetConsumed,
   refreshKey,
   pendingIntent,
   onSearchIntentConsumed,
@@ -115,7 +97,7 @@ export function TaskListPanel({
   const [legacy, setLegacy] = useState<LegacyCronRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
-  const [searchFocused, setSearchFocused] = useState(false);
+
   // Workspace filter — empty string = "全部" (no filter). Stored by
   // workspace path (same key the Task row uses), resolved to a
   // display name via `projects` in the option list below.
@@ -131,7 +113,15 @@ export function TaskListPanel({
   const [routeLoadError, setRouteLoadError] = useState<string | null>(null);
   const [routeRetryNonce, setRouteRetryNonce] = useState(0);
   const [selectedLegacy, setSelectedLegacy] = useState<LegacyCronRow | null>(null);
-  const [view, setView] = useState<TaskView>(loadStoredView);
+  const [filter, setFilter] = useState<TaskFilter>('current');
+  const [sort, setSort] = useState<TaskSort>('priority');
+  const [loadFailed, setLoadFailed] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const focusReturn = useRef<HTMLElement | null>(null);
+  const scope = workspacePath ?? workspaceFilter;
+  const inWorkspace = useCallback((task: Task) => !workspacePath || (workspaceId
+    ? matchesProject(task, { id: workspaceId, path: workspacePath })
+    : workspacePathsEqual(task.workspacePath, workspacePath)), [workspaceId, workspacePath]);
   const [finishedVisibleCount, setFinishedVisibleCount] = useState(FINISHED_LIST_PAGE_SIZE);
   // Per-id busy flag so only the affected card/row greys out during an action,
   // instead of locking the whole panel.
@@ -139,26 +129,36 @@ export function TaskListPanel({
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
 
   useEffect(() => {
-    if (!pendingRoute || pendingRoute.route.name !== 'task.comment') return;
+    const params = pendingRoute?.route.name === 'task.comment' ? pendingRoute.route.params : null;
+    const taskId = target?.id ?? params?.taskId;
+    if (!taskId) return;
     let cancelled = false;
-    const { taskId, commentId } = pendingRoute.route.params;
+    const consume = () => {
+      if (target) onTargetConsumed?.(tabId ?? '', target.generation);
+      else if (pendingRoute) onRouteConsumed?.(pendingRoute.generation);
+    };
     setRouteLoadError(null);
-    setSelectedTask(null);
+    setSelectedTask(current => current?.id === taskId ? current : null);
     setTargetCommentId(null);
     setTargetRouteGeneration(null);
     void taskGet(taskId)
       .then(fresh => {
         if (cancelled) return;
-        if (!fresh) {
+        if (!fresh || fresh.deleted || fresh.status === 'deleted' || isManagedScheduledJob(fresh) ||
+            !inWorkspace(fresh)) {
+          setSelectedTask(null);
           toastRef.current.error(t('comments.taskNotFound'));
-          onRouteConsumed?.(pendingRoute.generation);
+          consume();
           return;
         }
         setRouteLoadError(null);
         setSelectedTask(fresh);
         setSelectedTaskStartEditing(false);
-        setTargetCommentId(commentId);
-        setTargetRouteGeneration(pendingRoute.generation);
+        if (target) consume();
+        else if (params && pendingRoute) {
+          setTargetCommentId(params.commentId);
+          setTargetRouteGeneration(pendingRoute.generation);
+        }
       })
       .catch(error => {
         if (cancelled) return;
@@ -169,14 +169,7 @@ export function TaskListPanel({
     return () => {
       cancelled = true;
     };
-  }, [onRouteConsumed, pendingRoute, routeRetryNonce, t]);
-
-  const updateView = useCallback((next: TaskView) => {
-    setView(next);
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
-    }
-  }, []);
+  }, [onRouteConsumed, pendingRoute, routeRetryNonce, t, target, tabId, onTargetConsumed, inWorkspace]);
 
   const reload = useCallback(async () => {
     if (reloadInflightRef.current) {
@@ -185,18 +178,18 @@ export function TaskListPanel({
     }
     reloadInflightRef.current = true;
     reloadPendingRef.current = false;
-    setLoading(true);
     try {
       const [nativeList, legacyList] = await Promise.all([
         taskList({}),
         fetchLegacyCronTasks(t('tasks.unnamedLegacyTask')),
       ]);
+      if (reloadPendingRef.current) return;
+      setLoadFailed(false);
       setTasks(nativeList.filter((task) => !isManagedScheduledJob(task)));
       setLegacy(legacyList);
     } catch (err) {
       console.error('[TaskListPanel] load failed', err);
-      setTasks([]);
-      setLegacy([]);
+      setLoadFailed(true);
     } finally {
       setLoading(false);
       reloadInflightRef.current = false;
@@ -248,7 +241,7 @@ export function TaskListPanel({
   useEffect(() => {
     if (!taskCenterAvailable()) return;
     const ac = new AbortController();
-    for (const event of ['task:status-changed', 'cron:execution-state-changed']) {
+    for (const event of ['task:updated', 'task:status-changed', 'task:execution-complete', 'task:session-appended', 'task:trigger-checked', 'task:trigger-error', 'cron:execution-state-changed']) {
       void listenWithCleanup(event, () => {
         void reload();
       }, ac.signal);
@@ -331,7 +324,7 @@ export function TaskListPanel({
       void runAction(task.id, t('tasks.actions.delete'), async () => {
         track('task_delete', { source: 'desktop', status: task.status });
         await taskDelete(task.id);
-        // Optimistic removal — SSE will not fire a status-changed for delete.
+        // Remove immediately without waiting for the shared list refresh.
         setTasks((prev) => prev.filter((x) => x.id !== task.id));
         setDeleteTarget(null);
       });
@@ -339,77 +332,49 @@ export function TaskListPanel({
     [deleteTarget, pendingIds, runAction, t],
   );
 
+  const workspaceByPath = useMemo(() => new Map(projects.filter(p => isProjectActiveForUser(p))
+    .map(p => [normalizeWorkspacePathIdentity(p.path), p])), [projects]);
+  const workspaceById = useMemo(() => new Map(projects.filter(isProjectActiveForUser)
+    .map(project => [project.id, project])), [projects]);
+  const getProject = useCallback((task: Task) => {
+    const candidate = workspaceById.get(task.workspaceId)
+      ?? (task.workspacePath && workspaceByPath.get(normalizeWorkspacePathIdentity(task.workspacePath)));
+    return candidate && matchesProject(task, candidate) ? candidate : undefined;
+  }, [workspaceByPath, workspaceById]);
+  // Use a distinct key for a deleted workspace even when a new one reuses its directory.
+  const filterKey = useCallback((task: Task) => {
+    const project = getProject(task);
+    if (project) return project.path;
+    if (!task.workspacePath) return 'missing:' + task.workspaceId;
+    return workspaceByPath.has(normalizeWorkspacePathIdentity(task.workspacePath))
+      ? 'missing:' + task.workspaceId : normalizeWorkspacePathIdentity(task.workspacePath);
+  }, [getProject, workspaceByPath]);
+  const selectedWorkspace = scope && workspaceByPath.get(normalizeWorkspacePathIdentity(scope)) || undefined;
+  useEffect(() => {
+    if (tabId) onWorkspaceFilter?.(tabId, selectedWorkspace?.path);
+  }, [onWorkspaceFilter, tabId, selectedWorkspace?.path]);
+  const workspaceName = useCallback((task: Task) => {
+    const project = getProject(task);
+    return project?.displayName || project?.name || task.workspacePath?.split(/[\\/]/).pop() || task.workspaceId || '—';
+  }, [getProject]);
+
   const buckets = useMemo(() => {
     const needle = query.trim().toLowerCase();
-
-    const nativeCards: TaskCardLike[] = tasks.map((t) => ({
-      kind: 'task' as const,
-      task: t,
-    }));
-    const legacyCards: TaskCardLike[] = legacy.map((l) => ({
-      kind: 'legacy-cron' as const,
-      legacy: l,
-    }));
-    const all = [...nativeCards, ...legacyCards];
-
-    // Two-stage filter: workspace first (strict path equality), then
-    // free-text query. Workspace defaults to '' = "全部". Path is the
-    // authoritative key both Task and legacy CronTask carry.
-    const afterWorkspace = workspaceFilter
-      ? all.filter((c) =>
-          c.kind === 'task'
-            ? workspacePathsEqual(c.task.workspacePath, workspaceFilter)
-            : workspacePathsEqual(c.legacy.workspacePath, workspaceFilter),
-        )
-      : all;
-
-    const filtered = needle
-      ? afterWorkspace.filter((c) => {
-          if (c.kind === 'task') {
-            const t = c.task;
-            return (
-              t.name.toLowerCase().includes(needle) ||
-              t.description?.toLowerCase().includes(needle) ||
-              t.tags.some((x) => x.toLowerCase().includes(needle))
-            );
-          }
-          return c.legacy.name.toLowerCase().includes(needle);
-        })
-      : afterWorkspace;
-
-    const out: Record<Bucket, TaskCardLike[]> = {
-      active: [],
-      recovery: [],
-      pending: [],
-      finished: [],
-    };
-    for (const c of filtered) {
-      // Historical Cron rows are never live scheduler authorities. Keep them
-      // in the finished bucket regardless of the status recorded in the old
-      // file; the detail view still shows that original status verbatim.
-      const status: TaskStatus =
-        c.kind === 'task'
-          ? c.task.status
-          : 'archived';
-      for (const [name, statuses] of Object.entries(BUCKET_STATUSES) as Array<
-        [Bucket, typeof BUCKET_STATUSES[Bucket]]
-      >) {
-        if (statuses.includes(status)) {
-          out[name].push(c);
-          break;
-        }
-      }
+    const match = (text?: string) => !!text?.toLowerCase().includes(needle);
+    const native = tasks.filter(task => (workspacePath ? inWorkspace(task) : !scope || filterKey(task) === scope) &&
+      (!needle || match(task.name) || match(task.description) || task.tags.some(match) || match(workspaceName(task))));
+    native.sort((a, b) => compareTasks(a, b, sort, workspaceName));
+    const grouped = filterTasks(native);
+    const archived = legacy.filter(row => (!scope || workspacePathsEqual(row.workspacePath, scope)) &&
+      (!needle || match(row.name) || match(row.workspacePath)));
+    const rows = (items: Task[]): TaskCardLike[] => items.map(task => ({ kind: 'task', task }));
+    const history = rows(grouped.archived).concat(archived.map(row => ({ kind: 'legacy-cron', legacy: row })));
+    if (sort === 'priority') {
+      const date = (row: TaskCardLike) => row.kind === 'task' ? row.task.updatedAt : row.legacy.updatedAt;
+      history.sort((a, b) => date(b) - date(a));
     }
-    // Sort each bucket by updatedAt desc.
-    for (const bucket of Object.values(out)) {
-      bucket.sort((a, b) => {
-        const ta = a.kind === 'task' ? a.task.updatedAt : a.legacy.updatedAt;
-        const tb = b.kind === 'task' ? b.task.updatedAt : b.legacy.updatedAt;
-        return tb - ta;
-      });
-    }
-    return out;
-  }, [tasks, legacy, query, workspaceFilter]);
+    return { current: rows(grouped.current), attention: rows(grouped.attention), done: rows(grouped.done), archived: history };
+  }, [tasks, legacy, query, scope, sort, workspaceName, inWorkspace, workspacePath, filterKey]);
 
   const clearSearch = useCallback(() => {
     setQuery('');
@@ -428,7 +393,10 @@ export function TaskListPanel({
     // every project drop out of the filter on Windows, leaving only "(已失效)"
     // orphan rows (#320).
     const taskPathIds = new Set<string>();
-    for (const t of tasks) if (t.workspacePath) taskPathIds.add(normalizeWorkspacePathIdentity(t.workspacePath));
+    for (const task of tasks) {
+      const project = getProject(task);
+      if (project) taskPathIds.add(normalizeWorkspacePathIdentity(project.path));
+    }
     for (const l of legacy) if (l.workspacePath) taskPathIds.add(normalizeWorkspacePathIdentity(l.workspacePath));
     const opts: SelectOption[] = [{ value: '', label: t('tasks.allWorkspaces') }];
     const coveredIds = new Set<string>();
@@ -454,14 +422,22 @@ export function TaskListPanel({
       if (!shouldAddOrphanWorkspacePath(path, coveredIds, knownProjectIds, seenOrphan)) return;
       seenOrphan.add(id);
       opts.push({
-        value: path,
+        value: id,
         label: t('tasks.missingWorkspaceLabel', { name: path.split('/').pop() ?? path }),
       });
     };
-    for (const t of tasks) if (t.workspacePath) addOrphan(t.workspacePath);
+    for (const task of tasks) {
+      if (getProject(task)) continue;
+      const key = filterKey(task);
+      if (task.workspacePath && !key.startsWith('missing:')) addOrphan(task.workspacePath);
+      else if (!seenOrphan.has(key)) {
+        seenOrphan.add(key);
+        opts.push({ value: key, label: t('tasks.missingWorkspaceLabel', { name: workspaceName(task) }) });
+      }
+    }
     for (const l of legacy) if (l.workspacePath) addOrphan(l.workspacePath);
     return opts;
-  }, [tasks, legacy, projects, t]);
+  }, [tasks, legacy, projects, t, filterKey, getProject, workspaceName]);
 
   // Guard against "zombie" filter state: if the user selected a
   // workspace, then every task in that workspace gets deleted, the
@@ -480,8 +456,23 @@ export function TaskListPanel({
     }
   }, [workspaceFilter, workspaceOptions]);
 
-  const totalCount = tasks.length + legacy.length;
-  const searchActive = searchFocused || query.length > 0;
+  const rows = buckets[filter];
+  const page = (filter === 'done' || filter === 'archived') && !query.trim() ? rows.slice(0, finishedVisibleCount) : rows;
+  // Resolve the shortcuts in a single metadata query for the displayed page.
+  const sessionKey = JSON.stringify([...new Set(page.flatMap(row => row.kind === 'task' ? row.task.sessionIds.slice(-1) : []))].sort());
+  const [sessionPaths, setSessionPaths] = useState(new Map<string, string>());
+  useEffect(() => {
+    if (refreshKey === '0' || sessionKey === '[]') return;
+    let live = true;
+    void getSessions(undefined, JSON.parse(sessionKey)).then(items => {
+      if (live) setSessionPaths(new Map(items.map(s => [s.id, s.agentDir])));
+    }).catch(() => { if (live) setSessionPaths(new Map()); });
+    return () => { live = false; };
+  }, [sessionKey, refreshKey]);
+  const create = <button type="button" onClick={() => onCreateTask(selectedWorkspace?.path)}
+    className="flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--ink)] px-3 text-sm font-medium text-[var(--paper)] hover:opacity-85">
+    <PlusIcon className="size-4" />{t('tasks.newTask')}
+  </button>;
 
   const openTaskDetail = (t: Task) => {
     setSelectedTaskStartEditing(false);
@@ -492,33 +483,6 @@ export function TaskListPanel({
     setSelectedTask(t);
   };
 
-  const renderCard = (c: TaskCardLike) => {
-    if (c.kind === 'task') {
-      const t = c.task;
-      return (
-        <TaskCardItem
-          key={`t-${t.id}`}
-          task={t}
-          highlighted={highlightTaskId === t.id}
-          busy={pendingIds.has(t.id)}
-          onOpen={() => openTaskDetail(t)}
-          onEdit={t.executionState ? undefined : () => openTaskForEdit(t)}
-          onRun={() => handleRun(t)}
-          onStop={() => handleStop(t)}
-          onRerun={() => handleRerun(t)}
-          onDelete={() => handleDelete(t)}
-        />
-      );
-    }
-    return (
-      <TaskCardItem
-        key={`l-${c.legacy.id}`}
-        legacy={c.legacy}
-        onOpen={() => setSelectedLegacy(c.legacy)}
-      />
-    );
-  };
-
   const renderRow = (c: TaskCardLike) => {
     if (c.kind === 'task') {
       const t = c.task;
@@ -526,10 +490,15 @@ export function TaskListPanel({
         <TaskListRow
           key={`t-${t.id}`}
           task={t}
+          sessionPath={sessionPaths.get(t.sessionIds.at(-1) ?? '') ?? null}
+          scoped={!!workspacePath}
+          project={getProject(t)}
+          workspaceName={workspaceName(t)}
+          onWorkspace={() => { const project = getProject(t); if (project) onWorkspace?.(project.path, project.id); }}
           highlighted={highlightTaskId === t.id}
           busy={pendingIds.has(t.id)}
           onOpen={() => openTaskDetail(t)}
-          onEdit={t.executionState ? undefined : () => openTaskForEdit(t)}
+          onEdit={t.executionState || t.status === 'running' || t.status === 'verifying' ? undefined : () => openTaskForEdit(t)}
           onRun={() => handleRun(t)}
           onStop={() => handleStop(t)}
           onRerun={() => handleRerun(t)}
@@ -540,7 +509,7 @@ export function TaskListPanel({
     return (
       <TaskListRow
         key={`l-${c.legacy.id}`}
-        legacy={c.legacy}
+        legacy={c.legacy} scoped={!!workspacePath}
         onOpen={() => setSelectedLegacy(c.legacy)}
       />
     );
@@ -548,88 +517,33 @@ export function TaskListPanel({
 
   return (
     <div className="@container/task-panel flex h-full min-w-0 flex-col">
-      {/* Section header — label + persistent search pill + view toggle.
-          h-12 to align with the Task Center page header.
-          v0.1.69 polish: bottom hairline removed; breathing room
-          below replaces it as the separator, so the right column
-          reads as a single continuous surface from header → buckets. */}
-      <div className="flex h-12 items-center gap-2 px-4 @[720px]:gap-3">
-        <div className={`${searchActive ? 'hidden @[720px]:flex' : 'flex'} shrink-0 items-center gap-2`}>
-          {/* `relative top-[1px]` keeps optical centering consistent with
-              ThoughtPanel's Lightbulb — see the comment there. */}
-          <TasksIcon className="relative top-[1px] h-4 w-4 text-[var(--ink-muted)]" strokeWidth={1.5} />
-          <span className="whitespace-nowrap text-base font-semibold text-[var(--ink)]">
-            {t('tasks.title')}
-          </span>
-          {/* v0.1.69 — inline "+ 新建" entry point so users aren't forced
-              to enter the Task Center flow via a thought first. Visual matches
-              the SearchPill's rounded-full pill + ghost treatment so
-              both affordances read as one header row of toolbelt actions.
-              Uses the same dark-pill tooltip pattern as ThoughtPanel's
-              FolderOpen / ThoughtCard's AI讨论 / 派发 buttons — browser
-              native `title=` was visually inconsistent with the rest of
-              the task-center surface. */}
-          <div className="group/newTask relative ml-1">
-            <button
-              type="button"
-              onClick={onCreateTask}
-              aria-label={t('tasks.newTask')}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] @[720px]:w-auto @[720px]:gap-1 @[720px]:px-2.5"
-            >
-              <PlusIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="sr-only @[720px]:not-sr-only">{t('tasks.new')}</span>
-            </button>
-            <span className="pointer-events-none absolute left-1/2 top-full z-50 mt-1.5 -translate-x-1/2 whitespace-nowrap rounded-md bg-[var(--ink)] px-2 py-1 text-xs font-medium text-[var(--paper)] opacity-0 shadow-md transition-opacity duration-150 group-hover/newTask:opacity-100">
-              {t('tasks.newTask')}
-            </span>
-          </div>
+      {!workspacePath && <div className="mb-5 flex items-center gap-3">
+        <h1 className="mr-auto shrink-0 text-xl font-semibold text-[var(--ink)]">{t('center.title')}</h1>
+        <SearchPill inputRef={searchInputRef} value={query} onChange={value => { setQuery(value); setFinishedVisibleCount(10); }}
+          onClear={clearSearch} collapseWhenNarrow placeholder={t('tasks.searchPlaceholder')} />
+        {create}
+      </div>}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="mr-auto flex flex-wrap items-center gap-1">
+          {filters.map(key => <button key={key} aria-pressed={filter === key} onClick={() => {
+            setFilter(key); setFinishedVisibleCount(10); listRef.current?.scrollTo?.(0, 0);
+          }} className={'flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-sm ' + (filter === key ? 'bg-[var(--paper-inset)] font-medium text-[var(--ink)]' : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]')}>
+            {t(`tasks.filters.${key}`)}<span className={'text-xs tabular-nums ' + (key === 'attention' && buckets[key].length ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)]')}>{buckets[key].length}</span>
+          </button>)}
         </div>
-        <div className={`${searchActive ? 'ml-0 flex-1 @[720px]:ml-auto @[720px]:flex-initial' : 'ml-auto'} flex min-w-0 items-center gap-1.5 @[720px]:gap-2`}>
-          {/* Workspace filter — hidden when there's only one (or zero)
-              workspaces producing tasks; the dropdown would be pointless
-              in that case and would just eat header width. */}
-          {workspaceOptions.length > 2 && (
-            <CustomSelect
-              className={`${searchActive ? 'hidden @[720px]:block' : 'block'} w-7 @[720px]:w-[160px] [&>button]:h-7 [&>button]:justify-center [&>button]:!rounded-full [&>button]:!border-transparent [&>button]:!bg-[var(--paper-inset)] [&>button]:!p-0 [&>button]:active:scale-[0.97] @[720px]:[&>button]:justify-start @[720px]:[&>button]:!rounded-lg @[720px]:[&>button]:!border-[var(--line)] @[720px]:[&>button]:!bg-[var(--paper)] @[720px]:[&>button]:!px-2 [&>button>span:nth-of-type(2)]:sr-only @[720px]:[&>button>span:nth-of-type(2)]:not-sr-only [&>button>svg]:hidden @[720px]:[&>button>svg]:block`}
-              value={workspaceFilter}
-              options={workspaceOptions}
-              onChange={(nextWorkspace) => {
-                setWorkspaceFilter(nextWorkspace);
-                setFinishedVisibleCount(FINISHED_LIST_PAGE_SIZE);
-              }}
-              compact
-              placeholder={t('tasks.allWorkspaces')}
-              triggerIcon={<FolderIcon className="h-3.5 w-3.5" strokeWidth={1.5} />}
-              popoverMinWidth={160}
-            />
-          )}
-          <SearchPill
-            inputRef={searchInputRef}
-            value={query}
-            onChange={(nextQuery) => {
-              setQuery(nextQuery);
-              setFinishedVisibleCount(FINISHED_LIST_PAGE_SIZE);
-            }}
-            onClear={clearSearch}
-            placeholder={t('tasks.searchPlaceholder')}
-            collapseWhenNarrow
-            onFocus={() => setSearchFocused(true)}
-            onBlur={() => setSearchFocused(false)}
-          />
-          <div className={`${searchActive ? 'hidden @[720px]:block' : 'block'} shrink-0`}>
-            <ViewToggle value={view} onChange={updateView} />
-          </div>
-        </div>
+        {workspacePath ? create : <>
+          <CustomSelect compact className="w-36" value={workspaceFilter} options={workspaceOptions}
+            onChange={value => { setWorkspaceFilter(value); setFinishedVisibleCount(10); }}
+            triggerIcon={<FolderIcon className="size-3.5" />} popoverMinWidth={180} />
+          <CustomSelect compact className="w-32" value={sort} onChange={value => setSort(value as TaskSort)}
+            options={(['priority','next','workspace'] as const).map(value => ({ value, label: t(`tasks.orderBy.${value}`) }))} />
+        </>}
       </div>
-
-      {/* Outer padding is now uniform across card / list views. Previously
-          card used `px-4 py-3` on this wrapper while list used `px-3 pt-3`
-          on each inner section header — a 4px horizontal delta that made
-          the whole column visibly jump on view toggle. Both modes now
-          share the same left/right gutter; the list row component
-          (`TaskListRow`) keeps its own `px-3` for row-internal content. */}
-      <div className="@container flex-1 overflow-y-auto px-4 py-3">
-        {routeLoadError && pendingRoute?.route.name === 'task.comment' && (
+      <div ref={listRef} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto pb-5" onClickCapture={event => {
+        if (event.target instanceof Element) focusReturn.current = event.target.closest<HTMLElement>('[data-task-row]');
+      }}>
+        {loadFailed && <button role="alert" className="p-3 text-sm text-[var(--error)]" onClick={() => void reload()}>{t('tasks.loadFailure')} · {t('comments.retryLoad')}</button>}
+        {routeLoadError && (pendingRoute || target) && (
           <div
             className="mb-3 flex items-center gap-3 rounded-lg border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2 text-xs text-[var(--error)]"
             role="alert"
@@ -644,53 +558,20 @@ export function TaskListPanel({
             </button>
           </div>
         )}
-        {loading ? (
-          <div className="py-8 text-center text-sm text-[var(--ink-muted)]">
-            {t('common.loading')}
-          </div>
-        ) : totalCount === 0 ? (
-          <div className="py-12 text-center text-sm text-[var(--ink-muted)]">
-            {t('tasks.empty')}
-          </div>
-        ) : (
-          // Current work leads, interrupted work stays visible, recent results
-          // are bounded, and not-yet-started work remains discoverable below.
-          (['active', 'recovery', 'finished', 'pending'] as Bucket[]).map((b) => {
-            const rows = buckets[b];
-            if (rows.length === 0) return null;
-            return view === 'card' ? (
-              <section key={b} className="mb-6">
-                <BucketHeader label={t(`tasks.groups.${b}`)} count={rows.length} />
-                <div className="grid grid-cols-1 gap-3 @[560px]:grid-cols-2 @[900px]:grid-cols-3">
-                  {rows.map(renderCard)}
-                </div>
-              </section>
-            ) : (
-              <section key={b} className="mb-4">
-                <BucketHeader label={t(`tasks.groups.${b}`)} count={rows.length} />
-                <div>
-                  {(b === 'finished' && query.trim().length === 0
-                    ? rows.slice(0, finishedVisibleCount)
-                    : rows
-                  ).map(renderRow)}
-                </div>
-                {b === 'finished' &&
-                  query.trim().length === 0 &&
-                  rows.length > finishedVisibleCount && (
-                    <button
-                      type="button"
-                      onClick={() => setFinishedVisibleCount((count) => count + FINISHED_LIST_PAGE_SIZE)}
-                      className="mt-1 rounded-[var(--radius-md)] px-3 py-1.5 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] active:translate-y-px"
-                    >
-                      {t('tasks.loadMore')}
-                    </button>
-                  )}
-              </section>
-            );
-          })
-        )}
+        {loading ? <div className="py-10 text-center text-sm text-[var(--ink-muted)]">{t('common.loading')}</div>
+          : !rows.length && !loadFailed ? <div className="py-10 text-center text-sm text-[var(--ink-muted)]">{t(tasks.length || legacy.length ? 'tasks.emptyFilter' : 'tasks.empty')}</div>
+          : <>
+            <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-[var(--line)] bg-[var(--paper)] px-2 py-2 text-xs text-[var(--ink-muted)]">
+              <span className="flex-1">{t('tasks.nameAndPlan')}</span>
+              {!workspacePath && <span className="hidden w-36 @[830px]/task-panel:block">{t('tasks.orderBy.workspace')}</span>}
+              <span className="hidden w-28 @[510px]/task-panel:block">{t('tasks.orderBy.next')}</span>
+              <span className="hidden w-36 @[670px]/task-panel:block">{t('tasks.lastRun')}</span>
+              <span className="w-32" />
+            </div>
+            {page.map(renderRow)}
+            {rows.length > page.length && <button className="w-full p-3 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]" onClick={() => setFinishedVisibleCount(n => n + 10)}>{t('tasks.loadMore')}</button>}
+          </>}
       </div>
-
       {deleteTarget && (
         <ConfirmDialog
           title={t('detail.deleteTitle')}
@@ -705,11 +586,14 @@ export function TaskListPanel({
       )}
       {selectedTask && (
         <TaskDetailOverlay
+          onLeaveSettings={onLeaveSettings}
           key={selectedTask.id}
           task={selectedTask}
+          inWorkspace={inWorkspace}
           startEditing={selectedTaskStartEditing}
           onClose={() => {
             setSelectedTask(null);
+            requestAnimationFrame(() => (focusReturn.current?.isConnected ? focusReturn.current : listRef.current)?.focus({ preventScroll: true }));
             setSelectedTaskStartEditing(false);
             setTargetCommentId(null);
             if (targetRouteGeneration !== null) onRouteConsumed?.(targetRouteGeneration);
@@ -722,6 +606,7 @@ export function TaskListPanel({
             setTargetRouteGeneration(null);
           }}
           onChanged={(next) => {
+            void reload();
             if (next === null) {
               setTasks((prev) =>
                 prev.filter((x) => x.id !== selectedTask.id),
@@ -745,26 +630,6 @@ export function TaskListPanel({
         />
       )}
 
-    </div>
-  );
-}
-
-/**
- * Bucket header — 12px (text-xs) uppercase label + muted count + flex-1 hairline
- * rule, per the v0.1.69 visual mockup. Quiet enough to read as a
- * section divider rather than a page heading; the task cards below
- * carry the actual visual weight.
- */
-function BucketHeader({ label, count }: { label: string; count: number }) {
-  return (
-    <div className="mb-2 flex items-center gap-2">
-      <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[var(--ink-muted)]">
-        {label}
-      </span>
-      <span className="text-xs tabular-nums text-[var(--ink-subtle)]">
-        {count}
-      </span>
-      <span className="ml-1 h-px flex-1 bg-[var(--line-subtle)]" aria-hidden />
     </div>
   );
 }

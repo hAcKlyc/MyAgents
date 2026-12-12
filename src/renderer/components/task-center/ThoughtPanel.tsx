@@ -5,7 +5,11 @@
 
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { NotebookIcon, CloseIcon } from '@/components/icons';
+import CustomSelect from '@/components/CustomSelect';
+import type { ListTarget } from '@/features/task-center/tabContract';
+import { thoughtGet } from '@/api/taskCenter';
+import type { VirtuosoHandle } from 'react-virtuoso';
+import type { ThoughtInputHandle } from './ThoughtInput';
 import { useTranslation } from 'react-i18next';
 import { Virtuoso } from 'react-virtuoso';
 import {
@@ -39,6 +43,9 @@ import type {
 } from '@/../shared/types/record';
 
 interface Props {
+  target?: ListTarget;
+  tabId?: string;
+  onTargetConsumed?: (tabId: string, generation: number) => void;
   onDispatchThought?: (t: Thought) => void;
   onDiscussThought?: (t: Thought, workspaceId: string) => void;
   onDiscussAudioRecord?: (
@@ -68,7 +75,7 @@ interface Props {
 }
 
 export function ThoughtPanel({
-  onDispatchThought,
+  onDispatchThought, target, tabId, onTargetConsumed,
   onDiscussThought,
   onDiscussAudioRecord,
   refreshKey,
@@ -100,7 +107,21 @@ export function ThoughtPanel({
   // them a shortcut to "oh, pick a tag" vs. "type a search". Set on
   // focus, cleared on blur; the blur is delayed by a frame so clicking
   // a cloud tag doesn't get swallowed.
-  const [searchFocused, setSearchFocused] = useState(false);
+  const input = useRef<ThoughtInputHandle>(null);
+  const list = useRef<VirtuosoHandle>(null);
+  const [notice, setNotice] = useState<Thought | null>(null);
+  const [revealId, setRevealId] = useState<string>();
+  const [limitedSearch, setLimitedSearch] = useState(false);
+  const reveal = useCallback((note: Thought) => {
+    setActiveTag(null);
+    setQuery('');
+    setKindFilter('all');
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setViewMode(note.archived ? 'archived' : 'active');
+    setNotice(null);
+    setRevealId(note.id);
+  }, []);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Multi-select mode (PRD 0.2.4 §需求 2). `selectMode` flips the entire
@@ -124,7 +145,7 @@ export function ThoughtPanel({
     // product state, so clear only the side whose successful scope differs.
     if (thoughtScopeRef.current !== viewMode) setThoughts([]);
     if (audioScopeRef.current !== viewMode) setAudioRecords([]);
-    setLoading(true);
+    if (thoughtScopeRef.current !== viewMode && audioScopeRef.current !== viewMode) setLoading(true);
     const [listResult, audioResult] = await Promise.allSettled([
       thoughtList({ archived: viewMode }),
       recordList({ kind: 'audio', archived: viewMode }),
@@ -178,10 +199,41 @@ export function ThoughtPanel({
   }, [viewMode]);
 
   useEffect(() => {
-    void reload();
+    if (refreshKey !== '0') void reload();
   }, [reload, refreshKey]);
 
   useEffect(() => {
+    if (!target || refreshKey === '0') return;
+    let live = true;
+    void thoughtGet(target.id).then(note => {
+      if (!live) return;
+      if (note) { reveal(note); void reload(); }
+      else toast.info(t('records.sourceMissing'));
+    }).catch(() => {
+      if (live) toast.error(t('records.listLoadFailed'));
+    }).finally(() => {
+      if (live) onTargetConsumed?.(tabId ?? '', target.generation);
+    });
+    return () => { live = false; };
+  }, [refreshKey, target, tabId, onTargetConsumed, reveal, reload, t, toast]);
+
+  useEffect(() => {
+    if (refreshKey === '0') return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || isImeComposingEvent(event)) return;
+      if (Array.from(document.querySelectorAll('[aria-modal="true"]')).some(dialog => dialog.getClientRects().length > 0) || (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]'))) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'f' && key !== '/') return;
+      event.preventDefault();
+      if (key === 'f') searchInputRef.current?.focus();
+      else input.current?.focus();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [refreshKey]);
+
+  useEffect(() => {
+    setLimitedSearch(false);
     const needle = query.trim();
     if (!needle) {
       setRecordSearchHits(null);
@@ -203,7 +255,7 @@ export function ThoughtPanel({
           '[ThoughtPanel] Record search unavailable; using metadata fallback',
           error,
         );
-        if (!cancelled) setRecordSearchHits(null);
+        if (!cancelled) { setLimitedSearch(true); setRecordSearchHits(null); }
       });
     return () => {
       cancelled = true;
@@ -378,12 +430,6 @@ export function ThoughtPanel({
   // search input AND hasn't narrowed by text or picked a tag yet. Typing
   // text or selecting a tag collapses the cloud (animated) so the result
   // list takes over.
-  const showTagCloud =
-    searchFocused &&
-    query.trim() === '' &&
-    activeTag === null &&
-    allTags.length > 0;
-
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return thoughts.filter((t) => {
@@ -437,6 +483,17 @@ export function ThoughtPanel({
         ),
     );
   }, [filtered, filteredAudio, kindFilter]);
+
+  useEffect(() => {
+    if (!revealId || loading || refreshKey === '0') return;
+    const index = visibleItems.findIndex(item => item.kind === 'text' && item.thought.id === revealId);
+    if (index < 0) return;
+    const frame = requestAnimationFrame(() => {
+      list.current?.scrollToIndex({ index, align: 'start' });
+      setRevealId(undefined);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visibleItems, revealId, loading, refreshKey]);
 
   const audioIdSet = useMemo(
     () => new Set(audioRecords.map((record) => record.id)),
@@ -657,242 +714,49 @@ export function ThoughtPanel({
 
   return (
     <div className="relative flex h-full w-full min-w-0 max-w-full flex-col overflow-hidden">
-      {/* Section header — label on the left, persistent search pill on
-          the right. The search pill replaces the prior "icon toggle →
-          full-width input" pattern with an always-visible affordance
-          per the reference mock. Tag-cloud dropdown is re-attached
-          relative to this header's container so it still appears right
-          under the search input, via absolute positioning. */}
-      {/* Panel header — v0.1.69 polish: hairline below removed;
-          the gap between this row and the content below is now
-          pure breathing room (via the input row's own padding) so
-          the column reads as one continuous surface. Vertical
-          divider between the two panels remains (handled in
-          TaskCenter.tsx). */}
-      <div className="relative flex h-12 shrink-0 items-center px-4">
-        {/* When the search pill is active (focused or has a query), the
-            "想法" label folds out of the row so the input can claim the
-            full width. We keep the label in the DOM with width:0 +
-            opacity so there's no reflow flash; the SearchPill owns the
-            animation via its own width transition. */}
-        {(() => {
-          const searchActive = searchFocused || query.length > 0;
-          return (
-            <>
-              <div
-                className="flex items-center gap-2 overflow-hidden"
-                style={{
-                  maxWidth: searchActive ? '0px' : '120px',
-                  opacity: searchActive ? 0 : 1,
-                  marginRight: searchActive ? '0' : '8px',
-                  transition:
-                    'max-width 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out, margin-right 200ms cubic-bezier(0.22, 1, 0.36, 1)',
-                  pointerEvents: searchActive ? 'none' : 'auto',
-                }}
-              >
-                {/* `relative top-[1px]` nudges the icon down ~1px so its
-                    optical center aligns with the Chinese label's ink
-                    center — lucide icons are geometrically centered in
-                    their viewBox but Chinese glyphs sit slightly below
-                    the em box center, making items-center alone read as
-                    icon-too-high. Same tweak on TaskListPanel's CheckSquare. */}
-                <NotebookIcon
-                  className="relative top-[1px] h-4 w-4 shrink-0 text-[var(--ink-muted)]"
-                  strokeWidth={1.5}
-                />
-                <span className="whitespace-nowrap text-base font-semibold text-[var(--ink)]">
-                  {t('thoughts.centerTitle')}
-                </span>
-              </div>
-              <div className="ml-auto flex min-w-0 flex-1 justify-end">
-                <SearchPill
-                  inputRef={searchInputRef}
-                  value={query}
-                  onChange={setQuery}
-                  onClear={clearSearch}
-                  placeholder={t('records.searchPlaceholder')}
-                  expandedFull
-                  onFocus={() => setSearchFocused(true)}
-                  // Delay blur so clicking a tag inside the floating cloud
-                  // registers before the cloud collapses. The tag buttons use
-                  // `onMouseDown` + preventDefault to re-focus the input, but
-                  // that sequence still triggers a blur→focus round-trip —
-                  // the 120ms grace absorbs it cleanly.
-                  onBlur={() => setTimeout(() => setSearchFocused(false), 120)}
-                />
-              </div>
-            </>
-          );
-        })()}
-
-        {/* Tag cloud — floats under the search pill when focused and
-            the input is empty. Spans the same horizontal range as the
-            expanded SearchPill (pill takes full-row width when focused
-            via `expandedFull`, which is also left-4→right-4 of this
-            header) by absolutely positioning with both edges instead
-            of a fixed pixel width. */}
-        <div
-          className="absolute left-4 right-4 top-full z-30 mt-1 overflow-hidden rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] shadow-md"
-          style={{
-            maxHeight: showTagCloud ? '220px' : '0px',
-            opacity: showTagCloud ? 1 : 0,
-            pointerEvents: showTagCloud ? 'auto' : 'none',
-            transition:
-              'max-height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out',
+      <div className="mb-4 flex shrink-0 items-center gap-3">
+        <CustomSelect value={viewMode === 'archived' ? 'archived' : kindFilter}
+          options={(['all','text','audio','archived'] as const).map(value => ({ value, label: t(`records.scope.${value}`) }))}
+          onChange={value => {
+            setViewMode(value === 'archived' ? 'archived' : 'active');
+            setKindFilter(value === 'text' || value === 'audio' ? value : 'all');
+            exitSelectMode();
           }}
-        >
-          <div className="px-3 pb-1 pt-2 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]/60">
-            {t('thoughts.tagFilter')}
-          </div>
-          <div className="flex max-h-[190px] flex-wrap gap-1.5 overflow-y-auto px-2 pb-2">
-            {allTags.map(([tag, n]) => (
-              <button
-                key={tag}
-                type="button"
-                onMouseDown={(e) => {
-                  // mousedown so we set state before the input's blur
-                  // triggers and collapses the cloud.
-                  e.preventDefault();
-                  setActiveTag(tag);
-                  searchInputRef.current?.blur();
-                }}
-                className="rounded-[var(--radius-md)] bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent-warm)]"
-              >
-                #{tag}
-                <span className="ml-1 text-[var(--ink-muted)]/60">{n}</span>
-              </button>
-            ))}
-          </div>
+          className="mr-auto shrink-0 [&>button]:!border-transparent [&>button]:!bg-transparent [&>button]:!px-0 [&>button]:!text-xl [&>button]:!font-semibold" />
+        <div className="flex min-w-0 flex-1 justify-end">
+          <SearchPill inputRef={searchInputRef} value={query} onChange={setQuery} onClear={clearSearch}
+            collapsedPx={168} expandedPx={264} placeholder={t('records.searchPlaceholder')} />
         </div>
+        {(allTags.length > 0 || activeTag) && <CustomSelect compact className="w-32" value={activeTag ?? ''}
+          options={[{ value: '', label: t('records.tagFilter') },
+            ...[...new Set([...(activeTag ? [activeTag] : []), ...allTags.map(([tag]) => tag)])].map(tag => ({ value: tag, label: '#' + tag }))]}
+          onChange={tag => setActiveTag(tag || null)} />}
       </div>
-
-      {/* Input — new thought. Always visible regardless of viewMode (active
-          vs. archived); the toggle below the input only filters the list, it
-          shouldn't gate "create a new thought". v0.2.16 design correction:
-          previously this was wrapped in `viewMode === 'active'`, which made
-          users in the archived tab unable to write a new thought without
-          flipping back first.
-          Behaviour when creating from archived view:
-            • new thought is always active (Thought.archived defaults to false)
-            • optimistic prepend into `thoughts` would create a card that
-              vanishes on next reload (the archived list doesn't contain it),
-              so we instead flip viewMode → 'active' and clear filters; the
-              `useEffect([reload, ...])` re-fetches the active list and the
-              freshly created thought lands at the top as expected. */}
-      <div className="p-3">
+      <div className="mb-3 shrink-0">
         <ThoughtInput
-          onCreated={(t) => {
-            if (viewMode === 'archived') {
-              // Switching view will trigger reload() (via useCallback dep on
-              // viewMode). Drop search/tag filters too so the new thought
-              // — which may not match them — is guaranteed visible.
-              setViewMode('active');
-              setActiveTag(null);
-              setQuery('');
-              // Seed the active list with the new thought so the user sees
-              // it even before the reload fetch returns. reload() will
-              // overwrite with authoritative data right after.
-              setThoughts([t]);
-            } else {
-              setThoughts((prev) => [t, ...prev]);
-            }
+          ref={input}
+          onCreated={note => {
+            if (viewMode === 'active') setThoughts(prev => [note, ...prev.filter(row => row.id !== note.id)]);
+            const hidden = viewMode === 'archived' || kindFilter === 'audio'
+              || (activeTag && !note.tags.includes(activeTag))
+              || !note.content.toLowerCase().includes(query.trim().toLowerCase());
+            setNotice(hidden ? note : null);
+            if (!hidden) setRevealId(note.id);
           }}
           existingTags={tagCandidates}
-          placeholder={t('thoughts.centerInputPlaceholder')}
+          placeholder={t('records.inputHint')}
           autoFocus={autoFocusInput}
           minLines={3}
-          onStartRecording={onStartRecording}
+          recordingActive={!!activeRecordingSnapshot}
+          onStartRecording={activeRecordingSnapshot ? () => onOpenRecord?.(activeRecordingSnapshot.recordId, undefined, true) : onStartRecording}
           recordingBusy={recordingBusy}
         />
       </div>
 
-      {/* Dynamic list header — occupies a consistent row above the cards
-          so the layout doesn't shift when the filter chip appears:
-            • default: 「想法 (N)」 on the left, right side reserved for
-              future actions (e.g. sort, bulk-select).
-            • when `activeTag` is set: the title flips to 「筛选」 and the
-              filter chip replaces the count, so the state-change reads as
-              in-place rather than a new row sliding in.
-          No bottom border — visually the header and the card list read as
-          a single surface. */}
-      <div className="flex min-h-[34px] items-center justify-between px-4 py-1.5">
-        {activeTag ? (
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold tracking-[0.04em] text-[var(--ink-muted)]">
-              {t('thoughts.filter')}
-            </span>
-            <button
-              type="button"
-              onClick={() => setActiveTag(null)}
-              className="flex items-center gap-1 rounded-[var(--radius-md)] bg-[var(--accent-warm-muted)] px-2 py-0.5 text-xs text-[var(--accent-warm)]"
-              title={t('thoughts.clearFilter')}
-            >
-              #{activeTag}
-              <CloseIcon className="h-3 w-3" />
-            </button>
-          </div>
-        ) : (
-          <span className="text-sm font-semibold tracking-[0.04em] text-[var(--ink-muted)]">
-            {t('thoughts.centerTitle')}{' '}
-            <span className="text-[var(--ink-muted)]/60">
-              ({thoughts.length + audioRecords.length})
-            </span>
-          </span>
-        )}
-        <div className="ml-auto mr-2 flex items-center gap-0.5 rounded-full bg-[var(--paper-inset)] p-0.5">
-          {(['all', 'text', 'audio'] as const).map((kind) => (
-            <button
-              key={kind}
-              type="button"
-              onClick={() => setKindFilter(kind)}
-              className={`rounded-full px-2 py-0.5 text-xs transition-colors ${kindFilter === kind ? 'bg-[var(--paper-elevated)] font-medium text-[var(--ink)] shadow-sm' : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'}`}
-            >
-              {t(`records.kind.${kind}`)}
-            </button>
-          ))}
-        </div>
-        {/* Right slot — v0.2.16: archive view toggle. Segmented control
-            with two pills (活跃 / 已归档) sharing one pill background.
-            Selecting a segment changes the panel's data source via
-            `viewMode`. No per-segment count by user request (PRD §2.1). */}
-        <div className="flex items-center gap-0.5 rounded-full bg-[var(--paper-inset)] p-0.5">
-          {(
-            [
-              ['active', t('thoughts.viewActive')],
-              ['archived', t('thoughts.viewArchived')],
-            ] as const
-          ).map(([mode, label]) => {
-            const isActive = viewMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => {
-                  if (viewMode === mode) return;
-                  setViewMode(mode);
-                  // Reset auxiliary state that doesn't make sense after a
-                  // viewMode flip: any active tag/query was scoped to the
-                  // previous data set; multi-select selection becomes a
-                  // mix of rows the user may no longer see.
-                  setActiveTag(null);
-                  setQuery('');
-                  setSelectMode(false);
-                  setSelectedIds(new Set());
-                }}
-                className={`rounded-full px-2.5 py-0.5 text-xs transition-colors ${
-                  isActive
-                    ? 'bg-[var(--paper-elevated)] font-medium text-[var(--ink)] shadow-sm'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                }`}
-                aria-pressed={isActive}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
+      {notice && <div role="status" className="mb-2 flex items-center justify-between rounded-lg bg-[var(--paper-inset)] px-3 py-2 text-xs">{t('records.savedNote')}
+        <button className="text-[var(--accent)]" onClick={() => reveal(notice)}>{t('records.reveal')}</button>
+      </div>}
+      {limitedSearch && kindFilter !== 'text' && <p role="status" className="mb-2 text-xs text-[var(--ink-muted)]">{t('records.limitedSearch')}</p>}
       {/* List */}
       <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-hidden">
         {loadError && (
@@ -923,15 +787,15 @@ export function ThoughtPanel({
               : t('records.emptySearch')}
           </div>
         ) : (
-          <Virtuoso
+          <Virtuoso ref={list}
             data={visibleItems}
             computeItemKey={(_index, item) =>
               item.kind === 'text' ? item.thought.id : item.record.id
             }
             increaseViewportBy={300}
-            className="box-border min-h-0 w-full max-w-full flex-1 overflow-x-hidden pt-3"
+            className="box-border min-h-0 w-full max-w-full flex-1 overflow-x-hidden"
             itemContent={(_index, item) => (
-              <div className="box-border w-full min-w-0 max-w-full px-4 pb-3">
+              <div className="box-border w-full min-w-0 max-w-full pb-[11px]">
                 {item.kind === 'text' ? (
                   <ThoughtCard
                     thought={item.thought}

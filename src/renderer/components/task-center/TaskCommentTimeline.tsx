@@ -37,6 +37,7 @@ interface Props {
   targetCommentId?: string | null;
   onTargetReady?: (found: boolean) => void;
   agentLabel?: string | null;
+  availableSessions?: ReadonlySet<string>;
   onBeforeOpenSession?: () => void;
   children?: ReactNode;
 }
@@ -60,6 +61,7 @@ export function TaskCommentTimeline({
   targetCommentId,
   onTargetReady,
   agentLabel,
+  availableSessions,
   onBeforeOpenSession,
   children,
 }: Props) {
@@ -413,7 +415,8 @@ export function TaskCommentTimeline({
                       : comment.author.label || t("comments.you");
                   const canOpenSession =
                     comment.author.kind === "agent" &&
-                    !!comment.conversationSessionId;
+                    !!comment.conversationSessionId &&
+                    (!availableSessions || availableSessions.has(comment.conversationSessionId));
                   const commentIdentity = (
                     <>
                       <span className="text-sm font-medium text-[var(--ink-secondary)]">
@@ -425,11 +428,7 @@ export function TaskCommentTimeline({
                           i18n.language,
                         )}
                       </time>
-                      {comment.conversationSessionId && (
-                        <span className="truncate font-mono text-xs">
-                          · {comment.conversationSessionId.slice(0, 8)}
-                        </span>
-                      )}
+                      {canOpenSession && <span className="text-xs text-[var(--accent)]">{t("comments.viewConversation")}</span>}
                     </>
                   );
                   return (
@@ -558,7 +557,7 @@ export function TaskCommentTimeline({
               </button>
             </div>
           )}
-          <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 shadow-sm focus-within:border-[var(--line-strong)]">
+          <div className="rounded-[20px] border border-[var(--line)] bg-[var(--paper)] px-4 py-3 focus-within:border-[var(--line-strong)]">
             <textarea
               ref={textareaRef}
               value={body}

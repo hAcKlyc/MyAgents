@@ -1,5 +1,6 @@
 {
   "tabs": {
+    "records": "Records",
     "allTabs": "All tabs",
     "openTabs": "Open tabs",
     "genericTab": "Tab",
@@ -24,6 +25,17 @@
     "editProfile": "Edit account profile"
   },
   "globalSidebar": {
+    "customize": "Customize sidebar",
+    "orderHint": "Drag to reorder. Items below the line appear in More.",
+    "resetNav": "Reset to default",
+    "navSave": "Save",
+    "navFailure": "Couldn’t save this layout. Try again.",
+    "cancel": "Cancel",
+    "upNav": "Move {{label}} up",
+    "downNav": "Move {{label}} down",
+    "created": "Task created. Close a tab to view it.",
+    "view": "View",
+    "needsAttention": "{{count}} tasks need attention",
     "resize": "Resize sidebar",
     "resizeHint": "Drag to resize. Double-click or press Enter to reset.",
     "resizeSaveFailed": "Sidebar resized, but the width could not be saved. It may reset after restarting.",

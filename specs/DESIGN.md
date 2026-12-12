@@ -9,7 +9,7 @@
 | 侧栏、标签页、工作区、Agent 设置、渠道详情、Team AI、全局设置 | [App Shell](design/app_shell.md) |
 | 启动页、对话与记录模式、输入框、新对话和当前会话配置 | [Launcher 与 Composer](design/launcher_and_composer.md) |
 | 对话阅读、消息操作、Markdown、工具与权限 | [本文第 8 节](#8-ai-内容与长文本) |
-| 自动化任务、想法、评论和结果通知 | [任务中心](design/task_center.md) |
+| 自动化任务、任务详情、评论和结果通知 | [任务中心](design/task_center.md) |
 | 记录、录音、播放、转写、现场笔记和 AI 讨论 | [记录与录音](design/records_and_recording.md) |
 
 页面特有的布局、条件和操作写在对应页面规范。样式值查 [全局样式](../src/renderer/index.css) 和 [主题系统](tech_docs/theme_system.md)。状态由谁维护、何时持久化，查 [架构总览](ARCHITECTURE.md)。
