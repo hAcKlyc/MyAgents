@@ -2,6 +2,15 @@ import { describe, it, expect } from 'vitest';
 import { normalizeWorkspacePathIdentity, workspacePathsEqual } from './workspacePath';
 
 describe('normalizeWorkspacePathIdentity', () => {
+  it('matches canonical drive and UNC forms without rewriting device paths', () => {
+    expect(workspacePathsEqual('\\\\?\\C:\\Projects\\A', 'c:/projects/a/')).toBe(true);
+    expect(workspacePathsEqual('//?/C:/', 'C:/')).toBe(true);
+    expect(workspacePathsEqual('\\\\?\\UNC\\Host\\Share\\A', '//host/share/a')).toBe(true);
+    expect(workspacePathsEqual('//?/Volume{abc}/A', '//Volume{abc}/A')).toBe(false);
+    expect(workspacePathsEqual('//?/C:relative', 'C:relative')).toBe(false);
+    expect(workspacePathsEqual('//?/UNC/host/share/b', '//host/share/a')).toBe(false);
+  });
+
   // Mirrors the Rust `normalize_path_*` tests in src-tauri/src/cron_task.rs so
   // the renderer identity stays byte-for-byte aligned with the Rust grouping.
   it('converts Windows separators and lowercases the drive identity', () => {

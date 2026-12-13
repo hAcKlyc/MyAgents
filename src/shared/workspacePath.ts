@@ -40,6 +40,13 @@ export function normalizeWorkspacePathIdentity(path: string): string {
   let normalized = windowsStyle ? path.replace(/\\/g, '/') : path;
   if (normalized.length === 0) return normalized;
 
+  // Match the drive and UNC prefixes returned by Windows canonicalize().
+  if (/^\/\/\?\/[a-z]:\//i.test(normalized)) {
+    normalized = normalized.slice(4);
+  } else if (/^\/\/\?\/unc\//i.test(normalized)) {
+    normalized = '//' + normalized.slice(8);
+  }
+
   // Determine the protected root length so trailing-slash trimming never eats
   // the root marker.
   let minLen = 0;

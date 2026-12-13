@@ -3265,3 +3265,24 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
     }
   });
 });
+
+describe('agent channel credentials', () => {
+  it.each(['feishu', 'dingtalk'])('preserves an explicit disabled %s channel', platform => {
+    const { flags } = parseArgs([
+      '--type', platform, '--app-id', 'test-id', '--app-secret', 'test-value', '--enabled', 'false',
+    ]);
+    expect(buildRequestBody('agent', 'channel', ['add', 'a'], flags)).toMatchObject({
+      agentId: 'a', channel: { type: platform, enabled: false },
+    });
+  });
+
+  it.each([
+    ['feishu', 'feishuAppId', 'feishuAppSecret'],
+    ['dingtalk', 'dingtalkClientId', 'dingtalkClientSecret'],
+  ])('maps documented %s flags to the connector schema', (platform, idKey, secretKey) => {
+    const { flags } = parseArgs(['--type', platform, '--app-id', 'test-id', '--app-secret', 'test-value']);
+    expect(buildRequestBody('agent', 'channel', ['add', 'a'], flags)).toEqual({
+      agentId: 'a', channel: { type: platform, [idKey]: 'test-id', [secretKey]: 'test-value' },
+    });
+  });
+});

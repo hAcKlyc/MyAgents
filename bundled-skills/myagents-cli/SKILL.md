@@ -425,7 +425,7 @@ myagents plugin remove <pluginId>                       # 卸载
 
 **何时用：**
 - "装个微信插件" → `plugin install <npm 包名>`
-- 飞书可走内置 Channel 和扫码配置；只有明确需要社区实现时再查 OpenClaw 插件来源并安装，见 `/myagents-docs`
+- 设置页新增飞书默认使用官方 OpenClaw 飞书插件，已有内置渠道仍可使用，内置渠道也可通过应用内 CLI 手动添加，见 `/myagents-docs`
 
 安装走内置 Node.js 的 npm，可能需要 10-30 秒。卸载前会检查是否有 Channel 还在用这个插件——有的话先把 Channel 移掉。
 
@@ -687,4 +687,4 @@ myagents agent channel add <agentId> --type <平台> ...   # 使用 help 声明�
 myagents agent channel remove <agentId> <channelId>
 ```
 
-不同平台需要不同凭证；飞书也提供 UI 扫码创建。OpenClaw 社区实现使用 `openclaw:<pluginId>`，先安装对应插件；不要把内置飞书与社区飞书当同一条登录链路。
+内置飞书和钉钉用 `--app-id` 与 `--app-secret`，仅保存配置可加 `--enabled false`。设置页新增飞书默认使用官方 OpenClaw 插件，登录流程与内置渠道独立。

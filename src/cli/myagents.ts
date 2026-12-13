@@ -5987,7 +5987,32 @@ export function buildRequestBody(
     if (action === 'channel') {
       const channelAction = rest[0] || 'list'; // list | add | remove
       if (channelAction === 'list') return { agentId: requirePositional(rest[1] ?? flags.agentId as string | undefined, 'agent-id', 'agent channel list', 'agent') };
-      if (channelAction === 'add') return { agentId: rest[1] || flags.agentId, channel: stripGlobalFlags(flags) };
+      if (channelAction === 'add') {
+        const { agentId, ...channel } = stripGlobalFlags(flags);
+        if (typeof channel.enabled === 'string') {
+          channel.enabled = parseInlineBooleanFlag('enabled', channel.enabled);
+        }
+        if (channel.type === 'feishu' || channel.type === 'dingtalk') {
+          const { appId, appSecret } = channel;
+          if (typeof appId !== 'string' || !appId.trim() || typeof appSecret !== 'string' || !appSecret.trim()) {
+            return exitAgentCliError(flags, {
+              code: 'ARGUMENT_INVALID',
+              error: 'Both --app-id and --app-secret are required for this channel.',
+              suggestedCommand: 'myagents agent channel add --help',
+            });
+          }
+          delete channel.appId;
+          delete channel.appSecret;
+          if (channel.type === 'feishu') {
+            channel.feishuAppId = appId.trim();
+            channel.feishuAppSecret = appSecret.trim();
+          } else {
+            channel.dingtalkClientId = appId.trim();
+            channel.dingtalkClientSecret = appSecret.trim();
+          }
+        }
+        return { agentId: rest[1] || agentId, channel };
+      }
       if (channelAction === 'remove') return { agentId: requirePositional(rest[1], 'agent-id', 'agent channel remove', 'agent'), channelId: requirePositional(rest[2], 'channel-id', 'agent channel remove', 'channel') };
       return { agentId: rest[1] };
     }
