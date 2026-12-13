@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use notify_debouncer_full::{
     new_debouncer,
-    notify::{RecommendedWatcher, RecursiveMode},
+    notify::{
+        event::{AccessKind, AccessMode},
+        EventKind, RecommendedWatcher, RecursiveMode,
+    },
     DebounceEventResult, Debouncer, RecommendedCache,
 };
 
@@ -86,6 +89,17 @@ pub(super) fn spawn_session_watcher(
     }
 }
 
+// Linux reports OPEN for the indexer's own reads. Feeding these back into
+// reconciliation would keep reading the same transcripts indefinitely.
+fn is_read_event(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(
+            AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read)
+        )
+    )
+}
+
 fn watch_batches(
     index: &SessionIndex,
     ready: &AtomicU8,
@@ -106,7 +120,11 @@ fn watch_batches(
         let changed = match result {
             Ok(events) if events.iter().any(|e| e.event.need_rescan()) => None,
             Ok(events) => {
-                let Some(ids) = changed_files(events.iter().flat_map(|e| &e.event.paths)) else {
+                let paths = events
+                    .iter()
+                    .filter(|e| !is_read_event(e.event.kind))
+                    .flat_map(|e| &e.event.paths);
+                let Some(ids) = changed_files(paths) else {
                     continue;
                 };
                 Some(ids)
@@ -263,6 +281,23 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn ignores_index_reads_but_keeps_write_notifications() {
+        for access in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+        ] {
+            assert!(is_read_event(EventKind::Access(access)));
+        }
+        assert!(!is_read_event(EventKind::Access(AccessKind::Close(
+            AccessMode::Write
+        ))));
+        assert!(!is_read_event(EventKind::Modify(
+            notify_debouncer_full::notify::event::ModifyKind::Any
+        )));
     }
 
     #[test]
