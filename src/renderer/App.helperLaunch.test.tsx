@@ -3645,7 +3645,7 @@ it('keeps discussion input at its source when durable saving fails', async () =>
     });
     render(<App />);
     act(() => window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CREATE, { detail: { initialMode: 'smart', source: 'sidebar', defaultWorkspacePath: mocks.project.path } })));
-    const input = await screen.findByPlaceholderText('请输入您希望创建或推进任务的大致目标与需求。接下来会与 AI 多轮讨论完成需求澄清；如需创建 Task，AI 会在你确认最终文档和参数后完成创建。');
+    const input = await screen.findByPlaceholderText('想让 Agent 帮你做什么？可以先写下目标和要求…');
     fireEvent.change(input, { target: { value: 'Keep my complete requirement' } });
     fireEvent.click(screen.getByRole('button', { name: '与 AI 讨论' }));
     await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith('disk full'));

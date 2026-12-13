@@ -9,8 +9,6 @@
 //   FormSection  — 14px semibold              ← section grouping inside body
 //   field label  — 14px (text-sm) medium                ← single field
 //
-// Spacing constants are exported so callers compose with `${SECTION_GAP}`
-// instead of pasting `space-y-7` and slowly drifting apart again.
 
 import { dismissTopmost } from '@/utils/closeLayer';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -21,10 +19,25 @@ import { CloseIcon } from '@/components/icons';
 
 type IconType = React.ComponentType<{ className?: string }>;
 
-/** Vertical rhythm between top-level sections inside a panel body.
- *  28px sits between the dispatch dialog's previous 32px (too airy) and
- *  the edit panel's previous 20px (too dense). */
-export const SECTION_GAP = 'space-y-7';
+// Matches the desktop Agent settings surface. The two columns scroll
+// independently on desktop and form one continuous document on narrow views.
+export const TASK_PANEL = 'relative flex h-[min(90dvh,48rem)] w-[min(94vw,62rem)] flex-col overflow-hidden rounded-2xl bg-[var(--paper-elevated)] shadow-2xl max-sm:h-[96dvh]';
+
+export function TaskFormColumns({ children, settings }: {
+  children: React.ReactNode;
+  settings: React.ReactNode;
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain min-[980px]:flex-row min-[980px]:overflow-hidden">
+      <div className="min-w-0 shrink-0 space-y-5 px-7 py-6 max-sm:px-4 min-[980px]:flex-1 min-[980px]:overflow-y-auto">
+        {children}
+      </div>
+      <aside className="min-w-0 shrink-0 space-y-5 border-[var(--line-subtle)] bg-[var(--paper)] p-5 min-[980px]:w-[320px] min-[980px]:overflow-y-auto min-[980px]:border-l max-[980px]:border-t">
+        {settings}
+      </aside>
+    </div>
+  );
+}
 
 /** Subtle line — preferred for in-body dividers. The heavier `--line` is
  *  reserved for body↔footer / header↔body boundaries. */
@@ -63,7 +76,7 @@ export function PanelHeader({
 }: PanelHeaderProps) {
   const { t } = useTranslation('task');
   return (
-    <div className="flex shrink-0 items-start gap-3 border-b border-[var(--line)] px-6 py-4">
+    <div className="flex min-h-[66px] shrink-0 items-center gap-3 border-b border-[var(--line-subtle)] px-7 py-3 max-sm:px-4">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           {Icon && <Icon className="h-[18px] w-[18px] shrink-0 text-[var(--accent)]" />}
@@ -139,6 +152,7 @@ export function FormSection({
 interface PanelFooterProps {
   /** When set, rendered on the left of the footer in error styling. */
   error?: string | null;
+  hint?: string;
   onCancel: () => void;
   onSubmit: () => void;
   busy?: boolean;
@@ -154,6 +168,7 @@ interface PanelFooterProps {
  *  the dispatch-dialog size (`px-5 py-2`) so create/edit feel continuous. */
 export function PanelFooter({
   error,
+  hint,
   onCancel,
   onSubmit,
   busy = false,
@@ -165,13 +180,13 @@ export function PanelFooter({
   const { t } = useTranslation('task');
   const blocked = busy || disabled;
   return (
-    <div className="flex shrink-0 items-center justify-between border-t border-[var(--line)] px-6 py-4">
+    <div className="flex shrink-0 items-center justify-between border-t border-[var(--line-subtle)] px-7 py-4 max-sm:px-4">
       {error ? (
-        <p className="min-w-0 truncate pr-3 text-xs text-[var(--error)]" title={error}>
+        <p role="alert" className="min-w-0 max-h-20 overflow-y-auto break-words pr-3 text-xs text-[var(--error)]">
           {error}
         </p>
       ) : (
-        <div />
+        <span role="status" className="min-w-0 pr-2 text-xs text-[var(--ink-muted)]">{hint}</span>
       )}
       <div className="flex shrink-0 items-center gap-2">
         {extra}
@@ -187,7 +202,7 @@ export function PanelFooter({
           type="button"
           onClick={onSubmit}
           disabled={blocked}
-          className="rounded-[var(--radius-md)] bg-[var(--button-primary-bg)] px-5 py-2 text-sm font-medium text-[var(--button-primary-text)] transition hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-full bg-[var(--button-primary-bg)] px-5 py-2 text-sm font-medium text-[var(--button-primary-text)] transition hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {submitLabel}
         </button>

@@ -8,15 +8,9 @@
 // App owns session navigation. Keep the source drawer and draft mounted,
 // then revalidate session links when the owner tab becomes active again.
 
-// Visual language follows Task Detail hierarchy (specs/design/task_center.md §6):
-// `rounded-lg hover:bg-[var(--hover-bg)]` row with a timestamp column on
-// the left and truncated title on the right. Timestamp column is 94px
-// (vs Launcher's 56px w-14) because this list shows `MM-DD HH:mm` whereas
-// Launcher's shows `HH:mm` only.
-
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRightIcon, ClockIcon } from '@/components/icons';
+import { ChevronRightIcon, MessageCircleIcon } from '@/components/icons';
 
 import type { SessionMetadata } from '@/api/sessionClient';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
@@ -112,13 +106,11 @@ export function TaskSessionsList({ task, onBeforeOpen, onLatestResolved, onAvail
               title={t('sessions.openTitle', { id: session.id })}
               className="group flex w-full cursor-pointer items-center gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-bg)]"
             >
-              <div className="flex w-[94px] shrink-0 items-center gap-1 text-xs text-[var(--ink-muted)]/60">
-                <ClockIcon className="h-2.5 w-2.5" />
-                <span className="whitespace-nowrap tabular-nums">{formatTimestamp(session.lastActiveAt)}</span>
-              </div>
+              <MessageCircleIcon className="size-3.5 shrink-0 text-[var(--ink-muted)]" />
               <span className="min-w-0 flex-1 truncate text-xs leading-5 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
                 {getSessionDisplayText(session)}
               </span>
+              <span className="shrink-0 whitespace-nowrap text-xs tabular-nums text-[var(--ink-muted)]">{formatTimestamp(session.lastActiveAt)}</span>
             </button>
           ))}
           {sessions.length > visibleCount && (

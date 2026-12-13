@@ -10,15 +10,11 @@
 // enough to warrant its own file, and the schedule readout needs its
 // own local state (async cronstrue load) that's cleanest kept local.
 
-import { useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  CalendarIcon,
   ChevronDownIcon,
   ChevronRightIcon,
-  HeartIcon,
-  PlayIcon,
-  TimerIcon,
 } from '@/components/icons';
 
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
@@ -27,9 +23,9 @@ import {
   summarizeSchedule,
   type ScheduleSummary,
 } from '@/utils/scheduleSummary';
-import { relativeTime } from '@/utils/taskCenterUtils';
-import { matchesProject } from './taskProjection';
-import type { Task, TaskExecutionMode, TaskRunStats } from '@/../shared/types/task';
+import { formatTaskTriggerTime, relativeTime } from '@/utils/taskCenterUtils';
+import { needsRecovery, matchesProject } from './taskProjection';
+import type { Task, TaskRunStats } from '@/../shared/types/task';
 import { isSupportedLocale } from '@/../shared/i18n';
 
 interface Props {
@@ -38,14 +34,6 @@ interface Props {
   trigger?: ReactNode;
   onOpenLatest?: () => void;
 }
-
-type IconComp = ComponentType<{ className?: string }>;
-const MODE_META: Record<TaskExecutionMode, { icon: IconComp; labelKey: string }> = {
-  once: { icon: PlayIcon, labelKey: 'badges.category.once' },
-  scheduled: { icon: CalendarIcon, labelKey: 'badges.category.scheduled' },
-  recurring: { icon: TimerIcon, labelKey: 'badges.category.recurring' },
-  loop: { icon: HeartIcon, labelKey: 'badges.category.loop' },
-};
 
 export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
   const { t, i18n } = useTranslation('task');
@@ -80,8 +68,6 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
     };
   }, [task, nextExecutionAt, locale]);
 
-  const modeMeta = MODE_META[task.executionMode];
-  const ScheduleIcon = modeMeta.icon;
 
   const showEndConditions =
     (task.executionMode === 'recurring' || task.executionMode === 'loop') &&
@@ -92,6 +78,8 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
     );
 
   const last = task.lastExecution;
+  const transition = task.statusHistory.at(-1);
+  const recovery = needsRecovery(task);
   const existing = task.runMode === 'single-session' && !!(task.preselectedSessionId || task.sessionIds.length);
   const endConditionCell: ReactNode | null = showEndConditions
     ? (() => {
@@ -118,48 +106,77 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
   return (
     <div className="min-w-0">
       <h3 className="mb-3 text-sm font-semibold">{t('summary.overview')}</h3>
-      <div className="flex items-start gap-2.5">
-        <ScheduleIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-warm)]" />
-        <div className="min-w-0 flex-1">
-          <div className="text-sm font-medium leading-snug text-[var(--ink)]">
-            {schedule?.title ?? `${t(modeMeta.labelKey)} · ${t('summary.computing')}`}
-          </div>
-          {schedule?.next && !task.trigger && task.status === 'running' && (
-            <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
-              {schedule.next}
-              {schedule.timezone && (
-                <span className="ml-1 text-[var(--ink-muted)]/70">
-                  · {schedule.timezone}
-                </span>
-              )}
-            </div>
-          )}
+      {recovery && (
+        <div className="mb-3 break-words rounded-xl border border-[var(--accent-warm)]/15 bg-[var(--accent-warm-subtle)] px-3 py-2.5 text-sm text-[var(--accent-warm)]">
+          {task.executionState === 'stop_failed' ? t('tasks.retryStopHint')
+            : transition?.to === 'blocked' && transition.source === 'crash' ? t('tasks.interruptedHint') : t('summary.review')}
         </div>
-      </div>
-
-      <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
-        {task.trigger?.detector.type === 'command' && <MetaRow k={t('summary.nextCheck')} v={nextExecutionAt ? new Date(nextExecutionAt).toLocaleString(locale) : '—'} />}
-        {task.executionState && <MetaRow k={t('tasks.filters.current')} v={t(`tasks.rowState.${task.executionState === 'running' ? 'executing' : task.executionState}`)} />}
-        <MetaRow k={t('summary.executionCount')} v={t('summary.executionCountValue', { count: stats?.executionCount ?? task.executionCount ?? 0 })} />
+      )}
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
+        <MetaRow
+          k={t('dispatch.sectionExecution')}
+          v={
+            <>
+              {schedule?.title ?? t('summary.computing')}
+              {schedule?.timezone && schedule.timezone !== Intl.DateTimeFormat().resolvedOptions().timeZone && (
+                <div className="text-xs text-[var(--ink-muted)]">{schedule.timezone}</div>
+              )}
+            </>
+          }
+        />
+        {task.executionMode === 'recurring' && task.status === 'running' && nextExecutionAt != null && (
+          <MetaRow
+            k={t(task.trigger?.detector.type === 'command' ? 'summary.nextCheck' : 'tasks.orderBy.next')}
+            v={
+              <time title={schedule?.next ?? new Date(nextExecutionAt).toLocaleString(locale)}>
+                {formatTaskTriggerTime(nextExecutionAt, locale)}
+              </time>
+            }
+          />
+        )}
+        <MetaRow
+          k={t('summary.executionCount')}
+          v={t('summary.executionCountValue', { count: stats?.executionCount ?? task.executionCount ?? 0 })}
+        />
         {endConditionCell && <MetaRow k={t('summary.endConditions')} v={endConditionCell} />}
-        <MetaRow k={t('summary.lastRun')} v={last ? <div>
-          <div className="flex flex-wrap gap-x-2">
-            <span className={last.success ? 'text-[var(--success)]' : 'text-[var(--error)]'}>{t(last.success ? 'summary.succeeded' : 'summary.failed')}</span>
-            <time title={new Date(last.at).toLocaleString(locale)}>{relativeTime(last.at, locale)}</time>
-            <span className="text-[var(--ink-muted)]">{(last.durationMs / 1000).toFixed(1)}s</span>
-          </div>
-          {last.error && <p className="mt-1 break-words text-xs text-[var(--error)]">{last.error}</p>}
-          {onOpenLatest && <button onClick={onOpenLatest} className="mt-1 text-xs text-[var(--accent)] hover:underline">{t('summary.recentLink')}</button>}
-        </div> : t('tasks.noRun')} />
+        <MetaRow
+          k={t('summary.lastRun')}
+          v={
+            last ? (
+              <div>
+                <div className="flex flex-wrap gap-x-2">
+                  <span className={last.success ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
+                    {t(last.success ? 'summary.succeeded' : 'summary.failed')}
+                  </span>
+                  <time title={new Date(last.at).toLocaleString(locale)}>{relativeTime(last.at, locale)}</time>
+                  <span className="text-[var(--ink-muted)]">{(last.durationMs / 1000).toFixed(1)}s</span>
+                </div>
+                {last.error && (
+                  <details className="mt-1 text-xs text-[var(--ink-muted)]">
+                    <summary className="cursor-pointer">{t('summary.errorDetails')}</summary>
+                    <p className="mt-1 break-words text-[var(--error)]">{last.error}</p>
+                  </details>
+                )}
+                {onOpenLatest && (
+                  <button onClick={onOpenLatest} className="mt-1 text-xs text-[var(--accent)] hover:underline">
+                    {t('summary.recentLink')}
+                  </button>
+                )}
+              </div>
+            ) : (
+              t('tasks.noRun')
+            )
+          }
+        />
       </dl>
       {task.executionError && <p className="mt-2 break-words text-xs text-[var(--error)]">{task.executionError}</p>}
       {trigger}
-      <h3 className="mb-3 mt-5 border-t border-[var(--line-subtle)] pt-5 text-sm font-semibold">{t('summary.configuration')}</h3>
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+      <h3 className="mb-3 mt-4 border-t border-[var(--line-subtle)] pt-4 text-sm font-semibold">{t('summary.configuration')}</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
         <MetaRow k={t('summary.workspace')} v={workspace?.displayName || workspace?.name || t('summary.unknownWorkspace')} />
         {agentLabel && agentLabel !== (workspace?.displayName || workspace?.name) && <MetaRow k="Agent" v={agentLabel} />}
         {task.runMode && <MetaRow k={t('summary.runMode')} v={t(task.runMode === 'single-session' ? 'summary.runModeSingle' : 'summary.runModeNew')} />}
-        <MetaRow k={t('summary.modelOverride')} v={existing ? t('summary.existing') : task.model || t('summary.followAgent')} />
+        <MetaRow k={t('summary.modelLabel')} v={existing ? t('summary.existing') : task.model || t('summary.followAgent')} />
         {task.tags.length > 0 && (
           <MetaRow
             k={t('summary.tags')}

@@ -17,6 +17,7 @@ import {
   EditIcon,
   PlayIcon,
   UndoIcon,
+  ChevronDownIcon,
   RadioIcon,
   SlidersIcon,
   StopIcon,
@@ -55,12 +56,13 @@ import type {
   TaskRunStats,
   TaskTriggerTestResponse,
 } from "@/../shared/types/task";
+import { TASK_PANEL } from "./editors/PanelChrome";
 import { TaskStatusBadge } from "./TaskStatusBadge";
 import { TaskSessionsList } from "./TaskSessionsList";
 import { SummaryCard } from "./SummaryCard";
 import { TaskDocBlock } from "./TaskDocBlock";
 import { TaskCommentTimeline } from "./TaskCommentTimeline";
-import { TaskEditPanel, type FocusDoc } from "./TaskEditPanel";
+import { TaskEditPanel } from "./TaskEditPanel";
 import { extractErrorMessage } from "./errors";
 import { TriggerErrorDetails } from "./TriggerErrorDetails";
 
@@ -80,16 +82,16 @@ function useOverlayEsc(active: boolean) {
   }, [active]);
 }
 
-// Above workspace settings (200), below create (210) and edit (230).
+// Above workspace settings (200), below edit shortcuts (207) and create (210).
 const OVERLAY_Z = 205;
 
 interface Props {
   task: Task;
   inWorkspace?: (task: Task) => boolean;
   /** When true, the overlay opens directly in edit mode — used by the
-   *  card/row "编辑" menu item. */
+   *  row "编辑" menu item. */
   startEditing?: boolean;
-  /** Deep links can open the drawer around one exact comment. */
+  /** Deep links can open the panel around one exact comment. */
   targetCommentId?: string | null;
   targetGeneration?: number | null;
   onTargetCommentReady?: (found: boolean) => void;
@@ -116,20 +118,16 @@ export function TaskDetailOverlay({
   const [showMobileProperties, setShowMobileProperties] = useState(false);
   const [availableSessions, setAvailableSessions] = useState(() => new Set<string>());
   const [latest, setLatest] = useState<SessionMetadata | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const closeEditor = useRef<(() => void) | null>(null);
   const [wide, setWide] = useState(() => window.innerWidth >= 980);
   useEffect(() => {
     const resize = () => {
       setWide(window.innerWidth >= 980);
-      setShowMobileProperties(false);
+      if (window.innerWidth >= 980) setShowMobileProperties(false);
     };
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
   }, []);
-  // When edit mode opens via an inline "编辑" button on a specific doc
-  // (task.md / verify.md) or on the notification section, the edit
-  // panel needs to scroll/focus to that target. `null` = top of panel.
-  const [focusDoc, setFocusDoc] = useState<FocusDoc | null>(null);
   const [runStats, setRunStats] = useState<TaskRunStats | null>(null);
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -180,12 +178,12 @@ export function TaskDetailOverlay({
   }, []);
 
   // A local edit or external update may move this task to another Agent.
-  const closeDrawer = useRef(onClose);
-  closeDrawer.current = onClose;
+  const closePanel = useRef(onClose);
+  closePanel.current = onClose;
   const applySnapshot = useCallback((next: Task) => {
     if (!isMountedRef.current) return false;
     if (next.deleted || next.status === 'deleted' || (inWorkspace && !inWorkspace(next))) {
-      closeDrawer.current();
+      closePanel.current();
       return false;
     }
     setTask(next);
@@ -503,27 +501,17 @@ export function TaskDetailOverlay({
     }
   }, [task.id, onChanged, onClose]);
 
-  const locked =
-    task.status === "running" ||
-    task.status === "verifying" ||
-    !!task.executionState;
-
-  const enterEdit = useCallback(
-    (target: FocusDoc | null = null) => {
-      if (locked) return;
-      setErr(null);
-      setFocusDoc(target);
-      setEditing(true);
-    },
-    [locked],
-  );
+  const enterEdit = useCallback(() => {
+    setErr(null);
+    setShowMobileProperties(false);
+    setEditing(true);
+  }, []);
 
   const onEditSaved = useCallback(
     (next: Task) => {
       if (!applySnapshot(next)) return;
       onChanged?.(next);
       setEditing(false);
-      setFocusDoc(null);
       void fetchLatestTask().catch(error => setErr(extractErrorMessage(error)));
       // Docs don't move here, but bump so dependent blocks re-render cleanly.
       setReloadToken((n) => n + 1);
@@ -533,7 +521,6 @@ export function TaskDetailOverlay({
 
   const onEditCancel = useCallback(() => {
     setEditing(false);
-    setFocusDoc(null);
   }, []);
 
   return (
@@ -596,204 +583,243 @@ export function TaskDetailOverlay({
           onCancel={() => setShowResetCheckpointConfirm(false)}
         />
       )}
-      <OverlayBackdrop
-        onClose={editing ? undefined : onClose}
-        className="z-[205] items-stretch justify-end bg-black/20"
-        portal
-      >
-        <aside
+      <OverlayBackdrop onClose={editing ? () => closeEditor.current?.() : onClose} className="z-[205]" portal>
+        <div
           role="dialog"
           aria-modal="true"
           onClick={(e) => e.stopPropagation()}
-          className="relative flex h-full w-[82vw] max-w-[1440px] flex-col overflow-hidden border-l border-[var(--line)] bg-[var(--paper-elevated)] shadow-2xl max-lg:w-[92vw] max-sm:w-full"
-          aria-label={t("detail.drawerLabel")}
+          className={TASK_PANEL}
+          aria-label={t(editing ? "edit.title" : "detail.drawerLabel")}
         >
-          <header className="flex min-h-[66px] shrink-0 items-center gap-2 border-b border-[var(--line)] px-6 py-3">
-            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-              <TaskStatusBadge
+          {/* Keep the timeline, composer and both scroll offsets mounted. */}
+          <div
+            inert={editing}
+            className={editing ? "invisible absolute inset-0 flex flex-col" : "flex min-h-0 flex-1 flex-col"}
+          >
+            <header className="flex min-h-[66px] shrink-0 items-center gap-2 max-sm:flex-wrap border-b border-[var(--line-subtle)] px-7 py-3 max-sm:px-4">
+              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden max-sm:basis-full">
+                <h2
+                  className="min-w-0 truncate text-lg font-semibold leading-7 text-[var(--ink)]"
+                  title={task.name}
+                >
+                  {task.name}
+                </h2>
+                <TaskStatusBadge status={task.status} executionState={task.executionState} />
+              </div>
+              {!wide && (
+                <button
+                  type="button"
+                  onClick={() => setShowMobileProperties((value) => !value)}
+                  aria-expanded={showMobileProperties}
+                  className="flex shrink-0 items-center gap-1 rounded-lg max-sm:mr-auto p-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+                  title={t("detail.properties")}
+                  aria-label={t("detail.properties")}
+                >
+                  <SlidersIcon className="h-4 w-4" />
+                </button>
+              )}
+              {task.status === "todo" && (
+                <ActionBtn
+                  variant="primary"
+                  icon={<PlayIcon className="h-3.5 w-3.5" />}
+                  label={t("detail.runNow")}
+                  disabled={busy}
+                  onClick={dispatchRun}
+                />
+              )}
+              {(task.status === "running" ||
+                task.status === "verifying" ||
+                task.executionState === "running" ||
+                task.executionState === "checking" ||
+                task.executionState === "stop_failed") &&
+                task.executionState !== "stopping" && (
+                  <ActionBtn
+                    icon={<StopIcon className="h-3.5 w-3.5" />}
+                    label={task.executionState === "stop_failed" ? t("detail.retryStop") : t("detail.stop")}
+                    variant="danger"
+                    disabled={busy}
+                    onClick={() => runStatus("stopped")}
+                  />
+                )}
+              {(task.status === "blocked" ||
+                task.status === "stopped" ||
+                task.status === "done" ||
+                task.status === "archived") &&
+                task.dispatchOrigin !== "attached-session" &&
+                !task.executionState && (
+                  <ActionBtn
+                    variant="primary"
+                    icon={<UndoIcon className="h-3.5 w-3.5" />}
+                    label={t("detail.rerun")}
+                    disabled={busy}
+                    onClick={dispatchRerun}
+                  />
+                )}
+              <OverflowMenu
                 status={task.status}
-                executionState={task.executionState}
+                busy={busy || !!triggerAction}
+                syncing={syncing}
+                canSyncToAgent={canSyncToAgent}
+                canRunNow={canRunNow}
+                onRunNow={() => setShowRunNowConfirm(true)}
+                onEdit={enterEdit}
+                onMarkDone={() => runStatus("done")}
+                onArchive={doArchive}
+                onSyncToAgent={() => setShowSyncConfirm(true)}
+                onDelete={task.executionState ? undefined : () => setShowDeleteConfirm(true)}
               />
-              <h2
-                className="min-w-0 flex-1 truncate text-lg font-semibold leading-7 text-[var(--ink)]"
-                title={task.name}
+              <button
+                type="button"
+                onClick={onClose}
+                className="shrink-0 rounded-[var(--radius-md)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                title={t("detail.closeTitle")}
+                aria-label={t("detail.closeTitle")}
               >
-                {task.name}
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={() => wide ? setCollapsed(value => !value) : setShowMobileProperties(value => !value)}
-              aria-expanded={wide ? !collapsed : showMobileProperties}
-              className="flex shrink-0 items-center gap-1 rounded-lg p-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
-              title={t("detail.properties")}
-              aria-label={t("detail.properties")}
-            >
-              <SlidersIcon className="h-4 w-4" />{!wide && t("detail.properties")}
-            </button>
-            {task.status === "todo" && (
-              <ActionBtn
-                icon={<PlayIcon className="h-3.5 w-3.5" />}
-                label={t("detail.runNow")}
-                disabled={busy}
-                onClick={dispatchRun}
-              />
+                <CloseIcon className="h-4 w-4" />
+              </button>
+            </header>
+
+            {err && (
+              <div className="shrink-0 border-b border-[var(--error)]/30 bg-[var(--error-bg)] px-7 py-2 text-xs text-[var(--error)]">
+                {err}
+              </div>
             )}
-            {(task.status === "running" ||
-              task.status === "verifying" ||
-              task.executionState === "running" ||
-              task.executionState === "checking" ||
-              task.executionState === "stop_failed") &&
-              task.executionState !== "stopping" && (
-                <ActionBtn
-                  icon={<StopIcon className="h-3.5 w-3.5" />}
-                  label={
-                    task.executionState === "stop_failed"
-                      ? t("detail.retryStop")
-                      : t("detail.stop")
-                  }
-                  variant="danger"
-                  disabled={busy}
-                  onClick={() => runStatus("stopped")}
+
+            <div className="relative flex min-h-0 flex-1">
+              <main inert={!wide && showMobileProperties} className="flex min-w-0 flex-1 overflow-hidden">
+                <TaskCommentTimeline
+                  availableSessions={availableSessions}
+                  task={task}
+                  targetCommentId={targetCommentId}
+                  targetGeneration={targetGeneration}
+                  onTargetReady={(found) => {
+                    if (found) setShowMobileProperties(false);
+                    onTargetCommentReady?.(found);
+                  }}
+                  agentLabel={agentLabel}
+                >
+                  {task.externalSource?.type === "space-issue" && (
+                    <div className="mb-2">
+                      <span className="inline-flex rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
+                        Space Issue · {task.externalSource.issueId}
+                      </span>
+                    </div>
+                  )}
+                  {task.sourceRecordId && (
+                    <button
+                      className="mb-3 text-xs text-[var(--accent)] hover:underline"
+                      onClick={() => {
+                        if (locateInList("records", task.sourceRecordId!)) {
+                          onClose();
+                          onLeaveSettings?.();
+                        } else setErr(t("records.closedTabs"));
+                      }}
+                    >
+                      {t("records.sourceNote")}
+                    </button>
+                  )}
+                  {task.description && (
+                    <p className="mb-4 max-w-[80ch] text-sm leading-6 text-[var(--ink-muted)]">
+                      {task.description}
+                    </p>
+                  )}
+                  <TaskDocBlock
+                    task={task}
+                    doc="task"
+                    emptyHint={t("detail.taskDocEmpty")}
+                    collapsible={false}
+                    reloadKey={reloadToken}
+                    onError={setErr}
+                  />
+                </TaskCommentTimeline>
+              </main>
+
+              {!wide && showMobileProperties && (
+                <div
+                  className="absolute inset-0 z-10 bg-black/10"
+                  onMouseDown={() => setShowMobileProperties(false)}
                 />
               )}
-            {(task.status === "blocked" ||
-              task.status === "stopped" ||
-              task.status === "done" ||
-              task.status === "archived") &&
-              task.dispatchOrigin !== "attached-session" &&
-              !task.executionState && (
-                <ActionBtn
-                  icon={<UndoIcon className="h-3.5 w-3.5" />}
-                  label={t("detail.rerun")}
-                  disabled={busy}
-                  onClick={dispatchRerun}
-                  title="reset → todo → run (PRD §10.2.2)"
-                />
-              )}
-            <OverflowMenu
-              status={task.status}
-              busy={busy || !!triggerAction || task.executionState === "stop_failed"}
-              locked={locked}
-              syncing={syncing}
-              canSyncToAgent={canSyncToAgent}
-              canRunNow={canRunNow}
-              onRunNow={() => setShowRunNowConfirm(true)}
-              onEdit={() => enterEdit(null)}
-              onMarkDone={() => runStatus("done")}
-              onArchive={doArchive}
-              onSyncToAgent={() => setShowSyncConfirm(true)}
-              onDelete={
-                task.executionState
-                  ? undefined
-                  : () => setShowDeleteConfirm(true)
-              }
-            />
-            <button
-              type="button"
-              onClick={onClose}
-              className="shrink-0 rounded-[var(--radius-md)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-              title={t("detail.closeTitle")}
-              aria-label={t("detail.closeTitle")}
-            >
-              <CloseIcon className="h-4 w-4" />
-            </button>
-          </header>
-
-          {err && (
-            <div className="shrink-0 border-b border-[var(--error)]/30 bg-[var(--error-bg)] px-7 py-2 text-xs text-[var(--error)]">
-              {err}
-            </div>
-          )}
-
-          <div className="relative flex min-h-0 flex-1">
-            <main className="flex min-w-0 flex-1 overflow-hidden">
-              <TaskCommentTimeline
-                availableSessions={availableSessions}
-                task={task}
-                targetCommentId={targetCommentId}
-                targetGeneration={targetGeneration}
-                onTargetReady={found => {
-                  if (found) setShowMobileProperties(false);
-                  onTargetCommentReady?.(found);
-                }}
-                agentLabel={agentLabel}
-
+              <aside
+                hidden={!wide && !showMobileProperties}
+                className={
+                  "shrink-0 overflow-y-auto border-l border-[var(--line-subtle)] px-5 py-5 " +
+                  (wide
+                    ? "w-[320px] bg-[var(--paper)]"
+                    : "absolute inset-y-0 right-0 z-20 w-[min(380px,88vw)] bg-[var(--paper-elevated)] shadow-xl")
+                }
               >
-                {task.externalSource?.type === "space-issue" && (
-                  <div className="mb-2">
-                    <span className="inline-flex rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                      Space Issue · {task.externalSource.issueId}
-                    </span>
+                {!wide && (
+                  <div className="mb-5 flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">{t("detail.properties")}</h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowMobileProperties(false)}
+                      aria-label={t("common.close")}
+                    >
+                      <CloseIcon className="size-4" />
+                    </button>
                   </div>
                 )}
-                {task.sourceRecordId && <button className="mb-3 text-xs text-[var(--accent)] hover:underline" onClick={() => {
-                  if (locateInList('records', task.sourceRecordId!)) { onClose(); onLeaveSettings?.(); }
-                  else setErr(t('records.closedTabs'));
-                }}>{t('records.sourceNote')}</button>}
-                {task.description && (
-                  <p className="mb-4 max-w-[80ch] text-sm leading-6 text-[var(--ink-muted)]">
-                    {task.description}
-                  </p>
-                )}
-                <TaskDocBlock
+                <SummaryCard
                   task={task}
-                  doc="task"
-                  emptyHint={t("detail.taskDocEmpty")}
-                  collapsible={false}
-                  reloadKey={reloadToken}
-                  onError={setErr}
+                  stats={runStats}
+                  onOpenLatest={
+                    latest && latest.id === task.lastExecution?.sessionId
+                      ? () => {
+                          window.dispatchEvent(
+                            new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
+                              detail: {
+                                sessionId: latest.id,
+                                workspacePath: latest.agentDir,
+                                historyEntrySource: "task_run_history",
+                              },
+                            }),
+                          );
+                        }
+                      : undefined
+                  }
+                  trigger={
+                    task.trigger?.detector.type === "command" && (
+                      <TriggerRuntimeSection
+                        task={task}
+                        action={triggerAction}
+                        testResult={triggerTestResult}
+                        onTest={() => void runTriggerAction("test")}
+                        onCheck={() => void runTriggerAction("check")}
+                        busy={busy}
+                        onRun={canRunNow ? () => setShowRunNowConfirm(true) : undefined}
+                        onReset={() => setShowResetCheckpointConfirm(true)}
+                      />
+                    )
+                  }
                 />
-              </TaskCommentTimeline>
-            </main>
-
-            {!wide && showMobileProperties && <div className="absolute inset-0 z-10 bg-black/10" onMouseDown={() => setShowMobileProperties(false)} />}
-            <aside hidden={wide ? collapsed : !showMobileProperties}
-              className={'shrink-0 overflow-y-auto border-l border-[var(--line-subtle)] px-5 py-5 ' +
-                (wide ? 'w-[clamp(344px,28vw,386px)] bg-[var(--paper)]' : 'absolute inset-y-0 right-0 z-20 w-[min(380px,88vw)] bg-[var(--paper-elevated)] shadow-xl')}>
-              {!wide && <div className="mb-5 flex items-center justify-between">
-                <h3 className="text-sm font-semibold">{t("detail.properties")}</h3>
-                <button type="button" onClick={() => setShowMobileProperties(false)} aria-label={t("common.close")}><CloseIcon className="size-4" /></button>
-              </div>}
-              <SummaryCard task={task} stats={runStats}
-                onOpenLatest={latest && latest.id === task.lastExecution?.sessionId ? () => {
-                  window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
-                    detail: { sessionId: latest.id, workspacePath: latest.agentDir, historyEntrySource: 'task_run_history' },
-                  }));
-                } : undefined}
-                trigger={task.trigger?.detector.type === "command" && (
-                  <TriggerRuntimeSection task={task} action={triggerAction} testResult={triggerTestResult}
-                    onTest={() => void runTriggerAction("test")}
-                    onCheck={() => void runTriggerAction("check")}
-                    busy={busy} onRun={canRunNow ? () => setShowRunNowConfirm(true) : undefined}
-                    onReset={() => setShowResetCheckpointConfirm(true)} />
-                )} />
-              <hr className="my-5 border-[var(--line-subtle)]" />
-              <TaskNotificationSummary task={task} onChanged={() => { void fetchLatestTask().catch(error => setErr(String(error))); }} />
-              <hr className="my-5 border-[var(--line-subtle)]" />
-              <TaskSessionsList task={task} onAvailableSessions={setAvailableSessions} onLatestResolved={setLatest} />
-            </aside>
-          </div>
-
-          {editing && (
-            <div className="absolute inset-0 z-30 flex justify-end bg-black/20 backdrop-blur-[1px]">
-              <section
-                role="dialog"
-                aria-modal="true"
-                aria-label={t("detail.edit")}
-                className="flex h-full w-[min(780px,92vw)] flex-col overflow-hidden border-l border-[var(--line)] bg-[var(--paper-elevated)] shadow-2xl"
-              >
-                <TaskEditPanel
+                <hr className="my-4 border-[var(--line-subtle)]" />
+                <TaskNotificationSummary
                   task={task}
-                  focusDoc={focusDoc}
-                  onSaved={onEditSaved}
-                  onCancel={onEditCancel}
-                  onError={setErr}
+                  onChanged={() => {
+                    void fetchLatestTask().catch((error) => setErr(String(error)));
+                  }}
                 />
-              </section>
+                <hr className="my-4 border-[var(--line-subtle)]" />
+                <TaskSessionsList
+                  task={task}
+                  onAvailableSessions={setAvailableSessions}
+                  onLatestResolved={setLatest}
+                />
+              </aside>
             </div>
+          </div>
+          {editing && (
+            <TaskEditPanel
+              task={task}
+              closeRef={closeEditor}
+              refreshTask={fetchLatestTask}
+              onSaved={onEditSaved}
+              onCancel={onEditCancel}
+            />
           )}
-        </aside>
+        </div>
       </OverlayBackdrop>
     </>
   );
@@ -806,7 +832,6 @@ export function TaskDetailOverlay({
 function OverflowMenu({
   status,
   busy,
-  locked,
   syncing,
   canSyncToAgent,
   canRunNow,
@@ -819,7 +844,6 @@ function OverflowMenu({
 }: {
   status: Task["status"];
   busy: boolean;
-  locked: boolean;
   syncing: boolean;
   canSyncToAgent: boolean;
   canRunNow: boolean;
@@ -845,8 +869,6 @@ function OverflowMenu({
       icon: <EditIcon className="h-3.5 w-3.5" />,
       label: t("detail.edit"),
       onClick: onEdit,
-      disabled: locked,
-      title: locked ? t("detail.editLockedTitle") : undefined,
     },
   ];
   if (canMarkDone) {
@@ -955,23 +977,19 @@ export function TriggerRuntimeSection({
   const anyBusy = !!busy || action !== null || !!task.executionState;
 
   return (
-    <section
-      className="mt-5 border-t border-[var(--line-subtle)] pt-5"
+    <details
+      className="group/detector mt-4 border-t border-[var(--line-subtle)] pt-4"
       data-testid="trigger-runtime-section"
+      open={!!(state?.lastError || state?.pendingActivation || testResult || health === "backoff")}
     >
-      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-        <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
-            <RadioIcon className="h-4 w-4" />
-            {t("trigger.runtimeTitle")}
-            <span className="rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs font-medium text-[var(--ink-muted)]">
-              {t(`trigger.health.${health}`)}
-            </span>
-          </div>
-          <p className="mt-1.5 max-w-[65ch] text-xs leading-relaxed text-[var(--ink-muted)]">
-            {t("trigger.runtimeDescription")}
-          </p>
-        </div>
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+        {t("trigger.runtimeTitle")}
+        <span className="ml-auto text-xs font-normal text-[var(--ink-muted)]">
+          {t(`trigger.health.${health}`)}
+        </span>
+        <ChevronDownIcon className="size-3.5 text-[var(--ink-muted)] group-open/detector:rotate-180" />
+      </summary>
+      <div className="mt-3">
         <div className="flex flex-wrap items-center gap-1">
           <ActionBtn
             icon={
@@ -1048,7 +1066,7 @@ export function TriggerRuntimeSection({
         </div>
       )}
 
-      <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-xs md:grid-cols-4">
+      <dl className="mt-4 grid grid-cols-2 gap-x-3 gap-y-3 text-xs">
         <TriggerMetric
           label={t("trigger.lastChecked")}
           value={formatTime(state?.lastCheckedAt)}
@@ -1155,7 +1173,7 @@ export function TriggerRuntimeSection({
           {checkpoint}
         </pre>
       </details>
-    </section>
+    </details>
   );
 }
 
@@ -1186,7 +1204,7 @@ interface ActionBtnProps {
   onClick?: () => void;
   disabled?: boolean;
   title?: string;
-  variant?: "default" | "danger";
+  variant?: "default" | "danger" | "primary";
 }
 
 function ActionBtn({
@@ -1204,10 +1222,12 @@ function ActionBtn({
   // 态视觉" feedback; without the override the hover background still
   // flashed on mouse-over).
   const base =
-    "flex items-center gap-1.5 rounded-[var(--radius-md)] px-2.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:text-[var(--ink-subtle)] disabled:hover:bg-transparent";
+    "flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:text-[var(--ink-subtle)] disabled:hover:bg-transparent";
   const variantCls =
-    variant === "danger"
-      ? "text-[var(--ink-muted)] hover:bg-[var(--error-bg)] hover:text-[var(--error)] disabled:hover:text-[var(--ink-subtle)]"
+    variant === "primary"
+      ? "bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
+      : variant === "danger"
+      ? "border border-[var(--line)] text-[var(--ink-secondary)] hover:bg-[var(--error-bg)] hover:text-[var(--error)] disabled:hover:text-[var(--ink-subtle)]"
       : "text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:hover:text-[var(--ink-subtle)]";
   return (
     <button

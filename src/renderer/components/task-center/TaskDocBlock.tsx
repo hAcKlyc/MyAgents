@@ -168,8 +168,8 @@ export function TaskDocBlock({
 
   return (
     <section className="min-w-0">
-      <div className="mb-2 flex min-w-0 items-center gap-2">
-        {doc === 'task' && <h3 className="shrink-0 text-sm font-semibold">{t('summary.body')}</h3>}
+      <div className="mb-4 flex min-w-0 items-center gap-2">
+        {doc === 'task' && <h3 className="shrink-0 text-base font-semibold">{t('summary.body')}</h3>}
         <button
           type="button"
           disabled={!path}
@@ -199,7 +199,7 @@ export function TaskDocBlock({
           <button onClick={() => setRetry(n => n + 1)} className="ml-2 underline">{t('comments.retryLoad')}</button>
         </div>
       ) : content ? (
-        <div className="min-w-0 max-w-full overflow-hidden rounded-[var(--radius-lg)] border border-[var(--line-subtle)] bg-[var(--paper)]">
+        <div className="min-w-0 max-w-full overflow-hidden">
           <div
             // `relative` so the fade gradient can position absolutely.
             // `overflow-hidden` guarantees the clip happens at this layer
@@ -211,7 +211,7 @@ export function TaskDocBlock({
               maxHeight: showCollapseAffordance && !expanded ? COLLAPSED_MAX_PX : undefined,
             }}
           >
-            <div ref={contentRef} className="min-w-0 max-w-full p-4">
+            <div ref={contentRef} className="min-w-0 max-w-full">
               {/* `compact` keeps the whole Markdown rhythm at the 14px density
                   used by the edit-mode textarea, so preview → edit does not
                   jump in either type size or vertical spacing. */}

@@ -2,7 +2,7 @@ import { isNotificationTargetComplete } from '@/../shared/types/task';
 // TaskEditPanel — edit mode for a Task. Rendered inside `TaskDetailOverlay`
 // when the user clicks the 「编辑」 affordance. Shares its scheduling and
 // end-condition editors AND its panel chrome (FormSection / PanelFooter /
-// SECTION_GAP) with the dispatch dialog so creation and subsequent edits
+// TaskFormColumns) with the dispatch dialog so creation and subsequent edits
 // stay pixel-aligned (PRD §7.3 — "create → edit is one continuous lifecycle").
 //
 // Document model: task.md is the single editable task contract. Legacy
@@ -11,21 +11,14 @@ import { isNotificationTargetComplete } from '@/../shared/types/task';
 //
 // All field mutations flow into a local `draft` state; the save handler diffs
 // against the initial Task and sends only the changed fields through
-// `cmd_task_update` (PRD §9.4 — schedule-shape changes also detach the
-// live Task scheduler, handled in Rust). Cancel discards the draft and rolls
+// `cmd_task_update`. Cancel discards the draft and rolls
 // back to read-only view; if the draft is dirty, a ConfirmDialog gates the
 // discard so accidental Esc / 取消 doesn't lose work.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ActivityIcon,
-  BellIcon,
-  HelperIcon,
-  ClockIcon,
-  DocumentIcon,
   FolderOpenIcon,
-  SlidersIcon,
 } from '@/components/icons';
 
 import {
@@ -66,26 +59,19 @@ import {
   FormSection,
   PanelFooter,
   SECTION_DIVIDER,
-  SECTION_GAP,
+  PanelHeader,
+  TaskFormColumns,
   usePanelKeys,
 } from './editors/PanelChrome';
 import type { RuntimeConfig, RuntimeType } from '@/../shared/types/runtime';
 import { extractErrorMessage } from './errors';
 
-/** Which section/field the edit panel should scroll to + focus on open.
- *  Exported so callers (e.g. TaskDetailOverlay's inline "编辑" buttons)
- *  can pass a specific target without magic strings. `null` / undefined
- *  = open at the top (basic-info section).
- */
-export type FocusDoc = 'task' | 'notification';
-
 export interface TaskEditPanelProps {
   task: Task;
-  /** If set, the panel scroll-focuses this section on mount. */
-  focusDoc?: FocusDoc | null;
+  closeRef?: React.Ref<() => void>;
+  refreshTask?: () => Promise<Task | null>;
   onSaved: (next: Task) => void;
   onCancel: () => void;
-  onError: (msg: string) => void;
 }
 
 interface Draft {
@@ -149,7 +135,7 @@ function taskToDraft(task: Task, taskMd: string): Draft {
     atDateTime,
     intervalMinutes: task.intervalMinutes ?? 30,
     cronExpression: task.cronExpression ?? '',
-    cronTimezone: task.cronTimezone ?? '',
+    cronTimezone: task.cronTimezone || (task.executionMode === 'recurring' ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai' : ''),
     endConditionMode,
     deadline: ec?.deadline ? toLocalDateTimeString(new Date(ec.deadline)) : '',
     maxExecutions: ec?.maxExecutions ? String(ec.maxExecutions) : '',
@@ -173,18 +159,19 @@ function taskToDraft(task: Task, taskMd: string): Draft {
 
 export function TaskEditPanel({
   task,
-  focusDoc = null,
+  closeRef,
+  refreshTask,
   onSaved,
   onCancel,
-  onError,
 }: TaskEditPanelProps) {
   const { t } = useTranslation('task');
   const { sessions } = useTaskCenterData({ isActive: true });
   const [draft, setDraft] = useState<Draft>(() => taskToDraft(task, ''));
-  // Snapshot of the draft at the moment task.md finished
-  // loading. We diff against this for the dirty check so reads
-  // populating the textareas don't count as dirty.
-  const initialDraftRef = useRef<Draft | null>(null);
+  // Only the document joins this baseline asynchronously. Early field edits stay dirty.
+  const initialDraftRef = useRef(draft);
+  const [waiting, setWaiting] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const submitting = useRef(false);
   const [saving, setSaving] = useState(false);
   const [triggerValid, setTriggerValid] = useState(true);
   // Tri-state: null (loading) | true (loaded) | false (failed) — separate
@@ -197,43 +184,6 @@ export function TaskEditPanel({
   const toast = useToast();
   const { config, projects, providers } = useConfig();
 
-  // Refs for `focusDoc` — scroll-into-view + caret focus on open. Effect
-  // runs on mount only (focusDoc is an intent, not a live mode). For task.md
-  // we also select so the user can start typing immediately; notification
-  // only scrolls into view.
-  const taskMdRef = useRef<HTMLTextAreaElement | null>(null);
-  const notificationRef = useRef<HTMLDivElement | null>(null);
-  // Fire-once latch: once we've scrolled + focused for a given focusDoc
-  // value, don't fire again if read-state re-renders push the effect.
-  const focusAppliedRef = useRef<FocusDoc | null>(null);
-  useEffect(() => {
-    if (!focusDoc) {
-      focusAppliedRef.current = null;
-      return;
-    }
-    if (focusAppliedRef.current === focusDoc) return;
-    // Gate on the relevant doc being loaded — focusing a disabled
-    // textarea is a no-op, so firing too early (before the filesystem
-    // read lands) silently misses. Previously this was a hard-coded
-    // 80ms timeout, which is both flaky on slow disks and a magic
-    // number. Now we wait until the textarea is enabled.
-    if (focusDoc === 'task' && taskMdReadState === 'loading') return;
-    // Defer to next frame so the refs are wired and layout is settled.
-    const raf = requestAnimationFrame(() => {
-      const el =
-        focusDoc === 'task' ? taskMdRef.current
-          : focusDoc === 'notification' ? notificationRef.current
-            : null;
-      if (!el) return;
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      if (el instanceof HTMLTextAreaElement) {
-        el.focus({ preventScroll: true });
-      }
-      focusAppliedRef.current = focusDoc;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [focusDoc, taskMdReadState]);
-
   // Read the canonical task.md once; the backend lazily merges any legacy
   // verify.md into this body before returning it.
   useEffect(() => {
@@ -242,11 +192,8 @@ export function TaskEditPanel({
       .then((content) => {
         if (cancelled) return;
         setTaskMdReadState('ok');
-        setDraft((current) => {
-          const next = { ...current, taskMd: content };
-          initialDraftRef.current = next;
-          return next;
-        });
+        initialDraftRef.current = { ...initialDraftRef.current, taskMd: content };
+        setDraft((current) => ({ ...current, taskMd: content }));
       })
       .catch(() => {
         if (cancelled) return;
@@ -264,18 +211,6 @@ export function TaskEditPanel({
       toast.error(extractErrorMessage(e));
     }
   }, [task.id, toast]);
-
-  // If the task transitions to running / verifying while we're editing
-  // (external SSE — scheduler fired, or another window changed status),
-  // we'd be presenting editable controls the backend will reject. Bail
-  // out of edit mode and surface why.
-  const locked = task.status === 'running' || task.status === 'verifying';
-  useEffect(() => {
-    if (locked) {
-      onError(t('edit.lockedError'));
-      onCancel();
-    }
-  }, [locked, onCancel, onError, t]);
 
   const isScheduled = draft.executionMode === 'scheduled';
   const isRecurring = draft.executionMode === 'recurring';
@@ -359,7 +294,8 @@ export function TaskEditPanel({
     }
     if (isScheduled) {
       const ts = Date.parse(draft.atDateTime);
-      if (Number.isNaN(ts) || ts <= Date.now()) errs.push(t('edit.validation.futureTimeRequired'));
+      const changed = task.executionMode !== 'scheduled' || draft.atDateTime !== initialDraftRef.current.atDateTime;
+      if (Number.isNaN(ts) || (changed && ts <= Date.now())) errs.push(t('edit.validation.futureTimeRequired'));
     }
     if (isRecurring) {
       const advancedOn = draft.cronExpression.trim().length > 0;
@@ -383,7 +319,7 @@ export function TaskEditPanel({
       errs.push(t('edit.validation.endConditionRequired'));
     }
     return errs;
-  }, [draft, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
+  }, [draft, task.executionMode, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
 
   const buildEndConditions = useCallback((): EndConditions | undefined => {
     if (!showEndConditions) return undefined;
@@ -402,20 +338,27 @@ export function TaskEditPanel({
 
   // Dirty check: stringified compare against the post-load snapshot. Cheap
   // (the draft is small), and it sidesteps having to reason about which
-  // fields are user-touched. Returns false until both reads have settled.
+  // fields are user-touched.
   const isDirty = useMemo(() => {
     if (!initialDraftRef.current) return false;
     return JSON.stringify(draft) !== JSON.stringify(initialDraftRef.current);
   }, [draft]);
 
+  const notificationChanged = JSON.stringify(draft.notification) !== JSON.stringify(initialDraftRef.current.notification);
+
   const requestCancel = useCallback(() => {
     if (saving) return;
+    if (waiting) {
+      setWaiting(false);
+      return;
+    }
     if (isDirty) {
       setShowDiscardConfirm(true);
       return;
     }
     onCancel();
-  }, [saving, isDirty, onCancel]);
+  }, [saving, waiting, isDirty, onCancel]);
+  useImperativeHandle(closeRef, () => requestCancel, [requestCancel]);
 
   const confirmDiscard = useCallback(() => {
     setShowDiscardConfirm(false);
@@ -423,7 +366,27 @@ export function TaskEditPanel({
   }, [onCancel]);
 
   const handleSave = useCallback(async () => {
-    if (errors.length > 0 || saving) return;
+    if (!isDirty || errors.length || saving || submitting.current || taskMdReadState !== 'ok') return;
+    setSaveError(null);
+    // A queued date can expire while the current execution finishes.
+    if (isScheduled && (task.executionMode !== 'scheduled' || draft.atDateTime !== initialDraftRef.current.atDateTime)
+      && Date.parse(draft.atDateTime) <= Date.now()) {
+      setWaiting(false);
+      setSaveError(t('edit.validation.futureTimeRequired'));
+      return;
+    }
+    // A scheduler refresh must never dismiss the draft or turn another
+    // editor's changes into a local patch.
+    if (JSON.stringify(taskToDraft(task, initialDraftRef.current.taskMd)) !== JSON.stringify(initialDraftRef.current)) {
+      setWaiting(false);
+      setSaveError(t('edit.conflict'));
+      return;
+    }
+    if (task.executionState) {
+      setWaiting(task.executionState !== 'stop_failed');
+      if (task.executionState === 'stop_failed') setSaveError(t('edit.unresolved'));
+      return;
+    }
 
     // Build a partial update. `Option<T>` on the Rust side means "don't
     // touch this field" for any key we omit — so we send only what the
@@ -449,13 +412,14 @@ export function TaskEditPanel({
       payload.workspacePath = workspace.path;
     }
 
-    if (taskMdReadState === 'ok') {
+    if (draft.taskMd !== initialDraftRef.current.taskMd) {
       // Only persist when we actually loaded the current body — a failed
       // read must not let the user overwrite with whatever's in the
       // textarea (could be the empty default).
       payload.prompt = draft.taskMd;
     }
 
+    const initial = initialDraftRef.current;
     const modeChanged = draft.executionMode !== task.executionMode;
     // executionMode is the structural discriminator for runMode, Session and
     // Trigger fields. Always send it from this full editor so a stale partial
@@ -477,12 +441,13 @@ export function TaskEditPanel({
       payload.preselectedSessionId = nextPreselected;
     }
 
-    if (draft.executionMode !== 'once') {
-      const ec = buildEndConditions();
-      const initialEc = JSON.stringify(task.endConditions ?? null);
-      const nextEc = JSON.stringify(ec ?? null);
-      if (modeChanged || initialEc !== nextEc) payload.endConditions = ec;
-    }
+    if (showEndConditions && (
+      modeChanged ||
+      draft.endConditionMode !== initial.endConditionMode ||
+      draft.deadline !== initial.deadline ||
+      draft.maxExecutions !== initial.maxExecutions ||
+      draft.aiCanExit !== initial.aiCanExit
+    )) payload.endConditions = buildEndConditions();
 
     if (!isRecurring) {
       if (task.trigger) payload.clearTrigger = true;
@@ -498,20 +463,20 @@ export function TaskEditPanel({
     // mode so the Rust layer's mode-hygiene cleanup can do its job.
     if (isScheduled) {
       const ts = Date.parse(draft.atDateTime);
-      if (!Number.isNaN(ts) && ts !== task.dispatchAt) {
+      if (!Number.isNaN(ts) && (modeChanged || draft.atDateTime !== initial.atDateTime)) {
         payload.dispatchAt = ts;
       }
     } else if (isRecurring) {
       const advanced = draft.cronExpression.trim();
       if (advanced) {
         if (advanced !== (task.cronExpression ?? '')) payload.cronExpression = advanced;
-        if (draft.cronTimezone !== (task.cronTimezone ?? ''))
+        if (!task.cronExpression || draft.cronTimezone !== initial.cronTimezone)
           payload.cronTimezone = draft.cronTimezone;
       } else {
         // Simple mode — clear any cron expression the task had before.
         if (task.cronExpression) payload.cronExpression = '';
-        if (task.cronTimezone) payload.cronTimezone = '';
-        if (draft.intervalMinutes !== (task.intervalMinutes ?? 0)) {
+        if (task.cronExpression && task.cronTimezone) payload.cronTimezone = '';
+        if (modeChanged || task.cronExpression || draft.intervalMinutes !== initial.intervalMinutes) {
           payload.intervalMinutes = draft.intervalMinutes;
         }
       }
@@ -585,46 +550,78 @@ export function TaskEditPanel({
       }
     }
 
-    const initialNotification = JSON.stringify(task.notification ?? null);
-    const nextNotification = JSON.stringify(draft.notification);
-    if (initialNotification !== nextNotification) {
+    if (notificationChanged) {
       payload.notification = { ...draft.notification, primarySession: supportsPrimarySession(config, workspace)
         ? draft.notification.primarySession : undefined };
     }
 
-    // Bail if nothing changed — stay in edit mode so the user isn't
-    // thrown back to read-only with no feedback.
-    if (Object.keys(payload).length === 1) {
-      onError(t('edit.noChanges'));
-      return;
-    }
-
+    submitting.current = true;
+    setWaiting(false);
     setSaving(true);
     try {
       const updated = await taskUpdate(payload);
       onSaved(updated);
     } catch (e) {
-      onError(extractErrorMessage(e));
+      const message = extractErrorMessage(e);
+      // The scheduler may have claimed the turn between render and commit.
+      if (message.includes('task_editor_execution_busy') && refreshTask) {
+        try {
+          const fresh = await refreshTask();
+          if (fresh) setWaiting(true);
+          else setSaveError(t('edit.unresolved'));
+        } catch (error) {
+          setSaveError(extractErrorMessage(error));
+        }
+      } else {
+        setSaveError(message.includes('task_editor_pending_activation') ? t('edit.activationPending') : message);
+      }
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   }, [
     draft,
     errors,
+    isDirty,
+    notificationChanged,
+    refreshTask,
     saving,
     task,
     providers,
     workspace,
     config,
     buildEndConditions,
+    showEndConditions,
     isScheduled,
     isRecurring,
     isLoop,
     taskMdReadState,
     onSaved,
-    onError,
     t,
   ]);
+
+  // Finish an explicitly requested save when the live execution releases
+  // its reservation. The panel already subscribes to scheduler events.
+  useEffect(() => {
+    if (!waiting || showDiscardConfirm) return;
+    if (errors.length) {
+      setWaiting(false);
+      return;
+    }
+    if (!task.executionState || task.executionState === 'stop_failed') {
+      void handleSave();
+      return;
+    }
+    // Reconcile a missed release event while the user is waiting.
+    if (!refreshTask) return;
+    const timer = window.setInterval(() => {
+      void refreshTask().catch(() => {
+        setWaiting(false);
+        setSaveError(t('edit.unresolved'));
+      });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [waiting, errors, task.executionState, handleSave, refreshTask, showDiscardConfirm, t]);
 
   // Esc → cancel (with dirty guard); Cmd/Ctrl+Enter → save. The discard
   // confirm dialog is itself an overlay layer (z-300 via ConfirmDialog),
@@ -633,7 +630,7 @@ export function TaskEditPanel({
     zIndex: 207, // Inside detail (205), below the global creation portal (210).
     onClose: showDiscardConfirm ? undefined : requestCancel,
     onSubmit: () => void handleSave(),
-    disabled: errors.length > 0 || saving || showDiscardConfirm,
+    disabled: !isDirty || errors.length > 0 || saving || waiting || showDiscardConfirm,
   });
 
   return (
@@ -651,208 +648,187 @@ export function TaskEditPanel({
       )}
 
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className={`flex-1 overflow-y-auto px-6 py-5 ${SECTION_GAP}`}>
-        {/* 基本信息 */}
-        <FormSection icon={DocumentIcon} title={t('edit.sectionBasic')}>
-          <div className="space-y-4">
+        <PanelHeader
+          title={t('edit.title')}
+          onClose={requestCancel}
+        />
+        <div inert={waiting || saving} className="flex min-h-0 flex-1 flex-col">
+          <TaskFormColumns
+            settings={
+              <>
+                <FormSection title={t('dispatch.workspace')}>
+                  <CustomSelect
+                    value={workspace?.path ?? ''}
+                    options={projectOptions}
+                    onChange={(workspacePath) => {
+                      const selected = visibleProjects.find((project) =>
+                        workspacePathsEqual(project.path, workspacePath),
+                      );
+                      if (!selected) return;
+                      setDraft((current) => ({
+                        ...current,
+                        workspaceId: selected.id,
+                        workspacePath: selected.path,
+                        preselectedSessionId: '',
+                      }));
+                    }}
+                    placeholder={t('dispatch.workspacePlaceholder')}
+                    size="md"
+                  />
+                </FormSection>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('dispatch.sectionNotifications')}>
+                  <NotificationConfigEditor
+                    value={draft.notification}
+                    showDeliveryHint={notificationChanged}
+                    onChange={(v) => setDraft((d) => ({ ...d, notification: v }))}
+                    workspacePath={draft.workspacePath}
+                    workspaceId={workspace?.id ?? draft.workspaceId}
+                  />
+                </FormSection>
+                <div className={SECTION_DIVIDER} />
+                <TaskAdvancedConfigEditor
+                  workspacePath={draft.workspacePath}
+                  runtime={draft.runtime}
+                  setRuntime={(v) => setDraft((d) => ({ ...d, runtime: v }))}
+                  providerId={draft.providerId}
+                  setProviderId={(v) => setDraft((d) => ({ ...d, providerId: v }))}
+                  model={draft.model}
+                  setModel={(v) => setDraft((d) => ({ ...d, model: v }))}
+                  runtimeConfig={draft.runtimeConfig}
+                  setRuntimeConfig={(v) => setDraft((d) => ({ ...d, runtimeConfig: v }))}
+                  permissionMode={draft.permissionMode}
+                  setPermissionMode={(v) => setDraft((d) => ({ ...d, permissionMode: v }))}
+                  mcpEnabledServers={draft.mcpEnabledServers}
+                  setMcpEnabledServers={(v) => setDraft((d) => ({ ...d, mcpEnabledServers: v }))}
+                />
+              </>
+            }
+          >
             <Field label={t('edit.name')} required>
               <input
                 type="text"
+                aria-label={t('edit.name')}
                 value={draft.name}
                 maxLength={120}
                 onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
                 className={INPUT_CLS}
               />
             </Field>
-          </div>
-        </FormSection>
-
-        <div className={SECTION_DIVIDER} />
-
-        {/* task.md is the single editable semantic contract. */}
-        <FormSection
-          icon={DocumentIcon}
-          title={t('detail.taskDocTitle')}
-          action={<OpenFolderButton onClick={() => void handleOpenDocsDir()} />}
-        >
-          <DocPathRow path={`~/.myagents/tasks/${task.id}/task.md`} />
-          {taskMdReadState === 'failed' ? (
-            <div className="rounded-[var(--radius-md)] border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2.5 text-xs text-[var(--error)]">
-              {t('edit.taskReadFailed')}
-            </div>
-          ) : (
-            <>
-              <textarea
-                ref={taskMdRef}
-                value={draft.taskMd}
-                onChange={(e) => setDraft((d) => ({ ...d, taskMd: e.target.value }))}
-                rows={10}
-                disabled={taskMdReadState !== 'ok'}
-                placeholder={
-                  taskMdReadState === 'ok'
-                    ? t('edit.taskPlaceholder')
-                    : t('common.loading')
-                }
-                className={`${INPUT_CLS} resize-y font-mono text-sm`}
-              />
-              <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
-                {t('edit.taskDescription')}
-              </p>
-            </>
-          )}
-        </FormSection>
-
-        <div className={SECTION_DIVIDER} />
-
-        <FormSection icon={HelperIcon} title={t('dispatch.workspace')}>
-          <CustomSelect
-            value={workspace?.path ?? ''}
-            options={projectOptions}
-            onChange={(workspacePath) => {
-              const selected = visibleProjects.find((project) =>
-                workspacePathsEqual(project.path, workspacePath),
-              );
-              if (!selected) return;
-              setDraft((current) => ({
-                ...current,
-                workspaceId: selected.id,
-                workspacePath: selected.path,
-                preselectedSessionId: '',
-              }));
-            }}
-            placeholder={t('dispatch.workspacePlaceholder')}
-            size="md"
-          />
-          <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
-            {t('dispatch.workspaceHint')}
-          </p>
-        </FormSection>
-
-        <div className={SECTION_DIVIDER} />
-
-        {/* 高级配置 — runtime / provider / model / permission / MCP overrides (PRD 0.2.9) */}
-        <FormSection icon={SlidersIcon} title={t('edit.advanced')}>
-          <TaskAdvancedConfigEditor
-            workspacePath={draft.workspacePath}
-            runtime={draft.runtime}
-            setRuntime={(v) => setDraft((d) => ({ ...d, runtime: v }))}
-            providerId={draft.providerId}
-            setProviderId={(v) => setDraft((d) => ({ ...d, providerId: v }))}
-            model={draft.model}
-            setModel={(v) => setDraft((d) => ({ ...d, model: v }))}
-            runtimeConfig={draft.runtimeConfig}
-            setRuntimeConfig={(v) => setDraft((d) => ({ ...d, runtimeConfig: v }))}
-            permissionMode={draft.permissionMode}
-            setPermissionMode={(v) => setDraft((d) => ({ ...d, permissionMode: v }))}
-            mcpEnabledServers={draft.mcpEnabledServers}
-            setMcpEnabledServers={(v) =>
-              setDraft((d) => ({ ...d, mcpEnabledServers: v }))
-            }
-          />
-        </FormSection>
-
-        <div className={SECTION_DIVIDER} />
-
-        {/* 执行模式 */}
-        <FormSection icon={ClockIcon} title={t('dispatch.sectionExecution')}>
-          <ExecutionModeEditor
-            executionMode={draft.executionMode}
-            setExecutionMode={setExecutionMode}
-            runMode={draft.runMode}
-            setRunMode={(v) => setDraft((d) => ({ ...d, runMode: v }))}
-            atDateTime={draft.atDateTime}
-            setAtDateTime={(v) => setDraft((d) => ({ ...d, atDateTime: v }))}
-            intervalMinutes={draft.intervalMinutes}
-            setIntervalMinutes={(v) => setDraft((d) => ({ ...d, intervalMinutes: v }))}
-            cronExpression={draft.cronExpression}
-            setCronExpression={(v) => setDraft((d) => ({ ...d, cronExpression: v }))}
-            cronTimezone={draft.cronTimezone}
-            setCronTimezone={(v) => setDraft((d) => ({ ...d, cronTimezone: v }))}
-            showSessionStrategy={isRecurring}
-          />
-          {isRecurring && draft.runMode === 'single-session' && !isLoop && (
-            <div className="mt-5">
-              <label className="mb-2 block text-sm font-medium text-[var(--ink-secondary)]">
-                {t('trigger.targetSession')}
-              </label>
-              <CustomSelect
-                value={draft.preselectedSessionId}
-                options={sessionOptions}
-                onChange={(value) => setDraft((current) => ({
-                  ...current,
-                  preselectedSessionId: value,
-                }))}
-                placeholder={t('trigger.targetSessionPlaceholder')}
-                size="md"
-              />
-              <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
-                {t('trigger.targetSessionHint')}
-              </p>
-            </div>
-          )}
-        </FormSection>
-
-        {isRecurring && (
-          <>
-            <div className={SECTION_DIVIDER} />
-            <FormSection icon={ActivityIcon} title={t('trigger.sectionTitle')}>
-              <TriggerEditor
-                value={draft.trigger}
-                workspacePath={draft.workspacePath}
-                ownerTaskId={task.id}
-                checkpointState={task.triggerState}
-                onChange={(trigger) => setDraft((current) => ({ ...current, trigger }))}
-                onValidityChange={setTriggerValid}
-              />
-              {task.trigger?.detector.type === 'command' && draft.trigger.detector.type === 'always' && (
-                <p className="mt-3 text-xs leading-relaxed text-[var(--ink-muted)]">
-                  {t('trigger.switchAlwaysWarning')}
-                </p>
+            <FormSection
+              title={t('detail.taskDocTitle')}
+              action={<OpenFolderButton onClick={() => void handleOpenDocsDir()} />}
+            >
+              {taskMdReadState === 'failed' ? (
+                <div className="rounded-[var(--radius-md)] border border-[var(--error)]/30 bg-[var(--error-bg)] px-3 py-2.5 text-xs text-[var(--error)]">
+                  {t('edit.taskReadFailed')}
+                </div>
+              ) : (
+                <>
+                  <textarea
+                    aria-label={t('detail.taskDocTitle')}
+                    value={draft.taskMd}
+                    onChange={(e) => setDraft((d) => ({ ...d, taskMd: e.target.value }))}
+                    rows={10}
+                    disabled={taskMdReadState !== 'ok'}
+                    placeholder={taskMdReadState === 'ok' ? t('edit.taskPlaceholder') : t('common.loading')}
+                    className={`${INPUT_CLS} h-[clamp(162px,23vh,208px)] min-h-32 resize-y text-sm leading-6`}
+                  />
+                </>
               )}
             </FormSection>
-          </>
-        )}
 
-        {showEndConditions && (
-          <>
             <div className={SECTION_DIVIDER} />
-            <FormSection icon={HelperIcon} title={t('dispatch.sectionEndConditions')}>
-              <EndConditionsEditor
-                mode={draft.endConditionMode}
-                setMode={(v) => setDraft((d) => ({ ...d, endConditionMode: v }))}
-                deadline={draft.deadline}
-                setDeadline={(v) => setDraft((d) => ({ ...d, deadline: v }))}
-                maxExecutions={draft.maxExecutions}
-                setMaxExecutions={(v) => setDraft((d) => ({ ...d, maxExecutions: v }))}
-                aiCanExit={draft.aiCanExit}
-                setAiCanExit={(v) => setDraft((d) => ({ ...d, aiCanExit: v }))}
+
+            {/* 执行模式 */}
+            <FormSection title={t('dispatch.sectionExecution')}>
+              <ExecutionModeEditor
+                executionMode={draft.executionMode}
+                setExecutionMode={setExecutionMode}
+                runMode={draft.runMode}
+                setRunMode={(v) => setDraft((d) => ({ ...d, runMode: v }))}
+                atDateTime={draft.atDateTime}
+                setAtDateTime={(v) => setDraft((d) => ({ ...d, atDateTime: v }))}
+                intervalMinutes={draft.intervalMinutes}
+                setIntervalMinutes={(v) => setDraft((d) => ({ ...d, intervalMinutes: v }))}
+                cronExpression={draft.cronExpression}
+                setCronExpression={(v) => setDraft((d) => ({ ...d, cronExpression: v }))}
+                cronTimezone={draft.cronTimezone}
+                setCronTimezone={(v) => setDraft((d) => ({ ...d, cronTimezone: v }))}
+                showSessionStrategy={isRecurring}
               />
+              {isRecurring && draft.runMode === 'single-session' && !isLoop && (
+                <div className="mt-5">
+                  <label className="mb-2 block text-sm font-medium text-[var(--ink-secondary)]">
+                    {t('trigger.targetSession')}
+                  </label>
+                  <CustomSelect
+                    value={draft.preselectedSessionId}
+                    options={sessionOptions}
+                    onChange={(value) =>
+                      setDraft((current) => ({
+                        ...current,
+                        preselectedSessionId: value,
+                      }))
+                    }
+                    placeholder={t('trigger.targetSessionPlaceholder')}
+                    size="md"
+                  />
+                  <p className="mt-1.5 text-xs text-[var(--ink-muted)]">{t('trigger.targetSessionHint')}</p>
+                </div>
+              )}
             </FormSection>
-          </>
-        )}
 
-        <div className={SECTION_DIVIDER} />
+            {isRecurring && (
+              <>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('trigger.sectionTitle')}>
+                  <TriggerEditor
+                    value={draft.trigger}
+                    workspacePath={draft.workspacePath}
+                    ownerTaskId={task.id}
+                    checkpointState={task.triggerState}
+                    onChange={(trigger) => setDraft((current) => ({ ...current, trigger }))}
+                    onValidityChange={setTriggerValid}
+                  />
+                  {task.trigger?.detector.type === 'command' && draft.trigger.detector.type === 'always' && (
+                    <p className="mt-3 text-xs leading-relaxed text-[var(--ink-muted)]">
+                      {t('trigger.switchAlwaysWarning')}
+                    </p>
+                  )}
+                </FormSection>
+              </>
+            )}
 
-        {/* 通知 */}
-        <FormSection icon={BellIcon} title={t('dispatch.sectionNotifications')}>
-          <div ref={notificationRef}>
-            <NotificationConfigEditor
-              value={draft.notification}
-              onChange={(v) => setDraft((d) => ({ ...d, notification: v }))}
-              workspacePath={draft.workspacePath}
-              workspaceId={workspace?.id ?? draft.workspaceId}
-            />
-          </div>
-        </FormSection>
+            {showEndConditions && (
+              <>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('dispatch.sectionEndConditions')}>
+                  <EndConditionsEditor
+                    mode={draft.endConditionMode}
+                    setMode={(v) => setDraft((d) => ({ ...d, endConditionMode: v }))}
+                    deadline={draft.deadline}
+                    setDeadline={(v) => setDraft((d) => ({ ...d, deadline: v }))}
+                    maxExecutions={draft.maxExecutions}
+                    setMaxExecutions={(v) => setDraft((d) => ({ ...d, maxExecutions: v }))}
+                    aiCanExit={draft.aiCanExit}
+                    setAiCanExit={(v) => setDraft((d) => ({ ...d, aiCanExit: v }))}
+                  />
+                </FormSection>
+              </>
+            )}
+          </TaskFormColumns>
         </div>
 
         <PanelFooter
-          error={errors[0] ?? null}
+          error={saveError ?? errors[0] ?? null}
+          hint={waiting ? t('edit.waiting') : undefined}
+          cancelLabel={waiting ? t('edit.withdraw') : undefined}
           onCancel={requestCancel}
           onSubmit={() => void handleSave()}
           busy={saving}
-          disabled={errors.length > 0}
-          submitLabel={saving ? t('edit.saving') : t('common.save')}
+          disabled={!isDirty || errors.length > 0 || waiting || taskMdReadState !== 'ok'}
+          submitLabel={waiting ? t('edit.pending') : saving ? t('edit.saving') : t('common.save')}
         />
       </div>
     </>
@@ -878,21 +854,6 @@ function Field({
         {required && <span className="ml-1 text-[var(--accent-warm)]">*</span>}
       </label>
       {children}
-    </div>
-  );
-}
-
-/** Path row under a doc section — mirrors the read-mode TaskDocBlock so
- *  preview ↔ edit feel like the same surface in two modes. */
-function DocPathRow({ path }: { path: string }) {
-  return (
-    <div className="mb-2 flex items-center gap-2">
-      <span
-        className="min-w-0 flex-1 truncate font-mono text-xs text-[var(--ink-muted)]/70"
-        title={path}
-      >
-        {path}
-      </span>
     </div>
   );
 }

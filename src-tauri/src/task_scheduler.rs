@@ -1248,8 +1248,7 @@ impl TaskSchedulerController {
         emit_execution_state_event(&self.executions, &self.app_handle, task_id).await;
     }
 
-    #[cfg(test)]
-    async fn wake_task_schedule(&self, task_id: &str) {
+    pub(crate) async fn wake_task_schedule(&self, task_id: &str) {
         if let Some(wakeup) = self.wakeups.read().await.get(task_id).cloned() {
             wakeup.notify_one();
         }
@@ -1965,13 +1964,25 @@ async fn run_scheduler_loop(
             }
         }
         if end_condition_reached(&task) {
-            let transition = finish_task(
+            let control = acquire_task_control(&task_id).await;
+            let Some(latest) = store.get(&task_id).await else {
+                return;
+            };
+            if latest.deleted || latest.status != TaskStatus::Running {
+                return;
+            }
+            if !end_condition_reached(&latest) {
+                continue;
+            }
+            let transition = finish_task_with_control_held(
                 store,
-                &task,
+                &latest,
                 "Task end condition reached",
                 TransitionSource::EndCondition,
+                &control,
             )
             .await;
+            drop(control);
             if retry_running_scheduler_after_transition_failure(
                 store, &task_id, &wakeup, transition,
             )
@@ -2011,7 +2022,7 @@ async fn run_scheduler_loop(
         }
 
         let result = run_one(
-            &task_id,
+            &task,
             &executions,
             &app_handle,
             &shutting_down,
@@ -2115,12 +2126,13 @@ impl CommandCheckResult {
 }
 
 async fn run_one(
-    task_id: &str,
+    armed: &Task,
     executions: &ActiveExecutions,
     app_handle: &Arc<RwLock<Option<AppHandle>>>,
     shutting_down: &AtomicBool,
     scheduled_at: i64,
 ) -> Result<RunDisposition, String> {
+    let task_id = armed.id.as_str();
     let control = acquire_task_control(task_id).await;
     let Some(store) = crate::task::get_task_store() else {
         return Err("task store not initialized".to_string());
@@ -2130,6 +2142,11 @@ async fn run_one(
     };
     if task.deleted || task.status != TaskStatus::Running {
         return Ok(RunDisposition::Stop);
+    }
+    // A save can win the control lock just as the old sleep expires.
+    // In that case never dispatch the new task at the obsolete deadline.
+    if schedule_changed(armed, &task) {
+        return Ok(RunDisposition::Continue);
     }
     if task.effective_trigger().is_command() {
         let state = store.read_trigger_state(task_id).await?;
@@ -3026,22 +3043,17 @@ async fn emit_cron_ui_event(
     }
 }
 
-async fn finish_task(
-    store: &crate::task::TaskStore,
-    task: &Task,
-    message: &str,
-    source: TransitionSource,
-) -> Result<(), String> {
-    store
-        .update_status(TaskUpdateStatusInput {
-            id: task.id.clone(),
-            status: TaskStatus::Done,
-            message: Some(message.to_string()),
-            actor: TransitionActor::System,
-            source: Some(source),
-        })
-        .await
-        .map(|_| ())
+/// Compare timer inputs only. Renaming a task must not skip a due tick.
+pub(crate) fn schedule_changed(before: &Task, after: &Task) -> bool {
+    before.execution_mode != after.execution_mode
+        || before.dispatch_at != after.dispatch_at
+        || before.cron_expression != after.cron_expression
+        || before.cron_timezone != after.cron_timezone
+        || before.interval_minutes != after.interval_minutes
+        || before.start_at != after.start_at
+        || before.recurring_window != after.recurring_window
+        || before.end_conditions != after.end_conditions
+        || before.effective_trigger() != after.effective_trigger()
 }
 
 async fn finish_task_with_control_held(

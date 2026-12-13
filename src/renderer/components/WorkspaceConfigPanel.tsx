@@ -324,7 +324,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     );
 
     return createPortal(
-        <OverlayBackdrop onClose={handleClose} className="z-[200]">
+        <OverlayBackdrop onClose={handleClose} className="z-[200] [&:has([data-task-detail-open])]:invisible">
             <div role="dialog" aria-modal="true" aria-label={t('agentSettings.panel.title')}
                 className="relative flex h-[min(90dvh,48rem)] w-[min(94vw,62rem)] overflow-hidden rounded-2xl bg-[var(--paper-elevated)] shadow-2xl max-sm:h-[96dvh]">
                 {navOpen && <button type="button" aria-label={t('agentSettings.panel.closeNav')} onClick={closeNav}

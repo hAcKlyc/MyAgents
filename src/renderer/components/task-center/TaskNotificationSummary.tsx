@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BellIcon } from "@/components/icons";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { useDeliveryChannels } from "@/hooks/useDeliveryChannels";
 import { taskNotificationOperate, taskGet } from "@/api/taskCenter";
@@ -50,29 +49,27 @@ export function TaskNotificationSummary({
   const primary = task.notificationDestination?.primarySession;
   return (
     <div className="space-y-2 min-w-0">
-      <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--ink)]">
-        <BellIcon className="h-3.5 w-3.5" />
-        {t("detail.notification")}
-      </div>
-      <p className="text-xs text-[var(--ink-secondary)]">
-        {t(
-          task.notification?.desktop === false
-            ? "notifications.desktopOff"
-            : "notifications.desktopOn",
-        )}{" "}
-        ·{" "}
-        {task.notification?.im?.type === "conversation"
-          ? (task.notificationDestination?.label ??
-            targetLabel(task.notification.im))
-          : targetLabel(task.notification?.im)}
-      </p>
+      <h3 className="text-sm font-semibold text-[var(--ink)]">{t("dispatch.sectionNotifications")}</h3>
+      <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
+        <dt className="text-[var(--ink-muted)]">{t("notifications.desktopTitle")}</dt>
+        <dd>{t(task.notification?.desktop === false ? "detail.desktopOff" : "detail.desktopOn")}</dd>
+        <dt className="text-[var(--ink-muted)]">{t("summary.imLabel")}</dt>
+        <dd className="break-words">
+          {task.notification?.im?.type === "conversation"
+            ? (task.notificationDestination?.label ?? targetLabel(task.notification.im))
+            : !task.notification?.im || task.notification.im.type === "off"
+              ? t("detail.desktopOff") : targetLabel(task.notification.im)}
+        </dd>
+      </dl>
       {primary && (
         <p className="text-xs text-[var(--ink-secondary)]">
           {t(primary === 'unavailable' ? 'notifications.primaryUnavailable'
             : primary === 'configured' ? 'notifications.primaryOn' : 'notifications.primaryOff')}
         </p>
       )}
-      <p className="text-xs text-[var(--ink-muted)]">{t("notifications.handoffDescription")}</p>
+      {(deliveries.length > 0 || (task.notification?.im && task.notification.im.type !== "off") || primary === "configured") && (
+        <p className="text-xs text-[var(--ink-muted)]">{t("notifications.handoffDescription")}</p>
+      )}
       {task.notification?.error && (
         <p role="alert" className="text-xs text-[var(--error)]">
           {task.notification.error}

@@ -541,7 +541,7 @@ export function TaskListPanel({
           highlighted={highlightTaskId === t.id}
           busy={pendingIds.has(t.id)}
           onOpen={() => openTaskDetail(t)}
-          onEdit={t.executionState || t.status === 'running' || t.status === 'verifying' ? undefined : () => openTaskForEdit(t)}
+          onEdit={() => openTaskForEdit(t)}
           onRun={() => handleRun(t)}
           onStop={() => handleStop(t)}
           onRerun={() => handleRerun(t)}
@@ -559,7 +559,7 @@ export function TaskListPanel({
   };
 
   return (
-    <div className="@container/task-panel flex h-full min-w-0 flex-col">
+    <div data-task-detail-open={selectedTask ? true : undefined} className="@container/task-panel flex h-full min-w-0 flex-col">
       {!workspacePath && <div className="mb-5 flex items-center gap-3">
         <h1 className="mr-auto shrink-0 text-xl font-semibold text-[var(--ink)]">{t('center.title')}</h1>
         <SearchPill className="task-search" collapsedPx={190} inputRef={searchInputRef} value={query} onChange={value => { setQuery(value); setFinishedVisibleCount(10); }}

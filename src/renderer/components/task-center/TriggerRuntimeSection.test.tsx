@@ -216,13 +216,33 @@ describe('TriggerRuntimeSection', () => {
     detailApiMocks.taskGet.mockResolvedValue(task);
     render(<TaskDetailOverlay task={task} onClose={vi.fn()} />);
     fireEvent.click(screen.getByTitle('更多操作'));
-    if (executionState === 'stop_failed') {
-      expect(screen.getByTitle('更多操作')).toBeDisabled();
-      expect(screen.queryByRole('button', { name: '立刻执行' })).not.toBeInTheDocument();
-    } else {
-      expect(screen.getByRole('button', { name: '立刻执行' })).toBeDisabled();
-    }
+    expect(screen.getByRole('button', { name: '立刻执行' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '编辑' })).toBeEnabled();
     expect(detailApiMocks.taskRunNow).not.toHaveBeenCalled();
+  });
+
+  it('shows a properties button only when the panel cannot fit both columns', () => {
+    const task = commandTask();
+    detailApiMocks.taskGet.mockResolvedValue(task);
+    const resize = (width: number) => {
+      vi.stubGlobal('innerWidth', width);
+      fireEvent.resize(window);
+    };
+    try {
+      resize(1200);
+      render(<TaskDetailOverlay task={task} onClose={vi.fn()} />);
+      expect(screen.queryByRole('button', { name: '任务信息' })).toBeNull();
+      resize(900);
+      const toggle = screen.getByRole('button', { name: '任务信息' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      resize(980);
+      expect(screen.queryByRole('button', { name: '任务信息' })).toBeNull();
+      expect(screen.getByTestId('trigger-runtime-section')).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('uncovers the focused notification comment under narrow properties', () => {
@@ -280,6 +300,24 @@ describe('TriggerRuntimeSection', () => {
     expect(screen.queryByText(/状态变更记录/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'comment target: comment-exact' }));
     expect(onTargetReady).toHaveBeenCalledWith(true);
+  });
+
+  it('keeps routine diagnostics folded until requested', () => {
+    render(
+      <TriggerRuntimeSection
+        task={{ ...commandTask(), triggerState: undefined }}
+        action={null}
+        testResult={null}
+        onTest={vi.fn()}
+        onCheck={vi.fn()}
+        onRun={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    );
+    const section = screen.getByTestId('trigger-runtime-section');
+    expect(section).not.toHaveAttribute('open');
+    fireEvent.click(screen.getByText('命令检测'));
+    expect(section).toHaveAttribute('open');
   });
 
   it('shows health, split statistics, checkpoint, pending event, and error', () => {

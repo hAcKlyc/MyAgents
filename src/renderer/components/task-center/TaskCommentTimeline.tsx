@@ -354,14 +354,14 @@ export function TaskCommentTimeline({
 
   return (
     <div ref={timelineRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 pb-8 pt-4 max-sm:px-5">
+      <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-7 pb-6 pt-6 max-sm:px-5">
         <div className="mx-auto w-full min-w-0 max-w-[860px]">
           {children}
           <section
-            className="mt-10 border-t border-[var(--line-subtle)] pt-7"
+            className="mt-7 border-t border-[var(--line-subtle)] pt-5"
             aria-labelledby="task-comments-heading"
           >
-            <div className="mb-4 flex items-baseline gap-2">
+            <div className="mb-2 flex items-baseline gap-2">
               <h3
                 id="task-comments-heading"
                 className="text-base font-semibold text-[var(--ink)]"
@@ -431,14 +431,14 @@ export function TaskCommentTimeline({
                     (!availableSessions || availableSessions.has(comment.conversationSessionId));
                   const commentIdentity = (
                     <>
-                      <span className="text-sm font-medium text-[var(--ink-secondary)]">
+                      <span className="min-w-0 truncate text-sm font-medium text-[var(--ink)]" title={authorLabel}>
                         {authorLabel}
                       </span>
                       <span>·</span>
-                      <time>
-                        {new Date(comment.createdAt).toLocaleString(
-                          i18n.language,
-                        )}
+                      <time className="shrink-0 tabular-nums" title={new Date(comment.createdAt).toLocaleString(i18n.language)}>
+                        {new Date(comment.createdAt).toLocaleString(i18n.language, {
+                          month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+                        })}
                       </time>
                       {canOpenSession && <span className="text-xs text-[var(--accent)]">{t("comments.viewConversation")}</span>}
                     </>
@@ -451,7 +451,7 @@ export function TaskCommentTimeline({
                         else itemRefs.current.delete(comment.id);
                       }}
                       tabIndex={-1}
-                      className={`rounded-xl px-3 py-3 ${highlighted ? "bg-[var(--accent-warm)]/10 ring-1 ring-[var(--accent-warm)]/35" : ""}`}
+                      className={`-mx-2 rounded-xl px-2 py-2.5 ${highlighted ? "bg-[var(--accent-warm)]/10 ring-1 ring-[var(--accent-warm)]/35" : ""}`}
                     >
                       {highlighted && (
                         <div
@@ -462,21 +462,31 @@ export function TaskCommentTimeline({
                           {t("comments.notificationTarget")}
                         </div>
                       )}
-                      {canOpenSession ? (
+                      <div className="flex items-center justify-between gap-2">
+                        {canOpenSession ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCommentSession(comment.conversationSessionId!)
+                            }
+                            className="flex max-w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-left text-xs text-[var(--ink-muted)] transition-colors hover:text-[var(--accent-warm)]"
+                          >
+                            {commentIdentity}
+                          </button>
+                        ) : (
+                          <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
+                            {commentIdentity}
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
-                            openCommentSession(comment.conversationSessionId!)
-                          }
-                          className="flex max-w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-left text-xs text-[var(--ink-muted)] transition-colors hover:text-[var(--accent-warm)]"
+                          onClick={() => setReplyTo(comment)}
+                          className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--ink-muted)] hover:text-[var(--ink)]"
                         >
-                          {commentIdentity}
+                          <ReplyIcon className="h-3 w-3" />{" "}
+                          {t("comments.reply")}
                         </button>
-                      ) : (
-                        <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
-                          {commentIdentity}
-                        </div>
-                      )}
+                      </div>
                       {parentQuote && (
                         <button
                           type="button"
@@ -494,20 +504,12 @@ export function TaskCommentTimeline({
                           {parentQuote}
                         </button>
                       )}
-                      <div className="mt-2 text-sm leading-6 text-[var(--ink-secondary)] [&_.markdown-content]:text-sm">
+                      <div className="mt-1 text-sm leading-6 text-[var(--ink-secondary)] [&_.markdown-content]:text-sm">
                         <Markdown compact raw preserveNewlines>
                           {comment.body}
                         </Markdown>
                       </div>
-                      <div className="mt-2 flex items-center gap-3 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setReplyTo(comment)}
-                          className="inline-flex items-center gap-1 text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                        >
-                          <ReplyIcon className="h-3 w-3" />{" "}
-                          {t("comments.reply")}
-                        </button>
+                      {comment.admission && <div className="mt-2 flex items-center gap-3 text-xs">
                         {comment.admission && (
                           <span
                             role="status"
@@ -531,7 +533,7 @@ export function TaskCommentTimeline({
                             {t("comments.retry")}
                           </button>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -552,7 +554,7 @@ export function TaskCommentTimeline({
         </div>
       </div>
 
-      <div className="z-10 shrink-0 border-t border-[var(--line-subtle)] bg-[var(--paper-elevated)] px-8 py-2.5 max-sm:px-5">
+      <div className="z-10 shrink-0 bg-[var(--paper-elevated)] px-7 pb-5 pt-2 max-sm:px-5">
         <div className="mx-auto max-w-[860px]">
           {replyTo && (
             <div className="mb-1.5 flex items-center gap-2 rounded-r-lg border-l-2 border-[var(--line)] bg-[var(--hover-bg)] px-2.5 py-1.5 text-xs text-[var(--ink-muted)]">
@@ -569,7 +571,7 @@ export function TaskCommentTimeline({
               </button>
             </div>
           )}
-          <div className="rounded-[20px] border border-[var(--line)] bg-[var(--paper)] px-4 py-3 focus-within:border-[var(--line-strong)]">
+          <div className="flex items-end gap-3 rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] py-3 pl-4 pr-3 shadow-sm transition-shadow focus-within:border-[var(--line-strong)] focus-within:shadow-md">
             <textarea
               ref={textareaRef}
               value={body}
@@ -590,16 +592,16 @@ export function TaskCommentTimeline({
                   void submit();
                 }
               }}
-              rows={2}
+              rows={1}
               placeholder={t("comments.placeholder")}
-              className="min-h-10 max-h-36 w-full resize-none overflow-y-hidden bg-transparent text-sm leading-5 text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]/70"
+              className="min-h-8 max-h-36 min-w-0 flex-1 py-1.5 resize-none overflow-y-hidden bg-transparent text-sm leading-5 text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]/70"
             />
-            <div className="mt-0.5 flex justify-end">
+            <div className="flex shrink-0 justify-end">
               <button
                 type="button"
                 onClick={() => void submit()}
                 disabled={!body.trim() || sending}
-                className="grid h-8 w-8 place-items-center rounded-full bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] disabled:opacity-40"
+                className="grid h-8 w-8 place-items-center rounded-full bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] disabled:bg-[var(--paper-inset)] disabled:text-[var(--ink-subtle)]"
                 aria-label={t("comments.send")}
               >
                 {sending ? (

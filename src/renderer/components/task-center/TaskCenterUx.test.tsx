@@ -462,7 +462,7 @@ describe('Task Center UX refinements', () => {
   it('uses a stronger neutral surface for paused detail status', () => {
     render(<TaskStatusBadge status="stopped" />);
 
-    expect(screen.getByText('已暂停')).toHaveClass(
+    expect(screen.getByText('已停止')).toHaveClass(
       'bg-[var(--line-strong)]',
       'text-[var(--ink-secondary)]',
     );
@@ -732,7 +732,7 @@ describe('Task Center UX refinements', () => {
       <SidebarOrderDialog order={[...DEFAULT_NAV_ORDER]} items={items} onClose={close}
         onSave={() => true} onChange={vi.fn()} />
       <TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
-        onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />
+        onSaved={vi.fn()} onCancel={vi.fn()} />
     </>);
     fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '未保存的修改' } });
     fireEvent.keyDown(document, { key: 'Enter', metaKey: true });
@@ -747,7 +747,7 @@ describe('Task Center UX refinements', () => {
     try {
       const cancel = vi.fn();
       render(<TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
-        onSaved={vi.fn()} onCancel={cancel} onError={vi.fn()} />);
+        onSaved={vi.fn()} onCancel={cancel} />);
       const doc = await screen.findByDisplayValue('# Task body');
       if (action === 'Escape') {
         fireEvent.keyDown(doc, { key: 'Escape' });
@@ -769,7 +769,7 @@ describe('Task Center UX refinements', () => {
         <DispatchTaskDialog initialMode="manual" defaultWorkspacePath="/Users/me/mino"
           onClose={close} onDispatched={vi.fn()} onDiscuss={vi.fn()} />
         <TaskEditPanel task={task({ status: 'stopped', executionMode: 'once' })}
-          onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />
+          onSaved={vi.fn()} onCancel={vi.fn()} />
       </>,
     );
     fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '未保存的修改' } });
@@ -801,20 +801,20 @@ describe('Task Center UX refinements', () => {
     expect(
       screen.queryByPlaceholderText('以逗号分隔，例如 MyAgents, 维护'),
     ).not.toBeInTheDocument();
-    expect(screen.getByText('任务需求 Task.md')).toBeInTheDocument();
+    expect(screen.getByText('任务内容')).toBeInTheDocument();
     expect(
       screen.queryByText(
-        'AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。',
+        '描述要做的事、执行要求和交付结果…',
       ),
     ).not.toBeInTheDocument();
     expect(
       screen.getByPlaceholderText(
-        'AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。',
+        '描述要做的事、执行要求和交付结果…',
       ),
     ).toBeInTheDocument();
 
     const name = screen.getByText('任务名称');
-    const taskDemand = screen.getByText('任务需求 Task.md');
+    const taskDemand = screen.getByText('任务内容');
     const workspace = screen.getByText('Agent 工作区');
     expect(screen.queryByText('验收清单')).not.toBeInTheDocument();
 
@@ -853,6 +853,76 @@ describe('Task Center UX refinements', () => {
     expect(screen.getByText('触发前检测')).toBeInTheDocument();
   });
 
+  it('leaves an untouched recurring task without a discard prompt or a write', async () => {
+    const onCancel = vi.fn();
+    render(<TaskEditPanel task={task({ intervalMinutes: 45 })} onSaved={vi.fn()} onCancel={onCancel} />);
+    await screen.findByDisplayValue('# Task body');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+  });
+
+  it('edits an armed task from its list without stopping or creating a second dialog', async () => {
+    const current = task({ intervalMinutes: 45 });
+    taskApiMocks.taskList.mockResolvedValue([current]);
+    taskApiMocks.taskGet.mockResolvedValue(current);
+    render(<TaskListPanel onCreateTask={vi.fn()} />);
+    fireEvent.click(await screen.findByText('编辑测试任务'));
+    await screen.findByDisplayValue('# Task body');
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '周报' } });
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(taskApiMocks.taskUpdate).toHaveBeenCalledTimes(1));
+    expect(taskApiMocks.taskUpdate).toHaveBeenCalledWith(expect.objectContaining({ name: '周报' }));
+    for (const field of ['prompt', 'endConditions', 'notification', 'intervalMinutes', 'cronTimezone']) {
+      expect(taskApiMocks.taskUpdate.mock.calls[0][0]).not.toHaveProperty(field);
+    }
+  });
+
+  it('keeps the draft if a scheduler claim wins the save race, then saves once after release', async () => {
+    const current = task({ intervalMinutes: 45 });
+    const claimed = { ...current, executionState: 'running' as const };
+    const refreshTask = vi.fn().mockResolvedValue(claimed);
+    const onSaved = vi.fn();
+    taskApiMocks.taskUpdate.mockRejectedValueOnce(new Error('task_editor_execution_busy'));
+    const props = { refreshTask, onSaved, onCancel: vi.fn() };
+    const view = render(<TaskEditPanel {...props} task={current} />);
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '更新正文' } });
+    refreshTask.mockImplementationOnce(async () => {
+      view.rerender(<TaskEditPanel {...props} task={claimed} />);
+      return claimed;
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByRole('button', { name: '撤回保存' });
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(taskApiMocks.taskUpdate).toHaveBeenCalledTimes(1);
+    view.rerender(<TaskEditPanel {...props} task={current} />);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
+    expect(taskApiMocks.taskUpdate).toHaveBeenCalledTimes(2);
+    expect(taskApiMocks.taskUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: '更新正文' }));
+  });
+
+  it.each(['running', 'checking'] as const)('preserves edits during %s and only applies an explicit save after release', async executionState => {
+    const props = { onSaved: vi.fn(), onCancel: vi.fn(), onError: vi.fn() };
+    const current = task({ intervalMinutes: 30 });
+    const view = render(<TaskEditPanel {...props} task={current} />);
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '修改正文' } });
+    view.rerender(<TaskEditPanel {...props} task={{ ...current, executionState }} />);
+    expect(props.onCancel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '撤回保存' }));
+    view.rerender(<TaskEditPanel {...props} task={current} />);
+    expect(taskApiMocks.taskUpdate).not.toHaveBeenCalled();
+    view.rerender(<TaskEditPanel {...props} task={{ ...current, executionState }} />);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    view.rerender(<TaskEditPanel {...props} task={{ ...current, executionCount: 2 }} />);
+    await waitFor(() => expect(props.onSaved).toHaveBeenCalledTimes(1));
+    expect(taskApiMocks.taskUpdate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '修改正文' }));
+  });
+
   it('keeps Task edit fields and mode-specific controls aligned with manual creation', async () => {
     render(
       <TaskEditPanel
@@ -864,7 +934,6 @@ describe('Task Center UX refinements', () => {
         })}
         onSaved={vi.fn()}
         onCancel={vi.fn()}
-        onError={vi.fn()}
       />,
     );
 
@@ -872,7 +941,7 @@ describe('Task Center UX refinements', () => {
     expect(screen.queryByText('简短描述')).not.toBeInTheDocument();
     expect(screen.queryByText('标签')).not.toBeInTheDocument();
 
-    const taskDocument = screen.getByText('task.md · 执行 Prompt');
+    const taskDocument = screen.getByText('任务内容');
     const workspace = screen.getByText('Agent 工作区');
     const advanced = screen.getAllByText('高级配置')[0];
     expect(
@@ -916,7 +985,7 @@ describe('Task Center UX refinements', () => {
     const taskToEdit = task({ status: 'stopped', executionMode: 'once', mcpEnabledServers: ['ddg-search'] });
     const tree = (active: boolean) => (
       <OverlayOwnerActiveContext.Provider value={active}>
-        <TaskEditPanel task={taskToEdit} onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />
+        <TaskEditPanel task={taskToEdit} onSaved={vi.fn()} onCancel={vi.fn()} />
       </OverlayOwnerActiveContext.Provider>
     );
     const view = render(tree(true));
@@ -956,7 +1025,7 @@ describe('Task Center UX refinements', () => {
 
   it('requires explicit reassignment when a different project now uses the old path', async () => {
     render(<TaskEditPanel task={task({ workspaceId: 'removed', status: 'stopped' })}
-      onSaved={vi.fn()} onCancel={vi.fn()} onError={vi.fn()} />);
+      onSaved={vi.fn()} onCancel={vi.fn()} />);
     await screen.findByDisplayValue('# Task body');
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: '选择工作区' }));
@@ -985,7 +1054,6 @@ describe('Task Center UX refinements', () => {
         })}
         onSaved={onSaved}
         onCancel={vi.fn()}
-        onError={vi.fn()}
       />,
     );
 
@@ -1029,7 +1097,7 @@ describe('Task Center UX refinements', () => {
     ).toBeInTheDocument();
     const smartTab = screen.getByRole('tab', { name: '智能' });
     expect(smartTab).toHaveAttribute('aria-selected', 'true');
-    const prompt = screen.getByPlaceholderText(/请输入您希望创建或推进任务/);
+    const prompt = screen.getByPlaceholderText(/想让 Agent 帮你做什么/);
     fireEvent.change(prompt, { target: { value: '每天检查高危依赖' } });
     fireEvent.click(screen.getByRole('button', { name: '与 AI 讨论' }));
 
@@ -1063,9 +1131,9 @@ describe('Task Center UX refinements', () => {
     taskApiMocks.taskRun.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
     render(<DispatchTaskDialog defaultWorkspacePath="/Users/me/mino" initialMode="manual"
       onClose={onClose} onDispatched={onDispatched} onDiscuss={vi.fn()} />);
-    const name = screen.getByPlaceholderText(/例如: 升级/);
+    const name = screen.getByLabelText('任务名称');
     fireEvent.change(name, { target: { value: '整理交付清单' } });
-    fireEvent.change(screen.getByPlaceholderText(/AI 执行时看到的 prompt/), { target: { value: '清单' } });
+    fireEvent.change(screen.getByLabelText('任务内容'), { target: { value: '清单' } });
     fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
     await waitFor(() => expect(taskApiMocks.taskRun).toHaveBeenCalled());
     fireEvent.keyDown(document, { key: 'Escape' });
@@ -1096,14 +1164,14 @@ describe('Task Center UX refinements', () => {
     );
 
     fireEvent.change(
-      screen.getByPlaceholderText('例如: 升级 OpenClaw lark 适配器到 v2.4'),
+      screen.getByLabelText('任务名称'),
       {
         target: { value: '整理交付清单' },
       },
     );
     fireEvent.change(
       screen.getByPlaceholderText(
-        'AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。',
+        '描述要做的事、执行要求和交付结果…',
       ),
       {
         target: { value: '# 目标\n整理本周交付。' },
@@ -1162,14 +1230,14 @@ describe('Task Center UX refinements', () => {
     );
 
     fireEvent.change(
-      screen.getByPlaceholderText('例如: 升级 OpenClaw lark 适配器到 v2.4'),
+      screen.getByLabelText('任务名称'),
       {
         target: { value: '整理交付清单' },
       },
     );
     fireEvent.change(
       screen.getByPlaceholderText(
-        'AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。',
+        '描述要做的事、执行要求和交付结果…',
       ),
       {
         target: { value: '整理本周交付内容并输出检查清单。' },
@@ -1226,14 +1294,14 @@ describe('Task Center UX refinements', () => {
       />,
     );
     fireEvent.change(
-      screen.getByPlaceholderText('例如: 升级 OpenClaw lark 适配器到 v2.4'),
+      screen.getByLabelText('任务名称'),
       {
         target: { value: '等待构建完成' },
       },
     );
     fireEvent.change(
       screen.getByPlaceholderText(
-        'AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。',
+        '描述要做的事、执行要求和交付结果…',
       ),
       {
         target: { value: '构建失败后分析日志。' },

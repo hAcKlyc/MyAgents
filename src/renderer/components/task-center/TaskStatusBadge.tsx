@@ -1,35 +1,5 @@
 // TaskStatusBadge — precise lifecycle state shown in Task Detail.
 //
-// Rewired to match the v0.1.69 mockup:
-//   - running          → success (green)   — 进行中 (green + leading dot
-//                                            = "actively in the pipeline".
-//                                            The dot is what separates it
-//                                            from `done` below, which
-//                                            reuses the same green palette
-//                                            but without a dot)
-//   - verifying        → accent-warm       — 验收中 (orange, matches the
-//                                            mockup's "verifying" chip —
-//                                            not info, because verifying
-//                                            is AI self-checking, which
-//                                            is conceptually closer to a
-//                                            warm "attention" state than
-//                                            the cool "working" state)
-//   - done             → success (green, no dot) — 已完成
-//   - blocked          → warning (yellow)  — 已阻塞 (NOT error-red; the
-//                                            mockup uses warning for
-//                                            blocked because it's
-//                                            "stuck, needs you" not "failed")
-//   - stopped/archived → muted default
-//   - todo             → muted default     — no latent-styling trick;
-//                                            the left category chip
-//                                            already carries the mode
-//                                            distinction so todo cards
-//                                            don't need an extra visual
-//                                            downgrade
-//
-// List/card surfaces use their owning bucket for lifecycle scanning and keep
-// only the execution-category tag. The detail header retains this exact state.
-
 import type { TaskExecutionState, TaskStatus } from '@/../shared/types/task';
 import { useTranslation } from 'react-i18next';
 
@@ -99,7 +69,9 @@ export function TaskStatusBadge({ status, executionState, compact }: Props) {
   const style = executionState ? EXECUTION_STYLE[executionState] : STATUS_STYLE[status];
   const label = executionState
     ? t(`badges.execution.${executionState}`)
-    : t(`badges.status.${status}`);
+    : status === 'running' || status === 'blocked' || status === 'stopped'
+      ? t(`tasks.rowState.${status}`)
+      : t(`badges.status.${status}`);
   const size = 'text-xs'; // compact 与常规已同档（Part 1 合并 10→11→12 的遗留三元塌缩）
   // Fixed height + leading-none so TaskStatusBadge and TaskCategoryBadge
   // render at identical pixel sizes side-by-side. TaskCategoryBadge

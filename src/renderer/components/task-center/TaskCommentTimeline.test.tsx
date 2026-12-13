@@ -290,7 +290,7 @@ describe("TaskCommentTimeline", () => {
     );
     expect(screen.getByPlaceholderText("补充信息或回复 Agent…")).toHaveAttribute(
       "rows",
-      "2",
+      "1",
     );
 
     window.removeEventListener(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, onOpen);
