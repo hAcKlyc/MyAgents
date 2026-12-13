@@ -4743,7 +4743,9 @@ export default function Chat({
   // the SDK default 'high' (the query-time isSdkEffortLevel gate). Reset to
   // 'default' (persisted + pushed via the handler) so UI and wire agree.
   useEffect(() => {
-    if (inputUsesExternalRuntimeControls || !effectiveModelProvider) return;
+    // Managed Codex shares the provider picker, but its Session catalog owns effort levels.
+    if (currentRuntime !== 'builtin' && currentRuntime !== 'dsh') return;
+    if (!effectiveModelProvider) return;
     if (configDispositionRef.current !== 'push') return;
     if (reasoningEffort === 'default') return;
     if (currentRuntime === 'dsh' && reasoningEffort === 'off') return;
@@ -4762,7 +4764,6 @@ export default function Chat({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed to protocol-relevant provider fields
   }, [
-    inputUsesExternalRuntimeControls,
     effectiveModelProvider?.id,
     effectiveModelProvider?.apiProtocol,
     effectiveModelProvider?.config.baseUrl,

@@ -491,6 +491,32 @@ describe("Chat execution selection (#685)", () => {
     expect(screen.queryByText(/^(Primary chat|主对话)$/)).not.toBeInTheDocument();
   });
 
+  it.each(["max", "ultra", "persistent"])("keeps a managed Codex catalog effort through send (%s)", async (level) => {
+    mocks.realPicker = true;
+    const model = "gpt-6.3-astra";
+    const snapshot = ownedMetadata(model);
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{
+          value: model, displayName: model, isDefault: true, defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: ["medium", "max", "ultra", "persistent"].map(reasoningEffort => ({ reasoningEffort })),
+        }] })
+      : get(path));
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...snapshot, ...patch }));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(model));
+    fireEvent.click(await screen.findByTitle("切换模型"));
+    fireEvent.click(await screen.findByText("推理强度"));
+    const choice = await screen.findByText(level);
+    await act(async () => { fireEvent.click(choice); });
+    expect(mocks.patchSession.mock.calls.map(([, patch]) => patch.reasoningEffort)).toEqual([level]);
+    expect(mocks.post.mock.calls.filter(([path]) => path === "/api/reasoning-effort/set"))
+      .toEqual([["/api/reasoning-effort/set", { effort: level }]]);
+    expect(mocks.input?.reasoningEffort).toBe(level);
+    await act(async () => { await mocks.input?.onSend("follow-up"); });
+    expect(mocks.send.mock.calls[0]?.[6]).toBe(level);
+  });
+
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
     const get = mocks.get.getMockImplementation()!;
@@ -781,23 +807,23 @@ describe("Chat execution selection (#685)", () => {
       expect.objectContaining({ permissionMode: "full-auto" }), expect.anything());
   });
 
-  it("keeps saved managed Agent values when a new Chat loads before its model catalog catches up", async () => {
+  it.each(["high", "ultra", "persistent"])("keeps saved managed effort %s on a new chat before catalog load", async (effort) => {
     mocks.config.projects[0].agentId = "managed-agent";
     mocks.config.config.agents = [{
       id: "managed-agent", name: "Agent", enabled: true, channels: [],
       runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
       model: "ordinary-model", reasoningEffort: "low", permissionMode: "plan",
-      runtimeConfig: { source: "managed-provider", model: "saved-codex-model", permissionMode: "auto-edit", reasoningEffort: "high" },
+      runtimeConfig: { source: "managed-provider", model: "saved-codex-model", permissionMode: "auto-edit", reasoningEffort: effort },
     }];
     render(<Harness sidecarConfigDisposition="push" sessionId={createPendingSessionId("tab-selection")} />);
     await waitFor(() => expect(mocks.input?.selectedModel).toBe("saved-codex-model"));
-    expect(mocks.input?.reasoningEffort).toBe("high");
+    expect(mocks.input?.reasoningEffort).toBe(effort);
     expect(mocks.input?.permissionMode).toBe("auto-edit");
     expect(mocks.patchProject).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Send"));
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[3]).toBe("saved-codex-model");
-    expect(mocks.send.mock.calls[0]?.[6]).toBe("high");
+    expect(mocks.send.mock.calls[0]?.[6]).toBe(effort);
   });
 
   it.each(["mimo-v2.5", "gpt-6.1"])(
