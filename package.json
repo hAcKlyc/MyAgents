@@ -59,7 +59,7 @@
     "tauri:build": "node scripts/integrated-runtimes/build-dsh-tauri.mjs",
     "tauri:build:prepared": "tauri build",
     "pretypecheck": "node scripts/verify-agent-network-protocol.mjs && node scripts/patch-codemirror-view.mjs --check && node scripts/patch-react-virtuoso.mjs --check && node scripts/patch-tauri-events.mjs --check",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node --max-old-space-size=4096 ./node_modules/typescript/bin/tsc --noEmit",
     "lint": "eslint . --cache --cache-location .eslintcache --max-warnings=0 && npm run lint:deps && npm run verify:agent-docs",
     "lint:deps": "depcruise --config .dependency-cruiser.cjs src",
     "test": "npm run test:classification && npm run test:build-scripts && npm run test:unit && npm run test:dom && npm run test:integration",

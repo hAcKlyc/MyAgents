@@ -10,6 +10,18 @@ const read = path => readFileSync(join(repo, path), 'utf8');
 const scripts = JSON.parse(read('package.json')).scripts;
 const config = JSON.parse(read('src-tauri/tauri.conf.json'));
 
+test('typecheck gives tsc a build-sized heap even before asset preparation', () => {
+  const [runtime, ...args] = scripts.typecheck.split(/\s+/);
+  assert.equal(runtime, 'node');
+  const compiler = args.indexOf('./node_modules/typescript/bin/tsc');
+  assert.ok(compiler > 0 && args.slice(compiler + 1).includes('--noEmit'));
+  const probe = spawnSync(process.execPath, [
+    ...args.slice(0, compiler), '-p', 'require("node:v8").getHeapStatistics().heap_size_limit',
+  ], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' } });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.ok(Number(probe.stdout) >= 4096 * 1024 ** 2);
+});
+
 for (const fail of [false, true]) {
   test(`shared asset entry executes each bundle once and ${fail ? 'stops on failure' : 'completes'}`, t => {
     const root = mkdtempSync(join(tmpdir(), 'myagents-assets-test-'));
