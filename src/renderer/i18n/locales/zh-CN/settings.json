@@ -861,7 +861,6 @@
       "syncFromClaude": "从 Claude Code 同步 ({{count}})",
       "emptyTitle": "还没有用户 Agent",
       "emptyDescription": "Sub-Agent 可以被 AI 自主委派来处理特定任务",
-      "newAgentTitle": "新建 Agent",
       "conflictTitle": "同步冲突",
       "conflictMessage": "以下 {{count}} 个 Agent 已存在，请选择处理方式：",
       "skipExisting": "跳过已存在",

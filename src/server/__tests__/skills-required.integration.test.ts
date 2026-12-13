@@ -1,5 +1,6 @@
 import { startGlobalSidecar } from '../../test/global-sidecar-fixture';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -34,6 +35,41 @@ function byFolder(skills: SkillItem[], folderName: string): SkillItem {
 }
 
 describe('required system skill API contract', () => {
+  it('targets the selected project without writing to the original session directory', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'myagents-skill-target-'));
+    const home = join(scratch, 'home');
+    const original = join(realpathSync(scratch), 'original');
+    const agentDir = join(realpathSync(scratch), 'selected');
+    for (const dir of [home, original, agentDir, join(scratch, 'tmp')]) mkdirSync(dir);
+    let stopSidecar: (() => Promise<void>) | undefined;
+    try {
+      const { baseUrl, stop } = await startGlobalSidecar(scratch, home, original);
+      stopSidecar = stop;
+      const post = async (route: string, data: object) => {
+        const response = await fetch(baseUrl + route, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope: 'project', agentDir, ...data }),
+        });
+        return response.json();
+      };
+      writeSkill(scratch, 'local-import');
+      expect(await post('/api/skill/import-folder', { folderPath: join(scratch, 'local-import') })).toMatchObject({ success: true });
+      expect(await post('/api/skill/upload', {
+        filename: 'uploaded.md', content: Buffer.from('# Uploaded').toString('base64'),
+      })).toMatchObject({ success: true });
+      expect(await post('/api/command-item/create', { name: 'review' })).toMatchObject({ success: true });
+      for (const path of ['skills/local-import/SKILL.md', 'skills/uploaded/SKILL.md', 'commands/review.md']) {
+        expect(existsSync(join(agentDir, '.claude', path)), path).toBe(true);
+        expect(existsSync(join(original, '.claude', path)), path).toBe(false);
+      }
+      expect(await post('/api/command-item/create', { name: 'missing', agentDir: join(scratch, 'missing') })).toMatchObject({ success: false });
+      expect(existsSync(join(original, '.claude/commands/missing.md'))).toBe(false);
+    } finally {
+      await stopSidecar?.();
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   it('projects ownership/required state, rejects required disables, and normalizes legacy config', async () => {
     const scratch = mkdtempSync(join(tmpdir(), 'myagents-required-skills-'));
     const home = join(scratch, 'home');

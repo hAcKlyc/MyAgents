@@ -69,8 +69,6 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
             return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
         }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-        // Track if we're in tab context (stable boolean)
-        const isInTabContext = !!tabState;
         const [loading, setLoading] = useState(true);
         const [saving, setSaving] = useState(false);
         const [skill, setSkill] = useState<SkillDetail | null>(null);
@@ -133,9 +131,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
             const loadSkill = async () => {
                 setLoading(true);
                 try {
-                    // When using Tab API, no need to pass agentDir (sidecar already has it)
-                    // When using global API, include agentDir for project scope
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const response = await api.get<{ success: boolean; skill: SkillDetail; error?: string }>(
                         `/api/skill/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                     );
@@ -191,7 +187,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
             return () => {
                 cancelled = true;
             };
-        }, [name, scope, agentDir, startInEditMode, api, isInTabContext]);
+        }, [name, scope, agentDir, startInEditMode, api]);
 
         // Outside-click + Escape are handled by the `<Popover>` primitive
         // on each dropdown below.
@@ -227,7 +223,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
             if (isNewSkill) {
                 // 新创建的技能，取消时删除并返回列表
                 try {
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     await api.delete<{ success: boolean }>(`/api/skill/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`);
                 } catch {
                     // 忽略删除失败
@@ -245,7 +241,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
                 setArgumentHint(originalArgumentHint);
                 setIsEditing(false);
             }
-        }, [isNewSkill, name, scope, agentDir, originalSkillName, originalDescription, originalBody, originalInvocationMode, originalAllowedTools, originalContext, originalAgent, originalArgumentHint, onDeleted, api, isInTabContext]);
+        }, [isNewSkill, name, scope, agentDir, originalSkillName, originalDescription, originalBody, originalInvocationMode, originalAllowedTools, originalContext, originalAgent, originalArgumentHint, onDeleted, api]);
 
         // Get the expected new folder name based on current skill name
         const expectedFolderName = skillName.trim() ? sanitizeFolderName(skillName.trim()) : '';
@@ -291,10 +287,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
                 const nameWasModified = skillName.trim() !== originalSkillName;
                 const shouldRename = nameWasModified && newFolderName && newFolderName !== skill.folderName;
 
-                // When using Tab API, no need to pass agentDir (sidecar already has it)
-                const payload = isInTabContext
-                    ? { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}) }
-                    : { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+                const payload = { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
 
                 const response = await api.put<{
                     success: boolean;
@@ -345,12 +338,12 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
             } finally {
                 setSaving(false);
             }
-        }, [skill, name, scope, agentDir, skillName, originalSkillName, description, body, invocationMode, allowedTools, context, agent, argumentHint, onSaved, isNewSkill, api, isInTabContext, t]);
+        }, [skill, name, scope, agentDir, skillName, originalSkillName, description, body, invocationMode, allowedTools, context, agent, argumentHint, onSaved, isNewSkill, api, t]);
 
         const handleDelete = useCallback(async () => {
             setDeleting(true);
             try {
-                const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                 const response = await api.delete<{ success: boolean; error?: string }>(
                     `/api/skill/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                 );
@@ -366,7 +359,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
                 setDeleting(false);
                 setShowDeleteConfirm(false);
             }
-        }, [name, scope, agentDir, onDeleted, api, isInTabContext, t]);
+        }, [name, scope, agentDir, onDeleted, api, t]);
 
         // Phase D.5: skill.path is an absolute path (`~/.myagents/skills/<name>/`
         // for global, `<project>/.claude/skills/<name>/` for project), not a

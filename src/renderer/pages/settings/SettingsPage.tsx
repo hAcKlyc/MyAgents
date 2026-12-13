@@ -537,7 +537,7 @@ function SettingsPage({
     defaultSection: mode === 'capabilities' ? 'skills' : 'providers',
     navigationNonce,
     floatingBallDevGate: linuxDesktop ? false : config.floatingBallDevGate,
-    onSectionChange: targetProviderId ? undefined : onSectionChange,
+    onSectionChange: targetProviderId || initialSelect ? undefined : onSectionChange,
   });
   useEffect(() => {
     if (mode !== 'capabilities') return;
@@ -4877,11 +4877,8 @@ function SettingsPage({
             </div>
           </>
         )}
-        {/* Skills + Sub-Agents section uses wider layout.
-         *  initialSelect is passed unfiltered — each panel's viewStateForSelect
-         *  is the single source of truth for which kinds it accepts. */}
         {(activeSection === 'skills' || activeSection === 'sub-agents') && (
-          <SkillsAgentsSection initialSelect={initialSelect} />
+          <SkillsAgentsSection initialSelect={initialSelect} onSelectConsumed={onSectionChange} />
         )}
 
         {/* Plugins section (PRD 0.2.17) — independent tab. Plugins are

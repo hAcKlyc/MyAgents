@@ -21,18 +21,15 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import type { AgentItem, AgentWorkspaceConfig } from '../../shared/agentTypes';
 
 interface WorkspaceAgentsListProps {
-    scope: 'user' | 'project';
     agentDir?: string;
     onSelectAgent: (name: string, scope: 'user' | 'project', isNewAgent?: boolean) => void;
     refreshKey?: number;
-    onClose?: () => void;
 }
 
 export default function WorkspaceAgentsList({
     agentDir,
     onSelectAgent,
     refreshKey = 0,
-    onClose: _onClose,
 }: WorkspaceAgentsListProps) {
     const { t } = useTranslation('settings');
     const toast = useToast();
@@ -52,26 +49,25 @@ export default function WorkspaceAgentsList({
         return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
     }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-    const isInTabContext = !!tabState;
 
     const [loadState, setLoadState] = useState<'initial' | 'refreshing' | 'ready'>('initial');
     const loadRequests = useRef({ id: 0 });
-    const refreshing = loadState === 'refreshing';
     const [localAgents, setLocalAgents] = useState<AgentItem[]>([]);
-    const [globalRefAgents, setGlobalRefAgents] = useState<AgentItem[]>([]);
+    const [saving, setSaving] = useState(false);
     const [allGlobalAgents, setAllGlobalAgents] = useState<AgentItem[]>([]);
     const [wsConfig, setWsConfig] = useState<AgentWorkspaceConfig>({ local: {}, global_refs: {} });
     const [showImportPicker, setShowImportPicker] = useState(false);
     const [deleteTarget, setDeleteTarget] = useState<{ name: string; type: 'local' | 'global_ref' } | null>(null);
     const [deleting, setDeleting] = useState(false);
+    const busy = loadState === 'refreshing' || deleting || saving;
 
     const loadData = useCallback(async () => {
         const requests = loadRequests.current;
         const requestId = ++requests.id;
         setLoadState(state => state === 'initial' ? state : 'refreshing');
         try {
-            const agentDirParam = (!isInTabContext && agentDir) ? `?agentDir=${encodeURIComponent(agentDir)}` : '';
-            const agentDirQs = (!isInTabContext && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+            const agentDirParam = (agentDir) ? `?agentDir=${encodeURIComponent(agentDir)}` : '';
+            const agentDirQs = (agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
 
             const [projectRes, userRes, configRes] = await Promise.all([
                 api.get<{ success: boolean; agents: AgentItem[] }>(`/api/agents?scope=project${agentDirQs}`),
@@ -81,23 +77,19 @@ export default function WorkspaceAgentsList({
 
             if (requestId !== requests.id) return;
 
-            if (projectRes.success) setLocalAgents(projectRes.agents);
-            if (userRes.success) setAllGlobalAgents(userRes.agents);
-            if (configRes.success) {
-                setWsConfig(configRes.config);
-                // Filter global agents to only show those referenced in workspace config
-                if (userRes.success) {
-                    const refNames = Object.keys(configRes.config.global_refs || {});
-                    setGlobalRefAgents(userRes.agents.filter(a => refNames.includes(a.folderName)));
-                }
+            if (!projectRes.success || !userRes.success || !configRes.success) {
+                throw new Error('Workspace agent list unavailable');
             }
+            setLocalAgents(projectRes.agents);
+            setAllGlobalAgents(userRes.agents);
+            setWsConfig(configRes.config);
         } catch {
             if (requestId !== requests.id) return;
             toastRef.current.error(t('agentSettings.workspaceAgents.loadFailed'));
         } finally {
             if (requestId === requests.id) setLoadState('ready');
         }
-    }, [api, isInTabContext, agentDir, t]);
+    }, [api, agentDir, t]);
 
     useEffect(() => {
         const requests = loadRequests.current;
@@ -113,18 +105,20 @@ export default function WorkspaceAgentsList({
     }, [wsConfig]);
 
     const updateWsConfig = useCallback(async (newConfig: AgentWorkspaceConfig) => {
-        const prevConfig = wsConfig;
-        setWsConfig(newConfig);
+        setSaving(true);
         try {
-            const payload = isInTabContext
-                ? { config: newConfig }
-                : { config: newConfig, ...(agentDir ? { agentDir } : {}) };
-            await api.put<{ success: boolean }>('/api/agents/workspace-config', payload);
+            const payload = { config: newConfig, ...(agentDir ? { agentDir } : {}) };
+            const result = await api.put<{ success: boolean }>('/api/agents/workspace-config', payload);
+            if (!result.success) throw new Error('Workspace agent update rejected');
+            setWsConfig(newConfig);
+            return true;
         } catch {
             toastRef.current.error(t('agentSettings.workspaceAgents.saveFailed'));
-            setWsConfig(prevConfig);
+            return false;
+        } finally {
+            setSaving(false);
         }
-    }, [wsConfig, api, isInTabContext, agentDir, t]);
+    }, [api, agentDir, t]);
 
     const handleToggle = useCallback(async (folderName: string, type: 'local' | 'global', currentEnabled: boolean) => {
         const newConfig = { ...wsConfig };
@@ -139,9 +133,7 @@ export default function WorkspaceAgentsList({
     const handleCreateAgent = useCallback(async () => {
         const tempName = `new-agent-${Date.now()}`;
         try {
-            const payload = isInTabContext
-                ? { name: tempName, scope: 'project' as const, description: '' }
-                : { name: tempName, scope: 'project' as const, description: '', ...(agentDir ? { agentDir } : {}) };
+            const payload = { name: tempName, scope: 'project' as const, description: '', ...(agentDir ? { agentDir } : {}) };
 
             const response = await api.post<{ success: boolean; error?: string; folderName?: string }>('/api/agent/create', payload);
             if (response.success && response.folderName) {
@@ -153,7 +145,7 @@ export default function WorkspaceAgentsList({
         } catch {
             toastRef.current.error(t('agentSettings.common.createFailed'));
         }
-    }, [api, isInTabContext, agentDir, onSelectAgent, t]);
+    }, [api, agentDir, onSelectAgent, t]);
 
     // Import a global agent as a reference
     const handleImportGlobal = useCallback(async (agent: AgentItem) => {
@@ -161,8 +153,7 @@ export default function WorkspaceAgentsList({
             ...wsConfig,
             global_refs: { ...wsConfig.global_refs, [agent.folderName]: { enabled: true } },
         };
-        await updateWsConfig(newConfig);
-        setGlobalRefAgents(prev => [...prev, agent]);
+        if (!await updateWsConfig(newConfig)) return;
         setShowImportPicker(false);
         toastRef.current.success(t('agentSettings.workspaceAgents.imported', { name: agent.name }));
     }, [wsConfig, updateWsConfig, t]);
@@ -172,8 +163,7 @@ export default function WorkspaceAgentsList({
         const newRefs = { ...wsConfig.global_refs };
         delete newRefs[folderName];
         const newConfig = { ...wsConfig, global_refs: newRefs };
-        await updateWsConfig(newConfig);
-        setGlobalRefAgents(prev => prev.filter(a => a.folderName !== folderName));
+        if (!await updateWsConfig(newConfig)) return;
         toastRef.current.success(t('agentSettings.workspaceAgents.refRemoved'));
         setDeleteTarget(null);
     }, [wsConfig, updateWsConfig, t]);
@@ -182,7 +172,7 @@ export default function WorkspaceAgentsList({
     const handleDeleteLocal = useCallback(async (folderName: string) => {
         setDeleting(true);
         try {
-            const agentDirParam = (!isInTabContext && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+            const agentDirParam = (agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
             const response = await api.delete<{ success: boolean; error?: string }>(
                 `/api/agent/${encodeURIComponent(folderName)}?scope=project${agentDirParam}`
             );
@@ -191,9 +181,8 @@ export default function WorkspaceAgentsList({
                 const newLocal = { ...wsConfig.local };
                 delete newLocal[folderName];
                 const newConfig = { ...wsConfig, local: newLocal };
-                await updateWsConfig(newConfig);
                 setLocalAgents(prev => prev.filter(a => a.folderName !== folderName));
-                toastRef.current.success(t('agentSettings.common.deleteSuccess'));
+                if (await updateWsConfig(newConfig)) toastRef.current.success(t('agentSettings.common.deleteSuccess'));
             } else {
                 toastRef.current.error(response.error || t('agentSettings.common.deleteFailed'));
             }
@@ -203,13 +192,10 @@ export default function WorkspaceAgentsList({
             setDeleting(false);
             setDeleteTarget(null);
         }
-    }, [api, isInTabContext, agentDir, wsConfig, updateWsConfig, t]);
+    }, [api, agentDir, wsConfig, updateWsConfig, t]);
 
-    // Available global agents that haven't been imported yet
-    const availableForImport = useMemo(() => {
-        const refNames = new Set(Object.keys(wsConfig.global_refs || {}));
-        return allGlobalAgents.filter(a => !refNames.has(a.folderName));
-    }, [allGlobalAgents, wsConfig]);
+    const globalRefAgents = allGlobalAgents.filter(a => Object.hasOwn(wsConfig.global_refs, a.folderName));
+    const availableForImport = allGlobalAgents.filter(a => !Object.hasOwn(wsConfig.global_refs, a.folderName));
 
     if (loadState === 'initial') {
         return <>
@@ -225,7 +211,7 @@ export default function WorkspaceAgentsList({
     ];
     const enabled = rows.filter(({ agent, source }) => isEnabled(agent.folderName, source)).length;
     return (
-        <div aria-busy={refreshing}>
+        <div aria-busy={busy}>
             <CapabilitySectionTitle title={t('agentSettings.panel.capabilities.agent')}
                 count={t('agentSettings.skillCommandList.enabledCount', { enabled, total: rows.length })}
                 createLabel={t('agentSettings.panel.newAgent')} onCreate={handleCreateAgent} />
@@ -247,10 +233,10 @@ export default function WorkspaceAgentsList({
                             return (
                                 <CapabilityRow key={source + ':' + agent.folderName} name={agent.name} description={agent.description}
                                     meta={t(local ? 'agentSettings.capabilities.scopeProject' : 'agentSettings.capabilities.scopeUser')}
-                                    busy={refreshing} enabled={active}
+                                    busy={busy} enabled={active}
                                     onToggle={() => handleToggle(agent.folderName, source, active)}
                                     onOpen={() => onSelectAgent(agent.folderName, local ? 'project' : 'user')}
-                                    action={<button type="button" disabled={refreshing}
+                                    action={<button type="button" disabled={busy}
                                         title={t(local ? 'agentSettings.common.delete' : 'agentSettings.workspaceAgents.removeRef')}
                                         onClick={() => setDeleteTarget({ name: agent.folderName, type: local ? 'local' : 'global_ref' })}
                                         className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 hover:bg-[var(--hover-bg)] group-hover:opacity-100 group-focus-within:opacity-100">
@@ -283,7 +269,7 @@ export default function WorkspaceAgentsList({
                                                 )}
                                             </div>
                                             <button
-                                                disabled={refreshing}
+                                                disabled={busy}
                                                 onClick={() => handleImportGlobal(agent)}
                                                 className="ml-2 shrink-0 rounded-md bg-[var(--button-primary-bg)] px-2 py-1 text-xs font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
                                             >
@@ -318,7 +304,7 @@ export default function WorkspaceAgentsList({
                         }
                     }}
                     onCancel={() => setDeleteTarget(null)}
-                    loading={deleting || refreshing}
+                    loading={busy}
                 />
             )}
         </div>

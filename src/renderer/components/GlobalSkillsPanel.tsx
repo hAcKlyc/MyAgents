@@ -4,53 +4,23 @@
  */
 import {
   LoaderIcon,
-  ChevronLeftIcon,
 } from '@/components/icons';
-import { useCallback, useEffect, useLayoutEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import ConfirmDialog from './ConfirmDialog';
 
 import { apiGetJson, apiPostJson } from '@/api/apiFetch';
 import { useToast } from '@/components/Toast';
-import SkillDetailPanel from './SkillDetailPanel';
-import type { SkillDetailPanelRef } from './SkillDetailPanel';
-import CommandDetailPanel from './CommandDetailPanel';
-import type { CommandDetailPanelRef } from './CommandDetailPanel';
 import { CreateDialog, NewSkillChooser, InstallFromUrlDialog, type InstallFromUrlResponse } from './SkillDialogs';
 import { CapabilityList } from './CapabilityList';
 import { SkillIntegrityIssuesPanel } from './SkillsCommandsList';
-import type { SkillItem, CommandItem, CapabilityInitialSelect, SkillsListResponse } from '../../shared/skillsTypes';
+import type { SkillItem, CommandItem, SkillsListResponse } from '../../shared/skillsTypes';
 import type { SkillIntegrityIssue } from '../../shared/skillIntegrity';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 
-type ViewState =
-    | { type: 'list' }
-    | { type: 'skill-detail'; name: string; isNewSkill?: boolean }
-    | { type: 'command-detail'; name: string };
-
-/** Map an "open this item" intent to the matching detail ViewState.
- *  Returns null for kinds this panel doesn't handle (e.g. 'agent').
- *  Exhaustive switch — adding a new CapabilityKind triggers a TS error here. */
-function viewStateForSelect(select: CapabilityInitialSelect | undefined): ViewState | null {
-    if (!select || select.scope !== 'user') return null;
-    switch (select.kind) {
-        case 'skill': return { type: 'skill-detail', name: select.folderName };
-        case 'command': return { type: 'command-detail', name: select.fileName };
-        case 'agent': return null;
-        default: {
-            const _exhaustive: never = select;
-            return _exhaustive;
-        }
-    }
-}
-
-export default function GlobalSkillsPanel({
-    onDetailChange,
-    initialSelect,
-}: {
-    onDetailChange?: (inDetail: boolean) => void;
-    /** When set on first mount, open the matching detail view directly. */
-    initialSelect?: CapabilityInitialSelect;
+export default function GlobalSkillsPanel({ onOpen, revision }: {
+    onOpen: (kind: 'skill' | 'command', name: string, isNew?: boolean) => void;
+    revision: number;
 }) {
     const { t } = useTranslation('settings');
     const toast = useToast();
@@ -60,20 +30,12 @@ export default function GlobalSkillsPanel({
     const tRef = useRef(t);
     tRef.current = t;
 
-    // Initialize from initialSelect on first mount; subsequent navigation is user-driven.
-    const [viewState, setViewState] = useState<ViewState>(() => viewStateForSelect(initialSelect) ?? { type: 'list' });
-    const onDetailChangeRef = useRef(onDetailChange);
-    onDetailChangeRef.current = onDetailChange;
-    useLayoutEffect(() => { onDetailChangeRef.current?.(viewState.type !== 'list'); }, [viewState.type]);
     const [loading, setLoading] = useState(true);
     const [skills, setSkills] = useState<SkillItem[]>([]);
     const [commands, setCommands] = useState<CommandItem[]>([]);
     const [integrityIssues, setIntegrityIssues] = useState<SkillIntegrityIssue[]>([]);
     const [refreshKey, setRefreshKey] = useState(0);
 
-    // Refs for checking editing state
-    const skillDetailRef = useRef<SkillDetailPanelRef>(null);
-    const commandDetailRef = useRef<CommandDetailPanelRef>(null);
 
     // Dialog states
     const [showNewSkillDialog, setShowNewSkillDialog] = useState(false);
@@ -95,38 +57,6 @@ export default function GlobalSkillsPanel({
         return () => { isMountedRef.current = false; };
     }, []);
 
-    // Check if any child is in editing mode
-    const isAnyEditing = useCallback(() => {
-        if (viewState.type === 'skill-detail' && skillDetailRef.current?.isEditing()) {
-            return true;
-        }
-        if (viewState.type === 'command-detail' && commandDetailRef.current?.isEditing()) {
-            return true;
-        }
-        return false;
-    }, [viewState]);
-
-    // Ref-guarded "open this item" effect: navigate to detail when a *new*
-    // initialSelect arrives (each OPEN_SETTINGS dispatch is a fresh object,
-    // so referential identity discriminates new intents from unrelated
-    // re-renders / user-driven back-clicks). Editing-state guard mirrors the
-    // back button: never silently discard unsaved edits.
-    const lastConsumedSelectRef = useRef<CapabilityInitialSelect | undefined>(initialSelect);
-    const isAnyEditingRef = useRef(isAnyEditing);
-    isAnyEditingRef.current = isAnyEditing;
-    useEffect(() => {
-        if (!initialSelect || initialSelect === lastConsumedSelectRef.current) return;
-        lastConsumedSelectRef.current = initialSelect;
-        const next = viewStateForSelect(initialSelect);
-        if (!next) return;
-        if (isAnyEditingRef.current()) {
-            toastRef.current.warning(tRef.current('agentSettings.panel.unsavedWarning'));
-            return;
-        }
-        setViewState(next);
-    }, [initialSelect]);
-
-    // Load skills and commands
     const loadData = useCallback(async () => {
         setLoading(true);
         try {
@@ -159,18 +89,8 @@ export default function GlobalSkillsPanel({
 
     useEffect(() => {
         loadData();
-    }, [loadData, refreshKey]);
+    }, [loadData, refreshKey, revision]);
 
-    const handleBackToList = useCallback(() => {
-        if (isAnyEditing()) {
-            toastRef.current.warning(tRef.current('agentSettings.panel.unsavedWarning'));
-            return;
-        }
-        setViewState({ type: 'list' });
-    }, [isAnyEditing]);
-
-
-    // 快速创建技能并进入编辑模式
     const handleQuickCreateSkill = useCallback(async (tempName: string) => {
         try {
             const response = await apiPostJson<{ success: boolean; error?: string; folderName?: string }>('/api/skill/create', {
@@ -180,7 +100,7 @@ export default function GlobalSkillsPanel({
             });
             if (response.success) {
                 // 使用返回的 folderName（sanitized）而非 tempName
-                setViewState({ type: 'skill-detail', name: response.folderName || tempName, isNewSkill: true });
+                onOpen('skill', response.folderName || tempName, true);
                 setRefreshKey(k => k + 1);
                 window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
             } else {
@@ -189,7 +109,7 @@ export default function GlobalSkillsPanel({
         } catch {
             toastRef.current.error(tRef.current('agentSettings.common.createFailed'));
         }
-    }, []);
+    }, [onOpen]);
 
     // 从 Claude Code 同步技能
     const handleSyncFromClaude = useCallback(async () => {
@@ -254,7 +174,7 @@ export default function GlobalSkillsPanel({
                         setRefreshKey(k => k + 1);
                         window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
                         if (response.folderName) {
-                            setViewState({ type: 'skill-detail', name: response.folderName });
+                            onOpen('skill', response.folderName);
                         }
                     } else {
                         toastRef.current.error(response.error || tRef.current('agentSettings.common.importFailed'));
@@ -268,7 +188,7 @@ export default function GlobalSkillsPanel({
         } catch (err) {
             toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.uploadFailed'));
         }
-    }, []);
+    }, [onOpen]);
 
     // 从 URL 安装 skill — probe + optional confirm，内部无状态，由 Dialog 负责两次请求
     const handleInstallFromUrl = useCallback(
@@ -306,7 +226,7 @@ export default function GlobalSkillsPanel({
                 setRefreshKey(k => k + 1);
                 window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
                 if (response.folderName) {
-                    setViewState({ type: 'skill-detail', name: response.folderName });
+                    onOpen('skill', response.folderName);
                 }
             } else {
                 toastRef.current.error(response.error || tRef.current('agentSettings.common.importFailed'));
@@ -314,7 +234,7 @@ export default function GlobalSkillsPanel({
         } catch (err) {
             toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.importFailed'));
         }
-    }, []);
+    }, [onOpen]);
 
     const handleCreateCommand = useCallback(async () => {
         if (!newItemName.trim()) return;
@@ -362,75 +282,10 @@ export default function GlobalSkillsPanel({
         }
     }, []);
 
-    const handleItemSaved = useCallback((autoClose?: boolean) => {
-        setRefreshKey(k => k + 1);
-        window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
-        if (autoClose) {
-            setViewState({ type: 'list' });
-        }
-    }, []);
-
-    const handleItemDeleted = useCallback(() => {
-        setViewState({ type: 'list' });
-        setRefreshKey(k => k + 1);
-        window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
-    }, []);
-
-    if (loading && !skills.length && !commands.length && viewState.type === 'list') {
+    if (loading && !skills.length && !commands.length) {
         return (
             <div className="flex h-64 items-center justify-center">
                 <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
-            </div>
-        );
-    }
-
-    // Skill Detail View - Reuse SkillDetailPanel
-    if (viewState.type === 'skill-detail') {
-        return (
-            <div className="space-y-4">
-                <button
-                    onClick={handleBackToList}
-                    className="flex items-center gap-1 text-sm text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                >
-                    <ChevronLeftIcon className="h-4 w-4" />
-                    {t('agentSettings.panel.backToList')}
-                </button>
-                <div className="min-h-96">
-                    <SkillDetailPanel
-                        ref={skillDetailRef}
-                        name={viewState.name}
-                        scope="user"
-                        onBack={handleBackToList}
-                        onSaved={handleItemSaved}
-                        onDeleted={handleItemDeleted}
-                        startInEditMode={viewState.isNewSkill}
-                    />
-                </div>
-            </div>
-        );
-    }
-
-    // Command Detail View - Reuse CommandDetailPanel
-    if (viewState.type === 'command-detail') {
-        return (
-            <div className="space-y-4">
-                <button
-                    onClick={handleBackToList}
-                    className="flex items-center gap-1 text-sm text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                >
-                    <ChevronLeftIcon className="h-4 w-4" />
-                    {t('agentSettings.panel.backToList')}
-                </button>
-                <div className="min-h-96">
-                    <CommandDetailPanel
-                        ref={commandDetailRef}
-                        name={viewState.name}
-                        scope="user"
-                        onBack={handleBackToList}
-                        onSaved={handleItemSaved}
-                        onDeleted={handleItemDeleted}
-                    />
-                </div>
             </div>
         );
     }
@@ -441,8 +296,8 @@ export default function GlobalSkillsPanel({
             <CapabilityList workspace={false} skills={skills} commands={commands}
                 issues={<SkillIntegrityIssuesPanel issues={integrityIssues} />}
                 newSkill={() => setShowNewSkillDialog(true)} newCommand={() => setShowNewCommandDialog(true)}
-                openSkill={skill => setViewState({ type: 'skill-detail', name: skill.folderName })}
-                openCommand={cmd => setViewState({ type: 'command-detail', name: cmd.fileName })}
+                openSkill={skill => onOpen('skill', skill.folderName)}
+                openCommand={cmd => onOpen('command', cmd.fileName)}
                 toggleSkill={(skill, enabled) => {
                     if (enabled) void handleToggleEnabled(skill.folderName, true);
                     else setDisableTarget(skill);
@@ -488,7 +343,7 @@ export default function GlobalSkillsPanel({
                         window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
                         if (folderNames.length === 1) {
                             toastRef.current.success(tRef.current('agentSettings.skillCommandList.installedSingle', { name: folderNames[0] }));
-                            setViewState({ type: 'skill-detail', name: folderNames[0] });
+                            onOpen('skill', folderNames[0]);
                         } else {
                             toastRef.current.success(tRef.current('agentSettings.skillCommandList.installedMultiple', { count: folderNames.length }));
                         }

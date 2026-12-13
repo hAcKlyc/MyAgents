@@ -378,8 +378,8 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                                     <div className="space-y-7">
                                         <SkillsCommandsList header={capabilityTabs} scope="project" agentDir={agentDir}
                                             onSelectSkill={handleSelectSkill} onSelectCommand={handleSelectCommand} refreshKey={refreshKey} />
-                                        <WorkspaceAgentsList scope="project" agentDir={agentDir}
-                                            onSelectAgent={handleSelectAgent} refreshKey={refreshKey} onClose={onClose} />
+                                        <WorkspaceAgentsList agentDir={agentDir}
+                                            onSelectAgent={handleSelectAgent} refreshKey={refreshKey} />
                                     </div>
                                 )}
                             </div>

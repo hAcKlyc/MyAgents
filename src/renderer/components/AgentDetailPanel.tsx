@@ -247,7 +247,6 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
         }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-        const isInTabContext = !!tabState;
         const [loading, setLoading] = useState(true);
         const [saving, setSaving] = useState(false);
         const [agent, setAgent] = useState<AgentDetail | null>(null);
@@ -293,7 +292,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 try {
                     // Workspace context: project + user skills; Global context: user only
                     const scopeParam = scope === 'project' ? 'all' : 'user';
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir)
+                    const agentDirParam = (scope === 'project' && agentDir)
                         ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const res = await api.get<{ success: boolean; skills: Array<{ name: string; folderName: string; enabled?: boolean }> }>(
                         `/api/skills?scope=${scopeParam}${agentDirParam}`
@@ -304,7 +303,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 } catch { /* ignore — suggestions are optional */ }
             };
             void fetchSkills();
-        }, [api, scope, isInTabContext, agentDir]);
+        }, [api, scope, agentDir]);
 
         // Model options for CustomSelect
         const modelOptions = useMemo<SelectOption[]>(() => [
@@ -337,7 +336,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             const loadAgent = async () => {
                 setLoading(true);
                 try {
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const response = await api.get<{ success: boolean; agent: AgentDetail; error?: string }>(
                         `/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                     );
@@ -379,7 +378,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 }
             };
             loadAgent();
-        }, [name, scope, agentDir, startInEditMode, api, isInTabContext, t]);
+        }, [name, scope, agentDir, startInEditMode, api, t]);
 
         const handleEdit = useCallback((field?: 'name' | 'description' | 'body') => {
             setFocusField(field || 'name');
@@ -399,7 +398,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
         const handleCancel = useCallback(async () => {
             if (isNewAgent) {
                 try {
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     await api.delete<{ success: boolean }>(`/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`);
                 } catch { /* ignore */ }
                 onDeleted();
@@ -417,7 +416,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 setHooksYaml(originalHooksYaml);
                 setIsEditing(false);
             }
-        }, [isNewAgent, name, scope, agentDir, originalAgentName, originalDescription, originalBody, originalModel, originalTools, originalDisallowedTools, originalMaxTurns, originalPermissionMode, originalMemory, originalSkills, originalHooksYaml, onDeleted, api, isInTabContext]);
+        }, [isNewAgent, name, scope, agentDir, originalAgentName, originalDescription, originalBody, originalModel, originalTools, originalDisallowedTools, originalMaxTurns, originalPermissionMode, originalMemory, originalSkills, originalHooksYaml, onDeleted, api]);
 
         const expectedFolderName = agentName.trim() ? sanitizeFolderName(agentName.trim()) : '';
 
@@ -464,9 +463,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 // (handled in the body write), just not the surrounding file.
                 const shouldRename = canRename && nameWasModified && newFolderName && newFolderName !== agent.folderName;
 
-                const payload = isInTabContext
-                    ? { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}) }
-                    : { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+                const payload = { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
 
                 const response = await api.put<{
                     success: boolean;
@@ -503,13 +500,13 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             } finally {
                 setSaving(false);
             }
-        }, [agent, canRename, agentName, description, body, model, toolsTags, disallowedToolsTags, maxTurns, permissionMode, memory, skillsTags, hooksYaml, name, scope, agentDir, originalAgentName, onSaved, api, isInTabContext, t]);
+        }, [agent, canRename, agentName, description, body, model, toolsTags, disallowedToolsTags, maxTurns, permissionMode, memory, skillsTags, hooksYaml, name, scope, agentDir, originalAgentName, onSaved, api, t]);
 
         const handleDelete = useCallback(async () => {
             if (!agent) return;
             setDeleting(true);
             try {
-                const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                 const response = await api.delete<{ success: boolean; error?: string }>(
                     `/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                 );
@@ -526,7 +523,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 setDeleting(false);
                 setShowDeleteConfirm(false);
             }
-        }, [agent, name, scope, agentDir, onDeleted, api, isInTabContext, t]);
+        }, [agent, name, scope, agentDir, onDeleted, api, t]);
 
         if (loading) {
             return (

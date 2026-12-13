@@ -861,7 +861,6 @@
       "syncFromClaude": "Sync from Claude Code ({{count}})",
       "emptyTitle": "No user Agents yet",
       "emptyDescription": "Sub-Agents can be delegated by AI to handle specialized tasks.",
-      "newAgentTitle": "New Agent",
       "conflictTitle": "Sync conflict",
       "conflictMessage": "{{count}} Agent(s) already exist. Choose how to proceed:",
       "skipExisting": "Skip existing",

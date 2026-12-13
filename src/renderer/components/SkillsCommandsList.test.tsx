@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandItem, SkillItem } from '../../shared/skillsTypes';
+import { TabApiContext } from '@/context/TabContext';
 import SkillsCommandsList from './SkillsCommandsList';
 
 const apiMocks = vi.hoisted(() => ({
@@ -77,6 +78,21 @@ describe('SkillsCommandsList project capability controls', () => {
       skills: [requiredSkill, { ...optionalSkill, enabled: false }],
       commands: [globalCommand],
     });
+  });
+
+  it('uploads into the selected project from an older chat and opens the saved skill as existing', async () => {
+    const onSelectSkill = vi.fn();
+    const tab = { tabId: 'old', agentDir: '/old', apiGet: vi.fn().mockResolvedValue({ success: true, skills: [], commands: [] }),
+      apiPost: vi.fn().mockResolvedValue({ success: true, folderName: 'uploaded' }), apiPut: vi.fn(), apiDelete: vi.fn() };
+    render(<TabApiContext.Provider value={tab}>
+      <SkillsCommandsList scope="project" agentDir="/selected" onSelectSkill={onSelectSkill} onSelectCommand={vi.fn()} />
+    </TabApiContext.Provider>);
+    fireEvent.click((await screen.findAllByRole('button', { name: /新建/ }))[0]!);
+    const file = new File(['# Skill'], 'uploaded.md');
+    fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+    await waitFor(() => expect(onSelectSkill).toHaveBeenCalledWith('uploaded', 'project'));
+    expect(tab.apiGet).toHaveBeenCalledWith('/api/project-capabilities?agentDir=%2Fselected');
+    expect(tab.apiPost).toHaveBeenCalledWith('/api/skill/upload', expect.objectContaining({ scope: 'project', agentDir: '/selected' }));
   });
 
   it('keeps the same cards on refresh and discards an older result', async () => {

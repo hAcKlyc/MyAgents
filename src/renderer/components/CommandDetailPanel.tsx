@@ -61,8 +61,6 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
         }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-        // Track if we're in tab context (stable boolean)
-        const isInTabContext = !!tabState;
         const [loading, setLoading] = useState(true);
         const [saving, setSaving] = useState(false);
         const [command, setCommand] = useState<CommandDetail | null>(null);
@@ -96,8 +94,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             const loadCommand = async () => {
                 setLoading(true);
                 try {
-                    // When using Tab API, no need to pass agentDir (sidecar already has it)
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const response = await api.get<{ success: boolean; command: CommandDetail; error?: string }>(
                         `/api/command-item/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                     );
@@ -122,7 +119,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 }
             };
             loadCommand();
-        }, [name, scope, agentDir, api, isInTabContext]);
+        }, [name, scope, agentDir, api]);
 
         const handleEdit = useCallback((field?: 'name' | 'description' | 'body') => {
             setFocusField(field || 'name');
@@ -169,10 +166,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
 
                 const currentFileName = command.fileName || name;
 
-                // When using Tab API, no need to pass agentDir (sidecar already has it)
-                const payload = isInTabContext
-                    ? { scope, frontmatter, body }
-                    : { scope, frontmatter, body, ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+                const payload = { scope, frontmatter, body, ...(scope === 'project' && agentDir ? { agentDir } : {}) };
 
                 const response = await api.put<{ success: boolean; error?: string }>(
                     `/api/command-item/${encodeURIComponent(currentFileName)}`,
@@ -196,14 +190,14 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             } finally {
                 setSaving(false);
             }
-        }, [command, name, scope, agentDir, commandName, description, body, onSaved, api, isInTabContext, t]);
+        }, [command, name, scope, agentDir, commandName, description, body, onSaved, api, t]);
 
         const handleDelete = useCallback(async () => {
             if (!command) return;
             setDeleting(true);
             try {
                 const currentFileName = command.fileName || name;
-                const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                 const response = await api.delete<{ success: boolean; error?: string }>(
                     `/api/command-item/${encodeURIComponent(currentFileName)}?scope=${scope}${agentDirParam}`
                 );
@@ -219,7 +213,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 setDeleting(false);
                 setShowDeleteConfirm(false);
             }
-        }, [command, name, scope, agentDir, onDeleted, api, isInTabContext, t]);
+        }, [command, name, scope, agentDir, onDeleted, api, t]);
 
         // Phase D.5: command.path is an absolute path; route through the
         // dedicated `cmd_open_path_external` invoke (validates home/tmp prefix)

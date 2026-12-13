@@ -62,8 +62,6 @@ export default function SkillsCommandsList({
         return { get: globalApiGet, post: globalApiPost };
     }, [apiGet, apiPost]);
 
-    // Track if we're in tab context (stable boolean that won't change)
-    const isInTabContext = !!tabState;
     const [loadState, setLoadState] = useState<'initial' | 'refreshing' | 'ready'>('initial');
     const loadRequests = useRef({ id: 0 });
     const refreshing = loadState === 'refreshing';
@@ -77,13 +75,16 @@ export default function SkillsCommandsList({
     const [newItemName, setNewItemName] = useState('');
     const [newItemDescription, setNewItemDescription] = useState('');
     const [creating, setCreating] = useState(false);
+    // An existing chat keeps its original directory after a project moves.
+    // Use the selected project for every operation, including Tab API calls.
+    const target = useMemo(() => scope === 'project' && agentDir ? { scope, agentDir } : { scope }, [scope, agentDir]);
+
     // Build endpoint with optional agentDir (same pattern as SystemPromptsPanel)
     const buildEndpoint = useCallback((path: string) => {
-        if (isInTabContext) return path;
         if (!agentDir) return path;
         const sep = path.includes('?') ? '&' : '?';
         return `${path}${sep}agentDir=${encodeURIComponent(agentDir)}`;
-    }, [isInTabContext, agentDir]);
+    }, [agentDir]);
 
     // Project scope is the effective project view: local plus global
     // candidates after winner resolution and persisted overrides.
@@ -141,7 +142,7 @@ export default function SkillsCommandsList({
             }>('/api/project-capability/toggle', {
                 capabilityId,
                 enabled,
-                ...(!isInTabContext && agentDir ? { agentDir } : {}),
+                ...(agentDir ? { agentDir } : {}),
             });
             if (!response.success || !response.skills || !response.commands) {
                 throw new Error(response.error || tRef.current('agentSettings.common.saveFailed'));
@@ -165,7 +166,7 @@ export default function SkillsCommandsList({
                 return next;
             });
         }
-    }, [agentDir, api, commands, isInTabContext, loadData, refreshing, savingCapabilityIds.size, scope, skills]);
+    }, [agentDir, api, commands, loadData, refreshing, savingCapabilityIds.size, scope, skills]);
 
     useEffect(() => {
         const requests = loadRequests.current;
@@ -177,11 +178,7 @@ export default function SkillsCommandsList({
     // 快速创建技能并立即进入编辑模式
     const handleQuickCreateSkill = useCallback(async (tempName: string) => {
         try {
-            // When using Tab API, no need to pass agentDir (sidecar already has it)
-            // When using global API, pass agentDir for project scope
-            const payload = isInTabContext
-                ? { name: tempName, scope, description: '' }
-                : { name: tempName, scope, description: '', ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+            const payload = { ...target, name: tempName, description: '' };
 
             const response = await api.post<{ success: boolean; error?: string; folderName?: string }>('/api/skill/create', payload);
             if (response.success) {
@@ -196,7 +193,7 @@ export default function SkillsCommandsList({
         } catch {
             toastRef.current.error(tRef.current('agentSettings.common.createFailed'));
         }
-    }, [scope, agentDir, loadData, onSelectSkill, api, isInTabContext]);
+    }, [scope, target, loadData, onSelectSkill, api]);
 
     // 上传技能文件
     const handleUploadSkill = useCallback(async (file: File) => {
@@ -214,7 +211,7 @@ export default function SkillsCommandsList({
                     }>('/api/skill/upload', {
                         filename: file.name,
                         content: base64Content,
-                        scope
+                        ...target
                     });
 
                     if (response.success) {
@@ -225,7 +222,7 @@ export default function SkillsCommandsList({
                         loadData();
                         // 进入新创建的技能详情页
                         if (response.folderName) {
-                            onSelectSkill(response.folderName, scope, true);
+                            onSelectSkill(response.folderName, scope);
                         }
                         window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
                     } else {
@@ -242,7 +239,7 @@ export default function SkillsCommandsList({
         } catch (err) {
             toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.uploadFailed'));
         }
-    }, [scope, loadData, onSelectSkill, api]);
+    }, [scope, target, loadData, onSelectSkill, api]);
 
     // 从 URL 安装 skill — 走 Tab-scoped API，scope 来自 props，
     // 所以工作区入口会装到 <workspace>/.claude/skills/ 而不是全局 ~/.myagents/skills/
@@ -253,11 +250,11 @@ export default function SkillsCommandsList({
         ): Promise<InstallFromUrlResponse> => {
             return api.post<InstallFromUrlResponse>('/api/skill/install-from-url', {
                 url,
-                scope,
+                ...target,
                 confirmedSelection,
             });
         },
-        [api, scope],
+        [api, target],
     );
 
     // 导入文件夹
@@ -270,7 +267,7 @@ export default function SkillsCommandsList({
                 error?: string;
             }>('/api/skill/import-folder', {
                 folderPath,
-                scope
+                ...target
             });
 
             if (response.success) {
@@ -281,7 +278,7 @@ export default function SkillsCommandsList({
                 loadData();
                 // 进入新创建的技能详情页
                 if (response.folderName) {
-                    onSelectSkill(response.folderName, scope, true);
+                    onSelectSkill(response.folderName, scope);
                 }
                 window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
             } else {
@@ -290,7 +287,7 @@ export default function SkillsCommandsList({
         } catch (err) {
             toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.importFailed'));
         }
-    }, [scope, loadData, onSelectSkill, api]);
+    }, [scope, target, loadData, onSelectSkill, api]);
 
     const handleCreateCommand = useCallback(async () => {
         if (!newItemName.trim()) return;
@@ -298,7 +295,7 @@ export default function SkillsCommandsList({
         try {
             const response = await api.post<{ success: boolean; error?: string }>('/api/command-item/create', {
                 name: newItemName.trim(),
-                scope,
+                ...target,
                 description: newItemDescription.trim() || undefined
             });
             if (response.success) {
@@ -316,7 +313,7 @@ export default function SkillsCommandsList({
         } finally {
             setCreating(false);
         }
-    }, [newItemName, newItemDescription, scope, loadData, api]);
+    }, [newItemName, newItemDescription, target, loadData, api]);
 
     if (loadState === 'initial') {
         return <>
@@ -370,7 +367,7 @@ export default function SkillsCommandsList({
                         loadData();
                         if (folderNames.length === 1) {
                             toastRef.current.success(tRef.current('agentSettings.skillCommandList.installedSingle', { name: folderNames[0] }));
-                            onSelectSkill(folderNames[0], scope, true);
+                            onSelectSkill(folderNames[0], scope);
                         } else {
                             toastRef.current.success(tRef.current('agentSettings.skillCommandList.installedMultiple', { count: folderNames.length }));
                         }
