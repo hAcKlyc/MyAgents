@@ -73,10 +73,6 @@ export function TaskStatusBadge({ status, executionState, compact }: Props) {
       ? t(`tasks.rowState.${status}`)
       : t(`badges.status.${status}`);
   const size = 'text-xs'; // compact 与常规已同档（Part 1 合并 10→11→12 的遗留三元塌缩）
-  // Fixed height + leading-none so TaskStatusBadge and TaskCategoryBadge
-  // render at identical pixel sizes side-by-side. TaskCategoryBadge
-  // carries an h-3 icon which stretches its intrinsic line height; we
-  // clamp both here so the row stays tidy.
   const height = compact ? 'h-[18px]' : 'h-5';
   const padding = compact ? 'px-1.5' : 'px-2';
   return (

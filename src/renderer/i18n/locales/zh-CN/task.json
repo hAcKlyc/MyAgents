@@ -956,8 +956,6 @@
     "yes": "是",
     "no": "否",
     "switchAlwaysWarning": "保存后 command checkpoint、健康状态和待投送事件将不再使用，并由平台清理。",
-    "badge": "命令感知",
-    "badgeTitle": "该任务在唤醒 AI 前运行本地命令检测",
     "runtimeTitle": "命令检测",
     "health": {
       "waiting": "等待中",
@@ -994,15 +992,6 @@
     }
   },
   "badges": {
-    "category": {
-      "loop": "目标模式",
-      "once": "一次性",
-      "recurring": "周期",
-      "scheduled": "定时",
-      "legacyLoop": "旧 Loop",
-      "legacy": "遗留",
-      "legacyTask": "遗留任务"
-    },
     "status": {
       "archived": "已归档",
       "blocked": "已阻塞",
@@ -1018,12 +1007,6 @@
       "running": "正在执行",
       "stopping": "停止中",
       "stop_failed": "停止未确认"
-    },
-    "origin": {
-      "directLabel": "直接派发",
-      "directTitle": "直接派发：以记录原文为 task.md",
-      "alignedLabel": "对齐讨论",
-      "alignedTitle": "由 AI 讨论确认后创建"
     }
   }
 }

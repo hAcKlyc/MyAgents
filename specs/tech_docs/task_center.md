@@ -167,6 +167,6 @@ Goal 是 Session 级状态而非 Task 执行模式：
 
 - **Agent 状态订阅**：`cmd_all_agents_status` 实时数据归 Rust。前端统一复用 `taskCenterStore` 的 `agentStatuses` 切片，`useAgentStatuses` 仅作窄订阅（多个 Chat 共享单次 5 秒轮询与状态变更事件监听，TaskCenter 复用该入口不重复发周期请求）；以递增序号防止慢响应覆盖新状态，最后一个订阅退出时释放监听与定时器。
 - **智能创建与讨论持久化**：App Shell 仅挂载单个 `DispatchTaskDialog`，确认前不写 Task。讨论原始输入由 Rust 写入 `task-discussions/<discussionId>/input.json`（含正文、typed `TASK_DISCUSSION` 范围、必需 Skill 契约与 `clientRequestId`），Tab 仅存 locator 且不从磁盘自动重发；HTTP 回执不代表已落盘，真实用户历史到达后接管恢复，原始文件保留至显式清理。文字 Record 直接携带全文，音频 Record 引用源目录刷新的唯一 `content.md`。
-- **交互式编辑**：`cmd_task_update` 经 `TaskApplication::update_from_editor` 在任务控制锁内提交差量。已启用任务允许改配置，变更调度参数时先校验，落盘后唤醒调度器。到点执行前在锁内复核计划，避免按旧时间派发。普通管理入口与 Cron 保留原有更新限制。
+- **交互式编辑**：`cmd_task_update` 经 `TaskApplication::update_from_editor` 在任务控制锁内提交差量。已启用任务允许改配置，变更调度参数时先校验，落盘后唤醒调度器。调度器在下次执行与截止时间中取较早者唤醒，派发前在锁内复核计划和结束条件。已持久化的待投递事件优先恢复。普通管理入口与 Cron 保留原有更新限制。
 - **执行中的保存**：编辑器只保留本地草稿，用户明确保存后才等待执行占用释放，事件触发更新并定时补查。撤回等待不改变任务。未确认终止或命令事件尚未投递时，后端拒绝写入，前端保留草稿。没有持久化的待保存队列。
-- **列表与详情边界**：手动编辑只写完整 `task.md`，`workspaceId + workspacePath` 同锁成对更新，周期字段不得渗入一次性 Task。Record 区仅订阅 `RecordStore` 变更事件；Task 分桶为只读状态映射；详情路由使用递增代次，确保页面已激活时仍响应新的 Task / Comment 跳转。
+- **列表与详情边界**：修改正文时提交完整 `task.md` 和打开时读取的 `expectedPrompt`。锁内校验原文，冲突时保留草稿，任务索引写入失败时尝试恢复原文。`workspaceId + workspacePath` 同锁成对更新，周期字段不得渗入一次性 Task。记录页监听 `record:changed` 刷新内容和转写检索结果，并监听 `task:status-changed` 更新派生任务关联；Task 分桶为只读状态映射；详情路由使用递增代次，确保页面已激活时仍响应新的 Task / Comment 跳转。

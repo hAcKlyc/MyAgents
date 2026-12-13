@@ -143,7 +143,6 @@ export function formatTurnCount(
 
 /**
  * "刚刚" / "N 分钟前" / "N 小时前" / "N 天前" / fallback 日期.
- * Shared by RecentThoughtsRow, TaskListRow, TaskCardItem, SummaryCard.
  *
  * Canonical form uses a space between the number and the CJK unit
  * (e.g. `"5 分钟前"` not `"5分钟前"`) per W3C Chinese typography

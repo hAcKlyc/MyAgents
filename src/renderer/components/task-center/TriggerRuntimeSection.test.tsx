@@ -46,7 +46,8 @@ vi.mock('./SummaryCard', () => ({ SummaryCard: ({ trigger }: { trigger?: React.R
 vi.mock('./TaskDocBlock', () => ({
   TaskDocBlock: ({ doc }: { doc: string }) => <div>doc:{doc}</div>,
 }));
-vi.mock('./TaskEditPanel', () => ({ TaskEditPanel: () => <div /> }));
+vi.mock('./TaskEditPanel', () => ({ TaskEditPanel: ({ conflict, onCancel }: { conflict?: boolean; onCancel: () => void }) =>
+  <button onClick={onCancel}>{conflict ? '草稿冲突' : '编辑中'}</button> }));
 vi.mock('./TaskCommentTimeline', () => ({
   TaskCommentTimeline: ({
     targetCommentId,
@@ -146,6 +147,17 @@ describe('TriggerRuntimeSection', () => {
     detailApiMocks.taskGet.mockResolvedValue({ ...task, workspaceId: 'another' });
     render(<TaskDetailOverlay task={task} inWorkspace={next => next.workspaceId === task.workspaceId} onClose={onClose} />);
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  });
+
+  it('keeps an editor open on external reassignment until its draft is dismissed', async () => {
+    const task = commandTask();
+    const onClose = vi.fn();
+    detailApiMocks.taskGet.mockResolvedValue({ ...task, workspaceId: 'another' });
+    render(<TaskDetailOverlay task={task} startEditing inWorkspace={next => next.workspaceId === task.workspaceId} onClose={onClose} />);
+    const cancel = await screen.findByText('草稿冲突');
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(cancel);
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it('dismisses the drawer before settings when the owner tab is restored', () => {

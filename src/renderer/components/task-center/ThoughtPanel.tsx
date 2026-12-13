@@ -2,7 +2,7 @@
 
 import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import CustomSelect from '@/components/CustomSelect';
 import type { ListTarget } from '@/features/task-center/tabContract';
 import { thoughtGet } from '@/api/taskCenter';
@@ -112,16 +112,14 @@ export function ThoughtPanel({
   // v0.2.16: archive view filter. Default 'active' — archived thoughts
   // are soft-hidden from the panel until the user flips this toggle.
   const [viewMode, setViewMode] = useState<'active' | 'archived'>('active');
-  // `searchFocused` opens the tag-cloud panel below the search pill when
-  // the user has focused the input without typing anything yet — gives
-  // them a shortcut to "oh, pick a tag" vs. "type a search". Set on
-  // focus, cleared on blur; the blur is delayed by a frame so clicking
-  // a cloud tag doesn't get swallowed.
   const input = useRef<ThoughtInputHandle>(null);
   const list = useRef<VirtuosoHandle>(null);
   const [notice, setNotice] = useState<Thought | null>(null);
   const [revealId, setRevealId] = useState<string>();
   const [limitedSearch, setLimitedSearch] = useState(false);
+  const [transcriptRevision, setTranscriptRevision] = useState(0);
+  const audioQuery = kindFilter === 'text' || refreshKey === '0' ? '' : query.trim();
+  const searching = !!audioQuery && !recordSearchHits && !limitedSearch;
   const reveal = useCallback((note: Thought) => {
     setActiveTag(null);
     setQuery('');
@@ -245,7 +243,7 @@ export function ThoughtPanel({
 
   useEffect(() => {
     setLimitedSearch(false);
-    const needle = query.trim();
+    const needle = audioQuery;
     if (!needle) {
       setRecordSearchHits(null);
       return;
@@ -271,7 +269,7 @@ export function ThoughtPanel({
     return () => {
       cancelled = true;
     };
-  }, [query]);
+  }, [audioQuery, transcriptRevision, refreshKey]);
 
   // When a task transitions (including creation → convertedTaskIds backlink on
   // its source thought), refetch so "已派生 N 个任务" count stays live.
@@ -294,13 +292,16 @@ export function ThoughtPanel({
     void listenWithCleanup<RecordChange>(
       'record:changed',
       ({ payload }) => {
-        if (payload.kind === 'transcript') return;
+        if (payload.kind === 'transcript') {
+          if (audioQuery) setTranscriptRevision(value => value + 1);
+          return;
+        }
         void reload();
       },
       ac.signal,
     );
     return () => ac.abort();
-  }, [reload]);
+  }, [reload, audioQuery]);
 
   const handleCardChanged = useCallback(
     (prevId: string, next: Thought | null) => {
@@ -438,18 +439,25 @@ export function ThoughtPanel({
   const { projects } = useConfig();
   const tagCandidates = useThoughtTagCandidates(thoughts, projects);
 
-  // Search panel shows the tag cloud only when the user has focused the
-  // search input AND hasn't narrowed by text or picked a tag yet. Typing
-  // text or selecting a tag collapses the cloud (animated) so the result
-  // list takes over.
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return thoughts.filter((t) => {
-      if (activeTag && !t.tags.some((x) => x === activeTag)) return false;
-      if (needle && !t.content.toLowerCase().includes(needle)) return false;
-      return true;
-    });
-  }, [thoughts, query, activeTag]);
+  const matchesNote = useCallback((note: Thought) =>
+    (!activeTag || note.tags.includes(activeTag)) &&
+    note.content.toLowerCase().includes(query.trim().toLowerCase()), [query, activeTag]);
+  const filtered = useMemo(() => thoughts.filter(matchesNote), [thoughts, matchesNote]);
+
+  // Create and merge can resolve after the user has changed the visible scope.
+  const onSavedNote = useRef<(note: Thought, removed?: string[]) => void>(() => {});
+  useLayoutEffect(() => {
+    onSavedNote.current = (note, removed = []) => {
+      const inScope = !!note.archived === (viewMode === 'archived');
+      setThoughts(prev => {
+        const remaining = prev.filter(row => row.id !== note.id && !removed.includes(row.id));
+        return inScope ? [note, ...remaining] : remaining;
+      });
+      const visible = inScope && kindFilter !== 'audio' && matchesNote(note);
+      setNotice(visible ? null : note);
+      setRevealId(visible ? note.id : undefined);
+    };
+  }, [viewMode, kindFilter, matchesNote]);
 
   const filteredAudio = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -548,12 +556,7 @@ export function ThoughtPanel({
       const successfullyDeletedIds = orderedIds.filter(
         (id) => !failedIds.has(id),
       );
-      setThoughts((prev) => {
-        const dropped = prev.filter(
-          (t) => !successfullyDeletedIds.includes(t.id),
-        );
-        return [merged, ...dropped];
-      });
+      onSavedNote.current(merged, successfullyDeletedIds);
       setSelectedIds(new Set());
       setSelectMode(false);
       if (failedSourceDeletes.length === 0) {
@@ -749,14 +752,7 @@ export function ThoughtPanel({
       <div className="mb-2 shrink-0">
         <ThoughtInput
           ref={input}
-          onCreated={note => {
-            if (viewMode === 'active') setThoughts(prev => [note, ...prev.filter(row => row.id !== note.id)]);
-            const hidden = viewMode === 'archived' || kindFilter === 'audio'
-              || (activeTag && !note.tags.includes(activeTag))
-              || !note.content.toLowerCase().includes(query.trim().toLowerCase());
-            setNotice(hidden ? note : null);
-            if (!hidden) setRevealId(note.id);
-          }}
+          onCreated={note => onSavedNote.current(note)}
           existingTags={tagCandidates}
           placeholder={t('records.inputHint')}
           autoFocus={autoFocusInput}
@@ -788,11 +784,11 @@ export function ThoughtPanel({
             </button>
           </div>
         )}
-        {loading ? (
+        {loading || (searching && !visibleItems.length) ? (
           <div className="py-8 text-center text-sm text-[var(--ink-muted)]">
             {t('common.loading')}
           </div>
-        ) : visibleItems.length === 0 ? (
+        ) : visibleItems.length === 0 ? loadError ? null : (
           <div className="py-12 text-center text-sm text-[var(--ink-muted)]">
             {thoughts.length + audioRecords.length === 0
               ? viewMode === 'archived'

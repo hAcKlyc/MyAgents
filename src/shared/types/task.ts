@@ -539,6 +539,8 @@ export interface TaskUpdateInput {
    * context for every ordinary Task, including legacy ai-aligned rows.
    */
   prompt?: string;
+  /** Original body for conflict detection when editing task.md. */
+  expectedPrompt?: string;
 }
 
 /** Response from `cmd_task_get_run_stats` — aggregated telemetry for the task detail overlay. */

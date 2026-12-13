@@ -498,6 +498,7 @@ async fn reconcile_existing_job(
         notification: Some(desired_notification),
         notification_patch: None,
         prompt: Some(spec.prompt.clone()),
+        expected_prompt: None,
     };
     task::validate_task_update_execution_routing(store.data_dir(), &existing, &update)?;
     if matches!(existing.status, TaskStatus::Running | TaskStatus::Verifying) {

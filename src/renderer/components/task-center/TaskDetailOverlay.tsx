@@ -4,6 +4,7 @@
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { locateInList } from '@/features/task-center/navigation';
 import type { SessionMetadata } from '@/api/sessionClient';
+import { resolveEffectiveRuntime } from '@/../shared/types/runtime';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
 import { dismissTopmost } from '@/utils/closeLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -180,15 +181,18 @@ export function TaskDetailOverlay({
   // A local edit or external update may move this task to another Agent.
   const closePanel = useRef(onClose);
   closePanel.current = onClose;
-  const applySnapshot = useCallback((next: Task) => {
+  const [editConflict, setEditConflict] = useState(false);
+  const applySnapshot = useCallback((next: Task, savedLocally = false) => {
     if (!isMountedRef.current) return false;
     if (next.deleted || next.status === 'deleted' || (inWorkspace && !inWorkspace(next))) {
-      closePanel.current();
+      if (editing && !savedLocally) setEditConflict(true);
+      else closePanel.current();
       return false;
     }
+    setEditConflict(false);
     setTask(next);
     return true;
-  }, [inWorkspace]);
+  }, [inWorkspace, editing]);
 
   const fetchLatestTask = useCallback(async () => {
     const generation = ++taskFetchGenerationRef.current;
@@ -242,17 +246,26 @@ export function TaskDetailOverlay({
   // produces a no-op patch that only confuses the user.
   const hasMeaningfulOverride =
     !!task.model || (!!task.permissionMode && task.permissionMode !== "auto");
-  const canSyncToAgent = !!agentId && hasMeaningfulOverride;
+  const agent = config.agents?.find(item => item.id === agentId);
+  const runtime = agent && resolveEffectiveRuntime(agent.runtime, agent.runtimePreference,
+    agent.runtimeConfig?.source, agent.providerId, undefined, config.defaultIntegratedRuntime);
+  // This action only patches the model and permission fields. Never switch
+  // providers or write an external Runtime's model into the integrated slot.
+  const canSyncToAgent = !!agent && hasMeaningfulOverride &&
+    (!task.providerId || task.providerId === agent.providerId) &&
+    (!task.runtime || task.runtime === runtime) &&
+    (!task.model || runtime === 'builtin' || runtime === 'dsh');
   const isDangerousSync = task.permissionMode === "fullAgency";
 
   const doSyncToAgent = useCallback(async () => {
-    if (!agentId) return;
+    if (!agentId || !canSyncToAgent) return;
     setSyncing(true);
     try {
       const patch: { model?: string; permissionMode?: string } = {};
       if (task.model) patch.model = task.model;
       if (task.permissionMode) patch.permissionMode = task.permissionMode;
-      await patchAgentConfig(agentId, patch);
+      const updated = await patchAgentConfig(agentId, patch);
+      if (!updated) throw new Error(t('edit.conflict'));
       if (!isMountedRef.current) return;
       toast.success(t("detail.syncSuccess"));
       setShowSyncConfirm(false);
@@ -262,7 +275,7 @@ export function TaskDetailOverlay({
     } finally {
       if (isMountedRef.current) setSyncing(false);
     }
-  }, [agentId, task.model, task.permissionMode, toast, t]);
+  }, [agentId, canSyncToAgent, task.model, task.permissionMode, toast, t]);
 
   // Refetch on mount so we show the latest statusHistory (in case UI was out of sync).
   useEffect(() => {
@@ -509,7 +522,7 @@ export function TaskDetailOverlay({
 
   const onEditSaved = useCallback(
     (next: Task) => {
-      if (!applySnapshot(next)) return;
+      if (!applySnapshot(next, true)) return;
       onChanged?.(next);
       setEditing(false);
       void fetchLatestTask().catch(error => setErr(extractErrorMessage(error)));
@@ -520,8 +533,9 @@ export function TaskDetailOverlay({
   );
 
   const onEditCancel = useCallback(() => {
-    setEditing(false);
-  }, []);
+    if (editConflict) closePanel.current();
+    else setEditing(false);
+  }, [editConflict]);
 
   return (
     <>
@@ -813,6 +827,7 @@ export function TaskDetailOverlay({
           {editing && (
             <TaskEditPanel
               task={task}
+              conflict={editConflict}
               closeRef={closeEditor}
               refreshTask={fetchLatestTask}
               onSaved={onEditSaved}

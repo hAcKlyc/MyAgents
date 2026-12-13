@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RecordSummary } from '@/../shared/types/record';
@@ -216,6 +216,33 @@ describe('ThoughtPanel Record search', () => {
     ).toBeInTheDocument();
   });
 
+  it('keeps a late save out of the archived view and provides a reveal action', async () => {
+    let finish!: (note: typeof NOTE) => void;
+    mocks.thoughtCreate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    mocks.recordList.mockResolvedValue([]);
+    render(<ThoughtPanel />);
+    const composer = screen.getByPlaceholderText('此刻的想法是…');
+    fireEvent.change(composer, { target: { value: NOTE.content } });
+    fireEvent.keyDown(composer, { key: 'Enter', metaKey: true });
+    fireEvent.click(screen.getByText('全部记录'));
+    fireEvent.click(await screen.findByText('已归档'));
+    await screen.findByText('还没有已归档的记录');
+    await act(async () => finish(NOTE));
+    expect(screen.queryByText(NOTE.content)).toBeNull();
+    expect(screen.getByText('查看')).toBeVisible();
+  });
+
+  it('waits for transcript hits before announcing an empty search', async () => {
+    mocks.searchRecords.mockImplementationOnce(() => new Promise(() => {}));
+    const view = render(<ThoughtPanel />);
+    await screen.findByText(AUDIO_RECORD.title);
+    fireEvent.change(screen.getByPlaceholderText('搜索记录…'), { target: { value: 'roadmap' } });
+    expect(screen.queryByText('没有匹配的记录')).toBeNull();
+    expect(screen.getByText('加载中…')).toBeVisible();
+    view.rerender(<ThoughtPanel refreshKey="returned" />);
+    expect(await screen.findByText('Alice: roadmap decision')).toBeInTheDocument();
+  });
+
   it('preserves the last usable records when one side of a refresh fails', async () => {
     const { rerender } = render(<ThoughtPanel refreshKey="initial" />);
     await screen.findByText(AUDIO_RECORD.title);
@@ -242,5 +269,6 @@ describe('ThoughtPanel Record search', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/暂时未能加载/);
     expect(screen.queryByText(AUDIO_RECORD.title)).not.toBeInTheDocument();
+    expect(screen.queryByText('还没有已归档的记录')).toBeNull();
   });
 });

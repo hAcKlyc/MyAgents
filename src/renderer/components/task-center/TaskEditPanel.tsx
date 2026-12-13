@@ -68,6 +68,7 @@ import { extractErrorMessage } from './errors';
 
 export interface TaskEditPanelProps {
   task: Task;
+  conflict?: boolean;
   closeRef?: React.Ref<() => void>;
   refreshTask?: () => Promise<Task | null>;
   onSaved: (next: Task) => void;
@@ -159,6 +160,7 @@ function taskToDraft(task: Task, taskMd: string): Draft {
 
 export function TaskEditPanel({
   task,
+  conflict,
   closeRef,
   refreshTask,
   onSaved,
@@ -237,15 +239,15 @@ export function TaskEditPanel({
   );
   const sessionOptions = useMemo(
     () => sessions
-      .filter(session => workspace && (session.projectId === undefined
-        ? workspacePathsEqual(session.agentDir, workspace.path) : session.projectId === workspace.id))
+      .filter(session => workspace && workspacePathsEqual(session.agentDir, draft.workspacePath)
+        && (session.projectId === undefined || session.projectId === workspace.id))
       .map((session, index) => ({
         value: session.id,
         label: index === 0
           ? t('trigger.sessionRecent', { title: session.title || session.id })
           : session.title || session.id,
       })),
-    [sessions, t, workspace],
+    [sessions, t, workspace, draft.workspacePath],
   );
   const preservesLegacyMissingBinding =
     task.runMode === 'single-session' &&
@@ -275,6 +277,7 @@ export function TaskEditPanel({
   }, []);
 
   const errors = useMemo(() => {
+    if (conflict) return [t('edit.conflict')];
     const errs: string[] = [];
     if (!isNotificationTargetComplete(draft.notification)) errs.push(t('notifications.completeTarget'));
     if (!draft.name.trim()) errs.push(t('edit.validation.nameRequired'));
@@ -319,7 +322,7 @@ export function TaskEditPanel({
       errs.push(t('edit.validation.endConditionRequired'));
     }
     return errs;
-  }, [draft, task.executionMode, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
+  }, [conflict, draft, task.executionMode, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
 
   const buildEndConditions = useCallback((): EndConditions | undefined => {
     if (!showEndConditions) return undefined;
@@ -402,14 +405,14 @@ export function TaskEditPanel({
       runtimeConfig: draft.runtimeConfig,
     });
     if (draft.name.trim() !== task.name) payload.name = draft.name.trim();
-    if (
-      workspace &&
-      (workspace.id !== task.workspaceId ||
-        !task.workspacePath ||
-        !workspacePathsEqual(workspace.path, task.workspacePath))
-    ) {
+    // Renaming a bound task must not move the preselected session to a
+    // project's new main directory. Explicit reassignment still updates both.
+    const targetPath = isRecurring && draft.runMode === 'single-session'
+      ? draft.workspacePath : workspace?.path;
+    if (workspace && targetPath && (workspace.id !== task.workspaceId ||
+        !task.workspacePath || !workspacePathsEqual(targetPath, task.workspacePath))) {
       payload.workspaceId = workspace.id;
-      payload.workspacePath = workspace.path;
+      payload.workspacePath = targetPath;
     }
 
     if (draft.taskMd !== initialDraftRef.current.taskMd) {
@@ -417,6 +420,7 @@ export function TaskEditPanel({
       // read must not let the user overwrite with whatever's in the
       // textarea (could be the empty default).
       payload.prompt = draft.taskMd;
+      payload.expectedPrompt = initialDraftRef.current.taskMd;
     }
 
     const initial = initialDraftRef.current;
@@ -572,6 +576,8 @@ export function TaskEditPanel({
         } catch (error) {
           setSaveError(extractErrorMessage(error));
         }
+      } else if (message.includes('task_editor_conflict')) {
+        setSaveError(t('edit.conflict'));
       } else {
         setSaveError(message.includes('task_editor_pending_activation') ? t('edit.activationPending') : message);
       }

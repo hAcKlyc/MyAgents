@@ -38,13 +38,12 @@ import { shouldAddOrphanWorkspacePath } from './taskListPanelWorkspace';
 
 import type { LegacyCronRow } from './views/types';
 
-/** Union of what the right-column list renders — a real Task or a legacy cron. */
-type TaskCardLike =
+/** Rows in the shared task list — a real Task or a legacy cron. */
+type TaskListItem =
   | { kind: 'task'; task: Task }
   | { kind: 'legacy-cron'; legacy: LegacyCronRow };
 
 interface Props {
-  highlightTaskId?: string | null;
   onCreateTask: (workspace?: string) => void;
   onWorkspaceFilter?: (tabId: string, path?: string) => void;
   onLeaveSettings?: () => void;
@@ -92,7 +91,7 @@ function RecoveryGroup({ count, scoped, children }: { count: number; scoped: boo
 }
 
 export function TaskListPanel({
-  highlightTaskId, workspacePath, workspaceId, onWorkspaceFilter, onLeaveSettings, onWorkspace, target, tabId, onTargetConsumed,
+  workspacePath, workspaceId, onWorkspaceFilter, onLeaveSettings, onWorkspace, target, tabId, onTargetConsumed,
   refreshKey,
   pendingIntent,
   onSearchIntentConsumed,
@@ -284,28 +283,17 @@ export function TaskListPanel({
 
   // Lifecycle projections are transient, so every Task mutation event refetches
   // the authoritative Task + execution snapshot.
-  // and refetch so every open TaskCenter tab stays in sync with the source of
-  // truth. Guarded on Tauri because `listen` is a Tauri-only import.
   useEffect(() => {
     if (!taskCenterAvailable()) return;
     const ac = new AbortController();
-    for (const event of ['task:updated', 'task:status-changed', 'task:execution-complete', 'task:session-appended', 'task:trigger-checked', 'task:trigger-error', 'cron:execution-state-changed']) {
+    for (const event of ['task:updated', 'task:session-rebound', 'task:status-changed', 'task:execution-complete', 'task:session-appended', 'task:trigger-checked', 'task:trigger-error', 'cron:execution-state-changed']) {
       void listenWithCleanup(event, () => {
         void reload();
       }, ac.signal);
     }
-    void listenWithCleanup<{ taskId?: string }>('task:session-rebound', (event) => {
-      void reload();
-      if (event.payload?.taskId) {
-        toastRef.current.success(t('tasks.sessionRecreated'));
-      }
-    }, ac.signal);
     return () => ac.abort();
-  }, [reload, t]);
+  }, [reload]);
 
-  // ── Per-task action handlers. Shared by card and list views via callbacks.
-  // Each one toggles `pendingIds[id]` around the RPC so only that one card
-  // disables its buttons while the request is in flight.
   const runAction = useCallback(
     async (taskId: string, label: string, fn: () => Promise<unknown>) => {
       setPendingIds((prev) => {
@@ -415,12 +403,13 @@ export function TaskListPanel({
     const grouped = filterTasks(native);
     const archived = legacy.filter(row => (!scope || workspacePathsEqual(row.workspacePath, scope)) &&
       (!needle || match(row.name) || match(row.workspacePath)));
-    const rows = (items: Task[]): TaskCardLike[] => items.map(task => ({ kind: 'task', task }));
+    const rows = (items: Task[]): TaskListItem[] => items.map(task => ({ kind: 'task', task }));
     const history = rows(grouped.archived).concat(archived.map(row => ({ kind: 'legacy-cron', legacy: row })));
-    if (sort === 'priority') {
-      const date = (row: TaskCardLike) => row.kind === 'task' ? row.task.updatedAt : row.legacy.updatedAt;
-      history.sort((a, b) => date(b) - date(a));
-    }
+    const date = (row: TaskListItem) => row.kind === 'task' ? row.task.updatedAt : row.legacy.updatedAt;
+    const label = (row: TaskListItem) => row.kind === 'task' ? workspaceName(row.task)
+      : row.legacy.workspacePath.split(/[\\/]/).pop() || '—';
+    // Archived rows have no next tick, including pre-migration cron jobs.
+    history.sort((a, b) => (sort === 'workspace' ? label(a).localeCompare(label(b)) : 0) || date(b) - date(a));
     return { current: rows(grouped.current), attentionCount: grouped.attention.length, done: rows(grouped.done), archived: history };
   }, [tasks, legacy, query, scope, sort, workspaceName, inWorkspace, workspacePath, filterKey]);
 
@@ -526,7 +515,7 @@ export function TaskListPanel({
     setSelectedTask(t);
   };
 
-  const renderRow = (c: TaskCardLike) => {
+  const renderRow = (c: TaskListItem) => {
     if (c.kind === 'task') {
       const t = c.task;
       return (
@@ -538,7 +527,6 @@ export function TaskListPanel({
           project={getProject(t)}
           workspaceName={workspaceName(t)}
           onWorkspace={() => { const project = getProject(t); if (project) onWorkspace?.(project.path, project.id); }}
-          highlighted={highlightTaskId === t.id}
           busy={pendingIds.has(t.id)}
           onOpen={() => openTaskDetail(t)}
           onEdit={() => openTaskForEdit(t)}

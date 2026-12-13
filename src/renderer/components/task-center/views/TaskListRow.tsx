@@ -19,7 +19,6 @@ export interface TaskListRowProps {
   project?: Project;
   workspaceName?: string;
   onWorkspace?: () => void;
-  highlighted?: boolean;
   busy?: boolean;
   onOpen: () => void;
   onEdit?: () => void;
@@ -30,7 +29,7 @@ export interface TaskListRowProps {
 }
 
 export function TaskListRow(props: TaskListRowProps) {
-  const { task, legacy, highlighted, busy, onOpen, onEdit, onRun, onStop, onRerun, onDelete } = props;
+  const { task, legacy, busy, onOpen, onEdit, onRun, onStop, onRerun, onDelete } = props;
   const { t, i18n } = useTranslation('task');
   const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
   const isLegacy = !!legacy && !task;
@@ -77,7 +76,7 @@ export function TaskListRow(props: TaskListRowProps) {
           onOpen();
         }
       }}
-      className={'task-list-row group cursor-pointer text-left text-sm transition-colors hover:bg-[var(--hover-bg)] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ' + (highlighted ? 'bg-[var(--accent-warm-subtle)]' : '')}>
+      className="task-list-row group cursor-pointer text-left text-sm transition-colors hover:bg-[var(--hover-bg)] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)]">
       <div className="flex min-w-0 items-center gap-3">
         {!props.scoped && (canOpenWorkspace
           ? <button type="button" className="task-list-avatar rounded-lg hover:bg-[var(--hover-bg)]" title={workspacePath} aria-label={workspace} onClick={openWorkspace}>{avatar}</button>
@@ -137,9 +136,6 @@ export function TaskListRow(props: TaskListRowProps) {
   );
 }
 
-/** Best guess at the "kind" of a legacy cron from its schedule shape —
- *  same logic as TaskCardItem; kept local so the two files stay
- *  independent of each other's internals. */
 function inferLegacyCategory(legacy?: LegacyCronRow): TaskExecutionMode {
   if (!legacy) return 'once';
   const sched = (legacy.raw as { schedule?: { kind?: string } }).schedule;

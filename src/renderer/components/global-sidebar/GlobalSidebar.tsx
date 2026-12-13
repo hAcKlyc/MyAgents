@@ -1419,7 +1419,7 @@ export default memo(function GlobalSidebar({
             const item = items[id];
             return <div key={id} className="group/task-create relative">
               <SidebarNavButton expanded={expanded} active={item.active} disabled={item.disabled} icon={item.icon} label={item.label} onClick={item.open} />
-              {id === 'tasks' && attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className={'pointer-events-none absolute right-1 text-xs text-[var(--accent)] ' + (expanded ? 'top-1.5 pr-1 group-hover/task-create:opacity-0 group-focus-within/task-create:opacity-0' : 'top-0')}>{attention}</span>}
+              {id === 'tasks' && attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className={'pointer-events-none absolute right-1 text-xs text-[var(--accent)] group-hover/task-create:opacity-0 group-focus-within/task-create:opacity-0 ' + (expanded ? 'top-1.5 pr-1' : 'top-0')}>{attention}</span>}
               {id === 'tasks' && (
               <span className={expanded ? "absolute right-1 top-1" : "absolute -right-1 top-0 scale-75"}>
                 <Tip

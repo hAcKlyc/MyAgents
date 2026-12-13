@@ -2017,7 +2017,9 @@ async fn run_scheduler_loop(
                 }
             }
         }
-        if !sleep_until_wallclock_or_wakeup(target, &wakeup).await {
+        // A deadline may fall before the next cron tick or detector retry.
+        let wake_at = schedule_wakeup_at(&task, target);
+        if !sleep_until_wallclock_or_wakeup(wake_at, &wakeup).await || wake_at < target {
             continue;
         }
 
@@ -2169,6 +2171,12 @@ async fn run_one(
             )
             .await;
         }
+    }
+
+    // Recheck under control after sleeping (including a machine resume).
+    // A previously committed pending activation takes precedence above.
+    if end_condition_reached(&task) {
+        return Ok(RunDisposition::Continue);
     }
 
     if task.effective_trigger().is_command() {
@@ -3114,6 +3122,14 @@ async fn block_task_with_control_held(
         )
         .await
         .map(|_| ())
+}
+
+fn schedule_wakeup_at(task: &Task, target: DateTime<Utc>) -> DateTime<Utc> {
+    task.end_conditions
+        .as_ref()
+        .and_then(|conditions| conditions.deadline)
+        .and_then(DateTime::from_timestamp_millis)
+        .map_or(target, |deadline| target.min(deadline))
 }
 
 fn end_condition_reached(task: &Task) -> bool {
@@ -4628,6 +4644,21 @@ mod tests {
         let next = next_execution_at(&task).unwrap().unwrap();
         let expected = scheduled + chrono::Duration::minutes(60);
         assert!((next - expected).num_seconds().abs() <= 1);
+    }
+
+    #[test]
+    fn scheduler_wakes_at_the_earlier_of_the_deadline_and_next_tick() {
+        let mut task = matrix_task(TaskExecutionMode::Recurring);
+        let tick = Utc::now() + chrono::Duration::hours(2);
+        assert_eq!(schedule_wakeup_at(&task, tick), tick);
+        let deadline = tick.timestamp_millis() - 3_600_000;
+        task.end_conditions = Some(crate::task::TaskEndConditions {
+            deadline: Some(deadline),
+            ..Default::default()
+        });
+        assert_eq!(schedule_wakeup_at(&task, tick).timestamp_millis(), deadline);
+        let early = tick - chrono::Duration::hours(2);
+        assert_eq!(schedule_wakeup_at(&task, early), early);
     }
 
     fn matrix_task(mode: TaskExecutionMode) -> Task {

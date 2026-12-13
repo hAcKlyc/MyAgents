@@ -468,6 +468,16 @@ describe('Task Center UX refinements', () => {
     );
   });
 
+  it.each(['stopped', 'blocked'] as const)('offers stop during a manual check of a %s task', status => {
+    const onStop = vi.fn();
+    render(<TaskItemActions variant="task" status={status} executionState="checking"
+      onStop={onStop} onRerun={vi.fn()} onOpenDetail={vi.fn()} />);
+    fireEvent.click(screen.getByTitle('更多操作'));
+    expect(screen.queryByText('重新派发')).toBeNull();
+    fireEvent.click(screen.getByText('中止'));
+    expect(onStop).toHaveBeenCalledOnce();
+  });
+
   it('offers retry-stop but no generic rerun for terminal attached work', () => {
     const retryStop = vi.fn();
     const { rerender } = render(
@@ -881,6 +891,20 @@ describe('Task Center UX refinements', () => {
     }
   });
 
+  it('does not rebind a session when renaming a task after changing the main directory', async () => {
+    const oldPath = '/Users/me/original';
+    taskApiMocks.getSessions.mockResolvedValue([{ id: 'original', projectId: 'workspace-1', agentDir: oldPath,
+      title: 'Original', createdAt: '2026-08-02T01:00:00.000Z', lastActiveAt: '2026-08-02T02:00:00.000Z' }]);
+    const current = task({ intervalMinutes: 45, workspacePath: oldPath, runMode: 'single-session', preselectedSessionId: 'original' });
+    render(<TaskEditPanel task={current} onSaved={vi.fn()} onCancel={vi.fn()} />);
+    await screen.findByDisplayValue('# Task body');
+    await screen.findByText(/Original/);
+    fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '改名' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(taskApiMocks.taskUpdate).toHaveBeenCalledOnce());
+    expect(taskApiMocks.taskUpdate.mock.calls[0][0]).not.toHaveProperty('workspacePath');
+  });
+
   it('keeps the draft if a scheduler claim wins the save race, then saves once after release', async () => {
     const current = task({ intervalMinutes: 45 });
     const claimed = { ...current, executionState: 'running' as const };
@@ -920,7 +944,18 @@ describe('Task Center UX refinements', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     view.rerender(<TaskEditPanel {...props} task={{ ...current, executionCount: 2 }} />);
     await waitFor(() => expect(props.onSaved).toHaveBeenCalledTimes(1));
-    expect(taskApiMocks.taskUpdate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '修改正文' }));
+    expect(taskApiMocks.taskUpdate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: '修改正文', expectedPrompt: '# Task body' }));
+  });
+
+  it('retains the draft on a concurrent task.md edit', async () => {
+    taskApiMocks.taskUpdate.mockRejectedValueOnce(new Error('task_editor_conflict'));
+    const onSaved = vi.fn();
+    render(<TaskEditPanel task={task()} onSaved={onSaved} onCancel={vi.fn()} />);
+    fireEvent.change(await screen.findByDisplayValue('# Task body'), { target: { value: '我的草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/任务配置已在别处修改/)).toBeVisible();
+    expect(screen.getByDisplayValue('我的草稿')).toBeVisible();
+    expect(onSaved).not.toHaveBeenCalled();
   });
 
   it('keeps Task edit fields and mode-specific controls aligned with manual creation', async () => {

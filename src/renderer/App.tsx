@@ -5,7 +5,7 @@ import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentat
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
-import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -455,6 +455,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const toast = useToast();
   const toastRef = useRef(toast);
   toastRef.current = toast;
+  const notifySessionRebound = useEffectEvent(() => {
+    toast.success(t('task:tasks.sessionRecreated'));
+  });
 
   const handleTabCapacityRejected = useCallback(() => {
     toastRef.current.info(t('appChrome.maxTabsReached'));
@@ -1256,6 +1259,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         },
         listenerAc.signal,
       );
+
+      // One app-level notification even if multiple task lists are mounted.
+      void listenWithCleanup<{ taskId?: string }>('task:session-rebound', ({ payload }) => {
+        if (mountedRef.current && payload?.taskId) notifySessionRebound();
+      }, listenerAc.signal);
 
       // Listen for individual task recovered events
       void listenWithCleanup<CronTaskRecoveredPayload>(

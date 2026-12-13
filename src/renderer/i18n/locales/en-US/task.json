@@ -956,8 +956,6 @@
     "yes": "Yes",
     "no": "No",
     "switchAlwaysWarning": "After saving, the command checkpoint, health state, and pending delivery state are no longer used and are cleaned up by the platform.",
-    "badge": "Command sensor",
-    "badgeTitle": "This Task runs a local command before waking the AI",
     "runtimeTitle": "Command checks",
     "health": {
       "waiting": "Waiting",
@@ -994,15 +992,6 @@
     }
   },
   "badges": {
-    "category": {
-      "loop": "Goal Mode",
-      "once": "One-time",
-      "recurring": "Recurring",
-      "scheduled": "Scheduled",
-      "legacyLoop": "Legacy loop",
-      "legacy": "Legacy",
-      "legacyTask": "Legacy task"
-    },
     "status": {
       "archived": "Archived",
       "blocked": "Blocked",
@@ -1018,12 +1007,6 @@
       "running": "Executing",
       "stopping": "Stopping",
       "stop_failed": "Stop unconfirmed"
-    },
-    "origin": {
-      "directLabel": "Direct dispatch",
-      "directTitle": "Direct dispatch: use the record text as task.md",
-      "alignedLabel": "Alignment discussion",
-      "alignedTitle": "Created after an AI-assisted discussion"
     }
   }
 }

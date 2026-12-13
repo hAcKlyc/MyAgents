@@ -167,7 +167,7 @@ function primaryActionFor(
       handler: handlers.onStop,
     };
   }
-  if (executionState === 'running') {
+  if (executionState === 'running' || executionState === 'checking') {
     return {
       icon: <StopIcon className="h-3.5 w-3.5" />,
       title: t('tasks.actions.stop'),
