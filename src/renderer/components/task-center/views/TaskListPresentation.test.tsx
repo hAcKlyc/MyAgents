@@ -61,6 +61,40 @@ describe('Task list presentation', () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
+  it('separates workspace navigation, command checks and settled failures', () => {
+    const onOpen = vi.fn();
+    const onWorkspace = vi.fn();
+    const project = { id: 'workspace-1', name: 'mino', path: '/Users/me/mino', providerId: null, permissionMode: null };
+    render(<TaskListRow task={task({
+      trigger: { source: { type: 'time' }, detector: { type: 'command', command: { executable: 'node', args: ['check.js'] } } },
+      lastExecution: { at: Date.now(), durationMs: 200, trigger: 'scheduled', success: false },
+      nextExecutionAt: Date.now() + 60000,
+    })} project={project} workspaceName="mino" onOpen={onOpen} onWorkspace={onWorkspace} />);
+    for (const button of screen.getAllByRole('button', { name: 'mino' })) fireEvent.click(button);
+    expect(onWorkspace).toHaveBeenCalledTimes(2);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByText('下次检查')).toBeVisible();
+    expect(screen.getByText('失败')).toBeVisible();
+    expect(screen.getByText('已启用')).toBeVisible();
+  });
+
+  it('shows safe recovery hints and keeps the previous result independent of stop failure', () => {
+    const blocked = task({ status: 'blocked', statusHistory: [{
+      from: 'running', to: 'blocked', at: 12, actor: 'system', source: 'crash', message: 'private crash log',
+    }] });
+    const { rerender } = render(<TaskListRow task={blocked} scoped onOpen={vi.fn()} />);
+    expect(screen.getByText('上次运行因应用重启中断')).toBeVisible();
+    expect(screen.queryByText('mino')).toBeNull();
+    expect(screen.queryByText(/private/)).toBeNull();
+    rerender(<TaskListRow task={task({
+      executionState: 'stop_failed', executionError: 'private stderr',
+      lastExecution: { at: Date.now(), durationMs: 200, trigger: 'scheduled', success: true },
+    })} scoped onOpen={vi.fn()} />);
+    expect(screen.getByText('未确认停止，请重试')).toBeVisible();
+    expect(screen.getByText('成功')).toBeVisible();
+    expect(screen.queryByText(/private/)).toBeNull();
+  });
+
   it('keeps the prior settled result visible while running a command', () => {
     render(<TaskListRow task={task({
       executionState: 'running',

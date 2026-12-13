@@ -44,6 +44,18 @@ export function formatTime(
     }
 }
 
+export function formatTaskTriggerTime(ts: number, locale: SupportedLocale, now = new Date()): string {
+    const date = new Date(ts);
+    const days = localCalendarDayIndex(date) - localCalendarDayIndex(now);
+    const day = days === 0 || days === 1
+        ? new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(days, 'day')
+        : date.toLocaleDateString(locale, {
+            year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+            month: 'numeric', day: 'numeric',
+        });
+    return day + ' ' + date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+}
+
 function localCalendarDayIndex(date: Date): number {
     return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / (1000 * 60 * 60 * 24));
 }

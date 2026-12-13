@@ -3,9 +3,10 @@ import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import type { Project } from '@/config/types';
 import type { Task, TaskExecutionMode } from '@/../shared/types/task';
 import { useTranslation } from 'react-i18next';
-import { relativeTime, humanizeCron } from '@/utils/taskCenterUtils';
+import { relativeTime, humanizeCron, formatTaskTriggerTime } from '@/utils/taskCenterUtils';
 import { TaskItemActions, deriveTaskRowStatus } from './TaskItemActions';
-import { MessageCircleIcon } from '@/components/icons';
+import { needsRecovery } from '../taskProjection';
+import { ActivityIcon, ClockIcon, MessageCircleIcon, StopCircleIcon, XCircleIcon } from '@/components/icons';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
 import type { LegacyCronRow } from './types';
 import { isSupportedLocale } from '@/../shared/i18n';
@@ -46,12 +47,22 @@ export function TaskListRow(props: TaskListRowProps) {
     : task?.intervalMinutes ? formatInterval(task.intervalMinutes, locale)
     : category === 'scheduled' && task?.dispatchAt ? format(task.dispatchAt) : t(`tasks.plan.${category}`);
   const last = task?.lastExecution;
-  const workspaceLabel = !props.scoped && <button type="button" disabled={!props.project}
-    title={workspacePath} onClick={event => { event.stopPropagation(); props.onWorkspace?.(); }}
-    className="flex min-w-0 items-center gap-1.5 truncate text-[var(--ink-muted)] enabled:hover:text-[var(--accent)]">
-    {props.project && <WorkspaceIcon icon={props.project.icon} size={14} />}
-    <span className="truncate">{workspace}</span>
-  </button>;
+  const recovery = task && needsRecovery(task);
+  // Status messages and executionError are free text and may contain local paths or logs.
+  const transition = task?.statusHistory.at(-1);
+  const reason = !recovery ? null
+    : state === 'stop_failed' ? t('tasks.retryStopHint')
+    : transition?.to === 'blocked' && transition.source === 'crash' ? t('tasks.interruptedHint')
+    : t('tasks.blockedHint');
+  const next = !recovery && task && task.status !== 'done' && task.status !== 'archived' ? task.nextExecutionAt : null;
+  const planLabel = (command ? t('tasks.plan.command') + ' · ' : '') + plan
+    + (task?.dispatchOrigin === 'attached-session' ? ' · ' + t('tasks.plan.external') : '');
+  const openWorkspace = (event: React.MouseEvent) => {
+    event.stopPropagation();
+    props.onWorkspace?.();
+  };
+  const canOpenWorkspace = props.project && props.onWorkspace;
+  const avatar = <WorkspaceIcon icon={props.project?.icon} size={29} />;
 
   return (
     <div
@@ -66,40 +77,61 @@ export function TaskListRow(props: TaskListRowProps) {
           onOpen();
         }
       }}
-      className={'group flex min-h-[58px] w-full cursor-pointer items-center gap-3 border-b border-[var(--line-subtle)] px-2 py-2 text-left text-sm transition-colors hover:bg-[var(--hover-bg)] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ' + (highlighted ? 'bg-[var(--accent-warm-subtle)]' : '')}>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium text-[var(--ink)]" title={name}>{name}</div>
-        <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
-          <span className="truncate" title={plan}>{command && t('tasks.plan.command') + ' · '}{plan}{task?.dispatchOrigin === 'attached-session' && ' · ' + t('tasks.plan.external')}</span>
-          {!props.scoped && <span className="max-w-[45%] truncate @[830px]/task-panel:hidden">{workspaceLabel}</span>}
+      className={'task-list-row group cursor-pointer text-left text-sm transition-colors hover:bg-[var(--hover-bg)] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--accent)] ' + (highlighted ? 'bg-[var(--accent-warm-subtle)]' : '')}>
+      <div className="flex min-w-0 items-center gap-3">
+        {!props.scoped && (canOpenWorkspace
+          ? <button type="button" className="task-list-avatar rounded-lg hover:bg-[var(--hover-bg)]" title={workspacePath} aria-label={workspace} onClick={openWorkspace}>{avatar}</button>
+          : <span className="task-list-avatar">{avatar}</span>)}
+        <div className="min-w-0 flex-1">
+          <div className="truncate font-medium text-[var(--ink)]" title={name}>{name}</div>
+          <div className="mt-1 flex min-w-0 items-center gap-1 text-xs text-[var(--ink-muted)]">
+            {!props.scoped && <>
+              {canOpenWorkspace
+                ? <button type="button" title={workspacePath} onClick={openWorkspace} className="max-w-[48%] shrink-0 truncate hover:text-[var(--accent)]">{workspace}</button>
+                : <span className="max-w-[48%] shrink-0 truncate" title={workspacePath}>{workspace}</span>}
+              <span>·</span>
+            </>}
+            <span className="truncate" title={planLabel}>{planLabel}</span>
+          </div>
         </div>
       </div>
-      {!props.scoped && <div className="hidden w-36 overflow-hidden @[830px]/task-panel:flex">{workspaceLabel}</div>}
-      <span className="hidden w-28 truncate text-[var(--ink-secondary)] @[510px]/task-panel:block">
-        {task?.nextExecutionAt ? (command ? t('tasks.checkAt') + ' ' : '') + format(task.nextExecutionAt) : '—'}
+      <div className="task-list-timing flex min-w-0 flex-col gap-1 text-xs tabular-nums text-[var(--ink-muted)]">
+        {reason ? <span className="line-clamp-2 text-sm text-[var(--ink-secondary)]" title={reason}>{reason}</span>
+          : next != null && <span className="flex items-baseline gap-2" title={format(next)}>
+            <span className="shrink-0">{t(command ? 'tasks.checkAt' : 'tasks.next')}</span>
+            <span className="text-sm text-[var(--ink-secondary)]">{formatTaskTriggerTime(next, locale)}</span>
+          </span>}
+        {last ? <span className="flex items-center gap-2" title={format(last.at)}>
+          {t('tasks.lastRun')}
+          <span className={'flex shrink-0 items-center gap-1 ' + (!last.success ? 'text-[var(--error)]' : '')}>
+            {!last.success && <XCircleIcon className="size-3.5" />}
+            {t(last.success ? 'tasks.passed' : 'tasks.failedRun')}
+          </span>
+          <span className="truncate">{relativeTime(last.at, locale)}</span>
+        </span> : <span>{t('tasks.noRun')}</span>}
+      </div>
+      <span className="task-list-state flex items-center gap-1.5 whitespace-nowrap text-xs" data-state={state}>
+        {state === 'executing' || state === 'checking' ? <ActivityIcon className="size-3.5" />
+          : state === 'running' ? <span className="mx-1 size-1.5 rounded-full bg-[var(--accent-cool)]" />
+          : state === 'stopped' ? <StopCircleIcon className="size-3.5" />
+          : state === 'todo' ? <ClockIcon className="size-3.5" /> : null}
+        {state !== 'deleted' && t(`tasks.rowState.${state}`)}
       </span>
-      <span className="hidden w-36 items-center gap-1.5 truncate @[670px]/task-panel:flex">
-        {last ? <><span className={last.success ? 'text-[var(--success)]' : 'text-[var(--error)]'}>{t(last.success ? 'tasks.passed' : 'tasks.failedRun')}</span>
-          <span className="truncate text-xs text-[var(--ink-muted)]" title={format(last.at)}>{relativeTime(last.at, locale)}</span></> : <span className="text-xs text-[var(--ink-muted)]">{t('tasks.noRun')}</span>}
-      </span>
-      <div className="flex w-32 shrink-0 items-center justify-end gap-1">
+      <div className="flex w-14 shrink-0 items-center justify-end gap-1">
         {task?.sessionIds.length && props.sessionPath !== null ? <ViewSessionButton task={task} path={props.sessionPath} /> : null}
-        <span className={'min-w-0 truncate text-xs ' + (state === 'blocked' || state === 'stop_failed' ? 'text-[var(--error)]' : 'text-[var(--ink-secondary)]')}>
-          {state !== 'deleted' && t(`tasks.rowState.${state}`)}
-        </span>
-      <TaskItemActions
-        variant={isLegacy ? 'legacy' : 'task'}
-        status={status}
-        executionState={task?.executionState}
-        canRerun={task?.dispatchOrigin !== 'attached-session'}
-        busy={busy}
-        onRun={onRun}
-        onStop={onStop}
-        onRerun={onRerun}
-        onOpenDetail={onOpen}
-        onEdit={onEdit}
-        onDelete={onDelete}
-      />
+        <TaskItemActions
+          variant={isLegacy ? 'legacy' : 'task'}
+          status={status}
+          executionState={task?.executionState}
+          canRerun={task?.dispatchOrigin !== 'attached-session'}
+          busy={busy}
+          onRun={onRun}
+          onStop={onStop}
+          onRerun={onRerun}
+          onOpenDetail={onOpen}
+          onEdit={onEdit}
+          onDelete={onDelete}
+        />
       </div>
     </div>
   );
@@ -146,7 +178,7 @@ export function ViewSessionButton({ task, path }: { task?: Task; path?: string }
         <MessageCircleIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
 
       </button>
-      <span className="pointer-events-none absolute -bottom-7 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-md bg-[var(--button-dark-bg)] p-1 text-xs text-[var(--button-dark-text)] opacity-0 shadow-lg transition-opacity group-hover/view-session:opacity-100">
+      <span className="pointer-events-none absolute -bottom-7 right-0 z-30 whitespace-nowrap rounded-md bg-[var(--button-dark-bg)] p-1 text-xs text-[var(--button-dark-text)] opacity-0 shadow-lg transition-opacity group-hover/view-session:opacity-100">
         {t('tasks.viewSessionTooltip')}
       </span>
     </div>

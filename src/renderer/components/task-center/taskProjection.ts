@@ -1,7 +1,7 @@
 import { workspacePathsEqual } from '@/../shared/workspacePath';
 import type { Task } from '@/../shared/types/task';
 
-export type TaskFilter = 'current' | 'attention' | 'done' | 'archived';
+export type TaskFilter = 'current' | 'done' | 'archived';
 export type TaskSort = 'priority' | 'next' | 'workspace';
 
 // Older callers stored the path itself as workspaceId. A stable ID must not
@@ -19,7 +19,7 @@ export function needsRecovery(task: Task) {
 }
 
 export function filterTasks(tasks: Task[]) {
-  const groups: Record<TaskFilter, Task[]> = { current: [], attention: [], done: [], archived: [] };
+  const groups: Record<TaskFilter | 'attention', Task[]> = { current: [], attention: [], done: [], archived: [] };
   for (const task of tasks) {
     if (task.deleted || task.status === 'deleted') continue;
     if (task.status === 'done' || task.status === 'archived') groups[task.status].push(task);

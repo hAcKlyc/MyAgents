@@ -1,10 +1,10 @@
 import type { ListTarget } from '@/features/task-center/tabContract';
 import { useTaskSessionLinks } from './useTaskSessionLinks';
 import { compareTasks, filterTasks, matchesProject, type TaskFilter, type TaskSort } from './taskProjection';
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
-import { FolderIcon, PlusIcon } from '@/components/icons';
+import { AlertIcon, ChevronDownIcon, PlusIcon, SlidersIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -32,6 +32,7 @@ import { LegacyCronOverlay } from './LegacyCronOverlay';
 import { TaskDetailOverlay } from './TaskDetailOverlay';
 import { TaskListRow } from './views/TaskListRow';
 import { SearchPill } from './SearchPill';
+import './TaskListPanel.css';
 import { extractErrorMessage } from './errors';
 import { shouldAddOrphanWorkspacePath } from './taskListPanelWorkspace';
 
@@ -72,7 +73,23 @@ interface Props {
 }
 
 const FINISHED_LIST_PAGE_SIZE = 10;
-const filters: TaskFilter[] = ['current', 'attention', 'done', 'archived'];
+const filters: TaskFilter[] = ['current', 'done', 'archived'];
+
+function RecoveryGroup({ count, scoped, children }: { count: number; scoped: boolean; children: React.ReactNode }) {
+  const { t } = useTranslation('task');
+  const [expanded, setExpanded] = useState(true);
+  return (
+    <section className={'task-sheet task-recovery' + (scoped ? '' : ' task-recovery-global')}>
+      <button type="button" className="task-recovery-toggle flex w-full items-center gap-2 text-sm font-medium text-[var(--accent-warm)]"
+        aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+        <AlertIcon className="size-4" />
+        {t('tasks.needsAttention')} <span className="text-xs tabular-nums">{count}</span>
+        <ChevronDownIcon className={'ml-auto size-3.5 text-[var(--ink-muted)] ' + (expanded ? '' : '-rotate-90')} />
+      </button>
+      {expanded && children}
+    </section>
+  );
+}
 
 export function TaskListPanel({
   highlightTaskId, workspacePath, workspaceId, onWorkspaceFilter, onLeaveSettings, onWorkspace, target, tabId, onTargetConsumed,
@@ -135,6 +152,20 @@ export function TaskListPanel({
   // instead of locking the whole panel.
   const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
+
+  // Keep scroll position on background updates. Category clicks reset even on re-selection.
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [query, scope, sort]);
+
+  // Refresh relative dates at local midnight without refetching tasks or polling each row.
+  const [calendarTick, refreshCalendar] = useReducer((tick: number) => tick + 1, 0);
+  useEffect(() => {
+    if (!ownerActive || blocked || filter !== 'current') return;
+    const midnight = new Date().setHours(24, 0, 0, 0);
+    const timer = setTimeout(refreshCalendar, midnight - Date.now());
+    return () => clearTimeout(timer);
+  }, [ownerActive, blocked, filter, calendarTick]);
 
   useEffect(() => {
     const params = pendingRoute?.route.name === 'task.comment' ? pendingRoute.route.params : null;
@@ -390,7 +421,7 @@ export function TaskListPanel({
       const date = (row: TaskCardLike) => row.kind === 'task' ? row.task.updatedAt : row.legacy.updatedAt;
       history.sort((a, b) => date(b) - date(a));
     }
-    return { current: rows(grouped.current), attention: rows(grouped.attention), done: rows(grouped.done), archived: history };
+    return { current: rows(grouped.current), attentionCount: grouped.attention.length, done: rows(grouped.done), archived: history };
   }, [tasks, legacy, query, scope, sort, workspaceName, inWorkspace, workspacePath, filterKey]);
 
   const clearSearch = useCallback(() => {
@@ -475,6 +506,8 @@ export function TaskListPanel({
 
   const rows = buckets[filter];
   const page = (filter === 'done' || filter === 'archived') && !query.trim() ? rows.slice(0, finishedVisibleCount) : rows;
+  // compareTasks puts recoverable tasks first only in the default order.
+  const recoveryCount = filter === 'current' && sort === 'priority' ? buckets.attentionCount : 0;
   // Resolve the shortcuts in a single metadata query for the displayed page.
   const sessionIds = [...new Set(page.flatMap(row => row.kind === 'task' ? row.task.sessionIds.slice(-1) : []))].sort();
   const { sessions } = useTaskSessionLinks(sessionIds, refreshKey);
@@ -529,23 +562,24 @@ export function TaskListPanel({
     <div className="@container/task-panel flex h-full min-w-0 flex-col">
       {!workspacePath && <div className="mb-5 flex items-center gap-3">
         <h1 className="mr-auto shrink-0 text-xl font-semibold text-[var(--ink)]">{t('center.title')}</h1>
-        <SearchPill inputRef={searchInputRef} value={query} onChange={value => { setQuery(value); setFinishedVisibleCount(10); }}
+        <SearchPill className="task-search" collapsedPx={190} inputRef={searchInputRef} value={query} onChange={value => { setQuery(value); setFinishedVisibleCount(10); }}
           onClear={clearSearch} collapseWhenNarrow placeholder={t('tasks.searchPlaceholder')} />
         {create}
       </div>}
-      <div className="mb-3 flex flex-wrap items-center gap-2">
+      <div className="mb-5 flex flex-wrap items-center gap-2">
         <div className="mr-auto flex flex-wrap items-center gap-1">
           {filters.map(key => <button key={key} aria-pressed={filter === key} onClick={() => {
-            setFilter(key); setFinishedVisibleCount(10); listRef.current?.scrollTo?.(0, 0);
+            setFilter(key); setFinishedVisibleCount(FINISHED_LIST_PAGE_SIZE);
+            if (listRef.current) listRef.current.scrollTop = 0;
           }} className={'flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-sm ' + (filter === key ? 'bg-[var(--paper-inset)] font-medium text-[var(--ink)]' : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]')}>
-            {t(`tasks.filters.${key}`)}<span className={'text-xs tabular-nums ' + (key === 'attention' && buckets[key].length ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)]')}>{buckets[key].length}</span>
+            {t(`tasks.filters.${key}`)}<span className="text-xs tabular-nums text-[var(--ink-muted)]">{buckets[key].length}</span>
           </button>)}
         </div>
         {workspacePath ? create : <>
-          <CustomSelect compact className="w-36" value={workspaceFilter} options={workspaceOptions}
+          <CustomSelect compact className="task-list-select max-w-44" value={workspaceFilter} options={workspaceOptions}
             onChange={value => { setWorkspaceFilter(value); setFinishedVisibleCount(10); }}
-            triggerIcon={<FolderIcon className="size-3.5" />} popoverMinWidth={180} />
-          <CustomSelect compact className="w-32" value={sort} onChange={value => setSort(value as TaskSort)}
+            popoverMinWidth={180} />
+          <CustomSelect compact className="task-list-select" triggerIcon={<SlidersIcon className="size-3.5" />} popoverMinWidth={148} value={sort} onChange={value => setSort(value as TaskSort)}
             options={(['priority','next','workspace'] as const).map(value => ({ value, label: t(`tasks.orderBy.${value}`) }))} />
         </>}
       </div>
@@ -571,14 +605,14 @@ export function TaskListPanel({
         {loading ? <div className="py-10 text-center text-sm text-[var(--ink-muted)]">{t('common.loading')}</div>
           : !rows.length && !loadFailed ? <div className="py-10 text-center text-sm text-[var(--ink-muted)]">{t(tasks.length || legacy.length ? 'tasks.emptyFilter' : 'tasks.empty')}</div>
           : <>
-            <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-[var(--line)] bg-[var(--paper)] px-2 py-2 text-xs text-[var(--ink-muted)]">
-              <span className="flex-1">{t('tasks.nameAndPlan')}</span>
-              {!workspacePath && <span className="hidden w-36 @[830px]/task-panel:block">{t('tasks.orderBy.workspace')}</span>}
-              <span className="hidden w-28 @[510px]/task-panel:block">{t('tasks.orderBy.next')}</span>
-              <span className="hidden w-36 @[670px]/task-panel:block">{t('tasks.lastRun')}</span>
-              <span className="w-32" />
-            </div>
-            {page.map(renderRow)}
+            {recoveryCount > 0 && (
+              <RecoveryGroup key={JSON.stringify([scope, query])} count={recoveryCount} scoped={!!workspacePath}>
+                {page.slice(0, recoveryCount).map(renderRow)}
+              </RecoveryGroup>
+            )}
+            {page.length > recoveryCount && (
+              <div className="task-sheet">{page.slice(recoveryCount).map(renderRow)}</div>
+            )}
             {rows.length > page.length && <button className="w-full p-3 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]" onClick={() => setFinishedVisibleCount(n => n + 10)}>{t('tasks.loadMore')}</button>}
           </>}
       </div>

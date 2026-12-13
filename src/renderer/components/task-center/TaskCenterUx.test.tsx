@@ -6,6 +6,7 @@ import type { Task } from '@/../shared/types/task';
 
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { dismissTopmost, registerCloseLayer } from '@/utils/closeLayer';
+import { formatTaskTriggerTime } from '@/utils/taskCenterUtils';
 import { DispatchTaskDialog } from './DispatchTaskDialog';
 import { SidebarOrderDialog, type NavItem } from '../global-sidebar/SidebarOrderDialog';
 import { DEFAULT_NAV_ORDER, type NavId } from '@/utils/globalSidebarPreference';
@@ -141,6 +142,7 @@ vi.mock('./views/TaskListRow', () => ({
   }) => (
     <div>
       <span>{task?.name}</span>
+      {task?.nextExecutionAt != null && <span>{formatTaskTriggerTime(task.nextExecutionAt, 'zh-CN')}</span>}
       {onEdit && <button onClick={onEdit}>编辑测试任务</button>}
       <button onClick={onWorkspace}>查看工作区</button>
       {sessionPath && <button type="button">查看会话详情</button>}
@@ -267,9 +269,17 @@ describe('Task Center UX refinements', () => {
 
     expect(await screen.findByText('等待恢复任务')).toBeInTheDocument();
     expect(screen.getByText('尚未启动任务')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /待恢复\s*1/ }));
+    expect(screen.queryByRole('button', { name: /^待恢复/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /当前任务\s*4/ })).toBeVisible();
+    const toggle = screen.getByRole('button', { name: /需要处理\s*1/ });
+    expect(screen.getAllByText('受阻任务')).toHaveLength(1);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('受阻任务')).toBeNull();
+    expect(screen.getByText('等待恢复任务')).toBeVisible();
+    fireEvent.change(screen.getByPlaceholderText(/搜索任务/), { target: { value: '受阻' } });
     expect(screen.getByText('受阻任务')).toBeVisible();
-    expect(screen.queryByText('等待恢复任务')).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText(/搜索任务/), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: /已完成/ }));
     expect(screen.getByText('已完成任务 10')).toBeInTheDocument();
     expect(screen.queryByText('已完成任务 11')).not.toBeInTheDocument();
@@ -281,6 +291,62 @@ describe('Task Center UX refinements', () => {
     expect(
       screen.queryByRole('button', { name: '加载更多' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps the recovery group scoped to the Agent and removes it after recovery', async () => {
+    const stopped = task({ id: 'manual', name: '主动停止', status: 'stopped' });
+    const failed = task({ id: 'stop', name: '需重试', status: 'stopped', executionState: 'stop_failed' });
+    const other = task({ id: 'other', name: '另一个项目', workspaceId: 'workspace-2', workspacePath: '/Users/me/research', status: 'blocked' });
+    taskApiMocks.taskList.mockResolvedValueOnce([stopped, failed, other]);
+    const props = { onCreateTask: vi.fn(), workspaceId: 'workspace-1', workspacePath: '/Users/me/mino' };
+    const { rerender } = render(<TaskListPanel {...props} />);
+    const toggle = await screen.findByRole('button', { name: /需要处理\s*1/ });
+    expect(screen.queryByText('另一个项目')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^待恢复/ })).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.queryByText('需重试')).toBeNull();
+    expect(screen.getByText('主动停止')).toBeVisible();
+    taskApiMocks.taskList.mockResolvedValueOnce([stopped, { ...failed, executionState: undefined }, other]);
+    rerender(<TaskListPanel {...props} refreshKey={2} />);
+    expect(await screen.findByText('需重试')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /需要处理/ })).toBeNull();
+  });
+
+  it('relabels tomorrow at local midnight without reloading the task list', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+      taskApiMocks.taskList.mockResolvedValueOnce([task({ nextExecutionAt: new Date(2027, 0, 1, 9).getTime() })]);
+      const view = render(<TaskListPanel onCreateTask={vi.fn()} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByText(/明天 09:00/)).toBeVisible();
+      const reads = taskApiMocks.taskList.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(screen.getByText(/今天 09:00/)).toBeVisible();
+      expect(taskApiMocks.taskList).toHaveBeenCalledTimes(reads);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('merges the sections on explicit sort and returns to the top on view changes', async () => {
+    taskApiMocks.taskList.mockResolvedValueOnce([
+      task({ id: 'blocked', name: '待查看', status: 'blocked' }),
+      task({ id: 'scheduled', name: '定时检查', nextExecutionAt: 100 }),
+    ]);
+    render(<TaskListPanel onCreateTask={vi.fn()} />);
+    const toggle = await screen.findByRole('button', { name: /需要处理/ });
+    const viewport = toggle.closest<HTMLElement>('[tabindex="-1"]')!;
+    viewport.scrollTop = 240;
+    fireEvent.click(screen.getByRole('button', { name: '默认排序' }));
+    fireEvent.click(await screen.findByText('下次触发'));
+    expect(viewport.scrollTop).toBe(0);
+    expect(screen.queryByRole('button', { name: /需要处理/ })).toBeNull();
+    expect(screen.getAllByText(/^(定时检查|待查看)$/).map(el => el.textContent)).toEqual(['定时检查', '待查看']);
+    viewport.scrollTop = 180;
+    fireEvent.change(screen.getByPlaceholderText(/搜索任务/), { target: { value: '定时' } });
+    expect(viewport.scrollTop).toBe(0);
   });
 
   it('shows all matching completed rows while searching and resets the list limit afterwards', async () => {
@@ -578,7 +644,7 @@ describe('Task Center UX refinements', () => {
     );
     const { rerender } = render(drawer(true));
     await screen.findByText(session.title);
-    expect(onLatestResolved).toHaveBeenLastCalledWith(session);
+    await waitFor(() => expect(onLatestResolved).toHaveBeenLastCalledWith(session));
     expect(onAvailableSessions).toHaveBeenLastCalledWith(new Set([session.id]));
     rerender(drawer(false));
     expect(onLatestResolved).toHaveBeenLastCalledWith(null);

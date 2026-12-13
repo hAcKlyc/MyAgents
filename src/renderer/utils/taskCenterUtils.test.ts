@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { i18n } from '@/i18n';
-import { formatTime } from './taskCenterUtils';
+import { formatTaskTriggerTime, formatTime } from './taskCenterUtils';
 
 describe('formatTime', () => {
     beforeEach(async () => {
@@ -35,5 +35,15 @@ describe('formatTime', () => {
         const yesterdayEvening = new Date(2026, 5, 19, 22, 0).toISOString();
 
         expect(formatTime(yesterdayEvening, now)).toBe('Yesterday');
+    });
+});
+
+describe('formatTaskTriggerTime', () => {
+    it('uses calendar days across midnight and includes the year on later dates', () => {
+        const now = new Date(2026, 11, 31, 23, 55);
+        expect(formatTaskTriggerTime(+now, 'zh-CN', now)).toContain('今天');
+        expect(formatTaskTriggerTime(+new Date(2027, 0, 1, 0, 1), 'zh-CN', now)).toContain('明天');
+        expect(formatTaskTriggerTime(+new Date(2027, 0, 1, 22), 'en-US', now)).toContain('tomorrow');
+        expect(formatTaskTriggerTime(+new Date(2027, 0, 2, 9), 'zh-CN', now)).toContain('2027');
     });
 });
