@@ -853,6 +853,8 @@ mod workspace_projection_tests {
             "agents":[{"id":"a","name":"Agent","enabled":true,"channels":[
                 {"id":"f","enabled":true,"type":"feishu","appId":"f1","appSecret":"fixture"},
                 {"id":"d","enabled":true,"type":"dingtalk","appId":"d1","appSecret":"fixture"},
+                {"id":"tg","enabled":true,"type":"telegram","token":"fixture"},
+                {"id":"edited","enabled":true,"type":"telegram","botToken":"edited","token":"old"},
                 {"id":"p","enabled":true,"type":"openclaw:lark","appId":"p","appSecret":"fixture"},
                 {"id":"e","enabled":false,"type":"feishu","feishuAppId":"edited","appId":"old","appSecret":"fixture"},
                 {"id":"i","enabled":false,"type":"feishu","appId":"incomplete"}
@@ -862,7 +864,7 @@ mod workspace_projection_tests {
         assert!(migrate_cli_channel_credentials(&mut value));
         assert!(!migrate_cli_channel_credentials(&mut value));
         let agent = &agents_from(&value)[0];
-        for channel in &agent.channels[..2] {
+        for channel in &agent.channels[..3] {
             assert!(im_config_has_start_credentials(
                 &channel.to_im_config(agent)
             ));
@@ -870,12 +872,14 @@ mod workspace_projection_tests {
         let channels = value["agents"][0]["channels"].as_array().unwrap();
         assert_eq!(channels[0]["feishuAppId"], "f1");
         assert_eq!(channels[1]["dingtalkClientId"], "d1");
+        assert_eq!(channels[2]["botToken"], "fixture");
+        assert!(channels[2].get("token").is_none());
         assert!(channels[..2]
             .iter()
             .all(|c| c.get("appSecret").is_none() && c.get("appId").is_none()));
         assert_eq!(
-            &channels[2..],
-            &original["agents"][0]["channels"].as_array().unwrap()[2..]
+            &channels[3..],
+            &original["agents"][0]["channels"].as_array().unwrap()[3..]
         );
     }
 
@@ -2939,6 +2943,21 @@ fn migrate_cli_channel_credentials(value: &mut serde_json::Value) -> bool {
         };
         for channel in channels.iter_mut().filter_map(|c| c.as_object_mut()) {
             let (id, secret) = match channel.get("type").and_then(|v| v.as_str()) {
+                Some("telegram") => {
+                    if !channel.contains_key("botToken") {
+                        if let Some(token) = channel
+                            .get("token")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            channel.insert("botToken".into(), token.to_owned().into());
+                            channel.remove("token");
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 Some("feishu") => ("feishuAppId", "feishuAppSecret"),
                 Some("dingtalk") => ("dingtalkClientId", "dingtalkClientSecret"),
                 _ => continue,

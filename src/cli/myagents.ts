@@ -5993,7 +5993,13 @@ export function buildRequestBody(
           channel.enabled = parseInlineBooleanFlag('enabled', channel.enabled);
         }
         if (channel.type === 'feishu' || channel.type === 'dingtalk') {
-          const { appId, appSecret } = channel;
+          const [idKey, secretKey] = channel.type === 'feishu'
+            ? ['feishuAppId', 'feishuAppSecret'] as const
+            : ['dingtalkClientId', 'dingtalkClientSecret'] as const;
+          // Accept either complete pair. Never combine credentials from two sets.
+          const specific = idKey in channel || secretKey in channel;
+          const appId = channel[specific ? idKey : 'appId'];
+          const appSecret = channel[specific ? secretKey : 'appSecret'];
           if (typeof appId !== 'string' || !appId.trim() || typeof appSecret !== 'string' || !appSecret.trim()) {
             return exitAgentCliError(flags, {
               code: 'ARGUMENT_INVALID',
@@ -6003,13 +6009,19 @@ export function buildRequestBody(
           }
           delete channel.appId;
           delete channel.appSecret;
-          if (channel.type === 'feishu') {
-            channel.feishuAppId = appId.trim();
-            channel.feishuAppSecret = appSecret.trim();
-          } else {
-            channel.dingtalkClientId = appId.trim();
-            channel.dingtalkClientSecret = appSecret.trim();
+          channel[idKey] = appId.trim();
+          channel[secretKey] = appSecret.trim();
+        } else if (channel.type === 'telegram') {
+          const token = channel.botToken ?? channel.token;
+          if (typeof token !== 'string' || !token.trim()) {
+            return exitAgentCliError(flags, {
+              code: 'ARGUMENT_INVALID',
+              error: '--bot-token is required for Telegram.',
+              suggestedCommand: 'myagents agent channel add --help',
+            });
           }
+          channel.botToken = token.trim();
+          delete channel.token;
         }
         return { agentId: rest[1] || agentId, channel };
       }
