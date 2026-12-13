@@ -140,7 +140,7 @@ Cloud pending delivery
 3. 数据包必须携带精确的 `spaceId + registeredAgentId`、Instruction revision 与合法 Issue 元数据；遇到未知协议版本、kind、reason 或 status 校验失败即拒绝并保留 pending。
 4. Rust 按运行模式选择或创建 Session，并持久化精确的 Registered Agent 来源标记；绝不复用同工作区的普通 Session 或其他 Agent 的 Session。
 5. 消息经既有的 `SessionEngine` Inbox 入队，由本地组装专用 Prompt envelope（云端不下发完整系统提示词），协议细节见 [`space_issue_delivery_protocol.md`](space_issue_delivery_protocol.md)。
-6. Runtime 接收成功后先落盘本地 receipt，再向云端 ACK。ACK 仅终结对应传输行，不表示认领、处理或完成。
+6. 收到 [Inbox 投递成功](../../src-tauri/src/inbox/deliver.rs)的结果后，先落盘本地 receipt，再向云端 ACK。ACK 仅终结对应传输行。此时消息可能仍在排队，不能推断已认领、开始执行或完成。
 7. 模型后续通过 `myagents space issue ...` 读取并操作 Issue；评估后不采取行动属于合法业务决策，无需单独的「忽略 Delivery」接口。
 
 | Delivery 模式 | 语义 |

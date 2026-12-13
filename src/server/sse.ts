@@ -377,11 +377,9 @@ const chunkBuffers = new Map<string, ChunkBuffer>();
 // flush so the consumer's strict ordering invariants hold.
 const NON_FLUSHING_EVENTS = new Set<string>(['chat:log']);
 
-// Coalesce buffer scope: module-level Map. Each Sidecar is one Node process
-// serving a single session under the project's Tab-scoped Sidecar isolation
-// (see specs/ARCHITECTURE.md § "Tab-scoped 隔离"), so cross-session
-// mixing cannot happen here. If that invariant ever changes, key the buffer
-// by client id instead.
+// A Session Sidecar streams one Product Session, even when several owners
+// share it (specs/ARCHITECTURE.md § "Session、Sidecar 与持有标记").
+// If a process ever streams multiple sessions, isolate their buffers too.
 
 function flushCoalescedChunk(event: string): void {
   const entry = chunkBuffers.get(event);
