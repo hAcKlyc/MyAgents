@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -55,10 +56,12 @@ describe('required system skill API contract', () => {
       writeSkill(scratch, 'local-import');
       expect(await post('/api/skill/import-folder', { folderPath: join(scratch, 'local-import') })).toMatchObject({ success: true });
       expect(await post('/api/skill/upload', {
-        filename: 'uploaded.md', content: Buffer.from('# Uploaded').toString('base64'),
-      })).toMatchObject({ success: true });
+        filename: 'source.md', content: Buffer.from('# Uploaded').toString('base64'),
+      })).toMatchObject({ success: true, folderName: 'Uploaded' });
+      // Check the actual spelling even on case-insensitive filesystems.
+      expect(readdirSync(join(agentDir, '.claude', 'skills'))).toContain('Uploaded');
       expect(await post('/api/command-item/create', { name: 'review' })).toMatchObject({ success: true });
-      for (const path of ['skills/local-import/SKILL.md', 'skills/uploaded/SKILL.md', 'commands/review.md']) {
+      for (const path of ['skills/local-import/SKILL.md', 'skills/Uploaded/SKILL.md', 'commands/review.md']) {
         expect(existsSync(join(agentDir, '.claude', path)), path).toBe(true);
         expect(existsSync(join(original, '.claude', path)), path).toBe(false);
       }
