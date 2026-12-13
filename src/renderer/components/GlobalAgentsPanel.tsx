@@ -3,13 +3,13 @@
  * Follows the same pattern as GlobalSkillsPanel
  */
 import {
-  PlusIcon,
   HelperIcon,
   LoaderIcon,
   ChevronLeftIcon,
 } from '@/components/icons';
-import { useCallback, useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { capabilityRows, CapabilitySectionTitle } from './CapabilityList';
 
 import { track } from '@/analytics';
 import { apiGetJson, apiPostJson } from '@/api/apiFetch';
@@ -59,7 +59,7 @@ export default function GlobalAgentsPanel({
     const [viewState, setViewState] = useState<ViewState>(() => viewStateForSelect(initialSelect) ?? { type: 'list' });
     const onDetailChangeRef = useRef(onDetailChange);
     onDetailChangeRef.current = onDetailChange;
-    useEffect(() => { onDetailChangeRef.current?.(viewState.type !== 'list'); }, [viewState.type]);
+    useLayoutEffect(() => { onDetailChangeRef.current?.(viewState.type !== 'list'); }, [viewState.type]);
     const [loading, setLoading] = useState(true);
     const [agents, setAgents] = useState<AgentItem[]>([]);
     const [refreshKey, setRefreshKey] = useState(0);
@@ -98,7 +98,7 @@ export default function GlobalAgentsPanel({
     const isAnyEditingRef = useRef(isAnyEditing);
     isAnyEditingRef.current = isAnyEditing;
     useEffect(() => {
-        if (initialSelect === lastConsumedSelectRef.current) return;
+        if (!initialSelect || initialSelect === lastConsumedSelectRef.current) return;
         lastConsumedSelectRef.current = initialSelect;
         const next = viewStateForSelect(initialSelect);
         if (!next) return;
@@ -247,7 +247,7 @@ export default function GlobalAgentsPanel({
         setRefreshKey(k => k + 1);
     }, []);
 
-    if (loading && viewState.type === 'list') {
+    if (loading && !agents.length && viewState.type === 'list') {
         return (
             <div className="flex h-64 items-center justify-center">
                 <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
@@ -266,7 +266,7 @@ export default function GlobalAgentsPanel({
                     <ChevronLeftIcon className="h-4 w-4" />
                     {t('agentSettings.globalAgents.backToList')}
                 </button>
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] overflow-hidden" style={{ minHeight: '500px' }}>
+                <div className="min-h-96">
                     <AgentDetailPanel
                         ref={agentDetailRef}
                         name={viewState.name}
@@ -286,35 +286,19 @@ export default function GlobalAgentsPanel({
         <div className="space-y-8">
             {/* Agents Section */}
             <div>
-                <div className="mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <HelperIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.globalAgents.title')}</h3>
-                        <span className="text-xs text-[var(--ink-muted)]">({agents.length})</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                        {canSyncFromClaude && (
-                            <button
-                                onClick={handleSyncFromClaude}
-                                className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-                            >
-                                {t('agentSettings.globalAgents.syncFromClaude', { count: syncableCount })}
-                            </button>
-                        )}
+                <CapabilitySectionTitle title={t('agentSettings.panel.capabilities.agent')} count={agents.length}
+                    createLabel={t('agentSettings.panel.newAgent')} onCreate={() => handleQuickCreateAgent(`new-agent-${Date.now()}`)}>
+                    {canSyncFromClaude && (
                         <button
-                            onClick={() => {
-                                const tempName = `new-agent-${Date.now()}`;
-                                handleQuickCreateAgent(tempName);
-                            }}
-                            className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
+                            onClick={handleSyncFromClaude}
+                            className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
                         >
-                            <PlusIcon className="h-4 w-4" />
-                            {t('agentSettings.common.new')}
+                            {t('agentSettings.globalAgents.syncFromClaude', { count: syncableCount })}
                         </button>
-                    </div>
-                </div>
+                    )}
+                </CapabilitySectionTitle>
                 {agents.length > 0 ? (
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className={capabilityRows}>
                         {agents.map(agent => (
                             <AgentCard
                                 key={agent.folderName}

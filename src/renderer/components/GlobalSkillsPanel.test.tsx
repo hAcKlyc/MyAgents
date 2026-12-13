@@ -3,6 +3,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SkillItem } from '../../shared/skillsTypes';
 import GlobalSkillsPanel from './GlobalSkillsPanel';
+import { SkillsAgentsSection } from '@/pages/settings/sections/SkillsAgentsSection';
+
+vi.mock('./GlobalAgentsPanel', () => ({ default: () => <div data-testid="sub-agents" /> }));
 
 const apiMocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -86,6 +89,10 @@ describe('GlobalSkillsPanel required skill controls', () => {
     const onDetailChange = vi.fn();
     render(<GlobalSkillsPanel onDetailChange={onDetailChange} />);
 
+    const summary = await screen.findByText('系统技能');
+    expect(summary.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(summary);
+    expect(summary.closest('details')).toHaveAttribute('open');
     const requiredTitle = await screen.findByRole('button', { name: 'myagents-cli' });
     const optionalTitle = screen.getByText('prompt-writer');
     const requiredCard = requiredTitle.closest('.group');
@@ -97,16 +104,36 @@ describe('GlobalSkillsPanel required skill controls', () => {
     expect(optionalCard?.querySelector('[role="switch"]')).not.toBeNull();
     expect(screen.getAllByRole('switch')).toHaveLength(1);
 
-    const typeIcon = requiredCard?.querySelector('[data-capability-type-icon="skill"]');
-    const author = screen.getByText('MyAgents');
-    const systemStatus = screen.getByText('系统');
-    expect(typeIcon?.nextElementSibling).toContainElement(requiredTitle);
-    expect(requiredTitle.nextElementSibling).toBe(author);
-    expect(author).not.toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
-    expect(systemStatus).toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
+    expect(requiredTitle).toHaveAttribute('title', 'myagents-cli · MyAgents');
 
     fireEvent.click(requiredTitle);
     await waitFor(() => expect(onDetailChange).toHaveBeenLastCalledWith(true));
+  });
+
+  it('restores the expanded group and scroll offset after viewing a system skill', async () => {
+    render(<div data-testid="scroll-area"><SkillsAgentsSection /></div>);
+    const area = screen.getByTestId('scroll-area');
+    fireEvent.click(await screen.findByText('系统技能'));
+    area.scrollTop = 520;
+    fireEvent.click(screen.getByRole('button', { name: 'myagents-cli' }));
+    expect(area.scrollTop).toBe(0);
+    expect(screen.getByTestId('sub-agents')).not.toBeVisible();
+    fireEvent.click(screen.getByText('返回列表'));
+    expect(screen.getByText('系统技能').closest('details')).toHaveAttribute('open');
+    expect(screen.getByTestId('sub-agents')).toBeVisible();
+    expect(area.scrollTop).toBe(520);
+  });
+
+  it('confirms a global disable without navigating to detail', async () => {
+    render(<GlobalSkillsPanel />);
+    fireEvent.click(await screen.findByRole('switch'));
+    expect(apiMocks.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(apiMocks.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch'));
+    fireEvent.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false'));
+    expect(apiMocks.post).toHaveBeenCalledWith('/api/skill/toggle-enable', { folderName: 'prompt-writer', enabled: false });
   });
 
   it('shows blocked and warning integrity evidence without offering automatic repair', async () => {

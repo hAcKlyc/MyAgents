@@ -259,10 +259,10 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
         return (
             <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
                 <CapabilityHeader workspace={!!agentDir} title={commandName || name}
-                    path={command.path} onEdit={() => handleEdit('name')}
+                    path={command.path} scope={scope} kind="command" onEdit={() => handleEdit('name')}
                     editing={isEditing} saving={saving} onOpen={handleOpenInFinder}
                     onDelete={() => setShowDeleteConfirm(true)} onCancel={handleCancel} onSave={handleSave} />
-                <div className={agentDir ? 'min-h-0 flex-1 overflow-auto overscroll-contain py-5' : 'flex-1 overflow-auto p-6'}>
+                <div className={agentDir ? 'min-h-0 flex-1 overflow-auto overscroll-contain py-5' : 'py-5'}>
                     <div className="mx-auto max-w-4xl space-y-4">
                         <CapabilityDocument kind="command" name={commandName} description={description} body={body}
                             editing={isEditing} focusBody={focusField === 'body'}
@@ -275,7 +275,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 {showDeleteConfirm && (
                     <ConfirmDialog
                         title={t('resourceDetail.command.deleteTitle')}
-                        message={t('resourceDetail.command.deleteMessage', { name: commandName })}
+                        message={t(agentDir && scope === 'user' ? 'capabilities.globalDeleteNotice' : 'resourceDetail.command.deleteMessage', { name: commandName })}
                         confirmText={t('resourceDetail.common.delete')}
                         confirmVariant="danger"
                         onConfirm={handleDelete}

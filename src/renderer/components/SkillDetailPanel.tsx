@@ -19,6 +19,7 @@ import { useTabApiOptional } from '@/context/TabContext';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import { SkillFrontmatterBlock } from './SkillFrontmatterBlock';
 import { CapabilityDocument, CapabilityHeader } from './CapabilityDocument';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { Popover } from '@/components/ui/Popover';
@@ -315,14 +316,13 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
                         return;
                     }
 
-                    // Update skill state with new path if folder was renamed
-                    if (response.folderName && response.fullPath) {
-                        setSkill(prev => prev ? {
-                            ...prev,
-                            folderName: response.folderName!,
-                            path: response.fullPath!
-                        } : null);
-                    }
+                    // Preview the saved fields immediately, even when the API returns no path.
+                    setSkill({
+                        ...skill,
+                        frontmatter,
+                        body,
+                        path: response.fullPath ?? skill.path,
+                    });
                     // 更新所有原始值，以便后续取消时恢复
                     setOriginalSkillName(skillName.trim());
                     setOriginalDescription(description);
@@ -416,12 +416,13 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
         return (
             <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
                 <CapabilityHeader workspace={!!agentDir} title={skillName || name}
-                    path={previewPath} renaming={pathChanged} userSkill={scope === 'user'}
+                    path={previewPath} renaming={pathChanged} scope={scope} kind="skill" system={skill.systemOwned}
                     onEdit={canEdit ? () => handleEdit('name') : undefined}
                     editing={isEditing} saving={saving} onOpen={handleOpenInFinder}
                     onDelete={() => setShowDeleteConfirm(true)} onCancel={handleCancel} onSave={handleSave} />
-                <div className={agentDir ? 'min-h-0 flex-1 overflow-auto overscroll-contain py-5' : 'flex-1 overflow-auto p-6'}>
+                <div className={agentDir ? 'min-h-0 flex-1 overflow-auto overscroll-contain py-5' : 'py-5'}>
                     <div className="mx-auto max-w-4xl space-y-4">
+                        {!isEditing && <SkillFrontmatterBlock key={skill.path} frontmatter={skill.frontmatter} />}
                         <CapabilityDocument kind="skill" name={skillName} description={description} body={body}
                             editing={isEditing} focusBody={focusField === 'body'}
                             nameInputRef={nameInputRef} descriptionInputRef={descriptionInputRef}
@@ -641,7 +642,7 @@ const SkillDetailPanel = forwardRef<SkillDetailPanelRef, SkillDetailPanelProps>(
                 {showDeleteConfirm && (
                     <ConfirmDialog
                         title={t('resourceDetail.skill.deleteTitle')}
-                        message={t('resourceDetail.skill.deleteMessage', { name: skill.frontmatter.name || name })}
+                        message={t(agentDir && scope === 'user' ? 'capabilities.globalDeleteNotice' : 'resourceDetail.skill.deleteMessage', { name: skill.frontmatter.name || name })}
                         confirmText={t('resourceDetail.common.delete')}
                         confirmVariant="danger"
                         onConfirm={handleDelete}

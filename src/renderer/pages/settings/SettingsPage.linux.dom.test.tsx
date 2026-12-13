@@ -301,14 +301,14 @@ describe('Ubuntu settings availability', () => {
     }
   });
 
-  it.each(['zh-CN', 'en-US'])('shows the bundled B2 market banner in Capabilities for %s', async (locale) => {
+  it.each(['zh-CN', 'en-US'])('shows the localized market entry in Capabilities for %s', async (locale) => {
     await i18n.changeLanguage(locale);
     const open = vi.fn();
     render(<ToastProvider><Settings mode="capabilities" initialSection="plugins" onOpenToolMarket={open} isActive /></ToastProvider>);
     const label = String(i18n.t('capabilities.toolMarketOpen', { ns: 'settings' }));
     const button = screen.getByRole('button', { name: label });
-    const image = within(button).getByRole('img');
-    expect(image).toHaveAttribute('src', expect.stringContaining(`tool-market-${locale}.png`));
+    expect(button).toHaveTextContent(String(i18n.t('capabilities.marketTitle', { ns: 'settings' })));
+    expect(button.querySelector('img')).toHaveAttribute('src', expect.stringContaining('tool-market-stall.webp'));
     fireEvent.click(button);
     expect(open).toHaveBeenCalledOnce();
   });

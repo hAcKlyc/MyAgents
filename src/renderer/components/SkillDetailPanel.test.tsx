@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { parseFullSkillContent } from '../../shared/slashCommands';
 import type { SkillDetail } from '../../shared/skillsTypes';
 import SkillDetailPanel from './SkillDetailPanel';
 
@@ -79,6 +80,58 @@ describe('SkillDetailPanel source and ownership controls', () => {
     apiMocks.delete.mockReset();
   });
 
+  it('renders parsed YAML separately from Markdown and avoids duplicating a projected author', async () => {
+    const parsed = parseFullSkillContent(`---
+name: review
+description: |
+  第一行
+  第二行
+metadata:
+  author: MyAgents
+  version: 2
+user-invocable: false
+---
+# Review`);
+    apiMocks.get.mockResolvedValue({ success: true, skill: detail(parsed) });
+    renderPanel('review', 'project');
+
+    const meta = within(await screen.findByLabelText('技能元数据'));
+    expect(meta.getByText('name').nextElementSibling).toHaveTextContent('review');
+    expect(meta.getByText('description').nextElementSibling?.textContent).toBe('第一行\n第二行');
+    expect(meta.getByText('metadata.version').nextElementSibling).toHaveTextContent('2');
+    expect(meta.getAllByText('MyAgents')).toHaveLength(1);
+    expect(meta.queryByText('user-invocable')).not.toBeInTheDocument();
+    expect(meta.queryByText('# Review')).not.toBeInTheDocument();
+    expect(screen.getByText('# Review')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: /另外 1 个字段/ }));
+    expect(meta.getByText('user-invocable').nextElementSibling).toHaveTextContent('false');
+    fireEvent.click(screen.getByRole('button', { name: '收起其他字段' }));
+    expect(meta.queryByText('user-invocable')).not.toBeInTheDocument();
+  });
+
+  it('shows newly saved metadata, without changing it for cancelled edits', async () => {
+    apiMocks.get.mockResolvedValue({ success: true, skill: detail() });
+    apiMocks.put.mockResolvedValue({ success: true });
+    renderPanel('review', 'project');
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
+    expect(screen.queryByLabelText('技能元数据')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByDisplayValue('Review changes'), { target: { value: 'Latest description' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(within(await screen.findByLabelText('技能元数据')).getByText('Latest description')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    fireEvent.change(screen.getByDisplayValue('Latest description'), { target: { value: 'Not saved' } });
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.getByText('Latest description')).toBeVisible();
+    expect(screen.queryByText('Not saved')).not.toBeInTheDocument();
+  });
+
+  it('does not synthesize fields for a skill without frontmatter', async () => {
+    apiMocks.get.mockResolvedValue({ success: true, skill: detail({ frontmatter: {} }) });
+    renderPanel('review', 'project');
+    expect(await screen.findByText('# Review')).toBeVisible();
+    expect(screen.queryByLabelText('技能元数据')).not.toBeInTheDocument();
+  });
+
   it('labels an ordinary global Skill and keeps explicit editing available', async () => {
     const path = '/home/user/.myagents/skills/global-review/SKILL.md';
     apiMocks.get.mockResolvedValue({
@@ -100,8 +153,8 @@ describe('SkillDetailPanel source and ownership controls', () => {
     expect(advanced).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(advanced);
     expect(advanced).toHaveAttribute('aria-expanded', 'true');
-    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
-    expect(screen.getByRole('button', { name: '删除' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '编辑全局技能' }));
+    expect(screen.getByText(/所有引用它的工作区/)).toBeInTheDocument();
     expect(screen.getByTestId('monaco-editor')).toBeInTheDocument();
   });
 
@@ -132,9 +185,9 @@ describe('SkillDetailPanel source and ownership controls', () => {
 
     renderPanel('prompt-writer', 'user', true);
 
-    expect(await screen.findByText('全局')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();
+    expect(await screen.findByText('系统')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /编辑/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /删除/ })).not.toBeInTheDocument();
   });
 
   it('ignores an older editable response after switching to a System Skill', async () => {
@@ -171,7 +224,7 @@ describe('SkillDetailPanel source and ownership controls', () => {
 
     expect(await screen.findByRole('heading', { name: 'prompt-writer' })).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /编辑/ })).not.toBeInTheDocument();
 
     await act(async () => {
       resolveOlder({
@@ -187,9 +240,9 @@ describe('SkillDetailPanel source and ownership controls', () => {
       await olderResponse;
     });
 
-    expect(screen.getByText('prompt-writer')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'prompt-writer' })).toBeInTheDocument();
     expect(screen.queryByText('global-review')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '删除' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /编辑/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /删除/ })).not.toBeInTheDocument();
   });
 });

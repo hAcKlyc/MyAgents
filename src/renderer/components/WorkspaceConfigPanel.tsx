@@ -89,7 +89,7 @@ const pages = {
     introduction: ['introduction', BookIcon],
 } as const;
 type Page = keyof typeof pages;
-type Capability = 'skill' | 'command' | 'agent' | 'plugins';
+type Capability = 'skill' | 'plugins';
 
 function FileHelp({ page }: { page: 'system-prompts' | 'introduction' }) {
     const { t } = useTranslation('settings');
@@ -122,7 +122,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     const runtime = resolveAgentRuntimeSelection(agent, config.defaultIntegratedRuntime);
     const showPlugins = !!project && !identityError && (runtime === 'builtin' || runtime === 'dsh' || agentUsesManagedCodexProvider(agent))
         && config.plugins?.some(plugin => config.enabledPlugins?.[plugin.id] === true);
-    const [capability, setCapability] = useState<Capability>(initialSelect?.kind ?? 'skill');
+    const [capability, setCapability] = useState<Capability>('skill');
     const selected = capability === 'plugins' && !showPlugins ? 'skill' : capability;
     const [fileSlot, setFileSlot] = useState<HTMLDivElement | null>(null);
     const [navOpen, setNavOpen] = useState(false);
@@ -312,9 +312,11 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
             </button>
         );
     };
-    const capabilityTabs = (
+    const capabilityTabs = !showPlugins ? (
+        <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.panel.capabilities.skill')}</h3>
+    ) : (
         <div className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-[var(--paper-inset)] p-0.5">
-            {(['skill', 'command', 'agent', 'plugins'] as const).map(kind => kind === 'plugins' && !showPlugins ? null : (
+            {(['skill', 'plugins'] as const).map(kind => (
                 <button type="button" key={kind} aria-pressed={selected === kind} onClick={() => setCapability(kind)}
                     className="rounded-md px-3 py-1.5 text-sm font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] aria-pressed:bg-[var(--paper-elevated)] aria-pressed:text-[var(--ink)] aria-pressed:shadow-xs">
                     {t(`agentSettings.panel.capabilities.${kind}`)}
@@ -372,12 +374,13 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                                 className="h-full overflow-auto px-[clamp(1rem,5.4cqw,2.5rem)] pb-8">
                                 {selected === 'plugins' ? (
                                     <div className="space-y-4">{capabilityTabs}{project && <WorkspacePlugins project={project} agent={agent} />}</div>
-                                ) : selected === 'agent' ? (
-                                    <WorkspaceAgentsList header={capabilityTabs} scope="project" agentDir={agentDir}
-                                        onSelectAgent={handleSelectAgent} refreshKey={refreshKey} onClose={onClose} />
                                 ) : (
-                                    <SkillsCommandsList header={capabilityTabs} section={selected} scope="project" agentDir={agentDir}
-                                        onSelectSkill={handleSelectSkill} onSelectCommand={handleSelectCommand} refreshKey={refreshKey} />
+                                    <div className="space-y-7">
+                                        <SkillsCommandsList header={capabilityTabs} scope="project" agentDir={agentDir}
+                                            onSelectSkill={handleSelectSkill} onSelectCommand={handleSelectCommand} refreshKey={refreshKey} />
+                                        <WorkspaceAgentsList scope="project" agentDir={agentDir}
+                                            onSelectAgent={handleSelectAgent} refreshKey={refreshKey} onClose={onClose} />
+                                    </div>
                                 )}
                             </div>
                         )}

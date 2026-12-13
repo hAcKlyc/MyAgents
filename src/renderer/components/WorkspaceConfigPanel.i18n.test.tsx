@@ -277,7 +277,9 @@ describe('WorkspaceConfigPanel i18n', () => {
       initialSelect={{ kind: 'command', scope: 'project', fileName: 'summary.md' }} />);
     expect(screen.getByRole('button', { name: 'Back to list' })).toBeInTheDocument();
     await user.keyboard('{Escape}');
-    expect(screen.getByRole('button', { name: 'Slash commands' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('heading', { name: 'Skills' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Skills' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Slash commands' })).not.toBeInTheDocument();
     const command = screen.getByRole('button', { name: 'summary' });
     await user.click(command);
     expect(screen.getByRole('button', { name: 'Back to list' })).toHaveFocus();

@@ -7,18 +7,15 @@
 import {
   FolderOpenIcon,
   LoaderIcon,
-  PlusIcon,
   ShieldAlertIcon,
-  CapabilitiesIcon,
-  TerminalIcon,
 } from '@/components/icons';
 import { useCallback, useEffect, useState, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { CapabilityList } from './CapabilityList';
 
-import { apiGetJson as globalApiGet, apiPostJson as globalApiPost, apiDelete as globalApiDelete } from '@/api/apiFetch';
+import { apiGetJson as globalApiGet, apiPostJson as globalApiPost } from '@/api/apiFetch';
 import { useTabApiOptional } from '@/context/TabContext';
 import { useToast } from '@/components/Toast';
-import ConfirmDialog from '@/components/ConfirmDialog';
 import { CreateDialog, NewSkillChooser, InstallFromUrlDialog, type InstallFromUrlResponse } from './SkillDialogs';
 import type { SkillItem, CommandItem, SkillsListResponse } from '../../shared/skillsTypes';
 import type { SkillIntegrityIssue } from '../../shared/skillIntegrity';
@@ -26,7 +23,6 @@ import { CUSTOM_EVENTS } from '../../shared/constants';
 
 interface SkillsCommandsListProps {
     header?: React.ReactNode;
-    section?: 'skill' | 'command';
     scope: 'user' | 'project';
     agentDir?: string;
     onSelectSkill: (name: string, scope: 'user' | 'project', isNewSkill?: boolean) => void;
@@ -36,7 +32,6 @@ interface SkillsCommandsListProps {
 
 export default function SkillsCommandsList({
     header,
-    section,
     scope,
     agentDir,
     onSelectSkill,
@@ -59,14 +54,13 @@ export default function SkillsCommandsList({
     // This prevents re-creating the api object when unrelated tabState properties change
     const apiGet = tabState?.apiGet;
     const apiPost = tabState?.apiPost;
-    const apiDeleteFn = tabState?.apiDelete;
 
     const api = useMemo(() => {
-        if (apiGet && apiPost && apiDeleteFn) {
-            return { get: apiGet, post: apiPost, delete: apiDeleteFn };
+        if (apiGet && apiPost) {
+            return { get: apiGet, post: apiPost };
         }
-        return { get: globalApiGet, post: globalApiPost, delete: globalApiDelete };
-    }, [apiGet, apiPost, apiDeleteFn]);
+        return { get: globalApiGet, post: globalApiPost };
+    }, [apiGet, apiPost]);
 
     // Track if we're in tab context (stable boolean that won't change)
     const isInTabContext = !!tabState;
@@ -83,9 +77,6 @@ export default function SkillsCommandsList({
     const [newItemName, setNewItemName] = useState('');
     const [newItemDescription, setNewItemDescription] = useState('');
     const [creating, setCreating] = useState(false);
-    const [deleteTarget, setDeleteTarget] = useState<{ type: 'skill' | 'command'; name: string; scope: 'user' | 'project' } | null>(null);
-    const [deleting, setDeleting] = useState(false);
-
     // Build endpoint with optional agentDir (same pattern as SystemPromptsPanel)
     const buildEndpoint = useCallback((path: string) => {
         if (isInTabContext) return path;
@@ -327,32 +318,6 @@ export default function SkillsCommandsList({
         }
     }, [newItemName, newItemDescription, scope, loadData, api]);
 
-    const handleDelete = useCallback(async () => {
-        if (!deleteTarget) return;
-        setDeleting(true);
-        try {
-            const endpoint = buildEndpoint(
-                deleteTarget.type === 'skill'
-                    ? `/api/skill/${encodeURIComponent(deleteTarget.name)}?scope=${deleteTarget.scope}`
-                    : `/api/command-item/${encodeURIComponent(deleteTarget.name)}?scope=${deleteTarget.scope}`
-            );
-
-            const response = await api.delete<{ success: boolean; error?: string }>(endpoint);
-            if (response.success) {
-                toastRef.current.success(tRef.current('agentSettings.common.deleteSuccess'));
-                setDeleteTarget(null);
-                loadData();
-                window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
-            } else {
-                toastRef.current.error(response.error || tRef.current('agentSettings.common.deleteFailed'));
-            }
-        } catch {
-            toastRef.current.error(tRef.current('agentSettings.common.deleteFailed'));
-        } finally {
-            setDeleting(false);
-        }
-    }, [deleteTarget, loadData, api, buildEndpoint]);
-
     if (loadState === 'initial') {
         return <>
             {header}
@@ -362,97 +327,18 @@ export default function SkillsCommandsList({
         </>;
     }
 
-    const listClass = header ? 'divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)] [&>div]:rounded-none [&>div:hover]:bg-[var(--hover-bg)] [&>div>p]:min-h-0 [&>div>p]:text-xs' : 'grid grid-cols-2 gap-3';
-    const renderHeader = (kind: 'skill' | 'command') => {
-        const skill = kind === 'skill';
-        const Icon = skill ? CapabilitiesIcon : TerminalIcon;
-        const total = skill ? skills.length : commands.length;
-        const enabled = skill ? skills.filter(item => item.enabled).length : commands.filter(item => item.enabled !== false).length;
-        const count = scope === 'project' ? t('agentSettings.skillCommandList.enabledCount', { enabled, total }) : total;
-        const title = skill
-            ? (scope === 'project' ? t('agentSettings.skillCommandList.projectSkillsTitle') : t('agentSettings.skillCommandList.skillsTitle'))
-            : (scope === 'project' ? t('agentSettings.skillCommandList.projectCommandsTitle') : t('agentSettings.skillCommandList.commandsTitle'));
-        return <>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                {header ?? (
-                    <div className="flex items-center gap-2">
-                        <Icon className="size-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">{title}</h3>
-                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">{count}</span>
-                    </div>
-                )}
-                <button type="button" onClick={() => skill ? setShowNewSkillDialog(true) : setShowNewCommandDialog(true)}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]">
-                    <PlusIcon className="size-4" />
-                    {header ? t(skill ? 'agentSettings.panel.newSkill' : 'agentSettings.panel.newCommand') : t('agentSettings.common.new')}
-                </button>
-            </div>
-            {header && <div className="mb-3 flex flex-wrap items-center justify-between gap-1 text-[var(--ink-muted)]">
-                <p className="text-sm">{t(skill ? 'agentSettings.panel.skillHint' : 'agentSettings.panel.commandHint')}</p>
-                <span className="text-xs">{count}</span>
-            </div>}
-        </>;
-    };
-
     return (
-        <div className={header ? undefined : 'p-6'} aria-busy={refreshing}>
-            {(!section || section === 'skill') && (
-                <div className={section ? undefined : 'mb-8'}>
-                    {renderHeader('skill')}
-                    <SkillIntegrityIssuesPanel issues={integrityIssues} />
-
-                    {/* Skills List */}
-                    {skills.length > 0 ? (
-                        <div className={listClass}>
-                            {skills.map(skill => (
-                                <SkillCard
-                                    key={`${skill.scope}-${skill.folderName}`}
-                                    skill={skill}
-                                    onClick={() => onSelectSkill(skill.folderName, skill.scope)}
-                                    onToggleEnabled={scope === 'project' && skill.capabilityId && !skill.required
-                                        ? handleProjectCapabilityToggle
-                                        : undefined}
-                                    saving={refreshing || savingCapabilityIds.size > 0}
-                                />
-                            ))}
-                        </div>
-                    ) : (
-                        <EmptyState
-                            icon={<CapabilitiesIcon className="h-12 w-12" />}
-                            title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectSkills') : t('agentSettings.skillCommandList.emptySkills')}
-                            description={t('agentSettings.skillCommandList.emptySkillsDescription')}
-                        />
-                    )}
-                </div>
-            )}
-
-            {(!section || section === 'command') && (
-                <div className={section ? undefined : 'mb-8'}>
-                    {renderHeader('command')}
-                    {/* Commands List */}
-                    {commands.length > 0 ? (
-                        <div className={listClass}>
-                            {commands.map(cmd => (
-                                <CommandCard
-                                    key={`${cmd.scope}-${cmd.fileName}`}
-                                    command={cmd}
-                                    onClick={() => onSelectCommand(cmd.fileName, cmd.scope)}
-                                    onToggleEnabled={scope === 'project' && cmd.capabilityId
-                                        ? handleProjectCapabilityToggle
-                                        : undefined}
-                                    saving={refreshing || savingCapabilityIds.size > 0}
-                                />
-                            ))}
-                        </div>
-                    ) : (
-                        <EmptyState
-                            icon={<TerminalIcon className="h-12 w-12" />}
-                            title={scope === 'project' ? t('agentSettings.skillCommandList.emptyProjectCommands') : t('agentSettings.skillCommandList.emptyCommands')}
-                            description={t('agentSettings.skillCommandList.emptyCommandsDescription')}
-                        />
-                    )}
-                </div>
-            )}
+        <div aria-busy={refreshing}>
+            <CapabilityList header={header} workspace={scope === 'project'} skills={skills} commands={commands}
+                issues={<SkillIntegrityIssuesPanel issues={integrityIssues} />}
+                busy={refreshing || savingCapabilityIds.size > 0}
+                newSkill={() => setShowNewSkillDialog(true)} newCommand={() => setShowNewCommandDialog(true)}
+                openSkill={skill => onSelectSkill(skill.folderName, skill.scope)}
+                openCommand={cmd => onSelectCommand(cmd.fileName, cmd.scope)}
+                toggleSkill={scope === 'project' ? (skill, enabled) => {
+                    if (skill.capabilityId) void handleProjectCapabilityToggle(skill.capabilityId, enabled);
+                } : undefined}
+                toggleCommand={scope === 'project' ? handleProjectCapabilityToggle : undefined} />
 
             {/* New Skill Dialog - Choice Mode */}
             {showNewSkillDialog && (
@@ -511,18 +397,6 @@ export default function SkillsCommandsList({
                 />
             )}
 
-            {/* Delete Confirmation */}
-            {deleteTarget && (
-                <ConfirmDialog
-                    title={deleteTarget.type === 'skill' ? t('agentSettings.skillCommandList.deleteSkillTitle') : t('agentSettings.skillCommandList.deleteCommandTitle')}
-                    message={t('agentSettings.skillCommandList.deleteMessage', { name: deleteTarget.name })}
-                    confirmText={t('agentSettings.common.delete')}
-                    confirmVariant="danger"
-                    onConfirm={handleDelete}
-                    onCancel={() => setDeleteTarget(null)}
-                    loading={deleting}
-                />
-            )}
         </div>
     );
 }
@@ -581,164 +455,3 @@ export function SkillIntegrityIssuesPanel({ issues }: { issues: readonly SkillIn
         </div>
     );
 }
-
-// Skill Card Component — V2 "compact" layout (v0.1.69 polish):
-//   • padding trimmed to px-3.5 py-3 (from p-4)
-//   • title 14px (from 15px)
-//   • type icon leads the title; author stays adjacent as quiet metadata
-//   • scope/system state and the toggle remain right-aligned
-//   • description block keeps line-clamp-2 with a min-h reserve so cards in
-//     the same row stay the same height regardless of desc length
-// Exported for reuse in GlobalSkillsPanel.
-export function SkillCard({ skill, onClick, onToggleEnabled, saving = false }: {
-    skill: SkillItem;
-    onClick: () => void;
-    onToggleEnabled?: (id: string, enabled: boolean) => void;
-    saving?: boolean;
-}) {
-    const { t } = useTranslation('settings');
-    const isDisabled = skill.enabled === false;
-    return (
-        <div
-            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
-        >
-            {/* Top row — type identity on the left, state and controls on the right. */}
-            <div className="flex items-center gap-2">
-                <CapabilitiesIcon data-capability-type-icon="skill" className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-                <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                    <button type="button" onClick={onClick} title={skill.name}
-                        className="min-w-0 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
-                        {skill.name}
-                    </button>
-                    {skill.author && (
-                        <span data-capability-author className="shrink-0 text-xs text-[var(--ink-muted)]">
-                            {skill.author}
-                        </span>
-                    )}
-                </div>
-                <div className="ml-auto flex shrink-0 items-center gap-2">
-                    {skill.origin && (
-                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                            {skill.origin === 'global'
-                                ? t('agentSettings.capabilities.scopeUser')
-                                : t('agentSettings.capabilities.scopeProject')}
-                        </span>
-                    )}
-                    {skill.required && (
-                        <span data-capability-system-status className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs font-medium tracking-[0.04em] text-[var(--ink-muted)]">
-                            {t('agentSettings.skillCommandList.systemRequired')}
-                        </span>
-                    )}
-                    {onToggleEnabled && (
-                        <button
-                            type="button"
-                            role="switch"
-                            aria-checked={!isDisabled}
-                            aria-label={t('agentSettings.skillCommandList.toggleSkill', { name: skill.name })}
-                            aria-busy={saving}
-                            disabled={saving}
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onToggleEnabled(skill.capabilityId ?? skill.folderName, isDisabled);
-                            }}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 disabled:cursor-wait ${
-                                !isDisabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                            }`}
-                        >
-                            <span
-                                className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-[var(--toggle-thumb)] shadow-sm ring-0 transition-transform ${
-                                    !isDisabled ? 'translate-x-4' : 'translate-x-0.5'
-                                }`}
-                            />
-                        </button>
-                    )}
-                </div>
-            </div>
-            {/* Description — `min-h-[2.6em]` reserves the 2-line height even
-                for short descriptions so cards in the same grid row align. */}
-            <p className="line-clamp-2 min-h-[2.6em] text-sm leading-relaxed text-[var(--ink-muted)]">
-                {skill.description || t('agentSettings.common.noDescription')}
-            </p>
-        </div>
-    );
-}
-
-// Command Card Component — V2 "compact" layout, same spec as SkillCard
-// Exported for reuse in GlobalSkillsPanel.
-export function CommandCard({ command, onClick, onToggleEnabled, saving = false }: {
-    command: CommandItem;
-    onClick: () => void;
-    onToggleEnabled?: (id: string, enabled: boolean) => void;
-    saving?: boolean;
-}) {
-    const { t } = useTranslation('settings');
-    const isDisabled = command.enabled === false;
-    return (
-        <div
-            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${isDisabled ? 'opacity-55' : ''}`}
-        >
-            <div className="flex items-center gap-2">
-                <TerminalIcon data-capability-type-icon="command" className="h-3.5 w-3.5 shrink-0 text-sky-500" />
-                <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                    <button type="button" onClick={onClick} title={command.name}
-                        className="min-w-0 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
-                        {command.name}
-                    </button>
-                    {command.author && (
-                        <span data-capability-author className="shrink-0 text-xs text-[var(--ink-muted)]">
-                            {command.author}
-                        </span>
-                    )}
-                </div>
-                <div className="ml-auto flex shrink-0 items-center gap-2">
-                    {command.origin && (
-                        <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                            {command.origin === 'global'
-                                ? t('agentSettings.capabilities.scopeUser')
-                                : t('agentSettings.capabilities.scopeProject')}
-                        </span>
-                    )}
-                    {onToggleEnabled && (
-                        <button
-                            type="button"
-                            role="switch"
-                            aria-checked={!isDisabled}
-                            aria-label={t('agentSettings.skillCommandList.toggleCommand', { name: command.name })}
-                            aria-busy={saving}
-                            disabled={saving}
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                onToggleEnabled(command.capabilityId ?? command.fileName, isDisabled);
-                            }}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-2 disabled:cursor-wait ${
-                                !isDisabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                            }`}
-                        >
-                            <span
-                                className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-[var(--toggle-thumb)] shadow-sm transition-transform ${
-                                    !isDisabled ? 'translate-x-4' : 'translate-x-0.5'
-                                }`}
-                            />
-                        </button>
-                    )}
-                </div>
-            </div>
-            <p className="line-clamp-2 min-h-[2.6em] text-sm leading-relaxed text-[var(--ink-muted)]">
-                {command.description || t('agentSettings.common.noDescription')}
-            </p>
-        </div>
-    );
-}
-
-// Empty State Component
-function EmptyState({ icon, title, description }: { icon: React.ReactNode; title: string; description: string }) {
-    return (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-8">
-            <div className="text-[var(--ink-muted)]/30">{icon}</div>
-            <p className="mt-3 text-sm font-medium text-[var(--ink-muted)]">{title}</p>
-            <p className="mt-1 text-xs text-[var(--ink-muted)]">{description}</p>
-        </div>
-    );
-}
-
-// CreateDialog and NewSkillChooser are imported from SkillDialogs.tsx

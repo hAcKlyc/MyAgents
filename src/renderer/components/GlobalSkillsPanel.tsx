@@ -3,14 +3,12 @@
  * Refactored to reuse SkillDetailPanel and CommandDetailPanel for consistent UX
  */
 import {
-  PlusIcon,
-  CapabilitiesIcon,
-  TerminalIcon,
   LoaderIcon,
   ChevronLeftIcon,
 } from '@/components/icons';
-import { useCallback, useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import ConfirmDialog from './ConfirmDialog';
 
 import { apiGetJson, apiPostJson } from '@/api/apiFetch';
 import { useToast } from '@/components/Toast';
@@ -19,7 +17,8 @@ import type { SkillDetailPanelRef } from './SkillDetailPanel';
 import CommandDetailPanel from './CommandDetailPanel';
 import type { CommandDetailPanelRef } from './CommandDetailPanel';
 import { CreateDialog, NewSkillChooser, InstallFromUrlDialog, type InstallFromUrlResponse } from './SkillDialogs';
-import { SkillCard, CommandCard, SkillIntegrityIssuesPanel } from './SkillsCommandsList';
+import { CapabilityList } from './CapabilityList';
+import { SkillIntegrityIssuesPanel } from './SkillsCommandsList';
 import type { SkillItem, CommandItem, CapabilityInitialSelect, SkillsListResponse } from '../../shared/skillsTypes';
 import type { SkillIntegrityIssue } from '../../shared/skillIntegrity';
 import { CUSTOM_EVENTS } from '../../shared/constants';
@@ -65,7 +64,7 @@ export default function GlobalSkillsPanel({
     const [viewState, setViewState] = useState<ViewState>(() => viewStateForSelect(initialSelect) ?? { type: 'list' });
     const onDetailChangeRef = useRef(onDetailChange);
     onDetailChangeRef.current = onDetailChange;
-    useEffect(() => { onDetailChangeRef.current?.(viewState.type !== 'list'); }, [viewState.type]);
+    useLayoutEffect(() => { onDetailChangeRef.current?.(viewState.type !== 'list'); }, [viewState.type]);
     const [loading, setLoading] = useState(true);
     const [skills, setSkills] = useState<SkillItem[]>([]);
     const [commands, setCommands] = useState<CommandItem[]>([]);
@@ -116,7 +115,7 @@ export default function GlobalSkillsPanel({
     const isAnyEditingRef = useRef(isAnyEditing);
     isAnyEditingRef.current = isAnyEditing;
     useEffect(() => {
-        if (initialSelect === lastConsumedSelectRef.current) return;
+        if (!initialSelect || initialSelect === lastConsumedSelectRef.current) return;
         lastConsumedSelectRef.current = initialSelect;
         const next = viewStateForSelect(initialSelect);
         if (!next) return;
@@ -343,6 +342,8 @@ export default function GlobalSkillsPanel({
         }
     }, [newItemName, newItemDescription]);
 
+    const [disableTarget, setDisableTarget] = useState<SkillItem | null>(null);
+
     // Toggle skill enable/disable state
     const handleToggleEnabled = useCallback(async (folderName: string, enabled: boolean) => {
         try {
@@ -375,7 +376,7 @@ export default function GlobalSkillsPanel({
         window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.PROJECT_CAPABILITIES_CHANGED));
     }, []);
 
-    if (loading && viewState.type === 'list') {
+    if (loading && !skills.length && !commands.length && viewState.type === 'list') {
         return (
             <div className="flex h-64 items-center justify-center">
                 <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
@@ -394,7 +395,7 @@ export default function GlobalSkillsPanel({
                     <ChevronLeftIcon className="h-4 w-4" />
                     {t('agentSettings.panel.backToList')}
                 </button>
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] overflow-hidden" style={{ minHeight: '500px' }}>
+                <div className="min-h-96">
                     <SkillDetailPanel
                         ref={skillDetailRef}
                         name={viewState.name}
@@ -420,7 +421,7 @@ export default function GlobalSkillsPanel({
                     <ChevronLeftIcon className="h-4 w-4" />
                     {t('agentSettings.panel.backToList')}
                 </button>
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] overflow-hidden" style={{ minHeight: '400px' }}>
+                <div className="min-h-96">
                     <CommandDetailPanel
                         ref={commandDetailRef}
                         name={viewState.name}
@@ -437,75 +438,22 @@ export default function GlobalSkillsPanel({
     // List View
     return (
         <div className="space-y-8">
-            {/* Skills Section */}
-            <div>
-                <div className="mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <CapabilitiesIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.skillCommandList.userSkillsTitle')}</h3>
-                        <span className="text-xs text-[var(--ink-muted)]">({skills.length})</span>
-                    </div>
-                    <button
-                        onClick={() => setShowNewSkillDialog(true)}
-                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
-                    >
-                        <PlusIcon className="h-4 w-4" />
-                        {t('agentSettings.common.new')}
-                    </button>
-                </div>
-                <SkillIntegrityIssuesPanel issues={integrityIssues} />
-                {skills.length > 0 ? (
-                    <div className="grid grid-cols-2 gap-3">
-                        {skills.map(skill => (
-                            <SkillCard
-                                key={skill.folderName}
-                                skill={skill}
-                                onClick={() => setViewState({ type: 'skill-detail', name: skill.folderName })}
-                                onToggleEnabled={skill.required ? undefined : handleToggleEnabled}
-                            />
-                        ))}
-                    </div>
-                ) : (
-                    <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-8 text-center">
-                        <CapabilitiesIcon className="mx-auto h-10 w-10 text-[var(--ink-muted)]/30" />
-                        <p className="mt-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.skillCommandList.emptyUserSkills')}</p>
-                    </div>
-                )}
-            </div>
-
-            {/* Commands Section */}
-            <div>
-                <div className="mb-4 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <TerminalIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                        <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.skillCommandList.userCommandsTitle')}</h3>
-                        <span className="text-xs text-[var(--ink-muted)]">({commands.length})</span>
-                    </div>
-                    <button
-                        onClick={() => setShowNewCommandDialog(true)}
-                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
-                    >
-                        <PlusIcon className="h-4 w-4" />
-                        {t('agentSettings.common.new')}
-                    </button>
-                </div>
-                {commands.length > 0 ? (
-                    <div className="grid grid-cols-2 gap-3">
-                        {commands.map(cmd => (
-                            <CommandCard
-                                key={cmd.fileName}
-                                command={cmd}
-                                onClick={() => setViewState({ type: 'command-detail', name: cmd.fileName })}
-                            />
-                        ))}
-                    </div>
-                ) : (
-                    <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-8 text-center">
-                        <TerminalIcon className="mx-auto h-10 w-10 text-[var(--ink-muted)]/30" />
-                        <p className="mt-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.skillCommandList.emptyUserCommands')}</p>
-                    </div>
-                )}
-            </div>
+            <CapabilityList workspace={false} skills={skills} commands={commands}
+                issues={<SkillIntegrityIssuesPanel issues={integrityIssues} />}
+                newSkill={() => setShowNewSkillDialog(true)} newCommand={() => setShowNewCommandDialog(true)}
+                openSkill={skill => setViewState({ type: 'skill-detail', name: skill.folderName })}
+                openCommand={cmd => setViewState({ type: 'command-detail', name: cmd.fileName })}
+                toggleSkill={(skill, enabled) => {
+                    if (enabled) void handleToggleEnabled(skill.folderName, true);
+                    else setDisableTarget(skill);
+                }} />
+            {disableTarget && <ConfirmDialog title={t('capabilities.disableTitle')}
+                message={t('capabilities.disableNotice', { name: disableTarget.name })}
+                confirmText={t('capabilities.disable')} onCancel={() => setDisableTarget(null)}
+                onConfirm={() => {
+                    void handleToggleEnabled(disableTarget.folderName, false);
+                    setDisableTarget(null);
+                }} />}
 
             {/* Dialogs */}
             {showNewSkillDialog && (

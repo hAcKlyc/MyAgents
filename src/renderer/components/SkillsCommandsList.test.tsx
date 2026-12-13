@@ -83,19 +83,19 @@ describe('SkillsCommandsList project capability controls', () => {
     const props = { scope: 'project' as const, agentDir: '/workspace', onSelectSkill: vi.fn(), onSelectCommand: vi.fn() };
     const { rerender } = render(<SkillsCommandsList {...props} refreshKey={0} />);
     const skill = await screen.findByText('review');
-    const command = screen.getByText('ship');
+    const command = screen.getByText('/ship');
     const pending: ((value: { success: true; skills: SkillItem[]; commands: CommandItem[] }) => void)[] = [];
     apiMocks.get.mockImplementation(() => new Promise(resolve => pending.push(resolve)));
 
     rerender(<SkillsCommandsList {...props} refreshKey={1} />);
     rerender(<SkillsCommandsList {...props} refreshKey={2} />);
     expect(screen.getByText('review')).toBe(skill);
-    expect(screen.getByText('ship')).toBe(command);
+    expect(screen.getByText('/ship')).toBe(command);
 
     await act(async () => pending[1]({ success: true, skills: [optionalSkill], commands: [globalCommand] }));
     await act(async () => pending[0]({ success: true, skills: [], commands: [] }));
     expect(screen.getByText('review')).toBe(skill);
-    expect(screen.getByText('ship')).toBe(command);
+    expect(screen.getByText('/ship')).toBe(command);
   });
 
   it('loads project and global cards once, hides required switches, and persists an exact toggle', async () => {
@@ -110,29 +110,25 @@ describe('SkillsCommandsList project capability controls', () => {
     );
 
     const reviewTitle = await screen.findByText('review');
+    // Pressing a transformed title changes the containing block of its full-row hit area.
+    expect(reviewTitle).toHaveClass('after:absolute', 'after:inset-0', 'transform-none!');
     const requiredCard = screen.getByText('myagents-cli').closest('.group');
     const reviewCard = reviewTitle.closest('.group');
     expect(apiMocks.get).toHaveBeenCalledTimes(1);
     expect(apiMocks.get).toHaveBeenCalledWith('/api/project-capabilities?agentDir=%2Fworkspace');
     expect(requiredCard?.querySelector('[role="switch"]')).toBeNull();
     expect(reviewCard?.querySelector('[role="switch"]')).not.toBeNull();
+    fireEvent.click(screen.getByText('系统技能'));
     const requiredTitle = screen.getByRole('button', { name: 'myagents-cli' });
-    const systemStatus = screen.getByText('系统');
-    const commandTitle = screen.getByText('ship');
-    const commandCard = commandTitle.closest('.group');
-    const commandIcon = commandCard?.querySelector('[data-capability-type-icon="command"]');
-    const commandAuthor = commandCard?.querySelector('[data-capability-author]');
-    expect(requiredCard?.querySelector('[data-capability-type-icon="skill"]')?.nextElementSibling).toContainElement(requiredTitle);
-    expect(systemStatus).toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
-    expect(commandIcon?.nextElementSibling).toContainElement(commandTitle);
-    expect(commandTitle.nextElementSibling).toBe(commandAuthor);
-    expect(commandAuthor).not.toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
-
+    expect(screen.getByRole('button', { name: '/ship' })).toHaveAttribute('title', 'ship · MyAgents');
+    expect(screen.getByText('项目专属')).toBeInTheDocument();
+    expect(screen.getByText('斜杠命令')).toBeInTheDocument();
     fireEvent.click(requiredTitle);
     expect(onSelectSkill).toHaveBeenCalledWith('myagents-cli', 'user');
 
     fireEvent.click(reviewCard!.querySelector('[role="switch"]')!);
 
+    expect(onSelectSkill).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(apiMocks.post).toHaveBeenCalledWith(
       '/api/project-capability/toggle',
       {

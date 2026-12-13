@@ -1,76 +1,96 @@
-import type { RefObject } from 'react';
+import { useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
-import { EditIcon, FolderOpenIcon, LoaderIcon, SaveIcon, TrashIcon } from '@/components/icons';
+import { CopyIcon, EditIcon, FolderOpenIcon, LoaderIcon, TrashIcon, CapabilitiesIcon, TerminalIcon, HelperIcon } from '@/components/icons';
 import Markdown from '@/components/Markdown';
 import MonacoEditor from '@/components/MonacoEditor';
-import { shortenPathForDisplay } from '@/utils/pathDetection';
+import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
+import { useToast } from '@/components/Toast';
+import { copyPlainText } from '@/utils/clipboard';
 
 interface CapabilityHeaderProps {
     workspace: boolean;
     title: string;
     path: string;
     renaming?: boolean;
-    userSkill?: boolean;
+    scope: 'user' | 'project';
+    kind: 'skill' | 'command' | 'agent';
+    system?: boolean;
     editing: boolean;
     saving: boolean;
-    onOpen: () => void;
+    onOpen?: () => void;
     onEdit?: () => void;
     onDelete: () => void;
     onCancel: () => void;
     onSave: () => void;
 }
 
-// The detail panels own their data and edit lifecycle. Only the document
-// presentation is shared between a skill and a slash command.
+// The original panel still owns the file operations, save lifecycle and confirmation.
 export function CapabilityHeader({
-    workspace, title, path, renaming, userSkill, editing, saving, onOpen, onEdit, onDelete, onCancel, onSave,
+    workspace, title, path, renaming, scope, kind, system, editing, saving, onOpen, onEdit, onDelete, onCancel, onSave,
 }: CapabilityHeaderProps) {
     const { t } = useTranslation('settings');
-    const locationLabel = t(renaming ? 'resourceDetail.common.openAfterSave' : 'resourceDetail.common.openLocation');
-    return (
-        <div className={`flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] ${workspace ? 'pb-3' : 'bg-[var(--paper-inset)]/50 px-6 py-2'}`}>
-            <div className="min-w-0 flex-1 basis-44">
-                <div className="flex items-center gap-2">
-                    <h3 className="truncate text-base font-semibold text-[var(--ink)]" title={title}>{title}</h3>
-                    {userSkill && <span className="shrink-0 rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                        {t('agentSettings.capabilities.scopeUser')}
-                    </span>}
-                </div>
-                <div className="flex items-center gap-1">
-                    <span dir="rtl" className={`min-w-0 truncate text-left font-mono text-xs ${renaming ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)]'}`} title={path}>
-                        <bdi>{shortenPathForDisplay(path)}</bdi>
-                    </span>
-                    {renaming && <span className="shrink-0 text-xs text-[var(--accent)]">{t('resourceDetail.common.willRename')}</span>}
-                    <button type="button" onClick={onOpen} disabled={renaming} title={locationLabel} aria-label={locationLabel}
-                        className="shrink-0 rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] disabled:opacity-50">
-                        <FolderOpenIcon className="size-3.5" />
-                    </button>
-                </div>
+    const toast = useToast();
+    const [menu, setMenu] = useState(false);
+    useCloseLayer(() => {
+        if (!menu) return false;
+        setMenu(false);
+        return true;
+    }, menu ? 260 : -1);
+    const inherited = workspace && scope === 'user';
+    const Icon = kind === 'skill' ? CapabilitiesIcon : kind === 'command' ? TerminalIcon : HelperIcon;
+    const editLabel = { skill: 'capabilities.editSkill', command: 'capabilities.editCommand', agent: 'capabilities.editAgent' } as const;
+    const fileActions: DropdownMenuItem[] = [];
+    if (onOpen) fileActions.push({
+        label: t('resourceDetail.common.openLocation'), icon: <FolderOpenIcon className="size-4" />, onClick: onOpen,
+    });
+    if (path) fileActions.push({
+        label: t('capabilities.copyPath'), icon: <CopyIcon className="size-4" />, title: path,
+        onClick: async () => {
+            try {
+                await copyPlainText(path);
+                toast.success(t('capabilities.pathCopied'));
+            } catch {
+                toast.error(t('agentSettings.common.operationFailed'));
+            }
+        },
+    });
+    const removeActions: DropdownMenuItem[] = onEdit && !system ? [{
+        label: t(inherited ? 'capabilities.globalDelete' : 'resourceDetail.common.delete'),
+        icon: <TrashIcon className="size-4" />, danger: true, onClick: onDelete,
+    }] : [];
+    return <>
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--line-subtle)] pb-3">
+            <div className="flex min-w-0 flex-1 basis-36 items-center gap-2" title={path}>
+                <Icon className="size-4 shrink-0 text-[var(--accent-warm)]" />
+                <h3 className="truncate text-base font-semibold text-[var(--ink)]" title={title}>{title}</h3>
+                <span className="shrink-0 rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
+                    {t(system ? 'agentSettings.skillCommandList.systemRequired' : scope === 'user' ? 'agentSettings.capabilities.scopeUser' : 'agentSettings.capabilities.scopeProject')}
+                </span>
             </div>
-            {editing ? (
-                <div className="ml-auto flex items-center gap-1 text-sm font-medium">
-                    <button type="button" disabled={saving} onClick={onDelete}
-                        aria-label={t('resourceDetail.common.delete')} title={t('resourceDetail.common.delete')}
-                        className="rounded-lg p-2 text-[var(--ink-muted)] hover:bg-[var(--error-bg)] hover:text-[var(--error)]">
-                        <TrashIcon className="size-4" />
-                    </button>
-                    <button type="button" disabled={saving} onClick={onCancel} className="rounded-lg px-3 py-1.5 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]">
+            <div className="ml-auto flex h-8 items-center gap-1 text-sm font-medium">
+                {editing ? <>
+                    <button type="button" disabled={saving} onClick={onCancel} className="h-8 rounded-lg px-3 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]">
                         {t('resourceDetail.common.cancel')}
                     </button>
                     <button type="button" onClick={onSave} disabled={saving}
-                        className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50">
-                        {saving ? <LoaderIcon className="size-3.5 animate-spin" /> : <SaveIcon className="size-3.5" />}
+                        className="flex h-8 items-center gap-1 rounded-full bg-[var(--button-primary-bg)] px-3 text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50">
+                        {saving && <LoaderIcon className="size-3.5 animate-spin" />}
                         {t('resourceDetail.common.save')}
                     </button>
-                </div>
-            ) : onEdit && (
-                <button type="button" onClick={onEdit}
-                    className="ml-auto flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-dark-text)] hover:bg-[var(--button-dark-bg-hover)]">
-                    <EditIcon className="size-3.5" />{t('resourceDetail.common.edit')}
-                </button>
-            )}
+                </> : <>
+                    <DropdownMenu size="md" title={t('capabilities.more')} open={menu} onOpenChange={setMenu}
+                        sections={[{ items: fileActions }, { items: removeActions }]} />
+                    {onEdit && <button type="button" onClick={onEdit}
+                        className="flex h-8 items-center gap-1 rounded-full bg-[var(--button-dark-bg)] px-3 text-[var(--button-dark-text)] hover:bg-[var(--button-dark-bg-hover)]">
+                        <EditIcon className="size-3.5" />{t(inherited ? editLabel[kind] : 'resourceDetail.common.edit')}
+                    </button>}
+                </>}
+            </div>
         </div>
-    );
+        {editing && inherited && <p className="mt-3 shrink-0 rounded-lg bg-[var(--accent-warm-subtle)] px-3 py-2 text-xs text-[var(--accent-warm)]">{t('capabilities.editNotice')}</p>}
+        {renaming && <p className="mt-2 shrink-0 truncate text-xs text-[var(--accent)]" title={path}>{t('resourceDetail.common.willRename')} · {path}</p>}
+    </>;
 }
 
 interface CapabilityDocumentProps {
@@ -92,7 +112,7 @@ export function CapabilityDocument({
 }: CapabilityDocumentProps) {
     const { t } = useTranslation('settings');
     if (!editing) return <>
-        {description && <p className="select-text text-sm leading-relaxed whitespace-pre-wrap text-[var(--ink-muted)] [overflow-wrap:anywhere]">{description}</p>}
+        {kind === 'command' && description && <p className="select-text text-sm leading-relaxed whitespace-pre-wrap text-[var(--ink-muted)] [overflow-wrap:anywhere]">{description}</p>}
         {body ? (
             <div className="ai-message-content select-text [overflow-wrap:anywhere]">
                 <Markdown raw>{body}</Markdown>

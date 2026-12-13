@@ -1,9 +1,8 @@
 /**
  * WorkspaceAgentsList - Project-level agent list with enable/disable toggle
- * Used in WorkspaceConfigPanel's Agents tab
+ * Shown below commands in the workspace capability list
  */
 import {
-  PlusIcon,
   HelperIcon,
   LoaderIcon,
   TrashIcon,
@@ -12,6 +11,7 @@ import {
 } from '@/components/icons';
 import { useCallback, useEffect, useState, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { CapabilityRow, capabilityRows, CapabilitySectionTitle } from './CapabilityList';
 
 import { track } from '@/analytics';
 import { apiGetJson as globalApiGet, apiPostJson as globalApiPost, apiPutJson as globalApiPut, apiDelete as globalApiDelete } from '@/api/apiFetch';
@@ -21,7 +21,6 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import type { AgentItem, AgentWorkspaceConfig } from '../../shared/agentTypes';
 
 interface WorkspaceAgentsListProps {
-    header?: React.ReactNode;
     scope: 'user' | 'project';
     agentDir?: string;
     onSelectAgent: (name: string, scope: 'user' | 'project', isNewAgent?: boolean) => void;
@@ -30,7 +29,6 @@ interface WorkspaceAgentsListProps {
 }
 
 export default function WorkspaceAgentsList({
-    header,
     agentDir,
     onSelectAgent,
     refreshKey = 0,
@@ -215,35 +213,23 @@ export default function WorkspaceAgentsList({
 
     if (loadState === 'initial') {
         return <>
-            {header}
             <div className="flex h-48 items-center justify-center">
                 <LoaderIcon className="size-6 animate-spin text-[var(--ink-muted)]" />
             </div>
         </>;
     }
 
-    const listClass = header ? 'divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)] [&>div]:rounded-none [&>div:hover]:bg-[var(--hover-bg)] [&>div>p]:min-h-0 [&>div>p]:text-xs' : 'grid grid-cols-2 gap-3';
-    const hasAny = localAgents.length > 0 || globalRefAgents.length > 0;
-
+    const rows = [
+        ...localAgents.map(agent => ({ agent, source: 'local' as const })),
+        ...globalRefAgents.map(agent => ({ agent, source: 'global' as const })),
+    ];
+    const enabled = rows.filter(({ agent, source }) => isEnabled(agent.folderName, source)).length;
     return (
-        <div className={header ? 'space-y-4' : 'space-y-6 p-4'} aria-busy={refreshing}>
-            {/* Header */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                {header ?? <div className="flex items-center gap-2">
-                    <HelperIcon className="h-5 w-5 text-[var(--ink-muted)]" />
-                    <h3 className="text-base font-semibold text-[var(--ink)]">{t('agentSettings.workspaceAgents.title')}</h3>
-                </div>}
-                <button
-                    onClick={handleCreateAgent}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
-                >
-                    <PlusIcon className="h-4 w-4" />
-                    {header ? t('agentSettings.panel.newAgent') : t('agentSettings.common.new')}
-                </button>
-            </div>
-
-            {header && <p className="text-sm text-[var(--ink-muted)]">{t('agentSettings.panel.agentHint')}</p>}
-            {!hasAny && availableForImport.length === 0 ? (
+        <div aria-busy={refreshing}>
+            <CapabilitySectionTitle title={t('agentSettings.panel.capabilities.agent')}
+                count={t('agentSettings.skillCommandList.enabledCount', { enabled, total: rows.length })}
+                createLabel={t('agentSettings.panel.newAgent')} onCreate={handleCreateAgent} />
+            {rows.length === 0 && availableForImport.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-8 text-center">
                     <HelperIcon className="mx-auto h-10 w-10 text-[var(--ink-muted)]/30" />
                     <p className="mt-2 text-sm text-[var(--ink-muted)]">{t('agentSettings.workspaceAgents.emptyTitle')}</p>
@@ -253,54 +239,29 @@ export default function WorkspaceAgentsList({
                 </div>
             ) : (
                 <>
-                    {/* Local Agents */}
-                    {localAgents.length > 0 && (
-                        <div>
-                            <h4 className="mb-2 text-sm font-medium text-[var(--ink-muted)]">
-                                {t('agentSettings.workspaceAgents.localAgents', { count: localAgents.length })}
-                            </h4>
-                            <div className={listClass}>
-                                {localAgents.map(agent => (
-                                    <AgentRow
-                                        key={agent.folderName}
-                                        agent={agent}
-                                        disabled={refreshing}
-                                        enabled={isEnabled(agent.folderName, 'local')}
-                                        onToggle={() => handleToggle(agent.folderName, 'local', isEnabled(agent.folderName, 'local'))}
-                                        onClick={() => onSelectAgent(agent.folderName, 'project')}
-                                        onDelete={() => setDeleteTarget({ name: agent.folderName, type: 'local' })}
-                                    />
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
-                    {/* Global Reference Agents */}
-                    {globalRefAgents.length > 0 && (
-                        <div>
-                            <h4 className="mb-2 text-sm font-medium text-[var(--ink-muted)]">
-                                {t('agentSettings.workspaceAgents.globalRefAgents', { count: globalRefAgents.length })}
-                            </h4>
-                            <div className={listClass}>
-                                {globalRefAgents.map(agent => (
-                                    <AgentRow
-                                        key={agent.folderName}
-                                        agent={agent}
-                                        disabled={refreshing}
-                                        enabled={isEnabled(agent.folderName, 'global')}
-                                        onToggle={() => handleToggle(agent.folderName, 'global', isEnabled(agent.folderName, 'global'))}
-                                        onClick={() => onSelectAgent(agent.folderName, 'user')}
-                                        isGlobalRef
-                                        onRemoveRef={() => setDeleteTarget({ name: agent.folderName, type: 'global_ref' })}
-                                    />
-                                ))}
-                            </div>
-                        </div>
-                    )}
-
+                    {rows.length > 0 && <div className={capabilityRows}>
+                        {rows.map(({ agent, source }) => {
+                            const local = source === 'local';
+                            const RemoveIcon = local ? TrashIcon : XIcon;
+                            const active = isEnabled(agent.folderName, source);
+                            return (
+                                <CapabilityRow key={source + ':' + agent.folderName} name={agent.name} description={agent.description}
+                                    meta={t(local ? 'agentSettings.capabilities.scopeProject' : 'agentSettings.capabilities.scopeUser')}
+                                    busy={refreshing} enabled={active}
+                                    onToggle={() => handleToggle(agent.folderName, source, active)}
+                                    onOpen={() => onSelectAgent(agent.folderName, local ? 'project' : 'user')}
+                                    action={<button type="button" disabled={refreshing}
+                                        title={t(local ? 'agentSettings.common.delete' : 'agentSettings.workspaceAgents.removeRef')}
+                                        onClick={() => setDeleteTarget({ name: agent.folderName, type: local ? 'local' : 'global_ref' })}
+                                        className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 hover:bg-[var(--hover-bg)] group-hover:opacity-100 group-focus-within:opacity-100">
+                                        <RemoveIcon className="size-3.5" />
+                                    </button>} />
+                            );
+                        })}
+                    </div>}
                     {/* Import Global Agent Section */}
                     {availableForImport.length > 0 && (
-                        <div>
+                        <div className="mt-4">
                             <div className="flex items-center justify-between mb-2">
                                 <h4 className="text-sm font-medium text-[var(--ink-muted)]">{t('agentSettings.workspaceAgents.importGlobalTitle')}</h4>
                                 <button
@@ -360,96 +321,6 @@ export default function WorkspaceAgentsList({
                     loading={deleting || refreshing}
                 />
             )}
-        </div>
-    );
-}
-
-// AgentRow — v0.1.69 polish: migrated from the single-column row layout
-// to the V2 "compact card" spec so the Workspace 技能 tab renders Skills /
-// Commands / Sub-Agents in one consistent 2-col grid. Matches SkillCard's
-// padding (px-3.5 py-3), icon-first identity, title size (14px), inline toggle, and
-// `min-h-[2.6em]` description reserve that keeps same-row cards aligned.
-//
-// Row-specific affordances (delete for local, remove-ref for global) live
-// on the title line next to the toggle; they stay hidden until hover so
-// the resting state reads clean. Click on the card body opens the detail.
-function AgentRow({
-    agent,
-    disabled,
-    enabled,
-    onToggle,
-    onClick,
-    isGlobalRef = false,
-    onDelete,
-    onRemoveRef,
-}: {
-    agent: AgentItem;
-    disabled: boolean;
-    enabled: boolean;
-    onToggle: () => void;
-    onClick: () => void;
-    isGlobalRef?: boolean;
-    onDelete?: () => void;
-    onRemoveRef?: () => void;
-}) {
-    const { t } = useTranslation('settings');
-    return (
-        <div
-            className={`group relative flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-3.5 py-3 transition-shadow hover:shadow-sm ${enabled ? '' : 'opacity-55'}`}
-        >
-            <div className="flex items-center gap-2">
-                <HelperIcon data-capability-type-icon="agent" className="h-3.5 w-3.5 shrink-0 text-violet-500" />
-                <button type="button" onClick={onClick} title={agent.name}
-                    className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--ink)] text-left after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-[var(--accent)]">
-                    {agent.name}
-                </button>
-                {isGlobalRef && (
-                    <span className="shrink-0 rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs font-medium tracking-[0.04em] text-[var(--ink-muted)]">
-                        {t('agentSettings.capabilities.scopeUser')}
-                    </span>
-                )}
-                {/* Destructive action — hidden until hover so the resting
-                    state matches the cleaner SkillCard / CommandCard. */}
-                {isGlobalRef && onRemoveRef && (
-                    <button
-                        disabled={disabled}
-                        onClick={e => { e.stopPropagation(); onRemoveRef(); }}
-                        className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] group-hover:opacity-100 group-focus-within:opacity-100"
-                        title={t('agentSettings.workspaceAgents.removeRef')}
-                    >
-                        <XIcon className="h-3.5 w-3.5" />
-                    </button>
-                )}
-                {!isGlobalRef && onDelete && (
-                    <button
-                        disabled={disabled}
-                        onClick={e => { e.stopPropagation(); onDelete(); }}
-                        className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100 group-focus-within:opacity-100"
-                        title={t('agentSettings.common.delete')}
-                    >
-                        <TrashIcon className="h-3.5 w-3.5" />
-                    </button>
-                )}
-                <button
-                    role="switch"
-                    aria-checked={enabled}
-                    aria-label={agent.name}
-                    disabled={disabled}
-                    onClick={onToggle}
-                    className={`relative h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
-                        enabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                    }`}
-                >
-                    <span
-                        className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-[var(--toggle-thumb)] transition-transform ${
-                            enabled ? 'translate-x-4' : ''
-                        }`}
-                    />
-                </button>
-            </div>
-            <p className="line-clamp-2 min-h-[2.6em] text-sm leading-relaxed text-[var(--ink-muted)]">
-                {agent.description || t('agentSettings.common.noDescription')}
-            </p>
         </div>
     );
 }

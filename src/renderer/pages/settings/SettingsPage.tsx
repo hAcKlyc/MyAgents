@@ -4822,10 +4822,10 @@ function SettingsPage({
         {mode === 'capabilities' && (
           <>
             <header
-              className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-5 px-8 pt-7"
+              className="@container mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-4 px-8 pt-7"
               data-capabilities-page-header
             >
-              <div className="min-w-0 flex-1 basis-72">
+              <div className="min-w-0 flex-1 basis-44">
                 <h1 className="text-xl font-semibold text-[var(--ink)]">
                   {tSettings('capabilities.title')}
                 </h1>
@@ -4838,43 +4838,41 @@ function SettingsPage({
               )}
             </header>
             <div
-              className="sticky top-0 z-20 mt-5 border-b border-[var(--line)] bg-[var(--paper)]/95 px-8 backdrop-blur-sm"
+              className="sticky top-0 z-20 mt-5 border-b border-[var(--line)] bg-[var(--paper)]/95 py-2 backdrop-blur-sm"
               data-capabilities-sticky-tabs
             >
               <nav
-                className="mx-auto flex max-w-4xl gap-1"
+                className="mx-auto flex max-w-4xl px-8"
                 role="tablist"
                 aria-label={tSettings('capabilities.navigation')}
               >
-                {(
-                  [
-                    ['skills', 'capabilities.skills'],
-                    ['plugins', 'capabilities.plugins'],
-                    ['mcp', 'capabilities.tools'],
-                  ] as const
-                ).map(([section, labelKey]) => {
-                  const selected =
-                    section === 'skills'
-                      ? activeSection === 'skills' ||
-                        activeSection === 'sub-agents'
-                      : activeSection === section;
-                  return (
-                    <button
-                      key={section}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => setActiveSection(section)}
-                      className={`relative px-4 pb-3 pt-2 text-sm font-medium transition-colors ${
-                        selected
-                          ? 'text-[var(--ink)] after:absolute after:inset-x-3 after:bottom-0 after:h-0.5 after:rounded-full after:bg-[var(--accent)]'
-                          : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      {tSettings(labelKey)}
-                    </button>
-                  );
-                })}
+                <div className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-[var(--paper-inset)] p-0.5">
+                  {(
+                    [
+                      ['skills', 'capabilities.skills'],
+                      ['plugins', 'capabilities.plugins'],
+                      ['mcp', 'capabilities.tools'],
+                    ] as const
+                  ).map(([section, labelKey]) => {
+                    const selected =
+                      section === 'skills'
+                        ? activeSection === 'skills' ||
+                          activeSection === 'sub-agents'
+                        : activeSection === section;
+                    return (
+                      <button
+                        key={section}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        onClick={() => setActiveSection(section)}
+                        className="rounded-md px-3 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)] aria-selected:bg-[var(--paper-elevated)] aria-selected:text-[var(--ink)] aria-selected:shadow-xs"
+                      >
+                        {tSettings(labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
               </nav>
             </div>
           </>
