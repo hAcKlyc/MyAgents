@@ -1178,7 +1178,7 @@
     "channels": {
       "title": "Channels",
       "add": "Add channel",
-      "empty": "No channels yet",
+      "empty": "<action>Add a chatbot</action> for <wecom>WeCom</wecom>, <feishu>Feishu</feishu>, <telegram>Telegram</telegram> or another platform",
       "running": "Running",
       "stopped": "Stopped",
       "platformSelectTitle": "Choose platform",

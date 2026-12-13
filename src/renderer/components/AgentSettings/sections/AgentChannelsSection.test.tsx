@@ -98,7 +98,7 @@ describe('AgentChannelsSection direct entry', () => {
     expect(screen.queryByText('wizard-telegram')).not.toBeInTheDocument();
     expect(screen.queryByText('platform-picker')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /添加|Add/u }));
+    fireEvent.click(screen.getByRole('button', { name: /添加渠道|Add channel/u }));
     expect(screen.getByText('platform-picker')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'pick-dingtalk' }));
     expect(screen.getByText('wizard-dingtalk')).toBeInTheDocument();
@@ -158,6 +158,15 @@ describe('AgentChannelsSection direct entry', () => {
 });
 
 describe('AgentChannelsSection overview', () => {
+  it('opens the same platform picker from the illustrated empty state', () => {
+    render(<AgentChannelsSection agent={agent} onAgentChanged={vi.fn()} />);
+    const empty = screen.getByRole('button', { name: /点击添加.*企业微信.*飞书.*Telegram.*聊天机器人/u });
+    expect(empty).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(empty.querySelectorAll('img')).toHaveLength(3);
+    fireEvent.click(screen.getByText('飞书'));
+    expect(screen.getByText('platform-picker')).toBeInTheDocument();
+  });
+
   it('exposes a single detail link for each channel regardless of its connection or enabled state', () => {
     const onAgentChanged = vi.fn();
     render(<AgentChannelsSection

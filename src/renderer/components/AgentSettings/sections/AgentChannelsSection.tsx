@@ -3,7 +3,7 @@
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useState, useCallback, useRef, useEffect, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 import { currentSupportedLocale, formatPastRelativeTime } from '@/i18n/format';
 import { CloseIcon, ChevronRightIcon, LinkIcon } from '@/components/icons';
 import type { AgentConfig, ChannelType } from '../../../../shared/types/agent';
@@ -32,6 +32,17 @@ interface AgentChannelsSectionProps {
 
 function getChannelStatus(status: AgentStatusData | undefined, channelId: string): ChannelStatusData | undefined {
   return status?.channels.find(ch => ch.channelId === channelId);
+}
+
+function ChannelExample({ type, children }: { type: ChannelType; children?: ReactNode }) {
+  return (
+    <span className="whitespace-nowrap text-[var(--ink-secondary)]">
+      <span aria-hidden="true" className="mr-1 inline-block align-[-0.2em]">
+        <ChannelPlatformIcon type={type} className="size-4" />
+      </span>
+      {children}
+    </span>
+  );
 }
 
 // Overlay state machine
@@ -121,6 +132,7 @@ export default function AgentChannelsSection({
   }, [onAgentChanged]);
 
   const channels = agent.channels ?? [];
+  const openPicker = () => setOverlay({ view: 'add' });
   const online = channels.filter(channel => getChannelStatus(status, channel.id)?.status === 'online').length;
   return (
     <>
@@ -134,12 +146,30 @@ export default function AgentChannelsSection({
               </span>
             )}
           </h3>
-          <ChannelAddButton onClick={() => setOverlay({ view: 'add' })}>
+          <ChannelAddButton onClick={openPicker} aria-haspopup="dialog">
             {t('agentSettings.channels.add')}
           </ChannelAddButton>
         </div>
         <div className="divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)]">
-          {!channels.length && <p className="py-6 text-center text-sm text-[var(--ink-muted)]">{t('agentSettings.channels.empty')}</p>}
+          {!channels.length && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              onClick={openPicker}
+              className="group block min-h-[4.25rem] w-full rounded-xl px-4 py-4 text-center text-sm leading-6 text-balance text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+            >
+              <Trans
+                ns="settings"
+                i18nKey="agentSettings.channels.empty"
+                components={{
+                  action: <span className="whitespace-nowrap font-medium text-[var(--accent-warm)] group-hover:underline" />,
+                  wecom: <ChannelExample type="openclaw:wecom" />,
+                  feishu: <ChannelExample type="openclaw:feishu" />,
+                  telegram: <ChannelExample type="telegram" />,
+                }}
+              />
+            </button>
+          )}
           {channels.map(channel => {
             const chStatus = getChannelStatus(status, channel.id);
             const platform = getChannelPlatformLabel(channel.type);

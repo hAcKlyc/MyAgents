@@ -1178,7 +1178,7 @@
     "channels": {
       "title": "消息渠道",
       "add": "添加渠道",
-      "empty": "还没有消息渠道",
+      "empty": "<action>点击添加</action> <wecom>企业微信</wecom>、<feishu>飞书</feishu>、<telegram>Telegram</telegram> 等平台的聊天机器人",
       "running": "运行中",
       "stopped": "已停止",
       "platformSelectTitle": "选择平台",
