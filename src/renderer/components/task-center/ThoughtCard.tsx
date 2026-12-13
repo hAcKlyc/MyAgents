@@ -249,9 +249,12 @@ export function ThoughtCard({
       tabIndex={editing ? undefined : 0}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      className={`group relative rounded-[14px] bg-[var(--paper-inset)]/55 p-4 outline-none transition-colors hover:bg-[var(--paper-inset)]/80 focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
+      className={`group relative rounded-[14px] p-4 outline-none transition-shadow focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
         !editing ? 'cursor-pointer' : ''
-      } ${selected ? 'ring-1 ring-[var(--accent-warm)] bg-[var(--accent-warm-subtle)]' : ''}`}
+      } ${selected
+        ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]'
+        : 'bg-[var(--record-card-bg,var(--paper-elevated))] shadow-xs hover:shadow-sm'
+      }`}
     >
       {/* Top meta row — time + derived-task count on the left, action
           cluster on the right. Moved from the bottom of the card (prior

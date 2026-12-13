@@ -176,6 +176,7 @@ import { i18n } from '@/i18n';
 import type { ChatTab, Tab } from '@/types/tab';
 import { GLOBAL_SIDEBAR_PREFERENCE_KEY } from '@/utils/globalSidebarPreference';
 import GlobalSidebar, { isPointerWithinBounds, sortWorkspaceSessions } from './GlobalSidebar';
+import * as taskAttention from './useTaskAttention';
 
 const launcherTab: Tab = {
   id: 'launcher-tab',
@@ -256,6 +257,24 @@ describe('GlobalSidebar rail flyout', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('centers the More indicator on the row and moves it off the icon when collapsed', () => {
+    mocks.forcedRail = false;
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', hasSeededDefaultExpansion: true, navOrder: ['more', 'tasks'],
+    }));
+    const attention = vi.spyOn(taskAttention, 'useTaskAttention').mockReturnValue(2);
+    try {
+      renderSidebar();
+      const dot = screen.getByLabelText('2 个任务待恢复');
+      expect(dot.closest('[data-sidebar-more]')).not.toBeNull();
+      expect(dot).toHaveClass('inset-y-0', 'my-auto');
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.collapse')) }));
+      expect(screen.getByLabelText('2 个任务待恢复')).toHaveClass('top-1', 'right-1');
+    } finally {
+      attention.mockRestore();
+    }
   });
 
   it('persists keyboard width across remounts, preserves mode and resets on double click', () => {

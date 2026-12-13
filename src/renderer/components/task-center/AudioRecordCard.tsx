@@ -133,9 +133,12 @@ export function AudioRecordCard({
       tabIndex={selectMode && active ? undefined : 0}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      className={`group relative w-full min-w-0 max-w-full overflow-hidden rounded-[14px] bg-[var(--paper-inset)]/55 p-4 outline-none transition-colors hover:bg-[var(--paper-inset)]/80 focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
+      className={`group relative w-full min-w-0 max-w-full overflow-hidden rounded-[14px] p-4 outline-none transition-shadow focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
         !selectMode || !active ? 'cursor-pointer' : ''
-      } ${selected ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]' : ''}`}
+      } ${selected
+        ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]'
+        : 'bg-[var(--record-card-bg,var(--paper-elevated))] shadow-xs hover:shadow-sm'
+      }`}
     >
       <div className="mb-2 flex h-5 min-w-0 items-center gap-2">
         <span className="min-w-0 flex-1 truncate text-xs text-[var(--ink-muted)]/60">

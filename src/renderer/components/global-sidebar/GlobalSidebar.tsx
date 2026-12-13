@@ -383,7 +383,12 @@ function SidebarMore({ expanded, items, ids, onCustomize, onCreateTask, attentio
     <SidebarNavButton expanded={expanded} active={ids.some(id => items[id].active)}
       icon={<MoreIcon className="h-4 w-4" />} label={t('globalSidebar.more')} tooltipDisabled={open} hasPopup="menu" ariaExpanded={open}
       onClick={enter} />
-    {attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className="pointer-events-none absolute right-1 top-1 size-2 rounded-full bg-[var(--accent)]" />}
+    {attention > 0 && (
+      <span
+        aria-label={t('globalSidebar.needsAttention', { count: attention })}
+        className={`pointer-events-none absolute size-2 rounded-full bg-[var(--accent)] ${expanded ? 'inset-y-0 right-3 my-auto' : 'right-1 top-1'}`}
+      />
+    )}
     <Popover open={open} onClose={close} anchorRef={anchor} placement="right-start" className="min-w-52 p-1">
       <div ref={setMenuRef} role="menu" aria-label={t('globalSidebar.more')} onPointerEnter={cancel} onPointerLeave={hide}
         onKeyDown={event => {
