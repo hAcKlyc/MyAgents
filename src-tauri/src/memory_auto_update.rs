@@ -84,6 +84,7 @@ async fn normalize_managed_task_session_shape(
             notification: None,
             notification_patch: None,
             prompt: None,
+            expected_prompt: None,
         })
         .await
 }
@@ -446,6 +447,7 @@ pub async fn configure_memory_auto_update_task(
         }),
                     notification_patch: None,
                     prompt: Some(MANAGED_AUTO_UPDATE_PROMPT.to_string()),
+                    expected_prompt: None,
                 })
                 .await?
         } else {

@@ -22,6 +22,7 @@ import {
 } from 'react';
 import { HashIcon, MicIcon, EditIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
+import { navigationDeferred } from '@/utils/closeLayer';
 import { thoughtCreate } from '@/api/taskCenter';
 import Tip from '@/components/Tip';
 import { Popover } from '@/components/ui/Popover';
@@ -32,6 +33,13 @@ import {
   tagBodyEndOffset,
 } from '@/utils/parseThoughtTags';
 import type { Thought } from '@/../shared/types/thought';
+
+// A tab can reactivate underneath an App-level dialog. Check at the time
+// of the focus/keyboard action, including after the layout frame.
+export function recordInputBlocked(): boolean {
+  return navigationDeferred() || Array.from(document.querySelectorAll('[aria-modal="true"], [data-overlay-backdrop]'))
+    .some(dialog => dialog.getClientRects().length > 0);
+}
 
 export interface ThoughtInputHandle {
   /** Programmatically focus the textarea. Mirrors SimpleChatInputHandle so
@@ -60,11 +68,6 @@ const VARIANTS: Record<
     verticalPaddingPx: number;
     textareaClass: string;
     cardClass: string;
-    /** Tailwind class for the outer card's focus state. Empty string in
-     *  `launcher` because SimpleChatInput's card doesn't change border
-     *  on focus — adding it would surface as a "mystery grey outline"
-     *  the user doesn't see on the chat input. */
-    focusClass: string;
     /** Padding on the *outer* content wrapper (one level inside the
      *  card, outside the textarea). Non-empty for launcher so the
      *  textarea can have `minHeight = pxPerLine * minLines` exactly
@@ -78,18 +81,13 @@ const VARIANTS: Record<
   }
 > = {
   compact: {
-    pxPerLine: 23, // text-sm 14px × leading-relaxed 1.625 ≈ 22.75px（改字号必同步此几何常量）
+    pxPerLine: 24,
     verticalPaddingPx: 12,
-    textareaClass: 'text-sm leading-relaxed',
-    // Resting `shadow-xs` so the input reads as quietly elevated above
-    // the thought stream below; lifts to `shadow-sm` on hover / focus to
-    // signal the active write surface. Same idiom as SettingsHelperInbox.
-    cardClass:
-      'rounded-2xl shadow-xs hover:shadow-sm focus-within:shadow-sm transition-shadow duration-150',
-    focusClass: '',
+    textareaClass: 'text-base leading-6',
+    cardClass: 'record-field rounded-[16px]',
     outerPaddingClass: '',
-    innerPaddingClass: 'px-3 pt-3',
-    toolbarPaddingClass: 'px-2 pb-2 pt-1',
+    innerPaddingClass: 'px-4 pt-3',
+    toolbarPaddingClass: 'px-3 pb-2 pt-1',
     toolbarButtonPaddingClass: 'p-1.5',
   },
   launcher: {
@@ -98,8 +96,7 @@ const VARIANTS: Record<
     pxPerLine: 26, // matches LINE_HEIGHT = 26 (text-base × leading-relaxed 1.625)
     verticalPaddingPx: 0,
     textareaClass: 'text-base leading-relaxed',
-    cardClass: 'rounded-2xl shadow-md',
-    focusClass: '',
+    cardClass: 'rounded-2xl border-[var(--line)] bg-[var(--paper-elevated)] shadow-md',
     outerPaddingClass: 'px-4 pt-3',
     innerPaddingClass: '',
     toolbarPaddingClass: 'px-3 pb-2 pt-1',
@@ -169,6 +166,7 @@ interface Props {
   /** Launcher-only audio creation action. Text persistence stays independent. */
   onStartRecording?: () => void | Promise<void>;
   recordingBusy?: boolean;
+  recordingActive?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
   /**
@@ -211,7 +209,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
     {
       onCreated,
       onStartRecording,
-      recordingBusy = false,
+      recordingBusy = false, recordingActive = false,
       // Guide-style placeholder — tells new users both *what* to write and
       // *how* to tag it, so the empty state doesn't look like dead space.
       // DESIGN.md §5.2 rules the placeholder color (--ink-muted) which is already
@@ -263,7 +261,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
-        focus: () => textareaRef.current?.focus(),
+        focus: () => { if (!recordInputBlocked()) textareaRef.current?.focus(); },
       }),
       [],
     );
@@ -301,7 +299,9 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       // Defer one frame so the focus lands after the tab's layout pass
       // and the textarea is actually part of the visible tree (the
       // hidden-tab branch uses `content-visibility: hidden`).
-      const raf = requestAnimationFrame(() => textareaRef.current?.focus());
+      const raf = requestAnimationFrame(() => {
+        if (!recordInputBlocked()) textareaRef.current?.focus();
+      });
       return () => cancelAnimationFrame(raf);
     }, [autoFocus]);
 
@@ -432,9 +432,11 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       recomputeTagMenu(next, newPos);
     }, [recomputeTagMenu, value]);
 
+    const submitting = useRef(false);
     const handleSubmit = useCallback(async () => {
       const content = value.trim();
-      if (!content || interactionBusy) return;
+      if (!content || interactionBusy || submitting.current || recordInputBlocked()) return;
+      submitting.current = true;
       setBusy(true);
       setError(null);
       try {
@@ -442,12 +444,16 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
           { content },
           variant === 'launcher' ? 'launcher_input' : 'task_center',
         );
-        setValue('');
+        setValue(current => current === value ? '' : current);
         setTagMenu(null);
         onCreated?.(t);
+        if (variant === 'compact') requestAnimationFrame(() => {
+          if (textareaRef.current?.getClientRects().length && document.activeElement === document.body && !recordInputBlocked()) textareaRef.current.focus();
+        });
       } catch (e) {
         setError(String(e));
       } finally {
+        submitting.current = false;
         setBusy(false);
       }
     }, [interactionBusy, onCreated, value, variant]);
@@ -457,7 +463,8 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
         // Skip all custom key handling during IME composition — otherwise
         // pressing Enter to commit a pinyin candidate would instead pick a
         // tag suggestion (or submit).
-        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if ((tagMenu || e.key === 'Enter') && recordInputBlocked()) return;
 
         if (tagMenu && filteredTags.length > 0) {
           if (e.key === 'ArrowDown') {
@@ -495,7 +502,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       <div className="w-full">
         <div
           ref={cardRef}
-          className={`relative flex flex-col border border-[var(--line)] bg-[var(--paper-elevated)] ${theme.focusClass} ${theme.cardClass}`}
+          className={`relative flex flex-col border ${theme.cardClass}`}
         >
           {/* Mirror layer: same text as the textarea but with coloured `#tag`
             runs. Must match the textarea's font metrics so the highlighted
@@ -627,7 +634,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
             anchorRef={cardRef}
             placement="bottom-start"
             closeOnEscape={false}
-            className="w-56 py-1 shadow-md"
+            className={variant === 'compact' ? 'record-menu w-56 py-1' : 'w-56 py-1 shadow-md'}
           >
             {tagMenu && (
               <div className="px-3 pb-1 pt-0.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]/60">
@@ -684,7 +691,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
                 >
                   <MicIcon className="h-4 w-4" />
                   <span>
-                    {recordingBusy
+                    {recordingActive ? t('records.resumeRecording') : recordingBusy
                       ? t('records.startingRecording')
                       : t('records.startRecording')}
                   </span>

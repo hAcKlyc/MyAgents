@@ -31,7 +31,7 @@ export default function DingtalkCardConfig({
     return (
         <div className="space-y-4">
             {/* AI Card toggle */}
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-3">
                 <div>
                     <p className="text-sm font-medium text-[var(--ink)]">
                         {t('agentSettings.imComponents.dingtalkCardTitle')}
@@ -42,9 +42,12 @@ export default function DingtalkCardConfig({
                 </div>
                 <button
                     type="button"
+                    role="switch"
+                    aria-label={t('agentSettings.imComponents.dingtalkCardTitle')}
+                    aria-checked={useAiCard}
                     onClick={() => onUseAiCardChange(!useAiCard)}
-                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                        useAiCard ? 'bg-[var(--accent)]' : 'bg-[var(--ink-faint)]'
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                        useAiCard ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
                     }`}
                 >
                     <span

@@ -267,7 +267,7 @@ describe('App Shell chrome contract', () => {
       /data-global-sidebar-titlebar-follow=\{isWindows \? ["']full["'] : ["']toggle-slot["']\}/,
     );
     expect(sidebar).not.toContain('transition-[width]');
-    expect(app).toContain('data-tab-content-workspace');
+    expect(app).toMatch(/className="[^"]*overflow-hidden[^"]*rounded-workspace[^"]*"\s+data-tab-content-workspace/);
     expect(styles).toContain('.global-sidebar::before');
     expect(styles).toContain(
       'transition: clip-path var(--duration-normal) var(--ease-in-out)',

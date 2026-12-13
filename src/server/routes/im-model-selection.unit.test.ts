@@ -73,12 +73,29 @@ describe('private IM Session model owner', () => {
     expect(mocks.apply).not.toHaveBeenCalled();
     expect(mocks.commit).not.toHaveBeenCalled();
   });
-  it('uses native CLI models exclusively without product providers or Runtime switches', async () => {
-    metadata.runtime = 'codex'; metadata.runtimeSource = 'system-cli';
+  it.each(['codex', 'claude-code', 'antigravity'] as const)('keeps the first %s model choice in the current CLI Session', async runtime => {
+    metadata = { ...metadata, runtime, runtimeSource: 'system-cli', providerId: undefined, providerRoute: undefined, model: undefined };
+    mocks.models.mockResolvedValue([{ value: 'native', displayName: 'Native' }]);
     const menu = await options();
     expect(menu.options).toHaveLength(1);
-    expect(menu.options[0]).toMatchObject({ selection: { kind: 'external-cli', runtime: 'codex', runtimeSource: 'system-cli', model: 'codex-live' }, requiresNewSession: false });
+    expect(menu.options[0]).toMatchObject({ selection: { kind: 'external-cli', runtime, runtimeSource: 'system-cli', model: 'native' }, requiresNewSession: false });
     expect(mocks.providers).not.toHaveBeenCalled();
+  });
+  it.each(['builtin', 'dsh'] as const)('keeps the first %s model choice in the current provider', async runtime => {
+    metadata = { ...metadata, runtime, runtimeSource: runtime === 'dsh' ? 'integrated' : undefined,
+      providerRoute: undefined, model: undefined, providerEnvJson: undefined };
+    mocks.providers.mockReturnValue([{ id: 'alpha', type: 'api', config: { baseUrl: env.baseUrl },
+      models: [{ model: 'two', modelName: 'Two' }] }]);
+    expect((await options()).options).toEqual([expect.objectContaining({ selection: selection(), requiresNewSession: false })]);
+    expect(await (await choose(selection(), imSnapshotObservation(metadata), false))!.json()).toMatchObject({ success: true });
+    expect(metadata).toMatchObject({ id: 's', runtime, providerId: 'alpha', model: 'two' });
+  });
+  it('retains the SDK subscription boundary when it has no pinned model or third-party environment', async () => {
+    metadata = { ...metadata, providerId: 'anthropic-sub', providerRoute: undefined, model: undefined, providerEnvJson: undefined };
+    mocks.resolve.mockReturnValue({ providerEnv: undefined });
+    mocks.providers.mockReturnValue([{ id: 'alpha', type: 'api', config: { baseUrl: env.baseUrl },
+      models: [{ model: 'two', modelName: 'Two' }] }]);
+    expect((await options()).options).toEqual([expect.objectContaining({ selection: selection(), requiresNewSession: true })]);
   });
   it('marks the current provider/model without marking another provider with the same model id', async () => {
     metadata.model = 'two';

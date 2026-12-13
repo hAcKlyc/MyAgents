@@ -1,18 +1,16 @@
 //! Session index — reads sessions.json + JSONL files, builds/queries Tantivy index.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex as StdMutex, RwLock};
 
 use crate::perf_trace::{elapsed_ms, emit_perf_trace, trace_start, PerfTrace, PerfTraceName};
-use crate::session_transcript::{self, Transcript, TranscriptFormat};
+use crate::session_transcript::{self, Transcript};
 use crate::ulog_warn;
 use crate::utils::bom::strip_bom;
 use crate::utils::system_reminder::strip_leading_system_reminder;
 
-use tantivy::collector::TopDocs;
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
 use super::schema::{self, SessionFields, SESSION_SCHEMA_VERSION as SCHEMA_VERSION};
@@ -22,6 +20,17 @@ use super::util::{byte_to_utf16, ceil_char_boundary, floor_char_boundary};
 
 #[path = "session_query.rs"]
 mod query;
+
+#[path = "session_source.rs"]
+mod source;
+
+#[derive(Debug, Default)]
+pub(super) struct IndexStats {
+    pub rebuilt: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub errors: usize,
+}
 
 const INDEX_RECOVERY_REQUIRED: &str = "[recoverable-tantivy-corruption]";
 
@@ -44,10 +53,6 @@ struct SessionIndexState {
     reader: IndexReader,
     writer: StdMutex<IndexWriter>,
     fields: SessionFields,
-    /// Pattern 3 §3.2.4 / D.4 — directory holding the Tantivy index plus
-    /// per-session `<sessionId>.offset` sidecar files used for incremental
-    /// indexing (see `reindex_session_incremental`).
-    index_dir: PathBuf,
     /// Disposable fold cursors, never persisted without their projection. Keep
     /// at most four recently indexed sessions and 128 MiB of source log data.
     transcripts: StdMutex<VecDeque<(String, Transcript)>>,
@@ -120,11 +125,7 @@ impl SessionIndex {
         drop(state.take());
         reset_session_index_dir(&self.index_dir)?;
         let rebuilt = SessionIndexState::open(self.index_dir.clone())?;
-        let rebuild_result = if self.data_dir.join("sessions.json").exists() {
-            rebuilt.index_all_sessions(&self.data_dir).map(|_| ())
-        } else {
-            Ok(())
-        };
+        let rebuild_result = rebuilt.reconcile(&self.data_dir, None);
         *state = Some(rebuilt);
         rebuild_result?;
 
@@ -135,20 +136,19 @@ impl SessionIndex {
         )
     }
 
-    pub fn index_all_sessions(&self, data_dir: &Path) -> Result<usize, String> {
-        self.with_recovery("initial indexing", |state| {
-            state.index_all_sessions(data_dir)
+    pub(super) fn reconcile(
+        &self,
+        changed_files: Option<&HashSet<String>>,
+    ) -> Result<IndexStats, String> {
+        self.with_recovery("session indexing", |state| {
+            state.reconcile(&self.data_dir, changed_files)
         })
     }
 
-    pub fn reindex_session(&self, session_id: &str, sessions_dir: &Path) -> Result<(), String> {
-        self.with_recovery("session reindex", |state| {
-            state.reindex_session(session_id, sessions_dir)
-        })
-    }
-
-    pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
-        self.with_recovery("session delete", |state| state.delete_session(session_id))
+    #[cfg(test)]
+    fn reindex_one(&self, id: &str) -> IndexStats {
+        self.reconcile(Some(&HashSet::from([id.to_owned()])))
+            .unwrap()
     }
 
     #[cfg(test)]
@@ -181,22 +181,14 @@ impl SessionIndex {
 
     #[cfg(test)]
     fn read_session_offset(&self, session_id: &str) -> u64 {
-        self.state
-            .read()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .read_session_offset(session_id)
-    }
-
-    #[cfg(test)]
-    fn write_session_offset(&self, session_id: &str, offset: u64) {
-        self.state
-            .read()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .write_session_offset(session_id, offset);
+        let state = self.state.read().unwrap();
+        let metas = state.as_ref().unwrap().index.load_metas().unwrap();
+        metas
+            .payload
+            .as_deref()
+            .and_then(source::decode)
+            .and_then(|manifest| manifest.get(session_id).map(|stamp| stamp.bytes))
+            .unwrap_or(0)
     }
 }
 
@@ -266,700 +258,233 @@ impl SessionIndexState {
             reader,
             writer: StdMutex::new(writer),
             fields,
-            index_dir,
             transcripts: StdMutex::new(VecDeque::new()),
         })
     }
 
-    /// Pattern 3 §3.2.4 / D.4 — read the byte offset stored in
-    /// `<index_dir>/offsets/<sessionId>.offset`. `0` means "never indexed
-    /// before" (or sidecar missing).
-    fn read_session_offset(&self, session_id: &str) -> u64 {
-        let path = self
-            .index_dir
-            .join("offsets")
-            .join(format!("{}.offset", session_id));
-        match fs::read_to_string(&path) {
-            Ok(s) => s.trim().parse::<u64>().unwrap_or(0),
-            Err(_) => 0,
-        }
-    }
-
-    /// Persist the byte offset reached during the last incremental index pass.
-    fn write_session_offset(&self, session_id: &str, offset: u64) {
-        let dir = self.index_dir.join("offsets");
-        if fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join(format!("{}.offset", session_id));
-        let _ = fs::write(&path, offset.to_string());
-    }
-
-    /// Drop the per-session offset sidecar. Used when a full rebuild is
-    /// performed (delete + reindex) so future appends start fresh.
-    fn drop_session_offset(&self, session_id: &str) {
-        let path = self
-            .index_dir
-            .join("offsets")
-            .join(format!("{}.offset", session_id));
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Index all sessions from disk. Returns the number of sessions indexed.
-    pub fn index_all_sessions(&self, data_dir: &Path) -> Result<usize, String> {
-        let sessions_file = data_dir.join("sessions.json");
-        let sessions_dir = data_dir.join("sessions");
-
-        let content = fs::read_to_string(&sessions_file)
-            .map_err(|e| format!("Failed to read sessions.json: {}", e))?;
-
-        let sessions: Vec<serde_json::Value> = serde_json::from_str(strip_bom(&content))
-            .map_err(|e| format!("Failed to parse sessions.json: {}", e))?;
-
-        // Get set of already-indexed session IDs
-        let indexed_ids = self.get_indexed_session_ids();
-
-        // Hold the writer lock for the whole batch. Search uses a separate
-        // Tantivy reader, so normal indexing does not block user queries.
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| format!("writer mutex poisoned: {}", e))?;
-
-        let mut count = 0;
-        let mut changed = false;
-        let mut versioned = Vec::new();
-        for session in &sessions {
-            let session_id = match session.get("id").and_then(|v| v.as_str()) {
-                Some(id) => id,
-                None => continue,
-            };
-
-            if !session_transcript::is_valid_session_id(session_id) {
-                continue;
-            }
-            // Reconcile V2 even if a title document already exists: the app
-            // may have missed appends or a replacement while it was closed.
-            if session_transcript::session_format(data_dir, session_id, Some(session))?
-                != TranscriptFormat::Legacy
-            {
-                versioned.push(session_id.to_owned());
-                continue;
-            }
-
-            if !crate::session_visibility::is_history_visible_session(session, &sessions_dir) {
-                writer.delete_term(Term::from_field_text(self.fields.session_id, session_id));
-                self.drop_session_offset(session_id);
-                changed = true;
-                continue;
-            }
-
-            // Skip already indexed sessions
-            if indexed_ids.contains(session_id) {
-                continue;
-            }
-
-            // Index this session
-            if let Err(e) = index_single_session(&mut writer, &self.fields, session, &sessions_dir)
-            {
-                ulog_warn!("[search] Failed to index session {}: {}", session_id, e);
-                continue;
-            }
-            count += 1;
-            changed = true;
-            // Pattern 3 §D.4 — record the byte offset reached so subsequent
-            // watcher-triggered reindex calls can take the incremental path.
-            let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
-            if let Ok(meta) = jsonl_path.metadata() {
-                self.write_session_offset(session_id, meta.len());
-            }
-        }
-
-        if changed {
+    fn reconcile(
+        &self,
+        data: &Path,
+        changed_files: Option<&HashSet<String>>,
+    ) -> Result<IndexStats, String> {
+        let mut writer = self.writer.lock().map_err(|e| e.to_string())?;
+        let sessions: Vec<serde_json::Value> = match fs::read_to_string(data.join("sessions.json"))
+        {
+            Ok(content) => serde_json::from_str(strip_bom(&content))
+                .map_err(|e| format!("Failed to parse sessions.json: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("Failed to read sessions.json: {e}")),
+        };
+        let mut cursors = self.transcripts.lock().map_err(|e| e.to_string())?;
+        let result = self.apply_batch(
+            data,
+            sessions.iter(),
+            changed_files,
+            &mut writer,
+            &mut cursors,
+        );
+        if result.is_err() {
+            // No subsequent batch may commit a partially applied change or
+            // extend an in-memory projection that never made it to disk.
+            cursors.clear();
             writer
+                .rollback()
+                .map_err(|e| tantivy_error("rollback session index", e))?;
+        }
+        result
+    }
+
+    fn apply_batch<'a>(
+        &self,
+        data: &Path,
+        sessions: impl Iterator<Item = &'a serde_json::Value>,
+        changed_files: Option<&HashSet<String>>,
+        writer: &mut IndexWriter,
+        cursors: &mut VecDeque<(String, Transcript)>,
+    ) -> Result<IndexStats, String> {
+        let sessions_dir = data.join("sessions");
+        let metas = self
+            .index
+            .load_metas()
+            .map_err(|e| tantivy_error("read session commit", e))?;
+        let saved = metas.payload.as_deref().and_then(source::decode);
+        // Pre-upgrade indices and broken commit payloads cannot prove any
+        // binding. Reset documents in the same commit as their replacement.
+        let reset = saved.is_none() && (!metas.segments.is_empty() || metas.payload.is_some());
+        if reset {
+            ulog_warn!(
+                "[search] Missing or invalid session fingerprints, rebuilding derived documents"
+            );
+            writer
+                .delete_all_documents()
+                .map_err(|e| tantivy_error("reset session index", e))?;
+            cursors.clear();
+        }
+        let mut manifest = saved.unwrap_or_default();
+        let mut stats = IndexStats::default();
+        let mut retained = HashSet::new();
+        for meta in sessions {
+            let Some(id) = meta["id"].as_str() else {
+                continue;
+            };
+            if !session_transcript::is_valid_session_id(id)
+                || !crate::session_visibility::is_history_visible_session(meta, &sessions_dir)
+                || !retained.insert(id)
+            {
+                continue;
+            }
+            let started = trace_start();
+            let metadata = source::metadata_hash(meta);
+            let matching = manifest.get(id).filter(|stamp| stamp.metadata == metadata);
+            // The commit itself is also the watcher's metadata baseline.
+            // A metadata-only tick needs no file reads for unaffected rows.
+            if matching.is_some() && changed_files.is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            match source::read(data, id, meta, metadata, matching, cursors) {
+                Ok(None) => {}
+                Ok(Some((stamp, change))) => {
+                    let existed = manifest.contains_key(id);
+                    let full =
+                        self.apply_change(writer, cursors, meta, change, existed, started)?;
+                    if full {
+                        stats.rebuilt += 1;
+                    } else {
+                        stats.updated += 1;
+                    }
+                    manifest.insert(id.to_owned(), stamp);
+                }
+                Err(error) => {
+                    // A conflicting or invalid source cannot keep the last
+                    // good hit alive.
+                    retained.remove(id);
+                    ulog_warn!("[search] Cannot index product transcript {}: {}", id, error);
+                    stats.errors += 1;
+                }
+            }
+        }
+
+        // Covers offline deletions, hidden rows, unsupported formats and
+        // failed reads. Metadata deletion wins even if a JSONL file remains.
+        manifest.retain(|id, _| {
+            if retained.contains(id.as_str()) {
+                return true;
+            }
+            writer.delete_term(Term::from_field_text(self.fields.session_id, id));
+            cursors.retain(|(key, _)| key != id);
+            stats.deleted += 1;
+            false
+        });
+        if reset || stats.rebuilt + stats.updated + stats.deleted > 0 {
+            let payload = source::encode(&manifest)?;
+            let mut commit = writer
+                .prepare_commit()
+                .map_err(|e| tantivy_error("prepare session index", e))?;
+            commit.set_payload(&payload);
+            commit
                 .commit()
-                .map_err(|e| tantivy_error("Failed to commit session index", e))?;
+                .map_err(|e| tantivy_error("commit session index", e))?;
             self.reader
                 .reload()
-                .map_err(|e| tantivy_error("Failed to reload reader", e))?;
+                .map_err(|e| tantivy_error("reload session index", e))?;
         }
-        drop(writer);
-        for session_id in versioned {
-            match self.reindex_session(&session_id, &sessions_dir) {
-                Ok(()) => count += 1,
-                Err(error) => ulog_warn!(
-                    "[search] Cannot index product transcript {}: {}",
-                    session_id,
-                    error
-                ),
-            }
-        }
-
-        Ok(count)
+        Ok(stats)
     }
 
-    /// Re-index a session incrementally.
-    ///
-    /// **Pattern 3 §3.2.4 / D.4 — delete-and-rebuild was O(session) per
-    /// append.** We now keep a `<index_dir>/offsets/<sessionId>.offset`
-    /// sidecar file that tracks the byte offset of the JSONL we have already
-    /// indexed. On each watcher tick:
-    ///   - If a saved offset exists and the JSONL file is at-least-as-big,
-    ///     read only the bytes from `offset..end` and index the new messages
-    ///     (parsed line-by-line). The title doc is upserted via
-    ///     `delete_term` on `<sessionId>_title` before re-adding.
-    ///   - Otherwise (no offset recorded, or the file shrank — likely a
-    ///     rewind/truncation), fall back to delete-all + full reindex and
-    ///     reset the offset.
-    pub fn reindex_session(&self, session_id: &str, sessions_dir: &Path) -> Result<(), String> {
-        let data_dir = sessions_dir.parent().unwrap_or(Path::new("."));
-        let metadata_text = fs::read_to_string(data_dir.join("sessions.json"))
-            .map_err(|e| format!("Read session index metadata: {e}"))?;
-        let metadata: Vec<serde_json::Value> = serde_json::from_str(strip_bom(&metadata_text))
-            .map_err(|e| format!("Parse session index metadata: {e}"))?;
-        let meta = metadata
-            .iter()
-            .find(|s| s.get("id").and_then(|id| id.as_str()) == Some(session_id));
-        let format = session_transcript::session_format(data_dir, session_id, meta)?;
-        if !meta
-            .is_some_and(|m| crate::session_visibility::is_history_visible_session(m, sessions_dir))
-        {
-            return self.delete_session(session_id);
-        }
-        match format {
-            TranscriptFormat::V2 => {
-                return self.reindex_v2(session_id, data_dir, meta.ok_or("Missing metadata")?)
-            }
-            TranscriptFormat::Legacy => {}
-            _ => {
-                self.delete_session(session_id)?;
-                return Err(format!("Product transcript format is {format:?}"));
-            }
-        }
-        let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
-        let saved_offset = self.read_session_offset(session_id);
-        let current_size = jsonl_path.metadata().map(|m| m.len()).unwrap_or(0);
-
-        // Fast path: incremental tail-read. Only safe when:
-        //   - we have a saved offset, AND
-        //   - the file has only grown, AND
-        //   - we are not at byte 0 (offset 0 + grown = first index → full path)
-        if saved_offset > 0 && current_size >= saved_offset {
-            if current_size == saved_offset {
-                // No new bytes — title-only update (sessions.json edit). Take
-                // the cheap path: update the title doc only.
-                return self.update_session_title_only(session_id, sessions_dir);
-            }
-            return self.append_session_messages(
-                session_id,
-                sessions_dir,
-                saved_offset,
-                current_size,
-            );
-        }
-
-        // Fall back to full rebuild (corrupt offset, rewind, first index).
-        self.drop_session_offset(session_id);
-        let indexed = self.full_reindex_session(session_id, sessions_dir)?;
-        if indexed && current_size > 0 {
-            self.write_session_offset(session_id, current_size);
-        }
-        Ok(())
-    }
-
-    fn reindex_v2(
+    fn apply_change(
         &self,
-        session_id: &str,
-        data_dir: &Path,
+        writer: &mut IndexWriter,
+        cursors: &mut VecDeque<(String, Transcript)>,
         meta: &serde_json::Value,
-    ) -> Result<(), String> {
-        let started = trace_start();
-        // The same writer mutex serializes the cursor with Tantivy commits.
-        let mut writer = self.writer.lock().map_err(|e| e.to_string())?;
-        let mut cursors = self.transcripts.lock().map_err(|e| e.to_string())?;
-        let cached = cursors
-            .iter()
-            .position(|(id, _)| id == session_id)
-            .and_then(|index| cursors.remove(index));
-        let path = data_dir
-            .join("sessions-v2")
-            .join(format!("{session_id}.jsonl"));
-        let read = (|| {
-            let mut file = File::open(&path).map_err(|e| format!("Open V2 transcript: {e}"))?;
-            if let Some((_, mut transcript)) = cached {
-                if let Some(touched) = transcript.extend_file(&mut file)? {
-                    return Ok((transcript, Some(touched)));
-                }
-            }
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            session_transcript::read_transcript(file, session_id)
-                .map(|transcript| (transcript, None))
-        })();
-        let (transcript, mut changed) = match read {
-            Ok(value) => value,
-            Err(error) => {
-                // A different/invalid current file has no authority to retain
-                // the previous generation's search results. Never repair it.
-                writer.delete_term(Term::from_field_text(self.fields.session_id, session_id));
-                writer
-                    .commit()
-                    .map_err(|e| tantivy_error("commit failed", e))?;
-                self.reader
-                    .reload()
-                    .map_err(|e| tantivy_error("reload failed", e))?;
-                return Err(error);
-            }
+        change: source::Change,
+        existed: bool,
+        started: std::time::Instant,
+    ) -> Result<bool, String> {
+        let id = meta["id"].as_str().ok_or("Missing session ID")?;
+        let full = match &change {
+            source::Change::Legacy { append, .. } => !append,
+            source::Change::V2 { touched, .. } => touched.is_none(),
         };
-        if self.indexed_title_for_session(session_id).as_deref()
-            != Some(meta["title"].as_str().unwrap_or("New Chat"))
-        {
-            // Title is an indexed field on message documents too. Reuse the
-            // existing projection for this uncommon metadata-only change.
-            changed = None;
-        }
-        let full = changed.is_none();
         if full {
-            writer.delete_term(Term::from_field_text(self.fields.session_id, session_id));
-        }
-        let touched =
-            changed.unwrap_or_else(|| transcript.projection.messages.keys().cloned().collect());
-        let title_id = format!("{session_id}_title");
-        delete_message(&mut writer, &self.fields, session_id, &title_id)?;
-        index_v2_message(&mut writer, &self.fields, meta, None)?;
-        for id in &touched {
-            if !full {
-                delete_message(&mut writer, &self.fields, session_id, id)?;
+            if existed {
+                writer.delete_term(Term::from_field_text(self.fields.session_id, id));
             }
-            if let Some(message) = transcript.projection.messages.get(id) {
-                index_v2_message(&mut writer, &self.fields, meta, Some(message))?;
-            }
+        } else {
+            delete_message(writer, &self.fields, id, &format!("{id}_title"))?;
         }
-        writer
-            .commit()
-            .map_err(|e| tantivy_error("commit V2 index", e))?;
-        self.reader
-            .reload()
-            .map_err(|e| tantivy_error("reload V2 index", e))?;
-        let bytes = transcript.valid_bytes;
-        let revision = transcript.revision;
-        let tail = format!("{:?}", transcript.tail);
-        // Only a committed index owns the new cursor. Eviction is safe: a
-        // subsequent observation rebuilds from the authoritative file.
-        const CACHE_BYTES: u64 = 128 * 1024 * 1024;
-        if bytes <= CACHE_BYTES {
-            while cursors.len() >= 4
-                || cursors.iter().map(|(_, t)| t.valid_bytes).sum::<u64>() + bytes > CACHE_BYTES
-            {
-                cursors.pop_front();
-            }
-            cursors.push_back((session_id.to_owned(), transcript));
-        }
-        emit_perf_trace(
-            PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_v2")
-                .duration_ms(elapsed_ms(started))
-                .session_id(Some(session_id))
-                .count(touched.len() as u64)
-                .size_bytes(bytes)
-                .status("ok")
-                .detail("full", full)
-                .detail("revision", revision)
-                .detail("tail", tail),
-        );
-        Ok(())
-    }
-
-    /// Full delete-and-rebuild path. Reserved for first index, rewind, and
-    /// recovery from a corrupted offset sidecar.
-    fn full_reindex_session(&self, session_id: &str, sessions_dir: &Path) -> Result<bool, String> {
-        let trace_started = trace_start();
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| format!("writer mutex poisoned: {}", e))?;
-
-        // Delete existing docs for this session
-        let term = Term::from_field_text(self.fields.session_id, session_id);
-        writer.delete_term(term);
-
-        // Read session metadata from sessions.json to get title etc.
-        let data_dir = sessions_dir.parent().unwrap_or(Path::new("."));
-        let sessions_file = data_dir.join("sessions.json");
-        let mut indexed = false;
-        if let Ok(content) = fs::read_to_string(&sessions_file) {
-            if let Ok(sessions) =
-                serde_json::from_str::<Vec<serde_json::Value>>(strip_bom(&content))
-            {
-                if let Some(meta) = sessions
-                    .iter()
-                    .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(session_id))
-                {
-                    if crate::session_visibility::is_history_visible_session(meta, sessions_dir) {
-                        index_single_session(&mut writer, &self.fields, meta, sessions_dir)?;
-                        indexed = true;
+        index_message(writer, &self.fields, meta, None)?;
+        match change {
+            source::Change::Legacy { lines, .. } => {
+                for line in lines.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    match serde_json::from_str(line) {
+                        Ok(message) => index_message(writer, &self.fields, meta, Some(&message))?,
+                        Err(e) => ulog_warn!("[search] Invalid legacy message for {}: {}", id, e),
                     }
                 }
-            }
-        }
-
-        writer
-            .commit()
-            .map_err(|e| tantivy_error("commit failed", e))?;
-        drop(writer);
-        self.reader
-            .reload()
-            .map_err(|e| tantivy_error("reload failed", e))?;
-        emit_perf_trace(
-            PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_full")
-                .duration_ms(elapsed_ms(trace_started))
-                .session_id(Some(session_id))
-                .status("ok"),
-        );
-        Ok(indexed)
-    }
-
-    /// Append-only path: read JSONL bytes in `[from, to)` and add a doc per
-    /// new message line. Assumes line boundaries are aligned with `from`
-    /// (true because `saveSessionMessages` is append-only of complete lines
-    /// terminated by `\n` — our writer flushes a full batch at a time).
-    /// Title doc is left untouched; if `sessions.json` changed independently
-    /// the watcher classifies that as `SessionsJson` and triggers
-    /// `update_session_title_only` separately.
-    fn append_session_messages(
-        &self,
-        session_id: &str,
-        sessions_dir: &Path,
-        from: u64,
-        to: u64,
-    ) -> Result<(), String> {
-        let trace_started = trace_start();
-        let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
-        let to = to.min(jsonl_path.metadata().map(|m| m.len()).unwrap_or(to));
-        if from >= to {
-            return Ok(());
-        }
-        let bytes = read_jsonl_range(&jsonl_path, from, to)?;
-        let chunk = match std::str::from_utf8(&bytes) {
-            Ok(s) => s,
-            Err(_) => {
-                // Multi-byte split right at `from` — fall back to full rebuild.
-                self.drop_session_offset(session_id);
-                if self.full_reindex_session(session_id, sessions_dir)? {
-                    self.write_session_offset(session_id, to);
-                }
-                emit_perf_trace(
-                    PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_incremental")
-                        .duration_ms(elapsed_ms(trace_started))
-                        .session_id(Some(session_id))
-                        .size_bytes(to.saturating_sub(from))
-                        .status("ok")
-                        .detail("reason", "utf8_boundary_fallback_full_reindex"),
-                );
-                return Ok(());
-            }
-        };
-
-        // We need the session metadata (title, agent_dir, etc.) for the
-        // doc fields — re-read sessions.json once.
-        let data_dir = sessions_dir.parent().unwrap_or(Path::new("."));
-        let sessions_file = data_dir.join("sessions.json");
-        let meta_raw = fs::read_to_string(&sessions_file).unwrap_or_default();
-        let sessions_json: Vec<serde_json::Value> =
-            serde_json::from_str(strip_bom(&meta_raw)).unwrap_or_default();
-        let meta = match sessions_json
-            .iter()
-            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(session_id))
-        {
-            Some(m) => m.clone(),
-            None => return Ok(()), // session not in metadata yet — skip
-        };
-        if !crate::session_visibility::is_history_visible_session(&meta, sessions_dir) {
-            self.delete_session(session_id)?;
-            return Ok(());
-        }
-        let title = meta
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(无标题)");
-        let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
-        let last_active_at = meta
-            .get("lastActiveAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let source = meta
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("desktop");
-        let message_count = meta
-            .get("stats")
-            .and_then(|s| s.get("messageCount"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-
-        if self
-            .indexed_title_for_session(session_id)
-            .as_deref()
-            .is_some_and(|indexed_title| indexed_title != title)
-        {
-            self.drop_session_offset(session_id);
-            if self.full_reindex_session(session_id, sessions_dir)? {
-                self.write_session_offset(session_id, to);
-            }
-            emit_perf_trace(
-                PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_incremental")
-                    .duration_ms(elapsed_ms(trace_started))
-                    .session_id(Some(session_id))
-                    .size_bytes(to.saturating_sub(from))
-                    .status("ok")
-                    .detail("reason", "title_changed_full_reindex"),
-            );
-            return Ok(());
-        }
-
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| format!("writer mutex poisoned: {}", e))?;
-
-        let f = &self.fields;
-        writer.delete_term(Term::from_field_text(
-            f.message_id,
-            &format!("{}_title", session_id),
-        ));
-        let _ = writer.add_document(doc!(
-            f.session_id => session_id,
-            f.message_id => format!("{}_title", session_id),
-            f.agent_dir => agent_dir,
-            f.role => "title",
-            f.title => title,
-            f.content => title,
-            f.timestamp => last_active_at,
-            f.last_active_at => last_active_at,
-            f.source => source,
-            f.message_count => message_count,
-        ));
-
-        let mut indexed_count = 0u64;
-        let mut next_offset = from;
-        let mut cursor = 0u64;
-        let mut blocked_reason: Option<&'static str> = None;
-        for segment in chunk.split_inclusive('\n') {
-            let segment_len = segment.len() as u64;
-            if !segment.ends_with('\n') {
-                blocked_reason = Some("partial_line");
-                break;
-            }
-            let line_end_offset = from + cursor + segment_len;
-            cursor += segment_len;
-
-            let line = segment.trim();
-            if line.is_empty() {
-                next_offset = line_end_offset;
-                continue;
-            }
-            let msg: serde_json::Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(e) => {
-                    blocked_reason = Some("json_parse_error");
-                    ulog_warn!(
-                        "[search] incremental parse failed for session {} at offset {}: {}",
-                        session_id,
-                        from + cursor.saturating_sub(segment_len),
-                        e
-                    );
-                    break;
-                }
-            };
-            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let timestamp = msg.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-            let text = extract_text_content(&msg);
-            if text.is_empty() {
-                next_offset = line_end_offset;
-                continue;
-            }
-            let _ = writer.add_document(doc!(
-                f.session_id => session_id,
-                f.message_id => msg_id,
-                f.agent_dir => agent_dir,
-                f.role => role,
-                f.title => title,
-                f.content => text.as_str(),
-                f.timestamp => timestamp,
-                f.last_active_at => last_active_at,
-                f.source => source,
-                f.message_count => message_count,
-            ));
-            indexed_count += 1;
-            next_offset = line_end_offset;
-        }
-
-        writer
-            .commit()
-            .map_err(|e| tantivy_error("commit failed", e))?;
-        drop(writer);
-        self.reader
-            .reload()
-            .map_err(|e| tantivy_error("reload failed", e))?;
-        // Persist new offset only after a successful commit.
-        if next_offset > from {
-            self.write_session_offset(session_id, next_offset);
-        }
-        emit_perf_trace(
-            PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_incremental")
-                .duration_ms(elapsed_ms(trace_started))
-                .session_id(Some(session_id))
-                .size_bytes(next_offset.saturating_sub(from))
-                .count(indexed_count)
-                .status(if blocked_reason.is_some() {
-                    "skipped"
+                let name = if full {
+                    "search_reindex_full"
                 } else {
-                    "ok"
-                })
-                .detail("blocked_reason", blocked_reason.unwrap_or("none")),
-        );
-        Ok(())
-    }
-
-    /// Title / metadata-only refresh: delete the `<sessionId>_title` doc and
-    /// re-add it from `sessions.json`. Used when sessions.json metadata
-    /// changes without any JSONL append (e.g. user edited the title).
-    fn update_session_title_only(
-        &self,
-        session_id: &str,
-        sessions_dir: &Path,
-    ) -> Result<(), String> {
-        let data_dir = sessions_dir.parent().unwrap_or(Path::new("."));
-        let sessions_file = data_dir.join("sessions.json");
-        let meta_raw = fs::read_to_string(&sessions_file).unwrap_or_default();
-        let sessions_json: Vec<serde_json::Value> =
-            serde_json::from_str(strip_bom(&meta_raw)).unwrap_or_default();
-        let meta = match sessions_json
-            .iter()
-            .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(session_id))
-        {
-            Some(m) => m.clone(),
-            None => return Ok(()),
-        };
-        if !crate::session_visibility::is_history_visible_session(&meta, sessions_dir) {
-            return self.delete_session(session_id);
-        }
-
-        let f = &self.fields;
-        let title = meta
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("(无标题)");
-        let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
-        let last_active_at = meta
-            .get("lastActiveAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let source = meta
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("desktop");
-        let message_count = meta
-            .get("stats")
-            .and_then(|s| s.get("messageCount"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| format!("writer mutex poisoned: {}", e))?;
-
-        // Delete existing title doc only (message docs untouched).
-        writer.delete_term(Term::from_field_text(
-            f.message_id,
-            &format!("{}_title", session_id),
-        ));
-        let _ = writer.add_document(doc!(
-            f.session_id => session_id,
-            f.message_id => format!("{}_title", session_id),
-            f.agent_dir => agent_dir,
-            f.role => "title",
-            f.title => title,
-            f.content => title,
-            f.timestamp => last_active_at,
-            f.last_active_at => last_active_at,
-            f.source => source,
-            f.message_count => message_count,
-        ));
-        writer
-            .commit()
-            .map_err(|e| tantivy_error("commit failed", e))?;
-        drop(writer);
-        self.reader
-            .reload()
-            .map_err(|e| tantivy_error("reload failed", e))?;
-        Ok(())
-    }
-
-    /// Delete all documents for a session.
-    pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|e| format!("writer mutex poisoned: {}", e))?;
-        let term = Term::from_field_text(self.fields.session_id, session_id);
-        self.transcripts
-            .lock()
-            .map_err(|e| e.to_string())?
-            .retain(|(id, _)| id != session_id);
-        writer.delete_term(term);
-        writer
-            .commit()
-            .map_err(|e| tantivy_error("commit failed", e))?;
-        drop(writer);
-        self.reader
-            .reload()
-            .map_err(|e| tantivy_error("reload failed", e))?;
-        // Pattern 3 §D.4 — drop the offset sidecar so a re-created session
-        // with the same id starts indexing from byte 0.
-        self.drop_session_offset(session_id);
-        Ok(())
-    }
-
-    /// Get the total number of documents in the index.
-    pub fn doc_count(&self) -> u64 {
-        let searcher = self.reader.searcher();
-        searcher.num_docs()
-    }
-
-    /// Get set of session IDs already in the index.
-    fn get_indexed_session_ids(&self) -> HashSet<String> {
-        let searcher = self.reader.searcher();
-        let mut ids = HashSet::new();
-
-        // Use a term query to find all "title" role docs (one per session)
-        let role_term = Term::from_field_text(self.fields.role, "title");
-        let query =
-            tantivy::query::TermQuery::new(role_term, tantivy::schema::IndexRecordOption::Basic);
-
-        if let Ok(docs) = searcher.search(&query, &TopDocs::with_limit(100_000)) {
-            for (_score, addr) in docs {
-                if let Ok(doc) = searcher.doc::<tantivy::TantivyDocument>(addr) {
-                    let id = get_text_field(&doc, self.fields.session_id);
-                    if !id.is_empty() {
-                        ids.insert(id);
+                    "search_reindex_incremental"
+                };
+                emit_perf_trace(
+                    PerfTrace::new(PerfTraceName::StorageIo, name)
+                        .duration_ms(elapsed_ms(started))
+                        .session_id(Some(id))
+                        .size_bytes(lines.len() as u64)
+                        .status("ok"),
+                );
+            }
+            source::Change::V2 {
+                transcript,
+                touched,
+            } => {
+                let messages = &transcript.projection.messages;
+                let count = if let Some(touched) = touched {
+                    for message_id in &touched {
+                        delete_message(writer, &self.fields, id, message_id)?;
+                        if let Some(message) = messages.get(message_id) {
+                            index_message(writer, &self.fields, meta, Some(message))?;
+                        }
                     }
+                    touched.len()
+                } else {
+                    for message in messages.values() {
+                        index_message(writer, &self.fields, meta, Some(message))?;
+                    }
+                    messages.len()
+                };
+                let duration_ms = elapsed_ms(started);
+                let bytes = transcript.valid_bytes;
+                if transcript.tail != session_transcript::Tail::Clean || duration_ms >= 500.0 {
+                    emit_perf_trace(
+                        PerfTrace::new(PerfTraceName::StorageIo, "search_reindex_v2")
+                            .duration_ms(duration_ms)
+                            .session_id(Some(id))
+                            .count(count as u64)
+                            .size_bytes(bytes)
+                            .status("ok")
+                            .detail("full", full)
+                            .detail("revision", transcript.revision)
+                            .detail("tail", format!("{:?}", transcript.tail)),
+                    );
+                }
+                const CACHE_BYTES: u64 = 128 * 1024 * 1024;
+                if bytes <= CACHE_BYTES {
+                    while cursors.len() >= 4
+                        || cursors.iter().map(|(_, t)| t.valid_bytes).sum::<u64>() + bytes
+                            > CACHE_BYTES
+                    {
+                        cursors.pop_front();
+                    }
+                    cursors.push_back((id.to_owned(), *transcript));
                 }
             }
         }
-
-        ids
+        Ok(full)
     }
 
-    fn indexed_title_for_session(&self, session_id: &str) -> Option<String> {
-        let searcher = self.reader.searcher();
-        let title_doc_id = format!("{}_title", session_id);
-        let term = Term::from_field_text(self.fields.message_id, &title_doc_id);
-        let query = tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-        let docs = searcher.search(&query, &TopDocs::with_limit(1)).ok()?;
-        let (_score, addr) = docs.first().copied()?;
-        let doc = searcher.doc::<tantivy::TantivyDocument>(addr).ok()?;
-        Some(get_text_field(&doc, self.fields.title))
+    pub fn doc_count(&self) -> u64 {
+        self.reader.searcher().num_docs()
     }
 }
 
@@ -995,7 +520,7 @@ fn delete_message(
     Ok(())
 }
 
-fn index_v2_message(
+fn index_message(
     writer: &mut IndexWriter,
     f: &SessionFields,
     meta: &serde_json::Value,
@@ -1014,9 +539,9 @@ fn index_v2_message(
     writer
         .add_document(doc!(
             f.session_id => session_id,
-            f.message_id => message.and_then(|m| m["id"].as_str()).unwrap_or(&title_id),
+            f.message_id => message.map_or(title_id.as_str(), |m| m["id"].as_str().unwrap_or("")),
             f.agent_dir => meta["agentDir"].as_str().unwrap_or(""),
-            f.role => message.and_then(|m| m["role"].as_str()).unwrap_or("title"),
+            f.role => message.map_or("title", |m| m["role"].as_str().unwrap_or("")),
             f.title => title,
             f.content => text,
             f.timestamp => message.and_then(|m| m["timestamp"].as_str()).unwrap_or(active),
@@ -1057,121 +582,6 @@ fn reset_session_index_dir(index_dir: &Path) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
-}
-
-/// Read exactly the JSONL byte range needed for an incremental index pass.
-/// This keeps append-only reindexing O(delta) instead of reading the full
-/// session transcript on every watcher tick.
-fn read_jsonl_range(path: &Path, from: u64, to: u64) -> Result<Vec<u8>, String> {
-    if from >= to {
-        return Ok(Vec::new());
-    }
-
-    let mut file = File::open(path).map_err(|e| format!("open jsonl failed: {}", e))?;
-    file.seek(SeekFrom::Start(from))
-        .map_err(|e| format!("seek jsonl failed: {}", e))?;
-
-    let mut bytes = Vec::with_capacity((to - from).min(1024 * 1024) as usize);
-    file.take(to - from)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read jsonl range failed: {}", e))?;
-    Ok(bytes)
-}
-
-/// Index a single session into the provided writer: its title (as a "title"
-/// doc) + every text-bearing message from its JSONL file.
-///
-/// Extracted as a free function so callers can hold the writer lock across
-/// an entire batch without re-entering `SessionIndex` methods.
-fn index_single_session(
-    writer: &mut IndexWriter,
-    f: &SessionFields,
-    session_meta: &serde_json::Value,
-    sessions_dir: &Path,
-) -> Result<(), String> {
-    let session_id = session_meta
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or("Missing session id")?;
-    if !crate::session_visibility::is_history_visible_session(session_meta, sessions_dir) {
-        writer.delete_term(Term::from_field_text(f.session_id, session_id));
-        return Ok(());
-    }
-    let title = session_meta
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("New Chat");
-    let agent_dir = session_meta
-        .get("agentDir")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let last_active_at = session_meta
-        .get("lastActiveAt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let source = session_meta
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("desktop");
-    let message_count = session_meta
-        .get("stats")
-        .and_then(|s| s.get("messageCount"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-
-    // Add title document
-    writer
-        .add_document(doc!(
-            f.session_id => session_id,
-            f.message_id => format!("{}_title", session_id),
-            f.agent_dir => agent_dir,
-            f.role => "title",
-            f.title => title,
-            f.content => title,
-            f.timestamp => last_active_at,
-            f.last_active_at => last_active_at,
-            f.source => source,
-            f.message_count => message_count,
-        ))
-        .map_err(|e| format!("Failed to add title doc: {}", e))?;
-
-    // Read and index JSONL messages
-    let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
-    if jsonl_path.exists() {
-        if let Ok(content) = fs::read_to_string(&jsonl_path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
-                    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                    let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    let timestamp = msg.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-                    let text = extract_text_content(&msg);
-
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    let _ = writer.add_document(doc!(
-                        f.session_id => session_id,
-                        f.message_id => msg_id,
-                        f.agent_dir => agent_dir,
-                        f.role => role,
-                        f.title => title,
-                        f.content => text.as_str(),
-                        f.timestamp => timestamp,
-                        f.last_active_at => last_active_at,
-                        f.source => source,
-                        f.message_count => message_count,
-                    ));
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -1471,7 +881,7 @@ mod tests {
         .unwrap();
         let index =
             SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap();
-        index.index_all_sessions(temp.path()).unwrap();
+        index.reconcile(None).unwrap();
         let result = index.search("needle", 50).unwrap();
         assert_eq!(result.total_count, 3);
         assert_eq!(result.hits.len(), 3);
@@ -1504,7 +914,10 @@ mod tests {
         let text = format!("<system-reminder>\n<SIBLING_SESSIONS version=\"1\">hidden</SIBLING_SESSIONS>\n</system-reminder>\n{tail}");
         let blocks = json!([{"type":"text","text":text}]);
         for content in [json!(text), blocks.clone(), json!(blocks.to_string())] {
-            assert_eq!(extract_text_content(&json!({"role":"user","content":content})), tail);
+            assert_eq!(
+                extract_text_content(&json!({"role":"user","content":content})),
+                tail
+            );
         }
     }
 
@@ -1537,29 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn read_jsonl_range_returns_requested_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("session.jsonl");
-        fs::write(&path, b"alpha\nbeta\ngamma\n").unwrap();
-
-        let from = b"alpha\n".len() as u64;
-        let to = from + b"beta\n".len() as u64;
-        let bytes = read_jsonl_range(&path, from, to).unwrap();
-
-        assert_eq!(bytes, b"beta\n");
-    }
-
-    #[test]
-    fn read_jsonl_range_empty_when_from_reaches_to() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("session.jsonl");
-        fs::write(&path, b"alpha\n").unwrap();
-
-        assert!(read_jsonl_range(&path, 6, 6).unwrap().is_empty());
-        assert!(read_jsonl_range(&path, 7, 6).unwrap().is_empty());
-    }
-
-    #[test]
     fn incremental_reindex_tail_reads_and_indexes_appended_message() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join("data");
@@ -1576,7 +966,7 @@ mod tests {
         .unwrap();
 
         let index = SessionIndex::new(temp.path().join("index"), data_dir.clone()).unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         let initial_offset = index.read_session_offset(session_id);
         assert!(initial_offset > 0);
 
@@ -1584,7 +974,7 @@ mod tests {
         file.write_all(message_line("m2", "secondunique appended text").as_bytes())
             .unwrap();
 
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).updated, 1);
 
         let updated_offset = index.read_session_offset(session_id);
         assert!(updated_offset > initial_offset);
@@ -1607,7 +997,7 @@ mod tests {
         fs::write(&jsonl_path, &first).unwrap();
 
         let index = SessionIndex::new(temp.path().join("index"), data_dir.clone()).unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         let stable_offset = index.read_session_offset(session_id);
 
         let partial = json!({
@@ -1621,7 +1011,7 @@ mod tests {
         file.write_all(partial.as_bytes()).unwrap();
         drop(file);
 
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         assert_eq!(index.read_session_offset(session_id), stable_offset);
         assert_eq!(index.search("latercompleted", 10).unwrap().total_count, 0);
 
@@ -1629,7 +1019,7 @@ mod tests {
         file.write_all(b"\n").unwrap();
         drop(file);
 
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         assert!(index.read_session_offset(session_id) > stable_offset);
         let result = index.search("latercompleted", 10).unwrap();
         assert_eq!(result.total_count, 1);
@@ -1649,14 +1039,14 @@ mod tests {
         fs::write(&jsonl_path, message_line("m1", "first body text")).unwrap();
 
         let index = SessionIndex::new(temp.path().join("index"), data_dir.clone()).unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
 
         write_session_metadata_with_title(&data_dir, session_id, "newtitleunique");
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
         file.write_all(message_line("m2", "appended title refresh body").as_bytes())
             .unwrap();
 
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
 
         assert_eq!(index.search("newtitleunique", 10).unwrap().total_count, 1);
         assert_eq!(index.search("oldtitleunique", 10).unwrap().total_count, 0);
@@ -1687,8 +1077,15 @@ mod tests {
             .unwrap();
 
         let index = SessionIndex::new(temp.path().join("index"), data_dir.clone()).unwrap();
-        index.write_session_offset(session_id, split_offset);
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        // Pre-upgrade offsets have no proof of the corresponding prefix.
+        let offsets = temp.path().join("index/offsets");
+        fs::create_dir_all(&offsets).unwrap();
+        fs::write(
+            offsets.join(format!("{session_id}.offset")),
+            split_offset.to_string(),
+        )
+        .unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
 
         assert_eq!(index.read_session_offset(session_id), bytes.len() as u64);
         let result = index.search("boundaryunique", 10).unwrap();
@@ -1727,7 +1124,7 @@ mod tests {
             data_dir.clone(),
         )
         .unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
 
         assert_eq!(index.search("preparedunique", 10).unwrap().total_count, 0);
         assert_eq!(
@@ -1747,7 +1144,7 @@ mod tests {
                 "stats": { "messageCount": 1 }
             }),
         );
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
 
         assert_eq!(index.search("committedunique", 10).unwrap().total_count, 1);
         assert_eq!(
@@ -1776,7 +1173,7 @@ mod tests {
             data_dir.clone(),
         )
         .unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         assert_eq!(index.search("stalequeryunique", 10).unwrap().total_count, 1);
 
         write_session_metadata_value(
@@ -1839,7 +1236,7 @@ mod tests {
             data_dir.clone(),
         )
         .unwrap();
-        index.index_all_sessions(&data_dir).unwrap();
+        index.reconcile(None).unwrap();
 
         let filtered = index
             .search_with_tag("sharedquery", 1, Some(" 跨工作区 "))
@@ -1892,7 +1289,7 @@ mod tests {
             data_dir.clone(),
         )
         .unwrap();
-        index.index_all_sessions(&data_dir).unwrap();
+        index.reconcile(None).unwrap();
 
         assert_eq!(
             index
@@ -1930,7 +1327,7 @@ mod tests {
             data_dir.clone(),
         )
         .unwrap();
-        index.reindex_session(session_id, &sessions_dir).unwrap();
+        assert_eq!(index.reindex_one(session_id).errors, 0);
         assert_eq!(index.search("staledraftunique", 10).unwrap().total_count, 1);
         assert_eq!(
             index.search("stalecontentunique", 10).unwrap().total_count,
@@ -1954,7 +1351,7 @@ mod tests {
             }),
         );
 
-        index.index_all_sessions(&data_dir).unwrap();
+        index.reconcile(None).unwrap();
 
         assert_eq!(index.search("staledraftunique", 10).unwrap().total_count, 0);
         assert_eq!(
@@ -2009,7 +1406,7 @@ mod tests {
         let transcript_before = fs::read(&jsonl_path).unwrap();
 
         let index = SessionIndex::new(index_dir.clone(), data_dir.clone()).unwrap();
-        index.index_all_sessions(&data_dir).unwrap();
+        index.reconcile(None).unwrap();
         assert_eq!(
             index.search("recoverableunique", 10).unwrap().total_count,
             1
@@ -2047,7 +1444,7 @@ mod tests {
         .unwrap();
 
         let index = SessionIndex::new(index_dir, data_dir.clone()).unwrap();
-        index.index_all_sessions(&data_dir).unwrap();
+        index.reconcile(None).unwrap();
 
         assert_eq!(
             index.search("recoverableunique", 10).unwrap().total_count,

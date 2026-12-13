@@ -22,6 +22,20 @@ function userMsg(
 }
 
 describe('Message — user bubble spacing', () => {
+  it('keeps a full turn gap above the next bubble for both reply formats', () => {
+    for (const content of ['reply', [{ type: 'text' as const, text: 'reply' }]]) {
+      const { container, unmount } = render(
+        <>
+          <Message message={userMsg('', { id: 'a1', role: 'assistant', content })} />
+          <Message message={userMsg('next question')} />
+        </>,
+      );
+      expect(container.querySelector('[data-role="assistant"]')).toHaveClass('pb-10');
+      expect(container.querySelector('[data-role="user"]')).toHaveClass('pt-1');
+      unmount();
+    }
+  });
+
   it('hides a completed primary heartbeat row and keeps the same text in ordinary turns', () => {
     const assistant = userMsg('HEARTBEAT_OK', { role: 'assistant' });
     const { container, rerender } = render(<Message message={{ ...assistant, silentHeartbeat: true }} />);
@@ -62,12 +76,11 @@ describe('Message — user bubble spacing', () => {
     expect(container).not.toHaveTextContent('Audit repo');
   });
 
-  it('uses equal bubble padding and scopes Markdown paragraph margins', () => {
+  it('keeps compact bubble padding and scopes Markdown paragraph margins', () => {
     const { container } = render(<Message message={userMsg('你可以帮我写个 v3')} />);
 
     const bubble = container.querySelector('article');
-    expect(bubble).toHaveClass('p-4');
-    expect(bubble).not.toHaveClass('py-3');
+    expect(bubble).toHaveClass('px-4', 'py-2.5', 'rounded-[var(--user-bubble-radius)]');
 
     const content = container.querySelector('.user-message-content');
     expect(content).toBeInTheDocument();

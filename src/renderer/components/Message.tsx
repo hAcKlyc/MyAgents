@@ -154,12 +154,11 @@ function extractAssistantText(content: MessageType['content']): string {
  * Action bar for assistant messages: copy + retry.
  * Always visible (not hover), left-aligned icon buttons.
  */
-function AssistantActions({ message, onRetry, onFork, citationSources, className = '' }: {
+function AssistantActions({ message, onRetry, onFork, citationSources }: {
   message: MessageType;
   citationSources?: CitationSources;
   onRetry?: (id: string) => void;
   onFork?: (id: string) => void;
-  className?: string;
 }) {
   const { t } = useTranslation('app');
   const [copied, setCopied] = useState(false);
@@ -189,7 +188,7 @@ function AssistantActions({ message, onRetry, onFork, citationSources, className
   };
 
   return (
-    <div className={`group/actions flex min-h-8 w-full items-center gap-1 -ml-2 pt-1 ${className}`}>
+    <div className="group/actions -ml-2 flex min-h-8 w-full items-center gap-1 pt-1">
       <Tip label={copied ? t('message.actions.copied') : t('message.actions.copy')}>
         <button type="button"
           aria-label={t('message.actions.copy')}
@@ -267,7 +266,7 @@ function renderWidgetSegments(text: string, isLoading: boolean, unclosedNotice: 
   return segments.map((seg, si) => {
     if (seg.type === 'text') {
       return (
-        <div key={`t-${si}`} className="flex justify-start w-full px-1 py-1 select-none">
+        <div key={`t-${si}`} className="flex justify-start w-full select-none">
           <div className="ai-message-content w-full max-w-none text-[var(--ink)] select-text">
             <Markdown citationSources={citationSources}>{seg.content}</Markdown>
           </div>
@@ -277,7 +276,7 @@ function renderWidgetSegments(text: string, isLoading: boolean, unclosedNotice: 
 
     if (!seg.isComplete && !isLoading) {
       return (
-        <div key={`w-${si}`} className="w-full px-1" data-testid="unclosed-widget-source">
+        <div key={`w-${si}`} className="w-full" data-testid="unclosed-widget-source">
           <p className="text-sm text-[var(--ink-muted)]">{unclosedNotice}</p>
           <pre className="whitespace-pre-wrap break-words select-text"><code>{seg.raw}</code></pre>
         </div>
@@ -285,7 +284,7 @@ function renderWidgetSegments(text: string, isLoading: boolean, unclosedNotice: 
     }
 
     return (
-      <div key={`w-${si}`} className="w-full px-1">
+      <div key={`w-${si}`} className="w-full">
         <WidgetRenderer
           widgetCode={seg.code}
           // Parser incompleteness means "more bytes may arrive" only while the turn is live.
@@ -403,7 +402,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     if (parsed.isLocalCommand) {
       const formattedContent = formatLocalCommandOutput(parsed.content);
       return (
-        <div className="flex justify-start w-full px-4 py-2 select-none">
+        <div className="flex justify-start w-full py-2 select-none">
           <div className="w-full max-w-none rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)]/50 p-4">
             <div className="text-xs font-medium text-[var(--ink-muted)] mb-2">{t('message.systemInfo')}</div>
             <div className="text-sm text-[var(--ink)] select-text">
@@ -419,7 +418,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     const isImMessage = imSource && imSource !== 'desktop';
 
     return (
-      <div className="flex justify-end px-1 select-none"
+      <div className="flex justify-end pt-1 select-none"
            data-role="user" data-message-id={message.id}>
         <div className="flex w-full flex-col items-end">
           {/* IM source indicator */}
@@ -432,7 +431,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
           {/* 用户与 AI 正文都由 Markdown 默认变体承载 16px/1.7；article 的
               text-base 只负责气泡内非 Markdown prose fallback。 */}
           <div className="group/user-actions flex w-fit max-w-[85%] flex-col items-end">
-            <article className="relative w-fit max-w-full rounded-2xl bg-[var(--message-user-bg)] p-4 text-base text-[var(--ink)] select-text">
+            <article className="relative w-fit max-w-full rounded-[var(--user-bubble-radius)] bg-[var(--message-user-bg)] px-4 py-2.5 text-base text-[var(--ink)] select-text">
               {/* System injection tag badge */}
               {systemTag && (
                 <div className="mb-2 -mt-0.5">
@@ -464,7 +463,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
               </div>
               {/* Expand button with gradient fade — gradient overlaps bottom of content */}
               {!userExpanded && userOverflows && (
-                <div className="relative z-10 -mx-4 -mb-4 -mt-14">
+                <div className="relative z-10 -mx-4 -mb-2.5 -mt-14">
                   <div className="pointer-events-none h-14 bg-gradient-to-t from-[var(--message-user-bg)] to-[var(--message-user-bg-a0)]" />
                   <button
                     type="button"
@@ -472,7 +471,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                       notifyRowLayoutChanged('user-message-expand');
                       setUserExpanded(true);
                     }}
-                    className="flex w-full items-center justify-center gap-1 rounded-b-2xl bg-[var(--message-user-bg)] py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
+                    className="flex w-full items-center justify-center gap-1 rounded-b-[var(--user-bubble-radius)] bg-[var(--message-user-bg)] py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]"
                   >
                     <ChevronDownIcon className="size-3.5" />
                     {t('message.expand')}
@@ -484,7 +483,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
               <p className="mr-2 mt-1 text-xs text-[var(--error)]">{t('app:tabProvider.sendFailed')}</p>
             )}
             {/* 操作栏：时间 + 图标按钮，随气泡/操作栏局部 hover 或键盘 focus 淡入 */}
-            <div className="mr-2 mt-1 flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/user-actions:opacity-100 group-focus-within/user-actions:opacity-100">
+            <div className="mr-2 flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/user-actions:opacity-100 group-focus-within/user-actions:opacity-100">
               <span className="mr-1 text-xs text-[var(--ink-muted)]">{formatTimestamp(message.timestamp)}</span>
               {onRewind && !message.deliveryStatus && (
                 <span data-rewind-btn>
@@ -523,11 +522,13 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     );
   }
 
-  // Assistant message
+  // 40px after the reply + 4px above the next bubble matches the space
+  // below a bubble before a process card (32px actions + 12px margin).
+  const assistantRowClass = 'flex w-full justify-start pb-10 select-none';
   if (typeof message.content === 'string') {
     const hasWidgets = hasWidgetTags(message.content);
     return (
-      <div className="flex justify-start w-full px-4 py-2 select-none" data-role="assistant">
+      <div className={assistantRowClass} data-role="assistant">
         <div className="w-full max-w-none">
           {hasWidgets ? (
             <div className="w-full space-y-3">
@@ -590,15 +591,15 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     : -1;
 
   return (
-    <div className="flex justify-start select-none" data-role="assistant">
+    <div className={assistantRowClass} data-role="assistant">
       <div className="w-full">
-        <article className="w-full px-3 py-2">
+        <article className="w-full">
           <div className="space-y-3">
             {groupedBlocks.map((item, index) => {
               // Single text block — may contain <widget> tags for inline rendering
               if (!Array.isArray(item)) {
                 if (item.type === 'text' && item.asyncQuestions) {
-                  return <div key={index} className="w-full px-1">
+                  return <div key={index} className="w-full">
                     {item.text && <Markdown citationSources={citationSources}>{item.text}</Markdown>}
                     <AsyncQuestionCard questions={item.asyncQuestions} />
                   </div>;
@@ -621,7 +622,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                   return (
                     <div
                       key={index}
-                      className="flex justify-start w-full px-1 py-1 select-none"
+                      className="flex justify-start w-full select-none"
                     >
                       <div data-chat-block={item.id} className="ai-message-content w-full max-w-none text-[var(--ink)] select-text">
                         <Markdown citationSources={citationSources} streaming={isLoading && index === groupedBlocks.length - 1 && !!message.streamingTextActive}>{item.text}</Markdown>
@@ -660,9 +661,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                     isStreaming={isAssistantStreaming}
                   />
                   {groupAttachments.length > 0 && (
-                    <div className="px-1">
-                      <ToolAttachmentGallery attachments={groupAttachments} />
-                    </div>
+                    <ToolAttachmentGallery attachments={groupAttachments} />
                   )}
                   {index === exitPlanModeGroupIndex && exitPlanModeSlot}
                 </Fragment>
@@ -670,7 +669,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
             })}
           </div>
         </article>
-        {!isLoading && <AssistantActions citationSources={citationSources} className="px-4" message={message} onRetry={onRetry} onFork={onFork} />}
+        {!isLoading && <AssistantActions citationSources={citationSources} message={message} onRetry={onRetry} onFork={onFork} />}
       </div>
     </div>
   );

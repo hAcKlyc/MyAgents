@@ -34,14 +34,33 @@ export default function BindCodePanel({
         }
     }, [bindCode]);
 
+    if (embedded) {
+        return (
+            <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
+                <div className="min-w-0 flex-1 basis-52">
+                    <h4 className="text-sm font-medium text-[var(--ink)]">{t('agentSettings.imComponents.bindCodeTitle')}</h4>
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">
+                        {t('agentSettings.channelDetail.bindCodeHint', { platform: platformDisplayName })}
+                    </p>
+                </div>
+                <button type="button" onClick={handleCopy} title={t('agentSettings.imComponents.copyCode')}
+                    className="flex max-w-full items-center gap-3 rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--hover-bg)]">
+                    <code className="select-text break-all font-mono text-sm font-semibold tracking-wider text-[var(--ink)]">{bindCode}</code>
+                    <span className="sr-only">{t('agentSettings.imComponents.copyCode')}</span>
+                    {copied ? <CheckIcon className="size-4 shrink-0 text-[var(--success)]" /> : <CopyIcon className="size-4 shrink-0 text-[var(--ink-muted)]" />}
+                </button>
+            </div>
+        );
+    }
+
     return (
-        <div className={embedded ? "space-y-3" : "rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5"}>
+        <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
             <div className="flex items-center gap-2 mb-3">
                 <MessageIcon className="h-4 w-4 text-[var(--ink-muted)]" />
                 <h3 className="text-sm font-semibold text-[var(--ink)]">
                     {t('agentSettings.imComponents.bindCodeTitle')}
                 </h3>
-                {!embedded && !hasWhitelistUsers && (
+                {!hasWhitelistUsers && (
                     <span className="rounded-full bg-[var(--info-bg)] px-2 py-0.5 text-xs font-medium text-[var(--info)]">
                         {t('agentSettings.imComponents.recommended')}
                     </span>

@@ -1116,6 +1116,10 @@ pub async fn proxy_analytics_http_request(
     execute_http_request(app, spill_manager.inner().clone(), request, false).await
 }
 
+fn should_log_proxy_response(loopback: bool, status: u16, elapsed_ms: u128, spilled: bool) -> bool {
+    !loopback || !(200..300).contains(&status) || elapsed_ms >= 1_000 || spilled
+}
+
 async fn execute_http_request(
     app: AppHandle,
     spill_manager: Arc<ProxySpillManager>,
@@ -1144,12 +1148,7 @@ async fn execute_http_request(
         return Err(err);
     }
 
-    // Skip logging for high-frequency polling paths (matches Bun-side skip list).
-    // Extract path (before '?') from full URL for precise matching.
     let url_path = request.url.split('?').next().unwrap_or(&request.url);
-    let is_noisy_path = url_path.ends_with("/api/unified-log")
-        || url_path.ends_with("/agent/dir")
-        || url_path.ends_with("/sessions");
     let start = std::time::Instant::now();
 
     // Build client with configurable timeout
@@ -1313,23 +1312,28 @@ async fn execute_http_request(
     )
     .await;
 
+    // Successful fast loopback requests are routine. Keep slow responses,
+    // failures and spill diagnostics, without query parameters or ref tokens.
+    let log_response = |bytes: u64, spilled: bool| {
+        let elapsed = start.elapsed().as_millis();
+        if !should_log_proxy_response(target_is_loopback, status, elapsed, spilled) {
+            return;
+        }
+        let kind = if spilled { "spilled " } else { "" };
+        let message = format!(
+            "[proxy] {} {} -> {} ({}{}B, {}ms)",
+            request.method, url_path, status, kind, bytes, elapsed
+        );
+        if (200..300).contains(&status) {
+            logger::debug(&app, message);
+        } else {
+            logger::warn(&app, message);
+        }
+    };
+
     let (body, is_base64) = match stream_outcome {
         StreamOutcome::Spilled(spill) => {
-            if !is_noisy_path {
-                let elapsed = start.elapsed().as_millis();
-                logger::debug(
-                    &app,
-                    format!(
-                        "[proxy] {} {} -> {} (spilled {}B, {}ms, ref={})",
-                        request.method,
-                        request.url,
-                        status,
-                        spill.size_bytes,
-                        elapsed,
-                        spill.ref_url
-                    ),
-                );
-            }
+            log_response(spill.size_bytes, true);
             return Ok(HttpResponse {
                 status,
                 body: String::new(),
@@ -1359,35 +1363,7 @@ async fn execute_http_request(
         }
     };
 
-    // Log: single line for success, skip noisy polling endpoints entirely
-    if !is_noisy_path {
-        let elapsed = start.elapsed().as_millis();
-        if status >= 200 && status < 300 {
-            logger::debug(
-                &app,
-                format!(
-                    "[proxy] {} {} -> {} ({}B, {}ms)",
-                    request.method,
-                    request.url,
-                    status,
-                    body.len(),
-                    elapsed
-                ),
-            );
-        } else {
-            logger::warn(
-                &app,
-                format!(
-                    "[proxy] {} {} -> {} ({}B, {}ms)",
-                    request.method,
-                    request.url,
-                    status,
-                    body.len(),
-                    elapsed
-                ),
-            );
-        }
-    }
+    log_response(body.len() as u64, false);
 
     Ok(HttpResponse {
         status,
@@ -1403,6 +1379,15 @@ async fn execute_http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_loopback_success_is_quiet_but_slow_failures_and_spills_remain_visible() {
+        assert!(!should_log_proxy_response(true, 200, 999, false));
+        assert!(should_log_proxy_response(true, 200, 1_000, false));
+        assert!(should_log_proxy_response(true, 500, 2, false));
+        assert!(should_log_proxy_response(true, 200, 2, true));
+        assert!(should_log_proxy_response(false, 200, 2, false));
+    }
 
     #[test]
     fn skill_download_routes_allow_both_branch_candidates() {

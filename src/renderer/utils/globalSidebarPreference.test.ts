@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  DEFAULT_GLOBAL_SIDEBAR_PREFERENCE,
+  DEFAULT_GLOBAL_SIDEBAR_PREFERENCE, DEFAULT_NAV_ORDER, normalizeNavOrder, moveNavItem,
   GLOBAL_SIDEBAR_PREFERENCE_KEY,
   normalizeGlobalSidebarWidth,
   saveGlobalSidebarPreference,
@@ -24,6 +24,24 @@ function memoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('globalSidebarPreference', () => {
+  it('moves the divider or records without losing disabled features or pinning an extra item', () => {
+    const order = normalizeNavOrder(undefined);
+    expect(order).toEqual(DEFAULT_NAV_ORDER);
+    const visible = order.filter(id => id !== 'teamai' && id !== 'space');
+    const moved = moveNavItem(order, visible, 3, 4);
+    expect(moved.slice(3, 5)).toEqual(['records', 'more']);
+    expect(moved.indexOf('space')).toBe(order.indexOf('space'));
+    expect(moveNavItem(order, visible, 3, 0)[0]).toBe('more');
+    expect(moveNavItem(order, visible, 4, 0)[0]).toBe('records');
+    expect(normalizeNavOrder(['records', 'more', 'records', 'launcher'])).toEqual(['records', 'more', 'tasks', 'capabilities', 'agentnetwork', 'space', 'bot', 'teamai']);
+  });
+
+  it('reports failed storage without replacing the saved order', () => {
+    const storage = memoryStorage();
+    storage.setItem.mockImplementation(() => { throw new Error('quota'); });
+    expect(saveGlobalSidebarPreference(storage, DEFAULT_GLOBAL_SIDEBAR_PREFERENCE)).toBe(false);
+    expect(storage.values.size).toBe(0);
+  });
   it.each([undefined, null, '300', NaN, Infinity, -Infinity])('defaults invalid width %s', (value) => {
     expect(normalizeGlobalSidebarWidth(value)).toBe(256);
   });

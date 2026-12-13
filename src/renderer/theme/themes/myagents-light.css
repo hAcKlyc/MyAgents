@@ -25,6 +25,7 @@ html[data-theme-id='myagents-light'][data-color-scheme='light'] {
   --global-sidebar-bg: #f5f4f1;
   --global-sidebar-bg-a0: rgb(245 244 241 / 0);
   --paper-elevated: #fffefa;
+  --record-card-bg: #ffffff;
   --message-user-bg: var(--global-sidebar-bg);
   --paper-inset: #ece8e2;
   --paper-a0: rgb(249 249 247 / 0);

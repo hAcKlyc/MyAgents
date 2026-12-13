@@ -25,6 +25,7 @@
   --radius-lg: var(--theme-radius-lg);
   --radius-xl: var(--theme-radius-xl);
   --radius-2xl: var(--theme-radius-2xl);
+  --radius-workspace: var(--workspace-radius);
   --radius-full: var(--theme-radius-full);
 
   --shadow-*: initial;
@@ -213,6 +214,8 @@
   --chat-workspace-min-center-shift: 160px;
   --chat-workspace-min-center-shift-negative: -160px;
   --header-height: 48px;
+  --workspace-radius: 20px;
+  --user-bubble-radius: 16px;
   --space-0: 0;
   --space-0-5: 2px;
   --space-1: 4px;
@@ -536,10 +539,20 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+.global-sidebar-session-title {
+  font-size: calc((var(--text-xs) + var(--text-sm)) / 2);
+  line-height: var(--text-sm--line-height);
+}
+
+[data-global-sidebar-session-row][aria-current='page'] .global-sidebar-session-title {
+  font-weight: 500;
+}
+
 .global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page']::before {
   position: absolute;
   inset-block: var(--space-2);
-  inset-inline-start: var(--space-1);
+  /* Center the 2px marker on the branch's 1px rule across its 6px padding. */
+  inset-inline-start: calc(-1 * var(--space-1-5) - 1.5px);
   width: 2px;
   border-radius: var(--radius-full);
   background-color: var(--accent);
@@ -753,6 +766,31 @@ html[data-color-scheme='dark'] {
 @keyframes app-shell-sidebar-follow-expand {
   from { transform: translateX(var(--app-shell-follow-offset)); }
   to { transform: translateX(0); }
+}
+
+/* Leave the centered title and one pixel below it on solid paper.
+   Only the remaining space is shared with the scrolling messages. */
+[data-chat-conversation] {
+  --chat-header-overlap: calc((var(--header-height) - var(--text-sm)) / 2 - 1px);
+}
+
+[data-chat-header] {
+  height: var(--header-height);
+  background: linear-gradient(to bottom,
+    var(--paper-elevated) calc(100% - var(--chat-header-overlap)),
+    color-mix(in srgb, var(--paper-elevated) 80%, transparent) calc(100% - var(--chat-header-overlap) * 0.6),
+    var(--paper-elevated-a0));
+}
+
+/* In-flow notices separate the list from the toolbar. */
+[data-chat-notices]:not(:empty) ~ [data-chat-readable-viewport] {
+  overflow: clip;
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  [data-chat-header] {
+    background: var(--paper-elevated);
+  }
 }
 
 /* Chat mirrors the App Shell choreography on the right: the workspace material

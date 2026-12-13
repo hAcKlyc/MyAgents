@@ -1,8 +1,9 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { CUSTOM_EVENTS } from '../../shared/constants';
 import { i18n } from '@/i18n';
 import WorkspaceConfigPanel from './WorkspaceConfigPanel';
 
@@ -14,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   getAllMcpServers: vi.fn(),
   getEnabledMcpServerIds: vi.fn(),
   getWorkspaceCronTasks: vi.fn(),
-  useCloseLayer: vi.fn(),
+  patchAgentProjectConfig: vi.fn(),
+  plugins: false,
   toastWarning: vi.fn(),
   systemPromptsEditing: false,
   workspacePath: '/Users/me/mino',
@@ -22,9 +24,12 @@ const mocks = vi.hoisted(() => ({
   agentPermissionMode: 'plan',
 }));
 
-vi.mock('@/hooks/useCloseLayer', () => ({
-  useCloseLayer: (...args: unknown[]) => mocks.useCloseLayer(...args),
+vi.mock('@/config/services/agentConfigService', async importOriginal => ({
+  ...await importOriginal<typeof import('@/config/services/agentConfigService')>(),
+  patchAgentProjectConfig: mocks.patchAgentProjectConfig,
 }));
+vi.mock('@/hooks/useDeliveryChannels', () => ({ useDeliveryChannels: () => ({ channels: [], options: [], getChannelInfo: vi.fn() }) }));
+vi.mock('./scheduled-tasks/TaskRunHistory', () => ({ default: () => null }));
 
 vi.mock('@/components/OverlayBackdrop', () => ({
   default: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -95,7 +100,8 @@ vi.mock('./AgentDetailPanel', async () => {
 });
 
 vi.mock('./SkillsCommandsList', () => ({
-  default: () => <div />,
+  default: ({ header, onSelectCommand }: { header: ReactNode; onSelectCommand: (name: string, scope: 'project') => void }) =>
+    <div>{header}<button onClick={() => onSelectCommand('summary.md', 'project')}>summary</button></div>,
 }));
 
 vi.mock('./WorkspaceAgentsList', () => ({
@@ -119,13 +125,12 @@ vi.mock('@/config/configService', async (importOriginal) => {
   };
 });
 
-vi.mock('@/api/cronTaskClient', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/cronTaskClient')>();
-  return {
-    ...actual,
-    getWorkspaceCronTasks: (...args: unknown[]) => mocks.getWorkspaceCronTasks(...args),
-  };
-});
+vi.mock('@/api/taskCenter', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/taskCenter')>(),
+  taskCenterAvailable: () => false,
+  taskList: () => mocks.getWorkspaceCronTasks(),
+  taskReadDoc: async () => 'Check progress',
+}));
 
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
@@ -143,8 +148,8 @@ vi.mock('@/hooks/useConfig', () => ({
         mcpEnabledServers: [],
       }],
       defaultPermissionMode: 'plan',
-      enabledPlugins: {},
-      plugins: [],
+      enabledPlugins: { docs: true },
+      plugins: mocks.plugins ? [{ id: 'docs', name: 'Documents' }] : [],
     },
     patchProject: mocks.patchProject,
     projects: [{
@@ -166,6 +171,7 @@ vi.mock('@/hooks/useConfig', () => ({
 describe('WorkspaceConfigPanel i18n', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.plugins = false;
     mocks.agentRuntime = 'codex';
     mocks.agentPermissionMode = 'plan';
     mocks.systemPromptsEditing = false;
@@ -206,21 +212,29 @@ describe('WorkspaceConfigPanel i18n', () => {
   it('renders the Agent settings shell and General tab chrome in English', async () => {
     render(<WorkspaceConfigPanel agentDir="/Users/me/mino" onClose={vi.fn()} />);
 
-    expect(screen.getByRole('heading', { name: 'Agent Settings' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'General' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'System Prompt' })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Agent Settings' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Overview' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Instructions & rules' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Guide' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Skills' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Skills & commands' })).toBeInTheDocument();
 
-    expect(screen.getByText('Basic Settings')).toBeInTheDocument();
+    expect(screen.getByText('New chat defaults')).toBeInTheDocument();
     expect(screen.getByText('Runtime')).toBeInTheDocument();
     expect(screen.getByText('Network proxy')).toBeInTheDocument();
-    expect(screen.getByText('MyAgents proxy')).toBeInTheDocument();
-    expect(screen.getByText('Follow terminal')).toBeInTheDocument();
+    expect(screen.queryByText('Existing chats stay unchanged')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'About this runtime' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Network proxy Follow MyAgents settings' })).toBeInTheDocument();
+    expect(screen.queryByText('Follow local terminal')).not.toBeInTheDocument();
     expect(screen.getByRole('group', { name: 'Agent mode' })).toBeInTheDocument();
     expect(screen.getByRole('radio', { name: 'Agent assistant' })).toBeChecked();
 
-    await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledWith('/Users/me/mino'));
+    expect(mocks.getWorkspaceCronTasks).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Memory & heartbeat' })).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Automations' }));
+    expect(screen.getByRole('heading', { name: 'Automations' })).toBeInTheDocument();
+    expect(screen.queryByText('New chat defaults')).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.getWorkspaceCronTasks).toHaveBeenCalledOnce());
+    expect(await screen.findByText('Current')).toBeInTheDocument();
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();
     expect(screen.queryByText('基础设置')).not.toBeInTheDocument();
   });
@@ -247,18 +261,90 @@ describe('WorkspaceConfigPanel i18n', () => {
     const onClose = vi.fn();
     render(<WorkspaceConfigPanel agentDir="/Users/me/mino" onClose={onClose} />);
 
-    await user.click(screen.getByRole('button', { name: 'System Prompt' }));
+    await user.click(screen.getByRole('button', { name: 'Instructions & rules' }));
     mocks.systemPromptsEditing = true;
-    const closeLayerHandler = mocks.useCloseLayer.mock.calls
-      .filter(([, zIndex]) => zIndex === 200)
-      .at(-1)?.[0] as (() => boolean) | undefined;
-    expect(closeLayerHandler).toBeTypeOf('function');
-
-    act(() => {
-      expect(closeLayerHandler?.()).toBe(true);
-    });
-
-    expect(mocks.toastWarning).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Guide' }));
+    expect(screen.getByRole('heading', { name: 'Instructions & rules' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(mocks.toastWarning).toHaveBeenCalledTimes(2);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('returns from a command deep link to the selected capability list', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={onClose}
+      initialSelect={{ kind: 'command', scope: 'project', fileName: 'summary.md' }} />);
+    expect(screen.getByRole('button', { name: 'Back to list' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('heading', { name: 'Skills' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Skills' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Slash commands' })).not.toBeInTheDocument();
+    const command = screen.getByRole('button', { name: 'summary' });
+    await user.click(command);
+    expect(screen.getByRole('button', { name: 'Back to list' })).toHaveFocus();
+    expect(screen.queryByRole('button', { name: 'summary' })).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(command).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps profile edits local until save and mirrors only the edited fields', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={onClose} />);
+    const trigger = screen.getByRole('button', { name: 'Edit name and icon for mino' });
+    await user.click(trigger);
+    await user.type(screen.getByRole('textbox'), ' draft');
+    await user.keyboard('{Escape}');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(mocks.patchAgentProjectConfig).not.toHaveBeenCalled();
+    await user.click(trigger);
+    await user.type(screen.getByRole('textbox'), ' QA');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith(
+      'agent-1', { name: 'mino QA' }, 'workspace-1', { displayName: 'mino QA' },
+    );
+  });
+
+  it('keeps plugin selection out of new chat defaults and uses the workspace mirror', async () => {
+    mocks.agentRuntime = 'builtin';
+    mocks.plugins = true;
+    const user = userEvent.setup();
+    render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={vi.fn()} />);
+    expect(screen.queryByText('Plugins')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Skills & commands' }));
+    await user.click(screen.getByRole('button', { name: 'Plugins' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Documents' }));
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith(
+      'agent-1', { enabledPluginIds: ['docs'] }, 'workspace-1', { enabledPluginIds: ['docs'] },
+    );
+  });
+
+  it('dismisses task details before settings and passes the current directory to task creation', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    mocks.getWorkspaceCronTasks.mockResolvedValue([{
+      id: 'task', workspacePath: mocks.workspacePath, status: 'running', name: 'Daily check',
+      intervalMinutes: 30, endConditions: {}, executionMode: 'recurring', description: 'Check progress', executionCount: 0,
+      sessionIds: [], tags: [], statusHistory: [], workspaceId: 'workspace-1', createdAt: 1, updatedAt: 1,
+    }, {
+      id: 'old', workspacePath: mocks.workspacePath, status: 'blocked', name: 'Stale task',
+      sessionIds: [], tags: [], statusHistory: [], workspaceId: 'replaced-project', createdAt: 1, updatedAt: 1,
+    }]);
+    render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={onClose} />);
+    await user.click(screen.getByRole('button', { name: 'Automations' }));
+    const task = await screen.findByRole('button', { name: /Daily check/ });
+    expect(screen.queryByText('Stale task')).not.toBeInTheDocument();
+    await user.click(task);
+    expect((await screen.findAllByText('Check progress')).length).toBeGreaterThan(0);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByText('Check progress')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    const openTask = vi.fn();
+    window.addEventListener(CUSTOM_EVENTS.OPEN_TASK_CREATE, openTask, { once: true });
+    await user.click(screen.getByRole('button', { name: 'New task' }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(openTask.mock.calls[0][0].detail).toMatchObject({ initialMode: 'manual', defaultWorkspacePath: mocks.workspacePath });
   });
 });

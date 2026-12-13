@@ -826,6 +826,64 @@ mod workspace_projection_tests {
     }
 
     #[test]
+    fn canonical_sidecar_paths_select_only_the_owning_project_agent() {
+        let projects = serde_json::from_value::<Vec<PartialProjectEntry>>(serde_json::json!([
+            {"id":"p", "agentId":"local", "path":"C:/projects/alpha"},
+            {"id":"q", "agentId":"remote", "path":"//host/share/alpha"}
+        ]))
+        .unwrap();
+        for (path, expected) in [
+            (r"\\?\C:\Projects\Alpha", Some("local")),
+            (r"\\?\UNC\HOST\share\alpha", Some("remote")),
+            (r"\\?\C:\Projects\Alpha2", None),
+        ] {
+            assert_eq!(
+                project_agent_for_workspace_with(&projects, path)
+                    .unwrap()
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn cli_credentials_heal_complete_pairs_without_replacing_explicit_settings() {
+        let mut value = serde_json::json!({
+            "agentChannelIndependenceMigrationV1": true,
+            "agents":[{"id":"a","name":"Agent","enabled":true,"channels":[
+                {"id":"f","enabled":true,"type":"feishu","appId":"f1","appSecret":"fixture"},
+                {"id":"d","enabled":true,"type":"dingtalk","appId":"d1","appSecret":"fixture"},
+                {"id":"tg","enabled":true,"type":"telegram","token":"fixture"},
+                {"id":"edited","enabled":true,"type":"telegram","botToken":"edited","token":"old"},
+                {"id":"p","enabled":true,"type":"openclaw:lark","appId":"p","appSecret":"fixture"},
+                {"id":"e","enabled":false,"type":"feishu","feishuAppId":"edited","appId":"old","appSecret":"fixture"},
+                {"id":"i","enabled":false,"type":"feishu","appId":"incomplete"}
+            ]}]
+        });
+        let original = value.clone();
+        assert!(migrate_cli_channel_credentials(&mut value));
+        assert!(!migrate_cli_channel_credentials(&mut value));
+        let agent = &agents_from(&value)[0];
+        for channel in &agent.channels[..3] {
+            assert!(im_config_has_start_credentials(
+                &channel.to_im_config(agent)
+            ));
+        }
+        let channels = value["agents"][0]["channels"].as_array().unwrap();
+        assert_eq!(channels[0]["feishuAppId"], "f1");
+        assert_eq!(channels[1]["dingtalkClientId"], "d1");
+        assert_eq!(channels[2]["botToken"], "fixture");
+        assert!(channels[2].get("token").is_none());
+        assert!(channels[..2]
+            .iter()
+            .all(|c| c.get("appSecret").is_none() && c.get("appId").is_none()));
+        assert_eq!(
+            &channels[3..],
+            &original["agents"][0]["channels"].as_array().unwrap()[3..]
+        );
+    }
+
+    #[test]
     fn unbound_channel_scope_uses_project_agent_not_legacy_workspace_aliases() {
         let projects: Vec<PartialProjectEntry> = serde_json::from_value(serde_json::json!([
             {"id":"p", "agentId":"selected", "path":"/repo/current"}
@@ -1500,6 +1558,43 @@ mod agent_monitor_tests {
             "false"
         );
         assert!(migrate_openclaw_lark_streaming_value(&mut value).is_empty());
+    }
+
+    #[test]
+    fn legacy_cli_channels_restart_only_when_enabled_after_locked_heal() {
+        let path = temp_config_path("cli-channel-heal");
+        let original = json!({
+            "agentChannelIndependenceMigrationV1": true,
+            "agents": [{
+                "id": "agent-1", "name": "Agent", "enabled": true,
+                "workspacePath": "/tmp/project",
+                "channels": [
+                    {"id":"on","type":"feishu","enabled":true,"appId":"old","appSecret":"fixture"},
+                    {"id":"off","type":"feishu","enabled":false,"appId":"other","appSecret":"fixture"}
+                ]
+            }]
+        });
+        std::fs::write(&path, original.to_string()).unwrap();
+        persist_agent_config_read_heal(&path, "test");
+        let healed = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&healed).unwrap();
+        let agents: Vec<types::AgentConfigRust> =
+            serde_json::from_value(value["agents"].clone()).unwrap();
+        let missing = find_missing_startable_agent_channels(
+            &agents,
+            &std::collections::HashSet::new(),
+            &[],
+            &ArchivedAgentWorkspaces::default(),
+        );
+        assert_eq!(missing, vec![("agent-1".to_string(), "on".to_string())]);
+        persist_agent_config_read_heal(&path, "test");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), healed);
+        let backup = std::fs::read_to_string(path.with_file_name("config.json.bak")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&backup).unwrap(),
+            original
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -2835,6 +2930,61 @@ fn salvage_agents_from_value(
     }
 }
 
+// Older internal CLI versions persisted the flag names. Never splice an old
+// credential into a pair that has since been edited in Agent settings.
+fn migrate_cli_channel_credentials(value: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    let Some(agents) = value.get_mut("agents").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    for agent in agents {
+        let Some(channels) = agent.get_mut("channels").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for channel in channels.iter_mut().filter_map(|c| c.as_object_mut()) {
+            let (id, secret) = match channel.get("type").and_then(|v| v.as_str()) {
+                Some("telegram") => {
+                    if !channel.contains_key("botToken") {
+                        if let Some(token) = channel
+                            .get("token")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            channel.insert("botToken".into(), token.to_owned().into());
+                            channel.remove("token");
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                Some("feishu") => ("feishuAppId", "feishuAppSecret"),
+                Some("dingtalk") => ("dingtalkClientId", "dingtalkClientSecret"),
+                _ => continue,
+            };
+            if channel.contains_key(id) || channel.contains_key(secret) {
+                continue;
+            }
+            let field = |key: &str| {
+                channel
+                    .get(key)?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            };
+            if let (Some(app_id), Some(app_secret)) = (field("appId"), field("appSecret")) {
+                channel.insert(id.into(), app_id.into());
+                channel.insert(secret.into(), app_secret.into());
+                channel.remove("appId");
+                channel.remove("appSecret");
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn migrate_openclaw_lark_streaming_value(value: &mut serde_json::Value) -> Vec<String> {
     fn migrate_channel(channel: &mut serde_json::Value) -> Option<String> {
         let Some(channel) = channel.as_object_mut() else {
@@ -3024,6 +3174,7 @@ fn persist_agent_config_read_heal(config_path: &Path, reason: &str) {
             .unwrap_or_default();
         let migrated_provider_env = migrate_agent_provider_env_value(&mut healed, &api_keys, false);
         let promoted_mcp = promote_agent_mcp_json_to_global_value(&mut healed);
+        let migrated_credentials = migrate_cli_channel_credentials(&mut healed);
         let lark_channel_ids = migrate_openclaw_lark_streaming_value(&mut healed);
         let migrated_channel_independence =
             match migrate_agent_channel_independence_value(&mut healed) {
@@ -3039,6 +3190,7 @@ fn persist_agent_config_read_heal(config_path: &Path, reason: &str) {
         if !(normalized
             || migrated_provider_env
             || promoted_mcp
+            || migrated_credentials
             || !lark_channel_ids.is_empty()
             || migrated_channel_independence)
         {
@@ -3128,6 +3280,7 @@ pub(crate) fn read_agent_configs_from_disk() -> Vec<AgentConfigRust> {
             .unwrap_or_default();
         let migrated_provider_env = migrate_agent_provider_env_value(&mut value, &api_keys, true);
         let promoted_mcp = promote_agent_mcp_json_to_global_value(&mut value);
+        let migrated_credentials = migrate_cli_channel_credentials(&mut value);
         let migrated_lark_streaming = migrate_openclaw_lark_streaming_value(&mut value);
         let migrated_channel_independence =
             match migrate_agent_channel_independence_value(&mut value) {
@@ -3149,6 +3302,7 @@ pub(crate) fn read_agent_configs_from_disk() -> Vec<AgentConfigRust> {
                     && (normalized
                         || migrated_provider_env
                         || promoted_mcp
+                        || migrated_credentials
                         || !migrated_lark_streaming.is_empty()
                         || migrated_channel_independence)
                 {
@@ -3161,6 +3315,9 @@ pub(crate) fn read_agent_configs_from_disk() -> Vec<AgentConfigRust> {
                     }
                     if promoted_mcp {
                         reasons.push("Agent MCP global registry promotion");
+                    }
+                    if migrated_credentials {
+                        reasons.push("CLI channel credential migration");
                     }
                     if !migrated_lark_streaming.is_empty() {
                         reasons.push("OpenClaw Lark typed streaming migration");

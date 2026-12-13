@@ -71,6 +71,7 @@ import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import { useConfig } from '@/hooks/useConfig';
 import { hashPrivateIdentity, track } from '@/analytics';
+import { formatRecordDuration } from '@/utils/recordPlayback';
 import { copyPlainText } from '@/utils/clipboard';
 import {
   applyRecordTranscriptDelta,
@@ -100,16 +101,6 @@ const EMPTY_TIMELINE: RecordTimelineProjection = {
 
 const TRANSCRIPT_VIRTUALIZE_THRESHOLD = 100;
 const TIMELINE_VIRTUALIZE_THRESHOLD = 100;
-
-function formatDuration(value: number): string {
-  const totalSeconds = Math.max(0, Math.floor(value / 1_000));
-  const hours = Math.floor(totalSeconds / 3_600);
-  const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  const seconds = totalSeconds % 60;
-  return hours > 0
-    ? `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`
-    : `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-}
 
 export function safeRecordExportBaseName(
   title: string,
@@ -1450,7 +1441,7 @@ export default function RecordDetail({
             onClick={() => highlightAndFocus(itemKey, mediaMs)}
             className="self-start pt-1 text-left text-xs tabular-nums text-[var(--ink-muted)] hover:text-[var(--accent-warm)]"
           >
-            {formatDuration(mediaMs)}
+            {formatRecordDuration(mediaMs)}
           </button>
           <div
             data-testid="transcript-speaker-line"
@@ -1523,10 +1514,10 @@ export default function RecordDetail({
               onClick={() => highlightAndFocus(itemKey, mediaMs)}
               className="text-left text-xs tabular-nums text-[var(--ink-muted)] hover:text-[var(--accent-warm)]"
               aria-label={t('records.seekTimeline', {
-                time: formatDuration(mediaMs),
+                time: formatRecordDuration(mediaMs),
               })}
             >
-              {formatDuration(mediaMs)}
+              {formatRecordDuration(mediaMs)}
             </button>
             {isEditing ? (
               <div className="rounded-[var(--radius-sm)] border border-[var(--line)] bg-transparent px-2 pb-1.5 pt-2 focus-within:border-[var(--accent-warm)]">
@@ -1850,7 +1841,7 @@ export default function RecordDetail({
                   className="font-mono text-2xl font-semibold tabular-nums"
                   data-testid="recording-media-duration"
                 >
-                  {formatDuration(mediaDurationMs)}
+                  {formatRecordDuration(mediaDurationMs)}
                 </div>
                 <div className="mt-1 text-xs opacity-75">
                   {isPaused ? t('records.paused') : statusLabel}
@@ -2023,8 +2014,8 @@ export default function RecordDetail({
                   />
                 </div>
                 <span className="text-center font-mono text-xs tabular-nums text-[var(--media-control-text)]/75">
-                  {formatDuration(playbackMs)} /{' '}
-                  {formatDuration(playbackDurationMs)}
+                  {formatRecordDuration(playbackMs)} /{' '}
+                  {formatRecordDuration(playbackDurationMs)}
                 </span>
               </div>
               <div
@@ -2505,7 +2496,7 @@ export default function RecordDetail({
                             {t('records.duration')}
                           </dt>
                           <dd>
-                            {formatDuration(record.audio.mediaDurationMs)}
+                            {formatRecordDuration(record.audio.mediaDurationMs)}
                           </dd>
                         </div>
                         <div className="flex justify-between gap-4">

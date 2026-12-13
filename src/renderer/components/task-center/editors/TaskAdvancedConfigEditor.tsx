@@ -383,20 +383,17 @@ export function TaskAdvancedConfigEditor(props: Props) {
   };
 
   return (
-    <div className="rounded-[var(--radius-md)] border border-[var(--line)]">
+    <div>
       {/* Toggle header */}
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 rounded-[var(--radius-md)] px-4 py-2.5 text-left transition-colors hover:bg-[var(--hover-bg)]"
+        className="flex w-full items-center gap-2 rounded-[var(--radius-md)] py-1 text-left transition-colors hover:bg-[var(--hover-bg)]"
         aria-expanded={open}
       >
         <SlidersIcon className="h-4 w-4 text-[var(--ink-muted)]" strokeWidth={1.5} />
         <span className="flex-1 text-sm font-medium text-[var(--ink)]">
           {t('advanced.title')}
-          <span className="ml-1.5 text-xs font-normal text-[var(--ink-muted)]">
-            {t('advanced.subtitle')}
-          </span>
         </span>
         <ChevronDownIcon
           className={`h-4 w-4 text-[var(--ink-muted)] transition-transform ${open ? 'rotate-180' : ''}`}
@@ -404,7 +401,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
       </button>
 
       {open && (
-        <div className="space-y-5 border-t border-[var(--line-subtle)] px-4 py-4">
+        <div className="space-y-4 pt-4">
           {/* Runtime — visible only when the multi-agent-runtime gate is on.
               When off, the rest of the editor still renders normally; effective
               runtime is forced to 'builtin' upstream so model/permission/MCP

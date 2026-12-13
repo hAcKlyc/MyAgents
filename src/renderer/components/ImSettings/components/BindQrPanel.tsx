@@ -70,7 +70,7 @@ export default function BindQrPanel({
                 {t('agentSettings.imComponents.qrBindDescription')}
             </p>}
 
-            <div className="flex items-start gap-5">
+            <div className="flex flex-wrap items-start gap-5">
                 {/* QR Code */}
                 <div className="flex-shrink-0 rounded-lg border border-[var(--line)] bg-white p-2">
                     {qrDataUrl ? (
@@ -83,7 +83,7 @@ export default function BindQrPanel({
                 </div>
 
                 {/* Instructions */}
-                <div className="flex-1 space-y-3">
+                <div className="min-w-0 flex-1 basis-48 space-y-3">
                     <div className="space-y-2 text-xs text-[var(--ink-muted)]">
                         <div className="flex items-start gap-2">
                             <span className="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full bg-[var(--button-primary-bg)] text-xs font-bold text-[var(--button-primary-text)]">1</span>

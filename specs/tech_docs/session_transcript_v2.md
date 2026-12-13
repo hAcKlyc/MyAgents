@@ -67,7 +67,7 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 
 文件读端按 UTF-8 流分块扫描换行并累计未完记录字节数后交解码器校验；V2 分页接口先按范围筛选消息 ID 再转换载荷，并在同一同步边界读取 writer 元数据与行数据。排查桌面冷打开首屏延迟时，可关联同一 Tab 的 `history_page_requested` → Rust HTTP 转发 → `history_page_encoded` → `history_response_decoded` → `history_rows_visible` 日志。
 
-Rust Search watcher 同时监听 `sessions` 与 `sessions-v2`：V2 按 Session/message ID 增量更新，派生游标缓存（上限 4 会话、128 MiB）绑定 generation 与有效末批边界，启动时重扫覆盖离线变更，仅重建自身索引不改写历史。Memory 读端共用同一格式判定。
+Rust Search watcher 同时监听 `sessions` 与 `sessions-v2`：V2 按 Session/message ID 增量更新，派生游标缓存（上限 4 会话、128 MiB）须先校验完整已索引前缀，覆盖 generation 与有效末批边界。启动先监听，再以随 Tantivy 文档一并提交的内容摘要核对离线与初扫期间的变更，详见[搜索索引对账](./search_architecture.md#启动与增量对账)。搜索只重建自身索引，不改写历史。Memory 读端共用同一格式判定。
 
 ## 验证与基准入口
 

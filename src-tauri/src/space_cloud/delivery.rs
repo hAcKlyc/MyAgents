@@ -525,19 +525,23 @@ fn take_due_space_agent_jobs(
 
 fn record_space_agent_poll_success(key: &str, outcome: &SpaceAgentPollOutcome) {
     let now = Instant::now();
+    let mut first_empty = false;
     if let Ok(mut schedule) = SPACE_CONNECTOR_RUNTIME.schedule.lock() {
         let previous = schedule
             .agents
             .get(key)
             .cloned()
             .unwrap_or_else(|| initial_space_agent_poll_state(now));
+        first_empty = previous.empty_streak == 0;
         schedule.agents.insert(
             key.to_string(),
             next_success_space_agent_poll_state(key, &previous, outcome, now),
         );
     }
+    // Non-default service intervals are routine even while the connector is idle.
     if outcome.returned_count > 0
-        || outcome.poll_hint.next_after_seconds != SPACE_CONNECTOR_FALLBACK_INTERVAL_SECS
+        || (first_empty
+            && outcome.poll_hint.next_after_seconds != SPACE_CONNECTOR_FALLBACK_INTERVAL_SECS)
     {
         ulog_info!(
             "[space] connector poll key={} returned={} next={}s reason={}",

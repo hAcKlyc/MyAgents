@@ -77,6 +77,17 @@
     "deleteAudioConfirmMessage": "将永久删除选中的 {{count}} 条记录，包括其中每份语音记录的音频、转写、笔记和重点标记，操作不可恢复。"
   },
   "records": {
+    "scope": {"all":"全部记录","text":"文字笔记","audio":"录音","archived":"已归档"},
+    "savedNote": "笔记已保存",
+    "reveal": "查看",
+    "inputHint": "此刻的想法是…",
+    "resumeRecording": "返回录音",
+    "tagFilter": "全部标签",
+    "limitedSearch": "转写检索暂不可用，当前仅搜索笔记、标题与标签。",
+    "sourceMissing": "来源笔记已不可用",
+    "sourceNote": "查看来源笔记",
+    "linkTask": "关联任务 {{index}}",
+    "closedTabs": "请先关闭一个标签页再重试",
     "title": "记录",
     "searchPlaceholder": "搜索记录…",
     "kind": {
@@ -109,6 +120,13 @@
     "recordingSourcesSaved": "下次录音来源已保存",
     "cancel": "取消",
     "untitled": "无标题记录",
+    "transcribed": "已转写",
+    "notTranscribed": "未转写",
+    "transcribing": "转写中",
+    "transcriptionFailed": "转写失败",
+    "speakersFailed": "说话人识别失败",
+    "mixedTrack": "混合音轨",
+    "captureFailed": "录音失败",
     "recording": "录音中",
     "paused": "已暂停",
     "processing": "处理中",
@@ -228,13 +246,29 @@
     "mutationFailed": "记录操作失败：{{message}}"
   },
   "tasks": {
+    "filters": {"current":"当前任务","done":"已完成","archived":"已归档"},
+    "orderBy": {"priority":"默认排序","next":"下次触发","workspace":"工作区"},
+    "rowState": {"todo":"规划中","running":"已启用","verifying":"验收中","blocked":"待恢复","stopped":"已停止","done":"已完成","archived":"已归档","checking":"检查中","executing":"执行中","stopping":"停止中","stop_failed":"停止失败"},
+    "plan": {"once":"一次性","scheduled":"定时一次","recurring":"周期执行","loop":"目标模式","command":"命令触发","legacy":"旧版定时任务 · 只读","external":"外部关联"},
+    "needsAttention": "需要处理",
+    "lastRun": "上次",
+    "next": "下次",
+    "checkAt": "下次检查",
+    "retryStopHint": "未确认停止，请重试",
+    "interruptedHint": "上次运行因应用重启中断",
+    "blockedHint": "任务受阻，请查看详情",
+    "noRun": "暂无记录",
+    "passed": "成功",
+    "failedRun": "失败",
+    "emptyFilter": "没有符合条件的任务",
+    "loadFailure": "任务加载失败",
     "title": "任务",
     "new": "新建",
     "newTask": "新建任务",
     "searchPlaceholder": "搜索任务…",
     "allWorkspaces": "全部工作区",
     "missingWorkspaceLabel": "{{name}} (已失效)",
-    "empty": "还没有任务。在左栏记下记录后点「派发」即可创建任务。",
+    "empty": "还没有任务",
     "loadFailedRetry": "加载失败，请稍后重试",
     "autoUpgradeSuccess": "已自动升级 {{count}} 个旧定时任务为新版任务",
     "autoUpgradeFailed": "{{count}} 个遗留任务自动升级失败：{{message}}。可在详情面板点击「升级为新版任务」手动重试。",
@@ -291,15 +325,16 @@
     "subtitleNew": "从空白开始创建一个任务",
     "closeEsc": "关闭 (Esc)",
     "name": "任务名称",
-    "namePlaceholder": "例如: 升级 OpenClaw lark 适配器到 v2.4",
-    "taskMd": "任务需求 Task.md",
-    "taskMdPlaceholder": "AI 执行时看到的 prompt，默认取自记录原文。你可以补充细节、目标、约束。",
+    "namePlaceholder": "例如，每周汇总社区反馈",
+    "taskMd": "任务内容",
+    "taskMdPlaceholder": "描述要做的事、执行要求和交付结果…",
     "agentWorkspace": "Agent 工作区",
-    "smartPlaceholder": "请输入您希望创建或推进任务的大致目标与需求。接下来会与 AI 多轮讨论完成需求澄清；如需创建 Task，AI 会在你确认最终文档和参数后完成创建。",
+    "goal": "任务目标",
+    "discussHint": "先与 AI 讨论，确认后再创建任务。",
+    "smartPlaceholder": "想让 Agent 帮你做什么？可以先写下目标和要求…",
     "workspace": "Agent 工作区",
     "workspacePlaceholder": "选择工作区",
-    "workspaceHint": "默认使用该 Agent 的 runtime / 模型 / 权限 / MCP 工具。可在下方「高级配置」单独覆盖。",
-    "sectionExecution": "执行模式",
+    "sectionExecution": "执行计划",
     "sectionEndConditions": "结束条件",
     "sectionNotifications": "任务通知",
     "submitDispatching": "派发中…",
@@ -327,7 +362,7 @@
     "modes": {
       "once": {
         "label": "立即执行",
-        "description": "创建后立刻开始执行；任务会出现在右侧任务列表。"
+        "description": "创建后立即执行，可在任务中心查看进度。"
       },
       "scheduled": {
         "label": "定时一次",
@@ -701,6 +736,7 @@
     "invalidCron": "无效的 Cron 表达式"
   },
   "comments": {
+    "viewConversation": "查看对话",
     "title": "评论",
     "loading": "正在加载评论…",
     "loadEarlier": "加载更早评论",
@@ -715,6 +751,7 @@
     "placeholder": "补充信息或回复 Agent…",
     "send": "发送评论",
     "notificationTarget": "来自通知的目标评论",
+    "navigationDeferred": "关闭当前面板后，将打开目标任务。",
     "taskNotFound": "任务不存在或已被删除",
     "commentNotFound": "该评论不存在，已打开任务最新内容",
     "admission": {
@@ -738,15 +775,14 @@
     "deleteMessage": "确定删除任务「{{name}}」？此操作不可撤销，且不会删除工作区脚本及其外部状态。",
     "editing": "编辑中",
     "drawerLabel": "任务详情",
-    "properties": "属性",
+    "properties": "任务信息",
     "closeTitle": "关闭 (Esc / Cmd+W)",
     "runNow": "立即执行",
     "stop": "中止",
     "retryStop": "重试中止",
     "rerun": "重新派发",
     "edit": "编辑",
-    "editLockedTitle": "任务运行 / 验证中，不可编辑（PRD §9.4）",
-    "taskDocTitle": "task.md · 执行 Prompt",
+    "taskDocTitle": "任务内容",
     "taskDocEmpty": "还没有内容。通过右上角「更多 → 编辑」写入这个任务的执行提示词。",
     "markDone": "标记完成",
     "archive": "归档",
@@ -764,12 +800,17 @@
     "runNowConfirmMessage": "将立即执行「{{name}}」一次，沿用当前任务配置和通知设置，不改变原有定时计划。"
   },
   "edit": {
-    "lockedError": "任务已开始执行，编辑已取消（PRD §9.4）。",
+    "title": "编辑任务",
+    "pending": "等待保存",
+    "waiting": "本轮结束后自动保存，请保持面板打开。",
+    "withdraw": "撤回保存",
+    "conflict": "任务配置已在别处修改。请保留草稿内容，重新打开后核对。",
+    "activationPending": "有触发事件正在等待投递，草稿已保留，请稍后再保存。",
+    "unresolved": "暂时无法确认本轮已结束，草稿已保留，请稍后再保存。",
     "discardTitle": "放弃未保存的修改？",
     "discardMessage": "离开后这些修改不会保留。",
     "discardConfirm": "放弃",
     "discardCancel": "继续编辑",
-    "noChanges": "没有需要保存的变更",
     "sectionBasic": "基本信息",
     "name": "任务名称",
     "description": "简短描述",
@@ -796,6 +837,20 @@
     }
   },
   "summary": {
+    "imLabel": "IM 通知",
+    "modelLabel": "模型",
+    "review": "检查最近的执行结果后，可重新派发。",
+    "errorDetails": "错误详情",
+    "overview": "执行概况",
+    "configuration": "执行配置",
+    "recentLink": "查看本次对话",
+    "nextCheck": "下次检查",
+    "existing": "沿用已有对话",
+    "maximum": "运行环境最高权限",
+    "inheritedTools": "跟随工作区",
+    "body": "任务内容",
+    "sessionFailure": "关联对话加载失败",
+    "missingSessions": "{{count}} 个关联对话已不可用",
     "computing": "计算中…",
     "succeeded": "成功",
     "failed": "失败",
@@ -819,7 +874,7 @@
     "runModeSingle": "连续对话",
     "runModeNew": "新开对话",
     "executionOverrides": "执行配置",
-    "followAgent": "跟随 Agent（无任务级覆盖）",
+    "followAgent": "跟随 Agent",
     "providerOverride": "Provider 覆盖",
     "modelOverride": "模型覆盖",
     "permissionOverride": "权限覆盖",
@@ -832,6 +887,7 @@
     "sessionCount": "关联会话"
   },
   "docBlock": {
+    "missing": "找不到任务文件",
     "openDocsDir": "打开文件夹",
     "openDocsDirTitle": "在文件管理器中打开该任务的文档目录",
     "loading": "加载中…",
@@ -848,9 +904,9 @@
     "unknownStatus": "未知状态"
   },
   "sessions": {
-    "title": "任务执行",
+    "title": "关联对话",
     "loading": "加载中…",
-    "emptyNeverRun": "尚未执行过",
+    "emptyUnlinked": "暂无关联对话",
     "emptyMissing": "相关 session 记录已不存在",
     "openTitle": "打开此次执行的 session（{{id}}）",
     "expandMore": "展开更多"
@@ -900,10 +956,7 @@
     "yes": "是",
     "no": "否",
     "switchAlwaysWarning": "保存后 command checkpoint、健康状态和待投送事件将不再使用，并由平台清理。",
-    "badge": "命令感知",
-    "badgeTitle": "该任务在唤醒 AI 前运行本地命令检测",
-    "runtimeTitle": "感知器运行状态",
-    "runtimeDescription": "检查统计与 AI 执行次数分别计数；Detector failure 是程序故障，不是第三种业务结果。",
+    "runtimeTitle": "命令检测",
     "health": {
       "waiting": "等待中",
       "checking": "检测中",
@@ -939,15 +992,6 @@
     }
   },
   "badges": {
-    "category": {
-      "loop": "目标模式",
-      "once": "一次性",
-      "recurring": "周期",
-      "scheduled": "定时",
-      "legacyLoop": "旧 Loop",
-      "legacy": "遗留",
-      "legacyTask": "遗留任务"
-    },
     "status": {
       "archived": "已归档",
       "blocked": "已阻塞",
@@ -963,12 +1007,6 @@
       "running": "正在执行",
       "stopping": "停止中",
       "stop_failed": "停止未确认"
-    },
-    "origin": {
-      "directLabel": "直接派发",
-      "directTitle": "直接派发：以记录原文为 task.md",
-      "alignedLabel": "对齐讨论",
-      "alignedTitle": "由 AI 讨论确认后创建"
     }
   }
 }

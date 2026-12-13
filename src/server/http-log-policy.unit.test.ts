@@ -9,6 +9,7 @@ describe('HTTP request log policy', () => {
     expect(shouldLogHttpRequest('GET', '/health/ready')).toBe(false);
     expect(shouldLogHttpRequest('GET', '/health/functional')).toBe(false);
     expect(shouldLogHttpRequest('GET', '/api/session-state')).toBe(false);
+    expect(shouldLogHttpRequest('POST', '/api/unified-log')).toBe(false);
     expect(shouldLogHttpRequest('POST', '/chat/send')).toBe(true);
   });
 

@@ -35,8 +35,10 @@ import { extractErrorMessage } from "./errors";
 interface Props {
   task: Task;
   targetCommentId?: string | null;
+  targetGeneration?: number | null;
   onTargetReady?: (found: boolean) => void;
   agentLabel?: string | null;
+  availableSessions?: ReadonlySet<string>;
   onBeforeOpenSession?: () => void;
   children?: ReactNode;
 }
@@ -58,8 +60,10 @@ function mergeReplyParents(
 export function TaskCommentTimeline({
   task,
   targetCommentId,
+  targetGeneration,
   onTargetReady,
   agentLabel,
+  availableSessions,
   onBeforeOpenSession,
   children,
 }: Props) {
@@ -82,6 +86,11 @@ export function TaskCommentTimeline({
   const itemRefs = useRef(new Map<string, HTMLDivElement>());
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
+  // A second notification may address the same comment in an already open drawer.
+  const targetKey = targetCommentId ? `${targetGeneration ?? ""}:${targetCommentId}` : null;
+  const [loadedTarget, setLoadedTarget] = useState<string | null>(null);
+  const currentTarget = useRef(targetKey);
+  useLayoutEffect(() => { currentTarget.current = targetKey; }, [targetKey]);
   const notifiedTargetRef = useRef<string | null>(null);
   const loadSequenceRef = useRef(0);
   const onTargetReadyRef = useRef(onTargetReady);
@@ -149,15 +158,15 @@ export function TaskCommentTimeline({
   }, [resizeTextarea]);
 
   useEffect(() => {
-    if (loading || !targetCommentId) return;
-    if (notifiedTargetRef.current === targetCommentId) return;
+    if (loading || !targetCommentId || loadedTarget !== targetKey) return;
+    if (notifiedTargetRef.current === targetKey) return;
     const target = itemRefs.current.get(targetCommentId);
     scrollToComment(targetCommentId, "center");
     target?.focus({ preventScroll: true });
     if (!target) return;
-    notifiedTargetRef.current = targetCommentId;
+    notifiedTargetRef.current = targetKey;
     onTargetReadyRef.current?.(true);
-  }, [loading, targetCommentId, comments, scrollToComment]);
+  }, [loading, targetCommentId, targetKey, loadedTarget, comments, scrollToComment]);
 
   useEffect(() => {
     if (!targetCommentId) notifiedTargetRef.current = null;
@@ -166,11 +175,13 @@ export function TaskCommentTimeline({
   const load = useCallback(async (preferLatest = false) => {
     const sequence = ++loadSequenceRef.current;
     setLoading(true);
+    setLoadedTarget(null);
     setError(null);
     try {
       if (targetCommentId && !preferLatest) {
         const page = await taskGetCommentContext(task.id, targetCommentId);
         if (sequence !== loadSequenceRef.current) return;
+        setLoadedTarget(targetKey);
         setComments(page.items);
         setNextBefore(page.previousBefore);
         setNextAfter(page.nextAfter);
@@ -193,10 +204,11 @@ export function TaskCommentTimeline({
     } finally {
       if (sequence === loadSequenceRef.current) setLoading(false);
     }
-  }, [targetCommentId, task.id]);
+  }, [targetCommentId, targetKey, task.id]);
 
   useEffect(() => {
     void load();
+    return () => { loadSequenceRef.current++; };
   }, [load]);
 
   useEffect(() => {
@@ -209,7 +221,7 @@ export function TaskCommentTimeline({
           // ordinary timeline updates. Reload the newest page instead of
           // snapping back to the old around-window forever.
           const targetResolved = Boolean(
-            targetCommentId && notifiedTargetRef.current === targetCommentId,
+            targetKey && notifiedTargetRef.current === targetKey,
           );
           void load(targetResolved);
         }
@@ -217,7 +229,7 @@ export function TaskCommentTimeline({
       ac.signal,
     );
     return () => ac.abort();
-  }, [load, targetCommentId, task.id]);
+  }, [load, targetKey, task.id]);
 
   const byId = useMemo(
     () => new Map(comments.map((comment) => [comment.id, comment])),
@@ -284,19 +296,21 @@ export function TaskCommentTimeline({
         body: submitted,
         replyToCommentId: replyTo?.id,
       });
-      // Invalidate an event-triggered reload that may have started before the
-      // invoke returned. The mutation response is the authoritative optimistic
-      // row and must not be overwritten by the stale around page.
-      loadSequenceRef.current += 1;
-      setLoading(false);
+      setBody("");
+      setReplyTo(null);
+      // A notification owns its context read and scroll, even if an older
+      // submission settles first. Only supersede ordinary timeline refreshes.
+      const pendingTarget = currentTarget.current && currentTarget.current !== notifiedTargetRef.current;
+      if (!pendingTarget) {
+        loadSequenceRef.current += 1;
+        setLoading(false);
+      }
       setComments((current) => [
         ...current.filter((item) => item.id !== comment.id),
         comment,
       ]);
-      setBody("");
-      setReplyTo(null);
       requestAnimationFrame(() => {
-        scrollToComment(comment.id, "nearest");
+        if (!pendingTarget && currentTarget.current === targetKey) scrollToComment(comment.id, "nearest");
       });
     } catch (submitError) {
       // Persistence failures retain the draft. A persisted-but-rejected
@@ -305,7 +319,7 @@ export function TaskCommentTimeline({
     } finally {
       setSending(false);
     }
-  }, [body, replyTo?.id, sending, task.id, scrollToComment]);
+  }, [body, replyTo?.id, sending, task.id, targetKey, scrollToComment]);
 
   const retry = useCallback(
     async (comment: TaskComment) => {
@@ -340,14 +354,14 @@ export function TaskCommentTimeline({
 
   return (
     <div ref={timelineRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 pb-8 pt-4 max-sm:px-5">
+      <div ref={scrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-7 pb-6 pt-6 max-sm:px-5">
         <div className="mx-auto w-full min-w-0 max-w-[860px]">
           {children}
           <section
-            className="mt-10 border-t border-[var(--line-subtle)] pt-7"
+            className="mt-7 border-t border-[var(--line-subtle)] pt-5"
             aria-labelledby="task-comments-heading"
           >
-            <div className="mb-4 flex items-baseline gap-2">
+            <div className="mb-2 flex items-baseline gap-2">
               <h3
                 id="task-comments-heading"
                 className="text-base font-semibold text-[var(--ink)]"
@@ -413,23 +427,20 @@ export function TaskCommentTimeline({
                       : comment.author.label || t("comments.you");
                   const canOpenSession =
                     comment.author.kind === "agent" &&
-                    !!comment.conversationSessionId;
+                    !!comment.conversationSessionId &&
+                    (!availableSessions || availableSessions.has(comment.conversationSessionId));
                   const commentIdentity = (
                     <>
-                      <span className="text-sm font-medium text-[var(--ink-secondary)]">
+                      <span className="min-w-0 truncate text-sm font-medium text-[var(--ink)]" title={authorLabel}>
                         {authorLabel}
                       </span>
                       <span>·</span>
-                      <time>
-                        {new Date(comment.createdAt).toLocaleString(
-                          i18n.language,
-                        )}
+                      <time className="shrink-0 tabular-nums" title={new Date(comment.createdAt).toLocaleString(i18n.language)}>
+                        {new Date(comment.createdAt).toLocaleString(i18n.language, {
+                          month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+                        })}
                       </time>
-                      {comment.conversationSessionId && (
-                        <span className="truncate font-mono text-xs">
-                          · {comment.conversationSessionId.slice(0, 8)}
-                        </span>
-                      )}
+                      {canOpenSession && <span className="text-xs text-[var(--accent)]">{t("comments.viewConversation")}</span>}
                     </>
                   );
                   return (
@@ -440,7 +451,7 @@ export function TaskCommentTimeline({
                         else itemRefs.current.delete(comment.id);
                       }}
                       tabIndex={-1}
-                      className={`rounded-xl px-3 py-3 ${highlighted ? "bg-[var(--accent-warm)]/10 ring-1 ring-[var(--accent-warm)]/35" : ""}`}
+                      className={`-mx-2 rounded-xl px-2 py-2.5 ${highlighted ? "bg-[var(--accent-warm)]/10 ring-1 ring-[var(--accent-warm)]/35" : ""}`}
                     >
                       {highlighted && (
                         <div
@@ -451,21 +462,31 @@ export function TaskCommentTimeline({
                           {t("comments.notificationTarget")}
                         </div>
                       )}
-                      {canOpenSession ? (
+                      <div className="flex items-center justify-between gap-2">
+                        {canOpenSession ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCommentSession(comment.conversationSessionId!)
+                            }
+                            className="flex max-w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-left text-xs text-[var(--ink-muted)] transition-colors hover:text-[var(--accent-warm)]"
+                          >
+                            {commentIdentity}
+                          </button>
+                        ) : (
+                          <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
+                            {commentIdentity}
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
-                            openCommentSession(comment.conversationSessionId!)
-                          }
-                          className="flex max-w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap text-left text-xs text-[var(--ink-muted)] transition-colors hover:text-[var(--accent-warm)]"
+                          onClick={() => setReplyTo(comment)}
+                          className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--ink-muted)] hover:text-[var(--ink)]"
                         >
-                          {commentIdentity}
+                          <ReplyIcon className="h-3 w-3" />{" "}
+                          {t("comments.reply")}
                         </button>
-                      ) : (
-                        <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
-                          {commentIdentity}
-                        </div>
-                      )}
+                      </div>
                       {parentQuote && (
                         <button
                           type="button"
@@ -483,20 +504,12 @@ export function TaskCommentTimeline({
                           {parentQuote}
                         </button>
                       )}
-                      <div className="mt-2 text-sm leading-6 text-[var(--ink-secondary)] [&_.markdown-content]:text-sm">
+                      <div className="mt-1 text-sm leading-6 text-[var(--ink-secondary)] [&_.markdown-content]:text-sm">
                         <Markdown compact raw preserveNewlines>
                           {comment.body}
                         </Markdown>
                       </div>
-                      <div className="mt-2 flex items-center gap-3 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setReplyTo(comment)}
-                          className="inline-flex items-center gap-1 text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                        >
-                          <ReplyIcon className="h-3 w-3" />{" "}
-                          {t("comments.reply")}
-                        </button>
+                      {comment.admission && <div className="mt-2 flex items-center gap-3 text-xs">
                         {comment.admission && (
                           <span
                             role="status"
@@ -520,7 +533,7 @@ export function TaskCommentTimeline({
                             {t("comments.retry")}
                           </button>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
@@ -541,7 +554,7 @@ export function TaskCommentTimeline({
         </div>
       </div>
 
-      <div className="z-10 shrink-0 border-t border-[var(--line-subtle)] bg-[var(--paper-elevated)] px-8 py-2.5 max-sm:px-5">
+      <div className="z-10 shrink-0 bg-[var(--paper-elevated)] px-7 pb-5 pt-2 max-sm:px-5">
         <div className="mx-auto max-w-[860px]">
           {replyTo && (
             <div className="mb-1.5 flex items-center gap-2 rounded-r-lg border-l-2 border-[var(--line)] bg-[var(--hover-bg)] px-2.5 py-1.5 text-xs text-[var(--ink-muted)]">
@@ -558,7 +571,7 @@ export function TaskCommentTimeline({
               </button>
             </div>
           )}
-          <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 shadow-sm focus-within:border-[var(--line-strong)]">
+          <div className="flex items-end gap-3 rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] py-3 pl-4 pr-3 shadow-sm transition-shadow focus-within:border-[var(--line-strong)] focus-within:shadow-md">
             <textarea
               ref={textareaRef}
               value={body}
@@ -579,16 +592,16 @@ export function TaskCommentTimeline({
                   void submit();
                 }
               }}
-              rows={2}
+              rows={1}
               placeholder={t("comments.placeholder")}
-              className="min-h-10 max-h-36 w-full resize-none overflow-y-hidden bg-transparent text-sm leading-5 text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]/70"
+              className="min-h-8 max-h-36 min-w-0 flex-1 py-1.5 resize-none overflow-y-hidden bg-transparent text-sm leading-5 text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]/70"
             />
-            <div className="mt-0.5 flex justify-end">
+            <div className="flex shrink-0 justify-end">
               <button
                 type="button"
                 onClick={() => void submit()}
                 disabled={!body.trim() || sending}
-                className="grid h-8 w-8 place-items-center rounded-full bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] disabled:opacity-40"
+                className="grid h-8 w-8 place-items-center rounded-full bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] disabled:bg-[var(--paper-inset)] disabled:text-[var(--ink-subtle)]"
                 aria-label={t("comments.send")}
               >
                 {sending ? (

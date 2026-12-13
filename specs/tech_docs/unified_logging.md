@@ -148,11 +148,15 @@ Rust 侧直接调用 `ulog_*!`；在 App / Sidecar logger 尚未挂载前，init
 | 层级 | 位置 | 过滤规则 |
 |------|------|----------|
 | L1 | `sse.ts`（`SILENT_EVENTS`）+ `claude-code.ts` NDJSON 读取器 | 静默全部 text / thinking / tool / subagent 流式增量、V2 `transcript-operation` 与 `transcript-save-status`，以及 MCP / 工具目录 / 上下文用量 / 计划等高频 UI 快照，与 Claude Code raw stream-json（不采样或缓存正文）。非静默 SSE 仅记事件名与整载荷 `{ present, chars, hash }` 摘要（replay 的受控消息 ID/角色/范围除外）；传输优先级不受静默影响 |
-| L2 | `src/server/http-log-policy.ts` + `src-tauri/src/sse_proxy.rs` | `http-log-policy.ts` 在路由前静默白名单路径（`/health{,/live,/ready,/functional}`、`/api/unified-log`、`/api/session-state`、`/agent/dir`、`/sessions`、`/api/commands`、`/api/agents/enabled`、`/api/git/branch`）的全部 `GET` 轮询请求日志（不区分响应状态）；`POST /api/unified-log` 的代理噪声由 `src-tauri/src/sse_proxy.rs` 静默 |
+| L2 | `src/server/http-log-policy.ts` + `src-tauri/src/sse_proxy.rs` | `http-log-policy.ts` 在路由前静默白名单路径（`/health{,/live,/ready,/functional}`、`/api/unified-log`、`/api/session-state`、`/agent/dir`、`/sessions`、`/api/commands`、`/api/agents/enabled`、`/api/git/branch`）的 `GET` 轮询与 `POST /api/unified-log` 日志。Rust 代理省略 1 秒内的普通本地成功响应，保留慢响应、非 2xx 和大载荷落盘诊断，响应摘要不含查询串或引用凭据 |
 | L3 | `sidecar/stdio.rs` + `session_lifecycle.rs` / `instances.rs` | 检测到 `[Logger] Unified logging initialized` 后停止捕获 Node stdout |
 | L4 | `src/server/logger.ts` | 接管后的 `console.warn / error` 仅由 Node logger 落盘，不再重复写入 stderr |
 | L5 | `src-tauri/src/im/bridge.rs` + `src/server/plugin-bridge/compat-api.ts` | 过滤 IM 高频心跳日志与插件逐次 `onPartialReply` 调试快照 |
 | L6 | `src/server/agent-session.ts` | SDK 消息以轻量摘要（如 `type=assistant model=opus`）替代完整 JSON |
+
+- Sidecar 与 Plugin Bridge 的 stderr 共用分级。Node 带进程号的 `ExperimentalWarning` 与标准追踪提示行记为 WARN，未知错误仍为 ERROR。
+- V2 搜索索引使用启动总计和监听批次摘要，单次重建仅记录耗时达到 500 ms 或文件尾异常的情况。耗时不足 500 ms 且无变更、删除或错误的空批次静默。
+- 通用代理仅在首次选择或切换路由类型时记录。Space 连续空轮询仅在首次进入空闲且服务端指定非默认间隔时记录，非空投递和失败仍保留。
 
 关键脱敏与摘要规则：
 

@@ -2,7 +2,7 @@
 // under the Launcher input when 「想法」 mode is active (PRD §4.2).
 //
 // Shape is a single horizontal row: most recent thought first, followed by
-// a trailing 「查看更多 →」 chip that opens the full Task Center tab. Saving
+// a trailing 「查看更多 →」 chip that opens the full Records tab. Saving
 // a new thought from the input above bumps `refreshKey` and the strip
 // re-fetches so the just-saved note slides in as the first chip.
 //
@@ -19,8 +19,8 @@ import type { RecordSummary } from '@/../shared/types/record';
 interface Props {
   /** Bumped by caller after a thoughtCreate succeeds → triggers refetch. */
   refreshKey: number;
-  /** Open the Task Center tab (see App.tsx OPEN_TASK_CENTER listener). */
-  onOpenTaskCenter: () => void;
+  /** Open the Records tab (see App.tsx OPEN_TASK_CENTER listener). */
+  onOpenRecords: (id?: string) => void;
   /** Max number of cards before the 「查看更多」 chip. */
   limit?: number;
   onOpenRecord?: (recordId: string) => void;
@@ -28,7 +28,7 @@ interface Props {
 
 export function RecentThoughtsRow({
   refreshKey,
-  onOpenTaskCenter,
+  onOpenRecords,
   limit = 3,
   onOpenRecord,
 }: Props) {
@@ -74,16 +74,16 @@ export function RecentThoughtsRow({
             onClick={() =>
               record.kind === 'audio'
                 ? onOpenRecord?.(record.id)
-                : onOpenTaskCenter()
+                : onOpenRecords(record.id)
             }
           />
         ))}
       </div>
       <button
         type="button"
-        onClick={onOpenTaskCenter}
+        onClick={() => onOpenRecords()}
         className="flex shrink-0 items-center gap-1 rounded-[var(--radius-md)] px-2.5 py-1.5 text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--accent-warm)]"
-        title={t('recentThoughts.openTaskCenterTitle')}
+        title={t('recentThoughts.openRecordsTitle')}
       >
         <span>{t('recentThoughts.more')}</span>
         <ArrowRightIcon className="h-3 w-3" />

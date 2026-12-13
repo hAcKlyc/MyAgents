@@ -2607,6 +2607,57 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each([
+    ['codex', 'managed-provider', 'gpt-5.5-codex'],
+    ['codex', 'system-cli', 'gpt-5.5-codex'],
+    ['antigravity', 'system-cli', 'gemini-flash'],
+    ['claude-code', 'system-cli', 'opus'],
+    ['dsh', 'integrated', 'deepseek-pro'],
+  ] as const)('changes the %s/%s model without replacing the native session or its history', async (runtimeType, runtimeSource, model) => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'first answer' }, { kind: 'success', text: 'second answer' },
+    ], { runtimeType, runtimeSource, managedCodexReady: runtimeSource === 'managed-provider',
+      config: { providerApiKeys: { deepseek: 'synthetic-test-key' } } });
+    const { managedCodexSessionIdentity } = await import('../../shared/providerExecution');
+    const { snapshotRuntimeIdentity } = await import('../utils/session-snapshot');
+    const workspacePath = join(harness.home, 'workspace');
+    const selection = (model?: string) => {
+      if (runtimeSource === 'managed-provider') {
+        const { providerExecutionIdentity } = managedCodexSessionIdentity(model);
+        return { model, providerExecutionIdentity };
+      }
+      if (runtimeType === 'dsh' && model) {
+        return { model, providerId: 'deepseek', providerRoute: { kind: 'provider' as const, providerId: 'deepseek', model } };
+      }
+      return { model };
+    };
+    const firstModel = runtimeType === 'dsh' ? 'deepseek-flash' : undefined;
+    const snapshot = createSessionMetadata(workspacePath, {
+      ...snapshotRuntimeIdentity(runtimeType, runtimeSource), ...selection(firstModel), configSnapshotAt: new Date().toISOString(),
+    });
+    const sessionId = snapshot.id;
+    await harness.sessionStore.saveSessionMetadata(snapshot);
+    await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, { type: 'desktop' });
+    const send = async (text: string, model?: string) => {
+      const turn = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, text), ...selection(model), permissionMode: getMaxPermissionForRuntime(runtimeType),
+      });
+      await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    };
+    await send('first', firstModel);
+    const native = harness.sessionStore.getSessionMetadata(sessionId)?.runtimeSessionId;
+    expect(native).toBeTruthy();
+    await harness.sessionStore.updateSessionMetadata(sessionId, selection(model));
+    await expect(harness.externalSession.updateExternalRuntimeConfig({ model })).resolves.toMatchObject({ success: true });
+    await send('second', model);
+    expect(harness.runtime.effectiveModel).toBe(model);
+    expect(harness.runtime.startSessionResumeIds).toEqual([undefined]);
+    expect(harness.sessionStore.getSessionMetadata(sessionId)).toMatchObject({ runtimeSessionId: native, ...selection(model) });
+    expect((await harness.sessionStore.getSessionData(sessionId))?.messages.map(message => message.role))
+      .toEqual(['user', 'assistant', 'user', 'assistant']);
+  });
+
   it('resumes a healthy 0.146 Product Session with the current Host dispatcher', async () => {
     const harness = await createHarness(
       [{ kind: 'success', text: 'historical session continued' }],

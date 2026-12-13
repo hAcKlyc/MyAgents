@@ -9,6 +9,40 @@ afterEach(() => {
 });
 
 describe('SelectionCommentMenu', () => {
+  it.each([
+    { start: -160, end: -140, next: 72, expected: 72 },
+    { start: -160, end: 1200, next: 1300, expected: 8 },
+    { start: 12, end: 30, next: 45, expected: 36 },
+  ])('anchors a long selection in the viewport ($start to $end)', async ({ start, end, next, expected }) => {
+    const onQuote = vi.fn();
+    render(
+      <div data-role="assistant">
+        <span>long selection</span>
+        <SelectionCommentMenu onQuote={onQuote} onElaborate={vi.fn()} />
+      </div>,
+    );
+    const target = screen.getByText('long selection');
+    vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'long selection',
+      removeAllRanges: vi.fn(),
+      getRangeAt: () => ({
+        startContainer: target,
+        endContainer: target,
+        getClientRects: () => [
+          { left: 20, top: start, bottom: end },
+          { left: 40, top: next, bottom: next + 20 },
+        ],
+      }),
+    } as unknown as Selection);
+    fireEvent.mouseUp(target, { button: 0 });
+    const quote = await screen.findByRole('button', { name: '引用' });
+    expect(quote.parentElement?.style.top).toBe(expected + 'px');
+    fireEvent.click(quote);
+    expect(onQuote).toHaveBeenCalledWith('long selection');
+  });
+
   it('yields to a context-menu intent and ignores the following secondary-button mouseup', async () => {
     render(
       <div data-role="assistant">

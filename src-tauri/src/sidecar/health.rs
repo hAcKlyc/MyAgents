@@ -72,14 +72,19 @@ pub(super) fn wait_for_health(
     ))
 }
 
+// Responses can come from a transient listener before the sidecar binds.
+fn health_body(response: reqwest::blocking::Response) -> Option<serde_json::Value> {
+    use std::io::Read;
+    serde_json::from_reader(response.take(64 * 1024)).ok()
+}
+
 /// Pattern 4: wait for /health/ready (deferred init complete) after /health/live
 /// passes. Returns Ok if the sidecar reports ready within `timeout_secs`,
 /// Err with the structured failure phase + error if it reports `failed`, or
 /// Err with a timeout message otherwise.
 ///
-/// Tolerates older sidecar builds (no /health/ready) by treating a 404 as
-/// "ready" (best-effort backward compat — older sidecars used the bare /health
-/// as both signals).
+/// A transient listener can return 404 before Node binds. Only accept a
+/// legacy sidecar if its /health responds and /health/ready is still absent.
 pub(super) fn wait_for_readiness(port: u16, timeout_secs: u64) -> Result<(), String> {
     let url = format!("http://127.0.0.1:{}/health/ready", port);
     let client = match crate::local_http::blocking_builder()
@@ -92,12 +97,16 @@ pub(super) fn wait_for_readiness(port: u16, timeout_secs: u64) -> Result<(), Str
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_phase: Option<String> = None;
+    let mut legacy_health_ok = false;
     let mut delays = [20, 40, 80, 150].into_iter();
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
+        // The fallback is valid for one consecutive probe only. A current
+        // sidecar might have started between the 404 and the /health call.
+        let confirm_legacy = std::mem::take(&mut legacy_health_ok);
         match client
             .get(&url)
             .timeout(remaining.min(Duration::from_secs(2)))
@@ -106,22 +115,36 @@ pub(super) fn wait_for_readiness(port: u16, timeout_secs: u64) -> Result<(), Str
             Ok(resp) => {
                 let status = resp.status();
                 if status == reqwest::StatusCode::NOT_FOUND {
-                    // Older sidecar; treat as ready.
-                    return Ok(());
-                }
-                if status.is_success() {
-                    return Ok(());
-                }
-                // 503 — try to surface phase / error from the structured body.
-                let body = resp.text().unwrap_or_default();
-                if body.contains("\"state\":\"failed\"") {
-                    return Err(format!("sidecar deferred init failed: {}", body));
-                }
-                // Track the most recent phase for the timeout error message.
-                if let Some(start) = body.find("\"phase\":\"") {
-                    let rest = &body[start + 9..];
-                    if let Some(end) = rest.find('"') {
-                        last_phase = Some(rest[..end].to_string());
+                    drop(resp);
+                    if confirm_legacy {
+                        return Ok(());
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    legacy_health_ok = client
+                        .get(format!("http://127.0.0.1:{port}/health"))
+                        .timeout(remaining.min(Duration::from_secs(2)))
+                        .send()
+                        .ok()
+                        .filter(|r| r.status().is_success())
+                        .and_then(health_body)
+                        .is_some_and(|v| v["status"] == "ok");
+                } else if status.is_success() || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                {
+                    if let Some(body) = health_body(resp) {
+                        match body["state"].as_str() {
+                            Some("ready") if status.is_success() => return Ok(()),
+                            Some("failed") => {
+                                return Err(format!("sidecar deferred init failed: {body}"))
+                            }
+                            _ => {
+                                if let Some(phase) = body["phase"].as_str() {
+                                    last_phase = Some(phase.to_owned());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -208,6 +231,17 @@ mod tests {
     // Real loopback HTTP, with initialization controlled by the test. No Node
     // process, real user directory or external service is needed.
     fn startup_response(final_status: &str, final_body: &str) -> Result<(), String> {
+        startup_sequence(&[
+            (
+                "/health/ready",
+                "503 Service Unavailable",
+                r#"{"state":"phase","phase":"cleanup"}"#,
+            ),
+            ("/health/ready", final_status, final_body),
+        ])
+    }
+
+    fn startup_sequence(responses: &[(&str, &str, &str)]) -> Result<(), String> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -221,20 +255,14 @@ mod tests {
         assert_eq!(tcp.read(&mut [0; 1]).unwrap(), 0);
         drop(tcp);
 
-        for (status, body) in [
-            (
-                "503 Service Unavailable",
-                r#"{"state":"phase","phase":"cleanup"}"#,
-            ),
-            (final_status, final_body),
-        ] {
+        for (path, status, body) in responses {
             let mut stream = accept(&listener);
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut request = [0; 1024];
             let n = stream.read(&mut request).unwrap();
-            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /health/ready "));
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with(&format!("GET {path} ")));
             // An open port and an in-progress init must not finish startup.
             assert!(matches!(
                 result_rx.try_recv(),
@@ -250,6 +278,34 @@ mod tests {
         let result = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         startup.join().unwrap();
         result
+    }
+
+    #[test]
+    fn unrelated_listener_cannot_publish_a_cold_session_as_ready() {
+        startup_sequence(&[
+            ("/health/ready", "404 Not Found", "Not found"),
+            ("/health", "404 Not Found", "Not found"),
+            ("/health/ready", "200 OK", "Not a sidecar"),
+            ("/health/ready", "404 Not Found", "Not found"),
+            ("/health", "200 OK", r#"{"status":"ok"}"#),
+            (
+                "/health/ready",
+                "503 Service Unavailable",
+                r#"{"state":"pending"}"#,
+            ),
+            ("/health/ready", "200 OK", r#"{"state":"ready"}"#),
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_sidecar_still_accepts_its_health_endpoint() {
+        startup_sequence(&[
+            ("/health/ready", "404 Not Found", "Not found"),
+            ("/health", "200 OK", r#"{"status":"ok"}"#),
+            ("/health/ready", "404 Not Found", "Not found"),
+        ])
+        .unwrap();
     }
 
     #[test]

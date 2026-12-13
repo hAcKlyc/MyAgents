@@ -6758,6 +6758,8 @@ async function main() {
         const effectiveAgentDir = queryAgentDir || currentAgentDir;
         const hasValidDir = effectiveAgentDir && existsSync(effectiveAgentDir);
         return {
+          workspace: hasValidDir ? effectiveAgentDir : '',
+          agentsDir: hasValidDir ? join(effectiveAgentDir, '.claude', 'agents') : '',
           skillsDir: hasValidDir
             ? join(effectiveAgentDir, '.claude', 'skills')
             : '',
@@ -6766,15 +6768,6 @@ async function main() {
             : '',
         };
       };
-
-      // Default project paths (using currentAgentDir)
-      const hasValidAgentDir = currentAgentDir && existsSync(currentAgentDir);
-      const projectSkillsBaseDir = hasValidAgentDir
-        ? join(currentAgentDir, '.claude', 'skills')
-        : '';
-      const projectCommandsBaseDir = hasValidAgentDir
-        ? join(currentAgentDir, '.claude', 'commands')
-        : '';
 
       // GET /api/project-capabilities - authoritative candidate + effective set
       // for the current workspace. Unlike the legacy per-directory endpoints,
@@ -6983,13 +6976,11 @@ async function main() {
             }
           };
 
-          const resolvedProjectSkillsDir =
-            effectiveSkillsDir || projectSkillsBaseDir;
           if (
             (scope === 'all' || scope === 'project') &&
-            resolvedProjectSkillsDir
+            effectiveSkillsDir
           ) {
-            scanSkills(resolvedProjectSkillsDir, 'project');
+            scanSkills(effectiveSkillsDir, 'project');
           }
           if (scope === 'all' || scope === 'user') {
             for (const entry of globalSkillInventory?.entries ?? []) {
@@ -7556,8 +7547,9 @@ async function main() {
         request.method === 'POST'
       ) {
         try {
-          const { folderName } = (await request.json()) as {
+          const { folderName, agentDir: sourceDir } = (await request.json()) as {
             folderName: string;
+            agentDir?: string;
           };
           if (
             !folderName ||
@@ -7571,6 +7563,7 @@ async function main() {
           }
 
           // Validate project skills directory
+          const { skillsDir: projectSkillsBaseDir } = getProjectBaseDirs(sourceDir ?? null);
           if (!projectSkillsBaseDir) {
             return jsonResponse(
               { success: false, error: '当前没有项目工作目录' },
@@ -7712,6 +7705,7 @@ async function main() {
             filename: string;
             content: string; // Base64 encoded file content
             scope: 'user' | 'project';
+            agentDir?: string;
             /**
              * Optional explicit folder name. Bypasses heuristic derivation from
              * filename / frontmatter. Required when uploading a bare `SKILL.md`
@@ -7729,7 +7723,7 @@ async function main() {
 
           const ext = extname(payload.filename).toLowerCase();
           const baseDir =
-            payload.scope === 'user' ? userSkillsBaseDir : projectSkillsBaseDir;
+            payload.scope === 'user' ? userSkillsBaseDir : getProjectBaseDirs(payload.agentDir ?? null).skillsDir;
 
           // Validate target directory is available
           if (!baseDir) {
@@ -7980,6 +7974,7 @@ async function main() {
           const payload = (await request.json()) as {
             folderPath: string;
             scope: 'user' | 'project';
+            agentDir?: string;
           };
 
           if (!payload.folderPath) {
@@ -7991,7 +7986,7 @@ async function main() {
 
           const sourcePath = payload.folderPath;
           const baseDir =
-            payload.scope === 'user' ? userSkillsBaseDir : projectSkillsBaseDir;
+            payload.scope === 'user' ? userSkillsBaseDir : getProjectBaseDirs(payload.agentDir ?? null).skillsDir;
 
           // Validate target directory is available
           if (!baseDir) {
@@ -8336,6 +8331,7 @@ async function main() {
           const payload = (await request.json()) as {
             url: string;
             scope: 'user' | 'project';
+            agentDir?: string;
             /** Analyse only. Never publish even for an unambiguous single Skill. */
             previewOnly?: boolean;
             confirmedSelection?: {
@@ -8351,7 +8347,7 @@ async function main() {
           }
           const scope = payload.scope === 'project' ? 'project' : 'user';
           const baseDir =
-            scope === 'user' ? userSkillsBaseDir : projectSkillsBaseDir;
+            scope === 'user' ? userSkillsBaseDir : getProjectBaseDirs(payload.agentDir ?? null).skillsDir;
           if (!baseDir) {
             return jsonResponse(
               { success: false, error: '请先设置工作目录' },
@@ -9032,13 +9028,11 @@ async function main() {
             }
           };
 
-          const resolvedProjectCommandsDir =
-            effectiveCommandsDir || projectCommandsBaseDir;
           if (
             (scope === 'all' || scope === 'project') &&
-            resolvedProjectCommandsDir
+            effectiveCommandsDir
           ) {
-            scanCommands(resolvedProjectCommandsDir, 'project');
+            scanCommands(effectiveCommandsDir, 'project');
           }
           if (scope === 'all' || scope === 'user') {
             scanCommands(userCommandsBaseDir, 'user');
@@ -9291,6 +9285,7 @@ async function main() {
           const payload = (await request.json()) as {
             name: string;
             scope: 'user' | 'project';
+            agentDir?: string;
             description?: string;
           };
 
@@ -9306,7 +9301,10 @@ async function main() {
           const baseDir =
             payload.scope === 'user'
               ? userCommandsBaseDir
-              : projectCommandsBaseDir;
+              : getProjectBaseDirs(payload.agentDir ?? null).commandsDir;
+          if (!baseDir) {
+            return jsonResponse({ success: false, error: '请先设置工作目录' }, 400);
+          }
 
           // Ensure directory exists
           if (!existsSync(baseDir)) {
@@ -9356,15 +9354,6 @@ async function main() {
       const userAgentsBaseDir = join(homeDir, '.myagents', 'agents');
 
       // Helper: Get project agents directory (supports explicit agentDir parameter)
-      const getProjectAgentsDir = (queryAgentDir: string | null) => {
-        if (queryAgentDir && !isValidAgentDir(queryAgentDir).valid) {
-          queryAgentDir = null;
-        }
-        const effectiveAgentDir = queryAgentDir || currentAgentDir;
-        const hasValidDir = effectiveAgentDir && existsSync(effectiveAgentDir);
-        return hasValidDir ? join(effectiveAgentDir, '.claude', 'agents') : '';
-      };
-
       // Validate an agent folderName accepted by GET/PUT/DELETE /api/agent/:name.
       //
       // Unlike `isValidItemName` (which rejects '/'), agents now use a
@@ -9392,7 +9381,7 @@ async function main() {
         try {
           const scope = url.searchParams.get('scope') || 'all';
           const queryAgentDir = url.searchParams.get('agentDir');
-          const projAgentsDir = getProjectAgentsDir(queryAgentDir);
+          const projAgentsDir = getProjectBaseDirs(queryAgentDir).agentsDir;
 
           let agents: Array<{
             name: string;
@@ -9698,7 +9687,7 @@ async function main() {
           }
 
           const folderName = sanitizeFolderName(payload.name);
-          const agentsDir = getProjectAgentsDir(payload.agentDir || null);
+          const agentsDir = getProjectBaseDirs(payload.agentDir || null).agentsDir;
           const baseDir =
             payload.scope === 'user' ? userAgentsBaseDir : agentsDir;
 
@@ -9760,10 +9749,7 @@ async function main() {
       ) {
         try {
           const queryAgentDir = url.searchParams.get('agentDir');
-          const effectiveDir =
-            (queryAgentDir && isValidAgentDir(queryAgentDir).valid
-              ? queryAgentDir
-              : currentAgentDir) || '';
+          const effectiveDir = getProjectBaseDirs(queryAgentDir ?? null).workspace;
           if (!effectiveDir) {
             return jsonResponse({
               success: true,
@@ -9797,10 +9783,7 @@ async function main() {
             config: AgentWorkspaceConfig;
             agentDir?: string;
           };
-          const effectiveDir =
-            (payload.agentDir && isValidAgentDir(payload.agentDir).valid
-              ? payload.agentDir
-              : currentAgentDir) || '';
+          const effectiveDir = getProjectBaseDirs(payload.agentDir ?? null).workspace;
           if (!effectiveDir) {
             return jsonResponse(
               { success: false, error: '请先设置工作目录' },
@@ -9828,13 +9811,7 @@ async function main() {
       if (pathname === '/api/agents/enabled' && request.method === 'GET') {
         try {
           const queryAgentDir = url.searchParams.get('agentDir');
-          const effectiveDir =
-            (queryAgentDir && isValidAgentDir(queryAgentDir).valid
-              ? queryAgentDir
-              : currentAgentDir) || '';
-          const projAgentsDir = effectiveDir
-            ? join(effectiveDir, '.claude', 'agents')
-            : '';
+          const { agentsDir: projAgentsDir } = getProjectBaseDirs(queryAgentDir);
           const agents = loadEnabledAgents(projAgentsDir, userAgentsBaseDir);
           return jsonResponse({ success: true, agents });
         } catch (error) {
@@ -10171,7 +10148,7 @@ async function main() {
             | 'user'
             | 'project';
           const queryAgentDir = url.searchParams.get('agentDir');
-          const agentsDir = getProjectAgentsDir(queryAgentDir);
+          const agentsDir = getProjectBaseDirs(queryAgentDir).agentsDir;
           const baseDir = scope === 'user' ? userAgentsBaseDir : agentsDir;
 
           const item = findAgent(baseDir, scope, agentName);
@@ -10242,7 +10219,7 @@ async function main() {
             meta?: AgentMeta;
           };
 
-          const agentsDir = getProjectAgentsDir(payload.agentDir || null);
+          const agentsDir = getProjectBaseDirs(payload.agentDir || null).agentsDir;
           const baseDir =
             payload.scope === 'user' ? userAgentsBaseDir : agentsDir;
 
@@ -10389,7 +10366,7 @@ async function main() {
             | 'user'
             | 'project';
           const queryAgentDir = url.searchParams.get('agentDir');
-          const agentsDir = getProjectAgentsDir(queryAgentDir);
+          const agentsDir = getProjectBaseDirs(queryAgentDir).agentsDir;
           const baseDir = scope === 'user' ? userAgentsBaseDir : agentsDir;
 
           const item = findAgent(baseDir, scope, agentName);

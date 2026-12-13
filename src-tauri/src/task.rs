@@ -1435,6 +1435,9 @@ pub struct TaskUpdateInput {
     /// JSONL row. Empty string is rejected — prompt must have content.
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Original task.md from the editor, checked under the Task write lock.
+    #[serde(default)]
+    pub expected_prompt: Option<String>,
 }
 
 impl TaskUpdateInput {
@@ -2529,6 +2532,35 @@ impl TaskStore {
         Ok(())
     }
 
+    // Caller holds the store write lock. If the row fails to commit, the
+    // scheduler must not pick up a prompt from a rejected edit.
+    fn persist_with_doc(
+        &self,
+        next: &HashMap<String, Task>,
+        path: &Path,
+        content: &str,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        let previous = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("read task document: {e}")),
+        };
+        if expected.is_some_and(|text| text != previous.as_deref().unwrap_or_default()) {
+            return Err("task_editor_conflict".into());
+        }
+        write_atomic_text(path, content)?;
+        if let Err(error) = Self::persist_locked(&self.jsonl_path, next) {
+            let restore = match previous {
+                Some(text) => write_atomic_text(path, &text),
+                None => fs::remove_file(path).map_err(|e| e.to_string()),
+            };
+            restore.map_err(|e| format!("{error}; failed to restore task document: {e}"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     // ---- Create ----
 
     pub async fn create_direct(&self, input: TaskCreateDirectInput) -> Result<Task, String> {
@@ -3214,16 +3246,11 @@ impl TaskStore {
         let dir = task_docs_dir(&existing.id)?;
         let path = dir.join(filename);
 
-        // Persist the markdown file first. If this fails we haven't
-        // touched the JSONL yet, so the store stays consistent.
-        write_atomic_text(&path, content)?;
-
-        // Bump `updated_at` and persist under the same lock.
         let mut updated = existing;
         updated.updated_at = now_ms();
         let mut next = inner.clone();
         next.insert(updated.id.clone(), updated);
-        Self::persist_locked(&self.jsonl_path, &next)?;
+        self.persist_with_doc(&next, &path, content, None)?;
         *inner = next;
         Ok(())
     }
@@ -3343,6 +3370,17 @@ impl TaskStore {
             .await
     }
 
+    pub(crate) async fn update_from_editor(&self, input: TaskUpdateInput) -> Result<Task, String> {
+        let control = crate::task_scheduler::acquire_task_control(&input.id).await;
+        self.update_with_task_control_and_session_probe(
+            input,
+            &control,
+            true,
+            session_metadata_matches_workspace,
+        )
+        .await
+    }
+
     pub(crate) async fn update_with_task_control_held(
         &self,
         input: TaskUpdateInput,
@@ -3351,6 +3389,7 @@ impl TaskStore {
         self.update_with_task_control_and_session_probe(
             input,
             task_control,
+            false,
             session_metadata_matches_workspace,
         )
         .await
@@ -3360,6 +3399,7 @@ impl TaskStore {
         &self,
         input: TaskUpdateInput,
         _task_control: &crate::task_scheduler::TaskControlGuard,
+        from_editor: bool,
         session_matches_workspace: F,
     ) -> Result<Task, String>
     where
@@ -3384,6 +3424,9 @@ impl TaskStore {
             .await
             .is_some()
         {
+            if from_editor {
+                return Err("task_editor_execution_busy".to_string());
+            }
             return Err("cannot edit a Task while its current execution is unresolved".to_string());
         }
         if self
@@ -3396,6 +3439,9 @@ impl TaskStore {
                 .pending_activation
                 .is_some()
         {
+            if from_editor {
+                return Err("task_editor_pending_activation".to_string());
+            }
             return Err(
                 "cannot edit a Task while its Activation Event is pending; stop it first"
                     .to_string(),
@@ -3458,7 +3504,7 @@ impl TaskStore {
         if existing.deleted {
             return Err(String::from(TaskOpError::already_deleted()));
         }
-        if matches!(existing.status, TaskStatus::Running | TaskStatus::Verifying) {
+        if !from_editor && matches!(existing.status, TaskStatus::Running | TaskStatus::Verifying) {
             return Err(String::from(TaskOpError::update_rejected_while_running()));
         }
         if input.execution_mode == Some(TaskExecutionMode::Loop) {
@@ -3634,19 +3680,10 @@ impl TaskStore {
         )?;
         updated.updated_at = now_ms();
 
-        // Mode-transition hygiene: `run_mode` / `end_conditions` / the
-        // schedule-detail fields are only meaningful for certain execution
-        // modes. When the user flips `execution_mode → Once`, lingering
-        // recurring/scheduled fields would leave an invalid Task schedule.
-        // `TaskUpdateInput` uses `Option<T>` so the client can't express
-        // "clear me", so we clear server-side the moment the mode no longer
-        // needs them.
+        // Both one-shot modes drop recurring-only settings. Never carry a
+        // previous run limit or deadline into a new one-shot schedule.
         match updated.execution_mode {
-            TaskExecutionMode::Once => {
-                // Session strategy and pre-trigger detection are recurring-only.
-                // Enforce this on the merged row, not merely when the mode field
-                // is present, so a stale partial editor cannot reintroduce them
-                // after another writer has already switched the Task to Once.
+            TaskExecutionMode::Once | TaskExecutionMode::Scheduled => {
                 if execution_mode_updated {
                     updated.run_mode = Some(TaskRunMode::NewSession);
                     updated.preselected_session_id = None;
@@ -3657,27 +3694,13 @@ impl TaskStore {
                 updated.cron_timezone = None;
                 updated.start_at = None;
                 updated.recurring_window = None;
-                updated.dispatch_at = None;
-            }
-            TaskExecutionMode::Scheduled => {
-                // Scheduled only needs dispatch_at; clear recurring knobs.
-                // Also strip any legacy `endConditions.deadline` that a
-                // pre-v0.1.69 row might be carrying — once dispatch_at is
-                // populated (either by the user editing or by the
-                // legacy-upgrade path), the deadline has no remaining
-                // meaning here and only confuses later readers that still
-                // treat `endConditions.deadline` as "when to stop running".
-                if execution_mode_updated {
-                    updated.run_mode = Some(TaskRunMode::NewSession);
-                    updated.preselected_session_id = None;
-                    updated.trigger = None;
+                if existing.execution_mode == TaskExecutionMode::Recurring {
+                    updated.end_conditions = None;
                 }
-                updated.interval_minutes = None;
-                updated.cron_expression = None;
-                updated.cron_timezone = None;
-                updated.start_at = None;
-                updated.recurring_window = None;
-                if let Some(ref mut ec) = updated.end_conditions {
+                if updated.execution_mode == TaskExecutionMode::Once {
+                    updated.dispatch_at = None;
+                } else if let Some(ref mut ec) = updated.end_conditions {
+                    // Legacy scheduled tasks stored dispatch_at as a deadline.
                     ec.deadline = None;
                 }
             }
@@ -3726,6 +3749,15 @@ impl TaskStore {
             }
         }
 
+        // An armed timer is not a live turn. Validate its new target before
+        // writing either file. Never reset status, counters, sessions or history.
+        let rearm = existing.status == TaskStatus::Running
+            && crate::task_scheduler::schedule_changed(&existing, &updated);
+        if rearm {
+            crate::task_scheduler::next_execution_at(&updated)?
+                .ok_or_else(|| "invalid next execution time".to_string())?;
+        }
+
         let leaves_command_mode =
             existing.effective_trigger().is_command() && !updated.effective_trigger().is_command();
         let enters_command_mode =
@@ -3737,27 +3769,26 @@ impl TaskStore {
             self.remove_trigger_state_file(&updated.id)?;
         }
 
-        // Atomic task.md write — when the client sent `prompt`, we want the
-        // new markdown body committed under the same write lock that
-        // persists the JSONL row. Status was already verified above, so a
-        // concurrent `update_status(running)` can't land between these two
-        // writes.
+        let mut next = inner.clone();
+        next.insert(updated.id.clone(), updated.clone());
         if let Some(ref prompt) = input.prompt {
             if prompt.trim().is_empty() {
                 return Err("prompt is empty".to_string());
             }
-            let dir = task_docs_dir(&updated.id)?;
-            fs::create_dir_all(&dir).map_err(|e| format!("mkdir task dir: {}", e))?;
-            write_atomic_text(&dir.join("task.md"), prompt)?;
+            let path = task_docs_dir(&updated.id)?.join("task.md");
+            self.persist_with_doc(&next, &path, prompt, input.expected_prompt.as_deref())?;
+        } else {
+            Self::persist_locked(&self.jsonl_path, &next)?;
         }
-
-        let mut next = inner.clone();
-        next.insert(updated.id.clone(), updated.clone());
-        Self::persist_locked(&self.jsonl_path, &next)?;
         *inner = next;
         drop(inner);
         drop(session_lifecycle);
 
+        if rearm {
+            crate::task_scheduler::get_task_scheduler()
+                .wake_task_schedule(&updated.id)
+                .await;
+        }
         self.reconcile_task_comment_notification_index(&updated);
         if leaves_command_mode {
             if let Err(error) = self.remove_trigger_state(&updated.id).await {
@@ -3769,6 +3800,7 @@ impl TaskStore {
             }
         }
 
+        emit_task_event("task:updated", serde_json::json!({ "taskId": updated.id }));
         Ok(updated)
     }
 
@@ -4530,6 +4562,20 @@ impl TaskStore {
                 error
             );
         }
+        // A soft delete is a persisted terminal transition. Other mounted lists
+        // and the sidebar recovery count cannot rely on the caller's local state.
+        emit_task_event(
+            "task:status-changed",
+            serde_json::json!({
+                "taskId": id,
+                "from": from.as_str(),
+                "to": TaskStatus::Deleted.as_str(),
+                "at": now,
+                "actor": actor.as_str(),
+                "source": source.map(|value| value.as_str()),
+                "message": "deleted",
+            }),
+        );
         ulog_info!("[task] soft-deleted id={}", id);
         Ok(())
     }
@@ -5196,7 +5242,7 @@ pub async fn cmd_task_update(
     input: TaskUpdateInput,
 ) -> Result<Task, String> {
     crate::task_application::TaskApplication::new(state.inner().as_ref(), None)
-        .update_ordinary(input)
+        .update_from_editor(input)
         .await
         .map_err(|error| error.to_string())
 }
@@ -5627,6 +5673,7 @@ pub async fn cmd_task_read_doc(
     state: tauri::State<'_, ManagedTaskStore>,
     id: String,
     doc: String,
+    report_missing: Option<bool>,
 ) -> Result<String, String> {
     state.ensure_legacy_verify_merged(&id).await?;
     let task = state.get_ordinary(&id).await?;
@@ -5634,7 +5681,13 @@ pub async fn cmd_task_read_doc(
     let path = task_docs_dir(&task.id)?.join(filename);
     match fs::read_to_string(&path) {
         Ok(content) => Ok(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if report_missing.unwrap_or(false) {
+                Err("TASK_DOC_MISSING".to_string())
+            } else {
+                Ok(String::new())
+            }
+        }
         Err(e) => Err(format!("read {}: {}", filename, e)),
     }
 }
@@ -5917,6 +5970,7 @@ mod tests {
             notification: None,
             notification_patch: None,
             prompt: None,
+            expected_prompt: None,
         }
     }
 
@@ -6268,7 +6322,7 @@ mod tests {
         let task_control = crate::task_scheduler::acquire_task_control(&created.id).await;
 
         let error = store
-            .update_with_task_control_and_session_probe(update, &task_control, |_, _| false)
+            .update_with_task_control_and_session_probe(update, &task_control, false, |_, _| false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -6726,6 +6780,8 @@ mod tests {
         let mut update = empty_update_input(&task.id);
         update.name = Some("must not change".to_string());
 
+        let editor_error = store.update_from_editor(update.clone()).await.unwrap_err();
+        assert_eq!(editor_error, "task_editor_pending_activation");
         let error = store.update(update).await.unwrap_err();
 
         assert!(error.contains("Activation Event is pending"));
@@ -7122,7 +7178,7 @@ mod tests {
         let updated = assert_waits_for_session_lifecycle("attached-secondary", async move {
             let task_control = crate::task_scheduler::acquire_task_control(&task_id).await;
             store_for_update
-                .update_with_task_control_and_session_probe(update, &task_control, |_, _| true)
+                .update_with_task_control_and_session_probe(update, &task_control, false, |_, _| true)
                 .await
         })
         .await;
@@ -7312,6 +7368,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editor_drops_recurring_limits_for_both_one_shot_modes() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        for mode in [TaskExecutionMode::Once, TaskExecutionMode::Scheduled] {
+            let mut input = sample_direct_input(dir.path());
+            input.execution_mode = TaskExecutionMode::Recurring;
+            input.interval_minutes = Some(30);
+            input.end_conditions = Some(TaskEndConditions {
+                deadline: Some(now_ms() + 86_400_000),
+                max_executions: Some(1),
+                ai_can_exit: true,
+            });
+            let task = store.create_direct(input).await.unwrap();
+            let mut edit = empty_update_input(&task.id);
+            edit.execution_mode = Some(mode);
+            if mode == TaskExecutionMode::Scheduled {
+                edit.dispatch_at = Some(now_ms() + 60_000);
+            }
+            let saved = store.update_from_editor(edit).await.unwrap();
+            assert_eq!(saved.end_conditions, None);
+            assert_eq!(saved.execution_count, task.execution_count);
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_rejects_stale_prompt_and_restores_body_on_row_failure() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let input = sample_direct_input(dir.path());
+        let mut edit = empty_update_input("");
+        edit.expected_prompt = Some(input.task_md_content.clone());
+        let task = store.create_direct(input).await.unwrap();
+        edit.id = task.id.clone();
+        let path = task_docs_dir(&task.id).unwrap().join("task.md");
+        store.write_doc(&task.id, "task.md", "other edit").await.unwrap();
+        edit.prompt = Some("my draft".into());
+        edit.name = Some("draft name".into());
+        assert_eq!(
+            store.update_from_editor(edit.clone()).await.unwrap_err(),
+            "task_editor_conflict"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other edit");
+        edit.expected_prompt = Some("other edit".into());
+        fs::create_dir(store.jsonl_path.with_extension("jsonl.tmp")).unwrap();
+        assert!(store.update_from_editor(edit).await.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other edit");
+        assert_eq!(store.get(&task.id).await.unwrap().name, task.name);
+    }
+
+    #[tokio::test]
+    async fn editor_reconfigures_armed_timer_without_interrupting_a_live_turn() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(30);
+        let task = store.create_direct(input).await.unwrap();
+        let (armed, _) = store
+            .update_status(status_input(
+                &task.id,
+                TaskStatus::Running,
+                TransitionActor::System,
+                Some(TransitionSource::Ui),
+            ))
+            .await
+            .unwrap();
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        let queue = scheduler.claim_execution_for_test(&task.id).await.unwrap();
+        let mut edit = empty_update_input(&task.id);
+        edit.name = Some("edited".into());
+        edit.interval_minutes = Some(45);
+        let error = store.update_from_editor(edit.clone()).await.unwrap_err();
+        scheduler.release_execution_for_test(&task.id, &queue).await;
+        assert_eq!(error, "task_editor_execution_busy");
+        assert_eq!(store.get(&task.id).await.unwrap().name, task.name);
+
+        let mut invalid = empty_update_input(&task.id);
+        invalid.execution_mode = Some(TaskExecutionMode::Scheduled);
+        assert!(store.update_from_editor(invalid).await.is_err());
+        let saved = store.update_from_editor(edit).await.unwrap();
+        assert_eq!(saved.name, "edited");
+        assert_eq!(saved.status, TaskStatus::Running);
+        assert_eq!(saved.status_history.len(), armed.status_history.len());
+        assert_eq!(saved.execution_count, armed.execution_count);
+        assert_eq!(saved.interval_minutes, Some(45));
+        assert!(crate::task_scheduler::schedule_changed(&armed, &saved));
+        let mut rename = empty_update_input(&task.id);
+        rename.name = Some("renamed".into());
+        let renamed = store.update_from_editor(rename).await.unwrap();
+        assert!(!crate::task_scheduler::schedule_changed(&saved, &renamed));
+    }
+
+    #[tokio::test]
     async fn update_rejects_while_running() {
         ensure_test_docs_root();
         let dir = tempdir().unwrap();
@@ -7362,6 +7514,7 @@ mod tests {
                 notification: None,
                 notification_patch: None,
                 prompt: None,
+                expected_prompt: None,
             })
             .await
             .expect_err("should reject");
@@ -7466,7 +7619,7 @@ mod tests {
             stale_writer.interval_minutes = Some(30);
             let task_control = crate::task_scheduler::acquire_task_control(&created.id).await;
             let final_task = store
-                .update_with_task_control_and_session_probe(stale_writer, &task_control, |_, _| {
+                .update_with_task_control_and_session_probe(stale_writer, &task_control, false, |_, _| {
                     true
                 })
                 .await
@@ -8082,6 +8235,7 @@ mod tests {
                 notification: None,
                 notification_patch: None,
                 prompt: None,
+                expected_prompt: None,
             })
             .await
             .expect_err("should reject contradictory MCP override inputs");

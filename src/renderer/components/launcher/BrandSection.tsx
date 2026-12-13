@@ -55,7 +55,7 @@ import { useFileDropZone } from '@/hooks/useFileDropZone';
 import { useTauriFileDrop } from '@/hooks/useTauriFileDrop';
 import { hasOverlayLayer } from '@/utils/closeLayer';
 import { shouldShowBuiltinSdkSlashCommands } from '@/utils/runtimeUiProjection';
-import { CUSTOM_EVENTS } from '@/../shared/constants';
+import { locateInList } from '@/features/task-center/navigation';
 import {
   type Project,
   type Provider,
@@ -561,8 +561,8 @@ export default memo(function BrandSection({
     toastRef.current.success(tRef.current('toasts.thoughtSaved'));
   }, []);
 
-  const openTaskCenter = useCallback(() => {
-    window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CENTER));
+  const openRecords = useCallback((id?: string) => {
+    locateInList('records', id);
   }, []);
 
   // Scoping ref for the Tab handler below — we only hijack Tab when the
@@ -679,8 +679,7 @@ export default memo(function BrandSection({
             title={resolvedTheme.hero.productName}
           />
         </h1>
-        {/* 品牌 slogan 的 15px/17px 是 DESIGN.md §3.3 立档的展示型字号（display 用途），
-                    不属于正文 Type Scale；这是全仓唯一豁免点（PRD 0.2.34）。 */}
+        {/* 品牌标语沿用主题的展示字号，见 DESIGN.md §3.3。 */}
         <p className="theme-launcher-hero-slogan">
           {resolvedTheme.hero.slogans[sloganLocale]}
         </p>
@@ -788,7 +787,7 @@ export default memo(function BrandSection({
             <div className="launcher-below-input-stack absolute left-0 right-0 top-full mt-3 flex flex-col gap-4">
               <RecentThoughtsRow
                 refreshKey={thoughtRefreshKey}
-                onOpenTaskCenter={openTaskCenter}
+                onOpenRecords={openRecords}
                 onOpenRecord={onOpenRecord}
               />
               {providerSettingsPrompt}

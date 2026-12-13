@@ -5442,9 +5442,10 @@ Management:
 
 Options for 'channel add':
   --type        telegram | feishu | dingtalk (required)
-  --token       Bot token (for telegram)
+  --bot-token   Bot token (for telegram)
   --app-id      App ID (for feishu/dingtalk)
   --app-secret  App Secret (for feishu/dingtalk)
+  --enabled     true | false (default: true)
 
 Visibility: default list shows user-visible, non-archived Project-backed Agents
 plus compatible historical orphan Agents. A conflicting exact target fails

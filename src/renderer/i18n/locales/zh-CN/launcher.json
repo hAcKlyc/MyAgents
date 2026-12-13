@@ -104,7 +104,7 @@
     "remove": "移除"
   },
   "recentThoughts": {
-    "openTaskCenterTitle": "打开任务中心查看全部记录",
+    "openRecordsTitle": "查看全部记录",
     "more": "更多",
     "emptyThought": "（空记录）"
   },

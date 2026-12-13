@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useVirtuosoScroll } from '@/hooks/useVirtuosoScroll';
 import type { RowLayoutChangeReason } from '@/context/ChatRowLayoutContext';
+import { chatIndexOffset, readChatViewport } from '@/utils/chatScrollGeometry';
 import type { Message as MessageType } from '@/types/chat';
 import type { MainWindowPresentation } from '@/utils/mainWindowPresentation';
 
@@ -100,10 +101,6 @@ function findMessageScope(root: HTMLElement, messageId: string): HTMLElement | n
   );
 }
 
-function getScrollerRect(scroller: HTMLElement): DOMRect {
-  return scroller.getBoundingClientRect();
-}
-
 function clampScrollTop(scroller: HTMLElement, top: number): number {
   return Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, top));
 }
@@ -111,14 +108,14 @@ function clampScrollTop(scroller: HTMLElement, top: number): number {
 function getNearbyQueryTop(scroller: HTMLElement, messageId: string): number | null {
   const target = findMessageScope(scroller, messageId)?.getBoundingClientRect();
   if (!target || target.height <= 0) return null;
-  const viewport = getScrollerRect(scroller);
+  const viewport = readChatViewport(scroller);
   const offset = target.top - viewport.top;
   if (Math.abs(offset) > viewport.height) return null;
   return clampScrollTop(scroller, scroller.scrollTop + offset);
 }
 
 function getVisibleMessageScopes(scroller: HTMLElement): HTMLElement[] {
-  const scrollerRect = getScrollerRect(scroller);
+  const scrollerRect = readChatViewport(scroller);
   return Array.from(scroller.querySelectorAll<HTMLElement>(MESSAGE_SCOPE_SELECTOR))
     .filter((el) => {
       const rect = el.getBoundingClientRect();
@@ -234,7 +231,7 @@ export function useChatScrollController({
     if (!scroller) return null;
     const scopes = getVisibleMessageScopes(scroller);
     if (scopes.length === 0) return null;
-    const viewport = getScrollerRect(scroller);
+    const viewport = readChatViewport(scroller);
     const scrollerTop = viewport.top;
     const crossing = scopes[0];
     const crossingRect = crossing.getBoundingClientRect();
@@ -322,7 +319,7 @@ export function useChatScrollController({
       ) return;
       const scope = findMessageScope(scroller, anchor.messageId);
       if (!scope) return false;
-      const scrollerTop = getScrollerRect(scroller).top;
+      const scrollerTop = readChatViewport(scroller).top;
       const nextOffset = scope.getBoundingClientRect().top - scrollerTop;
       const internal = anchor.reading ? readingAnchorDelta(scope, anchor.reading, scrollerTop) : null;
       let delta = internal ?? nextOffset - anchor.offsetFromViewportTop;
@@ -359,6 +356,7 @@ export function useChatScrollController({
       const location = {
         index,
         align: 'start' as const,
+        ...chatIndexOffset(scroller),
         behavior: 'auto' as const,
         onIndexSettled: (reached: boolean) => {
           if (pendingAnchorRef.current !== restoreIntent || restoreIntent.requestedIndex !== index ||
@@ -386,6 +384,7 @@ export function useChatScrollController({
       virtualizer.scrollToIndex({
         index,
         align: 'start',
+        ...chatIndexOffset(scroller),
         behavior: 'auto',
       });
     }
@@ -595,13 +594,14 @@ export function useChatScrollController({
       index,
       behavior: options.behavior ?? 'smooth',
       align: options.align ?? 'start',
+      ...chatIndexOffset(scrollerRef.current, options.align),
     });
     return () => version === navigationVersionRef.current
       && generation === presentationGenerationRef.current
       && navigationSessionId === sessionIdRef.current
       && isActiveRef.current
       && isCurrentViewportAdmitted();
-  }, [isCurrentViewportAdmitted, pauseAutoScroll, virtuosoRef]);
+  }, [isCurrentViewportAdmitted, pauseAutoScroll, scrollerRef, virtuosoRef]);
 
   const scrollToTool = useCallback((toolId: string, hostMessageId?: string) => {
     const messageId = hostMessageId ?? getToolHostMessageId(messagesRef.current, toolId);
@@ -620,7 +620,7 @@ export function useChatScrollController({
         // application anchors left behind while the tool row was mounting.
         cancelViewportNavigation();
         const target = el.getBoundingClientRect();
-        const viewport = scroller.getBoundingClientRect();
+        const viewport = readChatViewport(scroller);
         virtualizer.scrollTo({
           top: scroller.scrollTop + target.top - viewport.top + (target.height - viewport.height) / 2,
           behavior: 'smooth',
@@ -680,7 +680,7 @@ export function useChatScrollController({
         const trusted = lastTrustedAnchorRef.current;
         if (trusted?.sessionId === sessionIdRef.current && trusted.anchor.reading && !followEnabledRef.current) {
           const row = observedRow.current;
-          const delta = row && readingAnchorDelta(row, trusted.anchor.reading, next.getBoundingClientRect().top);
+          const delta = row && readingAnchorDelta(row, trusted.anchor.reading, readChatViewport(next).top);
           if (delta != null && Math.abs(delta) >= 1) restoreAnchorAfterNextCommit(trusted.anchor);
         }
       };

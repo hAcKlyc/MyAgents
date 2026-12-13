@@ -223,7 +223,7 @@ export function restoreResourceIdentity(tab: Tab): string | null {
   if (tab.view === 'record' && tab.recordId) return `record:${tab.recordId}`;
   // App may replace a missing persisted Record with the existing Record-list
   // surface at the same tab id. It is a one-restore fallback, not persisted.
-  if (tab.view === 'taskcenter') return 'taskcenter';
+  if (tab.view === 'taskcenter' || tab.view === 'records') return tab.view;
   return null;
 }
 

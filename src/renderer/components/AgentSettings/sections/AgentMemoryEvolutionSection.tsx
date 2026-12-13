@@ -124,18 +124,18 @@ export default function AgentMemoryEvolutionSection({
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex-1 pr-4">
-          <h3 className="text-base font-medium text-[var(--ink)]">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-base font-semibold text-[var(--ink)]">
             {t('agentSettings.memoryEvolution.title')}
           </h3>
-          <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+          <p className="mt-1 text-sm leading-relaxed text-[var(--ink-muted)]">
             {t('agentSettings.memoryEvolution.description')}
           </p>
         </div>
         <button
           type="button"
-          role="switch"
+          role="switch" aria-label={t('agentSettings.memoryEvolution.title')}
           aria-checked={enabled}
           onClick={handleToggle}
           className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${

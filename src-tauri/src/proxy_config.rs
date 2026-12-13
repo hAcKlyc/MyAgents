@@ -259,6 +259,24 @@ pub fn proxy_enabled_for_provider(settings: &ProxySettings, provider_id: &str) -
     }
 }
 
+// Clients and child processes share this routing decision. Log transitions
+// only, without retaining proxy URLs or using logging state to route requests.
+fn log_general_proxy_path(explicit: bool) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let path = if explicit { 2 } else { 1 };
+    if LAST.swap(path, Ordering::Relaxed) != path {
+        ulog_info!(
+            "[proxy_config] owner=general path={}",
+            if explicit {
+                "myagents-proxy"
+            } else {
+                "inherited"
+            }
+        );
+    }
+}
+
 pub fn read_proxy_settings_for_general_requests() -> Option<ProxySettings> {
     read_proxy_settings().filter(proxy_enabled_for_general_requests)
 }
@@ -336,7 +354,7 @@ pub fn apply_to_subprocess(cmd: &mut Command) -> bool {
     if let Some(proxy_settings) = read_proxy_settings_for_general_requests() {
         match get_proxy_url(&proxy_settings) {
             Ok(proxy_url) => {
-                ulog_info!("[proxy_config] owner=general path=myagents-proxy");
+                log_general_proxy_path(true);
                 cmd.env("HTTP_PROXY", &proxy_url);
                 cmd.env("HTTPS_PROXY", &proxy_url);
                 cmd.env("http_proxy", &proxy_url);
@@ -373,7 +391,7 @@ pub fn apply_to_subprocess(cmd: &mut Command) -> bool {
         // No MyAgents proxy configured: inherit system network behavior.
         // CRITICAL: Still inject NO_PROXY to protect Bun's localhost fetch calls
         // from being routed through any inherited system proxy.
-        ulog_debug!("[proxy_config] owner=general path=inherited");
+        log_general_proxy_path(false);
         let no_proxy = inherited_no_proxy_with_localhost();
         cmd.env("NO_PROXY", &no_proxy);
         cmd.env("no_proxy", &no_proxy);
@@ -436,7 +454,7 @@ pub fn apply_to_subprocess_for_provider(cmd: &mut Command, provider_id: &str) ->
 pub fn build_client_with_proxy(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, String> {
     let final_builder = if let Some(proxy_settings) = read_proxy_settings_for_general_requests() {
         let proxy_url = get_proxy_url(&proxy_settings)?;
-        ulog_info!("[proxy_config] owner=general path=myagents-proxy");
+        log_general_proxy_path(true);
 
         // Configure proxy but exclude localhost and all loopback addresses
         // Comprehensive NO_PROXY list for maximum compatibility:
@@ -453,7 +471,7 @@ pub fn build_client_with_proxy(builder: reqwest::ClientBuilder) -> Result<reqwes
         // Let reqwest use its default proxy detection (env vars + macOS system proxy).
         // This ensures the app respects system-level proxy (Clash TUN, global proxy, etc.)
         // just like other normal applications.
-        ulog_info!("[proxy_config] owner=general path=inherited");
+        log_general_proxy_path(false);
         builder
     };
 

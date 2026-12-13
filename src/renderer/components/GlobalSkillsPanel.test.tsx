@@ -2,7 +2,11 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SkillItem } from '../../shared/skillsTypes';
-import GlobalSkillsPanel from './GlobalSkillsPanel';
+import { SkillsAgentsSection } from '@/pages/settings/sections/SkillsAgentsSection';
+
+vi.mock('./GlobalAgentsPanel', () => ({ default: ({ onOpen }: { onOpen: (kind: string, name: string) => void }) =>
+  <button data-testid="sub-agents" onClick={() => onOpen('agent', 'late')}>Agent</button> }));
+vi.mock('./AgentDetailPanel', () => ({ default: ({ name }: { name: string }) => <div data-testid="agent-detail">{name}</div> }));
 
 const apiMocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -83,10 +87,13 @@ describe('GlobalSkillsPanel required skill controls', () => {
   });
 
   it('hides only the required switch while keeping the required card navigable', async () => {
-    const onDetailChange = vi.fn();
-    render(<GlobalSkillsPanel onDetailChange={onDetailChange} />);
+    render(<SkillsAgentsSection />);
 
-    const requiredTitle = await screen.findByText('myagents-cli');
+    const summary = await screen.findByText('系统技能');
+    expect(summary.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(summary);
+    expect(summary.closest('details')).toHaveAttribute('open');
+    const requiredTitle = await screen.findByRole('button', { name: 'myagents-cli' });
     const optionalTitle = screen.getByText('prompt-writer');
     const requiredCard = requiredTitle.closest('.group');
     const optionalCard = optionalTitle.closest('.group');
@@ -97,16 +104,50 @@ describe('GlobalSkillsPanel required skill controls', () => {
     expect(optionalCard?.querySelector('[role="switch"]')).not.toBeNull();
     expect(screen.getAllByRole('switch')).toHaveLength(1);
 
-    const typeIcon = requiredCard?.querySelector('[data-capability-type-icon="skill"]');
-    const author = screen.getByText('MyAgents');
-    const systemStatus = screen.getByText('系统');
-    expect(typeIcon?.nextElementSibling).toContainElement(requiredTitle);
-    expect(requiredTitle.nextElementSibling).toBe(author);
-    expect(author).not.toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
-    expect(systemStatus).toHaveClass('rounded-full', 'bg-[var(--paper-inset)]');
+    expect(requiredTitle).toHaveAttribute('title', 'myagents-cli · MyAgents');
 
-    fireEvent.click(requiredCard!);
-    await waitFor(() => expect(onDetailChange).toHaveBeenLastCalledWith(true));
+    fireEvent.click(requiredTitle);
+    expect(screen.getByTestId('skill-detail')).toBeVisible();
+  });
+
+  it('keeps one visible detail across late opens and cross-kind navigation', async () => {
+    const consumed = vi.fn();
+    const view = render(<SkillsAgentsSection initialSelect={{ kind: 'skill', scope: 'user', folderName: 'review' }} />);
+    await screen.findByTestId('skill-detail');
+    fireEvent.click(screen.getByTestId('sub-agents'));
+    expect(screen.getByTestId('skill-detail')).toBeVisible();
+    view.rerender(<SkillsAgentsSection initialSelect={{ kind: 'agent', scope: 'user', folderName: 'selected' }} onSelectConsumed={consumed} />);
+    expect(screen.getByTestId('agent-detail')).toHaveTextContent('selected');
+    expect(consumed).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId('skill-detail')).toBeNull();
+    fireEvent.click(screen.getByText('返回列表'));
+    expect(screen.getByTestId('sub-agents')).toBeVisible();
+  });
+
+  it('restores the expanded group and scroll offset after viewing a system skill', async () => {
+    render(<div data-testid="scroll-area"><SkillsAgentsSection /></div>);
+    const area = screen.getByTestId('scroll-area');
+    fireEvent.click(await screen.findByText('系统技能'));
+    area.scrollTop = 520;
+    fireEvent.click(screen.getByRole('button', { name: 'myagents-cli' }));
+    expect(area.scrollTop).toBe(0);
+    expect(screen.getByTestId('sub-agents')).not.toBeVisible();
+    fireEvent.click(screen.getByText('返回列表'));
+    expect(screen.getByText('系统技能').closest('details')).toHaveAttribute('open');
+    expect(screen.getByTestId('sub-agents')).toBeVisible();
+    expect(area.scrollTop).toBe(520);
+  });
+
+  it('confirms a global disable without navigating to detail', async () => {
+    render(<SkillsAgentsSection />);
+    fireEvent.click(await screen.findByRole('switch'));
+    expect(apiMocks.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(apiMocks.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch'));
+    fireEvent.click(screen.getByRole('button', { name: '停用' }));
+    await waitFor(() => expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false'));
+    expect(apiMocks.post).toHaveBeenCalledWith('/api/skill/toggle-enable', { folderName: 'prompt-writer', enabled: false });
   });
 
   it('shows blocked and warning integrity evidence without offering automatic repair', async () => {
@@ -140,7 +181,7 @@ describe('GlobalSkillsPanel required skill controls', () => {
       return { success: false };
     });
 
-    render(<GlobalSkillsPanel />);
+    render(<SkillsAgentsSection />);
 
     expect(await screen.findByText('pdf')).toBeInTheDocument();
     expect(screen.getByText('已阻止加载')).toBeInTheDocument();
@@ -153,7 +194,7 @@ describe('GlobalSkillsPanel required skill controls', () => {
     const changed = vi.fn();
     window.addEventListener('project-capabilities-changed', changed);
     try {
-      render(<GlobalSkillsPanel />);
+      render(<SkillsAgentsSection />);
       const newButtons = await screen.findAllByRole('button', { name: /New|新建/ });
       fireEvent.click(newButtons.at(-1)!);
 
@@ -180,7 +221,7 @@ describe('GlobalSkillsPanel required skill controls', () => {
       return { success: false };
     });
     apiMocks.post.mockResolvedValue({ success: true, synced: 2, failed: 0 });
-    render(<GlobalSkillsPanel />);
+    render(<SkillsAgentsSection />);
     const newButtons = await screen.findAllByRole('button', { name: /New|新建/ });
     fireEvent.click(newButtons[0]!);
     fireEvent.click(await screen.findByRole('button', { name: /从 Claude Code 同步|Sync from Claude Code/ }));

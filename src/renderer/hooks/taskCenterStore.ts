@@ -1045,6 +1045,10 @@ export const refresh = (scope: TaskCenterRefreshScope = 'all', options: TaskCent
  * that slice is not deletion; consult the existing deletion authority. */
 export const isSessionDeleted = (sessionId: string): boolean => deletedSessionIds.has(sessionId);
 
+/** A query can outlive the store's tombstones. Copy these IDs when notified,
+ * including during an outstanding read, without exposing the mutable set. */
+export const deletedSessionKeys = (): Iterable<string> => deletedSessionIds.values();
+
 export const actions: TaskCenterActions = {
     deleteSession: async (sessionId: string, releasableTabIds = []) => {
         const result = await deleteSessionApi(sessionId, releasableTabIds);

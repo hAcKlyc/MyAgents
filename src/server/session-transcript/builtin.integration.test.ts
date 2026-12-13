@@ -2339,6 +2339,28 @@ it('keeps constrained permissions per request through replay, approval, cascade 
   await aborted;
 });
 
+it('explains successful shell cwd reset notices without rewriting diagnostics or trusting output', async () => {
+  const options = await startSdkContractSession();
+  const post = options.hooks!.PostToolUse![0].hooks[0];
+  const invoke = (tool: string, stderr: string, interrupted = false) => post({
+    hook_event_name: 'PostToolUse', session_id: agent.getSessionId(), transcript_path: '', cwd: options.cwd!,
+    tool_name: tool, tool_input: {}, tool_use_id: 'shell-call', tool_response: { stdout: 'ok', stderr, interrupted },
+  }, undefined, { signal: new AbortController().signal });
+  const notice = 'Shell cwd was reset to C:\\workspace with spaces';
+  for (const name of ['Bash', 'PowerShell']) {
+    const result = await invoke(name, 'other warning\r\n' + notice);
+    expect(result).toMatchObject({ hookSpecificOutput: {
+      hookEventName: 'PostToolUse', additionalContext: expect.stringContaining('Shell cwd was reset to'),
+    } });
+    expect(JSON.stringify(result)).not.toContain('workspace with spaces');
+    expect(result).not.toHaveProperty('hookSpecificOutput.updatedToolOutput');
+  }
+  for (const result of [
+    await invoke('Bash', notice, true), await invoke('Bash', 'error: ' + notice),
+    await invoke('Bash', notice + '\nreal failure'), await invoke('mcp__server__Bash', notice),
+  ]) expect(result).toEqual({ continue: true });
+});
+
 it('checks context MCP provenance in foreground, bypass hooks and background grants', async () => {
   const options = await startSdkContractSession();
   const { configState } = await import('../builtin-session/config');

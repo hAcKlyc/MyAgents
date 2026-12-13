@@ -1,3 +1,4 @@
+import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listPrimaryImCandidates, updatePrimaryImBinding, type PrimaryImCandidate } from '@/api/primarySessionClient';
@@ -22,6 +23,7 @@ export default function PrimaryImBindingsSection({
   const anchor = useRef<HTMLButtonElement>(null);
   const [candidates, setCandidates] = useState<PrimaryImCandidate[]>();
   const [open, setOpen] = useState(false);
+  useCloseLayer(() => { if (!open) return false; setOpen(false); return true; }, open ? 260 : -1);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
@@ -82,7 +84,7 @@ export default function PrimaryImBindingsSection({
         const channel = agent.channels.find(item => item.id === binding.channelId);
         const name = candidate?.displayName ?? binding.sourceId ?? binding.sessionKey;
         return (
-          <div key={JSON.stringify([binding.channelId, binding.sessionKey])} className="flex h-10 items-center gap-2 rounded-md bg-[var(--paper-inset)] px-2.5">
+          <div key={JSON.stringify([binding.channelId, binding.sessionKey])} className="flex h-10 items-center gap-2 rounded-md bg-[var(--paper)] px-2.5">
             {channel && <ChannelPlatformIcon type={channel.type} className="h-4 w-4 shrink-0" />}
             <span className="min-w-0 flex-1 truncate text-sm text-[var(--ink)]">{name}</span>
             <span className="max-w-[36%] truncate text-xs text-[var(--ink-muted)]">{candidate?.channelName ?? channel?.name}</span>

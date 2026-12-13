@@ -283,6 +283,19 @@ impl<'a> TaskApplication<'a> {
             .map_err(TaskApplicationError::mutation)
     }
 
+    /// Only interactive edits can reconfigure an armed task. Management API
+    /// and Cron callers keep their existing stop/update contracts.
+    pub async fn update_from_editor(
+        &self,
+        input: TaskUpdateInput,
+    ) -> Result<Task, TaskApplicationError> {
+        self.ordinary_task(&input.id).await?;
+        self.tasks
+            .update_from_editor(input)
+            .await
+            .map_err(TaskApplicationError::mutation)
+    }
+
     pub async fn update_ordinary(
         &self,
         input: TaskUpdateInput,

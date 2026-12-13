@@ -96,6 +96,14 @@ export const TasksIcon = createAppIcon('tasks', (
     <path d="M7.1 10.2l2.05 2.05 3.75-4.25" />
   </>
 ));
+const noteOutline = 'M6.75 3.5h6.5a3.25 3.25 0 0 1 3.25 3.25v4.55a2 2 0 0 1-.59 1.41l-3.2 3.2a2 2 0 0 1-1.41.59H6.75a3.25 3.25 0 0 1-3.25-3.25v-6.5A3.25 3.25 0 0 1 6.75 3.5Z';
+export const NoteIcon = createAppIcon('note', (
+  <>
+    <Tint d={noteOutline} />
+    <path d={noteOutline} />
+    <path d="M11.75 16.25v-2.5a2 2 0 0 1 2-2h2.5M7 7.5h6M7 10.5h3" />
+  </>
+));
 export const TeamIcon = createAppIcon('team', (
   <>
     <Tint d="M5 7a2.75 2.75 0 1 0 5.5 0a2.75 2.75 0 1 0-5.5 0z" />

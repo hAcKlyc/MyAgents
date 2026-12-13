@@ -12050,6 +12050,22 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           hooks: [
             async (input: HookInput, _toolUseId: string | undefined, options: { signal: AbortSignal }): Promise<HookJSONOutput> => {
               const postInput = input as PostToolUseHookInput;
+              // Both native shells append this notice to stderr on a successful
+              // directory reset. Keep all command output (including other warnings)
+              // intact and never promote tool-provided text into hook instructions.
+              const response = postInput.tool_response;
+              if ((postInput.tool_name === 'Bash' || postInput.tool_name === 'PowerShell')
+                && response && typeof response === 'object'
+                && 'interrupted' in response && response.interrupted === false
+                && 'stderr' in response && typeof response.stderr === 'string'
+                && /(?:^|\n)Shell cwd was reset to [^\r\n]+(?:\r?\n)?$/.test(response.stderr)) {
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PostToolUse',
+                    additionalContext: 'The final "Shell cwd was reset to" notice alone does not indicate command failure. Check other diagnostics separately. Use absolute paths for later commands outside the workspace.',
+                  },
+                };
+              }
               const savedOutput = normalizeSavedSdkMcpOutput(postInput.tool_name, postInput.tool_response);
               if (savedOutput !== null) {
                 return {

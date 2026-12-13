@@ -1,4 +1,4 @@
-// ThoughtCard — single thought row rendered in the left-column stream.
+// ThoughtCard — a text note in the records timeline.
 // Supports inline edit, an overflow "更多" menu for destructive actions,
 // and a "dispatch to task" split-button entry.
 //
@@ -10,6 +10,9 @@
 //     `EDIT_MAX_HEIGHT_PX`, beyond which it scrolls internally. This keeps
 //     a single oversized draft from eating the whole panel.
 
+import { recordInputBlocked } from './ThoughtInput';
+import ConfirmDialog from '@/components/ConfirmDialog';
+import { locateInList } from '@/features/task-center/navigation';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -33,8 +36,16 @@ import { findHighlightRanges, renderTextWithHighlights } from '@/utils/highlight
 import { relativeTime } from '@/utils/taskCenterUtils';
 import { isSupportedLocale } from '@/../shared/i18n';
 
+export interface NoteEdit {
+  text: string;
+  saving?: boolean;
+  error?: string;
+}
+
 interface Props {
   thought: Thought;
+  edit?: NoteEdit;
+  onEditChange: (next?: NoteEdit) => void;
   onChanged: (t: Thought | null) => void;
   onDispatch?: (t: Thought) => void;
   /** Open a new task-discussion Chat tab. The selected workspace is the one
@@ -72,6 +83,8 @@ function isCardControl(target: EventTarget | null): boolean {
 
 export function ThoughtCard({
   thought,
+  edit,
+  onEditChange,
   onChanged,
   onDispatch,
   onDiscuss,
@@ -82,9 +95,12 @@ export function ThoughtCard({
   onToggleSelect,
   onEnterSelectMode,
 }: Props) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(thought.content);
-  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const editing = !!edit;
+  const draft = edit?.text ?? thought.content;
+  const focusOnEntry = useRef(false);
+  const [mutating, setBusy] = useState(false);
+  const busy = mutating || edit?.saving;
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [hasOverflow, setHasOverflow] = useState(false);
@@ -95,6 +111,8 @@ export function ThoughtCard({
 
   const viewRef = useRef<HTMLDivElement>(null);
   const editRef = useRef<HTMLTextAreaElement>(null);
+  const links = useRef<HTMLButtonElement>(null);
+  const [linksOpen, setLinksOpen] = useState(false);
   const menuAnchorRef = useRef<HTMLButtonElement>(null);
   const discussAnchorRef = useRef<HTMLButtonElement>(null);
 
@@ -113,6 +131,8 @@ export function ThoughtCard({
     if (!editing) return;
     const el = editRef.current;
     if (!el) return;
+    if (focusOnEntry.current && !recordInputBlocked()) el.focus({ preventScroll: true });
+    focusOnEntry.current = false;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, EDIT_MAX_HEIGHT_PX)}px`;
   }, [draft, editing]);
@@ -122,27 +142,22 @@ export function ThoughtCard({
   // measurement here.
 
   const handleSave = useCallback(async () => {
+    if (busy || recordInputBlocked()) return;
     if (draft.trim() === thought.content.trim()) {
-      setEditing(false);
+      onEditChange();
       setExpanded(false);
       return;
     }
-    setBusy(true);
-    setError(null);
+    onEditChange({ text: draft, saving: true });
     try {
       const updated = await thoughtUpdate({ id: thought.id, content: draft });
       onChanged(updated);
-      setEditing(false);
-      // Return to collapsed state so the effect re-measures against the new
-      // content; otherwise `hasOverflow` can stay stale from the pre-edit
-      // body length.
+      onEditChange();
       setExpanded(false);
     } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
+      onEditChange({ text: draft, error: String(e) });
     }
-  }, [draft, thought.content, thought.id, onChanged]);
+  }, [busy, draft, thought.content, thought.id, onChanged, onEditChange]);
 
   const handleDelete = useCallback(async () => {
     setShowMenu(false);
@@ -176,24 +191,25 @@ export function ThoughtCard({
 
   const handleEditKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (isImeComposingEvent(e)) return;
+      if (busy || e.defaultPrevented || isImeComposingEvent(e) || recordInputBlocked()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        setDraft(thought.content);
-        setEditing(false);
+        onEditChange();
       } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         void handleSave();
       }
     },
-    [thought.content, handleSave],
+    [busy, onEditChange, handleSave],
   );
 
   const enterEdit = useCallback(() => {
-    setDraft(thought.content);
-    setEditing(true);
+    if (busy || recordInputBlocked()) return;
+    focusOnEntry.current = true;
+    setError(null);
+    onEditChange({ text: thought.content });
     setExpanded(true); // opening edit always shows the full body
-  }, [thought.content]);
+  }, [busy, onEditChange, thought.content]);
 
   const convertedCount = thought.convertedTaskIds?.length ?? 0;
 
@@ -233,9 +249,12 @@ export function ThoughtCard({
       tabIndex={editing ? undefined : 0}
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
-      className={`group relative rounded-[var(--radius-lg)] bg-[var(--paper-elevated)] p-4 outline-none transition-shadow hover:shadow-sm focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
-        !editing ? 'cursor-pointer' : ''
-      } ${selected ? 'ring-1 ring-[var(--accent-warm)] bg-[var(--accent-warm-subtle)]' : ''}`}
+      className={`group relative rounded-[14px] p-4 outline-none transition-shadow focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
+        !editing ? 'cursor-pointer' : 'record-edit'
+      } ${selected
+        ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]'
+        : 'bg-[var(--record-card-bg,var(--paper-elevated))] shadow-xs hover:shadow-sm'
+      }`}
     >
       {/* Top meta row — time + derived-task count on the left, action
           cluster on the right. Moved from the bottom of the card (prior
@@ -256,13 +275,21 @@ export function ThoughtCard({
           as the card "jumping". Consistent structure across states
           means no reflow on mode transitions. */}
       <div className="mb-2 flex h-5 items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-xs text-[var(--ink-muted)]/60">
+        <span className="min-w-0 truncate text-xs text-[var(--ink-muted)]/85">
           {relativeTime(thought.updatedAt, locale)}
-          {convertedCount > 0 && (
-            <span className="ml-2 text-[var(--accent-warm)]">
+          {convertedCount > 0 && !selectMode && !editing && <>
+            <button ref={links} className="ml-2 text-[var(--accent-warm)] hover:underline"
+              onClick={() => convertedCount === 1 ? locateInList('taskcenter', thought.convertedTaskIds[0]) : setLinksOpen(!linksOpen)}>
               {t('thoughts.derivedTasks', { count: convertedCount })}
-            </span>
-          )}
+            </button>
+            <Popover anchorRef={links} open={linksOpen} onClose={() => setLinksOpen(false)} placement="bottom-start" className="max-h-60 overflow-auto p-1">
+              {thought.convertedTaskIds.map((id, i) => <button key={id}
+                onClick={() => { setLinksOpen(false); locateInList('taskcenter', id); }}
+                className="block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]">
+                {t('records.linkTask', { index: i + 1 })}
+              </button>)}
+            </Popover>
+          </>}
         </span>
         {!editing && !selectMode && (
           <div className="flex shrink-0 items-center gap-1">
@@ -339,7 +366,7 @@ export function ThoughtCard({
               onClose={() => setShowMenu(false)}
               anchorRef={menuAnchorRef}
               placement="bottom-end"
-              className="min-w-[120px] py-1"
+              className="record-menu min-w-[120px] py-1"
             >
               <button
                 type="button"
@@ -385,7 +412,7 @@ export function ThoughtCard({
               </button>
               <button
                 type="button"
-                onClick={() => void handleDelete()}
+                onClick={() => { setShowMenu(false); setConfirmDelete(true); }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-[var(--error)] hover:bg-[var(--error-bg)]"
               >
                 <TrashIcon className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -401,9 +428,9 @@ export function ThoughtCard({
         <textarea
           ref={editRef}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => onEditChange({ text: e.target.value })}
           onKeyDown={handleEditKeyDown}
-          autoFocus
+          readOnly={busy}
           rows={2}
           style={{
             minHeight: '2.75rem',
@@ -461,18 +488,24 @@ export function ThoughtCard({
         </button>
       )}
 
-      {error && <div className="mt-2 text-xs text-[var(--error)]">{error}</div>}
+      {(edit?.error || error) && <div className="mt-2 text-xs text-[var(--error)]">{edit?.error || error}</div>}
 
       {/* Inline edit action bar — only in edit mode. Sits at the bottom
           so the edit flow reads top-down: textarea → save/cancel. */}
+      {confirmDelete && <ConfirmDialog
+        title={t('thoughts.deleteConfirmTitle')}
+        message={t('thoughts.deleteConfirmMessage', { count: 1 })}
+        confirmText={t('common.delete')}
+        cancelText={t('common.cancel')}
+        confirmVariant="danger" loading={busy}
+        onConfirm={() => { setConfirmDelete(false); void handleDelete(); }}
+        onCancel={() => setConfirmDelete(false)}
+      />}
       {editing && (
         <div className="mt-3 flex items-center justify-end gap-1">
           <button
             type="button"
-            onClick={() => {
-              setDraft(thought.content);
-              setEditing(false);
-            }}
+            onClick={() => onEditChange()}
             disabled={busy}
             className="rounded-[var(--radius-md)] px-2 py-1 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
           >
@@ -482,7 +515,7 @@ export function ThoughtCard({
             type="button"
             onClick={() => void handleSave()}
             disabled={busy}
-            className="rounded-[var(--radius-md)] bg-[var(--accent-warm)] px-2.5 py-1 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent-warm-hover)]"
+            className="rounded-[var(--radius-md)] bg-[var(--button-primary-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
           >
             {t('common.save')}
           </button>

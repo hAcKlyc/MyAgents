@@ -65,17 +65,20 @@ describe('workspace mode selector', () => {
     expect(screen.getByText('primary bindings')).toBeTruthy();
   });
 
-  it('describes the selected workspace mode as the saved setting changes', () => {
+  it('compares both modes and waits for confirmation before activating the assistant', async () => {
     mocked.enabled = false;
-    const { rerender } = render(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
-    const group = screen.getByRole('group', { name: 'agentSettings.general.modeTitle' });
-    expect(group).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.standard');
-    expect(screen.queryByText('agentSettings.general.modeDescriptions.personal-proactive')).toBeNull();
-
-    mocked.enabled = true;
-    rerender(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
-    expect(group).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.personal-proactive');
-    expect(screen.queryByText('agentSettings.general.modeDescriptions.standard')).toBeNull();
+    render(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
+    const standard = screen.getByRole('radio', { name: 'agentSettings.general.modes.standard' });
+    const assistant = screen.getByRole('radio', { name: 'agentSettings.general.modes.personal-proactive' });
+    expect(standard).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.standard');
+    expect(assistant).toHaveAccessibleDescription('agentSettings.general.modeDescriptions.personal-proactive');
+    fireEvent.click(assistant);
+    expect(standard).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'cancel' }));
+    expect(mocked.setEnabled).not.toHaveBeenCalled();
+    fireEvent.click(assistant);
+    fireEvent.click(screen.getByRole('button', { name: 'confirm' }));
+    await waitFor(() => expect(mocked.setEnabled).toHaveBeenCalledWith('agent', true));
   });
 
   it('keeps Team AI selected until the user confirms leaving', async () => {

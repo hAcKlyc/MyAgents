@@ -1,6 +1,6 @@
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { LoaderIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
@@ -44,10 +44,12 @@ export default function ConfirmDialog({
     onConfirm,
     onCancel
 }: ConfirmDialogProps) {
+    const cancelButton = useRef<HTMLButtonElement>(null);
+    const confirmButton = useRef<HTMLButtonElement>(null);
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('common');
     // Cmd+W dismissal: z-[300] matches the component's CSS z-index
-    useCloseLayer(() => { onCancel(); return true; }, 300);
+    const isTopmost = useCloseLayer(() => { if (!loading) onCancel(); return true; }, 300, { deferNavigation: true });
 
     // Support both old and new props
     const finalConfirmText = confirmText || confirmLabel || t('actions.confirm');
@@ -56,16 +58,31 @@ export default function ConfirmDialog({
 
     // Keyboard: Enter to confirm (unless disabled), Escape to cancel
     const handleKeyDown = useCallback((e: KeyboardEvent) => {
-        if (isImeComposingEvent(e)) return;
-        if (loading) return;
-        if (e.key === 'Enter' && !disableEnterShortcut) {
+        if (e.defaultPrevented || isImeComposingEvent(e) || loading || !isTopmost()) return;
+        if (e.key === 'Tab') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            const toConfirm = e.target === cancelButton.current || (e.shiftKey && e.target !== confirmButton.current);
+            (toConfirm ? confirmButton : cancelButton).current?.focus();
+            return;
+        }
+        if (e.key === 'Enter') {
+            // Native button activation respects keyboard focus, especially Cancel.
+            const onButton = e.target === cancelButton.current || e.target === confirmButton.current;
+            if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) {
+                if (onButton) e.preventDefault();
+                return;
+            }
+            if (onButton || disableEnterShortcut) return;
+            e.stopImmediatePropagation();
             e.preventDefault();
             onConfirm();
         } else if (e.key === 'Escape') {
+            e.stopImmediatePropagation();
             e.preventDefault();
             onCancel();
         }
-    }, [loading, disableEnterShortcut, onConfirm, onCancel]);
+    }, [loading, disableEnterShortcut, onConfirm, onCancel, isTopmost]);
 
     useEffect(() => {
         if (!ownerActive) return;
@@ -79,7 +96,7 @@ export default function ConfirmDialog({
     // body level — observed 2026-05-08 with SessionHistoryDropdown.
     return createPortal(
         <OverlayBackdrop onClose={loading ? undefined : onCancel} className="z-[300] px-4">
-            <div className="glass-panel w-full max-w-sm">
+            <div role="alertdialog" aria-modal="true" aria-label={title} className="glass-panel w-full max-w-sm">
                 <div className="border-b border-[var(--line)] px-5 py-4">
                     <div className="break-words text-lg font-semibold text-[var(--ink)]">{title}</div>
                 </div>
@@ -92,6 +109,7 @@ export default function ConfirmDialog({
                 <div className="flex justify-end gap-2 border-t border-[var(--line)] px-5 py-3">
                     <button
                         type="button"
+                        ref={cancelButton}
                         onClick={onCancel}
                         disabled={loading}
                         className="rounded-full bg-[var(--button-secondary-bg)] px-4 py-1.5 text-sm font-semibold text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-50"
@@ -100,6 +118,7 @@ export default function ConfirmDialog({
                     </button>
                     <button
                         type="button"
+                        ref={confirmButton}
                         onClick={onConfirm}
                         disabled={loading}
                         className={`flex items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors disabled:opacity-50 ${isDanger

@@ -145,13 +145,13 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
     }, [filePath]);
 
     return (
-      <div className="flex h-full flex-col">
+      <div className="flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)] pb-6">
         {/* Action Bar */}
         {!loading && (exists || isEditing) && (
-          <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--paper-inset)]/30 px-6 py-2">
+          <div className="mb-5 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
             <div className="flex items-center gap-2">
               <FileIcon name={FILENAME} size="regular" />
-              <span className="text-sm font-medium text-[var(--ink)]">{FILENAME}</span>
+              <span className="text-sm font-semibold text-[var(--ink)]">{FILENAME}</span>
             </div>
             <div className="flex items-center gap-2">
               {isEditing ? (
@@ -159,7 +159,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                   <button
                     type="button"
                     onClick={() => setDeleteConfirm(true)}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
                   >
                     <TrashIcon className="h-3.5 w-3.5" />
                     {t('agentSettings.common.delete')}
@@ -167,7 +167,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                   <button
                     type="button"
                     onClick={handleCancel}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
                   >
                     <CloseIcon className="h-3.5 w-3.5" />
                     {t('agentSettings.common.cancel')}
@@ -176,7 +176,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                     type="button"
                     onClick={handleSave}
                     disabled={saving}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
+                    className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
                   >
                     {saving ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <SaveIcon className="h-3.5 w-3.5" />}
                     {t('agentSettings.common.save')}
@@ -187,7 +187,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                   <button
                     type="button"
                     onClick={() => setDeleteConfirm(true)}
-                    className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
+                    className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
                   >
                     <TrashIcon className="h-3.5 w-3.5" />
                     {t('agentSettings.common.delete')}
@@ -195,7 +195,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                   <button
                     type="button"
                     onClick={handleEdit}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
+                    className="flex items-center gap-1 rounded-lg bg-[var(--button-dark-bg)] px-2.5 py-1.5 text-sm font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
                   >
                     <EditIcon className="h-3.5 w-3.5" />
                     {t('agentSettings.common.edit')}
@@ -207,7 +207,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
         )}
 
         {/* Content Area */}
-        <div className="flex-1 overflow-hidden">
+        <div className="min-h-0 flex-1 overflow-auto">
           {loading ? (
             <div className="flex h-full items-center justify-center">
               <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
@@ -215,7 +215,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
           ) : !exists && !isEditing ? (
             // Mirrors the SystemPromptsPanel CLAUDE.md empty state — single "手动创建"
             // card here since INTRODUCTION.md has no AI-generation or template paths.
-            <div className="flex h-full flex-col items-center justify-center gap-6 p-6">
+            <div className="flex min-h-full flex-col items-center justify-center gap-6 py-6">
               <div className="text-center">
                 <p className="text-lg font-semibold text-[var(--ink)]">
                   {t('agentSettings.introduction.emptyTitle')}
@@ -228,7 +228,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                 <button
                   type="button"
                   onClick={handleCreate}
-                  className="group flex cursor-pointer flex-col gap-1.5 rounded-xl bg-[var(--paper-elevated)] px-4 py-3.5 text-left transition-shadow hover:shadow-sm"
+                  className="group flex cursor-pointer flex-col gap-1.5 rounded-xl border border-[var(--line)] px-4 py-3.5 text-left hover:bg-[var(--hover-bg)]"
                 >
                   <div className="flex items-center gap-2">
                     <EditIcon className="h-4 w-4 shrink-0 text-amber-500" />
@@ -249,7 +249,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
               />
             </div>
           ) : (
-            <div className="h-full overflow-auto bg-[var(--paper-elevated)] p-6">
+            <div className="h-full overflow-auto">
               {content.trim() ? (
                 <div className="introduction-content">
                   <Markdown raw>{content}</Markdown>

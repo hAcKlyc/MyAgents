@@ -14,7 +14,27 @@ export function normalizeGlobalSidebarWidth(value: unknown): number {
 
 export type GlobalSidebarPreferredMode = 'expanded' | 'rail';
 
+export const DEFAULT_NAV_ORDER = ['tasks', 'capabilities', 'agentnetwork', 'more', 'records', 'space', 'bot', 'teamai'] as const;
+export type NavId = typeof DEFAULT_NAV_ORDER[number];
+
+export function normalizeNavOrder(raw: unknown): NavId[] {
+  if (!Array.isArray(raw) || !raw.includes('more')) return [...DEFAULT_NAV_ORDER];
+  const ids = new Set<NavId>(raw.filter(id => DEFAULT_NAV_ORDER.includes(id)));
+  if (ids.size < 2) return [...DEFAULT_NAV_ORDER];
+  return [...new Set([...ids, ...DEFAULT_NAV_ORDER])];
+}
+
+// Hidden conditional entries keep their slots when the visible rows are reordered.
+export function moveNavItem(order: NavId[], visible: NavId[], from: number, to: number) {
+  if (from === to || !visible[from] || !visible[to]) return order;
+  const moved = [...visible];
+  moved.splice(to, 0, ...moved.splice(from, 1));
+  let index = 0;
+  return order.map(id => visible.includes(id) ? moved[index++] : id);
+}
+
 export interface GlobalSidebarPreferenceV1 {
+  navOrder?: NavId[];
   version: 1;
   preferredMode: GlobalSidebarPreferredMode;
   expandedWidth: number;
@@ -55,6 +75,7 @@ export function parseGlobalSidebarPreference(value: unknown): GlobalSidebarPrefe
 
   return {
     version: 1,
+    ...(value.navOrder !== undefined && { navOrder: normalizeNavOrder(value.navOrder) }),
     preferredMode: value.preferredMode,
     expandedWidth: normalizeGlobalSidebarWidth(value.expandedWidth),
     expandedWorkspaceKeys: normalizeWorkspaceKeys(value.expandedWorkspaceKeys),

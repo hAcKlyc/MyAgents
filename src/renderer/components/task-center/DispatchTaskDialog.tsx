@@ -9,23 +9,15 @@ import { isNotificationTargetComplete } from '@/../shared/types/task';
 //
 // v0.2.4 chrome refactor: shares PanelHeader / FormSection / PanelFooter /
 // Toggle with TaskEditPanel + TaskDetailOverlay. Width matched to the
-// detail overlay (780px) so create → edit feels continuous. Notification
+// detail overlay so create → edit feels continuous. Notification
 // UI now reuses the shared NotificationConfigEditor instead of an
 // inline copy that drifted on toggle dimensions and label wording.
 
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  ActivityIcon,
-  BellIcon,
-  ClockIcon,
-  FlagIcon,
-  ZapIcon,
-} from '@/components/icons';
 import CustomSelect from '@/components/CustomSelect';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
-import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { useConfig } from '@/hooks/useConfig';
 import { useTaskCenterData } from '@/hooks/useTaskCenterData';
 import { useToast } from '@/components/Toast';
@@ -56,7 +48,8 @@ import {
   PanelFooter,
   PanelHeader,
   SECTION_DIVIDER,
-  SECTION_GAP,
+  TASK_PANEL,
+  TaskFormColumns,
   usePanelKeys,
 } from './editors/PanelChrome';
 import { extractErrorMessage } from './errors';
@@ -92,11 +85,10 @@ export function DispatchTaskDialog({
   const toast = useToast();
   const { config, projects, providers } = useConfig();
   const { sessions } = useTaskCenterData({ isActive: true });
-  useCloseLayer(() => {
-    onClose();
-    return true;
-  }, 200);
-
+  const [busy, setBusy] = useState(false);
+  const requestClose = useCallback(() => {
+    if (!busy) onClose();
+  }, [busy, onClose]);
   const visibleProjects = useMemo(
     () => projects.filter(isProjectActiveForUser),
     [projects],
@@ -169,8 +161,6 @@ export function DispatchTaskDialog({
   const [advRuntimeConfig, setAdvRuntimeConfig] = useState<RuntimeConfig | undefined>(undefined);
   const [advPermissionMode, setAdvPermissionMode] = useState<string | undefined>(undefined);
   const [advMcpEnabledServers, setAdvMcpEnabledServers] = useState<string[] | undefined>(undefined);
-
-  const [busy, setBusy] = useState(false);
 
   // Keep runMode aligned with PRD §9.2 defaults when the user flips modes.
   useEffect(() => {
@@ -432,21 +422,21 @@ export function DispatchTaskDialog({
   // Esc closes, Cmd/Ctrl+Enter submits. Disabled flag mirrors the primary
   // button so a half-filled form can't be submitted via shortcut.
   usePanelKeys({
-    onClose,
+    zIndex: 210,
+    onClose: requestClose,
     onSubmit: handlePrimary,
     disabled: errors.length > 0 || busy,
   });
 
   return (
-    <OverlayBackdrop onClose={onClose} className="z-[200]">
+    <OverlayBackdrop portal onClose={requestClose} className="z-[210]">
       <div
         role="dialog"
         aria-modal="true"
         aria-label={t('dispatch.titleNew')}
-        className="flex max-h-[85vh] w-[min(780px,92vw)] flex-col rounded-[var(--radius-2xl)] bg-[var(--paper-elevated)] shadow-2xl"
+        className={mode === 'manual' ? TASK_PANEL : 'flex max-h-[90dvh] w-[min(650px,94vw)] flex-col overflow-hidden rounded-2xl bg-[var(--paper-elevated)] shadow-2xl'}
       >
         <PanelHeader
-          icon={ZapIcon}
           title={t('dispatch.titleNew')}
           trailing={(
             <div className="flex rounded-lg bg-[var(--paper-inset)] p-0.5" role="tablist" aria-label={t('dispatch.createMode')}>
@@ -472,7 +462,7 @@ export function DispatchTaskDialog({
               ))}
             </div>
           )}
-          onClose={onClose}
+          onClose={requestClose}
           closeTitle={t('dispatch.closeEsc')}
         />
 
@@ -481,10 +471,10 @@ export function DispatchTaskDialog({
           id="task-create-tabpanel"
           role="tabpanel"
           aria-labelledby={`task-create-tab-${mode}`}
-          className={`flex-1 overflow-y-auto px-6 py-6 ${SECTION_GAP}`}
+          className="flex min-h-0 flex-1 flex-col"
         >
           {mode === 'smart' ? (
-            <div className="space-y-5">
+            <div className="space-y-4 overflow-y-auto p-6 max-sm:p-4">
               <div>
                 <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
                   {t('dispatch.agentWorkspace')}
@@ -498,174 +488,172 @@ export function DispatchTaskDialog({
                 />
               </div>
               <textarea
+                aria-label={t('dispatch.goal')}
                 value={smartPrompt}
                 onChange={(event) => setSmartPrompt(event.target.value)}
                 rows={12}
                 autoFocus
                 placeholder={t('dispatch.smartPlaceholder')}
-                className={`${INPUT_CLS} min-h-[280px] resize-y text-sm leading-6`}
+                className={`${INPUT_CLS} h-[clamp(150px,24vh,240px)] min-h-32 resize-y text-sm leading-6`}
               />
             </div>
           ) : (
-          <>
-          <div className="space-y-5">
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
-                {t('dispatch.name')}
-              </label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                maxLength={MAX_NAME_LEN}
-                placeholder={t('dispatch.namePlaceholder')}
-                className={INPUT_CLS}
-              />
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
-                {t('dispatch.taskMd')}
-              </label>
-              <textarea
-                value={taskMd}
-                onChange={(e) => setTaskMd(e.target.value)}
-                rows={12}
-                placeholder={t('dispatch.taskMdPlaceholder')}
-                className={`${INPUT_CLS} resize-y font-mono text-sm`}
-              />
-            </div>
-
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
-                {t('dispatch.workspace')}
-              </label>
-              <CustomSelect
-                value={workspacePath}
-                options={projectOptions}
-                onChange={setWorkspacePath}
-                placeholder={t('dispatch.workspacePlaceholder')}
-                size="md"
-              />
-              <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
-                {t('dispatch.workspaceHint')}
-              </p>
-            </div>
-
-            {/* 高级配置 — runtime / provider / model / permission / MCP overrides */}
-            <TaskAdvancedConfigEditor
-              workspacePath={workspace?.path}
-              runtime={advRuntime}
-              setRuntime={setAdvRuntime}
-              providerId={advProviderId}
-              setProviderId={setAdvProviderId}
-              model={advModel}
-              setModel={setAdvModel}
-              runtimeConfig={advRuntimeConfig}
-              setRuntimeConfig={setAdvRuntimeConfig}
-              permissionMode={advPermissionMode}
-              setPermissionMode={setAdvPermissionMode}
-              mcpEnabledServers={advMcpEnabledServers}
-              setMcpEnabledServers={setAdvMcpEnabledServers}
-            />
-
-          </div>
-
-          <div className={SECTION_DIVIDER} />
-
-          {/* 执行模式 */}
-          <FormSection icon={ClockIcon} title={t('dispatch.sectionExecution')}>
-            <ExecutionModeEditor
-              executionMode={executionMode}
-              setExecutionMode={setExecutionMode}
-              runMode={runMode}
-              setRunMode={(next) => {
-                setRunMode(next);
-                if (next === 'single-session' && !preselectedSessionId) {
-                  const current = sessionOptions.find((option) => option.value === currentSessionId);
-                  setPreselectedSessionId(current?.value ?? '');
-                }
-              }}
-              atDateTime={atDateTime}
-              setAtDateTime={setAtDateTime}
-              intervalMinutes={intervalMinutes}
-              setIntervalMinutes={setIntervalMinutes}
-              cronExpression={cronExpression}
-              setCronExpression={setCronExpression}
-              cronTimezone={cronTimezone}
-              setCronTimezone={setCronTimezone}
-              showSessionStrategy={isRecurring}
-            />
-            {isRecurring && runMode === 'single-session' && !isLoop && (
-              <div className="mt-5">
-                <label className="mb-2 block text-sm font-medium text-[var(--ink-secondary)]">
-                  {t('trigger.targetSession')}
+          <TaskFormColumns
+            settings={
+              <>
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
+                    {t('dispatch.workspace')}
+                  </label>
+                  <CustomSelect
+                    value={workspacePath}
+                    options={projectOptions}
+                    onChange={setWorkspacePath}
+                    placeholder={t('dispatch.workspacePlaceholder')}
+                    size="md"
+                  />
+                </div>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('dispatch.sectionNotifications')}>
+                  <NotificationConfigEditor
+                    value={notification}
+                    onChange={setNotification}
+                    workspacePath={workspace?.path}
+                    workspaceId={workspace?.id}
+                    defaultPrimarySession
+                    showDeliveryHint={false}
+                  />
+                </FormSection>
+                <div className={SECTION_DIVIDER} />
+                <TaskAdvancedConfigEditor
+                  workspacePath={workspace?.path}
+                  runtime={advRuntime}
+                  setRuntime={setAdvRuntime}
+                  providerId={advProviderId}
+                  setProviderId={setAdvProviderId}
+                  model={advModel}
+                  setModel={setAdvModel}
+                  runtimeConfig={advRuntimeConfig}
+                  setRuntimeConfig={setAdvRuntimeConfig}
+                  permissionMode={advPermissionMode}
+                  setPermissionMode={setAdvPermissionMode}
+                  mcpEnabledServers={advMcpEnabledServers}
+                  setMcpEnabledServers={setAdvMcpEnabledServers}
+                />
+              </>
+            }
+          >
+            <div className="space-y-5">
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
+                  {t('dispatch.name')}
                 </label>
-                <CustomSelect
-                  value={preselectedSessionId}
-                  options={sessionOptions}
-                  onChange={setPreselectedSessionId}
-                  placeholder={t('trigger.targetSessionPlaceholder')}
-                  size="md"
+                <input
+                  type="text"
+                  aria-label={t('dispatch.name')}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  maxLength={MAX_NAME_LEN}
+                  placeholder={t('dispatch.namePlaceholder')}
+                  className={INPUT_CLS}
                 />
-                <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
-                  {t('trigger.targetSessionHint')}
-                </p>
               </div>
+
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-[var(--ink-secondary)]">
+                  {t('dispatch.taskMd')}
+                </label>
+                <textarea
+                  aria-label={t('dispatch.taskMd')}
+                  value={taskMd}
+                  onChange={(e) => setTaskMd(e.target.value)}
+                  rows={12}
+                  placeholder={t('dispatch.taskMdPlaceholder')}
+                  className={`${INPUT_CLS} h-[clamp(162px,23vh,208px)] min-h-32 resize-y text-sm leading-6`}
+                />
+              </div>
+            </div>
+            <div className={SECTION_DIVIDER} />
+
+            {/* 执行模式 */}
+            <FormSection title={t('dispatch.sectionExecution')}>
+              <ExecutionModeEditor
+                executionMode={executionMode}
+                setExecutionMode={setExecutionMode}
+                runMode={runMode}
+                setRunMode={(next) => {
+                  setRunMode(next);
+                  if (next === 'single-session' && !preselectedSessionId) {
+                    const current = sessionOptions.find((option) => option.value === currentSessionId);
+                    setPreselectedSessionId(current?.value ?? '');
+                  }
+                }}
+                atDateTime={atDateTime}
+                setAtDateTime={setAtDateTime}
+                intervalMinutes={intervalMinutes}
+                setIntervalMinutes={setIntervalMinutes}
+                cronExpression={cronExpression}
+                setCronExpression={setCronExpression}
+                cronTimezone={cronTimezone}
+                setCronTimezone={setCronTimezone}
+                showSessionStrategy={isRecurring}
+              />
+              {isRecurring && runMode === 'single-session' && !isLoop && (
+                <div className="mt-5">
+                  <label className="mb-2 block text-sm font-medium text-[var(--ink-secondary)]">
+                    {t('trigger.targetSession')}
+                  </label>
+                  <CustomSelect
+                    value={preselectedSessionId}
+                    options={sessionOptions}
+                    onChange={setPreselectedSessionId}
+                    placeholder={t('trigger.targetSessionPlaceholder')}
+                    size="md"
+                  />
+                  <p className="mt-1.5 text-xs text-[var(--ink-muted)]">{t('trigger.targetSessionHint')}</p>
+                </div>
+              )}
+            </FormSection>
+
+            {isRecurring && (
+              <>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('trigger.sectionTitle')}>
+                  <TriggerEditor
+                    value={trigger}
+                    workspacePath={workspace?.path ?? ''}
+                    onChange={setTrigger}
+                    onValidityChange={setTriggerValid}
+                  />
+                </FormSection>
+              </>
             )}
-          </FormSection>
 
-          {isRecurring && (
-            <>
-              <div className={SECTION_DIVIDER} />
-              <FormSection icon={ActivityIcon} title={t('trigger.sectionTitle')}>
-                <TriggerEditor
-                  value={trigger}
-                  workspacePath={workspace?.path ?? ''}
-                  onChange={setTrigger}
-                  onValidityChange={setTriggerValid}
-                />
-              </FormSection>
-            </>
-          )}
-
-          {showEndConditions && (
-            <>
-              <div className={SECTION_DIVIDER} />
-              <FormSection icon={FlagIcon} title={t('dispatch.sectionEndConditions')}>
-                <EndConditionsEditor
-                  mode={endConditionMode}
-                  setMode={setEndConditionMode}
-                  deadline={deadline}
-                  setDeadline={setDeadline}
-                  maxExecutions={maxExecutions}
-                  setMaxExecutions={setMaxExecutions}
-                  aiCanExit={aiCanExit}
-                  setAiCanExit={setAiCanExit}
-                />
-              </FormSection>
-            </>
-          )}
-
-          <div className={SECTION_DIVIDER} />
-
-          {/* 通知 */}
-          <FormSection icon={BellIcon} title={t('dispatch.sectionNotifications')}>
-            <NotificationConfigEditor
-              value={notification}
-              onChange={setNotification}
-              workspacePath={workspace?.path}
-              workspaceId={workspace?.id}
-              defaultPrimarySession
-            />
-          </FormSection>
-          </>
+            {showEndConditions && (
+              <>
+                <div className={SECTION_DIVIDER} />
+                <FormSection title={t('dispatch.sectionEndConditions')}>
+                  <EndConditionsEditor
+                    mode={endConditionMode}
+                    setMode={setEndConditionMode}
+                    deadline={deadline}
+                    setDeadline={setDeadline}
+                    maxExecutions={maxExecutions}
+                    setMaxExecutions={setMaxExecutions}
+                    aiCanExit={aiCanExit}
+                    setAiCanExit={setAiCanExit}
+                  />
+                </FormSection>
+              </>
+            )}
+          </TaskFormColumns>
           )}
         </div>
 
         <PanelFooter
-          error={errors[0] ?? null}
-          onCancel={onClose}
+          error={mode === 'manual' && (name.trim() || taskMd.trim()) ? errors[0] : null}
+          hint={mode === 'smart' ? t('dispatch.discussHint') : undefined}
+          onCancel={requestClose}
           onSubmit={() => void handlePrimary()}
           busy={busy}
           disabled={errors.length > 0}

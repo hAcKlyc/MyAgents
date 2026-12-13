@@ -5987,7 +5987,44 @@ export function buildRequestBody(
     if (action === 'channel') {
       const channelAction = rest[0] || 'list'; // list | add | remove
       if (channelAction === 'list') return { agentId: requirePositional(rest[1] ?? flags.agentId as string | undefined, 'agent-id', 'agent channel list', 'agent') };
-      if (channelAction === 'add') return { agentId: rest[1] || flags.agentId, channel: stripGlobalFlags(flags) };
+      if (channelAction === 'add') {
+        const { agentId, ...channel } = stripGlobalFlags(flags);
+        if (typeof channel.enabled === 'string') {
+          channel.enabled = parseInlineBooleanFlag('enabled', channel.enabled);
+        }
+        if (channel.type === 'feishu' || channel.type === 'dingtalk') {
+          const [idKey, secretKey] = channel.type === 'feishu'
+            ? ['feishuAppId', 'feishuAppSecret'] as const
+            : ['dingtalkClientId', 'dingtalkClientSecret'] as const;
+          // Accept either complete pair. Never combine credentials from two sets.
+          const specific = idKey in channel || secretKey in channel;
+          const appId = channel[specific ? idKey : 'appId'];
+          const appSecret = channel[specific ? secretKey : 'appSecret'];
+          if (typeof appId !== 'string' || !appId.trim() || typeof appSecret !== 'string' || !appSecret.trim()) {
+            return exitAgentCliError(flags, {
+              code: 'ARGUMENT_INVALID',
+              error: 'Both --app-id and --app-secret are required for this channel.',
+              suggestedCommand: 'myagents agent channel add --help',
+            });
+          }
+          delete channel.appId;
+          delete channel.appSecret;
+          channel[idKey] = appId.trim();
+          channel[secretKey] = appSecret.trim();
+        } else if (channel.type === 'telegram') {
+          const token = channel.botToken ?? channel.token;
+          if (typeof token !== 'string' || !token.trim()) {
+            return exitAgentCliError(flags, {
+              code: 'ARGUMENT_INVALID',
+              error: '--bot-token is required for Telegram.',
+              suggestedCommand: 'myagents agent channel add --help',
+            });
+          }
+          channel.botToken = token.trim();
+          delete channel.token;
+        }
+        return { agentId: rest[1] || agentId, channel };
+      }
       if (channelAction === 'remove') return { agentId: requirePositional(rest[1], 'agent-id', 'agent channel remove', 'agent'), channelId: requirePositional(rest[2], 'channel-id', 'agent channel remove', 'channel') };
       return { agentId: rest[1] };
     }

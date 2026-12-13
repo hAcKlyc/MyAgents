@@ -3265,3 +3265,36 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
     }
   });
 });
+
+describe('agent channel credentials', () => {
+  it.each(['feishu', 'dingtalk'])('preserves an explicit disabled %s channel', platform => {
+    const { flags } = parseArgs([
+      '--type', platform, '--app-id', 'test-id', '--app-secret', 'test-value', '--enabled', 'false',
+    ]);
+    expect(buildRequestBody('agent', 'channel', ['add', 'a'], flags)).toMatchObject({
+      agentId: 'a', channel: { type: platform, enabled: false },
+    });
+  });
+
+  it.each([
+    ['feishu', 'feishuAppId', 'feishuAppSecret'],
+    ['dingtalk', 'dingtalkClientId', 'dingtalkClientSecret'],
+  ])('maps documented %s flags to the connector schema', (platform, idKey, secretKey) => {
+    const native = platform === 'feishu'
+      ? ['--feishu-app-id', 'test-id', '--feishu-app-secret', 'test-value']
+      : ['--dingtalk-client-id', 'test-id', '--dingtalk-client-secret', 'test-value'];
+    for (const args of [['--app-id', 'test-id', '--app-secret', 'test-value'], native]) {
+      const { flags } = parseArgs(['--type', platform, ...args]);
+      expect(buildRequestBody('agent', 'channel', ['add', 'a'], flags)).toEqual({
+        agentId: 'a', channel: { type: platform, [idKey]: 'test-id', [secretKey]: 'test-value' },
+      });
+    }
+  });
+
+  it.each(['--token', '--bot-token'])('normalizes Telegram %s for the connector', flag => {
+    const { flags } = parseArgs(['--type', 'telegram', flag, 'fixture']);
+    expect(buildRequestBody('agent', 'channel', ['add', 'a'], flags)).toEqual({
+      agentId: 'a', channel: { type: 'telegram', botToken: 'fixture' },
+    });
+  });
+});

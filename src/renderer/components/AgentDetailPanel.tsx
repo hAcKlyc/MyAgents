@@ -10,10 +10,7 @@ import {
   LoaderIcon,
   ChevronDownIcon,
   ChevronUpIcon,
-  TrashIcon,
-  EditIcon,
   CloseIcon,
-  CheckIcon,
   PlusIcon,
 } from '@/components/icons';
 import { useCallback, useEffect, useState, useImperativeHandle, forwardRef, useRef, useMemo } from 'react';
@@ -27,6 +24,7 @@ import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import CustomSelect from '@/components/CustomSelect';
 import type { SelectOption } from '@/components/CustomSelect';
+import { CapabilityHeader } from './CapabilityDocument';
 import Markdown from '@/components/Markdown';
 import MonacoEditor from '@/components/MonacoEditor';
 import { Popover } from '@/components/ui/Popover';
@@ -249,7 +247,6 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
         }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-        const isInTabContext = !!tabState;
         const [loading, setLoading] = useState(true);
         const [saving, setSaving] = useState(false);
         const [agent, setAgent] = useState<AgentDetail | null>(null);
@@ -295,7 +292,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 try {
                     // Workspace context: project + user skills; Global context: user only
                     const scopeParam = scope === 'project' ? 'all' : 'user';
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir)
+                    const agentDirParam = (scope === 'project' && agentDir)
                         ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const res = await api.get<{ success: boolean; skills: Array<{ name: string; folderName: string; enabled?: boolean }> }>(
                         `/api/skills?scope=${scopeParam}${agentDirParam}`
@@ -306,7 +303,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 } catch { /* ignore — suggestions are optional */ }
             };
             void fetchSkills();
-        }, [api, scope, isInTabContext, agentDir]);
+        }, [api, scope, agentDir]);
 
         // Model options for CustomSelect
         const modelOptions = useMemo<SelectOption[]>(() => [
@@ -339,7 +336,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             const loadAgent = async () => {
                 setLoading(true);
                 try {
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const response = await api.get<{ success: boolean; agent: AgentDetail; error?: string }>(
                         `/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                     );
@@ -381,7 +378,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 }
             };
             loadAgent();
-        }, [name, scope, agentDir, startInEditMode, api, isInTabContext, t]);
+        }, [name, scope, agentDir, startInEditMode, api, t]);
 
         const handleEdit = useCallback((field?: 'name' | 'description' | 'body') => {
             setFocusField(field || 'name');
@@ -401,7 +398,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
         const handleCancel = useCallback(async () => {
             if (isNewAgent) {
                 try {
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     await api.delete<{ success: boolean }>(`/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`);
                 } catch { /* ignore */ }
                 onDeleted();
@@ -419,7 +416,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 setHooksYaml(originalHooksYaml);
                 setIsEditing(false);
             }
-        }, [isNewAgent, name, scope, agentDir, originalAgentName, originalDescription, originalBody, originalModel, originalTools, originalDisallowedTools, originalMaxTurns, originalPermissionMode, originalMemory, originalSkills, originalHooksYaml, onDeleted, api, isInTabContext]);
+        }, [isNewAgent, name, scope, agentDir, originalAgentName, originalDescription, originalBody, originalModel, originalTools, originalDisallowedTools, originalMaxTurns, originalPermissionMode, originalMemory, originalSkills, originalHooksYaml, onDeleted, api]);
 
         const expectedFolderName = agentName.trim() ? sanitizeFolderName(agentName.trim()) : '';
 
@@ -466,9 +463,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 // (handled in the body write), just not the surrounding file.
                 const shouldRename = canRename && nameWasModified && newFolderName && newFolderName !== agent.folderName;
 
-                const payload = isInTabContext
-                    ? { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}) }
-                    : { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+                const payload = { scope, frontmatter, body, ...(shouldRename ? { newFolderName } : {}), ...(scope === 'project' && agentDir ? { agentDir } : {}) };
 
                 const response = await api.put<{
                     success: boolean;
@@ -505,13 +500,13 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             } finally {
                 setSaving(false);
             }
-        }, [agent, canRename, agentName, description, body, model, toolsTags, disallowedToolsTags, maxTurns, permissionMode, memory, skillsTags, hooksYaml, name, scope, agentDir, originalAgentName, onSaved, api, isInTabContext, t]);
+        }, [agent, canRename, agentName, description, body, model, toolsTags, disallowedToolsTags, maxTurns, permissionMode, memory, skillsTags, hooksYaml, name, scope, agentDir, originalAgentName, onSaved, api, t]);
 
         const handleDelete = useCallback(async () => {
             if (!agent) return;
             setDeleting(true);
             try {
-                const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                 const response = await api.delete<{ success: boolean; error?: string }>(
                     `/api/agent/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                 );
@@ -528,7 +523,7 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                 setDeleting(false);
                 setShowDeleteConfirm(false);
             }
-        }, [agent, name, scope, agentDir, onDeleted, api, isInTabContext, t]);
+        }, [agent, name, scope, agentDir, onDeleted, api, t]);
 
         if (loading) {
             return (
@@ -546,37 +541,21 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
             );
         }
 
+        const header = (
+            <CapabilityHeader workspace={!!agentDir} kind="agent" scope={scope} title={agentName || name}
+                path={agent.path} editing={isEditing} saving={saving} onEdit={() => handleEdit()}
+                onDelete={() => setShowDeleteConfirm(true)} onCancel={handleCancel} onSave={handleSave} />
+        );
+
         // Preview mode
         if (!isEditing) {
             return (
-                <div className="flex h-full flex-col">
-                    {/* Header */}
-                    <div className="border-b border-[var(--line)] px-6 py-4">
-                        <div className="flex items-center justify-between">
-                            <div className="min-w-0 flex-1">
-                                <h2 className="truncate text-lg font-semibold text-[var(--ink)]">{agentName}</h2>
-                                {description && (
-                                    <p className="mt-1 text-sm text-[var(--ink-muted)]">{description}</p>
-                                )}
-                            </div>
-                            <div className="ml-4 flex items-center gap-2">
-                                <button
-                                    onClick={() => handleEdit()}
-                                    className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-                                >
-                                    <EditIcon className="h-3.5 w-3.5" />
-                                    {t('agentSettings.common.edit')}
-                                </button>
-                                <button
-                                    onClick={() => setShowDeleteConfirm(true)}
-                                    className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--error)] hover:bg-[var(--error-bg)] hover:text-[var(--error)]"
-                                >
-                                    <TrashIcon className="h-3.5 w-3.5" />
-                                </button>
-                            </div>
-                        </div>
+                <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
+                    {header}
+                    <div className="flex-1 overflow-y-auto overscroll-contain py-5">
+                        {description && <p className="select-text whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink-muted)] [overflow-wrap:anywhere]">{description}</p>}
                         {/* Badges */}
-                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <div className="my-3 flex flex-wrap items-center gap-2 empty:hidden">
                             {model && isAnthropicProvider && (
                                 <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
                                     {t('agentSettings.agentDetail.modelBadge', { model })}
@@ -594,13 +573,11 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
                             )}
                             {skillsTags.length > 0 && (
                                 <span className="rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                                    Skills: {skillsTags.length}
+                                    {t('agentSettings.agentDetail.skillsBadge', { count: skillsTags.length })}
                                 </span>
                             )}
                         </div>
-                    </div>
-                    {/* Body preview */}
-                    <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-4">
+                        {/* Body preview */}
                         {body ? (
                             <div className="ai-message-content text-[var(--ink)]" onClick={() => handleEdit('body')}>
                                 <Markdown>{body}</Markdown>
@@ -630,33 +607,10 @@ const AgentDetailPanel = forwardRef<AgentDetailPanelRef, AgentDetailPanelProps>(
 
         // Edit mode
         return (
-            <div className="flex h-full flex-col">
-                {/* Edit Header */}
-                <div className="border-b border-[var(--line)] px-6 py-3">
-                    <div className="flex items-center justify-between">
-                        <span className="text-sm font-medium text-[var(--ink-muted)]">{t('agentSettings.agentDetail.editSubAgent')}</span>
-                        <div className="flex items-center gap-2">
-                            <button
-                                onClick={handleCancel}
-                                className="flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
-                            >
-                                <CloseIcon className="h-3.5 w-3.5" />
-                                {t('agentSettings.common.cancel')}
-                            </button>
-                            <button
-                                onClick={handleSave}
-                                disabled={saving}
-                                className="flex items-center gap-1 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
-                            >
-                                {saving ? <LoaderIcon className="h-3.5 w-3.5 animate-spin" /> : <CheckIcon className="h-3.5 w-3.5" />}
-                                {t('agentSettings.common.save')}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
+            <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
+                {header}
                 {/* Edit Form */}
-                <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-4 space-y-4">
+                <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain py-5">
                     {/* Name */}
                     <div>
                         <label className="mb-1 block text-sm font-medium text-[var(--ink-muted)]">{t('agentSettings.common.name')}</label>

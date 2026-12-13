@@ -86,7 +86,7 @@ describe('AudioRecordCard', () => {
     expect(onDiscuss).toHaveBeenCalledWith(RECORD, 'workspace-1');
   });
 
-  it('matches text Record date, hover action, icon, and width hierarchy', () => {
+  it('keeps the recording identity in the background and exposes source, status and duration', () => {
     const dateNow = vi
       .spyOn(Date, 'now')
       .mockReturnValue(RECORD.createdAt + 8 * 60 * 60 * 1_000);
@@ -105,10 +105,71 @@ describe('AudioRecordCard', () => {
     expect(discussButton).not.toHaveClass('absolute');
     const card = container.querySelector('article');
     expect(card).toHaveClass('w-full', 'max-w-full', 'overflow-hidden');
-    const mic = container.querySelector('.app-icon-mic');
-    expect(mic).toHaveClass('h-3.5', 'w-3.5');
+    expect(card).toHaveClass('record-audio');
+    expect(card?.querySelector('.app-icon-mic, audio, img')).toBeNull();
+    expect(screen.getByText('麦克风')).toBeVisible();
+    expect(screen.getByText('已转写')).toBeVisible();
+    expect(card).toHaveAccessibleDescription(/麦克风.*已转写.*01:05/);
 
     dateNow.mockRestore();
+  });
+
+  it('filters by tag without navigating and formats long recordings like the detail player', async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const onTagClick = vi.fn();
+    render(
+      <AudioRecordCard
+        record={{
+          ...RECORD,
+          tags: ['例会'],
+          audio: {
+            ...RECORD.audio!,
+            mediaDurationMs: 3_665_000,
+            tracks: ['microphone', 'system', 'mixed'],
+            transcriptionStatus: 'failed',
+          },
+        }}
+        onOpen={onOpen}
+        onArchive={vi.fn()}
+        onDelete={vi.fn()}
+        onTagClick={onTagClick}
+      />,
+    );
+    expect(screen.getByText('麦克风 + 系统声音')).toBeVisible();
+    expect(screen.getByText('转写失败')).toBeVisible();
+    expect(screen.getByText('01:01:05')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '#例会' }));
+    expect(onTagClick).toHaveBeenCalledWith('例会');
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('uses the matching live snapshot for elapsed time and capture status', async () => {
+    const onOpen = vi.fn();
+    render(
+      <AudioRecordCard
+        record={RECORD}
+        activeRecordingSnapshot={{
+          recordId: RECORD.id,
+          captureStatus: 'paused',
+          mediaDurationMs: 151_000,
+          revision: 3,
+          generation: 1,
+          startedAtWallTime: RECORD.createdAt,
+          pausedWallMs: 500,
+          sources: [],
+          sourceActivity: [],
+          warnings: [],
+        }}
+        onOpen={onOpen}
+        onArchive={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('已暂停')).toBeVisible();
+    expect(screen.queryByText('已转写')).toBeNull();
+    await userEvent.setup().click(screen.getByText('02:31'));
+    expect(onOpen).toHaveBeenCalledWith(RECORD.id, undefined, true);
   });
 
   it('opens a search hit at its indexed media time', async () => {
@@ -132,6 +193,7 @@ describe('AudioRecordCard', () => {
 
     await user.click(screen.getByRole('button', { name: /Weekly meeting/ }));
     expect(onOpen).toHaveBeenCalledWith(RECORD.id, 42_000, false);
+    expect(screen.getByText('00:42')).toBeVisible();
     expect(screen.getByText('Alice: roadmap decision')).toBeInTheDocument();
   });
 

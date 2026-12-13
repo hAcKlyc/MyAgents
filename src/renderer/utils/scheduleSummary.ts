@@ -141,7 +141,7 @@ function formatRelativeFuture(deltaMs: number, locale: SupportedLocale): string 
   return `约 ${days} 天`;
 }
 
-function formatInterval(mins: number, locale: SupportedLocale): string {
+export function formatInterval(mins: number, locale: SupportedLocale): string {
   if (locale === 'en-US') {
     if (mins % (24 * 60) === 0) {
       const days = mins / (24 * 60);
@@ -159,7 +159,7 @@ function formatInterval(mins: number, locale: SupportedLocale): string {
 }
 
 async function describeCron(expr: string, locale: SupportedLocale): Promise<string | null> {
-  // Prefer the "speakable Chinese" humanizer (shared with TaskCardItem) so
+  // Prefer the "speakable Chinese" humanizer (shared with TaskListRow) so
   // the card meta-row and the overlay headline read identically — "每天上午
   // 11 点" instead of cronstrue's stiff "在 8:00, 每天". humanizeCron
   // returns null for exotic cron shapes (ranges, steps, yearly), which

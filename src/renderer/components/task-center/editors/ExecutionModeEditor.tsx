@@ -15,7 +15,7 @@
 // CronExpressionInput the "高级" path always used. One component, one chip
 // row, one mental model.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   CalendarIcon,
@@ -119,14 +119,6 @@ export function ExecutionModeEditor({
     [setCronExpression, setCronTimezone],
   );
 
-  const currentDescription = useMemo(
-    () => {
-      const tab = EXECUTION_TABS.find((item) => item.value === executionMode);
-      return tab ? t(tab.descriptionKey) : '';
-    },
-    [executionMode, t],
-  );
-
   // Pinned "now + 60s" — lazy-init so the `<input type=datetime-local>`
   // `min` attribute is stable across renders without calling the impure
   // `Date.now()` directly inside render. A stale floor by a few minutes is
@@ -145,6 +137,8 @@ export function ExecutionModeEditor({
             <button
               key={tab.value}
               type="button"
+              title={t(tab.descriptionKey)}
+              aria-pressed={active}
               disabled={disabled}
               onClick={() => setExecutionMode(tab.value)}
               className={`flex flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] px-3 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -159,7 +153,6 @@ export function ExecutionModeEditor({
           );
         })}
       </div>
-      <p className="mt-2.5 text-sm text-[var(--ink-muted)]">{currentDescription}</p>
 
       {isScheduled && (
         <div className="mt-5">

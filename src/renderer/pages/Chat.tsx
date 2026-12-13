@@ -1,3 +1,4 @@
+import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
@@ -119,6 +120,7 @@ import { useTabState, useTabActive } from '@/context/TabContext';
 import { resolveSessionRestorePresentation } from '@/context/sessionRestoreGuards';
 import { useChatScrollController } from '@/hooks/useChatScrollController';
 import { useChatScrollModel } from '@/hooks/useChatScrollModel';
+import { readChatViewport } from '@/utils/chatScrollGeometry';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
 import { useProjectCapabilities } from '@/hooks/useProjectCapabilities';
 import {
@@ -235,11 +237,13 @@ import {
 import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeBackedProvider,
+  MANAGED_CODEX_EXECUTION_BOUNDARY,
   managedCodexAgentModel, managedCodexAgentPermission,
   projectManagedCodexPermissionToRuntime,
   runtimeBackedProviderPermissionMode,
   toProviderExecutionIntent,
   type RuntimeBackedProviderIdentity,
+  type ProviderExecutionBoundary,
   type ProviderExecutionIntent,
 } from '../../shared/providerExecution';
 import type { SessionOrigin } from '../../shared/session-origin';
@@ -377,13 +381,13 @@ function buildProviderExecutionIntent(
 }
 
 function isRuntimeBackedIntent(
-  intent: ProviderExecutionIntent | undefined,
+  intent: ProviderExecutionBoundary | undefined,
 ): boolean {
   return intent?.kind === 'runtime-backed-provider';
 }
 
 function isCodexSubscriptionIntent(
-  intent: ProviderExecutionIntent | undefined,
+  intent: ProviderExecutionBoundary | undefined,
 ): boolean {
   return (
     intent?.kind === 'runtime-backed-provider' &&
@@ -403,7 +407,7 @@ function buildProviderSwitchDialogCopy(
   args: {
     currentProvider?: Pick<Provider, 'id' | 'name'>;
     targetProvider?: Pick<Provider, 'id' | 'name'>;
-    currentIntent?: ProviderExecutionIntent;
+    currentIntent?: ProviderExecutionBoundary;
     targetIntent?: ProviderExecutionIntent;
     targetModel?: string;
     targetProviderId?: string;
@@ -577,7 +581,7 @@ const SessionTitleEditor = forwardRef<
         />
       ) : (
         <span
-          className="block truncate cursor-pointer px-1.5 py-0.5 text-sm font-medium text-[var(--ink-subtle)] hover:text-[var(--ink)] transition-colors"
+          className="block truncate cursor-pointer px-1.5 py-0.5 text-sm font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] transition-colors"
           onClick={() => setEditing(true)}
           title={t('shell.sessionTitle.renameTitle')}
         >
@@ -904,13 +908,14 @@ export default function Chat({
     selectedProviderAvailable,
     fallbackProvider,
   });
+  // A retired model can invalidate the picker selection without changing
+  // which provider owns the history. Never substitute the Agent's defaults.
   const currentProviderForHistory = sessionSnapshotOwnsConfig
-    ? selectedProviderExact
+    ? selectedProviderExact ?? providerUiProviders.find(provider => provider.id === sessionMeta.providerId)
     : currentProvider;
-  const builtinSnapshotProviderHistoryUnknown =
+  const integratedSnapshotProviderHistoryUnknown =
     sessionSnapshotOwnsConfig &&
-    sessionSnapshotRuntime === 'builtin' &&
-    !!sessionMeta?.model &&
+    (sessionSnapshotRuntime === 'dsh' || (sessionSnapshotRuntime === 'builtin' && !!sessionMeta.model)) &&
     !currentProviderForHistory;
   const builtinSnapshotProviderSelectionIncomplete =
     sessionSnapshotOwnsConfig &&
@@ -1470,12 +1475,18 @@ export default function Chat({
       return undefined;
     }
   }, [currentProvider, selectedModel]);
-  const currentProviderExecutionIntent = useMemo(
+  const historyUsesManagedCodex = sessionSnapshotOwnsConfig
+    ? sessionSnapshotIsManagedProvider
+    : managedProviderRuntimeActive;
+  const currentProviderBoundary = useMemo(
     () =>
       sessionMeta?.providerExecutionIdentity ??
-      buildProviderExecutionIntent(currentProviderForHistory, selectedModel),
+      (historyUsesManagedCodex
+        ? MANAGED_CODEX_EXECUTION_BOUNDARY
+        : buildProviderExecutionIntent(currentProviderForHistory, selectedModel)),
     [
       sessionMeta?.providerExecutionIdentity,
+      historyUsesManagedCodex,
       currentProviderForHistory,
       selectedModel,
     ],
@@ -4077,7 +4088,6 @@ export default function Chat({
             (sidecarRuntime === 'codex' && !sidecarIsManagedProvider);
           const latestSnapshot = sessionMetaRef.current;
           const latestOwnedSnapshot =
-            (sidecarIsManagedProvider || sidecarUsesCliSettings) &&
             latestSnapshot?.id === adoptingSessionId &&
             latestSnapshot.configSnapshotAt
               ? latestSnapshot
@@ -4094,15 +4104,16 @@ export default function Chat({
             session: config,
             runtime: sidecarRuntime,
           });
-          const adoptedModel = preferChangedSnapshotValue(
-            managedProviderSnapshotModel(
-              adoptingSnapshot ?? {}, adoptingSnapshot?.model,
-            ),
-            managedProviderSnapshotModel(
-              latestOwnedSnapshot ?? {}, latestOwnedSnapshot?.model,
-            ),
-            managedProviderSnapshotModel(config, config.model ?? undefined),
+          // A provider and its model form one selection. During adoption a
+          // user can switch providers with the same model ID or clear a pin.
+          const beforeModel = managedProviderSnapshotModel(adoptingSnapshot ?? {}, adoptingSnapshot?.model);
+          const latestModel = managedProviderSnapshotModel(latestOwnedSnapshot ?? {}, latestOwnedSnapshot?.model);
+          const selectionChanged = latestOwnedSnapshot && (
+            latestModel !== beforeModel || latestOwnedSnapshot.providerId !== adoptingSnapshot?.providerId
           );
+          const adoptedModel = selectionChanged
+            ? latestModel
+            : managedProviderSnapshotModel(config, config.model ?? undefined);
           const ownedCliConfig = sidecarUsesCliSettings ? latestOwnedSnapshot : undefined;
           const adoptedPermission = sidecarIsManagedProvider
             ? preferChangedSnapshotValue(
@@ -4122,7 +4133,7 @@ export default function Chat({
           if (sidecarUsesCliSettings) {
             const selectedModel = ownedCliConfig ? ownedCliConfig.model : adoptedModel;
             setRuntimeModel(coerceExternalRuntimeModelForUi(selectedModel, sidecarRuntime));
-          } else if (adoptedModel) {
+          } else if (adoptedModel || selectionChanged) {
             if (sidecarUsesProviderPicker) {
               setSelectedModel(adoptedModel);
             } else {
@@ -4143,7 +4154,7 @@ export default function Chat({
                 !sidecarUsesProviderPicker,
                 config.providerId,
               );
-          if (adoptedProviderId !== undefined) {
+          if (!selectionChanged && adoptedProviderId !== undefined) {
             setSelectedProviderId(adoptedProviderId);
           }
           if (ownedCliConfig) {
@@ -4389,18 +4400,18 @@ export default function Chat({
             targetModel,
           );
           const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-            currentIntent: currentProviderExecutionIntent,
+            currentIntent: currentProviderBoundary,
             nextIntent,
             currentProviderEnv: currentProviderHistoryEnv,
             nextProviderEnv: currentProviderForHistory
               ? toProviderHistoryEnv(currentProviderForHistory, targetModel)
               : undefined,
-            legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+            legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
           });
           if (
             !canResumeProviderHistory &&
             (messagesRef.current.length > 0 ||
-              isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+              isRuntimeBackedIntent(currentProviderBoundary) ||
               isRuntimeBackedIntent(nextIntent))
           ) {
             setPendingProviderSwitch({ providerId, model: targetModel });
@@ -4437,13 +4448,13 @@ export default function Chat({
       const model = targetModel ?? newProvider?.primaryModel;
       const nextIntent = buildProviderExecutionIntent(newProvider, model);
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-        currentIntent: currentProviderExecutionIntent,
+        currentIntent: currentProviderBoundary,
         nextIntent,
         currentProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
           : undefined,
         nextProviderEnv: toProviderHistoryEnv(newProvider, model),
-        legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+        legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
       });
 
       // Existing SDK transcripts only need a new tab when crossing provider-history
@@ -4452,7 +4463,7 @@ export default function Chat({
       if (
         !canResumeProviderHistory &&
         (messagesRef.current.length > 0 ||
-          isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+          isRuntimeBackedIntent(currentProviderBoundary) ||
           isRuntimeBackedIntent(nextIntent))
       ) {
         setPendingProviderSwitch({ providerId, model });
@@ -4501,8 +4512,8 @@ export default function Chat({
       currentProviderForHistory?.config.baseUrl,
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
-      currentProviderExecutionIntent,
-      builtinSnapshotProviderHistoryUnknown,
+      currentProviderBoundary,
+      integratedSnapshotProviderHistoryUnknown,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4543,7 +4554,7 @@ export default function Chat({
         model,
       );
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
-        currentIntent: currentProviderExecutionIntent,
+        currentIntent: currentProviderBoundary,
         nextIntent,
         currentProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
@@ -4551,14 +4562,14 @@ export default function Chat({
         nextProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, model)
           : undefined,
-        legacyCurrentProviderUnknown: builtinSnapshotProviderHistoryUnknown,
+        legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
       });
       const currentProviderId =
         effectiveSelectedProviderId ?? currentProvider?.id;
       if (
         !canResumeProviderHistory &&
         (messagesRef.current.length > 0 ||
-          isRuntimeBackedIntent(currentProviderExecutionIntent) ||
+          isRuntimeBackedIntent(currentProviderBoundary) ||
           isRuntimeBackedIntent(nextIntent)) &&
         currentProviderId
       ) {
@@ -4592,10 +4603,10 @@ export default function Chat({
       currentProviderForHistory?.config.baseUrl,
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
-      currentProviderExecutionIntent,
+      currentProviderBoundary,
       effectiveSelectedProviderId,
       currentProvider?.id,
-      builtinSnapshotProviderHistoryUnknown,
+      integratedSnapshotProviderHistoryUnknown,
       persistTabConfigChange,
       guardCronConfigMutation,
     ],
@@ -4732,7 +4743,9 @@ export default function Chat({
   // the SDK default 'high' (the query-time isSdkEffortLevel gate). Reset to
   // 'default' (persisted + pushed via the handler) so UI and wire agree.
   useEffect(() => {
-    if (inputUsesExternalRuntimeControls || !effectiveModelProvider) return;
+    // Managed Codex shares the provider picker, but its Session catalog owns effort levels.
+    if (currentRuntime !== 'builtin' && currentRuntime !== 'dsh') return;
+    if (!effectiveModelProvider) return;
     if (configDispositionRef.current !== 'push') return;
     if (reasoningEffort === 'default') return;
     if (currentRuntime === 'dsh' && reasoningEffort === 'off') return;
@@ -4751,7 +4764,6 @@ export default function Chat({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed to protocol-relevant provider fields
   }, [
-    inputUsesExternalRuntimeControls,
     effectiveModelProvider?.id,
     effectiveModelProvider?.apiProtocol,
     effectiveModelProvider?.config.baseUrl,
@@ -5192,7 +5204,7 @@ export default function Chat({
     return buildProviderSwitchDialogCopy(t, {
       currentProvider: currentProviderForHistory ?? currentProvider,
       targetProvider,
-      currentIntent: currentProviderExecutionIntent,
+      currentIntent: currentProviderBoundary,
       targetIntent,
       targetModel,
       targetProviderId: pendingProviderSwitch.providerId,
@@ -5202,7 +5214,7 @@ export default function Chat({
     providers,
     currentProviderForHistory,
     currentProvider,
-    currentProviderExecutionIntent,
+    currentProviderBoundary,
     t,
   ]);
 
@@ -5816,7 +5828,7 @@ export default function Chat({
     onStartupItemsRendered(rows);
     const scroller = scrollerRef.current;
     if (!historyTrace || !isActive || isViewportRecoveryFenced || reportedHistoryTrace.current === historyTrace || !scroller) return;
-    const viewport = scroller.getBoundingClientRect();
+    const viewport = readChatViewport(scroller);
     if (viewport.height <= 0) return;
     if (!historyTargetId || !rows.some(row => row.id === historyTargetId)) return;
     const rect = scroller.querySelector(`[data-chat-search-scope][data-message-id="${CSS.escape(historyTargetId)}"]`)?.getBoundingClientRect();
@@ -6408,7 +6420,7 @@ export default function Chat({
           data-chat-conversation
         >
           {/* Compact header - single row */}
-          <div className="relative z-10 flex h-12 flex-shrink-0 items-center justify-between bg-[var(--paper-elevated)] px-4 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-3 after:bg-gradient-to-b after:from-[var(--paper-elevated)] after:to-[var(--paper-elevated-a0)]">
+          <div data-chat-header className="relative z-10 flex shrink-0 items-center justify-between px-4">
             <div className="flex min-w-0 items-center gap-2">
               {/* Project name */}
               {agentDir && (
@@ -6590,10 +6602,11 @@ export default function Chat({
             </div>
           </div>
 
-          {/* Content area with relative positioning for floating input */}
+          {/* The conversation clips the scroller above the header. Keep this
+              inner box at the readable origin for overlays and drag targets. */}
           <div
             ref={chatContentRef}
-            className="relative flex flex-1 flex-col overflow-hidden"
+            className="relative flex min-h-0 flex-1 flex-col"
             {...dragHandlers}
           >
             {/* In-page text finder — Cmd/Ctrl+F */}
@@ -6660,26 +6673,28 @@ export default function Chat({
               would just duplicate it. notice/info-severity reasons (max_turns,
               prompt_too_long, etc.) still render alongside agentError since they
               carry actionable signals agentError doesn't. */}
-            <TerminalReasonBanner
-              reason={agentError ? null : lastTerminalReason}
-              onDismiss={() => setLastTerminalReason(null)}
-              onNewSession={handleNewSession}
-              onDiagnose={handleDiagnoseTerminalReason}
-            />
+            <div data-chat-notices className="contents">
+              <TerminalReasonBanner
+                reason={agentError ? null : lastTerminalReason}
+                onDismiss={() => setLastTerminalReason(null)}
+                onNewSession={handleNewSession}
+                onDiagnose={handleDiagnoseTerminalReason}
+              />
 
-            {/* Issue #194 — external-runtime self-diagnostic banner. Only renders
-              for actionable auth/runtime/extension failures. Normal lifecycle
-              and isolated diagnostic failures stay in diagnostics/logs. */}
-            <RuntimeDiagnosticsBanner
-              diagnostics={runtimeDiagnostics}
-              onDiagnose={handleDiagnoseRuntimeDiagnostics}
-            />
+              {/* Issue #194 — external-runtime self-diagnostic banner. Only renders
+                for actionable auth/runtime/extension failures. Normal lifecycle
+                and isolated diagnostic failures stay in diagnostics/logs. */}
+              <RuntimeDiagnosticsBanner
+                diagnostics={runtimeDiagnostics}
+                onDiagnose={handleDiagnoseRuntimeDiagnostics}
+              />
 
-            {discussionId && <TaskDiscussionRecovery discussionId={discussionId} messages={historyMessages} active={!showStartupOverlay || !!agentError || !!startupError} onRetryStartup={startupError ? onRetryStartup : undefined} onRestore={input => {
-              initialMessageConsumedRef.current = true;
-              onInitialMessageConsumedRef.current?.();
-              chatInputRef.current?.setValue(input.text, { primaryContext: input.primaryContext, requiredSystemSkill: input.requiredSystemSkill });
-            }} />}
+              {discussionId && <TaskDiscussionRecovery discussionId={discussionId} messages={historyMessages} active={!showStartupOverlay || !!agentError || !!startupError} onRetryStartup={startupError ? onRetryStartup : undefined} onRestore={input => {
+                initialMessageConsumedRef.current = true;
+                onInitialMessageConsumedRef.current?.();
+                chatInputRef.current?.setValue(input.text, { primaryContext: input.primaryContext, requiredSystemSkill: input.requiredSystemSkill });
+              }} />}
+            </div>
 
             {agentError &&
               (() => {
@@ -6709,7 +6724,7 @@ export default function Chat({
                   lastUserMsg.deliveryStatus === 'failed' || currentRuntime !== 'antigravity'
                 );
                 return (
-                  <div className="relative z-10 flex-shrink-0 border-b border-[var(--line)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink)]">
+                  <div data-chat-notices className="relative z-10 flex-shrink-0 border-b border-[var(--line)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink)]">
                     <div className="mx-auto flex max-w-3xl items-start gap-2">
                       <WarningIcon className="mt-0.5 h-4 w-4 flex-shrink-0 text-[var(--accent)]" />
                       <div className="flex-1">
@@ -7545,6 +7560,7 @@ export default function Chat({
 
       {/* Workspace Config Panel */}
       {showWorkspaceConfig && sessionProjectId !== null && (
+        <OverlayOwnerActiveContext.Provider value={isActive}>
         <WorkspaceConfigPanel
           agentDir={agentDir}
           projectId={sessionProjectId ?? undefined}
@@ -7561,6 +7577,7 @@ export default function Chat({
           initialSelect={workspaceConfigInitialSelect}
           onRequestInit={handleRequestInitFromSettings}
         />
+        </OverlayOwnerActiveContext.Provider>
       )}
 
       {/* Provider / Model History-Boundary Confirm Dialog */}

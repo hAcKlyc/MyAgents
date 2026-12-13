@@ -18,6 +18,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { readChatViewport } from '@/utils/chatScrollGeometry';
 import type { Message } from '@/types/chat';
 import type { ChatScrollController } from '@/hooks/useChatScrollController';
 
@@ -234,7 +235,7 @@ function uncollapseAncestors(start: Element | null, stop: Element | null): void 
 /** Scroll `scroller` so the center of `target` (Range or Element) lands at the scroller's vertical center. */
 function scrollIntoCenter(scroller: HTMLElement, target: Range | Element): void {
   const rect = target.getBoundingClientRect();
-  const scrollerRect = scroller.getBoundingClientRect();
+  const scrollerRect = readChatViewport(scroller);
   if (rect.height === 0 && rect.width === 0) {
     if (target instanceof Element) target.scrollIntoView({ block: 'center' });
     return;

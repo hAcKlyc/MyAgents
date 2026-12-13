@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
 import { MAX_TABS } from '@/types/tab';
-import type { SessionMetadata } from '@/api/sessionClient';
+import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
@@ -703,6 +703,7 @@ describe('App helper launch', () => {
       onNewTab: () => void;
       onOpenCapabilities: () => void;
       onOpenSettings: () => void;
+      onOpenRecords: () => void;
       onOpenTaskCenter: () => void;
       onOpenSpace: () => void;
       teamSpaceAvailable: boolean;
@@ -1515,6 +1516,20 @@ describe('App helper launch', () => {
     expect(screen.getByTestId('tab-provider')).toBeInTheDocument();
   });
 
+  it.each(['missing', 'unavailable'])('does not launch a %s task conversation by path', async (reason) => {
+    render(<App />);
+    if (reason === 'unavailable') vi.mocked(getSessions).mockRejectedValueOnce(new Error('read failed'));
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
+        detail: { sessionId: 'removed', workspacePath: mocks.project.path, historyEntrySource: 'task_run_history' },
+      }));
+    });
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith('关联对话加载失败'));
+    expect(getSessions).toHaveBeenCalledWith(undefined, ['removed']);
+    expect(mocks.reconcileSessionTabActivation).not.toHaveBeenCalled();
+    expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
+  });
+
   it('admits only one custom-event open transition for the same Session', async () => {
     let resolveActivation!: (value: boolean) => void;
     mocks.reconcileSessionTabActivation.mockReturnValueOnce(new Promise((resolve) => {
@@ -1693,7 +1708,7 @@ describe('App helper launch', () => {
       );
       expect(fallback).toEqual(
         expect.objectContaining({
-          view: 'taskcenter',
+          view: 'records',
         }),
       );
       expect(fallback).not.toHaveProperty('sessionId');
@@ -1705,7 +1720,7 @@ describe('App helper launch', () => {
     expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
   });
 
-  it('collapses multiple deleted Record restore fallbacks into one Task Center', async () => {
+  it('collapses multiple deleted Record restore fallbacks into one Records list', async () => {
     localStorage.clear();
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
@@ -1721,14 +1736,14 @@ describe('App helper launch', () => {
     fireEvent.click(await screen.findByTestId('restore-session'));
 
     await waitFor(() => {
-      const taskTabs = latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter');
+      const taskTabs = latestTabbarProps().tabs.filter((tab) => tab.view === 'records');
       expect(taskTabs).toHaveLength(1);
       expect(taskTabs[0]?.id).toBe('missing-record-a');
       expect(latestTabbarProps().activeTabId).toBe('missing-record-a');
     });
   });
 
-  it('does not add a deleted Record fallback beside an already-open Task Center', async () => {
+  it('does not add a deleted Record fallback beside an already-open Records list', async () => {
     localStorage.clear();
     mocks.recordGet.mockResolvedValue(null);
     mocks.durableTabs = {
@@ -1737,12 +1752,12 @@ describe('App helper launch', () => {
       activeTabId: 'missing-record',
     };
     render(<App />);
-    act(() => latestSidebarProps().onOpenTaskCenter());
-    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter')).toHaveLength(1));
+    act(() => latestSidebarProps().onOpenRecords());
+    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'records')).toHaveLength(1));
 
     fireEvent.click(await screen.findByTestId('restore-session'));
 
-    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'taskcenter')).toHaveLength(1));
+    await waitFor(() => expect(latestTabbarProps().tabs.filter((tab) => tab.view === 'records')).toHaveLength(1));
     expect(latestTabbarProps().tabs.some((tab) => tab.id === 'missing-record')).toBe(false);
   });
 
@@ -2747,24 +2762,24 @@ describe('App helper launch', () => {
     expect(latestTabbarProps().tabs.some((tab) => tab.view === 'space')).toBe(false);
   });
 
-  it('reuses Task Center for the active recording stop surface when the tab strip is full', async () => {
+  it('keeps the records draft mounted when capture needs a stop surface at capacity', async () => {
     render(<App />);
-    act(() => latestSidebarProps().onOpenTaskCenter());
-    await waitFor(() => expect(latestTabbarProps().tabs.some((tab) => tab.view === 'taskcenter')).toBe(true));
+    act(() => latestSidebarProps().onOpenRecords());
+    await waitFor(() => expect(latestTabbarProps().tabs.some((tab) => tab.view === 'records')).toBe(true));
     for (let index = latestTabbarProps().tabs.length; index < 12; index += 1) {
       act(() => latestTabbarProps().onNewTab());
     }
     expect(latestTabbarProps().tabs).toHaveLength(12);
-    const taskCenter = latestTabbarProps().tabs.find((tab) => tab.view === 'taskcenter')!;
-    act(() => latestTabbarProps().onSelectTab(taskCenter.id));
+    const records = latestTabbarProps().tabs.find((tab) => tab.view === 'records')!;
+    act(() => latestTabbarProps().onSelectTab(records.id));
     await waitFor(() => expect(mocks.taskCenterProps.length).toBeGreaterThan(0));
 
     await act(async () => {
       await latestTaskCenterProps().onStartRecording({ microphone: true, system: true });
     });
 
-    expect(latestTabbarProps().tabs).toHaveLength(12);
-    expect(latestTabbarProps().tabs.some((tab) => tab.view === 'taskcenter')).toBe(false);
+    expect(latestTabbarProps().tabs).toHaveLength(13);
+    expect(latestTabbarProps().tabs).toContainEqual(expect.objectContaining({ id: records.id, view: 'records' }));
     expect(latestTabbarProps().tabs).toContainEqual(
       expect.objectContaining({ view: 'record', recordId: 'active-record' }),
     );
@@ -3630,7 +3645,7 @@ it('keeps discussion input at its source when durable saving fails', async () =>
     });
     render(<App />);
     act(() => window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CREATE, { detail: { initialMode: 'smart', source: 'sidebar', defaultWorkspacePath: mocks.project.path } })));
-    const input = await screen.findByPlaceholderText('请输入您希望创建或推进任务的大致目标与需求。接下来会与 AI 多轮讨论完成需求澄清；如需创建 Task，AI 会在你确认最终文档和参数后完成创建。');
+    const input = await screen.findByPlaceholderText('想让 Agent 帮你做什么？可以先写下目标和要求…');
     fireEvent.change(input, { target: { value: 'Keep my complete requirement' } });
     fireEvent.click(screen.getByRole('button', { name: '与 AI 讨论' }));
     await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith('disk full'));

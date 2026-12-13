@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AgentItem } from '../../shared/agentTypes';
@@ -9,6 +9,8 @@ const apiMocks = vi.hoisted(() => ({
   post: vi.fn(),
   put: vi.fn(),
   delete: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
 }));
 
 vi.mock('@/api/apiFetch', () => ({
@@ -20,8 +22,8 @@ vi.mock('@/api/apiFetch', () => ({
 
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({
-    success: vi.fn(),
-    error: vi.fn(),
+    success: apiMocks.success,
+    error: apiMocks.error,
     warning: vi.fn(),
   }),
 }));
@@ -37,6 +39,7 @@ const localAgent: AgentItem = {
 
 describe('WorkspaceAgentsList capability identity', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     apiMocks.get.mockReset();
     apiMocks.post.mockReset();
     apiMocks.put.mockReset();
@@ -55,24 +58,63 @@ describe('WorkspaceAgentsList capability identity', () => {
     });
   });
 
-  it('places the Sub-Agent type icon before the title in the workspace card', async () => {
+  it('keeps the local switch separate from the subagent detail button', async () => {
     render(
       <WorkspaceAgentsList
-        scope="project"
         agentDir="/workspace"
         onSelectAgent={vi.fn()}
       />,
     );
 
     const title = await screen.findByText('workspace-reviewer');
-    const card = title.closest('.group');
-    const icon = card?.querySelector('[data-capability-type-icon="agent"]');
+    expect(title).toHaveRole('button');
+    expect(screen.getByRole('switch', { name: localAgent.name })).toHaveAttribute('aria-checked', 'true');
+  });
 
-    expect(icon?.nextElementSibling).toBe(title);
+  it('removes an inherited sub-agent reference without deleting the global file or opening details', async () => {
+    const onSelectAgent = vi.fn();
+    apiMocks.get
+      .mockResolvedValueOnce({ success: true, agents: [localAgent] })
+      .mockResolvedValueOnce({ success: true, agents: [{ ...localAgent, scope: 'user', name: 'shared', folderName: 'shared' }] })
+      .mockResolvedValueOnce({ success: true, config: { local: {}, global_refs: { shared: { enabled: true } } } });
+    apiMocks.put.mockResolvedValue({ success: true });
+    render(<WorkspaceAgentsList agentDir="/workspace" onSelectAgent={onSelectAgent} />);
+
+    fireEvent.click(await screen.findByTitle('移除引用'));
+    fireEvent.click(screen.getByRole('button', { name: '移除' }));
+    await waitFor(() => expect(screen.queryByText('shared')).not.toBeInTheDocument());
+    expect(apiMocks.put).toHaveBeenCalledWith('/api/agents/workspace-config', {
+      agentDir: '/workspace', config: { local: {}, global_refs: {} },
+    });
+    expect(apiMocks.delete).not.toHaveBeenCalled();
+    expect(onSelectAgent).not.toHaveBeenCalled();
+    expect(screen.getByText(localAgent.name)).toBeVisible();
+  });
+
+  it('keeps the saved reference and enabled state on failed writes', async () => {
+    apiMocks.get
+      .mockResolvedValueOnce({ success: true, agents: [] })
+      .mockResolvedValueOnce({ success: true, agents: [{ ...localAgent, scope: 'user' }] })
+      .mockResolvedValueOnce({ success: true, config: { local: {}, global_refs: {} } });
+    apiMocks.put.mockResolvedValueOnce({ success: false }).mockResolvedValueOnce({ success: true })
+      .mockRejectedValueOnce(new Error('offline'));
+    render(<WorkspaceAgentsList agentDir="/workspace" onSelectAgent={vi.fn()} />);
+    fireEvent.click(await screen.findByText('引入'));
+    fireEvent.click(screen.getByText('+ 引入'));
+    await waitFor(() => expect(apiMocks.error).toHaveBeenCalledTimes(1));
+    expect(apiMocks.success).not.toHaveBeenCalled();
+    expect(screen.queryByRole('switch')).toBeNull();
+    fireEvent.click(screen.getByText('+ 引入'));
+    await screen.findByRole('switch');
+    fireEvent.click(screen.getByTitle('移除引用'));
+    fireEvent.click(screen.getByRole('button', { name: '移除' }));
+    await waitFor(() => expect(apiMocks.error).toHaveBeenCalledTimes(2));
+    expect(apiMocks.success).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('switch', { hidden: true })).toHaveAttribute('aria-checked', 'true');
   });
 
   it('keeps current Sub-Agent cards visible until the updated list arrives', async () => {
-    const props = { scope: 'project' as const, agentDir: '/workspace', onSelectAgent: vi.fn() };
+    const props = { agentDir: '/workspace', onSelectAgent: vi.fn() };
     const { rerender } = render(<WorkspaceAgentsList {...props} refreshKey={0} />);
     const title = await screen.findByText(localAgent.name);
     let finish!: (value: { success: true; agents: AgentItem[] }) => void;

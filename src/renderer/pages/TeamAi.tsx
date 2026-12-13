@@ -1,3 +1,4 @@
+import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfigData } from '@/config/useConfigData';
@@ -331,6 +332,7 @@ export default function TeamAi({
       )}
       {overlay?.kind === 'settings' && (
         <Suspense fallback={null}>
+          <OverlayOwnerActiveContext.Provider value={isActive}>
           <WorkspaceConfigPanel
             agentDir={project.path}
             initialTab="general"
@@ -339,6 +341,7 @@ export default function TeamAi({
               void refresh();
             }}
           />
+        </OverlayOwnerActiveContext.Provider>
         </Suspense>
       )}
       {overlay?.kind === 'channel' && agent && (

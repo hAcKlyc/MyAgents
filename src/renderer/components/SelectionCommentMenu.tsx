@@ -106,19 +106,23 @@ const SelectionCommentMenu = memo(function SelectionCommentMenu({
 
         selectedTextRef.current = text;
 
-        // Position at the START of the selection (top-left), above the text
-        const rects = range.getClientRects();
-        if (!rects.length) {
+        // Range rects are in document order, even after a drag scrolls the
+        // selection start offscreen. Anchor to the first visible fragment.
+        const firstRect = Array.from(range.getClientRects()).find(
+          rect => rect.bottom > 0 && rect.top < window.innerHeight && rect.bottom > rect.top,
+        );
+        if (!firstRect) {
           hideMenu();
           return;
         }
-        // First rect = start of selection, clamped to viewport
-        const firstRect = rects[0];
         const MENU_WIDTH = 180; // approximate menu width
         const MENU_HEIGHT = 36; // approximate menu height + gap
         const x = Math.max(8, Math.min(firstRect.left, window.innerWidth - MENU_WIDTH - 8));
         const showAbove = firstRect.top >= MENU_HEIGHT + 8;
-        const y = showAbove ? firstRect.top : firstRect.bottom + 6;
+        // A block-level rect can itself span the entire viewport.
+        const below = firstRect.bottom + 6;
+        const y = showAbove ? firstRect.top
+          : below + MENU_HEIGHT <= window.innerHeight ? Math.max(8, below) : 8;
         setPos({ x, y });
         setAbove(showAbove);
         setVisible(true);

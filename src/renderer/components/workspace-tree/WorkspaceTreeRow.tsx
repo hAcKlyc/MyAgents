@@ -119,12 +119,13 @@ export const WorkspaceTreeRow = memo(function WorkspaceTreeRow({
       </span>
       <FileIcon
         name={row.data.name}
+        className={row.isDir ? "saturate-75" : undefined}
         nodeKind={row.isDir ? "directory" : "file"}
         expanded={row.isOpen}
       />
       <OverflowNameTooltip
         label={row.data.name}
-        className="min-w-0 flex-1 truncate font-medium"
+        className={`min-w-0 flex-1 truncate ${row.isSelected ? "font-medium" : "font-normal"}`}
       />
     </div>
   );

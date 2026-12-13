@@ -94,7 +94,10 @@ describe('Theme architecture guardrails', () => {
       .filter(file => source(file.slice(root.length + 1)).includes('var(--global-sidebar-bg)'))
       .map(file => file.slice(root.length + 1));
 
+    // The shell shows through the rounded corners of the shared tab surface.
+    expect(source('src/renderer/App.tsx')).toMatch(/bg-\[var\(--global-sidebar-bg\)\]" data-tab-workspace/);
     expect(consumers).toEqual([
+      'src/renderer/App.tsx',
       'src/renderer/components/CustomTitleBar.tsx',
       'src/renderer/components/TabBar.tsx',
       'src/renderer/components/global-sidebar/GlobalSidebar.tsx',

@@ -5,7 +5,7 @@ import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentat
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
-import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -71,7 +71,7 @@ import { useHelperAgentModelDefaults } from '@/hooks/useHelperAgentModelDefaults
 import { useConfig } from '@/hooks/useConfig';
 import { useSpaceBuildCapability } from '@/hooks/useSpaceBuildCapability';
 import { useTabSwipeGesture } from '@/hooks/useTabSwipeGesture';
-import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot } from '@/hooks/taskCenterStore';
+import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot, isSessionDeleted } from '@/hooks/taskCenterStore';
 import { isProjectVisibleToUser, type Project } from '@/config/types';
 import {
   type Tab,
@@ -136,6 +136,7 @@ import {
   recordingStart,
   recordingStop,
 } from '@/api/recording';
+import type { TaskCreateReturn } from '@/features/task-center/navigation';
 import { recordGet } from '@/api/taskCenter';
 import { createSession, deleteSession, getSessions, updateSession } from '@/api/sessionClient';
 import { dismissTopmost } from '@/utils/closeLayer';
@@ -454,6 +455,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const toast = useToast();
   const toastRef = useRef(toast);
   toastRef.current = toast;
+  const notifySessionRebound = useEffectEvent(() => {
+    toast.success(t('task:tasks.sessionRecreated'));
+  });
 
   const handleTabCapacityRejected = useCallback(() => {
     toastRef.current.info(t('appChrome.maxTabsReached'));
@@ -1255,6 +1259,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         },
         listenerAc.signal,
       );
+
+      // One app-level notification even if multiple task lists are mounted.
+      void listenWithCleanup<{ taskId?: string }>('task:session-rebound', ({ payload }) => {
+        if (mountedRef.current && payload?.taskId) notifySessionRebound();
+      }, listenerAc.signal);
 
       // Listen for individual task recovered events
       void listenWithCleanup<CronTaskRecoveredPayload>(
@@ -2871,14 +2880,15 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           releaseTransition: null;
         }
       | {
-          kind: 'record-fallback';
-          tab: Extract<Tab, { view: 'taskcenter' }>;
+          kind: 'list' | 'record-fallback';
+          tab: Extract<Tab, { view: 'taskcenter' | 'records' }>;
           releaseTransition: null;
         };
     const validated = (
       await Promise.all(
         candidate.tabs.map(
           async (tab): Promise<ValidatedRestoreTarget | null> => {
+            if (tab.view === 'records' || tab.view === 'taskcenter') return { kind: 'list', tab, releaseTransition: null };
             if (tab.view === 'record') {
               try {
                 const record = await recordGet(tab.recordId);
@@ -2907,8 +2917,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 kind: 'record-fallback',
                 tab: {
                   id: tab.id,
-                  view: 'taskcenter',
-                  title: t('tabs.taskCenter'),
+                  view: 'records',
+                  title: t('tabs.records'),
                 },
                 releaseTransition: null,
               };
@@ -2960,7 +2970,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         live.id === tab.id ||
         (tab.view === 'chat' && live.view === 'chat' && tab.sessionId === live.sessionId) ||
         (tab.view === 'record' && live.view === 'record' && tab.recordId === live.recordId) ||
-        (tab.view === 'taskcenter' && live.view === 'taskcenter'),
+        ((tab.view === 'taskcenter' || tab.view === 'records') && live.view === tab.view),
       )).map(tab => tab.id));
       const remaining = candidate.tabs.filter(tab => remainingIds.has(tab.id));
       return remaining.length ? { tabs: remaining, activeTabId: candidate.activeTabId } : null;
@@ -3497,31 +3507,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         return true;
       }
 
-      const activeTab = currentTabs.find(
-        (tab) => tab.id === tabWorkspaceController.getSnapshot().activeTabId,
-      );
-      const sourceTab = options.sourceTabId
-        ? currentTabs.find(
-            (tab) =>
-              tab.id === options.sourceTabId &&
-              (tab.view === 'launcher' || options.activeRecording),
-          )
+      // Never replace a list (it can hold a draft), or a different tab that
+      // happens to be active when capture finishes starting.
+      const reusable = !options.openInNewTab && options.sourceTabId
+        ? currentTabs.find(tab => tab.id === options.sourceTabId && tab.view === 'launcher')
         : undefined;
-      const functionalTab = options.activeRecording
-        ? currentTabs.find(
-            (tab) => tab.view === 'launcher' || tab.view === 'taskcenter',
-          )
-        : undefined;
-      const mustReuseStopSurface =
-        Boolean(options.activeRecording) && currentTabs.length >= MAX_TABS;
-      const reusable =
-        options.openInNewTab && !mustReuseStopSurface
-          ? undefined
-          : (sourceTab ??
-            (options.activeRecording &&
-            (activeTab?.view === 'launcher' || activeTab?.view === 'taskcenter')
-              ? activeTab
-              : functionalTab));
       const title = options.title ?? t('tabs.record');
       const intent = {
         recordId,
@@ -3546,7 +3536,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             return false;
           }
           // The active capture must always keep a stop/save surface. When a
-          // full tab strip contains no reusable Launcher/Task Center tab, one
+          // full tab strip contains no reusable source Launcher, one
           // bounded emergency Record tab is safer than replacing a live Chat.
         }
         const opened = tabWorkspaceController.open('record', intent, {
@@ -3570,7 +3560,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     async (tabId: string, selection: RecordingSourceSelection) => {
       const openInNewTab = tabWorkspaceController
         .getSnapshot()
-        .tabs.some((tab) => tab.id === tabId && tab.view === 'taskcenter');
+        .tabs.some((tab) => tab.id === tabId && tab.view === 'records');
       recordingAdmissionTabsRef.current.add(tabId);
       setLoadingTabs((current) => ({ ...current, [tabId]: true }));
       try {
@@ -3737,12 +3727,25 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     };
   }, [handleOpenCapabilities, handleOpenSettings]);
 
+  const handleOpenRecords = useCallback((id?: string) => {
+    const snapshot = tabWorkspaceController.getSnapshot();
+    const source = snapshot.tabs.find(tab => tab.id === snapshot.activeTabId);
+    const session = source?.view === 'chat' ? source.sessionId : null;
+    return tabWorkspaceController.open('records', {
+      title: t('tabs.records'),
+      target: id ? { id, generation: tabWorkspaceController.nextIntentGeneration() } : undefined,
+      updateCurrentSession: source?.view !== 'records',
+      currentSessionId: session && !isPendingSessionId(session) ? session : null,
+    }).kind !== 'rejected';
+  }, [t, tabWorkspaceController]);
+
   // Open TaskCenter as a singleton tab. Reopen intents live on that exact tab,
   // so repeated search/route requests cannot leak into a later instance.
   const handleOpenTaskCenter = useCallback(
     (options?: {
       autofocusSearch?: boolean;
       clearSearchIntent?: boolean;
+      taskId?: string;
       routeIntent?: PendingAppRoute;
     }): boolean => {
       const currentTabs = tabWorkspaceController.getSnapshot().tabs;
@@ -3771,6 +3774,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               },
             }
           : {}),
+        target: options?.taskId ? { id: options.taskId, generation: tabWorkspaceController.nextIntentGeneration() } : undefined,
         clearSearchIntent: options?.clearSearchIntent,
         routeIntent: options?.routeIntent,
         updateCurrentSession,
@@ -3785,23 +3789,24 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [acknowledgeNotificationTarget, t, tabWorkspaceController],
   );
 
+  const [unopenedTaskId, setUnopenedTaskId] = useState<string | null>(null);
   const [taskCreateIntent, setTaskCreateIntent] =
-    useState<TaskCreateIntent | null>(null);
+    useState<(TaskCreateIntent & TaskCreateReturn) | null>(null);
 
   const handleOpenTaskCreate = useCallback((request: TaskCreateRequest) => {
-    setTaskCreateIntent({
+    setTaskCreateIntent(current => current ?? {
       ...request,
       id: `task-create-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     });
   }, []);
   const handleSidebarCreateTask = useCallback(() => {
-    const taskCenterCurrentSessionId = tabWorkspaceController
-      .getSnapshot()
-      .tabs.find((tab) => tab.view === 'taskcenter')?.currentSessionId;
+    const snapshot = tabWorkspaceController.getSnapshot();
+    const center = snapshot.tabs.find(tab => tab.view === 'taskcenter');
     handleOpenTaskCreate({
       initialMode: 'smart',
       source: 'sidebar',
-      currentSessionId: taskCenterCurrentSessionId ?? null,
+      currentSessionId: center?.currentSessionId ?? null,
+      defaultWorkspacePath: center?.id === snapshot.activeTabId ? center?.filteredWorkspacePath : undefined,
     });
   }, [handleOpenTaskCreate, tabWorkspaceController]);
 
@@ -3809,8 +3814,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail as
-        | { autofocusSearch?: boolean }
+        | { autofocusSearch?: boolean; view?: string; id?: string; opened?: boolean }
         | undefined;
+      if (detail?.view === 'records' || detail?.id) {
+        detail.opened = detail.view === 'records' ? handleOpenRecords(detail.id) : handleOpenTaskCenter({ taskId: detail.id });
+        return;
+      }
       handleOpenTaskCenter({
         autofocusSearch: detail?.autofocusSearch,
         clearSearchIntent: !detail?.autofocusSearch,
@@ -3819,7 +3828,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     window.addEventListener(CUSTOM_EVENTS.OPEN_TASK_CENTER, handler);
     return () =>
       window.removeEventListener(CUSTOM_EVENTS.OPEN_TASK_CENTER, handler);
-  }, [handleOpenTaskCenter]);
+  }, [handleOpenTaskCenter, handleOpenRecords]);
 
   useEffect(() => {
     const handler = (raw: Event) => {
@@ -4279,10 +4288,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         content: request.content,
         workspaceId: request.workspaceId,
       });
-      if (opened) setTaskCreateIntent(null);
+      if (opened) {
+        taskCreateIntent?.onLeaveSettings?.();
+        setTaskCreateIntent(null);
+      }
       return opened;
     },
-    [handleStartTaskDiscussion],
+    [handleStartTaskDiscussion, taskCreateIntent],
   );
 
   useEffect(() => {
@@ -4311,7 +4323,16 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       const { sessionId, workspacePath, preview, historyEntrySource } =
         event.detail ?? {};
       if (!sessionId || !workspacePath) return;
-      const metadata = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
+      // Task history keeps its execution IDs after a conversation is deleted.
+      // Never recreate that session from the task's fallback workspace path.
+      const fromTask = historyEntrySource === 'task_run_history';
+      const metadata = await (fromTask ? getSessions(undefined, [sessionId]) : getSessions())
+        .then(sessions => sessions.find(session => session.id === sessionId))
+        .catch(() => undefined);
+      if (fromTask && (!metadata || isSessionDeleted(sessionId))) {
+        toastRef.current.error(t('task:summary.sessionFailure'));
+        return;
+      }
       const sessionWorkspace = metadata?.agentDir ?? workspacePath;
       const pendingFilePreview: FilePreviewIntent | undefined = preview?.path
         ? {
@@ -4346,7 +4367,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB,
         handler,
       );
-  }, [handleOpenTargetSession]);
+  }, [handleOpenTargetSession, t]);
 
   // Listen for JUMP_TO_TAB custom event (Session singleton constraint)
   useEffect(() => {
@@ -4778,8 +4799,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           },
         );
         if (route.type === 'open-task-center') {
-          handleOpenTaskCenter();
-          acknowledgeNotificationTarget({ type: 'task-center', taskId: route.taskId });
+          if (handleOpenTaskCenter({ taskId: route.taskId })) {
+            acknowledgeNotificationTarget({ type: 'task-center', taskId: route.taskId });
+          }
           return;
         }
         if (route.type === 'select-tab') {
@@ -4961,12 +4983,22 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         handleOpenRecord(recordId, mediaMs, 'task_center', activeRecording),
       onSearchIntentConsumed: handleTaskSearchIntentConsumed,
       onRouteConsumed: handleTaskRouteConsumed,
+      onWorkspaceFilter: (id, path) => {
+        tabWorkspaceController.update(id, 'taskcenter', tab => tab.filteredWorkspacePath === path ? tab : { ...tab, filteredWorkspacePath: path });
+      },
+      onTargetConsumed: (id, generation) => {
+        const view = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === id)?.view;
+        if (view === 'taskcenter' || view === 'records') {
+          tabWorkspaceController.update(id, view, tab => tab.target?.generation === generation ? { ...tab, target: undefined } : tab);
+        }
+      },
     }),
     [
       activeRecordingSnapshot,
       handleOpenRecord,
       handleStartRecording,
       handleTaskRouteConsumed,
+      tabWorkspaceController,
       handleTaskSearchIntentConsumed,
     ],
   );
@@ -4995,6 +5027,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       settings: settingsBinding,
       capabilities: capabilitiesBinding,
       taskcenter: taskCenterBinding,
+      records: taskCenterBinding,
       space: spaceBinding,
       agentnetwork: null,
       teamai: { onCreate: () => { setNewAgentPurpose('team-ai'); setNewAgentPanelOpen(true); }, onOpenSession: handleOpenSidebarSession,
@@ -5028,6 +5061,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             sessionNotificationBadgeCounts={sessionNotificationBadgeCounts}
             teamSpaceAvailable={teamSpaceAvailable}
             onNewTab={handleSidebarNewChat}
+            onOpenRecords={handleOpenRecords}
             onOpenTaskCenter={handleOpenTaskCenter}
             onCreateTask={handleSidebarCreateTask}
             onOpenSpace={handleOpenSpace}
@@ -5044,7 +5078,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             historyTagIntent={historyTagIntent}
             onHistoryTagIntentConsumed={handleHistoryTagIntentConsumed}
           />
-          <div className="flex min-w-0 flex-1 flex-col" data-tab-workspace>
+          <div className="flex min-w-0 flex-1 flex-col bg-[var(--global-sidebar-bg)]" data-tab-workspace>
             {/* Chrome-style titlebar with tabs */}
             <CustomTitleBar
               updateReady={updateReady}
@@ -5069,7 +5103,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             {/* Tab content - only Chat views need TabProvider for sidecar communication */}
             <div
               ref={contentRef}
-              className="relative flex-1 overflow-hidden"
+              className="relative flex-1 overflow-hidden rounded-workspace bg-[var(--paper)]"
               data-tab-content-workspace
             >
               {tabs.map((tab) => (
@@ -5084,6 +5118,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             </div>
           </div>
 
+          {unopenedTaskId && (
+            <div role="status" className="fixed bottom-5 left-1/2 z-[220] flex -translate-x-1/2 items-center gap-3 rounded-xl bg-[var(--paper)] px-4 py-3 text-sm shadow-lg">
+              {t('globalSidebar.created')}
+              <button className="text-[var(--accent)]" onClick={() => { if (handleOpenTaskCenter({ taskId: unopenedTaskId })) setUnopenedTaskId(null); }}>{t('globalSidebar.view')}</button>
+              <button aria-label={t('globalSidebar.cancel')} onClick={() => setUnopenedTaskId(null)}>×</button>
+            </div>
+          )}
           {taskCreateIntent && (
             <DispatchTaskDialog
               key={taskCreateIntent.id}
@@ -5100,6 +5141,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   has_workspace: !!created.workspacePath,
                 });
                 setTaskCreateIntent(null);
+                if (!taskCreateIntent.onCreated?.(created)) {
+                  taskCreateIntent.onLeaveSettings?.();
+                  if (!handleOpenTaskCenter({ taskId: created.id })) setUnopenedTaskId(created.id);
+                }
               }}
             />
           )}

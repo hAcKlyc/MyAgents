@@ -491,6 +491,32 @@ describe("Chat execution selection (#685)", () => {
     expect(screen.queryByText(/^(Primary chat|主对话)$/)).not.toBeInTheDocument();
   });
 
+  it.each(["max", "ultra", "persistent"])("keeps a managed Codex catalog effort through send (%s)", async (level) => {
+    mocks.realPicker = true;
+    const model = "gpt-6.3-astra";
+    const snapshot = ownedMetadata(model);
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{
+          value: model, displayName: model, isDefault: true, defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: ["medium", "max", "ultra", "persistent"].map(reasoningEffort => ({ reasoningEffort })),
+        }] })
+      : get(path));
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...snapshot, ...patch }));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(model));
+    fireEvent.click(await screen.findByTitle("切换模型"));
+    fireEvent.click(await screen.findByText("推理强度"));
+    const choice = await screen.findByText(level);
+    await act(async () => { fireEvent.click(choice); });
+    expect(mocks.patchSession.mock.calls.map(([, patch]) => patch.reasoningEffort)).toEqual([level]);
+    expect(mocks.post.mock.calls.filter(([path]) => path === "/api/reasoning-effort/set"))
+      .toEqual([["/api/reasoning-effort/set", { effort: level }]]);
+    expect(mocks.input?.reasoningEffort).toBe(level);
+    await act(async () => { await mocks.input?.onSend("follow-up"); });
+    expect(mocks.send.mock.calls[0]?.[6]).toBe(level);
+  });
+
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
     mocks.realPicker = true;
     const get = mocks.get.getMockImplementation()!;
@@ -512,35 +538,137 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.patchProject).not.toHaveBeenCalled();
   });
 
-  it("uses the installed catalog when confirming a named model from an unpinned Managed Codex Session", async () => {
+  it.each(["adopt", "push"] as const)("pins a model in the same default Managed Codex primary chat (%s)", async disposition => {
+    mocks.realPicker = true;
     const target = "session-native";
-    const installed = { value: target, displayName: "Installed", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] };
     const snapshot = { ...ownedMetadata(), model: undefined, providerExecutionIdentity: undefined, reasoningEffort: "high" };
     const launch = vi.fn(async () => "fresh-session");
     mocks.config.projects[0].agentId = "managed";
+    mocks.config.config.agents = [{
+      id: "managed", name: "Agent", enabled: true, channels: [], primarySessionId: snapshot.id,
+      runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
+      runtimeConfig: { source: "managed-provider", model: chosenModel }, permissionMode: "auto",
+    }];
     mocks.config.providers = [apiProvider, { ...managedProvider, primaryModel: "", models: [] }];
-    mocks.getInstalledManagedModels.mockResolvedValue({ models: [installed] });
     const get = mocks.get.getMockImplementation()!;
     mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
-      ? Promise.resolve({ models: [{ ...installed, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] })
+      ? Promise.resolve({ models: [{ value: target, displayName: "Session Native", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }] })
       : path === "/api/session/config"
         ? Promise.resolve({ ...snapshot, success: true, model: null })
         : get(path));
-    render(<Harness metadata={snapshot} sidecarConfigDisposition="adopt" onLaunchRuntimeBackedProviderSession={launch} />);
+    render(<Harness metadata={snapshot} sidecarConfigDisposition={disposition} onLaunchRuntimeBackedProviderSession={launch} />);
     await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(target));
+    const trigger = await screen.findByTitle("切换模型");
+    expect(trigger).toHaveTextContent(i18n.t("chat:input.modelDefault"));
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByTitle("Session Native"));
 
-    await act(async () => { await mocks.input?.onBuiltinModelSelect?.({ providerId: "codex-sub", model: target }); });
-    fireEvent.click(await screen.findByRole("button", { name: i18n.t("chat:shell.providerSwitch.codexTarget.confirm") }));
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.codexTarget.title"))).not.toBeInTheDocument();
+    await waitFor(() => expect(mocks.patchSession).toHaveBeenCalledWith(snapshot.id, expect.objectContaining({
+      providerExecutionIdentity: { ...identity, model: target }, model: target, reasoningEffort: "high",
+    }), { type: "tab", id: "tab-selection" }));
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith("/api/runtime/config", {
+      runtime: "codex", runtimeConfig: { model: target, reasoningEffort: "high" },
+    }));
+    expect(trigger).toHaveTextContent("Session Native");
+    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("managed", expect.objectContaining({
+      runtimeConfigPatch: expect.objectContaining({ fields: { model: target } }),
+    }));
+    expect(launch).not.toHaveBeenCalled();
+    expect(mocks.getInstalledManagedModels).not.toHaveBeenCalled();
+  });
 
-    await waitFor(() => expect(launch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      reasoningEffort: "default",
-    }), expect.anything()));
-    expect(mocks.patchAgentConfig).toHaveBeenCalledWith("managed", {
-      runtimeBackedProviderSelection: {
-        ...identity, model: target,
-        modelCapabilities: { supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
-      },
+  it.each([
+    ["builtin", undefined, "mimo-v2.5", "explicit-api-model"],
+    ["dsh", "integrated", "mimo-v2.5", "explicit-api-model"],
+    ["claude-code", "system-cli", "sonnet", "opus"],
+    ["codex", "system-cli", "gpt-5.4", "gpt-5.5"],
+    ["antigravity", "system-cli", "gemini-a", "gemini-b"],
+  ] as const)("keeps both model changes in the same %s primary chat when adoption finishes late",
+    async (runtime, runtimeSource, first, second) => {
+      const cli = runtimeSource === "system-cli";
+      const metadata: SessionMetadata = {
+        ...ownedMetadata(), runtime, runtimeSource, model: undefined, providerExecutionIdentity: undefined,
+        providerId: cli ? undefined : apiProvider.id, permissionMode: runtime === "builtin" ? "auto" : undefined,
+      };
+      mocks.config.projects[0].agentId = "primary";
+      mocks.config.config.agents = [{
+        id: "primary", name: "Agent", enabled: true, channels: [], primarySessionId: metadata.id,
+        runtime, providerId: apiProvider.id, permissionMode: "auto",
+      }];
+      const get = mocks.get.getMockImplementation()!;
+      let finish!: (value: unknown) => void;
+      const pending = new Promise(resolve => { finish = resolve; });
+      mocks.get.mockImplementation((path: string) => path === "/api/session/config" ? pending
+        : path.startsWith("/api/runtime/models") ? Promise.resolve({
+          models: [first, second].map(value => ({ value, displayName: value })),
+        }) : get(path));
+      mocks.patchSession.mockImplementation(async (_id: string, patch: Partial<SessionMetadata>) => ({ ...metadata, ...patch }));
+      const adopted = vi.fn();
+      render(<Harness runtime={runtime} source={runtimeSource ?? null} metadata={metadata}
+        historyMessages={[{ id: "previous", role: "user", content: "question", timestamp: new Date(0) }]}
+        sidecarConfigDisposition="adopt" onSidecarConfigAdopted={adopted} />);
+      expect(mocks.input?.selectedModel).toBeUndefined();
+      if (cli) await waitFor(() => expect(mocks.input?.runtimeModels?.some(item => item.value === second)).toBe(true));
+      for (const model of [first, second]) {
+        await act(async () => {
+          if (cli) await mocks.input?.onModelChange?.(model);
+          else await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model });
+        });
+        expect(mocks.patchSession).toHaveBeenLastCalledWith(metadata.id, expect.objectContaining({ model }),
+          { type: "tab", id: "tab-selection" });
+        expect(mocks.input?.selectedModel).toBe(model);
+        expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+      }
+      await act(async () => {
+        finish({ ...metadata, success: true, model: first });
+        await pending;
+      });
+      expect(adopted).toHaveBeenCalledOnce();
+      expect(mocks.input?.selectedModel).toBe(second);
+      fireEvent.click(screen.getByText("Send"));
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+      expect(mocks.send.mock.calls[0]?.[3]).toBe(second);
+    },
+  );
+
+  it.each([
+    ["builtin", apiProvider.id, "retired"],
+    ["dsh", apiProvider.id, "retired"],
+    ["dsh", undefined, undefined],
+  ] as const)("allows reselecting a model on a legacy %s snapshot (%s, %s)", async (runtime, providerId, model) => {
+    const metadata: SessionMetadata = {
+      ...ownedMetadata(), runtime, runtimeSource: runtime === "dsh" ? "integrated" : undefined,
+      providerId, model, providerExecutionIdentity: undefined,
+    };
+    mocks.patchSession.mockImplementation(async (_id: string, patch: Partial<SessionMetadata>) => ({ ...metadata, ...patch }));
+    render(<Harness runtime={runtime} source={metadata.runtimeSource ?? null} metadata={metadata}
+      historyMessages={[{ id: "previous", role: "user", content: "question", timestamp: new Date(0) }]}
+      sidecarConfigDisposition="push" />);
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
     });
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, expect.objectContaining({
+      providerId: apiProvider.id, model: "explicit-api-model",
+    }), { type: "tab", id: "tab-selection" });
+  });
+
+  it("still asks before leaving a known SDK history family after a model is retired", async () => {
+    const direct = { ...apiProvider, id: "anthropic-api", config: { baseUrl: "https://api.anthropic.com" } };
+    mocks.config.providers = [direct, apiProvider];
+    const metadata: SessionMetadata = {
+      ...ownedMetadata("retired"), runtime: "builtin", runtimeSource: undefined,
+      providerId: direct.id, providerExecutionIdentity: undefined,
+    };
+    render(<Harness runtime="builtin" source={null} metadata={metadata}
+      historyMessages={[{ id: "previous", role: "user", content: "question", timestamp: new Date(0) }]}
+      sidecarConfigDisposition="push" />);
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
+    });
+    expect(screen.getByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).toBeInTheDocument();
+    expect(mocks.patchSession).not.toHaveBeenCalled();
   });
 
   it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {
@@ -679,23 +807,23 @@ describe("Chat execution selection (#685)", () => {
       expect.objectContaining({ permissionMode: "full-auto" }), expect.anything());
   });
 
-  it("keeps saved managed Agent values when a new Chat loads before its model catalog catches up", async () => {
+  it.each(["high", "ultra", "persistent"])("keeps saved managed effort %s on a new chat before catalog load", async (effort) => {
     mocks.config.projects[0].agentId = "managed-agent";
     mocks.config.config.agents = [{
       id: "managed-agent", name: "Agent", enabled: true, channels: [],
       runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
       model: "ordinary-model", reasoningEffort: "low", permissionMode: "plan",
-      runtimeConfig: { source: "managed-provider", model: "saved-codex-model", permissionMode: "auto-edit", reasoningEffort: "high" },
+      runtimeConfig: { source: "managed-provider", model: "saved-codex-model", permissionMode: "auto-edit", reasoningEffort: effort },
     }];
     render(<Harness sidecarConfigDisposition="push" sessionId={createPendingSessionId("tab-selection")} />);
     await waitFor(() => expect(mocks.input?.selectedModel).toBe("saved-codex-model"));
-    expect(mocks.input?.reasoningEffort).toBe("high");
+    expect(mocks.input?.reasoningEffort).toBe(effort);
     expect(mocks.input?.permissionMode).toBe("auto-edit");
     expect(mocks.patchProject).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Send"));
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[3]).toBe("saved-codex-model");
-    expect(mocks.send.mock.calls[0]?.[6]).toBe("high");
+    expect(mocks.send.mock.calls[0]?.[6]).toBe(effort);
   });
 
   it.each(["mimo-v2.5", "gpt-6.1"])(

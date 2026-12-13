@@ -22,9 +22,15 @@ describe('chatRowLayout', () => {
       900,
     );
 
-    expect(estimate.estimatedHeight).toBeGreaterThanOrEqual(96);
-    expect(estimate.estimatedHeight).toBeLessThan(260);
+    expect(estimate.estimatedHeight).toBe(82);
     expect(estimate.likelyUserCollapsed).toBe(false);
+  });
+
+  it('includes the action bar and turn spacing in both reply shapes', () => {
+    for (const content of ['reply', [{ type: 'text' as const, text: 'reply' }]]) {
+      const reply = message({ id: 'a', role: 'assistant', content });
+      expect(estimateMessageRowHeight(reply, 900).estimatedHeight).toBe(26 + 36 + 40);
+    }
   });
 
   it('predicts obvious long user messages as initially collapsed', () => {

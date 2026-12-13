@@ -366,6 +366,8 @@ export interface Task {
   /** Consecutive scheduled failures; a scheduled success resets this to zero. */
   consecutiveExecutionFailures?: number;
   /** TaskStore-owned current execution summary. Run history is audit-only. */
+  /** Read-only scheduler projection, never inferred from the cron expression. */
+  nextExecutionAt?: number | null;
   lastExecution?: TaskLastExecution;
   /** Internal durable receipt for the last admitted command-trigger event. */
   lastActivationEventId?: string;
@@ -537,6 +539,8 @@ export interface TaskUpdateInput {
    * context for every ordinary Task, including legacy ai-aligned rows.
    */
   prompt?: string;
+  /** Original body for conflict detection when editing task.md. */
+  expectedPrompt?: string;
 }
 
 /** Response from `cmd_task_get_run_stats` — aggregated telemetry for the task detail overlay. */

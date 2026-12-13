@@ -7,12 +7,7 @@
  * falls back to global API when not in Tab context (GlobalSkillsPanel).
  */
 import {
-  SaveIcon,
-  FolderOpenIcon,
   LoaderIcon,
-  TrashIcon,
-  EditIcon,
-  CloseIcon,
 } from '@/components/icons';
 import { useCallback, useEffect, useState, useImperativeHandle, forwardRef, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -22,10 +17,8 @@ import { useTabApiOptional } from '@/context/TabContext';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
-import Markdown from '@/components/Markdown';
-import MonacoEditor from '@/components/MonacoEditor';
+import { CapabilityDocument, CapabilityHeader } from './CapabilityDocument';
 import type { CommandFrontmatter, CommandDetail } from '../../shared/skillsTypes';
-import { shortenPathForDisplay } from '@/utils/pathDetection';
 
 interface CommandDetailPanelProps {
     name: string;
@@ -68,8 +61,6 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             return { get: globalApiGet, post: globalApiPost, put: globalApiPut, delete: globalApiDelete };
         }, [apiGet, apiPost, apiPut, apiDeleteFn]);
 
-        // Track if we're in tab context (stable boolean)
-        const isInTabContext = !!tabState;
         const [loading, setLoading] = useState(true);
         const [saving, setSaving] = useState(false);
         const [command, setCommand] = useState<CommandDetail | null>(null);
@@ -103,8 +94,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             const loadCommand = async () => {
                 setLoading(true);
                 try {
-                    // When using Tab API, no need to pass agentDir (sidecar already has it)
-                    const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                    const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                     const response = await api.get<{ success: boolean; command: CommandDetail; error?: string }>(
                         `/api/command-item/${encodeURIComponent(name)}?scope=${scope}${agentDirParam}`
                     );
@@ -129,7 +119,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 }
             };
             loadCommand();
-        }, [name, scope, agentDir, api, isInTabContext]);
+        }, [name, scope, agentDir, api]);
 
         const handleEdit = useCallback((field?: 'name' | 'description' | 'body') => {
             setFocusField(field || 'name');
@@ -176,10 +166,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
 
                 const currentFileName = command.fileName || name;
 
-                // When using Tab API, no need to pass agentDir (sidecar already has it)
-                const payload = isInTabContext
-                    ? { scope, frontmatter, body }
-                    : { scope, frontmatter, body, ...(scope === 'project' && agentDir ? { agentDir } : {}) };
+                const payload = { scope, frontmatter, body, ...(scope === 'project' && agentDir ? { agentDir } : {}) };
 
                 const response = await api.put<{ success: boolean; error?: string }>(
                     `/api/command-item/${encodeURIComponent(currentFileName)}`,
@@ -203,14 +190,14 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
             } finally {
                 setSaving(false);
             }
-        }, [command, name, scope, agentDir, commandName, description, body, onSaved, api, isInTabContext, t]);
+        }, [command, name, scope, agentDir, commandName, description, body, onSaved, api, t]);
 
         const handleDelete = useCallback(async () => {
             if (!command) return;
             setDeleting(true);
             try {
                 const currentFileName = command.fileName || name;
-                const agentDirParam = (!isInTabContext && scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
+                const agentDirParam = (scope === 'project' && agentDir) ? `&agentDir=${encodeURIComponent(agentDir)}` : '';
                 const response = await api.delete<{ success: boolean; error?: string }>(
                     `/api/command-item/${encodeURIComponent(currentFileName)}?scope=${scope}${agentDirParam}`
                 );
@@ -226,7 +213,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 setDeleting(false);
                 setShowDeleteConfirm(false);
             }
-        }, [command, name, scope, agentDir, onDeleted, api, isInTabContext, t]);
+        }, [command, name, scope, agentDir, onDeleted, api, t]);
 
         // Phase D.5: command.path is an absolute path; route through the
         // dedicated `cmd_open_path_external` invoke (validates home/tmp prefix)
@@ -264,173 +251,17 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
         }
 
         return (
-            <div className="flex h-full flex-col">
-                {/* Header */}
-                <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--line)] bg-[var(--paper-inset)]/50 px-6 py-2">
-                    <div className="min-w-0 flex-1">
-                        <h3 className="truncate text-lg font-semibold text-[var(--ink)]">{commandName || name}</h3>
-                        <div className="mt-0.5 flex items-center gap-2">
-                            <span
-                                className="max-w-[300px] truncate font-mono text-xs text-[var(--ink-muted)]"
-                                title={command.path}
-                            >
-                                {shortenPathForDisplay(command.path)}
-                            </span>
-                            <button
-                                type="button"
-                                onClick={handleOpenInFinder}
-                                className="flex-shrink-0 rounded p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-                                title={t('resourceDetail.common.openLocation')}
-                            >
-                                <FolderOpenIcon className="h-3.5 w-3.5" />
-                            </button>
-                        </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                        {isEditing ? (
-                            <div key="editing" className="flex items-center gap-2">
-                                <button
-                                    type="button"
-                                    onClick={() => setShowDeleteConfirm(true)}
-                                    className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-[var(--error)] hover:bg-[var(--error-bg)]"
-                                >
-                                    <TrashIcon className="h-4 w-4" />
-                                    {t('resourceDetail.common.delete')}
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={handleCancel}
-                                    className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
-                                >
-                                    <CloseIcon className="h-4 w-4" />
-                                    {t('resourceDetail.common.cancel')}
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={handleSave}
-                                    disabled={saving}
-                                    className="flex items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-4 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
-                                >
-                                    {saving ? <LoaderIcon className="h-4 w-4 animate-spin" /> : <SaveIcon className="h-4 w-4" />}
-                                    {t('resourceDetail.common.save')}
-                                </button>
-                            </div>
-                        ) : (
-                            <button
-                                key="view"
-                                type="button"
-                                onClick={() => handleEdit('name')}
-                                className="flex items-center gap-1.5 rounded-lg bg-[var(--button-dark-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-dark-text)] transition-colors hover:bg-[var(--button-dark-bg-hover)]"
-                            >
-                                <EditIcon className="h-4 w-4" />
-                                {t('resourceDetail.common.edit')}
-                            </button>
-                        )}
-                    </div>
-                </div>
-
-                {/* Content - scrollable area */}
-                <div className="flex-1 overflow-auto p-6">
+            <div className={agentDir ? 'flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)]' : 'flex h-full flex-col'}>
+                <CapabilityHeader workspace={!!agentDir} title={commandName || name}
+                    path={command.path} scope={scope} kind="command" onEdit={() => handleEdit('name')}
+                    editing={isEditing} saving={saving} onOpen={handleOpenInFinder}
+                    onDelete={() => setShowDeleteConfirm(true)} onCancel={handleCancel} onSave={handleSave} />
+                <div className={agentDir ? 'min-h-0 flex-1 overflow-auto overscroll-contain py-5' : 'py-5'}>
                     <div className="mx-auto max-w-4xl space-y-4">
-                        {/* Command Name */}
-                        <div>
-                            <label className="mb-1.5 block text-sm font-medium text-[var(--ink)]">{t('resourceDetail.common.name')}</label>
-                            <div className={`w-full rounded-lg border px-4 py-2.5 ${
-                                isEditing
-                                    ? 'border-[var(--line)] bg-[var(--paper)] focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]/20'
-                                    : 'border-[var(--line)] bg-[var(--paper-elevated)]'
-                            }`}>
-                                {isEditing ? (
-                                    <input
-                                        ref={nameInputRef}
-                                        type="text"
-                                        value={commandName}
-                                        onChange={(e) => setCommandName(e.target.value)}
-                                        placeholder={t('resourceDetail.command.namePlaceholder')}
-                                        className="w-full border-none bg-transparent p-0 text-sm leading-relaxed text-[var(--ink)] placeholder-[var(--ink-muted)] outline-none"
-                                    />
-                                ) : (
-                                    <span className={`block select-text text-sm leading-relaxed ${commandName ? 'text-[var(--ink)]' : 'text-[var(--ink-muted)]/60'}`}>
-                                        {commandName || t('resourceDetail.common.notSet')}
-                                    </span>
-                                )}
-                            </div>
-                        </div>
-
-                        {/* Description - 1-4 lines with overflow scroll */}
-                        <div>
-                            <label className="mb-1.5 block text-sm font-medium text-[var(--ink)]">{t('resourceDetail.common.description')}</label>
-                            <div
-                                className={`w-full rounded-lg border px-4 py-2.5 ${
-                                    isEditing
-                                        ? 'border-[var(--line)] bg-[var(--paper)] focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]/20'
-                                        : 'border-[var(--line)] bg-[var(--paper-elevated)]'
-                                }`}
-                            >
-                                {/* Fixed height container: min 1 line, max 4 lines (22px line-height * 4 = 88px) */}
-                                <div className="max-h-[88px] min-h-[22px] overflow-y-auto">
-                                    {isEditing ? (
-                                        <textarea
-                                            ref={(el) => {
-                                                (descriptionInputRef as React.MutableRefObject<HTMLTextAreaElement | null>).current = el;
-                                                if (el) {
-                                                    el.style.height = 'auto';
-                                                    el.style.height = Math.max(22, el.scrollHeight) + 'px';
-                                                }
-                                            }}
-                                            value={description}
-                                            onChange={(e) => setDescription(e.target.value)}
-                                            placeholder={t('resourceDetail.command.descriptionPlaceholder')}
-                                            className="block min-h-[22px] w-full resize-none border-none bg-transparent p-0 text-sm leading-[22px] text-[var(--ink)] placeholder-[var(--ink-muted)] outline-none"
-                                            style={{ height: 'auto' }}
-                                            onInput={(e) => {
-                                                const target = e.target as HTMLTextAreaElement;
-                                                target.style.height = 'auto';
-                                                target.style.height = Math.max(22, target.scrollHeight) + 'px';
-                                            }}
-                                        />
-                                    ) : (
-                                        <div className="select-text whitespace-pre-wrap text-sm leading-[22px]">
-                                            <span className={description ? 'text-[var(--ink)]' : 'text-[var(--ink-muted)]/60'}>
-                                                {description || t('resourceDetail.common.notSet')}
-                                            </span>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-                        </div>
-
-                        {/* Instructions - same height for edit/preview, adapts to viewport */}
-                        <div>
-                            <label className="mb-1.5 block text-sm font-medium text-[var(--ink)]">{t('resourceDetail.command.instructions')}</label>
-                            <div
-                                className={`overflow-hidden rounded-lg border ${
-                                    isEditing
-                                        ? 'border-[var(--line)] bg-[var(--paper)]'
-                                        : 'border-[var(--line)] bg-[var(--paper-elevated)]'
-                                }`}
-                                style={{ height: 'max(300px, calc(100vh - 420px))' }}
-                            >
-                                {isEditing ? (
-                                    <MonacoEditor
-                                        value={body}
-                                        onChange={setBody}
-                                        language="markdown"
-                                        autoFocus={focusField === 'body'}
-                                    />
-                                ) : (
-                                    <div className="h-full overflow-auto p-4">
-                                        {body ? (
-                                            <div className="ai-message-content">
-                                                <Markdown raw>{body}</Markdown>
-                                            </div>
-                                        ) : (
-                                            <span className="text-sm text-[var(--ink-muted)]/60">{t('resourceDetail.command.emptyContent')}</span>
-                                        )}
-                                    </div>
-                                )}
-                            </div>
-                        </div>
+                        <CapabilityDocument kind="command" name={commandName} description={description} body={body}
+                            editing={isEditing} focusBody={focusField === 'body'}
+                            nameInputRef={nameInputRef} descriptionInputRef={descriptionInputRef}
+                            onName={setCommandName} onDescription={setDescription} onBody={setBody} />
                     </div>
                 </div>
 
@@ -438,7 +269,7 @@ const CommandDetailPanel = forwardRef<CommandDetailPanelRef, CommandDetailPanelP
                 {showDeleteConfirm && (
                     <ConfirmDialog
                         title={t('resourceDetail.command.deleteTitle')}
-                        message={t('resourceDetail.command.deleteMessage', { name: commandName })}
+                        message={t(agentDir && scope === 'user' ? 'capabilities.globalDeleteNotice' : 'resourceDetail.command.deleteMessage', { name: commandName })}
                         confirmText={t('resourceDetail.common.delete')}
                         confirmVariant="danger"
                         onConfirm={handleDelete}

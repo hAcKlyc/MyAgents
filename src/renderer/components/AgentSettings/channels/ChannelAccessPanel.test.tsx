@@ -12,22 +12,22 @@ beforeEach(() => { mutate.mockReset().mockResolvedValue(undefined); });
 describe('channel access controls', () => {
   it('shows concise mode-specific guidance and Telegram QR instructions', () => {
     const { rerender } = render(<ChannelAccessPanel channel={{ ...channel, type: 'openclaw:wecom', accessMode: 'review' }} refresh={vi.fn()} />);
-    expect(screen.getByText('使用的用户发送下方的口令完成绑定加入白名单')).toBeInTheDocument();
+    expect(screen.getByText('用户需发送口令加入白名单后才能私聊。')).toBeInTheDocument();
     rerender(<ChannelAccessPanel channel={{ ...channel, accessMode: 'review' }} refresh={vi.fn()} />);
-    expect(screen.getByText('使用的用户扫描下方二维码完成绑定加入白名单')).toBeInTheDocument();
+    expect(screen.getByText('用户需扫码加入白名单后才能私聊。')).toBeInTheDocument();
     rerender(<ChannelAccessPanel channel={{ ...channel, accessMode: 'open' }} refresh={vi.fn()} />);
     expect(screen.getByText('无需绑定，直接使用。')).toBeInTheDocument();
-    expect(screen.queryByText(/完成绑定加入白名单/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/加入白名单/)).not.toBeInTheDocument();
   });
 
   it('defaults missing mode to whitelist without an implicit configuration write', async () => {
     const refresh = vi.fn().mockResolvedValue(undefined);
     const { rerender } = render(<ChannelAccessPanel channel={channel} refresh={refresh} />);
     rerender(<ChannelAccessPanel channel={{ ...channel, type: 'openclaw:wecom' }} refresh={refresh} />);
-    expect(screen.getByText('使用的用户发送下方的口令完成绑定加入白名单')).toBeInTheDocument();
+    expect(screen.getByText('用户需发送口令加入白名单后才能私聊。')).toBeInTheDocument();
     rerender(<ChannelAccessPanel channel={channel} refresh={refresh} />);
     expect(screen.getByRole('button', { name: '白名单模式' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('使用的用户扫描下方二维码完成绑定加入白名单')).toBeInTheDocument();
+    expect(screen.getByText('用户需扫码加入白名单后才能私聊。')).toBeInTheDocument();
     expect(screen.queryByText(/未设置/)).not.toBeInTheDocument();
     expect(mutate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '白名单模式' }));

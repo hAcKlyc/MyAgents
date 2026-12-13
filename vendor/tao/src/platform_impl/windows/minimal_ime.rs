@@ -1,7 +1,5 @@
-use std::mem::MaybeUninit;
-
 use windows::Win32::{
-  Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+  Foundation::{LPARAM, LRESULT, WPARAM},
   UI::WindowsAndMessaging::{self as win32wm, *},
 };
 
@@ -37,7 +35,7 @@ impl Default for MinimalIme {
 impl MinimalIme {
   pub(crate) fn process_message(
     &mut self,
-    hwnd: HWND,
+    next_key: Option<MSG>,
     msg_kind: u32,
     wparam: WPARAM,
     _lparam: LPARAM,
@@ -52,24 +50,8 @@ impl MinimalIme {
         if self.getting_ime_text {
           self.utf16parts.push(wparam.0 as u16);
 
-          let more_char_coming;
-          unsafe {
-            let mut next_msg = MaybeUninit::uninit();
-            let has_message = PeekMessageW(
-              next_msg.as_mut_ptr(),
-              Some(hwnd),
-              WM_KEYFIRST,
-              WM_KEYLAST,
-              PM_NOREMOVE,
-            );
-            let has_message = has_message.as_bool();
-            if !has_message {
-              more_char_coming = false;
-            } else {
-              let next_msg = next_msg.assume_init().message;
-              more_char_coming = next_msg == WM_CHAR || next_msg == WM_SYSCHAR;
-            }
-          }
+          let more_char_coming = next_key
+            .is_some_and(|next| matches!(next.message, WM_CHAR | WM_SYSCHAR));
           if !more_char_coming {
             let result = String::from_utf16(&self.utf16parts).ok();
             self.utf16parts.clear();

@@ -14,10 +14,24 @@ interface Layer {
     id: number;
     handler: CloseHandler;
     zIndex: number;
+    deferNavigation: boolean;
 }
 
 const layers: Layer[] = [];
 let nextId = 0;
+
+const navigationListeners = new Set<() => void>();
+
+// Pending routes stay with their original owner. Closing a form (including
+// a dirty confirmation) is always the user's decision, never the router's.
+export function navigationDeferred(): boolean {
+    return layers.some(layer => layer.deferNavigation);
+}
+
+export function subscribeNavigationGuard(listener: () => void): () => void {
+    navigationListeners.add(listener);
+    return () => { navigationListeners.delete(listener); };
+}
 
 /**
  * Register a closeable layer.
@@ -25,13 +39,26 @@ let nextId = 0;
  * @param zIndex  — the component's CSS z-index (determines dismissal priority).
  * @returns unregister function (call on unmount).
  */
-export function registerCloseLayer(handler: CloseHandler, zIndex: number): () => void {
+export function registerCloseLayer(handler: CloseHandler, zIndex: number, deferNavigation = false): () => void {
     const id = nextId++;
-    layers.push({ id, handler, zIndex });
+    layers.push({ id, handler, zIndex, deferNavigation });
+    if (deferNavigation) navigationListeners.forEach(notify => notify());
     return () => {
         const idx = layers.findIndex(l => l.id === id);
-        if (idx !== -1) layers.splice(idx, 1);
+        if (idx === -1) return;
+        layers.splice(idx, 1);
+        if (deferNavigation) navigationListeners.forEach(notify => notify());
     };
+}
+
+function dismissalOrder(): Layer[] {
+    return layers.slice().sort((a, b) => b.zIndex - a.zIndex || b.id - a.id);
+}
+
+// Only active forms and confirmations opt in. Other close handlers can
+// remain registered while hidden and must not be called to probe visibility.
+export function isTopmostNavigationGuard(handler: CloseHandler): boolean {
+    return dismissalOrder().find(layer => layer.deferNavigation)?.handler === handler;
 }
 
 /**
@@ -39,9 +66,7 @@ export function registerCloseLayer(handler: CloseHandler, zIndex: number): () =>
  * @returns `true` if a layer handled the close, `false` if nothing to close.
  */
 export function dismissTopmost(): boolean {
-    // Sort: highest zIndex first; same zIndex → highest id (LIFO / last-mounted first)
-    const sorted = layers.slice().sort((a, b) => b.zIndex - a.zIndex || b.id - a.id);
-    for (const layer of sorted) {
+    for (const layer of dismissalOrder()) {
         try { if (layer.handler()) return true; }
         catch (e) { console.warn('[closeLayer] handler error:', e); }
     }

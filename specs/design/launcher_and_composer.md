@@ -1,9 +1,6 @@
 # Launcher 与 Composer 交互规范
 
-> **状态**：现行有效  
-> **适用范围**：Launcher、对话 / 记录模式、共享输入框与运行环境菜单
-
-相关技术文档见 [Session 架构](../tech_docs/session_architecture.md)、[多 Runtime 适配](../tech_docs/multi_agent_runtime.md) 和 [主题系统](../tech_docs/theme_system.md)。
+本文约定启动页与对话页如何发起工作、选择配置和保留输入。会话创建与配置快照见 [Session 架构](../tech_docs/session_architecture.md)。
 
 ## 1. Launcher 职责
 
@@ -19,28 +16,33 @@ Launcher 专注于发起新工作：
 
 ## 2. 品牌区域
 
-产品名、slogan、字体、渐变和可选背景全部来自 `ResolvedTheme.hero`，不在组件中硬编码。窄窗口下自动缩小展示字号并收紧留白，保留品牌辨识度且不挤压输入区。
+产品名、各语言标语和可选背景取自 `ResolvedTheme.hero`，字号、字体和渐变沿用[主题样式](../tech_docs/theme_system.md)。窄窗口下收紧展示字号和留白，优先保证输入区可用。
 
 ## 3. 「对话」与「记录」模式
 
-- 两种模式共用同一输入区域、外框高度和切换位置，切换不产生高度跳动。
+- 两种模式共用切换位置和输入框上沿，空白时外框等高。输入框各自随内容增高，切换时保持输入起点稳定。
 - **对话模式**：提交后创建或继续 AI Session。
-- **记录模式**：输入文字提交创建文字 Record；点击「开始录音」创建音频 Record 并立即打开详情 Tab；下方提供最近内容快捷入口，完整筛选与管理在 Task Center。
-- 模式切换不改变全局侧栏、顶部 Tab 和当前工作区选择。
+- **记录模式**：输入文字提交创建文字 Record；点击「开始录音」创建音频 Record 并立即打开详情 Tab；下方最近文字打开「记录」并定位原文，音频打开对应详情，「查看更多」打开记录列表。
+- 切换模式时保留各自草稿、当前工作区与标签页。工作区选择和最近记录排在输入框下方。
 
 ## 4. Composer 结构
 
-输入框从上到下依次为：
+启动页对话模式与 Chat 使用[共享输入框](../../src/renderer/components/chat-input/SimpleChatInput.tsx)，正文 16px、行高 26px。启动页至少显示 3 行，Chat 至少 2 行，增高至上限后内部滚动。工具栏左侧提供添加和上下文操作，右侧放模型与提交动作。增减按钮时保持基线和外框高度。
 
-1. 可选上下文或草稿横条（如 Goal 草稿）；
-2. 多行文本输入区（16px 字号、26px 行高，自增长至上限后内部滚动）；
-3. 底部左侧添加与上下文按钮；
-4. 底部右侧运行配置与主提交按钮。
+启动页用 `shadow-md` 突出输入入口，Chat 中用较轻的 `shadow-sm`。外框沿用[主内容区圆角](../DESIGN.md#34-间距圆角与阴影)。任务或目标状态条与输入框拼接时只保留整体外轮廓的圆角。
 
-Launcher 与 Chat 保持一致的初始输入几何；工具栏文字按钮与图标按钮共享同一基线与热区高度，新增按钮不得撑高外框。
+### 配置作用范围
 
-- **新建与切换 Runtime**：Launcher 的工作区 / Runtime 行决定新对话的运行环境，Agent 设置维护后续新对话的默认 Runtime；Chat 顶部会话菜单只读展示当前 Session 的 Runtime。
-- **Chat 顶栏「新对话」**：主按钮直接按 Agent 默认配置新建会话，右侧下拉菜单可直选 Runtime 创建。默认开启空白对话；对已发布会话提供一次性分段开关「接续当前会话」，选中后新会话会自动发送首条请求去读取前序会话上下文（该选项仅在本次打开菜单时有效，不跨次记忆）。
+| 位置 | 用户正在决定什么 |
+| --- | --- |
+| 全局设置 → 通用设置 | 未显式选择运行环境时遵循的默认 Runtime |
+| [Agent 设置 → 总览](app_shell.md#10-agent-设置) | 这个 Agent 后续新对话的默认配置 |
+| 启动页 | 选择发起工作的工作区、Runtime 和可用选项。切换工作区本身不创建会话 |
+| Chat | 当前会话实际绑定的 Runtime 在会话菜单中只读展示。输入区按能力开放模型、权限、推理强度和工具，受限时说明原因 |
+
+启动页和 Chat 的部分选择会按运行环境和工作区策略[写回默认值](../../src/renderer/api/persistInputOption.ts)，影响后续新对话。Team AI 会话中的修改不改写共享 Agent 默认值，部分外部 CLI 选项也仅在当前会话生效。提示文案应说明实际生效范围。
+
+Chat 顶部的[新对话按钮](../../src/renderer/components/NewChatSplitButton.tsx)发起另一段对话。主按钮使用 Agent 默认配置，展开菜单可选本次 Runtime。默认空白开场。支持接续时，可临时选「接续当前会话」，由新对话先读取前序上下文。关闭菜单后不记忆这次选择。
 
 ## 5. 添加菜单与模型选择器
 
@@ -49,28 +51,15 @@ Launcher 与 Chat 保持一致的初始输入几何；工具栏文字按钮与�
 - **模型选择器（`GroupedModelList`）**：
   - 每次打开自动展开当前模型所属供应商并将当前项滚入可视区（不触发外层页面滚动），点击其他供应商切换展开组，再次点击当前展开标题收起全部组且保持菜单打开。
   - 模型名右侧紧跟对号，模态或生效提示排在其后；折叠状态下的当前供应商在标题右侧显示「模型名 ✓」。用缩进表达层级，不显示模型计数与竖线；「跟随默认」单独呈现。
-  - 聊天输入框的模型菜单常规高度约 332–448px，列表超出时内部滚动，窗口空间不足时优先自适应窗口高度。
+  - 菜单高度受可用视口约束，超出时列表内部滚动。
   - 侧向子菜单（如推理强度）单独使用共享 `Popover` 管理层级与防溢出，左右空间均不足时通过 `fallbackAxisSideDirection` 自动转至上下方；悬停与点击均可展开，且点击不误关悬停刚展开的子菜单。
-- **「管理自定义模型服务」**：仅在内置 Runtime（Claude Agent SDK、Integrated DSH）的模型菜单底部显示，外部 CLI Runtime 不显示；点击后关闭菜单并打开或聚焦 Settings 的「模型供应商」页。
+- **「管理自定义模型服务」**：使用产品供应商配置时放在模型菜单底部，外部运行环境自行管理模型时隐藏；点击后关闭菜单并打开或聚焦 Settings 的「模型供应商」页。
 
 ## 6. Runtime 能力与权限模式
 
-菜单严格按当前 Runtime 实际支持的能力展示：
-
-- Claude Agent SDK（`builtin`）可展示其内置系统指令；
-- Integrated DSH 与托管 Codex 在 Chat 中提供原生 `/compact`；
-- 用户自管的外部 CLI（Claude Code / Codex / Antigravity）不展示未适配的 SDK 内部指令。
-
-权限模式图标统一使用 `components/icons/` 自绘图标集：
-
-- 只读规划（`plan`）：`EyeIcon`
-- 逐项确认 / 请求批准（`default` / `manual` / `suggest` / `approval-required` / `acceptEdits` / `accept-edits` / `auto-edit`）：`ShieldQuestionIcon`
-- 受约束自主执行（`auto` / `full-auto` / `workspace-autonomous`）：`ShieldCheckIcon`
-- 拒绝自动提权（`dontAsk`）：`BanIcon`
-- 跳过审批（`bypassPermissions` / `fullAgency` / `full-autonomous` / `no-restrictions`）：`LockOpenIcon`
-- 未知自定义模式保留 Runtime 自身声明的图标和文案。
-
-`/compact` 与上下文卡片的「智能压缩」统一走当前 Runtime 的压缩入口（Claude Agent SDK 走原生指令，Integrated DSH 和托管 Codex 经 `SessionEngine` 提交控制操作），压缩不产生普通用户气泡。
+- 以当前 Runtime 支持的能力决定可用模型、权限、推理强度和命令。使用外部 CLI 时不展示无法执行的内置指令。具体能力见[多 Runtime 适配](../tech_docs/multi_agent_runtime.md)。
+- 权限入口和菜单共用 [PermissionModeMenu](../../src/renderer/components/PermissionModeMenu.tsx) 的语义图标和选项。区分只读、请求批准、受约束自主执行和跳过审批。未知模式保留运行环境提供的名称和图标。
+- 支持压缩时，`/compact` 和上下文卡片的「智能压缩」表达同一操作，不生成普通用户消息气泡。
 
 ## 7. Goal 草稿
 
@@ -79,5 +68,7 @@ Launcher 与 Chat 保持一致的初始输入几何；工具栏文字按钮与�
 ## 8. 提交与失败恢复
 
 - 空输入不提交；输入法组词期间按 Enter 不误触发发送。
-- 连续录入场景提交成功后保持焦点；提交失败完整保留正文、附件、工作区和配置，在当前输入区域提示错误并提供重试。
+- 内容尚未被接收时，校验或提交失败保留可编辑的正文、附件和上下文，允许修正后重试。
+- Chat 的气泡或排队条接管内容后，立即清空本次已提交的草稿。之后发送失败，由失败消息保留内容并标明状态。迟到的回执不得清掉用户随后输入的文字或新附件。
+- 连续录入场景提交成功后保持焦点。
 - 发起新会话或 Record 后立即给出 Tab 或页面切换反馈，不在旧页面静默卡等后台完成；当前画面已直接呈现结果时不重复弹 Toast。

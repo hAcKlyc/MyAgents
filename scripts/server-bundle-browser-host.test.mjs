@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -81,6 +82,19 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
   const homeDir = join(releaseRoot, "home");
   const agentDir = join(homeDir, "agent");
   mkdirSync(agentDir, { recursive: true });
+  // Exercise the release bundle's own dynamic import after verification.
+  // A standalone import probe cannot catch bundler or Host initialization failures.
+  const management = createHttpServer((req, res) => {
+    req.resume();
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(req.url === "/api/browser/capability/verify"
+      ? { ok: true, productSessionId: "browser-smoke", workspacePath: agentDir, hostGeneration: 1 }
+      : { ok: false }));
+  });
+  await new Promise((resolveListen, reject) => {
+    management.once("error", reject);
+    management.listen(0, "127.0.0.1", resolveListen);
+  });
   const child = spawn(
     process.execPath,
     [
@@ -99,6 +113,7 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
         ...process.env,
         HOME: homeDir,
         USERPROFILE: homeDir,
+        MYAGENTS_MANAGEMENT_PORT: String(management.address().port),
         MYAGENTS_SIDECAR_ID: "__global__",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -171,7 +186,27 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
       "BROWSER_CAPABILITY_REQUIRED",
       output(),
     );
+    const initialized = await fetch(`http://127.0.0.1:${port}/mcp/playwright`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${"a".repeat(32)}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 2, method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26", capabilities: {},
+          clientInfo: { name: "browser-smoke", version: "1" },
+        },
+      }),
+    });
+    const result = await initialized.json();
+    assert.equal(initialized.status, 200, JSON.stringify(result));
+    assert.ok(initialized.headers.get("mcp-session-id"));
+    assert.ok(result.result?.capabilities);
   } finally {
+    management.close();
     await stopChild(child);
     rmSync(releaseRoot, { recursive: true, force: true });
   }

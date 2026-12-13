@@ -2,6 +2,11 @@
 // PRD §7.3. Uses the shared OverlayBackdrop + closeLayer Cmd+W integration.
 
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
+import { locateInList } from '@/features/task-center/navigation';
+import type { SessionMetadata } from '@/api/sessionClient';
+import { resolveEffectiveRuntime } from '@/../shared/types/runtime';
+import { CUSTOM_EVENTS } from '@/../shared/constants';
+import { dismissTopmost } from '@/utils/closeLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -13,6 +18,7 @@ import {
   EditIcon,
   PlayIcon,
   UndoIcon,
+  ChevronDownIcon,
   RadioIcon,
   SlidersIcon,
   StopIcon,
@@ -23,15 +29,15 @@ import { TaskNotificationSummary } from './TaskNotificationSummary';
 import ConfirmDialog from "@/components/ConfirmDialog";
 import OverlayBackdrop from "@/components/OverlayBackdrop";
 import {
-  DropdownMenu,
   type DropdownMenuItem,
   type DropdownMenuSection,
 } from "@/components/ui/DropdownMenu";
+import { TaskActionMenu } from "./views/TaskItemActions";
 import { useCloseLayer } from "@/hooks/useCloseLayer";
 import { useConfig } from "@/hooks/useConfig";
 import { useToast } from "@/components/Toast";
 import { listenWithCleanup } from "@/utils/tauriListen";
-import { workspacePathsEqual } from "@/../shared/workspacePath";
+import { matchesProject } from "./taskProjection";
 import {
   taskArchive,
   taskDelete,
@@ -51,12 +57,13 @@ import type {
   TaskRunStats,
   TaskTriggerTestResponse,
 } from "@/../shared/types/task";
+import { TASK_PANEL } from "./editors/PanelChrome";
 import { TaskStatusBadge } from "./TaskStatusBadge";
 import { TaskSessionsList } from "./TaskSessionsList";
 import { SummaryCard } from "./SummaryCard";
 import { TaskDocBlock } from "./TaskDocBlock";
 import { TaskCommentTimeline } from "./TaskCommentTimeline";
-import { TaskEditPanel, type FocusDoc } from "./TaskEditPanel";
+import { TaskEditPanel } from "./TaskEditPanel";
 import { extractErrorMessage } from "./errors";
 import { TriggerErrorDetails } from "./TriggerErrorDetails";
 
@@ -64,39 +71,44 @@ import { TriggerErrorDetails } from "./TriggerErrorDetails";
  *  own Esc (with dirty-guard) via PanelChrome.usePanelKeys, so this wires
  *  itself off when `editing` is true to avoid two handlers firing on the
  *  same keypress. */
-function useOverlayEsc(active: boolean, onEsc: () => void) {
+function useOverlayEsc(active: boolean) {
   useEffect(() => {
     if (!active) return;
     const handler = (e: KeyboardEvent) => {
       if (isImeComposingEvent(e)) return;
-      if (e.key !== "Escape") return;
-      onEsc();
+      if (e.key === "Escape" && !e.defaultPrevented && dismissTopmost()) { e.preventDefault(); e.stopImmediatePropagation(); }
     };
     document.addEventListener("keydown", handler);
     return () => document.removeEventListener("keydown", handler);
-  }, [active, onEsc]);
+  }, [active]);
 }
 
-const OVERLAY_Z = 200;
+// Above workspace settings (200), below edit shortcuts (207) and create (210).
+const OVERLAY_Z = 205;
 
 interface Props {
   task: Task;
+  inWorkspace?: (task: Task) => boolean;
   /** When true, the overlay opens directly in edit mode — used by the
-   *  card/row "编辑" menu item. */
+   *  row "编辑" menu item. */
   startEditing?: boolean;
-  /** Deep links can open the drawer around one exact comment. */
+  /** Deep links can open the panel around one exact comment. */
   targetCommentId?: string | null;
+  targetGeneration?: number | null;
   onTargetCommentReady?: (found: boolean) => void;
+  onLeaveSettings?: () => void;
   onClose: () => void;
   onChanged?: (next: Task | null) => void;
 }
 
 export function TaskDetailOverlay({
   task: initial,
+  inWorkspace,
   startEditing = false,
   targetCommentId = null,
+  targetGeneration,
   onTargetCommentReady,
-  onClose,
+  onClose, onLeaveSettings,
   onChanged,
 }: Props) {
   const { t } = useTranslation("task");
@@ -105,10 +117,18 @@ export function TaskDetailOverlay({
   const [err, setErr] = useState<string | null>(null);
   const [editing, setEditing] = useState(startEditing);
   const [showMobileProperties, setShowMobileProperties] = useState(false);
-  // When edit mode opens via an inline "编辑" button on a specific doc
-  // (task.md / verify.md) or on the notification section, the edit
-  // panel needs to scroll/focus to that target. `null` = top of panel.
-  const [focusDoc, setFocusDoc] = useState<FocusDoc | null>(null);
+  const [availableSessions, setAvailableSessions] = useState(() => new Set<string>());
+  const [latest, setLatest] = useState<SessionMetadata | null>(null);
+  const closeEditor = useRef<(() => void) | null>(null);
+  const [wide, setWide] = useState(() => window.innerWidth >= 980);
+  useEffect(() => {
+    const resize = () => {
+      setWide(window.innerWidth >= 980);
+      if (window.innerWidth >= 980) setShowMobileProperties(false);
+    };
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
   const [runStats, setRunStats] = useState<TaskRunStats | null>(null);
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -118,7 +138,7 @@ export function TaskDetailOverlay({
   const [showRunNowConfirm, setShowRunNowConfirm] = useState(false);
   const runNowSubmitting = useRef(false);
   const [triggerAction, setTriggerAction] = useState<
-    "test" | "check" | "run" | "reset" | null
+    "test" | "check" | "reset" | null
   >(null);
   const [triggerTestResult, setTriggerTestResult] =
     useState<TaskTriggerTestResponse | null>(null);
@@ -129,9 +149,8 @@ export function TaskDetailOverlay({
   const toast = useToast();
   const { config, projects } = useConfig();
   const workspace = useMemo(
-    () => projects.find(project => project.id === task.workspaceId)
-      ?? projects.find(project => workspacePathsEqual(project.path, task.workspacePath)) ?? null,
-    [projects, task.workspaceId, task.workspacePath],
+    () => projects.find(project => matchesProject(task, project)) ?? null,
+    [projects, task],
   );
   const agentId = workspace?.agentId ?? null;
   const agentLabel = useMemo(() => {
@@ -159,6 +178,22 @@ export function TaskDetailOverlay({
     };
   }, []);
 
+  // A local edit or external update may move this task to another Agent.
+  const closePanel = useRef(onClose);
+  closePanel.current = onClose;
+  const [editConflict, setEditConflict] = useState(false);
+  const applySnapshot = useCallback((next: Task, savedLocally = false) => {
+    if (!isMountedRef.current) return false;
+    if (next.deleted || next.status === 'deleted' || (inWorkspace && !inWorkspace(next))) {
+      if (editing && !savedLocally) setEditConflict(true);
+      else closePanel.current();
+      return false;
+    }
+    setEditConflict(false);
+    setTask(next);
+    return true;
+  }, [inWorkspace, editing]);
+
   const fetchLatestTask = useCallback(async () => {
     const generation = ++taskFetchGenerationRef.current;
     const fresh = await taskGet(task.id);
@@ -169,12 +204,12 @@ export function TaskDetailOverlay({
     ) {
       return null;
     }
-    setTask(fresh);
-    return fresh;
-  }, [task.id]);
+    return applySnapshot(fresh) ? fresh : null;
+  }, [task.id, applySnapshot]);
 
   useCloseLayer(() => {
-    onClose();
+    if (!wide && showMobileProperties) setShowMobileProperties(false);
+    else onClose();
     return true;
   }, OVERLAY_Z);
 
@@ -182,7 +217,7 @@ export function TaskDetailOverlay({
   // owns Esc so it can run its dirty-guard before unwinding to preview;
   // we deactivate the overlay-level Esc to keep them from competing.
   const ownerActive = useOverlayOwnerActive();
-  useOverlayEsc(ownerActive && !editing, onClose);
+  useOverlayEsc(ownerActive && !editing);
 
   // Load run stats alongside the fresh task — re-fired on reloadToken so
   // external transitions (scheduler tick) re-aggregate executionCount.
@@ -211,17 +246,26 @@ export function TaskDetailOverlay({
   // produces a no-op patch that only confuses the user.
   const hasMeaningfulOverride =
     !!task.model || (!!task.permissionMode && task.permissionMode !== "auto");
-  const canSyncToAgent = !!agentId && hasMeaningfulOverride;
+  const agent = config.agents?.find(item => item.id === agentId);
+  const runtime = agent && resolveEffectiveRuntime(agent.runtime, agent.runtimePreference,
+    agent.runtimeConfig?.source, agent.providerId, undefined, config.defaultIntegratedRuntime);
+  // This action only patches the model and permission fields. Never switch
+  // providers or write an external Runtime's model into the integrated slot.
+  const canSyncToAgent = !!agent && hasMeaningfulOverride &&
+    (!task.providerId || task.providerId === agent.providerId) &&
+    (!task.runtime || task.runtime === runtime) &&
+    (!task.model || runtime === 'builtin' || runtime === 'dsh');
   const isDangerousSync = task.permissionMode === "fullAgency";
 
   const doSyncToAgent = useCallback(async () => {
-    if (!agentId) return;
+    if (!agentId || !canSyncToAgent) return;
     setSyncing(true);
     try {
       const patch: { model?: string; permissionMode?: string } = {};
       if (task.model) patch.model = task.model;
       if (task.permissionMode) patch.permissionMode = task.permissionMode;
-      await patchAgentConfig(agentId, patch);
+      const updated = await patchAgentConfig(agentId, patch);
+      if (!updated) throw new Error(t('edit.conflict'));
       if (!isMountedRef.current) return;
       toast.success(t("detail.syncSuccess"));
       setShowSyncConfirm(false);
@@ -231,7 +275,7 @@ export function TaskDetailOverlay({
     } finally {
       if (isMountedRef.current) setSyncing(false);
     }
-  }, [agentId, task.model, task.permissionMode, toast, t]);
+  }, [agentId, canSyncToAgent, task.model, task.permissionMode, toast, t]);
 
   // Refetch on mount so we show the latest statusHistory (in case UI was out of sync).
   useEffect(() => {
@@ -291,9 +335,7 @@ export function TaskDetailOverlay({
       setErr(null);
       try {
         const updated = await taskUpdateStatus({ id: task.id, status: next });
-        if (!isMountedRef.current) return;
-        setTask(updated);
-        onChanged?.(updated);
+        if (applySnapshot(updated)) onChanged?.(updated);
       } catch (e) {
         if (!isMountedRef.current) return;
         setErr(extractErrorMessage(e));
@@ -301,7 +343,7 @@ export function TaskDetailOverlay({
         if (isMountedRef.current) setBusy(false);
       }
     },
-    [task.id, onChanged],
+    [task.id, onChanged, applySnapshot],
   );
 
   const canRunNow = task.executor === "agent" && !busy && !triggerAction && !task.executionState
@@ -370,18 +412,17 @@ export function TaskDetailOverlay({
     setErr(null);
     try {
       const updated = await taskArchive(task.id);
-      setTask(updated);
-      onChanged?.(updated);
+      if (applySnapshot(updated)) onChanged?.(updated);
     } catch (e) {
       setErr(extractErrorMessage(e));
     } finally {
       setBusy(false);
     }
-  }, [task.id, onChanged]);
+  }, [task.id, onChanged, applySnapshot]);
 
   const runTriggerAction = useCallback(
-    async (action: "test" | "check" | "run" | "reset") => {
-      if (triggerAction) return;
+    async (action: "test" | "check" | "reset") => {
+      if (busy || task.executionState || triggerAction) return;
       const generation = ++triggerActionGenerationRef.current;
       setTriggerAction(action);
       setErr(null);
@@ -405,13 +446,6 @@ export function TaskDetailOverlay({
           if (result.outcome === "error") {
             setErr(result.state.lastError?.message ?? t("common.unknownError"));
           }
-        } else if (action === "run") {
-          await taskRunNow(task.id);
-          if (
-            !isMountedRef.current ||
-            generation !== triggerActionGenerationRef.current
-          )
-            return;
         } else {
           await taskResetCheckpoint(task.id);
           if (
@@ -453,7 +487,7 @@ export function TaskDetailOverlay({
         }
       }
     },
-    [fetchLatestTask, onChanged, task.id, t, triggerAction],
+    [busy, fetchLatestTask, onChanged, task.id, task.executionState, t, triggerAction],
   );
 
   // OverflowMenu's 删除 entry opens a <ConfirmDialog> (matching the
@@ -480,37 +514,28 @@ export function TaskDetailOverlay({
     }
   }, [task.id, onChanged, onClose]);
 
-  const locked =
-    task.status === "running" ||
-    task.status === "verifying" ||
-    !!task.executionState;
-
-  const enterEdit = useCallback(
-    (target: FocusDoc | null = null) => {
-      if (locked) return;
-      setErr(null);
-      setFocusDoc(target);
-      setEditing(true);
-    },
-    [locked],
-  );
+  const enterEdit = useCallback(() => {
+    setErr(null);
+    setShowMobileProperties(false);
+    setEditing(true);
+  }, []);
 
   const onEditSaved = useCallback(
     (next: Task) => {
-      setTask(next);
+      if (!applySnapshot(next, true)) return;
       onChanged?.(next);
       setEditing(false);
-      setFocusDoc(null);
+      void fetchLatestTask().catch(error => setErr(extractErrorMessage(error)));
       // Docs don't move here, but bump so dependent blocks re-render cleanly.
       setReloadToken((n) => n + 1);
     },
-    [onChanged],
+    [onChanged, fetchLatestTask, applySnapshot],
   );
 
   const onEditCancel = useCallback(() => {
-    setEditing(false);
-    setFocusDoc(null);
-  }, []);
+    if (editConflict) closePanel.current();
+    else setEditing(false);
+  }, [editConflict]);
 
   return (
     <>
@@ -572,221 +597,244 @@ export function TaskDetailOverlay({
           onCancel={() => setShowResetCheckpointConfirm(false)}
         />
       )}
-      <OverlayBackdrop
-        onClose={editing ? undefined : onClose}
-        className="z-[200] items-stretch justify-end bg-black/20"
-        portal
-      >
-        <aside
+      <OverlayBackdrop onClose={editing ? () => closeEditor.current?.() : onClose} className="z-[205]" portal>
+        <div
           role="dialog"
           aria-modal="true"
           onClick={(e) => e.stopPropagation()}
-          className="relative flex h-full w-[82vw] max-w-[1440px] flex-col overflow-hidden border-l border-[var(--line)] bg-[var(--paper-elevated)] shadow-2xl max-lg:w-[92vw] max-sm:w-full"
-          aria-label={t("detail.drawerLabel")}
+          className={TASK_PANEL}
+          aria-label={t(editing ? "edit.title" : "detail.drawerLabel")}
         >
-          <header className="flex shrink-0 items-center gap-2 border-b border-[var(--line)] px-6 py-3">
-            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-              <TaskStatusBadge
-                status={task.status}
-                executionState={task.executionState}
-              />
-              <h2
-                className="min-w-0 flex-1 truncate text-lg font-semibold leading-7 text-[var(--ink)]"
-                title={task.name}
-              >
-                {task.name}
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowMobileProperties((value) => !value)}
-              className="shrink-0 rounded-[var(--radius-md)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] xl:hidden"
-              title={t("detail.properties")}
-              aria-label={t("detail.properties")}
-            >
-              <SlidersIcon className="h-4 w-4" />
-            </button>
-            {task.status === "todo" && (
-              <ActionBtn
-                icon={<PlayIcon className="h-3.5 w-3.5" />}
-                label={t("detail.runNow")}
-                disabled={busy}
-                onClick={dispatchRun}
-              />
-            )}
-            {(task.status === "running" ||
-              task.status === "verifying" ||
-              task.executionState === "running" ||
-              task.executionState === "checking" ||
-              task.executionState === "stop_failed") &&
-              task.executionState !== "stopping" && (
-                <ActionBtn
-                  icon={<StopIcon className="h-3.5 w-3.5" />}
-                  label={
-                    task.executionState === "stop_failed"
-                      ? t("detail.retryStop")
-                      : t("detail.stop")
-                  }
-                  variant="danger"
-                  disabled={busy}
-                  onClick={() => runStatus("stopped")}
-                />
-              )}
-            {(task.status === "blocked" ||
-              task.status === "stopped" ||
-              task.status === "done" ||
-              task.status === "archived") &&
-              task.dispatchOrigin !== "attached-session" &&
-              !task.executionState && (
-                <ActionBtn
-                  icon={<UndoIcon className="h-3.5 w-3.5" />}
-                  label={t("detail.rerun")}
-                  disabled={busy}
-                  onClick={dispatchRerun}
-                  title="reset → todo → run (PRD §10.2.2)"
-                />
-              )}
-            <OverflowMenu
-              status={task.status}
-              busy={busy}
-              locked={locked}
-              syncing={syncing}
-              canSyncToAgent={canSyncToAgent}
-              canRunNow={canRunNow}
-              onRunNow={() => setShowRunNowConfirm(true)}
-              onEdit={() => enterEdit(null)}
-              onMarkDone={() => runStatus("done")}
-              onArchive={doArchive}
-              onSyncToAgent={() => setShowSyncConfirm(true)}
-              onDelete={
-                task.executionState
-                  ? undefined
-                  : () => setShowDeleteConfirm(true)
-              }
-            />
-            <button
-              type="button"
-              onClick={onClose}
-              className="shrink-0 rounded-[var(--radius-md)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-              title={t("detail.closeTitle")}
-              aria-label={t("detail.closeTitle")}
-            >
-              <CloseIcon className="h-4 w-4" />
-            </button>
-          </header>
-
-          {err && (
-            <div className="shrink-0 border-b border-[var(--error)]/30 bg-[var(--error-bg)] px-7 py-2 text-xs text-[var(--error)]">
-              {err}
-            </div>
-          )}
-
-          <div className="relative flex min-h-0 flex-1">
-            <main className="flex min-w-0 flex-1 overflow-hidden">
-              <TaskCommentTimeline
-                task={task}
-                targetCommentId={targetCommentId}
-                onTargetReady={onTargetCommentReady}
-                agentLabel={agentLabel}
-                onBeforeOpenSession={onClose}
-              >
-                {task.externalSource?.type === "space-issue" && (
-                  <div className="mb-2">
-                    <span className="inline-flex rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
-                      Space Issue · {task.externalSource.issueId}
-                    </span>
-                  </div>
-                )}
-                {task.description && (
-                  <p className="mb-4 max-w-[80ch] text-sm leading-6 text-[var(--ink-muted)]">
-                    {task.description}
-                  </p>
-                )}
-                <TaskDocBlock
-                  task={task}
-                  doc="task"
-                  emptyHint={t("detail.taskDocEmpty")}
-                  collapsible={false}
-                  reloadKey={reloadToken}
-                  onError={setErr}
-                />
-              </TaskCommentTimeline>
-            </main>
-
-            <aside className="hidden w-[380px] shrink-0 overflow-y-auto border-l border-[var(--line-subtle)] bg-[var(--paper)]/60 px-5 py-5 xl:block">
-              <SummaryCard task={task} stats={runStats} />
-              <div className="mt-5">
-                <TaskSessionsList task={task} onBeforeOpen={onClose} />
+          {/* Keep the timeline, composer and both scroll offsets mounted. */}
+          <div
+            inert={editing}
+            className={editing ? "invisible absolute inset-0 flex flex-col" : "flex min-h-0 flex-1 flex-col"}
+          >
+            <header className="flex min-h-[66px] shrink-0 items-center gap-2 max-sm:flex-wrap border-b border-[var(--line-subtle)] px-7 py-3 max-sm:px-4">
+              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden max-sm:basis-full">
+                <h2
+                  className="min-w-0 truncate text-lg font-semibold leading-7 text-[var(--ink)]"
+                  title={task.name}
+                >
+                  {task.name}
+                </h2>
+                <TaskStatusBadge status={task.status} executionState={task.executionState} />
               </div>
-              {task.trigger?.detector.type === "command" && (
-                <TriggerRuntimeSection
-                  task={task}
-                  action={triggerAction}
-                  testResult={triggerTestResult}
-                  onTest={() => void runTriggerAction("test")}
-                  onCheck={() => void runTriggerAction("check")}
-                  onRun={() => void runTriggerAction("run")}
-                  onReset={() => setShowResetCheckpointConfirm(true)}
+              {!wide && (
+                <button
+                  type="button"
+                  onClick={() => setShowMobileProperties((value) => !value)}
+                  aria-expanded={showMobileProperties}
+                  className="flex shrink-0 items-center gap-1 rounded-lg max-sm:mr-auto p-1.5 text-sm text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+                  title={t("detail.properties")}
+                  aria-label={t("detail.properties")}
+                >
+                  <SlidersIcon className="h-4 w-4" />
+                </button>
+              )}
+              {task.status === "todo" && (
+                <ActionBtn
+                  variant="primary"
+                  icon={<PlayIcon className="h-3.5 w-3.5" />}
+                  label={t("detail.runNow")}
+                  disabled={busy}
+                  onClick={dispatchRun}
                 />
               )}
-              <hr className="my-5 border-[var(--line-subtle)]" />
-              <TaskNotificationSummary task={task} onChanged={next => setTask(current => current.id === next.id ? next : current)} />
-            </aside>
-
-            {showMobileProperties && (
-              <aside className="absolute inset-y-0 right-0 z-20 w-[min(380px,88vw)] overflow-y-auto border-l border-[var(--line)] bg-[var(--paper-elevated)] px-5 py-5 shadow-xl xl:hidden">
-                <div className="mb-5 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-[var(--ink)]">
-                    {t("detail.properties")}
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => setShowMobileProperties(false)}
-                    aria-label={t("common.close")}
-                  >
-                    <CloseIcon className="h-4 w-4" />
-                  </button>
-                </div>
-                <SummaryCard task={task} stats={runStats} />
-                <div className="mt-5">
-                  <TaskSessionsList task={task} onBeforeOpen={onClose} />
-                </div>
-                {task.trigger?.detector.type === "command" && (
-                  <TriggerRuntimeSection
-                    task={task}
-                    action={triggerAction}
-                    testResult={triggerTestResult}
-                    onTest={() => void runTriggerAction("test")}
-                    onCheck={() => void runTriggerAction("check")}
-                    onRun={() => void runTriggerAction("run")}
-                    onReset={() => setShowResetCheckpointConfirm(true)}
+              {(task.status === "running" ||
+                task.status === "verifying" ||
+                task.executionState === "running" ||
+                task.executionState === "checking" ||
+                task.executionState === "stop_failed") &&
+                task.executionState !== "stopping" && (
+                  <ActionBtn
+                    icon={<StopIcon className="h-3.5 w-3.5" />}
+                    label={task.executionState === "stop_failed" ? t("detail.retryStop") : t("detail.stop")}
+                    variant="danger"
+                    disabled={busy}
+                    onClick={() => runStatus("stopped")}
                   />
                 )}
-                <hr className="my-5 border-[var(--line-subtle)]" />
-                <TaskNotificationSummary task={task} onChanged={next => setTask(current => current.id === next.id ? next : current)} />
-              </aside>
-            )}
-          </div>
-
-          {editing && (
-            <div className="absolute inset-0 z-30 flex justify-end bg-black/20 backdrop-blur-[1px]">
-              <section
-                role="dialog"
-                aria-modal="true"
-                aria-label={t("detail.edit")}
-                className="flex h-full w-[min(780px,92vw)] flex-col overflow-hidden border-l border-[var(--line)] bg-[var(--paper-elevated)] shadow-2xl"
+              {(task.status === "blocked" ||
+                task.status === "stopped" ||
+                task.status === "done" ||
+                task.status === "archived") &&
+                task.dispatchOrigin !== "attached-session" &&
+                !task.executionState && (
+                  <ActionBtn
+                    variant="primary"
+                    icon={<UndoIcon className="h-3.5 w-3.5" />}
+                    label={t("detail.rerun")}
+                    disabled={busy}
+                    onClick={dispatchRerun}
+                  />
+                )}
+              <OverflowMenu
+                status={task.status}
+                busy={busy || !!triggerAction}
+                syncing={syncing}
+                canSyncToAgent={canSyncToAgent}
+                canRunNow={canRunNow}
+                onRunNow={() => setShowRunNowConfirm(true)}
+                onEdit={enterEdit}
+                onMarkDone={() => runStatus("done")}
+                onArchive={doArchive}
+                onSyncToAgent={() => setShowSyncConfirm(true)}
+                onDelete={task.executionState ? undefined : () => setShowDeleteConfirm(true)}
+              />
+              <button
+                type="button"
+                onClick={onClose}
+                className="shrink-0 rounded-[var(--radius-md)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                title={t("detail.closeTitle")}
+                aria-label={t("detail.closeTitle")}
               >
-                <TaskEditPanel
+                <CloseIcon className="h-4 w-4" />
+              </button>
+            </header>
+
+            {err && (
+              <div className="shrink-0 border-b border-[var(--error)]/30 bg-[var(--error-bg)] px-7 py-2 text-xs text-[var(--error)]">
+                {err}
+              </div>
+            )}
+
+            <div className="relative flex min-h-0 flex-1">
+              <main inert={!wide && showMobileProperties} className="flex min-w-0 flex-1 overflow-hidden">
+                <TaskCommentTimeline
+                  availableSessions={availableSessions}
                   task={task}
-                  focusDoc={focusDoc}
-                  onSaved={onEditSaved}
-                  onCancel={onEditCancel}
-                  onError={setErr}
+                  targetCommentId={targetCommentId}
+                  targetGeneration={targetGeneration}
+                  onTargetReady={(found) => {
+                    if (found) setShowMobileProperties(false);
+                    onTargetCommentReady?.(found);
+                  }}
+                  agentLabel={agentLabel}
+                >
+                  {task.externalSource?.type === "space-issue" && (
+                    <div className="mb-2">
+                      <span className="inline-flex rounded-full bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-muted)]">
+                        Space Issue · {task.externalSource.issueId}
+                      </span>
+                    </div>
+                  )}
+                  {task.sourceRecordId && (
+                    <button
+                      className="mb-3 text-xs text-[var(--accent)] hover:underline"
+                      onClick={() => {
+                        if (locateInList("records", task.sourceRecordId!)) {
+                          onClose();
+                          onLeaveSettings?.();
+                        } else setErr(t("records.closedTabs"));
+                      }}
+                    >
+                      {t("records.sourceNote")}
+                    </button>
+                  )}
+                  {task.description && (
+                    <p className="mb-4 max-w-[80ch] text-sm leading-6 text-[var(--ink-muted)]">
+                      {task.description}
+                    </p>
+                  )}
+                  <TaskDocBlock
+                    task={task}
+                    doc="task"
+                    emptyHint={t("detail.taskDocEmpty")}
+                    collapsible={false}
+                    reloadKey={reloadToken}
+                    onError={setErr}
+                  />
+                </TaskCommentTimeline>
+              </main>
+
+              {!wide && showMobileProperties && (
+                <div
+                  className="absolute inset-0 z-10 bg-black/10"
+                  onMouseDown={() => setShowMobileProperties(false)}
                 />
-              </section>
+              )}
+              <aside
+                hidden={!wide && !showMobileProperties}
+                className={
+                  "shrink-0 overflow-y-auto border-l border-[var(--line-subtle)] px-5 py-5 " +
+                  (wide
+                    ? "w-[320px] bg-[var(--paper)]"
+                    : "absolute inset-y-0 right-0 z-20 w-[min(380px,88vw)] bg-[var(--paper-elevated)] shadow-xl")
+                }
+              >
+                {!wide && (
+                  <div className="mb-5 flex items-center justify-between">
+                    <h3 className="text-sm font-semibold">{t("detail.properties")}</h3>
+                    <button
+                      type="button"
+                      onClick={() => setShowMobileProperties(false)}
+                      aria-label={t("common.close")}
+                    >
+                      <CloseIcon className="size-4" />
+                    </button>
+                  </div>
+                )}
+                <SummaryCard
+                  task={task}
+                  stats={runStats}
+                  onOpenLatest={
+                    latest && latest.id === task.lastExecution?.sessionId
+                      ? () => {
+                          window.dispatchEvent(
+                            new CustomEvent(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, {
+                              detail: {
+                                sessionId: latest.id,
+                                workspacePath: latest.agentDir,
+                                historyEntrySource: "task_run_history",
+                              },
+                            }),
+                          );
+                        }
+                      : undefined
+                  }
+                  trigger={
+                    task.trigger?.detector.type === "command" && (
+                      <TriggerRuntimeSection
+                        task={task}
+                        action={triggerAction}
+                        testResult={triggerTestResult}
+                        onTest={() => void runTriggerAction("test")}
+                        onCheck={() => void runTriggerAction("check")}
+                        busy={busy}
+                        onRun={canRunNow ? () => setShowRunNowConfirm(true) : undefined}
+                        onReset={() => setShowResetCheckpointConfirm(true)}
+                      />
+                    )
+                  }
+                />
+                <hr className="my-4 border-[var(--line-subtle)]" />
+                <TaskNotificationSummary
+                  task={task}
+                  onChanged={() => {
+                    void fetchLatestTask().catch((error) => setErr(String(error)));
+                  }}
+                />
+                <hr className="my-4 border-[var(--line-subtle)]" />
+                <TaskSessionsList
+                  task={task}
+                  onAvailableSessions={setAvailableSessions}
+                  onLatestResolved={setLatest}
+                />
+              </aside>
             </div>
+          </div>
+          {editing && (
+            <TaskEditPanel
+              task={task}
+              conflict={editConflict}
+              closeRef={closeEditor}
+              refreshTask={fetchLatestTask}
+              onSaved={onEditSaved}
+              onCancel={onEditCancel}
+            />
           )}
-        </aside>
+        </div>
       </OverlayBackdrop>
     </>
   );
@@ -799,7 +847,6 @@ export function TaskDetailOverlay({
 function OverflowMenu({
   status,
   busy,
-  locked,
   syncing,
   canSyncToAgent,
   canRunNow,
@@ -812,7 +859,6 @@ function OverflowMenu({
 }: {
   status: Task["status"];
   busy: boolean;
-  locked: boolean;
   syncing: boolean;
   canSyncToAgent: boolean;
   canRunNow: boolean;
@@ -838,8 +884,6 @@ function OverflowMenu({
       icon: <EditIcon className="h-3.5 w-3.5" />,
       label: t("detail.edit"),
       onClick: onEdit,
-      disabled: locked,
-      title: locked ? t("detail.editLockedTitle") : undefined,
     },
   ];
   if (canMarkDone) {
@@ -882,7 +926,7 @@ function OverflowMenu({
   ];
 
   return (
-    <DropdownMenu
+    <TaskActionMenu
       sections={sections}
       size="md"
       disabled={busy}
@@ -899,14 +943,16 @@ export function TriggerRuntimeSection({
   onTest,
   onCheck,
   onRun,
+  busy,
   onReset,
 }: {
   task: Task;
-  action: "test" | "check" | "run" | "reset" | null;
+  action: "test" | "check" | "reset" | null;
   testResult: TaskTriggerTestResponse | null;
   onTest: () => void;
   onCheck: () => void;
-  onRun: () => void;
+  busy?: boolean;
+  onRun?: () => void;
   onReset: () => void;
 }) {
   const { t, i18n } = useTranslation("task");
@@ -943,26 +989,22 @@ export function TriggerRuntimeSection({
         }).format(value)
       : t("trigger.never");
   const checkpoint = JSON.stringify(state?.checkpoint ?? null, null, 2);
-  const anyBusy = action !== null || !!task.executionState;
+  const anyBusy = !!busy || action !== null || !!task.executionState;
 
   return (
-    <section
-      className="mt-5 border-t border-[var(--line-subtle)] pt-5"
+    <details
+      className="group/detector mt-4 border-t border-[var(--line-subtle)] pt-4"
       data-testid="trigger-runtime-section"
+      open={!!(state?.lastError || state?.pendingActivation || testResult || health === "backoff")}
     >
-      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-        <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
-            <RadioIcon className="h-4 w-4" />
-            {t("trigger.runtimeTitle")}
-            <span className="rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs font-medium text-[var(--ink-muted)]">
-              {t(`trigger.health.${health}`)}
-            </span>
-          </div>
-          <p className="mt-1.5 max-w-[65ch] text-xs leading-relaxed text-[var(--ink-muted)]">
-            {t("trigger.runtimeDescription")}
-          </p>
-        </div>
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+        {t("trigger.runtimeTitle")}
+        <span className="ml-auto text-xs font-normal text-[var(--ink-muted)]">
+          {t(`trigger.health.${health}`)}
+        </span>
+        <ChevronDownIcon className="size-3.5 text-[var(--ink-muted)] group-open/detector:rotate-180" />
+      </summary>
+      <div className="mt-3">
         <div className="flex flex-wrap items-center gap-1">
           <ActionBtn
             icon={
@@ -999,12 +1041,8 @@ export function TriggerRuntimeSection({
           <ActionBtn
             icon={<PlayIcon className="h-3.5 w-3.5" />}
             label={t("trigger.runNow")}
-            disabled={
-              anyBusy ||
-              !!state?.pendingActivation ||
-              !["running", "stopped"].includes(task.status)
-            }
-            onClick={onRun}
+            disabled={anyBusy || !onRun || !!state?.pendingActivation || !["running", "stopped"].includes(task.status)}
+            onClick={() => onRun?.()}
           />
           <ActionBtn
             icon={<UndoIcon className="h-3.5 w-3.5" />}
@@ -1043,7 +1081,7 @@ export function TriggerRuntimeSection({
         </div>
       )}
 
-      <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-xs md:grid-cols-4">
+      <dl className="mt-4 grid grid-cols-2 gap-x-3 gap-y-3 text-xs">
         <TriggerMetric
           label={t("trigger.lastChecked")}
           value={formatTime(state?.lastCheckedAt)}
@@ -1150,7 +1188,7 @@ export function TriggerRuntimeSection({
           {checkpoint}
         </pre>
       </details>
-    </section>
+    </details>
   );
 }
 
@@ -1181,7 +1219,7 @@ interface ActionBtnProps {
   onClick?: () => void;
   disabled?: boolean;
   title?: string;
-  variant?: "default" | "danger";
+  variant?: "default" | "danger" | "primary";
 }
 
 function ActionBtn({
@@ -1199,10 +1237,12 @@ function ActionBtn({
   // 态视觉" feedback; without the override the hover background still
   // flashed on mouse-over).
   const base =
-    "flex items-center gap-1.5 rounded-[var(--radius-md)] px-2.5 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:text-[var(--ink-subtle)] disabled:hover:bg-transparent";
+    "flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:text-[var(--ink-subtle)] disabled:hover:bg-transparent";
   const variantCls =
-    variant === "danger"
-      ? "text-[var(--ink-muted)] hover:bg-[var(--error-bg)] hover:text-[var(--error)] disabled:hover:text-[var(--ink-subtle)]"
+    variant === "primary"
+      ? "bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
+      : variant === "danger"
+      ? "border border-[var(--line)] text-[var(--ink-secondary)] hover:bg-[var(--error-bg)] hover:text-[var(--error)] disabled:hover:text-[var(--ink-subtle)]"
       : "text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:hover:text-[var(--ink-subtle)]";
   return (
     <button

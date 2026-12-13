@@ -1,13 +1,13 @@
+import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { agentRuntimePreferenceForRuntime } from '@/../shared/integrated-runtimes/identity';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
-// WorkspaceBasicsSection — workspace name, icon, model, permission, MCP tools
+// Defaults for new sessions only.
 // AI config (model/provider/permission/mcp) reads from AgentConfig (source of truth).
-// Metadata (name/icon) writes to both Project and AgentConfig.
 
-import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronRightIcon } from '@/components/icons';
+import './WorkspaceDefaults.css';
+import { CheckIcon, ChevronDownIcon, InfoIcon } from '@/components/icons';
 import { useConfig } from '@/hooks/useConfig';
 import { useAvailableProviders } from '@/hooks/useAvailableProviders';
 import { getAllMcpServers, getEnabledMcpServerIds } from '@/config/configService';
@@ -17,11 +17,8 @@ import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortAfterModelChange, reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS } from '@/../shared/reasoningEffort';
+import { reasoningEffortAfterModelChange, reasoningEffortChoices } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
-import { DEFAULT_WORKSPACE_ICON } from '@/assets/workspace-icons';
-import WorkspaceIconGrid, { WORKSPACE_ICON_GRID_PANEL_CLASS } from '../launcher/WorkspaceIconGrid';
-import WorkspaceIcon from '../launcher/WorkspaceIcon';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
 import { permissionText, workspaceFieldLabelClass, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
 import { Popover } from '../ui/Popover';
@@ -34,20 +31,19 @@ import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { MANAGED_BROWSER_MCP_ID } from '@/../shared/browserTools';
-import WorkspaceDirectories from './WorkspaceDirectories';
-import AgentImSyncPrompt from './AgentImSyncPrompt';
 import {
   isProviderModelCompatibleWithRuntime,
   ordinaryProviderDefaults, projectProvidersForRuntime,
 } from '@/utils/runtimeProviderProjection';
 
+const choiceOptionClass = 'flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent-warm-muted)] aria-pressed:text-[var(--accent-warm)]';
+
 interface WorkspaceBasicsSectionProps {
   project: Project | undefined;
   agent: AgentConfig | undefined;
-  agentDir: string;
 }
 
-export default function WorkspaceBasicsSection({ project, agent, agentDir }: WorkspaceBasicsSectionProps) {
+export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasicsSectionProps) {
   const { t } = useTranslation('settings');
   const { t: tChat } = useTranslation('chat');
   const { config, providers, apiKeys, providerVerifyStatus, managedCodexRuntimeModels, managedCodexModelCatalogStatus, refreshProviders, patchProject, refreshConfig } = useConfig();
@@ -57,19 +53,15 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const credentialedProviders = useAvailableProviders();
   const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
-  // Derive canonical name from project — use as initializer key to reset input
-  const canonicalName = useMemo(
-    () => project?.displayName || project?.name || '',
-    [project?.displayName, project?.name],
-  );
-  const [name, setName] = useState(canonicalName);
-  const [openPopup, setOpenPopup] = useState<'icon' | 'model' | 'effort' | 'mcp' | 'plugins' | null>(null);
+  const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'mcp' | 'runtimeHelp' | 'proxy' | null>(null);
+  useCloseLayer(() => { if (!openPopup) return false; setOpenPopup(null); return true; }, openPopup ? 260 : -1);
   const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
   const [globalEnabledMcp, setGlobalEnabledMcp] = useState<string[]>([]);
   const isMountedRef = useRef(true);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const effortButtonRef = useRef<HTMLButtonElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
+  const runtimeHelpRef = useRef<HTMLButtonElement>(null);
 
   const runtimeDetection = useRuntimeDetections();
   // Unset Agents follow the root default; explicit choices remain authoritative.
@@ -81,9 +73,9 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const currentRuntime = resolveEffectiveRuntime(selectedRuntime, undefined, undefined, effectiveProviderId);
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
   const usesProductConfiguration = selectedRuntime === 'builtin' || selectedRuntime === 'dsh';
-  const preference = useMemo(() => agentRuntimePreferenceForRuntime(
+  const preference = agentRuntimePreferenceForRuntime(
     currentRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined,
-  ), [currentRuntime, usesManagedCodexProvider]);
+  );
   const usesSystemCli = !usesProductConfiguration && !usesManagedCodexProvider;
   const isAntigravity = currentRuntime === 'antigravity';
   const systemModelRuntime = usesSystemCli && (currentRuntime === 'codex' || isAntigravity) ? currentRuntime : undefined;
@@ -126,15 +118,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const defaultModelLabel = nativeDefaultModel
     ? tChat('input.runtimeDefaultModelWithName', { name: nativeDefaultModel.displayName })
     : t('agentSettings.basics.defaultModel');
-  const availableProviders = useMemo(
-    () => projectProvidersForRuntime(credentialedProviders, selectedRuntime, effectiveProviderId),
-    [credentialedProviders, selectedRuntime, effectiveProviderId],
-  );
-
-  // Sync name when canonical name changes externally
-  useEffect(() => {
-    setName(canonicalName);
-  }, [canonicalName]);
+  const availableProviders = projectProvidersForRuntime(credentialedProviders, selectedRuntime, effectiveProviderId);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -174,21 +158,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const availableMcpServers = mcpServers.filter(s => globalEnabledMcp.includes(s.id));
   const effectiveMcpServers = resolveDefaultMcpSelection(agent, project);
 
-  // Save workspace metadata (name, icon) to Project + AgentConfig
-  const saveProjectMeta = useCallback(async (updates: Partial<Pick<Project, 'displayName' | 'icon'>>) => {
-    if (!project) return;
-    const agentPatch: Partial<Omit<AgentConfig, 'id'>> = {};
-    if (updates.displayName !== undefined) agentPatch.name = updates.displayName || project.name;
-    if (updates.icon !== undefined) agentPatch.icon = updates.icon;
-    if (agent && Object.keys(agentPatch).length > 0) {
-      await patchAgentProjectConfig(agent.id, agentPatch, project.id, updates);
-    } else {
-      await patchProject(project.id, updates);
-    }
-    await refreshConfig();
-  }, [project, agent, patchProject, refreshConfig]);
-
-  // Save AI config (model, provider, permission, mcp, plugins).
+  // Save AI config (model, provider, permission, mcp).
   // AgentConfig is the single source of truth when available; fallback to Project for non-agent workspaces.
   const saveAgentConfig = useCallback(async (updates: AgentConfigMutation) => {
     const projectSync: Partial<Omit<Project, 'id'>> = {};
@@ -198,7 +168,6 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       projectSync.permissionMode = updates.permissionMode as Project['permissionMode'];
     }
     if (updates.mcpEnabledServers !== undefined) projectSync.mcpEnabledServers = updates.mcpEnabledServers;
-    if (updates.enabledPluginIds !== undefined) projectSync.enabledPluginIds = updates.enabledPluginIds;
     if (agent && project && Object.keys(projectSync).length > 0) {
       await patchAgentProjectConfig(agent.id, updates, project.id, projectSync);
     } else {
@@ -208,35 +177,22 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
     await refreshConfig();
   }, [agent, project, patchProject, refreshConfig]);
 
-  const handleNameBlur = useCallback(() => {
-    const trimmed = name.trim();
-    const currentName = project?.displayName || project?.name || '';
-    if (trimmed && trimmed !== currentName) {
-      void saveProjectMeta({ displayName: trimmed });
-    }
-  }, [name, project, saveProjectMeta]);
-
-  const handleIconSelect = useCallback((iconId: string) => {
-    void saveProjectMeta({ icon: iconId || undefined });
-    setOpenPopup(null);
-  }, [saveProjectMeta]);
-
-  const handleModelSelect = useCallback((providerId: string, model: string) => {
+  const handleModelSelect = (providerId: string, model: string) => {
     const provider = availableProviders.find(p => p.id === providerId);
     if (!provider) return;
-    void saveAgentConfig({ providerId, model });
-  }, [availableProviders, saveAgentConfig]);
+    void saveAgentConfig({ providerId, model }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+  };
 
-  const handlePermissionSelect = useCallback((mode: string) => {
+  const handlePermissionSelect = (mode: string) => {
     if (mode === ANTIGRAVITY_FULL_ACCESS) toast.warning(tChat('input.antigravityAutonomyWarning'), 5000);
     const patch = (currentRuntime === 'codex' || isAntigravity)
       ? { runtimeConfigPatch: { preference, fields: { permissionMode: mode } } }
       : { permissionMode: mode as AgentConfig['permissionMode'] };
     void saveAgentConfig(patch).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [currentRuntime, isAntigravity, preference, saveAgentConfig, toast, tChat]);
+  };
 
-  const handleNativeModelSelect = useCallback((model?: string) => {
+  const handleNativeModelSelect = (model?: string) => {
     const cachedSelection = Boolean(nativeCatalog.degradedWarning) && model !== nativeModel;
     const reasoningEffort = cachedSelection
       ? reasoningEffortAfterModelChange(nativeEffort, nativeModels.find(item => item.value === model), { requireConfirmedSupport: true })
@@ -247,16 +203,16 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       modelCatalog: nativeModels,
     } }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [nativeCatalog.degradedWarning, nativeEffort, nativeModel, nativeModels, preference, saveAgentConfig, toast, tChat]);
+  };
 
   // #324 — Product-configured runtimes persist effort on AgentConfig.
-  const handleEffortSelect = useCallback((effort: string) => {
+  const handleEffortSelect = (effort: string) => {
     const family = antigravityModel?.model?.value;
     void saveAgentConfig(usesNativeModelSettings
       ? { runtimeConfigPatch: { preference, fields: { reasoningEffort: effort, ...(family && family !== nativeModel ? { model: family } : {}) } } }
       : { reasoningEffort: effort }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
     setOpenPopup(null);
-  }, [saveAgentConfig, usesNativeModelSettings, preference, antigravityModel?.model?.value, nativeModel, toast, tChat]);
+  };
 
   const handleMcpToggle = useCallback((serverId: string) => {
     const enabled = !effectiveMcpServers.includes(serverId);
@@ -270,33 +226,8 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
       enabled,
       managedBrowserReady,
     );
-    void saveAgentConfig({ mcpEnabledServers: newEnabled });
-  }, [effectiveMcpServers, managedBrowserReady, saveAgentConfig, t, toast]);
-
-  // PRD 0.2.17 — Claude plugin enable list. Same two-layer model as MCP:
-  // candidate pool = AppConfig.plugins ∩ enabledPlugins (Layer 1 visibility
-  // gate from Settings); per-Agent enable list is the subset chosen here.
-  const visiblePlugins = useMemo(
-    () => (config.plugins ?? []).filter(p => config.enabledPlugins?.[p.id] === true),
-    [config.plugins, config.enabledPlugins],
-  );
-  const effectiveEnabledPlugins = agent?.enabledPluginIds ?? project?.enabledPluginIds;
-  const enabledPluginNames = visiblePlugins
-    .filter(p => effectiveEnabledPlugins?.includes(p.id))
-    .map(p => p.name);
-  const pluginSummary = enabledPluginNames.length === 0
-    ? t('agentSettings.basics.noPluginsSummary')
-    : enabledPluginNames.length <= 2
-      ? enabledPluginNames.join(' / ')
-      : `${enabledPluginNames.slice(0, 2).join(' / ')} +${enabledPluginNames.length - 2}`;
-
-  const handlePluginToggle = useCallback((pluginId: string) => {
-    const current = agent?.enabledPluginIds ?? project?.enabledPluginIds ?? [];
-    const newEnabled = current.includes(pluginId)
-      ? current.filter(id => id !== pluginId)
-      : [...current, pluginId];
-    void saveAgentConfig({ enabledPluginIds: newEnabled });
-  }, [agent?.enabledPluginIds, project?.enabledPluginIds, saveAgentConfig]);
+    void saveAgentConfig({ mcpEnabledServers: newEnabled }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+  }, [effectiveMcpServers, managedBrowserReady, saveAgentConfig, t, tChat, toast]);
 
   // Derived display values — read from AgentConfig (source of truth), fallback to Project.
   //
@@ -352,12 +283,12 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   const effectiveReasoningEffortChoices = usesNativeModelSettings
     ? effortModel?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? []
     : reasoningEffortChoices(
-    currentRuntime,
-    selectedProvider?.apiProtocol,
-    selectedProvider?.id,
-    effectiveModel ?? undefined,
-    selectedProvider?.config.baseUrl,
-  );
+      currentRuntime,
+      selectedProvider?.apiProtocol,
+      selectedProvider?.id,
+      effectiveModel ?? undefined,
+      selectedProvider?.config.baseUrl,
+    );
   const visibleReasoningEffortChoices = currentRuntime === 'dsh'
     ? (effectiveReasoningEffortChoices ?? [])
     : effectiveReasoningEffortChoices;
@@ -376,305 +307,230 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
   }
 
   return (
-    <div className="space-y-3 [--workspace-field-label-width:4rem]">
-      {/* Name + Icon — single row: [label] [icon] [input] */}
-      <div className="relative flex items-center gap-3">
-        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.name')}</label>
-        <button
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-            openPopup === 'icon'
-              ? 'border-[var(--accent)] bg-[var(--accent-warm-muted)]'
-              : 'border-[var(--line)] hover:border-[var(--line-strong)]'
-          }`}
-          onClick={() => setOpenPopup(openPopup === 'icon' ? null : 'icon')}
-          title={t('agentSettings.basics.chooseIcon')}
-        >
-          <WorkspaceIcon icon={project.icon || DEFAULT_WORKSPACE_ICON} size={22} />
-        </button>
-        <input
-          className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-subtle)] focus:border-[var(--accent)] focus:outline-none"
-          value={name}
-          onChange={e => setName(e.target.value)}
-          onBlur={handleNameBlur}
-          onKeyDown={e => { if (isImeComposingEvent(e)) return; if (e.key === 'Enter') e.currentTarget.blur(); }}
-          placeholder={t('agentSettings.basics.workspaceNamePlaceholder')}
-        />
-
-        {openPopup === 'icon' && (
-          <>
-            <div className="fixed inset-0 z-40" onMouseDown={(e) => { if (e.target === e.currentTarget) setOpenPopup(null); }} />
-            <div className={`absolute left-20 top-10 z-50 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] shadow-lg ${WORKSPACE_ICON_GRID_PANEL_CLASS}`}>
-              <WorkspaceIconGrid value={project.icon} onSelect={handleIconSelect} />
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Workspace path — read-only */}
-      <WorkspaceDirectories project={project} agentDir={agentDir} />
-
-      {/* Runtime (v0.1.59) — only visible when multi-agent runtime is enabled in developer settings */}
-      {runtimeSelectorAvailable && (
-        <>
-          <WorkspaceRuntimeField value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
-            detection={runtimeDetection} onChange={handleRuntimeChange} />
-
-          {/* External CLI runtime notice */}
-          {usesSystemCli && (() => {
-            const runtimeLabel = currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code'
-              : currentRuntime === 'codex' ? 'Codex'
-              : currentRuntime;
-            return (
-              <p className="rounded-lg bg-[var(--accent-warm-subtle)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-muted)]">
-                {t(systemModelRuntime ? 'agentSettings.basics.cliSessionSettingsNotice' : 'agentSettings.basics.externalRuntimeNotice', { runtime: runtimeLabel })}
-              </p>
-            );
-          })()}
-
-          {usesSystemCli && agent && (() => {
-            // Read current policy; default to 'myagents' for backwards compat.
-            // runtimeConfig is on AgentConfig as a free-form record — keep the
-            // narrow `as` cast so we don't expand its public schema unnecessarily.
-            // Legacy disk values (the removed `'direct'` from 0.2.16 dev) fall
-            // through the literal narrowing and read as default `'myagents'`,
-            // matching the server-side `resolveAgentEnvPolicy` validator.
-            const rc = (agent.runtimeConfig as Record<string, unknown> | undefined) ?? {};
-            const rawPolicy = (rc.envPolicy as { proxy?: unknown } | undefined)?.proxy;
-            const proxyMode: 'myagents' | 'terminal' =
-              rawPolicy === 'terminal' ? 'terminal' : 'myagents';
-
-            const onSelect = (next: 'myagents' | 'terminal') => {
-              void patchAgentConfig(agent.id, { runtimeConfigPatch: { preference, fields: { envPolicy: { proxy: next } } } })
-                .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
-            };
-
-            const proxyOptions = [
-              { value: 'myagents', label: t('agentSettings.basics.proxyMyAgents') },
-              { value: 'terminal', label: t('agentSettings.basics.proxyTerminal') },
-            ] as const;
-            const groupLabel = t('agentSettings.basics.networkProxy');
-
-            return (
-              <div className="flex items-center gap-3">
-                <span className={workspaceFieldLabelClass}>{groupLabel}</span>
-                <div role="radiogroup" aria-label={groupLabel}
-                  className="grid min-w-0 flex-1 grid-cols-2 gap-0.5 rounded-[var(--radius-md)] bg-[var(--paper-inset)] p-[3px]">
-                  {proxyOptions.map(({ value, label }) => (
-                    <label key={value} className="relative min-w-0">
-                      <input
-                        type="radio"
-                        name={`proxy-policy-${agent.id}`}
-                        value={value}
-                        checked={proxyMode === value}
-                        onChange={() => onSelect(value)}
-                        className="peer sr-only"
-                      />
-                      <span className="flex h-full min-h-8 cursor-pointer items-center justify-center break-words rounded-[var(--radius-sm)] px-2.5 py-1 text-center text-sm leading-snug text-[var(--ink-muted)] motion-safe:transition-colors hover:text-[var(--ink)] peer-checked:bg-[var(--paper-elevated)] peer-checked:font-semibold peer-checked:text-[var(--ink)] peer-checked:shadow-xs peer-focus-visible:outline-2 peer-focus-visible:-outline-offset-1 peer-focus-visible:outline-[var(--accent)]">
-                        {label}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            );
-          })()}
-        </>
-      )}
-
-      {/* Product provider/model configuration is shared by Builtin and DSH. */}
-      {usesProductConfiguration && (
-        <WorkspaceProviderModelField open={openPopup === 'model'} onOpenChange={open => setOpenPopup(open ? 'model' : null)}
-          providers={availableProviders} providerId={effectiveProviderId ?? undefined} modelId={effectiveModel ?? undefined}
-          summary={`${providerName} / ${modelName}`} providerUnavailable={!isSelectedProviderAvailable}
-          onSelect={handleModelSelect} />
-      )}
-
-      {usesNativeModelSettings && agent && (
-      <div className="relative flex items-center gap-3">
-        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.model')}</label>
-        <button
-          type="button"
-          ref={modelButtonRef}
-          aria-expanded={openPopup === 'model'}
-          className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'model' ? null : 'model')}
-        >
-          <span className="truncate">
-            {antigravityModel?.model?.displayName ?? nativeModels.find(model => model.value === nativeModel)?.displayName
-              ?? nativeModel ?? defaultModelLabel}
-          </span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-        <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="flex w-[320px] max-w-[calc(100vw-16px)] flex-col rounded-xl p-1">
-          {nativeCatalogNotice}
-          <div className="min-h-0 space-y-0.5 overflow-y-auto">
-            <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-              {defaultModelLabel}
-            </button>
-            {nativeModels.map(model => (
-              <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
-                {model.displayName}
-              </button>
-            ))}
-          </div>
-        </Popover>
-      </div>
-      )}
-
-      {(usesProductConfiguration || usesNativeModelSettings) && visibleReasoningEffortChoices !== null && (
-      <div className="relative flex items-center gap-3">
-        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.reasoningEffort')}</label>
-        <button
-          ref={effortButtonRef}
-          aria-expanded={openPopup === 'effort'}
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'effort' ? null : 'effort')}
-        >
-          <span>{effectiveReasoningEffort === 'default' ? defaultEffortLabel : effectiveReasoningEffort}</span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-
-        <Popover
-          open={openPopup === 'effort'}
-          onClose={() => setOpenPopup(null)}
-          anchorRef={effortButtonRef}
-          placement="bottom-start"
-          className="flex max-h-[300px] w-[280px] flex-col rounded-xl p-2"
-        >
-          {usesNativeModelSettings && nativeCatalogNotice}
-          <div className="min-h-0 overflow-y-auto overscroll-contain">
-            {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
-              <button
-                key={level}
-                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left transition-colors ${
-                  effectiveReasoningEffort === level
-                    ? 'bg-[var(--accent-warm-muted)] text-[var(--accent-warm)]'
-                    : 'text-[var(--ink)] hover:bg-[var(--hover-bg)]'
-                }`}
-                onClick={() => handleEffortSelect(level)}
-              >
-                <span className="shrink-0 text-sm font-medium">{level === 'default' ? defaultEffortLabel : level}</span>
-                <span title={usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description : undefined} className="ml-3 min-w-0 truncate text-xs text-[var(--ink-muted)]">
-                  {usesNativeModelSettings ? effortModel?.supportedReasoningEfforts?.find(option => option.reasoningEffort === level)?.description ?? '' : t(`agentSettings.reasoning.descriptions.${level}`, {
-                    defaultValue: REASONING_EFFORT_DESCRIPTIONS[level] ?? '',
+    <section>
+      <h3 className="mb-3 text-base font-semibold text-[var(--ink)]">{t('agentSettings.basics.newChats')}</h3>
+      <div className="workspace-defaults overflow-hidden rounded-xl border border-[var(--line)] text-sm">
+        {runtimeSelectorAvailable && (
+          <WorkspaceRuntimeField compact value={runtimeOption(selectedRuntime, usesManagedCodexProvider ? 'managed-provider' : undefined)}
+            detection={runtimeDetection} onChange={handleRuntimeChange}
+            help={usesSystemCli && (
+              <>
+                <button type="button" ref={runtimeHelpRef} aria-expanded={openPopup === 'runtimeHelp'}
+                  aria-label={t('agentSettings.basics.runtimeHelp')}
+                  className="relative shrink-0 rounded-md p-1 text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]"
+                  onClick={() => setOpenPopup(openPopup === 'runtimeHelp' ? null : 'runtimeHelp')}>
+                  <InfoIcon className="size-4" />
+                </button>
+                <Popover open={openPopup === 'runtimeHelp'} anchorRef={runtimeHelpRef} onClose={() => setOpenPopup(null)}
+                  placement="bottom-start" className="max-w-[min(20rem,85vw)] px-3 py-2 text-sm leading-relaxed text-[var(--ink-secondary)]">
+                  {t(systemModelRuntime ? 'agentSettings.basics.cliSessionSettingsNotice' : 'agentSettings.basics.externalRuntimeNotice', {
+                    runtime: currentRuntime === 'antigravity' ? 'Antigravity CLI' : currentRuntime === 'claude-code' ? 'Claude Code' : 'Codex',
                   })}
-                </span>
-              </button>
-            ))}
-            <div className="mt-1 whitespace-nowrap border-t border-[var(--line)] px-3 pb-1 pt-2 text-xs text-[var(--ink-muted)]/60">
-              {t('agentSettings.basics.reasoningSupportHint')}
-            </div>
+                </Popover>
+              </>
+            )} />
+        )}
+
+        {/* Product provider/model configuration is shared by Builtin and DSH. */}
+        {usesProductConfiguration && (
+          <WorkspaceProviderModelField compact open={openPopup === 'model'} onOpenChange={open => setOpenPopup(open ? 'model' : null)}
+            providers={availableProviders} providerId={effectiveProviderId ?? undefined} modelId={effectiveModel ?? undefined}
+            summary={`${providerName} / ${modelName}`} providerUnavailable={!isSelectedProviderAvailable}
+            onSelect={handleModelSelect} />
+        )}
+
+        {usesNativeModelSettings && agent && (
+          <div className="workspace-choice workspace-model">
+            <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.model')}</label>
+            <button
+              type="button"
+              ref={modelButtonRef}
+              aria-expanded={openPopup === 'model'}
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              onClick={() => setOpenPopup(openPopup === 'model' ? null : 'model')}
+            >
+              <span className="truncate">
+                {antigravityModel?.model?.displayName ?? nativeModels.find(model => model.value === nativeModel)?.displayName
+                  ?? nativeModel ?? defaultModelLabel}
+              </span>
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
+            </button>
+            <Popover open={openPopup === 'model'} onClose={() => setOpenPopup(null)} anchorRef={modelButtonRef} placement="bottom-start" className="flex w-[320px] max-w-[calc(100vw-16px)] flex-col rounded-xl p-1">
+              {nativeCatalogNotice}
+              <div className="min-h-0 space-y-0.5 overflow-y-auto">
+                <button type="button" aria-pressed={!nativeModel} onClick={() => handleNativeModelSelect()} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                  {defaultModelLabel}
+                </button>
+                {nativeModels.map(model => (
+                  <button key={model.value} type="button" aria-pressed={model.value === (antigravityModel?.model?.value ?? nativeModel)} onClick={() => handleNativeModelSelect(model.value)} className="block w-full rounded-md px-2 py-1.5 text-left text-sm hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10">
+                    {model.displayName}
+                  </button>
+                ))}
+              </div>
+            </Popover>
           </div>
-        </Popover>
-      </div>
-      )}
+        )}
 
-      {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
-        <WorkspacePermissionField value={permissionMode} onChange={handlePermissionSelect}
-          items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))} />
-      )}
+        {(usesProductConfiguration || usesNativeModelSettings) && visibleReasoningEffortChoices !== null && (
+          <div className="workspace-choice workspace-effort">
+            <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.reasoningEffort')}</label>
+            <button
+              ref={effortButtonRef}
+              aria-expanded={openPopup === 'effort'}
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              onClick={() => setOpenPopup(openPopup === 'effort' ? null : 'effort')}
+            >
+              <span>{effectiveReasoningEffort === 'default' ? defaultEffortLabel : effectiveReasoningEffort}</span>
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
+            </button>
 
-      {(usesProductConfiguration || usesNativeModelSettings) && (
-      <div className="relative flex items-center gap-3">
-        <label className={workspaceFieldLabelClass}>
-          {t('agentSettings.basics.tools')}
-        </label>
-        <button
-          ref={toolsButtonRef}
-          aria-expanded={openPopup === 'mcp'}
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'mcp' ? null : 'mcp')}
-        >
-          <span className="truncate">{mcpSummary}</span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
-
-        <Popover
-          open={openPopup === 'mcp'}
-          onClose={() => setOpenPopup(null)}
-          anchorRef={toolsButtonRef}
-          placement="bottom-start"
-          className="max-h-[300px] w-[320px] overflow-y-auto overscroll-contain rounded-xl p-2"
-        >
-          {availableMcpServers.length === 0 ? (
-            <p className="px-3 py-2 text-xs text-[var(--ink-subtle)]">
-              {t('agentSettings.basics.noGlobalTools')}
-            </p>
-          ) : (
-            availableMcpServers.map(server => {
-              const checked = effectiveMcpServers.includes(server.id);
-              return (
-                <label
-                  key={server.id}
-                  className="flex cursor-pointer items-center gap-3 rounded-lg p-2 transition-colors hover:bg-[var(--hover-bg)]"
+            <Popover
+              open={openPopup === 'effort'}
+              onClose={() => setOpenPopup(null)}
+              anchorRef={effortButtonRef}
+              placement="bottom-start"
+              className="max-h-[min(20rem,70dvh)] w-48 overflow-y-auto overscroll-contain rounded-xl p-1.5"
+            >
+              {usesNativeModelSettings && nativeCatalogNotice}
+              {['default', ...(visibleReasoningEffortChoices ?? [])].map(level => (
+                <button
+                  key={level}
+                  type="button"
+                  aria-pressed={effectiveReasoningEffort === level}
+                  className={choiceOptionClass}
+                  onClick={() => handleEffortSelect(level)}
                 >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => handleMcpToggle(server.id)}
-                    className="h-4 w-4 rounded border-[var(--line)]"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm text-[var(--ink)]">{server.name}</p>
-                    {server.description && (
-                      <p className="truncate text-xs text-[var(--ink-muted)]">{server.description}</p>
-                    )}
-                  </div>
-                </label>
-              );
-            })
-          )}
-        </Popover>
-      </div>
-      )}
+                  {level === 'default' ? defaultEffortLabel : level}
+                  {effectiveReasoningEffort === level && <CheckIcon aria-hidden="true" className="size-4 shrink-0" />}
+                </button>
+              ))}
+            </Popover>
+          </div>
+        )}
 
-      {/* Plugins (PRD 0.2.17) — same shape as MCP row above. Hidden for
-       *  external CLI runtimes (CC/Codex manage their own plugins).
-       *  Renders nothing when no plugin is globally visible — avoids an
-       *  empty "未启用插件" row for users who haven't installed any. */}
-      {(usesProductConfiguration || usesManagedCodexProvider) && visiblePlugins.length > 0 && (
-      <div className="relative flex items-center gap-3">
-        <label className={workspaceFieldLabelClass}>{t('agentSettings.basics.plugins')}</label>
-        <button
-          className="flex flex-1 items-center justify-between rounded-lg border border-[var(--line)] px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors hover:border-[var(--line-strong)]"
-          onClick={() => setOpenPopup(openPopup === 'plugins' ? null : 'plugins')}
-        >
-          <span className="truncate">{pluginSummary}</span>
-          <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
-        </button>
+        {(usesProductConfiguration || currentRuntime === 'codex' || isAntigravity) && (
+          <WorkspacePermissionField compact value={permissionMode} onChange={handlePermissionSelect}
+            items={permissionModeChoices.filter(mode => !('hidden' in mode && mode.hidden))} />
+        )}
 
-        {openPopup === 'plugins' && (
-          <>
-            <div className="fixed inset-0 z-40" onMouseDown={(e) => { if (e.target === e.currentTarget) setOpenPopup(null); }} />
-            <div className="absolute left-20 top-0 z-50 max-h-[300px] w-[320px] overflow-y-auto overscroll-contain rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-2 shadow-lg">
-              {visiblePlugins.map(plugin => {
-                const checked = effectiveEnabledPlugins?.includes(plugin.id) ?? false;
-                return (
-                  <label
-                    key={plugin.id}
-                    className="flex cursor-pointer items-center gap-3 rounded-lg p-2 transition-colors hover:bg-[var(--hover-bg)]"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => handlePluginToggle(plugin.id)}
-                      className="h-4 w-4 rounded border-[var(--line)]"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm text-[var(--ink)]">{plugin.name}</p>
-                      {plugin.description && (
-                        <p className="truncate text-xs text-[var(--ink-muted)]">{plugin.description}</p>
-                      )}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </>
+        {(usesProductConfiguration || usesNativeModelSettings) && (
+          <div className="workspace-choice workspace-tools">
+            <label className={workspaceFieldLabelClass}>
+              {t('agentSettings.basics.tools')}
+            </label>
+            <button
+              ref={toolsButtonRef}
+              aria-expanded={openPopup === 'mcp'}
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              onClick={() => setOpenPopup(openPopup === 'mcp' ? null : 'mcp')}
+            >
+              <span className="truncate" title={mcpSummary}>{mcpSummary}</span>
+              <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
+            </button>
+
+            <Popover
+              open={openPopup === 'mcp'}
+              onClose={() => setOpenPopup(null)}
+              anchorRef={toolsButtonRef}
+              placement="bottom-start"
+              className="max-h-[300px] w-[320px] overflow-y-auto overscroll-contain rounded-xl p-2"
+            >
+              {availableMcpServers.length === 0 ? (
+                <p className="px-3 py-2 text-xs text-[var(--ink-subtle)]">
+                  {t('agentSettings.basics.noGlobalTools')}
+                </p>
+              ) : (
+                availableMcpServers.map(server => {
+                  const checked = effectiveMcpServers.includes(server.id);
+                  return (
+                    <label
+                      key={server.id}
+                      className="flex cursor-pointer items-center gap-3 rounded-lg p-2 transition-colors hover:bg-[var(--hover-bg)]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleMcpToggle(server.id)}
+                        className="h-4 w-4 rounded border-[var(--line)]"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm text-[var(--ink)]">{server.name}</p>
+                        {server.description && (
+                          <p className="truncate text-xs text-[var(--ink-muted)]">{server.description}</p>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })
+              )}
+            </Popover>
+          </div>
+        )}
+
+        {runtimeSelectorAvailable && usesSystemCli && agent && (
+          <WorkspaceProxy agent={agent} preference={preference} open={openPopup === 'proxy'}
+            onOpenChange={open => setOpenPopup(open ? 'proxy' : null)} />
         )}
       </div>
-      )}
-      {agent && <AgentImSyncPrompt key={agent.id} agentId={agent.id} channels={agent.channels} />}
+    </section>
+  );
+}
+
+function WorkspaceProxy({ agent, preference, open, onOpenChange }: {
+  agent: AgentConfig;
+  preference: ReturnType<typeof agentRuntimePreferenceForRuntime>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const anchor = useRef<HTMLButtonElement>(null);
+  const { t } = useTranslation('settings');
+  const { t: tChat } = useTranslation('chat');
+  const toast = useToast();
+  // Read current policy; default to 'myagents' for backwards compat.
+  // runtimeConfig is on AgentConfig as a free-form record — keep the
+  // narrow `as` cast so we don't expand its public schema unnecessarily.
+  // Legacy disk values (the removed `'direct'` from 0.2.16 dev) fall
+  // through the literal narrowing and read as default `'myagents'`,
+  // matching the server-side `resolveAgentEnvPolicy` validator.
+  const rc = (agent.runtimeConfig as Record<string, unknown> | undefined) ?? {};
+  const rawPolicy = (rc.envPolicy as { proxy?: unknown } | undefined)?.proxy;
+  const proxyMode: 'myagents' | 'terminal' =
+    rawPolicy === 'terminal' ? 'terminal' : 'myagents';
+
+  const onSelect = (next: 'myagents' | 'terminal') => {
+    onOpenChange(false);
+    anchor.current?.focus({ preventScroll: true });
+    if (next === proxyMode) return;
+    void patchAgentConfig(agent.id, { runtimeConfigPatch: { preference, fields: { envPolicy: { proxy: next } } } })
+      .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+  };
+
+  const labels = {
+    myagents: t('agentSettings.basics.proxyMyAgents'),
+    terminal: t('agentSettings.basics.proxyTerminal'),
+  };
+  const groupLabel = t('agentSettings.basics.networkProxy');
+
+  return (
+    <div className="workspace-choice workspace-proxy">
+      <span className={workspaceFieldLabelClass}>{groupLabel}</span>
+      <button type="button" ref={anchor} aria-expanded={open} aria-label={`${groupLabel} ${labels[proxyMode]}`}
+        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+        onClick={() => onOpenChange(!open)}>
+        <span>{labels[proxyMode]}</span>
+        <ChevronDownIcon className="size-3.5 shrink-0 text-[var(--ink-subtle)]" />
+      </button>
+      <Popover open={open} onClose={() => onOpenChange(false)} anchorRef={anchor} placement="bottom-start"
+        className="w-56 max-w-[calc(100vw-16px)] rounded-xl p-1.5">
+        {(['myagents', 'terminal'] as const).map(value => (
+          <button key={value} type="button" aria-pressed={proxyMode === value}
+            className={choiceOptionClass}
+            onClick={() => onSelect(value)}>
+            {labels[value]}
+            {proxyMode === value && <CheckIcon aria-hidden="true" className="size-4 shrink-0" />}
+          </button>
+        ))}
+      </Popover>
     </div>
   );
 }

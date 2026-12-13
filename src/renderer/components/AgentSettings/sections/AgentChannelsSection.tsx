@@ -1,27 +1,28 @@
-// Agent channels section: list channels, add/remove, start/stop, configure
-// All channel operations open in a unified overlay panel (same size as WorkspaceConfigPanel)
+// Each row opens channel details. Lifecycle actions live in the detail view.
+// The picker, wizard and channel details share a single overlay.
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useState, useCallback, useRef, useEffect, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
-import { CloseIcon, LoaderIcon } from '@/components/icons';
-import type { AgentConfig, ChannelConfig, ChannelType } from '../../../../shared/types/agent';
+import { Trans, useTranslation } from 'react-i18next';
+import { currentSupportedLocale, formatPastRelativeTime } from '@/i18n/format';
+import { CloseIcon, ChevronRightIcon, LinkIcon } from '@/components/icons';
+import type { AgentConfig, ChannelType } from '../../../../shared/types/agent';
 import type { AgentStatusData, ChannelStatusData } from '@/hooks/useAgentStatuses';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
-import { useToast } from '@/components/Toast';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { dismissTopmost } from '@/utils/closeLayer';
-import { startAndEnableAgentChannel, stopAndDisableAgentChannel } from '@/config/services/agentConfigService';
 import ChannelPlatformSelect from '../channels/ChannelPlatformSelect';
 import ChannelWizard from '../channels/ChannelWizard';
 import ChannelDetailView from '../channels/ChannelDetailView';
-import { ChannelPlatformIcon, getChannelPlatformLabel } from '../channelPlatform';
+import { ChannelConnectionStatus, ChannelPlatformIcon, getChannelPlatformLabel } from '../channelPlatform';
 import ChannelAddButton from '../ChannelAddButton';
 import { resolveChannelDisplayName } from '@/utils/channelDisplayName';
 
 interface AgentChannelsSectionProps {
   agent: AgentConfig;
   status?: AgentStatusData;
+  statusLoading?: boolean;
+  showBindings?: boolean;
   onAgentChanged: () => void;
   /** Settings registry deep link. It opens this exact wizard once and returns
    * cancel/complete/close to the Channels section, never the platform picker. */
@@ -31,6 +32,17 @@ interface AgentChannelsSectionProps {
 
 function getChannelStatus(status: AgentStatusData | undefined, channelId: string): ChannelStatusData | undefined {
   return status?.channels.find(ch => ch.channelId === channelId);
+}
+
+function ChannelExample({ type, children }: { type: ChannelType; children?: ReactNode }) {
+  return (
+    <span className="whitespace-nowrap text-[var(--ink-secondary)]">
+      <span aria-hidden="true" className="mr-1 inline-block align-[-0.2em]">
+        <ChannelPlatformIcon type={type} className="size-4" />
+      </span>
+      {children}
+    </span>
+  );
 }
 
 // Overlay state machine
@@ -48,6 +60,15 @@ function ChannelOverlayPanel({
   children: ReactNode;
   onClose: () => void;
 }) {
+  const { t } = useTranslation('settings');
+  const dialog = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    dialog.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
   useCloseLayer(() => {
     onClose();
     return true;
@@ -67,15 +88,16 @@ function ChannelOverlayPanel({
   return createPortal(
     <OverlayBackdrop onClose={onClose} className="z-[210]">
       <div
-        className="relative flex h-[90vh] w-[90vw] max-w-5xl flex-col overflow-hidden rounded-2xl bg-[var(--paper-elevated)] shadow-2xl"
+        ref={dialog} role="dialog" tabIndex={-1} aria-modal="true" aria-label={t('agentSettings.channels.title')}
+        className="@container relative flex max-h-[90dvh] w-[min(94vw,47rem)] flex-col overflow-hidden rounded-2xl bg-[var(--paper-elevated)] shadow-2xl outline-none"
       >
         <button
-          onClick={onClose}
-          className="absolute right-4 top-4 z-10 rounded-lg p-2 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+          type="button" aria-label={t('agentSettings.channels.close')} onClick={onClose}
+          className="absolute right-4 top-5 z-10 rounded-lg bg-[var(--paper-elevated)] p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
         >
           <CloseIcon className="h-5 w-5" />
         </button>
-        <div className="flex-1 overflow-y-auto px-8 py-6">
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-[clamp(1rem,5.4cqw,2.5rem)] pb-8">
           <div className="mx-auto max-w-2xl">
             {children}
           </div>
@@ -89,146 +111,102 @@ function ChannelOverlayPanel({
 export default function AgentChannelsSection({
   agent,
   status,
+  statusLoading,
+  showBindings = false,
   onAgentChanged,
   initialAddPlatform,
   onInitialAddPlatformConsumed,
 }: AgentChannelsSectionProps) {
   const { t } = useTranslation('settings');
-  const toast = useToast();
-  const [loading, setLoading] = useState<string | null>(null);
   const [overlay, setOverlay] = useState<ChannelOverlayEntry | null>(() => (
     initialAddPlatform ? { view: 'add', platform: initialAddPlatform } : null
   ));
-  const isMountedRef = useRef(true);
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => { isMountedRef.current = false; };
-  }, []);
 
   useEffect(() => {
     if (initialAddPlatform) onInitialAddPlatformConsumed?.();
   }, [initialAddPlatform, onInitialAddPlatformConsumed]);
-
-  const handleStartChannel = useCallback(async (channel: ChannelConfig) => {
-    setLoading(channel.id);
-    try {
-      // issue #219 v2 symmetry: flip enabled=true alongside the runtime start.
-      // Without this, a channel that was previously stopped (enabled=false)
-      // could only be re-launched runtime-wise but would still be skipped by
-      // auto_start_all_enabled_agent_channels on next restart.
-      await startAndEnableAgentChannel(agent.id, channel.id);
-    } catch (e) {
-      console.error('[AgentChannels] Start failed:', e);
-      toast.error(t('agentSettings.channelDetail.operationFailed', { message: String(e) }));
-    } finally {
-      if (isMountedRef.current) {
-        setLoading(null);
-        onAgentChanged();
-      }
-    }
-  }, [agent.id, onAgentChanged, t, toast]);
-
-  const handleStopChannel = useCallback(async (channelId: string) => {
-    setLoading(channelId);
-    try {
-      // issue #219: persist enabled=false so the channel stays stopped across
-      // app restarts. Plain cmd_stop_agent_channel only kills the runtime
-      // instance; auto_start_all_enabled_agent_channels would re-launch it
-      // next launch because channel.enabled is still true on disk.
-      await stopAndDisableAgentChannel(agent.id, channelId);
-    } catch (e) {
-      console.error('[AgentChannels] Stop failed:', e);
-      toast.error(t('agentSettings.channelDetail.operationFailed', { message: String(e) }));
-    } finally {
-      if (isMountedRef.current) {
-        setLoading(null);
-        onAgentChanged();
-      }
-    }
-  }, [agent.id, onAgentChanged, t, toast]);
 
   const closeOverlay = useCallback(() => {
     setOverlay(null);
     onAgentChanged();
   }, [onAgentChanged]);
 
+  const channels = agent.channels ?? [];
+  const openPicker = () => setOverlay({ view: 'add' });
+  const online = channels.filter(channel => getChannelStatus(status, channel.id)?.status === 'online').length;
   return (
     <>
-      <div className="space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-base font-medium text-[var(--ink)]">{t('agentSettings.channels.title')}</h3>
-          <ChannelAddButton onClick={() => setOverlay({ view: 'add' })}>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-base font-semibold text-[var(--ink)]">
+            {t('agentSettings.channels.title')}
+            {channels.length > 0 && status && (
+              <span className="text-xs font-normal text-[var(--ink-muted)]">
+                {t('agentSettings.channels.onlineCount', { online, total: channels.length })}
+              </span>
+            )}
+          </h3>
+          <ChannelAddButton onClick={openPicker} aria-haspopup="dialog">
             {t('agentSettings.channels.add')}
           </ChannelAddButton>
         </div>
-
-        {(agent.channels?.length ?? 0) === 0 && (
-          <div className="flex flex-col items-center rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-inset)]/30 py-6">
-            <p className="text-xs text-[var(--ink-subtle)]">
-              {t('agentSettings.channels.empty')}
-            </p>
-          </div>
-        )}
-
-        <div className="space-y-2">
-          {(agent.channels ?? []).map(channel => {
+        <div className="divide-y divide-[var(--line-subtle)] overflow-hidden rounded-xl border border-[var(--line)]">
+          {!channels.length && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              onClick={openPicker}
+              className="group block min-h-[4.25rem] w-full rounded-xl px-4 py-4 text-center text-sm leading-6 text-balance text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]"
+            >
+              <Trans
+                ns="settings"
+                i18nKey="agentSettings.channels.empty"
+                components={{
+                  action: <span className="whitespace-nowrap font-medium text-[var(--accent-warm)] group-hover:underline" />,
+                  wecom: <ChannelExample type="openclaw:wecom" />,
+                  feishu: <ChannelExample type="openclaw:feishu" />,
+                  telegram: <ChannelExample type="telegram" />,
+                }}
+              />
+            </button>
+          )}
+          {channels.map(channel => {
             const chStatus = getChannelStatus(status, channel.id);
-            const isRunning = chStatus?.status === 'online' || chStatus?.status === 'connecting';
-            const shouldStop = channel.enabled || isRunning;
-            const statusText = chStatus?.status === 'online' ? t('agentSettings.channelDetail.statusRunning')
-              : chStatus?.status === 'connecting' ? t('agentSettings.channelDetail.statusConnecting')
-              : chStatus?.status === 'error' ? t('agentSettings.channelDetail.statusError')
-              : t('agentSettings.channelDetail.statusStopped');
-            const isLoading = loading === channel.id;
-
-            const displayName = resolveChannelDisplayName(
-              channel,
-              chStatus,
-              getChannelPlatformLabel(channel.type),
-            );
-
+            const platform = getChannelPlatformLabel(channel.type);
+            const displayName = resolveChannelDisplayName(channel, chStatus, platform);
+            const bound = showBindings && agent.primarySessionImBindings?.some(binding => binding.channelId === channel.id);
+            const last = chStatus?.lastMessageAt ? Date.parse(chStatus.lastMessageAt) : NaN;
             return (
-              <div
+              <button
                 key={channel.id}
-                className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-3 transition-all hover:border-[var(--line-strong)] hover:shadow-sm"
+                type="button"
+                aria-haspopup="dialog"
                 onClick={() => setOverlay({ view: 'detail', channelId: channel.id })}
+                className="flex min-h-16 w-full items-center gap-3 px-4 py-3 text-left hover:bg-[var(--hover-bg)] focus-visible:outline-offset-[-2px]"
               >
-                <span className="flex-shrink-0"><ChannelPlatformIcon type={channel.type} /></span>
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <span className="truncate text-sm font-medium text-[var(--ink)]">
-                    {displayName}
+                <span aria-hidden="true" className="shrink-0"><ChannelPlatformIcon type={channel.type} className="size-7" /></span>
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate text-sm font-semibold text-[var(--ink)]" title={displayName}>
+                    {platform}
+                    {displayName !== platform && <span className="font-normal text-[var(--ink-secondary)]"> · {displayName}</span>}
                   </span>
-                  <div className="flex items-center gap-1.5 flex-shrink-0">
-                    <div className={`h-1.5 w-1.5 rounded-full ${
-                      isRunning ? 'bg-[var(--success)]' : 'bg-[var(--ink-subtle)]'
-                    }`} />
-                    <span className={`text-xs ${
-                      isRunning ? 'text-[var(--success)]' : 'text-[var(--ink-muted)]'
-                    }`}>
-                      {statusText}
+                  {showBindings && (
+                    <span className="flex items-center gap-1 text-xs text-[var(--ink-muted)]">
+                      {bound && <LinkIcon aria-hidden="true" className="size-3.5 shrink-0" />}
+                      {bound ? t('agentSettings.channels.bound') : t('agentSettings.channels.independent')}
                     </span>
-                  </div>
-                </div>
-                <button
-                  className={`flex-shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
-                    shouldStop
-                      ? 'border border-[var(--error)]/40 text-[var(--error)] hover:bg-[var(--error)]/10'
-                      : 'bg-[var(--button-primary-bg)] text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]'
-                  }`}
-                  onClick={e => {
-                    e.stopPropagation();
-                    if (shouldStop) { handleStopChannel(channel.id); } else { handleStartChannel(channel); }
-                  }}
-                  // Enabled intent can outlive a failed connection. Stop must
-                  // remain available to cancel automatic reconnects.
-                  disabled={isLoading}
-                >
-                  {isLoading ? (
-                    <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
-                  ) : shouldStop ? t('agentSettings.channels.stop') : t('agentSettings.channels.start')}
-                </button>
-              </div>
+                  )}
+                </span>
+                <span className="flex max-w-[45%] flex-col items-end gap-0.5 text-right">
+                  <ChannelConnectionStatus status={chStatus?.status} enabled={channel.enabled} loading={statusLoading} />
+                  {Number.isFinite(last) && (
+                    <span className="text-xs text-[var(--ink-muted)]">
+                      {t('agentSettings.channels.last', { time: formatPastRelativeTime(last, currentSupportedLocale()) })}
+                    </span>
+                  )}
+                </span>
+                <ChevronRightIcon aria-hidden="true" className="size-3.5 shrink-0 text-[var(--ink-muted)]" />
+              </button>
             );
           })}
         </div>
@@ -255,7 +233,7 @@ export function ChannelOverlay({ agent, entry, onClose, onChanged }: {
   const [view, setView] = useState<ChannelOverlayEntry>(entry);
   const startedInWizard = entry.view === 'add' && !!entry.platform;
   return (
-    <ChannelOverlayPanel onClose={onClose}>
+    <ChannelOverlayPanel key={view.view === 'add' && view.platform ? 'wizard' : view.view} onClose={onClose}>
       {view.view === 'add' && !view.platform && (
         <ChannelPlatformSelect onSelect={platform => setView({ view: 'add', platform })} onCancel={onClose} />
       )}

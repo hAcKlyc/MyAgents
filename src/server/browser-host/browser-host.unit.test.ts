@@ -122,6 +122,63 @@ describe('PlaywrightBrowserHost', () => {
     await host.shutdown();
   });
 
+  it('reports a blocked artifact root before loading the backend without disclosing the workspace', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'myagents-browser-private-'));
+    const workspacePath = join(root, 'workspace');
+    mkdirSync(workspacePath);
+    symlinkSync(root, join(workspacePath, '.myagents'), process.platform === 'win32' ? 'junction' : 'dir');
+    const registry = fakeRegistry();
+    const host = new PlaywrightBrowserHost(BROWSER_HOST_PORT, {
+      registry: registry as unknown as BrowserContextRegistry,
+      verifyCapability: async token => ({ ...capability(token), workspacePath }),
+    });
+    try {
+      const response = await host.handleRequest(initializeRequest());
+      const body = await response.json();
+      expect(JSON.stringify(body)).not.toContain('myagents-browser-private');
+      expect(body).toMatchObject({ error: { data: { code: 'BROWSER_ARTIFACT_ROOT_INVALID' } } });
+      expect(registry.retainConnection).not.toHaveBeenCalled();
+    } finally {
+      await host.shutdown();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['load', 'BROWSER_CONTROL_LOAD_FAILED'],
+    ['backend', 'BROWSER_BACKEND_INIT_FAILED'],
+    ['transport', 'BROWSER_TRANSPORT_FAILED'],
+  ])('diagnoses %s failures and releases the retained connection', async (phase, code) => {
+    const failure = Object.assign(new Error('private-path'), { name: 'private-name', code: phase === 'backend' ? 'EPERM' : 'private-code' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.doMock('@playwright/mcp', () => {
+      if (phase === 'load') throw failure;
+      return { createConnection: async () => {
+        if (phase === 'backend') throw failure;
+        return { connect: async () => { throw failure; }, close: async () => {} };
+      } };
+    });
+    const registry = fakeRegistry();
+    const host = new PlaywrightBrowserHost(BROWSER_HOST_PORT, {
+      registry: registry as unknown as BrowserContextRegistry,
+      verifyCapability: async token => capability(token),
+    });
+    try {
+      const response = await host.handleRequest(initializeRequest());
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { data: { code } } });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(code));
+      if (phase === 'backend') expect(warn).toHaveBeenCalledWith(expect.stringContaining('reason=EPERM'));
+      expect(JSON.stringify([body, warn.mock.calls])).not.toContain('private-');
+      expect(registry.releaseConnection).toHaveBeenCalledTimes(1);
+      expect(registry.getContext).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('@playwright/mcp');
+      warn.mockRestore();
+      await host.shutdown();
+    }
+  });
+
   it('binds an initialized MCP connection to one capability and releases it exactly once', async () => {
     const registry = fakeRegistry();
     const host = new PlaywrightBrowserHost(BROWSER_HOST_PORT, {
