@@ -8,7 +8,7 @@ use std::{
 };
 
 use windows::Win32::{
-  Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+  Foundation::{LPARAM, LRESULT, WPARAM},
   UI::{
     Input::KeyboardAndMouse::{self as win32km, *},
     WindowsAndMessaging::{self as win32wm, *},
@@ -77,7 +77,7 @@ impl KeyEventBuilder {
   /// Returns None otherwise.
   pub(crate) fn process_message(
     &mut self,
-    hwnd: HWND,
+    next_key: Option<MSG>,
     msg_kind: u32,
     wparam: WPARAM,
     lparam: LPARAM,
@@ -117,21 +117,9 @@ impl KeyEventBuilder {
         let event_info =
           PartialKeyEventInfo::from_message(wparam, lparam, ElementState::Pressed, &mut layouts);
 
-        let mut next_msg = MaybeUninit::uninit();
-        let peek_retval = unsafe {
-          PeekMessageW(
-            next_msg.as_mut_ptr(),
-            Some(hwnd),
-            WM_KEYFIRST,
-            WM_KEYLAST,
-            PM_NOREMOVE,
-          )
-        };
-        let has_next_key_message = peek_retval.as_bool();
         self.event_info = None;
         let mut finished_event_info = Some(event_info);
-        if has_next_key_message {
-          let next_msg = unsafe { next_msg.assume_init() };
+        if let Some(next_msg) = next_key {
           let next_msg_kind = next_msg.message;
           let next_belongs_to_this = !matches!(
             next_msg_kind,
@@ -181,25 +169,8 @@ impl KeyEventBuilder {
 
         let is_utf16 = is_high_surrogate || is_low_surrogate;
 
-        let more_char_coming;
-        unsafe {
-          let mut next_msg = MaybeUninit::uninit();
-          let has_message = PeekMessageW(
-            next_msg.as_mut_ptr(),
-            Some(hwnd),
-            WM_KEYFIRST,
-            WM_KEYLAST,
-            PM_NOREMOVE,
-          );
-          let has_message = has_message.as_bool();
-          if !has_message {
-            more_char_coming = false;
-          } else {
-            let next_msg = next_msg.assume_init().message;
-            more_char_coming = next_msg == WM_CHAR || next_msg == WM_SYSCHAR;
-          }
-        }
-
+        let more_char_coming = next_key
+          .is_some_and(|next| matches!(next.message, WM_CHAR | WM_SYSCHAR));
         if is_utf16 {
           if let Some(ev_info) = self.event_info.as_mut() {
             ev_info.utf16parts.push(wparam.0 as u16);
@@ -276,20 +247,8 @@ impl KeyEventBuilder {
         let mut layouts = LAYOUT_CACHE.lock();
         let event_info =
           PartialKeyEventInfo::from_message(wparam, lparam, ElementState::Released, &mut layouts);
-        let mut next_msg = MaybeUninit::uninit();
-        let peek_retval = unsafe {
-          PeekMessageW(
-            next_msg.as_mut_ptr(),
-            Some(hwnd),
-            WM_KEYFIRST,
-            WM_KEYLAST,
-            PM_NOREMOVE,
-          )
-        };
-        let has_next_key_message = peek_retval.as_bool();
         let mut valid_event_info = Some(event_info);
-        if has_next_key_message {
-          let next_msg = unsafe { next_msg.assume_init() };
+        if let Some(next_msg) = next_key {
           let (_, layout) = layouts.get_current_layout();
           let is_fake = {
             let event_info = valid_event_info.as_ref().unwrap();

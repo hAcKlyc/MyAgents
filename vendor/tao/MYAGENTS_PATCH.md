@@ -1,15 +1,30 @@
-# Native macOS quit request projection
+# MyAgents native window patches
 
 Published Tao **0.35.3**, with its included license. Archive SHA-256:
 `d1c93047acf68669466a34690ac58cca7010bd1b201e1ec86f1fd0a75d3dd4a9`.
 `UPSTREAM_FILES.json` records every original packaged file. Local differences are the quit projection (`src/event.rs` and the macOS app delegate),
 macOS API maintenance described below (`src/platform/macos.rs` and files under
-`src/platform_impl/macos/`), and target gating for `src/window.rs::hit_test`.
+`src/platform_impl/macos/`), target gating for `src/window.rs::hit_test`,
+and Windows input lookahead under `src/platform_impl/windows/`.
 The upstream hashes remain unchanged for provenance.
 Pair with [tauri-runtime-wry 2.11.4](../tauri-runtime-wry/MYAGENTS_PATCH.md).
 Cargo selects both local crates; the shared Cargo registry is never patched.
 
-## Root cause and owner
+## Windows input reentrancy
+
+[PeekMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew#remarks)
+can dispatch sent focus messages even when looking ahead with PM_NOREMOVE.
+Taking that call under the keyboard builder, layout cache or IME window-state
+lock can deadlock the UI thread on reentry (see [Tao #1379](https://github.com/tauri-apps/tao/issues/1379)).
+`event_loop.rs` now peeks once before taking these locks and passes the
+snapshot to `keyboard.rs` and `minimal_ime.rs`. Focus events still run.
+
+Run the `windows_input_reentrancy` integration test and check the Windows
+target. Verify AltGr, surrogate pairs, IME composition and focus changes
+during remote desktop reconnect on Windows before removing this patch
+in favor of an upstream fix.
+
+## macOS quit request projection
 
 AppKit's `terminate:` (application Quit / Cmd+Q / Dock Quit) called only
 `applicationWillTerminate`, producing `LoopDestroyed`. Tauri's cancellable

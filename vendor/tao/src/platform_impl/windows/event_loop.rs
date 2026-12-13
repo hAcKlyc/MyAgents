@@ -964,6 +964,22 @@ unsafe fn public_window_callback_inner<T: 'static>(
     .catch_unwind(mods_changed_callback)
     .unwrap_or_else(|| result = ProcResult::Value(LRESULT(-1)));
 
+  // Even PM_NOREMOVE can dispatch sent messages synchronously, including
+  // WM_KILLFOCUS. Peek before taking the builder, layout or IME state locks
+  // so a nested window procedure can process focus and modifier changes.
+  let next_key = if matches!(
+    msg,
+    win32wm::WM_KEYDOWN | win32wm::WM_SYSKEYDOWN | win32wm::WM_KEYUP
+      | win32wm::WM_SYSKEYUP | win32wm::WM_CHAR | win32wm::WM_SYSCHAR
+  ) {
+    let mut next = MSG::default();
+    PeekMessageW(&mut next, Some(window), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE)
+      .as_bool()
+      .then_some(next)
+  } else {
+    None
+  };
+
   let keyboard_callback = || {
     use crate::event::WindowEvent::KeyboardInput;
     let is_keyboard_related = is_msg_keyboard_related(msg);
@@ -976,7 +992,7 @@ unsafe fn public_window_callback_inner<T: 'static>(
       let mut key_event_builders =
         crate::platform_impl::platform::keyboard::KEY_EVENT_BUILDERS.lock();
       if let Some(key_event_builder) = key_event_builders.get_mut(&WindowId(window.0 as _)) {
-        key_event_builder.process_message(window, msg, wparam, lparam, &mut result)
+        key_event_builder.process_message(next_key, msg, wparam, lparam, &mut result)
       } else {
         Vec::new()
       }
@@ -1007,7 +1023,7 @@ unsafe fn public_window_callback_inner<T: 'static>(
       let mut window_state = subclass_input.window_state.lock();
       window_state
         .ime_handler
-        .process_message(window, msg, wparam, lparam, &mut result)
+        .process_message(next_key, msg, wparam, lparam, &mut result)
     };
     if let Some(str) = text {
       subclass_input.send_event(Event::WindowEvent {
