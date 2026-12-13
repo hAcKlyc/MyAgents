@@ -118,6 +118,22 @@ describe('ThoughtPanel Record search', () => {
     });
   });
 
+  it('keeps the composer, search and inline editor on the records focus styles', async () => {
+    mocks.thoughtList.mockResolvedValue([{ ...NOTE, tags: ['访谈'] }]);
+    render(<ThoughtPanel />);
+    const note = await screen.findByText(NOTE.content);
+    expect(screen.getByPlaceholderText('此刻的想法是…').closest('.record-field')).toBeTruthy();
+    expect(screen.getByPlaceholderText('搜索记录…').closest('.record-field')).toBeTruthy();
+    const tags = screen.getByRole('button', { name: '全部标签' });
+    fireEvent.click(tags);
+    expect(await screen.findByText('#访谈')).toBeVisible();
+    expect(tags).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(tags, { key: 'Escape' });
+    expect(tags).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(note);
+    expect(screen.getByDisplayValue(NOTE.content).closest('.record-edit')).toBeTruthy();
+  });
+
   it('never focuses or submits the composer behind a delete confirmation', async () => {
     mocks.thoughtList.mockResolvedValue([NOTE]);
     mocks.recordList.mockResolvedValue([]);

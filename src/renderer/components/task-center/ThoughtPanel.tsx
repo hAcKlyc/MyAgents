@@ -21,6 +21,7 @@ import {
   taskCenterAvailable,
 } from '@/api/taskCenter';
 import { SearchPill } from './SearchPill';
+import './ThoughtPanel.css';
 import { ThoughtInput, recordInputBlocked } from './ThoughtInput';
 import { ThoughtCard, type NoteEdit } from './ThoughtCard';
 import { AudioRecordCard } from './AudioRecordCard';
@@ -724,26 +725,28 @@ export function ThoughtPanel({
   }, [audioDeleteTarget, t, toast]);
 
   return (
-    <div className="relative flex h-full w-full min-w-0 max-w-full flex-col overflow-hidden">
-      <div className="mb-4 flex shrink-0 items-center gap-3">
-        <CustomSelect value={viewMode === 'archived' ? 'archived' : kindFilter}
+    <div className="record-panel @container relative flex h-full w-full min-w-0 max-w-full flex-col">
+      <div className="mb-4 flex shrink-0 flex-wrap items-center gap-2">
+        <CustomSelect size="toolbar" popoverClassName="record-menu" popoverMinWidth={152}
+          value={viewMode === 'archived' ? 'archived' : kindFilter}
           options={(['all','text','audio','archived'] as const).map(value => ({ value, label: t(`records.scope.${value}`) }))}
           onChange={value => {
             setViewMode(value === 'archived' ? 'archived' : 'active');
             setKindFilter(value === 'text' || value === 'audio' ? value : 'all');
             exitSelectMode();
           }}
-          className="mr-auto shrink-0 [&>button]:!border-transparent [&>button]:!bg-transparent [&>button]:!px-0 [&>button]:!text-xl [&>button]:!font-semibold" />
-        <div className="flex min-w-0 flex-1 justify-end">
-          <SearchPill inputRef={searchInputRef} value={query} onChange={setQuery} onClear={clearSearch}
+          className="record-scope mr-auto shrink-0" />
+        <div className="flex min-w-0 flex-1 justify-end @max-[420px]:order-last @max-[420px]:basis-full">
+          <SearchPill className="record-field record-search border" inputRef={searchInputRef} value={query} onChange={setQuery} onClear={clearSearch}
             collapsedPx={168} expandedPx={264} placeholder={t('records.searchPlaceholder')} />
         </div>
-        {(allTags.length > 0 || activeTag) && <CustomSelect compact className="w-32" value={activeTag ?? ''}
+        {(allTags.length > 0 || activeTag) && <CustomSelect size="toolbar" className="record-tags w-32"
+          popoverClassName="record-menu" popoverMinWidth={176} value={activeTag ?? ''}
           options={[{ value: '', label: t('records.tagFilter') },
             ...[...new Set([...(activeTag ? [activeTag] : []), ...allTags.map(([tag]) => tag)])].map(tag => ({ value: tag, label: '#' + tag }))]}
           onChange={tag => setActiveTag(tag || null)} />}
       </div>
-      <div className="mb-3 shrink-0">
+      <div className="mb-2 shrink-0">
         <ThoughtInput
           ref={input}
           onCreated={note => {
@@ -768,8 +771,8 @@ export function ThoughtPanel({
         <button className="text-[var(--accent)]" onClick={() => reveal(notice)}>{t('records.reveal')}</button>
       </div>}
       {limitedSearch && kindFilter !== 'text' && <p role="status" className="mb-2 text-xs text-[var(--ink-muted)]">{t('records.limitedSearch')}</p>}
-      {/* List */}
-      <div className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-hidden">
+      {/* Leave room inside the scroll clip for card shadows and focus rings. */}
+      <div className="-mx-2 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {loadError && (
           <div
             role="alert"
@@ -806,7 +809,7 @@ export function ThoughtPanel({
             increaseViewportBy={300}
             className="box-border min-h-0 w-full max-w-full flex-1 overflow-x-hidden"
             itemContent={(_index, item) => (
-              <div className="box-border w-full min-w-0 max-w-full pb-[11px]">
+              <div className="box-border w-full min-w-0 max-w-full px-2 pt-1 pb-[7px]">
                 {item.kind === 'text' ? (
                   <ThoughtCard
                     thought={item.thought}
@@ -827,6 +830,7 @@ export function ThoughtPanel({
                 ) : (
                   <AudioRecordCard
                     record={item.record}
+                    onTagClick={setActiveTag}
                     onOpen={(id, mediaMs, activeRecording) =>
                       onOpenRecord?.(id, mediaMs, activeRecording)
                     }

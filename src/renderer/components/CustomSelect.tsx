@@ -31,6 +31,7 @@ interface CustomSelectProps {
   placeholder?: string;
   triggerIcon?: ReactNode;
   className?: string;
+  popoverClassName?: string;
   /** Keep a portaled menu usable when a compact trigger is narrower than its options. */
   popoverMinWidth?: number;
   /**
@@ -66,6 +67,7 @@ export default function CustomSelect({
   placeholder,
   triggerIcon,
   className,
+  popoverClassName = '',
   popoverMinWidth,
   size = 'sm',
   compact,
@@ -104,6 +106,7 @@ export default function CustomSelect({
         ref={triggerRef}
         type="button"
         aria-label={ariaLabel}
+        aria-expanded={isOpen && !disabled}
         disabled={disabled}
         onClick={(event) => {
           // Native accessibility activation may click without moving focus.
@@ -155,7 +158,7 @@ export default function CustomSelect({
         anchorRef={triggerRef}
         placement="bottom-start"
         matchAnchorWidth
-        className={renderMenu ? "flex flex-col shadow-md" : "shadow-md"}
+        className={`${renderMenu ? 'flex flex-col' : ''} shadow-md ${popoverClassName}`}
         style={
           popoverMinWidth ? { minWidth: `${popoverMinWidth}px` } : undefined
         }

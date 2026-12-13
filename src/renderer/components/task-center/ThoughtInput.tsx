@@ -68,11 +68,6 @@ const VARIANTS: Record<
     verticalPaddingPx: number;
     textareaClass: string;
     cardClass: string;
-    /** Tailwind class for the outer card's focus state. Empty string in
-     *  `launcher` because SimpleChatInput's card doesn't change border
-     *  on focus — adding it would surface as a "mystery grey outline"
-     *  the user doesn't see on the chat input. */
-    focusClass: string;
     /** Padding on the *outer* content wrapper (one level inside the
      *  card, outside the textarea). Non-empty for launcher so the
      *  textarea can have `minHeight = pxPerLine * minLines` exactly
@@ -89,8 +84,7 @@ const VARIANTS: Record<
     pxPerLine: 24,
     verticalPaddingPx: 12,
     textareaClass: 'text-base leading-6',
-    cardClass: 'rounded-[16px] transition-colors focus-within:border-[var(--ink-muted)]',
-    focusClass: '',
+    cardClass: 'record-field rounded-[16px]',
     outerPaddingClass: '',
     innerPaddingClass: 'px-4 pt-3',
     toolbarPaddingClass: 'px-3 pb-2 pt-1',
@@ -102,8 +96,7 @@ const VARIANTS: Record<
     pxPerLine: 26, // matches LINE_HEIGHT = 26 (text-base × leading-relaxed 1.625)
     verticalPaddingPx: 0,
     textareaClass: 'text-base leading-relaxed',
-    cardClass: 'rounded-2xl shadow-md',
-    focusClass: '',
+    cardClass: 'rounded-2xl border-[var(--line)] bg-[var(--paper-elevated)] shadow-md',
     outerPaddingClass: 'px-4 pt-3',
     innerPaddingClass: '',
     toolbarPaddingClass: 'px-3 pb-2 pt-1',
@@ -509,7 +502,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       <div className="w-full">
         <div
           ref={cardRef}
-          className={`relative flex flex-col border border-[var(--line)] bg-[var(--paper-elevated)] ${theme.focusClass} ${theme.cardClass}`}
+          className={`relative flex flex-col border ${theme.cardClass}`}
         >
           {/* Mirror layer: same text as the textarea but with coloured `#tag`
             runs. Must match the textarea's font metrics so the highlighted
@@ -641,7 +634,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
             anchorRef={cardRef}
             placement="bottom-start"
             closeOnEscape={false}
-            className="w-56 py-1 shadow-md"
+            className={variant === 'compact' ? 'record-menu w-56 py-1' : 'w-56 py-1 shadow-md'}
           >
             {tagMenu && (
               <div className="px-3 pb-1 pt-0.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]/60">

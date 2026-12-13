@@ -17,10 +17,9 @@
 //            "任务" was misleading — Task Center tasks are a separate
 //            concept; here we're just starting a conversation that may
 //            or may not become a task.
-//   • 想法 → Lightbulb (same as `ThoughtPanel` header) — ideation pairs
-//            naturally with the Sparkles affordance.
+//   • 记录 → the same folded note as the sidebar Records entry.
 
-import { NotebookIcon, CapabilitiesIcon } from '@/components/icons';
+import { NoteIcon, CapabilitiesIcon } from '@/components/icons';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -102,7 +101,7 @@ export function ModeSegment({
           title={recordTitle}
           className={`${baseBtn} disabled:cursor-wait disabled:opacity-50 ${value === 'record' ? activeBtn : inactiveBtn}`}
         >
-          <NotebookIcon className="h-3 w-3" strokeWidth={1.75} />
+          <NoteIcon className="h-3 w-3" strokeWidth={1.75} />
           {t('input.mode.record')}
         </button>
       </div>

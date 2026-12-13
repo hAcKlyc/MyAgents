@@ -2289,6 +2289,7 @@ describe('Agent network and Space navigation', () => {
     const space = await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) });
     expect(more).toHaveAttribute('aria-expanded', 'true');
     const records = screen.getByRole('menuitem', { name: '记录' });
+    expect(records.querySelector('.app-icon-note')).toBeInTheDocument();
     await vi.waitFor(() => expect(records).toHaveFocus());
     fireEvent.keyDown(records, { key: 'ArrowDown' });
     expect(space).toHaveFocus();

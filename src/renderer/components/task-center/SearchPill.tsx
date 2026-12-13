@@ -20,6 +20,7 @@ import type { CSSProperties, RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
 interface Props {
+  className?: string;
   /** Imperative ref so parents can focus the input via shortcut. */
   inputRef?: RefObject<HTMLInputElement | null>;
   value: string;
@@ -47,6 +48,7 @@ interface Props {
 }
 
 export function SearchPill({
+  className = '',
   inputRef,
   value,
   onChange,
@@ -89,14 +91,14 @@ export function SearchPill({
   const compactResting = collapseWhenNarrow && !expanded;
   return (
     <div
-      className={`relative inline-flex h-7 items-center gap-1.5 overflow-hidden rounded-full bg-[var(--paper-inset)] text-[var(--ink-muted)] ${responsiveWidthClass} ${
+      className={`relative inline-flex h-7 items-center gap-1.5 overflow-hidden rounded-full bg-[var(--paper-inset)] text-[var(--ink-muted)] ${className} ${responsiveWidthClass} ${
         compactResting
           ? 'cursor-text justify-center px-0 @[720px]:justify-start @[720px]:px-3'
           : 'px-3'
       }`}
       style={{
         ...responsiveStyle,
-        transition: 'width 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+        transition: 'width var(--duration-normal) cubic-bezier(0.22, 1, 0.36, 1), border-color var(--duration-fast), box-shadow var(--duration-fast)',
       }}
     >
       {compactResting && (

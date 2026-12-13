@@ -33,14 +33,17 @@ describe("CustomSelect keyboard ownership", () => {
     const user = userEvent.setup();
     render(<DialogWithSelect onClose={closeDialog} />);
     const trigger = screen.getByRole("button", { name: "Destination" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
     // fireEvent models AX click, which does not focus like a pointer click.
     fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(trigger).toHaveFocus();
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Two" })).toBeVisible(),
     );
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("button", { name: "Two" })).toBeNull();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
     expect(trigger).toHaveFocus();
     expect(closeDialog).not.toHaveBeenCalled();
     await user.keyboard("{Escape}");

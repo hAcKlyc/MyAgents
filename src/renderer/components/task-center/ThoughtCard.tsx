@@ -250,7 +250,7 @@ export function ThoughtCard({
       onClick={handleCardClick}
       onKeyDown={handleCardKeyDown}
       className={`group relative rounded-[14px] p-4 outline-none transition-shadow focus-visible:ring-1 focus-visible:ring-[var(--accent-warm)] ${
-        !editing ? 'cursor-pointer' : ''
+        !editing ? 'cursor-pointer' : 'record-edit'
       } ${selected
         ? 'bg-[var(--accent-warm-subtle)] ring-1 ring-[var(--accent-warm)]'
         : 'bg-[var(--record-card-bg,var(--paper-elevated))] shadow-xs hover:shadow-sm'
@@ -275,7 +275,7 @@ export function ThoughtCard({
           as the card "jumping". Consistent structure across states
           means no reflow on mode transitions. */}
       <div className="mb-2 flex h-5 items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-xs text-[var(--ink-muted)]/60">
+        <span className="min-w-0 truncate text-xs text-[var(--ink-muted)]/85">
           {relativeTime(thought.updatedAt, locale)}
           {convertedCount > 0 && !selectMode && !editing && <>
             <button ref={links} className="ml-2 text-[var(--accent-warm)] hover:underline"
@@ -366,7 +366,7 @@ export function ThoughtCard({
               onClose={() => setShowMenu(false)}
               anchorRef={menuAnchorRef}
               placement="bottom-end"
-              className="min-w-[120px] py-1"
+              className="record-menu min-w-[120px] py-1"
             >
               <button
                 type="button"
@@ -515,7 +515,7 @@ export function ThoughtCard({
             type="button"
             onClick={() => void handleSave()}
             disabled={busy}
-            className="rounded-[var(--radius-md)] bg-[var(--accent-warm)] px-2.5 py-1 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent-warm-hover)]"
+            className="rounded-[var(--radius-md)] bg-[var(--button-primary-bg)] px-2.5 py-1 text-sm font-medium text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)]"
           >
             {t('common.save')}
           </button>

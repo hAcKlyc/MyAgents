@@ -3,6 +3,16 @@ import type { RecordTrackTimeline } from '@/../shared/types/record';
 const SAMPLE_RATE = 16_000;
 const MAX_SAMPLES = 8 * 60 * 60 * SAMPLE_RATE;
 
+export function formatRecordDuration(value: number): string {
+  const totalSeconds = Math.max(0, Math.floor(value / 1_000));
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours > 0
+    ? `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`
+    : `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+}
+
 export interface RecordPlaybackPosition {
   sourceSeconds: number;
   playbackRate: number;
