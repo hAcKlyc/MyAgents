@@ -126,6 +126,7 @@ export function buildWatchEvent(params: {
 export async function handleAdminSessionWatch(
   watcherSessionId: string,
   body: AdminSessionWatchRequest,
+  historyScope?: string,
 ): Promise<{ status: number; response: AdminSessionWatchResponse }> {
   const targetSessionId = body.targetSessionId;
   if (!targetSessionId || typeof targetSessionId !== 'string') {
@@ -186,6 +187,7 @@ export async function handleAdminSessionWatch(
         body: JSON.stringify({
           watchId,
           watcherSessionId,
+          historyScope,
           watcherResumeWorkspacePath: watcherMeta?.agentDir,
           targetSessionId,
           targetLabel,

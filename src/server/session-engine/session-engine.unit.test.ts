@@ -354,6 +354,7 @@ const mocks = vi.hoisted(() => {
 vi.mock('../agent-session', async () => ({
   recordNotificationEvent: vi.fn(),
   getCurrentChannelSnapshot: vi.fn(() => null),
+  inboxHistoryRestrictions: vi.fn(() => []),
   runSerializedSessionMutation: (await import('../builtin-session/lifecycle')).runSerializedSessionMutation,
   applyMcpOverrideAndAwaitReady: mocks.applyMcpOverrideAndAwaitReady,
   cancelImRequest: mocks.cancelBuiltinImRequest,
@@ -415,6 +416,7 @@ vi.mock('../runtimes/external-session', () => ({
   handleExternalProxyConfigChange: vi.fn(),
   recordExternalNotificationEvent: vi.fn(),
   getExternalChannelSnapshot: vi.fn(() => null),
+  inboxHistoryRestrictions: vi.fn(() => []),
   inspectExternalRuntime: vi.fn(async () => null),
   awaitExternalSessionStarting: mocks.awaitExternalSessionStarting,
   cancelExternalImRequest: mocks.cancelExternalImRequest,

@@ -2,6 +2,10 @@ use crate::{validate_business, DeviceScope, ProtocolError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryAccess { Personal, Restricted }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum VerifiedCaller {
@@ -11,6 +15,8 @@ pub enum VerifiedCaller {
     Internal {
         source_session_id: String,
         source_agent_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        history_access: Option<HistoryAccess>,
         label: String,
     },
 }
@@ -33,6 +39,22 @@ pub struct GetParams {
     pub limit: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub around: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchParams {
+    pub local_agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_session_id: Option<String>,
+    #[serde(flatten)]
+    pub search: crate::SourceSearchParams,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +92,8 @@ pub enum Operation {
     List(ListParams),
     #[serde(rename = "session.get")]
     Get(GetParams),
+    #[serde(rename = "session.search")]
+    Search(SearchParams),
     #[serde(rename = "session.state")]
     State(SessionParams),
     #[serde(rename = "session.start")]
@@ -85,6 +109,7 @@ impl Operation {
             Self::Show(_) => "agent.show",
             Self::List(_) => "session.list",
             Self::Get(_) => "session.get",
+            Self::Search(_) => "session.search",
             Self::State(_) => "session.state",
             Self::Start(_) => "session.start",
             Self::Send(_) => "session.send",
@@ -96,6 +121,7 @@ impl Operation {
             Self::Show(params) => &params.local_agent_id,
             Self::List(params) => &params.local_agent_id,
             Self::Get(params) => &params.local_agent_id,
+            Self::Search(params) => &params.local_agent_id,
             Self::State(params) => &params.local_agent_id,
             Self::Start(params) => &params.local_agent_id,
             Self::Send(params) => &params.local_agent_id,
@@ -130,6 +156,8 @@ pub enum Outcome {
     List { result: Value },
     #[serde(rename = "session.get")]
     Get { result: Value },
+    #[serde(rename = "session.search")]
+    Search { result: Value },
     #[serde(rename = "session.state")]
     State { result: Value },
     #[serde(rename = "session.start")]

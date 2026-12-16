@@ -32,6 +32,7 @@ import { REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
 import { INTERNAL_CLI_FLAGS } from './internalCliFlags';
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
 import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
+import { historyRead, historySearch } from '../shared/sessionHistoryQuery';
 import type { SessionHistoryBlock } from '../shared/sessionHistoryBlocks';
 
 // Long loopback operations are bounded by callApi's AbortSignal, including
@@ -53,6 +54,7 @@ export function resolveCliPort(portFlag: unknown, inheritedPort: string): string
     ? portFlag
     : inheritedPort;
 }
+
 
 export function validateCliRouting(port: string, sessionId: string | undefined): string | undefined {
   if (sessionId !== undefined && !isCliProductSessionId(sessionId)) return 'CLI_SESSION_SCOPE_INVALID';
@@ -112,6 +114,9 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
       const raw = arg.slice(2);
       const eq = raw.indexOf('=');
       const key = eq >= 0 ? raw.slice(0, eq) : raw;
+      if (spellings.has(camelCase(key)) && positional[0] === 'session' && ['get', 'search'].includes(positional[1])) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: `Repeated option --${key}.` });
+      }
       spellings.set(camelCase(key), `--${key}`);
       const inlineValue = eq >= 0 ? raw.slice(eq + 1) : undefined;
       if (key === 'human-only') {
@@ -374,6 +379,11 @@ function parseInlineBooleanFlag(key: string, inlineValue: string | undefined): b
   );
 }
 
+function numericOption(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+}
+
 function camelCase(s: string): string {
   return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 }
@@ -498,6 +508,7 @@ Examples:
   myagents agent current --json               # compact current context diagnostic
   myagents agent show <agentId>                # identity + effective defaults
   myagents agent network-diagnose --json      # protocol/devices/connection state
+  myagents session search "<keywords>" --json   # find prior decisions and original messages
   myagents session list --agent <agentId>      # recent reusable contexts
   myagents session workers                    # workspace presets (inside a Session)
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
@@ -797,6 +808,7 @@ export function cliRequestTimeoutMs(route: string, body: Record<string, unknown>
   if (address) return REMOTE_DEADLINES[address.method].cli;
   if (route === 'session/start') return 195_000;
   if (route === 'session/send') return 40_000;
+  if (route === 'session/search') return REMOTE_DEADLINES['session.search'].cli;
   if (route === 'session/get') return 20_000;
   if (route === 'session/state') return 22_000;
   if (route === 'session/watches' || route === 'session/unwatch') return 24_000;
@@ -891,7 +903,7 @@ export function printResult(
       delete data.attemptOrdinal;
       output = { ...result, data };
     }
-    console.log(JSON.stringify(output, null, 2));
+    console.log(JSON.stringify(output, null, group === 'session' && action === 'search' ? 0 : 2));
     return;
   }
 
@@ -1312,6 +1324,24 @@ export function printResult(
     }
     return;
   }
+  if (group === 'session' && action === 'search') {
+    const data = result.data as { hits: Array<{sessionId: string; title: string | null; origin: string;
+      chunks: Array<{ role: string; messageId: string; timestamp: string | null; text: string; kind?: string; start?: number }> }>;
+      nextCursor: string | null; coverage: string; warnings: string[] };
+    const lines = [`History (${data.coverage}) ${data.warnings.join(' ')}`];
+    if (!data.hits.length) lines.push('(no indexed matches)');
+    for (const hit of data.hits) {
+      lines.push(`${hit.sessionId}  ${hit.title ?? ''}  [${hit.origin}]`);
+      for (const chunk of hit.chunks) {
+        lines.push(`  ${chunk.timestamp ?? '?'}  ${chunk.kind ?? chunk.role}  ${chunk.messageId}  ${chunk.text}`);
+        lines.push(`  myagents session get ${shellQuoteArg(hit.sessionId)} --around ${shellQuoteArg(chunk.messageId)}${chunk.start === undefined ? '' : ' --offset ' + chunk.start}`);
+      }
+    }
+    if (data.nextCursor) lines.push(`myagents session search --cursor ${shellQuoteArg(data.nextCursor)}`);
+    const rendered = lines.join('\n');
+    console.log(Buffer.byteLength(rendered) < 12288 ? rendered : JSON.stringify(result));
+    return;
+  }
   if (group === 'session' && action === 'list') {
     printSessionList(result.data as Array<Record<string, unknown>>, result);
     return;
@@ -1325,6 +1355,12 @@ export function printResult(
       console.log('');
     }
     if (messages.length === 0) console.log('(no readable text messages)');
+    if (typeof session.nextOffset === 'number' && messages[0]?.id) {
+      console.log(`Continue: myagents session get ${String(session.id)} --around ${String(messages[0].id)} --offset ${session.nextOffset}`);
+    }
+    if (session.hasMoreAfter === true && messages.at(-1)?.id) {
+      console.log(`Later: myagents session get ${String(session.id)} --after ${String(messages.at(-1)?.id)}`);
+    }
     if (session.hasMoreBefore === true && messages[0]?.id) {
       console.log(
         `Earlier: myagents session get ${String(session.id)} --before ${String(messages[0].id)}`,
@@ -3627,7 +3663,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'space/issue-list', 'space/issue-get', 'space/issue-comment', 'space/issue-comments', 'space/issue-comment-get',
   'space/issue-status', 'space/issue-claim', 'space/issue-close', 'space/issue-complete', 'space/issue-cancel-claim',
   'space/claim-local-task', 'space/attachment-download', 'space/attachment-add', 'space/attachment-inspect',
-  'session/list', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
+  'session/list', 'session/search', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
@@ -6720,6 +6756,18 @@ export function buildRequestBody(
 
   // ===== Agent / Session collaboration (PRD 0.4.3) =====
   if (group === 'session') {
+    if (action === 'search') {
+      const parsed = historySearch.safeParse(Object.fromEntries(Object.entries({
+        query: rest[0], agentId: flags.agent, sessionId: flags.session, cursor: flags.cursor,
+        role: flags.role, since: flags.since, until: flags.until, sort: flags.sort, match: flags.match,
+        limit: numericOption(flags.limit),
+      }).filter(([, value]) => value !== undefined)));
+      if (!parsed.success || rest.length > 1) return exitAgentCliError(flags, {
+        code: 'SESSION_QUERY_INVALID', error: 'Supply one quoted query (1–8 keywords), valid filters and limit 1–20, or --cursor alone.',
+        suggestedCommand: 'myagents session search --help',
+      });
+      return parsed.data;
+    }
     if (action === 'workers') {
       return { agentId: flags.agent ?? flags.agentId };
     }
@@ -6865,30 +6913,15 @@ export function buildRequestBody(
           2,
         );
       }
-      const sessionId = rawSessionId.trim();
-      const limit = flags.limit === undefined ? 5 : Number(flags.limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-        return exitAgentCliError(flags, {
-          code: 'SESSION_LIMIT_INVALID',
-          error: 'session get --limit must be an integer from 1 to 500.',
-        });
-      }
-      if (
-        flags.before !== undefined &&
-        (typeof flags.before !== 'string' || !flags.before.trim())
-      ) {
-        return exitAgentCliError(flags, {
-          code: 'SESSION_BEFORE_INVALID',
-          error: 'session get --before requires a transcript message id.',
-        });
-      }
-      return {
-        sessionId,
-        limit,
-        ...(typeof flags.before === 'string'
-          ? { before: flags.before.trim() }
-          : {}),
-      };
+      const parsed = historyRead.safeParse({
+        sessionId: rawSessionId, limit: numericOption(flags.limit), before: flags.before,
+        after: flags.after, around: flags.around, offset: numericOption(flags.offset),
+      });
+      if (!parsed.success) return exitAgentCliError(flags, {
+        code: 'SESSION_ANCHOR_INVALID', error: 'session get expects --limit 1..500 and one direction. Use --offset only with --around and without --limit.',
+        suggestedCommand: 'myagents session get --help',
+      });
+      return { ...parsed.data, ...(parsed.data.offset === undefined ? { limit: parsed.data.limit ?? 5 } : {}) };
     }
     if (action === 'state') {
       const sessionId = rest[0] ?? flags.sessionId;

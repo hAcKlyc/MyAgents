@@ -4325,6 +4325,7 @@ export async function updateSessionMetadata(
         | 'unifiedSession'
         | 'stats'
         | 'cronTaskId'
+        | 'historyScope'
         | 'source'
         | 'origin'
         | 'favorite'

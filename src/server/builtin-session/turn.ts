@@ -681,3 +681,7 @@ export function resetTurnForTest(): void {
   lastSessionCompletionTerminal = null;
   terminalObserverBarrier = Promise.resolve();
 }
+
+export function inboxHistoryRestrictions(): string[] {
+  return currentTurnInboxMetas.map(meta => meta.historyScope ?? 'deny');
+}

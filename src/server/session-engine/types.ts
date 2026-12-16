@@ -427,6 +427,8 @@ export interface SessionEngine {
   getCurrentTurnIdentity(): TurnIdentity | null;
   recordNotificationEvent(id: string, text: string): Promise<void>;
   getExecutionTurnId(): string | null;
+  getHistoryRestrictions(): string[];
+  getHistoryOrigin(): { channelId: string; sessionKey: string } | null;
   getNotificationConversation(): { channelId: string; sessionKey: string } | null;
   getActiveImBridgeTurnContext(): ImBridgeTurnContext | null;
   getSessionCompletionTerminal(): SessionCompletionTerminal | null;

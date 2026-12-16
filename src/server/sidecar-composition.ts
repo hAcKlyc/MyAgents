@@ -208,6 +208,7 @@ const COMMON_ADMIN_ROUTES = new Set([
   // they do not require the caller process to own a Product Session. This is
   // what lets the authenticated Global Host serve ordinary local programs.
   'session/list',
+  'session/search',
   'session/start',
   'session/workers',
   'session/send',

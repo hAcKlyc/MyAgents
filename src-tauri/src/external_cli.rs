@@ -58,8 +58,22 @@ pub fn inject_internal_token(command: &mut std::process::Command) {
     command.env(INTERNAL_TOKEN_ENV, internal_token());
 }
 
-pub fn inject_internal_token_builder(command: &mut portable_pty::CommandBuilder) {
-    command.env(INTERNAL_TOKEN_ENV, internal_token());
+/// Keep terminal credentials identical to the managed Runtime's child
+/// capability. The app-wide key must never be inherited by a shell.
+pub(crate) fn terminal_credential(process: Option<(&str,u64)>) -> String {
+    child_credential(internal_token(),process)
+}
+
+fn child_credential(secret: &str, process: Option<(&str,u64)>) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let scope = match process {
+        Some((management_id,generation)) => URL_SAFE_NO_PAD.encode(
+            serde_json::json!([management_id,generation.to_string()]).to_string()),
+        None => "terminal".to_string(),
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret.as_bytes());
+    let tag = ring::hmac::sign(&key,format!("myagents:session-cli:{scope}").as_bytes());
+    format!("{scope}.{}",URL_SAFE_NO_PAD.encode(tag.as_ref()))
 }
 
 pub fn internal_request_is_valid(headers: &HeaderMap) -> bool {
@@ -371,6 +385,11 @@ pub fn authorize_external_token(token: &str) -> Result<ExternalCliAdmission, Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_matches_node_credential_vector() {
+        assert_eq!(super::child_credential("synthetic",Some(("test-process",42))),
+            "WyJ0ZXN0LXByb2Nlc3MiLCI0MiJd.O8ME9CAFbdtVdHxCfMsd354Rj0U7LAS7WQfxGUzmI2I");
+    }
     use super::*;
 
     #[test]

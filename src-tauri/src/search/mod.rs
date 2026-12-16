@@ -15,6 +15,7 @@ mod record_indexer;
 mod schema;
 mod searcher;
 mod session_indexer;
+pub(crate) use session_indexer::history::HistoryRequest;
 mod tokenizer;
 mod util;
 mod watcher;
@@ -172,6 +173,13 @@ impl SearchEngine {
             _ => {}
         }
         self.session_index.start_search(window, request).await
+    }
+
+    pub(crate) async fn history(&self, request: HistoryRequest) -> Result<serde_json::Value, String> {
+        if self.session_readiness.load(Ordering::Acquire) != 1 {
+            return Err("SESSION_INDEX_NOT_READY".into());
+        }
+        self.session_index.history(request).await
     }
 
     pub fn close_window_searches(&self, window: &str) {

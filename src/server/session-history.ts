@@ -1,0 +1,443 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { isNetworkReference, sessionSearchResultSchema } from '@myagents/agent-network-protocol';
+import { isCliProductSessionId } from '../shared/cli-session-scope';
+import { isProjectVisibleToUser } from '../shared/config-types';
+import { historyRead, historySearch, type HistorySearch } from '../shared/sessionHistoryQuery';
+import { workspacePathsEqual } from '../shared/workspacePath';
+import type { AdminCaller } from './external-cli-admission';
+import {
+  getActiveSessionTranscript,
+  getAllSessionMetadata,
+  getSessionMetadata,
+  isHistoryVisibleSession,
+  updateSessionMetadata,
+} from './SessionStore';
+import type { DispatchGuard } from './session-core/turn-queue';
+import { getSessionEngine } from './session-engine/selector';
+import type { SessionMetadata } from './types/session';
+import { resolvePersistedAgentWorkspaceRegistry } from './utils/agent-workspace-identity';
+import { managementApi } from './utils/management-api-client';
+import { sessionBelongsToWorkspace } from './utils/session-workspace-directories';
+
+type Authority = {
+  owner: string;
+  scope: string;
+  delegation?: string;
+  current?: string;
+  executing?: boolean;
+  remote?: boolean;
+};
+type Response = Record<string, unknown>;
+type Search = (HistorySearch | { cursor: string }) & { agentId?: string; sessionId?: string };
+const unavailable = { success: false, code: 'SESSION_NOT_FOUND', error: 'Session not available.' };
+const missing = {
+  success: false,
+  code: 'SESSION_TARGET_REQUIRED',
+  error: 'Specify a real --agent or --session ID, or retry from the active Session.',
+};
+const invalid = {
+  success: false,
+  code: 'SESSION_QUERY_INVALID',
+  error: 'Invalid history arguments. See myagents session --help.',
+};
+const denied = {
+  success: false,
+  code: 'SESSION_HISTORY_UNAVAILABLE',
+  error: 'Retry from an authorized Session.',
+};
+const expired = {
+  success: false,
+  code: 'SESSION_CURSOR_EXPIRED',
+  error: 'Search expired. Repeat the initial query.',
+};
+const hash = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const peer = (value: unknown): value is string =>
+  typeof value === 'string' && /^peer:[0-9a-f]{64}$/.test(value);
+
+const bound = (value: unknown): value is string =>
+  typeof value === 'string' && /^bound:[^:]+:[0-9a-f]{64}$/.test(value);
+
+export function intersectHistoryScopes(scopes: unknown[]): string {
+  let result = 'personal';
+  for (const scope of scopes) {
+    if (scope === 'personal') continue;
+    if ((!peer(scope) && !bound(scope)) || (result !== 'personal' && result !== scope)) return 'deny';
+    result = scope;
+  }
+  return result;
+}
+
+async function hostContext(
+  conversation?: { channelId: string; sessionKey: string } | null,
+  taskId?: string,
+  queueId?: string | null,
+  restrictions: string[] = [],
+  targetTaskId?: string,
+) {
+  return managementApi('/api/session/history-context', 'POST', {
+    sidecarId: process.env.MYAGENTS_SIDECAR_ID,
+    originChannelId: conversation?.channelId,
+    originSessionKey: conversation?.sessionKey,
+    taskId,
+    queueId,
+    targetTaskId,
+    grants: [...new Set(restrictions.filter(bound))],
+  });
+}
+
+/** Never assign previously unclassified history to a peer based on a single live association. */
+export async function recordChatOwnership(id: string, channelId: string, sessionKey: string, fresh: boolean) {
+  const result = await hostContext({ channelId, sessionKey });
+  const binding = result.ok === true && result.sessionId === id ? result.binding : undefined;
+  const scope = binding === 'primary' || peer(binding) ? binding : 'deny';
+  const existing = getSessionMetadata(id);
+  if (!existing || existing.historyScope === scope || existing.historyScope === 'deny') return;
+  const next = existing.historyScope || (!fresh && scope !== 'primary') ? 'deny' : scope;
+  const saved = await updateSessionMetadata(
+    id,
+    { historyScope: next },
+    (current) => current.historyScope === existing.historyScope,
+  );
+  if (!saved && !(await updateSessionMetadata(id, { historyScope: 'deny' }, () => true))) {
+    throw new Error('Could not isolate changed Session history');
+  }
+}
+
+/** A peer may not see a worker's earlier transcript after another origin
+ * contributes to it. This transition is monotonic across concurrent drains. */
+export async function guardHistoryMix(id: string, incoming?: string) {
+  const previous = getSessionMetadata(id)?.historyScope;
+  if (!peer(previous) || previous === incoming) return;
+  const saved = await updateSessionMetadata(id, { historyScope: 'deny' }, current => current.historyScope === previous);
+  if (!saved && getSessionMetadata(id)?.historyScope !== 'deny') {
+    throw new Error('Could not isolate mixed Session history');
+  }
+}
+
+// Preserve the existing handoff / notification authority and its late
+// commit checks. Merely trying to enqueue an event must not taint history.
+export function historyDispatchGuard(id: string, incoming?: string, preceding?: DispatchGuard): DispatchGuard {
+  const check = async (authorize?: DispatchGuard) => {
+    const decision = await authorize?.() ?? { accepted: true };
+    if (!decision.accepted) return decision;
+    const current = decision.validateAtCommit?.();
+    if (current && !current.accepted) return current;
+    await guardHistoryMix(id, incoming);
+    return decision;
+  };
+  const late = preceding?.recheckBeforeAdmission;
+  const guard: DispatchGuard = late && preceding ? () => preceding() : () => check(preceding);
+  if (late) guard.recheckBeforeAdmission = () => check(late);
+  guard.cancel = preceding?.cancel;
+  return guard;
+}
+
+export async function historyAuthority(caller: AdminCaller, credential?: string, targetTaskId?: string): Promise<Authority> {
+  if (caller.kind === 'external-cli') return { scope: 'personal', owner: hash(['external', credential]) };
+  const reject = { scope: 'deny', owner: '' };
+  const engine = getSessionEngine();
+  const { sessionId: current, sessionMeta } = engine.getCurrentSessionContext();
+  if (!current || !isCliProductSessionId(current) || process.env.MYAGENTS_SIDECAR_ROLE !== 'session')
+    return reject;
+  const queueId = engine.getExecutionTurnId();
+  const turn = engine.getCurrentTurnIdentity();
+  const task = turn?.owner.kind === 'task' ? turn.owner.id : undefined;
+  const conversation = engine.getHistoryOrigin();
+  const restrictions = [...engine.getHistoryRestrictions()];
+  const original = (getSessionMetadata(current) ?? sessionMeta)?.historyScope;
+  const result = await hostContext(conversation, task, queueId,
+    original ? [...restrictions, original] : restrictions, targetTaskId);
+  if (
+    result.ok !== true ||
+    result.sessionId !== current ||
+    engine.getExecutionTurnId() !== queueId ||
+    engine.getCurrentSessionContext().sessionId !== current
+  )
+    return reject;
+  const meta = getSessionMetadata(current) ?? sessionMeta;
+  if (!meta || original !== meta.historyScope || meta.id !== current || meta.origin?.kind === 'registered-agent') return reject;
+  const binding = result.binding;
+  if (binding === 'primary') {
+    if (peer(meta.historyScope) || meta.historyScope === 'deny') return reject;
+    if (conversation) {
+      if (!bound(result.grant)) return reject;
+      restrictions.push(result.grant);
+    }
+  } else if (peer(binding)) {
+    if (meta.historyScope && meta.historyScope !== binding && meta.historyScope !== 'deny') return reject;
+    restrictions.push(binding);
+  } else if (
+    binding !== null ||
+    conversation ||
+    meta.origin?.kind === 'agent-channel' ||
+    (meta.source && meta.source !== 'desktop') ||
+    meta.historyScope === 'primary'
+  )
+    return reject;
+  // A verified chat can search its other unmixed history. A mixed target
+  // itself remains invisible, and a worker without live binding stays denied.
+  if (meta.historyScope && meta.historyScope !== 'primary' && !(peer(binding) && meta.historyScope === 'deny'))
+    restrictions.push(meta.historyScope);
+  if (
+    (meta.workerOrigin || meta.origin?.kind === 'session-inbox') &&
+    !meta.historyScope &&
+    !restrictions.length
+  )
+    return reject;
+  // A single-session Task may have reused a personal desktop Session.
+  // Its historical association cannot turn later desktop turns into tasks.
+  if (!task && meta.origin?.kind === 'automation' && meta.source !== 'desktop' &&
+      meta.cronTaskId && !meta.historyScope && !restrictions.length)
+    return reject;
+  if (task) restrictions.push(typeof result.taskScope === 'string' ? result.taskScope : 'deny');
+  const delegation = intersectHistoryScopes(restrictions);
+  if (targetTaskId && delegation !== 'personal' && result.targetScope !== delegation) return reject;
+  return {
+    owner: hash(['session', current, process.env.MYAGENTS_SIDECAR_GENERATION, delegation, queueId]),
+    delegation,
+    current,
+    scope: bound(delegation) ? 'personal' : delegation,
+    executing: Boolean(queueId || turn),
+  };
+}
+
+function readable(meta: SessionMetadata, auth: Authority, get = false) {
+  return (
+    isCliProductSessionId(meta.id) &&
+    meta.origin?.kind !== 'registered-agent' &&
+    (auth.scope === 'personal' || (peer(auth.scope) && auth.scope === meta.historyScope)) &&
+    (isHistoryVisibleSession(meta) || (get && meta.materializationState === 'prepared'))
+  );
+}
+
+async function resolveSelection(auth: Authority, agentId?: string, sessionId?: string) {
+  const registry = await resolvePersistedAgentWorkspaceRegistry();
+  const rows = getAllSessionMetadata();
+  const selected = sessionId ?? (!agentId ? auth.current : undefined);
+  const anchor = selected && rows.find((row) => row.id === selected);
+  if (selected && (!anchor || (sessionId && !readable(anchor, auth)))) return null;
+  const identities = registry.agentProjections.filter(
+    (item) =>
+      (!item.project || isProjectVisibleToUser(item.project)) &&
+      !registry.diagnostics.some((diagnostic) => diagnostic.agentIds.includes(item.agentId)),
+  );
+  const candidates = anchor
+    ? identities.filter((item) =>
+        sessionBelongsToWorkspace(anchor, item.projectId ?? undefined, item.workspacePath),
+      )
+    : identities.filter((item) => item.agentId === agentId);
+  const target = candidates[0];
+  if (candidates.length !== 1 || !target || (agentId && target.agentId !== agentId)) return null;
+  const unique =
+    registry.agentProjections.filter((item) => workspacePathsEqual(item.workspacePath, target.workspacePath))
+      .length === 1;
+  const allowed = rows
+    .filter(
+      (row) =>
+        (!sessionId || row.id === sessionId) &&
+        (row.projectId !== undefined || unique) &&
+        sessionBelongsToWorkspace(row, target.projectId ?? undefined, target.workspacePath) &&
+        readable(row, auth),
+    )
+    .map((row) => row.id);
+  if (sessionId && !allowed.includes(sessionId)) return null;
+  return {
+    allowed,
+    scope: {
+      agentId: target.agentId,
+      workspaceId: target.projectId ?? null,
+      ...(sessionId ? { sessionId } : {}),
+    },
+  };
+}
+
+/** The execution queue ID is not a transcript ID. Exclude everything from the
+ * running product root, including insertions and partially persisted output. */
+function activeBoundary(current: string) {
+  const transcript = getActiveSessionTranscript(current);
+  if (!transcript) return undefined;
+  const running = [...transcript.writer.projection.turns.values()].filter(
+    (turn) => turn.status === 'running',
+  );
+  const turn = running[0];
+  if (running.length !== 1 || !turn) return undefined;
+  const messages = [...transcript.writer.projection.messages.values()];
+  const first = messages.findIndex((m) => m.id === turn.rootUserMessageId || m.turnId === turn.id);
+  if (first < 0) return undefined;
+  return messages.slice(0, first).map((m) => m.id);
+}
+
+export async function searchLocal(input: Search, auth: Authority, signal?: AbortSignal): Promise<Response> {
+  const { agentId, sessionId, ...query } = input;
+  const validated = 'cursor' in input ? historySearch.safeParse(query) : historySearch.safeParse(input);
+  if (!validated.success) return invalid;
+  const selection = await resolveSelection(auth, agentId, sessionId);
+  if (!selection) return unavailable;
+  const { allowed, scope } = selection;
+  const current = auth.executing && auth.current && allowed.includes(auth.current) ? auth.current : undefined;
+  const prior = current ? activeBoundary(current) : undefined;
+  const uncertain = Boolean(current && !prior);
+  if (uncertain && sessionId)
+    return {
+      success: false,
+      code: 'SESSION_TURN_UNKNOWN',
+      error: 'Cannot establish the active turn. Retry after this turn completes.',
+    };
+  const result = await managementApi(
+    '/api/session/search',
+    'POST',
+    {
+      ...query,
+      scope,
+      owner: auth.owner,
+      current,
+      prior,
+      uncertain,
+      remote: auth.remote,
+      allowed: uncertain ? allowed.filter((id) => id !== current) : allowed,
+    },
+    { parentSignal: signal, timeoutMs: 15_000 },
+  );
+  if (!result.ok) {
+    if (result.code === expired.code) return expired;
+    if (result.code === invalid.code)
+      return { ...invalid, error: 'Use 1–8 searchable keywords. Split long identifiers into shorter terms.' };
+    const code =
+      result.code === 'transport_outcome_unknown'
+        ? 'SESSION_SEARCH_TIMEOUT'
+        : (result.code ?? 'SESSION_INDEX_NOT_READY');
+    return { success: false, code, error: 'History search unavailable. Retry the search later.' };
+  }
+  const page = sessionSearchResultSchema.safeParse(result.data);
+  if (!page.success)
+    return { success: false, code: 'SESSION_PROJECTION_INVALID', error: 'Invalid search result.' };
+  const check = await resolveSelection(auth, scope.agentId, sessionId);
+  if (
+    !check ||
+    check.scope.workspaceId !== scope.workspaceId ||
+    page.data.hits.some((hit) => !check.allowed.includes(hit.sessionId))
+  )
+    return expired;
+  return { success: true, data: page.data };
+}
+
+// Only the target stores the query. A new CLI invocation needs the routing
+// selector and snapshot position, authenticated to the original calling host.
+const cursorKey = randomBytes(32);
+export function sealCursor(
+  owner: string,
+  selector: { agentId?: string; sessionId?: string },
+  cursor: string,
+) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', cursorKey, iv);
+  cipher.setAAD(Buffer.from(owner));
+  const body = cipher.update(
+    JSON.stringify({ agentId: selector.agentId, sessionId: selector.sessionId, cursor }),
+  );
+  return Buffer.concat([iv, body, cipher.final(), cipher.getAuthTag()]).toString('base64url');
+}
+
+export function openCursor(owner: string, value: string): Search | null {
+  try {
+    const bytes = Buffer.from(value, 'base64url');
+    if (bytes.toString('base64url') !== value) return null;
+    const decipher = createDecipheriv('aes-256-gcm', cursorKey, bytes.subarray(0, 12));
+    decipher.setAAD(Buffer.from(owner));
+    decipher.setAuthTag(bytes.subarray(-16));
+    return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(12, -16)), decipher.final()]).toString());
+  } catch {
+    return null;
+  }
+}
+
+export async function handleHistoryRoute(
+  route: string,
+  payload: Response,
+  caller: AdminCaller,
+  signal?: AbortSignal,
+  credential?: string,
+): Promise<Response> {
+  const auth = await historyAuthority(caller, credential);
+  if (auth.scope === 'deny') return denied;
+  const result = await readHistory(route, payload, caller, auth, signal);
+  if (caller.kind === 'internal' && (await historyAuthority(caller)).owner !== auth.owner) return denied;
+  return result;
+}
+
+async function readHistory(
+  route: string,
+  payload: Response,
+  caller: AdminCaller,
+  auth: Authority,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const search = route === 'session/search';
+  if (search) {
+    const parsed = historySearch.safeParse(payload);
+    if (!parsed.success) return invalid;
+    const input = 'cursor' in parsed.data ? openCursor(auth.owner, parsed.data.cursor) : parsed.data;
+    if (!input) return expired;
+    if (input.sessionId === 'current') {
+      if (!auth.current) return missing;
+      input.sessionId = auth.current;
+    }
+    if (!input.sessionId && !input.agentId && !auth.current) return missing;
+    payload = input;
+  } else if (route === 'session/get') {
+    const parsed = historyRead.safeParse(payload);
+    if (!parsed.success) return invalid;
+    payload = parsed.data;
+  }
+  const agentId = typeof payload.agentId === 'string' ? payload.agentId.trim() : undefined;
+  const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : undefined;
+  let response: Response;
+  if ((agentId && isNetworkReference(agentId)) || (sessionId && isNetworkReference(sessionId))) {
+    if (auth.scope !== 'personal') return unavailable;
+    const { routeNetworkRequest } = await import('./agent-network/source');
+    response =
+      (await routeNetworkRequest(
+        route,
+        payload,
+        caller.kind === 'external-cli' ? caller.kind : 'internal-session',
+        signal,
+        auth.scope,
+      )) ?? invalid;
+  } else if (search) {
+    response = await searchLocal(payload as Search, auth, signal);
+  } else {
+    const api = await import('./admin-api');
+    if (route === 'session/list') {
+      if (!agentId) return missing;
+      const selection = await resolveSelection(auth, agentId);
+      if (!selection) return unavailable;
+      const result = await api.handleSessionList(payload, new Set(selection.allowed));
+      if (!result.success) return auth.scope === 'personal' ? result : unavailable;
+      const check = await resolveSelection(auth, agentId);
+      if (
+        !check ||
+        (result.data as Array<{ sessionId: string }>).some((row) => !check.allowed.includes(row.sessionId))
+      )
+        return unavailable;
+      return result;
+    }
+    if (!sessionId || !isCliProductSessionId(sessionId)) return unavailable;
+    const canRead = () => {
+      const meta = getSessionMetadata(sessionId);
+      return meta ? readable(meta, auth, true) : auth.scope === 'personal' && auth.current === sessionId;
+    };
+    if (!canRead()) return unavailable;
+    const result = await api.handleSessionGet(payload);
+    return canRead() && result.code !== 'SESSION_NOT_FOUND' ? result : unavailable;
+  }
+  if (search && response.success) {
+    const data = response.data as {
+      nextCursor: string | null;
+      scope: { agentId: string; sessionId?: string };
+    };
+    if (data.nextCursor) data.nextCursor = sealCursor(auth.owner, data.scope, data.nextCursor);
+    if (Buffer.byteLength(JSON.stringify(response)) + 1 > 12 * 1024)
+      return { success: false, code: 'SESSION_RESULT_TOO_LARGE', error: 'Narrow the search.' };
+  }
+  return response;
+}

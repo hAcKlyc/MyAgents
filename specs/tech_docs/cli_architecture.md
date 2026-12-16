@@ -79,9 +79,15 @@ Windows 端因 `windows_subsystem = "windows"` 隐藏控制台，CLI 模式先�
 
 所有 `/api/admin/*` 请求先经统一调用方校验，再进入具体处理器：
 
-1. **内部能力令牌（`MYAGENTS_INTERNAL_CLI_TOKEN`）**：应用启动时生成进程级随机令牌，自动注入 Global/Session Sidecar、内嵌终端与受管 Runtime，保留全部 CLI 能力（含未向外部开放的内部子命令与 `internalCliFlags.ts` 标志）。Rust Management API 与目标 Sidecar 的内部端点同样校验该进程令牌。
+1. **内部能力令牌（`MYAGENTS_INTERNAL_CLI_TOKEN`）**：应用启动时生成随机管理令牌。Session Sidecar 为受管 Runtime 派生绑定进程 ID 和代次的 HMAC 凭据，Rust 在同一锁内为已就绪 Session 的内嵌终端解析端口与凭据。无绑定终端只使用 Global CLI 凭据。管理 API 与目标内部端点校验宿主管理令牌。
 2. **外部 Bearer 令牌（`MYAGENTS_API_TOKEN`）**：默认关闭，由 Rust 在 `config.json.externalCliAccess` 锁内管理开关与单枚令牌（不向普通 `AppConfig` 或 `config get/set` 暴露，仅「设置 → 外部调用」可查看、复制、重置与启停）。设置页提供的「发给其他 AI 的提示词」展示 `<token>` 占位，仅在点击复制且功能开启时即时填入真实令牌；外部指南同步若遇父目录为符号链接/reparse point 则直接拒绝并标记 `skillReady = false`。外部调用仅允许访问 `src/shared/externalCliCapabilities.ts` 中登记的静态公开路由与参数，不接受任何自报的 Session / Agent 身份。
 3. **Session 作用域校验**：带 Session 身份的 CLI 为每个请求附加 `x-myagents-session-id`，由 Sidecar 经 `SessionEngine.currentSessionContext()` 与 `cli-session-scope.ts` 统一核对（与 Renderer 日志关联头 `x-myagents-log-session-id` 完全独立）；Session 与 Global 路由错配在业务逻辑前直接拒绝。
+
+### Session 历史读取
+
+`session-history.ts` 在分流前统一校验 `session list/get/search`。内部调用必须携带匹配当前 Session 的头和进程凭据，向 Rust 核对存活代次、当前聊天绑定与任务来源。外部授权可指定实际 Agent 或 Session，无默认工作区。工作区优先 `projectId`，仅缺字段且主路径唯一的旧记录使用路径。群聊、独立私聊及委派工作按来源交集过滤，无法证明归属的历史对受限调用不可用。列表先过滤再截取，未知与无权访问的 ID 使用相同错误。
+
+`search` 返回索引快照中的分组摘录。来源 Sidecar 用 AES-GCM 保护续页目标和目标端随机句柄，并绑定调用身份。每次续页都要重新准入，重启后重新首搜。`get` 仍通过活跃 owner 或持久历史读取，`before/after` 排除锚点，`around` 包含锚点，`around + offset` 按公开正文码点读取一个窗口。历史搜索的 JSON 采用紧凑输出，整页限制 12 KiB。
 
 ## 请求协议、错误处理与输出规范
 

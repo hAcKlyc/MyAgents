@@ -44,7 +44,7 @@ export async function deliverSessionWatchEvents(
     }
 
     const matchingReplies = replies.filter(item => !item.meta.networkReturn && !watch.networkReturn
-      && payload.turnId && watch.turnId === payload.turnId && watch.watcherSessionId === item.meta.fromSessionId);
+      && item.meta.historyScope === watch.historyScope && payload.turnId && watch.turnId === payload.turnId && watch.watcherSessionId === item.meta.fromSessionId);
     if (matchingReplies.length > 0) {
       if ((await Promise.all(matchingReplies.map(item => item.delivery))).some(Boolean)) ackPendingSessionWatch(watch.watchId);
       return;
@@ -54,6 +54,7 @@ export async function deliverSessionWatchEvents(
     const message: PendingInboxMessage = {
       messageId: eventId,
       fromSessionId: currentSessionId,
+      historyScope: watch.historyScope ?? 'deny',
       fromLabel: watch.targetLabel,
       toSessionId: watch.watcherSessionId,
       text: latestResult,

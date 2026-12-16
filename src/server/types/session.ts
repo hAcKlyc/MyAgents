@@ -54,6 +54,8 @@ export interface SessionMetadata {
   agentDir: string;
   /** Stable product ownership even after this Session's primary directory changes role. */
   projectId?: string | null;
+  /** Host-verified chat ownership. Mixed sessions never grant peer access. */
+  historyScope?: string;
   workerOrigin?: WorkerOrigin;
   /** The additional canonical roots fixed at Session birth. */
   relatedWorkspacePaths?: string[];

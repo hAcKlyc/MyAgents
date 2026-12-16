@@ -8,6 +8,7 @@ pub(super) struct SourceContext {
     sidecar_id: String,
     queue_id: String,
     task_id: Option<String>,
+    history_scope: Option<String>,
     conversation: Option<ConversationRef>,
 }
 
@@ -52,6 +53,7 @@ pub(super) async fn creation_context(
         None => (None, None),
     };
     Ok(CreationContext {
+        history_scope: Some(context.history_scope.unwrap_or_else(|| "deny".into())),
         conversation: context.conversation,
         parent_policy,
         allowed_channels: Some(allowed_channels),
@@ -79,7 +81,7 @@ pub(super) struct Receipt {
 async fn checked_record(
     headers: &HeaderMap,
     request: &Receipt,
-) -> Result<crate::task::notification::NotificationDelivery, String> {
+) -> Result<(crate::task::notification::NotificationDelivery, String), String> {
     let source = channel_messaging::caller(headers, &request.sidecar_id)?;
     let task = task::get_task_store()
         .ok_or("Task store unavailable")?
@@ -89,6 +91,7 @@ async fn checked_record(
     if task.deleted {
         return Err("Task was deleted".into());
     }
+    let scope = task.history_scope.unwrap_or_else(|| "deny".into());
     task.notification_deliveries
         .into_iter()
         .find(|d| {
@@ -97,12 +100,13 @@ async fn checked_record(
                 && d.target_session_id.as_deref() == Some(&source.product_session_id)
                 && d.state == DeliveryState::Preparing
         })
+        .map(|delivery| (delivery, scope))
         .ok_or_else(|| "Notification attempt is no longer current".into())
 }
 
 pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) -> Json<Value> {
     let result = async {
-        let d = checked_record(&headers, &request).await?;
+        let (d,scope) = checked_record(&headers, &request).await?;
         if let Some(project_id) = d.primary_workspace_id.as_deref() {
             let evidence = request.include_binding_evidence.then(||
                 super::binding_evidence::observe(d.agent_id.as_deref(), None, false)).transpose()?;
@@ -111,7 +115,7 @@ pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) 
             return Ok(match agent {
                 None => json!({"ok":true,"accepted":false,"code":"failed","error":task::notification::PRIMARY_UNAVAILABLE}),
                 Some(agent) if agent.primary_session_id != d.target_session_id => json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Primary chat changed before dispatch"}),
-                Some(_) => json!({"ok":true,"accepted":true,"bindingEvidence":evidence}),
+                Some(_) => json!({"ok":true,"accepted":true,"bindingEvidence":evidence,"historyScope":scope}),
             });
         }
         let address = d.target.ok_or("Notification target missing")?;
@@ -135,7 +139,7 @@ pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) 
         if owner.current_notification_peer(&address.session_key).await?.is_none_or(|p| Some(p.session_id) != d.target_session_id) {
             return Ok(json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Notification binding changed before dispatch"}));
         }
-        Ok::<_, String>(json!({"ok":true,"accepted":true,"bindingEvidence":evidence}))
+        Ok::<_, String>(json!({"ok":true,"accepted":true,"bindingEvidence":evidence,"historyScope":scope}))
     }.await;
     Json(result.unwrap_or_else(|error| json!({"ok":false,"accepted":false,"error":error})))
 }
@@ -197,6 +201,12 @@ pub(super) async fn validate_update(
     let Some(store) = task::get_task_store() else {
         return Err("Task store unavailable".into());
     };
+    if let Some(scope) = context.history_scope.as_deref().filter(|s| *s != "personal") {
+        let task = store.get(&input.id).await.ok_or("Task unavailable")?;
+        if scope == "deny" || task.history_scope.as_deref() != Some(scope) {
+            return Err("Task unavailable in this conversation".into());
+        }
+    }
     if input.notification.is_none()
         && input
             .notification_patch

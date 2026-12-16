@@ -568,6 +568,7 @@ fn outcome_method(outcome: &Outcome) -> Option<&'static str> {
         Outcome::Show { .. } => "agent.show",
         Outcome::List { .. } => "session.list",
         Outcome::Get { .. } => "session.get",
+        Outcome::Search { .. } => "session.search",
         Outcome::State { .. } => "session.state",
         Outcome::Start { .. } => "session.start",
         Outcome::Send { .. } => "session.send",

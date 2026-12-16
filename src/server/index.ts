@@ -1,3 +1,4 @@
+import { bindSessionCredential } from './utils/cli-credential';
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
 import { admitChannelOrigin, normalizeImInbound } from './session-core/channel-context';
@@ -1472,19 +1473,39 @@ async function routeAdminApi(
   payload: Record<string, unknown>,
   signal: AbortSignal | undefined,
   caller: AdminCaller,
+  credential?: string,
 ): Promise<Record<string, unknown>> {
   // Strip the prefix for matching
   const route = pathname.replace('/api/admin/', '');
   const sourceKind = caller.kind === 'external-cli' ? 'external-cli' : 'internal-session';
+  if (['session/list', 'session/get', 'session/search'].includes(route)) {
+    const { handleHistoryRoute } = await import('./session-history');
+    return handleHistoryRoute(route, payload, caller, signal, credential);
+  }
+  const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
+    'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
+  const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
+    'cron/start', 'cron/run-now'].includes(route);
+  let historyScope: string | undefined;
+  if (delegated || trigger) {
+    const taskId = route === 'task/start' || route.startsWith('cron/') ? payload.taskId : payload.id;
+    const { historyAuthority } = await import('./session-history');
+    const auth = await historyAuthority(caller, credential,
+      trigger && typeof taskId === 'string' ? taskId : undefined);
+    historyScope = auth.delegation ?? auth.scope;
+    if (trigger && (historyScope === 'deny' || typeof taskId !== 'string' || !taskId.trim())) {
+      return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task source not authorized.' };
+    }
+  }
   if (route === 'session/workers') {
     const { handleAdminSessionWorkers } = await import('./inbox/worker-agents');
     return handleAdminSessionWorkers(payload.agentId,
       sourceKind === 'internal-session' ? getRuntimeSessionIdForRequest() : undefined);
   }
   if (!(route === 'session/start' && payload.worker !== undefined)
-    && ['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
+    && ['agent/show', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
     const { routeNetworkRequest } = await import('./agent-network/source');
-    const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal);
+    const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal, historyScope);
     if (networkResult) return networkResult;
   }
   if (
@@ -1500,7 +1521,7 @@ async function routeAdminApi(
 
   if (route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
     const { taskNotificationContext } = await import('./session-engine/task-notification');
-    payload = taskNotificationContext(getSessionEngine(), payload, caller);
+    payload = taskNotificationContext(getSessionEngine(), payload, caller, historyScope);
   }
 
   // Lazy-load admin-api (~150ms on first hit, cached thereafter)
@@ -2044,16 +2065,6 @@ async function routeAdminApi(
     );
 
   // Session Inbox (PRD 0.2.18) — `myagents session send`
-  if (route === 'session/list') {
-    return await api.handleSessionList(
-      payload as Parameters<typeof api.handleSessionList>[0],
-    );
-  }
-  if (route === 'session/get') {
-    return await api.handleSessionGet(
-      payload as Parameters<typeof api.handleSessionGet>[0],
-    );
-  }
   if (route === 'session/start') {
     const { handleAdminSessionStart } = await import(
       './inbox/start-admin-handler'
@@ -2062,6 +2073,7 @@ async function routeAdminApi(
       getRuntimeSessionIdForRequest(),
       payload,
       sourceKind,
+      historyScope,
     );
     return result.status >= 200 && result.status < 300
       ? { success: true, ...(result.response as Record<string, unknown>) }
@@ -2086,6 +2098,7 @@ async function routeAdminApi(
       getRuntimeSessionIdForRequest(),
       sessionRequest,
       sourceKind,
+      historyScope,
     );
     // PRD 0.2.18 cross-review CC HIGH #4 — the previous shape spread
     // `result.response` AFTER `error: string`, so the nested `error: { code,
@@ -2146,6 +2159,7 @@ async function routeAdminApi(
             ? payload.targetSessionId
             : '',
       },
+      historyScope,
     );
     return result.status >= 200 && result.status < 300
       ? {
@@ -2358,6 +2372,7 @@ async function main() {
       ? 'development-union'
       : sidecarRole;
   process.env.MYAGENTS_SIDECAR_ROLE = sidecarRoleLabel;
+  if (sidecarRoleLabel === 'session') bindSessionCredential();
   const dirDisplay =
     agentDir.length > 50
       ? agentDir.slice(0, 3) + '...' + agentDir.slice(-44)
@@ -6332,6 +6347,14 @@ async function main() {
           if (isAdminAdmissionFailure(admission)) {
             return jsonResponse(admission.response, admission.status);
           }
+          if (['agent/network-precheck', 'agent/network-read', 'agent/network-catalog', 'agent/network-watch-result'].includes(route)) {
+            const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+            if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false, code: 'SOURCE_OWNER_UNAVAILABLE' }, 403);
+          }
+          if (admission.kind === 'internal' && ['session/list', 'session/get', 'session/search'].includes(route)
+            && !request.headers.get(CLI_SESSION_HEADER)) {
+            return jsonResponse({ success: false, code: 'CLI_SESSION_SCOPE_MISMATCH', error: 'Retry from the active Session.' }, 403);
+          }
           const scopeError = cliSessionScopeError(
             request.headers.get(CLI_SESSION_HEADER),
             getSessionEngine().getCurrentSessionContext().sessionId,
@@ -6350,6 +6373,7 @@ async function main() {
             payload,
             request.signal,
             admission,
+            request.headers.get('authorization') ?? undefined,
           );
           if (!result.success && (route === 'session/start' || route === 'session/send')) {
             console.warn('[admin/session] admission failed', {
@@ -10663,6 +10687,8 @@ async function main() {
 
             requestEntry.channelInbound = normalizeImInbound(payload);
             requestEntry.admittedChannel = await admitChannelOrigin(requestEntry.channelInbound);
+            const priorSession = engine.getCurrentSessionContext().sessionId;
+            const newChat = payload.metadataBirthPending === true || !priorSession || !getSessionMetadata(priorSession);
             const finalMessage = payload.message || '';
 
             if (engine.kind === 'builtin') {
@@ -10689,6 +10715,14 @@ async function main() {
                 },
                 409,
               );
+            }
+
+            // A rebound chat must lose its old visibility before the runtime
+            // can persist an incoming message. New metadata is published by admission.
+            const inbound = requestEntry.channelInbound;
+            if (productSessionId && snapshotMetaForConfig && inbound?.originSessionKey) {
+              const { recordChatOwnership } = await import('./session-history');
+              await recordChatOwnership(productSessionId, inbound.channelId, inbound.originSessionKey, newChat);
             }
 
             // Dispatch to runtime through SessionEngine. The route keeps IM
@@ -10784,6 +10818,10 @@ async function main() {
 
             const currentSessionId = engine.getRuntimeIdentity().sessionId;
             if (currentSessionId) {
+              if (inbound?.originSessionKey && (!snapshotMetaForConfig || currentSessionId !== productSessionId)) {
+                const { recordChatOwnership } = await import('./session-history');
+                await recordChatOwnership(currentSessionId, inbound.channelId, inbound.originSessionKey, newChat);
+              }
               const sessionMeta = getSessionMetadata(currentSessionId);
               if (sessionMeta && !sessionMeta.source) {
                 await updateSessionMetadata(currentSessionId, {
@@ -11870,6 +11908,10 @@ description: >
                 const validation = await beforeDispatch();
                 if (!validation.accepted) return { queued: false, error: validation.error };
                 images = await channelHandoffImages(handoff, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(), eventId);
+              }
+              if (sessionMeta?.historyScope?.startsWith('peer:') && sessionMeta.historyScope !== inboxMeta?.historyScope) {
+                const { historyDispatchGuard } = await import('./session-history');
+                beforeDispatch = historyDispatchGuard(sessionId, inboxMeta?.historyScope, beforeDispatch);
               }
               return engine.enqueueInboxMessage({
                 text,

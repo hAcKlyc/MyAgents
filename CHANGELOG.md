@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **按关键词找回历史对话。** Agent 可用 `session search` 搜索当前工作区、指定会话或已开放的 AgentNet 目标。结果带消息摘录，支持按最近命中时间排序、翻页和用 `session get --around` 查看原文。新消息进入索引前可能暂时搜不到。
+
+### Changed
+
+- **历史读取按真实聊天范围隔离。** 群聊和独立私聊中的 `session list/get/search` 只返回可核实属于该聊天的记录。现有外部 CLI 令牌可显式指定 Agent 或 Session 检索。跨设备搜索与定位需要两端升级。
+
 ## [0.6.2] - 2026-12-13
 
 ### Added

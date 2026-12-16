@@ -180,6 +180,8 @@ pub async fn start_management_api() -> Result<u16, String> {
             "/api/runtime/model-catalog-target",
             get(runtime_model_catalog_target_handler),
         )
+        .route("/api/session/history-context", post(channel_messaging::history_context_handler))
+        .route("/api/session/search", post(session_history_handler))
         .route("/api/session/text-page", post(session_text_page_handler))
         .route(
             "/api/agent-network/discovery",
@@ -503,6 +505,12 @@ struct SessionTextPageRequest {
     limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    around: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
     #[serde(default)]
     projection: SessionReadProjection,
 }
@@ -515,6 +523,21 @@ enum SessionReadProjection {
     History,
     HistoryWire,
     Activity,
+}
+
+async fn session_history_handler(
+    Json(request): Json<crate::search::HistoryRequest>,
+) -> (HeaderMap, Json<serde_json::Value>) {
+    use tauri::Manager;
+    let engine = crate::logger::get_app_handle()
+        .and_then(|app| app.try_state::<Arc<crate::search::SearchEngine>>().map(|s| s.inner().clone()));
+    let Some(engine) = engine else {
+        return no_store_json(serde_json::json!({"ok":false,"code":"SESSION_INDEX_NOT_READY"}));
+    };
+    no_store_json(match engine.history(request).await {
+        Ok(data) => serde_json::json!({"ok":true,"data":data}),
+        Err(code) => serde_json::json!({"ok":false,"code": if code.starts_with("SESSION_") {code.as_str()} else {"SESSION_INDEX_NOT_READY"}}),
+    })
 }
 
 const SESSION_OWNER_READ_ATTEMPTS: u8 = 2;
@@ -4464,7 +4487,11 @@ async fn task_turn_authorize_handler(
             "error": "Task execution was canceled before dispatch",
         }));
     }
-    Json(serde_json::json!({ "ok": true }))
+    let history_scope = match crate::task::get_task_store() {
+        Some(store) => store.get(task_id).await.and_then(|task| task.history_scope),
+        None => None,
+    };
+    Json(serde_json::json!({ "ok": true, "historyScope": history_scope.unwrap_or_else(||"deny".into()) }))
 }
 
 async fn task_turn_admitted_handler(

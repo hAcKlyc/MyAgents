@@ -240,7 +240,7 @@ impl<'a> TaskApplication<'a> {
         input.notification = Some(config);
         let task = self
             .tasks
-            .create_direct_with_origin(input, actor, source)
+            .create_direct_with_history(input, actor, source, context.history_scope.or(Some("personal".into())))
             .await
             .map_err(TaskApplicationError::mutation)?;
         self.link_source_record(&task).await;
@@ -399,7 +399,8 @@ impl<'a> TaskApplication<'a> {
         let message = crate::inbox::PendingInboxMessage {
             message_id: comment.id.clone(),
             from_session_id: Some(format!("task:{}", comment.task_id)),
-            source_kind: crate::inbox::InboxSourceKind::InternalSession,
+            history_scope: None,
+        source_kind: crate::inbox::InboxSourceKind::InternalSession,
             from_label: "Task comment".to_string(),
             to_session_id: target_session_id,
             text: comment.body.clone(),

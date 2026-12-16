@@ -937,6 +937,14 @@ impl SidecarManager {
         })
     }
 
+    /// Resolve the terminal route and authority from the same ready generation.
+    pub(crate) fn terminal_binding(&mut self, session_id: &str) -> Option<(u16, String)> {
+        let port = self.get_session_port(session_id)?;
+        let generation = *self.sidecar_generations.get(session_id)?;
+        let id = &self.sidecars.get(session_id)?.management_id;
+        Some((port, crate::external_cli::terminal_credential(Some((id, generation)))))
+    }
+
     /// Resolve one exact live Session owner for a bounded internal HTTP call.
     /// The dispatch lease prevents replacement while the response is read.
     pub(crate) fn acquire_session_dispatch(

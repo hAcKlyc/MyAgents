@@ -33,6 +33,15 @@
       "visible": true
     },
     {
+      "name": "runtime committed DSH deletion",
+      "patch": {
+        "transcriptFormat": 2,
+        "runtime": "dsh",
+        "pendingDshMutation": { "kind": "dsh-delete", "runtimeCommitted": true }
+      },
+      "visible": false
+    },
+    {
       "name": "prepared V2 birth",
       "patch": {
         "transcriptFormat": 2,

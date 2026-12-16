@@ -97,6 +97,12 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 - `session_id` 为 `STRING | STORED | FAST` 字段，供自定义 collector 在不回取正文、不算 BM25 的前提下完整聚合全部命中会话，严禁先对消息文档截断 `TopDocs`。
 - 用户 Session Tag 不写入 Tantivy schema，也不参与分词或高亮。每次查询与翻页在 blocking worker 上实时读取 `sessions.json`，按工作区、Tag 与可见性过滤候选并将 `TermSetQuery` 在分页前组合为 `Must` 条件；metadata 读取/解析失败显式报错，不伪装为零结果。
 
+### CLI 历史检索
+
+Session schema 5 在同一索引增加 `history` 公开正文与 `evidence` 轮次、顺序、来源及状态。索引可以重建。命令读取走原有 Admin、Rust Management API 和 `SearchEngine`，桌面仍用 `session_query.rs` 原排序。`session_history.rs` 将获准的 Session ID 与关键词集合用 Tantivy 的 Must 条件组合。只在同轮内合并完整关键词，默认优先覆盖更多关键词和单条完整命中，再比较分词相关性和匹配时间。`recent` 优先匹配时间。标题单独匹配并排在正文之后。
+
+工作区按会话翻页，单会话按轮次翻页。CLI 快照由 Session 索引持有，保留 10 分钟空闲时间，最多 16 个。每次返回前检查范围、可见性和本页来源摘要。V2 追加可能修改既有消息，需要复核涉及的旧消息。当前轮以产品 transcript 正在执行的根消息为界，仅匹配已证明早于根消息的 ID，边界不明时跳过自身并警告，单查则失败。已知投影损坏或索引未覆盖返回 partial。V1 增量写入时将下一行序号、尚可关联的用户消息 ID 与字节摘要在同一个索引提交中保存，保证跨批次问答与重建的顺序和分组一致。旧版独存 JSON 快照按原始字节摘要只读投影，迁移到 JSONL 后重建该会话，禁止复用旧偏移。索引写入有去抖延迟，不能把未命中当成不存在。
+
 ### File Schema（`schema::file_schema`）
 
 存储字段：`path`、`ext`；索引字段：`name`、`content`。

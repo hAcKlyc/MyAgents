@@ -14972,3 +14972,5 @@ async function* messageGenerator(
     traceBuiltinInputProgress('consumer-next', inputTrace);
   }
 }
+
+export { inboxHistoryRestrictions } from './builtin-session/turn';

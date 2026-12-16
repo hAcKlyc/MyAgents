@@ -1,3 +1,4 @@
+import { inboxHistoryRestrictions } from '../agent-session';
 import { broadcast } from "../sse";
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
@@ -391,6 +392,9 @@ export function createBuiltinSessionEngine(): SessionEngine {
     },
 
     recordNotificationEvent,
+
+    getHistoryRestrictions: inboxHistoryRestrictions,
+    getHistoryOrigin() { return getCurrentChannelSnapshot()?.inboundConversation ?? null; },
 
     getNotificationConversation() { return getCurrentChannelSnapshot()?.scope.conversationRef ?? null; },
 

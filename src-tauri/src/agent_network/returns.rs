@@ -27,6 +27,7 @@ pub(crate) enum Correlation {
 }
 #[derive(Clone)]
 pub(crate) struct ReturnIntent {
+    pub history_scope: Option<String>,
     pub source_session: String,
     pub source_agent: String,
     pub target_session: Option<String>,
@@ -53,6 +54,7 @@ impl ReturnIntent {
     pub(crate) fn from_request(
         request: &SourceRequest,
         caller: &VerifiedCaller,
+        return_scope: Option<String>,
     ) -> Result<Option<Self>, NetworkError> {
         let VerifiedCaller::Internal {
             source_session_id,
@@ -73,6 +75,9 @@ impl ReturnIntent {
             .reference()
             .map_err(|_| NetworkError::new("INVALID_REFERENCE"))?;
         Ok(Some(Self {
+            // A remote operation receives only the coarse access class. Its
+            // local callback retains the exact original scope for revalidation.
+            history_scope: Some(return_scope.unwrap_or_else(|| "deny".into())),
             target_agent: Some(reference.agent.clone()),
             source_session: source_session_id.clone(),
             source_agent: source_agent_id.clone(),
@@ -864,6 +869,7 @@ impl TargetReturns {
                     resume_control: None,
                 },
                 intent: ReturnIntent {
+                    history_scope: None,
                     source_session: source_session_id.clone(),
                     source_agent: source_agent_id.clone(),
                     target_session: None,
@@ -1815,6 +1821,7 @@ mod tests {
     }
     fn intent() -> ReturnIntent {
         ReturnIntent {
+            history_scope: None,
             source_session: "caller-session".into(),
             source_agent: "caller-agent".into(),
             target_session: None,
@@ -2127,6 +2134,7 @@ mod tests {
             sender_sequence: 1,
             source: device(3),
             caller: VerifiedCaller::Internal {
+                history_access: None,
                 source_session_id: "caller-session".into(),
                 source_agent_id: "caller-agent".into(),
                 label: "Caller".into(),

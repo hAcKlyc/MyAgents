@@ -22,6 +22,14 @@ describe("unified source routing", () => {
     vi.clearAllMocks();
     vi.stubEnv("MYAGENTS_SIDECAR_ID", "source-process");
   });
+  it("keeps the exact return scope at the source host and out of the remote request", async () => {
+    const historyScope = 'peer:'+'a'.repeat(64);
+    management.mockResolvedValueOnce({ok:false,code:'CONNECTOR_NOT_READY'});
+    await routeNetworkRequest('session/watch',{targetSessionId:session},'internal-session',undefined,historyScope);
+    const body=management.mock.calls[0][2];
+    expect(body.historyScope).toBe(historyScope);
+    expect(JSON.stringify(body.request)).not.toContain(historyScope);
+  });
   it("leaves all local operations independent of the network", async () => {
     expect(
       await routeNetworkRequest(
@@ -164,4 +172,27 @@ describe("unified source routing", () => {
       .toEqual({ success: true, session: { ...legacy, id: session } });
   });
 
+});
+
+describe("remote history selectors", () => {
+  it("binds the scope, qualifies every returned Session and forwards only query fields", () => {
+    const req = networkRequest('session/search', { agentId: agent, sessionId: session, query: 'x', sort: 'recent' }, 'internal-session')!;
+    expect(req.operation).toEqual({ method: 'session.search', params: { query: 'x', sort: 'recent' } });
+    const page = { method: 'session.search', result: {
+      scope: { agentId: 'local', workspaceId: 'p', sessionId: 'legacy-session' }, pageUnit: 'turn',
+      coverage: 'indexed', warnings: [], nextCursor: null,
+      hits: [{ sessionId: 'legacy-session', title: null, lastActiveAt: null, latestMatchAt: null, origin: 'desktop',
+        titleMatched: false, hasMoreMatches: false, chunks: [{ role: 'user', messageId: 'm', matchId: 'm',
+          text: 'x', timestamp: null, truncated: false }] }],
+    } };
+    expect(networkOutcome(req, page)).toMatchObject({ data: { scope: { sessionId: session, agentId: agent }, hits: [{ sessionId: session }] } });
+    page.result.hits[0].sessionId = 'other';
+    expect(() => networkOutcome(req, page)).toThrow();
+    expect(() => networkRequest('session/search', { agentId: 'local', sessionId: session, query: 'x' }, 'external-cli')).toThrow();
+    expect(networkRequest('session/search', { agentId: agent, cursor: 'opaque' }, 'external-cli')).toMatchObject({
+      selector: agent, operation: { method: 'session.search', params: { cursor: 'opaque' } },
+    });
+    expect(networkRequest('session/get', { sessionId: session, around: 'm', offset: 128 }, 'external-cli')?.operation.params)
+      .toEqual({ limit: 1, around: 'm', offset: 128 });
+  });
 });

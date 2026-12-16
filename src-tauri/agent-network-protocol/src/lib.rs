@@ -31,6 +31,7 @@ pub fn remote_deadline(method: &str, layer: &str) -> Option<u64> {
 pub struct InnerAlpn {
     pub legacy: &'static str,
     pub session_get_blocks: &'static str,
+    pub session_search: &'static str,
 }
 
 pub fn inner_alpn() -> &'static InnerAlpn {

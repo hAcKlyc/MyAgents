@@ -17,7 +17,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use super::super::searcher::{SessionSearchPageRequest, SessionSearchRequest};
 
 pub(super) const PAGE_SIZE: usize = 20;
-const IDLE_TTL: Duration = Duration::from_secs(600);
+pub(super) const IDLE_TTL: Duration = Duration::from_secs(600);
 const CANCELLED: &str = "[search-cancelled]";
 const EXPIRED: &str = "[search-expired]";
 
@@ -28,12 +28,12 @@ pub(super) struct Cancellation {
 }
 
 impl Cancellation {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.changed.notify_waiters();
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             Err(CANCELLED.to_string())
         } else {
@@ -67,7 +67,7 @@ struct Intent {
 
 pub(super) struct QueryControl {
     intents: StdMutex<HashMap<String, Intent>>,
-    gate: Arc<Semaphore>,
+    pub(super) gate: Arc<Semaphore>,
 }
 
 impl Default for QueryControl {
@@ -282,6 +282,9 @@ impl SessionIndex {
         }
         if let Ok(state) = self.state.try_read() {
             if let Some(state) = state.as_ref() {
+                if let Ok(mut pages) = state.history_pages.try_lock() {
+                    pages.retain(|_, page| page.touched.elapsed() < IDLE_TTL);
+                }
                 if let Ok(mut snapshots) = state.searches.lock() {
                     snapshots.retain(|_, s| !s.is_expired());
                 }
@@ -304,7 +307,7 @@ fn metadata_text<'a>(session: &'a Value, field: &str) -> &'a str {
     session.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
-fn read_eligible_metadata(
+pub(super) fn read_eligible_metadata(
     data_dir: &Path,
     tag: Option<&str>,
     workspaces: Option<&[String]>,

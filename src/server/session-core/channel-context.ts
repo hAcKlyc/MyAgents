@@ -176,6 +176,9 @@ export function normalizeImInbound(input: {
   });
 }
 export type ChannelTurnSnapshot = {
+  /** Only a real inbound message identifies the source. The default notification
+   * target of a desktop or scheduled turn is never an authority. */
+  inboundConversation?: { channelId: string; sessionKey: string };
   scope: z.infer<typeof scopeSchema>;
   startedAt: string;
   timezone: string;
@@ -234,6 +237,9 @@ export async function captureChannelTurn(
     throw new Error("channel_context_invalid: binding has no matching connection");
   return {
     scope: parsed,
+    ...(inbound?.originSessionKey ? { inboundConversation: {
+      channelId: inbound.channelId, sessionKey: inbound.originSessionKey,
+    } } : {}),
     startedAt: new Date().toISOString(),
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     askUserQuestion,

@@ -56,6 +56,7 @@ struct RpcCommand {
     generation: u64,
     request: SourceRequest,
     caller: VerifiedCaller,
+    return_scope: Option<String>,
     queued_at: Instant,
     reply: Option<oneshot::Sender<Result<super::calls::CallResult, NetworkError>>>,
 }
@@ -357,6 +358,7 @@ impl AgentNetwork {
         &self,
         request: SourceRequest,
         caller: VerifiedCaller,
+        return_scope: Option<String>,
         queued_at: Instant,
         generation: u64,
         allocation: Allocation,
@@ -390,6 +392,7 @@ impl AgentNetwork {
                 allocation,
                 request,
                 caller,
+                return_scope,
                 queued_at,
                 reply: Some(reply),
             }))
@@ -995,7 +998,12 @@ async fn connect(
                             }
                             ServerMessage::OpPrepared { op_id, target_mount_id, target, target_connection_epoch, .. } => {
                                 match calls.prepared(&envelope.control_id, &op_id, &target_mount_id, &target, &target_connection_epoch, &local) {
-                                    Ok((channel_id, object)) => { if let Err(error) = pairs.send(&channel_id, object) { calls.fail(&op_id, error); } }
+                                    Ok((channel_id, object)) => {
+                                        if let Err(error) = pairs.send(&channel_id, object) {
+                                            calls.fail(&op_id, error);
+                                            send(&mut socket, ClientMessage::Release { scope: scope.clone(), op_id }).await?;
+                                        }
+                                    }
                                     Err(error) if error.code == "OP_NOT_CURRENT" => {
                                         send(&mut socket, ClientMessage::Release { scope: scope.clone(), op_id }).await?;
                                     }
@@ -1019,6 +1027,7 @@ async fn connect(
                                     Err(error)=>return Err(error),
                                 };
                                 let manager=manager.clone();let op_id=invocation.op_id.clone();let return_route_id=invocation.return_route_id.clone();
+                                let session_search = incoming_calls.channel(&op_id).is_some_and(|channel| pairs.supports_session_search(channel));
                                 let session_history_blocks = incoming_calls.channel(&op_id)
                                     .is_some_and(|channel| pairs.supports_session_history_blocks(channel));
                                 let prepared=prepared_targets.remove(&op_id).ok_or_else(||NetworkError::new("TARGET_PREPARATION_MISSING"))?;
@@ -1062,7 +1071,7 @@ async fn connect(
                                             if Instant::now()>=deadline {return Err("PERMIT_EXPIRED".into());}Ok(())
                                         }).await;
                                         allocation=reserved;outcome
-                                    } else { match local_owner::read(&manager,&invocation.operation,session_history_blocks,memory).await {
+                                    } else { match local_owner::read(&manager,&invocation,session_history_blocks,session_search,memory).await {
                                         Ok((outcome, reserved)) => { allocation=Some(reserved); outcome }, Err(error) => error_outcome(error)
                                     }};
                                     let expects_return=match &outcome {
@@ -1122,7 +1131,8 @@ async fn connect(
                                                 Ok(Admission::New) => {
                                                     let preparation=incoming_calls.preparation(&op_id)?;
                                                     let manager=manager.clone();let app=app.clone();
-                                                    work.push(async move {Work::Precheck {op_id,result:local_owner::prepare(&app,&manager,&preparation).await}}.boxed());
+                                                    let session_search=pairs.supports_session_search(&channel_id);
+                                                    work.push(async move {Work::Precheck {op_id,result:local_owner::prepare(&app,&manager,&preparation,session_search).await}}.boxed());
                                                 }
                                                 Ok(Admission::Pending) => {},
                                                 Ok(Admission::Completed(response)) => {let _=pairs.send(&channel_id,BusinessObject::Response(response));},
@@ -1291,7 +1301,7 @@ async fn connect(
                         if let Some(reply) = command.reply.take() { let _ = reply.send(Err(NetworkError::new("CONNECTOR_NOT_READY"))); }
                         continue;
                     }
-                    let return_intent=ReturnIntent::from_request(&command.request,&command.caller)?;
+                    let return_intent=ReturnIntent::from_request(&command.request,&command.caller,command.return_scope)?;
                     let reference = command.request.reference().map_err(|_| NetworkError::new("INVALID_REFERENCE"))?.agent;
                     let op_id = match calls.insert(command.request, command.caller, &mut command.reply, command.queued_at, &local, Some(command.allocation), pairs.buffered_bytes()+incoming_calls.bytes()+target_returns.bytes()+source_returns.bytes()) {
                         Ok(op) => op,

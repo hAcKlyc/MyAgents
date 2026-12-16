@@ -9,6 +9,8 @@ import {
 import type { SessionEngine, InboxMessageRequest } from "./types";
 import type { TaskResultEvent } from "../inbox/session-event";
 const { management } = vi.hoisted(() => ({ management: vi.fn() }));
+const history = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn() }));
+vi.mock("../SessionStore", () => ({getSessionMetadata: history.get, updateSessionMetadata: history.update}));
 vi.mock("../utils/management-api-client", () => ({
   managementApi: management,
 }));
@@ -55,6 +57,7 @@ describe("Task result Session handoff", () => {
   });
 
   it("declines a main chat result when the target rotates during runtime preparation", async () => {
+    history.get.mockReturnValue({historyScope:'peer:'+'a'.repeat(64)});
     const target = engine(async input => ({
       queued: true,
       dispatchAcceptance: (async () => {
@@ -65,6 +68,8 @@ describe("Task result Session handoff", () => {
     }));
     await admitTaskNotification(target, event, "reminder", "/workspace");
     await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "binding_changed" })));
+    expect(history.update).not.toHaveBeenCalled();
+    history.get.mockReset();
   });
 
   it.each(["auto", "tool_only"] as const)("lets the destination Session follow its %s mode", mode => {
@@ -87,7 +92,8 @@ describe("Task result Session handoff", () => {
     expect(await admitTaskNotification(target, event, "reminder", "/workspace")).toMatchObject({ queued: true });
     expect(management.mock.calls.filter(([path]) => path.endsWith("/terminal"))).toHaveLength(0);
     expect(request.queueId).toBe(event.attemptId);
-    expect(request).not.toHaveProperty("inboxMeta");
+    // Unscoped legacy tasks cannot authorize history or trigger reply loops.
+    expect(request.inboxMeta).toMatchObject({ replyBack: false, historyScope: 'deny', originalMessageId: event.attemptId });
     accept({ accepted: true });
     await vi.waitFor(() => expect(management).toHaveBeenCalledWith(
       "/api/task/notification/terminal", "POST",
@@ -128,6 +134,14 @@ describe("Task result Session handoff", () => {
     expect((await request.beforeDispatch!()).accepted).toBe(false);
     accept({ accepted: false, error: "rotated" });
     await vi.waitFor(() => expect(management).toHaveBeenLastCalledWith("/api/task/notification/terminal", "POST", expect.objectContaining({ outcome: "binding_changed" })));
+  });
+  it("does not hide an unmixed peer transcript when the notification queue is full", async () => {
+    history.get.mockReturnValue({historyScope:'peer:'+'a'.repeat(64)});
+    try {
+      const target = engine(async () => ({queued:false,error:"Queue full"}));
+      expect(await admitTaskNotification(target,event,"reminder","/workspace")).toMatchObject({error:"Queue full"});
+      expect(history.update).not.toHaveBeenCalled();
+    } finally {history.get.mockReset();}
   });
   it("records admission failure rather than suppressing it or sending raw task output", async () => {
     const target = engine(async () => ({ queued: false, error: "provider unavailable" }));

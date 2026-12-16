@@ -20,10 +20,19 @@ export async function admitTaskNotification(
     return { queued: false, error: "Notification target Session mismatch" };
   const identity = { sidecarId, taskId: event.taskId, deliveryId: event.deliveryId, attemptId: event.attemptId };
   let rejection: string | undefined;
+  let historyScope: string | undefined;
   const authorize = async (checkCommit: boolean) => {
     const response = await managementApi("/api/task/notification/authorize", "POST",
       checkCommit ? { ...identity, includeBindingEvidence: true } : identity);
     if (response.accepted === true && response.ok === true) {
+      if (!checkCommit && historyScope === undefined) {
+        historyScope = typeof response.historyScope === 'string' ? response.historyScope : 'deny';
+        return { accepted: true };
+      }
+      if (historyScope !== (response.historyScope ?? 'deny')) {
+        rejection = 'binding_changed';
+        return { accepted: false as const, error: 'Task history authority changed' };
+      }
       if (!checkCommit) return { accepted: true };
       return bindingCommitEvidence(response.bindingEvidence, () => {
         rejection = "binding_changed";
@@ -52,13 +61,16 @@ export async function admitTaskNotification(
   }
   let result: InboxAdmissionResult;
   try {
+    const { historyDispatchGuard } = await import('../session-history');
     result = await engine.enqueueInboxMessage({
       text: prompt,
       sessionId: event.targetSessionId,
       workspacePath,
       queueId: event.attemptId,
+      inboxMeta: { originalMessageId: event.attemptId, originalSnippet: '', replyBack: false,
+        fromSessionId: event.sourceSessionId ?? event.targetSessionId, fromLabel: event.title, historyScope },
       analyticsOrigin: { kind: "automation", surface: "task_notification" },
-      beforeDispatch: guard,
+      beforeDispatch: historyDispatchGuard(event.targetSessionId, historyScope, guard),
       ...(event.primaryOnly ? { sessionOnly: true } : {}),
     });
   } catch (error) {
@@ -95,18 +107,21 @@ export function taskNotificationContext(
   engine: SessionEngine,
   payload: Record<string, unknown>,
   caller: { kind: string },
+  historyScope?: string,
 ): Record<string, unknown> {
   const result = { ...payload };
   delete result.notificationContext;
+  delete result.historyScope;
   const sidecarId = process.env.MYAGENTS_SIDECAR_ID;
   if (caller.kind === "external-cli" || !sidecarId) return result;
   const queueId = engine.getExecutionTurnId();
-  if (!queueId) return result;
+  if (!queueId && (!historyScope || historyScope === 'personal')) return result;
   const turn = engine.getCurrentTurnIdentity();
   result.notificationContext = {
     sidecarId,
-    queueId,
+    queueId: queueId ?? '',
     conversation: engine.getNotificationConversation(),
+    ...(historyScope ? { historyScope } : {}),
     ...(turn?.owner.kind === "task" ? { taskId: turn.owner.id } : {}),
   };
   return result;

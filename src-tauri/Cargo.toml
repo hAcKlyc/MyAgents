@@ -84,6 +84,7 @@ axum = { version = "0.8", default-features = false, features = ["json", "tokio",
 cron = "0.15"
 portable-pty = "0.8"
 tantivy = "0.22"
+unicode-segmentation = "1"
 tantivy-jieba = "0.11"
 # Already locked through rustls. Use accelerated SHA-256 for streaming history checks.
 ring = "0.17"

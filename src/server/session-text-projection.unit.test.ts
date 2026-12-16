@@ -141,6 +141,21 @@ describe('session text projection', () => {
     expect(mocks.liveState).not.toHaveBeenCalled();
   });
 
+  it('reads valid legacy evidence even with hidden heartbeats and unrelated malformed rows', async () => {
+    mocks.history.mockResolvedValue({ id: 'target-session', messages: [
+      message('1', 'user', 'upgrade'),
+      { role:'assistant', content:'[{"type":"text",' },
+      { role:'assistant', content:'missing id' },
+      { ...message('2','assistant','HEARTBEAT_OK'), silentHeartbeat: true },
+      { ...message('3','assistant',''), content: [{type:'text', text:'rollback'}, {type:'thinking', thinking:'secret'}] },
+      message('4','assistant','[{"type":"text",'),
+    ] });
+    expect(await readLocalSessionTextPage({sessionId:'target-session',around:'1',limit:2, projection:'text'}))
+      .toMatchObject({session:{messages:[{id:'1',content:'upgrade'},{id:'3',content:'rollback'}]}});
+    await expect(readLocalSessionTextPage({sessionId:'target-session',around:'4',limit:1}))
+      .rejects.toMatchObject({code:'SESSION_CONTENT_UNREADABLE'});
+  });
+
   it('joins only top-level assistant text blocks and never falls back to tool JSON', () => {
     expect(
       strictAssistantText(
@@ -326,16 +341,38 @@ describe('session text projection', () => {
 
     expect(paginateSessionTextMessages(projected, { limit: 2 })).toEqual({
       messages: projected.slice(2),
-      hasMoreBefore: true,
+      hasMoreBefore: true, hasMoreAfter: false,
     });
     expect(
       paginateSessionTextMessages(projected, { limit: 2, before: '3' }),
     ).toEqual({
       messages: projected.slice(0, 2),
-      hasMoreBefore: false,
+      hasMoreBefore: false, hasMoreAfter: true,
     });
     expect(() =>
       paginateSessionTextMessages(projected, { limit: 2, before: 'gone' }),
     ).toThrowError(/no longer exists/);
+  });
+});
+
+describe('search evidence navigation', () => {
+  const rows: SessionTextMessage[] = Array.from({ length: 7 }, (_, i) => ({
+    id: String(i), role: 'user', content: '中文😀' + '𠮷'.repeat(4096), timestamp: 't',
+  }));
+  it('centers an even window toward later messages, filling either edge', () => {
+    for (const [around, ids] of [['0', '0123'], ['3', '2345'], ['6', '3456']]) {
+      const page = paginateSessionTextMessages(rows, { limit: 4, around });
+      expect(page.messages.map(m => m.id).join('')).toBe(ids);
+    }
+    expect(paginateSessionTextMessages(rows, { limit: 4, after: '6' }))
+      .toEqual({ messages: [], hasMoreBefore: true, hasMoreAfter: false });
+    expect(() => paginateSessionTextMessages(rows, { limit: 1, around: 'missing' })).toThrow(SessionTextProjectionError);
+  });
+  it('uses public text code points and returns the exact continuation', () => {
+    const read = (offset: number) => paginateSessionTextMessages(rows, { around: '3', offset, limit: 1 });
+    expect(read(2)).toMatchObject({ offset: 2, nextOffset: 4098, hasMoreBefore: true, hasMoreAfter: true,
+      messages: [{ content: '😀' + '𠮷'.repeat(4095) }] });
+    expect(read(4098)).toMatchObject({ nextOffset: null, messages: [{ content: '𠮷' }] });
+    expect(() => read(4099)).toThrow(SessionTextProjectionError);
   });
 });

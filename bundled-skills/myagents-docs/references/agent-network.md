@@ -35,6 +35,7 @@ Agent 网络是同账号设备间的在线协作能力。开放 Agent 不等于�
 ## 命令怎样选择
 
 - `agent list/show`：发现目标并查看身份和未来 Session 的默认配置；复制完整 Agent ID。
+- `session search "关键词" --agent <完整引用> --json` 可在目标设备分组查历史。已知会话用 `--session <完整引用>`，回读用 `session get <完整引用> --around <messageId>`。游标单独传，仍由原设备验证。跨设备搜索与新读法须双方支持，受限聊天不能跨设备扩大范围。索引可能延迟，断网和未命中需分别说明。
 - `session list --agent`：查可复用历史上下文，不证明此刻正在运行。
 - `session start`：在目标 Agent 下创建新的隔离 Session。
 - `session send`：在已知 Session 中继续工作，保留它的上下文。

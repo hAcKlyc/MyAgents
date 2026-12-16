@@ -1,3 +1,4 @@
+import { inboxHistoryRestrictions } from '../runtimes/external-session';
 import { recordExternalNotificationEvent } from '../runtimes/external-session';
 import { getExternalChannelSnapshot } from '../runtimes/external-session';
 import { updateExternalRuntimeConfig } from '../runtimes/external-session';
@@ -409,6 +410,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
     },
 
     recordNotificationEvent: recordExternalNotificationEvent,
+
+    getHistoryRestrictions: inboxHistoryRestrictions,
+    getHistoryOrigin() { return getExternalChannelSnapshot()?.inboundConversation ?? null; },
 
     getNotificationConversation() { return getExternalChannelSnapshot()?.scope.conversationRef ?? null; },
 

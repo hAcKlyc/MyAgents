@@ -142,6 +142,7 @@ export async function handleAdminInbox(
   callerSessionId: string,
   body: AdminInboxRequest,
   sourceKind: InboxSourceKind,
+  historyScope?: string,
 ): Promise<{ status: number; response: AdminInboxResponse }> {
   // Validation
   if (!body.toSessionId || typeof body.toSessionId !== 'string') {
@@ -202,6 +203,8 @@ export async function handleAdminInbox(
     sourceKind === 'external-cli' ? false : body.replyBack !== false,
     sourceKind,
   );
+
+  if (historyScope) message.historyScope = historyScope;
 
   // Resolve target workspace_path for dead-session resume
   const resumeWorkspacePath = resolveResumeWorkspacePath(body.toSessionId);

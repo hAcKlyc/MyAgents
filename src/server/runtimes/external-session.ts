@@ -13062,3 +13062,9 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 
 // Frozen current-turn projection exposed through the runtime facade.
 export { getExternalChannelSnapshot } from './external-session/turn-lifecycle';
+
+import { inboxHistoryRestrictions as activeRestrictions } from './external-session/interactive';
+export function inboxHistoryRestrictions(): string[] {
+  const pending = pendingBackgroundTurnSettlement?.inboxMetas ?? [];
+  return [...activeRestrictions(), ...pending.map(meta => meta.historyScope ?? 'deny')];
+}

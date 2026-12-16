@@ -348,6 +348,8 @@ impl ChannelOwner {
             text.clone(),
             false,
         );
+        // Distinct chats cannot prove a common history scope.
+        message.history_scope = Some("deny".into());
         let world = conversation.world(channel, &self.adapter.routing_platform()?);
         let imported = import_attachments(&workspace, &message.message_id, attachments).await?;
         let mut handoff = json!({"target":world,"context":context});

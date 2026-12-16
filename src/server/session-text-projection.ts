@@ -1,3 +1,4 @@
+import { NETWORK_BUDGETS } from '@myagents/agent-network-protocol';
 import { isHistoryVisibleSession, getSessionData } from './SessionStore';
 import { getSessionEngine } from './session-engine';
 import { managementApi } from './utils/management-api-client';
@@ -29,6 +30,9 @@ export interface SessionTextPageInput {
   sessionId: string;
   limit?: number;
   before?: string;
+  after?: string;
+  around?: string;
+  offset?: number;
   projection?: SessionHistoryProjection;
 }
 
@@ -108,7 +112,17 @@ export function projectSessionTextMessage(
   message: SessionMessage,
   projection: SessionHistoryProjection = 'history',
 ): SessionTextMessage | null {
-  if (message.role !== 'user' && message.role !== 'assistant') return null;
+  if (message.silentHeartbeat || (message.role !== 'user' && message.role !== 'assistant')) return null;
+  if (message.role === 'assistant' && Array.isArray(message.content)) {
+    if (!message.content.length) return null;
+    if (!message.content.every(block => block && typeof block.type === 'string')) {
+      throw new SessionTextProjectionError('SESSION_CONTENT_UNREADABLE', 'Invalid assistant blocks.');
+    }
+    message = { ...message, content: JSON.stringify(message.content) };
+  }
+  if (typeof message.content !== 'string') {
+    throw new SessionTextProjectionError('SESSION_CONTENT_UNREADABLE', 'Invalid message body.');
+  }
   const assistantBlocks = message.role === 'assistant' ? structuredBlocks(message.content) : null;
   const blocks = assistantBlocks && projection !== 'text' ? projectAssistantHistory(assistantBlocks) : undefined;
   const identity = {
@@ -134,11 +148,13 @@ export function mergeSessionMessagesByIdentity(
   memoryMessages: SessionMessage[] | undefined,
   streamingMessage: SessionMessage | null | undefined,
 ): SessionMessage[] {
-  const merged = [...diskMessages];
+  const identifiable = (message: SessionMessage) => typeof message?.id === 'string' && Boolean(message.id.trim());
+  const merged = diskMessages.filter(identifiable);
   const indexById = new Map(
     merged.map((message, index) => [message.id, index]),
   );
   for (const message of memoryMessages ?? []) {
+    if (!identifiable(message)) continue;
     const index = indexById.get(message.id);
     if (index === undefined) {
       indexById.set(message.id, merged.length);
@@ -147,7 +163,7 @@ export function mergeSessionMessagesByIdentity(
       merged[index] = message;
     }
   }
-  if (streamingMessage) {
+  if (streamingMessage && identifiable(streamingMessage)) {
     const index = indexById.get(streamingMessage.id);
     if (index === undefined) merged.push(streamingMessage);
     else merged[index] = streamingMessage;
@@ -157,23 +173,44 @@ export function mergeSessionMessagesByIdentity(
 
 export function paginateSessionTextMessages(
   projected: SessionTextMessage[],
-  input: { limit: number; before?: string },
-): { messages: SessionTextMessage[]; hasMoreBefore: boolean } {
-  let end = projected.length;
-  if (input.before) {
-    end = projected.findIndex((message) => message.id === input.before);
-    if (end < 0) {
-      throw new SessionTextProjectionError(
-        'SESSION_BEFORE_ANCHOR_NOT_FOUND',
-        'The --before transcript message no longer exists in the readable text history. Read the latest page again.',
-      );
-    }
+  input: Omit<SessionTextPageInput, 'sessionId'> & { limit: number },
+): { messages: SessionTextMessage[]; hasMoreBefore: boolean; hasMoreAfter: boolean; offset?: number; nextOffset?: number | null } {
+  const { limit, before, after, around, offset } = input;
+  const anchors = [before, after, around].filter(value => value !== undefined);
+  if (anchors.length > 1 || anchors.some(id => typeof id !== 'string' || !id.trim())
+    || (offset !== undefined && (!around || limit !== 1 || !Number.isSafeInteger(offset) || offset < 0))) {
+    throw new SessionTextProjectionError('SESSION_ANCHOR_INVALID', 'Choose one direction. A text offset requires --around and reads one message.');
   }
-  const start = Math.max(0, end - input.limit);
-  return {
-    messages: projected.slice(start, end),
-    hasMoreBefore: start > 0,
-  };
+  const position = anchors.length ? projected.findIndex(message => message.id === anchors[0]) : projected.length;
+  if (position < 0) {
+    throw new SessionTextProjectionError(
+      before ? 'SESSION_BEFORE_ANCHOR_NOT_FOUND' : 'SESSION_ANCHOR_NOT_FOUND',
+      'The transcript message no longer exists in the readable history. Search again.',
+    );
+  }
+  if (offset !== undefined) {
+    const { blocks, ...message } = projected[position];
+    const text = message.content ?? sessionHistoryText(blocks ?? []);
+    let cursor = 0;
+    let content = '';
+    let more = false;
+    for (const character of text) {
+      if (cursor >= offset + NETWORK_BUDGETS.historyWindowCharacters) { more = true; break; }
+      if (cursor >= offset) content += character;
+      cursor++;
+    }
+    if (cursor <= offset) throw new SessionTextProjectionError('SESSION_ANCHOR_NOT_FOUND', 'Text offset is outside this message. Search again.');
+    return {
+      messages: [{ ...message, content }], offset,
+      nextOffset: more ? cursor : null,
+      hasMoreBefore: position > 0, hasMoreAfter: position + 1 < projected.length,
+    };
+  }
+  const start = after ? position + 1 : around
+    ? Math.max(0, Math.min(position - Math.floor((limit - 1) / 2), projected.length - limit))
+    : Math.max(0, position - limit);
+  const end = after || around ? Math.min(projected.length, start + limit) : position;
+  return { messages: projected.slice(start, end), hasMoreBefore: start > 0, hasMoreAfter: end < projected.length };
 }
 
 export async function readLocalSessionTextPage(input: SessionTextPageInput): Promise<Record<string, unknown>> {
@@ -212,20 +249,33 @@ export async function readLocalSessionTextPage(input: SessionTextPageInput): Pro
     overlay.isActive ? overlay.inMemoryMessages : undefined,
     overlay.isActive ? overlay.liveStreamingMessage : undefined,
   );
-  const projected = merged
-    .map(message => projectSessionTextMessage(message, input.projection))
-    .filter((message): message is SessionTextMessage => message !== null);
+  const projected: SessionTextMessage[] = [];
+  for (const message of merged) {
+    try {
+      const visible = projectSessionTextMessage(message, input.projection);
+      if (visible) projected.push(visible);
+    } catch (error) {
+      // Preserve the failure for an unreadable anchor. An unrelated damaged
+      // row cannot hide a valid search hit and never consumes a visible slot.
+      if (!(error instanceof SessionTextProjectionError) || error.code !== 'SESSION_CONTENT_UNREADABLE'
+        || [input.around, input.before, input.after].some(id => id && id === message.id)
+        || !(input.around || input.after || input.before)) throw error;
+    }
+  }
 
-  const { messages, hasMoreBefore } = paginateSessionTextMessages(projected, {
-    limit,
-    before: input.before,
-  });
+  const page = paginateSessionTextMessages(projected, { ...input, limit });
+  const sizes = page.messages.map(message => Buffer.byteLength(JSON.stringify(message)));
+  const max = NETWORK_BUDGETS.objectBytes - NETWORK_BUDGETS.controlBytes;
+  if (sizes.reduce((sum, bytes) => sum + bytes, 0) > max) {
+    const large = page.messages[sizes.indexOf(Math.max(...sizes))];
+    throw new SessionTextProjectionError('SESSION_RESULT_TOO_LARGE',
+      `Reduce --limit or read one message with --around ${large.id} --offset 0.`);
+  }
   return {
     success: true,
     session: {
       id: input.sessionId,
-      messages,
-      hasMoreBefore,
+      ...page,
       isLive: overlay.isActive,
       liveSessionState: overlay.isActive ? projectSessionActivity(engine.getLiveSessionState()) : null,
       snapshotRevision: overlay.snapshotRevision ?? 0,

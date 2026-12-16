@@ -431,6 +431,12 @@ impl Pairs {
         channel_id: &str,
         object: BusinessObject,
     ) -> Result<(), NetworkError> {
+        // A negotiated feature mismatch rejects one operation. It is not a
+        // failed TLS write and must leave concurrent operations on this pair alive.
+        let mut object = object;
+        if let BusinessObject::Invoke(invocation) = &mut object {
+            super::channel::enforce_history_capability(invocation, self.supports_session_search(channel_id))?;
+        }
         let result = self.write_object(channel_id, object);
         if let Err(error) = &result {
             self.remove(channel_id);
@@ -485,6 +491,9 @@ impl Pairs {
     }
     pub(crate) fn has_channel(&self, channel_id: &str) -> bool {
         self.channels.contains_key(channel_id)
+    }
+    pub(crate) fn supports_session_search(&self, channel_id: &str) -> bool {
+        self.channels.get(channel_id).is_some_and(|entry| entry.channel.supports_session_search())
     }
     pub(crate) fn supports_session_history_blocks(&self, channel_id: &str) -> bool {
         self.channels.get(channel_id).is_some_and(|entry| entry.channel.supports_session_history_blocks())
@@ -558,6 +567,23 @@ mod tests {
                 certificate_expires_at: jsonwebtoken::get_current_timestamp() + 3600,
             },
         );
+        // A denied invocation must never retire the pair or consume a
+        // sequence number between two valid, concurrent responses.
+        let mut denied = myagents_agent_network_protocol::Invocation {
+            version: 1, sender_sequence: 1,
+            op_id: uuid::Uuid::new_v4().to_string(), request_id: uuid::Uuid::new_v4().to_string(),
+            source: receiver.peer().clone(), target_mount_id: "mount".into(), return_route_id: None,
+            caller: myagents_agent_network_protocol::VerifiedCaller::Internal {
+                source_session_id: "session".into(), source_agent_id:"agent".into(),
+                history_access: None, label:"Agent".into(),
+            },
+            operation: myagents_agent_network_protocol::Operation::Get(myagents_agent_network_protocol::GetParams {
+                local_agent_id:"agent".into(), local_session_id:"session".into(), limit:1,
+                before:None, around:Some("message".into()), after:None, offset:None,
+            }),
+        };
+        assert_eq!(super::super::channel::enforce_history_capability(&mut denied,false).unwrap_err().code,
+            "NETWORK_UPGRADE_REQUIRED");
         let response = |text: String| {
             BusinessObject::Response(RpcResponse {
                 version: 1,
@@ -584,6 +610,9 @@ mod tests {
             );
         }
         assert!(received.is_empty());
+        assert_eq!(pairs.send(&channel, BusinessObject::Invoke(denied)).unwrap_err().code,
+            "SESSION_HISTORY_UNAVAILABLE");
+        assert!(pairs.has_channel(&channel));
         pairs.send(&channel, response("second".into())).unwrap();
         assert!(pairs.take_failures().is_empty());
         loop {

@@ -275,3 +275,7 @@ export function hasExternalInteractiveRequests(): boolean {
 export function clearExternalInteractiveRequests(): void {
   pendingExternalInteractiveRequests.clear();
 }
+
+export function inboxHistoryRestrictions(): string[] {
+  return currentTurnInboxMetas.map(meta => meta.historyScope ?? 'deny');
+}

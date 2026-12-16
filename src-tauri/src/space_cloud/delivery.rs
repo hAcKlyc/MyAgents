@@ -1634,6 +1634,7 @@ async fn deliver_space_deliveries(
     let message = crate::inbox::PendingInboxMessage {
         message_id: message_id.clone(),
         from_session_id: Some("myagents-space".to_string()),
+        history_scope: None,
         source_kind: crate::inbox::InboxSourceKind::InternalSession,
         from_label: "MyAgents Space".to_string(),
         to_session_id: session_id.to_string(),

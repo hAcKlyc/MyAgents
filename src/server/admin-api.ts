@@ -121,7 +121,8 @@ import {
   managementApi,
 } from './utils/management-api-client';
 import { getSessionEngine, inspectRuntime } from './session-engine';
-import { bindLegacyWorkspaceSessions, getSessionsByAgentDir, isHistoryVisibleSession } from './SessionStore';
+import { bindLegacyWorkspaceSessions, getAllSessionMetadata, isHistoryVisibleSession } from './SessionStore';
+import { sessionBelongsToWorkspace } from './utils/session-workspace-directories';
 import {
   agentWorkspaceIdentityFailure,
   registerWorkspaceAgent,
@@ -5666,6 +5667,7 @@ get reads visible text and top-level tool names; state reads the current three-s
 watch observes completion without assigning work or approving it remotely.
 
 Run exact leaf help for flags, output, exit codes, and recovery:
+  myagents session search --help
   myagents session list --help
   myagents session start --help
   myagents session workers --help
@@ -5707,6 +5709,24 @@ RECOVERY
   Archived Agent history remains readable; hidden targets are rejected and
   identity conflicts fail closed with diagnostics.`,
 
+  'session/search': `myagents session search "<keywords>" [--agent <id>] [--session <id|current>] [--json]
+WHEN TO CALL
+  Find earlier decisions in your workspace or a specific Agent or Session.
+EFFECT
+  Read-only. Includes prior turns, excludes your executing turn. Chat permissions still apply.
+OPTIONS
+  --match all|any|phrase    All keywords in one turn (default), any, or contiguous tokens
+  --sort relevance|recent  Best evidence (default) or latest matching message
+  --role user|assistant     Filter before grouping
+  --since / --until         Zoned RFC 3339 times, inclusive start and exclusive end
+  --limit 1..20             Sessions, or turns for one Session (default 5)
+  --cursor <token>          Next page. Do not repeat the query or filters.
+OUTPUT
+  hits, coverage, warnings and nextCursor. Read session get <id> --around <messageId>
+  to verify original context. Use complete remote references.
+RECOVERY
+  Search again if a cursor expired. Partial coverage or no matches cannot disprove a decision.`,
+
   'session/get': `myagents session get <sessionId> — Read visible transcript and tool names
 
 WHEN TO CALL
@@ -5718,9 +5738,12 @@ OPTIONS
   <sessionId>          Exact ID or full ma-session:1 reference from session list
   --limit <1..500>     Maximum readable messages (default 5)
   --before <messageId> Exclusive earlier-page anchor from a previous response
+  --after <messageId>  Exclusive later-page anchor
+  --around <messageId> Center on and include the message. Choose only one direction.
+  --offset <N>         With --around only, read one text window from character N, without --limit
   --json              Machine-readable response
 OUTPUT
-  success and session: id, messages, hasMoreBefore, isLive, liveSessionState,
+  success and session: id, messages, hasMoreBefore, hasMoreAfter, isLive, liveSessionState,
   snapshotRevision. Messages contain id, role, timestamp, content and available
   turnId/transcriptState. content is plain visible text. Assistant messages with
   named top-level tool calls also have ordered blocks in JSON, or toolCalls[...]
@@ -5737,8 +5760,8 @@ IDENTITY / PERMISSIONS
 EXAMPLE
   myagents session get <sessionId> --limit 20 --json
 RECOVERY
-  Copy the full selector from session list. If an anchor disappeared, read the
-  latest page again. Exit 0 means the read succeeded; CLI argument errors exit 2,
+  Copy the full selector from session list. If an anchor disappeared, repeat
+  the search. For large results reduce --limit or use --around with --offset 0. Exit 0 means the read succeeded; CLI argument errors exit 2,
   owner/query errors exit nonzero. Use session state for current activity.`,
 
   'session/workers': `myagents session workers [--agent <agentId>] [--json]
@@ -9163,7 +9186,7 @@ export async function handleAgentShow(payload: {
 export async function handleSessionList(payload: {
   agentId?: unknown;
   limit?: unknown;
-}): Promise<AdminResponse> {
+}, allowed?: ReadonlySet<string>): Promise<AdminResponse> {
   const agentId =
     typeof payload.agentId === 'string' ? payload.agentId.trim() : '';
   if (!agentId) {
@@ -9215,8 +9238,12 @@ export async function handleSessionList(payload: {
     };
   }
 
-  const sessions = getSessionsByAgentDir(identity.workspacePath)
-    .filter(isHistoryVisibleSession)
+  const uniquePath = registry.agentProjections.filter(item => workspacePathsEqual(item.workspacePath, identity.workspacePath)).length === 1;
+  const sessions = getAllSessionMetadata()
+    .filter(session => (!allowed || allowed.has(session.id)) && (session.projectId !== undefined || uniquePath)
+      && sessionBelongsToWorkspace(session, identity.projectId ?? undefined, identity.workspacePath)
+      && isHistoryVisibleSession(session))
+    .sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt))
     .slice(0, limit)
     .map((session) => ({
       sessionId: session.id,
@@ -9247,6 +9274,9 @@ export async function handleSessionGet(payload: {
   sessionId?: unknown;
   limit?: unknown;
   before?: unknown;
+  after?: unknown;
+  around?: unknown;
+  offset?: unknown;
 }, projection?: import('./session-text-projection').SessionTextPageInput['projection']): Promise<AdminResponse> {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
   if (!sessionId) {
@@ -9258,6 +9288,9 @@ export async function handleSessionGet(payload: {
       sessionId,
       ...(projection ? { projection } : {}),
       ...(payload.limit === undefined ? {} : { limit: Number(payload.limit) }),
+      ...(typeof payload.after === 'string' ? { after: payload.after.trim() } : {}),
+      ...(typeof payload.around === 'string' ? { around: payload.around.trim() } : {}),
+      ...(typeof payload.offset === 'number' ? { offset: payload.offset, limit: 1 } : {}),
       ...(typeof payload.before === 'string' && payload.before.trim()
         ? { before: payload.before.trim() }
         : {}),

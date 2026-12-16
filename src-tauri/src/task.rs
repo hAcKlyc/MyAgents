@@ -532,6 +532,9 @@ pub struct TaskExternalSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    /// Frozen by the creation owner. A notification target cannot widen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_scope: Option<String>,
     pub id: String,
     pub name: String,
     pub executor: TaskExecutor,
@@ -2574,6 +2577,13 @@ impl TaskStore {
         actor: TransitionActor,
         source: Option<TransitionSource>,
     ) -> Result<Task, String> {
+        self.create_direct_with_history(input, actor, source, Some("personal".into())).await
+    }
+
+    pub(crate) async fn create_direct_with_history(
+        &self, input: TaskCreateDirectInput, actor: TransitionActor,
+        source: Option<TransitionSource>, history_scope: Option<String>,
+    ) -> Result<Task, String> {
         reject_managed_kind_from_ordinary_create(&input.managed_kind)?;
         validate_ordinary_caller_origin(actor, source)?;
         self.create_direct_internal(
@@ -2581,6 +2591,7 @@ impl TaskStore {
             actor,
             source,
             "created (direct)",
+            history_scope,
             session_metadata_exists,
         )
         .await
@@ -2602,6 +2613,7 @@ impl TaskStore {
             TransitionActor::System,
             Some(TransitionSource::Scheduler),
             "created (system-managed)",
+            None,
             session_metadata_exists,
         )
         .await
@@ -2613,6 +2625,7 @@ impl TaskStore {
         created_actor: TransitionActor,
         created_source: Option<TransitionSource>,
         created_message: &'static str,
+        history_scope: Option<String>,
         session_exists: F,
     ) -> Result<Task, String>
     where
@@ -2686,6 +2699,7 @@ impl TaskStore {
         }
 
         let t = Task {
+            history_scope,
             id: id.clone(),
             name: input.name,
             executor: input.executor,
@@ -2864,6 +2878,7 @@ impl TaskStore {
         let task_dir = task_docs_dir(&id)?;
 
         let t = Task {
+            history_scope: None,
             id: id.clone(),
             name: input.name,
             executor: input.executor,
@@ -3045,6 +3060,7 @@ impl TaskStore {
         };
 
         let t = Task {
+            history_scope: None,
             id: id.clone(),
             name: input.name,
             executor: input.executor,
@@ -5875,6 +5891,7 @@ mod tests {
                 TransitionActor::User,
                 Some(TransitionSource::Ui),
                 "created (direct)",
+                None,
                 |_| true,
             )
             .await
@@ -6261,6 +6278,7 @@ mod tests {
                 TransitionActor::User,
                 Some(TransitionSource::Ui),
                 "created (direct)",
+                None,
                 |_| false,
             )
             .await

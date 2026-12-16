@@ -18,6 +18,8 @@ use super::searcher::{SessionSearchHit, SessionSearchResult};
 use super::tokenizer;
 use super::util::{byte_to_utf16, ceil_char_boundary, floor_char_boundary};
 
+#[path = "session_history.rs"]
+pub(super) mod history;
 #[path = "session_query.rs"]
 mod query;
 
@@ -48,6 +50,7 @@ pub struct SessionIndex {
 }
 
 struct SessionIndexState {
+    history_pages: StdMutex<HashMap<String, history::Snapshot>>,
     searches: StdMutex<HashMap<String, std::sync::Arc<query::SearchSnapshot>>>,
     index: Index,
     reader: IndexReader,
@@ -253,6 +256,7 @@ impl SessionIndexState {
             .map_err(|e| tantivy_error("Failed to create index reader", e))?;
 
         Ok(Self {
+            history_pages: StdMutex::new(HashMap::new()),
             searches: StdMutex::new(HashMap::new()),
             index,
             reader,
@@ -343,10 +347,17 @@ impl SessionIndexState {
             }
             match source::read(data, id, meta, metadata, matching, cursors) {
                 Ok(None) => {}
-                Ok(Some((stamp, change))) => {
+                Ok(Some((mut stamp, change))) => {
                     let existed = manifest.contains_key(id);
-                    let full =
-                        self.apply_change(writer, cursors, meta, change, existed, started)?;
+                    let full = self.apply_change(
+                        writer,
+                        cursors,
+                        meta,
+                        change,
+                        existed,
+                        started,
+                        &mut stamp,
+                    )?;
                     if full {
                         stats.rebuilt += 1;
                     } else {
@@ -399,6 +410,7 @@ impl SessionIndexState {
         change: source::Change,
         existed: bool,
         started: std::time::Instant,
+        stamp: &mut source::Stamp,
     ) -> Result<bool, String> {
         let id = meta["id"].as_str().ok_or("Missing session ID")?;
         let full = match &change {
@@ -412,13 +424,44 @@ impl SessionIndexState {
         } else {
             delete_message(writer, &self.fields, id, &format!("{id}_title"))?;
         }
-        index_message(writer, &self.fields, meta, None)?;
+        index_message(writer, &self.fields, meta, None, None, 0)?;
         match change {
             source::Change::Legacy { lines, .. } => {
-                for line in lines.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    match serde_json::from_str(line) {
-                        Ok(message) => index_message(writer, &self.fields, meta, Some(&message))?,
-                        Err(e) => ulog_warn!("[search] Invalid legacy message for {}: {}", id, e),
+                let cursor = stamp.legacy.get_or_insert_with(Default::default);
+                for line in lines.lines() {
+                    let position = cursor.next_line;
+                    cursor.next_line += 1;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<serde_json::Value>(line) {
+                        Ok(message) => {
+                            stamp.unreadable |= history::damaged(&message);
+                            if message["role"] != "assistant" || message["turnId"].is_string() {
+                                cursor.root = (message["role"] == "user"
+                                    && !message["turnId"].is_string()
+                                    && !message["content"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .trim_start()
+                                        .starts_with("<system-reminder>"))
+                                .then(|| message["id"].as_str().map(str::to_owned))
+                                .flatten();
+                            }
+                            index_message(
+                                writer,
+                                &self.fields,
+                                meta,
+                                Some(&message),
+                                cursor.root.as_deref(),
+                                position,
+                            )?;
+                        }
+                        Err(e) => {
+                            cursor.root = None;
+                            stamp.unreadable = true;
+                            ulog_warn!("[search] Invalid legacy message for {}: {}", id, e);
+                        }
                     }
                 }
                 let name = if full {
@@ -439,17 +482,32 @@ impl SessionIndexState {
                 touched,
             } => {
                 let messages = &transcript.projection.messages;
+                stamp.unreadable |= messages.values().any(|m| history::damaged(m));
+                let order: HashMap<_, _> = transcript
+                    .projection
+                    .order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (id.as_str(), i))
+                    .collect();
+                let index_one = |writer: &mut IndexWriter, message: &serde_json::Value| {
+                    let pos = order
+                        .get(message["id"].as_str().unwrap_or(""))
+                        .copied()
+                        .unwrap_or_default();
+                    index_message(writer, &self.fields, meta, Some(message), None, pos)
+                };
                 let count = if let Some(touched) = touched {
                     for message_id in &touched {
                         delete_message(writer, &self.fields, id, message_id)?;
                         if let Some(message) = messages.get(message_id) {
-                            index_message(writer, &self.fields, meta, Some(message))?;
+                            index_one(writer, message)?;
                         }
                     }
                     touched.len()
                 } else {
                     for message in messages.values() {
-                        index_message(writer, &self.fields, meta, Some(message))?;
+                        index_one(writer, message)?;
                     }
                     messages.len()
                 };
@@ -525,15 +583,21 @@ fn index_message(
     f: &SessionFields,
     meta: &serde_json::Value,
     message: Option<&serde_json::Value>,
+    legacy_root: Option<&str>,
+    position: usize,
 ) -> Result<(), String> {
     let session_id = meta["id"].as_str().ok_or("Missing session ID")?;
     let title = meta["title"].as_str().unwrap_or("New Chat");
     let text = message
         .map(extract_text_content)
         .unwrap_or_else(|| title.to_owned());
-    if text.is_empty() {
+    let (history, evidence) = message
+        .map(|m| history::project(m, legacy_root, position))
+        .unwrap_or_default();
+    if text.is_empty() && history.is_empty() && evidence.is_empty() {
         return Ok(());
     }
+    let title = if text.is_empty() { "" } else { title };
     let title_id = format!("{session_id}_title");
     let active = meta["lastActiveAt"].as_str().unwrap_or("");
     writer
@@ -544,6 +608,8 @@ fn index_message(
             f.role => message.map_or("title", |m| m["role"].as_str().unwrap_or("")),
             f.title => title,
             f.content => text,
+            f.history => history,
+            f.evidence => evidence,
             f.timestamp => message.and_then(|m| m["timestamp"].as_str()).unwrap_or(active),
             f.last_active_at => active,
             f.source => meta["source"].as_str().unwrap_or("desktop"),

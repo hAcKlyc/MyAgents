@@ -60,6 +60,8 @@ pub struct PendingInboxMessage {
     /// 如果是桌面/IM Bot,这里是对应 session。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_scope: Option<String>,
 
     #[serde(default)]
     pub source_kind: InboxSourceKind,
@@ -118,6 +120,7 @@ impl PendingInboxMessage {
     ) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
+            history_scope: None,
             from_session_id: Some(from_session_id),
             source_kind: InboxSourceKind::InternalSession,
             from_label,
@@ -142,6 +145,7 @@ impl PendingInboxMessage {
     ) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
+            history_scope: None,
             from_session_id: Some(from_session_id),
             source_kind: InboxSourceKind::InternalSession,
             from_label,
@@ -161,6 +165,7 @@ impl PendingInboxMessage {
     pub fn new_external_request(to_session_id: String, text: String) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
+            history_scope: None,
             from_session_id: None,
             source_kind: InboxSourceKind::ExternalCli,
             from_label: "External CLI".to_string(),

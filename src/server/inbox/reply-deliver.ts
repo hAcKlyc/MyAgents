@@ -87,7 +87,7 @@ export async function deliverInboxReply(
   payload: ReplyPayload,
 ): Promise<boolean> {
   const watchIds = payload.turnId ? listPendingSessionWatches().filter(watch =>
-    watch.turnId === payload.turnId && watch.targetSessionId === currentSessionId &&
+    watch.historyScope === inboxMeta.historyScope && watch.turnId === payload.turnId && watch.targetSessionId === currentSessionId &&
     watch.watcherSessionId === inboxMeta.fromSessionId).map(watch => watch.watchId) : [];
   // Derive reply sender label (= this session, the target that produced the reply)
   const myMeta = getSessionMetadata(currentSessionId) ?? null;
@@ -102,6 +102,7 @@ export async function deliverInboxReply(
   const createdAt = new Date().toISOString();
   const message: PendingInboxMessage = {
     messageId,
+    ...(inboxMeta.historyScope ? { historyScope: inboxMeta.historyScope } : {}),
     fromSessionId: currentSessionId,
     fromLabel,
     toSessionId: inboxMeta.fromSessionId,

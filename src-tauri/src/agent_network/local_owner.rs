@@ -80,6 +80,11 @@ async fn request_owned(
         serde_json::from_slice(&bytes).map_err(|_| NetworkError::new("TARGET_RECEIPT_INVALID"))?;
     if value["success"] != true {
         let code = value["code"].as_str().unwrap_or("TARGET_OWNER_UNAVAILABLE");
+        if code == "SESSION_RESULT_TOO_LARGE" && matches!(route, Route::Read) {
+            if let Some(message) = value["error"].as_str().filter(|s|s.len()<=1024 && s.starts_with("Reduce --limit or read one message with --around ")) {
+                return Ok((json!({"method":"error","error":{"code":code,"message":message}}), allocation));
+            }
+        }
         return Err(NetworkError::cloud(code, response.status().as_u16()));
     }
     drop(dispatch);
@@ -101,7 +106,23 @@ pub(crate) async fn prepare(
     app: &tauri::AppHandle,
     manager: &ManagedSidecarManager,
     invocation: &Invocation,
+    session_search: bool,
 ) -> Result<PreparedTarget, Outcome> {
+    use myagents_agent_network_protocol::HistoryAccess;
+    let access = match &invocation.caller {
+        VerifiedCaller::External { .. } => "personal",
+        VerifiedCaller::Internal { history_access: Some(HistoryAccess::Personal), .. } if session_search => "personal",
+        _ => "deny",
+    };
+    let operation=&invocation.operation;
+    if !session_search && (matches!(operation,Operation::Search(_)) ||
+        matches!(operation,Operation::Get(p) if p.after.is_some() || p.around.is_some() || p.offset.is_some())) {
+        return Err(super::incoming::error_outcome(NetworkError::new("NETWORK_UPGRADE_REQUIRED")));
+    }
+    if access=="deny" && matches!(operation,Operation::Search(_) | Operation::Get(_) | Operation::List(_)) {
+        let code=if session_search {"SESSION_HISTORY_UNAVAILABLE"}else{"NETWORK_UPGRADE_REQUIRED"};
+        return Err(super::incoming::error_outcome(NetworkError::new(code)));
+    }
     let mut identity = precheck(manager, &invocation.operation)
         .await
         .map_err(super::incoming::error_outcome)?;
@@ -126,6 +147,7 @@ pub(crate) async fn prepare(
             agent_id: identity.local_agent_id.clone(),
             workspace_path: identity.workspace_path.clone(),
             source_kind,
+            history_scope: Some(access.into()),
             from_session_id,
             from_label,
             prompt: params.prompt.clone(),
@@ -167,6 +189,7 @@ pub(crate) async fn prepare(
                 )
             }
         };
+        message.history_scope = Some(access.into());
         message.message_id = params.message_id.clone();
         let mut prepared = crate::inbox::deliver::prepare_existing_delivery(
             app,
@@ -222,6 +245,7 @@ pub(crate) async fn precheck(
 ) -> Result<TargetIdentity, NetworkError> {
     let session = match operation {
         Operation::Get(params) => Some(&params.local_session_id),
+        Operation::Search(params) => params.local_session_id.as_ref(),
         Operation::State(params) => Some(&params.local_session_id),
         Operation::Send(params) => Some(&params.local_session_id),
         Operation::Watch(params) => Some(&params.local_session_id),
@@ -243,18 +267,27 @@ pub(crate) async fn precheck(
 }
 pub(crate) async fn read(
     manager: &ManagedSidecarManager,
-    operation: &Operation,
+    invocation: &Invocation,
     session_history_blocks: bool,
+    session_search: bool,
     memory: super::memory::MemoryBudget,
 ) -> Result<(Outcome, super::memory::Allocation), NetworkError> {
+    let operation = &invocation.operation;
     if !matches!(
         operation,
-        Operation::Show(_) | Operation::List(_) | Operation::Get(_) | Operation::State(_)
+        Operation::Show(_) | Operation::List(_) | Operation::Get(_) | Operation::Search(_) | Operation::State(_)
     ) {
         return Err(NetworkError::new("READ_OPERATION_REQUIRED"));
     }
     let body = serde_json::to_value(operation).map_err(|_| NetworkError::new("PROTOCOL_INVALID"))?;
-    let body = if session_history_blocks && matches!(operation, Operation::Get(_)) {
+    let body = if session_search && matches!(operation, Operation::Get(_) | Operation::Search(_)) {
+        let caller=match &invocation.caller {
+            VerifiedCaller::Internal{source_session_id,..} => Some(source_session_id),
+            _=>None,
+        };
+        let identity=json!([invocation.source,caller,invocation.target_mount_id]);
+        json!({"operation":body,"historyOwner":identity.to_string()})
+    } else if session_history_blocks && matches!(operation, Operation::Get(_)) {
         json!({"operation":body,"sessionHistoryBlocks":true})
     } else {
         body
@@ -271,9 +304,11 @@ pub(crate) async fn read(
     let outcome: Outcome = serde_json::from_value(response["outcome"].take())
         .map_err(|_| NetworkError::new("TARGET_RECEIPT_INVALID"))?;
     let method = match &outcome {
+        Outcome::Error { error } if error.code=="SESSION_RESULT_TOO_LARGE" => operation.method(),
         Outcome::Show { .. } => "agent.show",
         Outcome::List { .. } => "session.list",
         Outcome::Get { .. } => "session.get",
+        Outcome::Search { .. } => "session.search",
         Outcome::State { .. } => "session.state",
         _ => return Err(NetworkError::new("TARGET_RECEIPT_INVALID")),
     };
@@ -336,6 +371,9 @@ pub(crate) async fn deliver_return(
         local_session_id: intent.source_session.clone(),
         limit: 1,
         before: None,
+        after: None,
+        around: None,
+        offset: None,
     });
     let Ok(target) = precheck(manager, &operation).await else {
         return ReturnSettlement::Dropped;
@@ -381,6 +419,7 @@ pub(crate) async fn deliver_return(
     let message = PendingInboxMessage {
         message_id: event_id.into(),
         from_session_id: from.map(Into::into),
+        history_scope: intent.history_scope,
         source_kind: crate::inbox::InboxSourceKind::InternalSession,
         from_label,
         to_session_id: intent.source_session,
@@ -480,6 +519,7 @@ pub(crate) async fn watch<G: Fn() -> Result<(), String> + Send + 'static>(
             crate::inbox::watch::SessionWatchRequest {
                 watch_id: watch_id.clone(),
                 watcher_session_id: watcher,
+                history_scope: None,
                 watcher_resume_workspace_path: None,
                 target_session_id: target.clone(),
                 target_label: label,

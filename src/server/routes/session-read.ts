@@ -48,6 +48,7 @@ function paginateMessages(
 async function handleSessionWatchRegister(request: Request): Promise<Response> {
   const body = (await request.json().catch(() => null)) as {
     watchId?: string;
+    historyScope?: string;
     watcherSessionId?: string;
     watcherResumeWorkspacePath?: string;
     targetSessionId?: string;
@@ -60,6 +61,9 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     return jsonResponse({ accepted: false, reason: 'invalid body' }, 400);
   }
   const networkReturn = body.networkReturn == null ? undefined : parseNetworkReturnReference(body.networkReturn);
+  if (body.historyScope != null && (typeof body.historyScope !== 'string' || !hasValidInternalCliCredential(request))) {
+    return jsonResponse({ accepted: false, reason: 'invalid watch source' }, 401);
+  }
   if (networkReturn === null || networkReturn && (!body.observerScope || !hasValidInternalCliCredential(request))) {
     return jsonResponse({ accepted: false, reason: 'invalid network return context' }, 401);
   }
@@ -91,6 +95,7 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
   // No await between observing the execution owner and registering its turn.
   const watch = registerPendingSessionWatch({
     watchId: body.watchId,
+    historyScope: body.historyScope ?? undefined,
     watcherSessionId: body.watcherSessionId,
     watcherResumeWorkspacePath: body.watcherResumeWorkspacePath,
     targetSessionId: body.targetSessionId,
