@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
     copyFile: vi.fn(),
@@ -73,8 +73,14 @@ describe('JSON backup replacement', () => {
 });
 
 describe('renderer file lock errors', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+    });
+
     beforeEach(() => {
-        vi.clearAllMocks();
+        vi.resetAllMocks();
+        vi.stubGlobal('navigator', { platform: 'MacIntel' });
         vi.useFakeTimers();
         mocks.exists.mockResolvedValue(true);
         mocks.readTextFile.mockResolvedValue('node:123:456\n');
@@ -99,12 +105,64 @@ describe('renderer file lock errors', () => {
         });
     });
 
-    it('does not misreport a filesystem failure as lock contention', async () => {
-        const permissionError = new Error('permission denied');
-        mocks.mkdir.mockRejectedValueOnce(permissionError);
-        mocks.exists.mockResolvedValueOnce(false);
+    it.each([
+        ['MacIntel', Object.assign(new Error('already exists'), { code: 'EEXIST' })],
+        ['MacIntel', 'failed to create directory at path: /cfg/a.lock with error: File exists (os error 17)'],
+        ['Win32', 'failed to create directory at path: C:/cfg/a.lock with error: 文件已存在。 (os error 183)'],
+    ])('retries when a competing mkdir wins but releases before inspection (%s, %s)', async (platform, error) => {
+        vi.stubGlobal('navigator', { platform });
+        mocks.mkdir.mockRejectedValueOnce(error).mockResolvedValueOnce(undefined);
+        mocks.exists.mockResolvedValue(false);
+        mocks.stat.mockRejectedValueOnce(new Error('gone'));
+        mocks.readTextFile.mockRejectedValueOnce(new Error('gone')).mockImplementation(async () =>
+            mocks.writeTextFile.mock.calls[0][1]);
+        const operation = vi.fn(async () => 'acquired');
+        const outcome = withFileLock('/cfg/a', operation).catch(error => error);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(await outcome).toBe('acquired');
+        expect(mocks.mkdir).toHaveBeenCalledTimes(2);
+        expect(operation).toHaveBeenCalledTimes(1);
+        expect(mocks.rename).not.toHaveBeenCalled();
+        expect(mocks.remove).toHaveBeenCalledTimes(1);
+    });
 
-        await expect(withFileLock('/blocked/config.json', async () => undefined)).rejects.toBe(permissionError);
+    it.each([
+        Object.assign(new Error('permission denied'), { code: 'EACCES' }),
+        'failed to create directory at path: /cfg/(os error 17) with error: Permission denied (os error 13)',
+    ])('preserves real I/O failures even if a directory exists (%s)', async error => {
+        mocks.mkdir.mockRejectedValueOnce(error);
+        const outcome = withFileLock('/blocked/config.json', async () => undefined).catch(failure => failure);
+        await vi.advanceTimersByTimeAsync(5_100);
+        expect(await outcome).toBe(error);
+        expect(mocks.mkdir).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not attempt mkdir after lock inspection and polling exhaust the original deadline', async () => {
+        mocks.mkdir.mockRejectedValueOnce(new Error('File exists (os error 17)')).mockResolvedValueOnce(undefined);
+        mocks.stat.mockImplementationOnce(async () => {
+            await new Promise(resolve => setTimeout(resolve, 4_951));
+            return { mtime: new Date() };
+        });
+        const operation = vi.fn();
+        const outcome = withFileLock('/cfg/a', operation).catch(error => error);
+        await vi.advanceTimersByTimeAsync(5_100);
+        expect(await outcome).toMatchObject({ code: 'FILE_BUSY' });
+        expect(mocks.mkdir).toHaveBeenCalledTimes(1);
+        expect(operation).not.toHaveBeenCalled();
+    });
+
+    it('bounds contention even if the lock repeatedly disappears before stat', async () => {
+        mocks.readTextFile.mockRejectedValue(new Error('gone'));
+        mocks.stat.mockRejectedValue(new Error('gone'));
+        // Bound the old spin loop as well as checking elapsed time.
+        mocks.mkdir.mockImplementation(async () => {
+            if (mocks.mkdir.mock.calls.length > 110) throw new Error('unbounded contention');
+            throw new Error('File exists (os error 17)');
+        });
+        mocks.exists.mockImplementation(async path => !path.endsWith('.lock'));
+        const outcome = withAgentConfigIntentLock(async () => undefined).catch(error => error);
+        await vi.advanceTimersByTimeAsync(5_100);
+        expect(await outcome).toMatchObject({ code: 'AGENT_CONFIG_INTENT_BUSY' });
     });
 
     it('recovers an old ownerless lock instead of leaving it permanent', async () => {

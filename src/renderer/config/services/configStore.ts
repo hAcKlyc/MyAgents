@@ -12,6 +12,7 @@ import {
 import { homeDir, join, dirname } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
 import { isBrowserDevMode } from '@/utils/browserMock';
+import { isWindowsPlatform } from '@/utils/myagentsProtocol';
 import { stripBom } from '../../../shared/utils';
 
 // Re-export for convenience
@@ -271,30 +272,29 @@ export async function withFileLock<T>(filePath: string, fn: () => Promise<T>): P
     }
 }
 
+function isLockDirectoryExistsError(error: unknown): boolean {
+    if (error && typeof error === 'object' && 'code' in error) return error.code === 'EEXIST';
+    // plugin-fs serializes std::io::Error after the path and localized OS text.
+    // Only the trailing OS code identifies mkdir's failure across locales.
+    const message = error instanceof Error ? error.message : error;
+    if (typeof message !== 'string') return false;
+    const code = /\(os error (\d+)\)$/.exec(message)?.[1];
+    return isWindowsPlatform() ? code === '183' || code === '80' : code === '17';
+}
+
 async function acquireFileLock(lockDir: string): Promise<string> {
-    const start = Date.now();
-    while (true) {
+    const deadline = Date.now() + CONFIG_LOCK_TIMEOUT_MS;
+    while (Date.now() < deadline) {
         try {
             await mkdir(lockDir);
         } catch (error) {
-            // A mkdir failure only means contention while the target lock
-            // directory actually exists. Permission and filesystem errors
-            // must retain their real identity.
-            if (!(await exists(lockDir))) throw error;
-
-            // mkdir failed — lock dir already exists. Try stale-recovery before
-            // sleeping. The renderer can't observe other processes' pids, so it
-            // relies on the renderer-written owner timestamp (`renderer:<ts>`)
-            // and falls through to age-based break for non-renderer owners (a
-            // node/rust crash leaves a long-stale dir; 30s is generous).
-            if (await tryBreakStaleLock(lockDir)) {
-                continue;
+            // The winner can release before our next filesystem operation.
+            if (!isLockDirectoryExistsError(error)) throw error;
+            if (Date.now() >= deadline) break;
+            if (!(await tryBreakStaleLock(lockDir))) {
+                const remaining = deadline - Date.now();
+                if (remaining > 0) await delay(Math.min(CONFIG_LOCK_POLL_MS, remaining));
             }
-
-            if (Date.now() - start >= CONFIG_LOCK_TIMEOUT_MS) {
-                throw new FileBusyError(lockDir, CONFIG_LOCK_TIMEOUT_MS);
-            }
-            await delay(CONFIG_LOCK_POLL_MS);
             continue;
         }
 
@@ -309,6 +309,7 @@ async function acquireFileLock(lockDir: string): Promise<string> {
         }
         return ownerToken;
     }
+    throw new FileBusyError(lockDir, CONFIG_LOCK_TIMEOUT_MS);
 }
 
 /**
@@ -371,8 +372,9 @@ async function tryBreakStaleLock(lockDir: string): Promise<boolean> {
                 ageMs = Date.now() - info.mtime.getTime();
             }
         } catch {
-            // Lock dir disappeared between EEXIST and stat — caller will retry mkdir.
-            return true;
+            // A vanished or unreadable lock is not evidence of a stale owner.
+            // Poll normally so repeated stat failures cannot cause a busy loop.
+            return false;
         }
     }
     if (ageMs === null) return false;
