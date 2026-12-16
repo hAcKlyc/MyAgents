@@ -1484,6 +1484,11 @@ async function routeAdminApi(
   }
   const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
     'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
+  // Authorize the same representation we forward to Rust. Only the host
+  // validates the set of legal states and transitions.
+  if (route === 'task/update-status' && typeof payload?.status !== 'string') {
+    return { success: false, code: 'INVALID_TASK_STATUS', error: 'Task status must be a string.' };
+  }
   const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
     'cron/start', 'cron/run-now'].includes(route)
     // Running recurring tasks are resumed by the scheduler after restart.

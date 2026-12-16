@@ -601,7 +601,7 @@ describe("shipped channel CLI through the production Session router", () => {
       id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
       title:'Task trigger', createdAt:'t',lastActiveAt:'t',
     }]));
-    const update = async (id: string, status: string) => {
+    const update = async (id: string, status: unknown) => {
       const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
         method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},
         body:JSON.stringify({id,status}),
@@ -609,6 +609,9 @@ describe("shipped channel CLI through the production Session router", () => {
       return response.json();
     };
     const start = calls.length;
+    for (const status of [undefined, null, 1, [], {}]) {
+      expect(await update('personal', status)).toMatchObject({success:false, code:'INVALID_TASK_STATUS'});
+    }
     expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
     expect(await update('same-chat','running')).toMatchObject({success:true});
     expect(await update('personal','stopped')).toMatchObject({success:true});
