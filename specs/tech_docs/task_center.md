@@ -95,6 +95,7 @@ Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `Sessi
 
 Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 Task 由同一调度器运行（默认从普通任务列表隐藏，保留历史与审计）：
 
+- **自动更新扫描**在首次使用时允许尚未创建 `sessions.json`。读取或解析索引失败、派发前复核时整份索引消失，均使批次失败，摘要的 `scanError` 只记录脱敏原因。单会话失败计数保持独立。复核发现单条会话已删除时跳过该条。
 - **默认记忆规则检测**：`workspace_files::memory_rules` 仅检查工作区 `.claude/rules/` 直接子文件中是否存在文件名含 `memory` 的普通 `.md` 文件（忽略大小写，不读正文、不递归、不跟随符号链接）；存在即整组跳过 `02-SOUL.md`、`03-USER.md`、`04-MEMORY.md` 的默认补齐（不影响 `UPDATE_MEMORY.md`）。三个记忆 Skill 以工作区现有约定为准，按忽略大小写的文件名线索盘点各层。
 - **任务正文同步与调度形态**：Gardener / Molt 的 `task.md` 由 `memory_evolution` 在启动定时器前于控制锁内同步收敛（仅更新正文，不改 Task 行与历史；系统 Skill 通过 `SYSTEM_SKILLS_VERSION` 先行同步）。`memory_auto_update_batch` 绕过 `SessionEngine` 新建流程，执行时逐个绑定存量 Session；Gardener / Molt 则独立创建隐藏执行 Session，不发桌面弹窗与跳转链接，Agent 设置的 Evo 面板直接展示两者的 `lastExecution` 摘要。
 - **配置与权限隔离**：Evo 配置以完整目标 `runtime / runtimeConfig` 语义更新（而非局部 PATCH），并在控制锁内先校验新路由再停旧重启，避免切回内置引擎残留不兼容配置。`memory_auto_update` 按精确 Agent ID 串行读盘，仅在 `Agent.enabled && memoryAutoUpdate.enabled` 时启用，关闭顶层开关不改写子配置。Agent Heartbeat 不属于 Managed Task，仍由 IM 生命周期独立调度，详见 [`im_integration_architecture.md`](im_integration_architecture.md)。

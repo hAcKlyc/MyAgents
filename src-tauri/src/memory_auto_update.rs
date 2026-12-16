@@ -120,6 +120,8 @@ pub struct MemoryAutoUpdateBatchSummary {
     pub skipped_min_interval: u32,
     pub skipped_duplicate: u32,
     pub failed: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<&'static str>,
     pub completed_at: String,
     #[serde(skip)]
     pub termination_unconfirmed: bool,
@@ -127,6 +129,7 @@ pub struct MemoryAutoUpdateBatchSummary {
 
 pub struct ManagedMemoryAutoUpdateOutcome {
     pub success: bool,
+    pub scan_error: Option<&'static str>,
     pub termination_unconfirmed: bool,
     pub output_text: String,
 }
@@ -660,6 +663,7 @@ pub async fn run_managed_task_batch(
         );
         return Ok(ManagedMemoryAutoUpdateOutcome {
             success: true,
+            scan_error: None,
             termination_unconfirmed: false,
             output_text: text,
         });
@@ -673,6 +677,7 @@ pub async fn run_managed_task_batch(
         );
         return Ok(ManagedMemoryAutoUpdateOutcome {
             success: true,
+            scan_error: None,
             termination_unconfirmed: false,
             output_text: text,
         });
@@ -691,12 +696,16 @@ pub async fn run_managed_task_batch(
         queue_id,
     )
     .await;
-    let ok = summary.failed == 0;
-    Ok(ManagedMemoryAutoUpdateOutcome {
-        success: ok,
+    Ok(managed_batch_outcome(&summary))
+}
+
+fn managed_batch_outcome(summary: &MemoryAutoUpdateBatchSummary) -> ManagedMemoryAutoUpdateOutcome {
+    ManagedMemoryAutoUpdateOutcome {
+        success: summary.scan_error.is_none() && summary.failed == 0,
+        scan_error: summary.scan_error,
         termination_unconfirmed: summary.termination_unconfirmed,
-        output_text: format_batch_summary(&summary),
-    })
+        output_text: format_batch_summary(summary),
+    }
 }
 
 pub async fn run_batch<R: Runtime>(
@@ -735,7 +744,19 @@ pub async fn run_batch<R: Runtime>(
         return summary;
     }
 
-    let candidates = collect_candidates(workspace_path, config, &mut summary);
+    let Some(data_dir) = crate::app_dirs::myagents_data_dir() else {
+        summary.scan_error = Some("Session data directory unavailable");
+        inflight.release().await;
+        return summary;
+    };
+    let candidates = match collect_candidates(&data_dir, workspace_path, config, &mut summary) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            summary.scan_error = Some(error);
+            inflight.release().await;
+            return summary;
+        }
+    };
     summary.eligible_sessions = candidates.len() as u32;
 
     let http_client =
@@ -747,11 +768,17 @@ pub async fn run_batch<R: Runtime>(
         // either wins first (and this stale candidate is skipped) or observes
         // the live batch and cannot remove the Session mid-update.
         let session_lifecycle = crate::sidecar::acquire_session_lifecycle(&[&candidate.id]).await;
-        if crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(&candidate.id)
-            .is_none()
-        {
-            drop(session_lifecycle);
-            continue;
+        match read_session_index(&data_dir) {
+            Ok(Some(rows)) if rows.iter().any(|row| row.id == candidate.id) => {}
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                summary.scan_error = Some("Session index disappeared during scan");
+                break;
+            }
+            Err(error) => {
+                summary.scan_error = Some(error);
+                break;
+            }
         }
         if !scheduler
             .bind_execution_session(task_id, queue_id, &candidate.id)
@@ -818,7 +845,7 @@ pub async fn run_batch<R: Runtime>(
 }
 
 pub fn format_batch_summary(summary: &MemoryAutoUpdateBatchSummary) -> String {
-    format!(
+    let mut text = format!(
         "Memory auto-update batch completed at {}. checked={}, eligible={}, updated={}, skippedRecentInput={}, skippedBusy={}, skippedInactive={}, skippedNoThreshold={}, skippedMinInterval={}, skippedDuplicate={}, failed={}",
         summary.completed_at,
         summary.checked_sessions,
@@ -831,7 +858,12 @@ pub fn format_batch_summary(summary: &MemoryAutoUpdateBatchSummary) -> String {
         summary.skipped_min_interval,
         summary.skipped_duplicate,
         summary.failed
-    )
+    );
+    if let Some(error) = summary.scan_error {
+        text.push_str(", scanError=");
+        text.push_str(error);
+    }
+    text
 }
 
 fn recurring_window(config: &MemoryAutoUpdateConfig) -> crate::cron_task::RecurringWindow {
@@ -921,30 +953,35 @@ fn prepare_update_memory_file(workspace_path: &str) -> Result<(), String> {
         .map(|_| ())
 }
 
+fn read_session_index(dir: &Path) -> Result<Option<Vec<SessionMeta>>, &'static str> {
+    decode_session_index(std::fs::read_to_string(dir.join("sessions.json")))
+}
+
+// Never include paths, raw row values or serde error text in Task history.
+fn decode_session_index(
+    contents: std::io::Result<String>,
+) -> Result<Option<Vec<SessionMeta>>, &'static str> {
+    use std::io::ErrorKind;
+    match contents {
+        Ok(text) => serde_json::from_str(strip_bom(&text))
+            .map(Some)
+            .map_err(|_| "Invalid session index"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Err("Session index permission denied")
+        }
+        Err(_) => Err("Cannot read session index"),
+    }
+}
+
 fn collect_candidates(
+    myagents_dir: &Path,
     workspace_path: &str,
     config: &MemoryAutoUpdateConfig,
     summary: &mut MemoryAutoUpdateBatchSummary,
-) -> Vec<SessionCandidate> {
-    let Some(myagents_dir) = crate::app_dirs::myagents_data_dir() else {
-        return vec![];
-    };
-    let sessions_path = myagents_dir.join("sessions.json");
-    let sessions_content = match std::fs::read_to_string(&sessions_path) {
-        Ok(content) => content,
-        Err(_) => return vec![],
-    };
-    let sessions: Vec<SessionMeta> = match serde_json::from_str(strip_bom(&sessions_content)) {
-        Ok(sessions) => sessions,
-        Err(error) => {
-            ulog_warn!(
-                "[memory-auto-update] failed to parse sessions.json for {}: {}",
-                workspace_path,
-                error
-            );
-            return vec![];
-        }
-    };
+) -> Result<Vec<SessionCandidate>, &'static str> {
+    // SessionStore creates the index lazily on first use.
+    let sessions = read_session_index(myagents_dir)?.unwrap_or_default();
 
     let normalized_workspace = normalize_path(workspace_path);
     let now = Utc::now();
@@ -969,7 +1006,7 @@ fn collect_candidates(
         // fails open, covering a durable append whose metadata write failed.
         let metadata = Value::Object(session.other.clone());
         let format = match crate::session_transcript::session_format(
-            &myagents_dir,
+            myagents_dir,
             &session.id,
             Some(&metadata),
         ) {
@@ -1029,7 +1066,7 @@ fn collect_candidates(
         candidates.push(SessionCandidate { id: session.id });
     }
 
-    candidates
+    Ok(candidates)
 }
 
 fn analyze_session_history(
@@ -1636,6 +1673,109 @@ mod tests {
         .expect("decode memory update response");
 
         assert!(response.termination_unconfirmed);
+    }
+
+    #[test]
+    fn batch_scan_reports_permission_denied_without_private_details() {
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/private/path");
+        let scan_error = decode_session_index(Err(error)).unwrap_err();
+        let outcome = managed_batch_outcome(&MemoryAutoUpdateBatchSummary {
+            scan_error: Some(scan_error),
+            ..Default::default()
+        });
+        assert!(!outcome.success);
+        assert_eq!(outcome.scan_error, Some("Session index permission denied"));
+        assert!(!outcome.output_text.contains("/private/path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_scan_distinguishes_failure_from_no_candidates() {
+        // macOS places temp_dir under /private/var, which cannot host a workspace.
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let output = crate::process_cmd::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "memory_auto_update::tests::batch_scan_child",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("MYAGENTS_SCAN_TEST_HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_scan_child() {
+        let Some(home) = std::env::var_os("MYAGENTS_SCAN_TEST_HOME") else {
+            return;
+        };
+        let dir = PathBuf::from(home);
+        assert_eq!(dirs::home_dir().unwrap(), dir);
+        let index = dir.join(".myagents/sessions.json");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let app = tauri::test::mock_app();
+        let manager = ManagedSidecarManager::default();
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        let task = "scan-test";
+        let queue = scheduler.claim_execution_for_test(task).await.unwrap();
+        let config = base_config();
+        let run = || run_batch(
+            app.handle(), "a", workspace.to_str().unwrap(), &config, &manager, task, &queue,
+        );
+        for (contents, error) in [
+            (None, None),
+            (Some("[]"), None),
+            (Some("[{\"id\":\"private-id\""), Some("Invalid session index")),
+            (Some("[{\"id\":42}]"), Some("Invalid session index")),
+            (Some("\u{feff}[]"), None),
+        ] {
+            if let Some(contents) = contents {
+                std::fs::write(&index, contents).unwrap();
+            }
+            let summary = run().await;
+            assert!(workspace.join("UPDATE_MEMORY.md").is_file());
+            assert_eq!(summary.skipped_duplicate, 0);
+            assert_eq!(summary.failed, 0);
+            assert_eq!(summary.eligible_sessions, 0);
+            let outcome = managed_batch_outcome(&summary);
+            assert_eq!(outcome.success, error.is_none());
+            assert_eq!(outcome.scan_error, error);
+            let output = outcome.output_text;
+            assert_eq!(output.contains("scanError="), error.is_some(), "{output}");
+            assert!(!output.contains("private-id") && !output.contains(dir.to_str().unwrap()));
+        }
+
+        // Hold the deletion fence. The first poll scans a real eligible Session
+        // and blocks at the fence before the second branch replaces the index.
+        let history = dir.join(".myagents/sessions");
+        std::fs::create_dir(&history).unwrap();
+        let message = serde_json::json!({
+            "role": "user", "content": "question", "timestamp": Utc::now() - chrono::Duration::hours(1)
+        });
+        std::fs::write(history.join("candidate.jsonl"), format!("{message}\n{message}\n")).unwrap();
+        let rows = serde_json::json!([{"id": "candidate", "agentDir": workspace}]);
+        for (replacement, expected_success) in [("[", false), ("[]", true)] {
+            std::fs::write(&index, rows.to_string()).unwrap();
+            let guard = crate::sidecar::acquire_session_lifecycle(&["candidate"]).await;
+            let (summary, ()) = tokio::join!(biased; run(), async {
+                std::fs::write(&index, replacement).unwrap();
+                drop(guard);
+            });
+            assert_eq!(summary.eligible_sessions, 1);
+            assert_eq!(summary.failed, 0);
+            assert_eq!(managed_batch_outcome(&summary).success, expected_success);
+        }
+        scheduler.release_execution_for_test(task, &queue).await;
     }
 
     #[test]
