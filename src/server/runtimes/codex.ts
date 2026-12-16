@@ -2040,14 +2040,11 @@ export function applyCodexSubAgentActivity(
   const agentThreadId = stringValue(rawItem.agentThreadId);
   const agentPath = stringValue(rawItem.agentPath);
   const kind = rawItem.kind;
-  if (
-    !id
-    || !agentThreadId
-    || !agentPath
-    || (kind !== 'started' && kind !== 'interacted' && kind !== 'interrupted')
-  ) {
-    return null;
-  }
+  if (!id || !agentThreadId || !agentPath) return null;
+  // A completion notice carries neither a child turn ID nor its outcome.
+  // Native turn/thread notifications own settlement, even after a follow-up.
+  if (kind === 'completed') return [];
+  if (kind !== 'started' && kind !== 'interacted' && kind !== 'interrupted') return null;
 
   const senderThreadId = notificationThreadId || mainThreadId;
   const senderRoute = computeCodexItemEventRoute(
@@ -5923,7 +5920,7 @@ export class CodexRuntime implements AgentRuntime {
             );
             if (!events) {
               console.warn('[codex] item/completed: malformed subAgentActivity');
-            } else {
+            } else if (events.length > 0) {
               codexProc.codexV2SubAgentActivityObserved = true;
               codexProc.codexV2InteractionDeliveryByCallId.delete(item.id);
               if (
