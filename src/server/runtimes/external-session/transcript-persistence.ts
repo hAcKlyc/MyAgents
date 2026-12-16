@@ -317,6 +317,7 @@ export async function retryUnadmittedDshTranscript(
   error?: string;
   content?: string;
   desktopQuery?: SessionMessage['desktopQuery'];
+  retryHistoryScope?: string;
   attachments?: SessionMessage['attachments'];
 }> {
   const messages = getExternalSessionMessagesSnapshot();
@@ -358,7 +359,10 @@ export async function retryUnadmittedDshTranscript(
       error: err instanceof Error ? err.message : 'Failed to persist truncation',
     };
   }
-  return { success: true, content, desktopQuery: target.desktopQuery, attachments };
+  return {
+    success: true, content, desktopQuery: target.desktopQuery, attachments,
+    retryHistoryScope: target.metadata?.historyScope,
+  };
 }
 
 export interface ExternalAssistantTurnPersistInput {

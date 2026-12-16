@@ -212,6 +212,24 @@ it('keeps historical typed discussions guarded, rejects stale saved requirements
   expect((await prepareDesktopQuery({ ...context, text: raw })).request.requiredSystemSkill).toBeUndefined();
 });
 
+it('never replays an automatic watch receipt as literal desktop input', () => {
+  const content = '<system-reminder><myagents-session-event type="watch.completed"><payload>private</payload></myagents-session-event></system-reminder>';
+  const ctx = {...context,runtime:'builtin' as const};
+  expect(() => retryDesktopRequest(ctx,{success:true,content})).toThrow('cannot be retried');
+  expect(retryDesktopRequest(ctx,{success:true,content,desktopQuery:{visibleText:content}}).text).toBe(content);
+  expect(retryDesktopRequest(ctx,{success:true,content:content + 'visible'}).text).toBe('visible');
+});
+
+it('keeps a replayed delegation inside one envelope through desktop preparation', async () => {
+  const content = '<system-reminder><myagents-session-event type="send.request"><payload>question</payload></myagents-session-event><CHANNEL_CONTEXT version="1">old</CHANNEL_CONTEXT></system-reminder>';
+  const retry = retryDesktopRequest({...context,runtime:'builtin'}, {success:true,content,retryHistoryScope:'deny'});
+  const prepared = await prepareDesktopQuery(retry);
+  expect(prepared.request.desktopQuery).toBeUndefined();
+  expect(prepared.request.text).not.toContain('CHANNEL_CONTEXT');
+  expect(prepared.request.text).toContain('type="send.request"');
+  expect(parseLeadingSystemReminder(prepared.request.text).visibleText).toBe('');
+});
+
 it('retries only the visible tail and retains a literal user-authored envelope', async () => {
   const literal = '<system-reminder>\n<SIBLING_SESSIONS version="1">literal</SIBLING_SESSIONS>\n</system-reminder>\nkeep';
   const stored = '<system-reminder>\n<SIBLING_SESSIONS version="1">old snapshot</SIBLING_SESSIONS>\n</system-reminder>\n' + literal;

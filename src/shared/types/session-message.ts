@@ -50,6 +50,8 @@ export type TurnAnalyticsSource = 'desktop' | 'floating_ball' | 'cron' | 'im' | 
  * Message source metadata (IM integration)
  */
 export interface MessageSourceMetadata {
+    /** Original server-verified restriction for replay. Never accepted from a desktop request. */
+    historyScope?: string;
     /** Correlates a desktop send preview with its server-owned user message. */
     clientRequestId?: string;
     source: SessionSource;

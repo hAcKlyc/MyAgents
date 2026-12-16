@@ -180,6 +180,12 @@ beforeAll(async () => {
         JSON.stringify({ ok: true, allowed: body.token === externalToken,
           ...(body.token === 'fixture-disabled' ? { code: 'external_cli_disabled' } : {}) }),
       );
+    } else if (path === '/api/session/history-context' && body.targetTaskId) {
+      const binding = 'peer:' + 'f'.repeat(64);
+      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding,
+        targetScope: body.targetTaskId === 'same-chat' ? binding : 'personal'}));
+    } else if (path === '/api/task/update-status') {
+      response.end(JSON.stringify({ok:true,task:{id:body.id,status:body.status}}));
     } else if (path === '/api/session/text-page') {
       response.end(JSON.stringify({ ok: true, active: false }));
     } else if (path === "/api/im/send-message") {
@@ -588,5 +594,25 @@ describe("shipped channel CLI through the production Session router", () => {
       { status: "sent", messageIds: ["fixture-id"] }, { status: "unknown" },
     ] } });
     expect(calls.filter(call => call.path === "/api/im/send-message")).toHaveLength(before + 1);
+  });
+  it('checks a chat before changing a recurring Task to running, preserving stop', async () => {
+    const {port,home} = hosts.session;
+    await writeFile(join(home,'.myagents','sessions.json'), JSON.stringify([{
+      id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
+      title:'Task trigger', createdAt:'t',lastActiveAt:'t',
+    }]));
+    const update = async (id: string, status: string) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
+        method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},
+        body:JSON.stringify({id,status}),
+      });
+      return response.json();
+    };
+    const start = calls.length;
+    expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
+    expect(await update('same-chat','running')).toMatchObject({success:true});
+    expect(await update('personal','stopped')).toMatchObject({success:true});
+    expect(calls.slice(start).filter(c => c.path === '/api/task/update-status').map(c => c.body.id))
+      .toEqual(['same-chat','personal']);
   });
 });

@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import evidence from '../shared/fixtures/session-history-evidence.json';
+import { outcomeSchema } from '@myagents/agent-network-protocol';
+
 const mocks = vi.hoisted(() => ({
   managementApi: vi.fn(),
   history: vi.fn(),
@@ -139,6 +142,20 @@ describe('session text projection', () => {
     expect(await readLocalSessionTextPage({ sessionId: 'target-session', limit: 1, before: '2' }))
       .toMatchObject({ session: { isLive: false, liveSessionState: null, messages: [{ id: '1', content: 'stored request' }] } });
     expect(mocks.liveState).not.toHaveBeenCalled();
+  });
+
+  it('keeps legacy anchors readable under the negotiated AgentNet get schema', async () => {
+    mocks.history.mockResolvedValue({ id: 'target-session', messages: evidence.map(row => row.message) });
+    for (const window of [{ limit: 5 }, { limit: 1, offset: 0 }]) {
+      const response = await readLocalSessionTextPage({
+        sessionId: 'target-session', around: 'm2', projection: 'history-wire', ...window,
+      });
+      const outcome = outcomeSchema.parse({method:'session.get', result: response.session});
+      if (outcome.method !== 'session.get') throw new Error('Wrong method');
+      expect(outcome.result.messages.map(m => [m.id, m.timestamp, 'content' in m ? m.content : null])).toEqual(
+        evidence.filter(row => row.visible).slice(0, window.limit).map(row => [row.message.id, '', row.visible]),
+      );
+    }
   });
 
   it('reads valid legacy evidence even with hidden heartbeats and unrelated malformed rows', async () => {

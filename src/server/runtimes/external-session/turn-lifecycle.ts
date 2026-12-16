@@ -53,6 +53,7 @@ let currentTurnChannelDeliveryState: ExternalTurnChannelDeliveryState = {
   pendingAssistantDeliveries: [],
 };
 let currentTurnBinding: {
+  retryHistoryScope?: string;
   queueId: string;
   owner?: TurnOwner;
   onTerminal?: TurnTerminalObserver;
@@ -260,8 +261,13 @@ export function bindExternalTurn(
   queueId: string,
   owner?: TurnOwner,
   onTerminal?: TurnTerminalObserver,
+  retryHistoryScope?: string,
 ): void {
-  currentTurnBinding = { queueId, owner, onTerminal };
+  currentTurnBinding = { queueId, owner, onTerminal, retryHistoryScope };
+}
+
+export function externalRetryHistoryScope(): string | undefined {
+  return (currentTurnBinding ?? activeTurnPromotion)?.retryHistoryScope;
 }
 
 export function getExternalCurrentTurnIdentity(): TurnIdentity | null {
@@ -348,6 +354,7 @@ export function clearExternalTurnActivityFacts(facts?: SessionActivityTurnFacts 
 }
 
 export type ExternalTurnPromotionToken = {
+  readonly retryHistoryScope?: string;
   readonly generation: number;
   readonly queueId?: string;
   readonly owner?: TurnOwner;
@@ -364,6 +371,7 @@ export type ExternalTurnPromotionSettlement = {
 };
 
 export function beginExternalTurnPromotion(input?: {
+  retryHistoryScope?: string;
   queueId?: string;
   owner?: TurnOwner;
   cancelDispatch?: () => void;

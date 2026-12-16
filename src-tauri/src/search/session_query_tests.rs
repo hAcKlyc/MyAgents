@@ -991,3 +991,84 @@ async fn cli_rewound_empty_jsonl_keeps_title_and_has_no_body_hits() {
         "SESSION_INDEX_NOT_READY"
     );
 }
+
+#[test]
+fn cli_and_get_use_the_same_visible_evidence_and_readable_ids() {
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../src/shared/fixtures/session-history-evidence.json"
+    ))
+    .unwrap();
+    for row in rows {
+        let message = &row["message"];
+        let (text, _) = super::history::project(message, None, 0);
+        assert_eq!(text, row["visible"].as_str().unwrap_or(""), "{message}");
+        assert_eq!(
+            super::history::damaged(message),
+            row["damaged"] == true,
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
+    use std::io::Write;
+    let (temp, index, _) = fixture(&["upgrade"]);
+    let file = temp.path().join("sessions/session-0000.jsonl");
+    let append = |text: &str| {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap()
+    };
+    let request = |query: &str| {
+        serde_json::from_value(json!({"owner":"owner",
+        "allowed":["session-0000"],"scope":{"agentId":"a","workspaceId":"p"},"query":query}))
+        .unwrap()
+    };
+    let open = |dir: &str| {
+        let engine =
+            Arc::new(SessionIndex::new(temp.path().join(dir), temp.path().to_path_buf()).unwrap());
+        engine.reconcile(None).unwrap();
+        engine
+    };
+    append(r#"{"id":"reply","role":"assistant","content":"rollback""#);
+    index.reconcile(None).unwrap();
+    let page = index.history(request("upgrade")).await.unwrap();
+    assert_eq!(page["coverage"], "partial");
+    assert_eq!(page["warnings"][0], "HISTORY_UNREADABLE");
+    assert_eq!(
+        page,
+        open("cold-bad").history(request("upgrade")).await.unwrap()
+    );
+    append("}");
+    index.reconcile(None).unwrap();
+    let query = "upgrade rollback";
+    let page = index.history(request(query)).await.unwrap();
+    assert_eq!(page["coverage"], "indexed");
+    assert_eq!(page["hits"][0]["chunks"][1]["messageId"], "reply");
+    assert_eq!(page, open("cold").history(request(query)).await.unwrap());
+    drop(index);
+    let index = open("index");
+    assert_eq!(page, index.history(request(query)).await.unwrap());
+    append("\n");
+    index.reconcile(None).unwrap();
+    assert_eq!(page, index.history(request(query)).await.unwrap());
+    append(r#"{"id":"end","role":"user","content":"azurite"}"#);
+    assert_eq!(index.reconcile(None).unwrap().updated, 1);
+    assert_eq!(
+        index.history(request("azurite")).await.unwrap()["hits"][0]["chunks"][0]["messageId"],
+        "end"
+    );
+    append("broken");
+    assert_eq!(
+        index.history(request("azurite")).await.unwrap_err(),
+        "SESSION_INDEX_NOT_READY"
+    );
+    index.reconcile(None).unwrap();
+    let page = index.history(request("azurite")).await.unwrap();
+    assert_eq!(page["coverage"], "partial");
+    assert_eq!(page["hits"], json!([]));
+}

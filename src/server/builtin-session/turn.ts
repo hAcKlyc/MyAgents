@@ -683,5 +683,8 @@ export function resetTurnForTest(): void {
 }
 
 export function inboxHistoryRestrictions(): string[] {
-  return currentTurnInboxMetas.map(meta => meta.historyScope ?? 'deny');
+  const scopes = currentTurnInboxMetas.map(meta => meta.historyScope ?? 'deny');
+  const original = currentTurnSourceItem?.metadata?.historyScope;
+  if (original !== undefined && !scopes.includes(original)) scopes.push(original);
+  return scopes;
 }

@@ -1,3 +1,4 @@
+import { sessionEventRetryFailure } from '../session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor } from '../session-engine/workspace-workers-cursor';
 import { managementApi } from '../utils/management-api-client';
 import type { SystemCliCatalogTarget } from './types';
@@ -440,6 +441,7 @@ import {
   stageExternalAssistantChannelDelivery,
   finishExternalTurnPromotion,
   bindExternalTurn,
+  externalRetryHistoryScope,
   getExternalTurnTerminalGeneration,
   getExternalCurrentTurnContextUsage,
   getExternalCurrentTurnPlan,
@@ -628,6 +630,7 @@ export type {
 } from './external-session/types';
 
 type ExternalTurnBindingInput = {
+  retryHistoryScope?: string;
   queueId: string;
   owner?: TurnOwner;
   onTerminal?: TurnTerminalObserver;
@@ -5324,6 +5327,7 @@ async function _doStartExternalSession(options: {
             options.turnBinding.queueId,
             options.turnBinding.owner,
             options.turnBinding.onTerminal,
+            options.turnBinding.retryHistoryScope,
           );
         }
         if (!lateGuard && runtimeType !== 'antigravity' && !projectAfterDispatch) {
@@ -5844,6 +5848,7 @@ async function _doStartExternalSession(options: {
             options.turnBinding.queueId,
             options.turnBinding.owner,
             options.turnBinding.onTerminal,
+            options.turnBinding.retryHistoryScope,
           );
         }
         if (options.dispatchPromotion) {
@@ -6220,6 +6225,7 @@ async function dispatchExternalMessageOperation(
     ? beginExternalTurnPromotion({
         queueId: context.queueId,
         owner: context.turnOwner,
+        retryHistoryScope: context.retryHistoryScope,
         cancelDispatch: context.beforeDispatch.cancel,
       })
     : null;
@@ -6238,6 +6244,7 @@ async function dispatchExternalMessageOperation(
     dispatchPromotion = beginExternalTurnPromotion({
       queueId: context?.queueId,
       owner: context?.turnOwner,
+      retryHistoryScope: context?.retryHistoryScope,
     });
     return dispatchPromotion !== null;
   };
@@ -6570,6 +6577,7 @@ async function dispatchExternalMessageOperation(
           ? {
               queueId: context.queueId,
               owner: context.turnOwner,
+              retryHistoryScope: context.retryHistoryScope,
               onTerminal: context.onTerminal,
             }
           : undefined,
@@ -6654,6 +6662,7 @@ async function dispatchExternalMessageOperation(
           ? {
               queueId: context.queueId,
               owner: context.turnOwner,
+              retryHistoryScope: context.retryHistoryScope,
               onTerminal: context.onTerminal,
             }
           : undefined,
@@ -6774,7 +6783,7 @@ async function dispatchExternalMessageOperation(
         getExternalLifecycleSessionId(),
       );
       if (context?.queueId) {
-        bindExternalTurn(context.queueId, context.turnOwner, context.onTerminal);
+        bindExternalTurn(context.queueId, context.turnOwner, context.onTerminal, context.retryHistoryScope);
       }
       if (dispatchPromotion) {
         finishExternalTurnPromotion(dispatchPromotion, { status: 'dispatched' });
@@ -8960,6 +8969,7 @@ export function hasExternalRuntimeProcess(): boolean {
 }
 
 export type ExternalConversationOperationResult = {
+  retryHistoryScope?: string;
   conversationCommitted?: boolean;
   retryQueued?: boolean;
   success: boolean;
@@ -9396,6 +9406,8 @@ async function rewindDshConversation(
       if (!target) {
         return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'The DSH retry target is unavailable' };
       }
+      const failure = afterCommit && sessionEventRetryFailure(target);
+      if (failure) return failure;
       // Only this execution's exact operation can prove non-admission. Older
       // rows may lack the anchor; fork prefixes can retain their source identity.
       // Both must use full native rewind below, never Product-only truncation.
@@ -9480,7 +9492,7 @@ async function rewindDshConversation(
       return {
         success: true,
         content: begun.value.targetUserMessage.content,
-        desktopQuery: begun.value.targetUserMessage.desktopQuery,
+        desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope,
         attachments: begun.value.targetUserMessage.attachments,
         fileRewindStatus: 'complete',
         errorCode: 'restore_failed',
@@ -9495,7 +9507,7 @@ async function rewindDshConversation(
     return {
       success: true,
       content: begun.value.targetUserMessage.content,
-      desktopQuery: begun.value.targetUserMessage.desktopQuery,
+      desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope,
       attachments: begun.value.targetUserMessage.attachments,
       fileRewindStatus: 'complete',
     };
@@ -9573,6 +9585,8 @@ export async function rewindExternalConversation(
       return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'This message has no exact Codex turn anchor' };
     }
     const targetUser = data.messages[targetUserIndex]!;
+    const failure = afterCommit && sessionEventRetryFailure(targetUser);
+    if (failure) return failure;
     const targetAssistant = anchoredAssistants[0]!;
     if (targetAssistant && (data.messages.indexOf(targetAssistant) <= targetUserIndex || !targetAssistant.runtimeTurnAnchor)) {
       return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'The Codex turn anchor does not match this user message' };
@@ -9651,7 +9665,7 @@ export async function rewindExternalConversation(
         restartSidecarForConversationMutation('source-stop-unconfirmed');
         return {
           success: true,
-          content: targetUser.content, desktopQuery: targetUser.desktopQuery,
+          content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope,
           attachments: targetUser.attachments,
           rewindScope: 'conversation-only',
           errorCode: 'restore_failed',
@@ -9674,7 +9688,7 @@ export async function rewindExternalConversation(
       }
       return {
         success: true,
-        content: targetUser.content, desktopQuery: targetUser.desktopQuery,
+        content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope,
         attachments: targetUser.attachments,
         rewindScope: 'conversation-only',
         ...(!restored.success ? {
@@ -9683,7 +9697,7 @@ export async function rewindExternalConversation(
         } : {}),
       };
     } catch (error) {
-      return { success: true, conversationCommitted: true, content: targetUser.content, desktopQuery: targetUser.desktopQuery, attachments: targetUser.attachments,
+      return { success: true, conversationCommitted: true, content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope, attachments: targetUser.attachments,
         rewindScope: 'conversation-only', errorCode: 'restore_failed', error: String(error) };
     }
   }, afterCommit);
@@ -13064,7 +13078,59 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 export { getExternalChannelSnapshot } from './external-session/turn-lifecycle';
 
 import { inboxHistoryRestrictions as activeRestrictions } from './external-session/interactive';
+import { parseLeadingSystemReminder, SESSION_EVENT_TAG } from '../../shared/systemReminder';
+
+// A recovered DSH operation may run before any new JS queue item is bound.
+// Re-read its journal and the exact Product turn, including consumed steers.
+// No replayed tool call can obtain authority from the next queued input.
+function dshHistoryRestrictions(): string[] {
+  if (getCurrentRuntimeType() !== 'dsh') return [];
+  const metadata = getBoundDshMetadata();
+  const pending = metadata?.pendingDshRootOperation;
+  const pair = getExternalActivePair();
+  const active = pair?.runtime.getActiveRootOperation?.(pair.process);
+  // Native resume can start producing events before the process handle
+  // and exact operation ID are published to this Sidecar.
+  if (!pair && isExternalLifecycleStarting()) return ['deny'];
+  if (!pending && !active) return [];
+  if (active && pending && active.clientOperationId !== pending.clientOperationId) return ['deny'];
+  const owner = active ?? pending;
+  const runtimeSessionId = metadata?.runtimeSessionId;
+  if (!owner?.clientUserMessageId || !owner.clientOperationId || !runtimeSessionId) return ['deny'];
+  const id = owner.clientUserMessageId;
+  const writer = getExternalProductContent()?.writer;
+  // A read-only prefix can contain the root yet omit consumed inputs. Native
+  // execution can continue, but the prefix cannot prove its read authority.
+  if (writer?.status.reason === 'invalid-history' || (metadata.transcriptFormat === 2 && !writer)) return ['deny'];
+  const messages = writer?.projection.messages;
+  const legacy = messages ? undefined : getExternalSessionMessagesSnapshot();
+  const root = messages?.get(id) ?? legacy?.find(m => m.id === id) ?? pending?.userMessage;
+  if (!root || root.id !== id || root.role !== 'user') return ['deny'];
+  const scopes = new Set<string>();
+  const include = (row: Pick<SessionMessage, 'metadata' | 'desktopQuery'> & {content:unknown}) => {
+    if (row.metadata?.historyScope !== undefined) scopes.add(row.metadata.historyScope);
+    else if (!row.desktopQuery && typeof row.content === 'string'
+      && parseLeadingSystemReminder(row.content).kind === SESSION_EVENT_TAG) scopes.add('deny');
+  };
+  include(root);
+  // A consumed steer can be restored directly from its journal before a
+  // Product turnId exists. The native operation anchor survives in V1 and V2.
+  for (const message of messages?.values() ?? legacy ?? []) {
+    if (message.role !== 'user' || message.id === id) continue;
+    const anchor = message.runtimeOperationAnchor;
+    if ((root.turnId && message.turnId === root.turnId)
+      || (anchor?.runtime === 'dsh' && anchor.runtimeSessionId === runtimeSessionId
+        && anchor.clientOperationId === owner.clientOperationId)) include(message);
+  }
+  // During recovery a native receipt can precede Product publication.
+  for (const input of metadata?.pendingDshInputs ?? []) include(input.userMessage);
+  return [...scopes];
+}
+
 export function inboxHistoryRestrictions(): string[] {
   const pending = pendingBackgroundTurnSettlement?.inboxMetas ?? [];
-  return [...activeRestrictions(), ...pending.map(meta => meta.historyScope ?? 'deny')];
+  const scopes = [...activeRestrictions(), ...dshHistoryRestrictions(), ...pending.map(meta => meta.historyScope ?? 'deny')];
+  const replay = externalRetryHistoryScope();
+  if (replay !== undefined) scopes.push(replay);
+  return [...new Set(scopes)];
 }

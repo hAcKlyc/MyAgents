@@ -11,6 +11,7 @@ import {
   getSessionMetadata,
   isHistoryVisibleSession,
   updateSessionMetadata,
+  withSessionReadSource,
 } from './SessionStore';
 import type { DispatchGuard } from './session-core/turn-queue';
 import { getSessionEngine } from './session-engine/selector';
@@ -85,19 +86,34 @@ async function hostContext(
   });
 }
 
-/** Never assign previously unclassified history to a peer based on a single live association. */
-export async function recordChatOwnership(id: string, channelId: string, sessionKey: string, fresh: boolean) {
+// IM publishes an empty V2 Session before the first enqueue (including
+// /new and settings rotation). metadataBirthPending has already been cleared.
+// Verify the actual product history, never a request-supplied freshness flag.
+async function emptyChatBirth(id: string) {
+  return withSessionReadSource(id, (format, snapshot) => {
+    const source = snapshot();
+    return format === 2 && source?.metadata.origin?.kind === 'agent-channel'
+      && !source.metadata.transcriptRecovery && 'projection' in source.rows
+      && source.rows.projection.messages.size === 0 && source.rows.projection.turns.size === 0;
+  });
+}
+
+export async function recordChatOwnership(id: string, channelId: string, sessionKey: string) {
   const result = await hostContext({ channelId, sessionKey });
   const binding = result.ok === true && result.sessionId === id ? result.binding : undefined;
   const scope = binding === 'primary' || peer(binding) ? binding : 'deny';
   const existing = getSessionMetadata(id);
   if (!existing || existing.historyScope === scope || existing.historyScope === 'deny') return;
-  const next = existing.historyScope || (!fresh && scope !== 'primary') ? 'deny' : scope;
-  const saved = await updateSessionMetadata(
-    id,
-    { historyScope: next },
-    (current) => current.historyScope === existing.historyScope,
-  );
+  const next = !existing.historyScope && (scope === 'primary' || (peer(scope) && await emptyChatBirth(id)))
+    ? scope : 'deny';
+  const saved = await updateSessionMetadata(id, { historyScope: next }, current => {
+    if (current.historyScope !== existing.historyScope) return false;
+    if (!peer(next)) return true;
+    const writer = getActiveSessionTranscript(id)?.writer;
+    return current.createdAt === existing.createdAt && current.origin?.kind === 'agent-channel'
+      && current.transcriptFormat === 2 && (!writer || (writer.status.reason !== 'invalid-history'
+        && writer.projection.messages.size === 0 && writer.projection.turns.size === 0));
+  });
   if (!saved && !(await updateSessionMetadata(id, { historyScope: 'deny' }, () => true))) {
     throw new Error('Could not isolate changed Session history');
   }
@@ -141,6 +157,10 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
     return reject;
   const queueId = engine.getExecutionTurnId();
   const turn = engine.getCurrentTurnIdentity();
+  // Native execution can outlive the JS queue and V1 has no product writer.
+  // Capture activity before awaiting the host. A missing boundary while busy
+  // must exclude this session, even when only a queued input is observable.
+  const executing = Boolean(queueId || turn || engine.isBusy() || activeBoundary(current));
   const task = turn?.owner.kind === 'task' ? turn.owner.id : undefined;
   const conversation = engine.getHistoryOrigin();
   const restrictions = [...engine.getHistoryRestrictions()];
@@ -197,7 +217,7 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
     delegation,
     current,
     scope: bound(delegation) ? 'personal' : delegation,
-    executing: Boolean(queueId || turn),
+    executing,
   };
 }
 

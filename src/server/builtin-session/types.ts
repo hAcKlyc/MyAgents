@@ -98,12 +98,7 @@ export type MessageWire = {
   sdkUuid?: string;
   sdkInputUuid?: string;
   attachments?: MessageWireAttachment[];
-  metadata?: {
-    clientRequestId?: string;
-    source: SessionSource;
-    sourceId?: string;
-    senderName?: string;
-  };
+  metadata?: import('../../shared/types/session-message').MessageSourceMetadata;
   usage?: MessageUsage;
   toolCount?: number;
   durationMs?: number;

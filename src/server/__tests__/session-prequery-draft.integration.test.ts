@@ -61,6 +61,31 @@ afterAll(() => {
 });
 
 describe('pre-query session draft visibility', () => {
+    it('records the same peer on successive metadata-first IM births without adopting old messages', async () => {
+        const client = await import('../utils/management-api-client');
+        const context = vi.spyOn(client, 'managementApi');
+        const { recordChatOwnership } = await import('../session-history');
+        const binding = 'peer:' + 'd'.repeat(64);
+        try {
+            for (const isOld of [false, false, true]) {
+                const meta = await store.createSession(home, { origin: {kind:'agent-channel',surface:'channel_message'},
+                    configSnapshotAt: '2026-12-17T00:00:00Z', projectId: 'project' });
+                expect(await store.publishSessionForHandoff(meta.id)).toBe(true);
+                context.mockResolvedValue({ok:true,sessionId:meta.id,binding});
+                const {cursor} = await store.loadSessionTranscript(meta.id);
+                const claim = () => recordChatOwnership(meta.id, 'channel', 'group');
+                if (!isOld) await claim();
+                expect(await store.appendSessionMessages(meta.id, cursor, [
+                    {id:'message',role:'user',timestamp:'t',content:'history'},
+                ])).toMatchObject({ok:true});
+                await claim();
+                expect(store.getSessionMetadata(meta.id)?.historyScope).toBe(isOld ? 'deny' : binding);
+            }
+        } finally {
+            context.mockRestore();
+        }
+    });
+
     it.each(visibilityFixture.cases)('matches Rust visibility for $name', ({ patch, visible }) => {
         const metadata = { ...visibilityFixture.base, ...patch } as SessionMetadata;
         expect(store.isHistoryVisibleSession(metadata)).toBe(visible);

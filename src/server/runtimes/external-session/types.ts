@@ -210,6 +210,7 @@ export interface ExternalAssistantSnapshotState {
 }
 
 export interface ExternalSendContext {
+  retryHistoryScope?: string;
   channelPrimaryReminder?: boolean;
   siblingBoard?: PreparedSiblingBoard;
   workerUpdate?: PreparedWorkersUpdate;

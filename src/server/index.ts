@@ -1485,7 +1485,9 @@ async function routeAdminApi(
   const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
     'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
   const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
-    'cron/start', 'cron/run-now'].includes(route);
+    'cron/start', 'cron/run-now'].includes(route)
+    // Running recurring tasks are resumed by the scheduler after restart.
+    || (route === 'task/update-status' && payload.status === 'running');
   let historyScope: string | undefined;
   if (delegated || trigger) {
     const taskId = route === 'task/start' || route.startsWith('cron/') ? payload.taskId : payload.id;
@@ -10687,8 +10689,6 @@ async function main() {
 
             requestEntry.channelInbound = normalizeImInbound(payload);
             requestEntry.admittedChannel = await admitChannelOrigin(requestEntry.channelInbound);
-            const priorSession = engine.getCurrentSessionContext().sessionId;
-            const newChat = payload.metadataBirthPending === true || !priorSession || !getSessionMetadata(priorSession);
             const finalMessage = payload.message || '';
 
             if (engine.kind === 'builtin') {
@@ -10722,7 +10722,7 @@ async function main() {
             const inbound = requestEntry.channelInbound;
             if (productSessionId && snapshotMetaForConfig && inbound?.originSessionKey) {
               const { recordChatOwnership } = await import('./session-history');
-              await recordChatOwnership(productSessionId, inbound.channelId, inbound.originSessionKey, newChat);
+              await recordChatOwnership(productSessionId, inbound.channelId, inbound.originSessionKey);
             }
 
             // Dispatch to runtime through SessionEngine. The route keeps IM
@@ -10820,7 +10820,7 @@ async function main() {
             if (currentSessionId) {
               if (inbound?.originSessionKey && (!snapshotMetaForConfig || currentSessionId !== productSessionId)) {
                 const { recordChatOwnership } = await import('./session-history');
-                await recordChatOwnership(currentSessionId, inbound.channelId, inbound.originSessionKey, newChat);
+                await recordChatOwnership(currentSessionId, inbound.channelId, inbound.originSessionKey);
               }
               const sessionMeta = getSessionMetadata(currentSessionId);
               if (sessionMeta && !sessionMeta.source) {

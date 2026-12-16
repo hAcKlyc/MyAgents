@@ -1,6 +1,7 @@
 //! Message evidence for the CLI. Uses the existing Session index and its
 //! commit fingerprints. Never evaluate a free-form Tantivy query from the CLI.
 use super::*;
+use crate::utils::system_reminder::reminder_whitespace;
 use myagents_agent_network_protocol::budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,18 +61,25 @@ fn visible_text(m: &Value) -> Option<(String, bool)> {
         if !text.trim().is_empty() {
             return Some((text, false));
         }
+        if crate::utils::system_reminder::leading_system_reminder_kind(raw)
+            != Some("myagents-session-event")
+        {
+            return None;
+        }
         let body = raw
-            .trim_start()
+            .trim_start_matches(reminder_whitespace)
             .strip_prefix("<system-reminder>")?
             .split_once("</system-reminder>")?
             .0
-            .trim_start();
+            .trim_start_matches(reminder_whitespace);
         let (attrs, rest) = body
             .strip_prefix("<myagents-session-event")?
             .split_once('>')?;
-        if !attrs
-            .split_whitespace()
-            .any(|s| s == "type=\"send.request\"")
+        // Node uses the first type attribute, including on malformed old events.
+        if attrs
+            .split(reminder_whitespace)
+            .find(|s| s.starts_with("type=\""))
+            != Some("type=\"send.request\"")
         {
             return None;
         }
@@ -80,7 +88,7 @@ fn visible_text(m: &Value) -> Option<(String, bool)> {
             .1
             .split_once("</payload>")?
             .0
-            .trim();
+            .trim_matches(reminder_whitespace);
         return (!payload.is_empty()).then(|| (payload.to_owned(), true));
     }
     if m["role"] != "assistant" {
@@ -88,10 +96,10 @@ fn visible_text(m: &Value) -> Option<(String, bool)> {
     }
     let parsed: Value;
     let blocks = if let Some(s) = raw.as_str() {
-        if !s.trim_start().starts_with('[') || !s.contains("\"type\"") {
+        if !s.trim_start_matches(reminder_whitespace).starts_with('[') || !s.contains("\"type\"") {
             return Some((s.to_owned(), false));
         }
-        parsed = serde_json::from_str(s).ok()?;
+        parsed = serde_json::from_str(s.trim_matches(reminder_whitespace)).ok()?;
         parsed.as_array()?
     } else {
         raw.as_array()?
@@ -105,11 +113,21 @@ fn visible_text(m: &Value) -> Option<(String, bool)> {
     Some((texts.join("\n\n"), false))
 }
 
+// Anchors round-trip unchanged through historyRead and the wire's JS
+// string limits. Never emit an ID which the next command would normalize.
+fn valid_anchor(m: &Value) -> bool {
+    m["id"].as_str().is_some_and(|id| {
+        !id.is_empty()
+            && id.trim_matches(reminder_whitespace) == id
+            && id.encode_utf16().count() <= 256
+    })
+}
+
 pub(super) fn damaged(m: &Value) -> bool {
     if m["silentHeartbeat"] == true || !(m["role"] == "user" || m["role"] == "assistant") {
         return false;
     }
-    m["id"].as_str().is_none_or(str::is_empty)
+    !valid_anchor(m)
         || (m["role"] == "assistant" && visible_text(m).is_none())
         || (m["role"] == "user" && !m["content"].is_string())
 }
@@ -118,7 +136,7 @@ pub(super) fn project(m: &Value, legacy: Option<&str>, order: usize) -> (String,
     let Some((text, collaboration)) = visible_text(m) else {
         return Default::default();
     };
-    if text.trim().is_empty() || m["id"].as_str().is_none_or(str::is_empty) {
+    if text.trim().is_empty() || !valid_anchor(m) {
         return Default::default();
     }
     let turn = m["turnId"]
@@ -129,7 +147,10 @@ pub(super) fn project(m: &Value, legacy: Option<&str>, order: usize) -> (String,
     let evidence = Evidence {
         turn,
         order,
-        time: m["timestamp"].as_str().map(str::to_owned),
+        time: m["timestamp"]
+            .as_str()
+            .filter(|t| t.encode_utf16().count() <= 128)
+            .map(str::to_owned),
         state: m["transcriptState"]
             .as_str()
             .filter(|s| matches!(*s, "streaming" | "interrupted"))

@@ -44,6 +44,8 @@ export type SessionEngineKind = 'builtin' | 'integrated' | 'external';
 export type { PermissionMode } from '../agent-session';
 
 export type DesktopMessageRequest = {
+  /** Only the rewind owner can supply this restriction. */
+  retryHistoryScope?: string;
   desktopQuery?: import("../../shared/agentMentions").DesktopQueryDraft;
   agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext;
   /** Product-only primary context supplied by the Goal owner, never raw XML. */
@@ -361,6 +363,7 @@ export type SessionEngineLiveOverlay = {
 };
 
 export type CapabilityOperationResult = {
+  retryHistoryScope?: string;
   desktopQuery?: import("../../shared/agentMentions").DesktopQueryDraft;
   conversationCommitted?: boolean;
   retryQueued?: boolean;

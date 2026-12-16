@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   manage: vi.fn(),
   store: vi.fn(),
   transcript: vi.fn(),
+  snapshot: vi.fn(),
   get: vi.fn(),
   list: vi.fn(),
   update: vi.fn(),
@@ -15,6 +16,7 @@ vi.mock('./SessionStore', () => ({
   getAllSessionMetadata: mocks.store,
   getSessionMetadata: (id: string) => mocks.store().find((row: { id: string }) => row.id === id),
   getActiveSessionTranscript: mocks.transcript,
+  withSessionReadSource: mocks.snapshot,
   isHistoryVisibleSession: (row: { hidden?: boolean }) => !row.hidden,
   updateSessionMetadata: mocks.update,
 }));
@@ -56,6 +58,7 @@ const rows = [
 const engine = {
   getCurrentSessionContext: () => ({ sessionId: 'a' }),
   getExecutionTurnId: () => 'queue',
+  isBusy: () => false,
   getHistoryRestrictions: () => [] as string[],
   getHistoryOrigin: () => null,
   getNotificationConversation: () => ({channelId:'default',sessionKey:'not-an-inbound-origin'}),
@@ -206,6 +209,28 @@ describe('history callers, workspace and snapshot routing', () => {
       expect.objectContaining({allowed:['past']}),expect.anything());
     expect((await handleHistoryRoute('session/get',{sessionId:'a'},local)).success).toBe(false);
   });
+  it('claims only verified empty V2 chat births, including /new after metadata publication', async () => {
+    const metadata = row('a', { origin: {kind:'agent-channel'}, transcriptFormat:2, configSnapshotAt:'ready' });
+    mocks.store.mockReturnValue([metadata]);
+    const projection = {messages:new Map(), turns:new Map()};
+    mocks.transcript.mockReturnValue({writer:{projection,status:{}}});
+    mocks.snapshot.mockImplementation((_id, read) => read(2, () => ({metadata,rows:{projection}})));
+    mocks.update.mockImplementation((_id,_patch,guard) => guard(metadata));
+    await recordChatOwnership('a','connection','key');
+    expect(mocks.update).toHaveBeenLastCalledWith('a',{historyScope:peer},expect.any(Function));
+    projection.messages.set('old',{});
+    await recordChatOwnership('a','connection','key');
+    expect(mocks.update).toHaveBeenLastCalledWith('a',{historyScope:'deny'},expect.any(Function));
+    projection.messages.clear();
+    mocks.snapshot.mockImplementation((_id, read) => {
+      const fresh = read(2, () => ({metadata,rows:{projection}}));
+      projection.turns.set('concurrent',{});
+      return fresh;
+    });
+    await recordChatOwnership('a','connection','key');
+    expect(mocks.update).toHaveBeenLastCalledWith('a',{historyScope:'deny'},expect.any(Function));
+  });
+
   it('never widens auth for a worker, inactive channel or reused binding', async () => {
     expect(intersectHistoryScopes(['personal', peer, peer])).toBe(peer);
     for (const value of ['deny', undefined, other, 'peer:invalid'])
@@ -219,11 +244,14 @@ describe('history callers, workspace and snapshot routing', () => {
     }
     mocks.manage.mockResolvedValue(host);
     mocks.update.mockResolvedValue(true);
-    await recordChatOwnership('personal', 'connection', 'key', false);
+    await recordChatOwnership('personal', 'connection', 'key');
     expect(mocks.update).toHaveBeenCalledWith('personal', { historyScope: 'deny' }, expect.any(Function));
   });
-  it('fails closed when no running root can be proven', async () => {
+  it.each(['queue', 'native recovery'])('fails closed without a provable running root (%s)', async mode => {
     mocks.transcript.mockReturnValue(undefined);
+    if (mode === 'native recovery') {
+      mocks.engine.mockReturnValue({...engine, getExecutionTurnId: () => null, isBusy: () => true});
+    }
     expect(await search({ sessionId: 'current', query: 'x' })).toMatchObject({
       code: 'SESSION_TURN_UNKNOWN',
     });
@@ -234,6 +262,13 @@ describe('history callers, workspace and snapshot routing', () => {
       expect.objectContaining({ uncertain: true, allowed: ['past'] }),
       expect.anything(),
     );
+  });
+  it('includes an idle session without a product writer after recovery finishes', async () => {
+    mocks.engine.mockReturnValue({...engine, getExecutionTurnId: () => null});
+    mocks.transcript.mockReturnValue(undefined);
+    expect(await search({sessionId:'current', query:'x'})).toMatchObject({success:true});
+    expect(mocks.manage).toHaveBeenCalledWith('/api/session/search', 'POST',
+      expect.objectContaining({allowed:['a'], uncertain:false}), expect.anything());
   });
   it('accepts explicit external targets, keeps stable projects and uniquely owned legacy paths', async () => {
     for (const args of [{ query: 'x' }, { query: 'x', sessionId: 'current' }])

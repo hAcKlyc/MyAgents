@@ -1074,7 +1074,7 @@ mod tests {
         })
         .to_string();
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
-        file.write_all(partial.as_bytes()).unwrap();
+        file.write_all(&partial.as_bytes()[..partial.len() - 1]).unwrap();
         drop(file);
 
         assert_eq!(index.reindex_one(session_id).errors, 0);
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(index.search("latercompleted", 10).unwrap().total_count, 0);
 
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
-        file.write_all(b"\n").unwrap();
+        file.write_all(b"}\n").unwrap();
         drop(file);
 
         assert_eq!(index.reindex_one(session_id).errors, 0);

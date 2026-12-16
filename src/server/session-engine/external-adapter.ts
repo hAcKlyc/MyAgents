@@ -452,6 +452,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
           clientRequestId: request.clientRequestId,
           asyncQuestionReply: request.asyncQuestionReply,
           desktopQuery: request.desktopQuery,
+          retryHistoryScope: request.retryHistoryScope,
           workspacePath: request.workspacePath,
           scenario: request.scenario,
           analyticsSource: request.analyticsSource,

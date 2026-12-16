@@ -673,7 +673,11 @@ class FakeRuntime implements AgentRuntime {
     this.timers.clear();
   }
 
+  onPlaying?: (message: string) => void;
+  onCompleting?: (message: string) => void;
+
   private playTurn(message: string): void {
+    this.onPlaying?.(message);
     this.sentMessages.push(message);
     const script = this.scripts.shift() ?? {
       kind: 'success',
@@ -797,6 +801,7 @@ class FakeRuntime implements AgentRuntime {
           }
         : event;
     if (event.kind === 'turn_complete') {
+      this.onCompleting?.(this.sentMessages.at(-1)!);
       this.activeRootOperation = null;
       this.activeRootRealtimeSteerEligible = false;
     }
@@ -9075,7 +9080,35 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('queues a new Product turn behind the exact active DSH operation recovered on resume', async () => {
+  it('denies history when a damaged DSH prefix retains only the active root', async () => {
+    const sessionId = 'session-dsh-incomplete-recovery';
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'dsh',
+      recoveredActiveRoot: { clientOperationId: 'before-restart', clientUserMessageId: 'root' } });
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, {recursive:true});
+    const store = harness.sessionStore;
+    await store.saveSessionMetadata(createSessionMetadata(workspacePath, {
+      id: sessionId, runtimeBinding: createDshBinding('darwin-arm64'),
+      runtimeSessionId: `runtime-` + sessionId, configSnapshotAt: '2026-08-30T00:00:00.000Z',
+    }));
+    const {cursor} = await store.loadSessionTranscript(sessionId);
+    expect(await store.appendSessionMessages(sessionId, cursor, [
+      { id:'root', role:'user', content:'personal root', timestamp:'2026-08-30T00:00:00.000Z' },
+    ])).toMatchObject({ok:true});
+    expect(await store.publishSessionForHandoff(sessionId)).toBe(true);
+    const path = join(harness.home, '.myagents', 'sessions-v2', sessionId + '.jsonl');
+    writeFileSync(path, '{"invalid":"batch"}\n', {flag:'a'});
+    const scenario = {type:'desktop' as const};
+    expect(await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
+      .toMatchObject({success:true});
+    await harness.externalSession.prewarmExternalSession({sessionId,workspacePath,scenario});
+    const writer = store.getActiveSessionTranscript(sessionId)!.writer;
+    expect(writer.status.reason).toBe('invalid-history');
+    expect(writer.projection.messages.has('root')).toBe(true);
+    expect(harness.engine.getHistoryRestrictions()).toEqual(['deny']);
+  });
+
+  it.each(['turn', 'receipt'] as const)('queues a new Product turn behind the exact active DSH operation recovered on resume (%s)', async source => {
     const harness = await createHarness(
       [
         {
@@ -9094,6 +9127,14 @@ describe('external SessionEngine with fake runtime', () => {
       },
     );
     const sessionId = 'session-dsh-active-takeover';
+    const scope = 'peer:' + 'f'.repeat(64);
+    const observed = new Map<string, string[]>();
+    harness.runtime.onPlaying = message => {
+      observed.set(message, harness.engine.getHistoryRestrictions());
+    };
+    harness.runtime.onCompleting = message => {
+      if (message === '__recovered_active_turn__') observed.set('resumed', harness.engine.getHistoryRestrictions());
+    };
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
     await harness.sessionStore.saveSessionMetadata(
@@ -9112,6 +9153,17 @@ describe('external SessionEngine with fake runtime', () => {
           id: 'user-before-restart',
           role: 'user',
           content: 'work that survived the Host restart',
+          turnId:'recovered-turn', metadata:{source:'desktop',historyScope:scope},
+          timestamp: '2026-08-30T00:00:00.000Z',
+        },
+        {
+          id:'steer-before-restart', role:'user',
+          // A consumed receipt re-inserts the journaled row before turnId assignment.
+          ...(source === 'turn' ? {turnId:'recovered-turn'} : {runtimeOperationAnchor:{
+            runtime:'dsh' as const, runtimeSessionId:'runtime-dsh-active-takeover',
+            clientOperationId:'operation-before-restart',
+          }}),
+          metadata:{source:'desktop',historyScope:'deny'}, content:'restricted insertion',
           timestamp: '2026-08-30T00:00:00.000Z',
         },
       ]),
@@ -9144,8 +9196,12 @@ describe('external SessionEngine with fake runtime', () => {
       '__recovered_active_turn__',
       'run only after recovered work',
     ]);
+    expect(observed.get('__recovered_active_turn__')).toEqual(['deny']);
+    expect(observed.get('resumed')).toEqual([scope, 'deny']);
+    expect(observed.get('run only after recovered work')).toEqual([]);
     expect((await harness.sessionStore.getSessionData(sessionId))?.messages).toEqual([
       expect.objectContaining({ id: 'user-before-restart', role: 'user' }),
+      expect.objectContaining({ id: 'steer-before-restart', role: 'user' }),
       expect.objectContaining({
         role: 'assistant',
         content: expect.stringContaining('recovered turn finished'),
@@ -9180,6 +9236,12 @@ describe('external SessionEngine with fake runtime', () => {
       { runtimeType: 'dsh' },
     );
     const sessionId = 'session-dsh-queued-recovery';
+    const historyScope = 'peer:' + 'd'.repeat(64);
+    const scopesByInput = new Map<string, string[]>();
+    harness.runtime.onPlaying = message => scopesByInput.set(message, harness.engine.getHistoryRestrictions());
+    harness.runtime.onCompleting = message => {
+      if (message === '__recovered_active_turn__') scopesByInput.set('resumed', harness.engine.getHistoryRestrictions());
+    };
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
 
@@ -9189,6 +9251,8 @@ describe('external SessionEngine with fake runtime', () => {
         workspacePath,
         'operation before process stop',
       ),
+      retryHistoryScope: historyScope,
+      turnBoundaryOnly: true,
       permissionMode: 'approval-required',
     });
     await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
@@ -9234,6 +9298,11 @@ describe('external SessionEngine with fake runtime', () => {
       '__recovered_active_turn__',
       'run after exact recovery',
     ]);
+    expect(scopesByInput.get('operation before process stop')).toEqual([historyScope]);
+    expect(scopesByInput.get('__recovered_active_turn__')).toEqual(['deny']);
+    expect(scopesByInput.get('resumed')).toEqual([historyScope]);
+    expect(scopesByInput.get('run after exact recovery')).toEqual([]);
+    expect(harness.engine.getHistoryRestrictions()).toEqual([]);
     expect(
       broadcastEvents.filter(
         (item) =>

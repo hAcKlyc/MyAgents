@@ -1,0 +1,113 @@
+[
+  {
+    "message": {
+      "id": "m0",
+      "role": "user",
+      "content": "<system-reminder><myagents-session-event-extra type=\"send.request\"><payload>quoted</payload></myagents-session-event></system-reminder>"
+    },
+    "visible": null
+  },
+  {
+    "message": {
+      "id": "m1",
+      "role": "user",
+      "content": "<system-reminder><myagents-session-event type=\"send.result\" type=\"send.request\"><payload>quoted</payload></myagents-session-event></system-reminder>"
+    },
+    "visible": null
+  },
+  {
+    "message": {
+      "id": "m2",
+      "role": "user",
+      "content": "<system-reminder><myagents-session-event type=\"send.request\"><payload>quoted</payload></myagents-session-event></system-reminder>"
+    },
+    "visible": "quoted"
+  },
+  {
+    "message": {
+      "id": "  ",
+      "role": "user",
+      "content": "no anchor"
+    },
+    "visible": null,
+    "damaged": true
+  },
+  {
+    "message": {
+      "id": " m",
+      "role": "user",
+      "content": "no anchor"
+    },
+    "visible": null,
+    "damaged": true
+  },
+  {
+    "message": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "role": "user",
+      "content": "no anchor"
+    },
+    "visible": null,
+    "damaged": true
+  },
+  {
+    "message": {
+      "id": "literal",
+      "role": "user",
+      "content": "[{\"type\":\"text\",\"text\":\"literal\"}]"
+    },
+    "visible": "[{\"type\":\"text\",\"text\":\"literal\"}]",
+    "damaged": false
+  },
+  {
+    "message": {
+      "id": "assistant",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "secret"
+        },
+        {
+          "type": "text",
+          "text": "answer"
+        }
+      ]
+    },
+    "visible": "answer",
+    "damaged": false
+  },
+  {
+    "message": {
+      "id": "bad",
+      "role": "assistant",
+      "content": "[{\"type\":\"text\","
+    },
+    "visible": null,
+    "damaged": true
+  },
+  {
+    "message": {
+      "id": "hidden-0",
+      "role": "user",
+      "content": "﻿<system-reminder>hidden</system-reminder>"
+    },
+    "visible": null
+  },
+  {
+    "message": {
+      "id": "hidden-1",
+      "role": "user",
+      "content": "<system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder><system-reminder>secret</system-reminder>"
+    },
+    "visible": null
+  },
+  {
+    "message": {
+      "id": "hidden-2",
+      "role": "user",
+      "content": "<system-reminder>x</system-reminder><system-reminder><LITERAL_TAIL version=\"1\"/></system-reminder><system-reminder>secret</system-reminder>"
+    },
+    "visible": null
+  }
+]

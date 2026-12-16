@@ -1219,6 +1219,71 @@ it.each(['original', 'retained', 'removed'])('preserves local file restoration w
   expect(response.error).toContain('injected persistence failure');
 });
 
+it.each([false, true])('refuses an automatic receipt before retry can truncate history (worker update %s)', async updated => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, {runtime:'builtin'});
+  await agent.initializeAgent(workspace, null, meta.id, {preWarmDisabled:true});
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const {renderSessionEventPrompt} = await import('../inbox/session-event');
+  const {appendWorkspaceWorkersUpdate, WorkspaceWorkersCursor} = await import('../session-engine/workspace-workers-cursor');
+  const event = renderSessionEventPrompt({type:'send.result', version:1, status:'ok', payload:'automatic receipt',
+    eventId:'original-result', createdAt:'2026-12-17', targetSessionId:meta.id, sourceSessionId:'caller'});
+  const input = await engine.enqueueInboxMessage({
+    text:updated ? appendWorkspaceWorkersUpdate(event,new WorkspaceWorkersCursor(() => [],true).prepare(),true) : event,
+    sessionId:meta.id, workspacePath:workspace,
+    inboxMeta:{fromSessionId:'caller',fromLabel:'Caller',replyBack:false,
+      originalMessageId:'event',originalSnippet:'result',historyScope:'deny'},
+  });
+  expect(input.error).toBeUndefined();
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toContain('answer 1'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(await store.getActiveSessionTranscript(meta.id)!.writer.flush()).toBe(true);
+  const original = (await store.getSessionData(meta.id))!.messages;
+  expect(original).toHaveLength(2);
+  expect(await engine.retryUserMessage(original[0].id)).toMatchObject({success:false, status:409});
+  expect((await store.getSessionData(meta.id))!.messages).toEqual(original);
+  expect(state.rewindFiles).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('keeps a chat delegation restricted across desktop retry (worker update %s)', async updated => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, {runtime:'builtin'});
+  await agent.initializeAgent(workspace, null, meta.id, {preWarmDisabled:true});
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const scope = 'peer:' + 'a'.repeat(64);
+  const observed: string[][] = [];
+  state.beforeResult.mockImplementation(() => { observed.push(engine.getHistoryRestrictions()); });
+  const {renderSessionEventPrompt} = await import('../inbox/session-event');
+  const {appendWorkspaceWorkersUpdate, WorkspaceWorkersCursor} = await import('../session-engine/workspace-workers-cursor');
+  const {projectSessionTextMessage} = await import('../session-text-projection');
+  const event = renderSessionEventPrompt({ type:'send.request',version:1,sourceNotification:'auto',
+    eventId:'original-event',createdAt:'2026-12-17',targetSessionId:meta.id,sourceSessionId:'caller',
+    payload:'delegated request' });
+  const input = await engine.enqueueInboxMessage({
+    text:updated ? appendWorkspaceWorkersUpdate(event,new WorkspaceWorkersCursor(() => [],true).prepare(),true) : event,
+    sessionId:meta.id, workspacePath:workspace,
+    inboxMeta:{fromSessionId:'caller',fromLabel:'Caller',replyBack:false,
+      originalMessageId:'event',originalSnippet:'request',historyScope:scope},
+  });
+  expect(input.error).toBeUndefined();
+  await vi.waitFor(() => expect(observed).toEqual([[scope]]));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(await store.getActiveSessionTranscript(meta.id)!.writer.flush()).toBe(true);
+  const original = (await store.getSessionData(meta.id))!.messages[0];
+  expect(original.metadata?.historyScope).toEqual(scope);
+  expect(await engine.retryUserMessage(original.id)).toMatchObject({ success:true, retryQueued:true });
+  await vi.waitFor(() => expect(observed).toEqual([[scope],[scope]]));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const replay = (await store.getSessionData(meta.id))!.messages[0];
+  expect(replay.metadata?.historyScope).toEqual(scope);
+  expect(replay.content).toContain('source_notification="none"');
+  expect(replay.content).not.toContain('original-event');
+  expect(projectSessionTextMessage(replay)?.content).toBe('delegated request');
+  expect((await store.getSessionData(meta.id))!.historyScope).toBeUndefined();
+});
+
 it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinary send admission', async format => {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);

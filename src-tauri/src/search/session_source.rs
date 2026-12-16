@@ -213,7 +213,9 @@ pub(super) fn read(
         ends_with_newline: false,
     };
     let mut append = false;
-    if let Some(previous) = previous.filter(|s| !s.json_snapshot && (!legacy || s.legacy.is_some()))
+    let mut incomplete = false;
+    if let Some(previous) =
+        previous.filter(|s| !s.json_snapshot && (!legacy || (s.legacy.is_some() && !s.unreadable)))
     {
         let len = source.file.metadata().map_err(|e| e.to_string())?.len();
         if len >= previous.bytes && source.matches(previous).map_err(|e| e.to_string())? {
@@ -242,10 +244,12 @@ pub(super) fn read(
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        // The legacy cold reader also accepts a complete final JSON object
-        // without a newline. Never extend that row as an append boundary.
-        if end != bytes.len() && (append || serde_json::from_slice::<Value>(&bytes[end..]).is_err())
-        {
+        // SessionStore accepts a complete object without LF. The next
+        // growth will be a full replay since the prefix does not end in LF.
+        incomplete = end != bytes.len()
+            && !bytes[end..].iter().all(u8::is_ascii_whitespace)
+            && serde_json::from_slice::<Value>(&bytes[end..]).is_err();
+        if incomplete {
             ulog_warn!(
                 "[search] Incomplete legacy tail for {} at byte {}",
                 id,
@@ -253,7 +257,7 @@ pub(super) fn read(
             );
             bytes.truncate(end);
         }
-        if append && bytes.is_empty() {
+        if append && bytes.is_empty() && !incomplete {
             return Ok(None);
         }
         source.digest.update(&bytes);
@@ -286,7 +290,7 @@ pub(super) fn read(
             if *append {
                 stamp.legacy = previous.and_then(|s| s.legacy.clone());
             }
-            *append && previous.is_some_and(|s| s.unreadable)
+            incomplete
         }
         Change::V2 { transcript, .. } => transcript.tail != session_transcript::Tail::Clean,
     };
@@ -327,8 +331,12 @@ pub(super) fn still_current(
     if !source.matches(stamp).unwrap_or(false) {
         return false;
     }
-    if !v2 || source.file.metadata().is_ok_and(|m| m.len() == stamp.bytes) {
+    if source.file.metadata().is_ok_and(|m| m.len() == stamp.bytes) {
         return true;
+    }
+    if !v2 {
+        // An append to an unterminated row can invalidate that row.
+        return stamp.bytes == 0 || source.ends_with_newline;
     }
     // A running Session often appends while a page is being collected. Replay
     // just that candidate to reject changes to any prior message.

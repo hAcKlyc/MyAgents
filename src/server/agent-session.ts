@@ -1,3 +1,4 @@
+import { sessionEventRetryFailure } from './session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor, type PreparedWorkersUpdate } from './session-engine/workspace-workers-cursor';
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
@@ -158,7 +159,7 @@ import { TranscriptPresentation } from './session-transcript/presentation';
 import type { ProductTranscriptContent } from './session-transcript/content';
 import { projectTranscriptToolInput, toStoredTranscriptMessage, type TranscriptObject } from '../shared/sessionTranscript';
 import { firePostTurnTitleHook } from './turn-hooks';
-import { createSessionMetadata, type SessionMetadata, type SessionMessage, type MessageAttachment, type SessionSource, type TurnAnalyticsSource } from './types/session';
+import { createSessionMetadata, type SessionMetadata, type SessionMessage, type MessageAttachment, type TurnAnalyticsSource } from './types/session';
 import { originFromTurnAttribution } from '../shared/session-origin';
 import type { SessionOrigin } from '../shared/session-origin';
 import {
@@ -8992,7 +8993,7 @@ export async function enqueueUserMessage(
   // #324 — reasoning effort setting ('default' | level). undefined = caller
   // doesn't manage effort (cron/IM/heartbeat) → current session value stays.
   reasoningEffort?: string,
-  metadata?: { source: SessionSource; sourceId?: string; senderName?: string; clientRequestId?: string },
+  metadata?: MessageWire['metadata'],
   // Pattern A — IM trace ID. Forwarded from /api/im/chat (Rust generates at edge).
   // Desktop / cron / heartbeat callers omit this — those paths get no IM identity.
   requestId?: string,
@@ -9976,6 +9977,7 @@ export async function enqueueUserMessage(
   const admissionCallbacks = takeAdmissionCallbacks();
   const queueItem: MessageQueueItem = {
     id: queueId,
+    metadata,
     message: { role: 'user', content: contentBlocks },
     messageText: trimmed,
     wasQueued: false,
@@ -10650,6 +10652,9 @@ export function retryBuiltinUserMessage(
     if (isProviderSuspended(providerId ?? configState.currentProviderEnv?.providerId)) {
       return { success: false, status: 409, error: 'Antigravity 订阅暂不可用，请选择其他模型供应商。' };
     }
+    const target = getBuiltinMessages().find(row => row.id === userMessageId && row.role === 'user');
+    const failure = target && sessionEventRetryFailure(target);
+    if (failure) return failure;
     const result = await rewindSession(userMessageId);
     return result.success ? replay(result) : result;
   });
@@ -10662,6 +10667,7 @@ export async function rewindSession(userMessageId: string): Promise<{
   content?: string;
   attachments?: MessageWire['attachments'];
   desktopQuery?: import("../shared/agentMentions").DesktopQueryDraft;
+  retryHistoryScope?: string;
   skippedLinks?: number;
   fileRewindStatus?: FileRewindStatus;
 }> {
@@ -10777,6 +10783,7 @@ export async function rewindSession(userMessageId: string): Promise<{
       success: true as const,
       content: removedContent,
       desktopQuery: targetMessage.desktopQuery,
+      retryHistoryScope: targetMessage.metadata?.historyScope,
       attachments: removedAttachments,
       fileRewindStatus,
       ...(skippedLinks > 0 ? { skippedLinks } : {}),
@@ -14562,7 +14569,8 @@ async function* messageGenerator(
         }
         item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
         const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
-        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder || item.inputSource === 'inbox';
+        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder
+          || item.inputSource === 'inbox' || item.analyticsOrigin?.kind === 'session-inbox';
         const content = item.message.content;
         const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
         // An IM group or combined media message is not a direct session command.

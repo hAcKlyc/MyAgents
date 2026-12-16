@@ -128,8 +128,10 @@ export function projectSessionTextMessage(
   const identity = {
     id: message.id,
     role: message.role,
-    timestamp: message.timestamp,
-    ...(message.turnId ? { turnId: message.turnId } : {}),
+    // V1 messages can predate timestamps. The get contract represents an
+    // unknown time as an empty string, never a synthesized date.
+    timestamp: typeof message.timestamp === 'string' && message.timestamp.length <= 128 ? message.timestamp : '',
+    ...(message.turnId && message.turnId.length <= 256 ? { turnId: message.turnId } : {}),
     ...(message.transcriptState
       ? { transcriptState: message.transcriptState }
       : {}),
@@ -148,7 +150,8 @@ export function mergeSessionMessagesByIdentity(
   memoryMessages: SessionMessage[] | undefined,
   streamingMessage: SessionMessage | null | undefined,
 ): SessionMessage[] {
-  const identifiable = (message: SessionMessage) => typeof message?.id === 'string' && Boolean(message.id.trim());
+  const identifiable = (message: SessionMessage) => typeof message?.id === 'string'
+    && message.id.length > 0 && message.id.length <= 256 && message.id.trim() === message.id;
   const merged = diskMessages.filter(identifiable);
   const indexById = new Map(
     merged.map((message, index) => [message.id, index]),

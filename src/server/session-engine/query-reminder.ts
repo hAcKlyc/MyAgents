@@ -23,6 +23,10 @@ import type { DesktopMessageRequest } from "./types";
 export async function prepareDesktopQuery(
   request: DesktopMessageRequest,
 ): Promise<{ request: DesktopMessageRequest; needsReselect: boolean }> {
+  // The retry owner has already rebuilt a one-way collaboration event.
+  // Treating its XML as typed desktop input would expose it as literal text.
+  if (request.retryHistoryScope !== undefined && request.analyticsOrigin?.kind === 'session-inbox')
+    return { request, needsReselect: false };
   // Typed product context carries its admission contract, including older
   // annotations created before requirements were persisted. Never infer from XML.
   const requiredSystemSkill =
