@@ -218,7 +218,7 @@ OpenClaw 第三方渠道运行在独立 Node 进程中，绝不加载进 Rust �
 
 ### 9.1 Heartbeat 路由与执行
 
-- **Agent 助理模式**：`AgentInstance` 持有单一 Heartbeat 运行器，定时 tick 与 `/api/im/wake` 取得已发布的主对话经 `SessionEngine` 唤醒（携带预期 Session、Sidecar 代次与手动文本，就绪后由 Rust 复核角色、开关与代次）。无在线 IM 绑定时仍可执行；非静默成功回复按各在线绑定渠道的发送设置分发；主对话换新后已入队轮次继续归属原 Session。归档或退出助理模式时停止运行器。
+- **Agent 助理模式**由 `AgentInstance` 持有单一 Heartbeat 运行器。定时 tick 与 `/api/im/wake` 取得已发布的主对话，经 `SessionEngine` 唤醒，携带预期 Session、Sidecar 代次与手动文本。就绪后由 Rust 复核工作区可见性、角色、开关与代次。无在线 IM 绑定时仍可执行。非静默成功回复按各在线绑定渠道的发送设置分发。主对话换新后已入队轮次继续归属原 Session。隐藏、归档或退出助理模式时停止个人运行器。隐藏的 Project 保留身份占用，恢复可见后按原配置重新协调。单纯的可见性变化在写锁释放后调用 `cmd_reconcile_agent_heartbeat`，只协调心跳运行器，保留已有 IM 绑定。
 - **按私聊选址模式（如 Team AI）**：复用 `lastActivePrivateTarget { channelId, sessionKey }`（仅由真实私聊消息或交接更新，群聊不覆盖）。解析顺序：① 已有精确目标时只校验该目标，失效即跳过不回退；② 缺失时可从在线且明确的旧私聊记录一次性初始化；③ 完全无历史时在在线渠道中选最近活跃私聊；④ `/wake` 须带精确目标，渠道运行器不得再次猜测。
 
 ### 9.2 Task 通知

@@ -684,6 +684,7 @@ pub fn run() {
             im::team_ai::sync_defaults::cmd_sync_agent_im_defaults,
             im::commands::cmd_agent_status,
             im::commands::cmd_all_agents_status,
+            im::commands::cmd_reconcile_agent_heartbeat,
             im::commands::cmd_update_agent_config,
             im::primary_session::cmd_ensure_primary_session,
             im::primary_session::cmd_list_agent_private_im_candidates,

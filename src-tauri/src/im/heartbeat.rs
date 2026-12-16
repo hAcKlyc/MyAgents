@@ -223,6 +223,11 @@ async fn run_primary_heartbeat<R: Runtime>(
     use crate::sidecar::{
         ensure_session_sidecar_with_lifecycle, release_session_sidecar, SidecarOwner,
     };
+    // A tick or coalesced wake may already be queued when the Project is hidden.
+    // Check before creating a primary, as well as at final Sidecar admission.
+    if super::primary_session::primary_heartbeat_agent(agent_id).is_none() {
+        return Ok(());
+    }
     let session_id = super::primary_session::ensure_primary_session(app, agent_id).await?;
     let workspace = crate::session_metadata::persisted_session_workspace(&session_id)
         .ok_or_else(|| "Primary session workspace is unavailable".to_string())?;
@@ -1153,6 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn zero_im_primary_dispatch_and_archive_child() {
         use super::super::{
+            commands::cmd_reconcile_agent_heartbeat,
             config_store::{reconcile_agent_heartbeat_runner, wake_primary_agent},
             ManagedAgents,
         };
@@ -1183,6 +1189,35 @@ mod tests {
         let first = state.lock().await["a"].heartbeat_wake_tx.clone().unwrap();
         reconcile_agent_heartbeat_runner(app.handle(), "a").await;
         assert!(first.same_channel(state.lock().await["a"].heartbeat_wake_tx.as_ref().unwrap()));
+
+        // An offline channel can have a durable binding but no health snapshot.
+        // A visibility change must not re-derive bindings from that empty state.
+        let mut offline = config.clone();
+        offline["agents"][0]["channels"] = json!([{"id":"offline","type":"telegram","enabled":false}]);
+        offline["agents"][0]["primaryImAutoBindState"] = json!("consumed");
+        offline["agents"][0]["primarySessionImBindings"] = json!([{
+            "channelId":"offline", "sessionKey":"agent:a:telegram:private:peer", "sourceId":"peer"
+        }]);
+        std::fs::write(data.join("config.json"), offline.to_string()).unwrap();
+        projects[0]["hidden"] = json!(true);
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        assert!(!super::super::primary_session::allows_primary_heartbeat("a", "s"));
+        assert!(wake_primary_agent(&state, "a", None).await.unwrap().is_err());
+        for _ in 0..2 {
+            cmd_reconcile_agent_heartbeat(app.handle().clone(), "a".into()).await;
+            assert!(!state.lock().await.contains_key("a"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), first.closed()).await.unwrap();
+        projects[0]["hidden"] = json!(false);
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        cmd_reconcile_agent_heartbeat(app.handle().clone(), "a".into()).await;
+        let restored = state.lock().await["a"].heartbeat_wake_tx.clone().unwrap();
+        assert!(!first.same_channel(&restored));
+        cmd_reconcile_agent_heartbeat(app.handle().clone(), "a".into()).await;
+        assert!(restored.same_channel(state.lock().await["a"].heartbeat_wake_tx.as_ref().unwrap()));
+        let saved: Value = serde_json::from_slice(&std::fs::read(data.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["agents"][0]["primarySessionImBindings"], offline["agents"][0]["primarySessionImBindings"]);
+        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
 
         std::fs::write(data.join("sessions.json"), json!([
             {"id":"s", "agentDir": dir, "projectId":"p","runtime":"builtin","configSnapshotAt":"2026-01-01" }
@@ -1243,7 +1278,7 @@ mod tests {
         assert!(!super::super::primary_session::allows_primary_heartbeat("a", "s"));
         reconcile_agent_heartbeat_runner(app.handle(), "a").await;
         assert!(!state.lock().await.contains_key("a"));
-        tokio::time::timeout(Duration::from_secs(2), first.closed())
+        tokio::time::timeout(Duration::from_secs(2), restored.closed())
             .await
             .unwrap();
         assert!(wake_primary_agent(&state, "a", None)

@@ -1590,6 +1590,13 @@ pub async fn cmd_all_agents_status(
     Ok(result)
 }
 
+/// A Project visibility change affects the heartbeat runner only. Re-read
+/// committed state without reconciling private IM bindings or channel templates.
+#[tauri::command]
+pub async fn cmd_reconcile_agent_heartbeat<R: Runtime>(app: AppHandle<R>, agent_id: String) {
+    config_store::reconcile_agent_heartbeat_runner(&app, &agent_id).await;
+}
+
 /// Update an agent's config (hot-reload where possible, persist to disk).
 #[tauri::command]
 #[allow(non_snake_case)]

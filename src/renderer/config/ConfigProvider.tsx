@@ -63,6 +63,7 @@ import {
     hideSystemPresetProject,
     touchProject as touchProjectService,
     type AddProjectExistingPolicy,
+    type ProjectAgentReconciliation,
 } from './services/projectService';
 import {
     configureMemoryAutoUpdateTaskForAgent,
@@ -975,7 +976,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         let project!: Project;
         let identityResult!: Awaited<ReturnType<typeof reconcilePersistedAgentWorkspaceIdentitiesLocked>>;
         let catalogChanged = false;
-        let reconcileMode = false;
+        let reconcileMode: ProjectAgentReconciliation | undefined;
         await withAgentConfigIntentLock(async () => {
             const before = await loadProjects();
             project = await addProjectService(path, { notification: 'deferred', onExisting: options.onExisting });
@@ -1009,8 +1010,12 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         if (catalogChanged && !identityResult.changed) notifyConfigChanged('addProject');
 
         const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled).map(agent => agent.id));
-        if (reconcileMode && project.agentId) modeAgentIds.add(project.agentId);
-        for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId);
+        // Full mode reconciliation can change primarySessionId, so include existing Agents in the reload below.
+        if (reconcileMode === 'primary' && project.agentId) modeAgentIds.add(project.agentId);
+        for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId, 'primary');
+        if (reconcileMode === 'heartbeat' && project.agentId && !modeAgentIds.has(project.agentId)) {
+            await reconcileProjectAgentMode(project.agentId, 'heartbeat');
+        }
         for (const createdAgent of identityResult.createdAgents) {
             if (createdAgent.memoryAutoUpdate?.enabled) {
                 try {

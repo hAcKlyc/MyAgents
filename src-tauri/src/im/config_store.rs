@@ -97,6 +97,9 @@ pub(super) struct PartialProjectEntry {
     agent_id: Option<String>,
     path: Option<String>,
     archived_at: Option<String>,
+    // Match current_project_workspace: only a JSON true hides a Project.
+    // A malformed optional flag must not invalidate unrelated archive claims.
+    hidden: Option<serde_json::Value>,
     #[serde(default)]
     purpose: Option<String>,
 }
@@ -804,10 +807,27 @@ mod workspace_projection_tests {
         );
         assert_eq!(hosted_heartbeat_mode(Standard, false, true, true), None);
         assert_eq!(hosted_heartbeat_mode(TeamAi, false, true, false), None);
-        assert_eq!(
-            hosted_heartbeat_mode(TeamAi, false, true, true),
-            Some(TeamAi)
-        );
+        assert_eq!(hosted_heartbeat_mode(TeamAi, false, true, true), Some(TeamAi));
+        assert_eq!(hosted_heartbeat_mode(TeamAi, false, false, true), Some(TeamAi));
+    }
+
+    #[test]
+    fn heartbeat_visibility_does_not_invalidate_the_workspace_catalog() {
+        let projects: Vec<PartialProjectEntry> = serde_json::from_value(serde_json::json!([
+            {"id":"old", "agentId":"one", "hidden":"false"},
+            {"id":"team", "agentId":"two", "purpose":"team-ai", "hidden":true},
+            {"id":"archive", "agentId":"three", "archivedAt":"2026-12-01", "hidden":0},
+            {"id":"duplicate", "agentId":"four"},
+            {"id":"duplicate", "agentId":"five", "hidden":true}
+        ])).unwrap();
+        assert!(has_visible_heartbeat_project(&projects, "one"));
+        assert!(!has_visible_heartbeat_project(&projects, "two"));
+        assert!(agent_is_team_ai_in(&projects, "two"));
+        let archived = agents_from(&serde_json::json!({
+            "agents":[{"id":"three","name":"Archived","enabled":true}]
+        }));
+        assert!(is_agent_workspace_archived_in(&archived[0], &projects));
+        assert!(!has_visible_heartbeat_project(&projects, "four"));
     }
 
     #[test]
@@ -994,6 +1014,7 @@ mod workspace_projection_tests {
                 agent_id: project["agentId"].as_str().map(str::to_owned),
                 path: project["path"].as_str().map(str::to_owned),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             })
             .collect::<Vec<_>>();
@@ -1057,6 +1078,7 @@ mod workspace_projection_tests {
             agent_id: Some("selected".to_string()),
             path: Some("/repo/current".to_string()),
             archived_at: None,
+            hidden: None,
             purpose: None,
         }];
 
@@ -1084,6 +1106,7 @@ mod workspace_projection_tests {
                 agent_id: Some("conflict".to_string()),
                 path: Some("/repo/a".to_string()),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             },
             PartialProjectEntry {
@@ -1091,6 +1114,7 @@ mod workspace_projection_tests {
                 agent_id: Some("conflict".to_string()),
                 path: Some("/repo/b".to_string()),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             },
         ];
@@ -1117,6 +1141,7 @@ mod workspace_projection_tests {
                 agent_id: Some("conflict-a".to_string()),
                 path: Some("C:\\Repo".to_string()),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             },
             PartialProjectEntry {
@@ -1124,6 +1149,7 @@ mod workspace_projection_tests {
                 agent_id: Some("conflict-b".to_string()),
                 path: Some("c:/repo/".to_string()),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             },
             PartialProjectEntry {
@@ -1131,6 +1157,7 @@ mod workspace_projection_tests {
                 agent_id: Some("healthy".to_string()),
                 path: Some("/repo/healthy".to_string()),
                 archived_at: None,
+                hidden: None,
                 purpose: None,
             },
         ];
@@ -1152,6 +1179,7 @@ mod workspace_projection_tests {
             agent_id: Some("new".to_string()),
             path: Some("/repo/new".to_string()),
             archived_at: None,
+            hidden: None,
             purpose: None,
         }];
 
@@ -3912,16 +3940,25 @@ pub fn schedule_agent_auto_start<R: Runtime>(app_handle: AppHandle<R>) {
     });
 }
 
+/// Hidden Projects still claim their Agent. Only personal heartbeats require
+/// a visible, unambiguous Project, just like primary Session creation.
+pub(super) fn has_visible_heartbeat_project(projects: &[PartialProjectEntry], agent_id: &str) -> bool {
+    let Some(project_id) = project_id_for_agent_in(projects, agent_id) else { return false; };
+    let mut rows = projects.iter().filter(|row| row.id.as_deref() == Some(project_id));
+    matches!((rows.next(), rows.next()), (Some(row), None)
+        if row.hidden.as_ref().and_then(serde_json::Value::as_bool) != Some(true))
+}
+
 /// Which Agent owns interval wakes. Team AI retains its private peer routing.
 fn hosted_heartbeat_mode(
     mode: types::AgentWorkspaceMode,
     archived: bool,
-    has_project: bool,
+    has_visible_project: bool,
     has_live_channel: bool,
 ) -> Option<types::AgentWorkspaceMode> {
     use types::AgentWorkspaceMode::*;
     match mode {
-        PersonalProactive if !archived && has_project => Some(PersonalProactive),
+        PersonalProactive if !archived && has_visible_project => Some(PersonalProactive),
         TeamAi if !archived && has_live_channel => Some(TeamAi),
         _ => None,
     }
@@ -3943,10 +3980,11 @@ pub(crate) async fn reconcile_agent_heartbeat_runner<R: Runtime>(
         .get(agent_id)
         .is_some_and(|agent| !agent.channels.is_empty());
     let desired = config.as_ref().and_then(|config| {
+        let projects = read_projects_for_agent_projection();
         hosted_heartbeat_mode(
-            super::primary_session::effective_mode(agent_id, config.enabled),
-            is_agent_workspace_archived(config),
-            project_id_for_agent(agent_id).is_some(),
+            super::primary_session::effective_mode_in(&projects, config),
+            is_agent_workspace_archived_in(config, &projects),
+            has_visible_heartbeat_project(&projects, agent_id),
             has_channels,
         )
     });
@@ -4017,7 +4055,8 @@ pub(crate) async fn wake_primary_agent(
             .iter()
             .find(|agent| agent.channels.iter().any(|channel| channel.id == id))
     })?;
-    match super::primary_session::effective_mode(&config.id, config.enabled) {
+    let projects = read_projects_for_agent_projection();
+    match super::primary_session::effective_mode_in(&projects, config) {
         types::AgentWorkspaceMode::PersonalProactive => {}
         types::AgentWorkspaceMode::Standard => {
             return Some(Err("Heartbeat disabled for this Agent".into()))
@@ -4030,7 +4069,9 @@ pub(crate) async fn wake_primary_agent(
         .get(&config.id)
         .filter(|agent| agent.heartbeat_mode == Some(types::AgentWorkspaceMode::PersonalProactive))
         .and_then(|agent| agent.heartbeat_wake_tx.clone());
-    if !config.effective_heartbeat().enabled || is_agent_workspace_archived(config) {
+    if !config.effective_heartbeat().enabled || is_agent_workspace_archived_in(config, &projects)
+        || !has_visible_heartbeat_project(&projects, &config.id)
+    {
         return Some(Err("Heartbeat disabled for this Agent".into()));
     }
     Some(match sender {

@@ -26,6 +26,7 @@ import {
 import {
   loadProjects,
   patchProjectInIntent,
+  type ProjectAgentReconciliation,
   reconcileProjectAgentMode,
   saveProjects,
 } from './projectService';
@@ -765,7 +766,7 @@ async function persistAgentProjectIntent(
 ): Promise<AgentConfig | undefined> {
   let result: AgentConfigDiskPatchResult | undefined;
   let projectCommitted = false;
-  let reconcileMode = false;
+  let reconcileMode: ProjectAgentReconciliation | undefined;
   try {
     await withAgentConfigIntentLock(async () => {
       const target = await resolveTarget();
@@ -832,7 +833,9 @@ async function persistAgentProjectIntent(
     // both disk authorities have reached their final state.
     notifyConfigChanged(notificationSource);
   }
-  if (reconcileMode && result.effectivePatch.enabled === undefined) await reconcileProjectAgentMode(result.updated.id);
+  if (reconcileMode && result.effectivePatch.enabled === undefined) {
+    await reconcileProjectAgentMode(result.updated.id, reconcileMode);
+  }
   await projectLiveAgentConfigPatch(result.updated.id, agentPatch, result, options);
   return result.updated;
 }

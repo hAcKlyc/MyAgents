@@ -107,11 +107,17 @@ pub(crate) fn primary_agent_for_session(session_id: &str) -> Option<String> {
     primary_config(session_id).map(|agent| agent.id)
 }
 
+pub(super) fn primary_heartbeat_agent(agent_id: &str) -> Option<AgentConfigRust> {
+    let projects = read_current_projects_for_agent_projection().ok()?;
+    let (_, agent) = current_personal_agent(agent_id, &projects)?;
+    (agent.effective_heartbeat().enabled
+        && super::config_store::has_visible_heartbeat_project(&projects, agent_id))
+        .then_some(agent)
+}
+
 pub(crate) fn allows_primary_heartbeat(agent_id: &str, session_id: &str) -> bool {
-    let Ok(projects) = read_current_projects_for_agent_projection() else { return false; };
-    current_personal_agent(agent_id, &projects).is_some_and(|(_, agent)| {
-        agent.primary_session_id.as_deref() == Some(session_id) && agent.effective_heartbeat().enabled
-    })
+    primary_heartbeat_agent(agent_id)
+        .is_some_and(|agent| agent.primary_session_id.as_deref() == Some(session_id))
 }
 
 /// Some(empty) is the desktop-only primary, independently of Channel availability.

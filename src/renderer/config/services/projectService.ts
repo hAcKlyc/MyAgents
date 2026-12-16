@@ -208,7 +208,7 @@ export async function addProject(
 
 export async function updateProject(project: Project): Promise<void> {
     const change = await withAgentConfigIntentLock(() => writeProjectChange(project.id, () => project));
-    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId);
+    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId, change.reconcileMode);
 }
 
 export function applyProjectPatch(project: Project, updates: Partial<Omit<Project, 'id'>>): Project {
@@ -265,20 +265,27 @@ export function applyProjectUnarchiveIntent(
     return { project, projects: nextProjects };
 }
 
-export async function reconcileProjectAgentMode(agentId: string): Promise<void> {
-    if (!isBrowserDevMode()) await invoke('cmd_update_agent_config', { agentId, patch: { reconcilePrimaryMode: true } });
+export type ProjectAgentReconciliation = 'primary' | 'heartbeat';
+
+export async function reconcileProjectAgentMode(agentId: string, scope: ProjectAgentReconciliation = 'primary'): Promise<void> {
+    if (isBrowserDevMode()) return;
+    // Visibility alone must not re-evaluate persistent IM bindings or templates.
+    if (scope === 'heartbeat') return invoke('cmd_reconcile_agent_heartbeat', { agentId });
+    await invoke('cmd_update_agent_config', { agentId, patch: { reconcilePrimaryMode: true } });
 }
+
+type ProjectChange = { project: Project | null; reconcileMode?: ProjectAgentReconciliation };
 
 async function writeProjectChange(
     projectId: string,
     modify: (current: Project) => Project,
     options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
     purposeIntent = false,
-): Promise<{ project: Project | null; reconcileMode: boolean }> {
+): Promise<ProjectChange> {
     return withProjectsLock(async () => {
         const projects = await loadProjects();
         const index = projects.findIndex(p => p.id === projectId);
-        if (index < 0) return { project: null, reconcileMode: false };
+        if (index < 0) return { project: null };
         const previous = projects[index];
         const project = modify(previous);
         const modeChanged = previous.purpose !== project.purpose;
@@ -294,7 +301,8 @@ async function writeProjectChange(
         }
         projects[index] = project;
         await saveProjects(projects, options);
-        return { project, reconcileMode: modeChanged || purposeIntent };
+        const visibilityChanged = (previous.hidden === true) !== (project.hidden === true);
+        return { project, reconcileMode: modeChanged || purposeIntent ? 'primary' : visibilityChanged ? 'heartbeat' : undefined };
     });
 }
 
@@ -304,7 +312,7 @@ export function patchProjectInIntent(
     projectId: string,
     updates: Partial<Omit<Project, 'id'>>,
     options: { notification: ConfigChangeNotification },
-): Promise<{ project: Project | null; reconcileMode: boolean }> {
+): Promise<ProjectChange> {
     return writeProjectChange(projectId, project => applyProjectPatch(project, updates), options, 'purpose' in updates);
 }
 
@@ -315,7 +323,7 @@ export async function patchProject(
 ): Promise<Project | null> {
     const write = () => patchProjectInIntent(projectId, updates, options);
     const change = 'purpose' in updates ? await withAgentConfigIntentLock(write) : await write();
-    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId);
+    if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId, change.reconcileMode);
     return change.project;
 }
 
@@ -363,12 +371,14 @@ export function applySystemPresetHideIntent(
 /** Preserve the built-in registration so startup can distinguish a user hide
  * from missing preset registration. Ordinary Agent removal goes through Admin API. */
 export async function hideSystemPresetProject(projectId: string): Promise<Project | null> {
-    return withProjectsLock(async () => {
+    const hidden = await withProjectsLock(async () => {
         const result = applySystemPresetHideIntent(await loadProjects(), projectId);
         if (!result) return null;
         await saveProjects(result.projects);
         return result.project;
     });
+    if (hidden?.agentId) await reconcileProjectAgentMode(hidden.agentId, 'heartbeat');
+    return hidden;
 }
 
 export async function touchProject(projectId: string): Promise<Project | null> {
