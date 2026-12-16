@@ -1832,9 +1832,9 @@ describe('external SessionEngine with fake runtime', () => {
       runtimeSource,
       throwOnError: true,
     });
-    const rejected = expect(pending).rejects.toThrow(
-      'Session changed during model discovery',
-    );
+    const rejected = expect(pending).rejects.toMatchObject({
+      errorCode: 'catalog_invalidated',
+    });
     await waitFor(
       () => discovery.mock.calls.length === 1,
       'installed model discovery',
@@ -1866,6 +1866,23 @@ describe('external SessionEngine with fake runtime', () => {
         process: expect.any(FakeRuntimeProcess),
       }),
     );
+  });
+
+  it('distinguishes a different Product Session from a retryable Codex process takeover', async () => {
+    const harness = await createHarness([]);
+    const lifecycle = await import('./external-session/lifecycle');
+    const bind = (sessionId: string) => lifecycle.bindExternalSessionContext({
+      sessionId, workspacePath: join(harness.home, 'workspace'), scenario: { type: 'desktop' },
+    });
+    bind('first');
+    const discovery = vi.spyOn(harness.runtime, 'queryModels').mockImplementationOnce(async () => {
+      bind('replacement');
+      return [{ value: 'stale', displayName: 'Stale' }];
+    });
+    await expect(harness.externalSession.queryRuntimeModelCatalog('codex', {
+      runtimeSource: 'system-cli', throwOnError: true,
+    })).rejects.toMatchObject({ errorCode: 'session_changed' });
+    expect(discovery).toHaveBeenCalledOnce();
   });
 
 

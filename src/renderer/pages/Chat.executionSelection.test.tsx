@@ -1062,6 +1062,60 @@ describe("Chat execution selection (#685)", () => {
     }
   });
 
+  it.each(["system-cli", "managed-provider"] as const)("recovers once from Codex prewarm taking over the %s catalog", async source => {
+    const get = mocks.get.getMockImplementation()!;
+    const models = [{ value: "live", displayName: "Live" }];
+    const catalog = vi.fn()
+      .mockRejectedValueOnce({ status: 409, errorCode: "catalog_invalidated" })
+      .mockResolvedValue({ models });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog(path) : get(path));
+    render(<Harness source={source} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(models));
+    expect(catalog).toHaveBeenCalledTimes(2);
+    expect(catalog.mock.calls[1]).toEqual(catalog.mock.calls[0]);
+    expect(catalog.mock.calls[1][0]).toContain(`source=${source}`);
+    expect(mocks.input?.runtimeModelsError).toBe(false);
+  });
+
+  it.each([
+    ["catalog_invalidated", 2], ["auth_required", 1], ["session_changed", 1], ["cli_failed", 1],
+  ] as const)("surfaces %s without an unbounded retry", async (errorCode, attempts) => {
+    const get = mocks.get.getMockImplementation()!;
+    const catalog = vi.fn().mockRejectedValue({ errorCode });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog() : get(path));
+    render(<Harness source="system-cli" sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModelsError).toBe(true));
+    expect(catalog).toHaveBeenCalledTimes(attempts);
+    expect(mocks.input?.runtimeModelsErrorDetail?.code).toBe(errorCode);
+    expect(mocks.input?.runtimeModelsLoading).toBe(false);
+  });
+
+  it("drops Codex rows and late invalidations across Session changes", async () => {
+    const get = mocks.get.getMockImplementation()!;
+    const first = [{ value: "first", displayName: "First" }];
+    const last = [{ value: "last", displayName: "Last" }];
+    let invalidate!: (error: unknown) => void;
+    const pending = new Promise((_resolve, reject) => { invalidate = reject; });
+    const catalog = vi.fn().mockResolvedValueOnce({ models: first })
+      .mockReturnValueOnce(pending).mockResolvedValue({ models: last });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog() : get(path));
+    const tab = (sessionId: string) => <Harness sessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />;
+    const view = render(tab("first"));
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(first));
+    view.rerender(tab("pending"));
+    await waitFor(() => expect(catalog).toHaveBeenCalledTimes(2));
+    expect(mocks.input?.runtimeModels).toEqual([]);
+    view.rerender(tab("last"));
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(last));
+    await act(async () => { invalidate({ errorCode: "catalog_invalidated" }); });
+    expect(catalog).toHaveBeenCalledTimes(3);
+    expect(mocks.input?.runtimeModels).toEqual(last);
+    expect(mocks.input?.runtimeModelsError).toBe(false);
+  });
+
   it("shows catalog loading again on reconnect while keeping available CLI models", async () => {
     const get = mocks.get.getMockImplementation()!;
     const models = [{ value: "cli-model", displayName: "CLI model" }];

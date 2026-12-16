@@ -330,6 +330,8 @@ Codex 进程退出必须清空当前可调用工具目录，但不改写会话�
 
 Codex 模型与推理档位均来自原生分页 `model/list`：已有会话查询自身活跃 `app-server`，无活跃会话时才临时启动已安装 CLI 查询并按「来源 + 可执行文件修订 + 原生 home + PATH」缓存 5 分钟。Rust 安装探测以规范路径、mtime 与大小生成不透明 revision（系统 Codex 额外纳入原生 `auth.json` 元数据），revision 变化即清缓存，同安装刷新失败保留上次结果。
 
+当 Codex 查询期间同一会话有新进程接管，Sidecar 等待启动完成，丢弃旧目录并返回 HTTP 409 和 `catalog_invalidated`。Chat 仅在原请求仍有效时重查一次。切换会话、Runtime 或来源导致的 `session_changed` 不触发重查。模型列表按会话、Runtime、来源和安装修订隔离。
+
 DSH、Codex 与 Antigravity 共用 `runtimeSupportsPrewarm()`。DSH 压缩走 `session/compact`；无独立块生命周期的 reasoning 增量由 Host 补齐起止边界，保持与正文/工具的正确顺序。
 
 ## 9. Context 用量

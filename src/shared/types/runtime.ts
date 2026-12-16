@@ -322,6 +322,8 @@ export interface RuntimeModelInfo {
 }
 
 export const RUNTIME_MODEL_CATALOG_ERROR_CODES = [
+  'catalog_invalidated',
+  'session_changed',
   'auth_required',
   'account_ineligible_location',
   'account_ineligible_verification',

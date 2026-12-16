@@ -76,6 +76,7 @@ import type {
 } from './types';
 import {
   isRuntimeModelQueryError,
+  RuntimeModelQueryError,
   isRuntimeSteerUnavailableError,
   RuntimeConversationBranchError,
   RuntimeSteerUnavailableError,
@@ -10158,14 +10159,18 @@ async function resolveRuntimeModelCatalog(
     getCurrentRuntimeType() === runtimeType && getCurrentRuntimeSource() === runtimeSource;
   const sessionRole = process.env.MYAGENTS_SIDECAR_ROLE === 'session';
   const productId = getCurrentBoundSessionId();
-  const changed = () => new Error('Runtime Session changed during model discovery');
+  const changed = () => new RuntimeModelQueryError('Runtime Session changed during model discovery', 'session_changed');
   const readOwner = () => {
     const pair = sessionCatalog ? getExternalActivePair() : null;
     return pair?.runtime.type === runtimeType && !pair.process.exited ? pair : null;
   };
   const verifyProduct = () => {
     options.signal?.throwIfAborted();
-    if (sessionCatalog && productId && !matchesCurrentExternalProduct(productId)) throw changed();
+    if (sessionCatalog && (
+      (productId && !matchesCurrentExternalProduct(productId))
+      || getCurrentRuntimeType() !== runtimeType
+      || getCurrentRuntimeSource() !== runtimeSource
+    )) throw changed();
   };
   const waitForLifecycle = () => {
     const starting = awaitExternalLifecycleStarting();
@@ -10223,6 +10228,12 @@ async function resolveRuntimeModelCatalog(
     verifyProduct();
     const latest = readOwner();
     if (sessionCatalog && (latest?.process !== bound?.process || generation !== getExternalRuntimeGeneration())) {
+      // Only a live replacement after lifecycle settlement can serve a
+      // follow-up query for the same Product, Runtime and source.
+      if (runtimeType === 'codex' && latest) {
+        if (failure) throw failure.error;
+        throw new RuntimeModelQueryError('Codex model catalog changed during discovery', 'catalog_invalidated');
+      }
       if (runtimeType !== 'antigravity' || !latest) throw changed();
       // Even an empty directory published by this bound ACP worker is authoritative.
       const models = await latest.runtime.queryModels({ runtimeSource, process: latest.process, signal: options.signal });
@@ -10233,7 +10244,8 @@ async function resolveRuntimeModelCatalog(
     if (failure) throw failure.error;
     return result;
   } catch (err) {
-    if (!options.signal?.aborted) {
+    if (!options.signal?.aborted && !(isRuntimeModelQueryError(err) &&
+        (err.errorCode === 'catalog_invalidated' || err.errorCode === 'session_changed'))) {
       if (runtimeType === 'antigravity') {
         const errorCode = isRuntimeModelQueryError(err) ? err.errorCode : undefined;
         const exitCode = isRuntimeModelQueryError(err) ? err.exitCode : undefined;

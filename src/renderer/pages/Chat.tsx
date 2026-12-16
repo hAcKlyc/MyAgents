@@ -1966,9 +1966,12 @@ export default function Chat({
           : undefined;
 
   // Codex models are dynamic (fetched from the CLI); CC models are static
-  const [codexModels, setCodexModels] = useState<typeof CC_MODELS>([]);
   const catalogInventoryRevision = !managedProviderRuntimeActive && (currentRuntime === 'antigravity' || currentRuntime === 'codex')
     ? runtimeDetections[currentRuntime]?.revision : undefined;
+  const codexCatalogScope = JSON.stringify([sessionId, currentRuntime, managedProviderRuntimeActive, catalogInventoryRevision]);
+  const [codexCatalog, setCodexCatalog] = useState<{ scope: string; models: typeof CC_MODELS } | null>(null);
+  const codexModels = useMemo(() => codexCatalog?.scope === codexCatalogScope ? codexCatalog.models : [],
+    [codexCatalog, codexCatalogScope]);
   const agyCatalogSession = currentRuntime === 'antigravity' ? sessionRuntimeSessionId : null;
   const agyCatalogModel = currentRuntime === 'antigravity' ? runtimeModel : null;
   const agyCatalogInit = currentRuntime === 'antigravity' ? systemInitInfo : null;
@@ -2014,15 +2017,22 @@ export default function Chat({
     const controller = new AbortController();
     const forceRefresh = runtimeModelsForceRefreshRef.current;
     runtimeModelsForceRefreshRef.current = false;
-    apiGet(
-      runtimeModelCatalogPath(
-        currentRuntime,
-        managedProviderRuntimeActive ? 'managed-provider' : 'system-cli',
-        catalogInventoryRevision,
-        { refresh: forceRefresh, allowFallback: true },
-      ),
-      { signal: controller.signal },
-    )
+    const path = runtimeModelCatalogPath(
+      currentRuntime,
+      managedProviderRuntimeActive ? 'managed-provider' : 'system-cli',
+      catalogInventoryRevision,
+      { refresh: forceRefresh, allowFallback: true },
+    );
+    const query = () => apiGet(path, { signal: controller.signal });
+    query()
+      .catch((error: unknown) => {
+        // Only this effect's live Tab may retry after a process takeover.
+        // The second request goes straight to the normal error handler.
+        if (controller.signal.aborted || currentRuntime !== 'codex'
+            || parseRuntimeModelCatalogError(error).code !== 'catalog_invalidated') throw error;
+        setCodexCatalog(null);
+        return query();
+      })
       .then((res: unknown) => {
         const data = res as {
           models?: typeof CC_MODELS;
@@ -2039,7 +2049,7 @@ export default function Chat({
               degradedWarning: data?.degraded ? parseRuntimeModelCatalogError(data) : null,
             });
           } else {
-            setCodexModels(models);
+            setCodexCatalog({ scope: codexCatalogScope, models });
           }
         }
       })
@@ -2051,8 +2061,8 @@ export default function Chat({
           if (currentRuntime === 'antigravity') {
             setAntigravityCatalog(previous =>
               failure.code === 'auth_required' || previous?.degradedWarning ? null : previous);
-          } else if (failure.code === 'auth_required') {
-            setCodexModels([]);
+          } else if (failure.code === 'auth_required' || failure.code === 'session_changed') {
+            setCodexCatalog(null);
           }
         }
       })
@@ -2069,6 +2079,7 @@ export default function Chat({
     sessionId,
     catalogInventoryRevision,
     antigravityCatalogScope,
+    codexCatalogScope,
     agyCatalogModel,
     agyCatalogInit,
     runtimeModelsRequest,

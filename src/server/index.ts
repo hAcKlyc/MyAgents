@@ -3415,7 +3415,7 @@ async function main() {
               error: error instanceof Error ? error.message : 'Unknown error',
               ...(errorCode ? { errorCode } : {}),
             },
-            500,
+            errorCode === 'catalog_invalidated' || errorCode === 'session_changed' ? 409 : 500,
           );
         }
       }
