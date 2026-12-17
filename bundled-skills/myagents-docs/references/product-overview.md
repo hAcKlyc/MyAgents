@@ -84,6 +84,7 @@ MyAgents 是开源、桌面端、本地优先的个人 Agent 工作台。它把�
 | 到时间自动执行 | 带 schedule 的 Task；用户仍可使用 Cron 入口管理 |
 | 当前会话持续推进直到完成 | Goal Mode |
 | 从 IM 与 Agent 互动 | Agent Channel |
+| 找回之前的决定或核实原话 | 桌面搜索会话，或由 AI 使用 `session search` 定位后用 `session get --around` 回读 |
 | 让本机或同账号另一台设备的 Agent 立即协助 | Agent 发现 + Session start/send；只观察用 get/state/watch |
 | 团队分配和跟踪工作 | Team Space Issue + Registered Agent |
 | 接入外部能力 | MCP、Skill、Plugin 或 CLI Tool，按能力形态选择 |

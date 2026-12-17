@@ -16,6 +16,8 @@ describe('buildCliToolsAppend', () => {
       'myagents --help', 'myagents agent list', 'myagents agent show <agentId>',
       'myagents session list --agent <agentId>', 'myagents session start --agent <agentId>',
       'myagents session send <sessionId>', 'myagents session get <sessionId>',
+      'myagents session search', 'myagents session get <sessionId> --around <messageId>',
+      '--session current', '--sort recent',
       'myagents session state <sessionId>', 'myagents session watch <sessionId>',
       'myagents session watches', 'myagents agent network-diagnose --json',
       'myagents <group> <action> --help',

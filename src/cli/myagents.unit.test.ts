@@ -2164,6 +2164,15 @@ describe('myagents CLI Agent / Session collaboration contracts', () => {
     expect(TOP_HELP).toContain('myagents session start --agent <agentId>');
   });
 
+  it('keeps recovery for unquoted search terms specific to the caller', () => {
+    const command = ['session', 'search', 'database', 'rollback'];
+    const internal = validateInternalCliInvocation(command, {});
+    expect(internal?.suggestion).toContain('myagents session search "database rollback" --json');
+    expect(internal?.suggestion).not.toContain('--agent');
+    expect(validateExternalCliInvocation(command, {})?.suggestion).toContain('(--agent <agentId> | --session <sessionId>)');
+    expect(commandResultExitCode({ success: false, code: 'SESSION_QUERY_INVALID' })).toBe(1);
+  });
+
   it('builds explicit Agent discovery and Session list requests', () => {
     expect(buildRequestBody('agent', 'create', [], { workspacePath: '/repo/new-agent' })).toEqual({
       workspacePath: '/repo/new-agent',

@@ -404,6 +404,7 @@ describe('admin-api help registry', () => {
       ['agent', 'list'],
       ['agent', 'show'],
       ['session', 'list'],
+      ['session', 'search'],
       ['session', 'start'],
       ['session', 'send'],
       ['session', 'watch'],
@@ -422,6 +423,8 @@ describe('admin-api help registry', () => {
       expect(text).toContain('RECOVERY');
     }
     const sessionGroup = String((handleHelp({ path: ['session'] }).data as { text?: string })?.text ?? '');
+    expect(sessionGroup).toContain('session search');
+    expect(sessionGroup).toContain('session get <sessionId> --around');
     expect(sessionGroup).toContain('Fresh context');
     expect(sessionGroup).toContain('Reuse known context');
     expect(sessionGroup).toContain('Observe only');
@@ -458,7 +461,8 @@ describe('admin-api help registry', () => {
     expect(get).toContain('hidden events are omitted');
     expect(get).toContain('toolCalls[...]');
     expect(get).toContain('Tool-only messages count toward pagination');
-    expect(get).toContain('text-only pagination when either device is older');
+    expect(get).toContain('Remote --after, --around and --offset require support on both devices');
+    expect(get).toContain('session.nextOffset');
     for (const path of [
       ['session', 'get', 'session-id'], ['skill', 'info', 'skill-name'],
       ['record', 'get', 'record-id'], ['task', 'comments', 'task-id'],
@@ -4708,6 +4712,7 @@ describe('admin-api Agent / Session discovery', () => {
     for (const path of [['im'], ['im', 'readme']]) {
       const text = String((handleHelp({ path }).data as { text?: string })?.text ?? '');
       expect(text).toContain('myagents session get <sessionId>');
+      expect(text).toContain('myagents session search');
       expect(text).toContain('recorded');
       expect(text).toContain('platform');
     }

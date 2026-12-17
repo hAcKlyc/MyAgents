@@ -107,7 +107,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `<myagents-heartbeat-instructions>` | 周期 Heartbeat 消息的处理指引 | `im`、`agent-channel` 或 Agent 助理主对话 |
 | `<myagents-floating-ball-instructions>` | 小窗回复简洁要求、桌面相邻上下文说明 | `desktop.surface === 'floating-ball'` |
 | `<myagents-generative-ui>` | Widget 触发时机与按需读取设计规范命令 | 未绑定渠道的 `desktop`（含浮球） |
-| `<myagents-session-events>` | Agent/Session 身份模型、`start` / `send` / `watch` 协作方式 | 全部场景 |
+| `<myagents-session-events>` | Agent/Session 身份模型、用 `search` 定位历史并用 `get --around` 核实原文、`start` / `send` / `watch` 协作方式 | 全部场景 |
 | `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区或 Agent 助理会话（排除团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话） |
 | `<myagents-cli-task-automation>` | 延时、定时或条件触发工作统一使用 Task Skill 与 CLI，禁用系统 cron | 全部场景 |
 | `<myagents-cli-goal>` | Goal 模式仅在用户明确要求时创建 | `desktop` 以及私聊 `im` / `agent-channel` |

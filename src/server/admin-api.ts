@@ -5253,7 +5253,8 @@ Use 'myagents im channels' to discover channels; --notificationTarget selects of
 on 'myagents task create-direct / update'.
 
 Read recorded visible Session history: myagents session get <sessionId>
-Find Session IDs with myagents session list --agent <agentId>; see session get --help.
+Find a past message with myagents session search "<keywords>" --json.
+For recent Sessions use myagents session list --agent <agentId>.
 This reads MyAgents records, not the platform's complete chat history.
 
 Identity: channelId (botId in the global listing) identifies a connection.
@@ -5457,6 +5458,7 @@ Collaboration flow:
   myagents agent list
   myagents agent show <agentId>
   myagents session list --agent <agentId>
+  myagents session search "<keywords>" --agent <agentId> --json
   myagents session start --agent <agentId> -p "<prompt>"
 
 agent list includes local Agents and callable Agents on other devices in the
@@ -5649,6 +5651,8 @@ ma-agent:1 / ma-session:1 qualified network references. Remote execution uses
 the target device's original Session and configuration; no cloud execution.
 
 Choose by context intent:
+  Find past decisions: session search "<keywords>" --json
+  Read the evidence:   session get <sessionId> --around <messageId> --json
   Fresh context:       session start --agent <agentId> -p "<prompt>"
   Worker Agent (工作 Agent): session workers → session start --worker <name> -p "<prompt>"
   Reuse known context: session send <sessionId> -p "<prompt>"
@@ -5681,7 +5685,8 @@ Run exact leaf help for flags, output, exit codes, and recovery:
   'session/list': `myagents session list --agent <agentId> — Recent reusable contexts
 
 WHEN TO CALL
-  After agent list, when deciding whether prior context should be preserved.
+  Find recent Sessions for an Agent. To find an older discussion by keyword,
+  use myagents session search "<keywords>" --agent <agentId> --json.
 
 EFFECT
   Read-only persisted-history lookup. Does not wake Sessions, probe live state,
@@ -5698,34 +5703,69 @@ OUTPUT
   proof that a Session is currently running.
 
 IDENTITY / PERMISSIONS
-  Agent IDs are selectors; workspace paths are not. Listing never changes or
-  adopts the target Session's configuration.
+  Use the full Agent ID. Paths and names cannot select an Agent. The same
+  chat restrictions apply to list, search and get, including previews.
 
 EXAMPLE
   myagents session list --agent <agentId> --limit 10
 
 RECOVERY
   Run myagents agent list (or agent list --archived) for a valid Agent ID.
-  Archived Agent history remains readable; hidden targets are rejected and
-  identity conflicts fail closed with diagnostics.`,
+  Local archived history may remain readable. Remote access requires a
+  shared, available Agent and a peer that can verify the caller.`,
 
   'session/search': `myagents session search "<keywords>" [--agent <id>] [--session <id|current>] [--json]
+myagents session search --cursor <nextCursor> [--json]
+
 WHEN TO CALL
-  Find earlier decisions in your workspace or a specific Agent or Session.
+  Find earlier wording or decisions. Use session list for recent Sessions
+  and session get for a known message.
+
 EFFECT
-  Read-only. Includes prior turns, excludes your executing turn. Chat permissions still apply.
+  Read-only. Searching never starts AI.
+
+IDENTITY / PERMISSIONS
+  Defaults to this workspace, including prior turns here. Your executing
+  turn is excluded. --session current searches only this Session's history.
+  Use --agent from agent list or --session from a hit. If both are given,
+  they must agree. Copy remote ma-agent:1 or ma-session:1 references intact.
+  Chat and delegation restrictions apply to list, search and get.
+
 OPTIONS
-  --match all|any|phrase    All keywords in one turn (default), any, or contiguous tokens
-  --sort relevance|recent  Best evidence (default) or latest matching message
-  --role user|assistant     Filter before grouping
-  --since / --until         Zoned RFC 3339 times, inclusive start and exclusive end
-  --limit 1..20             Sessions, or turns for one Session (default 5)
-  --cursor <token>          Next page. Do not repeat the query or filters.
+  "<keywords>"             One argument, 1–8 whitespace-separated terms, up to 256 characters
+  --match all|any|phrase   All in one turn (default, same message preferred),
+                           any term, or consecutive tokens in one message
+  --sort relevance|recent  Best evidence (default) or newest matching message
+  --role user|assistant    Filter messages before matching
+  --since <time>           Inclusive RFC 3339 start with timezone
+  --until <time>           Exclusive RFC 3339 end with timezone
+  --limit <1..20>          Sessions, or matching turns with --session (default 5)
+
 OUTPUT
-  hits, coverage, warnings and nextCursor. Read session get <id> --around <messageId>
-  to verify original context. Use complete remote references.
+  With --json, data contains scope, pageUnit, hits, coverage, warnings and nextCursor.
+  Use data.hits[].sessionId and chunks[].messageId with get --around. A matchId
+  groups excerpts from a turn. A title alone may have no chunks.
+  Keep kind=collaboration_request when checking a user-role hit. The role
+  alone cannot establish who approved a decision.
+
+PAGING
+  pageUnit=session: if a hit hasMoreMatches, repeat the query and filters
+  with --session <sessionId> to explore that one Session.
+  pageUnit=turn: already searching one Session. Continue with the cursor.
+  For either page type, pass data.nextCursor alone as --cursor (plus
+  optional --json) to continue the same search. Stop at null.
+
+EXAMPLE
+  myagents session search "database rollback" --sort recent --json
+  myagents session get <sessionId> --around <messageId> --json
+  myagents session get <sessionId> --after <lastMessageId> --json
+
 RECOVERY
-  Search again if a cursor expired. Partial coverage or no matches cannot disprove a decision.`,
+  Check scope and warnings. Partial coverage and index lag can hide matches.
+  Restart an expired search with the original filters. If the active turn
+  cannot be separated, try after it finishes. Remote search requires support
+  on both devices. An unavailable target is an error, not an empty page.
+  Exit 0 on success, 2 for local CLI syntax errors, nonzero on failure.`,
 
   'session/get': `myagents session get <sessionId> — Read visible transcript and tool names
 
@@ -5735,20 +5775,26 @@ EFFECT
   Read-only. Reads the target's live owner when available, otherwise its durable
   history. Never wakes a Session, starts AI or changes its configuration.
 OPTIONS
-  <sessionId>          Exact ID or full ma-session:1 reference from session list
+  <sessionId>          Exact ID or full ma-session:1 reference from search or list
   --limit <1..500>     Maximum readable messages (default 5)
   --before <messageId> Exclusive earlier-page anchor from a previous response
   --after <messageId>  Exclusive later-page anchor
   --around <messageId> Center on and include the message. Choose only one direction.
-  --offset <N>         With --around only, read one text window from character N, without --limit
+  --offset <N>         Use with --around, without --limit. Start at chunk.start
+                       or nextOffset, in zero-based Unicode code points.
   --json              Machine-readable response
 OUTPUT
-  success and session: id, messages, hasMoreBefore, hasMoreAfter, isLive, liveSessionState,
+  success and session: id, messages, hasMoreBefore, hasMoreAfter (when supported),
+  isLive, liveSessionState,
   snapshotRevision. Messages contain id, role, timestamp, content and available
   turnId/transcriptState. content is plain visible text. Assistant messages with
   named top-level tool calls also have ordered blocks in JSON, or toolCalls[...]
   lines in plain output. Tool-only messages count toward pagination and have empty
-  content. Cross-device reads use text-only pagination when either device is older.
+  content. An offset page contains one message with up to 4096 code points.
+  Follow session.nextOffset until null. For adjacent messages use the first ID
+  with --before or the last ID with --after. Both exclude the anchor.
+  Remote --after, --around and --offset require support on both devices.
+  Older peers may return only text for basic reads or require an upgrade.
   Tool arguments and results, nested calls, thinking and hidden events are omitted.
   Active liveSessionState uses idle/running/waiting_user_action, as session state does.
   waiting_user_action requires the target user to approve, confirm or answer.
@@ -5756,13 +5802,15 @@ OUTPUT
   live observation. An early turn may have no assistant text yet. A recorded tool
   name does not prove execution, approval or success.
 IDENTITY / PERMISSIONS
-  Read the original target Session; the caller does not adopt or override it.
+  The same chat restrictions apply to list, search and get.
 EXAMPLE
-  myagents session get <sessionId> --limit 20 --json
+  myagents session get <sessionId> --around <messageId> --json
+  myagents session get <sessionId> --around <messageId> --offset 0 --json
 RECOVERY
-  Copy the full selector from session list. If an anchor disappeared, repeat
-  the search. For large results reduce --limit or use --around with --offset 0. Exit 0 means the read succeeded; CLI argument errors exit 2,
-  owner/query errors exit nonzero. Use session state for current activity.`,
+  Find anchors with myagents session search "<keywords>" --json. Search again
+  if an anchor disappeared. For large pages reduce --limit or read a window.
+  Exit 0 on success, 2 for invalid arguments, nonzero on failure.
+  Use session state for current activity.`,
 
   'session/workers': `myagents session workers [--agent <agentId>] [--json]
 
@@ -7758,8 +7806,9 @@ DO NOT
 const README_IM = `myagents im — Channel messaging
 
 Read recorded visible Session history with myagents session get <sessionId>.
-Find IDs with myagents session list --agent <agentId>; see myagents session get --help
-for pagination. This reads MyAgents records, not the platform's complete chat history.
+Find a past message with myagents session search "<keywords>" --json.
+Use its Session and message IDs with session get --around. Access is scoped
+to the caller. MyAgents records may omit parts of the platform chat history.
 Connection identity is channelId (legacy global alias: botId). platform is the
 registered protocol, pluginId the installation identity; platform=null means unknown.
 

@@ -447,7 +447,7 @@ Commands:
   thought   Legacy compatibility alias for text Record list/create
   space     Discover Cloud Goals and manage Space Issues/attachments
   im        Channel messages and local attachments (send-message)
-  session   Discover, start, message, and observe Agent execution contexts
+  session   Discover, start, message, and observe Sessions or search their history
   widget    Generative UI widget design guidelines (readme)
   plugin    Manage OpenClaw channel plugins (IM npm-packaged adapters)
   cc-plugin Manage Claude plugin installation and global availability
@@ -470,7 +470,8 @@ Choose by intent:
   Durable work, scheduling and run tracking: task readme
   Work together now: agent list → session start (fresh) or send (reuse)
   Use a workspace Worker Agent (工作 Agent): session workers → session start --worker
-  Read or observe without assigning work: session get / state / watch
+  Verify past decisions: session search → session get --around
+  Check current activity or observe completion: session state / watch
   agent list includes callable Agents on other devices across all active networks; use --network NAME_OR_CONNECTION_ID to filter;
   copy the complete qualified ID and use the same Session commands.
 
@@ -512,7 +513,7 @@ Examples:
   myagents session list --agent <agentId>      # recent reusable contexts
   myagents session workers                    # workspace presets (inside a Session)
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
-  myagents session get <sessionId> --limit 5 --json
+  myagents session get <sessionId> --around <messageId> --json
   myagents agent archive <agent-id>
   myagents agent remove <agent-id> --confirm
   myagents agent unarchive <agent-id>
@@ -576,8 +577,14 @@ Run 'myagents <command> --help' for details on a specific command.`;
 
 export function publicCliHelp(positional: string[]): string | undefined {
   const group = positional[0];
+  const hints: Record<string, string> = {
+    'session list': 'recent Sessions for an Agent',
+    'session search': 'find past messages with --agent or --session',
+    'session get': 'read messages near a match with --around',
+    'session workers': 'list Worker Agents (工作 Agent)',
+  };
   const commandLine = (command: string) =>
-    `  myagents ${command}${command === 'session workers' ? '  # list Worker Agents (工作 Agent)' : ''}`;
+    `  myagents ${command}${hints[command] ? '  # ' + hints[command] : ''}`;
   if (!group) {
     return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
@@ -3777,7 +3784,10 @@ export function validateInternalCliInvocation(positional: string[], flags: Recor
   if (!groupHelp && publicLeaf && publicLeaf.capability.maxPositionals !== undefined) {
     const maximum = route === 'task/create-direct' ? 1 : publicLeaf.capability.maxPositionals;
     if (positional.length - publicLeaf.commandLength > maximum) {
-      return { code: 'ARGUMENT_INVALID', error: `Unexpected positional arguments for '${publicLeaf.capability.command}'.`, suggestion: publicLeaf.capability.usage };
+      const suggestion = route === 'session/search'
+        ? 'Quote the keywords as one argument, e.g. myagents session search "database rollback" --json. See myagents session search --help.'
+        : publicLeaf.capability.usage;
+      return { code: 'ARGUMENT_INVALID', error: `Unexpected positional arguments for '${publicLeaf.capability.command}'.`, suggestion };
     }
   }
   return undefined;

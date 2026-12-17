@@ -89,6 +89,8 @@ Windows 端因 `windows_subsystem = "windows"` 隐藏控制台，CLI 模式先�
 
 `search` 返回索引快照中的分组摘录。来源 Sidecar 用 AES-GCM 保护续页目标和目标端随机句柄，并绑定调用身份。每次续页都要重新准入，重启后重新首搜。`get` 仍通过活跃 owner 或持久历史读取，`before/after` 排除锚点，`around` 包含锚点，`around + offset` 按公开正文码点读取一个窗口。历史搜索的 JSON 采用紧凑输出，整页限制 12 KiB。
 
+应用内分组和子命令帮助由 `admin-api.ts::handleHelp` 提供。外部调用的离线帮助由 `myagents.ts::publicCliHelp` 读取 `externalCliCapabilities.ts` 中的公开契约。修改历史检索或回读参数时，两种帮助均须核对，尤其是外部首搜必选目标与游标续页的区别。
+
 ## 请求协议、错误处理与输出规范
 
 CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admin/<canonical-route>` 发送 JSON POST，所有命令共享同一鉴权与参数预检流程（内部与外部命令均在发送前校验未知 flag 与多余 `readme` 参数，对未知 flag 一律拒绝；`--dry-run` 仅在明确支持预览的叶命令生效）。
@@ -126,7 +128,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 | `/api/admin/model/*` | 模型 Provider 定义管理、密钥设置、连通校验与默认切换 |
 | `/api/admin/agent/*` | Agent 身份与模板发现、创建/归档/移除、配置修改、渠道管理与网络目录/诊断 |
 | `/api/admin/runtime/*`、`/api/admin/diagnose/runtime` | 跨 Runtime 列表、能力描述与自诊断（`codex` / `dsh`） |
-| `/api/admin/session/*` | 跨 Session 发现、启动、发消息、读记录、状态查询、观察管理与工作 Agent 预设 |
+| `/api/admin/session/*` | 跨 Session 发现、历史检索、定位回读、启动、发消息、状态查询、观察管理与工作 Agent 预设 |
 | `/api/admin/goal/*` | 当前 Session 的 Goal Mode 查询、创建与终态更新 |
 | `/api/admin/task/*`、`/api/admin/cron/*` | Task 中心全生命周期、Trigger 校验/测试、评论、通知管理及旧 Cron 兼容转发 |
 | `/api/admin/record/*`、`/api/admin/thought/*` | Record 增删查（`thought/*` 仅作历史兼容映射） |
@@ -174,7 +176,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 本节仅记录跨命令路由与 CLI 自身接入边界，各业务域完整架构请参阅对应专题文档：
 
-- **Session 协作、工作 Agent 与 AgentNet**：`session list/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
+- **Session 协作、工作 Agent 与 AgentNet**：`session list/search/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
 - **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（含 `trigger validate/test`、`check-now`、`run-now`、`start/stop/runs/comments/comment`，已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
 
 <a id="task-通知"></a>

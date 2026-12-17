@@ -33,11 +33,11 @@ metadata:
 | 用户在问什么 | 读取 |
 |---|---|
 | MyAgents 的定位、能力地图、主要入口、应该选哪类功能 | `references/product-overview.md` |
-| Workspace、Agent、Session、Tab、历史、文件、搜索、终端、浏览器 | `references/workspaces-sessions-files.md` |
+| Workspace、Agent、Session、Tab、查找过去的对话和决定、文件、桌面搜索、终端、浏览器 | `references/workspaces-sessions-files.md` |
 | Provider、Model、订阅、Runtime、权限模式、代理、Codex/Claude Code | `references/models-providers-runtimes.md` |
 | MCP、Skills、官方/自定义 CLI 工具、Claude Plugin、OpenClaw Plugin、读图与 Widget | `references/tools-skills-plugins.md` |
 | 自定义 Agent、IM Channel、Telegram/钉钉/飞书/微信、heartbeat、长期记忆、小助理与悬浮窗 | `references/agents-channels.md` |
-| 同账号跨设备 Agent 网络、本机/远端 Session 协作、@ Agent、会话读取/观察与结果回传 | `references/agent-network.md` |
+| 同账号跨设备 Agent 网络、本机/远端 Session 协作、@ Agent、跨设备会话搜索、回读、观察与结果回传 | `references/agent-network.md` |
 | Record、Task、定时/Cron、Goal Mode、状态与执行关系 | `references/automation.md` |
 | 协作空间 / Team Space、Space Goal、Issue、Registered Agent、Delivery、共享 Skill/Tool、官方工具市场 | `references/cloud-space.md` |
 | 实验室门控、生效时机、本地数据、安全、语言、更新与功能可用性 | `references/settings-safety.md` |

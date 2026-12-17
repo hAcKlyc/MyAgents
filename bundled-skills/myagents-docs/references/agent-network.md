@@ -6,6 +6,7 @@
 |---|---|
 | 让本机另一个 Workspace Agent 立即做事 | 发现 Agent，使用 Session start/send |
 | 让同账号另一台设备上的 Agent 立即做事 | Agent 网络 + 同一套 Session 命令 |
+| 按关键词查以前讨论过的决定 | Session search → get --around，核实上下文 |
 | 读取或观察已有工作，不分配新任务 | Session get/state/watch |
 | 需要定时、独立任务状态、审计与验收 | Task，见 `automation.md` |
 | 团队指派、认领、评论与共享资源 | 协作空间 Issue / Registered Agent，见 `cloud-space.md` |
@@ -35,11 +36,11 @@ Agent 网络是同账号设备间的在线协作能力。开放 Agent 不等于�
 ## 命令怎样选择
 
 - `agent list/show`：发现目标并查看身份和未来 Session 的默认配置；复制完整 Agent ID。
-- `session search "关键词" --agent <完整引用> --json` 可在目标设备分组查历史。已知会话用 `--session <完整引用>`，回读用 `session get <完整引用> --around <messageId>`。游标单独传，仍由原设备验证。跨设备搜索与新读法须双方支持，受限聊天不能跨设备扩大范围。索引可能延迟，断网和未命中需分别说明。
+- `session search "关键词" --agent <完整引用> --json` 可在目标设备分组查历史。已知会话用 `--session <完整引用>`，回读用 `session get <完整引用> --around <messageId>`。游标单独传，仍由原设备验证。跨设备搜索和 `get` 的 `--around`、`--after`、`--offset` 须双方支持，缺少能力时需升级。受限聊天不能跨设备扩大范围。索引可能延迟，断网和未命中需分别说明。
 - `session list --agent`：查可复用历史上下文，不证明此刻正在运行。
 - `session start`：在目标 Agent 下创建新的隔离 Session。
 - `session send`：在已知 Session 中继续工作，保留它的上下文。
-- `session get`：分页读取可见用户及协作请求、助手正文与顶层工具名。纯工具消息也参与分页。跨设备一端为旧版时沿用纯正文分页。思考、工具参数和结果及隐藏控制事件均省略。记录到工具名无法证明已审批、执行或成功。
+- `session get`：分页读取可见用户及协作请求、助手正文与顶层工具名。纯工具消息也参与分页。跨设备普通读取遇到旧端可能只有正文，无法核实来源时需升级。思考、工具参数和结果及隐藏控制事件均省略。记录到工具名无法证明已审批、执行或成功。
 - `session state`：按需只读 `idle / running / waiting_user_action`，不启动 AI。
 - `session watch`：一次性观察真实执行轮次；`session watches/unwatch` 管理当前调用方的观察。
 

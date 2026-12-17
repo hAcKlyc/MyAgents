@@ -293,6 +293,33 @@ describe("production external CLI Session collaboration routing", () => {
     }
   });
 
+  it.each(['internal', 'external'])('connects %s search help to the right scope and read commands', async caller => {
+    const { port, home } = hosts.session;
+    // Public help must work offline without a Session or a bearer token.
+    const env = caller === 'internal' ? {
+      ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_SESSION_ID: 'source-session',
+      [INTERNAL_CLI_TOKEN_ENV]: internalToken,
+    } : fixtureEnv(home);
+    const help = async (...path: string[]) =>
+      (await run(process.execPath, [cliBundle, ...path, '--help'], { env })).stdout;
+    expect(await help()).toContain('session search');
+    expect(await help('session')).toContain('session search');
+    expect(await help('session', 'list')).toContain('session search');
+    const search = await help('session', 'search');
+    expect(search).toContain(caller === 'internal' ? '--session current' : '(--agent <agentId> | --session <sessionId>)');
+    if (caller === 'external') expect(search).not.toContain('--session current');
+    for (const term of [
+      '--cursor <nextCursor>', 'chunks[].messageId', 'hasMoreMatches', '--around', 'coverage',
+      'pageUnit=session', 'pageUnit=turn', 'kind=collaboration_request',
+    ]) {
+      expect(search).toContain(term);
+    }
+    const get = await help('session', 'get');
+    for (const term of ['--before', '--after', '--around', '--offset', 'without --limit', 'session.nextOffset']) {
+      expect(get).toContain(term);
+    }
+  });
+
   it.each(['global', 'session'])('reads name-only tool history through the packaged CLI and %s production HTTP entry', async role => {
     const { port, home } = hosts[role];
     const data = join(home, '.myagents');
