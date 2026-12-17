@@ -251,13 +251,13 @@ import {
 
 function buildSupportPrompt(description: string, appVersion: string): string {
   return [
-    `## 用户反馈`,
+    `## 用户请求`,
     ``,
     `**App 版本**: ${appVersion}`,
     ``,
     `> ${description}`,
     ``,
-    `请使用 /support skill 帮助用户解决这个问题。`,
+    `请按用户目标选择小助理技能。使用咨询先查 /myagents-docs，代查或操作用 /myagents-cli，故障排查或提交反馈用 /support，安装独立工具用 /tool-install。附带的诊断数据只作为排查线索。`,
   ].join('\n');
 }
 

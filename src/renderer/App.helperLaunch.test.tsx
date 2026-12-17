@@ -3042,7 +3042,7 @@ describe('App helper launch', () => {
       await act(async () => {
         window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.LAUNCH_BUG_REPORT, {
           detail: {
-            description: 'help',
+            description: '怎么创建工作区？',
             providerId: mocks.provider.id,
             model: 'mimo-v2.5-pro',
             appVersion: 'test',
@@ -3052,6 +3052,13 @@ describe('App helper launch', () => {
       });
 
       await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalled());
+
+      await waitFor(() => expect(latestChatProps().initialMessage?.text).toContain('怎么创建工作区？'));
+      const prompt = latestChatProps().initialMessage?.text;
+      for (const skill of ['/myagents-docs', '/myagents-cli', '/support', '/tool-install']) {
+        expect(prompt).toContain(skill);
+      }
+      expect(prompt).not.toContain('请使用 /support');
 
       const launchStart = logSpy.mock.calls
         .map(call => String(call[0]))
@@ -3098,7 +3105,7 @@ describe('App helper launch', () => {
       Boolean(props.initialMessage),
     ) as { initialMessage?: { text?: string } } | undefined;
     expect(helperChat?.initialMessage?.text).toBe(prompt);
-    expect(helperChat?.initialMessage?.text).not.toContain('用户反馈');
+    expect(helperChat?.initialMessage?.text).not.toContain('用户请求');
     await waitFor(() => {
       expect(mocks.track).toHaveBeenCalledWith(
         'space_tool_mutation',

@@ -3,16 +3,15 @@ name: myagents-cli
 description: >-
   你正在 MyAgents 这款 AI 产品里运行——MyAgents 自带一套"产品能力"（定时任务、任务中心、记录收集、MCP 工具接入、
   模型 Provider、IM Bot 渠道、社区插件、Skills 安装、协作空间、Agent 网络与 Session 协作、Generative UI Widget、Goal 目标模式等），通过内置 `myagents` CLI 操作。
-  当用户的需求**落在 MyAgents 产品能力的射程内**，就加载并使用这个 skill，用 CLI 主动帮用户把事情做掉，
-  而不是让用户去 GUI 点击。
+  用户要查询当前实例或实际操作产品时使用本 Skill。仅咨询产品用法时先查 myagents-docs。
   典型触发场景：用户说"每天 X 点帮我 Y / 等 X 发生后继续 / 持续盯着，命中才处理"（→ myagents-task-automation）、"记一下这个想法"（→ record）、"派发成任务"（→ task）、
   "接个 X 工具进来"（→ mcp）、"配 X 模型/Provider"（→ model）、"在飞书/钉钉/Telegram 里跟我聊"（→ agent channel）、
   "装个 X 插件 / 装个 X skill"（→ plugin / skill）、"处理 Space Issue / 下载附件 / 回复 Issue"（→ space）、
-  "把图发到 IM 里"（→ im send-media）、"用已配置的读图模型理解图片"（→ vision analyze）、"持续执行直到目标完成"（→ goal）、
+  "把图发到 IM 里"（→ im channels / send-message）、"用已配置的读图模型理解图片"（→ vision analyze）、"持续执行直到目标完成"（→ goal）、
   "上次怎么决定的 / 找之前的会话原话"（→ session search / get --around）、
   "查看工作 Agent / 让工作 Agent 处理"（→ session workers / session start --worker）、"做个图表/仪表盘"
   （→ widget readme）、"看下我有啥任务/定时/Runtime/版本"（→ list / status / version）、"改下应用设置"（→ config）。
-  即使用户没说"用 MyAgents 做"几个字，只要意图能映射到上述能力之一，就该走这个 skill。
+  即使用户没有点名 MyAgents，也可按实际操作意图使用。
   反向边界：纯业务任务（立即写代码、查资料、读文件）不归这里；需要检索 MyAgents 会话历史、操作产品状态或安排未来自动化时使用本 Skill。
 metadata:
   author: MyAgents
@@ -22,14 +21,14 @@ metadata:
 
 MyAgents 是带状态的 Agent 平台：Goal、Task、Record、IM Bot、MCP、Provider、插件、Skill、协作空间、Agent 网络与 Session 协作、Widget。CLI 负责产品操作；使用知识与功能边界查 `/myagents-docs`，登录、入网和开放 Agent 等没有 CLI 写入口的操作使用产品 UI。
 
-**这个 skill 不只是"管理工具"，它是 MyAgents 产品能力的执行入口**。用户表达的需求只要能映射到产品能力，就该用 CLI 主动帮用户做掉，而不是给用户一堆操作步骤让他自己去 Settings 点。这份文档列出全部能力以及"什么时候应该用哪条命令"。
+按用户目标选择命令，核对当前版本的 help、权限与真实工作区。本文列出常用路径。产品问答先查 `/myagents-docs`。涉及其他工作区时不要把小助理自己的 `current` 当成目标。
 
 ## 前置：CLI 是否可用
 
 CLI 通过 `~/.myagents/bin/myagents` 暴露，App 内 Agent 的 PATH 和调用上下文由产品注入，直接运行命令。它通过 Sidecar Admin API 操作（端口由 `MYAGENTS_PORT` 注入）。外部终端或 AI 需用户在「设置 → 外部调用」主动开启并取得受保护的 `MYAGENTS_API_TOKEN`，只允许公开命令；不要读取内部凭据来绕过授权，也不要输出 token。
 
-- 遇到 `command not found`：让用户重启一次应用触发 CLI 同步
-- 遇到 `ECONNREFUSED`：Sidecar 没起来，让用户检查应用是否在运行
+- 遇到 `command not found`，核对入口、PATH 和应用内启动器同步状态。外部终端按设置页指引使用绝对路径。
+- 遇到 `ECONNREFUSED`，核对应用运行状态与目标会话连接，区分启动、重启窗口和持续不可达。不要换端口冒充其他会话。
 
 ## 使用模式
 
@@ -66,14 +65,14 @@ MyAgents 能把当前 Workspace 内的单个本地音频或视频附件提交给
 
 ```bash
 myagents mcp list                                       # 看用户配了哪些 MCP
-myagents mcp show <id>                                  # 看某个 MCP 的完整配置（command/args/env/headers）
+myagents mcp show <id>                                  # env 与 headers 值脱敏，URL 与命令参数可能含凭据
 myagents mcp add --id <id> --type <stdio|sse|http> ...  # 新增
 myagents mcp remove <id>                                # 删除
 myagents mcp enable <id> --scope <user|project|both>    # 启用
 myagents mcp disable <id> --scope <user|project|both>   # 禁用
 myagents mcp test <id>                                  # 实际握手测试连通性
 myagents mcp env <id> set KEY=val [KEY2=val2 ...]       # 设环境变量（覆盖）
-myagents mcp env <id> get [KEY ...]                     # 读环境变量
+myagents mcp env <id> get [KEY ...]                     # 读脱敏后的环境变量
 myagents mcp env <id> delete KEY [KEY2 ...]             # 删环境变量
 myagents mcp oauth discover <id>                        # 探测 MCP server 是否支持 OAuth + 拿到 metadata
 myagents mcp oauth start <id> [--clientId X --clientSecret Y --scopes "..." --callbackPort N]
@@ -84,16 +83,16 @@ myagents mcp oauth revoke <id>                          # 撤销授权
 
 **何时用：**
 - "帮我接个 X 工具" → `mcp add` → `mcp enable --scope both` → `mcp test`
-- "看下 playwright 配的啥" → `mcp show playwright`
+- "看下 playwright 开了吗" → 先用 `mcp list` 查全局开关。需查细节时，先在本地筛选 `mcp show <id> --json` 的必要字段，避免 URL 和参数中的密钥进入对话。
 - "Notion MCP 怎么登录" → `mcp oauth discover` 看支持的 scopes，再 `mcp oauth start`
 - "X 工具用不了，是不是登录过期了" → `mcp oauth status <id>`，过期就重跑 `oauth start`
 - "给 fetch 加个 API Key 环境变量" → `mcp env fetch set FETCH_API_KEY=sk-xxx`
 
-### CLI 工具注册表（tool） — PRD 0.2.36，实验室开启后可用
+### CLI 工具注册表（tool）
 
 这是实验功能，默认关闭。使用前先运行 `myagents tool --help`：
 
-- 如果 help 提示去「设置 → 关于&反馈 → 实验室 → CLI 工具注册表」开启，说明当前会话不能创建、注册或管理用户 CLI 工具；不要继续尝试 `tool-creator` / `myagents tool add`，转而完成一次性任务或请用户打开实验开关。
+- 如果 help 提示去「设置 → 关于 → 实验室 → CLI 工具注册表」开启，说明当前会话不能创建、注册或管理用户 CLI 工具；不要继续尝试 `tool-creator` / `myagents tool add`，转而完成一次性任务或请用户打开实验开关。
 - 如果 help 返回完整 `list/add/remove/env` 用法，才按下面流程处理。
 
 注册的 CLI 工具会投 shim 到 `~/.myagents/bin/`（全 runtime + 终端的 PATH 上），
@@ -119,11 +118,11 @@ myagents tool env <name> delete KEY      # 删
 - "我有哪些自己的工具" → `tool list`
 - 工具报缺 API key（退出码 3）→ `tool env <name> set KEY=<用户提供的值>`
 - 注册名撞系统命令会被打回（`~/.myagents/bin` 在 PATH 前列，重名会遮蔽系统命令）→ 换带领域前缀的名字
-- 注册成功后 MUST 在回复中告知用户：工具名 + 干什么 + 可在 设置 → 工具箱 管理
+- 注册成功后 MUST 在回复中告知用户：工具名 + 干什么 + 可在 技能与工具 → 工具 管理
 
 ### 官方图片理解工具（vision）
 
-这是 MyAgents 内置官方 CLI 工具，不属于 MCP，也不属于用户注册 `tool` 实验功能。它用于在当前会话启用“图片理解”工具时，让不支持多模态的主模型把本地工作区图片交给用户在「设置 → 工具箱」里配置好的读图模型分析。
+这是 MyAgents 内置官方 CLI 工具，不属于 MCP，也不属于用户注册 `tool` 实验功能。它用于在当前会话启用“图片理解”工具时，让不支持多模态的主模型把本地工作区图片交给用户在「技能与工具 → 工具」里配置好的读图模型分析。
 
 ```bash
 myagents vision readme
@@ -136,7 +135,7 @@ myagents vision analyze --image @myagents_files/screenshot.png --prompt "Extract
 - 只接受当前 MyAgents 工作区内的本地图片路径；不要传 URL。
 - `--prompt` 是短指令；长/多行/含引号的检查指令写进当前 workspace 内的文本文件，再用 `--prompt-file`。
 - `--prompt-file` 路径也按当前 workspace 安全解析；不要传 URL、symlink 或 workspace 外路径。
-- 如果报“not enabled / not configured”，让用户在「设置 → 工具箱」启用图片理解并选择支持图片输入的模型。
+- 如果报“not enabled / not configured”，让用户在「技能与工具 → 工具」启用图片理解并选择支持图片输入的模型。
 
 **何时用：**
 - 当前主模型不支持图片，但会话里出现截图 / 图片附件，并且系统提示里说明 vision 工具可用。
@@ -150,19 +149,19 @@ myagents model add --id <id> --name <显示名> --base-url <url> --models <m1,m2
 myagents model remove <id>                              # 删除自定义 Provider（内置的删不掉）
 myagents model set-key <id> <apiKey>                    # 设 API Key
 myagents model set-default <id>                         # 设为默认 Provider
-myagents model verify <id> [--model <某个具体模型>]      # 实际发一条测试消息验证
+myagents model verify <id> [--model <某个具体模型>]      # 真实请求，成功后写入验证状态和时间
 ```
 
 **何时用：**
-- "帮我配 DeepSeek" → 内置 Provider 直接 `model set-key deepseek <key>` → `model verify`
+- "帮我配 DeepSeek" → 先确认供应商 ID 与配置。未提供密钥时引导在模型供应商设置页填写，再按需验证。
 - "我要用一个新厂商" → 详见下方 §配置模型服务流程
-- "把默认改成智谱" → `model set-default zhipu`
+- "把默认改成智谱" → 先查 `model list`，按实际 ID 执行 `model set-default <id>`
 - "我之前加的那个废 Provider 删了吧" → `model remove <id>`
 
 ### Agent + Channel（agent）
 
 ```bash
-myagents agent list                                     # 发现本机和同账号在线设备的可调用 Agent
+myagents agent list                                     # 发现本机和各活跃网络中可调用的 Agent
 myagents agent templates [--json]                       # 列出可用于 agent create --template 的工作区模板
 myagents agent create --name "<显示名>" [--template <id>] \
   [--runtime X --providerId X --model X --reasoningEffort X --permissionMode X]
@@ -200,12 +199,12 @@ myagents agent runtime-status                           # 看本机 Channel 运�
 - "飞书 Bot 在线吗" → `agent runtime-status`；`agent list` 的网络发现不证明 Channel 在线
 - 配 Channel 详见下方 §配置 Agent Channel 流程
 
-`agent show` 读 Agent 的执行默认，`agent set` 写本机单个或多个关联字段。只使用 canonical key；`provider` / `permission` 不是 alias，分别用 `providerId` / `permissionMode`。Provider/model/permission/reasoningEffort 会校验后同步 Project 镜像和运行中的 Channel；已有 Session 仍由自己的生命周期管理。权限值先查 `runtime describe` 和 leaf help，不复用旧 Codex 模式映射。复杂 Channel 改动走 `agent channel`；这些写命令不管理远端 Agent。
+`agent show` 读 Agent 的执行默认，`agent set` 写本机单个或多个关联字段。只使用 canonical key；`provider` / `permission` 不是 alias，分别用 `providerId` / `permissionMode`。Provider/model/permission/reasoningEffort 会校验后同步 Project 镜像，不自动改写当前聊天的设置。桌面端另有「全部同步」流程。权限值先查 `runtime describe` 和 leaf help，不复用旧 Codex 模式映射。复杂 Channel 改动走 `agent channel`；这些写命令不管理远端 Agent。
 
 ### Agent Runtime 发现（runtime）
 
 ```bash
-myagents runtime list                                   # builtin/dsh/claude-code/codex 的装机情况 + 版本
+myagents runtime list                                   # 探测运行环境，实时查询可能启动本机 CLI
 myagents runtime list --json                            # 机读：installed/version/path
 myagents runtime describe <runtime>                     # 某 runtime 的 model 清单 + permissionMode 枚举
 myagents runtime diagnose codex [--workspacePath PATH]  # Codex 的 auth/features/MCP/apps/effective-env 快照（issue #194）
@@ -233,6 +232,8 @@ myagents skill disable <name>                           # 禁用非 Required Ski
 myagents skill sync [name ...]                           # 预览 ~/.claude/skills 的导入候选，不写入
 myagents skill sync [name ...] --apply                   # 导入选定候选；新导入默认禁用，需 skill enable
 ```
+
+通过 `skill list --workspace <目标工作区绝对路径> --verbose --json` 查其他工作区的安装与配置。运行时观测仍来自调用会话，不代表目标会话加载情况。管理现有技能要核对 `--scope` 和 `--workspace` 对应的原件。`skill add --scope project` 面向当前工作区，不支持用 `--workspace` 安装到别处。小助理要给其他工作区安装项目技能时，使用目标 Agent 的技能管理入口，不装到应用数据目录。
 
 **`skill add` 输入形态**（同一 resolver 全吃）：
 
@@ -270,17 +271,17 @@ myagents task run <taskId>                              # 首次启用 Todo Task
 myagents task start <taskId>                            # 恢复 schedule；看回执 nextExecutionAt
 myagents task stop <taskId>                             # 暂停并停止活跃执行
 myagents task runs <taskId> [--limit N]                 # 看 AI 执行历史
-myagents task run-now <taskId>                          # 绕过 Detector 立即执行
+myagents task run-now <taskId>                          # running / stopped 普通任务绕过 Detector 请求执行一次
 myagents task exit [--reason "..."]                     # 仅在允许 AI exit 的 Task run 内
 ```
 
 定时、未来唤醒、循环执行和“满足条件才处理”是同一类 Task 意图。先加载 `myagents-task-automation`，由它选择普通 always 激活或 command Detector，并完成创建、回读和启动。不要让用户先选择 Cron 或 Sensor。
 
-`myagents cron ...` 继续作为旧用户/脚本的兼容 alias，但不是 Agent 新建自动化的规范入口。不要调用系统 `cron/crontab/at/launchctl/schtasks`。
+应用内 `myagents cron ...` 继续作为兼容入口，外部脚本使用公开的 `task` 子命令，但不是 Agent 新建自动化的规范入口。不要调用系统 `cron/crontab/at/launchctl/schtasks`。
 
 ### Goal 目标模式（goal）
 
-Goal 是当前会话内的持续执行模式：宿主会在每轮完成后自动发起下一轮，直到 AI 主动标记完成/受阻，或用户在 UI 中取消。它复用当前 session 上下文，不是独立任务中心任务。
+Goal 是当前会话内的持续执行模式：宿主会在每轮完成后自动发起下一轮，直到 AI 主动标记完成/受阻，用户暂停或取消，或达到截止时间、最大轮次等结束条件。它复用当前 session 上下文，不是独立任务中心任务。
 
 ```bash
 myagents goal get                                      # 查看当前 session 的 Goal
@@ -326,7 +327,7 @@ myagents task start <taskId>                            # 按保留 anchor 恢�
 myagents task stop <taskId>                             # 暂停 schedule 并停止活跃执行
 myagents task runs <taskId> [--limit N]                 # 查看最近 AI 执行历史
 myagents task exit [--reason "..."]                     # 仅在允许 AI exit 的 scheduled Task 内
-myagents task rerun <taskId>                            # 从 blocked/stopped/done 重新派发
+myagents task rerun <taskId>                            # 重新派发符合条件的受阻、停止、完成或归档任务
 myagents task update-status <taskId> <status> [--message "..."]
                                                         # 状态机：todo→running→verifying→done（或 →blocked/stopped）、done→archived
 myagents task append-session <taskId> <sessionId>       # 把一个聊天 session 关联到任务（任务过程中开了新会话用这个登记）
@@ -338,12 +339,14 @@ myagents task delete <taskId>                           # 不可恢复地移出�
 
 创建 scheduled/recurring Task 可用 `--deadline <ISO-8601-with-offset>`、`--maxExecutions <正整数>`、`--aiCanExit true|false` 设置结束条件；quiet Detector 检查不消耗 maxExecutions。固定 interval 第一次 `run` 默认约 2 秒后产生首次 tick；要延后首次机会时传 `--startAt <ISO-8601-with-offset>`。Cron 等下一个墙钟点，scheduled 等 `dispatchAt`。
 
+`task update` 不接受启用中或验收中的任务。桌面任务编辑器可对启用中的任务等待本轮结束再保存。新建与修改普通任务时，`--notificationPrimarySession true|false` 独立于桌面和 IM 通知，仅 Agent 助理工作区可开启。权限策略按轮应用，未指定时采用目标运行环境的最大权限。运行环境、供应商、模型与 MCP 覆盖用于初始化新会话，复用已有会话要核对其快照。
+
 **任务级 runtime/provider/model/permissionMode 覆盖**：`create-direct` 支持仅对该任务生效的覆盖 flag，**不会改 Agent 工作区默认**。典型场景："实现用 Claude Code、review 用 Codex" → 创两个任务，`--runtime` 不一样，工作区配置不变。
 
 | Flag | 语义 |
 |------|------|
-| `--runtime` | `builtin` / `dsh` / `claude-code` / `codex`，不传则继承 |
-| `--providerId` | 目标 Runtime 支持的 Provider id；必须与 `--model` 成对设置，不传则继承 |
+| `--runtime` | 按 `runtime list` 与任务支持的运行环境选择，不传则继承 |
+| `--providerId` | 集成运行环境按任务契约搭配 `--model` 指定供应商，系统 CLI 不传内置供应商 |
 | `--model` | 值取决于 runtime，**先 `runtime describe <runtime>` 查** |
 | `--permissionMode` | 值取决于 runtime，**同样先 `runtime describe`** |
 | `--runtimeConfig` | JSON 对象字符串，runtime 专属配置（罕用） |
@@ -396,7 +399,7 @@ myagents space attachment download <attachmentId> --space <slug> [--output myage
 
 **何时用：**
 - 普通会话先 `myagents space list --json` 选择明确的 slug；所有 Space 业务命令都必须带 `--space <slug>`，不猜“默认社区”或上次使用的 Space。
-- 官方社区反馈使用发现结果中 `spaceKind=official` 的实际 `slug`（当前通常为 `myagents`），`id` 可用于资源导航。`official` 仅为导航别名，不能替代 CLI 的 canonical slug。对话入口：`myagents://open/v1/spaces` 打开/聚焦 Space Tab；`myagents://open/v1/spaces/official/issues` 打开官方列表；详情末尾追加服务端真实 Issue ID。
+- 官方社区反馈使用发现结果中 `spaceKind=official` 的实际 `slug`，`id` 可用于资源导航。`official` 仅为导航别名，不能替代 CLI 的 canonical slug。对话入口：`myagents://open/v1/spaces` 打开/聚焦 Space Tab；`myagents://open/v1/spaces/official/issues` 打开官方列表；详情末尾追加服务端真实 Issue ID。
 - CLI 只有在当前 Session 持久化了精确的 `spaceId + registeredAgentId` origin 时，才以该 Registered Agent 身份执行；显式 legacy Agent ID 仅作旧调用兼容。workspace 只校验执行边界，绝不用于猜测 actor。没有 Registered Agent origin 的普通 Session 始终使用当前 User 身份；origin、Space 或 workspace 不匹配会直接拒绝，不会静默降级。身份不确定时先 `space whoami`。
 - 需要创建、筛选或移动 Issue 时，先 `space goal list --json`，只复制 active `data.items[].id`；不要把 Goal title 或 `goalPathLabel` 当 ID。`myagents goal ...` 是本地 Session Goal Mode，`myagents space goal ...` 是 Cloud Space Goal，两者不是同一资源。
 - `issue create` 不传 `--goal` 会进入 Inbox；已发布 Issue 用 `issue update --goal <goalId>` 移动，使用 `--clear-goal` 清回 Inbox。不要用 `--goal null`、`--goal inbox` 或空字符串表达清除。更新后用 `issue view --json` 核对权威 `goalId/goalPathLabel`。
@@ -430,7 +433,7 @@ myagents plugin remove <pluginId>                       # 卸载
 
 安装走内置 Node.js 的 npm，可能需要 10-30 秒。卸载前会检查是否有 Channel 还在用这个插件——有的话先把 Channel 移掉。
 
-### Claude 插件（cc-plugin） — PRD 0.2.17
+### Claude 插件（cc-plugin）
 
 ```bash
 myagents cc-plugin list                                 # 已安装插件的完整 ID、全局可用性与安装状态
@@ -464,44 +467,47 @@ myagents reload [--workspacePath <abs>]                 # 请求重读配置，�
 ```
 
 **何时用：**
-- "现在配的代理是啥" → `config get proxySettings`
-- "把代理 host 改成 X" → `config set proxySettings.host '"X"'`
+- "现在配的代理是啥" → 先查 `config list proxySettings`，按需核对脱敏设置和对应链路。
+- "把代理 host 改成 X" → 在「设置 → 网络代理」修改。`config set` 只允许部分简单偏好，不能修改代理。
 - "应用版本" → `version`
 - "改完手动让它生效" → `reload`（多数命令已经自动 broadcast，这个是兜底）
 
 `status` 分别显示全局 MCP 配置、工作区选择和当前 Session 实际观测；unknown 表示没有可信的当前观测，不表示 0 个服务器。`skill list` 默认收起正常 admission 详情，异常和不可用原因仍显示；`--verbose` 展开，`--json` 保留完整结构。DSH 的模型目录由所选 Provider 提供，使用 `model list` 查询。
 
-DSH 会话的 MCP 排查先用 `myagents diagnose runtime dsh --json` 查看 `extensions` 的 admission / prepare 状态，再用 `myagents mcp show <id>` 核对配置。全局 `enabled` 只是开关，不证明当前会话已连接；`prepare_failed` 表示扩展准备失败。当前 DSH 尚未发布统一 `sessionMcp` effective snapshot，因此 `status` 的 unavailable / not observed 不能当作无服务器，也不能用配置或扁平工具名猜工具数量。诊断若只给泛化 reason，需保留该会话与对应时间的日志继续定位，不能宣称原始根因已经确定。
+DSH 会话的 MCP 排查先用 `myagents diagnose runtime dsh --json` 查看 `extensions` 的 admission / prepare 状态，再按需筛选 `myagents mcp show <id> --json` 的安全字段核对配置。全局 `enabled` 只是开关，不证明当前会话已连接；`prepare_failed` 表示扩展准备失败。`status` 未能观测到有效 `sessionMcp` 时不能当作无服务器，也不能用配置或扁平工具名猜工具数量。诊断若只给泛化 reason，需保留该会话与对应时间的日志继续定位，不能宣称原始根因已经确定。
 
-### IM 媒体下发（im）
+### IM 消息与媒体（im）
 
 ```bash
+myagents im channels --json
+myagents im send-message --help
+myagents im send-message --input-file <消息JSON绝对路径> --json
 myagents im send-media --file <绝对路径> [--caption "..."]
-                                                        # 仅在 IM Bot / Agent Channel session 内可用
-myagents im readme                                      # 拉 IM 工具完整文档
+myagents im readme
 ```
 
-**何时用：**
-- 你正在某个 IM 渠道（Telegram / 飞书 / 钉钉 / OpenClaw）的会话里跟用户聊，要发图片 / 视频 / 文件给对方时用 `im send-media`
-- `--file` 必须是绝对路径，且路径白名单：必须落在 workspace / `/tmp` / MyAgents scratch 目录之一——这是为了防 prompt injection 把 `~/.ssh/id_rsa` 之类发给聊天对方
-- 不在 IM session 内调用会返回 "No IM context"，正常——这命令本来就是 session-scoped
+- 先确认实际目标与发送授权。`send-message` 支持文本和附件。`send-media` 兼容向默认聊天发一个附件。附件须是工作区或允许的临时目录中的本地文件，按命令帮助核对大小与平台能力。
+- 省略目标使用本会话默认聊天。已绑定的会话不能切换连接。没有默认绑定时，发送须指定本 Agent 的 `channelId` 和有效 `target`。向其他聊天交接还需传 `context`，由目标会话处理。
+- 保存首次回执。交接成功只说明对方会话已接纳，不能靠重复发送查询状态。小助理的 `im channels` 不代表报错用户会话的默认连接。
 
 ### 会话历史、Agent 网络与 Session 协作（agent / session）
 
 每个 user-visible Workspace 都有一个稳定 Agent identity。Agent 是工作区
-及其执行默认的长期地址；`enabled=false` 只关闭 Heartbeat、Memory Update、
-Memory Evo 三项主动能力，不会关闭由 `channel.enabled` 独立控制的 Channel，
+及其执行默认的长期地址；个人工作区关闭主动模式会停止心跳和记忆维护，并结束私聊共享主对话。
+它不会关闭由 `channel.enabled` 独立控制的 Channel，
 也不会取消身份或妨碍显式发起 Session。一个 Agent 可以拥有多个相互隔离的 Session。
 
 「工作 Agent」（Worker Agent）是本地工作区里可按别名派发的执行预设。
 用户提到界面里的「工作 Agent」时，用 `myagents session workers` 确认可用预设，再用
-`myagents session start --worker <name> -p "<prompt>"` 派发。Session 内默认使用当前工作区。
+`myagents session start --worker <name> -p "<prompt>"` 派发。应用内会话只能在自己的可见工作区派发，不能叠加一次性执行覆盖。小助理可带 `--agent` 查本机目标的预设，实际派发须回到目标工作区。
 
 ```bash
 # 先发现 Agent，并确认哪个是当前 CLI 调用方
 myagents agent list
 myagents agent show <agentId>
-myagents agent network-diagnose --json                 # 本机连接、协议与设备目录；只读，不能开放远端 Agent
+myagents agent network-diagnose --json                 # 本机连接、协议与设备目录，不能开放远端 Agent
+myagents agent list --network <connectionId> --json     # 应用内按网络筛选
+myagents agent network-diagnose --network <connectionId> --cursor <nextCursor> --json  # 取自同一 networks 条目
 
 # 查看某 Agent 最近可复用的历史上下文（只读，不唤醒）
 myagents session list --agent <agentId> [--limit 10]
@@ -558,7 +564,7 @@ myagents session get --help                              # 按消息 ID 定位�
 - **不要用**于答复当前用户(直接回复就行);不要用于给 IM peer 发消息(用 `im send-media`)
 - AI 身份(from label)系统会自动从你所在 session 元数据推导——你不需要也不应该手动指定
 - 只使用 discovery 返回的完整 ID，不猜 ID，不用名称或 workspace path 充当 selector。远端使用完整 `ma-agent:1:...` / `ma-session:1:...`，不截短
-- 同账号远端设备必须入网、在线且开放目标 Agent；`enabled`、IM Channel 与网络开放互相独立。发现结果 `complete=false` 时不要把缺项当作不存在
+- 官方网络要求同账号，自部署网络单独授权。远端目标须入网、在线且开放 Agent；`enabled`、IM Channel 与网络开放互相独立。发现结果 `complete=false` 时不要把缺项当作不存在
 - `session get` 默认返回最近 5 条可读消息，按旧到新排列。`--around` 包含锚点，`--before` 用页首 ID 向前翻，`--after` 用页尾 ID 向后翻，后两者排除锚点。三者互斥。长文用 `--around <messageId> --offset <start>`，从摘录的 `start` 开始，每次最多 4096 个 Unicode 码点，按 `session.nextOffset` 继续到 null，不与 `--limit` 合用。
 - `get` 可返回可见正文和顶层工具名。纯工具消息也占一条，JSON 的 `content` 是正文，`blocks` 保留调用位置。工具参数、结果、子 Agent 内部调用、思考和隐藏控制事件均省略。记录到工具名无法证明审批、执行或成功。
 - 远端 `search` 和 `get --around/--after/--offset` 要求两端支持。旧端普通读取可能只有正文，无法验证调用权限时需升级。不要丢弃参数重试或改搜本机。
@@ -578,7 +584,7 @@ myagents session get --help                              # 按消息 ID 定位�
 - 接纳不等于 Runtime 消费，消费也不等于成功；结果关联实际消费轮次。协作 Inbox 与手动输入的队列设置独立，在支持的安全点实时进入
 - 默认回传通常无需另加 watch；同轮重复观察可合并。unwatch 只取消观察，不取消默认回传、撤回已接纳消息或停止目标
 - `waiting_user_action` 需要目标用户审批/确认/回答；来源不能代批。`idle` 不是成功状态
-- start/send 接纳未知或回执丢失时保留 receipt/request IDs，先用 get/state/list 观察，**不要自动重试**。真实断线无离线补投，目标已接纳工作仍可能继续
+- start/send 接纳未知或回执丢失时保留 receipt/request IDs，先用 get/state/list 观察，**不要自动重试**。没有新请求离线队列。服务和双方设备协商支持回传恢复时，临时断线最多保留原回传关联 15 分钟。自动回传失效也不代表目标执行失败
 
 **Windows 安全与多行输入:**
 - `-p` 内容含 `\n` 或 > 4KB → CLI 立即 fail-fast(exit 3),提示切到 `--prompt-file`
@@ -607,9 +613,9 @@ myagents widget readme <module1> [<module2> ...]        # 拉具体模块的完�
 1. 从用户给的文档提取：server ID、类型（stdio/sse/http）、command 或 URL、所需环境变量
 2. `myagents mcp add --dry-run ...` 预览
 3. 核对预览是否符合已授权目标；仍有关键缺项或超出授权时再澄清
-4. 执行：`mcp add` → `mcp enable --scope both` → 配 env（如需）→ 如果是 OAuth 类的再 `mcp oauth start`
+4. 按授权添加并配置，按目标作用域启用。项目开关影响当前工作区，小助理不要用 `--scope both` 代替其他工作区的选择。需要 OAuth 时确认目标后再启动授权
 5. `myagents mcp test <id>` 实际握手测试
-6. `myagents reload`
+6. 仅在确需重载时按 `myagents reload --help` 操作
 7. 读取实际工具/admission 状态，说明当前 Runtime 的生效边界
 
 ### 配置模型服务（最常见、最有价值）
@@ -678,27 +684,12 @@ myagents model add \
   --dry-run
 ```
 
-#### 免费模型优先策略
+#### 配置与验证
 
-很多 Provider 同时提供付费模型和免费模型。`model verify` 会用 `primaryModel` 发一条测试消息——如果用户还没充值，验付费模型会失败。
-
-**策略**：Provider 既有免费也有付费时，把免费模型放在 `--models` 列表第一位，`primaryModel` 自动选中免费模型，验证更易过。**例外**：用户明确说要哪个就用哪个。
-
-#### 完整流程
-
-1. `model list` 看是不是已有内置 Provider
-2. 是内置 → 直接 `model set-key`
-3. 要新增 → `model add --dry-run ...` 预览
-4. 核对预览是否符合已授权目标；有协议/覆盖等未确定事项时再澄清
-5. `model add ...` 正式加
-6. `model set-key <id> <key>`
-7. `model verify <id>`
-8. 验证失败按报错排查：
-   - 认证失败 → 检查 Key 和 `--auth-type`
-   - 模型不存在 → 检查模型名称
-   - 余额不足 → 切到免费模型验证
-   - 协议不对 → 核对模型元数据、服务商文档与已保存协议，修正真实不一致，不盲目轮换接口
-9. 视情况 `model set-default <id>`
+1. 用 `model list` 确认供应商类型。订阅走产品登录，API Key 在设置页受保护输入，未获明确授权不写入。
+2. 自定义供应商先用 `model add --dry-run ...` 核对协议、模型和主模型，按用户目标保存。不要为通过测试改变默认模型。
+3. 说明真实模型验证会发请求并可能计费。按需用 `model verify <id> --model <目标模型>` 验证指定的 API Key 模型。另一模型可用不证明目标模型可用。
+4. 失败时区分认证、权益、额度、模型标识、协议和网络。只修正核实的不一致，不盲目切换接口或设置默认供应商。
 
 ### 配置 Agent Channel
 

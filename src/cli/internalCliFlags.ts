@@ -28,7 +28,7 @@ export const INTERNAL_CLI_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "model/set-default": ["id"],
   "model/verify": ["id","model"],
   "agent/enable": ["id"],
-  "agent/list": ["unlinked"],
+  "agent/list": ["unlinked","network"],
   "agent/disable": ["id"],
   "agent/archive": ["id"],
   "agent/remove": ["id","confirm"],
@@ -99,7 +99,7 @@ export const INTERNAL_CLI_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "session/state": ["sessionId"],
   "session/watches": [],
   "session/unwatch": ["all"],
-  "agent/network-diagnose": ["cursor","limit"],
+  "agent/network-diagnose": ["cursor","limit","network"],
   "session/watch": ["to","targetSessionId"],
   "reload": ["workspacePath"]
 };

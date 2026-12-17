@@ -10,21 +10,27 @@
 - 区分“当前构建不包含能力”“实验开关关闭”“现场 readiness 不满足”“入口 render 异常”。
 - 开关打开后，涉及 prompt/Skill/Runtime discovery 的能力可能需要新消息或新 Session；导航入口应按各自产品契约出现。
 
+## 侧栏、技能与工作区
+
+- 先检查侧栏与「更多 → 自定义侧栏」。记录与自动化任务是独立页面。Team AI 入口需要「设置 → 关于 → 实验室 → Team AI 面板」，关闭入口不停止渠道或任务。个人主对话需要 Agent 助理模式，团队 Agent 没有这个入口。
+- 从「技能与工具 → 技能」查看全局来源，从目标 Agent 设置看项目专属、来自全局和局部开关。用 `myagents skill list --workspace "<目标工作区绝对路径>" --verbose --json` 查安装目录与配置。`runtimeAvailability` 仍来自调用会话，核实实际加载要回到出错会话。
+- 区分全局停用、项目停用、同名项目技能、缺失 `SKILL.md`、冲突副本和运行环境未刷新。必选系统技能不能关闭，缺失或被阻挡时可能阻止启动。保留用户原件，不自行删除重名目录、改版本戳或强行覆盖。小助理本地指令与全局系统技能分开同步，确认应用版本、启动同步结果及新对话加载情况。
+
 ## Agent 运行环境
 
 - 当前发行版直接开放 Agent Runtime 选择；不要求旧 `multiAgentRuntime` 实验开关。
 - 通用设置 → Agent 功能设置选择默认 Claude Agent SDK / DeepSeek Harness；Agent 明确选择与已有 Session identity 优先。
-- 选项不可用时区分 Provider 约束、DSH 资源、系统 CLI 安装/登录、Managed Codex readiness；不能只改旧字段。
+- 选项不可用时区分 Provider 约束、DSH 资源、系统 CLI 安装/登录、Managed Codex readiness；不能只改旧字段。按 `runtime.md` 说明进程探测的影响后再查运行环境。
 
 ```bash
 myagents runtime list --json
 myagents agent show <agent-id> --json
-rg -n "runtimeSource|defaultIntegratedRuntime|integrated-dsh|managed-provider|codex-sub" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -120
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "runtimeSource|defaultIntegratedRuntime|integrated-dsh|managed-provider|codex-sub" | tail -120
 ```
 
 ## CLI 工具注册表
 
-- 设置：设置 → 关于&反馈 → 实验室 → CLI 工具注册表
+- 设置：设置 → 关于 → 实验室 → CLI 工具注册表
 - 字段：`cliToolRegistryEnabled`，默认关闭
 - 关闭时用户 CLI Tool 与 `tool-creator` 不注入；稳定内置 `myagents` CLI 不受影响
 
@@ -43,7 +49,7 @@ myagents tool --help
 
 ```bash
 myagents space list --json
-rg -n "\\[space\\]|Team Space|space_build_capability|teamSpaceDevGate|not enabled in this build|requires a Tauri build" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -160
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "\\[space\\]|Team Space|space_build_capability|teamSpaceDevGate|not enabled in this build|requires a Tauri build" | tail -160
 ```
 
 - build capability 不可用：这是发行构建能力边界，不应写 config 强开。
@@ -52,7 +58,7 @@ rg -n "\\[space\\]|Team Space|space_build_capability|teamSpaceDevGate|not enable
 
 ## Agent 网络与外部调用
 
-- Agent 网络从侧栏「更多」进入；需要同账号入网、目标在线且开放 Agent，不是 Runtime 实验开关，也不是 Space Registered Agent。发现不完整或连接异常转 `agent-network.md`。
+- 侧栏「AgentNet 多设备组网」提供官方网络，目标设备需同账号、入网、在线且开放 Agent。调用方无需为主动请求开放自身。自部署网络另查开发者设置「AgentNet 多网络（实验性）」。发现不完整或连接异常转 `agent-network.md`。
 - 外部终端/AI 使用 CLI 需要「设置 → 外部调用」主动授权，默认关闭；App 内 Agent 的调用上下文由产品注入。401/403 先查调用来源、公开命令范围与授权状态，不读取或输出内部 token。
 
 ## 回答与验证

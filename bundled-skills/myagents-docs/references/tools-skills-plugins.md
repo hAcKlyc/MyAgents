@@ -16,19 +16,19 @@
 
 ## MCP
 
-MyAgents 支持 STDIO、HTTP、SSE 类型的 MCP，也带有若干预置或内置能力。MCP 可以在全局启用，也可以针对 Workspace 启用。
+从侧栏「技能与工具 → 工具」管理连接。MyAgents 支持 STDIO、HTTP、SSE 类型的 MCP，也带有若干预置或内置能力。MCP 可以在全局启用，也可以针对 Workspace 启用。
 
 典型使用过程：
 
 1. 添加 server 定义或选择预置 MCP。
 2. 配置必要的环境变量、URL、headers 或 OAuth。
-3. 在用户/项目作用域启用。
+3. 核对全局启用状态、Agent 的新对话配置和目标会话实际勾选的工具。
 4. 做一次连接测试。
-5. 发下一条消息，让 Session 在新的回合边界应用工具配置。
+5. 在支持该工具的运行环境里发下一条消息，检查实际可用工具。
 
 `enabled` 不等于 OAuth token 仍有效；远程 MCP 登录问题要单独检查授权状态。MCP test 会实际启动或连接服务，属于 active probe。
 
-Claude Agent SDK 与托管 Codex 的会话内工具状态可显示失败原因，并在空闲时重连失败 MCP；重连不等于修改全局配置，也不需要先删除整个 Session。
+Claude Agent SDK、托管 Codex 以及本机 Codex 与 Antigravity 的会话追加项可显示失败原因，按工具状态在空闲时重连失败 MCP；重连不等于修改全局配置，也不需要先删除整个 Session。
 
 外部 Runtime 不一定消费 MyAgents MCP，具体见 `models-providers-runtimes.md`。
 
@@ -43,10 +43,12 @@ Claude Agent SDK 与托管 Codex 的会话内工具状态可显示失败原因�
 Skill 是给 Agent 的可复用工作方法，核心是 `SKILL.md`，还可以带 references、scripts 和 assets。MyAgents 支持：
 
 - 系统 Skill：随应用版本维护，用户不应把它当普通个人 Skill 修改
-- 用户级 Skill：在所有工作区可用
+- 用户级 Skill：各工作区可引用，允许为单个 Agent 停用
 - 项目级 Skill：只在当前 Workspace 可用
 - Claude Plugin 内的 Skill：随该 Plugin 启用
 - Cloud Space 共享 Skill：从 Space 发布或安装到本地
+
+在「技能与工具 → 技能」管理全局技能。在 Agent 设置里区分「项目专属」和「来自全局」。在这里单独停用只影响当前 Agent，编辑或删除全局原件会影响所有引用它的工作区。系统技能由应用维护，标有「始终启用」的必选项不能停用。同名项目技能优先，停用它不会自动改用同名全局版本。修改前先核对所选工作区和内容来源。
 
 Skill 可从 GitHub 仓库、支持的压缩包或本地来源安装。安装成功不必然代表当前 Session 已重新加载它；新 Session 或下一次合适的 Session 重启后最可靠。
 
@@ -60,7 +62,7 @@ Skill 可从 GitHub 仓库、支持的压缩包或本地来源安装。安装成
 
 ### 官方图片理解
 
-当主模型不能直接看图、但用户在「设置 → 工具箱」配置并启用了图片理解时，Agent 可以把当前 Workspace 内图片交给读图模型分析。只接受本地工作区图片，不把 URL 或凭据路径当输入。
+当主模型不能直接看图、但用户在「技能与工具 → 工具」配置并启用了图片理解时，Agent 可以把当前 Workspace 内图片交给读图模型分析。只接受本地工作区图片，不把 URL 或凭据路径当输入。
 
 ### 本地文档与音视频附件
 
@@ -72,7 +74,7 @@ macOS/Windows 随应用提供 Cuse Skill 与桌面操作 CLI，可在全局 Skil
 
 ### 用户 CLI Tool（实验室）
 
-用户可以把符合 Agent-CLI 契约的非交互工具注册到 MyAgents。启用后，新 Session 能看到工具描述并从 PATH 调用。该能力受「CLI 工具注册表」实验开关控制；关闭时不会自动发现或管理用户工具，但官方 `myagents` CLI 不受影响。
+用户可以把符合 Agent-CLI 契约的非交互工具注册到 MyAgents。启用后，新 Session 能看到工具描述并从 PATH 调用。该能力受「设置 → 关于 → 实验室 → CLI 工具注册表」控制；关闭时不会自动发现或管理用户工具，但官方 `myagents` CLI 不受影响。
 
 适合：已经有稳定命令，希望多个 Runtime 和工作区都能调用。复杂的模型工具协议或持续服务更适合 MCP。
 
@@ -80,7 +82,7 @@ macOS/Windows 随应用提供 Cuse Skill 与桌面操作 CLI，可在全局 Skil
 
 ### Claude Plugin
 
-遵循 Anthropic Claude Plugin 目录协议，可以包含 Skills、Agents、MCP 和 Hooks。MyAgents 在 Claude Agent SDK 中提供这套集成；DSH 与托管 Codex 可接入其中支持的产品扩展组件，具体 admission 以现场列表为准，不能保证整包 Hooks/Agents 等都有同等能力。启停后按 Runtime 的扩展更新边界生效。系统 Claude Code/Codex 自己管理其插件，不自动读取这里的 Claude Plugin。
+从「技能与工具 → 插件」管理全局插件，另核对 Agent 默认选择和当前会话选择。遵循 Anthropic Claude Plugin 目录协议，可以包含 Skills、Agents、MCP 和 Hooks。MyAgents 在 Claude Agent SDK 中提供这套集成；DSH 与托管 Codex 可接入其中支持的产品扩展组件，具体 admission 以现场列表为准，不能保证整包 Hooks/Agents 等都有同等能力。启停后按 Runtime 的扩展更新边界生效。系统 Claude Code/Codex 自己管理其插件，不自动读取这里的 Claude Plugin。
 
 ### OpenClaw Plugin
 

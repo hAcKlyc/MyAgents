@@ -183,8 +183,8 @@ long-lived address for that workspace and its execution settings; \`enabled\`
 only controls heartbeat and memory capabilities; channels have their own switch. One Agent
 can own many Sessions. Each Session is an isolated execution context under that
 Agent.
-\`agent list\` includes local Agents and callable Agents on other devices in the
-same account. Choose using description, deviceName and isLocal; copy the full
+\`agent list\` includes local Agents and callable Agents on other devices across
+active networks. Check networkName, description, deviceName and isLocal; copy the full
 \`ma-agent:1\` / \`ma-session:1\` reference for remote targets. Work executes on that
 device under its own Session permissions. \`agent show\` reports birth defaults,
 not an existing Session's effective approval policy.

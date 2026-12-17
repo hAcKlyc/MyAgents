@@ -54,6 +54,28 @@ describe('support log redactor', () => {
     expect(output).toContain('after=visible');
   });
 
+  it('redacts device enrollment fields, split log values and escaped home paths before filtering', () => {
+    const output = runRedactor([
+      JSON.stringify({ deviceKey: 'sample-key', registrationKey: 'sample-registration',
+        workspace: String.raw`C:\Users\Fixture User\demo` }),
+      '[WARN] deviceKey=sample-prefix /Users/Fixture User/demo authToken:',
+      'password:',
+      '',
+      'sample-secret',
+      '[WARN] MYAGENTS_API_TOKEN:',
+      'sample-env-value',
+      '"AWS_ACCESS_KEY_ID":',
+      'sample-key-id',
+      '/Users/Fixture User/notes',
+      'error=NETWORK_SCOPE_MISMATCH',
+    ].join('\n'));
+    expect(output).not.toContain('sample-');
+    expect(output).not.toContain('Fixture');
+    expect(output).not.toContain('User');
+    expect(output).toContain('<HOME>/notes');
+    expect(output).toContain('error=NETWORK_SCOPE_MISMATCH');
+  });
+
   it('preserves useful diagnostics and does not treat ordinary prose as a split secret label', () => {
     const output = runRedactor(
       [

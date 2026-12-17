@@ -3,7 +3,7 @@ name: external-myagents-cli
 description: >-
   为不了解 MyAgents 的本机外部 AI 补充产品背景、能力模型和公开 CLI 使用方式。
   收到 MyAgents 设置页的交接 Prompt 后读取；使用其中给出的绝对 CLI 路径和
-  MYAGENTS_API_TOKEN 发现本地与同账号跨设备 Agent、搜索会话历史、回读原文和委托工作，
+  MYAGENTS_API_TOKEN 发现本机与已连接网络中的跨设备 Agent、搜索会话历史、回读原文和委托工作，
   以及操作本机 Task、Record 与 Runtime 发现。
 metadata:
   author: MyAgents
@@ -34,7 +34,7 @@ MyAgents 产品内部还可以管理模型 Provider、MCP/工具、Skill/Plugin�
 | 让一个本地项目拥有可持续对话的 AI | 注册目录为 Workspace Agent → 新建 Session → 后续 send/get | 获得稳定 Agent ID 和可继续的独立上下文 |
 | 核实以前的决定或原话 | agent list → session search --agent → session get --around | 用关键词定位原文，检查后续更正，无需启动 AI |
 | 把一件工作交给另一个 Agent 完成 | 找到目标 Agent → start 新 Session → 保存 Session ID → get 结果 | 当前 AI 不需要自己进入目标工作区 |
-| 委托同账号另一台设备上的 Agent | agent list 发现在线目标 → 使用完整跨设备 ID → start/send/get | 由目标设备的 MyAgents 执行，并可主动读取结果 |
+| 委托已连接网络中另一台设备上的 Agent | agent list 发现在线目标 → 使用完整跨设备 ID → start/send/get | 由目标设备的 MyAgents 执行，并可主动读取结果 |
 | 创建待办、定时任务或条件自动化 | 明确 Workspace → 创建 Task → 配置/启动 → get/runs 查看状态 | 工作进入 MyAgents 的持久 Task 生命周期 |
 | 先记下来，稍后再处理 | 创建 Record → 后续查看并整理为 Task | 信息不会只停留在当前对话里 |
 | 在创建 Task 前选择执行环境 | runtime list/describe → 使用返回的合法值 | 避免猜测 Runtime、模型或权限模式 |
@@ -123,9 +123,9 @@ $env:MYAGENTS_API_TOKEN = "<token>"
 - 传入 `--workspacePath` 时，该绝对目录必须已经存在（不会在任意位置自动 mkdir，且不能与 `--template` 同用）；`--name` 可选，默认取目录名。未传初始配置/改名时对同一未归档目录幂等返回；若带了初始配置/改名且该目录已注册，则明确拒绝，不静默覆盖。
 - 新建 Agent 默认 `enabled=false`（不自动开启 Heartbeat/Memory 等主动能力），也不自动初始化 Git 或启动 Session。保存成功响应中的 `agentId`；不要用显示名称或路径猜 ID。
 
-### 同账号跨设备 Agent
+### 跨设备 Agent
 
-`agent list` 合并本地 Agent 与同账号其它设备上在线、已开放调用的 Agent；`--archived` 只列本地归档对象。JSON 中 `isLocal` 区分归属，`deviceName` 帮助选择目标，`agentId` / `selector` 才是调用地址。`networkStatus` 和 `complete` 表示网络发现状态与目录是否完整；网络异常时本地结果仍可返回，不能把不完整目录当作没有远端 Agent。
+`agent list` 合并本机与各活跃网络中在线、已开放的 Agent。官方网络要求同账号，实验性的自部署网络分别授权；`--archived` 只列本地归档对象。JSON 中 `isLocal` 区分归属，`networkName` 和 `deviceName` 帮助选择目标，`agentId` / `selector` 才是调用地址。`networkStatus` 和 `complete` 表示网络发现状态与目录是否完整；网络异常时本地结果仍可返回，不能把不完整目录当作没有远端 Agent。
 
 - 本地 Agent 使用返回的普通 ID；跨设备 Agent 使用完整的 `ma-agent:1:...` ID，跨设备 Session 使用完整的 `ma-session:1:...` ID。原样保存和传递，不截短、解码或按名称拼接。
 - `agent show`、`session list/start` 接受 Agent ID；`session send/get/state` 接受 Session ID。`session search` 用 `--agent` 或 `--session` 选择目标。本地和跨设备使用相同命令，无需额外网络参数。
@@ -257,4 +257,4 @@ Agent 的注册、Task、Record 与 Runtime discovery 仍操作本机 Host；跨
 - 开关关闭或 token 失效时，请用户在「设置 → 外部调用」重新开启或注入当前 token，不要尝试绕过。
 - 参数、路径或 lifecycle 冲突时，根据 JSON `code`、错误说明和 suggestion 修正输入。mutation 响应丢失时先用只读命令核实，不自动重放。
 
-外部 token 只用于本机 CLI 访问本机 Host；CLI 可借助 MyAgents Agent 网络委托同账号其它设备上的已开放 Agent。这不提供远程直连 Host 的 HTTP/OpenAPI/SDK/MCP 接口。当前公开面不提供自动结果回调、exactly-once、Provider/MCP/Plugin/Skill/Tool/Channel/Space/Goal/Speech 管理，也不在受管目录外任意 mkdir 或初始化 Git。目标超出公开帮助时，明确告诉用户需要在 MyAgents App 或 MyAgents 内部 Agent 中完成。
+外部 token 只用于本机 CLI 访问本机 Host；CLI 可借助 MyAgents Agent 网络委托相应网络里其他设备上已开放的 Agent。这不提供远程直连 Host 的 HTTP/OpenAPI/SDK/MCP 接口。当前公开面不提供自动结果回调、exactly-once、Provider/MCP/Plugin/Skill/Tool/Channel/Space/Goal/Speech 管理，也不在受管目录外任意 mkdir 或初始化 Git。目标超出公开帮助时，明确告诉用户需要在 MyAgents App 或 MyAgents 内部 Agent 中完成。

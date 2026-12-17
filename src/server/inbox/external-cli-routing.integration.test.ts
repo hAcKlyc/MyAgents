@@ -184,6 +184,8 @@ beforeAll(async () => {
       const binding = 'peer:' + 'f'.repeat(64);
       response.end(JSON.stringify({ok:true, sessionId:'source-session', binding,
         targetScope: body.targetTaskId === 'same-chat' ? binding : 'personal'}));
+    } else if (path === '/api/agent-network/diagnose') {
+      response.end(JSON.stringify({ ok: true, data: { networks: [{ connectionId: body.network, data: { complete: true } }] } }));
     } else if (path === '/api/task/update-status') {
       response.end(JSON.stringify({ok:true,task:{id:body.id,status:body.status}}));
     } else if (path === '/api/session/text-page') {
@@ -291,6 +293,19 @@ describe("production external CLI Session collaboration routing", () => {
     } finally {
       allowStartupNotification();
     }
+  });
+
+  it('passes the selected network and device cursor from helper diagnostics to the host', async () => {
+    const { port, home } = hosts.session;
+    const env = {
+      ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_SESSION_ID: 'source-session',
+      [INTERNAL_CLI_TOKEN_ENV]: internalToken,
+    };
+    const { stdout } = await run(process.execPath, [cliBundle, 'agent', 'network-diagnose',
+      '--network', 'office', '--cursor', 'next', '--limit', '3', '--json'], { env });
+    expect(JSON.parse(stdout).data.networks[0].connectionId).toBe('office');
+    expect(calls.findLast(call => call.path === '/api/agent-network/diagnose')?.body)
+      .toMatchObject({ network: 'office', cursor: 'next', limit: 3 });
   });
 
   it.each(['internal', 'external'])('connects %s search help to the right scope and read commands', async caller => {

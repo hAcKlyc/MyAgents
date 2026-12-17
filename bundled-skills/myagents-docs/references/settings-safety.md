@@ -10,9 +10,15 @@ MyAgents 的模型列表、Runtime 版本、Provider 验证状态、MCP/Skill �
 
 ### Agent 运行环境与默认值
 
-Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」开关。通用设置 → Agent 功能设置可选择默认 Claude Agent SDK / DeepSeek Harness 和手动输入队列响应模式；明确选择运行环境的 Agent 和已有 Session 保持自己的身份。系统 Claude Code/Codex 仍需安装、登录；Codex 订阅使用应用托管资源。具体 Provider 可能约束 Runtime。
+Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」开关。通用设置 → Agent 功能设置可选择默认 Claude Agent SDK / DeepSeek Harness 和手动输入队列响应模式；明确选择运行环境的 Agent 和已有 Session 保持自己的身份。本机 Claude Code、Codex 和 Antigravity CLI 仍需安装、登录；Codex 订阅使用应用托管资源。具体 Provider 可能约束 Runtime。
+
+开发者设置中的「DSH 子 Agent 协作」可调整子模型、嵌套深度、并发和消息时机，与工作区保存的工作 Agent 预设独立。
 
 队列响应模式只决定手动 query 的实时/下一轮时机；协作 Inbox 使用独立的实时投递语义，见 `agent-network.md`。
+
+### 侧栏与实验室
+
+先检查侧栏和「更多 → 自定义侧栏」。Team AI 面板在「设置 → 关于 → 实验室」默认关闭，隐藏入口不停止渠道。官方 AgentNet 直接从侧栏「AgentNet 多设备组网」打开，自部署连接另受开发者选项「AgentNet 多网络（实验性）」控制。两者和 Space 的开关分别生效。
 
 ### CLI 工具注册表
 
@@ -26,7 +32,7 @@ Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」
 
 设置 → 外部调用允许用户授权本机其他 AI 或终端调用公开 MyAgents CLI 能力，默认关闭。启用后通过受保护设置界面提供的连接指引配置 `MYAGENTS_API_TOKEN`；不要把 token 贴进对话或日志。旧外部脚本也需授权，只设置端口或伪造 Session 环境不能替代认证。
 
-授权令牌可让外部程序列出、搜索和读取已授权目标的会话历史。首次搜索须显式选择 Agent 或 Session，不能使用 `current`。跨设备还需要目标设备在线并开放对应 Agent。
+应用须保持运行。令牌可调用公开命令，包括注册可访问的合格目录、启动对话、管理任务、列出和读取历史。目标参数选择本次操作对象，令牌权限不限定于单个会话。「复制 Prompt」会把界面预览的占位符替换为真实令牌，只交给可信且明确获准的本机程序。若已泄漏，在此重置令牌，旧令牌失效。首次搜索须显式选择 Agent 或 Session，不能使用 `current`。跨设备还需要目标设备在线并开放对应 Agent。
 
 外部调用使用公开命令、单向 start/send，没有内部 Session 的自动回复或 watch。App 内 Agent 仍使用产品自动注入的调用身份。这个开关与 Agent 网络目标的入网/开放设置独立。
 
@@ -44,7 +50,7 @@ Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」
 | Claude Plugin 启停/安装 | SDK、DSH 与 Managed Codex 的支持组件和更新边界不同，以实际 admission 为准，不能承诺整包通用 |
 | 用户 Skill 安装或启停 | 产品同步配置，再按 Runtime 扩展边界应用；用 skill list 的实际状态判断，不改写已经执行的回合 |
 | 用户 CLI Tool 启停 | 工具 shim 与新 Session 的发现状态分开；description 主要进入新 Session |
-| Agent 默认 Model/Runtime/Permission | 影响后续出生或 live-follow 路径；已有持久 Session 保留自己的身份边界 |
+| Agent 默认 Model/Runtime/Permission | 用作新对话默认值。已有会话保留快照，桌面提示的「全部同步」需另行选择 |
 | Provider/代理配置 | 写入后可即时影响后续请求，但已有进程是否重启取决于配置类型 |
 | UI 语言 | 主窗口、原生托盘和浮窗应通过统一语言状态同步 |
 
@@ -71,7 +77,7 @@ Permission mode 决定 Agent 在工具调用和文件修改时的自主程度，
 
 ## 网络代理
 
-MyAgents 支持系统/自定义代理和按 Provider 范围应用。Provider 请求、远程 MCP、Plugin 安装、外部 Runtime、Cloud Space 可能使用不同的代理路径，不应只凭一个“proxy=true”结论混为一谈。
+在「设置 → 网络代理」核对一般请求、各供应商和各本机 Agent CLI 的适用范围。未选择的项目继承系统网络设置。Provider 请求、远程 MCP、Plugin 安装、外部 Runtime、Cloud Space 可能使用不同的代理路径，不应只凭一个“proxy=true”结论混为一谈。
 
 本地 Sidecar 通信会绕过代理。出现 localhost 502、终端能访问但 Runtime 不行、某个 Provider 不跟随代理时，应进入 support 按链路诊断。
 

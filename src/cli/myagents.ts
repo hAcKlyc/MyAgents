@@ -2195,7 +2195,7 @@ function printMcpList(servers: Array<Record<string, unknown>>): void {
  * Parallels printAgentShow — prints the user-visible config + enable state
  * (global / per-project) for a single server. Env and headers are rendered
  * as `key = <redacted>` lines when values exist; AI callers can read the
- * structure without ever seeing a secret.
+ * structure. URLs and command arguments may still contain secrets.
  */
 function printMcpShow(data: Record<string, unknown>): void {
   if (!data) {
@@ -5871,7 +5871,17 @@ export function buildRequestBody(
 
   // Agent commands
   if (group === 'agent') {
+    if ((action === 'list' || action === 'network-diagnose') && flags.network !== undefined
+      && (typeof flags.network !== 'string' || !flags.network.trim() || flags.archived || flags.unlinked)) {
+      return exitAgentCliError(flags, {
+        code: 'ARGUMENT_INVALID',
+        error: '--network requires a non-empty network name or connection ID and cannot select archived or unlinked Agents.',
+      });
+    }
     if (action === 'network-diagnose') {
+      if (flags.cursor !== undefined && flags.network === undefined) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: 'Use --network <connectionId> with the device cursor from that network.' });
+      }
       if (rest.length) return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: 'network-diagnose accepts no positional arguments.' });
       const limit = flags.limit === undefined ? 100 : Number(flags.limit);
       if (typeof flags.limit === 'boolean' || !Number.isInteger(limit) || limit < 1 || limit > 100

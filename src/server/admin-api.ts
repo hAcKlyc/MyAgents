@@ -3926,7 +3926,7 @@ ERROR RECOVERY
 
 Commands:
   list                     List all MCP servers
-  show <id>                Show one MCP server's config + enable state (env/headers redacted)
+  show <id>                Show config and switches. Env/headers redacted. URL/args may contain secrets.
   add                      Add a new MCP server
   remove <id>              Remove a custom MCP server
   enable <id>              Enable an MCP server
@@ -5036,7 +5036,7 @@ Related:
     when: 'For an explicit manual execution that must bypass activation filtering.',
     effect: 'Dispatches one AI execution without running the Detector.',
     options:
-      '  <taskId>             Required Running ordinary Task id\n  --json               Machine-readable admission result',
+      '  <taskId>             Required running or stopped ordinary Task id\n  --json               Machine-readable admission result',
     mutation:
       'Starts AI asynchronously; schedule anchor and Detector checkpoint are unchanged.',
     output:
@@ -5246,7 +5246,7 @@ Commands:
                                       Send text and/or local attachments; - reads stdin
   send-media --file <path> [--caption <text>]
                                       Compatibility alias for one attachment
-  wake [--text <text>]                Trigger a heartbeat wake (IM session only)
+  wake [--text <text>]                Request a heartbeat in IM or a personal Agent's main chat
   readme                              Full reference + when-to-use guidance
 
 Use 'myagents im channels' to discover channels; --notificationTarget selects off, current, a conversation, or a recent-private scope.
@@ -5563,6 +5563,7 @@ EFFECT
 OPTIONS
   --active      Visible, non-archived Agents (default)
   --archived    Visible archived Agents; mutually exclusive with --active
+  --network N   Filter active network rows by network name or connection ID
   --json        Machine-readable records
 
 OUTPUT
@@ -5839,6 +5840,7 @@ EFFECT
 OPTIONS
   --agent <agentId>          Target from agent list. Optional for Workers inside their workspace.
   --worker <name>            Worker Agent (工作 Agent) preset from session workers.
+                             Inside the app, start only in the caller's own workspace.
                              Cannot combine with execution overrides.
   -p, --prompt TEXT          Short single-line prompt; exclusive with --prompt-file
   --prompt-file <path|->     Prompt file or '-' for stdin/heredoc (maximum 1 MB)
@@ -5934,8 +5936,9 @@ A return already being delivered remains pending until its settlement.`,
   'agent/network-diagnose': `myagents agent network-diagnose [--network <name-or-connection-id>] [--cursor <cursor>] [--limit 1..100] --json
 
 Read network protocol/capabilities and paginated device appVersion and identity
-metadata on demand. Correlate deviceId with agent list; errors contain stage,
-code and requestId without task contents. Both devices need this dev protocol.`,
+metadata on demand. For each data.networks[] entry, use its connectionId
+with --network and its data.nextCursor with --cursor for the next device page.
+Check each network's data.complete and data.error before inferring absence.`,
   'session/watch': `myagents session watch <sessionId> — Observe without assigning work
 
 WHEN TO CALL
@@ -7854,7 +7857,7 @@ Other commands:
   send-media --file <path> [--caption <text>]
       Published compatibility alias for one attachment to the default target.
   wake [--text <text>]
-      Request the existing heartbeat wake for the bound channel.
+      Request a heartbeat for the bound channel or the personal Agent's main chat.
   channels
       Session: scoped Agent connections and exact default target.
       App administration: configured channels for notification settings.
