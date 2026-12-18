@@ -10,7 +10,7 @@ MyAgents 采用双层导航：
 - **顶部 Tab**：回答“当前正在处理哪些窗口与任务”；
 - **页面内部**：只展示当前资源的内容与状态，不引入第三套全局导航。
 
-侧栏属于 App Shell。Chat、记录、任务中心、技能与工具、Settings、Team AI 与 Record 详情都在顶部 Tab 中打开；单实例页面重复点击时聚焦已有 Tab。单个页面加载失败不应阻断其他 Tab、导航或工作区。
+侧栏属于 App Shell。[顶部 Tab](../../src/renderer/tab-workspace/builtinComposition.ts)承载启动页、Chat、记录列表与录音详情、自动化任务、技能与工具、Settings、Team AI、Space 和 AgentNet。重复打开单实例页面时聚焦已有 Tab。单个页面加载失败不应阻断其他 Tab、导航或工作区。
 
 ## 2. 布局与响应式
 
@@ -20,7 +20,7 @@ MyAgents 采用双层导航：
 - 窗口变窄时侧栏自动收为窄栏（rail），右侧工作区在空间不足时切换为 Overlay 浮层，不挤压对话主栏；隐藏 Tab 的零尺寸不参与布局计算。
 - 展开态侧栏默认宽 256px，可在右缘外侧约 6px 热区拖拽调整至 224–480px（避开内部滚动条）。拖拽实时跟随、松手后保存偏好；双击或聚焦后按 Enter 恢复默认，左右键每次增减 8px，Home/End 直达上下限。宽度偏好跨 Tab、收展和重启保留，自动窄栏不覆盖用户的展开宽度设置；拖拽中途取消、失焦或进入窄栏时撤销未提交宽度。
 - App Shell 侧栏层级高于页面内工作区浮层，确保右缘热区始终可拖；应用级模态框仍覆盖整个 Shell。拖拽期间暂停内嵌浏览器呈现但不销毁实例。
-- macOS 红绿灯与 Windows 窗口按钮保留各自安全区，缩放或全屏时不发生位置跳动。
+- 窗口按钮和拖动区域遵守[平台约定](../DESIGN.md#7-动效与平台)，缩放或全屏时不发生位置跳动。
 
 ## 3. 顶部 Tab
 
@@ -76,14 +76,16 @@ MyAgents 采用双层导航：
 
 ## 7. 通知、小助理与 Shell 弹层
 
-- 底部通知图标有未读时仅显示 6px `Accent` 圆点，不显示数字。
+- 底部通知图标有未读时仅显示 6px `accent-warm` 圆点，不显示数字。
+- 「小助理」先打开[帮助入口](../../src/renderer/components/FeedbackPopover.tsx)。选择小助理后可[输入问题、附图、选择模型](../../src/renderer/components/BugReportOverlay.tsx)。提交后打开小助理自己的对话，不改变用户当前工作区的默认模型。
 - 消息中心、窄栏工作区 flyout 和小助理共用浮起表面、圆角、阴影和统一关闭层，同层弹层互斥；点击外部、Escape 或 `Cmd+W` 关闭并还原焦点。
 - 消息中心为固定尺寸非模态面板：顶部保留「消息中心」和「全部已读」，正文独立滚动，列表项展示 14px 标题与 12px 摘要/时间（最多三行），通过文字深浅区分已读未读。
 - 仅点击通知时标为已读并触发目标导航，打开目标页面后关闭面板；外链打开失败保留面板并提供复制 URL 入口。
 
 ## 8. 搜索与右侧工作区
 
-- 全局搜索立即打开等尺寸面板。空查询可浏览全部历史，按全部或收藏、工作区筛选；输入关键词后展示检索结果。来源用行内标签表达。见[搜索架构](../tech_docs/search_architecture.md)。
+- **找对话**。从侧栏打开[历史面板](../../src/renderer/components/HistorySearchOverlayContent.tsx)，加载前后外框等大。浏览态可看全部或收藏，工作区和标签筛选按可用项展示。展开搜索后，关键词跨工作区查询，可按标签收窄。命中项突出标题与摘录，打开或聚焦对应会话。粘贴 Session ID，匹配到已加载且符合所选标签的会话时按 Enter 可直达。搜索框内 Escape 先退回浏览态。
+- **找消息或文件**。[会话内查找](../../src/renderer/hooks/useChatSearch.ts)在当前对话定位命中消息，能精确定位时再高亮词语。工作区文件搜索定位目录或文件中的命中位置。记录搜索见[记录列表](records_and_recording.md#3-record-列表)。索引与高亮约束见[搜索架构](../tech_docs/search_architecture.md#前端入口)。
 - [右侧工作区](../../src/renderer/components/directory-panel/DirectoryPanel.tsx)顶部工具栏承载可用工具、Agent 设置和收展操作。下方展示工作区身份与路径，Git 分支可用时作为弱提示，长分支名不挤掉工作区名称。
 - 文件树保持为主体。行高 28px，普通名称用 regular，选中名称用 medium。吸顶祖先行和目录行的文件夹图标使用同样的低饱和度。文件预览工具条优先保留操作区，再截断长文件名；窄面板可将模式切换单独换行。
 - 文件树下方依次为「工作 Agent」与「Agent 能力」。支持工作 Agent 时默认展开它，两区互斥且可同时收起。仅展开内容超出上限时分隔线可拖动。标题突出名称，图标和计数降低权重，空态说明与名称对齐。
@@ -93,7 +95,26 @@ MyAgents 采用双层导航：
 
 ### 技能与工具
 
-「技能与工具」是独立的全局入口，子页切换留在同一 Tab。页面只有一个外层主滚动区，子页导航吸顶；可用时展示工具市集入口。原 Settings 对应深链进入此页。
+「技能与工具」是独立的全局入口，子页切换留在同一 Tab。页面只有一个外层主滚动区，子页导航吸顶。原 Settings 对应深链进入此页。工具市集入口可用时跳至[官方空间的工具页](../tech_docs/space_cloud.md#31-官方工具市集入口)。
+
+[技能列表](../../src/renderer/components/CapabilityList.tsx)的行主体打开详情，开关独立操作。必选项在「系统技能」分组，始终启用，保留详情入口、隐藏开关。是否可编辑由文件归属决定。
+
+| 入口 | 开关与文件作用范围 |
+| --- | --- |
+| [全局技能](../../src/renderer/components/GlobalSkillsPanel.tsx) | 停用前确认对引用它的工作区的影响。进入详情再返回时保留列表位置与分组展开状态 |
+| [Agent 设置 → 技能与命令](../../src/renderer/components/SkillsCommandsList.tsx) | 区分「项目专属」与「来自全局」。开关只影响目标 Agent，按有效项展示。停用项目同名项不会露出被遮挡的全局项 |
+| [技能详情](../../src/renderer/components/SkillDetailPanel.tsx) | 显示来源，将已有元数据与正文分开。系统管理的文件只读。工作区内编辑或删除可写的全局技能时，明确操作的是全局原件，提示对其他工作区的影响 |
+
+### Space 协作空间
+
+- [Space](../../src/renderer/pages/Space.tsx) 以当前账号和空间为范围。打开 Issue 深链时先确认目标空间，再打开指定详情。可重试故障或需重新登录时保留目标，空间不存在或无权访问时提供返回路径。迟到结果不能把用户带回旧目标。同一范围内刷新失败时保留已有列表并提示。
+- [Space Goal](../../src/renderer/pages/space/goals/GoalsWorkspace.tsx) 组织空间目标。选中后查看详情，通过「查看 Issues」进入按目标筛选的列表。Chat 的 [Goal 草稿](launcher_and_composer.md#7-goal-草稿)管理会话续跑。空间中的注册身份与 AgentNet 的开放设置分别管理。
+- [共享技能](../../src/renderer/pages/space/skills/SkillsWorkspace.tsx)安装时区分全局与目标工作区，同名冲突需明确确认覆盖并保持原目标。[工具详情](../../src/renderer/pages/space/tools/ToolsWorkspace.tsx)区分本机安装状态与云端版本，替换不同的 MCP 配置前展示差异。
+
+### AgentNet 多设备组网
+
+- [网络选择](../../src/renderer/pages/AgentNetwork.tsx)决定查看哪组设备。分别表达网络连接、设备是否加入、设备在线状态与 Agent 是否开放。切换账号或网络后，不沿用旧设备的详情与操作结果。
+- 保留本机和在线设备，离线的远端设备收在可展开分组。数量未知时不显示为零。[设备详情](../../src/renderer/features/agent-network/DeviceDetails.tsx)区分加载失败、未同步和没有 Agent。已加入的设备离线时仍可管理[开放开关](../../src/renderer/features/agent-network/AgentRow.tsx)，能否调用要看当前可用目录。见[网络边界](../tech_docs/agent_network.md#状态归属与核心边界)。
 
 ### Team AI
 
@@ -150,7 +171,7 @@ MyAgents 采用双层导航：
 
 ### 消息渠道与绑定
 
-[渠道列表](../../src/renderer/components/AgentSettings/sections/AgentChannelsSection.tsx)左侧放平台和账号，Agent 助理在其下展示主对话绑定关系；右侧先显示连接状态，有记录时再显示最近收发时间。在线、已绑定和最近活跃分别表达。仅 Agent 助理提供单独的主对话绑定管理。
+[渠道列表](../../src/renderer/components/AgentSettings/sections/AgentChannelsSection.tsx)的空态说明整块可点击，与页头添加按钮打开同一平台选择器。已有渠道时，左侧放平台和账号，Agent 助理在其下展示主对话绑定关系；右侧先显示连接状态，有记录时再显示最近收发时间。在线、已绑定和最近活跃分别表达。仅 Agent 助理提供单独的主对话绑定管理。
 
 [渠道详情](../../src/renderer/components/AgentSettings/channels/ChannelDetailView.tsx)把状态与启停放在一起，凭据、用户授权、群聊策略按平台能力分区。收起再展开仍可看到进行中的操作和错误。删除前指明渠道并允许取消。渠道登录、访问权限与消息路由见 [IM 集成](../tech_docs/im_integration_architecture.md)。
 
@@ -158,4 +179,4 @@ MyAgents 采用双层导航：
 
 - [指令与规则](../../src/renderer/components/SystemPromptsPanel.tsx)在导航下直接列出主文件和规则文件。有规则时用固定的 `rules` 文件夹标签与竖线表达归属，不再增加可折叠层级。
 - 文件区展示文件名和操作。加载说明放在页标题旁的帮助入口。「编辑」直接可见，新建规则、重命名和删除按适用性收进带文字的更多菜单。主文件不能重命名或删除。预览、编辑和命名时保持工具栏等高，正文起点不跳动。
-- 「技能与命令」按技能、斜杠命令、子 Agent 及可用插件组织。列表保留真实可用的操作，不放无检索能力的搜索框。使用指南单独阅读和编辑。
+- 「技能与命令」按技能、斜杠命令、子 Agent 及可用插件组织。开关与文件归属见[技能与工具](#技能与工具)。子 Agent 与右侧工作区的工作 Agent 预设分别管理。列表只展示可用的操作，不放无检索能力的搜索框。使用指南单独阅读和编辑。

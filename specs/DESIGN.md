@@ -1,31 +1,40 @@
 # MyAgents 设计系统
 
-适用于 macOS、Windows 和 Linux 桌面端。本文规定跨页面复用的视觉与交互规则。评审时先确定用户正在操作的对象，再检查信息层级、反馈和布局。
+适用于 macOS、Windows 和 Linux 桌面端。先确认用户正在操作的对象和影响范围，再按第 1 节查对应页面。本文约定跨页面的设计要求，具体交互见页面规范。核对当前行为时查对应组件和测试。
 
 ## 1. 按任务查阅
 
-| 设计问题 | 规则归属 |
-| --- | --- |
-| 侧栏、标签页、工作区、Agent 设置、渠道详情、Team AI、全局设置 | [App Shell](design/app_shell.md) |
-| 启动页、对话与记录模式、输入框、新对话和当前会话配置 | [Launcher 与 Composer](design/launcher_and_composer.md) |
-| 对话阅读、消息操作、Markdown、工具与权限 | [本文第 8 节](#8-ai-内容与长文本) |
-| 自动化任务、任务详情、评论和结果通知 | [任务中心](design/task_center.md) |
-| 记录、录音、播放、转写、现场笔记和 AI 讨论 | [记录与录音](design/records_and_recording.md) |
+改页面时读对应小节和涉及的通用规则。改共享组件时，检查使用它的页面在键盘操作、窄窗和失败恢复时的表现。
 
-页面特有的布局、条件和操作写在对应页面规范。样式值查 [全局样式](../src/renderer/index.css) 和 [主题系统](tech_docs/theme_system.md)。状态由谁维护、何时持久化，查 [架构总览](ARCHITECTURE.md)。
+| 任务 | 页面规范 |
+| --- | --- |
+| 侧栏、Tab、工作区、会话树 | [窗口布局](design/app_shell.md#2-布局与响应式) · [Tab](design/app_shell.md#3-顶部-tab) · [全局侧栏](design/app_shell.md#4-全局侧栏) · [工作区与会话树](design/app_shell.md#5-工作区与会话树) |
+| 账号、通知、小助理、搜索、文件树与工作 Agent | [Shell 弹层](design/app_shell.md#7-通知小助理与-shell-弹层) · [历史搜索与右侧工作区](design/app_shell.md#8-搜索与右侧工作区) |
+| 全局设置、Agent 模式与新对话默认值 | [设置](design/app_shell.md#settings) · [Agent 设置](design/app_shell.md#10-agent-设置) · [输入区配置范围](design/launcher_and_composer.md#配置作用范围) |
+| 渠道、主对话绑定与 Team AI | [消息渠道](design/app_shell.md#消息渠道与绑定) · [Team AI 聊天管理](design/app_shell.md#team-ai) |
+| 技能与工具、技能与命令、子 Agent | [全局与工作区操作范围](design/app_shell.md#技能与工具) · [文件与能力](design/app_shell.md#文件与能力) |
+| 协作空间、Space Goal、Issue、工具市集、跨设备开放 | [Space](design/app_shell.md#space-协作空间) · [AgentNet](design/app_shell.md#agentnet-多设备组网) |
+| 启动页、对话输入、模型、会话 Goal | [对话与记录模式](design/launcher_and_composer.md#3-对话与记录模式) · [Composer](design/launcher_and_composer.md#4-composer-结构) · [Goal 草稿](design/launcher_and_composer.md#7-goal-草稿) |
+| 消息、工具、授权、提问与 Markdown | [消息与轮次](#81-消息与轮次) · [过程与结果](#82-过程与结果) · [阅读字号](#83-markdown) |
+| 自动化任务、跨页跳转与通知 | [创建入口](design/task_center.md#2-任务创建入口) · [编辑](design/task_center.md#4-手动创建与编辑) · [列表与详情](design/task_center.md#5-任务列表) · [评论与通知](design/task_center.md#7-评论与任务结果通知) |
+| 文字记录、录音、转写、笔记、派发与讨论 | [来源选择](design/records_and_recording.md#2-录音来源选择) · [记录列表](design/records_and_recording.md#3-record-列表) · [录音详情](design/records_and_recording.md#4-音频-record-详情页) · [派发任务](design/task_center.md#2-任务创建入口) · [AI 讨论](design/records_and_recording.md#9-ai-讨论与导出) |
+
+**通用规则**　[主题与字阶](#3-主题与视觉语义) · [焦点与反馈](#4-交互焦点与反馈) · [通用组件](#5-通用组件) · [布局与滚动](#6-布局与滚动) · [动效与平台](#7-动效与平台)
+
+样式值查[全局样式](../src/renderer/index.css)与[主题系统](tech_docs/theme_system.md)。确认页面入口查 [Tab 注册表](../src/renderer/tab-workspace/builtinComposition.ts)，状态归属与持久化查[架构总览](ARCHITECTURE.md#主数据流)。
 
 ## 2. 设计原则
 
 - **阅读优先**。正文和资源名称先被看见。时间、计数、路径和摘要辅助识别，空间不足时优先保留对象名称和当前动作。
-- **说明作用范围**。用标题和位置区分全局偏好、Agent 的新对话默认值、当前会话配置。说明已由标题表达时，省去重复副标题。影响已有内容或需要确认的后果必须在操作前可见。
-- **状态与操作分开**。列表先回答“在哪、发生了什么”。整行进入详情时，启停等会打断工作的操作放在详情中。高频操作直接可见，低频操作放入带文字的更多菜单。
+- **说明作用范围**。让用户能区分全局资源、工作区默认值、当前会话和特定聊天。标题已表达的范围无需重复。操作影响其他工作区、现有内容或后续对话时，提前说明后果。
+- **区分行主操作与次级操作**。行主体用于打开、展开或编辑对象。开关和菜单独立响应。消息渠道在详情中启停，技能可在列表按范围切换，任务行的执行操作收进更多菜单。
 - **保持位置稳定**。悬停、加载、进入编辑态或展开菜单时，标题、正文起点和相邻操作保持位置。用户切换页面后，迟到的结果不能抢回焦点。
 
 ## 3. 主题与视觉语义
 
 ### 3.1 主题与明暗模式
 
-每套主题同时提供亮暗配色，`system` 只跟随系统明暗。组件使用语义 Token 或 `useResolvedTheme()`。颜色、字体和背景随主题成套切换，保持页面结构、行为和用户内容一致。禁止在组件内判断 `.dark`、硬编码亮暗色或拼接不同主题。
+每套主题同时提供亮暗配色，`system` 只跟随系统明暗。宿主界面使用语义 Token 或 [`useResolvedTheme()`](../src/renderer/theme/index.ts)，不依赖 `.dark` 或自建局部色板。编辑器、终端、图表与 Widget 按[各自的主题适配方式](tech_docs/theme_system.md#6-消费者不变量)更新，保留内容和交互状态。品牌色、用户内容等例外见[主题边界](tech_docs/theme_system.md#7-space-与允许的非主题字面量)。
 
 ### 3.2 颜色角色
 
@@ -47,11 +56,11 @@
 | --- | --- |
 | `text-xs` · 12px | 时间、计数、来源、标签、辅助说明和导航分组 |
 | `text-sm` · 14px | 导航、按钮、菜单、文件树、表单、任务与记录列表 |
-| `text-base` · 16px | 对话输入、内容区分组标题、Widget 正文（1.7 倍行高） |
+| `text-base` · 16px | 对话输入、内容区分组标题、Widget 正文。默认行高 1.7，输入框见 [Composer](design/launcher_and_composer.md#4-composer-结构) |
 | `text-lg` / `text-xl` / `text-2xl` · 18 / 20 / 22px | 详情、面板标题与分级标题 |
 | `text-3xl` / `text-brand` · 28 / 56px | 大标题、关键数字与品牌展示 |
 
-同级文字优先用常规字重，资源名称与当前项可用 medium，区块标题可用 semibold。避免整列加粗。全局侧栏子对话标题取辅助文字与 UI 字号的中间值（13px），仅限[会话树](design/app_shell.md#5-工作区与会话树)。启动页品牌标语可使用经主题校验的展示字号。阅读正文见第 8 节。
+同级文字优先用常规字重，资源名称与当前项可用 medium，区块标题可用 semibold。避免整列加粗。全局侧栏子对话标题取辅助文字与 UI 字号的中间值（13px），仅限[会话树](design/app_shell.md#5-工作区与会话树)。启动页品牌标语可使用经主题校验的展示字号。阅读字号独立设置，见 [Markdown](#83-markdown)。
 
 ### 3.4 间距、圆角与阴影
 
@@ -67,11 +76,11 @@
 | 禁用与加载 | 同步交互与可访问语义。必要时解释原因，等高占位，区分加载中与真实空态，空态提供下一步入口 |
 | 成功 | 原位体现结果。复制在原按钮短暂反馈，跨区域或不可见结果才需 Toast |
 | 失败 | 保留草稿或已提交内容，标明失败对象和可用的恢复入口，局部错误不阻塞整页 |
-| 异步更新 | 尊重用户最新的选择、滚动和输入。旧请求结束不清空新草稿 |
+| 异步更新 | 尊重用户最新的选择、滚动和输入。旧请求结束不清空新草稿。相同范围刷新失败时保留可用内容并提示重试，切换账号或工作区后不得沿用旧范围的数据 |
 
 优先使用原生语义控件，不嵌套按钮。整行可点击时支持聚焦与 Enter / Space 激活。次级按钮独立操作，不触发行操作。按控件语义支持方向键导航与退出。纯图标按钮提供可访问名称。
 
-文本快捷键与全局键盘监听先用 [isImeComposingEvent](../src/renderer/utils/imeKeyboard.ts) 判断组词状态。选词回车不应发送、保存或关闭。需要保留编辑焦点时复用 `retainFocusOnMouseDown`。参见 [macOS 输入防护](tech_docs/macos_webview_input_guard.md)。
+文本快捷键与全局键盘监听先用 [isImeComposingEvent](../src/renderer/utils/imeKeyboard.ts) 判断组词状态。选词回车不应发送、保存或关闭。需要保留编辑焦点时复用 [`retainFocusOnMouseDown`](../src/renderer/utils/focusRetention.ts)。参见 [macOS 输入防护](tech_docs/macos_webview_input_guard.md)。
 
 ## 5. 通用组件
 
@@ -93,15 +102,16 @@
 
 ### 5.5 浮层、菜单与遮罩
 
-- 动作菜单复用 `DropdownMenu` 或 `ContextMenu`，表单选择用 `CustomSelect` 或已有领域选择器。同一菜单的同级选项保持字阶一致，选中项有可辨识标记。
-- 用 `Tip` 补充图标含义，悬停和聚焦均可见，点击后收起。避免同时出现原生 `title` 提示。
-- `Popover` 完成定位后再显示，受可用视口约束。长菜单内部滚动，定位和聚焦不得滚动外层页面。动效不覆盖浮层的定位变换。
-- 浮层跟随所属 Tab 的可见性，隐藏层不接收快捷键。打开交互面板时合理移入焦点，关闭后还给触发点。接入统一关闭层，Escape 只处理最上层，遵守未保存编辑保护。
+- 动作菜单复用 [DropdownMenu](../src/renderer/components/ui/DropdownMenu.tsx) 或 [ContextMenu](../src/renderer/components/ContextMenu.tsx)，表单选择用 [CustomSelect](../src/renderer/components/CustomSelect.tsx) 或已有领域选择器。同一菜单的同级选项保持字阶一致，选中项有可辨识标记。
+- 用 [Tip](../src/renderer/components/Tip.tsx) 补充图标含义，悬停和聚焦均可见，点击后收起。避免同时出现原生 `title` 提示。
+- [Popover](../src/renderer/components/ui/Popover.tsx) 完成定位后再显示，受可用视口约束。长菜单内部滚动，定位和聚焦不得滚动外层页面。动效不覆盖浮层的定位变换。
+- 浮层跟随所属 Tab 的可见性，隐藏层不接收快捷键。打开交互面板时合理移入焦点，关闭后还给触发点。接入[统一关闭层](../src/renderer/hooks/useCloseLayer.ts)，Escape 逐层退出。任务深链遇到未保存编辑时[暂存目标](design/task_center.md#评论与深链导航)，处理草稿后再跳转。
 - 模态复用 [OverlayBackdrop](../src/renderer/components/OverlayBackdrop.tsx)，允许点外部关闭时只响应直接按下遮罩。跨页模态通过 portal 挂到 `body`，检查底层滚动、点击和[内嵌浏览器遮挡](../src/renderer/hooks/useBrowserOverlayGuard.ts)。
+- [确认框](../src/renderer/components/ConfirmDialog.tsx)内，Tab 和 Shift+Tab 在按钮间切换。Enter 尊重当前按钮焦点，聚焦「取消」时不能触发确认。危险操作与自动弹出的确认框应防止连续回车误确认。打开时将焦点置于对话框内，关闭时还给仍可用的触发点。
 
 ### 5.6 开关与模式选择
 
-开关用于立即生效的二元状态。互斥模式用分段选择、单选卡或选择器，选中态有底面、指示线或勾选标记。切换有重要后果时先确认。分组标题描述该组对象，说明文字只补充选择所需的差异。
+开关表达相互独立的二元状态。等待确认或保存时防止重复操作，失败时回到可信状态并反馈。互斥模式用分段选择、单选卡或选择器，选中态有底面、指示线或勾选标记。切换有重要后果时先确认。分组标题描述该组对象，说明文字只补充选择所需的差异。
 
 ### 5.7 图标、头像与文案
 
@@ -119,7 +129,7 @@
 
 短反馈、常规切换和大型面板过渡分别复用主题的 `--duration-fast`、`--duration-normal`、`--duration-slow`。拖拽实时跟手。遵守减少动态效果偏好，关闭动画后仍能辨认状态并完成操作。
 
-macOS 为原生红绿灯留出安全区，Windows 用 [自定义标题栏](../src/renderer/components/CustomTitleBar.tsx) 承载窗口按钮。保留各平台的滚动与输入习惯，参见 [Windows 平台约束](tech_docs/windows_platform.md)。系统权限不足应说明授权和重试路径，平台不支持的能力应给出原因。
+macOS 为原生红绿灯留出安全区，Windows 用[自定义标题栏](../src/renderer/components/CustomTitleBar.tsx)承载窗口按钮，Linux 保留[系统窗口装饰](../src-tauri/src/lib.rs)。保留平台的滚动与输入习惯，参见 [Windows 平台约束](tech_docs/windows_platform.md)。权限不足应说明授权和重试路径，平台不支持的能力应给出原因。
 
 ## 8. AI 内容与长文本
 
@@ -131,7 +141,9 @@ macOS 为原生红绿灯留出安全区，Windows 用 [自定义标题栏](../sr
 
 ### 8.2 过程与结果
 
-工具调用和思考过程用紧凑、可展开的过程块，保留动作、进度和错误线索。权限请求突出将执行的动作、影响范围和允许或拒绝入口。流式输出只在活跃文本尾部淡入，不加跳动光标。恢复历史时保持最终排版，避免先显示原始 Markdown。
+- 工具调用和思考过程用紧凑、可展开的过程块，保留动作、进度和错误线索。流式输出只在活跃文本尾部淡入，不加跳动光标。恢复历史时保持最终排版，避免先显示原始 Markdown。
+- [权限请求](../src/renderer/components/PermissionPrompt.tsx)根据[实际请求详情](../src/renderer/components/PermissionReviewDetails.tsx)呈现执行者、目标与影响范围。按可用选项提供批准或拒绝，说明持续授权的范围和期限，不从流式文本猜测权限。
+- [异步提问](../src/renderer/components/AsyncQuestionCard.tsx)可选答案或转入输入框自由回答。按问题区分提交中、已排队、已回答和失败。提交中和已接收的答案防止重复发送，失败后允许重试。
 
 ### 8.3 Markdown
 
