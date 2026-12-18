@@ -25,7 +25,7 @@ export type SessionTextMessage = {
   transcriptState?: SessionMessage['transcriptState'];
 } & ({ content: string; blocks?: SessionHistoryBlock[] } | { content?: never; blocks: SessionHistoryBlock[] });
 
-type SessionHistoryProjection = 'text' | 'history' | 'history-wire';
+type SessionHistoryProjection = 'text' | 'history' | 'history-wire' | 'desktop';
 export interface SessionTextPageInput {
   sessionId: string;
   limit?: number;
@@ -34,6 +34,7 @@ export interface SessionTextPageInput {
   around?: string;
   offset?: number;
   projection?: SessionHistoryProjection;
+  window?: import('../shared/sessionQuotes').HistoryWindowRequest;
 }
 
 function structuredBlocks(content: string): Record<string, unknown>[] | null {
@@ -98,6 +99,19 @@ function projectAssistantHistory(blocks: Record<string, unknown>[]): SessionHist
   return hasTool ? result : undefined;
 }
 
+// Legacy transcripts can contain real arrays or serialized product
+// envelopes. Ordinary user-authored JSON, including block-shaped text, is literal.
+export function userHistoryText(value: unknown): string {
+  let raw = value;
+  if (typeof value === 'string') {
+    if (!value.trimStart().startsWith('[') || !value.includes('<system-reminder>')) return value;
+    try { raw = JSON.parse(value); } catch { return value; }
+    if (!Array.isArray(raw) || typeof raw[0]?.text !== 'string' || !raw[0].text.trimStart().startsWith('<system-reminder>')) return value;
+  }
+  if (!Array.isArray(raw)) throw new SessionTextProjectionError('SESSION_CONTENT_UNREADABLE', 'Invalid message body.');
+  return raw.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n\n');
+}
+
 function strictUserText(content: string): string {
   // A user can intentionally send JSON that resembles an assistant block
   // array. Without a typed persisted discriminator, parsing that text would
@@ -113,6 +127,7 @@ export function projectSessionTextMessage(
   projection: SessionHistoryProjection = 'history',
 ): SessionTextMessage | null {
   if (message.silentHeartbeat || (message.role !== 'user' && message.role !== 'assistant')) return null;
+  if (message.role === 'user') message = {...message, content: userHistoryText(message.content)};
   if (message.role === 'assistant' && Array.isArray(message.content)) {
     if (!message.content.length) return null;
     if (!message.content.every(block => block && typeof block.type === 'string')) {
@@ -286,7 +301,10 @@ export async function readLocalSessionTextPage(input: SessionTextPageInput): Pro
   };
 }
 
-export async function readSessionTextPage(input: SessionTextPageInput): Promise<Record<string, unknown>> {
+export async function readSessionTextPage(
+  input: SessionTextPageInput,
+  readInactive: typeof readLocalSessionTextPage = readLocalSessionTextPage,
+): Promise<Record<string, unknown>> {
   const ownerResult = await managementApi(
     '/api/session/text-page',
     'POST',
@@ -316,5 +334,5 @@ export async function readSessionTextPage(input: SessionTextPageInput): Promise<
     }
     return result as Record<string, unknown>;
   }
-  return readLocalSessionTextPage(input);
+  return readInactive(input);
 }

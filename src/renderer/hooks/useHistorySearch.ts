@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
     closeSessionSearch, searchSessionPage, searchSessions,
-    type SessionSearchHit, type SessionSearchResult,
+    type HistoryFilters, type SessionSearchHit, type SessionSearchResult,
 } from '@/api/searchClient';
 import { normalizeWorkspacePathIdentity } from '../../shared/workspacePath';
 import type { SessionMetadata } from '@/api/sessionClient';
 
 type SearchStatus = 'idle' | 'searching' | 'indexing' | 'ready' | 'error';
 interface SearchState {
+    partial?: boolean;
+    invalid?: boolean;
     status: SearchStatus;
     hits: SessionSearchHit[];
     total: number;
@@ -31,12 +33,13 @@ const EMPTY: SearchState = {
 /** One overlay owns one query intent and its pages; Rust owns the snapshot.
  * New input cancels computation, not just the eventual React state update.
  */
-export function useHistorySearch({ query, tag, workspaces, enabled, composing }: {
+export function useHistorySearch({ query, tag, workspaces, enabled, composing, filters }: {
     query: string;
     tag: string | null;
     workspaces: string[];
     enabled: boolean;
     composing: boolean;
+    filters?: HistoryFilters;
 }) {
     const [consumerId] = useState(() => crypto.randomUUID());
     const generation = useRef(0);
@@ -47,6 +50,15 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
     const workspaceKey = useMemo(() => JSON.stringify(
         [...new Set(workspaces.map(normalizeWorkspacePathIdentity))].sort(),
     ), [workspaces]);
+
+    const filterKey = JSON.stringify(filters);
+    const intent = JSON.stringify([query, tag, workspaceKey, filterKey, enabled, composing, submission]);
+    const [rendered, setRendered] = useState(intent);
+    // Revoke the previous rows during render, before a click can reach stale data.
+    if (intent !== rendered) {
+        setRendered(intent);
+        setState({ ...EMPTY, status: enabled && query.trim() ? 'searching' : 'idle' });
+    }
 
     useEffect(() => {
         let disposed = false;
@@ -71,6 +83,7 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
                 const result = await searchSessions({
                     consumerId, generation: active.generation, query: query.trim(), tag,
                     workspaces: JSON.parse(workspaceKey) as string[],
+                    ...(filterKey ? { filters: JSON.parse(filterKey) as HistoryFilters } : {}),
                 });
                 if (disposed || active.closed || current.current !== active) {
                     close(active);
@@ -79,11 +92,11 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
                 active.result = result;
                 setState({ status: 'ready', hits: result.hits, total: result.totalCount,
                     hasMore: result.nextCursor !== null, loadingMore: false, pageError: null,
-                    queryId: result.queryId });
+                    partial: result.partial, queryId: result.queryId });
             } catch (error) {
                 if (disposed || active.closed || current.current !== active) return;
                 const preparing = String(error).includes('[search-indexing]');
-                setState(previous => ({ ...previous, status: preparing ? 'indexing' : 'error',
+                setState(previous => ({ ...previous, status: preparing ? 'indexing' : 'error', invalid:String(error).includes('Query parse error'),
                     hasMore: false, loadingMore: false }));
                 // The first indexing pass has no query snapshot yet. This retry
                 // belongs to this effect and cannot outlive its input or overlay.
@@ -108,7 +121,7 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
             clearTimeout(timer);
             close(current.current);
         };
-    }, [consumerId, query, tag, workspaceKey, enabled, composing, submission]);
+    }, [consumerId, query, tag, workspaceKey, enabled, composing, submission, filterKey]);
 
     const loadMore = useCallback(async () => {
         const active = current.current;
@@ -128,7 +141,7 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
             const hits = [...retained, ...page.hits.filter(hit => !known.has(hit.sessionId) && !removed.has(hit.sessionId))];
             const total = page.totalCount - localRemovals.length;
             active.result = { ...page, hits, totalCount: total, removedSessionIds: [...removed] };
-            setState({ status: 'ready', hits, total, hasMore: page.nextCursor !== null,
+            setState({ status: 'ready', partial: page.partial, hits, total, hasMore: page.nextCursor !== null,
                 loadingMore: false, pageError: null, queryId: page.queryId });
         } catch (error) {
             if (active.closed || current.current !== active) return;
@@ -144,7 +157,7 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
         const active = current.current;
         if (!active || active.closed || !ids.length) return;
         if (!active.result) {
-            // Old rows remain actionable while a new query is pending. Its
+            // A deletion may complete while a new query is pending. Its
             // candidate set is unknown, so do not guess how deletion changes
             // its total: discard that generation and query the fresh authority.
             active.closed = true;
@@ -172,5 +185,13 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing }:
         // query's immutable hit.lastActiveAt and continuation position.
         setState(old => ({ ...old, hits }));
     }, []);
-    return { ...state, loadMore, refresh, updateSession, removeSessions };
+    const occurrence = useCallback(async (sessionId: string, cursor: number) => {
+        const active = current.current;
+        if (!active?.result || active.closed) return;
+        const page = await searchSessionPage({consumerId, generation:active.generation, queryId:active.result.queryId, sessionId, cursor});
+        if (active.closed || active !== current.current || page.queryId !== active.result.queryId) return;
+        if (page.hits[0]?.sessionId !== sessionId) throw new Error('[search-expired]');
+        return page.hits[0];
+    }, [consumerId]);
+    return { ...state, loadMore, refresh, updateSession, removeSessions, occurrence };
 }

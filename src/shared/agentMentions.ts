@@ -1,4 +1,6 @@
 import type { ProductSystemSkillRequirement } from "./systemSkills";
+import { quoteReminder, type SessionQuote } from './sessionQuotes';
+import { LITERAL_TAIL_FRAGMENT } from './systemReminder';
 import { z } from "zod";
 import { buildChannelContext, type ChannelContext } from './channelContext';
 import {
@@ -28,6 +30,7 @@ export const agentMentionSnapshotSchema = z.strictObject({
 export type AgentMentionSnapshot = z.infer<typeof agentMentionSnapshotSchema>;
 export interface QueryMentionContext {
   requiredSystemSkill?: ProductSystemSkillRequirement;
+  sessionQuotes?: SessionQuote[];
   agentMentions?: AgentMentionSnapshot[];
   primaryContext?: DesktopPrimaryContext;
 }
@@ -109,6 +112,7 @@ export type QueryPrimaryContext =
 export interface DesktopQueryDraft {
   requiredSystemSkill?: ProductSystemSkillRequirement;
   visibleText: string;
+  sessionQuotes?: SessionQuote[];
   agentMentions?: AgentMentionSnapshot[];
   primaryContext?: QueryPrimaryContext;
 }
@@ -158,6 +162,7 @@ function primaryReminder(
 export function composeQueryReminder(input: {
   visibleText: string;
   primaryContext?: QueryPrimaryContext;
+  sessionQuotes?: SessionQuote[];
   agentMentions?: PreparedAgentMention[];
   channelContext?: ChannelContext;
 }): string {
@@ -170,7 +175,7 @@ export function composeQueryReminder(input: {
     : "";
   const mentions = input.agentMentions ?? [];
   const channel = input.channelContext ? buildChannelContext(input.channelContext) : "";
-  if (!mentions.length && !channel) return primaryMessage ?? input.visibleText;
+  if (!mentions.length && !channel && !input.sessionQuotes?.length) return primaryMessage ?? input.visibleText;
   const parts = mentions
     .map(({ agent, availability }) => {
       validateMentionAgent(agent);
@@ -193,5 +198,6 @@ export function composeQueryReminder(input: {
   const sections = [primaryBody];
   if (channel) sections.push(channel);
   if (mentions.length) sections.push(`<${AGENT_MENTIONS_TAG}>\n${parts}\n<instruction>${INSTRUCTION}</instruction>\n</${AGENT_MENTIONS_TAG}>`);
+  if (input.sessionQuotes?.length) sections.push(quoteReminder(input.sessionQuotes), LITERAL_TAIL_FRAGMENT);
   return `<system-reminder>\n${sections.filter(Boolean).join('\n')}\n</system-reminder>${input.visibleText ? `\n${input.visibleText}` : ''}`;
 }

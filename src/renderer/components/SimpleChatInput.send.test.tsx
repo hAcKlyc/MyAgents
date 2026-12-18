@@ -1,3 +1,4 @@
+import * as historyActions from './search/history';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../../shared/systemSkills";
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -223,6 +224,41 @@ describe('SimpleChatInput send paths', () => {
     fireEvent.change(input, { target: { value: text } });
     await act(async () => admission.resolve(true));
     expect(input).toHaveValue(text);
+  });
+
+  it('keeps quotes inert, sends them with images, and restores the draft on invalidation', async () => {
+    const verify=vi.spyOn(historyActions,'verifyQuotes').mockRejectedValueOnce(new Error('gone')).mockResolvedValue(undefined);
+    try {
+      const ref=createRef<SimpleChatInputHandle>();
+      const onSend=renderInput({ref,sessionId:'destination',historyQuoteMode:'personal'});
+      const first={kind:'session' as const,sessionId:'source',title:'Earlier chat'};
+      const second={...first,sessionId:'other',title:'Second chat'};
+      const image={id:'img',preview:'data:image/png;base64,aW1hZ2U=',file:new File(['image'],'image.png',{type:'image/png'})};
+      act(()=>{
+        ref.current!.setValue('draft',{sessionQuotes:[first,second]});
+        ref.current!.setImages([image]);
+      });
+      const input=screen.getByRole('textbox') as HTMLTextAreaElement;
+      input.setSelectionRange(2,2);
+      const item=screen.getByText(first.title).closest('[role="listitem"]')!;
+      fireEvent.doubleClick(item);
+      expect(verify).not.toHaveBeenCalled();
+      fireEvent.click(item.querySelector('button')!);
+      expect(input.selectionStart).toBe(2);
+      expect(input).toHaveValue('draft');
+      expect(ref.current!.getImages()).toEqual([image]);
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend).not.toHaveBeenCalled();
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([second]);
+      expect(ref.current!.getImages()).toEqual([image]);
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend.mock.calls[0].slice(0,4)).toEqual(['draft',[image],undefined,expect.objectContaining({sessionQuotes:[second]})]);
+      expect(ref.current!.getQueryContext().sessionQuotes).toBeUndefined();
+      expect(ref.current!.getImages()).toEqual([]);
+      act(()=>ref.current!.setValue('',{sessionQuotes:[second]}));
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend.mock.calls[1].slice(0,4)).toEqual(['',undefined,undefined,expect.objectContaining({sessionQuotes:[second]})]);
+    } finally { verify.mockRestore(); }
   });
 
   it('hands off images and typed context together and keeps the next draft on rejection', async () => {

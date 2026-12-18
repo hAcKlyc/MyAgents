@@ -46,11 +46,13 @@ fn request(query: &str, generation: u64) -> SessionSearchRequest {
         query: query.into(),
         tag: None,
         workspaces: vec!["/workspace".into()],
+        filters: Default::default(),
     }
 }
 
 fn page_request(result: &SessionSearchResult, generation: u64) -> SessionSearchPageRequest {
     SessionSearchPageRequest {
+        session_id: None,
         consumer_id: "overlay".into(),
         generation,
         query_id: result.query_id.clone(),
@@ -244,6 +246,7 @@ async fn late_close_cannot_cancel_new_search_and_close_before_start_cannot_resur
         .unwrap();
     index.close_search("main", "overlay", 1);
     let page = SessionSearchPageRequest {
+        session_id: None,
         consumer_id: "overlay".into(),
         generation: 2,
         query_id: result.query_id,
@@ -335,6 +338,7 @@ async fn expiry_and_index_recovery_release_snapshot_readers() {
         .unwrap();
     assert!(weak.upgrade().is_none());
     let page = SessionSearchPageRequest {
+        session_id: None,
         consumer_id: "overlay".into(),
         generation: 2,
         query_id: second.query_id,
@@ -366,7 +370,7 @@ fn session_schema_upgrade_preserves_file_schema_version() {
     assert_eq!(reopened.search("needle", 20).unwrap().total_count, 1);
     assert_eq!(
         fs::read_to_string(temp.path().join("index/.schema_version")).unwrap(),
-        "5"
+        "6"
     );
 }
 
@@ -386,13 +390,14 @@ async fn benchmark_production_session_paging() {
                     for message in 0..if i + 1 == count { 20_000 } else { 100 } {
                         let content = format!(
                             "common 微信连接失败 conversation {i} message {message} {} {}",
-                            if i % 250 == 0 { "sparse" } else { "ordinary" },
+                            if i % 250 == 0 { "sparse" } else if message==0 {"firstpart"}else if message==1{"secondpart"}else { "ordinary" },
                             "Review the implementation and explain the current state. ".repeat(6)
                         );
                         writer
                             .add_document(
                                 doc!(state.fields.session_id => session["id"].as_str().unwrap(),
                         state.fields.message_id => format!("m-{i}-{message}"),
+                        state.fields.turn_key=>format!("t:{}",message/2),state.fields.position=>message as u64+1,
                         state.fields.role => "user", state.fields.content => content),
                             )
                             .unwrap();
@@ -409,20 +414,29 @@ async fn benchmark_production_session_paging() {
             })
             .unwrap();
         let mut generation = 0;
-        for query in ["common", "sparse", "微信 连接失败"] {
+        for (query, relevant) in [
+            ("common", false),
+            ("sparse", false),
+            ("微信 连接失败", false),
+            ("firstpart secondpart", false),
+            ("common", true),
+        ] {
             let mut first_times = Vec::new();
             let mut page_times = Vec::new();
-            for _ in 0..12 {
+            for run in 0..33 {
                 generation += 1;
+                let mut search = request(query, generation);
+                search.filters.relevant = relevant;
                 let start = Instant::now();
-                let first = index
-                    .start_search("bench", request(query, generation))
-                    .await
-                    .unwrap();
-                first_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                let first = index.start_search("bench", search).await.unwrap();
+                if run >= 3 {
+                    first_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
                 assert_eq!(
                     first.total_count,
-                    if query == "sparse" {
+                    if query == "firstpart secondpart" {
+                        count - count / 250
+                    } else if query == "sparse" {
                         count / 250
                     } else {
                         count
@@ -435,15 +449,17 @@ async fn benchmark_production_session_paging() {
                         .next_search_page("bench", page_request(&first, generation))
                         .await
                         .unwrap();
-                    page_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    if run >= 3 {
+                        page_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
                     assert_eq!(next.hits.len(), 20);
                 }
                 index.close_search("bench", "overlay", generation);
             }
             first_times.sort_by(f64::total_cmp);
             page_times.sort_by(f64::total_cmp);
-            eprintln!("benchmark sessions={count} query={query:?} first_ms_median={:.2} first_ms_max={:.2} page_ms_median={:?} page_ms_max={:?}",
-                first_times[6], first_times[11], page_times.get(page_times.len()/2), page_times.last());
+            eprintln!("benchmark sessions={count} query={query:?} relevant={relevant} first_ms_median={:.2} first_ms_p95={:.2} page_ms_median={:?} page_ms_p95={:?}",
+                first_times[15], first_times[28], page_times.get(15), page_times.get(28));
         }
         drop(index);
         drop(temp);
@@ -1071,4 +1087,188 @@ async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
     let page = index.history(request("azurite")).await.unwrap();
     assert_eq!(page["coverage"], "partial");
     assert_eq!(page["hits"], json!([]));
+}
+
+#[tokio::test]
+async fn desktop_split_coverage_navigation_and_role_are_independent_of_title_copies() {
+    let (dir, index, mut meta) = fixture(&["none", "alpha beta", "none", "none"]);
+    for (i, rows) in [
+        (
+            0,
+            vec![
+                ("user", "alpha"),
+                ("assistant", "beta"),
+                ("user", "new alpha"),
+                ("assistant", "new beta"),
+            ],
+        ),
+        (2, vec![("user", "alpha"), ("user", "beta")]),
+        (3, vec![("user", "alpha")]),
+    ] {
+        let id = meta[i]["id"].as_str().unwrap();
+        let data = rows
+            .iter()
+            .enumerate()
+            .map(|(n, (role, text))| {
+                format!(
+                    "{}\n",
+                    json!({"id":format!("m-{n}"),"role":role,"content":text})
+                )
+            })
+            .collect::<String>();
+        fs::write(
+            dir.path().join("sessions").join(format!("{id}.jsonl")),
+            data,
+        )
+        .unwrap();
+        index.reindex_one(id);
+    }
+    meta[3]["title"] = json!("alpha beta");
+    meta[0]["favorite"] = json!(true);
+    write_metadata(dir.path(), &meta);
+    let mut req = request("alpha beta", 1);
+    req.filters.relevant = true;
+    let page = index.start_search("main", req.clone()).await.unwrap();
+    assert_eq!(
+        page.hits
+            .iter()
+            .map(|h| h.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["session-0001", "session-0000", "session-0003"]
+    );
+    assert!(page.hits[2].message_id.is_none());
+    assert_eq!(page.hits[1].evidence.len(), 2);
+    assert_eq!(page.hits[1].snippet_highlights.len(), 2);
+    req.generation = 2;
+    req.filters.favorite = true;
+    req.filters.relevant = false;
+    let page = index.start_search("main", req.clone()).await.unwrap();
+    assert_eq!(page.total_count, 1);
+    assert_eq!(page.hits[0].message_id.as_deref(), Some("m-2"));
+    let selected = SessionSearchPageRequest {
+        consumer_id: "overlay".into(),
+        generation: 2,
+        query_id: page.query_id,
+        cursor: 1,
+        session_id: Some("session-0000".into()),
+    };
+    let next = index.next_search_page("main", selected).await.unwrap();
+    assert_eq!(next.hits[0].occurrence_count, Some(2));
+    assert_eq!(next.hits[0].message_id.as_deref(), Some("m-0"));
+    req.filters.favorite = false;
+    req.filters.speaker = Some(Speaker::User);
+    req.generation = 3;
+    assert_eq!(
+        index.start_search("main", req).await.unwrap().total_count,
+        1
+    );
+    assert_eq!(
+        index
+            .start_search("main", request("\"alpha beta\"", 4))
+            .await
+            .unwrap()
+            .total_count,
+        2
+    );
+}
+
+#[tokio::test]
+async fn desktop_project_scope_excludes_ambiguous_legacy_and_unowned() {
+    let (dir, index, mut meta) = fixture(&["needle"; 5]);
+    fs::write(
+        dir.path().join("projects.json"),
+        json!([{"id":"one","path":"/workspace"},{"id":"two","path":"/workspace"}]).to_string(),
+    )
+    .unwrap();
+    meta[0]["projectId"] = json!("one");
+    meta[0]["agentDir"] = json!("/old");
+    meta[1]["projectId"] = Value::Null;
+    meta[2]["origin"] = json!({"kind":"registered-agent"});
+    meta[3]["projectId"] = json!("two");
+    write_metadata(dir.path(), &meta);
+    let mut req = request("needle", 1);
+    req.filters.all_visible = true;
+    req.filters.project_id = Some("one".into());
+    let page = index.start_search("main", req).await.unwrap();
+    assert_eq!(page.total_count, 1);
+    assert_eq!(page.hits[0].session_id, "session-0000");
+}
+
+#[tokio::test]
+async fn desktop_history_prototype_counts_and_occurrences() {
+    let cases: Vec<Vec<Value>> = serde_json::from_str(include_str!(
+        "../../../src/shared/fixtures/desktop-history.json"
+    ))
+    .unwrap();
+    assert_eq!(cases.len(), 23);
+    let (dir, index, mut meta) = fixture(&vec!["initial"; cases.len()]);
+    for (session, case) in meta.iter_mut().zip(cases) {
+        session["title"] = case[0].clone();
+        let mut data = String::new();
+        for (number, pair) in case.iter().enumerate().skip(1) {
+            for (n, role) in ["user", "assistant"].iter().enumerate() {
+                data += &format!(
+                    "{}\n",
+                    json!({"id":format!("{role}-{number}"),"role":role,"content":pair[n]})
+                );
+            }
+        }
+        let id = session["id"].as_str().unwrap();
+        fs::write(
+            dir.path().join("sessions").join(format!("{id}.jsonl")),
+            data,
+        )
+        .unwrap();
+    }
+    write_metadata(dir.path(), &meta);
+    index.reconcile(None).unwrap();
+    for (generation, speaker, count) in [
+        (1, None, 12),
+        (2, Some(Speaker::User), 9),
+        (3, Some(Speaker::Assistant), 3),
+    ] {
+        let mut query = request("history", generation);
+        query.filters.speaker = speaker;
+        let page = index.start_search("main", query).await.unwrap();
+        assert_eq!(page.total_count, count);
+        if generation == 1 {
+            let runtime = page
+                .hits
+                .iter()
+                .find(|h| h.title == "My Agents Runtime Review")
+                .unwrap();
+            assert_eq!(runtime.message_id.as_deref(), Some("assistant-7"));
+            for (cursor, message) in [(0, "assistant-7"), (1, "user-3"), (0, "assistant-7")] {
+                let detail = index
+                    .next_search_page(
+                        "main",
+                        SessionSearchPageRequest {
+                            consumer_id: "overlay".into(),
+                            generation,
+                            query_id: page.query_id.clone(),
+                            cursor,
+                            session_id: Some(runtime.session_id.clone()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(detail.hits[0].occurrence_count, Some(2));
+                assert_eq!(detail.hits[0].message_id.as_deref(), Some(message));
+            }
+        }
+    }
+    let single = index
+        .start_search("main", request("PACKAGING", 4))
+        .await
+        .unwrap();
+    assert_eq!(single.total_count, 1);
+    assert_eq!(single.hits[0].message_id.as_deref(), Some("assistant-7"));
+    let correction = index
+        .start_search("main", request("删除 回车", 5))
+        .await
+        .unwrap();
+    assert!(correction
+        .hits
+        .iter()
+        .any(|h| h.snippet_highlights.len() >= 2));
 }

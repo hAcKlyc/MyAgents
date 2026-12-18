@@ -167,7 +167,7 @@ describe('handleSessionOperationRoute', () => {
     expect(await readJson(retry as Response)).toEqual({ success: true, content: 'retry text' });
     expect(await readJson(fork as Response)).toEqual({ success: true, newSessionId: 'forked' });
     expect(mocks.engine.rewindToUserMessage).toHaveBeenCalledWith('user-1');
-    expect(mocks.engine.retryUserMessage).toHaveBeenCalledWith('user-2', { model: undefined, reasoningEffort: undefined });
+    expect(mocks.engine.retryUserMessage).toHaveBeenCalledWith('user-2', { guardQuotes: expect.any(Function), model: undefined, reasoningEffort: undefined });
     expect(mocks.engine.forkAtAssistantMessage).toHaveBeenCalledWith('assistant-1', { targetSessionId });
   });
 
@@ -248,5 +248,5 @@ it('forwards retry send choices and rejects malformed choices before history mut
   expect((await send({ userMessageId: 'u', reasoningEffort: {} }))?.status).toBe(400);
   expect(mocks.engine.retryUserMessage).not.toHaveBeenCalled();
   expect((await send({ userMessageId: 'u', model: 'selected-model', reasoningEffort: 'high' }))?.status).toBe(200);
-  expect(mocks.engine.retryUserMessage).toHaveBeenCalledWith('u', { model: 'selected-model', reasoningEffort: 'high' });
+  expect(mocks.engine.retryUserMessage).toHaveBeenCalledWith('u', { guardQuotes: expect.any(Function), model: 'selected-model', reasoningEffort: 'high' });
 });

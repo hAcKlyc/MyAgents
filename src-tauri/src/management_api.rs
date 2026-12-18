@@ -513,6 +513,8 @@ struct SessionTextPageRequest {
     offset: Option<u64>,
     #[serde(default)]
     projection: SessionReadProjection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -522,6 +524,7 @@ enum SessionReadProjection {
     Text,
     History,
     HistoryWire,
+    Desktop,
     Activity,
 }
 
@@ -565,11 +568,15 @@ async fn session_text_page_handler(
         // Re-resolve the owner for each attempt. A failed request may have
         // raced a generation replacement; retrying the captured URL would
         // only pin the stale owner for longer.
-        let dispatch = match manager
-            .lock()
-            .unwrap()
-            .acquire_session_dispatch(&request.session_id)
-        {
+        let resolved = {
+            let mut state = manager.lock().unwrap();
+            if matches!(request.projection, SessionReadProjection::Desktop) {
+                state.acquire_history_preview_dispatch(&request.session_id)
+            } else {
+                state.acquire_session_dispatch(&request.session_id)
+            }
+        };
+        let dispatch = match resolved {
             Ok(dispatch) => dispatch,
             Err(error) => {
                 return no_store_json(serde_json::json!({
@@ -655,6 +662,13 @@ async fn session_text_page_handler(
                         .map_err(|error| error.to_string())
                 }) {
                     Ok(result) => {
+                        if matches!(request.projection, SessionReadProjection::Desktop)
+                            && !manager.lock().unwrap().is_live(&request.session_id, generation)
+                        {
+                            return no_store_json(serde_json::json!({
+                                "ok": false, "code": "session_history_changed"
+                            }));
+                        }
                         return no_store_json(serde_json::json!({
                             "ok": true,
                             "active": true,

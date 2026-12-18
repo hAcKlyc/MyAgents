@@ -1510,6 +1510,21 @@ pub(super) mod lifecycle_contract_tests {
     }
 
     #[test]
+    fn history_preview_only_reads_disk_without_a_current_or_recovering_owner() {
+        let mut manager = SidecarManager::new();
+        let id = "history-source";
+        assert!(manager.acquire_history_preview_dispatch(id).unwrap().is_none());
+        insert_test_sidecar(&mut manager, id, SidecarState::Dead);
+        assert!(manager.acquire_history_preview_dispatch(id).is_err());
+        manager.begin_session_sidecar_replacement(id);
+        assert!(manager.get_session_sidecar(id).is_none());
+        assert!(manager.session_has_owners(id));
+        assert!(manager.acquire_history_preview_dispatch(id).is_err());
+        insert_test_sidecar(&mut manager, id, SidecarState::Starting);
+        assert!(manager.acquire_history_preview_dispatch(id).is_err());
+    }
+
+    #[test]
     fn owner_release_during_restart_updates_recovery_authority() {
         let mut manager = SidecarManager::new();
         let mut terminal_events = manager.subscribe_terminal_events();

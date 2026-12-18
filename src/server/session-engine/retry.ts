@@ -24,6 +24,22 @@ export function sessionEventRetryFailure(row: { content?: unknown; desktopQuery?
   }
 }
 
+// Validate the stored draft under the mutation owner before changing native
+// history or workspace checkpoints. Admission checks the references again.
+export async function retrySourceFailure(
+  target: {content?: unknown; desktopQuery?: DesktopMessageRequest['desktopQuery']},
+  sessionId: string | undefined,
+  guard: DesktopRetryOptions['guardQuotes'],
+) {
+  const failure = sessionEventRetryFailure(target);
+  const quotes = target.desktopQuery?.sessionQuotes;
+  if (failure || !quotes?.length) return failure;
+  if (sessionId && guard) {
+    try { await guard(sessionId, quotes); return; } catch { /* fail closed */ }
+  }
+  return {success: false as const, status: 409, error: 'History reference is no longer available.'};
+}
+
 /** Replay the stored user input through ordinary desktop admission. */
 export function retryDesktopRequest(
   context: SessionEngineCurrentContext,
@@ -65,6 +81,9 @@ export function retryDesktopRequest(
     scenario: { type: "desktop" },
     ...(request ? { analyticsOrigin: { kind: 'session-inbox' as const, surface: 'session_send' as const } } : {}),
     text,
+    ...(rewind.desktopQuery?.sessionQuotes?.length
+      ? { sessionQuotes: rewind.desktopQuery.sessionQuotes, guardQuotes: options.guardQuotes }
+      : {}),
     agentMentions: rewind.desktopQuery?.agentMentions,
     queryPrimaryContext: rewind.desktopQuery?.primaryContext,
     model: options.model,

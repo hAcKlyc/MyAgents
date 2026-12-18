@@ -1,3 +1,4 @@
+import { composeQueryReminder } from '../../shared/agentMentions';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -200,4 +201,12 @@ it('updates attachment-only changes while skipping an unchanged message row', ()
   );
   rerender(<Message message={{ ...changed, attachments: [] }} />);
   expect(container.querySelector('img:not([data-file-icon-id])')).toBeNull();
+});
+
+it('renders quote-only bubbles and hides the model instruction including after reload', () => {
+  const sessionQuotes=[{kind:'session' as const,sessionId:'source-session',title:'Source title'}];
+  const content=composeQueryReminder({visibleText:'',sessionQuotes});
+  const {container}=render(<Message message={userMsg(content,{desktopQuery:{visibleText:'',sessionQuotes}})} />);
+  expect(container.querySelector('article')).toHaveTextContent('Source title');
+  expect(container).not.toHaveTextContent(/QUOTE_SESSION|myagents session|source-session/);
 });

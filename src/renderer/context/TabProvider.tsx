@@ -262,7 +262,7 @@ function queueDisplayText(raw: string): string {
 
 type QueueSnapshotItem = Pick<QueuedMessageInfo,
   'clientRequestId' | 'isInFlight' | 'deliveryMode' | 'asyncQuestionReply' |
-  'agentMentions' | 'primaryContext' | 'canCancel' | 'canForceExecute'
+  'sessionQuotes' | 'agentMentions' | 'primaryContext' | 'canCancel' | 'canForceExecute'
 > & { id: string; messagePreview: string };
 
 function restoreQueueSnapshot(previous: QueuedMessageInfo[], snapshot: QueueSnapshotItem[]): QueuedMessageInfo[] {
@@ -1267,6 +1267,7 @@ export default function TabProvider({
   const [olderPageFailed, setOlderPageFailed] = useState(false);
   const olderRequest = useRef<{
     before: string;
+    window?: boolean;
     sessionId: string;
     token: number;
     generation: number;
@@ -1274,7 +1275,7 @@ export default function TabProvider({
     adopting: boolean;
     page: TranscriptPage | null;
     response: Promise<{ success: boolean; session?: {
-      messages: WireSessionMessage[]; snapshotRevision?: number; hasMoreBefore?: boolean;
+      messages: WireSessionMessage[]; snapshotRevision?: number; hasMoreBefore?: boolean; hasMoreAfter?: boolean;
     }}>;
   } | null>(null);
   const discardOlderRequest = useCallback(() => {
@@ -5147,6 +5148,7 @@ export default function TabProvider({
             queueId: string;
             clientRequestId?: string | null;
             messageText: string;
+            sessionQuotes?: import('../../shared/sessionQuotes').SessionQuote[];
             agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
             primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
             asyncQuestionReply?: AsyncQuestionReply;
@@ -5178,6 +5180,7 @@ export default function TabProvider({
                   : visibleMessageText,
                 timestamp: existing?.timestamp ?? Date.now(),
                 asyncQuestionReply: payload.asyncQuestionReply ?? existing?.asyncQuestionReply,
+                sessionQuotes:payload.sessionQuotes??existing?.sessionQuotes,
                 agentMentions: payload.agentMentions ?? existing?.agentMentions,
                 primaryContext: payload.primaryContext ?? existing?.primaryContext,
                 isInFlight: !!payload.isInFlight,
@@ -6041,10 +6044,11 @@ export default function TabProvider({
       retryFailedMessageId?: string,
       suppliedClientRequestId?: string,
       onSubmitted?: () => void,
+      sessionQuotes?:import('../../shared/sessionQuotes').SessionQuote[],
     ): Promise<boolean> => {
       const trimmed = text.trim();
       if (sidecarConfigDisposition === 'pending' && (!currentSessionIdRef.current || isPendingSessionId(currentSessionIdRef.current))) return false;
-      if (!trimmed && (!images || images.length === 0)) return false;
+      if (!trimmed && (!images || images.length === 0) && !sessionQuotes?.length) return false;
       if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return false;
       const visibleQueueText = queueDisplayText(trimmed);
@@ -6116,6 +6120,7 @@ export default function TabProvider({
             clientRequestId,
             text: visibleQueueText,
             asyncQuestionReply,
+            sessionQuotes,
             agentMentions,
             primaryContext,
             images: images?.map(queuedImageInfo),
@@ -6138,7 +6143,7 @@ export default function TabProvider({
       const pendingMessage: Message = {
         id: `pending-send-${clientRequestId}`, role: 'user', content: trimmed,
         timestamp: new Date(), metadata: { source: 'desktop', clientRequestId },
-        desktopQuery: { visibleText: trimmed, primaryContext, agentMentions, requiredSystemSkill },
+        desktopQuery: { visibleText: trimmed, sessionQuotes, primaryContext, agentMentions, requiredSystemSkill },
         asyncQuestionReply,
         attachments: images?.map(img => ({ id: img.id, name: imageAttachmentName(img), size: imageAttachmentSize(img), mimeType: imageAttachmentMimeType(img), previewUrl: img.preview, relativePath: img.relativePath, isImage: true })),
         deliveryStatus: 'sending',
@@ -6169,6 +6174,7 @@ export default function TabProvider({
       const sendPayload = {
         clientRequestId,
         text: trimmed,
+        sessionQuotes,
         agentMentions,
         primaryContext,
         images: imageData,
@@ -6235,7 +6241,7 @@ export default function TabProvider({
               }
               const receivedEntry: QueuedMessageInfo = {
                 queueId: realQueueId, clientRequestId, text: visibleQueueText,
-                images: images?.map(queuedImageInfo), agentMentions, primaryContext,
+                images: images?.map(queuedImageInfo), sessionQuotes, agentMentions, primaryContext,
                 asyncQuestionReply, timestamp: Date.now(), isInFlight: !!response.isInFlight,
                 deliveryMode: response.deliveryMode,
                 canCancel: response.canCancel, canForceExecute: response.canForceExecute,
@@ -6277,6 +6283,7 @@ export default function TabProvider({
                           canCancel: response.canCancel,
                           canForceExecute: response.canForceExecute,
                           images: images?.map(queuedImageInfo),
+                          sessionQuotes,
                           agentMentions,
                           primaryContext,
                         }
@@ -6300,6 +6307,7 @@ export default function TabProvider({
                             images: images?.length
                               ? images.map(queuedImageInfo)
                               : q.images,
+                            sessionQuotes,
                             agentMentions,
                             primaryContext,
                           }
@@ -6802,14 +6810,16 @@ export default function TabProvider({
       }
       const sid = currentSessionIdRef.current;
       const oldest = historyMessagesRef.current[0];
-      if (!sid || !oldest || !hasMoreBeforeRef.current || liveRevisionFenceRef.current.restoring) return;
+      const target = options?.window;
+      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || liveRevisionFenceRef.current.restoring) return;
       const speculative = options?.action === 'prefetch';
       const v2 = transcriptSessionIdRef.current === sid;
       if ((speculative && !v2) || (v2 && !connectedRef.current)) return;
       const token = liveRevisionFenceRef.current.restoreToken;
       const generation = sseRef.current?.getConnectionGeneration() ?? 0;
       let request = olderRequest.current;
-      if (request && (request.before !== oldest.id || request.sessionId !== sid ||
+      if (request?.window && !target) return;
+      if (request && (target || request.before !== oldest.id || request.sessionId !== sid ||
           request.token !== token || request.generation !== generation)) {
         discardOlderRequest();
         request = null;
@@ -6818,8 +6828,9 @@ export default function TabProvider({
       if (!request) {
         const controller = new AbortController();
         const page = v2 ? new TranscriptPage(sid, token, generation) : null;
-        request = { before: oldest.id, sessionId: sid, token, generation, controller, page, adopting: false,
-          response: apiGetJson(`/sessions/${encodeURIComponent(sid)}?limit=${OLDER_PAGE_SIZE}&before=${encodeURIComponent(oldest.id)}`,
+        const cursor = target?.cursor ?? 'before';
+        request = { before: oldest.id, window: !!target, sessionId: sid, token, generation, controller, page, adopting: false,
+          response: apiGetJson(`/sessions/${encodeURIComponent(sid)}?limit=${OLDER_PAGE_SIZE}&${cursor}=${encodeURIComponent(target?.id ?? oldest.id)}`,
             { signal: controller.signal }) };
         olderRequest.current = request;
       }
@@ -6847,6 +6858,16 @@ export default function TabProvider({
         );
         const adopt = (older: Message[]) => {
           if (!current()) return;
+          // A non-contiguous navigation page belongs only to the reader.
+          // Never splice a gap into the live transcript or alter its cursor.
+          if (target) {
+            target.accept({
+              sessionId: sid, rows: older,
+              hasMoreBefore: !!resp.session?.hasMoreBefore,
+              hasMoreAfter: target.cursor === 'before' || !!resp.session?.hasMoreAfter,
+            });
+            return;
+          }
           if (older.length === 0 && resp.session?.hasMoreBefore) {
             // Every row in the candidate was removed during replay. Its cursor
             // cannot advance. A user retry obtains the new authoritative page.
@@ -6892,12 +6913,12 @@ export default function TabProvider({
             const baseUrl = await getDataPlaneBaseUrl(tabId, sid);
             return fetchJsonLargeValueRef(baseUrl, ref);
           }, adopt);
-          if (!rows && current()) setOlderPageFailed(true);
+          if (!rows && current() && !target) setOlderPageFailed(true);
         } else {
           adopt(snapshotRows);
         }
       } catch (err) {
-        if (current()) {
+        if (current() && !target) {
           setOlderPageFailed(true);
           console.warn(`[TabProvider ${tabId}] loadOlderMessages failed:`, err);
         }

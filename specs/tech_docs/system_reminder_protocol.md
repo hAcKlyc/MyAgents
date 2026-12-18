@@ -164,6 +164,12 @@ Runtime 在进程实例启动时，将实际注入提示词的工作区工作 Ag
 
 交接消息不包含 `event-summary`，`eventId`、`createdAt`、`sourceNotification` 等控制字段保留在内部。名称、正文和背景中的协议标签均须转义；`source_label` 与 `payload` 沿用既有气泡与 badge 展示规则，身份与背景保持隐藏。图片继续作为独立多模态输入，文件沿工作区 `@` 引用处理，不得将附件字节写入 reminder。
 
+## 历史对话引用
+
+Chat 的结构化 `desktopQuery.sessionQuotes` 是引用事实来源。`prepareDesktopQuery` 按目标执行身份检查历史可读范围及来源，排队后再核实。`composeQueryReminder` 在同一个提醒内生成一个 `QUOTE_SESSION` 子段，包含一份两行指引和按顺序转义的 `reference` 数据。会话只给 Session ID，消息增加消息 ID，整轮还给轮次与首尾 ID，只有选区附用户选中的文字。指引通过 `session search --session` 定位或 `session get --around` 回读。用户正文保持字面尾部，标题、摘要和图片不拼入指引。来源不可读时不能靠引用绕过 CLI 权限。
+
+草稿、队列、已发送气泡和重试读取结构化字段。纯引用可无正文。不能从用户手写的同名 XML 反推卡片或授权。
+
 ## 生成侧与接入检查清单
 
 ### 生成侧要求

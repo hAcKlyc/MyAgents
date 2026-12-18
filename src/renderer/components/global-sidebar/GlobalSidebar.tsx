@@ -1,3 +1,6 @@
+import { CUSTOM_EVENTS } from '../../../shared/constants';
+import type {HistoryPicker,HistoryReturn} from '../search/history';
+import '../history-search.css';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } from '../../../shared/agentWorkspaceIdentity';
@@ -12,7 +15,6 @@ import {
   EyeOffIcon,
   FolderOpenIcon,
   GridIcon,
-  LoaderIcon,
   PinIcon,
   PinOffIcon,
   RefreshIcon,
@@ -462,8 +464,8 @@ function HistorySearchOverlayFrame({
     >
       <div
         data-history-search-overlay-panel
-        className="glass-panel flex h-[85vh] w-full max-w-5xl flex-col"
-        style={{ padding: '2vh 2vw', animation: 'overlayPanelIn 160ms ease-out' }}
+        className="glass-panel flex flex-col"
+        style={{ animation: 'overlayPanelIn 160ms ease-out' }}
       >
         {children}
       </div>
@@ -474,46 +476,16 @@ function HistorySearchOverlayFrame({
 
 function HistorySearchOverlayFallback({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation('app');
-
-  return (
-    <>
-      <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-[var(--ink)]">{t('historyOverlay.title')}</h2>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={t('historyOverlay.exitSearch')}
-          className="rounded-md p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-        >
-          <CloseIcon className="h-4 w-4" />
-        </button>
+  return <div className="history-root" aria-busy="true" data-drill="false">
+    <header className="history-toolbar">
+      <div className="flex items-center gap-3">
+        <div className="history-input" data-history-search-bar><SearchIcon className="size-5"/>{t('historyOverlay.searchPlaceholder')}</div>
+        <button onClick={onClose} aria-label={t('historyOverlay.exitSearch')}><CloseIcon className="size-5"/></button>
       </div>
-      <div className="flex h-8 items-center justify-between gap-4">
-        <div
-          aria-hidden="true"
-          className="flex items-center gap-1"
-          data-history-search-fallback-filters
-        >
-          <span className="rounded-full bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)]">
-            {t('historyOverlay.filters.all')}
-          </span>
-          <span className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)]">
-            {t('historyOverlay.filters.favorite')}
-          </span>
-        </div>
-        <div
-          className="flex h-full w-[30%] min-w-72 shrink-0 items-center justify-between gap-3 rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-[var(--ink-muted)]/50"
-          data-history-search-fallback-compact
-        >
-          <span className="truncate text-sm">{t('historyOverlay.searchPlaceholder')}</span>
-          <SearchIcon className="h-3.5 w-3.5 shrink-0" />
-        </div>
-      </div>
-      <div aria-busy="true" className="flex min-h-0 flex-1 items-center justify-center">
-        <LoaderIcon className="h-4 w-4 animate-spin text-[var(--ink-muted)]/50" />
-      </div>
-    </>
-  );
+      <div className="history-controls h-8" data-history-search-fallback-filters/>
+    </header>
+    <div className="history-split"><div className="history-list"/><div className="history-detail"/></div>
+  </div>;
 }
 
 export default memo(function GlobalSidebar({
@@ -570,7 +542,18 @@ export default memo(function GlobalSidebar({
   const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const searchOrigin = useRef<HTMLButtonElement | null>(null);
+  const searchOrigin = useRef<HTMLElement | null>(null);
+  const [picker,setPicker]=useState<HistoryPicker>();
+  const [resume,setResume]=useState<HistoryReturn>();
+  const [returnTo,setReturnTo]=useState<HistoryReturn>();
+  const pendingNavigation=useRef<HistoryReturn|undefined>(undefined);
+  const startHistory=useCallback((pick?:HistoryPicker,restore?:HistoryReturn)=>{
+    pendingNavigation.current=undefined;
+    setPicker(pick);
+    setResume(restore);
+    setReturnTo(undefined);
+    setSearchOpen(true);
+  },[]);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [notificationOpen, setNotificationOpen] = useState(false);
   const notificationCenter = useNotificationCenter();
@@ -1114,12 +1097,16 @@ export default memo(function GlobalSidebar({
     }
   }, [closeFlyout, onOpenWorkspace, touchProject]);
 
-  const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project) => {
+  const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project, history?:HistoryReturn) => {
     const sourceActiveTabId = activeTabIdRef.current;
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
     try {
       const opened = await onOpenSession(session, project);
-      if (!opened) return;
+      if (!opened) return false;
+      if(history){
+        pendingNavigation.current=history;
+        setReturnTo(history);
+      }
       // A newly activated target already closes through the active-Tab
       // projection above. This success fallback covers same-Tab navigation,
       // where the authoritative active identity does not change. Correlate it
@@ -1133,9 +1120,11 @@ export default memo(function GlobalSidebar({
         closeFlyout();
       }
       if (project) void touchProject(project.id).catch(() => {});
+      return true;
     } catch (error) {
       // Navigation rejection keeps the resource surface available for retry.
       console.error('[GlobalSidebar] Failed to open Session:', error);
+      return false;
     }
   }, [closeFlyout, onOpenSession, touchProject]);
 
@@ -1192,8 +1181,8 @@ export default memo(function GlobalSidebar({
     closeNotificationCenter();
     setShowFeedback(false);
     resourceSurfaceInteractionGenerationRef.current += 1;
-    setSearchOpen(true);
-  }, [closeFlyout, closeNotificationCenter]);
+    startHistory();
+  }, [closeFlyout, closeNotificationCenter, startHistory]);
 
   const handleSearchClose = useCallback(() => {
     resourceSurfaceInteractionGenerationRef.current += 1;
@@ -1212,8 +1201,29 @@ export default memo(function GlobalSidebar({
     closeNotificationCenter();
     setShowFeedback(false);
     resourceSurfaceInteractionGenerationRef.current += 1;
-    setSearchOpen(true);
-  }, [closeFlyout, closeNotificationCenter, historyTagIntent]);
+    startHistory();
+  }, [closeFlyout, closeNotificationCenter, historyTagIntent, startHistory]);
+
+  useEffect(()=>{
+    if(!searchOpen){setPicker(undefined);setResume(undefined);}
+    const open=(event:Event)=>{
+      if(!isTauriEnvironment())return;
+      const detail=(event as CustomEvent<HistoryPicker|undefined>).detail;
+      const top=Array.from(document.querySelectorAll<HTMLElement>('[data-overlay-backdrop]')).filter(el=>!el.classList.contains('hidden')).at(-1);
+      if(top&&!top.querySelector('[data-history-search-overlay-panel]'))return;
+      if(searchOpen){
+        const input=document.querySelector<HTMLInputElement>('[data-history-search-bar] input');
+        input?.focus();input?.select();return;
+      }
+      searchOrigin.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
+      closeFlyout();closeNotificationCenter();setShowFeedback(false);
+      resourceSurfaceInteractionGenerationRef.current+=1;
+      void loadHistorySearchOverlayContent();
+      startHistory(detail??undefined);
+    };
+    window.addEventListener(CUSTOM_EVENTS.OPEN_HISTORY,open);
+    return ()=>window.removeEventListener(CUSTOM_EVENTS.OPEN_HISTORY,open);
+  },[searchOpen,closeFlyout,closeNotificationCenter,startHistory]);
 
   const activeView = activeTab?.view;
   const attention = useTaskAttention();
@@ -1247,6 +1257,24 @@ export default memo(function GlobalSidebar({
     return true;
   };
   const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
+  useEffect(()=>{
+    if(!returnTo)return;
+    if(activeSessionId!==returnTo.sessionId){
+      setReturnTo(undefined);pendingNavigation.current=undefined;return;
+    }
+    // An already mounted Chat consumes now. A newly mounted Chat asks
+    // for the same single-use intent once its initial transcript is ready.
+    const offer=()=>{
+      const item=pendingNavigation.current;
+      if(item?.messageId&&item.sessionId===activeSessionId){
+        const event=new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION,{detail:item,cancelable:true});
+        if(!window.dispatchEvent(event))pendingNavigation.current=undefined;
+      }
+    };
+    window.addEventListener('myagents:chat-history-ready',offer);
+    offer();
+    return ()=>window.removeEventListener('myagents:chat-history-ready',offer);
+  },[activeSessionId,returnTo]);
   const activeProjectId = resolveGlobalSidebarProjectId(activeTab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
   const searchAvailable = isTauriEnvironment();
   const isWindows = typeof navigator !== 'undefined'
@@ -1732,14 +1760,22 @@ export default memo(function GlobalSidebar({
         </OverlayOwnerActiveContext.Provider>
       ))}
 
+      {returnTo && activeSessionId===returnTo.sessionId && !searchOpen && createPortal(
+        <div className="fixed left-1/2 top-12 z-40 flex -translate-x-1/2 items-center rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-2 py-1 text-xs shadow-sm">
+          <button className="px-2 py-1" onClick={()=>startHistory(undefined,returnTo)}>{t(returnTo.query?'historyOverlay.returnSearch':'historyOverlay.returnHistory')}</button>
+          <button aria-label={t('historyOverlay.exitSearch')} onClick={()=>setReturnTo(undefined)}><CloseIcon className="size-3.5"/></button>
+        </div>, document.body)}
       {searchOpen && (
         <HistorySearchOverlayFrame onClose={handleSearchClose}>
           <Suspense fallback={<HistorySearchOverlayFallback onClose={handleSearchClose} />}>
             <HistorySearchOverlayContent
               projects={activeProjects}
+              workspaceCatalog={projects}
               taskCenterData={taskCenterData}
               onClose={handleSearchClose}
-              onOpenSession={(session, project) => { void handleOpenSession(session, project); }}
+              picker={picker}
+              restore={resume}
+              onOpenSession={handleOpenSession}
               onRenameSession={onRenameSession}
               tagIntent={historyTagIntent}
               onTagIntentConsumed={onHistoryTagIntentConsumed}

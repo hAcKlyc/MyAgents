@@ -44,9 +44,14 @@ export type SessionEngineKind = 'builtin' | 'integrated' | 'external';
 export type { PermissionMode } from '../agent-session';
 
 export type DesktopMessageRequest = {
+  /** Supplied only by the desktop route owner. Never read from the wire. */
+  guardQuotes?: (
+    target: string, items: import('../../shared/sessionQuotes').SessionQuote[], previous?: DispatchGuard, retryScope?: string,
+  ) => Promise<DispatchGuard>;
   /** Only the rewind owner can supply this restriction. */
   retryHistoryScope?: string;
   desktopQuery?: import("../../shared/agentMentions").DesktopQueryDraft;
+  sessionQuotes?: import("../../shared/sessionQuotes").SessionQuote[];
   agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext;
   /** Product-only primary context supplied by the Goal owner, never raw XML. */
   queryPrimaryContext?: import("../../shared/agentMentions").QueryPrimaryContext;
@@ -75,7 +80,7 @@ export type DesktopMessageRequest = {
 } & ManualTurnContract;
 
 /** Per-send choices; Session/provider/permission authority remains with the engine. */
-export type DesktopRetryOptions = Pick<DesktopMessageRequest, 'model' | 'reasoningEffort'>;
+export type DesktopRetryOptions = Pick<DesktopMessageRequest, 'model' | 'reasoningEffort' | 'guardQuotes'>;
 
 export type DesktopAdmissionResult = {
   agentMentionsNeedReselect?: boolean;
@@ -351,7 +356,7 @@ export type SessionEngineMaterializePendingResult = {
 };
 
 export type SessionEngineLiveOverlay = {
-  page?: { totalCount: number; hasMoreBefore: boolean };
+  page?: { totalCount: number; hasMoreBefore: boolean; hasMoreAfter?: boolean };
   isActive: boolean;
   runtime?: RuntimeType;
   snapshotRevision?: number;

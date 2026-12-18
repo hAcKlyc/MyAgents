@@ -9,7 +9,6 @@ use crate::perf_trace::{elapsed_ms, emit_perf_trace, trace_start, PerfTrace, Per
 use crate::session_transcript::{self, Transcript};
 use crate::ulog_warn;
 use crate::utils::bom::strip_bom;
-use crate::utils::system_reminder::strip_leading_system_reminder;
 
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
@@ -350,13 +349,7 @@ impl SessionIndexState {
                 Ok(Some((mut stamp, change))) => {
                     let existed = manifest.contains_key(id);
                     let full = self.apply_change(
-                        writer,
-                        cursors,
-                        meta,
-                        change,
-                        existed,
-                        started,
-                        &mut stamp,
+                        writer, cursors, meta, change, existed, started, &mut stamp,
                     )?;
                     if full {
                         stats.rebuilt += 1;
@@ -591,8 +584,9 @@ fn index_message(
     let text = message
         .map(extract_text_content)
         .unwrap_or_else(|| title.to_owned());
+    let turn = message.and_then(|m| history::turn_key(m, legacy_root));
     let (history, evidence) = message
-        .map(|m| history::project(m, legacy_root, position))
+        .map(|m| history::project(m, turn.clone(), position))
         .unwrap_or_default();
     if text.is_empty() && history.is_empty() && evidence.is_empty() {
         return Ok(());
@@ -607,9 +601,11 @@ fn index_message(
             f.agent_dir => meta["agentDir"].as_str().unwrap_or(""),
             f.role => message.map_or("title", |m| m["role"].as_str().unwrap_or("")),
             f.title => title,
-            f.content => text,
+            f.content => if message.is_some() {text.as_str()} else {""},
             f.history => history,
             f.evidence => evidence,
+            f.turn_key => turn.as_deref().unwrap_or(""),
+            f.position => position as u64,
             f.timestamp => message.and_then(|m| m["timestamp"].as_str()).unwrap_or(active),
             f.last_active_at => active,
             f.source => meta["source"].as_str().unwrap_or("desktop"),
@@ -662,38 +658,9 @@ fn reset_session_index_dir(index_dir: &Path) -> Result<(), String> {
 /// We must extract just the `text` blocks, skipping `tool_use` / `tool_result`
 /// / `thinking` blocks so only user-facing text is searchable.
 fn extract_text_content(msg: &serde_json::Value) -> String {
-    if msg.get("silentHeartbeat").and_then(|value| value.as_bool()) == Some(true) {
-        return String::new();
-    }
-    let content = match msg.get("content") {
-        Some(c) => c,
-        None => return String::new(),
-    };
-
-    let text_blocks = |blocks: &[serde_json::Value]| {
-        let text = blocks
-            .iter()
-            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
-            strip_leading_system_reminder(&text)
-        } else {
-            text
-        }
-    };
-    if let Some(s) = content.as_str() {
-        if let Ok(blocks) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
-            return text_blocks(&blocks);
-        }
-        return strip_leading_system_reminder(s);
-    }
-    if let Some(arr) = content.as_array() {
-        return text_blocks(arr);
-    }
-
-    String::new()
+    history::visible_text(msg)
+        .and_then(|(text, collaboration)| (!collaboration).then_some(text))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1074,7 +1041,8 @@ mod tests {
         })
         .to_string();
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
-        file.write_all(&partial.as_bytes()[..partial.len() - 1]).unwrap();
+        file.write_all(&partial.as_bytes()[..partial.len() - 1])
+            .unwrap();
         drop(file);
 
         assert_eq!(index.reindex_one(session_id).errors, 0);

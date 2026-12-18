@@ -75,6 +75,8 @@ export const Z_INDEX = {
  * Custom event names for cross-component communication
  */
 export const CUSTOM_EVENTS = {
+  OPEN_HISTORY: 'myagents:open-history',
+  HISTORY_NAVIGATION: 'myagents:history-navigation',
     /** Fired after persisted project/global Skill or Command authority changes. */
     PROJECT_CAPABILITIES_CHANGED: 'project-capabilities-changed',
     /** Fired to open Settings page with optional section (e.g., 'mcp', 'providers') */

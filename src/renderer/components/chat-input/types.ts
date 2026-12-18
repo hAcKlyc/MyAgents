@@ -61,6 +61,7 @@ export interface SimpleChatInputProps {
   isLoading: boolean;
   workspacePath?: string | null;
   sessionId?: string | null;
+  historyQuoteMode?: 'personal' | 'shared';
   sessionState?: SessionState;
   systemStatus?: string | null;
   agentDir?: string;

@@ -1814,6 +1814,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // closure resolves them at press time.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const isMac = navigator.platform.toLowerCase().includes('mac');
       if (
         dispatchAppShortcut(e, isMac, {
@@ -1825,6 +1826,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           dismissTopmost,
           hasBlockingBackdrop: () =>
             !!document.querySelector('.fixed.inset-0[class*="backdrop-blur"]'),
+          openHistory: () => {
+            if (e.isComposing || e.keyCode === 229) return;
+            window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_HISTORY));
+          },
           openTaskCenter: () =>
             window.dispatchEvent(
               new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CENTER),

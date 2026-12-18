@@ -230,6 +230,32 @@ function readable(meta: SessionMetadata, auth: Authority, get = false) {
   );
 }
 
+/** A desktop selection identifies the evidence. It never expands the
+ * executing Agent's scope. Recheck after queueing, including on retry. */
+export async function guardDesktopQuotes(
+  id: string, quotes: import('../shared/sessionQuotes').SessionQuote[], previous?: DispatchGuard, retryScope?: string,
+): Promise<DispatchGuard> {
+  const check = async () => {
+    const auth = await historyAuthority({ kind: 'internal' });
+    if (auth.current !== id || auth.scope !== 'personal' || (retryScope && retryScope !== 'personal')) throw new Error('SESSION_HISTORY_UNAVAILABLE');
+    const { readHistoryWindow } = await import('./history-window');
+    for (const sessionId of new Set(quotes.map(q => q.sessionId))) {
+      const meta = getSessionMetadata(sessionId);
+      if (!meta || !readable(meta, auth, true)) throw new Error('SESSION_NOT_FOUND');
+      await readHistoryWindow({ sessionId, verify: quotes.filter(q => q.sessionId === sessionId) });
+    }
+  };
+  await check();
+  const guarded = async (prior?: DispatchGuard) => {
+    try { await check(); } catch { return { accepted: false, code: 'SESSION_HISTORY_CHANGED', error: 'History reference is no longer available.' }; }
+    return prior ? prior() : { accepted: true };
+  };
+  const guard: DispatchGuard = () => guarded(previous);
+  guard.cancel = previous?.cancel;
+  if (previous?.recheckBeforeAdmission) guard.recheckBeforeAdmission = () => guarded(previous.recheckBeforeAdmission);
+  return guard;
+}
+
 async function resolveSelection(auth: Authority, agentId?: string, sessionId?: string) {
   const registry = await resolvePersistedAgentWorkspaceRegistry();
   const rows = getAllSessionMetadata();

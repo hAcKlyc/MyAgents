@@ -433,7 +433,7 @@ export function getExternalQueueStatusSnapshot(includeDesktopReceipt = false): Q
     .map(q => ({
       id: q.queueId,
       messagePreview: stripLeadingSystemReminder(q.text).slice(0, 100),
-      agentMentions: q.context.desktopQuery?.agentMentions,
+      sessionQuotes: q.context.desktopQuery?.sessionQuotes, agentMentions: q.context.desktopQuery?.agentMentions,
       primaryContext: desktopContextOf(q.context.desktopQuery?.primaryContext),
       ...(q.context.asyncQuestionReply ? { asyncQuestionReply: q.context.asyncQuestionReply } : {}),
       ...(includeDesktopReceipt ? {

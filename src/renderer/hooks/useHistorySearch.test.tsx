@@ -29,6 +29,23 @@ const options = { query: 'needle', tag: null, workspaces: ['/workspace'], enable
 const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 
 describe('useHistorySearch', () => {
+    it('revokes rows and a pending occurrence immediately when the speaker changes', async () => {
+        const response=deferred<SessionSearchResult>();
+        api.searchSessions.mockResolvedValueOnce(page('first')).mockResolvedValueOnce(page('second'));
+        api.searchSessionPage.mockReturnValue(response.promise);
+        const {result,rerender}=renderHook(({speaker}:{speaker:'user'|'assistant'})=>
+            useHistorySearch({...options,filters:{speaker,allVisible:true,favorite:false,relevant:false}}),
+            {initialProps:{speaker:'user' as 'user'|'assistant'}});
+        await advance(220);
+        const old=result.current.occurrence('first-0',0);
+        rerender({speaker:'assistant'});
+        expect(result.current.hits).toEqual([]);
+        expect(result.current.status).toBe('searching');
+        await advance(220);
+        response.resolve(page('first'));
+        expect(await old).toBeUndefined();
+        expect(result.current.hits[0].sessionId).toBe('second-0');
+    });
     beforeEach(() => {
         vi.useFakeTimers();
         vi.resetAllMocks();

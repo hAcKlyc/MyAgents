@@ -1,7 +1,7 @@
 //! Message evidence for the CLI. Uses the existing Session index and its
 //! commit fingerprints. Never evaluate a free-form Tantivy query from the CLI.
 use super::*;
-use crate::utils::system_reminder::reminder_whitespace;
+use crate::utils::system_reminder::{reminder_whitespace, strip_leading_system_reminder};
 use myagents_agent_network_protocol::budget;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -50,50 +50,85 @@ struct Evidence {
     collaboration: bool,
 }
 
-fn visible_text(m: &Value) -> Option<(String, bool)> {
+pub(super) fn visible_text(m: &Value) -> Option<(String, bool)> {
     if m["silentHeartbeat"] == true {
         return None;
     }
     let raw = &m["content"];
     if m["role"] == "user" {
-        let raw = raw.as_str()?;
-        let text = strip_leading_system_reminder(raw);
-        if !text.trim().is_empty() {
-            return Some((text, false));
-        }
-        if crate::utils::system_reminder::leading_system_reminder_kind(raw)
-            != Some("myagents-session-event")
-        {
-            return None;
-        }
-        let body = raw
-            .trim_start_matches(reminder_whitespace)
-            .strip_prefix("<system-reminder>")?
-            .split_once("</system-reminder>")?
-            .0
-            .trim_start_matches(reminder_whitespace);
-        let (attrs, rest) = body
-            .strip_prefix("<myagents-session-event")?
-            .split_once('>')?;
-        // Node uses the first type attribute, including on malformed old events.
-        if attrs
-            .split(reminder_whitespace)
-            .find(|s| s.starts_with("type=\""))
-            != Some("type=\"send.request\"")
-        {
-            return None;
-        }
-        let payload = rest
-            .split_once("<payload>")?
-            .1
-            .split_once("</payload>")?
-            .0
-            .trim_matches(reminder_whitespace);
-        return (!payload.is_empty()).then(|| (payload.to_owned(), true));
+        // Genuine user text can itself be a JSON array. Only unwrap a
+        // stringified legacy text block when it carries a product envelope.
+        let decoded;
+        let blocks = if let Some(s) = raw.as_str() {
+            if !s.trim_start().starts_with('[') || !s.contains("<system-reminder>") {
+                return visible_user(s);
+            }
+            decoded = serde_json::from_str::<Value>(s).ok();
+            match decoded.as_ref().and_then(Value::as_array) {
+                Some(a)
+                    if a.first().is_some_and(|b| {
+                        b["text"]
+                            .as_str()
+                            .is_some_and(|s| s.trim_start().starts_with("<system-reminder>"))
+                    }) =>
+                {
+                    a
+                }
+                _ => return visible_user(s),
+            }
+        } else {
+            raw.as_array()?
+        };
+        let joined = blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return visible_user(&joined);
     }
     if m["role"] != "assistant" {
         return None;
     }
+    assistant_text(raw)
+}
+
+fn visible_user(raw: &str) -> Option<(String, bool)> {
+    let text = strip_leading_system_reminder(raw);
+    if !text.trim().is_empty() {
+        return Some((text, false));
+    }
+    if crate::utils::system_reminder::leading_system_reminder_kind(raw)
+        != Some("myagents-session-event")
+    {
+        return None;
+    }
+    let body = raw
+        .trim_start_matches(reminder_whitespace)
+        .strip_prefix("<system-reminder>")?
+        .split_once("</system-reminder>")?
+        .0
+        .trim_start_matches(reminder_whitespace);
+    let (attrs, rest) = body
+        .strip_prefix("<myagents-session-event")?
+        .split_once('>')?;
+    // Node uses the first type attribute, including on malformed old events.
+    if attrs
+        .split(reminder_whitespace)
+        .find(|s| s.starts_with("type=\""))
+        != Some("type=\"send.request\"")
+    {
+        return None;
+    }
+    let payload = rest
+        .split_once("<payload>")?
+        .1
+        .split_once("</payload>")?
+        .0
+        .trim_matches(reminder_whitespace);
+    return (!payload.is_empty()).then(|| (payload.to_owned(), true));
+}
+fn assistant_text(raw: &Value) -> Option<(String, bool)> {
     let parsed: Value;
     let blocks = if let Some(s) = raw.as_str() {
         if !s.trim_start_matches(reminder_whitespace).starts_with('[') || !s.contains("\"type\"") {
@@ -129,21 +164,24 @@ pub(super) fn damaged(m: &Value) -> bool {
     }
     !valid_anchor(m)
         || (m["role"] == "assistant" && visible_text(m).is_none())
-        || (m["role"] == "user" && !m["content"].is_string())
+        || (m["role"] == "user" && !m["content"].is_string() && !m["content"].is_array())
 }
 
-pub(super) fn project(m: &Value, legacy: Option<&str>, order: usize) -> (String, String) {
+pub(super) fn turn_key(m: &Value, legacy: Option<&str>) -> Option<String> {
+    m["turnId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("t:{t}"))
+        .or_else(|| legacy.filter(|s| !s.is_empty()).map(|id| format!("l:{id}")))
+}
+
+pub(super) fn project(m: &Value, turn: Option<String>, order: usize) -> (String, String) {
     let Some((text, collaboration)) = visible_text(m) else {
         return Default::default();
     };
     if text.trim().is_empty() || !valid_anchor(m) {
         return Default::default();
     }
-    let turn = m["turnId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|t| format!("t:{t}"))
-        .or_else(|| legacy.map(|id| format!("l:{id}")));
     let evidence = Evidence {
         turn,
         order,

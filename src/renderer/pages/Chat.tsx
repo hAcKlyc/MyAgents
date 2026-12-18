@@ -102,6 +102,7 @@ import {
 } from '@/utils/sessionConfigPushPolicy';
 import QueryNavigator from '@/components/chat/QueryNavigator';
 import ChatSearchPanel from '@/components/ChatSearchPanel';
+import { useHistoryNavigation } from '@/hooks/useHistoryNavigation';
 import { useChatSearch, isHighlightApiSupported } from '@/hooks/useChatSearch';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import SelectionCommentMenu from '@/components/SelectionCommentMenu';
@@ -116,7 +117,7 @@ import CronTaskSettingsModal, {
   type CronInitialConfig,
   type CronSettingsResult,
 } from '@/components/cron/CronTaskSettingsModal';
-import { useTabState, useTabActive } from '@/context/TabContext';
+import { useTabState, useTabActive, type ChatHistoryWindow } from '@/context/TabContext';
 import { resolveSessionRestorePresentation } from '@/context/sessionRestoreGuards';
 import { useChatScrollController } from '@/hooks/useChatScrollController';
 import { useChatScrollModel } from '@/hooks/useChatScrollModel';
@@ -4209,10 +4210,21 @@ export default function Chat({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one-time adoption when disposition becomes 'adopt'
   }, [isAdopt]);
 
+  // Keep an anchor outside the loaded tail in a bounded reading window. The
+  // live Tab continues to receive events and owns the contiguous transcript.
+  const [reading, setReading] = useState<ChatHistoryWindow>();
+  const reader = reading && reading.sessionId === sessionId && isActive ? reading : undefined;
+  const readIntent = useRef(0);
+  useEffect(() => {
+    if (!isActive || reading?.sessionId !== sessionId || isSessionLoading) {
+      readIntent.current++;
+      setReading(undefined);
+    }
+  }, [isActive, sessionId, reading?.sessionId, isSessionLoading]);
   const chatScrollModel = useChatScrollModel({
-    historyMessages,
-    streamingMessage,
-    firstItemIndex,
+    historyMessages: reader?.rows ?? historyMessages,
+    streamingMessage: reader ? null : streamingMessage,
+    firstItemIndex: reader ? undefined : firstItemIndex,
     sessionId,
   });
   const rewindableUserMessageIds = useMemo(() => {
@@ -4281,6 +4293,29 @@ export default function Chat({
   }, [captureAnchor, loadOlderMessages, restoreAnchorAfterNextCommit]);
   const prefetchOlder = useCallback(() => { void loadOlderMessages({ action: 'prefetch' }); }, [loadOlderMessages]);
   const cancelOlder = useCallback(() => { void loadOlderMessages({ action: 'cancel' }); }, [loadOlderMessages]);
+  useHistoryNavigation({
+    sessionId, active: isActive, loading: isSessionLoading,
+    controller: chatScrollController, messages: chatScrollModel.data,
+    setReader: page => {readIntent.current++; setReading(page);}, loadOlderMessages,
+    onFailure: () => toastRef.current.warning(t('app:historyOverlay.notLocated')),
+  });
+  function turnHistoryPage(cursor:'before'|'after') {
+    const boundary = cursor === 'before' ? reader?.rows[0] : reader?.rows.at(-1);
+    if (!boundary) return;
+    const intent=++readIntent.current;
+    let accepted=false;
+    void loadOlderMessages({window:{cursor,id:boundary.id,accept:page=>{
+      if(intent!==readIntent.current || !page.rows.length || sessionIdRef.current!==page.sessionId) return;
+      accepted=true;
+      setReading(page);
+      requestAnimationFrame(()=>{
+        const root=scrollerRef.current;
+        if(root && readIntent.current===intent) root.scrollTop=cursor==='after'?0:root.scrollHeight;
+      });
+    }}}).then(()=>{
+      if(!accepted && intent===readIntent.current) toastRef.current.warning(t('app:historyOverlay.notLocated'));
+    });
+  }
   const chatSearchSetQueryRef = useRef(chatSearch.setQuery);
   chatSearchSetQueryRef.current = chatSearch.setQuery;
   const closeChatSearch = useCallback(() => {
@@ -4824,6 +4859,8 @@ export default function Chat({
       explicitReply?: AsyncQuestionReply,
       retryFailedMessageId?: string,
     ): Promise<boolean | void> => {
+      readIntent.current++;
+      setReading(undefined);
       if (!retryFailedMessageId) {
         const uncertain = messagesRef.current.find(message => message.role === 'user' && message.deliveryUnconfirmed && typeof message.content === 'string' && message.content === text.trim());
         if (uncertain) { setUnconfirmedRetry(uncertain); return false; }
@@ -4833,7 +4870,7 @@ export default function Chat({
       // Must have content and not be in stopping / restore / paused-transport state
       if (
         sendBlocked ||
-        (!text && (!images || images.length === 0)) ||
+        (!text && (!images || images.length === 0) && !context?.sessionQuotes?.length) ||
         sessionState === 'stopping'
       ) {
         return false;
@@ -4981,6 +5018,7 @@ export default function Chat({
           retryFailedMessageId,
           undefined,
           () => handoffQuestionDraft(draft, onSubmitted),
+          context?.sessionQuotes,
         );
         if (!admitted && !isAiBusy) setIsLoading(false);
         return admitted;
@@ -5102,7 +5140,7 @@ export default function Chat({
         ? messagesRef.current.filter(message => message.role === 'assistant').map(message => message.content)
         : [];
       const cancelledText = await cancelQueuedMessage(queueId);
-      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length) && sessionIdRef.current === cancelledSessionId) {
+      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length || queuedMsg?.sessionQuotes?.length) && sessionIdRef.current === cancelledSessionId) {
         const restored = queuedMsg?.asyncQuestionReply
           ? restoreAsyncQuestionAnswerDraft(
               queuedMsg.asyncQuestionReply,
@@ -5119,7 +5157,7 @@ export default function Chat({
               }
             : null,
         );
-        chatInputRef.current?.setValue(restored?.text ?? cancelledText, { agentMentions: queuedMsg?.agentMentions, primaryContext: queuedMsg?.primaryContext });
+        chatInputRef.current?.setValue(restored?.text ?? cancelledText, { sessionQuotes:queuedMsg?.sessionQuotes, agentMentions: queuedMsg?.agentMentions, primaryContext: queuedMsg?.primaryContext });
         // Restore images if the queued message had them
         // Note: We only have preview data URLs (not File blobs) to avoid memory leaks,
         // so we reconstruct ImageAttachment with a minimal placeholder File.
@@ -5947,6 +5985,7 @@ export default function Chat({
       content: restoreDesktopQueryText(typeof msg.content === 'string' ? msg.content : undefined, msg.desktopQuery),
       attachments: msg.attachments,
       replacesDraft: Boolean(
+        chatInputRef.current?.getQueryContext()?.sessionQuotes?.length ||
         chatInputRef.current?.getCurrentValue().trim() ||
           chatInputRef.current?.getImages().length,
       ),
@@ -5980,7 +6019,8 @@ export default function Chat({
       const idx = prev.findIndex((m) => m.id === messageId);
       return idx >= 0 ? prev.slice(0, idx) : prev;
     });
-    chatInputRef.current?.setValue(content);
+    const restoredQuery=snapshot.find(m=>m.id===messageId)?.desktopQuery;
+    chatInputRef.current?.setValue(content,restoredQuery?{sessionQuotes:restoredQuery.sessionQuotes,agentMentions:restoredQuery.agentMentions,primaryContext:desktopContextOf(restoredQuery.primaryContext),requiredSystemSkill:restoredQuery.requiredSystemSkill}:undefined);
     chatInputRef.current?.setImages(restoreMessageImages(attachments));
 
     // 2. 后端回溯（rewindPromise 会阻塞 enqueueUserMessage 防止竞态）
@@ -6189,7 +6229,7 @@ export default function Chat({
     const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
-    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
+    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { sessionQuotes:userMsg.desktopQuery?.sessionQuotes, agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
   }, []);
   const handleRetryLastUserMessage = useCallback(() => {
     if (sendBlocked) return;
@@ -6827,16 +6867,27 @@ export default function Chat({
             />
 
             {/* Message list with max-width */}
+                {reader && (
+                  <div data-chat-notices className="relative z-10 flex shrink-0 items-center justify-center gap-4 py-1 text-xs text-[var(--ink-muted)]">
+                    <button disabled={!reader.hasMoreBefore} className="disabled:opacity-40" onClick={()=>turnHistoryPage('before')}>{t('app:historyOverlay.previousPage')}</button>
+                    <button className="font-medium text-[var(--ink)]" onClick={()=>{
+                      readIntent.current++;
+                      setReading(undefined);
+                      requestAnimationFrame(()=>scrollToBottom());
+                    }}>{t('app:historyOverlay.latest')}</button>
+                    <button disabled={!reader.hasMoreAfter} className="disabled:opacity-40" onClick={()=>turnHistoryPage('after')}>{t('app:historyOverlay.nextPage')}</button>
+                  </div>
+                )}
                 <MessageList
                   messages={chatScrollModel.data}
-                  streamingMessage={streamingMessage}
+                  streamingMessage={reader ? null : streamingMessage}
                   firstItemIndex={chatScrollModel.firstItemIndex}
                   visibleHistory={chatScrollModel.visibleHistory}
                   heightEstimateSeed={chatScrollModel.heightEstimateSeed}
                   layoutByMessageId={chatScrollModel.layoutByMessageId}
-                  onLoadOlder={hasMoreBefore ? handleLoadOlderMessages : undefined}
+                  onLoadOlder={!reader && hasMoreBefore ? handleLoadOlderMessages : undefined}
                   olderPageFailed={olderPageFailed}
-                  onPrefetchOlder={hasMoreBefore && !olderPageFailed ? prefetchOlder : undefined}
+                  onPrefetchOlder={!reader && hasMoreBefore && !olderPageFailed ? prefetchOlder : undefined}
                   onCancelOlder={cancelOlder}
                   isLoading={isLoading}
                   getQueryElapsedSeconds={getQueryElapsedSeconds}
@@ -6871,9 +6922,9 @@ export default function Chat({
                     sessionState === 'starting'
                   }
                   sessionState={sessionState}
-                  onRewind={canBranchConversation ? handleRewind : undefined}
-                  onRetry={!sendBlocked && currentRuntime !== 'antigravity' ? handleRetry : undefined}
-                  onFork={canBranchConversation ? handleFork : undefined}
+                  onRewind={!reader && canBranchConversation ? handleRewind : undefined}
+                  onRetry={!reader && !sendBlocked && currentRuntime !== 'antigravity' ? handleRetry : undefined}
+                  onFork={!reader && canBranchConversation ? handleFork : undefined}
                   conversationOperations={
                     currentRuntime === 'codex' || currentRuntime === 'dsh'
                       ? currentRuntime : 'builtin'
@@ -6948,6 +6999,10 @@ export default function Chat({
               agentDir={agentDir}
               workspacePath={agentDir}
               sessionId={sessionId}
+              historyQuoteMode={isTauriEnvironment()&&isActive&&!sendBlocked&&sessionId&&sessionMeta?.id===sessionId&&currentProject?.purpose!=='team-ai'&&
+                sessionMeta.origin?.kind!=='registered-agent'&&(!sessionMeta.historyScope||sessionMeta.historyScope==='primary')&&
+                (sessionMeta.historyScope==='primary'||(sessionMeta.origin?.kind!=='agent-channel'&&(!sessionMeta.source||sessionMeta.source==='desktop')))
+                ?sessionMeta.historyScope==='primary'?'shared':'personal':undefined}
               showBuiltinSdkSlashCommands={showBuiltinSdkSlashCommands}
               clientActionSlashCommands={runtimeClientActionSlashCommands}
               workspaceSlashCommands={workspaceCapabilitySlashCommands}

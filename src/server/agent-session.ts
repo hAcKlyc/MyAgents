@@ -1,4 +1,4 @@
-import { sessionEventRetryFailure } from './session-engine/retry';
+import { retrySourceFailure } from './session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor, type PreparedWorkersUpdate } from './session-engine/workspace-workers-cursor';
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
@@ -2077,7 +2077,7 @@ function promoteNextFromPending(): void {
   broadcast('queue:added', {
     queueId: pending.queueId,
     messageText: visibleDesktopMirrorText(promotedText).slice(0, 100),
-    agentMentions: pending.sourceItem.desktopQuery?.agentMentions,
+    sessionQuotes: pending.sourceItem.desktopQuery?.sessionQuotes, agentMentions: pending.sourceItem.desktopQuery?.agentMentions,
     primaryContext: desktopContextOf(pending.sourceItem.desktopQuery?.primaryContext),
     isInFlight: true,
     deliveryMode: pending.sourceItem.deliveryMode,
@@ -7864,7 +7864,7 @@ export function getBuiltinLiveSessionSnapshot(
   targetSessionId: string,
   options?: { includeHistory?: boolean; page?: MessagePageRequest },
 ): {
-  page?: { totalCount: number; hasMoreBefore: boolean };
+  page?: { totalCount: number; hasMoreBefore: boolean; hasMoreAfter?: boolean };
   snapshotRevision: number;
   inMemoryMessages: SessionMessage[];
   liveStreamingMessage: SessionMessage | null;
@@ -7896,7 +7896,7 @@ export function getBuiltinLiveSessionSnapshot(
     }
   }
   return structuredClone({
-    ...(page && { page: { totalCount: page.totalCount, hasMoreBefore: page.hasMoreBefore } }),
+    ...(page && { page: { totalCount: page.totalCount, hasMoreBefore: page.hasMoreBefore, hasMoreAfter:page.hasMoreAfter } }),
     snapshotRevision: getBuiltinLiveRevision(),
     inMemoryMessages: messages.filter(message => message.id !== streamingAssistantId),
     liveStreamingMessage,
@@ -9980,6 +9980,7 @@ export async function enqueueUserMessage(
     metadata,
     message: { role: 'user', content: contentBlocks },
     messageText: trimmed,
+    desktopQuery: options?.desktopQuery,
     wasQueued: false,
     deliveryMode: queueResponseMode,
     resolve: () => {},  // No-op: no one is awaiting
@@ -10645,6 +10646,7 @@ export function getQueueStatus(): Array<{ id: string; messagePreview: string; ag
 export function retryBuiltinUserMessage(
   userMessageId: string,
   replay: (result: Awaited<ReturnType<typeof rewindSession>>) => Promise<import('./session-engine/types').CapabilityOperationResult>,
+  guardQuotes?: import('./session-engine/types').DesktopRetryOptions['guardQuotes'],
 ): Promise<import('./session-engine/types').CapabilityOperationResult> {
   return runSerializedSessionMutation(async () => {
     const meta = getCurrentProductSessionMetadata();
@@ -10653,7 +10655,7 @@ export function retryBuiltinUserMessage(
       return { success: false, status: 409, error: 'Antigravity 订阅暂不可用，请选择其他模型供应商。' };
     }
     const target = getBuiltinMessages().find(row => row.id === userMessageId && row.role === 'user');
-    const failure = target && sessionEventRetryFailure(target);
+    const failure = target && await retrySourceFailure(target, meta?.id, guardQuotes);
     if (failure) return failure;
     const result = await rewindSession(userMessageId);
     return result.success ? replay(result) : result;
@@ -14157,12 +14159,28 @@ async function rejectPromotedMessageBeforeDispatch(
   }
   releaseTurnAdmissionTicket(item.id);
   if (getInFlightQueueId() === item.id) clearInFlightSlot();
+  const withdrawn = result.code === 'dispatch_canceled' || isPromotedItemCanceled(item.id);
   clearPromotedItem(item.id);
   item.settleDispatchAcceptance?.({ accepted: false, error: result.error });
   await notifyQueuedTurnStopped(item, result.error ?? 'Queue item was rejected before dispatch');
   item.resolve();
   if (!item.deferVisibleAdmission) {
-    broadcast('queue:cancelled', { queueId: item.id });
+    // Queued inputs have no deferred surface until promoted. Preserve their
+    // stored attachment references and the optimistic client identity as well.
+    const failed = !withdrawn && item.desktopQuery?.sessionQuotes?.length ? item.deferredUserSurface?.message ?? {
+      id: item.id, timestamp: new Date().toISOString(), metadata: item.metadata, attachments: item.attachments,
+    } : undefined;
+    broadcast('queue:cancelled', {
+      queueId: item.id,
+      ...(failed ? {
+        clientRequestId: failed.metadata?.clientRequestId,
+        sessionId: getCurrentProductSessionMetadata()?.id,
+        failedUserMessage: {
+          id: failed.id, role: 'user', content: item.messageText, timestamp: failed.timestamp,
+          metadata: failed.metadata, attachments: failed.attachments, desktopQuery: item.desktopQuery,
+        },
+      } : {}),
+    });
   }
   console.warn(`[goal] pre-dispatch gate rejected builtin queue item ${item.id}: ${result.error ?? result.code ?? 'stale admission'}`);
   settleCancelledInputActivity();
@@ -14569,7 +14587,7 @@ async function* messageGenerator(
         }
         item.channelDelivery = effectiveChannelDelivery(item.channelSnapshot, item.channelDelivery);
         const source = channelInputSource(item.analyticsSource, item.requestId, item.analyticsOrigin, item.turnOwner, item.inputSource === 'inbox');
-        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder
+        const ownedEnvelope = !!(item.desktopQuery?.primaryContext || item.desktopQuery?.sessionQuotes?.length || item.desktopQuery?.agentMentions?.length) || !!item.channelPrimaryReminder
           || item.inputSource === 'inbox' || item.analyticsOrigin?.kind === 'session-inbox';
         const content = item.message.content;
         const textBlock = Array.isArray(content) ? content.findLast(block => block.type === 'text') : undefined;
@@ -14798,7 +14816,7 @@ async function* messageGenerator(
       broadcast('queue:added', {
         queueId: item.id,
         messageText: visibleDesktopMirrorText(item.messageText).slice(0, 100),
-        agentMentions: item.desktopQuery?.agentMentions,
+        sessionQuotes: item.desktopQuery?.sessionQuotes, agentMentions: item.desktopQuery?.agentMentions,
         primaryContext: desktopContextOf(item.desktopQuery?.primaryContext),
         isInFlight: true,
         deliveryMode: item.deliveryMode,

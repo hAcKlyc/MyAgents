@@ -1,4 +1,4 @@
-import { sessionEventRetryFailure } from '../session-engine/retry';
+import { retrySourceFailure } from '../session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor } from '../session-engine/workspace-workers-cursor';
 import { managementApi } from '../utils/management-api-client';
 import type { SystemCliCatalogTarget } from './types';
@@ -1309,7 +1309,7 @@ function publishExternalQueueAdded(
     queueId,
     ...externalQueueIdentity(context),
     messageText: visibleDesktopMirrorText(text).slice(0, 100),
-    agentMentions: context.desktopQuery?.agentMentions,
+    sessionQuotes: context.desktopQuery?.sessionQuotes, agentMentions: context.desktopQuery?.agentMentions,
     primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
     asyncQuestionReply: context.asyncQuestionReply,
     isInFlight,
@@ -1321,11 +1321,12 @@ function publishExternalQueueAdded(
 
 function publishQueuedExternalCancellation(item: ExternalMessageOperation, retainInput = false): void {
   const { message, surfaced } = item.userProjection;
-  const retain = retainInput && usesCliSessionMcp() && item.inputSource === 'desktop' && !surfaced;
+  const retain = retainInput && (usesCliSessionMcp() || !!message.desktopQuery?.sessionQuotes?.length) && item.inputSource === 'desktop' && !surfaced;
   broadcast('queue:cancelled', {
     queueId: item.queueId,
     ...externalQueueIdentity(item.context),
     ...(retain ? {
+      clientRequestId: message.metadata?.clientRequestId ?? item.context.clientRequestId,
       sessionId: item.context.sessionId,
       failedUserMessage: {
         id: message.id, role: 'user', timestamp: message.timestamp, content: item.text,
@@ -2216,7 +2217,7 @@ async function prepareExternalChannelInput(text: string, context: ExternalSendCo
 }
 
 function decoratePreparedExternalChannelInput(text: string, context: ExternalSendContext): string {
-  const ownsEnvelope = !!(context.desktopQuery?.primaryContext || context.desktopQuery?.agentMentions?.length)
+  const ownsEnvelope = !!(context.desktopQuery?.primaryContext || context.desktopQuery?.sessionQuotes?.length || context.desktopQuery?.agentMentions?.length)
     || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox'
     || context.analyticsOrigin?.surface === 'task_notification';
   let decorated = text;
@@ -4017,7 +4018,7 @@ export function getExternalLiveSessionSnapshot(
   targetSessionId: string,
   options?: { includeHistory?: boolean; page?: MessagePageRequest },
 ): {
-  page?: { totalCount: number; hasMoreBefore: boolean };
+  page?: { totalCount: number; hasMoreBefore: boolean; hasMoreAfter?: boolean };
   snapshotRevision: number;
   inMemoryMessages: SessionMessage[];
   liveStreamingMessage: SessionMessage | null;
@@ -4047,7 +4048,7 @@ export function getExternalLiveSessionSnapshot(
     }
   }
   return structuredClone({
-    ...(page && { page: { totalCount: page.totalCount, hasMoreBefore: page.hasMoreBefore } }),
+    ...(page && { page: { totalCount: page.totalCount, hasMoreBefore: page.hasMoreBefore, hasMoreAfter:page.hasMoreAfter } }),
     snapshotRevision: getExternalLiveRevision(),
     inMemoryMessages,
     liveStreamingMessage,
@@ -6952,6 +6953,14 @@ async function steerExternalMessage(input: {
 }): Promise<ExternalRealtimeSteerDispatch> {
   const userMsg = input.operation.userProjection.message;
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
+  const rejectSteer = () => {
+    // A concurrent withdrawal already owns its cancellation. Pending native
+    // admission must settle before a retry can safely be offered.
+    if (input.operation.userProjection.retracted) return;
+    markExternalUserMessageRetracted(input.operation);
+    const retainQuote = !!input.context.desktopQuery?.sessionQuotes?.length && !input.operation.nativeAdmissionPending;
+    publishQueuedExternalCancellation(input.operation, retainQuote);
+  };
   const active = getExternalActiveSteerPair();
   if (!active || externalWorkspaceDirectoriesChanged(active.process, input.context)) {
     return deferRealtimeOperationToTurnBoundary(input.operation, input.generation);
@@ -6974,8 +6983,7 @@ async function steerExternalMessage(input: {
       '[external-session] failed to resolve realtime steer image attachments:',
       err,
     );
-    markExternalUserMessageRetracted(input.operation);
-    publishQueuedExternalCancellation(input.operation);
+    rejectSteer();
     return { result: { queued: false, error: message } };
   }
 
@@ -6984,8 +6992,7 @@ async function steerExternalMessage(input: {
   );
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   if (!guarded.accepted) {
-    markExternalUserMessageRetracted(input.operation);
-    publishQueuedExternalCancellation(input.operation);
+    rejectSteer();
     return { result: { queued: false, error: guarded.error } };
   }
 
@@ -7029,8 +7036,7 @@ async function steerExternalMessage(input: {
     if (input.operation.userProjection.retracted) return { result: { queued: false } };
     if (!checked.accepted) {
       input.context.workerUpdate?.cancel();
-      markExternalUserMessageRetracted(input.operation);
-      publishQueuedExternalCancellation(input.operation);
+      rejectSteer();
       return { result: { queued: false, error: checked.error } };
     }
   }
@@ -7173,8 +7179,7 @@ async function steerExternalMessage(input: {
       `[external-session] realtime steer failed, retracting user message ${userMsg.id}: ${message}`,
     );
     forgetPendingRealtimeSteeredUserMessage(userMsg.id);
-    markExternalUserMessageRetracted(input.operation);
-    publishQueuedExternalCancellation(input.operation);
+    rejectSteer();
     return { result: { queued: false, error: message, admissionUnconfirmed: input.operation.nativeAdmissionPending } };
   }
 }
@@ -7599,6 +7604,7 @@ function enqueueExternalInput(
     context: sendContext,
     runtimeConfig,
     userMessage: createExternalUserMessage(text, images, context.sessionId),
+    inputSource,
     surfaceMode: context.asyncQuestionReply ? 'queue-started' : 'chat-replay',
   });
   if (context.asyncQuestionReply) publishExternalQueueAdded(operation, true);
@@ -7622,13 +7628,14 @@ function enqueueExternalInput(
     generation,
   )
     .then((result) => {
-      if (!result.queued && context.asyncQuestionReply)
-        publishQueuedExternalCancellation(operation);
+      if (!result.queued && (context.asyncQuestionReply || (context.desktopQuery?.sessionQuotes?.length && result.error)))
+        publishQueuedExternalCancellation(operation, !!context.desktopQuery?.sessionQuotes?.length && !!result.error);
       return result;
     })
     .catch((err) => {
-      if (context.asyncQuestionReply)
-        publishQueuedExternalCancellation(operation);
+      const retainQuote = !!context.desktopQuery?.sessionQuotes?.length && !isExternalQueueGenerationStaleError(err);
+      if (context.asyncQuestionReply || retainQuote)
+        publishQueuedExternalCancellation(operation, retainQuote);
       if (isExternalQueueGenerationStaleError(err)) {
         return { queued: false };
       }
@@ -8071,7 +8078,7 @@ export function getExternalQueueStatus(): QueueStatusItem[] {
     queued.push({
       id: operation.queueId,
       messagePreview: visibleDesktopMirrorText(operation.text).slice(0, 100),
-      agentMentions: context.desktopQuery?.agentMentions,
+      sessionQuotes: context.desktopQuery?.sessionQuotes, agentMentions: context.desktopQuery?.agentMentions,
       primaryContext: desktopContextOf(context.desktopQuery?.primaryContext),
       asyncQuestionReply: context.asyncQuestionReply,
       ...(isAntigravity ? { clientRequestId: context.clientRequestId, isInFlight: true, deliveryMode: operation.deliveryMode } : {}),
@@ -8088,7 +8095,7 @@ export function getExternalQueueStatus(): QueueStatusItem[] {
       .map((entry) => ({
         id: entry.queueId,
         messagePreview: visibleDesktopMirrorText(entry.text).slice(0, 120),
-        agentMentions: entry.operation.context.desktopQuery?.agentMentions,
+        sessionQuotes: entry.operation.context.desktopQuery?.sessionQuotes, agentMentions: entry.operation.context.desktopQuery?.agentMentions,
         primaryContext: desktopContextOf(entry.operation.context.desktopQuery?.primaryContext),
       })),
   ];
@@ -8100,7 +8107,7 @@ export function getExternalQueueStatus(): QueueStatusItem[] {
       .map((input) => ({
         id: input.queueId,
         messagePreview: visibleDesktopMirrorText(input.userMessage.content).slice(0, 120),
-        agentMentions: input.userMessage.desktopQuery?.agentMentions,
+        sessionQuotes: input.userMessage.desktopQuery?.sessionQuotes, agentMentions: input.userMessage.desktopQuery?.agentMentions,
         primaryContext: desktopContextOf(input.userMessage.desktopQuery?.primaryContext),
       })),
   ];
@@ -9351,6 +9358,7 @@ async function rewindDshConversation(
   userMessageId: string,
   afterCommit?: (result: ExternalConversationOperationResult) => Promise<ExternalConversationOperationResult>,
   allowUnadmittedRetry = false,
+  guardQuotes?: import('../session-engine/types').DesktopRetryOptions['guardQuotes'],
 ): Promise<ExternalConversationOperationResult> {
   let restart:
     | {
@@ -9406,7 +9414,7 @@ async function rewindDshConversation(
       if (!target) {
         return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'The DSH retry target is unavailable' };
       }
-      const failure = afterCommit && sessionEventRetryFailure(target);
+      const failure = afterCommit && await retrySourceFailure(target, metadata.id, guardQuotes);
       if (failure) return failure;
       // Only this execution's exact operation can prove non-admission. Older
       // rows may lack the anchor; fork prefixes can retain their source identity.
@@ -9559,6 +9567,7 @@ function startCodexReplacementPrewarm(options: {
 export async function rewindExternalConversation(
   userMessageId: string,
   afterCommit?: (result: ExternalConversationOperationResult) => Promise<ExternalConversationOperationResult>,
+  guardQuotes?: import('../session-engine/types').DesktopRetryOptions['guardQuotes'],
 ): Promise<ExternalConversationOperationResult> {
   if (getCurrentRuntimeType() === 'dsh') {
     return rewindDshConversation(userMessageId, afterCommit);
@@ -9585,7 +9594,7 @@ export async function rewindExternalConversation(
       return { success: false, status: 409, errorCode: 'anchor_unavailable', error: 'This message has no exact Codex turn anchor' };
     }
     const targetUser = data.messages[targetUserIndex]!;
-    const failure = afterCommit && sessionEventRetryFailure(targetUser);
+    const failure = afterCommit && await retrySourceFailure(targetUser, metadata.id, guardQuotes);
     if (failure) return failure;
     const targetAssistant = anchoredAssistants[0]!;
     if (targetAssistant && (data.messages.indexOf(targetAssistant) <= targetUserIndex || !targetAssistant.runtimeTurnAnchor)) {
@@ -9710,8 +9719,9 @@ export async function rewindExternalConversation(
 export function retryDshConversation(
   userMessageId: string,
   afterCommit: (result: ExternalConversationOperationResult) => Promise<ExternalConversationOperationResult>,
+  guardQuotes?: import('../session-engine/types').DesktopRetryOptions['guardQuotes'],
 ): Promise<ExternalConversationOperationResult> {
-  return rewindDshConversation(userMessageId, afterCommit, true);
+  return rewindDshConversation(userMessageId, afterCommit, true, guardQuotes);
 }
 
 export async function forkExternalConversation(

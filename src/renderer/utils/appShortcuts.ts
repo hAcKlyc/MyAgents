@@ -40,6 +40,7 @@ export interface AppShortcutContext {
   dismissTopmost: () => boolean;
   /** True when a full-screen blocking backdrop (modal) is mounted. */
   hasBlockingBackdrop: () => boolean;
+  openHistory?: () => void;
   openTaskCenter: () => void;
   openSettings: () => void;
 }
@@ -113,6 +114,12 @@ export const APP_SHORTCUTS: AppShortcut[] = [
     keys: (isMac) => `${modLabel(isMac)} + T`,
     match: (e, isMac) => modHeld(e, isMac) && !e.shiftKey && !e.altKey && (e.key === 't' || e.key === 'T'),
     run: (ctx) => ctx.newTab(),
+  },
+  {
+    id: 'open-history',
+    keys: (isMac) => `${modLabel(isMac)} + K`,
+    match: (e, isMac) => modHeld(e, isMac) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k',
+    run: (ctx) => ctx.openHistory?.(),
   },
   {
     // ⌘/Ctrl+Y — open Task Center (singleton tab).

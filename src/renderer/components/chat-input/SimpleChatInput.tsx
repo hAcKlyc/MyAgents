@@ -1,3 +1,7 @@
+import { pickHistory, verifyQuotes } from '../search/history';
+import { DraftQuotes } from '../search/SessionQuotes';
+import { QuoteIcon } from '@/components/icons';
+import { quoteIdentity, type SessionQuote } from '../../../shared/sessionQuotes';
 import type { PermissionModeMenuItem } from '../PermissionModeMenu';
 import { agentMentionToken, activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
 import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
@@ -220,6 +224,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onOverlayHeightChange,
   workspacePath = null,
   sessionId = null,
+  historyQuoteMode,
 }, ref) {
   const { t } = useTranslation('chat');
   const isLauncherMode = mode === 'launcher';
@@ -286,6 +291,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const [inputValue, setInputValue] = useState(externalValue ?? '');
   const [agentMentions,setAgentMentions]=useState<AgentMentionSnapshot[]>([]);
   const [requiredSystemSkill, setRequiredSystemSkill] = useState<QueryMentionContext["requiredSystemSkill"]>();
+  const {t:tHistory}=useTranslation('app');
+  const [sessionQuotes,setSessionQuotes]=useState<SessionQuote[]>([]);
+  const quoteTarget=useRef({active,sessionId,historyQuoteMode});
+  quoteTarget.current={active,sessionId,historyQuoteMode};
+  const draftGeneration=useRef(0);
+  useEffect(()=>()=>{draftGeneration.current++;},[]);
   const [primaryContext, setPrimaryContext] = useState<QueryMentionContext["primaryContext"]>();
 
   // Sync with external value when it changes (e.g., after send clears input)
@@ -808,6 +819,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     onWorkspaceRefresh,
   });
 
+  const attachments = useRef({ images, sessionQuotes, runtimeSupportsImageInput });
+  attachments.current = { images, sessionQuotes, runtimeSupportsImageInput };
+
   // Insert @references at cursor position or end of input
   // Uses inputValueRef for stable callback (avoids rebuilding on every input change)
   const insertReferences = useCallback((paths: string[]) => {
@@ -880,6 +894,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Set input value directly (for restoring content after cron stop)
   const setValue = useCallback((value: string, context?: QueryMentionContext) => {
+    draftGeneration.current++;
+    setSessionQuotes(context?.sessionQuotes??[]);
     setAgentMentions(context?.agentMentions ?? []);
     setPrimaryContext(context?.primaryContext);
     setRequiredSystemSkill(context?.requiredSystemSkill);
@@ -900,10 +916,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     setImages,
     focus: () => textareaRef.current?.focus(),
     getCurrentValue: () => inputValueRef.current,
-    clearQueryContext: () => { setAgentMentions([]); setPrimaryContext(undefined); setRequiredSystemSkill(undefined); },
-    getQueryContext: () => ({ agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
+    clearQueryContext: () => { draftGeneration.current++;setSessionQuotes([]);setAgentMentions([]); setPrimaryContext(undefined); setRequiredSystemSkill(undefined); },
+    getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
     clearWorkspaceBoundDraft: () => {
+      draftGeneration.current++;setSessionQuotes([]);
       // Match `@<path>` tokens that target the workspace-managed `myagents_files/`
       // upload directory. Plain typed `@something` (not workspace-tied) survives.
       // Trailing whitespace after the token is also consumed (`\s*`) so a
@@ -923,7 +940,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return { strippedReferences: strippedCount, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images.length, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1036,12 +1053,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (isComposingRef.current) return;
 
     const text = inputValue.trim();
-    if (!text && images.length === 0) return;
+    if (!text && images.length === 0 && !sessionQuotes.length) return;
+    if(sessionQuotes.length&&!historyQuoteMode){toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
     if (images.length > 0 && runtimeSupportsImageInput === false) {
       toastRef.current.warning(t('input.runtimeImageUnsupported'));
       return;
     }
-    if (onSlashAction && images.length === 0 && text.startsWith('/')) {
+    if (onSlashAction && !sessionQuotes.length && images.length === 0 && text.startsWith('/')) {
       const actionName = resolveClientActionName(text, enabledClientActionCommands);
       if (actionName) {
         if (showConfigLockedReason()) return;
@@ -1091,6 +1109,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       // callers can keep using the final receipt (e.g. Launcher persistence).
       // Clear at most once: a later receipt must not erase even an identical
       // next draft or its newly attached context/images.
+      if(sessionQuotes.length){
+        const generation=draftGeneration.current;
+        try{await verifyQuotes(sessionQuotes);}catch{toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
+        if(generation!==draftGeneration.current||!quoteTarget.current.active||!quoteTarget.current.historyQuoteMode||
+          quoteTarget.current.sessionId!==sessionId||inputValueRef.current!==inputValue||
+          attachments.current.images!==images || attachments.current.sessionQuotes!==sessionQuotes ||
+          attachments.current.runtimeSupportsImageInput!==runtimeSupportsImageInput)return;
+      }
       let submitted = false;
       const clearSubmittedDraft = () => {
         if (submitted) return;
@@ -1101,12 +1127,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           setPrimaryContext(undefined);
           setRequiredSystemSkill(undefined);
         }
+        if(sessionQuotes.length)setSessionQuotes(current=>current.filter(q=>!sessionQuotes.includes(q)));
         const submittedImages = new Set(images.map(image => image.id));
         setImages(current => current.filter(image => !submittedImages.has(image.id)));
       };
       const mentions = activeAgentSnapshots(text, agentMentions);
-      const context = mentions.length || primaryContext || requiredSystemSkill
-        ? { agentMentions: mentions, primaryContext, requiredSystemSkill }
+      const context = mentions.length || primaryContext || requiredSystemSkill || sessionQuotes.length
+        ? { agentMentions: mentions, primaryContext, requiredSystemSkill, ...(sessionQuotes.length?{sessionQuotes}:{}) }
         : undefined;
       const result = onSend(text, images.length > 0 ? images : undefined, undefined, context, clearSubmittedDraft);
       // If onSend returns a promise, await it; if sync, use directly
@@ -1118,7 +1145,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [onSend, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
@@ -1283,14 +1310,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (event.key === 'Enter') {
       if (resolveEnterKeyAction(event, sendShortcutRef.current) === 'send') {
         event.preventDefault();
-        if ((inputValue.trim() || images.length > 0) && canSendMessageRef.current) {
+        if ((inputValue.trim() || images.length > 0 || sessionQuotes.length > 0) && canSendMessageRef.current) {
           handleSend();
         }
       }
       // 'newline' → fall through, the browser inserts the newline.
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, handleSend, handleSkillSelect, handleSlashSelect]);
+  }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, sessionQuotes.length, handleSend, handleSkillSelect, handleSlashSelect]);
 
   const visibleGoal = !isLauncherMode ? sessionGoal : null;
   const goalDraftFromCronConfig = cronModeEnabled
@@ -1435,6 +1462,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
               }
             }}
           >
+          {sessionQuotes.length>0&&<div className={hasStatusBar?'':'overflow-hidden rounded-t-workspace'}>
+            <DraftQuotes items={sessionQuotes} images={!!images.length} onRemove={item=>{
+                const textarea=textareaRef.current;
+                const start=textarea?.selectionStart??0,end=textarea?.selectionEnd??0;
+                draftGeneration.current++;
+                setSessionQuotes(current=>current.filter(q=>q!==item));
+                textarea?.focus({preventScroll:true});textarea?.setSelectionRange(start,end);
+            }}/>
+          </div>}
           {/* Image attachments preview */}
           {images.length > 0 && (
             <div className="flex gap-2 px-4 pt-3 pb-1 overflow-x-auto">
@@ -1466,6 +1502,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
             </div>
           )}
 
+          {!!images.length&&!!sessionQuotes.length&&<div className="mx-4 mt-1 border-b border-[var(--line-subtle)]"/>}
           {/* Textarea area */}
           <div ref={textareaWrapperRef} className="relative px-4 pt-3">
             <textarea
@@ -1582,6 +1619,24 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-start"
                 className="composer-toolbar-menu-enter w-48 py-1"
               >
+                {historyQuoteMode&&!isLauncherMode&&<button type="button" onMouseDown={retainFocusOnMouseDown}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                  onClick={event=>{
+                    event.stopPropagation();setShowPlusMenu(false);
+                    const element=textareaRef.current;
+                    const start=element?.selectionStart??0,end=element?.selectionEnd??0;
+                    const generation=draftGeneration.current;
+                    pickHistory({shared:historyQuoteMode==='shared',accept:quote=>{
+                      const target=quoteTarget.current;
+                      if(!element?.isConnected||generation!==draftGeneration.current||!target.active||target.sessionId!==sessionId||target.historyQuoteMode!==historyQuoteMode)return false;
+                      const items = attachments.current.sessionQuotes;
+                      if (items.some(q => quoteIdentity(q) === quoteIdentity(quote))) return true;
+                      if (items.length >= 64) return false;
+                      setSessionQuotes([...items, quote]);
+                      requestAnimationFrame(()=>{if(element.isConnected){element.focus({preventScroll:true});element.setSelectionRange(start,end);}});
+                      return true;
+                    }});
+                  }}><QuoteIcon className="size-4"/>{tHistory('historyOverlay.quote')}</button>}
                 {/* PRD 0.2.7: previously gated by `!isLauncherMode`; both
                  *  launcher and chat-tab now route file ops through the
                  *  workspace_files Rust commands, so the launcher's plus menu
@@ -2387,7 +2442,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 <button
                   type="button"
                   onClick={handleSend}
-                  disabled={!canSendMessage || (!inputValue.trim() && images.length === 0)}
+                  disabled={!canSendMessage || (!inputValue.trim() && images.length === 0 && !sessionQuotes.length)}
                   className="rounded-lg bg-[var(--button-primary-bg)] p-2 text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:bg-[var(--ink-muted)]/15 disabled:text-[var(--ink-muted)]/60"
                   title={!canSendMessage
                     ? (providerUnavailableMessage ?? t('input.providerUnavailableDefault'))

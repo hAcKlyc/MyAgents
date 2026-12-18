@@ -40,7 +40,7 @@ function paginateMessages(
   messages: SessionMessage[],
   url: URL,
   transcriptFormat?: number,
-): { messages: SessionMessage[]; totalCount: number; hasMoreBefore: boolean } {
+): { messages: SessionMessage[]; totalCount: number; hasMoreBefore: boolean; hasMoreAfter?: boolean } {
   const request = messagePageRequest(url);
   return selectMessagePage(messages, { ...request, from: transcriptFormat === 2 ? request.from : null }, row => row.id);
 }
@@ -176,7 +176,7 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
     } else {
       page = paginateMessages(mergeActiveOverlayMessages(storedRows.messages, overlay.inMemoryMessages), url, session.transcriptFormat);
     }
-    const { messages, totalCount, hasMoreBefore } = page;
+    const { messages, totalCount, hasMoreBefore, hasMoreAfter } = page;
     const liveStreamingMessage = overlay.liveStreamingMessage
       ? shrinkSessionMessageForClient(overlay.liveStreamingMessage)
       : null;
@@ -191,6 +191,7 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
       messages: shrinkSessionMessagesForClient(messages),
       totalCount,
       hasMoreBefore,
+      hasMoreAfter,
     };
 
     const response = jsonResponse({ success: true, session: sessionWithPreview });

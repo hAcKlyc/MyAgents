@@ -2673,6 +2673,26 @@ it('rechecks background work after awaited materialization, before SDK yield', a
   expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ status: 'stopped' }));
 });
 
+it('retains a direct quote as a failed draft when dispatch can no longer read it', async () => {
+  const platform = await import('../utils/platform');
+  vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });
+  vi.spyOn(platform, 'getHomeDir').mockReturnValue(state.home);
+  vi.spyOn(platform, 'getHomeDirOrNull').mockReturnValue(state.home);
+  const workspace = join(state.home, 'quote-workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const desktopQuery = {visibleText:'draft',sessionQuotes:[{kind:'session' as const,sessionId:'source',title:'Earlier chat'}]};
+  const beforeDispatch = async () => ({accepted:false,code:'SESSION_HISTORY_CHANGED',error:'source unavailable'});
+  await agent.enqueueUserMessage('draft', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, beforeDispatch, desktopQuery });
+  await vi.waitFor(()=>expect(state.events).toContainEqual(['queue:cancelled',expect.objectContaining({
+    failedUserMessage:expect.objectContaining({desktopQuery,content:'draft'}),
+  })]));
+  expect(state.sdkInputs).toHaveLength(0);
+});
+
 it('acknowledges Stop of promoted local input without yielding it to the SDK (#648)', async () => {
   const platform = await import('../utils/platform');
   vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });

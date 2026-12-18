@@ -824,6 +824,7 @@ function getCommandDownloadInfo(command: string): {
 
 type SendMessagePayload = {
   primaryContext?: import("../shared/agentMentions").DesktopPrimaryContext;
+  sessionQuotes?: import("../shared/sessionQuotes").SessionQuote[];
   agentMentions?: import("../shared/agentMentions").AgentMentionSnapshot[];
   clientRequestId?: string;
   asyncQuestionReply?: AsyncQuestionReply;
@@ -3076,6 +3077,12 @@ async function main() {
           if (!primary.success) return jsonResponse({ success: false, error: 'Invalid query context' }, 400);
           payload.primaryContext = primary.data;
         }
+        if (payload.sessionQuotes !== undefined) {
+          const { sessionQuotesSchema } = await import('../shared/sessionQuotes');
+          const parsed = sessionQuotesSchema.safeParse(payload.sessionQuotes);
+          if (!parsed.success) return jsonResponse({ success: false, error: 'Invalid history reference.' }, 400);
+          payload.sessionQuotes = parsed.data;
+        }
         if (payload.agentMentions !== undefined) {
           const { agentMentionSnapshotSchema } = await import('../shared/agentMentions');
           const mentions = agentMentionSnapshotSchema.array().max(5000).safeParse(payload.agentMentions);
@@ -3178,7 +3185,7 @@ async function main() {
         }
 
         // Allow sending with just images or just text
-        if (!text && images.length === 0) {
+        if (!text && images.length === 0 && !payload.sessionQuotes?.length) {
           return jsonResponse(
             { success: false, error: 'Message must have text or images.' },
             400,
@@ -3204,11 +3211,13 @@ async function main() {
               : (providerEnv ?? 'anthropic');
           const runtimeLabel = engine.getRuntimeIdentity().runtime;
           console.log(
-            `[chat] send via ${runtimeLabel}: text="${text.slice(0, 200)}" images=${images.length} mode=${permissionMode}${permissionMode !== requestedPermissionMode ? ` (session authority; caller=${requestedPermissionMode})` : ''} model=${model ?? 'default'} baseUrl=${providerLabel}`,
+            `[chat] send via ${runtimeLabel}: textLength=${text.length} images=${images.length} mode=${permissionMode}${permissionMode !== requestedPermissionMode ? ` (session authority; caller=${requestedPermissionMode})` : ''} model=${model ?? 'default'} baseUrl=${providerLabel}`,
           );
           const result = await goalOrchestrator.sendDesktopMessage(engine, {
             clientRequestId: payload.clientRequestId,
             text,
+            sessionQuotes: payload.sessionQuotes,
+            guardQuotes: payload.sessionQuotes?.length ? (await import('./session-history')).guardDesktopQuotes : undefined,
             agentMentions: payload.agentMentions,
             queryPrimaryContext: payload.primaryContext,
             asyncQuestionReply: payload.asyncQuestionReply,
@@ -11689,6 +11698,10 @@ description: >
           const input = (await request.json()) as Omit<import('./session-text-projection').SessionTextPageInput, 'projection'> & {
             projection?: import('./session-text-projection').SessionTextPageInput['projection'] | 'activity';
           };
+          if (input.projection === 'desktop') {
+            const {localHistoryWindow} = await import('./history-window');
+            return jsonResponse(await localHistoryWindow(input.sessionId, input.window, true));
+          }
           if (input.projection === 'activity') {
             const { readLocalSessionActivity } = await import('./session-observation');
             return jsonResponse(readLocalSessionActivity(input.sessionId));
@@ -11710,6 +11723,16 @@ description: >
             },
             400,
           );
+        }
+      }
+
+      if (pathname === '/api/session/history-window' && request.method === 'POST') {
+        try {
+          const { readHistoryWindow } = await import('./history-window');
+          return jsonResponse(await readHistoryWindow(await request.json()));
+        } catch (error) {
+          const code = error instanceof Error && 'code' in error ? String(error.code) : 'SESSION_CONTENT_UNREADABLE';
+          return jsonResponse({ error: code }, code === 'SESSION_NOT_FOUND' ? 404 : 400);
         }
       }
 

@@ -75,6 +75,7 @@ export interface SessionMetadata {
      * Legacy channel/source metadata. Kept for compatibility with old sessions
      * and IM channel identifiers; use `origin` for product/statistics origin.
      */
+    historyScope?:string;
     source?: string;
     /** Stable product/statistics origin. This is the session birth fact; legacy `source` is channel metadata. */
     origin?: SessionOrigin;

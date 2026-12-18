@@ -972,6 +972,21 @@ impl SidecarManager {
         }))
     }
 
+    /// Only a truly inactive Session can supply desktop preview/quote data
+    /// from disk. Recovery retains its owners even between two processes.
+    pub(crate) fn acquire_history_preview_dispatch(
+        &mut self,
+        session_id: &str,
+    ) -> Result<Option<SidecarHttpDispatch>, String> {
+        let dispatch = self.acquire_session_dispatch(session_id)?;
+        if dispatch.is_none()
+            && (self.get_session_sidecar(session_id).is_some() || self.session_has_owners(session_id))
+        {
+            return Err("Session owner is not ready for history reads".to_string());
+        }
+        Ok(dispatch)
+    }
+
     /// Resolve the current ready Sidecar process for a renderer-owned
     /// long-lived subscription. The Session hint gives an exact match during normal
     /// operation; the stable owner is the fallback after pending -> real key

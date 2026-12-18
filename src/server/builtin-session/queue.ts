@@ -484,7 +484,7 @@ export function getQueueStatus(): Array<{ id: string; messagePreview: string; ag
       .map(item => ({
         id: item.id,
         messagePreview: stripLeadingSystemReminder(item.messageText).slice(0, 100),
-        agentMentions: item.desktopQuery?.agentMentions, primaryContext: desktopContextOf(item.desktopQuery?.primaryContext),
+        sessionQuotes: item.desktopQuery?.sessionQuotes, agentMentions: item.desktopQuery?.agentMentions, primaryContext: desktopContextOf(item.desktopQuery?.primaryContext),
       })),
     ...turnBoundaryQueue
       .filter(item =>
@@ -493,7 +493,7 @@ export function getQueueStatus(): Array<{ id: string; messagePreview: string; ag
       .map(item => ({
         id: item.queueId,
         messagePreview: stripLeadingSystemReminder(item.messageText).slice(0, 100),
-        agentMentions: item.desktopQuery?.agentMentions, primaryContext: desktopContextOf(item.desktopQuery?.primaryContext),
+        sessionQuotes: item.desktopQuery?.sessionQuotes, agentMentions: item.desktopQuery?.agentMentions, primaryContext: desktopContextOf(item.desktopQuery?.primaryContext),
       })),
   ];
 }

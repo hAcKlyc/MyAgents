@@ -1,8 +1,8 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+    window: vi.fn(),
     searchSessions: vi.fn(),
     searchSessionPage: vi.fn(),
     closeSessionSearch: vi.fn(),
@@ -15,6 +15,11 @@ const mocks = vi.hoisted(() => ({
         error: vi.fn(),
         warning: vi.fn(),
     },
+}));
+
+vi.mock('@/api/apiFetch', async (original) => ({
+    ...await original<typeof import('@/api/apiFetch')>(),
+    apiPostJson: mocks.window,
 }));
 
 vi.mock('@/api/sessionClient', async (importOriginal) => ({
@@ -104,10 +109,6 @@ function renderOverlay() {
 }
 
 function enterSearchMode() {
-    const trigger = screen.getByRole('button', {
-        name: i18n.t('app:historyOverlay.searchPlaceholder'),
-    });
-    fireEvent.click(trigger);
     return screen.getByPlaceholderText(i18n.t('app:historyOverlay.searchPlaceholder'));
 }
 
@@ -128,6 +129,7 @@ describe('HistorySearchOverlayContent', () => {
     beforeEach(async () => {
         vi.clearAllMocks();
         mocks.deletedIds.clear();
+        mocks.window.mockResolvedValue({sessionId:session.id,version:'a',rows:[]});
         mocks.getSessionUserTags.mockResolvedValue([{ name: 'Alpha', count: 1 }]);
         mocks.closeSessionSearch.mockResolvedValue(undefined);
         mocks.searchSessions.mockResolvedValue({ queryId: 'query', nextCursor: null, removedSessionIds: [], hits: [], totalCount: 0, queryTimeMs: 1 });
@@ -138,83 +140,105 @@ describe('HistorySearchOverlayContent', () => {
         });
     });
 
-    it('navigates browse rows by keyboard while keeping tags and actions independent', async () => {
-        const user = userEvent.setup();
+    it('keeps a stable search field, previews a single click and opens only on double click', async () => {
         const onOpenSession = vi.fn();
-        const onClose = vi.fn();
-        const first = { ...session, userTags: ['Alpha'] };
-        const second = { ...session, title: 'Next session', id: 'second' };
-        const data = taskCenterData({ sessions: [first, second] });
-        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={data}
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const field=enterSearchMode();
+        const row=screen.getByRole('button',{name: session.title});
+        expect(mocks.window).not.toHaveBeenCalled();
+        fireEvent.click(row);
+        expect(onOpenSession).not.toHaveBeenCalled();
+        expect(row).toHaveAttribute('aria-pressed','true');
+        await waitFor(()=>expect(mocks.window).toHaveBeenCalledOnce());
+        fireEvent.doubleClick(row);
+        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({sessionId:session.id}));
+        fireEvent.change(field,{target:{value:'missing'}});
+        expect(enterSearchMode()).toBe(field);
+        expect(row).not.toBeInTheDocument();
+        expect(mocks.window).toHaveBeenCalledTimes(2);
+        expect(mocks.window.mock.calls[1][1]).toMatchObject({sessionId:session.id,release:true,version:'a'});
+    });
+
+    it('skips IME navigation, previews on arrows and opens the focused item on Enter', async () => {
+        const onOpenSession = vi.fn();
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const field=enterSearchMode();
+        field.focus();
+        fireEvent.keyDown(field,{key:'ArrowDown',isComposing:true});
+        const item=screen.getByRole('button',{name:session.title});
+        expect(item).toHaveAttribute('aria-pressed','false');
+        fireEvent.keyDown(field,{key:'ArrowDown'});
+        await waitFor(()=>expect(item).toHaveFocus());
+        expect(onOpenSession).not.toHaveBeenCalled();
+        fireEvent.keyDown(item,{key:'Enter'});
+        expect(onOpenSession).toHaveBeenCalledOnce();
+    });
+
+    it('does not attribute a legacy path to a replacement workspace when an archived one shares it', () => {
+        const onOpenSession = vi.fn();
+        const archived = { ...project, id: 'old', archivedAt: '2025-01-01' };
+        render(<HistorySearchOverlayContent projects={[project]} workspaceCatalog={[archived, project]}
+            taskCenterData={taskCenterData()} onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: `SessionID: ${session.id}` } });
+        fireEvent.keyDown(field, { key: 'Enter' });
+        expect(onOpenSession).toHaveBeenCalledWith(session, undefined, expect.objectContaining({ sessionId: session.id }));
+    });
+
+    it('opens an exact ID without searching and handles Escape in order', () => {
+        const onOpenSession = vi.fn(), onClose=vi.fn();
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
             onClose={onClose} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
-        const trigger = screen.getByRole('button', { name: i18n.t('app:historyOverlay.searchPlaceholder') });
-        const primary = screen.getByRole('button', { name: first.title });
-        expect(trigger).toHaveFocus();
-        await user.keyboard('{ArrowDown}');
-        expect(primary).toHaveFocus();
-        await user.keyboard('{ArrowDown}{ArrowDown}');
-        expect(screen.getByRole('button', { name: second.title })).toHaveFocus();
-        await user.keyboard(' ');
-        expect(onOpenSession).toHaveBeenCalledWith(second, project);
-        await user.keyboard('{ArrowUp}{ArrowUp}');
-        expect(trigger).toHaveFocus();
-        await user.keyboard('{ArrowDown}');
-        await user.tab();
-        expect(within(primary.closest<HTMLElement>('[data-history-session-row]')!)
-            .getByRole('button', { name: 'Alpha' })).toHaveFocus();
-        await user.tab();
-        expect(document.activeElement).toHaveAccessibleName(i18n.t('app:historyOverlay.favorite'));
-        await user.keyboard('{Enter}');
-        expect(data.actions.setSessionFavorite).toHaveBeenCalledWith(first.id, true);
-        expect(onOpenSession).toHaveBeenCalledTimes(1);
-        await user.keyboard('{Shift>}{Tab}{Tab}{/Shift}{Escape}');
+        const field=enterSearchMode();
+        fireEvent.change(field,{target:{value: `SessionID: ${session.id}`}});
+        fireEvent.keyDown(field,{key:'Enter'});
+        expect(onOpenSession).toHaveBeenCalledWith(session,project,expect.objectContaining({sessionId:session.id}));
+        expect(mocks.searchSessions).not.toHaveBeenCalled();
+        fireEvent.keyDown(field,{key:'Escape'});
+        expect(field).toHaveValue('');
+        expect(onClose).not.toHaveBeenCalled();
+        fireEvent.keyDown(field,{key:'Escape'});
         expect(onClose).toHaveBeenCalledOnce();
     });
 
-    it('moves from the search input to the correct hit and skips stale and IME navigation', async () => {
-        const user = userEvent.setup();
-        const onOpenSession = vi.fn();
-        const hit = { session, sessionId: session.id, title: session.title, agentDir: session.agentDir,
-            score: 1, matchType: 'title', snippet: null, snippetHighlights: [], titleHighlights: [],
-            matchedRole: null, lastActiveAt: session.lastActiveAt, source: 'desktop', turnCount: 1 };
-        mocks.searchSessions.mockResolvedValue({ queryId: 'first', nextCursor: null, removedSessionIds: [],
-            hits: [hit], totalCount: 1, queryTimeMs: 1 });
+    it('restores a selected occurrence only after the search is ready and cannot open the wrong round', async () => {
+        const base = {session, sessionId: session.id,title: session.title,agentDir:session.agentDir,
+            score:1,matchType:'content',snippet:'Shared message',snippetHighlights:[[0,6]],titleHighlights:[],
+            matchedRole:'user',lastActiveAt:session.lastActiveAt,source:'desktop',turnCount:7};
+        const page = {queryId:'query',nextCursor:null,totalCount:1,queryTimeMs:1,removedSessionIds:[]};
+        mocks.searchSessions.mockResolvedValue({...page,hits:[{...base,messageId:'recent'}]});
+        let resolve!: (result:unknown)=>void;
+        mocks.searchSessionPage.mockReturnValueOnce(new Promise(done=>{resolve=done;}));
+        const open=vi.fn();
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
-            onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
-        const input = enterSearchMode();
-        fireEvent.change(input, { target: { value: 'Shared' } });
-        const primary = await screen.findByRole('button', { name: session.title });
-        fireEvent.keyDown(input, { key: 'ArrowDown', isComposing: true });
-        expect(input).toHaveFocus();
-        await user.keyboard('{ArrowDown}');
-        expect(primary).toHaveFocus();
-        await user.keyboard('{Enter}');
-        expect(onOpenSession).toHaveBeenCalledWith(session, project);
-        await user.tab();
-        expect(document.activeElement).toHaveAccessibleName(i18n.t('app:historyOverlay.viewStats'));
-        await user.tab({ shift: true });
-        await user.keyboard('{ArrowUp}');
-        expect(input).toHaveFocus();
-        fireEvent.change(input, { target: { value: 'Another' } });
-        fireEvent.keyDown(input, { key: 'ArrowDown' });
-        expect(input).toHaveFocus();
+            restore={{sessionId:session.id,messageId:'earlier',occurrence:1,query:'Shared',tag:null,scrollTop:240,
+                filters:{allVisible:true,favorite:false,relevant:false}}}
+            onOpenSession={open} onClose={vi.fn()} onRenameSession={vi.fn()}/>);
+        await waitFor(()=>expect(mocks.searchSessionPage).toHaveBeenCalledWith(expect.objectContaining({sessionId:session.id,cursor:1})));
+        const row = screen.getByRole('button',{name:session.title});
+        expect(row).toHaveAttribute('aria-pressed','true');
+        fireEvent.keyDown(row,{key:'Enter'});
+        expect(open).not.toHaveBeenCalled();
+        resolve({...page,hits:[{...base,messageId:'earlier',occurrenceCount:2}]});
+        await waitFor(()=>expect(mocks.window).toHaveBeenCalledWith('/api/session/history-window',expect.objectContaining({around:'earlier'})));
+        fireEvent.keyDown(row,{key:'Enter'});
+        expect(open).toHaveBeenCalledWith(session,project,expect.objectContaining({messageId:'earlier'}));
     });
 
-    it('preserves ID paste-to-open and supports focus, activation and Escape on the matched row', async () => {
-        const user = userEvent.setup();
-        const onOpenSession = vi.fn();
-        const onClose = vi.fn();
+    it('keeps title highlight offsets when the title exceeds the compact sidebar length', async () => {
+        const title = 'Shared ' + 'long title '.repeat(6).trim();
+        const hit = { session: { ...session, title }, sessionId: session.id, title, agentDir: session.agentDir,
+            score: 1, matchType: 'title', snippet: null, snippetHighlights: [], titleHighlights: [[0, 6]],
+            matchedRole: null, lastActiveAt: session.lastActiveAt, source: 'desktop', turnCount: 1 };
+        mocks.searchSessions.mockResolvedValue({ queryId: 'long', nextCursor: null, removedSessionIds: [],
+            hits: [hit], totalCount: 1, queryTimeMs: 1 });
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
-            onClose={onClose} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
-        const input = enterSearchMode();
-        fireEvent.change(input, { target: { value: session.id } });
-        await user.keyboard('{Enter}{ArrowDown}');
-        expect(onOpenSession).toHaveBeenCalledWith(session, project);
-        expect(screen.getByRole('button', { name: session.title })).toHaveFocus();
-        await user.keyboard(' {Escape}');
-        expect(onOpenSession).toHaveBeenCalledTimes(2);
-        expect(screen.getByRole('button', { name: i18n.t('app:historyOverlay.searchPlaceholder') })).toHaveFocus();
-        expect(onClose).not.toHaveBeenCalled();
+            onClose={vi.fn()} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        fireEvent.change(enterSearchMode(), { target: { value: 'Shared' } });
+        const item = await screen.findByRole('button', { name: title });
+        expect(item.querySelector('.history-keyword')).toHaveTextContent('Shared');
     });
 
     it('renders a complete search page before the global metadata projection has loaded', async () => {
@@ -228,8 +252,10 @@ describe('HistorySearchOverlayContent', () => {
             taskCenterData={taskCenterData({ sessions: [], isSessionsLoading: true })}
             onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
         fireEvent.change(enterSearchMode(), { target: { value: 'Shared' } });
-        fireEvent.click(await screen.findByText(session.title!));
-        expect(onOpenSession).toHaveBeenCalledWith(session, project);
+        const row=await screen.findByRole('button',{name:session.title});
+        expect(mocks.window).not.toHaveBeenCalled();
+        fireEvent.doubleClick(row);
+        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({query:'Shared'}));
     });
 
     it('does not resurrect a deleted final-page result when the store prunes its tombstone', async () => {
@@ -251,76 +277,6 @@ describe('HistorySearchOverlayContent', () => {
         rerender(view([]));
         expect(screen.queryByText(session.title!)).not.toBeInTheDocument();
         expect(mocks.searchSessions).toHaveBeenCalledOnce();
-    });
-
-    it('opens with a compact right-side search field and expands it on activation', async () => {
-        renderOverlay();
-
-        const searchBar = document.querySelector<HTMLElement>('[data-history-search-bar]')!;
-        const browseControls = document.querySelector<HTMLElement>('[data-history-browse-controls]')!;
-        const expandingSurface = document.querySelector<HTMLElement>('[data-history-search-expanding-surface]')!;
-        const trigger = screen.getByRole('button', {
-            name: i18n.t('app:historyOverlay.searchPlaceholder'),
-        });
-        const input = screen.getByPlaceholderText(i18n.t('app:historyOverlay.searchPlaceholder'));
-
-        expect(searchBar).toHaveAttribute('data-state', 'compact');
-        expect(trigger).toHaveClass('w-[30%]', 'opacity-100');
-        expect(trigger).toHaveFocus();
-        expect(input).toBeDisabled();
-        expect(browseControls).not.toHaveAttribute('inert');
-
-        fireEvent.click(trigger);
-
-        expect(searchBar).toHaveAttribute('data-state', 'expanded');
-        expect(expandingSurface).toHaveClass('scale-x-100', 'opacity-100');
-        expect(browseControls).toHaveAttribute('inert');
-        expect(input).not.toBeDisabled();
-        expect(screen.getByRole('textbox', {
-            name: i18n.t('app:historyOverlay.searchPlaceholder'),
-        })).toBe(input);
-        await waitFor(() => expect(input).toHaveFocus());
-    });
-
-    it('collapses search, clears the query, and restores focus to the compact field', async () => {
-        renderOverlay();
-        const input = enterSearchMode();
-        fireEvent.change(input, { target: { value: 'Shared menu' } });
-
-        fireEvent.click(screen.getByRole('button', { name: i18n.t('app:historyOverlay.exitSearch') }));
-
-        const trigger = screen.getByRole('button', {
-            name: i18n.t('app:historyOverlay.searchPlaceholder'),
-        });
-        expect(input).toHaveValue('');
-        expect(input).toBeDisabled();
-        await waitFor(() => expect(trigger).toHaveFocus());
-    });
-
-    it('uses Escape to return from expanded search to browse mode', async () => {
-        renderOverlay();
-        const input = enterSearchMode();
-
-        fireEvent.keyDown(input, { key: 'Escape' });
-
-        expect(document.querySelector('[data-history-search-bar]')).toHaveAttribute('data-state', 'compact');
-        await waitFor(() => expect(screen.getByRole('button', {
-            name: i18n.t('app:historyOverlay.searchPlaceholder'),
-        })).toHaveFocus());
-    });
-
-    it('keeps only all and favorites in the non-search browse filters', () => {
-        renderOverlay();
-
-        const browseFilters = document.querySelector<HTMLElement>('[data-history-browse-filters]')!;
-        expect(within(browseFilters).getByRole('button', { name: '全部' })).toBeInTheDocument();
-        const favoritesFilter = within(browseFilters).getByRole('button', { name: '收藏' });
-        for (const removedFilter of ['活跃中', '桌面', '聊天机器人']) {
-            expect(within(browseFilters).queryByRole('button', { name: removedFilter })).not.toBeInTheDocument();
-        }
-
-        fireEvent.click(favoritesFilter);
-        expect(screen.queryByText(session.title)).not.toBeInTheDocument();
     });
 
     it('uses the shared sidebar menu and suppresses text selection in the browse list', async () => {
@@ -506,12 +462,12 @@ describe('HistorySearchOverlayContent', () => {
         expect(screen.queryByText(otherSession.title)).not.toBeInTheDocument();
 
         fireEvent.change(enterSearchMode(), { target: { value: 'needle' } });
-        await waitFor(() => expect(mocks.searchSessions).toHaveBeenCalledWith(expect.objectContaining({ query: 'needle', tag: 'Alpha', workspaces: ['/workspace'] })));
+        await waitFor(() => expect(mocks.searchSessions).toHaveBeenCalledWith(expect.objectContaining({ query: 'needle', tag: 'Alpha', workspaces: [], filters: expect.objectContaining({allVisible:true}) })));
 
         fireEvent.click(screen.getByRole('button', { name: 'Alpha' }));
         fireEvent.click(screen.getByRole('option', { name: i18n.t('common:sessionTags.allTags') }));
         expect(screen.getByPlaceholderText(i18n.t('app:historyOverlay.searchPlaceholder'))).toHaveValue('needle');
-        await waitFor(() => expect(mocks.searchSessions).toHaveBeenLastCalledWith(expect.objectContaining({ query: 'needle', tag: null, workspaces: ['/workspace'] })));
+        await waitFor(() => expect(mocks.searchSessions).toHaveBeenLastCalledWith(expect.objectContaining({ query: 'needle', tag: null, workspaces: [], filters: expect.objectContaining({allVisible:true}) })));
     });
 
     it('applies a clicked Tag intent as a clean aggregation and acknowledges it once', () => {
@@ -528,7 +484,7 @@ describe('HistorySearchOverlayContent', () => {
             />,
         );
 
-        expect(document.querySelector('button[aria-haspopup="listbox"]')).toHaveTextContent('Alpha');
+        expect(screen.getByRole('button', { name: 'Alpha' })).toBeInTheDocument();
         expect(onConsumed).toHaveBeenCalledOnce();
         expect(onConsumed).toHaveBeenCalledWith(7);
     });

@@ -1206,6 +1206,22 @@ function desktopRequest(
 }
 
 describe('Runtime turn analytics', () => {
+  it('preserves desktop input when a direct external quote is rejected before dispatch', async () => {
+    const harness = await createHarness([{kind:'silent'}], {runtimeType:'codex'});
+    const sessionId='quote-guard';
+    const sessionQuotes=[{kind:'session' as const,sessionId:'source',title:'Earlier chat'}];
+    const receipt=await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId,join(harness.home,'workspace'),'draft'),clientRequestId:'client-quote',
+      sessionQuotes,guardQuotes: async()=>async()=>({accepted:false,error:'source unavailable'}),
+    });
+    await receipt.dispatchAcceptance;
+    await vi.waitFor(()=>expect(broadcastEvents).toContainEqual({event:'queue:cancelled',data:expect.objectContaining({
+      clientRequestId:'client-quote',failedUserMessage:expect.objectContaining({
+        desktopQuery:expect.objectContaining({visibleText:'draft',sessionQuotes}),
+      }),
+    })}));
+    expect(harness.runtime.sentMessages).toEqual([]);
+  });
   it.each(['fresh', 'orphaned-native'] as const)('creates and resumes an Intel Mac DSH Session from %s state', async (birthState) => {
     const harness = await createHarness([
       { kind: 'success', text: 'first Intel answer' },
@@ -8376,7 +8392,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('does not split the active stream when realtime Codex steering is rejected', async () => {
+  it.each([false, true])('does not split the active stream when realtime Codex steering is rejected (quote only: %s)', async (quoteOnly) => {
     const harness = await createHarness(
       [
         {
@@ -8400,9 +8416,15 @@ describe('external SessionEngine with fake runtime', () => {
       () => harness.runtime.sentMessages.includes('first'),
       'first dispatch',
     );
-    const second = await harness.engine.sendDesktopMessage(
-      desktopRequest(sessionId, workspacePath, 'second'),
-    );
+    const sessionQuotes = [{ kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' }];
+    const second = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, quoteOnly ? '' : 'second'),
+      ...(quoteOnly ? {
+        sessionQuotes,
+        clientRequestId: 'steer-quote',
+        guardQuotes: async () => async () => ({ accepted: true }),
+      } : {}),
+    });
 
     expect(second).toMatchObject({
       success: true,
@@ -8415,7 +8437,7 @@ describe('external SessionEngine with fake runtime', () => {
       'rejected realtime steer dispatch',
     );
     expect(harness.runtime.steeredMessages[0]).toMatchObject({
-      message: 'second',
+      message: quoteOnly ? expect.stringContaining('QUOTE_SESSION') : 'second',
     });
     await waitFor(
       () => broadcastEvents.some((item) => item.event === 'chat:agent-error'),
@@ -8437,6 +8459,18 @@ describe('external SessionEngine with fake runtime', () => {
         ),
       'rejected realtime steer queue cancellation',
     );
+    if (quoteOnly) {
+      expect(broadcastEvents).toContainEqual({
+        event: 'queue:cancelled',
+        data: expect.objectContaining({
+          queueId: second.queueId,
+          clientRequestId: 'steer-quote',
+          failedUserMessage: expect.objectContaining({
+            desktopQuery: expect.objectContaining({ visibleText: '', sessionQuotes }),
+          }),
+        }),
+      });
+    }
 
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
     const persisted = await harness.sessionStore.getSessionData(sessionId);

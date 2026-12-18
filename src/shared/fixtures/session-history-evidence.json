@@ -109,5 +109,38 @@
       "content": "<system-reminder>x</system-reminder><system-reminder><LITERAL_TAIL version=\"1\"/></system-reminder><system-reminder>secret</system-reminder>"
     },
     "visible": null
+  },
+  {
+    "message": {
+      "id": "legacy-0",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "visible legacy"
+        },
+        {
+          "type": "tool_result",
+          "content": "never show"
+        }
+      ]
+    },
+    "visible": "visible legacy"
+  },
+  {
+    "message": {
+      "id": "legacy-1",
+      "role": "user",
+      "content": "[{\"type\":\"text\",\"text\":\"<system-reminder>hidden</system-reminder>visible suffix\"}]"
+    },
+    "visible": "visible suffix"
+  },
+  {
+    "message": {
+      "id": "legacy-2",
+      "role": "user",
+      "content": "[{\"type\":\"text\",\"text\":\"literal\"}]"
+    },
+    "visible": "[{\"type\":\"text\",\"text\":\"literal\"}]"
   }
 ]

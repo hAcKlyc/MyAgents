@@ -28,6 +28,7 @@ export type QueueStatusItem = {
   isInFlight?: boolean;
   deliveryMode?: DesktopDeliveryMode;
   asyncQuestionReply?: AsyncQuestionReply;
+  sessionQuotes?: import("../../shared/sessionQuotes").SessionQuote[];
   agentMentions?: AgentMentionSnapshot[];
   primaryContext?: DesktopPrimaryContext;
   canCancel?: boolean;

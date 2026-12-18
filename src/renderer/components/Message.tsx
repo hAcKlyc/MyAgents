@@ -1,3 +1,4 @@
+import { SentQuotes } from './search/SessionQuotes';
 import { AGENT_MENTIONS_TAG } from "../../shared/agentMentions";
 import AsyncQuestionCard from '@/components/AsyncQuestionCard';
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -353,10 +354,11 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     }
 
     const hasAttachments = Boolean(message.attachments?.length);
+    const quotes=message.desktopQuery?.sessionQuotes;
 
     // Pure hidden reminders are transport/control messages, not user chat.
     // If a visible tail exists, render only that tail plus a small badge.
-    if (reminder.hasReminder && !reminder.visibleText.trim() && !sessionSendRequest && !hasAttachments) {
+    if (reminder.hasReminder && !reminder.visibleText.trim() && !sessionSendRequest && !hasAttachments && !quotes?.length) {
       return null;
     }
 
@@ -446,6 +448,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                 className={!userExpanded && userOverflows ? 'overflow-hidden' : ''}
                 style={!userExpanded && userOverflows ? { maxHeight: `${USER_COLLAPSE_HEIGHT}px` } : undefined}
               >
+                {!!quotes?.length&&<SentQuotes items={quotes}/>}
                 {hasAttachments && (
                   <div className={hasText ? 'mb-2' : ''}>
                     <AttachmentPreviewList

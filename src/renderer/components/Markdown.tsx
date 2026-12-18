@@ -280,7 +280,7 @@ const SpanComponent: Components['span'] = ({ className, node: _node, ...props })
 );
 
 // Combine all custom components
-const markdownComponents: Components = {
+export const markdownComponents: Components = {
   a: MarkdownLink,
   span: SpanComponent,
   code: CodeComponent,

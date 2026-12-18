@@ -1037,9 +1037,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         }
       };
       if (getActiveRuntimeType() === 'dsh') {
-        return retryDshConversation(userMessageId, replay);
+        return retryDshConversation(userMessageId, replay, options?.guardQuotes);
       }
-      return rewindExternalConversation(userMessageId, replay);
+      return rewindExternalConversation(userMessageId, replay, options?.guardQuotes);
     },
 
     forkAtAssistantMessage(messageId, options) {

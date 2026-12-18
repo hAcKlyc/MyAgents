@@ -1843,9 +1843,8 @@ describe('GlobalSidebar rail flyout', () => {
     const coldPanel = document.querySelector('[data-history-search-overlay-panel]');
     expect(coldPanel).toBeInTheDocument();
     const coldFilters = document.querySelector('[data-history-search-fallback-filters]');
-    expect(coldFilters).toHaveTextContent(String(i18n.t('app:historyOverlay.filters.all')));
-    expect(coldFilters).toHaveTextContent(String(i18n.t('app:historyOverlay.filters.favorite')));
-    expect(document.querySelector('[data-history-search-fallback-compact]')).toBeInTheDocument();
+    expect(coldFilters).toBeInTheDocument();
+    expect(coldPanel?.querySelector('[data-history-search-bar]')).toBeInTheDocument();
 
     const backdrop = coldPanel?.parentElement ?? null;
     expect(container).not.toContainElement(backdrop);

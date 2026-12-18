@@ -985,7 +985,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         } catch (error) {
           return { ...rewound, success: false, conversationCommitted: true, retryQueued: false, error: String(error) };
         }
-      });
+      }, options?.guardQuotes);
     },
 
     forkAtAssistantMessage(messageId, options) {
