@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
+import { i18n } from "@/i18n";
 import type { NetworkRegistry } from "@/api/agentNetwork";
 const calls = vi.hoisted(() => ({
   select: vi.fn(),
@@ -41,10 +42,26 @@ beforeEach(() => {
   calls.select.mockResolvedValue({ ...registry, selected: "self-a" });
   calls.join.mockRejectedValue({ code: "ENROLLMENT_KEY_EXPIRED" });
 });
-it("defaults to the original official heading without network controls", () => {
-  render(<NetworkSelector registry={{ ...registry, selfhostEnabled: undefined }} />);
-  expect(screen.getByRole("heading", {name: "AgentNet 局域网络"})).toBeInTheDocument();
-  expect(screen.queryByRole("button", {name: "选择网络"})).not.toBeInTheDocument();
+it.each([
+  ["zh-CN", "AgentNet 多设备组网", "MyAgents 官方网络"],
+  ["en-US", "AgentNet Multi-Device Network", "MyAgents Official Network"],
+])("separates the feature title from individual networks in %s", async (locale, title, official) => {
+  const previous = i18n.language;
+  await i18n.changeLanguage(locale);
+  const view = render(<NetworkSelector registry={{ ...registry, selfhostEnabled: undefined }} />);
+  try {
+    expect(screen.getByRole("heading")).toHaveTextContent(title);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    view.rerender(<NetworkSelector registry={registry} />);
+    expect(screen.getByRole("heading")).toHaveTextContent(official);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("app:agentNetwork.chooseNetwork") }));
+    expect(await screen.findByRole("menuitemradio", { checked: true })).toHaveTextContent(official);
+    view.rerender(<NetworkSelector registry={{ ...registry, selected: "self-a" }} />);
+    expect(screen.getByRole("heading")).toHaveTextContent("Team A");
+  } finally {
+    view.unmount();
+    await i18n.changeLanguage(previous);
+  }
 });
 it("disabling the gate unmounts an open join dialog and reopening starts clean", async () => {
   const view = render(<NetworkSelector registry={registry} />);

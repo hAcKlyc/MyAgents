@@ -321,9 +321,18 @@ function SidebarNavButton({
   ariaExpanded,
   onClick,
 }: SidebarNavButtonProps) {
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const [clipped, setClipped] = useState(false);
+  // Read the actual text width on demand after locale, font or sidebar changes.
+  const measureLabel = () => {
+    const node = labelRef.current;
+    if (expanded && node) setClipped(node.scrollWidth > node.clientWidth);
+  };
   const button = (
     <button
       type="button"
+      onMouseEnter={measureLabel}
+      onFocus={measureLabel}
       onClick={onClick}
       disabled={disabled}
       aria-haspopup={hasPopup}
@@ -340,7 +349,7 @@ function SidebarNavButton({
       data-global-sidebar-nav-button
     >
       <span className="absolute left-3 flex h-4 w-4 shrink-0 items-center justify-center">{icon}</span>
-      <span className="global-sidebar-copy global-sidebar-nav-label global-sidebar-label min-w-0 truncate text-left" aria-hidden={!expanded}>
+      <span ref={labelRef} className="global-sidebar-copy global-sidebar-nav-label global-sidebar-label min-w-0 truncate text-left" aria-hidden={!expanded}>
         {label}
       </span>
     </button>
@@ -349,7 +358,7 @@ function SidebarNavButton({
     <Tip
       label={label}
       position="right"
-      disabled={expanded || tooltipDisabled}
+      disabled={tooltipDisabled || (expanded && !clipped)}
       className={`global-sidebar-nav-tip ${expanded ? 'w-full' : 'w-10'}`}
     >
       {button}
@@ -1212,7 +1221,7 @@ export default memo(function GlobalSidebar({
   const items: Record<NavId, NavItem> = {
     tasks: { label: t('globalSidebar.tasks'), icon: <TasksIcon className="size-4" />, active: activeView === 'taskcenter', open: handleOpenTaskCenter },
     capabilities: { label: t('globalSidebar.capabilities'), icon: <CapabilitiesIcon className="size-4" />, active: activeView === 'capabilities', open: () => onOpenCapabilities() },
-    agentnetwork: { label: t('globalSidebar.agentNetwork'), icon: <RadioIcon className="size-4" />, active: activeView === 'agentnetwork', disabled: !onOpenAgentNetwork, open: () => onOpenAgentNetwork?.() },
+    agentnetwork: { label: t('tabs.agentNetwork'), icon: <RadioIcon className="size-4" />, active: activeView === 'agentnetwork', disabled: !onOpenAgentNetwork, open: () => onOpenAgentNetwork?.() },
     records: { label: t('tabs.records'), icon: <NoteIcon className="size-4" />, active: activeView === 'records' || activeView === 'record', open: () => onOpenRecords?.() },
     space: { label: t('globalSidebar.team'), icon: <TeamIcon className="size-4" />, active: activeView === 'space', available: teamSpaceAvailable, open: onOpenSpace },
     bot: { label: t('sidebar.nav.bots', { ns: 'settings' }), icon: <MessageIcon className="size-4" />, open: () => onOpenSettings('agent') },

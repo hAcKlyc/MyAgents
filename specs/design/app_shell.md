@@ -114,6 +114,7 @@ MyAgents 采用双层导航：
 
 ### AgentNet 多设备组网
 
+- 侧栏、Tab 和普通模式页标题共用「AgentNet 多设备组网」。启用多网络后，页内选择器与下拉列表使用相同的网络名称，官方连接显示「MyAgents 官方网络」，自部署连接保留用户定义的名称。切换网络不改变 Tab 名称。
 - [网络选择](../../src/renderer/pages/AgentNetwork.tsx)决定查看哪组设备。分别表达网络连接、设备是否加入、设备在线状态与 Agent 是否开放。切换账号或网络后，不沿用旧设备的详情与操作结果。
 - 保留本机和在线设备，离线的远端设备收在可展开分组。数量未知时不显示为零。[设备详情](../../src/renderer/features/agent-network/DeviceDetails.tsx)区分加载失败、未同步和没有 Agent。已加入的设备离线时仍可管理[开放开关](../../src/renderer/features/agent-network/AgentRow.tsx)，能否调用要看当前可用目录。见[网络边界](../tech_docs/agent_network.md#状态归属与核心边界)。
 

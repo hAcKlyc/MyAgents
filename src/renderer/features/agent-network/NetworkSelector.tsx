@@ -19,7 +19,7 @@ export function NetworkSelector({ registry }: { registry: NetworkRegistry }) {
   return registry.selfhostEnabled === true ? (
     <NetworkSwitcher registry={registry} />
   ) : (
-    <h1 className="min-w-0 text-2xl font-semibold">{t("agentNetwork.networkName")}</h1>
+    <h1 className="min-w-0 text-2xl font-semibold">{t("tabs.agentNetwork")}</h1>
   );
 }
 function NetworkSwitcher({ registry }: { registry: NetworkRegistry }) {
@@ -34,7 +34,7 @@ function NetworkSwitcher({ registry }: { registry: NetworkRegistry }) {
     registry.connections.find((c) => c.id === registry.selected) ??
     registry.connections[0];
   const name = current?.official
-    ? t("agentNetwork.networkName")
+    ? t("agentNetwork.officialNetwork")
     : current?.name;
   const error = (failure: unknown) =>
     t(`agentNetwork.errors.${networkErrorKey(failure)}`);

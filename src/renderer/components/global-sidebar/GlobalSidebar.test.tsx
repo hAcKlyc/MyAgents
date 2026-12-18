@@ -1337,6 +1337,30 @@ describe('GlobalSidebar rail flyout', () => {
     expect(mocks.toast.success).toHaveBeenCalledWith(String(i18n.t('launcher:rightRail.copySessionIdSuccess')));
   });
 
+  it('shows the full AgentNet label on hover and focus only when expanded text is clipped', async () => {
+    mocks.forcedRail = false;
+    await i18n.changeLanguage('en-US');
+    const name = 'AgentNet Multi-Device Network';
+    renderSidebar({ onOpenAgentNetwork: vi.fn() });
+    const button = screen.getByRole('button', { name });
+    const label = within(button).getByText(name);
+    Object.defineProperty(label, 'clientWidth', { configurable: true, value: 200 });
+    Object.defineProperty(label, 'scrollWidth', { configurable: true, value: 198 });
+    fireEvent.mouseEnter(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.mouseLeave(button);
+
+    Object.defineProperty(label, 'scrollWidth', { configurable: true, value: 240 });
+    fireEvent.mouseEnter(button);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(name);
+    fireEvent.mouseLeave(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.focus(button);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(name);
+    fireEvent.click(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
   it('reserves tooltips for non-workspace rail actions', () => {
     renderSidebar();
 
@@ -1860,7 +1884,7 @@ describe('GlobalSidebar rail flyout', () => {
       .not.toBeInTheDocument();
     expect(onOpenSpace).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.agentNetwork')) })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: String(i18n.t('app:tabs.agentNetwork')) })).toBeInTheDocument();
   });
 
   it('does not let an old Session completion close a newly reopened search overlay', async () => {
@@ -2314,7 +2338,7 @@ describe('Agent network and Space navigation', () => {
     const buttons = screen.getAllByRole('button').filter(button => button.hasAttribute('data-global-sidebar-nav-button'));
     const labels = buttons.map(button => button.getAttribute('aria-label'));
     expect(labels).toEqual(['新对话', '自动化任务', '技能与工具', 'AgentNet 多设备组网', '更多', '小助理', '设置']);
-    const network = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.agentNetwork')) });
+    const network = screen.getByRole('button', { name: String(i18n.t('app:tabs.agentNetwork')) });
     const more = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) });
     expect(network).toHaveAttribute('aria-current', 'page');
     expect(more).not.toHaveAttribute('aria-current');
@@ -2323,7 +2347,7 @@ describe('Agent network and Space navigation', () => {
     fireEvent.pointerEnter(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) }));
     expect(await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();
     expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['记录', String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot', '自定义侧栏']);
-    expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:globalSidebar.agentNetwork')) })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:tabs.agentNetwork')) })).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();

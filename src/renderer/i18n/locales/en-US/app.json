@@ -16,7 +16,7 @@
     "generating": "AI is responding",
     "unread": "Unread messages",
     "switchTo": "Switch to {{title}}",
-    "agentNetwork": "AgentNet Local Network",
+    "agentNetwork": "AgentNet Multi-Device Network",
     "teamAi": "Team AI"
   },
   "account": {
@@ -63,7 +63,6 @@
     "newChatHere": "Start a new chat here",
     "emptyWorkspaceSessions": "No sessions yet",
     "loadMore": "Show more",
-    "agentNetwork": "AgentNet Multi-Device Network",
     "more": "More"
   },
   "titlebar": {
@@ -1322,7 +1321,6 @@
     "referenceDefinition": "Reference link"
   },
   "agentNetwork": {
-    "networkName": "AgentNet Local Network",
     "networkInfo": "About this network",
     "infoIntro": "AgentNet is a private relay network for Agents across multiple devices, provided by MyAgents and scoped to your signed-in account.",
     "infoTitle": "End-to-end encrypted private network",
@@ -1409,7 +1407,7 @@
       "featureDisabled": "Enable AgentNet multiple networks in developer settings first."
     },
     "chooseNetwork": "Choose network",
-    "officialNetwork": "MyAgents official network",
+    "officialNetwork": "MyAgents Official Network",
     "joinSelfhost": "Join a self-hosted network",
     "serviceUrl": "Service URL",
     "deviceKey": "Device key",
