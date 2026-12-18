@@ -7,7 +7,7 @@
   },
   "toasts": {
     "workspaceAttachmentsCleared": "Workspace switched. Attachment drafts from the previous workspace were cleared.",
-    "thoughtSaved": "Record saved. You can find it in Task Center.",
+    "thoughtSaved": "Saved to Records.",
     "runtimeNeedsAgent": "This workspace has no Agent configured, so Runtime cannot be changed.",
     "runtimeSwitchFailed": "Failed to switch Runtime. Please try again.",
     "runtimeUnavailable": "This Runtime artifact is unavailable or failed integrity checks. Repair or reinstall MyAgents first.",

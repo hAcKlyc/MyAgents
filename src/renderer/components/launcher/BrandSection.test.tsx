@@ -50,7 +50,7 @@ const nativeFileDrop = vi.hoisted(() => ({
   unregisterZone: vi.fn(),
 }));
 
-const taskCenterMock = vi.hoisted(() => ({ available: false }));
+const taskCenterMock = vi.hoisted(() => ({ available: false, success: vi.fn() }));
 
 vi.mock('@/components/SimpleChatInput', () => ({
   default: forwardRef<
@@ -123,9 +123,9 @@ vi.mock('./LauncherInputContextRow', () => ({
 }));
 
 vi.mock('@/components/task-center/ModeSegment', () => ({
-  default: ({ onChange }: { onChange: (mode: 'task' | 'thought') => void }) => (
-    <button type="button" onClick={() => onChange('thought')}>
-      thought mode
+  default: ({ onChange }: { onChange: (mode: 'chat' | 'record') => void }) => (
+    <button type="button" onClick={() => onChange('record')}>
+      record mode
     </button>
   ),
 }));
@@ -135,15 +135,27 @@ vi.mock('@/components/task-center/RecentThoughtsRow', () => ({
 }));
 
 vi.mock('@/components/task-center/ThoughtInput', () => ({
-  ThoughtInput: forwardRef<HTMLTextAreaElement>(function ThoughtInputMock() {
-    return <textarea aria-label="thought input" />;
-  }),
+  ThoughtInput: forwardRef<HTMLTextAreaElement, { onCreated: (note: { id: string; tags: string[] }) => void }>(
+    function ThoughtInputMock({ onCreated }, ref) {
+      return (
+        <textarea
+          ref={ref}
+          aria-label="record input"
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+              onCreated({ id: 'saved', tags: [] });
+            }
+          }}
+        />
+      );
+    },
+  ),
 }));
 
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({
     error: vi.fn(),
-    success: vi.fn(),
+    success: taskCenterMock.success,
     warning: vi.fn(),
   }),
 }));
@@ -212,6 +224,7 @@ describe('BrandSection', () => {
     nativeFileDrop.registerZone.mockClear();
     nativeFileDrop.unregisterZone.mockClear();
     taskCenterMock.available = false;
+    taskCenterMock.success.mockClear();
   });
 
   it('routes native file paths dropped on the task input to the existing input import pipeline', () => {
@@ -264,7 +277,7 @@ describe('BrandSection', () => {
       type: 'application/pdf',
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'thought mode' }));
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
 
     expect(nativeFileDrop.options?.enabled).toBe(false);
     expect(input).toHaveAttribute('data-active', 'false');
@@ -343,6 +356,22 @@ describe('BrandSection', () => {
       'data-show-builtin-sdk-commands',
       expected,
     );
+  });
+
+  it.each([
+    ['zh-CN', '已保存到「记录」'],
+    ['en-US', 'Saved to Records.'],
+  ])('names Records after saving and keeps the launcher ready for another note (%s)', async (language, message) => {
+    await i18n.changeLanguage(language);
+    taskCenterMock.available = true;
+    const onOpenRecord = vi.fn();
+    renderBrandSection({ onOpenRecord });
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
+    const input = screen.getByRole('textbox', { name: 'record input' });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    expect(taskCenterMock.success).toHaveBeenCalledWith(message);
+    expect(onOpenRecord).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
   });
 
   it('renders the no-provider CTA in English when the UI language is English', async () => {
