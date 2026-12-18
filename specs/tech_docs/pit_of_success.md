@@ -696,9 +696,9 @@ useEffect(() => {
 
 **不变量。**
 - 完整源定义：普通技能必须含顶层 `SKILL.md`；Cuse 另须通过元数据、完整文件清单、执行权限校验，并在版本快速路径中校验签名后的实际字节（见 [`cuse_bundle.md`](./cuse_bundle.md)）。源不完整时**保留目标既有副本**并打告警，绝不清空。
-- 版本戳仅在 `missing.is_empty() && incomplete.is_empty()` 时写入；任一缺失或不完整均不写戳以便下次启动重试（平台明确跳过的技能不算缺陷）。Rust `cmd_sync_system_skills` 与 Node `seedBundledSkills` 保持完全一致的逻辑。
+- 版本戳仅在 `missing.is_empty() && incomplete.is_empty()` 时写入；任一缺失或不完整均不写戳以便下次启动重试（平台明确跳过的技能不算缺陷）。Rust `cmd_sync_system_skills` 负责系统技能的版本化同步。Node `seedBundledSkills` 跳过系统技能，按单项记录普通内置技能的初始化结果。两者均须检查源文件。
 - `src/shared/systemSkills.ts::REQUIRED_SYSTEM_SKILLS` 是始终启用的必选技能子集（Rust 侧在 `src-tauri/src/workspace_files/skills_config.rs` 维护镜像，由跨语言测试锁定一致）。读写 `skills-config.json` 时自动清除必选技能的失效禁用项，列表固定返回 `required: true, enabled: true`，禁用接口校验失败即拒绝。
-- 同步后的运行时加载检查不把“目录存在”当成可用：`src/server/global-skill-inventory.ts` 在每个业务边界完整扫描一次，仅放行可信物理目录、可读 `SKILL.md` 且无强冲突证据的技能。`SKILL(N).md` 同级文件与无其他证据的 `(N)` 目录仅告警；缺 `SKILL.md`、命名冲突、全局目录内符号链接/junction 及扫描竞态则阻断。必选技能受阻时拒绝启动 Runtime；可选技能受阻时仅移除当前工作区的受管链接，保留全部原始文件。
+- 同步后的运行时加载检查不把“目录存在”当成可用：`src/server/global-skill-inventory.ts` 在每个业务边界完整扫描一次，仅放行可信物理目录、可读 `SKILL.md` 且无强冲突证据的技能。`SKILL(N).md` 同级文件与无其他证据的 `(N)` 目录仅告警；缺 `SKILL.md`、命名冲突、全局目录内符号链接/junction 及扫描竞态则阻断。[全局清单](../../src/server/global-skill-inventory.ts)记录受阻项，其他合法候选仍可用。工作区只清理受管链接，保留原始文件。依赖指定系统技能的轮次另查候选和实际加载结果，见 [SDK 校验](../../src/server/agent-session.ts)和[托管 Codex 回归测试](../../src/server/runtimes/external-session-mock.integration.test.ts)。
 - `EffectiveProjectCapabilitySnapshot.revision` 仅代表生效的 Runtime 内容，`integrityRevision` 单独追踪诊断与期望链接集合；纯告警或无实际增删链接时不触发延迟重启，两者均不入磁盘缓存。Rust 启动器复用共享 JSON 用例实现同一分类器，并跳过指向全局根目录的工作区 junction。
 
 **禁止事项。** 禁止未验源完整就 `remove_dir_all(dst)`，禁止对不完整结果写版本戳，禁止用 watcher、后台定时或自动重命名/删除可疑目录代替边界快照校验，禁止在第三处维护必选技能名单。

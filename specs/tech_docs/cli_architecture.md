@@ -55,8 +55,8 @@ Rust `ensure_launcher()` 在三个边界调用：
 
 `ADMIN_AGENT_VERSION`（管理 `bundled-agents/myagents_helper/`）与 `SYSTEM_SKILLS_VERSION`（管理版本化系统 Skill）独立于 CLI bundle 生命周期；CLI 契约变化影响 Agent 使用方式时同步更新 `bundled-skills/myagents-cli/SKILL.md` 并递增 `SYSTEM_SKILLS_VERSION`。
 
-- **系统 Skill 清单**：`SYSTEM_SKILLS`（版本化安装集合）与 `REQUIRED_SYSTEM_SKILLS`（不可关闭的必选子集）以 `src/shared/systemSkills.ts` 为单一定义，Rust `src-tauri/src/workspace_files/skills_config.rs` 维护受跨语言测试锁定的镜像。用户级系统 Skill 内容由应用只读持有，启停权独立控制（必选项禁用返回 409）；项目级同名实体 Skill 仍归项目所有。
-- **格式规范与加载校验**：Skill frontmatter 以 `metadata.author` 为规范字段（`src/shared/slashCommands.ts` 兼容读取旧顶层 `author` / `Author`，保存统一写回 `metadata.author`）。Task 讨论 Skill 的内容校验在统一换行符（CRLF → LF）后按 UTF-8 文本计算；Runtime 扩展资源仍校验原始字节。系统同步后由 Node `global-skill-inventory.ts` 统一扫描全局 Skill 完整性，强冲突项保留磁盘但不加载，必选项缺失或受阻则拒绝启动 Runtime（详见 [`pit_of_success.md`](pit_of_success.md#system-skill-sync)）。
+- **系统 Skill 清单**。Rust [`SYSTEM_SKILLS`](../../src-tauri/src/commands.rs) 定义版本化安装集合，[Node 初始化](../../src/server/index.ts)按同名清单跳过这些目录。[`REQUIRED_SYSTEM_SKILLS`](../../src/shared/systemSkills.ts) 定义不可关闭的必选子集，Rust [配置读写](../../src-tauri/src/workspace_files/skills_config.rs)维护受跨语言测试校验的镜像。应用管理用户级系统 Skill 的内容，禁用必选项返回 409。项目级同名实体 Skill 仍归项目所有。
+- **格式规范与加载校验**：Skill frontmatter 以 `metadata.author` 为规范字段（`src/shared/slashCommands.ts` 兼容读取旧顶层 `author` / `Author`，保存统一写回 `metadata.author`）。Task 讨论 Skill 的内容校验在统一换行符（CRLF → LF）后按 UTF-8 文本计算；Runtime 扩展资源仍校验原始字节。Node 检查全局 Skill 的[完整性](pit_of_success.md#system-skill-sync)，保留冲突文件并排除受阻候选。需要特定系统 Skill 的请求另行校验，缺失时拒绝依赖它的轮次。
 - **已下线的内置 Cuse MCP**：旧 `__bundled_cuse__` 内置 MCP 已移除，由 `isRetiredBundledMcpServer` 在目录与启动配置中过滤（不跨模块改写旧配置文件）；桌面控制能力改由可关闭的系统 Skill + 独立 CLI 提供，详见 [`cuse_bundle.md`](cuse_bundle.md)。
 
 ## 执行入口、端口选择与双轨鉴权
