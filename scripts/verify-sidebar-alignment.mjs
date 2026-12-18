@@ -11,9 +11,22 @@ import { webkit, chromium } from 'playwright';
 const repo = resolve(import.meta.dirname, '..');
 const output = await mkdtemp(resolve(tmpdir(), 'myagents-sidebar-qa-'));
 const entryId = repo + '/src/renderer/__sidebar_qa.tsx';
+// Check both CJK and Latin baselines regardless of the shell language.
+const sessionTitles = ['侧栏对齐检查', 'Chat history', 'AgentNet 组网'];
 const stub = new Map(Object.entries({
   '@/hooks/useConfig': `const noop=()=>{}; const value={config:{defaultWorkspacePath:'/fixture/mino',agents:[]},projects:[{id:'mino',name:'Mino_T',path:'/fixture/mino',icon:'lightning'},{id:'growth',name:'MA_增长',path:'/fixture/growth',icon:'rocket'},{id:'project',name:'myagents-codex',path:'/fixture/project'},{id:'emoji',name:'Legacy 工作区',path:'/fixture/emoji',icon:'🍀'},{id:'archived',name:'Archived 工作区',path:'/fixture/archived',archivedAt:'2026-10-01T00:00:00Z'}],isLoading:false,error:null,removeProject:noop,patchProject:noop,touchProject:noop,refreshConfig:noop};export const useConfig=()=>value;`,
-  '@/hooks/useTaskCenterData': `const data={sessions:[{id:'fixture-session',agentDir:'/fixture/mino',title:'侧栏对齐检查',createdAt:'2026-10-05T00:00:00Z',lastActiveAt:'2026-10-05T00:00:00Z'}],isSessionsLoading:false,error:null,sessionTagsMap:new Map(),workspaceSessionStates:new Map(),deleteProtectedSessionIds:new Set(),refresh:()=>{},actions:{}};export const useGlobalSidebarTaskCenterData=()=>data;`,
+  '@/hooks/useTaskCenterData': `
+    const sessions = ${JSON.stringify(sessionTitles)}.map((title, index) => ({
+      id: 'fixture-session-' + index, agentDir: '/fixture/mino', title,
+      createdAt: '2026-10-05T00:00:00Z', lastActiveAt: '2026-10-05T00:00:00Z',
+    }));
+    const data = {
+      sessions, isSessionsLoading: false, error: null, sessionTagsMap: new Map(),
+      openSessionProjects: new Map(), workspaceSessionStates: new Map(),
+      deleteProtectedSessionIds: new Set(), refresh: () => {}, actions: {},
+    };
+    export const useGlobalSidebarTaskCenterData = () => data;
+  `,
   '@/hooks/taskCenterStore': 'export const ensureWorkspaceSessions=()=>{};',
   '@/hooks/useWorkspaceFileService': 'export const useWorkspaceFileService=()=>({openPathExternal:()=>{}});',
   '@/context/SessionDeletionContext': 'export const useSessionDeletion=()=>()=>{};',
@@ -47,7 +60,6 @@ const browser = await ({ webkit, chromium })[engine].launch({
   headless: true,
   ...(process.argv[3] ? { channel: process.argv[3] } : {}),
 });
-const evidence = [];
 try {
   await server.listen();
   const { port } = server.httpServer.address();
@@ -87,25 +99,35 @@ try {
     });
   }, selector);
 
-  for (const themeId of ['myagents-default', 'myagents-light', 'codex']) {
-    for (const language of ['zh-CN', 'en-US']) {
-      for (const mode of ['light', 'dark']) {
-        await page.evaluate(async ({ themeId, language, mode }) => {
-          window.audit.themeId(themeId); window.audit.theme(mode);
-          await window.audit.language(language);
-        }, { themeId, language, mode });
-        await page.waitForTimeout(220);
-        const rows = await measure();
-        assert.ok(rows.length >= 14, `Missing a sidebar row: ${JSON.stringify(rows)}`);
-        // Ink bounds are a proxy, not a pixel-perfect optical centroid. Allow
-        // normal character/engine variation, but reject the >1px baseline drift.
-        for (const row of rows) assert.ok(Math.abs(row.delta) <= 1,
-          `${themeId}/${language}/${mode}: text is off its row center: ${JSON.stringify(row)}`);
-        evidence.push({ themeId, language, mode, rows });
+  async function verifyRows(surface, selector, minOtherRows) {
+    const results = [];
+    for (const themeId of ['myagents-default', 'myagents-light', 'codex']) {
+      for (const language of ['zh-CN', 'en-US']) {
+        for (const mode of ['light', 'dark']) {
+          await page.evaluate(async ({ themeId, language, mode }) => {
+            window.audit.themeId(themeId); window.audit.theme(mode);
+            await window.audit.language(language);
+          }, { themeId, language, mode });
+          await page.waitForTimeout(220);
+          await page.evaluate(() => document.fonts.ready);
+          const rows = await measure(selector);
+          const state = `${surface}/${themeId}/${language}/${mode}`;
+          assert.ok(rows.length >= minOtherRows + sessionTitles.length, `${state}: missing rows: ${JSON.stringify(rows)}`);
+          for (const title of sessionTitles) {
+            assert.ok(rows.some(row => row.text === title), `${state}: missing session: ${title}`);
+          }
+          // Ink bounds approximate optical centering. Keep the same 1px
+          // tolerance on both surfaces across scripts and font engines.
+          for (const row of rows) assert.ok(Math.abs(row.delta) <= 1,
+            `${state}: text is off its row center: ${JSON.stringify(row)}`);
+          results.push({ themeId, language, mode, rows });
+        }
       }
     }
+    return results;
   }
 
+  const evidence = await verifyRows('expanded', 'body', 13);
   await page.screenshot({ path: resolve(output, 'expanded.png'), clip: { x: 0, y: 0, width: 280, height: 860 } });
   const controls = () => page.evaluate(() => {
     const search = document.querySelector('[data-global-sidebar-search-trigger]');
@@ -133,12 +155,11 @@ try {
     await Promise.all(panel.getAnimations().map(animation => animation.finished));
   });
   assert.equal(await page.locator('[data-global-sidebar-flyout]').evaluate(panel => getComputedStyle(panel).opacity), '1');
-  const flyout = await measure('[data-global-sidebar-flyout]');
-  assert.ok(flyout.length >= 7, 'Missing flyout resource rows');
-  for (const row of flyout) assert.ok(Math.abs(row.delta) <= 1, JSON.stringify(row));
+  const flyoutEvidence = await verifyRows('flyout', '[data-global-sidebar-flyout]', 6);
+  const flyout = flyoutEvidence.at(-1).rows;
   await page.screenshot({ path: resolve(output, 'flyout.png'), clip: { x: 0, y: 0, width: 420, height: 860 } });
-  await writeFile(resolve(output, 'evidence.json'), JSON.stringify({ engine, evidence, before, rail, flyout }, null, 2));
-  console.log(JSON.stringify({ result: 'PASS', engine, states: evidence.length, output }));
+  await writeFile(resolve(output, 'evidence.json'), JSON.stringify({ engine, evidence, before, rail, flyout, flyoutEvidence }, null, 2));
+  console.log(JSON.stringify({ result: 'PASS', engine, states: evidence.length, flyoutStates: flyoutEvidence.length, output }));
 } finally {
   await browser.close(); await server.close();
 }

@@ -551,6 +551,8 @@ html[data-color-scheme='dark'] {
 }
 
 .global-sidebar-session-title {
+  /* The smaller text needs less lift than 14px labels, including in the flyout. */
+  translate: 0 -0.5px;
   font-size: calc((var(--text-xs) + var(--text-sm)) / 2);
   line-height: var(--text-sm--line-height);
 }
