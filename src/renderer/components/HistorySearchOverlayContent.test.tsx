@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -135,6 +136,85 @@ describe('HistorySearchOverlayContent', () => {
             configurable: true,
             value: { writeText: vi.fn().mockResolvedValue(undefined) },
         });
+    });
+
+    it('navigates browse rows by keyboard while keeping tags and actions independent', async () => {
+        const user = userEvent.setup();
+        const onOpenSession = vi.fn();
+        const onClose = vi.fn();
+        const first = { ...session, userTags: ['Alpha'] };
+        const second = { ...session, title: 'Next session', id: 'second' };
+        const data = taskCenterData({ sessions: [first, second] });
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={data}
+            onClose={onClose} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const trigger = screen.getByRole('button', { name: i18n.t('app:historyOverlay.searchPlaceholder') });
+        const primary = screen.getByRole('button', { name: first.title });
+        expect(trigger).toHaveFocus();
+        await user.keyboard('{ArrowDown}');
+        expect(primary).toHaveFocus();
+        await user.keyboard('{ArrowDown}{ArrowDown}');
+        expect(screen.getByRole('button', { name: second.title })).toHaveFocus();
+        await user.keyboard(' ');
+        expect(onOpenSession).toHaveBeenCalledWith(second, project);
+        await user.keyboard('{ArrowUp}{ArrowUp}');
+        expect(trigger).toHaveFocus();
+        await user.keyboard('{ArrowDown}');
+        await user.tab();
+        expect(within(primary.closest<HTMLElement>('[data-history-session-row]')!)
+            .getByRole('button', { name: 'Alpha' })).toHaveFocus();
+        await user.tab();
+        expect(document.activeElement).toHaveAccessibleName(i18n.t('app:historyOverlay.favorite'));
+        await user.keyboard('{Enter}');
+        expect(data.actions.setSessionFavorite).toHaveBeenCalledWith(first.id, true);
+        expect(onOpenSession).toHaveBeenCalledTimes(1);
+        await user.keyboard('{Shift>}{Tab}{Tab}{/Shift}{Escape}');
+        expect(onClose).toHaveBeenCalledOnce();
+    });
+
+    it('moves from the search input to the correct hit and skips stale and IME navigation', async () => {
+        const user = userEvent.setup();
+        const onOpenSession = vi.fn();
+        const hit = { session, sessionId: session.id, title: session.title, agentDir: session.agentDir,
+            score: 1, matchType: 'title', snippet: null, snippetHighlights: [], titleHighlights: [],
+            matchedRole: null, lastActiveAt: session.lastActiveAt, source: 'desktop', turnCount: 1 };
+        mocks.searchSessions.mockResolvedValue({ queryId: 'first', nextCursor: null, removedSessionIds: [],
+            hits: [hit], totalCount: 1, queryTimeMs: 1 });
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const input = enterSearchMode();
+        fireEvent.change(input, { target: { value: 'Shared' } });
+        const primary = await screen.findByRole('button', { name: session.title });
+        fireEvent.keyDown(input, { key: 'ArrowDown', isComposing: true });
+        expect(input).toHaveFocus();
+        await user.keyboard('{ArrowDown}');
+        expect(primary).toHaveFocus();
+        await user.keyboard('{Enter}');
+        expect(onOpenSession).toHaveBeenCalledWith(session, project);
+        await user.tab();
+        expect(document.activeElement).toHaveAccessibleName(i18n.t('app:historyOverlay.viewStats'));
+        await user.tab({ shift: true });
+        await user.keyboard('{ArrowUp}');
+        expect(input).toHaveFocus();
+        fireEvent.change(input, { target: { value: 'Another' } });
+        fireEvent.keyDown(input, { key: 'ArrowDown' });
+        expect(input).toHaveFocus();
+    });
+
+    it('preserves ID paste-to-open and supports focus, activation and Escape on the matched row', async () => {
+        const user = userEvent.setup();
+        const onOpenSession = vi.fn();
+        const onClose = vi.fn();
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={onClose} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const input = enterSearchMode();
+        fireEvent.change(input, { target: { value: session.id } });
+        await user.keyboard('{Enter}{ArrowDown}');
+        expect(onOpenSession).toHaveBeenCalledWith(session, project);
+        expect(screen.getByRole('button', { name: session.title })).toHaveFocus();
+        await user.keyboard(' {Escape}');
+        expect(onOpenSession).toHaveBeenCalledTimes(2);
+        expect(screen.getByRole('button', { name: i18n.t('app:historyOverlay.searchPlaceholder') })).toHaveFocus();
+        expect(onClose).not.toHaveBeenCalled();
     });
 
     it('renders a complete search page before the global metadata projection has loaded', async () => {

@@ -58,13 +58,12 @@ export default memo(function SessionSearchItem({
 
     return (
         <div
-            role="button"
             onClick={onClick}
             onMouseDown={(event) => {
                 if (event.button === 2) event.preventDefault();
             }}
             onContextMenu={onContextMenu}
-            className="group relative flex w-full cursor-pointer select-none items-start gap-2.5 rounded-lg px-3 py-2 text-left transition-all hover:bg-[var(--hover-bg)]"
+            className="history-session-row group relative flex w-full cursor-pointer select-none items-start gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--hover-bg)] focus-within:bg-[var(--hover-bg)]"
             data-history-search-session-row
         >
             {/* Left column: Time — fixed width so content column is consistently left-aligned */}
@@ -77,11 +76,10 @@ export default memo(function SessionSearchItem({
             <div className="flex-1 min-w-0">
                 {/* First row: Title */}
                 <div className="flex items-center text-sm text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
-                    <SearchHighlight
-                        text={displayTitle}
-                        highlights={titleHighlights}
-                        className="truncate flex-1 min-w-0"
-                    />
+                    <button type="button" data-history-open={hit.sessionId} aria-label={displayTitle}
+                        className="min-w-0 flex-1 rounded-sm text-left">
+                        <SearchHighlight text={displayTitle} highlights={titleHighlights} className="block truncate" />
+                    </button>
                     {turnCountStr && (
                         <span className="ml-1.5 shrink-0 text-xs text-[var(--ink-muted)]/40">
                             {turnCountStr}
@@ -105,7 +103,7 @@ export default memo(function SessionSearchItem({
             {/* Right column: Workspace Icon + Hover Actions */}
             <div className="relative flex shrink-0 items-start justify-end w-[100px] h-full mt-0.5">
                 {/* Default state: Workspace Info */}
-                <div className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]/45 transition-opacity group-hover:opacity-0">
+                <div className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]/45 group-hover:transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
                     {project && <WorkspaceIcon icon={project.icon} size={14} />}
                     <span className="truncate max-w-[80px]">
                         {projectName}
@@ -113,23 +111,29 @@ export default memo(function SessionSearchItem({
                 </div>
 
                 {/* Hover state: Actions (Absolute positioned over the workspace info) */}
-                <div className="pointer-events-none absolute right-0 top-[-2px] flex items-center opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                <div className="pointer-events-none absolute right-0 top-[-2px] flex items-center opacity-0 group-hover:transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
                     <div className="h-full w-10 bg-gradient-to-r from-[var(--paper-inset-a0)] to-[var(--paper-inset)]" />
                     <div className="flex items-center gap-1 bg-[var(--paper-inset)] pl-1">
-                        <button
-                            onClick={onShowStats}
-                            title={t('historyOverlay.viewStats')}
-                            className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper)] hover:text-[var(--ink)]"
-                        >
-                            <ChartIcon className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                            onClick={onDelete}
-                            title={deleteProtected ? t('historyOverlay.deleteBlocked') : t('historyOverlay.delete')}
-                            className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--error-bg)] hover:text-[var(--error)]"
-                        >
-                            <TrashIcon className="h-3.5 w-3.5" />
-                        </button>
+                        <Tip label={t('historyOverlay.viewStats')} position="bottom">
+                            <button
+                                type="button"
+                                onClick={onShowStats}
+                                aria-label={t('historyOverlay.viewStats')}
+                                className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper)] hover:text-[var(--ink)]"
+                            >
+                                <ChartIcon className="h-3.5 w-3.5" />
+                            </button>
+                        </Tip>
+                        <Tip label={deleteProtected ? t('historyOverlay.deleteBlocked') : t('historyOverlay.delete')} position="bottom">
+                            <button
+                                type="button"
+                                onClick={onDelete}
+                                aria-label={deleteProtected ? t('historyOverlay.deleteBlockedAria') : t('historyOverlay.delete')}
+                                className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--error-bg)] hover:text-[var(--error)]"
+                            >
+                                <TrashIcon className="h-3.5 w-3.5" />
+                            </button>
+                        </Tip>
                     </div>
                 </div>
             </div>

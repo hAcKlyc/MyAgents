@@ -29,7 +29,7 @@ import {
   TrashIcon,
   CloseIcon,
 } from '@/components/icons';
-import { Virtuoso } from 'react-virtuoso';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 
 import type { SessionSearchHit } from '@/api/searchClient';
 import { useHistorySearch } from '@/hooks/useHistorySearch';
@@ -77,6 +77,23 @@ const BROWSE_FILTER_OPTIONS: { key: BrowseFilter; labelKey: string }[] = [
     { key: 'favorite', labelKey: 'historyOverlay.filters.favorite' },
 ];
 
+function focusHistoryRow(panel: HTMLElement, origin: HTMLElement, list: VirtuosoHandle | null, index: number, id: string) {
+    const findButton = () => Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-history-open]'))
+        .find(button => button.dataset.historyOpen === id);
+    const button = findButton();
+    if (button) {
+        // Reveal the entire row including the match snippet, not just its title.
+        button.focus({ preventScroll: true });
+        list?.scrollIntoView({ index });
+        return;
+    }
+    // Re-entering a scrolled virtual list may need to mount the first row.
+    // Only complete the move while the original control still has focus.
+    list?.scrollIntoView({ index, done: () => {
+        if (document.activeElement === origin) findButton()?.focus({ preventScroll: true });
+    } });
+}
+
 interface HistorySessionRowProps {
     session: SessionMetadata;
     project?: Project;
@@ -109,13 +126,12 @@ const HistorySessionRow = memo(function HistorySessionRow({
     return (
         <div className="pb-0.5">
             <div
-                role="button"
                 onClick={onOpen}
                 onMouseDown={(event) => {
                     if (event.button === 2) event.preventDefault();
                 }}
                 onContextMenu={onContextMenu}
-                className="group relative flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--hover-bg)]"
+                className="history-session-row group relative flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--hover-bg)] focus-within:bg-[var(--hover-bg)]"
                 data-history-session-row
             >
                 <div className="flex w-16 shrink-0 items-center gap-1 text-xs text-[var(--ink-muted)]/50">
@@ -125,23 +141,26 @@ const HistorySessionRow = memo(function HistorySessionRow({
                 {tags.map((tag, index) => (
                     <SessionTagBadge key={`${tag.type}-${index}`} tag={tag} />
                 ))}
-                <UserTagPills tags={session.userTags} onTagClick={onTagClick} />
-                <span className="min-w-0 flex-1 truncate text-sm text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
+                {/* Native activation bubbles to the same row handler as a pointer click.
+                    Keep the main action first in tab order, before the independent tag buttons. */}
+                <button type="button" data-history-open={session.id} aria-label={displayText}
+                    className="order-1 min-w-0 flex-1 truncate rounded-sm text-left text-sm text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
                     {displayText}
                     {turnCount && (
                         <span className="ml-1.5 text-xs text-[var(--ink-muted)]/40">
                             {turnCount}
                         </span>
                     )}
-                </span>
-                <div className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45">
+                </button>
+                <UserTagPills tags={session.userTags} onTagClick={onTagClick} />
+                <div className="order-2 flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45 group-focus-within:opacity-0">
                     <WorkspaceIcon icon={project?.icon} size={14} />
                     <span className="max-w-[80px] truncate">
                         {getFolderName(project?.path ?? session.agentDir)}
                     </span>
                 </div>
 
-                <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center opacity-0 group-hover:transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
                     <div className="h-full w-10 bg-gradient-to-r from-[var(--paper-inset-a0)] to-[var(--paper-inset)]" />
                     <div className="flex h-full items-center gap-1 bg-[var(--paper-inset)] pr-3">
                         <Tip label={session.favorite ? t('historyOverlay.unfavorite') : t('historyOverlay.favorite')} position="bottom">
@@ -234,6 +253,7 @@ export default memo(function HistorySearchOverlayContent({
     const [composing, setComposing] = useState(false);
     const searchInputRef = useRef<HTMLInputElement>(null);
     const compactSearchRef = useRef<HTMLButtonElement>(null);
+    const listRef = useRef<VirtuosoHandle>(null);
 
     const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all');
     const [workspaceFilter, setWorkspaceFilter] = useState<string>('all');
@@ -503,6 +523,50 @@ export default memo(function HistorySearchOverlayContent({
         ? searchResults.find(hit => hit.sessionId === contextMenu.sessionId)?.session
         : sessions.find(candidate => candidate.id === contextMenu?.sessionId);
 
+    const childLayerOpen = pendingDeleteSession !== null || statsSession !== null || contextMenu !== null;
+
+    // The focused button is the selection. Resolve its position from the current
+    // filtered rows so a refresh, removal or newly loaded page cannot shift it.
+    const handleHistoryKeys = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+        if (event.defaultPrevented || composing || isImeComposingEvent(event)
+            || childLayerOpen) return;
+        const origin = event.target;
+        const panel = event.currentTarget;
+        if (!(origin instanceof HTMLElement) || !panel.contains(origin)) return;
+        const field = isSearchMode ? searchInputRef.current : compactSearchRef.current;
+        const currentId = origin.dataset.historyOpen;
+        if (event.key === 'Escape' && (origin === field || origin.closest('.history-session-row'))) {
+            event.preventDefault();
+            if (isSearchMode) exitSearchMode();
+            else onClose();
+            return;
+        }
+        if (origin !== field && !currentId) return;
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (origin === field && event.key === 'ArrowUp') return;
+        event.preventDefault();
+
+        const keyword = isSearchMode && !!searchQuery.trim() && !directSessionMatch;
+        // The old page can remain visible during debounce. Never focus a stale hit.
+        if (keyword && search.status !== 'ready') return;
+        const rows = directSessionMatch
+            ? directSessionMatch.kind === 'found' ? [directSessionMatch] : []
+            : keyword ? searchRows : browseRows;
+        const current = currentId ? rows.findIndex(row => row.session.id === currentId) : -1;
+        if (currentId && current < 0) return;
+        const index = current + (event.key === 'ArrowDown' ? 1 : -1);
+        if (index < 0) {
+            field?.focus();
+            return;
+        }
+        const id = rows[index]?.session.id;
+        if (!id) return;
+
+        focusHistoryRow(panel, origin, listRef.current, index, id);
+    }, [browseRows, childLayerOpen, composing, directSessionMatch, exitSearchMode,
+        isSearchMode, onClose, search.status, searchQuery, searchRows]);
+
     return (
         <>
                 {/* Header — v0.1.69 renamed from "任务中心" to "历史对话" to
@@ -524,7 +588,7 @@ export default memo(function HistorySearchOverlayContent({
                     sibling (e.g. per-workspace stats) slides in without
                     further restructuring. */}
                 <div className="flex min-h-0 flex-1">
-                    <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="flex min-w-0 flex-1 flex-col" onKeyDown={handleHistoryKeys}>
                         {/* Browse controls stay visible until the compact search field is
                             activated. The animated surface uses transform/opacity only,
                             while the toolbar keeps a fixed height above the long list. */}
@@ -630,10 +694,7 @@ export default memo(function HistorySearchOverlayContent({
                                     className="h-full w-full bg-transparent py-1 pl-8 pr-10 text-sm text-[var(--ink)] outline-none placeholder:text-xs placeholder:text-[var(--ink-muted)]/60 disabled:cursor-default"
                                     onKeyDown={(e) => {
                                         if (isImeComposingEvent(e) || composing) return;
-                                        if (e.key === 'Escape') {
-                                            e.preventDefault();
-                                            exitSearchMode();
-                                        } else if (e.key === 'Enter' && directSessionMatch?.kind === 'found') {
+                                        if (e.key === 'Enter' && directSessionMatch?.kind === 'found') {
                                             // Paste-to-jump: Enter opens the matched session (#260).
                                             e.preventDefault();
                                             openDirectMatch();
@@ -684,24 +745,24 @@ export default memo(function HistorySearchOverlayContent({
                                             {t('historyOverlay.directMatch')}
                                         </div>
                                         <div
-                                            role="button"
                                             onClick={openDirectMatch}
                                             onMouseDown={(event) => {
                                                 if (event.button === 2) event.preventDefault();
                                             }}
                                             onContextMenu={(event) => openContextMenu(event, directSessionMatch.session)}
-                                            className="group flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg border border-[var(--accent)]/30 px-3 py-2.5 text-left transition-colors hover:bg-[var(--hover-bg)]"
+                                            className="history-session-row group flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg border border-[var(--accent)]/30 px-3 py-2.5 text-left transition-colors hover:bg-[var(--hover-bg)] focus-within:bg-[var(--hover-bg)]"
                                             data-history-direct-session-row
                                         >
                                             <div className="flex w-16 shrink-0 items-center gap-1 text-xs text-[var(--ink-muted)]/50">
                                                 <ClockIcon className="h-2.5 w-2.5" />
                                                 <span>{formatTime(directSessionMatch.session.lastActiveAt)}</span>
                                             </div>
-                                            <UserTagPills tags={directSessionMatch.session.userTags} onTagClick={openTagAggregation} />
-                                            <span className="min-w-0 flex-1 truncate text-sm text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
+                                            <button type="button" data-history-open={directSessionMatch.session.id}
+                                                className="order-1 min-w-0 flex-1 truncate rounded-sm text-left text-sm text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink)]">
                                                 {getSessionDisplayText(directSessionMatch.session)}
-                                            </span>
-                                            <div className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45">
+                                            </button>
+                                            <UserTagPills tags={directSessionMatch.session.userTags} onTagClick={openTagAggregation} />
+                                            <div className="order-2 flex shrink-0 items-center gap-1.5 text-xs text-[var(--ink-muted)]/45">
                                                 <WorkspaceIcon icon={directSessionMatch.project?.icon} size={14} />
                                                 <span className="max-w-[80px] truncate">
                                                     {getFolderName(directSessionMatch.project?.path ?? directSessionMatch.session.agentDir)}
@@ -734,6 +795,7 @@ export default memo(function HistorySearchOverlayContent({
                                     </div>
                                 ) : (
                                     <Virtuoso
+                                        ref={listRef}
                                         key={search.queryId}
                                         data={searchRows}
                                         computeItemKey={(_index, row) => row.hit.sessionId}
@@ -774,6 +836,7 @@ export default memo(function HistorySearchOverlayContent({
                             </div>
                         ) : (
                             <Virtuoso
+                                ref={listRef}
                                 data={browseRows}
                                 computeItemKey={(_index, row) => row.session.id}
                                 defaultItemHeight={38}

@@ -84,7 +84,8 @@ MyAgents 采用双层导航：
 
 ## 8. 搜索与右侧工作区
 
-- **找对话**。从侧栏打开[历史面板](../../src/renderer/components/HistorySearchOverlayContent.tsx)，加载前后外框等大。浏览态可看全部或收藏，工作区和标签筛选按可用项展示。展开搜索后，关键词跨工作区查询，可按标签收窄。命中项突出标题与摘录，打开或聚焦对应会话。粘贴 Session ID，匹配到已加载且符合所选标签的会话时按 Enter 可直达。搜索框内 Escape 先退回浏览态。
+- **找对话**。从侧栏打开[历史面板](../../src/renderer/components/HistorySearchOverlayContent.tsx)，加载前后外框等大。浏览态可看全部或收藏，工作区和标签筛选按可用项展示。展开搜索后，关键词跨工作区查询，可按标签收窄。命中项突出标题与摘录，打开或聚焦对应会话。粘贴 Session ID，匹配到已加载且符合所选标签的会话时按 Enter 可直达。
+- **键盘选择对话**。搜索入口或输入框按 ↓ 聚焦首条，↑ / ↓ 在结果间移动，首条再按 ↑ 返回搜索入口或输入框。聚焦标题按 Enter 或空格打开会话，Tab 可进入标签和行内操作。行内聚焦时保持操作可见。输入框内普通关键词按 Enter 刷新，输入法选词优先。Escape 从搜索态退回浏览态，再按一次关闭面板。
 - **找消息或文件**。[会话内查找](../../src/renderer/hooks/useChatSearch.ts)在当前对话定位命中消息，能精确定位时再高亮词语。工作区文件搜索定位目录或文件中的命中位置。记录搜索见[记录列表](records_and_recording.md#3-record-列表)。索引与高亮约束见[搜索架构](../tech_docs/search_architecture.md#前端入口)。
 - [右侧工作区](../../src/renderer/components/directory-panel/DirectoryPanel.tsx)顶部工具栏承载可用工具、Agent 设置和收展操作。下方展示工作区身份与路径，Git 分支可用时作为弱提示，长分支名不挤掉工作区名称。
 - 文件树保持为主体。行高 28px，普通名称用 regular，选中名称用 medium。吸顶祖先行和目录行的文件夹图标使用同样的低饱和度。文件预览工具条优先保留操作区，再截断长文件名；窄面板可将模式切换单独换行。

@@ -1833,6 +1833,8 @@ describe('GlobalSidebar rail flyout', () => {
 
     expect(screen.getByTestId('task-center-overlay')).toBeInTheDocument();
     expect(document.querySelector('[data-history-search-overlay-panel]')).toBe(coldPanel);
+    fireEvent.click(screen.getByRole('button', { name: 'Close search test overlay' }));
+    expect(search).toHaveFocus();
   });
 
   it('consumes a Tag navigation intent when the search surface closes before content handles it', async () => {

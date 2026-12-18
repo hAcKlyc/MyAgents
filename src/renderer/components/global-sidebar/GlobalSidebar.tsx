@@ -561,6 +561,7 @@ export default memo(function GlobalSidebar({
   const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const searchOrigin = useRef<HTMLButtonElement | null>(null);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [notificationOpen, setNotificationOpen] = useState(false);
   const notificationCenter = useNotificationCenter();
@@ -1175,8 +1176,9 @@ export default memo(function GlobalSidebar({
     }
   }, [tLauncher]);
 
-  const handleSearchOpen = useCallback(() => {
+  const handleSearchOpen = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     if (!isTauriEnvironment()) return;
+    searchOrigin.current = event.currentTarget;
     closeFlyout();
     closeNotificationCenter();
     setShowFeedback(false);
@@ -1187,11 +1189,15 @@ export default memo(function GlobalSidebar({
   const handleSearchClose = useCallback(() => {
     resourceSurfaceInteractionGenerationRef.current += 1;
     setSearchOpen(false);
+    // Dismissal returns to the trigger. Opening a session owns its own focus.
+    if (searchOrigin.current?.isConnected) searchOrigin.current.focus({ preventScroll: true });
+    searchOrigin.current = null;
     if (historyTagIntent) onHistoryTagIntentConsumed?.(historyTagIntent.id);
   }, [historyTagIntent, onHistoryTagIntentConsumed]);
 
   useEffect(() => {
     if (!historyTagIntent || !isTauriEnvironment()) return;
+    searchOrigin.current = null;
     void loadHistorySearchOverlayContent();
     closeFlyout();
     closeNotificationCenter();

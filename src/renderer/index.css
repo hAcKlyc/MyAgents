@@ -524,6 +524,17 @@ html[data-color-scheme='dark'] {
   border-radius: min(var(--radius-lg), var(--space-2));
 }
 
+/* The title opens the complete history row. Tag and action buttons keep
+   their own focus indicators instead of highlighting the primary action. */
+.history-session-row:has([data-history-open]:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.history-session-row:has([data-history-open]:focus-visible) [data-history-open] {
+  outline: none;
+}
+
 /* One row surface drives both the resource and its action mask. Selection
    wins over pointer/menu focus; it remains distinct while another row hovers. */
 .global-sidebar-resource-row {
