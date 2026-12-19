@@ -737,7 +737,12 @@ describe("Chat execution selection (#685)", () => {
       await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
     });
     expect(screen.getByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.common.cancel") }));
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+    expect(mocks.input?.selectedModel).toBe("retired");
     expect(mocks.patchSession).not.toHaveBeenCalled();
+    expect(mocks.patchProject).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {
@@ -1570,6 +1575,27 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send.mock.calls[0]?.[2]).toBe(permission);
     },
   );
+
+  it('ignores an earlier adoption after the same Session starts adopting again', async () => {
+    const reads: Array<(snapshot: unknown) => void> = [];
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path === '/api/session/config'
+      ? new Promise(resolve => reads.push(resolve)) : get(path));
+    const adopted = vi.fn();
+    const view = (state: 'adopt' | 'pending') => <Harness metadata={ownedMetadata()}
+      sidecarConfigDisposition={state} onSidecarConfigAdopted={adopted} />;
+    const tab = render(view('adopt'));
+    tab.rerender(view('pending'));
+    tab.rerender(view('adopt'));
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]({ ...ownedMetadata(laterModel), success: true }));
+    expect(adopted).not.toHaveBeenCalled();
+    await act(async () => reads[1]({ ...ownedMetadata(chosenModel), success: true }));
+    expect(adopted).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByText('Send'));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBe(chosenModel);
+  });
 
   it('keeps the native default intent when adopting a running system Codex session', async () => {
     const get = mocks.get.getMockImplementation()!;

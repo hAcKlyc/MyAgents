@@ -174,14 +174,13 @@ export function restoreExternalRuntimeConfigFromMetadata(params: {
   sessionId: string;
 }): void {
   liveReportedModel = params.runtimeReportedModel || '';
-  if (params.model) {
-    const restoredModel = coerceExternalRuntimeModel(
+  if (params.model !== undefined) {
+    desiredModel = coerceExternalRuntimeModel(
       params.model,
       params.runtime,
       'restore-metadata',
       params.sessionId,
-    );
-    if (restoredModel !== undefined) desiredModel = restoredModel;
+    ) ?? '';
   }
   if (params.permissionMode) {
     const restoredPermissionMode = coerceExternalRuntimePermissionMode(

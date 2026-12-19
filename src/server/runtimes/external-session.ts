@@ -3534,12 +3534,10 @@ export async function restoreExternalSessionState(
       .find((msg) => msg.role === 'assistant' && msg.usage?.model)?.usage
       ?.model ||
     '';
-  // Rehydrate model/permission from session snapshot so a restored external
-  // Sidecar can expose the session's last known config via /api/session/config.
-  // Without this, starting an existing session with no runtime process leaves
-  // runtime-config desired state empty and adoption silently no-ops.
+  // An owned snapshot can explicitly leave the model unpinned, including on
+  // a second restore of this same Session without a module reset.
   restoreExternalRuntimeConfigFromMetadata({
-    model: meta?.model,
+    model: meta?.configSnapshotAt ? externalSnapshotModel(meta) ?? '' : meta?.model,
     permissionMode: meta?.permissionMode,
     reasoningEffort: meta?.reasoningEffort,
     runtimeReportedModel: restoredRuntimeReportedModel,
@@ -3972,8 +3970,21 @@ export function getCurrentBoundSessionId(): string {
 
 export { getExternalRuntimeDesiredModel };
 
-export function getExternalSessionModel(): string | null {
-  return getExternalRuntimeDisplayModel();
+function externalSnapshotModel(session: SessionMetadata): string | undefined {
+  const runtime = getCurrentRuntimeType();
+  if (runtime === 'dsh' && isConcreteProviderRoute(session.providerRoute))
+    return session.providerRoute.model;
+  if (runtime === 'codex' && getCurrentRuntimeSource() === 'managed-provider')
+    return session.providerExecutionIdentity?.model ?? session.model;
+  return session.model;
+}
+
+export function getExternalSessionModel(session?: SessionMetadata | null): string | null {
+  // An adopting Tab will send this value back next turn. Usage and live
+  // model reports describe execution and must not pin a Session selection.
+  return session?.configSnapshotAt
+    ? coerceExternalRuntimeModel(externalSnapshotModel(session), getCurrentRuntimeType(), 'session-config', session.id) ?? null
+    : getExternalRuntimeDisplayModel();
 }
 
 export function getExternalSessionPermissionMode(): string | null {
@@ -10168,7 +10179,9 @@ export async function prewarmExternalSession(options: {
     meta,
     { includeMcp: false },
   ).permissionMode;
-  const effectiveModel = resolvePrewarmModel(meta?.model, options.model);
+  const effectiveModel = meta?.configSnapshotAt
+    ? externalSnapshotModel(meta)
+    : resolvePrewarmModel(meta?.model, options.model);
 
   console.log(
     `[external-session] Pre-warming ${runtimeType} for session ${options.sessionId}${resumeSessionId ? ` (resume=${resumeSessionId})` : ' (fresh)'} permissionMode=${effectivePermissionMode}`,
@@ -10183,6 +10196,7 @@ export async function prewarmExternalSession(options: {
       }
       const initial: SessionStartOptions = {
         ...options,
+        model: effectiveModel,
         workerUnattended: Boolean(meta?.workerOrigin),
         sessionId: isPendingSessionId(options.sessionId) ? crypto.randomUUID() : options.sessionId,
         runtimeSource: getCurrentRuntimeSource(),

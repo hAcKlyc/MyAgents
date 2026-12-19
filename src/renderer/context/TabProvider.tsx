@@ -347,6 +347,20 @@ type WireSessionMessage = {
 
 type PersistedRestoreMode = 'initial' | 'live-recovery';
 
+// A metadata GET can outlive a desktop PATCH. Restore the history normally,
+// but never replace a newer selection committed while the read was in flight.
+function metadataAfterRead(
+  current: SessionMetadata | null,
+  before: SessionMetadata | null,
+  incoming: SessionMetadata,
+): SessionMetadata {
+  if (current?.id === incoming.id && current.configSnapshotAt &&
+      current !== before && current.configSnapshotAt >= (incoming.configSnapshotAt ?? '')) {
+    return current;
+  }
+  return incoming;
+}
+
 type PersistedRestoreLifecycle = {
   phase: 'inactive' | 'restoring' | 'ready' | 'failed';
   mode: PersistedRestoreMode;
@@ -1327,7 +1341,8 @@ export default function TabProvider({
   ]);
   const [sessionMeta, setSessionMeta] = useState<SessionMetadata | null>(null);
   const sessionMetaRef = useRef(sessionMeta);
-  sessionMetaRef.current = sessionMeta;
+  useLayoutEffect(() => { sessionMetaRef.current = sessionMeta; }, [sessionMeta]);
+  const configRefreshRef = useRef(0);
   const loadBornSessionMetadata = useCallback((bornSessionId: string) => {
     if (sessionMetaRef.current?.id === bornSessionId) return;
     void apiGetJson<{ success: boolean; session?: SessionMetadata }>(
@@ -5446,12 +5461,18 @@ export default function TabProvider({
         case 'chat:session-config-changed': {
           const id = (data as { sessionId?: string })?.sessionId;
           if (!id || !shouldAcceptInteractiveEvent(id)) break;
+          const request = ++configRefreshRef.current;
+          const before = sessionMetaRef.current;
+          // A reconnect alone does not replace this read. IM config changes
+          // do not advance the transcript revision or replay on chat:init.
+          const restoreToken = liveRevisionFenceRef.current.restoreToken;
           void apiGetJson<{ success: boolean; session?: SessionMetadata }>(
             `/sessions/${encodeURIComponent(id)}?limit=1`,
-          ).then(response => {
-            if (currentSessionIdRef.current === id && response.success && response.session?.id === id) {
-              setSessionMeta(response.session);
-            }
+          ).then(({ success, session }) => {
+            if (!success || session?.id !== id || currentSessionIdRef.current !== id ||
+                request !== configRefreshRef.current ||
+                restoreToken !== liveRevisionFenceRef.current.restoreToken) return;
+            setSessionMeta(current => metadataAfterRead(current, before, session));
           }).catch(error => console.warn('[TabProvider] Session configuration refresh failed', error));
           break;
         }
@@ -6491,6 +6512,7 @@ export default function TabProvider({
         controller,
       };
       activeRestoreRequestRef.current = restoreRequest;
+      const metadataBeforeRead = sessionMetaRef.current;
 
       const ownsCurrentRestore = (): boolean => {
         const fence = liveRevisionFenceRef.current;
@@ -6692,7 +6714,7 @@ export default function TabProvider({
         const { messages: _metaMessages, ...metaOnly } =
           response.session as SessionMetadata & { messages?: unknown };
         void _metaMessages;
-        setSessionMeta(metaOnly as SessionMetadata);
+        setSessionMeta(current => metadataAfterRead(current, metadataBeforeRead, metaOnly));
         firstUserTitleProjectionRef.current =
           response.session.titleSource === 'user' ||
           (response.session.title && response.session.title !== 'New Chat') ||

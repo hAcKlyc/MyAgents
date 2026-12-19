@@ -1899,6 +1899,59 @@ describe('TabProvider session activity ownership', () => {
     await waitFor(() => expect(readActivity().sessionId).toBe('real-delayed-upgrade'));
   });
 
+  it.each(['later refresh', 'desktop edit', 'reconnect', 'edit after reconnect', 'edit during restore'] as const)(
+    'keeps the latest Session selection across a pending config read and %s', async scenario => {
+      const sessionId = 'config-race';
+      let tab!: ReturnType<typeof useTabState>;
+      function ConfigProbe() {
+        const value = useTabState();
+        useLayoutEffect(() => { tab = value; }, [value]);
+        return null;
+      }
+      const snapshot = (model: string, revision: number) => ({
+        id: sessionId, agentDir: '/tmp/workspace', title: 'History', runtime: 'dsh',
+        runtimeSource: 'integrated' as const, model, transcriptFormat: 2 as const,
+        configSnapshotAt: new Date(revision).toISOString(), createdAt: '', lastActiveAt: '',
+      });
+      const reply = (model: string, revision: number) => Response.json({
+        success: true, session: { ...snapshot(model, revision), snapshotRevision: 1, messages: [] },
+      });
+      tauriHarness.proxyFetch.mockResolvedValueOnce(reply('initial', 1));
+      render(<TabProvider tabId="config" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening}><ConfigProbe /></TabProvider>);
+      await waitFor(() => expect(tab.sessionMeta?.model).toBe('initial'));
+
+      let finish!: (value: Response) => void;
+      tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const refresh = () => emit('chat:session-config-changed', { sessionId }, { sessionId });
+      if (scenario === 'edit during restore') {
+        act(() => { void tab.retryCurrentSessionRestore(); });
+      } else {
+        refresh();
+      }
+      await waitFor(() => expect(finish).toBeDefined());
+      if (scenario === 'reconnect' || scenario === 'edit after reconnect') {
+        // An IM model switch does not bump the transcript revision.
+        act(() => {
+          sseHarness.state.statusHandler?.('disconnected');
+          sseHarness.state.generation++;
+          sseHarness.state.statusHandler?.('connected');
+        });
+        emit('chat:init', { sessionId, transcriptFormat: 2, snapshotRevision: 1, sessionState: 'idle' });
+      }
+      if (scenario === 'later refresh') {
+        tauriHarness.proxyFetch.mockResolvedValueOnce(reply('selected', 3));
+        refresh();
+      } else if (scenario !== 'reconnect') {
+        act(() => tab.setSessionMeta(snapshot('selected', 3)));
+      }
+      if (scenario !== 'reconnect') await waitFor(() => expect(tab.sessionMeta?.model).toBe('selected'));
+      await act(async () => finish(reply('from-im', 2)));
+      expect(tab.sessionMeta?.model).toBe(scenario === 'reconnect' ? 'from-im' : 'selected');
+      expect(tab.isSessionLoading).toBe(false);
+    },
+  );
+
   it('loads the frozen metadata for an SSE-native birth after App adopts its id', async () => {
     const onSessionIdChange = vi.fn(async () => true);
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => {

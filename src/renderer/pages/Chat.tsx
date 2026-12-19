@@ -4101,7 +4101,9 @@ export default function Chat({
     // ownership for a session whose live config we never actually read.
     const adoptingSessionId = sessionId;
     const adoptingSnapshot = sessionMetaRef.current;
+    let cancelled = false;
     const isCurrentAdoption = () =>
+      !cancelled &&
       adoptingSessionId === sessionIdRef.current &&
       configDispositionRef.current === 'adopt';
 
@@ -4238,8 +4240,9 @@ export default function Chat({
     };
 
     adoptConfig();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- one-time adoption when disposition becomes 'adopt'
-  }, [isAdopt]);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one adoption per Session and adopt interval
+  }, [isAdopt, sessionId]);
 
   // Keep an anchor outside the loaded tail in a bounded reading window. The
   // live Tab continues to receive events and owns the contiguous transcript.

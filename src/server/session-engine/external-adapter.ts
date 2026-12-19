@@ -348,7 +348,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         success: true,
         runtime: getActiveRuntimeType(),
         runtimeSource: getActiveRuntimeSource(),
-        model: getExternalSessionModel(),
+        model: getExternalSessionModel(session),
         mcpServerIds: extensions.mcpServerIds,
         agentNames: extensions.agentNames,
         enabledPluginIds: extensions.enabledPluginIds,

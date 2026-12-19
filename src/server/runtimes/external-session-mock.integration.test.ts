@@ -2713,6 +2713,73 @@ describe('external SessionEngine with fake runtime', () => {
       .toEqual(['user', 'assistant', 'user', 'assistant']);
   });
 
+  it.each(['system-cli', 'managed-provider'] as const)(
+    'preserves an unpinned %s Codex snapshot through restore and prewarm with a stale Tab hint', async runtimeSource => {
+      const harness = await createHarness([], { runtimeSource, managedCodexReady: true });
+      const { snapshotRuntimeIdentity } = await import('../utils/session-snapshot');
+      const workspacePath = join(harness.home, 'workspace');
+      const metadata = createSessionMetadata(workspacePath, {
+        ...snapshotRuntimeIdentity('codex', runtimeSource), configSnapshotAt: new Date().toISOString(),
+        model: 'gpt-5.4',
+      });
+      const scenario = { type: 'desktop' } as const;
+      const sessionId = metadata.id;
+      await harness.sessionStore.saveSessionMetadata(metadata);
+      await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+      expect(harness.externalSession.getExternalRuntimeDesiredModel()).toBe('gpt-5.4');
+      await harness.sessionStore.updateSessionMetadata(sessionId, { model: undefined });
+      await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+      expect.soft(harness.externalSession.getExternalRuntimeDesiredModel()).toBe('');
+      await expect(harness.externalSession.prewarmExternalSession({
+        sessionId, workspacePath, scenario, model: 'gpt-5.5',
+      })).resolves.toMatchObject({ prewarmed: true });
+      expect(harness.runtime.effectiveModel).toBe('');
+    },
+  );
+
+  it.each([
+    ['dsh', 'integrated', 'deepseek-pro', 'deepseek-flash'],
+    ['claude-code', 'system-cli', 'opus', 'sonnet'],
+    ['codex', 'system-cli', undefined, 'gpt-5.4'],
+    ['codex', 'managed-provider', undefined, 'gpt-5.4'],
+    ['codex', 'managed-provider', 'gpt-5.5', 'gpt-5.4'],
+    ['antigravity', 'system-cli', 'gemini-flash', 'gemini-pro'],
+  ] as const)('adopts the restored %s/%s selection %s instead of last usage or a live report', async (runtimeType, runtimeSource, model, last) => {
+    const managed = runtimeSource === 'managed-provider';
+    const harness = await createHarness([{ kind: 'success', text: 'ok' }], {
+      runtimeType, runtimeSource, managedCodexReady: managed,
+      config: { providerApiKeys: { deepseek: 'synthetic-test-key' } },
+    });
+    const { managedCodexSessionIdentity } = await import('../../shared/providerExecution');
+    const { snapshotRuntimeIdentity } = await import('../utils/session-snapshot');
+    const workspace = join(harness.home, 'workspace');
+    const snapshot = createSessionMetadata(workspace, {
+      ...snapshotRuntimeIdentity(runtimeType, runtimeSource), model,
+      ...(managed ? managedCodexSessionIdentity(model) : {}),
+      ...(runtimeType === 'dsh' && model ? {
+        providerId: 'deepseek', providerRoute: { kind: 'provider' as const, providerId: 'deepseek', model },
+      } : {}),
+      configSnapshotAt: new Date().toISOString(),
+    });
+    snapshot.runtimeUsageTotals = { inputTokens: 10, outputTokens: 5, model: last };
+    await harness.sessionStore.saveSessionMetadata(snapshot);
+    await expect(harness.externalSession.restoreExternalSessionState(snapshot.id, workspace, { type: 'desktop' }))
+      .resolves.toMatchObject({ success: true });
+    const config = harness.engine.getSessionConfigSnapshot();
+    expect(config).toMatchObject({ runtime: runtimeType, runtimeSource, model: model ?? null });
+    const sent = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(snapshot.id, workspace, 'next turn'),
+      permissionMode: getMaxPermissionForRuntime(runtimeType),
+      model: config.model ?? undefined, providerRoute: snapshot.providerRoute,
+    });
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(harness.runtime.effectiveModel).toBe(model ?? '');
+    harness.runtime.emitForTest({ kind: 'model_update', model: last });
+    expect(harness.engine.getSessionConfigSnapshot().model).toBe(model ?? null);
+    expect(harness.sessionStore.getSessionMetadata(snapshot.id)?.model).toBe(model);
+  });
+
   it('resumes a healthy 0.146 Product Session with the current Host dispatcher', async () => {
     const harness = await createHarness(
       [{ kind: 'success', text: 'historical session continued' }],
