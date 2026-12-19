@@ -37,11 +37,12 @@ describe('runtime Provider projection', () => {
     expect(projectProvidersForRuntime(presets, 'dsh').map(candidate => candidate.id))
       .toEqual(['xai-sub', 'deepseek']);
     expect(projectProvidersForRuntime(presets, 'builtin').map(candidate => candidate.id))
-      .toEqual(presets.filter(candidate => candidate.id !== 'antigravity-sub').map(candidate => candidate.id));
+      .toEqual(presets.map(candidate => candidate.id));
   });
   it.each(['darwin-aarch64', 'windows-x86_64', 'linux-x86_64'])('hides Antigravity subscription on %s', platform => {
     expect(platformHiddenProviderIds(platform)).toContain('antigravity-sub');
-    const saved = PRESET_PROVIDERS.find(provider => provider.id === 'antigravity-sub')!;
+    expect(PRESET_PROVIDERS.some(candidate => candidate.id === 'antigravity-sub')).toBe(false);
+    const saved = provider('antigravity-sub', 'saved-model', ['saved-model']);
     expect(projectProvidersForRuntime([saved], 'dsh', saved.id)).toEqual([]);
     expect(isProviderModelCompatibleWithRuntime('builtin', saved, 'saved-model')).toBe(false);
   });

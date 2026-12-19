@@ -1,6 +1,6 @@
 # MyAgents 构建与发布指南
 
-本文档说明 macOS（ARM64 / x86_64）版本的构建、R2 发布、附属资源发布与完整发版流程。通用资源缓存、DSH / 原生推理 / Cuse / CLIProxy 准备机制见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)，一次性 Apple 证书与公证配置见 [macOS 分发指南](./macos_distribution_guide.md)。
+本文档说明 macOS（ARM64 / x86_64）版本的构建、R2 发布、附属资源发布与完整发版流程。通用资源缓存、DSH / 原生推理 / Cuse 准备机制见 [构建脚本与资源准备规范](../tech_docs/build_resource_preparation.md)，一次性 Apple 证书与公证配置见 [macOS 分发指南](./macos_distribution_guide.md)。
 
 ---
 
@@ -57,10 +57,10 @@ myagents-releases/
 2. **依赖与工具链检查**：核对 Rust（经 `rustup` 读取 `rust-toolchain.toml`）与 `codesign`，从主机缓存准备仓库锁定的 Node/npm。若任一目标未命中原生推理缓存，额外检查 Git、Python ≥ 3.10、CMake ≥ 3.28 与 Apple Clang（原因与缓存规则见 [构建资源准备](../tech_docs/build_resource_preparation.md#当前入口职责)）。
 3. **安装依赖与预检**：用 `npm ci` 从锁文件安装依赖，依次校验 Claude Agent SDK JS wrapper、TypeScript 和所选目标的 SDK 原生包。预检通过后才停止残留进程并清理旧产物。
 4. **按目标循环构建**：
-   - 准备当次目标的 Node、DSH（从 `src/shared/integrated-runtimes/dsh-release.json` 绑定的 GitHub Release 下载校验；本地 Dev 测试改动可用 `./build_dev.sh --dsh-source local --dsh-handoff /absolute/path`）、Cuse Skill+CLI（`prepare-cuse-bundle.mjs`）、CLIProxy（`prepare-cliproxy.mjs`）与文档/语音原生推理（`prepare-native-inference.mjs`）；
+   - 准备当次目标的 Node、DSH（从 `src/shared/integrated-runtimes/dsh-release.json` 绑定的 GitHub Release 下载校验；本地 Dev 测试改动可用 `./build_dev.sh --dsh-source local --dsh-handoff /absolute/path`）、Cuse Skill+CLI（`prepare-cuse-bundle.mjs`）与文档/语音原生推理（`prepare-native-inference.mjs`）；
    - 执行 `npm run build:assets` 生成绑定该目标 DSH 身份的业务 bundle，并在 Tauri 构建时关闭重复钩子；
    - 对目标原生资源签名，执行 Tauri Release 打包、签名、公证与 `codesign` / `stapler` / `spctl` 复验。
-5. **恢复主机 staging**：构建结束后恢复主机架构的 Node、DSH、CLIProxy 与业务 bundle。
+5. **恢复主机 staging**：构建结束后恢复主机架构的 Node、DSH 与业务 bundle。
 
 > Speech adapter 在本机冷构建时启用 `BUILD_TESTING=ON` 并运行 CTest；Apple Silicon 交叉构建 Intel 时设 `BUILD_TESTING=OFF`（标记 `NOT RUN`，不依赖 Rosetta），Intel 运行验收须在 Intel 真机完成。
 
@@ -217,4 +217,3 @@ npx tauri signer generate -w ~/.tauri/myagents.key
 - [自动更新架构](../tech_docs/auto_update.md)
 - [Bundled Node.js 运行时架构](../tech_docs/bundled_node.md)
 - [Cuse bundle](../tech_docs/cuse_bundle.md)
-- [CLIProxy 操作手册](../tech_docs/managed_cliproxy.md)

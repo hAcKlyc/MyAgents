@@ -14,7 +14,6 @@ import Settings from "./SettingsPage";
 
 const settingsMocks = vi.hoisted(() => ({
   linux: false,
-  statusChanged: undefined as (() => void) | undefined,
   config: {} as AppConfig,
   spaceAvailable: true,
   updateConfig: vi.fn(),
@@ -45,7 +44,6 @@ const visionProvider = {
 } as Provider;
 const stableProviders = [visionProvider,
   { ...visionProvider, id: 'codex-sub', name: 'Codex' },
-  { ...visionProvider, id: 'antigravity-sub', name: 'Antigravity' },
 ];
 const stableProjects: Project[] = [];
 const stableApiKeys = { "vision-provider": "configured-key" };
@@ -151,26 +149,13 @@ vi.mock("@/api/recording", () => ({
 
 vi.mock('@/utils/desktopPlatform', () => ({
   isLinuxDesktop: () => settingsMocks.linux,
-  getPlatformHiddenProviderIds: () => settingsMocks.linux ? ['codex-sub', 'antigravity-sub'] : [],
+  getPlatformHiddenProviderIds: () => settingsMocks.linux ? ['codex-sub', 'antigravity-sub'] : ['antigravity-sub'],
 }));
-vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async (event, listener) => {
-  if (event === 'cliproxy:changed') settingsMocks.statusChanged = listener;
-}) }));
-
-
-const healthyStatus = {
-  policy: { mode: 'enabled', usable: true, revision: 1 },
-  component: { version: '8.0.13', phase: 'installed', source: 'updated' },
-  update: { phase: 'idle' },
-  active: { generation: 'account-1', status: 'connected' }, candidate: null,
-  instances: { active: 'running', candidate: 'stopped' }, cleanup: null,
-  models: [], modelsStale: false,
-};
+vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn() }));
 
 describe('proxy scope remains user configuration', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
-    settingsMocks.statusChanged = undefined;
     settingsMocks.config = { ...DEFAULT_CONFIG, agents: [],
       proxySettings: { ...PROXY_DEFAULTS, enabled: true, scope: {
         mode: 'custom', generalRequests: true,
@@ -179,7 +164,6 @@ describe('proxy scope remains user configuration', () => {
     };
     settingsMocks.apiPostJson.mockResolvedValue({ success: true, data: { models: [] } });
     settingsMocks.invoke.mockImplementation(async (command) => {
-      if (command === 'cmd_cliproxy_status') return healthyStatus;
       if (command === 'cmd_detect_runtimes') return {
         builtin: { installed: true }, dsh: { installed: true },
         antigravity: { installed: false },
@@ -191,20 +175,12 @@ describe('proxy scope remains user configuration', () => {
   });
 
   it.each(['settings', 'capabilities'] as const)(
-    '%s keeps selections while hidden and while CLIProxy status loads, disappears and recovers',
+    '%s preserves saved scopes without contacting retired services',
     async (mode) => {
-      let resolveStatus!: (value: typeof healthyStatus) => void;
-      const pending = new Promise<typeof healthyStatus>(resolve => { resolveStatus = resolve; });
-      settingsMocks.invoke.mockImplementation(async command => command === 'cmd_cliproxy_status' ? pending : undefined);
       const view = render(<ToastProvider><Settings mode={mode} initialSection={mode === 'settings' ? 'about' : 'mcp'} isActive={false} /></ToastProvider>);
       expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
-      await act(async () => { resolveStatus(healthyStatus); });
-      expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
-      settingsMocks.invoke.mockResolvedValue({ ...healthyStatus, policy: { ...healthyStatus.policy, usable: false }, active: null });
-      await act(async () => { settingsMocks.statusChanged?.(); });
-      expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
-      settingsMocks.invoke.mockResolvedValue(healthyStatus);
-      await act(async () => { settingsMocks.statusChanged?.(); });
+      await act(async () => { await Promise.resolve(); });
+      expect(settingsMocks.invoke.mock.calls.some(([command]) => String(command).includes('cliproxy'))).toBe(false);
       view.rerender(<ToastProvider><Settings mode={mode} initialSection={mode === 'settings' ? 'about' : 'mcp'} isActive /></ToastProvider>);
       expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
     },
@@ -223,14 +199,14 @@ describe('proxy scope remains user configuration', () => {
       providerIds: ['antigravity-sub', 'codex-sub', 'temporarily-unloaded'] };
     render(<ToastProvider><Settings mode="settings" initialSection="proxy" isActive /></ToastProvider>);
     fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
-    expect(screen.getByRole('checkbox', { name: /antigravity-sub/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByRole('checkbox', { name: /antigravity-sub/ })).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: /Vision Provider/ }));
     fireEvent.click(screen.getByRole('checkbox', { name: /General network requests/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(settingsMocks.patchProxySettings).toHaveBeenCalledWith({ scope: {
       mode: 'custom', generalRequests: true,
       providerIds: ['antigravity-sub', 'codex-sub', 'temporarily-unloaded', 'vision-provider'], runtimeIds: [],
-    } }, ['vision-provider', 'codex-sub', 'antigravity-sub']));
+    } }, ['vision-provider', 'codex-sub']));
   });
   it('keeps an unchanged All scope and honors explicit provider deselection', async () => {
     settingsMocks.config.proxySettings!.scope = { mode: 'all' };
@@ -239,13 +215,13 @@ describe('proxy scope remains user configuration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(settingsMocks.patchProxySettings).toHaveBeenCalledWith({ scope: { mode: 'all' } },
-      ['vision-provider', 'codex-sub', 'antigravity-sub']);
+      ['vision-provider', 'codex-sub']);
     fireEvent.click(screen.getByRole('button', { name: 'Custom' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: /antigravity-sub/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /codex-sub/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(settingsMocks.patchProxySettings).toHaveBeenCalledWith({ scope: {
-      mode: 'custom', generalRequests: true, providerIds: ['vision-provider', 'codex-sub'], runtimeIds: ['claude-code', 'codex', 'antigravity'],
-    } }, ['vision-provider', 'codex-sub', 'antigravity-sub']);
+      mode: 'custom', generalRequests: true, providerIds: ['vision-provider'], runtimeIds: ['claude-code', 'codex', 'antigravity'],
+    } }, ['vision-provider', 'codex-sub']);
   });
 
 });

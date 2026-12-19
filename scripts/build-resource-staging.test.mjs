@@ -11,10 +11,8 @@ const buildDev = readFileSync(resolve(repoRoot, 'build_dev.sh'), 'utf8');
 test('Cargo build inputs use the invocation checkout rather than cached compilation paths', () => {
   // A cached build-script executable may have been compiled in a removed or
   // still-existing checkout. Neither may supply inputs for the current build.
-  for (const file of ['src-tauri/build.rs', 'src-tauri/build_cliproxy.rs']) {
-    const source = withoutComments(readFileSync(resolve(repoRoot, file), 'utf8'));
-    assert.doesNotMatch(source, /(?:env|option_env)!\s*\(\s*"CARGO_MANIFEST_DIR"/, file);
-  }
+  const source = withoutComments(readFileSync(resolve(repoRoot, 'src-tauri/build.rs'), 'utf8'));
+  assert.doesNotMatch(source, /(?:env|option_env)!\s*\(\s*"CARGO_MANIFEST_DIR"/);
 });
 
 const buildDevWindows = readFileSync(
@@ -106,7 +104,7 @@ test('macOS dev checkout initialization precedes dependency work even from anoth
   writeFileSync(join(caller, 'package.json'), 'caller dependencies');
   // Execute the actual entrypoint initialization, stopping before tools/env or
   // resource preparation so this regression never mutates a real checkout.
-  const initialization = buildDev.slice(0, buildDev.indexOf('CLIPROXY_BUILD_ONLY='));
+  const initialization = buildDev.slice(0, buildDev.indexOf('BUILD_ONLY='));
   const script = join(checkout, 'build_dev.sh');
   writeFileSync(script, `${initialization}\ncat package.json\n`);
   const result = spawnSync('bash', [script], { cwd: caller, encoding: 'utf8' });
@@ -680,7 +678,7 @@ test('every setup, dev, and release entry point delegates native resources to on
   );
   assert.match(
     packageJson.scripts['tauri:dev'],
-    /^node scripts\/prepare-cliproxy\.mjs && npm run prepare:native-inference && npm run verify:dsh-runtime && npm run verify:dsh-runtime:fresh && tauri dev$/,
+    /^npm run prepare:native-inference && npm run verify:dsh-runtime && npm run verify:dsh-runtime:fresh && tauri dev$/,
   );
   assert.match(nativeResourceScript, /prepare-document-processing\.mjs/);
   assert.match(nativeResourceScript, /prepare-speech-inference\.mjs/);
@@ -874,12 +872,15 @@ test('all native build entrypoints prepare Cuse for the explicit target', () => 
 });
 
 
-test('setup, local builds and CI share signed CLIProxy preparation without a publication cache', () => {
-  for (const name of ['setup.sh', 'setup_windows.ps1', 'build_dev.sh', 'build_dev_win.ps1', 'build_macos.sh', 'build_windows.ps1', '.github/workflows/test.yml']) {
-    const text = readFileSync(resolve(repoRoot, name), 'utf8');
-    assert.match(text, /scripts[\\/]prepare-cliproxy\.mjs/, name);
-    assert.doesNotMatch(text, /package-cliproxy-component\.mjs["']? stage|cliproxy-cache[\\/]distribution/, name);
+test('builds and packaging exclude the retired subscription component', () => {
+  for (const name of ['package.json', 'setup.sh', 'setup_windows.ps1', 'build_dev.sh', 'build_dev_win.ps1', 'build_macos.sh', 'build_windows.ps1', '.github/workflows/test.yml', 'src-tauri/build.rs', 'src-tauri/tauri.conf.json', 'src-tauri/tauri.windows.conf.json', 'src-tauri/tauri.macos.conf.json']) {
+    const path = resolve(repoRoot, name);
+    if (name === 'src-tauri/tauri.macos.conf.json' && !existsSync(path)) continue;
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /cliproxy|cli-proxy-api/i, name);
   }
+});
+
+test('speech resources build and run native tests on supported targets', () => {
   assert.match(speechResourceScript, /-DBUILD_TESTING=\$\{speechNativeTestPlan\(target\)\.buildTesting\}/);
   assert.match(speechResourceScript, /runSpeechNativeTests\(\{ target, buildDir: adapterBuild/);
 });
@@ -954,16 +955,13 @@ case "$1" in
     [[ "$TEST_FAIL_DSH" != "1" ]] || exit 23
     printf '%s' "$5" > "$PROJECT_DIR/dsh.target"
     ;;
-  "$PROJECT_DIR/scripts/prepare-cliproxy.mjs")
-    printf '%s' "$2" > "$PROJECT_DIR/cliproxy.target"
-    ;;
   *) exit 2 ;;
 esac`);
       executable(join(tools, 'npm'), `
 [[ "$*" == "run build:assets" ]] || exit 2
 [[ "$(cat "$PROJECT_DIR/node.target")" == "$(cat "$PROJECT_DIR/dsh.target")" ]] || exit 3
 cp "$PROJECT_DIR/dsh.target" "$PROJECT_DIR/assets.target"`);
-      for (const resource of ['node', 'dsh', 'assets', 'cliproxy']) {
+      for (const resource of ['node', 'dsh', 'assets']) {
         writeFileSync(join(root, `${resource}.target`), scenario.previous);
       }
       const result = spawnSync('bash', ['-c', `set -e\n${restore}`], {
@@ -973,7 +971,7 @@ cp "$PROJECT_DIR/dsh.target" "$PROJECT_DIR/assets.target"`);
         },
       });
       assert.equal(result.status, scenario.failDsh ? 23 : 0, result.stderr);
-      for (const resource of ['node', 'dsh', 'assets', 'cliproxy']) {
+      for (const resource of ['node', 'dsh', 'assets']) {
         const expected = scenario.failDsh && resource !== 'node' ? scenario.previous : scenario.target;
         assert.equal(readFileSync(join(root, `${resource}.target`), 'utf8'), expected, resource);
       }

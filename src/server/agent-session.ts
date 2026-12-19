@@ -65,7 +65,6 @@ import { planRetraction } from './utils/message-retraction';
 import { classifyBuiltinSdkTerminalResult, type TransientProviderTextRetryDecision } from './session-core/turn-result-policy';
 import { diagnoseSdkSubprocessFailure } from './utils/sdk-subprocess-diagnostics';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
-import { assertManagedProviderPrepared, getPreparedModelPolicy, ManagedProxyError, prepareProviderBinding, type PreparedProvider } from './utils/managed-proxy-binding';
 import { InactivityWatchdog } from './utils/inactivity-watchdog';
 import {
   SESSION_PLANS_GITIGNORE_PATTERN,
@@ -278,7 +277,7 @@ import {
   SESSION_BOUND_CHANNEL_DELIVERY,
   type TurnChannelDelivery,
 } from './session-core/channel-delivery';
-import { isProviderSuspended, normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
+import { normalizeClaudeTranscriptCleanupPeriodDays, SUBSCRIPTION_PROVIDER_ID, type ProxySettings } from '../shared/config-types';
 import {
   LOCAL_COMMAND_OUTPUT_TAG,
   SYSTEM_REMINDER_CLOSE,
@@ -296,7 +295,7 @@ export type {
   MessageWire,
   PermissionMode,
 } from './builtin-session/types';
-import type { ProviderEnv } from './provider-types';
+import { assertProviderEnvAvailable, hasRetiredProviderSnapshot, isRetiredProviderEnv, RETIRED_PROVIDER_MESSAGE, type ProviderEnv } from './provider-types';
 export { stripPlaywrightResults } from './builtin-session/transcript-persistence';
 export { runSerializedSessionMutation } from './builtin-session/lifecycle';
 import {
@@ -2266,8 +2265,6 @@ function maybeSurfaceInFlightAtAssistantTurnStart(reason: string): void {
 }
 
 /** 中止持久 session：唤醒所有被阻塞的 Promise */
-let managedQueryController: AbortController | undefined;
-
 function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {}): void {
   const abortedTurnId = getBuiltinCurrentTurnQueueId() ?? undefined;
   const notifyPendingRequests = options.notifyPendingRequests ?? true;
@@ -2275,7 +2272,6 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
   // This is the only abort-request write path. The lifecycle owner flips the
   // flag; this facade performs the cross-owner cleanup chain below.
   requestAbort();
-  managedQueryController?.abort();
   // A rejected resume already owns the terminal result, including local
   // inputs awaiting rollback. A later reset joins its cleanup below via
   // awaitSessionTermination and must leave those observers intact.
@@ -3632,19 +3628,6 @@ export async function setSessionModel(model: string, opts?: { imConfigSync?: boo
         abortPersistentSession();
         schedulePreWarm();
       }
-    }
-    return;
-  }
-
-  // A proxy lease admits one model and bakes its aliases into this Query.
-  // A live setModel would bypass the new model's Rust admission decision.
-  if (configState.currentProviderEnv?.endpointSource) {
-    if (lifecycleState.query) {
-      scheduleDeferredRestart('provider');
-      applyDeferredRestartIfNeeded();
-    } else if (managedQueryController) {
-      managedQueryController.abort();
-      schedulePreWarm();
     }
     return;
   }
@@ -6271,25 +6254,13 @@ export function buildClaudeSessionEnv(
   // "host owns auth", which blocks fallback to the local Claude Code
   // subscription store. Anthropic-sub must leave this unset so CC owns OAuth.
   const effectiveProviderEnv = providerEnv ?? configState.currentProviderEnv;
-  assertManagedProviderPrepared(effectiveProviderEnv);
-  const boundModelPolicy = getPreparedModelPolicy(effectiveProviderEnv);
-  if (boundModelPolicy && modelOverride && modelOverride !== boundModelPolicy.id) {
-    throw new ManagedProxyError('binding_model_mismatch', '执行模型与本次订阅连接不匹配');
-  }
-  if (boundModelPolicy) {
-    // This Query uses only its local binding. Preserve native subscriptions'
-    // inherited login behavior elsewhere, while sealing every alternate auth
-    // input here against the SDK's parent-environment overlay.
-    for (const key of CC_AUTH_ENV_VARS_TO_SEAL) env[key] = '';
-    env.CLAUDE_CODE_USE_BEDROCK = '';
-    env.CLAUDE_CODE_USE_VERTEX = '';
-    env.CLAUDE_CODE_USE_FOUNDRY = '';
-  }
   const effectiveProviderId = opts?.providerId
     ?? effectiveProviderEnv?.providerId
     ?? (providerEnv === undefined
       ? getSessionProviderId() ?? SUBSCRIPTION_PROVIDER_ID
       : (!effectiveProviderEnv?.baseUrl && !effectiveProviderEnv?.apiKey ? SUBSCRIPTION_PROVIDER_ID : ''));
+
+  assertProviderEnvAvailable(effectiveProviderEnv, effectiveProviderId);
 
   // The host owns TokenDance attribution, including imported/shared keys.
   // Replace case-insensitive duplicates without changing other custom headers
@@ -6405,7 +6376,7 @@ export function buildClaudeSessionEnv(
   const resolvedModel = modelOverride ?? configState.currentModel;
   const aliases = resolveSessionModelAliases(effectiveProviderEnv?.modelAliases, resolvedModel);
   const resolveContextLength = (model: string | undefined): number | undefined => (
-    boundModelPolicy && model === boundModelPolicy.id ? boundModelPolicy.contextLength ?? undefined : opts?.contextWindowSnapshot
+    opts?.contextWindowSnapshot
       ? lookupSnapshotModelContextLength(opts.contextWindowSnapshot, model)
       : lookupProviderModelContextLength(model, effectiveProviderId)
   );
@@ -6468,10 +6439,6 @@ export function buildClaudeSessionEnv(
   // case (primary model hits its own 128K ceiling) is what this fixes;
   // sub-agents on a smaller window would be further over-capped, not
   // under-capped.
-  if (boundModelPolicy) {
-    if (boundModelPolicy.maxOutputTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(boundModelPolicy.maxOutputTokens);
-    else env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '';
-  }
   const modelContextLength = resolveContextLength(resolvedModel);
   if (modelContextLength && modelContextLength > 0) {
     env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(modelContextLength);
@@ -6481,8 +6448,7 @@ export function buildClaudeSessionEnv(
     // SDK's built-in default (MODEL_CONTEXT_WINDOW_DEFAULT=200K) applies,
     // exactly per product requirement #4. Logging only when a model is
     // actually set — empty configState.currentModel at pre-warm is a normal startup state.
-    if (boundModelPolicy) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '';
-    else delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     if (resolvedModel) {
       console.log(`[env] No contextLength found for model=${resolvedModel} — SDK default 200K applies`);
     }
@@ -10685,9 +10651,13 @@ export function retryBuiltinUserMessage(
 ): Promise<import('./session-engine/types').CapabilityOperationResult> {
   return runSerializedSessionMutation(async () => {
     const meta = getCurrentProductSessionMetadata();
-    const providerId = isConcreteProviderRoute(meta?.providerRoute) ? meta.providerRoute.providerId : meta?.providerId;
-    if (isProviderSuspended(providerId ?? configState.currentProviderEnv?.providerId)) {
-      return { success: false, status: 409, error: 'Antigravity 订阅暂不可用，请选择其他模型供应商。' };
+    if (hasRetiredProviderSnapshot(meta)) {
+      return { success: false, status: 409, error: RETIRED_PROVIDER_MESSAGE };
+    }
+    // A picker edit can precede the next live binding. Retry replays against
+    // that binding, so fail before rewinding any history while it is stale.
+    if (isRetiredProviderEnv(configState.currentProviderEnv)) {
+      return { success: false, status: 409, error: 'Antigravity 订阅已下线，请重新打开会话后重试。' };
     }
     const target = getBuiltinMessages().find(row => row.id === userMessageId && row.role === 'user');
     const failure = target && await retrySourceFailure(target, meta?.id, guardQuotes);
@@ -11181,7 +11151,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   const queryInitialCompletionTerminal = getLastSessionCompletionTerminal();
   const queryProductSessionId = sessionId;
   const inputTrace: BuiltinInputTrace = { productSessionId: queryProductSessionId };
-  const bindingController = new AbortController();
   // A Query launched from an explicit rewind boundary creates a sibling
   // native branch. The CLI does not publish that sibling as its durable
   // resumable head until the streaming input closes and the Query exits.
@@ -11192,7 +11161,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let rewindInputGate: RewoundQueryInputGate | undefined;
   let deferredRewindResult: BuiltinSdkResultMessage | null = null;
   let queryExitFailed = false;
-  let preparedProvider: PreparedProvider | undefined;
   let needsQueuedInputReplay = false;
 
   let explicitResumeAt: string | undefined;
@@ -11255,20 +11223,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       ];
       assertQueryModelRoutesCompatible(provider as unknown as Provider, configState.currentProviderEnv, routedModels);
     }
-    if (configState.currentProviderEnv?.endpointSource) managedQueryController = bindingController;
-    preparedProvider = await prepareProviderBinding({
-      providerEnv: configState.currentProviderEnv,
-      model: configState.currentModel ?? '',
-      controller: bindingController,
-      onDrain: () => {
-        scheduleDeferredRestart('provider');
-        applyDeferredRestartIfNeeded();
-      },
-    });
-    if (lifecycleState.abortRequested) bindingController.abort();
-    bindingController.signal.throwIfAborted();
-    const boundModelPolicy = getPreparedModelPolicy(preparedProvider.providerEnv);
-    const env = buildClaudeSessionEnv(preparedProvider.providerEnv, undefined, {
+    if (lifecycleState.abortRequested) throw new Error('STARTUP_ABORTED_BY_STOP');
+    const env = buildClaudeSessionEnv(configState.currentProviderEnv, undefined, {
       bridgeToken: activeSessionBridgeToken ?? undefined,
       providerId: launchProviderId,
       contextWindowSnapshot: launchContextWindowSnapshot,
@@ -11496,7 +11452,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       metadata: workerMetadata,
       scenario: currentScenario,
     }, Boolean(resumeFrom || forkMode || effectiveResumeAt));
-    const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace,
+    const promptGen = messageGenerator(rewindInputGate, inputTrace,
       () => { needsQueuedInputReplay = true; }, workersCursor, effectiveResumeAt ? resumeRetirement.signal : undefined);
     if (effectiveResumeAt) {
       if (!reloadAnchor) explicitResumeAt = effectiveResumeAt;
@@ -11546,11 +11502,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const isClaudeModel = modelLower.includes('sonnet-4') || modelLower.includes('sonnet-5')
       || modelLower.includes('opus-4') || modelLower.includes('opus-5')
       || modelLower.includes('fable-5') || modelLower.includes('mythos-5');
-    const isOfficialAnthropicApi = !configState.currentProviderEnv?.endpointSource && (!configState.currentProviderEnv?.baseUrl || (() => {
+    const isOfficialAnthropicApi = !configState.currentProviderEnv?.baseUrl || (() => {
       try { return new URL(configState.currentProviderEnv.baseUrl!).host === 'api.anthropic.com'; }
       catch { return false; }
-    })());
-    const thinkingConfig = (boundModelPolicy?.thinking ?? (isOfficialAnthropicApi || isClaudeModel))
+    })();
+    const thinkingConfig = isOfficialAnthropicApi || isClaudeModel
       ? { type: 'adaptive' as const }
       : { type: 'disabled' as const };
 
@@ -11605,7 +11561,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const channelPrompt = await readChannelPromptOptions();
     appliedBuiltinChannelPrompt = channelPromptFingerprint(channelPrompt);
     const commonQueryOptions = {
-      ...(configState.currentProviderEnv?.endpointSource ? { abortController: bindingController } : {}),
       enableFileCheckpointing: true,
       thinking: thinkingConfig,
       ...(sdkEffort !== undefined ? { effort: sdkEffort } : {}),
@@ -13795,7 +13750,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           }
         }
       } else if (sdkMessage.type === 'result') {
-        await preparedProvider?.reportTerminal(sdkMessage.subtype === 'success');
         const resultMessage = sdkMessage as BuiltinSdkResultMessage;
         if (explicitResumeAt && resultMessage.num_turns === 0
           && classifyBuiltinSdkTerminalResult({
@@ -13835,7 +13789,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   } catch (error) {
     queryExitFailed = true;
     if (rewindInputGate) retireRewoundQueryInput(rewindInputGate);
-    await preparedProvider?.reportTerminal(false);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
     // (issue #174) Pre-launch abort sentinel — clean exit, not a real error.
     // Skip the loud session-error log + the all-recovery branches below;
@@ -14108,11 +14061,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     releaseBuiltinMcpAdmissionOwner();
     configState.currentCapabilitySnapshot = null;
     try { session?.close(); } catch { /* subprocess 可能已退出 */ }
-    if (managedQueryController === bindingController) managedQueryController = undefined;
-    await preparedProvider?.release().catch(() => {
-      console.warn('[cliproxy] Query binding release was not confirmed');
-    });
-
     // PRD #124: unregister the bridge token now that the SDK subprocess
     // has exited. If the session restarts, `startStreamingSession` mints
     // a fresh token (freshToken: true) so late requests from this dying
@@ -14329,7 +14277,6 @@ async function waitForTurnTerminalOrInputRetirement(
 }
 
 async function* messageGenerator(
-  preparedProvider: PreparedProvider,
   rewindInputGate?: RewoundQueryInputGate,
   inputTrace?: BuiltinInputTrace,
   requestInputReplay?: () => void,
@@ -14407,38 +14354,6 @@ async function* messageGenerator(
     };
     if (requeueRetiredInput()) return;
     beginPromotedItem(item);
-    traceBuiltinInputProgress('provider-wait', inputTrace);
-    try {
-      await preparedProvider.beforeTurn();
-    } catch (error) {
-      if (isPromotedItemCanceled(item.id)) {
-        await rejectPromotedMessageBeforeDispatch(item, {
-          accepted: false,
-          code: 'dispatch_canceled',
-          error: 'Queue item was cancelled',
-          rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
-        });
-        continue;
-      }
-      if (error instanceof ManagedProxyError && error.code === 'draining') {
-        // Admission has not reached the SDK. Keep the existing queue item for
-        // the replacement Query; its cancellation and delivery IDs stay intact.
-        requeuePromotedItemBeforeSdkDispatch(item);
-        scheduleDeferredRestart('provider');
-        applyDeferredRestartIfNeeded();
-        traceBuiltinInputProgress('input-retired', inputTrace);
-        return;
-      }
-      await rejectPromotedMessageBeforeDispatch(item, {
-        accepted: false,
-        error: error instanceof Error ? error.message : '托管订阅连接不可用',
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
-      });
-      scheduleDeferredRestart('provider');
-      applyDeferredRestartIfNeeded();
-      traceBuiltinInputProgress('input-retired', inputTrace);
-      return;
-    }
     // Cancellation wins before any replacement path can requeue and erase its token.
     if (isPromotedItemCanceled(item.id)) {
       await rejectPromotedMessageBeforeDispatch(item, {
@@ -14449,7 +14364,6 @@ async function* messageGenerator(
       });
       continue;
     }
-    traceBuiltinInputProgress('provider-ready', inputTrace);
     const promotedQuery = lifecycleState.query;
     let desiredCapabilities: EffectiveProjectCapabilitySnapshot;
     try {

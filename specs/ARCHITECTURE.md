@@ -262,7 +262,6 @@ ACK 只确认投递。消息可以仍在排队，不能据此推断模型已开�
 | Integrated DSH | Session Sidecar 适配层 + 独立 DSH 进程，DSH 管原生会话/工具/子 Agent，Host 管产品状态与权限交互 | [DSH 集成](./tech_docs/myagents_dsh_integrated_runtime.md) |
 | External Runtime | Node 负责托管 Codex 与外部 CLI（Claude Code、Codex、Antigravity）的执行适配和事件归一化 | [多 Runtime 适配](./tech_docs/multi_agent_runtime.md) |
 | Provider / OpenAI Bridge | Node + Rust 凭据管理，供应商路由解析与协议转换 | [第三方 Provider](./tech_docs/third_party_providers.md) |
-| 托管 CLIProxy | [构建开关](../src/shared/managed-cliproxy-available.json)控制 Antigravity 订阅，当前暂停。启用时由 Rust 管理进程与租约，CLIProxy 处理 OAuth 和协议转换。系统 Antigravity CLI 独立运行 | [托管 CLIProxy](./tech_docs/managed_cliproxy.md) |
 | 网络代理 | 区分供应商请求与通用网络。DSH 模型请求由 Host 提供请求级策略，Shell 与 Web 走通用策略 | [代理配置](./tech_docs/proxy_config.md) |
 | System Prompt | Node，产品基础提示、工作区指令与逐轮隐藏消息分层组装 | [Prompt](./tech_docs/system_prompt_architecture.md)、[Reminder](./tech_docs/system_reminder_protocol.md) |
 

@@ -108,7 +108,6 @@ MyAgents 是以本地工作区为中心的桌面 AI Agent 应用（Apache-2.0）
 | Windows 路径、进程 / CSP / WebView2 | `specs/tech_docs/windows_platform.md`。按需追加 `specs/tech_docs/windows_ai_review_traps.md` 或 `specs/tech_docs/windows_cross_platform_review.md` |
 | 内置 Node、npm、各进程的查找与回退 | `specs/tech_docs/bundled_node.md` |
 | 第三方 Provider | `specs/tech_docs/third_party_providers.md` |
-| 托管 CLIProxy | `specs/tech_docs/managed_cliproxy.md` |
 | 网络代理 | `specs/tech_docs/proxy_config.md` |
 | 桌面搜索、会话历史检索与索引 | `specs/tech_docs/search_architecture.md` |
 | 国际化 | `specs/tech_docs/i18n_architecture.md` |

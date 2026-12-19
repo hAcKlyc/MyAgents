@@ -134,7 +134,6 @@ echo -e "${BLUE}[6/6] 准备离线文档与语音推理资源${NC}"
 if [[ "$(uname -s)" == "Linux" ]]; then
     "${PROJECT_DIR}/build_linux.sh" --prepare
 else
-    node "${PROJECT_DIR}/scripts/prepare-cliproxy.mjs"
     node "${PROJECT_DIR}/scripts/prepare-native-inference.mjs"
 fi
 echo -e "${GREEN}✓ 原生推理资源 ready${NC}"

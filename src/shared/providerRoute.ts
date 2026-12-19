@@ -2,9 +2,8 @@ import type { Provider, ProviderVerifyStatus } from './config-types';
 import {
   isBuiltinSubscriptionProviderId,
   isProviderEnabled,
-  isProviderSuspended,
+  isRetiredProviderId,
   XAI_SUBSCRIPTION_PROVIDER_ID,
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   type BuiltinSubscriptionProviderId,
 } from './config-types';
 
@@ -40,8 +39,8 @@ export interface ProviderRouteCredentialState {
 
 type ProviderForRoute = Pick<Provider, 'id' | 'type' | 'models' | 'enabled'>;
 
-function nonEmpty(value: string | null | undefined): string | undefined {
-  const trimmed = value?.trim();
+function nonEmpty(value: unknown): string | undefined {
+  const trimmed = typeof value === 'string' ? value.trim() : undefined;
   return trimmed ? trimmed : undefined;
 }
 
@@ -58,11 +57,11 @@ export function hasProviderRouteCredential(
   provider: ProviderForRoute,
   credentials: ProviderRouteCredentialState,
 ): boolean {
-  if (isProviderSuspended(provider.id)) return false;
+  if (isRetiredProviderId(provider.id)) return false;
   if (provider.type === 'subscription') {
     if (!isBuiltinSubscriptionProviderId(provider.id)) return false;
     const status = credentials.verifyStatus?.[provider.id];
-    if (provider.id === XAI_SUBSCRIPTION_PROVIDER_ID || provider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
+    if (provider.id === XAI_SUBSCRIPTION_PROVIDER_ID) {
       return status?.status === 'valid';
     }
     return (

@@ -90,6 +90,6 @@ sudo apt remove myagents   # 卸载保留 ~/.myagents 用户数据与工作区
 
 ## 当前功能边界
 
-- **暂未支持**：托管 Codex 安装、CLIProxy / Antigravity 组件、悬浮球/桌宠与 Cuse 桌面控制（Cuse 在 Linux staging 中主动省略）。
+- **暂未支持**：托管 Codex 安装、悬浮球/桌宠与 Cuse 桌面控制（Cuse 在 Linux staging 中主动省略）。
 - **UI 与配置保护**：Linux 过滤上述内置 Provider 并隐藏桌宠入口（旧桌宠路由跳转至关于页），但不修改或删除用户配置文件中既有条目；保存代理范围或排序时，在配置锁内从磁盘最新状态保留隐藏项。普通 API Provider 与用户自装 CLI Runtime 行为不变。
 - **托管浏览器**：安装包仅含控制代码，由 Rust 按需下载官方有头 Chromium 包。

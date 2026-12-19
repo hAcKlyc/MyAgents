@@ -338,7 +338,6 @@ pub async fn cmd_shutdown_for_update(
             "[sidecar] Shutdown for update requested".to_string(),
         );
         let _guard = begin_update_shutdown()?;
-        crate::cliproxy::quiesce_for_update().await.map_err(|error| error.message)?;
         shutdown_for_update_verified(&app_handle, &state)
     }
 }
@@ -1153,7 +1152,7 @@ pub fn cmd_copy_folder_to_templates(
 
 // ============= Admin Agent Sync =============
 
-const ADMIN_AGENT_VERSION: &str = "31";
+const ADMIN_AGENT_VERSION: &str = "32";
 
 /// Helper-bundled paths (relative to `~/.myagents/`) that previous versions
 /// shipped but that have since been retired.
@@ -1270,7 +1269,7 @@ fn sync_admin_agent_blocking<R: Runtime>(app_handle: AppHandle<R>) -> Result<boo
 // matching exclusion list in src/server/index.ts::seedBundledSkills
 // MUST be kept in sync (comment there points back here).
 
-const SYSTEM_SKILLS_VERSION: &str = "70";
+const SYSTEM_SKILLS_VERSION: &str = "71";
 
 /// One process-wide transaction owner for the versioned system-skill
 /// snapshot. Startup automation and ConfigProvider may request convergence at
@@ -2024,7 +2023,7 @@ mod system_skills_tests {
 
     #[test]
     fn system_skill_version_keeps_cuse_and_product_skills_aligned() {
-        assert_eq!(SYSTEM_SKILLS_VERSION, "70");
+        assert_eq!(SYSTEM_SKILLS_VERSION, "71");
         assert!(SYSTEM_SKILLS.contains(&"cuse"));
         assert!(!REQUIRED_SYSTEM_SKILLS.contains(&"cuse"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-alignment"));
@@ -2281,7 +2280,7 @@ mod system_skills_tests {
 
     #[test]
     fn helper_routes_product_knowledge_diagnosis_and_tool_install() {
-        assert_eq!(ADMIN_AGENT_VERSION, "31");
+        assert_eq!(ADMIN_AGENT_VERSION, "32");
         let helper = include_str!("../../bundled-agents/myagents_helper/CLAUDE.md");
         let support =
             include_str!("../../bundled-agents/myagents_helper/.claude/skills/support/SKILL.md");

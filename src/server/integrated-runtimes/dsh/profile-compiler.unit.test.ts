@@ -149,20 +149,10 @@ describe("DSH ModelExecutionProfile compiler", () => {
     });
   });
 
-  it("compiles Grok OAuth and only a prepared Antigravity endpoint", () => {
+  it("compiles Grok OAuth using OpenAI Responses", () => {
     expect(compileDshModelExecutionProfile({
       provider: preset("xai-sub"), modelId: "grok-4.5",
     })).toMatchObject({ api: "openai-responses", provider: "xai-sub" });
-    const antigravity = preset("antigravity-sub");
-    antigravity.models = [{ model: "gemini-example", modelName: "Gemini", modelSeries: "gemini" }];
-    expect(() => compileDshModelExecutionProfile({ provider: antigravity, modelId: "gemini-example" }))
-      .toThrow(/current Host-owned binding/);
-    expect(compileDshModelExecutionProfile({
-      provider: antigravity, modelId: "gemini-example", preparedBaseUrl: "http://127.0.0.1:40123",
-    })).toMatchObject({ api: "anthropic-messages", baseUrl: "http://127.0.0.1:40123" });
-    expect(() => compileDshModelExecutionProfile({
-      provider: preset("zhipu"), modelId: "glm-5.3", preparedBaseUrl: "http://127.0.0.1:40123",
-    })).toThrow(/Only proxy-managed/);
   });
 
   it("produces stable revisions without copying credential material", () => {

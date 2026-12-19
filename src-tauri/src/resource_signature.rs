@@ -1,5 +1,4 @@
-//! Runtime resource verification. Build scripts import the shared core directly,
-//! so file streaming and its runtime-only callers stay in the application crate.
+//! Signature verification for downloads managed by the application.
 
 #[path = "resource_signature_core.rs"]
 mod core;

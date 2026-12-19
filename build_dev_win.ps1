@@ -219,8 +219,6 @@ if ($LASTEXITCODE -ne 0) { throw "MyAgents-dsh 构建资源准备失败" }
 Write-ColorOutput "[准备] 校验并暂存 Claude Agent SDK native binary (win32-x64)..." "Blue"
 & "$PROJECT_DIR\scripts\ensure_claude_sdk_package.ps1" -Arch x64 -Stage
 Write-ColorOutput "✓ Claude Agent SDK native binary 已就绪" "Green"
-& node "$PROJECT_DIR\scripts\prepare-cliproxy.mjs" win32-x64
-if ($LASTEXITCODE -ne 0) { throw "Approved CLIProxy bundle staging failed" }
 Write-Host ""
 
 # Prepare the same target-locked document Worker/OCR/PDFium projection used by

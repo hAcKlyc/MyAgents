@@ -7,12 +7,12 @@ set -e
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${PROJECT_DIR}"
-CLIPROXY_BUILD_ONLY=false
+BUILD_ONLY=false
 DSH_SOURCE="release"
 DSH_HANDOFF=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --build-only) CLIPROXY_BUILD_ONLY=true; shift ;;
+        --build-only) BUILD_ONLY=true; shift ;;
         --dsh-source) DSH_SOURCE="${2:-}"; shift 2 ;;
         --dsh-handoff) DSH_HANDOFF="${2:-}"; shift 2 ;;
         *) echo "Usage: ./build_dev.sh [--build-only] [--dsh-source release|local] [--dsh-handoff /absolute/path]"; exit 1 ;;
@@ -89,14 +89,11 @@ echo -e "${BLUE}[准备] 检查原生推理构建依赖 (${DEV_NATIVE_TARGET})..
 node "${PROJECT_DIR}/scripts/prepare-native-inference.mjs" "$DEV_NATIVE_TARGET" --check-prerequisites
 echo -e "${GREEN}✓ 原生推理构建依赖检查完成${NC}"
 echo ""
-CLIPROXY_HOST_PLATFORM="darwin-x64"
-if [[ "$DEV_NATIVE_TARGET" == "aarch64-apple-darwin" ]]; then CLIPROXY_HOST_PLATFORM="darwin-arm64"; fi
-node "${PROJECT_DIR}/scripts/prepare-cliproxy.mjs" "$CLIPROXY_HOST_PLATFORM"
 
 # 杀死残留 MyAgents 实例（避免生产版和 debug 版同时运行互相打架）
 # 优先使用 PID lock file 精确杀——只杀 MyAgents 主进程，不误杀其他 node 进程。
 # SIGKILL(-9) 防止 macOS Automatic Termination 自动重启被杀的 .app。
-if [ "$CLIPROXY_BUILD_ONLY" != true ]; then
+if [ "$BUILD_ONLY" != true ]; then
 echo -e "${BLUE}[准备] 杀死残留进程...${NC}"
 LOCK_FILE="$HOME/.myagents/app.lock"
 if [ -f "$LOCK_FILE" ]; then

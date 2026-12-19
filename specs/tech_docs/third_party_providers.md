@@ -43,9 +43,8 @@ Agent / Channel 默认配置保留 Provider 选择，不将其与用户自装的
 | 普通 API Provider | `config.json` / Provider Key 存储 | 按 Provider 定义生成 `ProviderEnv` |
 | `xai-sub` | Rust `GrokAuthManager` | `ProviderEnv` 仅带托管凭据引用；SDK Bridge 或 DSH Host 凭据端口按请求获取 bearer |
 | `codex-sub` | 托管 Codex Runtime | 不进入 `builtin` `ProviderEnv` |
-| `antigravity-sub`（当前暂停） | 原版 CLIProxy；Rust 管理组件与账号目录 | 启用时经 `prepareProviderBinding()` 取得临时绑定，由 SDK 或 DSH 直连 Anthropic 接口 |
 
-Subscription 仅表示产品计费模式，执行 Runtime 与凭据归属由 Provider 规范独立决定：官方 `anthropic-sub` 与 `anthropic-api` 仅走 Claude Agent SDK（`builtin`），`codex-sub` 走托管 Codex，符合兼容策略的通用 API Provider 可由 Claude Agent SDK 或 Integrated DSH 执行。新增订阅须明确归属 `sdk-native`、`host-managed-oauth`、`proxy-managed` 或 `runtime-managed` 之一。
+Subscription 仅表示产品计费模式，执行 Runtime 与凭据归属由 Provider 规范独立决定：官方 `anthropic-sub` 与 `anthropic-api` 仅走 Claude Agent SDK（`builtin`），`codex-sub` 走托管 Codex，符合兼容策略的通用 API Provider 可由 Claude Agent SDK 或 Integrated DSH 执行。新增订阅须明确归属 `sdk-native`、`host-managed-oauth` 或 `runtime-managed` 之一。
 
 模型管理面板允许直接编辑内置预设模型：首次编辑仅将修改过的显示名、上下文窗口或输入模态保存到该供应商 `presetCustomModels` 对应条目的 `presetSettings` 中，未改字段继续继承预设与目录合并值，清空上下文覆盖即恢复继承。
 
@@ -92,9 +91,9 @@ Subscription 仅表示产品计费模式，执行 Runtime 与凭据归属由 Pro
 - **Integrated DSH 路径**：走 OpenAI Responses profile，每次经 Host 凭据端口向同一 Rust 管理方获取 bearer，不写入 profile、配置或环境变量。由于 DSH 通用 pi-ai 适配器无 Bridge 的 401 同轮回调，首次 401 直接按真实失败结束，不声称两条路径具备相同的同轮自动恢复能力。
 - **验证提交**：单次连通性验证必须在完整 SDK / 转换器终态成功后才提交已验证状态，收到 2xx 响应头不等于成功，旧代次迟到失败不得污染新登录。
 
-### CLIProxy 订阅（`antigravity-sub`）
+### 已下线的 Antigravity 订阅
 
-当前构建按 `src/shared/managed-cliproxy-available.json` 暂停 `antigravity-sub`；启用时 Claude Agent SDK 与 DSH 通过统一的 `prepareProviderBinding()` 取得单次执行绑定。暂停行为、账号授权、版本策略与原版接口详见 [托管 CLIProxy 组件](./managed_cliproxy.md)。
+保留 `antigravity-sub` 供旧配置和会话路由识别。该 ID 不再列入供应商目录，也不能注册为自定义供应商。旧账号文件、模型偏好和会话记录原样保留。旧订阅路由和带 `endpointSource` 的执行快照不可用于请求，避免误用本机 Claude 登录。历史仍归入第三方兼容族。用户可显式改选供应商，独立的 Antigravity CLI 继续由本机 CLI 管理登录和执行。
 
 ## OpenAI Bridge
 
@@ -132,7 +131,7 @@ Provider 与模型属于 Session 配置。在已有 Session 中切换时：
 3. 保持 Product Session ID 不变；
 4. 是否复用原 SDK transcript 由 `src/shared/providerHistory.ts` 决定。
 
-历史兼容族（history family）分为：Anthropic 直连、可移植第三方（Anthropic 协议与 OpenAI Bridge 均维持 Anthropic 形态 transcript）、运行时托管 `codex-sub`，以及确有隔离依据的特定 Provider / model / endpoint。前端通过 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv` 转为非敏感历史身份后再比较，转换时必须保留 `subscriptionAuth`（如 Grok 的声明 endpoint、Antigravity 的稳定 `endpointSource`），避免误归入 Anthropic 直连；本地代理端口与凭据不参与比较。跨族切换必须在同一 Product Session 下开启新的执行谱系，禁止跨族直接 resume 旧原生历史。
+历史兼容族（history family）分为：Anthropic 直连、可移植第三方（Anthropic 协议与 OpenAI Bridge 均维持 Anthropic 形态 transcript）、运行时托管 `codex-sub`，以及确有隔离依据的特定 Provider / model / endpoint。前端通过 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv` 转为非敏感历史身份后再比较，转换时必须保留 `subscriptionAuth`（如 Grok 的声明 endpoint），避免误归入 Anthropic 直连；本地代理端口与凭据不参与比较。跨族切换必须在同一 Product Session 下开启新的执行谱系，禁止跨族直接 resume 旧原生历史。
 
 ## 兼容服务端工具（`server_tool_use`）
 

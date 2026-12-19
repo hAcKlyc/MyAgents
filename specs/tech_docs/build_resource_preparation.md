@@ -5,7 +5,7 @@
 本文档规定 setup、开发构建、正式构建及资源准备脚本的职责边界、缓存与锁约定、下载策略与设计取舍。具体命令、版本与默认参数以代码、配置和测试为准。发布上传、应用内自动更新与运行期资源下载由各自模块规范管理，不直接套用构建下载策略。
 
 - 平台操作步骤：[macOS 构建与发布](../guides/build_and_release_guide.md)、[Windows 构建](../guides/windows_build_guide.md)、[Ubuntu 构建](../guides/linux_build_guide.md)
-- 专属资源契约：[内置 Node](bundled_node.md)、[Cuse](cuse_bundle.md)、[CLIProxy](managed_cliproxy.md)、[文档处理](document_processing.md)、[录音与语音](recording_and_speech_recognition.md)
+- 专属资源契约：[内置 Node](bundled_node.md)、[Cuse](cuse_bundle.md)、[文档处理](document_processing.md)、[录音与语音](recording_and_speech_recognition.md)
 
 ## 核心设计原则
 
@@ -48,8 +48,8 @@
   - macOS 支持 macOS 13，而官方 ONNX Runtime 1.28 arm64 包要求 macOS 14 且无 x64 包，因此 macOS 两架构冷构建均从锁定源码按 `13.0` 编译共享 ORT（需 Git、Python ≥ 3.10、CMake ≥ 3.28、Apple Clang；命中完整缓存时不要求源码工具）。speech bundle 仅携带 Media Worker 与 sherpa 依赖，必须引用同目标的 document ORT，不复制第二份。
   - Windows 上 Sherpa 附加宏必须通过 `CMAKE_CXX_FLAGS_INIT` 传入（禁止覆盖 `CMAKE_CXX_FLAGS` 丢失 MSVC `/EHsc`），并在编译前为锁定 `hclust` 源码的 `STDC FENV_ACCESS` pragma 增加 MSVC 条件保护以消除 C4068；补丁逻辑计入构建指纹。Sherpa 源码仅展开必要子目录，不依赖 Windows Developer Mode 或长路径开关。
   - Speech adapter 本机冷构建启用 `BUILD_TESTING=ON` 并执行 CTest；跨架构构建设为 `OFF` 并标记 `NOT RUN`，不依赖 Rosetta 或模拟器。
-- **CLIProxy 与 Cuse**：CLIProxy 共用 `scripts/prepare-cliproxy.mjs` 消费仓库签名快照并自动下载缓存（详见 [CLIProxy 手册](managed_cliproxy.md)）；Cuse 共用 `prepare-cuse-bundle.mjs` 每次联网核对发布清单，原始 ZIP 缓存至 `resources/cuse-cache`，解包至 `bundled-skills/cuse` 后由平台脚本签名（详见 [Cuse bundle](cuse_bundle.md)）。
-- **macOS 正式构建收尾**：双架构打包完成后，用同一准备入口恢复主机架构的 Node、DSH 与 CLIProxy 并重建业务 bundle，避免本地开发启动误加载另一架构的 Runtime（此步骤仅更新 checkout 的 staging，不修改已打包的 App）。
+- **Cuse**：Cuse 共用 `prepare-cuse-bundle.mjs` 每次联网核对发布清单，原始 ZIP 缓存至 `resources/cuse-cache`，解包至 `bundled-skills/cuse` 后由平台脚本签名（详见 [Cuse bundle](cuse_bundle.md)）。
+- **macOS 正式构建收尾**：双架构打包完成后，用同一准备入口恢复主机架构的 Node 和 DSH 并重建业务 bundle，避免本地开发启动误加载另一架构的 Runtime（此步骤仅更新 checkout 的 staging，不修改已打包的 App）。
 
 ---
 
@@ -121,7 +121,7 @@ Tauri JS event API 与 Rust 注册/清理脚本构成成对补丁契约，由 `s
 
 ## 下载时限、重试与原始缓存
 
-- **Node 公共下载器（`build-resource-download.mjs`）**：DSH、Cuse、CLIProxy 默认每次请求（含响应体）30 分钟，最多 5 次尝试（1 次首次 + 4 次退避重试），仅重试临时网络错误与 `408 / 429 / 500 / 502 / 503 / 504`。单次请求显式覆盖 Undici 默认 5 分钟头/体超时，并使用独立 `EnvHttpProxyAgent` 读取标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（完成后关闭连接池）。永久 HTTP 错误与摘要失败立即报错，日志附带 URL、尝试次数与单次时限。
+- **Node 公共下载器（`build-resource-download.mjs`）**：DSH 和 Cuse 默认每次请求（含响应体）30 分钟，最多 5 次尝试（1 次首次 + 4 次退避重试），仅重试临时网络错误与 `408 / 429 / 500 / 502 / 503 / 504`。单次请求显式覆盖 Undici 默认 5 分钟头/体超时，并使用独立 `EnvHttpProxyAgent` 读取标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`（完成后关闭连接池）。永久 HTTP 错误与摘要失败立即报错，日志附带 URL、尝试次数与单次时限。
 - **文档/语音大资源**：默认 30 分钟/次（保留更长显式配置），先用 Node 尝试 1 次，临时网络失败后回退 `curl` 最多再试 4 次（总计 ≤ 5 次）；完整性失败不触发回退，校验通过后才入内容寻址缓存。
 - **引导阶段与包管理器**：
   - 无 Node 引导期：Unix `curl` 与 Windows PowerShell 5.1 兼容的 `download-build-file.ps1` 同样采用 30 分钟/次、最多 5 次尝试，先写私有 `.part` 文件校验后再替换（Windows Git 安装包另需通过 Authenticode 校验）。

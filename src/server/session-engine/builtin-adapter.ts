@@ -72,7 +72,8 @@ import {
   tryReserveIdleBuiltinRuntime,
 } from '../agent-session';
 import type { MessageWire, PermissionMode } from '../agent-session';
-import type { ProviderEnv } from '../provider-types';
+import { isRetiredProviderId } from '../../shared/config-types';
+import { RETIRED_PROVIDER_MESSAGE, isRetiredProviderEnv, type ProviderEnv } from '../provider-types';
 import type { AgentDefinition } from '@anthropic-ai/claude-agent-sdk';
 import type { CancelReason } from '../utils/cancellation';
 import { createConcreteProviderRoute, isConcreteProviderRoute, type ProviderRoute } from '../../shared/providerRoute';
@@ -176,6 +177,9 @@ function providerEnvForRouteRequest(request: {
   model?: string;
 }): { providerEnv: ProviderEnv | 'subscription' | undefined; model?: string; error?: string; status?: number } {
   if (!request.providerRoute) {
+    if (request.providerEnv !== 'subscription' && isRetiredProviderEnv(request.providerEnv)) {
+      return { providerEnv: undefined, status: 409, error: RETIRED_PROVIDER_MESSAGE };
+    }
     return { providerEnv: request.providerEnv, model: request.model };
   }
   if (!isConcreteProviderRoute(request.providerRoute)) {
@@ -184,6 +188,9 @@ function providerEnvForRouteRequest(request: {
       error: 'Provider/model selection is incomplete. Select a provider-model pair before sending.',
       status: 409,
     };
+  }
+  if (isRetiredProviderId(request.providerRoute.providerId)) {
+    return { providerEnv: undefined, status: 409, error: RETIRED_PROVIDER_MESSAGE };
   }
   if (request.model && request.model !== request.providerRoute.model) {
     return {
@@ -197,7 +204,7 @@ function providerEnvForRouteRequest(request: {
     if (authKind === 'sdk-native') {
       return { providerEnv: 'subscription', model: request.providerRoute.model };
     }
-    if (authKind !== 'host-managed-oauth' && authKind !== 'proxy-managed') {
+    if (authKind !== 'host-managed-oauth') {
       return {
         providerEnv: undefined,
         error: `Subscription provider '${request.providerRoute.providerId}' cannot execute in builtin runtime`,

@@ -34,11 +34,11 @@
 
 这是 runtime-backed Provider。MyAgents 管理 Codex Runtime 资源和订阅登录；新 Session 的执行身份是 `runtime=codex`、`runtimeSource=managed-provider`。由自己的安装、版本、登录和 Provider readiness 决定，不要求安装系统 Codex。
 
-### Antigravity 订阅（`antigravity-sub`）
-
-当前版本暂停此订阅。供应商设置和模型选择均隐藏该入口，已有账号资料和会话历史保留。独立的 Antigravity CLI Runtime 仍可从运行环境菜单选择，并使用本机 CLI 的登录状态。
-
 订阅卡片的信息按钮说明接入方式。Claude 使用官方 Agent SDK，Codex 使用内置 Codex CLI，Grok 由 MyAgents 代管登录。
+
+### 曾使用 Antigravity 订阅的会话
+
+Antigravity 订阅（`antigravity-sub`）已下线。已有账号资料和会话历史保留。继续使用旧会话或自动化任务时，请改选可用的模型供应商。独立的 Antigravity CLI 仍可从运行环境菜单选择，使用本机 CLI 的登录状态。
 
 ## Runtime 类型
 
@@ -56,7 +56,7 @@ MyAgents 自带的一种集成执行引擎，无需用户另装外部 CLI，并�
 
 这些属于 `runtimeSource=system-cli`：使用用户本机安装和登录的外部 CLI。Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」实验开关；仍需安装、登录并满足该 Runtime readiness。它们的模型、权限模式、MCP、登录和恢复能力各不相同，不能套用 builtin 的固定值。Gemini CLI 已不在当前支持的 Runtime 列表中。
 
-在启动页的运行环境选择器查看本机 Agent CLI 的探测状态。未安装时可按入口查看官方安装指南，已识别且支持更新时可查看版本并更新。Antigravity CLI 使用本机 `agy` 和自己的登录，订阅暂停不影响这个独立入口。托管 Codex 的下载、更新与登录另行管理。
+在启动页的运行环境选择器查看本机 Agent CLI 的探测状态。未安装时可按入口查看官方安装指南，已识别且支持更新时可查看版本并更新。Antigravity CLI 使用本机 `agy` 和自己的登录，订阅下线不影响这个独立入口。托管 Codex 的下载、更新与登录另行管理。
 
 ## `runtimeSource` 为什么重要
 

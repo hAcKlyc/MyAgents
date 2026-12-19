@@ -32,7 +32,7 @@ node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-
 
 `myagents diagnose runtime dsh --json` 查当前环境的 DSH 资源和有效配置。原对话的扩展加载和已用模型要回到原现场核实。检查本机 CLI 时，先看启动页运行环境菜单的安装指引、实际检测路径、版本与更新状态。探测到可执行文件不证明登录或协议可用。
 
-Antigravity CLI 先核对本机 `agy`、登录、ACP 初始化和模型目录。桌面模型选择器在部分非认证错误后可提示使用旧快照，CLI、IM 和任务仍可能实时查询失败。暂停的 `antigravity-sub` 是另一个入口。
+Antigravity CLI 先核对本机 `agy`、登录、ACP 初始化和模型目录。桌面模型选择器在部分非认证错误后可提示使用旧快照，CLI、IM 和任务仍可能实时查询失败。旧的 `antigravity-sub` 订阅已下线，独立 CLI 仍可使用。
 
 ## system-cli Codex active probe
 

@@ -17,7 +17,7 @@ import {
   type ProviderExecutionIntent,
 } from '../../shared/providerExecution';
 import {
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+  isRetiredProviderId,
   type Provider,
   type ProviderVerifyStatus,
 } from '../../shared/config-types';
@@ -170,6 +170,8 @@ export function resolveLegacyBuiltinSnapshotProviderId(args: {
 }): string | undefined {
   const explicitProviderId = nonEmpty(args.snapshotProviderId);
   const model = nonEmpty(args.snapshotModel);
+  // Keep the pin even though retired providers are absent from the catalog.
+  if (isRetiredProviderId(explicitProviderId)) return explicitProviderId;
   if (explicitProviderId) {
     const provider = args.providers.find(candidate => candidate.id === explicitProviderId);
     if (!provider) return undefined;
@@ -207,15 +209,6 @@ export function toProviderHistoryEnv(
   if (!provider) return model ? { model } : undefined;
   if (provider.type === 'subscription') {
     const auth = provider.subscriptionAuth;
-    if (auth?.kind === 'proxy-managed' && auth.proxy === 'cliproxy'
-      && provider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
-      return {
-        providerId: provider.id,
-        apiProtocol: 'anthropic',
-        endpointSource: { kind: 'cliproxy', providerId: provider.id },
-        model,
-      };
-    }
     // SDK-native (including legacy unmarked Claude) has no third-party endpoint.
     // Host-managed OAuth uses the declared API endpoint, just like API Providers.
     if (auth?.kind !== 'host-managed-oauth') {

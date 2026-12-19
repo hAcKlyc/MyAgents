@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +11,7 @@ import type { TranscriptOperation } from '../../shared/sessionTranscript';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
-const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, beforeTurn: vi.fn(), query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
+const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
 vi.mock('../utils/fs-utils', async original => {
   const actual = await original<typeof import('../utils/fs-utils')>();
@@ -28,13 +29,6 @@ vi.mock('node:fs/promises', async original => {
       return Promise.reject(Object.assign(new Error('product directory denied'), { code: 'EACCES' }));
     }
     return actual.mkdir(...args);
-  } };
-});
-vi.mock('../utils/managed-proxy-binding', async original => {
-  const actual = await original<typeof import('../utils/managed-proxy-binding')>();
-  return { ...actual, prepareProviderBinding: async (...args: Parameters<typeof actual.prepareProviderBinding>) => {
-    const prepared = await actual.prepareProviderBinding(...args);
-    return { ...prepared, beforeTurn: async () => { await state.beforeTurn(); await prepared.beforeTurn(); } };
   } };
 });
 vi.mock('@anthropic-ai/claude-agent-sdk', async original => ({
@@ -282,7 +276,6 @@ beforeEach(async () => {
   state.protocolFrames = [];
   state.beforeFrame.mockReset();
   state.beforeResult.mockReset();
-  state.beforeTurn.mockReset().mockResolvedValue(undefined);
   state.media.mockReset().mockResolvedValue([]);
   state.query.mockReset().mockImplementation(fakeQuery);
   state.sdkRead.mockReset().mockResolvedValue([]);
@@ -1948,13 +1941,14 @@ describe('live Claude reasoning effort', () => {
 
   it('captures picker changes during admission and rejects native failure without yielding that input', async () => {
     await ready();
-    let release!: () => void;
-    state.beforeTurn.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const lifecycle = await import('../builtin-session/lifecycle');
+    const { promise, resolve } = Promise.withResolvers<{ ok: true }>();
+    const mutation = vi.spyOn(lifecycle, 'getQueryMcpMutation').mockReturnValueOnce({ generation: 1, promise });
     const next = send('held at admission');
-    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(mutation).toHaveBeenCalled());
     applyFlagSettings.mockRejectedValue(new Error('admission effort failed'));
     await agent.setSessionReasoningEffort('max');
-    release();
+    resolve({ ok: true });
     await next;
     await vi.waitFor(() => expect(applyFlagSettings).toHaveBeenCalledWith({ effortLevel: 'max' }));
     await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
@@ -2028,13 +2022,15 @@ it('settles the rewind boundary before a successful turn triggers a deferred res
     .toEqual(['original', 'replacement']));
 });
 
-it('rejects retry before touching history when the saved subscription is suspended', async () => {
-  const workspace = join(state.home, 'suspended-provider-retry');
+it.each(['saved-route', 'legacy-env', 'pending-rebind'])('rejects retry before touching retired subscription history (%s)', async scenario => {
+  const workspace = join(state.home, 'retired-provider-retry');
   await mkdir(workspace);
   const providerId = 'antigravity-sub';
   const meta = await store.createSession(workspace, {
-    runtime: 'builtin', providerId, model: 'historical-model',
-    providerRoute: { kind: 'subscription', providerId, model: 'historical-model' },
+    runtime: 'builtin', model: 'historical-model',
+    ...(scenario === 'legacy-env'
+      ? { providerEnvJson: JSON.stringify({ endpointSource: { kind: 'cliproxy', providerId } }) }
+      : { providerId, providerRoute: { kind: 'subscription' as const, providerId, model: 'historical-model' } }),
   });
   const rows = [
     { id: 'u', role: 'user' as const, content: 'question', timestamp: 't', sdkUuid: 'native-u' },
@@ -2044,7 +2040,17 @@ it('rejects retry before touching history when the saved subscription is suspend
   expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
   const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
-  await expect(engine.retryUserMessage('u')).resolves.toMatchObject({ success: false, status: 409, error: expect.stringContaining('Antigravity 订阅暂不可用') });
+  if (scenario === 'pending-rebind') {
+    const { setProviderEnv } = await import('../builtin-session/config');
+    setProviderEnv({ providerId });
+    await store.updateSessionMetadata(meta.id, {
+      providerId: 'deepseek',
+      providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-chat' },
+    });
+  }
+  await expect(engine.retryUserMessage('u')).resolves.toMatchObject({
+    success: false, status: 409, error: expect.stringContaining(scenario === 'pending-rebind' ? '重新打开会话' : 'Antigravity 订阅已下线'),
+  });
   expect((await store.loadSessionTranscript(meta.id)).messages).toMatchObject(rows);
   expect(state.query).not.toHaveBeenCalled();
 });
@@ -2979,7 +2985,7 @@ it('acknowledges Stop of promoted local input without yielding it to the SDK (#6
 });
 
 
-it.each(['capabilities', 'provider-draining'] as const)('does not resurrect cancelled promoted input after %s requeue (#648 review)', async reason => {
+it('does not resurrect cancelled promoted input during a capability change (#648 review)', async () => {
   const platform = await import('../utils/platform');
   vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });
   vi.spyOn(platform, 'getHomeDir').mockReturnValue(state.home);
@@ -2988,27 +2994,19 @@ it.each(['capabilities', 'provider-draining'] as const)('does not resurrect canc
   const meta = await store.createSession(workspace, { runtime: 'builtin' });
   state.independentInputPump = true;
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  releaseWrite = release;
-  const { ManagedProxyError } = await import('../utils/managed-proxy-binding');
-  state.beforeTurn.mockImplementationOnce(async () => {
-    await gate;
-    if (reason === 'provider-draining') throw new ManagedProxyError('draining', 'Synthetic provider draining');
-  });
+  const lifecycle = await import('../builtin-session/lifecycle');
+  const { promise, resolve } = Promise.withResolvers<{ ok: true }>();
+  const mutation = vi.spyOn(lifecycle, 'getQueryMcpMutation').mockReturnValueOnce({ generation: 1, promise });
   const terminal = vi.fn();
   await agent.enqueueUserMessage('cancelled synthetic input', [], undefined, undefined, undefined, undefined,
     undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: terminal });
-  await vi.waitFor(() => expect(state.beforeTurn).toHaveBeenCalledOnce());
-  if (reason === 'capabilities') {
-    const skill = join(workspace, '.claude', 'skills', 'synthetic-change');
-    await mkdir(skill, { recursive: true });
-    await writeFile(join(skill, 'SKILL.md'), '---\nname: synthetic-change\ndescription: Isolated cancel fixture\n---\nSynthetic.\n');
-    agent.syncProjectUserConfig(workspace);
-  }
+  await vi.waitFor(() => expect(mutation).toHaveBeenCalled());
+  const skill = join(workspace, '.claude', 'skills', 'synthetic-change');
+  await mkdir(skill, { recursive: true });
+  await writeFile(join(skill, 'SKILL.md'), '---\nname: synthetic-change\ndescription: Isolated cancel fixture\n---\nSynthetic.\n');
+  agent.syncProjectUserConfig(workspace);
   await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
-  release();
-  const lifecycle = await import('../builtin-session/lifecycle');
+  resolve({ ok: true });
   await vi.waitFor(() => expect(lifecycle.hasMessageResolver()).toBe(true));
   await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
   expect(state.sdkInputs).toHaveLength(0);
@@ -3017,6 +3015,17 @@ it.each(['capabilities', 'provider-draining'] as const)('does not resurrect canc
   expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ status: 'stopped' }));
 });
 
+
+// Change capabilities between enqueue and the generator's pre-dispatch check.
+function changeSkillsOnNextPromotion(queue: typeof import('../builtin-session/queue'), workspace: string) {
+  const begin = queue.beginPromotedItem;
+  vi.spyOn(queue, 'beginPromotedItem').mockImplementationOnce(item => {
+    begin(item);
+    const skill = join(workspace, '.claude', 'skills', 'changed');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
+  });
+}
 
 it.each(['ambient', 'stop'] as const)('recovers capability rebuild input with %s background ownership (#676)', async mode => {
   const workspace = join(state.home, 'rebuild-owner');
@@ -3037,13 +3046,7 @@ it.each(['ambient', 'stop'] as const)('recovers capability rebuild input with %s
   lifecycle.replaceQueryBackgroundActivity(oldQuery, [{
     task_id: 'long-lived-task', task_type: 'local_agent', description: 'current activity', ambient: mode === 'ambient',
   }]);
-  // Change capabilities after enqueue's check, at the same pre-yield seam as
-  // the reported provider-ready -> rebuild quarantine.
-  state.beforeTurn.mockImplementationOnce(async () => {
-    const skill = join(workspace, '.claude', 'skills', 'changed');
-    await mkdir(skill, { recursive: true });
-    await writeFile(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
-  });
+  changeSkillsOnNextPromotion(queue, workspace);
   const input = await send('rebuild input');
   if (mode === 'stop') {
     await vi.waitFor(() => {
@@ -3081,11 +3084,7 @@ it('releases a deferred rebuild when the SDK background snapshot becomes empty (
   await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
   const lifecycle = await import('../builtin-session/lifecycle');
   const queue = await import('../builtin-session/queue');
-  state.beforeTurn.mockImplementationOnce(async () => {
-    const skill = join(workspace, '.claude', 'skills', 'changed');
-    await mkdir(skill, { recursive: true });
-    await writeFile(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
-  });
+  changeSkillsOnNextPromotion(queue, workspace);
   const pending = await send('queued behind real background work');
   await vi.waitFor(() => expect(queue.getMessageQueue().some(item => item.id === pending.queueId)).toBe(true));
   expect(lifecycle.hasQueryBackgroundWork()).toBe(true);

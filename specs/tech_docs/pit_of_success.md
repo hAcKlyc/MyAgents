@@ -712,7 +712,7 @@ useEffect(() => {
 
 **接口。**
 - Admin 与 session 路由统一调用 `getSessionEngine().updateMcpServers` / `updateAgents`，工作区上下文从同一 adapter 获取；显式 `forceReload` 由具体 adapter 决定是否重建（`builtin` 复用延迟重启，DSH 走原生扩展同步）。
-- Renderer 的 Provider 历史上下文转换使用 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv`，保留宿主托管 OAuth 的 API endpoint 与 CLIProxy 稳定端点引用后再交由共享历史策略判断（订阅计费方式不能替代执行身份，详见 [`third_party_providers.md#session-切换与-history-boundary`](./third_party_providers.md#session-切换与-history-boundary)）。
+- Renderer 的 Provider 历史上下文转换使用 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv`，保留宿主托管 OAuth 的 API endpoint后再交由共享历史策略判断（订阅计费方式不能替代执行身份，详见 [`third_party_providers.md#session-切换与-history-boundary`](./third_party_providers.md#session-切换与-history-boundary)）。
 
 **不变量。** `eslint.config.js` 禁止非 adapter 入口从 `agent-session` 导入 `setMcpServers`、`setAgents`、`forceReloadActiveSession`、`schedulePluginDeferredRestart` 或通过动态导入绕过（由 `session-runtime-boundary.unit.test.ts` 验证）。SDK 预热与 transcript 绑定在入口严格校验 `runtime === 'builtin'`，集成测试确保 DSH / Claude Code / Codex 不启动 SDK 且不重复发布正文。
 

@@ -3,16 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
-vi.mock('../utils/managed-proxy-binding', async importOriginal => ({
-  ...await importOriginal<typeof import('../utils/managed-proxy-binding')>(),
-  prepareProviderBinding: vi.fn(async () => { throw new Error('组件正在等待安全切换'); }),
-}));
 vi.mock('@anthropic-ai/claude-agent-sdk', async importOriginal => ({
   ...await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>(),
-  query: vi.fn(() => { throw new Error('SDK must not start before binding'); }),
+  query: vi.fn(() => { throw new Error('SDK must not start for retired credentials'); }),
 }));
 
-const scratch = mkdtempSync(join(tmpdir(), 'managed-proxy-recovery-'));
+const scratch = mkdtempSync(join(tmpdir(), 'builtin-prewarm-recovery-'));
 vi.stubEnv('HOME', scratch);
 vi.stubEnv('USERPROFILE', scratch);
 
@@ -24,22 +20,22 @@ afterEach(async () => {
   rmSync(scratch, { recursive: true, force: true });
 });
 
-it('settles queued input after exhausted binding retries instead of resetting the retry budget', async () => {
+it('settles queued input when prewarm cannot use a retired provider', async () => {
   const { initializeAgent, setMcpServers } = await import('../agent-session');
   const { pushMessage, getMessageQueue } = await import('../builtin-session/queue');
-  const { prepareProviderBinding } = await import('../utils/managed-proxy-binding');
+  const { setProviderEnv } = await import('../builtin-session/config');
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const { getPreWarmFailCount, getPreWarmTimer } = await import('../builtin-session/lifecycle');
   vi.useFakeTimers();
   await initializeAgent(scratch);
+  setProviderEnv({ providerId: 'antigravity-sub' });
   setMcpServers([]);
   const resolve = vi.fn();
   pushMessage({
-    id: 'queued-before-binding', messageText: 'hello', message: { role: 'user', content: 'hello' }, channelDelivery: { user: 'none', assistant: 'none' },
+    id: 'queued-before-warmup', messageText: 'hello', message: { role: 'user', content: 'hello' }, channelDelivery: { user: 'none', assistant: 'none' },
     resolve, wasQueued: true, attachments: [],
   });
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(prepareProviderBinding).toHaveBeenCalledTimes(3);
   expect(getPreWarmFailCount()).toBe(3);
   expect(getMessageQueue()).toHaveLength(0);
   expect(resolve).toHaveBeenCalledOnce();

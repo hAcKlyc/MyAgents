@@ -63,9 +63,6 @@ import WorkspaceConfigPanel from '@/components/WorkspaceConfigPanel';
 import AgentIdentityConflicts from '@/components/AgentSettings/AgentIdentityConflicts';
 import ModelManagementPanel from '@/components/ModelManagementPanel';
 import GrokSubscriptionProvider from '@/components/GrokSubscriptionProvider';
-import CliProxySubscriptionProvider from '@/components/CliProxySubscriptionProvider';
-import { useCliProxyStatus } from '@/hooks/useCliProxyStatus';
-import { discoverCliProxyModels, shouldShowCliProxyProvider } from '@/config/services/cliproxyService';
 import SubscriptionProviderCardContent from '@/components/SubscriptionProviderCardContent';
 import { discoverGrokModels } from '@/config/services/grokSubscriptionService';
 import UsageStatsPanel from '@/components/UsageStatsPanel';
@@ -73,8 +70,7 @@ import {
   getEffectiveModelAliases,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
-  isProviderSuspended,
+  isRetiredProviderId,
   normalizeDisabledProviderIds,
   normalizeProviderOrder,
   type AppConfig,
@@ -365,7 +361,6 @@ function SettingsPage({
   onRestartAndUpdate,
 }: SettingsProps) {
   const linuxDesktop = isLinuxDesktop();
-  const cliProxy = useCliProxyStatus();
   const {
     apiKeys,
     saveApiKey,
@@ -3285,10 +3280,8 @@ function SettingsPage({
   };
 
   // providers from useConfig includes both preset and custom providers
-  const showCliProxy = shouldShowCliProxyProvider(cliProxy.status);
   const allProviders = useMemo(() => providers.filter(provider =>
-    !isProviderSuspended(provider.id)
-    && (provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy)), [providers, showCliProxy]);
+    !isRetiredProviderId(provider.id)), [providers]);
   const managedCodexProviderGateEnabled =
     !linuxDesktop && isManagedCodexProviderGateEnabled(config);
   const managedCodexReadiness = useMemo(
@@ -3306,12 +3299,12 @@ function SettingsPage({
     [config.proxySettings?.scope],
   );
   const visibleProxyScope = useMemo(() => proxyScope.mode === 'custom'
-    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isProviderSuspended(id)) }
+    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isRetiredProviderId(id)) }
     : proxyScope, [proxyScope]);
   const proxyScopeSelectedProviderNames = useMemo(
     () => visibleProxyScope.mode === 'custom'
       ? (visibleProxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
-      : providers.filter(provider => !isProviderSuspended(provider.id)).map(provider => provider.name),
+      : providers.filter(provider => !isRetiredProviderId(provider.id)).map(provider => provider.name),
     [providers, visibleProxyScope],
   );
   const proxyScopeSummary = useMemo(() => {
@@ -4999,13 +4992,13 @@ function SettingsPage({
                             </span>
                           )}
                         </div>
-                        {(provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || provider.models.length > 0) && <p className="mt-1 truncate text-xs text-[var(--ink-muted)]">
+                        <p className="mt-1 truncate text-xs text-[var(--ink-muted)]">
                           {provider.models.length > 0
                             ? provider.models
                                 .map((m) => m.modelName || m.model)
                                 .join(', ')
                             : tSettings('providers.noModels')}
-                        </p>}
+                        </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         {provider.websiteUrl && (
@@ -5059,8 +5052,6 @@ function SettingsPage({
                             await refreshProviders();
                           }}
                         />
-                      ) : provider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && cliProxy.status ? (
-                        <CliProxySubscriptionProvider provider={provider} status={cliProxy.status} refresh={cliProxy.refresh} />
                       ) : (
                         renderSubscriptionProviderContent()
                       ))}
@@ -9728,19 +9719,14 @@ function SettingsPage({
             await refreshProviders();
           }}
           discoveryAction={
-            managingProvider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
-              ? async () => cliProxy.status?.active && cliProxy.status.policy.usable
-                ? discoverCliProxyModels(cliProxy.status.active.generation) : []
-              : managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
+            managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
             providerVerifyStatus[XAI_SUBSCRIPTION_PROVIDER_ID]?.status ===
               'valid'
               ? discoverGrokModels
               : undefined
           }
           discoveryUnavailableMessage={
-            managingProvider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !cliProxy.status?.active
-              ? tSettings('providers.cliproxy.loginToDiscover')
-              : managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
+            managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
             providerVerifyStatus[XAI_SUBSCRIPTION_PROVIDER_ID]?.status !==
               'valid'
               ? tSettings('providers.grok.loginToDiscover')

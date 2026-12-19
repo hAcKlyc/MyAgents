@@ -26,6 +26,7 @@ import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   PRESET_TEMPLATES,
   isProviderEnabled,
+  isRetiredProviderId,
   isProjectArchived,
   isProjectVisibleToUser,
   splitProviderModelInput,
@@ -1414,6 +1415,7 @@ export async function handleModelAdd(payload: {
 
   // Validate required fields
   if (!p.id) return { success: false, error: 'Missing required field: id' };
+  if (isRetiredProviderId(String(p.id))) return { success: false, error: 'Reserved provider ID' };
   if (!isValidId(String(p.id)))
     return {
       success: false,
@@ -1552,7 +1554,7 @@ export async function handleModelRemove(payload: {
 
   // Check if it's a preset
   const provider = findProvider(id);
-  if (provider?.isBuiltin) {
+  if (provider?.isBuiltin || isRetiredProviderId(id)) {
     return {
       success: false,
       error: `Cannot remove built-in provider '${id}'. Only custom providers can be removed.`,

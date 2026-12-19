@@ -696,7 +696,6 @@ import { existingImRequestResponse, handleImRequestLifecycle } from './routes/im
 import { imRequestRegistry } from './utils/im-request-registry';
 import { raceWithAbortSignal } from './utils/cancellation';
 import { checkAnthropicSubscription, verifyProviderViaSdk, verifySubscription } from './provider-verify';
-import { controlManagedProxyBinding } from './utils/managed-proxy-binding';
 import { cancelSubscriptionLogin, getSubscriptionLoginState, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
 // openai-bridge is lazy-loaded via ensureBridgeHandler() below — only users on
 // OpenAI-protocol providers (DeepSeek/Moonshot/etc.) ever hit /v1/messages, so
@@ -5261,17 +5260,6 @@ async function main() {
         }
       }
 
-      if (pathname === '/api/cliproxy/control' && request.method === 'POST') {
-        try {
-          const result = await controlManagedProxyBinding(await request.json(), async () => {
-            const result = await getSessionEngine().stopTurn();
-            if (!result.success) throw new Error('Session stop failed');
-          });
-          return jsonResponse({ success: result.accepted, settled: result.settled }, result.accepted ? 200 : 409);
-        } catch {
-          return jsonResponse({ success: false }, 409);
-        }
-      }
       // Grok uses the existing Responses Bridge and host-managed OAuth owner.
       // normal chat, with a non-secret managed OAuth ProviderEnv.
       if (pathname === '/api/grok/verify' && request.method === 'POST') {

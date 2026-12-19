@@ -11,7 +11,7 @@
 - `anthropic-sub` 是 builtin Runtime 的 Anthropic 订阅 Provider。
 - `codex-sub` 创建 `runtime=codex` + `runtimeSource=managed-provider` 的会话，不是用户系统 Codex CLI。
 - `xai-sub` 是 Grok 订阅 Provider：OAuth 凭据由 Rust `GrokAuthManager` 持有，SDK Bridge / DSH 分别消费。SDK 的一次 401 恢复不能直接当作 DSH 同轮重放能力。
-- `antigravity-sub` 已暂停且隐藏，旧记录中仍可能有 CLIProxy 信息。不要引导重新开通或刷新此订阅。另有独立的本机 Antigravity CLI，见 `runtime.md`。
+- `antigravity-sub` 已下线。旧账号文件和会话历史保留，继续对话时请改选可用的模型供应商。另有独立的本机 Antigravity CLI，见 `runtime.md`。
 - Token Dance 与 OpenCode Go 按模型声明路由；OpenCode Go 自定义模型没有唯一可信协议时需选择 Protocol，不反复用不同接口做隐式 fallback。
 - `model verify` 发出真实请求，可能计费，成功后写入验证状态与时间。先确认目标、影响和用户授权。UI timeout 后日志仍可能出现更具体的服务端结果。
 
@@ -19,7 +19,7 @@
 
 ```bash
 myagents model list
-node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "provider/verify|subscription/verify|auth error|401|403|429|verification|model_error|terminal_reason|anthropic-sub|codex-sub|xai-sub|antigravity-sub|cliproxy|opencode|managed-codex|grok-auth|entitlement|quota|usage credits" | tail -200
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "provider/verify|subscription/verify|auth error|401|403|429|verification|model_error|terminal_reason|anthropic-sub|codex-sub|xai-sub|antigravity-sub|opencode|managed-codex|grok-auth|entitlement|quota|usage credits" | tail -200
 ```
 
 API Key Provider 需要现场复测时：

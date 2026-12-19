@@ -780,6 +780,34 @@ describe("Chat execution selection (#685)", () => {
     }), { type: "tab", id: "tab-selection" });
   });
 
+  it.each([true, false])("blocks silent fallback from a retired subscription and isolates Anthropic history (stamped=%s)", async stamped => {
+    const direct = { ...apiProvider, id: "anthropic-api", config: { baseUrl: "https://api.anthropic.com" } };
+    mocks.config.providers = [direct, apiProvider];
+    const metadata: SessionMetadata = {
+      ...ownedMetadata("explicit-api-model"), runtime: "builtin", runtimeSource: undefined,
+      configSnapshotAt: stamped ? "2026-11-02T00:00:00Z" : undefined,
+      providerId: "antigravity-sub", providerExecutionIdentity: undefined,
+    };
+    render(<Harness runtime="builtin" source={null} metadata={metadata}
+      historyMessages={[{ id: "previous", role: "user", content: "question", timestamp: new Date(0) }]}
+      sidecarConfigDisposition="push" />);
+    await act(async () => { await mocks.input?.onSend("follow-up"); });
+    expect(mocks.send).not.toHaveBeenCalled();
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: direct.id, model: "explicit-api-model" });
+    });
+    expect(screen.getByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).toBeInTheDocument();
+    expect(mocks.patchSession).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.common.cancel") }));
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
+    });
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, expect.objectContaining({
+      providerId: apiProvider.id, model: "explicit-api-model",
+    }), { type: "tab", id: "tab-selection" });
+  });
+
   it("still asks before leaving a known SDK history family after a model is retired", async () => {
     const direct = { ...apiProvider, id: "anthropic-api", config: { baseUrl: "https://api.anthropic.com" } };
     mocks.config.providers = [direct, apiProvider];

@@ -187,6 +187,7 @@ import { createDefaultSessionGoalDraftConfig } from '@/utils/sessionGoalDraft';
 import { MANAGED_CODEX_COMPACT_SLASH_COMMAND } from '@/utils/slashActions';
 import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
+  isRetiredProviderId,
   type PermissionMode,
   type McpServerDefinition,
   type Project,
@@ -848,17 +849,22 @@ export default function Chat({
     (sessionMeta?.runtime as RuntimeType | undefined) ?? 'builtin';
   const sessionSnapshotIsManagedProvider =
     sessionSnapshotOwnsConfig && isManagedProviderSessionSnapshot(sessionMeta);
-  const sessionSnapshotUsesProviderPicker =
-    sessionSnapshotOwnsConfig &&
-    shouldSessionSnapshotUseProviderPicker({
-      session: sessionMeta,
-      runtime: sessionSnapshotRuntime,
-    });
   const concreteSessionProviderRoute = isConcreteProviderRoute(
     sessionMeta?.providerRoute,
   )
     ? sessionMeta.providerRoute
     : undefined;
+  // Even older sessions without a snapshot stamp must not silently fall
+  // back to another account. Only provider selection is pinned here.
+  const retiredProviderPinned =
+    (sessionSnapshotRuntime === 'builtin' || sessionSnapshotRuntime === 'dsh') &&
+    isRetiredProviderId(concreteSessionProviderRoute?.providerId ?? sessionMeta?.providerId);
+  const sessionSnapshotUsesProviderPicker =
+    (sessionSnapshotOwnsConfig || retiredProviderPinned) &&
+    shouldSessionSnapshotUseProviderPicker({
+      session: sessionMeta,
+      runtime: sessionSnapshotRuntime,
+    });
   const sessionSnapshotProviderId = sessionSnapshotUsesProviderPicker
     ? sessionSnapshotIsManagedProvider
       ? sessionMeta
@@ -923,7 +929,7 @@ export default function Chat({
     providerVerifyStatus,
   );
   const currentProvider = resolveCurrentProviderForSession({
-    sessionSnapshotOwnsConfig,
+    sessionSnapshotOwnsConfig: sessionSnapshotOwnsConfig || retiredProviderPinned,
     selectedProviderId: effectiveSelectedProviderId,
     selectedProvider: selectedProviderExact,
     selectedProviderAvailable,
@@ -935,7 +941,7 @@ export default function Chat({
     ? selectedProviderExact ?? providerUiProviders.find(provider => provider.id === sessionMeta.providerId)
     : currentProvider;
   const integratedSnapshotProviderHistoryUnknown =
-    sessionSnapshotOwnsConfig &&
+    sessionSnapshotOwnsConfig && !retiredProviderPinned &&
     (sessionSnapshotRuntime === 'dsh' || (sessionSnapshotRuntime === 'builtin' && !!sessionMeta.model)) &&
     !currentProviderForHistory;
   const builtinSnapshotProviderSelectionIncomplete =
@@ -1498,6 +1504,12 @@ export default function Chat({
       return undefined;
     }
   }, [currentProvider, selectedModel]);
+  const currentProviderHistoryEnv = useMemo(
+    () => retiredProviderPinned
+      ? { providerId: effectiveSelectedProviderId, model: selectedModel }
+      : currentProviderForHistory ? toProviderHistoryEnv(currentProviderForHistory, selectedModel) : undefined,
+    [retiredProviderPinned, effectiveSelectedProviderId, selectedModel, currentProviderForHistory],
+  );
   const historyUsesManagedCodex = sessionSnapshotOwnsConfig
     ? sessionSnapshotIsManagedProvider
     : managedProviderRuntimeActive;
@@ -3303,7 +3315,7 @@ export default function Chat({
   // unavailable (no API key / disabled / deleted). Drives both the "don't stomp
   // the pinned model" guards below and the send block, so the renderer never
   // silently routes an owned session onto — and bills — the wrong provider.
-  const pinnedProviderUnavailable = isPinnedProviderUnavailable({
+  const pinnedProviderUnavailable = retiredProviderPinned || isPinnedProviderUnavailable({
     isOwnedSession,
     isExternalRuntime: inputUsesExternalRuntimeControls,
     selectedProviderId: effectiveSelectedProviderId,
@@ -4482,9 +4494,6 @@ export default function Chat({
         // Same dual-write policy as handleModelChange (PRD §4.3 rule 2).
         if (targetModel) {
           if (targetModel === selectedModel) return;
-          const currentProviderHistoryEnv = currentProviderForHistory
-            ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
-            : undefined;
           const nextIntent = buildProviderExecutionIntent(
             currentProviderForHistory,
             targetModel,
@@ -4540,9 +4549,7 @@ export default function Chat({
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
         currentIntent: currentProviderBoundary,
         nextIntent,
-        currentProviderEnv: currentProviderForHistory
-          ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
-          : undefined,
+        currentProviderEnv: currentProviderHistoryEnv,
         nextProviderEnv: toProviderHistoryEnv(newProvider, model),
         legacyCurrentProviderUnknown: integratedSnapshotProviderHistoryUnknown,
       });
@@ -4603,6 +4610,7 @@ export default function Chat({
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
       currentProviderBoundary,
+      currentProviderHistoryEnv,
       integratedSnapshotProviderHistoryUnknown,
       persistTabConfigChange,
       guardCronConfigMutation,
@@ -4646,9 +4654,7 @@ export default function Chat({
       const canResumeProviderHistory = canResumeProviderHistoryForSwitch({
         currentIntent: currentProviderBoundary,
         nextIntent,
-        currentProviderEnv: currentProviderForHistory
-          ? toProviderHistoryEnv(currentProviderForHistory, selectedModel)
-          : undefined,
+        currentProviderEnv: currentProviderHistoryEnv,
         nextProviderEnv: currentProviderForHistory
           ? toProviderHistoryEnv(currentProviderForHistory, model)
           : undefined,
@@ -4694,6 +4700,7 @@ export default function Chat({
       currentProviderForHistory?.apiProtocol,
       currentProviderForHistory?.subscriptionAuth,
       currentProviderBoundary,
+      currentProviderHistoryEnv,
       effectiveSelectedProviderId,
       currentProvider?.id,
       integratedSnapshotProviderHistoryUnknown,

@@ -10,14 +10,13 @@ import { existsSync, readFileSync } from 'fs';
 import { execFileSync, execSync } from 'child_process';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { resolveClaudeCodeCli, buildClaudeSessionEnv, startOneShotBridge, getSidecarPort } from './agent-session';
-import type { ProviderEnv } from './provider-types';
+import { RETIRED_PROVIDER_MESSAGE, type ProviderEnv } from './provider-types';
 import { applyContextWindowSuffixForContextLength } from './utils/model-capabilities';
 import { ensureDirSync } from './utils/fs-utils';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
 import { sdkSubprocessUserMessage } from './utils/sdk-subprocess-diagnostics';
 import { getProxyForProviderUrl } from './proxy-state';
-import { SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
-import type { Provider } from '../shared/config-types';
+import { SUBSCRIPTION_PROVIDER_ID, isRetiredProviderId, type Provider } from '../shared/config-types';
 import { TOKENDANCE_PROVIDER_ID } from '../shared/tokendance';
 import { OPENCODE_GO_PROVIDER_ID } from '../shared/opencode-go';
 import { resolveProviderForModel } from '../shared/provider-model-routing';
@@ -429,8 +428,8 @@ export async function verifyProviderViaSdk(
   credentialSource?: import('../shared/config-types').ManagedProviderCredential,
   managedVerification?: { expectedLineage: string },
 ): Promise<{ success: boolean; error?: string; detail?: string; retryable?: boolean }> {
-  if (providerId === 'antigravity-sub') {
-    return { success: false, error: '请通过 Antigravity 订阅账号卡片检查连接' };
+  if (isRetiredProviderId(providerId)) {
+    return { success: false, error: RETIRED_PROVIDER_MESSAGE };
   }
   if (providerId === TOKENDANCE_PROVIDER_ID || providerId === OPENCODE_GO_PROVIDER_ID) {
     try {

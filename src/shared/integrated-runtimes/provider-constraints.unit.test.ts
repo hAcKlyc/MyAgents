@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import presetOwners from "./preset-provider-owners.json";
 
 import {
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+  RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   MANAGED_CODEX_PROVIDER,
   PRESET_PROVIDERS,
@@ -54,11 +54,6 @@ describe("Provider execution constraints", () => {
       kind: "portable", apiFamily: "openai-responses", credentialKind: "host-managed-oauth",
     });
     expect(isDshProviderEligible(preset(XAI_SUBSCRIPTION_PROVIDER_ID))).toBe(true);
-    const provider = preset(ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID);
-    expect(getProviderExecutionConstraint(provider)).toEqual({
-      kind: "portable", apiFamily: "anthropic-messages", credentialKind: "proxy-managed",
-    });
-    expect(isDshProviderEligible(provider)).toBe(true);
   });
 
   it("derives ordinary API families only from explicit protocol fields", () => {
@@ -111,10 +106,10 @@ describe("Provider execution constraints", () => {
       upstreamFormat: "responses",
     })).toThrow(/Host-managed OAuth and OpenAI Responses/);
     expect(() => getProviderExecutionConstraint({
-      id: ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+      id: RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID,
       type: "subscription",
       subscriptionAuth: { kind: "host-managed-oauth" },
-    })).toThrow(/CLIProxy and Anthropic Messages/);
+    })).toThrow(/no declared execution owner/);
   });
 
   it("admits current ordinary API models without a Provider/model allowlist", () => {

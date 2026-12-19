@@ -316,6 +316,23 @@ describe('handleSessionConfigRoute', () => {
     expect(mocks.engine.addPermissionRule).not.toHaveBeenCalled();
   });
 
+  it('preserves the retired subscription identity on desktop materialization without exposing secrets', async () => {
+    mocks.engine.materializePendingDesktopSession.mockResolvedValueOnce({
+      success: true,
+      sessionId: 'real-session',
+      metadata: { id: 'real-session', providerEnvJson: JSON.stringify({
+        endpointSource: { kind: 'cliproxy', providerId: 'antigravity-sub' }, apiKey: 'legacy-only',
+      }) },
+    });
+    const response = await handleSessionConfigRoute('/api/session/materialize',
+      new Request('http://local/api/session/materialize', {
+        method: 'POST', body: JSON.stringify({ workspacePath: '/tmp/workspace' }),
+      }));
+    expect(await readJson(response as Response)).toMatchObject({
+      success: true, metadata: { providerId: 'antigravity-sub', providerEnvJson: '[redacted]' },
+    });
+  });
+
   it('materializes a pending desktop session through the active engine', async () => {
     const response = await handleSessionConfigRoute(
       '/api/session/materialize',

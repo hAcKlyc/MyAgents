@@ -17,7 +17,6 @@ import type { UiLanguage } from './i18n';
 import type { OfficialToolId, OfficialToolSettings } from './official-tools';
 import type { SubscriptionVerifyFailureKind } from './subscription';
 import managedCodexRuntimeLock from './managed-codex-runtime.json';
-import managedCliProxyAvailable from './managed-cliproxy-available.json';
 import {
   MANAGED_BROWSER_MCP_ID,
   STANDARD_PLAYWRIGHT_MCP_ID,
@@ -253,17 +252,18 @@ export const XAI_SUBSCRIPTION_PROVIDER_ID = 'xai-sub';
 export const XAI_SUBSCRIPTION_API_BASE_URL = 'https://api.x.ai/v1';
 export const XAI_SUBSCRIPTION_PRIMARY_MODEL = 'grok-4.6';
 
-/** OAuth and protocol translation are owned by the managed CLIProxy process. */
-export const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID = 'antigravity-sub';
+/** Reserved for reading old routes and protecting saved settings. Never offer it for execution. */
+export const RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID = 'antigravity-sub';
 
-export function isProviderSuspended(providerId: string | null | undefined): boolean {
-  return providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !managedCliProxyAvailable;
+export function isRetiredProviderId(providerId: string | null | undefined): boolean {
+  return providerId === RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID;
 }
 
+// Persisted subscription routes must still decode even when their provider is retired.
 export type BuiltinSubscriptionProviderId =
   | typeof SUBSCRIPTION_PROVIDER_ID
   | typeof XAI_SUBSCRIPTION_PROVIDER_ID
-  | typeof ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID;
+  | typeof RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID;
 
 export function isBuiltinSubscriptionProviderId(
   providerId: string | null | undefined,
@@ -271,7 +271,7 @@ export function isBuiltinSubscriptionProviderId(
   return (
     providerId === SUBSCRIPTION_PROVIDER_ID ||
     providerId === XAI_SUBSCRIPTION_PROVIDER_ID ||
-    providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
+    providerId === RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID
   );
 }
 
@@ -283,7 +283,6 @@ type ProviderOrderable = {
 const MISSING_PROVIDER_INSERT_AFTER: Record<string, string> = {
   [CODEX_SUBSCRIPTION_PROVIDER_ID]: SUBSCRIPTION_PROVIDER_ID,
   [XAI_SUBSCRIPTION_PROVIDER_ID]: CODEX_SUBSCRIPTION_PROVIDER_ID,
-  [ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID]: XAI_SUBSCRIPTION_PROVIDER_ID,
 };
 
 export function normalizeProviderOrder(
@@ -376,7 +375,7 @@ export function applyProviderEnablementAndOrder<T extends ProviderOrderable>(
 export function isProviderEnabled(
   provider: { id?: string; enabled?: unknown } | null | undefined,
 ): boolean {
-  return !isProviderSuspended(provider?.id) && provider?.enabled !== false;
+  return !isRetiredProviderId(provider?.id) && provider?.enabled !== false;
 }
 
 /**
@@ -480,14 +479,7 @@ export type ProviderExecution =
 export type SubscriptionAuthPolicy =
   | { kind: 'sdk-native' }
   | { kind: 'host-managed-oauth' }
-  | { kind: 'proxy-managed'; proxy: 'cliproxy' }
   | { kind: 'runtime-managed' };
-
-/** Persistent routing may refer to this owner, never to its port or local key. */
-export type ManagedProviderEndpoint = {
-  kind: 'cliproxy';
-  providerId: typeof ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID;
-};
 
 /** Non-secret reference carried by builtin ProviderEnv for host-owned OAuth. */
 export type ManagedProviderCredential = {
@@ -1744,21 +1736,6 @@ export const PRESET_PROVIDERS: Provider[] = [
         source: 'preset',
       },
     ],
-  },
-  {
-    id: ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
-    name: 'Antigravity（订阅）',
-    subtitle: '使用 Google Antigravity 订阅账户额度',
-    vendor: 'Google',
-    cloudProvider: '官方',
-    type: 'subscription',
-    subscriptionAuth: { kind: 'proxy-managed', proxy: 'cliproxy' },
-    execution: { kind: 'builtin' },
-    primaryModel: '',
-    isBuiltin: true,
-    apiProtocol: 'anthropic',
-    config: {},
-    models: [],
   },
   {
     id: OPENCODE_GO_PROVIDER_ID,

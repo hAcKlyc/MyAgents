@@ -1,5 +1,4 @@
 import {
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
@@ -17,7 +16,7 @@ export const OFFICIAL_DEEPSEEK_ANTHROPIC_BASE_URL =
   "https://api.deepseek.com/anthropic";
 
 export type ProviderExecutionConstraint =
-  | { kind: "portable"; apiFamily: ApiFamily; credentialKind: "api-key" | "host-managed-oauth" | "proxy-managed" }
+  | { kind: "portable"; apiFamily: ApiFamily; credentialKind: "api-key" | "host-managed-oauth" }
   | {
       kind: "requires-integrated-runtime";
       runtimeId: "claude-agent-sdk";
@@ -68,13 +67,6 @@ export function getProviderExecutionConstraint(
       throw new Error("Grok subscription requires Host-managed OAuth and OpenAI Responses");
     }
     credentialKind = "host-managed-oauth";
-  } else if (provider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
-    if (provider.type !== "subscription" || provider.subscriptionAuth?.kind !== "proxy-managed"
-      || provider.subscriptionAuth.proxy !== "cliproxy" || provider.apiProtocol !== "anthropic"
-      || provider.upstreamFormat === "responses") {
-      throw new Error("Antigravity subscription requires CLIProxy and Anthropic Messages");
-    }
-    credentialKind = "proxy-managed";
   } else if (provider.type === "subscription") {
     throw new Error(`Subscription Provider ${provider.id} has no declared execution owner`);
   }

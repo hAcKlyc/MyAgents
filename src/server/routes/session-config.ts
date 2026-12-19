@@ -2,6 +2,7 @@ import { isCodexTierId } from '../../shared/codexSpeed';
 import type { RuntimeAgentWorkControl } from '../../shared/types/subagent-lifecycle';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { normalizeOfficialToolIds } from '../../shared/official-tools';
+import { redactSessionMetadata } from '../utils/session-metadata-wire';
 import { getSessionEngine } from '../session-engine';
 import type { ProviderEnv } from '../provider-types';
 import type { SessionEngineSnapshotMaterializePatch } from '../session-engine/types';
@@ -13,13 +14,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
-}
-
-function redactSessionMetadata<T>(metadata: T): T {
-  if (!metadata || typeof metadata !== 'object') return metadata;
-  const meta = metadata as T & { providerEnvJson?: unknown };
-  if (meta.providerEnvJson === undefined) return metadata;
-  return { ...meta, providerEnvJson: '[redacted]' };
 }
 
 function parseDesktopInteractionScenario(value: unknown): Extract<InteractionScenario, { type: 'desktop' }> | null {

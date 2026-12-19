@@ -39,20 +39,16 @@ describe('Chat provider-definition history boundary', () => {
   };
 
   it.each([
-    ['antigravity-sub', 'zhipu'],
     ['xai-sub', 'zhipu'],
-    ['antigravity-sub', 'deepseek'],
     ['xai-sub', 'deepseek'],
-    ['antigravity-sub', 'opencode-go'],
     ['xai-sub', 'opencode-go'],
-    ['antigravity-sub', 'xai-sub'],
     ['opencode-go', 'zhipu'],
   ])('allows portable history switches between %s and %s in both directions', (current, next) => {
     expect(canSwitch(current, next)).toBe(true);
     expect(canSwitch(next, current)).toBe(true);
   });
 
-  it.each(['antigravity-sub', 'xai-sub', 'opencode-go', 'zhipu'])
+  it.each(['xai-sub', 'opencode-go', 'zhipu'])
     ('keeps %s outside official Claude and Managed Codex history in both directions', (portable) => {
       for (const isolated of ['anthropic-sub', 'anthropic-api', 'codex-sub']) {
         expect(canSwitch(portable, isolated)).toBe(false);
@@ -65,25 +61,6 @@ describe('Chat provider-definition history boundary', () => {
     expect(canSwitch('anthropic-api', 'anthropic-sub')).toBe(true);
   });
 
-  it('retains the stable managed endpoint reference before Antigravity proxy binding', () => {
-    const provider = preset('antigravity-sub');
-    const env = toProviderHistoryEnv(provider, 'catalog-model');
-    expect(env).toMatchObject({
-      providerId: 'antigravity-sub',
-      apiProtocol: 'anthropic',
-      endpointSource: { kind: 'cliproxy', providerId: 'antigravity-sub' },
-    });
-    const policy = { isolatedKeys: new Set(['provider:antigravity-sub']) };
-    expect(canResumeProviderHistoryForSwitch({
-      currentProviderEnv: env,
-      nextProviderEnv: toProviderHistoryEnv({
-        ...provider,
-        config: { ...provider.config, baseUrl: 'http://127.0.0.1:14002' },
-      }, 'catalog-model'),
-      legacyCurrentProviderUnknown: false,
-      policy,
-    })).toBe(true);
-  });
 });
 
 describe('resolveCurrentProviderForSession (#401)', () => {
@@ -170,6 +147,17 @@ describe('resolveLegacyBuiltinSnapshotProviderId', () => {
         ? { ...provider, enabled: false }
         : provider),
     })).toBe('volcengine-api');
+  });
+
+  it('keeps a retired snapshot pinned even if another provider offers the same model', () => {
+    const selectedProviderId = resolveLegacyBuiltinSnapshotProviderId({
+      snapshotProviderId: 'antigravity-sub', snapshotModel: 'claude-opus-4-7', providers,
+    });
+    expect(selectedProviderId).toBe('antigravity-sub');
+    expect(isPinnedProviderUnavailable({
+      isOwnedSession: true, isExternalRuntime: false, providersLoaded: true,
+      selectedProviderId, resolvedProviderId: 'anthropic-api',
+    })).toBe(true);
   });
 
   it('recovers a missing providerId when exactly one credential-configured provider owns the snapshot model', () => {

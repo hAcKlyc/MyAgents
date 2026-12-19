@@ -141,8 +141,6 @@ const GLOBAL_PREFIXES = ['/api/mcp/oauth/', '/api/session-tags/'] as const;
 const COMMON_EXACT_PATHS = new Set([
   '/api/im/model-options',
   '/api/proxy/set',
-  // Both Global one-shots and Session Queries own managed-provider leases.
-  '/api/cliproxy/control',
   '/api/runtime/models',
   '/api/runtime/permission-modes',
   '/api/project-capabilities',

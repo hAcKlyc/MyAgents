@@ -29,7 +29,7 @@ MyAgents 的代理并非进程级全局开关，而是按网络请求的业务�
 兼容性与持久化约束：
 
 - **旧配置迁移**：读取旧版 `custom` 范围时，缺 `generalRequests` 默认视为 `true`；同时缺 `generalRequests` 与 `runtimeIds` 且 `providerIds` 为空时归一为 `all`；仅缺 `runtimeIds` 时，三个系统 CLI 沿用原有 `generalRequests` 选择（编辑范围后独立保存，空数组表示全不选）。
-- **不裁剪隐藏项**：`providerIds` 是用户的持久化选择，不是当前界面可见列表的缓存。`normalizeProxyScope` 仅整理字段与去重，界面挂载、CLIProxy 轮询或平台功能隐藏均不得删减或自动写回 `scope`；仅在用户真正删除自定义 Provider 时移除对应 ID。
+- **不裁剪隐藏项**：`providerIds` 是用户的持久化选择，不是当前界面可见列表的缓存。`normalizeProxyScope` 仅整理字段与去重，界面挂载或平台功能隐藏均不得删减或自动写回 `scope`；仅在用户真正删除自定义 Provider 时移除对应 ID。
 - **范围弹窗编辑**：弹窗打开时锁定本次可编辑目录；全选/取消全选仅作用于当前可见项，保存经 `patchProxySettings(partial, editableScopeProviderIds)` 在配置锁内保留不可编辑项的最新磁盘状态（包括从 `all` 切到 `custom` 时仍存在的隐藏内置 Provider）。自定义模式下即便勾满当前项仍保持 `custom`，仅显式选择“全部”时保存 `all`。
 
 ## 请求归属模型
@@ -81,7 +81,6 @@ Renderer 与 Sidecar 控制面、Rust 到 Sidecar、IPC 及所有内部回环 HT
 
 - **通用 HTTP**：Node 通用请求必须经 `fetchWithGeneralProxy()`（需取消或超时用 `cancellableFetch()`），由固定版本 dispatcher 承载并在基线变更后回收旧连接池；裸 `fetch` 不保证读取 `HTTP_PROXY`。
 - **Provider 路径**：子进程统一调用 `applyProviderProxyPolicyToEnv(env, providerId)`，直接 HTTP 请求（Bridge 上游、探针等）统一调用 `getProxyForProviderUrl(providerId, url)`。`anthropic-sub` 的代理归属不改变其 Claude Code 原生 OAuth 归属。OpenAI 协议的 SDK 子进程仅连接 Sidecar 回环地址，因此 `buildClaudeSessionEnv()` 必须剥离该子进程的所有代理变量，再由 Bridge handler 按 bridge token 反查 `providerId` 并通过 Provider 代理策略访问真实上游。
-- **CLIProxy 订阅供应商**：[托管 CLIProxy](./managed_cliproxy.md) 启用时，其 Google 上游由 Rust `apply_to_subprocess_for_provider(..., "antigravity-sub")` 选择 Provider 范围，组件资源下载走通用范围；Go 环境仅在缺少 HTTP/HTTPS 配置时透传继承的 `ALL_PROXY` 并保留 `NO_PROXY`，SDK 与 Rust 管理面均走回环直连。
 - **Integrated DSH**：
   - **模型请求**：通过 `host/credential/resolve` 返回请求级 `providerNetwork`，由 `getProviderRequestProxyPolicy(providerId)` 生成（与 `applyProviderProxyPolicyToEnv` 共用不可变继承基线 / 应用叠加层决策，不从 `process.env` 反推）。代理认证 URL 仅存于当次请求生命周期，不写入 profile、Session 或日志；并发请求互不覆盖全局 dispatcher。构建交付与协议版本见 [Integrated DSH 构建来源](./build_resource_preparation.md#integrated-dsh-构建来源)。
   - **Shell 与 Web**：DSH Shell 归属通用请求，创建子进程时由 `getGeneralProxyEnvironment()` 传给 `buildDshChildEnvironment()`，仅注入标准大小写 `HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY` 并纳入受控环境（主 Agent 与子 Agent 共用，不使用模型 Provider 代理，也不受外部 CLI 的 `envPolicy` 影响）。Host 侧 `WebFetch` 走通用代理、Provider 工具/搜索走 Provider 代理，模型可见原生 `web_fetch` 由 Runtime 内 `ProductSafeHttpClient` 消费启动时冻结的通用代理快照；两条 Web 路径直连时走 OS DNS 解析并固定有效地址（显式代理时由代理解析 DNS），均允许 localhost、私网、Fake-IP 与自定义端口，保留 HTTP(S)/无 userinfo、TLS、重定向与资源上限。注意 OS DNS 查询不可中断，超时或取消后不再发 HTTP，但并发槽待查询结束后清理。
@@ -125,7 +124,7 @@ Rust 登录 Shell 探测仅采集 `PATH` 与大小写 `HTTP_PROXY / HTTPS_PROXY 
 
 网络选路与下载时限解耦管理：
 
-- **应用内组件与更新包**：托管 Codex、Chromium、CLIProxy、语音模型包与更新包的单次下载时限统一为 **30 分钟**（Rust 共用 `resource_download::RESOURCE_DOWNLOAD_TIMEOUT`，连接建立仍保留短超时；更新检查保持 15 秒并由返回的 `Update.timeout` 单独指定下载预算）。
+- **应用内组件与更新包**：托管 Codex、Chromium、语音模型包与更新包的单次下载时限统一为 **30 分钟**（Rust 共用 `resource_download::RESOURCE_DOWNLOAD_TIMEOUT`，连接建立仍保留短超时；更新检查保持 15 秒并由返回的 `Update.timeout` 单独指定下载预算）。
 - **Skill / Plugin ZIP**：GitHub / raw ZIP Skill、共用下载器的 Claude Plugin 以及 Space Skill ZIP 每个候选包（含重定向与正文）时限为 **10 分钟**。外层等待需覆盖顺序尝试（如 GitHub 默认分支 `main → master` 允许两份预算加 30 秒处理时间，CLI `skill add` 覆盖先探测后提交两次请求）。Node 下载、Admin 自调用与 CLI 同步放宽单次请求的 Undici 响应头/正文计时，避免默认 5 分钟提前中断，不修改共享连接池默认值。托管 Codex 的持久下载状态过期时间同样覆盖清单与归档各自的回退窗口。
 - setup / build 的 30 分钟、最多 5 次重试属于构建期独立策略，见 [构建资源准备](./build_resource_preparation.md#下载时限重试与原始缓存)。
 
