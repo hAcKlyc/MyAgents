@@ -167,6 +167,38 @@ describe('HistorySearchOverlayContent', () => {
         expect(onClose).toHaveBeenCalledOnce();
     });
 
+    it('groups recent history once per period and shows distinct plain-text previews', () => {
+        const daysAgo = (days: number) => {
+            const date = new Date();
+            date.setDate(date.getDate() - days);
+            return date.toISOString();
+        };
+        const data = taskCenterData({ sessions: [
+            { ...session, id: 'old', title: '导出', lastActiveAt: daysAgo(10), lastMessagePreview: '<system-reminder>internal' },
+            { ...session, id: 'recent', title: '设置', lastActiveAt: daysAgo(3), lastMessagePreview: '**设置**', lastTurnPreview: '查看[说明](https://example.org)' },
+            { ...session, id: 'second', title: '模型', lastActiveAt: daysAgo(5), lastMessagePreview: '使用 **GPT-6**' },
+        ] });
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={data}
+            onClose={vi.fn()} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        expect(screen.getAllByRole('heading', { level: 3 }).map(el => el.textContent)).toEqual(['过去 7 天', '更早']);
+        expect(screen.getByRole('button', { name: '设置' })).toHaveTextContent('查看说明');
+        expect(screen.getByRole('button', { name: '模型' })).toHaveTextContent('使用 GPT-6');
+        expect(screen.getByRole('button', { name: '导出' }).querySelector('.history-summary')).toBeNull();
+    });
+
+    it('keeps favorite actions labelled and independent of the preview', async () => {
+        const data = taskCenterData({ sessions: [{ ...session, favorite: true }] });
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={data}
+            onClose={vi.fn()} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        const star = screen.getByRole('button', { name: '取消收藏', pressed: true });
+        fireEvent.focus(star);
+        expect(await screen.findByRole('tooltip')).toHaveTextContent('取消收藏');
+        fireEvent.click(star);
+        expect(data.actions.setSessionFavorite).toHaveBeenCalledWith(session.id, false);
+        expect(screen.getByRole('button', { name: session.title })).toHaveAttribute('aria-pressed', 'false');
+        expect(mocks.window).not.toHaveBeenCalled();
+    });
+
     it('keeps a stable search field, previews a single click and opens only on double click', async () => {
         const onOpenSession = vi.fn();
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
@@ -305,6 +337,17 @@ describe('HistorySearchOverlayContent', () => {
         await waitFor(()=>expect(mocks.window).toHaveBeenCalledWith('/api/session/history-window',expect.objectContaining({around:'earlier'})));
         fireEvent.keyDown(row,{key:'Enter'});
         expect(open).toHaveBeenCalledWith(session,project,expect.objectContaining({messageId:'earlier'}));
+    });
+
+    it('keeps search offsets in the original snippet even when the browse preview strips Markdown', async () => {
+        const hit = { session, sessionId: session.id, title: session.title, agentDir: session.agentDir,
+            score: 1, matchType: 'content', snippet: '**结果** 目标', snippetHighlights: [[7, 9]], titleHighlights: [],
+            matchedRole: 'user', lastActiveAt: session.lastActiveAt, source: 'desktop', turnCount: 1 };
+        mocks.searchSessions.mockResolvedValue({ queryId: 'highlight', nextCursor: null, removedSessionIds: [],
+            hits: [hit], totalCount: 1, queryTimeMs: 1 });
+        renderOverlay();
+        fireEvent.change(enterSearchMode(), { target: { value: '目标' } });
+        expect(await screen.findByText('目标', { selector: 'mark' })).toBeInTheDocument();
     });
 
     it('keeps title highlight offsets when the title exceeds the compact sidebar length', async () => {

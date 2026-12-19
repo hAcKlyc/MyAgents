@@ -151,9 +151,20 @@
   padding: 0 10px 2px;
 }
 .history-item h3 {
-  padding: 14px 14px 6px;
-  font-size: var(--text-xs);
-  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 14px 4px;
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--ink-secondary);
+}
+.history-item h3::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line-strong);
 }
 .history-session-row {
   position: relative;
@@ -168,7 +179,7 @@
   flex-direction: column;
   justify-content: center;
   text-align: left;
-  gap: 5px;
+  gap: 2px;
   padding: 11px 14px;
   min-width: 0;
 }
@@ -179,6 +190,16 @@
 .history-session-row[data-selected='true'] {
   background: var(--paper-inset);
 }
+.history-session-row[data-selected='true']::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 4px;
+  width: 3px;
+  height: 24px;
+  border-radius: var(--radius-full);
+  background: var(--accent);
+  pointer-events: none;
+}
 .history-session-row button[data-history-open]:hover:not(:disabled) {
   background: transparent;
 }
@@ -187,8 +208,8 @@
   align-items: baseline;
   justify-content: space-between;
   width: 100%;
-  gap: 14px;
-  line-height: 22px;
+  gap: 12px;
+  line-height: 20px;
 }
 .history-title {
   font-size: var(--text-sm);
@@ -199,12 +220,18 @@
   flex: none;
   display: flex;
   align-items: baseline;
-  gap: 9px;
+  gap: 8px;
   max-width: 43%;
   font-size: var(--text-xs);
   font-weight: 400;
+  line-height: 18px;
   color: var(--ink-muted);
   white-space: nowrap;
+}
+/* Keep the action slot even for legacy sessions without a valid timestamp. */
+.history-meta:not(:has(time))::after {
+  content: '';
+  flex: 0 0 24px;
 }
 .history-meta time {
   font-variant-numeric: tabular-nums;
@@ -216,7 +243,7 @@
   white-space: nowrap;
   font-size: calc((var(--text-xs) + var(--text-sm)) / 2);
   line-height: 20px;
-  color: var(--ink-secondary);
+  color: color-mix(in srgb, var(--ink-muted) 75%, var(--ink-secondary));
 }
 [data-history-search-session-row] .history-summary {
   display: -webkit-box;
@@ -231,28 +258,28 @@
   color: color-mix(in srgb, var(--error) 75%, var(--ink));
   font-weight: 600;
 }
-/* The real action is a sibling button. Reserve its localized width in the
-   metadata group while it replaces the timestamp, never over the workspace. */
 .history-session-row .history-favorite {
   position: absolute;
-  top: 9px;
-  right: 10px;
-  line-height: 26px;
-  font-size: var(--text-xs);
-  color: var(--ink-muted);
-  padding: 0 4px;
+  top: 7px;
+  right: 8px;
   opacity: 0;
   pointer-events: none;
 }
-.history-session-row:is(:hover, :has(.history-favorite:focus-visible)) .history-favorite {
+.history-favorite button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: var(--ink-secondary);
+}
+.history-favorite button[aria-pressed='true'] {
+  color: var(--accent);
+}
+.history-session-row:is(:hover, :has(.history-favorite :focus-visible)) .history-favorite {
   opacity: 1;
   pointer-events: auto;
 }
-.history-session-row:is(:hover, :has(.history-favorite:focus-visible)) time {
-  display: none;
-}
-.history-session-row:is(:hover, :has(.history-favorite:focus-visible)) .history-meta::after {
-  content: attr(data-action);
+.history-session-row:is(:hover, :has(.history-favorite :focus-visible)) time {
   visibility: hidden;
 }
 .history-placeholder {

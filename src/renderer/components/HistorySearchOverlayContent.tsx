@@ -7,7 +7,7 @@ import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { memo, useCallback, useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { SearchIcon, LoaderIcon, CloseIcon, LayersIcon } from '@/components/icons';
+import { SearchIcon, LoaderIcon, CloseIcon, LayersIcon, StarIcon } from '@/components/icons';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 
 import type { SessionSearchHit } from '@/api/searchClient';
@@ -19,13 +19,14 @@ import SessionStatsModal from '@/components/SessionStatsModal';
 import SessionContextMenu from '@/components/SessionContextMenu';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import CustomSelect from '@/components/CustomSelect';
+import Tip from '@/components/Tip';
 import { PopoverAnchorContext } from '@/components/ui/Popover';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { WorkspaceRow, orderWorkspaceSelectorProjects, workspaceDisplayName } from '@/components/launcher/WorkspaceSelector';
 import { useToast } from '@/components/Toast';
 import { useSessionDeletion } from '@/context/SessionDeletionContext';
 import { getSessionDisplayText } from '@/utils/taskCenterUtils';
-import { getFullSessionDisplayText } from '@/utils/sessionDisplay';
+import { formatMessagePreview, getFullSessionDisplayText } from '@/utils/sessionDisplay';
 import type { SessionMetadata } from '@/api/sessionClient';
 import { normalizeWorkspacePathIdentity } from '@/../shared/workspacePath';
 import type { Project } from '@/config/types';
@@ -124,11 +125,12 @@ const HIGHLIGHT = 'history-keyword';
 type Row = { session: SessionMetadata; project?: Project; hit?: SessionSearchHit };
 const nameOf = (p?: Project) => p ? workspaceDisplayName(p) : '';
 function description(session: SessionMetadata, title: string) {
-  const text = [session.lastMessagePreview, session.lastTurnPreview].find((value) => {
-    const s = value?.trim();
-    return s && s !== title.trim() && !s.includes('<system-reminder>') && !s.includes('<QUOTE_SESSION');
-  });
-  return text ?? '';
+  for (const text of [session.lastMessagePreview, session.lastTurnPreview]) {
+    if (!text || text.trim() === title || text.includes('<system-reminder>') || text.includes('<QUOTE_SESSION')) continue;
+    const preview = formatMessagePreview(text);
+    if (preview && preview !== title) return preview;
+  }
+  return '';
 }
 function dateInfo(time: string, locale: string, grouped: boolean) {
   const date = new Date(time),
@@ -761,7 +763,7 @@ export default memo(function HistorySearchOverlayContent({
                 computeItemKey={(_, r) => r.session.id}
                 className="flex-1 overscroll-contain"
                 increaseViewportBy={250}
-                defaultItemHeight={full ? 84 : 70}
+                defaultItemHeight={full ? 86 : 66}
                 onScroll={(e) => {
                   scrollTop.current = e.currentTarget.scrollTop;
                   if (!searchQuery) remembered.current = { scope, top: scrollTop.current };
@@ -823,7 +825,7 @@ export default memo(function HistorySearchOverlayContent({
                               className="history-title truncate"
                               highlightClassName={HIGHLIGHT}
                             />
-                            <span className="history-meta" data-action={favoriteLabel}>
+                            <span className="history-meta">
                               {name && <span className="truncate" title={name}>{name}</span>}
                               {date.label && <time>{date.label}</time>}
                             </span>
@@ -837,13 +839,16 @@ export default memo(function HistorySearchOverlayContent({
                             />
                           )}
                         </button>
-                        <button
-                          className="history-favorite"
-                          aria-pressed={!!session.favorite}
-                          onClick={() => void toggleFavorite(session)}
-                        >
-                          {favoriteLabel}
-                        </button>
+                        <Tip label={favoriteLabel} className="history-favorite">
+                          <button
+                            type="button"
+                            aria-label={favoriteLabel}
+                            aria-pressed={!!session.favorite}
+                            onClick={() => void toggleFavorite(session)}
+                          >
+                            <StarIcon className="size-4" fill={session.favorite ? 'currentColor' : 'none'} />
+                          </button>
+                        </Tip>
                       </div>
                     </div>
                   );
