@@ -1190,6 +1190,17 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+function observeTurnDiagnostics() {
+  const log = vi.spyOn(console, 'log');
+  return () => {
+    const lines = log.mock.calls.map(([line]) => String(line));
+    return {
+      finals: lines.filter(line => line.startsWith('[perf] trace=turn phase=final ')),
+      completions: lines.filter(line => line.startsWith('[external-session] turn_complete: text=')),
+    };
+  };
+}
+
 function desktopRequest(
   sessionId: string,
   workspacePath: string,
@@ -1578,6 +1589,7 @@ describe('external SessionEngine with fake runtime', () => {
         identity,
       );
       const sessionId = 'legacy-cross-surface';
+      const diagnostics = observeTurnDiagnostics();
       const workspacePath = join(harness.home, 'workspace');
       const metadata = {
         id: sessionId,
@@ -1646,6 +1658,8 @@ describe('external SessionEngine with fake runtime', () => {
       expect(
         harness.sessionStore.getActiveSessionTranscript(sessionId),
       ).toBeUndefined();
+      expect(diagnostics().finals).toEqual([2, 5, 10].map(length =>
+        expect.stringContaining(`detail.textChars=${length} detail.blocks=1`)));
       expect(
         (await harness.sessionStore.getSessionData(sessionId))?.messages.filter(
           (row) => row.role === 'assistant',
@@ -3404,6 +3418,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
   it('records a Claude Code streamed reply once when session_complete repeats its result', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'session-success', streamedText: 'streamed answer', result: 'streamed answer' },
     ], { runtimeType: 'claude-code' });
@@ -3420,9 +3435,11 @@ describe('external SessionEngine with fake runtime', () => {
     expect(JSON.parse(assistant.content)).toEqual([expect.objectContaining({
       type: 'text', text: 'streamed answer', nativeMessageId: 'msg-claude-code',
     })]);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=15 detail.blocks=1')]);
   });
 
   it('keeps result-only Claude Code output when no text was streamed', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'session-success', result: 'slash command output' },
     ], { runtimeType: 'claude-code' });
@@ -3439,6 +3456,7 @@ describe('external SessionEngine with fake runtime', () => {
     expect(JSON.parse(assistant.content)).toEqual([expect.objectContaining({
       type: 'text', text: 'slash command output',
     })]);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=20 detail.blocks=1')]);
   });
 
   it('starts a clean runtime after a held turn terminal is followed by process completion', async () => {
@@ -3896,7 +3914,60 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each(['codex', 'antigravity'] as const)('counts only retained %s output once per turn', async runtimeType => {
+    const harness = await createHarness(Array.from({ length: 5 }, () => ({ kind: 'silent' as const })), { runtimeType });
+    const diagnostics = observeTurnDiagnostics();
+    const turn = async (events: UnifiedEvent[], status: 'success' | 'interrupted' = 'success') => {
+      const sent = await harness.engine.sendDesktopMessage({
+        ...desktopRequest('turn-counters', join(harness.home, 'workspace'), 'question'),
+        model: undefined, permissionMode: getMaxPermissionForRuntime(runtimeType),
+      });
+      await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      for (const event of events) harness.runtime.emitForTest(event);
+      harness.runtime.emitForTest({ kind: 'turn_complete', status, result: '' });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    };
+    await turn([
+      { kind: 'text_delta', traceId: 'draft', text: 'retracted payload' },
+      { kind: 'native_retraction', messageIds: ['draft'] },
+      { kind: 'text_delta', traceId: 'answer', text: 'answer' },
+    ]);
+    await turn([{ kind: 'thinking_delta', index: 0, text: 'private reasoning' }]);
+    await turn([
+      { kind: 'tool_use_start', toolUseId: 'tool', toolName: 'FakeTool', input: {} },
+      { kind: 'tool_use_stop', toolUseId: 'tool' },
+      { kind: 'tool_result', toolUseId: 'tool', content: 'tool payload' },
+    ]);
+    await turn([]);
+    await turn([{ kind: 'text_delta', text: 'partial' }], 'interrupted');
+    const { finals, completions } = diagnostics();
+    expect(finals).toEqual([
+      expect.stringContaining('detail.textChars=6 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=0'),
+      expect.stringMatching(/status=error .*detail.textChars=7 detail.blocks=1/),
+    ]);
+    expect([...finals, ...completions].join(' ')).not.toMatch(/payload|private reasoning|answer|partial/);
+  });
+
+  it('logs both turn diagnostics only once for a repeated success terminal', async () => {
+    const harness = await createHarness([{ kind: 'silent' }]);
+    const diagnostics = observeTurnDiagnostics();
+    const sent = await harness.engine.sendDesktopMessage(
+      desktopRequest('duplicate-terminal', join(harness.home, 'workspace'), 'question'),
+    );
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'once' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'success' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'success' });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=4 detail.blocks=1')]);
+    expect(diagnostics().completions).toEqual([expect.stringContaining('text=4chars, blocks=1,')]);
+  });
+
   it('uses corrected Codex completion text for history, successful reply and channel mirror', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'success', text: 'initial', completeDelayMs: 60_000 },
     ]);
@@ -3945,6 +4016,8 @@ describe('external SessionEngine with fake runtime', () => {
     expect(harness.mirrorCalls.some((call) => call.text === 'wrong')).toBe(
       false,
     );
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=16 detail.blocks=2')]);
+    expect(diagnostics().completions).toEqual([expect.stringContaining('text=16chars, blocks=2,')]);
   });
 
 
@@ -6419,6 +6492,7 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('keeps the stopped snapshot when session_complete fires during Stop', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [
         {
@@ -6470,6 +6544,7 @@ describe('external SessionEngine with fake runtime', () => {
         usage: { inputTokens: 420, outputTokens: 34 },
       }),
     );
+    expect(diagnostics().finals).toEqual([expect.stringMatching(/status=error .*detail.textChars=34 detail.blocks=1/)]);
   });
 
 
@@ -7536,6 +7611,7 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('mirrors post-steer assistant blocks when Desktop joins an automation-origin turn', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [{ kind: 'silent' }],
       { realtimeSteering: true },
@@ -7599,6 +7675,7 @@ describe('external SessionEngine with fake runtime', () => {
       { role: 'assistant', text: 'post-steer automation answer' },
     ]);
     await expect(automationRun).resolves.toMatchObject({ success: true });
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=44 detail.blocks=2')]);
   });
 
 
@@ -10488,6 +10565,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
   it('projects DSH thinking, text, tools, usage, and terminal truth through the Product session', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [
         {
@@ -10563,6 +10641,7 @@ describe('external SessionEngine with fake runtime', () => {
       sessionId,
       latestResult: 'integrated DSH answer',
     });
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=21 detail.blocks=3')]);
   });
 
 

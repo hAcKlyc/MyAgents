@@ -523,7 +523,7 @@ import {
   finalizeExternalProviderToolsForTurn,
   getExternalAssistantText,
   getExternalChildToolParent,
-  getExternalContentBlockCount,
+  getExternalOutputCounts,
   getExternalContentBlockText,
   getExternalPendingTextBuffer,
   getExternalPendingThinkingIndex,
@@ -547,6 +547,7 @@ import {
   configureExternalTranscriptBinding,
   forEachExternalSessionMessage,
   getLastExternalAssistantTextFromTranscript,
+  summarizeExternalProductTurn,
   getExternalSessionMessageCount,
   getExternalSessionMessagesSnapshot,
   getExternalTranscriptSessionId,
@@ -788,6 +789,7 @@ let currentTurnTraceStartMs = 0;
 let firstDeltaTraceEmitted = false;
 let firstThinkingDeltaTraceEmitted = false;
 let firstTextDeltaTraceEmitted = false;
+let finalTraceEmitted = false;
 const activeToolTraceStarts = new Map<string, number>();
 let activeExternalEnvPolicy: RuntimeEnvPolicy | undefined;
 const runtimeWorkersCursors = new WeakMap<RuntimeProcess, WorkspaceWorkersCursor>();
@@ -3022,6 +3024,7 @@ function beginExternalTurnTrace(
   currentTurnTraceRequestId = requestId;
   currentTurnTraceRuntime = runtime;
   currentTurnTraceStartMs = nowMs();
+  finalTraceEmitted = false;
   firstDeltaTraceEmitted = false;
   firstThinkingDeltaTraceEmitted = false;
   firstTextDeltaTraceEmitted = false;
@@ -3048,8 +3051,13 @@ function emitExternalTurnTrace(
     count?: number;
     detail?: Record<string, string | number | boolean | null | undefined>;
   } = {},
-): void {
-  if (!currentTurnTraceId) return;
+): boolean {
+  if (!currentTurnTraceId) return false;
+  // A process exit or repeated terminal can arrive while persistence is in flight.
+  if (phase === 'final') {
+    if (finalTraceEmitted) return false;
+    finalTraceEmitted = true;
+  }
   emitPerfTrace({
     trace: 'turn',
     phase,
@@ -3068,6 +3076,7 @@ function emitExternalTurnTrace(
     count: options.count,
     detail: options.detail,
   });
+  return true;
 }
 
 function emitExternalDeltaTrace(
@@ -3197,6 +3206,17 @@ function consumeExternalTurnUsage(): MessageUsage | undefined {
     addUsageTotals(getLastPersistedRuntimeUsageTotals(), normalizedCurrent),
   );
   return normalizedCurrent;
+}
+
+// Capture partial output before the failure/stop owner finishes or resets
+// the turn. A restored transcript's last reply is not output of this turn.
+function partialExternalOutputCounts() {
+  const product = getExternalProductContent();
+  if (!product) return getExternalOutputCounts();
+  const turn = product.currentTurn;
+  if (turn?.status !== 'running') return { textChars: 0, blocks: 0 };
+  const { text, blocks } = summarizeExternalProductTurn(product, turn.id);
+  return { textChars: text.length, blocks };
 }
 
 function currentExternalTurnTextSnapshot(): string {
@@ -8689,6 +8709,7 @@ export async function stopExternalSession(options?: {
   // Stopping a leftover dispatch/idle process must not finish an already
   // terminal Product turn again (or replace its successful completion).
   const stoppedDeferred = cancelPendingBackgroundTurnSettlement();
+  const stoppedOutput = partialExternalOutputCounts();
   const stoppedTurnText = currentExternalTurnTextSnapshot() || stoppedDeferred?.latestText || '';
   const completionTerminal = turnWasCompleted ? null : finalizeStoppedExternalTurn(
     stoppedTurnText, consumeExternalTurnMetrics(), !isConfigRestart,
@@ -8746,7 +8767,7 @@ export async function stopExternalSession(options?: {
   }
   emitExternalTurnTrace('final', {
     status: isConfigRestart ? 'ok' : 'error',
-    detail: { source: 'stop_external_session', reason },
+    detail: { source: 'stop_external_session', reason, ...stoppedOutput },
   });
   clearExternalTurnTrace();
   return true;
@@ -10489,6 +10510,7 @@ function settlePendingBackgroundTurn(): boolean {
  * Called by both turn_complete (Codex) and session_complete (CC) to avoid duplication. */
 async function persistTurnResult(
   terminalGeneration: number,
+  source: 'turn_complete' | 'session_complete',
   clientOperationId?: string,
 ): Promise<void> {
   const resultTurnId = getExternalExecutionTurnId() ?? undefined;
@@ -10661,9 +10683,24 @@ async function persistTurnResult(
     // awaitInFlightSaves() still land in the captured blocks.
     const turnContentSnapshot = captureExternalTurnContentSnapshot();
     const productTranscript = getExternalProductContent();
+    const turn = productTranscript?.currentTurn;
+    const summary = productTranscript && turn?.status === 'running'
+      ? summarizeExternalProductTurn(productTranscript, turn.id)
+      : undefined;
     capturedReplyText = productTranscript
-      ? getLastExternalAssistantTextFromTranscript()
+      ? summary?.text ?? getLastExternalAssistantTextFromTranscript()
       : getExternalTurnContentSnapshotText(turnContentSnapshot);
+    const counts = productTranscript
+      ? { textChars: summary?.text.length ?? 0, blocks: summary?.blocks ?? 0 }
+      : getExternalOutputCounts();
+    if (emitExternalTurnTrace('final', {
+      status: 'ok',
+      detail: { ...counts, source },
+    })) {
+      console.log(
+        `[external-session] ${source}: text=${counts.textChars}chars, blocks=${counts.blocks}, elapsed=${turnDurationMs ?? 0}ms`,
+      );
+    }
     if (
       pendingBackgroundTurnSettlement &&
       pendingBackgroundTurnSettlement.runtimeGeneration === runtimeGenerationAtEntry &&
@@ -10679,24 +10716,7 @@ async function persistTurnResult(
     // and the disk JSON keeps the "生成中" placeholder forever.
     const usageData = settledTurnUsage;
     const turnToolCount = productTranscript
-      ? [...productTranscript.writer.projection.messages.values()]
-          .filter(
-            (message) =>
-              message.role === 'assistant' &&
-              message.turnId === productTranscript.currentTurn?.id,
-          )
-          .reduce(
-            (count, message) =>
-              count +
-              (Array.isArray(message.content)
-                ? message.content.filter(
-                    (block) =>
-                      block.type === 'tool_use' ||
-                      block.type === 'server_tool_use',
-                  ).length
-                : 0),
-            0,
-          )
+      ? summary?.toolCount ?? 0
       : getExternalTurnContentSnapshotToolCount(turnContentSnapshot);
 
     if (!productTranscript) await awaitInFlightSaves();
@@ -11620,9 +11640,6 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         break;
       }
       // Text block ended — flush accumulated text into a content block
-      console.log(
-        `[external-session] text_stop: accumulated ${getExternalAssistantText().length} chars`,
-      );
       flushPendingText('mirror-completed-block', event.asyncQuestions);
       // Mirror builtin: tell the renderer the trailing text block closed so it clears
       // `streamingTextActive` and the tail-fade stops (same bug class, sibling runtime
@@ -12445,6 +12462,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       const terminalGeneration = getExternalTurnTerminalGeneration();
 
       if (turnPlan.kind !== 'persist-success') {
+        const output = partialExternalOutputCounts();
         const failedDeferred =
           turnPlan.kind === 'defer-to-stop'
             ? null
@@ -12527,6 +12545,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
           status: 'error',
           detail: {
             source: 'turn_complete',
+            ...output,
             turnStatus: event.status ?? 'unknown',
             error: summarizeExternalRuntimeMessageForLog(message),
           },
@@ -12594,20 +12613,10 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         break;
       }
 
-      emitExternalTurnTrace('final', {
-        status: 'ok',
-        detail: {
-          textChars: getExternalAssistantText().length,
-          blocks: getExternalContentBlockCount(),
-        },
-      });
-      console.log(
-        `[external-session] turn_complete: text=${getExternalAssistantText().length}chars, blocks=${getExternalContentBlockCount()}, elapsed=${getExternalTurnStartTime() ? Date.now() - getExternalTurnStartTime() : 0}ms`,
-      );
       // Fire-and-forget: handleUnifiedEvent is a sync stream callback; persistTurnResult is async.
       // Tracked by turnFinalization so idle-waiters / the next turn wait for the flush.
       trackExternalTurnFinalization(
-        persistTurnResult(terminalGeneration, event.clientOperationId).catch(
+        persistTurnResult(terminalGeneration, 'turn_complete', event.clientOperationId).catch(
           (err) =>
             console.error(
               '[external-session] persistTurnResult (turn_complete) failed:',
@@ -12624,7 +12633,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         getExternalUserRequestedStop() ? 'interrupted' : 'failed',
       );
       console.log(
-        `[external-session] session_complete: subtype=${event.subtype}, result=${(event.result || '').length > 0 ? `${(event.result || '').length}chars` : 'empty'}, turnCompleted=${isExternalTurnCompleted()}, assistantText=${getExternalAssistantText().length}chars`,
+        `[external-session] session_complete: subtype=${event.subtype}, result=${(event.result || '').length > 0 ? `${(event.result || '').length}chars` : 'empty'}, turnCompleted=${isExternalTurnCompleted()}`,
       );
       // Track whether persistTurnResult is in-flight (or was already fired by
       // turn_complete). When true, persistTurnResult will broadcast
@@ -12665,18 +12674,10 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         }
         // Only finalize if turn_complete didn't already (Codex emits turn_complete; CC uses session_complete only)
         if (sessionPlan.shouldFinalize) {
-          emitExternalTurnTrace('final', {
-            status: 'ok',
-            detail: {
-              textChars: getExternalAssistantText().length,
-              blocks: getExternalContentBlockCount(),
-              source: 'session_complete',
-            },
-          });
           // Fire-and-forget: handleUnifiedEvent is a sync stream callback; persistTurnResult is async.
           // Tracked by turnFinalization so idle-waiters / the next turn wait for the flush.
           trackExternalTurnFinalization(
-            persistTurnResult(terminalGeneration).catch((err) =>
+            persistTurnResult(terminalGeneration, 'session_complete').catch((err) =>
               console.error(
                 '[external-session] persistTurnResult (session_complete) failed:',
                 err,
@@ -12691,6 +12692,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         // idle.
       } else {
         const errorMessage = sessionPlan.message;
+        const output = partialExternalOutputCounts();
         const crashedDeferred = cancelPendingBackgroundTurnSettlement();
         let completionTerminal: SessionCompletionTerminal | null = null;
         if (
@@ -12713,6 +12715,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
             status: 'error',
             detail: {
               source: 'user_stop',
+              ...output,
               error: summarizeExternalRuntimeMessageForLog(errorMessage),
             },
           });
@@ -12759,6 +12762,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
             status: 'error',
             detail: {
               source: 'session_complete',
+              ...output,
               error: summarizeExternalRuntimeMessageForLog(errorMessage),
             },
           });

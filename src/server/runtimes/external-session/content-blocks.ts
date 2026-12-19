@@ -66,8 +66,15 @@ export function pushExternalContentBlock(block: PersistContentBlock): void {
   currentContentBlocks.push(block);
 }
 
-export function getExternalContentBlockCount(): number {
-  return currentContentBlocks.length;
+/** V1 may stop before text, thinking and tool inputs have been flushed. */
+export function getExternalOutputCounts() {
+  let blocks = currentContentBlocks.length;
+  if (pendingTextBuffer) blocks++;
+  if (pendingThinkingActive) blocks++;
+  for (const toolId of pendingToolInputs.keys()) {
+    if (!childToolToParent.has(toolId)) blocks++;
+  }
+  return { textChars: currentAssistantText.length, blocks };
 }
 
 export function getExternalContentBlockText(): string {
