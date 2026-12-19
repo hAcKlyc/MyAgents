@@ -397,6 +397,14 @@ describe('App Shell chrome contract', () => {
     );
   });
 
+  it('delivers the activating click to the macOS main WebView', () => {
+    const app = source('src-tauri/src/lib.rs');
+    const macBuilder = app.match(
+      /#\[cfg\(target_os = "macos"\)\]\s*let main_window_builder = main_window_builder\b[^;]*;/,
+    );
+    expect(macBuilder?.[0]).toContain('.accept_first_mouse(true)');
+  });
+
   it('owns macOS traffic-light geometry at the native window layout boundary', () => {
     const app = source('src-tauri/src/lib.rs');
     const trafficLights = source('src-tauri/src/macos_traffic_light.rs');

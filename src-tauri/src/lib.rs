@@ -1182,6 +1182,7 @@ pub fn run() {
             // NSWindow exists. Do not seed Wry's separate draw-time inset here.
             #[cfg(target_os = "macos")]
             let main_window_builder = main_window_builder
+                .accept_first_mouse(true)
                 .hidden_title(true)
                 .title_bar_style(tauri::TitleBarStyle::Overlay);
 
