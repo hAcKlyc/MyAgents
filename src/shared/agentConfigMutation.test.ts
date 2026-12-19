@@ -162,3 +162,31 @@ describe('IM model default intents against fresh Agent records', () => {
     expect(current.providerId).toBe('codex-sub');
   });
 });
+
+describe('Codex model and runtime changes', () => {
+  it.each([managedCodex, systemCodex])('retains only compatible speed for $id', preference => {
+    const current: AgentConfig = { ...agent, runtimePreference: preference, runtimeConfig: {
+      ...agent.runtimeConfig, codexServiceTier: 'priority', source: preference.family === 'managed-provider' ? 'managed-provider' : 'system-cli',
+    } };
+    const modelCatalog = [
+      { value: 'supported', displayName: 'Supported', serviceTiers: [{ id: 'priority', name: 'Fast', description: '' }] },
+      { value: 'other', displayName: 'Other', serviceTiers: [] },
+    ];
+    const change = (model: string) => resolveAgentConfigMutation(current, {
+      runtimeConfigPatch: { preference, fields: { model }, modelCatalog },
+    }).runtimeConfig;
+    expect(change('supported')?.codexServiceTier).toBe('priority');
+    expect(change('other')?.codexServiceTier).toBe('default');
+    expect(change('unknown')?.codexServiceTier).toBe('priority');
+    expect(resolveAgentConfigMutation(current, {
+      runtimeConfigPatch: { preference, fields: { model: undefined }, modelCatalog: [] },
+    }).runtimeConfig?.codexServiceTier).toBe('priority');
+    if (preference.family === 'managed-provider') {
+      expect(resolveAgentConfigMutation(current, {
+        runtimeBackedProviderSelection: createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'model-b' })!,
+      }).runtimeConfig?.codexServiceTier).toBe('priority');
+    }
+    expect(resolveAgentConfigMutation(current, { runtime: 'codex',
+      runtimePreference: preference === managedCodex ? systemCodex : managedCodex }).runtimeConfig?.codexServiceTier).toBeUndefined();
+  });
+});

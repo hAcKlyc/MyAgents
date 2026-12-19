@@ -1,3 +1,4 @@
+import { isCodexTierId } from '../../shared/codexSpeed';
 import type { RuntimeAgentWorkControl } from '../../shared/types/subagent-lifecycle';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { normalizeOfficialToolIds } from '../../shared/official-tools';
@@ -317,6 +318,10 @@ export async function handleSessionConfigRoute(
       };
       if (!payload?.workspacePath || typeof payload.workspacePath !== 'string') {
         return jsonResponse({ success: false, error: 'workspacePath is required' }, 400);
+      }
+      const tier = payload.snapshotPatch?.codexServiceTier;
+      if (tier !== undefined && (getSessionEngine().getRuntimeIdentity().runtime !== 'codex' || !isCodexTierId(tier))) {
+        return jsonResponse({ success: false, error: 'Invalid Codex service tier.' }, 400);
       }
       const requestedPermissionMode = payload.snapshotPatch?.permissionMode;
       if (requestedPermissionMode !== undefined && requestedPermissionMode !== null

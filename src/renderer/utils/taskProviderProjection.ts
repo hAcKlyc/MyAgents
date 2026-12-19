@@ -24,11 +24,14 @@ export interface TaskExecutionOverrideProjection {
 export function projectTaskExecutionOverrides(
   input: TaskExecutionOverrideInput,
 ): TaskExecutionOverrideProjection {
+  // Desktop speed never becomes an unattended task override.
+  const runtimeConfig = input.runtimeConfig && { ...input.runtimeConfig };
+  if (runtimeConfig) delete runtimeConfig.codexServiceTier;
   if (input.runtime === 'codex') {
-    return { runtime: input.runtime, runtimeConfig: input.runtimeConfig };
+    return { runtime: input.runtime, runtimeConfig };
   }
   if (isRuntimeBackedProviderId(input.providerId) && !input.model) {
-    return { runtime: 'codex', runtimeConfig: { ...input.runtimeConfig, source: 'managed-provider' } };
+    return { runtime: 'codex', runtimeConfig: { ...runtimeConfig, source: 'managed-provider' } };
   }
   if (input.providerId && input.model) {
     const provider = input.providers.find((candidate) => candidate.id === input.providerId);
@@ -39,7 +42,7 @@ export function projectTaskExecutionOverrides(
           runtime: intent.runtime,
           providerId: undefined,
           model: undefined,
-          runtimeConfig: runtimeConfigForRuntimeBackedProvider(intent, input.runtimeConfig),
+          runtimeConfig: runtimeConfigForRuntimeBackedProvider(intent, runtimeConfig),
         };
       }
     }
@@ -49,6 +52,6 @@ export function projectTaskExecutionOverrides(
     runtime: input.runtime,
     providerId: input.providerId,
     model: input.model,
-    runtimeConfig: input.runtimeConfig,
+    runtimeConfig,
   };
 }

@@ -152,6 +152,8 @@ async function initializeTaskSession(
       })
     : {};
   const taskSnapshot = bindOwnedSnapshotToRuntimeIdentity(agentSnapshot, runtimeIdentity);
+  // Agent speed is a desktop default, never a background task setting.
+  delete taskSnapshot.codexServiceTier;
   taskSnapshot.id = payload.sessionId;
   taskSnapshot.origin = origin;
   taskSnapshot.cronTaskId = payload.taskId;

@@ -657,6 +657,7 @@ import { createGlobalSkillInventorySnapshot } from './global-skill-inventory';
 import { isManagedSymlink } from './utils/project-user-config-sync';
 import { managementApi } from './utils/management-api-client';
 import { bindingCommitEvidence } from './utils/binding-commit';
+import { isCodexTierId } from '../shared/codexSpeed';
 import { snapshotForOwnedSession, snapshotForImSession } from './utils/session-snapshot';
 import { completePeerProfileSnapshot, resolvePeerProfileBirth, type PeerProfile } from './utils/peer-profile';
 import {
@@ -3940,6 +3941,7 @@ async function main() {
           model?: string | null;
           permissionMode?: string;
           reasoningEffort?: string;
+          codexServiceTier?: string;
           mcpEnabledServers?: string[];
           enabledPluginIds?: string[];
           enabledOfficialToolIds?: import('../shared/official-tools').OfficialToolId[];
@@ -4164,6 +4166,12 @@ async function main() {
             );
           }
           baseSnapshot.permissionMode = payloadPermissionMode;
+        }
+        if (payload.codexServiceTier !== undefined) {
+          if (snapshotRuntime !== 'codex' || !isCodexTierId(payload.codexServiceTier)) {
+            return jsonResponse({ success: false, error: 'Invalid Codex service tier.' }, 400);
+          }
+          baseSnapshot.codexServiceTier = payload.codexServiceTier;
         }
         const effortProviderEnv = payload.reasoningEffort && snapshotRuntime === 'builtin' && baseSnapshot.providerId
           ? resolveProviderEnv(baseSnapshot.providerId, birthConfig, baseSnapshot.model) : undefined;
@@ -4449,6 +4457,7 @@ async function main() {
           model?: string | null;
           /** #324 — reasoning effort snapshot ('default' | level); null clears. */
           reasoningEffort?: string | null;
+          codexServiceTier?: string;
           permissionMode?: string | null;
           mcpEnabledServers?: string[] | null;
           enabledPluginIds?: string[] | null;
@@ -4598,6 +4607,9 @@ async function main() {
           const snapshotRuntime = existingMeta.runtimeBinding
             ? runtimeTypeForBinding(existingMeta.runtimeBinding)
             : (existingMeta.runtime ?? baseSnapshot?.runtime ?? 'builtin') as RuntimeType;
+          if (payload.codexServiceTier !== undefined && (snapshotRuntime !== 'codex' || !isCodexTierId(payload.codexServiceTier))) {
+            return jsonResponse({ success: false, error: 'Invalid Codex service tier.' }, 400);
+          }
           if (snapshotRuntime === 'antigravity' && payload.mcpEnabledServers !== undefined) {
             return jsonResponse(
               { success: false, error: 'Antigravity tool selection is fixed for an existing chat.' },

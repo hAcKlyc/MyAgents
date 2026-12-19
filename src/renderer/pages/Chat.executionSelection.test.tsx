@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
     async <T,>() => ({ success: true }) as T,
   ),
   patchSession: vi.fn(),
+  materialize: vi.fn(),
   patchAgentConfig: vi.fn(async () => undefined),
   patchAgentProjectConfig: vi.fn(async () => undefined),
   patchProject: vi.fn(async () => undefined),
@@ -59,6 +60,7 @@ const mocks = vi.hoisted(() => ({
 // Only peripheral UI and external owners are replaced; assertions inspect Chat's
 // actual send callback and the picker props wired to its user-action handlers.
 vi.mock("@/hooks/useConfig", () => ({ useConfig: () => mocks.config }));
+vi.mock("@/api/sessionMaterialize", () => ({ materializePendingSessionConfig: mocks.materialize }));
 vi.mock("@/api/sessionClient", () => ({ updateSession: mocks.patchSession }));
 vi.mock("@/api/apiFetch", async (original) => {
   const api = await original<typeof import("@/api/apiFetch")>();
@@ -268,6 +270,7 @@ function Harness({
   source = "managed-provider",
   metadata = null,
   sessionId = "session-selection",
+  pendingProductSessionId,
   connected = true,
   active = true,
   restoring = false,
@@ -288,6 +291,7 @@ function Harness({
   source?: RuntimeSource | null;
   metadata?: SessionMetadata | null;
   sessionId?: string;
+  pendingProductSessionId?: string;
   connected?: boolean;
   active?: boolean;
   restoring?: boolean;
@@ -316,6 +320,8 @@ function Harness({
           tabId: "tab-selection",
           agentDir: "/workspace",
           sessionId,
+          systemInitInfo: pendingProductSessionId ? { timestamp: '2026-12-19', pendingProductSessionId } : null,
+          adoptMigratedSession: vi.fn().mockResolvedValue(true),
           sessionRuntime: runtime,
           sessionRuntimeSource: source,
           sessionMeta,
@@ -515,6 +521,69 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.input?.reasoningEffort).toBe(level);
     await act(async () => { await mocks.input?.onSend("follow-up"); });
     expect(mocks.send.mock.calls[0]?.[6]).toBe(level);
+  });
+
+  it('can reset speed before the first accepted turn on a prewarmed real UUID, without inheriting into history', async () => {
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.config.agents = [{
+      id: "agent", name: "Agent", enabled: true, channels: [], runtime: "codex", permissionMode: "auto",
+      runtimePreference: { family: "external", id: "codex" }, runtimeConfig: { source: "system-cli", codexServiceTier: "priority" },
+    }];
+    const sessionId = "session-selection";
+    const view = render(<Harness sessionId={sessionId} pendingProductSessionId="other" source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBeUndefined();
+    expect(mocks.input?.onCodexServiceTierChange).toBeUndefined();
+    view.rerender(<Harness sessionId={sessionId} pendingProductSessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    const metadata = { ...ownedMetadata(), runtimeSource: "system-cli", providerId: undefined,
+      providerExecutionIdentity: undefined, codexServiceTier: "default" };
+    mocks.patchSession.mockResolvedValueOnce(null);
+    mocks.materialize.mockResolvedValueOnce({ sessionId, metadata });
+    await act(async () => { await mocks.input?.onCodexServiceTierChange?.("default"); });
+    expect(mocks.materialize).toHaveBeenCalledWith(expect.objectContaining({
+      pendingSessionId: sessionId, snapshotPatch: { codexServiceTier: "default" },
+    }));
+    expect(mocks.input?.codexServiceTier).toBe("default");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it('patches the real owner during the first turn even before the birth read returns', async () => {
+    const sessionId = "session-selection";
+    const metadata = { ...ownedMetadata(), runtimeSource: "system-cli", providerId: undefined,
+      providerExecutionIdentity: undefined, codexServiceTier: "default" };
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...metadata, ...patch }));
+    render(<Harness sessionId={sessionId} pendingProductSessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBeUndefined();
+    await act(async () => { await mocks.input?.onCodexServiceTierChange?.("priority"); });
+    expect(mocks.patchSession).toHaveBeenCalledWith(sessionId, { codexServiceTier: "priority" }, { type: "tab", id: "tab-selection" });
+    expect(mocks.materialize).not.toHaveBeenCalled();
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(["managed-provider", "system-cli"] as const)("writes %s speed only to this Tab's Session", async runtimeSource => {
+    mocks.realPicker = true;
+    const snapshot = { ...ownedMetadata(), runtimeSource, ...(runtimeSource === "system-cli"
+      ? { providerId: undefined, providerExecutionIdentity: undefined } : {}) };
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{
+        value: chosenModel, displayName: chosenModel, isDefault: true,
+        serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed" }],
+      }] }) : get(path));
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...snapshot, ...patch }));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="adopt" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(chosenModel));
+    fireEvent.click(await screen.findByTitle("切换模型"));
+    fireEvent.click(await screen.findByText("速度"));
+    await act(async () => { fireEvent.click(await screen.findByText("高速")); });
+    expect(mocks.patchSession.mock.calls.map(([id, patch]) => [id, patch])).toEqual([
+      [snapshot.id, { codexServiceTier: "priority" }],
+    ]);
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+    expect(mocks.patchAgentProjectConfig).not.toHaveBeenCalled();
+    expect(mocks.patchProject).not.toHaveBeenCalled();
   });
 
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {

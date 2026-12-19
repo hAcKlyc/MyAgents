@@ -1,6 +1,7 @@
 import { pickHistory, verifyQuotes } from '../search/history';
 import { DraftQuotes } from '../search/SessionQuotes';
-import { QuoteIcon } from '@/components/icons';
+import { CodexSpeedOptions, useCodexSpeed } from '../CodexSpeedOptions';
+import { QuoteIcon, ZapIcon } from '@/components/icons';
 import { quoteIdentity, type SessionQuote } from '../../../shared/sessionQuotes';
 import type { PermissionModeMenuItem } from '../PermissionModeMenu';
 import { agentMentionToken, activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
@@ -153,6 +154,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onModelChange,
   reasoningEffort = 'default',
   onReasoningEffortChange,
+  codexServiceTier,
+  onCodexServiceTierChange,
   permissionMode = 'auto',
   onPermissionModeChange,
   apiKeys = {},
@@ -321,7 +324,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const isCurrentProviderAvailable = providerAvailable ?? (provider ? isProviderAvailable(provider, apiKeys, providerVerifyStatus) : false);
   const currentModelId = selectedModel ?? (usesManagedCodex ? managedDefaultModel?.value : provider?.primaryModel);
   // External runtimes (Claude Code / Codex) authenticate via their own CLI — no MyAgents provider required.
-  const canSendMessage = !sendBlocked && (isExternalRuntime || isCurrentProviderAvailable);
+  const [savingSpeed, setSavingSpeed] = useState(false);
+  const canSendMessage = !savingSpeed && !sendBlocked && (isExternalRuntime || isCurrentProviderAvailable);
   const canSendMessageRef = useRef(canSendMessage);
   canSendMessageRef.current = canSendMessage;
   const availableProviderIdSet = useMemo(
@@ -362,7 +366,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Stabilize toast reference to avoid unnecessary effect re-runs
   const toastRef = useRef(toast);
   toastRef.current = toast;
-  const configControlsLocked = !!composerConfigLockedReason;
+  const configControlsLocked = savingSpeed || !!composerConfigLockedReason;
   const configControlLockTitle = composerConfigLockedReason ?? undefined;
   const showConfigLockedReason = useCallback(() => {
     if (!composerConfigLockedReason) return false;
@@ -467,9 +471,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // #324 — 推理强度 submenu (fixed bottom row of the model menu). Opens on
   // hover/click of the row; share the 120ms close delay with the portaled
   // flyout so the pointer can cross its 6px gap without closing it.
-  const [showEffortSubmenu, setShowEffortSubmenu] = useState(false);
+  const [modelSubmenu, setModelSubmenu] = useState<'effort' | 'speed' | null>(null);
+  const showEffortSubmenu = modelSubmenu === 'effort';
+  const speedOptionsRef = useRef<HTMLButtonElement>(null);
+  const speedRowRef = useRef<HTMLDivElement>(null);
   const effortRowWrapRef = useRef<HTMLDivElement | null>(null);
-  const effortCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const submenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // null = this surface has no reasoning-effort knob (unknown) → row hidden.
   const antigravitySelection = runtime === 'antigravity'
     ? resolveAntigravityModelSelection(runtimeModels, selectedModel)
@@ -481,6 +488,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     : undefined;
   const usesCodexCatalog = usesManagedCodex || (isExternalRuntime && runtime === 'codex');
   const codexEffortModel = runtimeModels?.find(model => selectedModel ? model.value === selectedModel : model.isDefault);
+  const speed = useCodexSpeed(codexEffortModel, codexServiceTier);
+  const showSpeed = usesCodexCatalog && speed.visible && !!onCodexServiceTierChange;
   const effortModel = usesCodexCatalog && runtimeModels !== undefined
     ? codexEffortModel
     : antigravityEffortModel ?? provider?.models?.find(model => model.model === currentModelId);
@@ -509,21 +518,21 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         provider?.config.baseUrl,
       )
     : null;
-  const openEffortSubmenu = useCallback(() => {
-    if (effortCloseTimerRef.current) {
-      clearTimeout(effortCloseTimerRef.current);
-      effortCloseTimerRef.current = null;
+  const openSubmenu = useCallback((name: 'speed' | 'effort') => {
+    if (submenuCloseTimerRef.current) {
+      clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
     }
-    setShowEffortSubmenu(true);
+    setModelSubmenu(name);
   }, []);
-  const scheduleCloseEffortSubmenu = useCallback(() => {
-    if (effortCloseTimerRef.current) clearTimeout(effortCloseTimerRef.current);
-    effortCloseTimerRef.current = setTimeout(() => setShowEffortSubmenu(false), 120);
+  const scheduleCloseSubmenu = useCallback(() => {
+    if (submenuCloseTimerRef.current) clearTimeout(submenuCloseTimerRef.current);
+    submenuCloseTimerRef.current = setTimeout(() => setModelSubmenu(null), 120);
   }, []);
   function dismissModelMenuLayer() {
-    if (showEffortSubmenu) {
-      setShowEffortSubmenu(false);
-      effortRowWrapRef.current?.querySelector('button')?.focus({ preventScroll: true });
+    if (modelSubmenu) {
+      setModelSubmenu(null);
+      (showEffortSubmenu ? effortRowWrapRef : speedRowRef).current?.querySelector('button')?.focus({ preventScroll: true });
     } else {
       setShowModelMenu(false);
       modelBtnRef.current?.focus({ preventScroll: true });
@@ -533,15 +542,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Reset submenu state whenever the model menu closes (incl. outside-click).
   useEffect(() => {
     if (!modelMenuOpen) {
-      setShowEffortSubmenu(false);
-      if (effortCloseTimerRef.current) {
-        clearTimeout(effortCloseTimerRef.current);
-        effortCloseTimerRef.current = null;
+      setModelSubmenu(null);
+      if (submenuCloseTimerRef.current) {
+        clearTimeout(submenuCloseTimerRef.current);
+        submenuCloseTimerRef.current = null;
       }
     }
   }, [modelMenuOpen]);
   useEffect(() => () => {
-    if (effortCloseTimerRef.current) clearTimeout(effortCloseTimerRef.current);
+    if (submenuCloseTimerRef.current) clearTimeout(submenuCloseTimerRef.current);
   }, []);
   // Derive current model ID from prop or provider default — no hardcoded fallback
   // Get display name for current model (runtime-aware)
@@ -2131,8 +2140,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] ${
                   configControlsLocked ? 'cursor-not-allowed opacity-50 hover:bg-transparent hover:text-[var(--ink-muted)]' : ''
                 }`}
-                title={configControlLockTitle ?? t('input.switchModel')}
+                title={showSpeed && speed.selected !== 'default' ? undefined : configControlLockTitle ?? t('input.switchModel')}
               >
+                {showSpeed && speed.selected !== 'default' && (
+                  <Tip label={speed.hint} disabled={modelMenuOpen}>
+                    <ZapIcon className="size-3.5 shrink-0 fill-current text-[var(--accent)]" />
+                  </Tip>
+                )}
                 <span className="max-w-[140px] truncate">{currentModelName}</span>
                 <ChevronUpIcon className="h-3 w-3 shrink-0" />
               </button>
@@ -2145,7 +2159,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-end"
                 maxHeight="448px"
                 className="flex min-h-[min(332px,var(--popover-available-height,100dvh))] w-[292px] max-w-[calc(100vw-16px)] flex-col [&>[data-model-list]]:grow"
-                closeOnEscape={!showEffortSubmenu}
+                closeOnEscape={!modelSubmenu}
               >
                 {isExternalRuntime && runtimeModels ? (
                   <>
@@ -2289,8 +2303,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   <div
                     ref={effortRowWrapRef}
                     className="relative border-t border-[var(--line)] p-1"
-                    onMouseEnter={openEffortSubmenu}
-                    onMouseLeave={scheduleCloseEffortSubmenu}
+                    onMouseEnter={() => openSubmenu('effort')}
+                    onMouseLeave={scheduleCloseSubmenu}
                   >
                     <button
                       type="button"
@@ -2298,7 +2312,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       onClick={(e) => {
                         e.stopPropagation();
                         // Pointer entry may already have opened the flyout.
-                        openEffortSubmenu();
+                        openSubmenu('effort');
                       }}
                       className={`flex w-full items-center gap-1.5 rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors ${
                         showEffortSubmenu ? 'bg-[var(--hover-bg)]' : 'hover:bg-[var(--hover-bg)]'
@@ -2318,7 +2332,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
                     <Popover
                       open={modelMenuOpen && showEffortSubmenu}
-                      onClose={() => setShowEffortSubmenu(false)}
+                      onClose={() => setModelSubmenu(null)}
                       anchorRef={effortRowWrapRef}
                       placement="right-end"
                       fallbackAxisSideDirection="start"
@@ -2326,8 +2340,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       // Parent Popover must not dismiss on option mousedown.
                       zIndex={261}
                       className="w-56 max-w-[calc(100vw-16px)]"
-                      onMouseEnter={openEffortSubmenu}
-                      onMouseLeave={scheduleCloseEffortSubmenu}
+                      onMouseEnter={() => openSubmenu('effort')}
+                      onMouseLeave={scheduleCloseSubmenu}
                     >
                       <div
                         role="group"
@@ -2346,7 +2360,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onReasoningEffortChange?.(level);
-                                setShowEffortSubmenu(false);
+                                setModelSubmenu(null);
                                 setShowModelMenu(false);
                               }}
                               className={`flex w-full items-center justify-between rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
@@ -2366,6 +2380,61 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           {t('input.reasoningRequirement')}
                         </div>
                       </div>
+                    </Popover>
+                  </div>
+                )}
+
+                {showSpeed && (
+                  <div
+                    ref={speedRowRef}
+                    className="shrink-0 px-1 pb-1"
+                    onMouseEnter={() => openSubmenu('speed')}
+                    onMouseLeave={scheduleCloseSubmenu}
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={modelSubmenu === 'speed'}
+                      onKeyDown={event => {
+                        if (event.key !== 'ArrowRight') return;
+                        event.preventDefault();
+                        event.currentTarget.click();
+                      }}
+                      onClick={event => {
+                        event.stopPropagation();
+                        openSubmenu('speed');
+                        if (event.detail === 0) requestAnimationFrame(() => speedOptionsRef.current?.focus());
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-expanded:bg-[var(--hover-bg)]"
+                    >
+                      <ZapIcon className="size-3.5 shrink-0 text-[var(--ink-muted)]" />
+                      <span className="flex-1">{t('input.speed')}</span>
+                      <span className={speed.selected === 'default' ? 'text-xs text-[var(--ink-muted)]' : 'truncate text-xs font-medium text-[var(--accent)]'}>
+                        {speed.name}
+                      </span>
+                      <ChevronRightIcon className="size-3 shrink-0 text-[var(--ink-muted)]" />
+                    </button>
+                    <Popover
+                      open={modelMenuOpen && modelSubmenu === 'speed'}
+                      onClose={() => setModelSubmenu(null)}
+                      anchorRef={speedRowRef}
+                      placement="right-end"
+                      fallbackAxisSideDirection="start"
+                      offset={6}
+                      zIndex={261}
+                      className="max-h-[min(20rem,70dvh)] w-56 max-w-[calc(100vw-16px)] overflow-y-auto"
+                      onMouseEnter={() => openSubmenu('speed')}
+                      onMouseLeave={scheduleCloseSubmenu}
+                    >
+                      <CodexSpeedOptions speed={speed} focusRef={speedOptionsRef} onBack={dismissModelMenuLayer} onSelect={id => {
+                        setModelSubmenu(null);
+                        setShowModelMenu(false);
+                        modelBtnRef.current?.focus({ preventScroll: true });
+                        if (id === speed.selected || !onCodexServiceTierChange) return;
+                        setSavingSpeed(true);
+                        void onCodexServiceTierChange(id)
+                          .catch(() => toastRef.current.warning(t('shell.toasts.configPartiallySaved')))
+                          .finally(() => setSavingSpeed(false));
+                      }} />
                     </Popover>
                   </div>
                 )}

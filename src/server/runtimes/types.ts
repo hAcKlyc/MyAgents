@@ -112,6 +112,7 @@ export interface SessionStartOptions {
   /** #324 — NORMALIZED reasoning effort level (never 'default'); absent =
    *  runtime default. CC maps to `--effort`, Codex to `turn/start.effort`. */
   reasoningEffort?: string;
+  codexServiceTier?: string;
   /** Fresh guarded dispatch must execute with its accepted reasoning setting. */
   requireReasoningEffort?: boolean;
   maxTurns?: number;
@@ -690,6 +691,7 @@ export interface AgentRuntime {
     images?: ResolvedImagePayload[],
     options?: {
       clientUserMessageId?: string;
+      codexServiceTier?: string;
       clientOperationId?: string;
       /** Complete Product admission after asynchronous native input preparation. */
       beforeDispatch?: () => Promise<void>;

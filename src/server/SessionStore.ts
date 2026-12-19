@@ -4362,6 +4362,7 @@ export async function updateSessionMetadata(
         | 'lastContextUsage'
         | 'model'
         | 'reasoningEffort'
+        | 'codexServiceTier'
         | 'permissionMode'
         | 'mcpEnabledServers'
         | 'systemCodexMcpSelectionVersion'

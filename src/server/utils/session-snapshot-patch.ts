@@ -6,6 +6,7 @@ import { hasLegacySystemCodexMcpSelection } from '../../shared/mcpSelection';
 type SessionSnapshotPatchKey =
   | 'model'
   | 'reasoningEffort'
+  | 'codexServiceTier'
   | 'permissionMode'
   | 'mcpEnabledServers'
   | 'enabledPluginIds'
@@ -22,6 +23,7 @@ export type SessionSnapshotPatchPayload = {
 const SNAPSHOT_KEYS = [
   'model',
   'reasoningEffort',
+  'codexServiceTier',
   'permissionMode',
   'mcpEnabledServers',
   'enabledPluginIds',
@@ -154,6 +156,8 @@ export function buildSessionSnapshotPatchUpdates(args: {
   baseline.runtime ??= runtime;
   baseline.permissionMode ??= getDefaultRuntimePermissionMode(runtime);
   baseline.reasoningEffort ??= 'default';
+  // Promoting a legacy Session never opts it into an Agent's paid tier.
+  if (!args.existing.codexServiceTier) delete baseline.codexServiceTier;
 
   return {
     ...baseline,

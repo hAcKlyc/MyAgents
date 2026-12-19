@@ -112,6 +112,8 @@ interface BrandSectionProps {
   /** #324 — 推理强度 (pass-through to SimpleChatInput) */
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;
+  codexServiceTier?: string;
+  onCodexServiceTierChange?: (tier: string) => Promise<void>;
   permissionMode?: string;
   onPermissionModeChange?: (mode: string) => void;
   apiKeys?: Record<string, string>;
@@ -190,6 +192,8 @@ export default memo(function BrandSection({
   onModelChange,
   reasoningEffort,
   onReasoningEffortChange,
+  codexServiceTier,
+  onCodexServiceTierChange,
   permissionMode,
   onPermissionModeChange,
   apiKeys,
@@ -711,6 +715,8 @@ export default memo(function BrandSection({
                 selectedModel={selectedModel}
                 onProviderChange={onProviderChange}
                 onModelChange={onModelChange}
+                codexServiceTier={codexServiceTier}
+                onCodexServiceTierChange={onCodexServiceTierChange}
                 reasoningEffort={reasoningEffort}
                 onReasoningEffortChange={onReasoningEffortChange}
                 permissionMode={permissionMode}

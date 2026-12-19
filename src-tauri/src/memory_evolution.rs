@@ -256,10 +256,16 @@ pub(crate) async fn reconcile_prompt_before_start(
 // Some({}) explicitly replaces stale runtime config; None runtime clears both.
 fn desired_runtime_config(request: &ConfigureMemoryEvolutionTasksRequest) -> Option<Value> {
     request.runtime.as_ref().map(|_| {
-        request
+        let mut config = request
             .runtime_config
             .clone()
-            .unwrap_or_else(|| serde_json::json!({}))
+            .unwrap_or_else(|| serde_json::json!({}));
+        // Both desktop and IM supply Agent defaults. A desktop-only speed edit
+        // must not count as runtime drift and re-arm an active maintenance job.
+        if let Some(fields) = config.as_object_mut() {
+            fields.remove("codexServiceTier");
+        }
+        config
     })
 }
 
@@ -811,6 +817,25 @@ async fn find_existing_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_speed_does_not_change_maintenance_runtime() {
+        for source in ["system-cli", "managed-provider"] {
+            let config = serde_json::json!({
+                "source": source, "model": "sol", "reasoningEffort": "high"
+            });
+            let mut request: ConfigureMemoryEvolutionTasksRequest =
+                serde_json::from_value(serde_json::json!({
+                    "agentId": "agent", "workspaceId": "workspace", "workspacePath": "project",
+                    "runtime": "codex", "runtimeConfig": config, "enabled": true
+                }))
+                .unwrap();
+            for tier in ["default", "priority"] {
+                request.runtime_config.as_mut().unwrap()["codexServiceTier"] = tier.into();
+                assert_eq!(desired_runtime_config(&request).as_ref(), Some(&config));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn reconcile_replaces_legacy_execution_identity_in_place() {

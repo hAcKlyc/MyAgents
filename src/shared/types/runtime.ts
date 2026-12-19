@@ -319,6 +319,9 @@ export interface RuntimeModelInfo {
   supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[];
   defaultReasoningEffort?: string;
   currentReasoningEffort?: string;
+  /** Codex model/list capabilities. Absence is not evidence of entitlement. */
+  serviceTiers?: import('../codexSpeed').CodexServiceTier[];
+  defaultServiceTier?: string | null;
 }
 
 export const RUNTIME_MODEL_CATALOG_ERROR_CODES = [
@@ -408,6 +411,7 @@ export interface RuntimeConfig {
    *  per-runtime (CC: low..max, Codex: model-catalog-defined — see
    *  shared/reasoningEffort.ts), hence NOT portable across runtimes. */
   reasoningEffort?: string;
+  codexServiceTier?: string;
   additionalArgs?: string[]; // Extra CLI arguments
   /**
    * Issue #194 — per-agent env policy. When omitted, runtime treats it as
@@ -422,7 +426,7 @@ export interface RuntimeConfig {
  * decide what to scrub when `agent.runtime` changes.
  *
  *  - **NOT portable**: source / model / permissionMode / reasoningEffort /
- *    additionalArgs — runtime ownership, model lists, permission vocabularies,
+ *    codexServiceTier / additionalArgs — runtime ownership, model lists, permission vocabularies,
  *    and effort vocabularies are wholly disjoint between managed Codex, user
  *    Codex CLI and Claude Code. Carrying a value from one runtime to
  *    another guarantees the new runtime either rejects it or silently falls
@@ -438,6 +442,7 @@ export const RUNTIME_CONFIG_PER_RUNTIME_FIELDS = [
   'model',
   'permissionMode',
   'reasoningEffort',
+  'codexServiceTier',
   'additionalArgs',
 ] as const satisfies readonly (keyof RuntimeConfig)[];
 

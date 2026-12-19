@@ -1,0 +1,69 @@
+import { act, render } from '@testing-library/react';
+import type { ComponentProps } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import type { BrandSection } from '@/components/launcher';
+import Launcher from './Launcher';
+
+const mocks = vi.hoisted(() => ({
+  input: undefined as ComponentProps<typeof BrandSection> | undefined,
+  patch: vi.fn(), warning: vi.fn(), info: vi.fn(),
+  workspace: { id: 'project', path: '/workspace', agentId: 'agent' },
+  agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' } },
+}));
+vi.mock('@/components/launcher', () => ({
+  BrandSection: (props: ComponentProps<typeof BrandSection>) => { mocks.input = props; return null; },
+}));
+vi.mock('@/hooks/useConfig', () => {
+  // Keep the original disk projection even after a successful write.
+  const value = {
+    projects: [mocks.workspace], providers: [], apiKeys: {}, providerVerifyStatus: {},
+    config: { agents: [mocks.agent], defaultPermissionMode: 'auto' },
+    updateConfig: vi.fn().mockResolvedValue(undefined), patchProject: vi.fn(), touchProject: vi.fn().mockResolvedValue(undefined),
+  };
+  return { useConfig: () => value };
+});
+vi.mock('@/hooks/useSystemCliUpdates', () => ({ useSystemCliUpdates: () => ({}) }));
+vi.mock('@/hooks/useRuntimeDetections', () => ({ useRuntimeDetections: () => ({ detections: {} }) }));
+vi.mock('@/hooks/useRuntimeModelCatalog', () => ({ useRuntimeModelCatalog: () => ({ models: [{ value: 'slow', displayName: 'Slow', serviceTiers: [] }] }) }));
+vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
+vi.mock('@/components/Toast', () => ({ useToast: () => ({ warning: mocks.warning, info: mocks.info }) }));
+vi.mock('@/config/services/agentConfigService', () => ({
+  patchAgentConfig: mocks.patch, getAgentById: () => mocks.agent, patchAgentProjectConfig: vi.fn(),
+}));
+vi.mock('@/config/configService', () => ({
+  getAllMcpServers: async () => [], getEnabledMcpServerIds: async () => [],
+  isImageUnderstandingSelectionAvailable: () => false, resolveProvider: () => undefined,
+}));
+
+describe('Launcher Codex speed handoff', () => {
+  it('warns if a model change resets speed for this launch but fails to save the defaults', async () => {
+    mocks.agent.runtimeConfig.codexServiceTier = 'priority';
+    mocks.patch.mockRejectedValueOnce(new Error('disk error'));
+    const launch = vi.fn().mockResolvedValue(true);
+    render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
+      onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+    await act(async () => { mocks.input?.onModelChange?.('slow'); });
+    expect(mocks.warning).toHaveBeenCalledOnce();
+    expect(mocks.info).not.toHaveBeenCalled();
+    await act(async () => { await mocks.input?.onSend('now'); });
+    expect(launch).toHaveBeenCalledWith(mocks.workspace, expect.objectContaining({
+      codexServiceTier: 'default', runtimeModel: 'slow',
+    }), expect.anything());
+  });
+
+  it.each([
+    ['priority', 'default', true], ['default', 'priority', true], ['default', 'priority', false],
+  ] as const)('sends immediately after %s → %s (saved %s) before config refresh', async (previous, selected, saved) => {
+    mocks.agent.runtimeConfig.codexServiceTier = previous;
+    if (!saved) mocks.patch.mockRejectedValueOnce(new Error('disk error'));
+    const launch = vi.fn().mockResolvedValue(true);
+    render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
+      onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+    expect(mocks.input?.codexServiceTier).toBe(previous);
+    await act(async () => { await mocks.input?.onCodexServiceTierChange?.(selected); });
+    await act(async () => { await mocks.input?.onSend('now'); });
+    expect(launch).toHaveBeenCalledWith(mocks.workspace, expect.objectContaining({
+      codexServiceTier: saved ? selected : previous, runtimeModel: 'sol',
+    }), expect.anything());
+  });
+});

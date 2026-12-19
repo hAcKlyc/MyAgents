@@ -1,3 +1,4 @@
+import { codexTierAfterModelChange } from '../../shared/codexSpeed';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import NewChatSplitButton from '@/components/NewChatSplitButton';
@@ -804,6 +805,14 @@ export default function Chat({
       sessionRuntimeSource ?? (initialMessage?.managedCodex ? 'managed-provider' : initialMessage?.systemCliRuntime === currentRuntime ? 'system-cli' :
         currentRuntime === agentCatalogIdentity.runtime ? agentCatalogIdentity.source : undefined),
   );
+  // A warm native thread can publish a real UUID before its first user turn.
+  // A missing history response alone never authorizes using Agent defaults.
+  const pendingCodexBirth = currentRuntime === 'codex' && !!sessionId
+    && (isPendingSessionId(sessionId) || (!sessionMeta && systemInitInfo?.pendingProductSessionId === sessionId));
+  const sessionCodexTier = pendingCodexBirth
+    ? initialMessage?.codexServiceTier ?? (agentCatalogIdentity.runtime === 'codex' && agentCatalogIdentity.source === currentRuntimeSource
+      ? currentAgent?.runtimeConfig?.codexServiceTier : undefined)
+    : sessionMeta?.id === sessionId ? sessionMeta?.codexServiceTier : initialMessage?.codexServiceTier;
   const managedProviderRuntimeActive =
     currentRuntimeSource === 'managed-provider';
   const providerUiProviders = useMemo(
@@ -3298,43 +3307,45 @@ export default function Chat({
   const patchSnapshot = useCallback(
     async (patch: Parameters<typeof patchSessionMetadata>[1]) => {
       if (!sessionId) return;
-      if (isPendingSessionId(sessionId)) {
-        if (!agentDir) {
-          throw new Error(
-            'Cannot materialize pending session without workspace path.',
-          );
+      if (!isPendingSessionId(sessionId)) {
+        // Prewarm can publish a UUID before birth, and the owner may already
+        // have committed its first message while this Tab still lacks metadata.
+        const updated = await patchSessionMetadata(sessionId, patch, { type: 'tab', id: tabId });
+        if (updated) {
+          setSessionMeta(updated);
+          return;
         }
+        // Only an owner-confirmed 404 for this known draft may create a Session.
+        if (!pendingCodexBirth || patch.codexServiceTier === undefined) {
+          throw new Error(`Session ${sessionId} not found.`);
+        }
+      }
+      if (!agentDir) {
+        throw new Error(
+          'Cannot materialize pending session without workspace path.',
+        );
+      }
 
-        const result = await materializePendingSessionConfig({
-          pendingSessionId: sessionId,
-          tabId,
-          workspacePath: agentDir,
-          snapshotPatch: patch,
-          transport: {
-            postCurrent: (body) => apiPost('/api/session/materialize', body),
-          },
-        });
-        const adopted = await adoptMigratedSession(result.sessionId, {
-          sidecarAlreadyMigrated: true,
-        });
-        if (!adopted) {
-          throw new Error(
-            `Failed to adopt materialized session ${result.sessionId}.`,
-          );
-        }
-        setSessionMeta(result.metadata);
-        return;
-      }
-      const updated = await patchSessionMetadata(sessionId, patch, {
-        type: 'tab',
-        id: tabId,
+      const result = await materializePendingSessionConfig({
+        pendingSessionId: sessionId,
+        tabId,
+        workspacePath: agentDir,
+        snapshotPatch: patch,
+        transport: {
+          postCurrent: (body) => apiPost('/api/session/materialize', body),
+        },
       });
-      if (!updated) {
-        throw new Error(`Session ${sessionId} not found.`);
+      const adopted = await adoptMigratedSession(result.sessionId, {
+        sidecarAlreadyMigrated: true,
+      });
+      if (!adopted) {
+        throw new Error(
+          `Failed to adopt materialized session ${result.sessionId}.`,
+        );
       }
-      setSessionMeta(updated);
+      setSessionMeta(result.metadata);
     },
-    [sessionId, tabId, agentDir, apiPost, adoptMigratedSession, setSessionMeta],
+    [sessionId, tabId, agentDir, apiPost, adoptMigratedSession, setSessionMeta, pendingCodexBirth],
   );
 
   // Persist a Tab-UI config change to session snapshot (owned) + project + agent.
@@ -3366,6 +3377,7 @@ export default function Chat({
        *  (external) + the session snapshot. */
       reasoningEffort?: string;
       reasoningEffortSource?: ReasoningEffortSource | null;
+      codexServiceTier?: string;
       mcpEnabledServers?: string[];
       enabledPluginIds?: string[];
       enabledOfficialToolIds?: OfficialToolId[];
@@ -3379,6 +3391,11 @@ export default function Chat({
         patch.permissionMode !== undefined || patch.mcpEnabledServers !== undefined
       );
       const nextManagedModel = patch.runtimeBackedProviderSelection?.model;
+      const changingCodexModel = currentRuntime === 'codex' && (nextManagedModel !== undefined || patch.runtimeModel !== undefined);
+      const nextCodexModel = nextManagedModel ?? patch.runtimeModel;
+      const sessionTier = changingCodexModel && sessionCodexTier
+        ? codexTierAfterModelChange(sessionCodexTier, codexModels.find(item => nextCodexModel ? item.value === nextCodexModel : item.isDefault))
+        : patch.codexServiceTier;
       const selectedProvider = patch.builtinSelection && providers.find(provider => provider.id === patch.builtinSelection?.providerId);
       const nextEffort = nextManagedModel
         ? reasoningEffortAfterModelChange(
@@ -3415,6 +3432,7 @@ export default function Chat({
         runtimeModelCatalog: nextManagedModel ? (managedCodexRuntimeModels ?? []) : patch.runtimeModelCatalog,
         reasoningEffortSource: patch.reasoningEffortSource ?? undefined,
         sessionModelEffort: nextEffort,
+        sessionCodexTier: sessionTier,
         fields: {
           builtinSelection: patch.builtinSelection,
           builtinProviderEnvPolicy: patch.builtinProviderEnvPolicy,
@@ -3435,7 +3453,7 @@ export default function Chat({
         // still wired with a policy hook so future non-Tab surfaces cannot drift.
         patchSnapshot: skipSnapshotWrite ? undefined : patchSnapshot,
         snapshotWriteMode: skipSnapshotWrite ? 'disabled' : 'required',
-        defaultsWriteMode: teamAiWorkspace || cliSessionEdit || patch.reasoningEffortSource === null ? 'disabled' : 'enabled',
+        defaultsWriteMode: patch.codexServiceTier !== undefined || teamAiWorkspace || cliSessionEdit || patch.reasoningEffortSource === null ? 'disabled' : 'enabled',
         // Cross-review: Chat's MCP toggle previously did its own
         // `apiPost('/api/mcp/set')` AFTER the helper, leaving the helper's
         // `pushMcpToSidecar` plumbing dead-code. Wire it through so the
@@ -3490,7 +3508,11 @@ export default function Chat({
           toastRef.current.warning(t('shell.toasts.configPartiallySaved'));
         }
       }
-      if (teamAiWorkspace && !result.snapshotWriteFailed && !skipSnapshotWrite
+      if (!result.snapshotWriteFailed && changingCodexModel && sessionTier === 'default' &&
+          sessionCodexTier && sessionCodexTier !== 'default') {
+        toastRef.current.info(t('input.speedModelReset'));
+      }
+      if (teamAiWorkspace && !patch.codexServiceTier && !result.snapshotWriteFailed && !skipSnapshotWrite
         && currentProject.agentId && sessionId && !isPendingSessionId(sessionId)) {
         const warn = () => toastRef.current.warning(t('shell.toasts.teamAiPeerProfileFailed'));
         void syncTeamAiPeerProfile(currentProject.agentId, sessionId)
@@ -3506,6 +3528,7 @@ export default function Chat({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- narrowed deps; persistInputOptionChange is a pure import, runtimeConfig accessed via currentAgent ref, apiPost is stable from TabContext
     [
       reasoningEffort,
+      sessionCodexTier,
       codexModels,
       managedCodexRuntimeModels,
       providers,
@@ -4724,6 +4747,11 @@ export default function Chat({
     deferredEffortPushRef.current = null;
     pushReasoningEffort(deferred);
   }, [configPending, pushReasoningEffort]);
+
+  const handleCodexTierChange = useCallback(async (codexServiceTier: string) => {
+    if (currentRuntime !== 'codex' || guardCronConfigMutation()) return;
+    await persistTabConfigChange({ codexServiceTier });
+  }, [currentRuntime, guardCronConfigMutation, persistTabConfigChange]);
 
   const handleReasoningEffortChange = useCallback(
     async (effort: string, updateDefaults = true) => {
@@ -7049,6 +7077,8 @@ export default function Chat({
                   : handleModelChange
               }
               reasoningEffort={reasoningEffort}
+              codexServiceTier={sessionCodexTier}
+              onCodexServiceTierChange={currentRuntime === 'codex' && sessionId && !configPending && (pendingCodexBirth || sessionMeta?.id === sessionId) ? handleCodexTierChange : undefined}
               onReasoningEffortChange={handleReasoningEffortChange}
               contextIndicator={contextIndicatorSlot}
               permissionMode={effectivePermissionMode}

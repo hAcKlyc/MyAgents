@@ -1498,7 +1498,7 @@ fn runtime_from_preference(
 
 /// Discard process- and model-specific settings on a Runtime identity change.
 pub(crate) fn clear_runtime_specific_config(config: &mut serde_json::Map<String, serde_json::Value>) {
-    for key in ["source", "model", "permissionMode", "reasoningEffort", "additionalArgs"] {
+    for key in ["source", "model", "permissionMode", "reasoningEffort", "codexServiceTier", "additionalArgs"] {
         config.remove(key);
     }
 }
@@ -2475,6 +2475,7 @@ mod tests {
                 "envPolicy": { "proxy": "terminal" },
                 "permissionMode": "fullAgency",
                 "reasoningEffort": "max",
+                "codexServiceTier": "priority",
                 "additionalArgs": ["--legacy"]
             })),
             ..Default::default()
@@ -2523,6 +2524,11 @@ mod tests {
             .runtime_config
             .as_ref()
             .and_then(|v| v.get("reasoningEffort"))
+            .is_none());
+        assert!(config
+            .runtime_config
+            .as_ref()
+            .and_then(|v| v.get("codexServiceTier"))
             .is_none());
         assert!(config
             .runtime_config

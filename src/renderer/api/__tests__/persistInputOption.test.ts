@@ -807,3 +807,25 @@ describe('persistInputOptionChange — reasoning effort routing (#324)', () => {
     expect(m.patchSnapshot).toHaveBeenCalledWith({ reasoningEffort: 'default' });
   });
 });
+
+describe('Codex speed scope', () => {
+  it.each([{ family: 'external', id: 'codex' }, { family: 'managed-provider', id: 'managed-codex' }] as const)(
+    'isolates Agent defaults from Session changes for $family', async runtimePreference => {
+      const m = makeMocks();
+      const params = { ...m, workspaceId: 'workspace', agentId: 'agent', isExternalRuntime: true, runtimePreference };
+      const session = { ...params, fields: {}, defaultsWriteMode: 'disabled', snapshotWriteMode: 'required', sessionCodexTier: 'priority' } as const;
+      expect((await persistInputOptionChange(session)).ok).toBe(true);
+      expect(m.patchSnapshot).toHaveBeenCalledWith({ codexServiceTier: 'priority' });
+      expect(m.patchAgentConfig).not.toHaveBeenCalled();
+      m.patchSnapshot.mockRejectedValueOnce(new Error('write failed'));
+      expect((await persistInputOptionChange(session)).snapshotWriteFailed).toBe(true);
+      expect((await persistInputOptionChange({ ...params, fields: { codexServiceTier: 'default' } })).ok).toBe(true);
+      expect(m.patchAgentConfig).toHaveBeenCalledExactlyOnceWith('agent', {
+        runtimeConfigPatch: { preference: runtimePreference, fields: { codexServiceTier: 'default' } },
+      });
+      expect(m.patchSnapshot).toHaveBeenCalledTimes(2);
+      expect(m.pushRuntimeConfigToSidecar).not.toHaveBeenCalled();
+      expect(m.patchProject).not.toHaveBeenCalled();
+    },
+  );
+});

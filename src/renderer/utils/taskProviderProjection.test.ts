@@ -8,6 +8,13 @@ function apiProvider(id: string): Pick<Provider, 'id' | 'execution'> {
 }
 
 describe('task provider projection', () => {
+  it.each(['system-cli', 'managed-provider'] as const)('does not persist desktop speed in a %s task', source => {
+    const runtimeConfig = { source, model: 'model', codexServiceTier: 'priority' };
+    expect(projectTaskExecutionOverrides({ providers: [], runtime: 'codex', runtimeConfig }).runtimeConfig)
+      .toEqual({ source, model: 'model' });
+    expect(runtimeConfig.codexServiceTier).toBe('priority');
+  });
+
   it('projects a runtime-backed provider into runtime initialization fields', () => {
     expect(projectTaskExecutionOverrides({
       providers: [MANAGED_CODEX_PROVIDER],

@@ -42,6 +42,7 @@ export interface InitialMessage {
   runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   requiredSystemSkill?: ProductSystemSkillRequirement;
   cron?: InitialMessageCron;
 }
@@ -58,6 +59,7 @@ export interface LaunchSessionBirthHint {
   runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   origin?: SessionOrigin;
 }
 

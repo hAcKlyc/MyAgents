@@ -88,7 +88,7 @@
     --workspace-field-label-width: 3.75rem;
   }
   /* A model without an effort selector occupies the whole row. */
-  .workspace-defaults > .workspace-choice:not(.workspace-proxy) {
+  .workspace-defaults > .workspace-choice:not(.workspace-proxy, .workspace-speed) {
     grid-column: auto;
   }
   .workspace-defaults > .workspace-model:not(:has(+ .workspace-effort)) {

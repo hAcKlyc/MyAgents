@@ -383,6 +383,53 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByTitle('切换执行模式')).toBeInTheDocument();
   });
 
+  it.each([
+    ['chat', 'codex'], ['launcher', 'builtin'], ['chat', 'builtin'], ['launcher', 'codex'],
+  ] as const)('offers independent Codex speed for %s using %s controls', async (mode, runtime) => {
+    await i18n.changeLanguage('zh-CN');
+    const onReasoningEffortChange = vi.fn();
+    const onCodexServiceTierChange = vi.fn().mockResolvedValue(undefined);
+    const provider = { id: 'codex-sub', name: 'Codex', primaryModel: 'sol', models: [{ model: 'sol', modelName: 'Sol' }] } as Provider;
+    const runtimeModels = [{
+      value: 'sol', displayName: 'Sol', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      serviceTiers: [
+        { id: 'priority', name: 'Fast', description: '1.5x speed' },
+        { id: 'ultrafast', name: 'Ultrafast', description: '2× speed' },
+        { id: 'future', name: 'Future', description: '' },
+      ],
+    }];
+    renderInput({ mode, runtime, ...(runtime === 'builtin' ? { provider, providers: [provider] } : {}),
+      runtimeModels, selectedModel: 'sol', reasoningEffort: 'high', onReasoningEffortChange, onCodexServiceTierChange });
+    fireEvent.click(screen.getByTitle('切换模型'));
+    const row = screen.getByRole('button', { name: /速度.*标准/ });
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /推理强度/ }));
+    fireEvent.mouseEnter(row);
+    expect(screen.getByRole('button', { name: '标准', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /极速.*2 倍/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Future.*消耗更多额度/ })).toBeInTheDocument();
+    const fast = screen.getByRole('button', { name: /高速.*1.5 倍/ });
+    fireEvent.keyDown(fast, { key: 'ArrowLeft' });
+    expect(row).toHaveFocus();
+    fireEvent.keyDown(row, { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.getByRole('button', { name: '标准' })).toHaveFocus());
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(screen.getByRole('button', { name: /高速.*1.5 倍/ })).toHaveFocus();
+    fireEvent.click(document.activeElement!);
+    await waitFor(() => expect(onCodexServiceTierChange).toHaveBeenCalledWith('priority'));
+    expect(onReasoningEffortChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('group', { name: '速度' })).not.toBeInTheDocument();
+  });
+
+  it('keeps a saved speed reversible without a catalog', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onCodexServiceTierChange = vi.fn().mockResolvedValue(undefined);
+    renderInput({ mode: 'chat', runtime: 'codex', runtimeModels: [], codexServiceTier: 'priority', onCodexServiceTierChange });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('chat:input.modelDefault') }));
+    fireEvent.click(screen.getByRole('button', { name: /速度.*暂不可用/ }));
+    fireEvent.click(screen.getByRole('button', { name: '标准' }));
+    await waitFor(() => expect(onCodexServiceTierChange).toHaveBeenCalledWith('default'));
+  });
+
   it('shows native managed model efforts and default, including future values', async () => {
     await i18n.changeLanguage('zh-CN');
     const onReasoningEffortChange = vi.fn();

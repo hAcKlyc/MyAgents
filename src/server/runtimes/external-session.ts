@@ -7,7 +7,12 @@ import { antigravityToolTelemetryName } from '../../shared/antigravityToolTeleme
 import { projectMessagePage, type MessagePageRequest } from '../session-transcript/message-page';
 import { fingerprintSessionMcp } from '../session-core/mcp-sync-policy';
 import { CHANNEL_MANAGED_CODEX_LIMITS } from '../../shared/channelPrompt';
-import { prepareSiblingBoardForBinding } from '../session-engine/product-session-binding';
+import {
+  getCurrentProductSessionId,
+  getPendingProductWorkspace,
+  isLazySessionMaterializationAllowed,
+  prepareSiblingBoardForBinding,
+} from '../session-engine/product-session-binding';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from '../tools/channel-messaging';
 import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from '../session-core/channel-context';
 import {
@@ -2410,6 +2415,7 @@ async function persistExternalUserMessageAdmission(params: {
     metadataBirthPending: params.metadataBirthPending,
     birthOrigin: params.birthOrigin,
     runtimeConfig: params.operation.runtimeConfig,
+    codexServiceTier: params.operation.context.codexServiceTier,
   });
   const { lastMessagePreview } = await persistExternalUserMessageAppend(
     params.sessionId,
@@ -2617,6 +2623,7 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
   metadataBirthPending?: boolean;
   birthOrigin?: SessionOrigin;
   runtimeConfig: ExternalRuntimeConfigSnapshot;
+  codexServiceTier?: string;
 }): Promise<{ preparedExisting: boolean; runtimeSessionId?: string; seedDefaultTitle?: boolean }> {
   const { sessionId, workspacePath, messageText, origin, scenario, turnPath } =
     params;
@@ -2712,6 +2719,9 @@ async function ensureExternalSessionMetadataForRealUserTurn(params: {
     origin: params.birthOrigin,
     workspaceSnapshot,
   });
+  if (scenario.type === 'desktop' && meta.runtime === 'codex' && params.codexServiceTier) {
+    meta.codexServiceTier = params.codexServiceTier;
+  }
   const birthRoute = params.runtimeConfig.providerRoute;
   if (scenario.type === 'desktop' && usesCliSessionMcp()) {
     // An ordinary pending Chat can still materialize on its first turn.
@@ -4092,6 +4102,10 @@ function isManagedCodexProductRuntime(): boolean {
   );
 }
 
+function requiresSpeedValidation(runtime: RuntimeType, tier?: string): boolean {
+  return runtime === 'codex' && !!tier && tier !== 'default';
+}
+
 function usesCliSessionMcp(runtime = getCurrentRuntimeType(), source = getCurrentRuntimeSource()): boolean {
   return runtime === 'antigravity' || (runtime === 'codex' && source === 'system-cli');
 }
@@ -5204,7 +5218,9 @@ async function _doStartExternalSession(options: {
   if (dshExtensionSnapshot) dshDesiredExtensionSnapshot = dshExtensionSnapshot;
   // The process may emit its native identity before the first product message creates metadata.
   const lateGuard = options.messageOperation?.context.beforeDispatch?.recheckBeforeAdmission;
-  const deferInitialAdmission = !!options.initialMessage && (runtimeType === 'dsh' || runtimeType === 'antigravity'
+  // Resolve paid requests against this process's model list before admitting them.
+  const validateSpeed = requiresSpeedValidation(runtimeType, options.messageOperation?.context.codexServiceTier);
+  const deferInitialAdmission = !!options.initialMessage && (runtimeType === 'dsh' || runtimeType === 'antigravity' || validateSpeed
     || !!(options.dispatchPromotion && (options.requiredSystemSkill || lateGuard)));
   const canMaterializeDeferredBirth = runtimeType === 'dsh' || options.metadataBirthPending
     || !['im', 'agent-channel', 'registeredAgent'].includes(options.scenario.type);
@@ -5515,6 +5531,7 @@ async function _doStartExternalSession(options: {
       // Stop invalidate the promotion while initialize/resume is still
       // awaiting and before any runtime can consume the prompt.
       initialTurn: runtimeInitialTurn,
+      codexServiceTier: options.messageOperation?.context.codexServiceTier,
       ...(runtimeType === 'claude-code' ? { onNativeSessionId: (id: string) => {
         if (currentEventReceiver === receive && getExternalRuntimeGeneration() === nativeGeneration) setRuntimeSessionId(id);
       } } : {}),
@@ -5749,15 +5766,16 @@ async function _doStartExternalSession(options: {
           }
           if (lateGuard) operation.nativeAdmissionPending = true;
         };
-        if (!guardedDsh) await admit();
+        if (!guardedDsh && !validateSpeed) await admit();
         await runtime.sendMessage(
           process,
           options.initialRuntimeMessage ?? options.initialMessage!,
           options.initialImages,
           {
             clientUserMessageId: operation.userProjection.message.id,
+            codexServiceTier: operation.context.codexServiceTier,
             clientOperationId: operation.dshClientOperationId,
-            ...(guardedDsh ? { beforeDispatch: admit } : {}),
+            ...(guardedDsh || validateSpeed ? { beforeDispatch: admit } : {}),
           },
         );
         operation.nativeAdmissionPending = false;
@@ -5790,6 +5808,7 @@ async function _doStartExternalSession(options: {
         {
           clientUserMessageId:
             options.messageOperation?.userProjection.message.id,
+          codexServiceTier: options.messageOperation?.context.codexServiceTier,
           clientOperationId: options.messageOperation?.dshClientOperationId,
         },
       );
@@ -6828,11 +6847,12 @@ async function dispatchExternalMessageOperation(
         });
       if (!projectAfterDispatch) await persistUserMessage();
     });
-    if (guardedDsh) {
-      operation.dshClientOperationId ??= `turn-${crypto.randomUUID()}`;
-    } else {
-      await admit();
-    }
+    if (guardedDsh) operation.dshClientOperationId ??= `turn-${crypto.randomUUID()}`;
+    // A stale paid tier can fail locally. Let the adapter validate it before
+    // accepting the message or entering the uncertain native dispatch path.
+    const validateSpeed = requiresSpeedValidation(activeRuntime.type, operation.context.codexServiceTier);
+    const deferAdmission = guardedDsh || validateSpeed;
+    if (!deferAdmission) await admit();
     if (activeProcess.exited || getExternalActiveProcess() !== activeProcess) {
       return {
         queued: turnAdmissionActivated && !projectAfterDispatch,
@@ -6845,16 +6865,20 @@ async function dispatchExternalMessageOperation(
       runtimeDispatchStarted = true;
       if (lateGuard) operation.nativeAdmissionPending = true;
     };
-    if (!guardedDsh) beginNativeDispatch();
+    if (!deferAdmission) beginNativeDispatch();
     await activeRuntime.sendMessage(
       activeProcess,
       runtimeText,
       hasImages ? resolvedImages : undefined,
       {
         clientUserMessageId: userMsg.id,
+        codexServiceTier: operation.context.codexServiceTier,
         clientOperationId: operation.dshClientOperationId,
-        ...(guardedDsh ? { beforeDispatch: async () => {
+        ...(deferAdmission ? { beforeDispatch: async () => {
           await admit();
+          if (validateSpeed && (activeProcess.exited || getExternalActiveProcess() !== activeProcess)) {
+            throw new ExternalTurnPromotionCanceledError();
+          }
           beginNativeDispatch();
         } } : {}),
       },
@@ -7693,6 +7717,26 @@ export function enqueueExternalSendForDesktop(
   permissionMode: string | undefined, model: string | undefined,
   context: ExternalSendContext,
 ) {
+  if (getCurrentRuntimeType() === 'codex') {
+    // A later picker edit must not change the price of an already queued turn.
+    const metadata = getExternalSessionMetadata(context.sessionId);
+    const pending = pendingBirthForSession(context.sessionId);
+    let tier = metadata?.codexServiceTier;
+    const lazy = context.sessionId === getCurrentProductSessionId() && isLazySessionMaterializationAllowed();
+    if (!metadata && context.scenario.type === 'desktop' && (lazy || pending || isPendingSessionId(context.sessionId))) {
+      // A fresh Chat can submit before its Session has been materialized.
+      const owner = pending?.workspaceSnapshot ?? (lazy ? getPendingProductWorkspace(context.workspacePath)
+        : snapshotSessionWorkspace(context.workspacePath, context.sessionId));
+      const agent = findProjectAgentByWorkspacePath(context.workspacePath, owner.projectId) as AgentConfig | undefined;
+      if (agent?.runtimeConfig?.codexServiceTier) {
+        tier = snapshotForOwnedSession(agent, {
+          runtimeOverride: 'codex', runtimeSourceOverride: getCurrentRuntimeSource(),
+          managedCodexProviderReady: isManagedCodexProductRuntime(),
+        }).codexServiceTier;
+      }
+    }
+    context = { ...context, codexServiceTier: tier ?? 'default' };
+  }
   const queued = enqueueExternalManualInput(text, images, permissionMode, model, context, 'desktop');
   return {
     ...queued,
@@ -12186,9 +12230,12 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
         }
       }
       }
+      const pending = pendingBirthForSession(getExternalLifecycleSessionId());
       const info: SystemInitInfo = {
         timestamp: new Date().toISOString(),
         session_id: event.sessionId,
+        ...(getCurrentRuntimeType() === 'codex' && pending?.scenario.type === 'desktop'
+          ? { pendingProductSessionId: pending.sessionId } : {}),
         model: event.model,
         tools: event.tools,
         ...(event.supportsImageInput === undefined ? {} : { supportsImageInput: event.supportsImageInput }),

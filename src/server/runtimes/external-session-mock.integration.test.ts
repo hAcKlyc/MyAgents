@@ -119,6 +119,7 @@ class FakeRuntimeProcess implements RuntimeProcess {
 class FakeRuntime implements AgentRuntime {
   prewarmUnbound?: AgentRuntime['prewarmUnbound'];
   type: RuntimeType = 'codex';
+  readonly sentTiers: (string | undefined)[] = [];
   readonly sentMessages: string[] = [];
   readonly sentModels: string[] = [];
   effectiveModel = '';
@@ -383,6 +384,7 @@ class FakeRuntime implements AgentRuntime {
     this.effectivePermissionMode = options.permissionMode ?? '';
     this.effectiveModel = options.model ?? '';
     this.effectiveEffort = options.reasoningEffort ?? '';
+    if (options.initialTurn) this.sentTiers.push(options.codexServiceTier);
     this.startSessionInitialMessages.push(options.initialTurn?.message);
     this.startSessionResumeIds.push(options.resumeSessionId);
     this.startSessionSystemPrompts.push(options.systemPromptAppend);
@@ -448,6 +450,7 @@ class FakeRuntime implements AgentRuntime {
     _images?: Parameters<AgentRuntime['sendMessage']>[2],
     options?: Parameters<AgentRuntime['sendMessage']>[3],
   ): Promise<void> {
+    this.sentTiers.push(options?.codexServiceTier);
     await options?.beforeDispatch?.();
     if (this.rejectDispatchAck) {
       this.sentMessages.push(message);
@@ -6505,6 +6508,79 @@ describe('external SessionEngine with fake runtime', () => {
       .toMatchObject({ completed_at: completedAt });
   });
 
+
+  it.each(['cold', 'warming', 'ready'])('freezes Agent speed on a lazy desktop UUID (%s)', async phase => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }], {
+      runtimeSource: 'system-cli', deferStart: phase === 'warming',
+    });
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    const sessionId = await resetProductSessionBinding({ workspacePath });
+    writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({
+      agents: [{ id: 'agent', path: workspacePath, runtime: 'codex',
+        runtimeConfig: { source: 'system-cli', codexServiceTier: 'priority' } }],
+    }));
+    writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([
+      { id: 'project', path: workspacePath, agentId: 'agent' },
+    ]));
+    const warming = phase === 'cold' ? undefined : harness.externalSession.prewarmExternalSession({
+      sessionId, workspacePath, scenario: { type: 'desktop' },
+    });
+    if (phase === 'warming') await waitFor(() => harness.runtime.startSessionInitialMessages.length === 1, 'native startup');
+    if (phase === 'ready') {
+      await warming;
+      await waitFor(() => broadcastEvents.some(entry => entry.event === 'chat:system-init'), 'system init');
+      expect(harness.externalSession.getExternalSystemInitPayload()?.info.pendingProductSessionId).toBe(sessionId);
+      expect(harness.sessionStore.getSessionMetadata(sessionId)).toBeNull();
+    }
+    const first = harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, 'start'));
+    if (phase === 'warming') harness.runtime.releaseStart();
+    await Promise.all([first, warming]);
+    await waitFor(() => harness.runtime.sentMessages.includes('start'), 'initial dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    expect(harness.runtime.sentTiers).toEqual(['priority']);
+    expect(harness.sessionStore.getSessionMetadata(sessionId)?.codexServiceTier).toBe('priority');
+  });
+
+  it('keeps the warm process and transcript intact after local speed rejection', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }, { kind: 'success', text: 'next' }]);
+    const sessionId = 'warm-codex';
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId, join(harness.home, 'workspace'), text));
+    await send('start');
+    await waitFor(() => harness.runtime.sentMessages.includes('start'), 'first dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    const stop = vi.spyOn(harness.runtime, 'stopSession');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'priority' });
+    vi.spyOn(harness.runtime, 'sendMessage').mockRejectedValueOnce(new Error('Codex speed is unavailable'));
+    const result = await send('not admitted');
+    expect(result.dispatchAcceptance ? await result.dispatchAcceptance : result).toMatchObject({ error: expect.stringContaining('unavailable') });
+    expect(stop).not.toHaveBeenCalled();
+    expect(JSON.stringify((await harness.sessionStore.getSessionData(sessionId))?.messages)).not.toContain('not admitted');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'default' });
+    await send('retry at standard');
+    await waitFor(() => harness.runtime.sentMessages.includes('retry at standard'), 'next dispatch');
+    expect(harness.runtime.startSessionInitialMessages).toHaveLength(1);
+  });
+
+  it('freezes the Codex tier at desktop submission even when the snapshot changes before dispatch', async () => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'first answer', completeDelayMs: 160 },
+      { kind: 'success', text: 'second answer' },
+      { kind: 'success', text: 'third answer' },
+    ]);
+    const sessionId = 'session-speed';
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId, join(harness.home, 'workspace'), text));
+    await send('one');
+    await waitFor(() => harness.runtime.sentMessages.includes('one'), 'first dispatch');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'priority' });
+    expect((await send('two')).queued).toBe(true);
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'default' });
+    await waitFor(() => harness.runtime.sentMessages.includes('two'), 'second dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    await send('three');
+    await waitFor(() => harness.runtime.sentMessages.includes('three'), 'third dispatch');
+    expect(harness.runtime.sentTiers).toEqual(['default', 'priority', 'default']);
+  });
 
   it('queues a second desktop send until the current external turn reaches a boundary', async () => {
     const harness = await createHarness([

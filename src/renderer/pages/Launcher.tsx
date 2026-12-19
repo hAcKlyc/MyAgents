@@ -2,6 +2,7 @@ import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtim
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { isDshReadyForLaunch, runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
+import { codexTierAfterModelChange } from '../../shared/codexSpeed';
 import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
@@ -315,6 +316,29 @@ export default function Launcher({
     !usesManagedCodexProvider && (launcherRuntime === 'codex' || launcherRuntime === 'antigravity') ? launcherRuntime : undefined,
     modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision, { allowFallback: true },
   );
+  // The config-changed event rereads disk asynchronously. As with effort,
+  // hand off the committed choice even if Send precedes that refresh.
+  const storedTier = selectedAgent?.runtimeConfig?.codexServiceTier ?? 'default';
+  const tierOwner = launcherRuntime === 'codex' && selectedAgent
+    ? `${selectedAgent.id}/${launcherPreference.family}` : undefined;
+  const [committedSpeed, setCommittedSpeed] = useState<{ owner: string; tier: string }>();
+  useEffect(() => { setCommittedSpeed(undefined); }, [tierOwner, storedTier]);
+  const launcherTier = !tierOwner ? undefined
+    : committedSpeed?.owner === tierOwner ? committedSpeed.tier : storedTier;
+  const handleLauncherTierChange = useCallback(async (codexServiceTier: string) => {
+    if (!selectedWorkspace?.agentId || !tierOwner) return;
+    const result = await persistInputOptionChange({
+      workspaceId: selectedWorkspace.id,
+      agentId: selectedWorkspace.agentId,
+      isExternalRuntime: true,
+      runtimePreference: launcherPreference,
+      fields: { codexServiceTier },
+      patchProject, patchAgentConfig, patchAgentProjectConfig,
+    });
+    if (result.ok) setCommittedSpeed({ owner: tierOwner, tier: codexServiceTier });
+    else toastRef.current.warning(t('chat:shell.toasts.configPartiallySaved'));
+  }, [launcherPreference, tierOwner, selectedWorkspace, patchProject, t]);
+
   const launcherRuntimeModels = usesManagedCodexProvider
     ? managedCodexRuntimeModels
     : launcherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
@@ -612,6 +636,8 @@ export default function Launcher({
       setLauncherSelectedModel(model);
       const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
       const modelCapabilities = launcherRuntimeModels.find(item => model ? item.value === model : item.isDefault);
+      const resetSpeed = tierOwner && launcherTier && codexTierAfterModelChange(launcherTier, modelCapabilities) !== launcherTier;
+      if (resetSpeed) setCommittedSpeed({ owner: tierOwner, tier: 'default' });
       const requireConfirmedSupport = model !== launcherSelectedModel && Boolean(runtimeModelCatalog.degradedWarning);
       const nextEffort = usesNativeEffort
         ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities, { requireConfirmedSupport })
@@ -631,6 +657,10 @@ export default function Launcher({
           patchProject,
           patchAgentConfig,
           patchAgentProjectConfig,
+        }).then(result => {
+          if (!resetSpeed) return;
+          if (result.ok) toastRef.current.info(t('chat:input.speedModelReset'));
+          else toastRef.current.warning(t('chat:input.speedModelResetUnsaved'));
         });
       }
     },
@@ -641,6 +671,8 @@ export default function Launcher({
       launcherPreference,
       launcherReasoningEffort,
       launcherRuntimeModels,
+      tierOwner,
+      launcherTier,
       launcherRuntime,
       launcherSelectedModel,
       runtimeModelCatalog.degradedWarning,
@@ -894,6 +926,7 @@ export default function Launcher({
       const initialMessage: InitialMessage = {
         agentMentions: context?.agentMentions,
         sessionQuotes: context?.sessionQuotes,
+        ...(launcherTier ? { codexServiceTier: launcherTier } : {}),
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
@@ -1034,6 +1067,7 @@ export default function Launcher({
       effectiveLauncherPermissionMode,
       launcherSelectedModel,
       launcherReasoningEffort,
+      launcherTier,
       launcherWorkspaceMcpEnabled,
       launcherGlobalMcpEnabled,
       launcherEnabledPlugins,
@@ -1093,6 +1127,8 @@ export default function Launcher({
           selectedModel={launcherSelectedModel}
           onProviderChange={handleLauncherProviderChange}
           onModelChange={handleLauncherModelChange}
+          codexServiceTier={launcherTier}
+          onCodexServiceTierChange={launcherTier && selectedWorkspace?.agentId ? handleLauncherTierChange : undefined}
           reasoningEffort={launcherReasoningEffort}
           onReasoningEffortChange={handleLauncherReasoningEffortChange}
           permissionMode={effectiveLauncherPermissionMode}

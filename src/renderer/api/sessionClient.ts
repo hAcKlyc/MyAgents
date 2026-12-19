@@ -109,6 +109,7 @@ export interface SessionMetadata {
     model?: string;
     /** #324 — reasoning effort snapshot ('default' | level) */
     reasoningEffort?: string;
+    codexServiceTier?: string;
     permissionMode?: string;
     mcpEnabledServers?: string[];
     systemCodexMcpSelectionVersion?: 1;
@@ -232,6 +233,7 @@ export async function createSession(
         model?: string | null;
         permissionMode?: string;
         reasoningEffort?: string;
+        codexServiceTier?: string;
         mcpEnabledServers?: string[];
         enabledPluginIds?: string[];
         enabledOfficialToolIds?: OfficialToolId[];
@@ -252,6 +254,7 @@ export async function createSession(
             ...(opts?.providerId ? { providerId: opts.providerId } : {}),
             ...(opts?.model !== undefined ? { model: opts.model } : {}),
             ...(opts?.permissionMode !== undefined ? { permissionMode: opts.permissionMode } : {}),
+            ...(opts?.codexServiceTier !== undefined ? { codexServiceTier: opts.codexServiceTier } : {}),
             ...(opts?.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
             ...(opts?.mcpEnabledServers !== undefined ? { mcpEnabledServers: opts.mcpEnabledServers } : {}),
             ...(opts?.enabledPluginIds !== undefined ? { enabledPluginIds: opts.enabledPluginIds } : {}),
@@ -356,6 +359,7 @@ export async function updateSession(
         model?: string | null;
         /** #324 — reasoning effort snapshot ('default' | level); null clears. */
         reasoningEffort?: string | null;
+        codexServiceTier?: string;
         permissionMode?: string | null;
         mcpEnabledServers?: string[] | null;
         enabledPluginIds?: string[] | null;

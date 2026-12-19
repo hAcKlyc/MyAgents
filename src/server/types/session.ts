@@ -157,6 +157,7 @@ export interface SessionMetadata {
    *  The literal 'default' is persisted so a session can explicitly revert to
    *  default even when the agent-level value is non-default. */
   reasoningEffort?: string;
+  codexServiceTier?: string;
   /** Snapshot permission mode. For owned sessions, undefined means "not pinned". */
   permissionMode?: string;
   /** Snapshot MCP enabled list. For owned sessions, undefined means no session-local list. */

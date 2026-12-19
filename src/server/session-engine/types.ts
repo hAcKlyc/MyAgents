@@ -335,6 +335,7 @@ export type SessionEngineHeldImConfigSnapshot = {
 };
 
 export type SessionEngineSnapshotMaterializePatch = {
+  codexServiceTier?: string;
   model?: string | null;
   reasoningEffort?: string | null;
   permissionMode?: string | null;

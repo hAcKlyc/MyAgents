@@ -15,6 +15,18 @@ function metadata(partial: Partial<SessionMetadata> = {}): SessionMetadata {
 }
 
 describe('buildSessionSnapshotPatchUpdates', () => {
+  it('never imports a paid Agent tier when promoting an old Session and honors explicit resets', () => {
+    const args = {
+      existing: metadata({ runtime: 'codex', runtimeSource: 'system-cli' }),
+      baseSnapshot: { runtime: 'codex', codexServiceTier: 'priority' } as const,
+      nowIso: '2026-06-24T01:00:00.000Z',
+    };
+    expect(buildSessionSnapshotPatchUpdates({ ...args, payload: { reasoningEffort: 'high' } })).not.toHaveProperty('codexServiceTier');
+    expect(buildSessionSnapshotPatchUpdates({ ...args, payload: { codexServiceTier: 'default' } })).toMatchObject({
+      codexServiceTier: 'default', configSnapshotAt: args.nowIso,
+    });
+  });
+
   it('activates historical system Codex MCP intent only on an explicit session MCP edit', () => {
     const existing = metadata({ runtime: 'codex', runtimeSource: 'system-cli',
       mcpEnabledServers: ['legacy'], configSnapshotAt: '2026-06-24T00:00:00.000Z' });

@@ -84,6 +84,8 @@ Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspace
 
 单独修改推理强度时，仅当来源会话的 Runtime / source、Provider 与模型与 Agent 一致时才在配置事务内写回 Agent 默认；显式切模时，Session 与 Agent 各自按目标模型保留兼容推理档位或恢复默认，权限保持原作用域不变。
 
+托管 Codex 和系统 Codex CLI 的桌面速度由 `Agent.runtimeConfig.codexServiceTier` 提供新对话默认值。启动页的选择随首条消息创建快照，Chat 只通过对应 Tab 更新 `SessionMetadata.codexServiceTier`。预热先返回真实 UUID 时，只有 `chat:system-init` 中的 `info.pendingProductSessionId` 与当前会话一致且尚无元数据，才沿用待创建会话的默认值与首次配置写入流程。旧会话缺失该字段即标准，升级快照和 Fork 均不从 Agent 补入高速。切换模型时按各自的原有选择检查兼容性，切换来源清除偏好。IM 和自动化执行不读取桌面加速偏好。队列与逐轮覆盖见[多 Runtime 适配](multi_agent_runtime.md#53-codex)。
+
 一旦存在 `configSnapshotAt`，即表示该 Session 独立持有自己的执行配置快照，缺失字段代表产品默认或未固定，不再回退读取 Agent / Project 当前配置。Agent / Project 配置仅用于：新会话模板、尚未建立快照的旧兼容会话、以及独立的 Cloud Registered Agent 跟随场景。IM / Agent Channel 同样拥有完整配置快照，私聊 `/model` 与「全部同步」规则见 [IM 集成 §4.3](im_integration_architecture.md#43-session-配置与默认变更)。
 
 `providerRoute` 为 `builtin` 与 Integrated DSH 持久化产品侧 Provider 类型、ID 与模型；连接参数与凭据在运行时按当前配置动态解析，不写入历史（`providerEnvJson` 仅作旧会话只读兼容输入，新快照移除它）。

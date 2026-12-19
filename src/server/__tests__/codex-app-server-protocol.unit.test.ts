@@ -1476,6 +1476,7 @@ describe('Codex app-server protocol helpers', () => {
       sandboxPolicy: { type: 'dangerFullAccess' },
       model: 'gpt-5.2-codex',
       summary: 'concise',
+      serviceTierForTurn: 'default',
       clientUserMessageId: 'user-1',
     });
   });

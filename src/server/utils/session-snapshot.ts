@@ -36,6 +36,7 @@ export type OwnedSessionSnapshot = Pick<
   | 'runtimeBindingCompatibility'
   | 'model'
   | 'reasoningEffort'
+  | 'codexServiceTier'
   | 'permissionMode'
   | 'mcpEnabledServers'
   | 'enabledPluginIds'
@@ -69,6 +70,7 @@ export function snapshotForForkedSession(
     ...runtimeIdentity,
     model: source.model ?? fallback?.model,
     reasoningEffort: source.reasoningEffort ?? fallback?.reasoningEffort,
+    ...(source.runtime === 'codex' && source.codexServiceTier ? { codexServiceTier: source.codexServiceTier } : {}),
     permissionMode: source.permissionMode ?? fallback?.permissionMode,
     mcpEnabledServers: hasLegacySystemCodexMcpSelection({
       ...source,
@@ -218,6 +220,7 @@ export function snapshotForImSession(
       runtimeSourceOverride: managed ? 'managed-provider' : undefined };
   }
   const snapshot = snapshotForOwnedSession(agent, birthOptions);
+  delete snapshot.codexServiceTier;
   return {
     ...snapshot,
     permissionMode: getMaxPermissionForRuntime(snapshot.runtime ?? 'builtin'),
@@ -321,7 +324,13 @@ export function snapshotForOwnedSession(
       || (birthOverrides.runtimeSource !== undefined
         && birthOverrides.runtimeSource !== agentEffectiveSource)),
   );
-  if (shouldSnapshotManagedCodexProvider(managedCodexAgent, effectiveOptions)) {
+  const managedTarget = shouldSnapshotManagedCodexProvider(managedCodexAgent, effectiveOptions);
+  const targetSource = managedTarget ? 'managed-provider' : 'system-cli';
+  const codexServiceTier = birthOverrides?.codexServiceTier ?? (
+    agentEffectiveRuntime === 'codex' && agentEffectiveSource === targetSource
+      ? agent.runtimeConfig?.codexServiceTier : undefined
+  );
+  if (managedTarget) {
     const identity = managedCodexSessionIdentity(birthOverrides?.model
       ?? (agentUsesManagedCodexProvider(agent) ? managedCodexAgentModel(agent) : undefined));
     const rawEffort = birthOverrides
@@ -332,6 +341,7 @@ export function snapshotForOwnedSession(
       ?? getDefaultRuntimePermissionMode('codex');
     return {
       ...identity,
+      ...(codexServiceTier ? { codexServiceTier } : {}),
       reasoningEffort: coerceReasoningEffortSettingForRuntime(
         rawEffort,
         'codex',
@@ -397,6 +407,7 @@ export function snapshotForOwnedSession(
       effectiveOptions?.runtimeSourceOverride,
     ),
     model,
+    ...(runtime === 'codex' && codexServiceTier ? { codexServiceTier } : {}),
     // #324 — same runtime-aware dispatch as model (issue #224 rationale).
     reasoningEffort: isExternal
       ? coerceReasoningEffortSettingForRuntime(rawReasoningEffort, runtime)
