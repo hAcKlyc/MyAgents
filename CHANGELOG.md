@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **更新前就能看见改了什么。** 点「重启更新」右侧的问号，或去「设置 → 关于 → 更新记录」查看历次发布。离线时也能翻阅随应用附带的记录。
+
 - **按关键词找回历史对话。** Agent 可用 `session search` 搜索当前工作区、指定会话或已开放的 AgentNet 目标。结果带消息摘录，支持按最近命中时间排序、翻页和用 `session get --around` 查看原文。新消息进入索引前可能暂时搜不到。
 
 ### Changed

@@ -34,15 +34,15 @@ macOS 与 Windows 维护以下状态：
 
 - `pending_update.bin`：已校验的更新包字节；
 - `pending_update.json`：对应版本元数据；
-- `DOWNLOADED_VERSION`：内存中与磁盘已提交版本对应的镜像；
+- `STATUS.ready`：内存中与磁盘已提交版本对应的镜像；
 - `LATEST_UPDATE`：安装 API 所需的 `Update` 对象缓存。
 
 核心一致性规则：
 
 1. 新下载路径仅在 `save_pending_update_to_disk()` 成功后写入 `LATEST_UPDATE`（命中已下载或同版本磁盘包时直接对齐；安装期缓存未命中时经网络补取并回填）。
-2. 更新包通过「写临时文件 + rename」发布，元数据随后写入，二者并非单次原子事务。只有两步均成功才发出 `updater:ready-to-restart`；若包已替换而元数据写入失败，可能留下不一致文件对。
-3. 清理待安装状态时必须同时清空 `DOWNLOADED_VERSION` 与 `LATEST_UPDATE`。
-4. 启动期 `check_pending_update()` 按当前版本淘汰过时元数据；安装期校验 `Update.version == pending_version`，不匹配时校验失败即拒绝并清理待安装状态。
+2. 先暂存包和元数据，再撤掉旧元数据、替换包，最后提交新元数据。两步都成功才发出 `updater:ready-to-restart`。失败时只恢复可重新核实的旧包，禁止把旧元数据与新字节配对。
+3. 清理待安装状态时必须同时清空 `STATUS.ready` 与 `LATEST_UPDATE`。
+4. 启动期 `check_pending_update()` 按当前版本淘汰过时元数据；安装期在同一写锁内校验 `expectedVersion == pending_version` 和 `Update.version == pending_version`，不匹配时校验失败即拒绝并清理待安装状态。
 5. 新版本替换旧待安装包时，`download-started` 到 `ready-to-restart` / `download-failed` 成对结束；`download-failed` 仅表示本次准备结束，不保证旧包仍完整可装。
 
 Renderer 的 `updateReady`、`preparing` 与启动提示框均来自上述状态；`preparing === true` 期间必须隐藏全部安装入口，防止在替换临界区触发安装。
@@ -69,16 +69,24 @@ Windows 启动安装器前必须证实安装目录不再被任何 MyAgents 进�
 
 ## 事件与 UI 约束
 
+`check_pending_update` 及 `check_and_download_update` 与以下四种事件共用 `{ revision, ready, transfer }` 快照。`ready` 是已提交的版本，`transfer` 是带版本的 `downloading`、`preparing` 或 `failed`，无任务时为空。App 先订阅再读取初始快照，忽略较旧的回复。只读查询可以并发，写包与安装共享 `UPDATE_IN_PROGRESS`。下载前在锁内核对 revision 和磁盘版本，不能因并发检查覆盖更新的包。
+
 | 事件 | 含义 | Renderer 行为 |
 | --- | --- | --- |
 | `updater:download-started` | 新版本正在下载或写入 | 置 `preparing = true`，隐藏安装入口 |
 | `updater:download-failed` | 本次准备失败 | 清除 `preparing`；不假定旧包仍完整 |
 | `updater:ready-to-restart` | 新版本已就绪可安装 | 置 `updateReady = true` 并展示版本号 |
-| 下载进度事件 | 后台状态与诊断 | 不改变“静默下载”产品体验 |
+| `updater:download-progress` | 有总量才显示百分比，传输结束后转入校验和写盘 | 面板和关于页独立订阅 `useUpdateProgress`，100% 仍不能安装 |
 
-`CustomTitleBar`、Settings 与启动提示框统一消费 `useUpdater` 状态，禁止各自独立推导更新状态。
+`CustomTitleBar`、Settings、`ReleaseNotesPanel` 与启动提示框统一消费 `useUpdater` 状态，禁止各自独立推导更新状态。
+
+面板打开时独立请求两项信息。固定地址的 `fetch_release_history` 只读公开说明，经通用代理限时 15 秒、最多 4 MiB，不跟随重定向。Vite 构建从 CHANGELOG 生成随包历史，面板先展示本进程最近一次校验通过的完整记录或随包历史，拒绝删版、倒退或错误响应。Linux 可读说明，继续手动升级。
+
+`available_update_version` 只查询平台清单，不下载或写缓存。关于页「检查更新」和面板「下载更新」复用原有检查并下载命令。运行版本、阅读版本、公开最新版和安装目标相互独立。安装前经 App 原有退出确认和持久化，向 `install_pending_update` 传入点击时的 `expectedVersion`。目标改变需重新点击。
 
 ## 网络与发布契约
+
+公共记录协议和回读流程见[发布指南](../guides/build_and_release_guide.md#更新记录协议)。JSON 不决定安装资格、签名或下载地址。
 
 - 更新端点、公钥与权限以 `src-tauri/tauri.conf.json` 及 capability 配置为准。
 - 更新下载属于通用网络请求，走 `proxy_config` 通用代理策略，不走 loopback。

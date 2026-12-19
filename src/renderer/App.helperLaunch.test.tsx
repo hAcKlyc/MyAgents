@@ -1,5 +1,7 @@
 import type { PreparedDesktopSession } from '@/context/desktopSessionTransition';
 import { transitionDesktopSession } from '@/context/desktopSessionTransition';
+import { useTrayEvents } from '@/hooks/useTrayEvents';
+import { getUserSchedulerLifecycleSnapshot } from '@/api/tauriClient';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../shared/systemSkills";
 import { composeQueryReminder } from "../shared/agentMentions";
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -161,6 +163,7 @@ const mocks = vi.hoisted(() => {
       >;
       activeTabId: string | null;
     },
+    readyVersion: null as string | null,
     restoreSessionAction: undefined as (() => void) | undefined,
     setAppActiveCorrelation: vi.fn(),
     setAppActiveTabId: vi.fn(),
@@ -292,7 +295,7 @@ vi.mock('@/components/ChatBootOverlay', () => ({
 }));
 
 vi.mock('@/components/ConfirmDialog', () => ({
-  default: () => <div data-testid="confirm-dialog" />,
+  default: ({ onCancel }: { onCancel: () => void }) => <button data-testid="confirm-dialog" onClick={onCancel} />,
 }));
 
 vi.mock('@/components/BugReportOverlay', () => ({
@@ -304,14 +307,19 @@ vi.mock('@/components/CustomTitleBar', () => ({
     children,
     restoreCount = 0,
     onRestoreSession,
+    onRestartAndUpdate,
+    updateInstalling,
   }: {
     children: React.ReactNode;
     restoreCount?: number;
     onRestoreSession?: () => void;
+    onRestartAndUpdate?: () => void;
+    updateInstalling?: boolean;
   }) => {
     mocks.restoreSessionAction = onRestoreSession;
     return (
     <div data-testid="titlebar">
+      {mocks.readyVersion && <button data-testid="update" disabled={updateInstalling} onClick={onRestartAndUpdate} />}
       {restoreCount > 0 && (
         <button data-testid="restore-session" onClick={onRestoreSession} />
       )}
@@ -431,8 +439,8 @@ vi.mock('@/components/Toast', () => ({
 
 vi.mock('@/hooks/useUpdater', () => ({
   useUpdater: () => ({
-    updateReady: false,
-    updateVersion: null,
+    updateReady: !!mocks.readyVersion,
+    updateVersion: mocks.readyVersion,
     updateChecking: false,
     updateDownloading: false,
     updateInstalling: false,
@@ -572,6 +580,7 @@ import App from './App';
 
 describe('App helper launch', () => {
   afterEach(() => {
+    mocks.readyVersion = null;
   mocks.configLoading = false;
   mocks.spaceDevGate = undefined;
   mocks.spaceBuildAvailable = true;
@@ -723,6 +732,23 @@ describe('App helper launch', () => {
       onRenameSession: (sessionId: string, newTitle: string) => Promise<SessionMetadata | null>;
     };
   }
+
+  it('keeps restart consent separate from a simultaneous tray exit and unlocks after cancel', async () => {
+    mocks.readyVersion = '0.6.2';
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    const restart = screen.getByTestId('update');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      vi.mocked(getUserSchedulerLifecycleSnapshot).mockResolvedValueOnce({ runningTaskCount: 1, deleteProtectedSessionIds: [] });
+      fireEvent.click(restart);
+      const cancel = await screen.findByTestId('confirm-dialog');
+      expect(restart).toBeDisabled();
+      const tray = vi.mocked(useTrayEvents).mock.calls.at(-1)![0];
+      await act(async () => { expect(await tray.onExitRequested!()).toBe(false); });
+      fireEvent.click(cancel);
+      await waitFor(() => expect(restart).toBeEnabled());
+    }
+  });
 
   it('creates a distinct conversation while a pending source continues in the background', async () => {
     render(<App />);

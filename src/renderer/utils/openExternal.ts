@@ -42,6 +42,8 @@ export interface OpenExternalOptions {
      * (issue #125 follow-up). No-op for web URLs.
      */
     workspace?: string | null;
+    /** Allow a caller to offer a copyable URL instead of a WebView fallback. */
+    onWebOpenError?: () => void;
 }
 
 /**
@@ -97,6 +99,7 @@ export async function openExternal(
             await open(trimmedTarget);
         } catch (error) {
             console.error('[openExternal] shell.open failed:', error);
+            if (options?.onWebOpenError) return options.onWebOpenError();
             // Fallback to window.open for URLs only
             if (isExternalUrl(trimmedTarget)) {
                 window.open(trimmedTarget, '_blank', 'noopener,noreferrer');

@@ -40,6 +40,7 @@ import { MyAgentsLogotype } from '@/components/brand/MyAgentsLogotype';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
+import { useUpdateProgress } from '@/hooks/useUpdater';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import TokenDanceProvider from '@/components/tokendance/TokenDanceProvider';
 import { TOKENDANCE_PROVIDER_ID } from '../../../shared/tokendance';
@@ -165,7 +166,6 @@ import {
 } from '@/floating-ball/nativeFloatingBall';
 import {
   MYAGENTS_GITHUB_URL,
-  MYAGENTS_RELEASES_URL,
   MYAGENTS_SOURCE_CODE_URL,
   PLAYWRIGHT_DEVICE_PRESETS,
 } from './settingsSections';
@@ -359,6 +359,9 @@ function SettingsPage({
   updatePreparing,
   onCheckForUpdate,
   onRestartAndUpdate,
+  updateProgress,
+  updateVerifying,
+  onOpenReleaseNotes,
 }: SettingsProps) {
   const linuxDesktop = isLinuxDesktop();
   const {
@@ -611,26 +614,8 @@ function SettingsPage({
     [summonEnabled, summonAccelerator],
   );
 
-  // Download progress — listen directly for Tauri events to avoid re-render blast radius
-  // through the MemoizedTabContent tree (only Settings needs this value)
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
-  useEffect(() => {
-    if (mode !== 'settings') return;
-    if (!isTauriEnvironment()) return;
-    const ac = new AbortController();
-    void listenWithCleanup<{ percent: number | null }>(
-      'updater:download-progress',
-      (event) => {
-        setDownloadProgress(event.payload.percent);
-      },
-      ac.signal,
-    );
-    return () => ac.abort();
-  }, [mode]);
-  // Reset progress when download completes (updateReady becomes true)
-  useEffect(() => {
-    if (propUpdateReady) setDownloadProgress(null);
-  }, [propUpdateReady]);
+  const downloadProgress = useUpdateProgress(mode === 'settings' ? updateProgress : undefined);
+  const { t: tApp } = useTranslation('app');
 
   const handleAddBotToWorkspace = useCallback(
     async (
@@ -6006,12 +5991,14 @@ function SettingsPage({
                         )}
                       </button>
                     )}
-                    <ExternalLink
-                      href={MYAGENTS_RELEASES_URL}
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
                       className="rounded-lg bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-elevated)]"
                     >
                       {tSettings('about.releaseNotes')}
-                    </ExternalLink>
+                    </button>
                   </div>
                   <p className="mt-3 text-base text-[var(--ink-secondary)]">
                     {tSettings('about.slogan')}
@@ -6026,7 +6013,7 @@ function SettingsPage({
                       <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
                         <LoaderIcon className="h-4 w-4 animate-spin text-[var(--accent)]" />
                         <span>
-                          {tSettings('about.downloadingVersion', {
+                          {updateVerifying ? tApp('releaseNotes.preparing') : tSettings('about.downloadingVersion', {
                             version: propUpdateVersion,
                             progress:
                               downloadProgress != null

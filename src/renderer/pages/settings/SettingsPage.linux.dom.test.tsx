@@ -193,13 +193,17 @@ describe('Ubuntu settings availability', () => {
   it('redirects a saved desktop-pet route and removes unsupported/update controls without changing config', async () => {
     settingsMocks.linux = true;
     const onCheckForUpdate = vi.fn();
+    const onOpenReleaseNotes = vi.fn();
     render(<ToastProvider><Settings mode="settings" initialSection="desktop-pet" isActive
-      onCheckForUpdate={onCheckForUpdate} /></ToastProvider>);
+      onOpenReleaseNotes={onOpenReleaseNotes} onCheckForUpdate={onCheckForUpdate} /></ToastProvider>);
     await waitFor(() => expect(screen.getByText(String(i18n.t('about.manualLinuxUpdate', { ns: 'settings' })))).toBeInTheDocument());
     expect(screen.queryByRole('button', { name: String(i18n.t('about.checkUpdates', { ns: 'settings' })) })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: String(i18n.t('sidebar.nav.floatingBall', { ns: 'settings' })) })).not.toBeInTheDocument();
     expect(screen.queryByText(String(i18n.t('about.desktopPetTitle', { ns: 'settings' })))).not.toBeInTheDocument();
     expect(screen.queryByText(String(i18n.t('about.developer.codexProviderTitle', { ns: 'settings' })))).not.toBeInTheDocument();
+    const notes = screen.getByRole('button', { name: String(i18n.t('about.releaseNotes', { ns: 'settings' })) });
+    fireEvent.click(notes);
+    expect(onOpenReleaseNotes).toHaveBeenCalledWith(notes);
     expect(onCheckForUpdate).not.toHaveBeenCalled();
     expect(settingsMocks.config.floatingBallDevGate).toBe(true);
     expect(settingsMocks.config.managedCodexProviderDevGate).toBe(true);

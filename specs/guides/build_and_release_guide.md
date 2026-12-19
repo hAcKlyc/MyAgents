@@ -139,7 +139,31 @@ cargo tree --manifest-path src-tauri/document-worker/Cargo.toml --depth 0
 ### 3. 合并、打标签与创建 GitHub Release
 
 1. 在特性分支显式暂存并提交版本变更与发布说明（禁止使用宽泛暂存），待该分支 HEAD 通过 `.github/workflows/test.yml` 后，以 `--no-ff` 合并到 `main`。
-2. 待 `main` 最新 SHA 再次通过 CI 后，创建对应版本标签与 GitHub Release（仓库 `Release (Disabled)` workflow 当前停用，需先建好 GitHub Release 供本地脚本附加安装包）。
+2. 待 `main` 最新 SHA 再次通过 CI 后，按下方协议生成更新记录，创建对应版本标签与 GitHub Release（仓库 `Release (Disabled)` workflow 当前停用，需先建好 GitHub Release 供本地脚本附加安装包）。
+
+#### 更新记录协议
+
+只维护根目录 [CHANGELOG.md](../../CHANGELOG.md)。正式版本按版本号降序，二级标题为 `## [x.y.z] - YYYY-MM-DD`，版本号不带 v，日期用实际发布日期。草稿放在最上方的 `## [Unreleased]`。用 `### Added`、`### Changed`、`### Fixed` 等三级标题分组，每组紧接非空列表。长条目用 `- **一句话结论。** 入口与影响。`，短修复可以直接用普通列表。省略空分组。只写可公开的用户变化，避免 HTML、远程图片和内部链接。
+
+先把本次正式条目与应用版本号同步，再构建安装包。Vite 通过同一个生成器把全量正式历史打入应用，离线可从「设置 → 关于 → 更新记录」抽查本次内容和过往版本。构建不访问线上历史。
+
+准备版本时运行 `node scripts/release-changelog.mjs --version "$VERSION"` 预检。锁定通过 CI 的完整提交号 `RELEASE_SHA` 后，在仓库根目录生成两份临时文件。任何一步失败都先修正输入，禁止手改产物或提交生成的 JSON。
+
+```bash
+RELEASE_DIR="$(mktemp -d)" &&
+node scripts/release-changelog.mjs --sha "$RELEASE_SHA" --version "$VERSION" --out-dir "$RELEASE_DIR"
+```
+
+- `notes.md` 供 GitHub Release 的 `--notes-file` 使用，含本次版本标题及正文。
+- `changelog.json` 的结构为 `{ "schemaVersion": 1, "releases": [{ "version": "0.6.2", "date": "2026-12-13", "bodyMarkdown": "…" }] }`。按版本号从新到旧收录全部正式记录，首项匹配该提交的应用版本。正文保留分组、引用和嵌套列表，去掉版本行和末尾分隔线。兼容新增字段和未知分组。记录只用于阅读，客户端可下载的版本、URL 与签名仍取自本平台更新清单。
+
+公开 Release 后，仅在授权包含 R2 更新记录发布时，由发布负责人一次性同步到 `update/changelog.json`。各平台脚本不写这一共享文件。先核实公开标签、最新版本和发布范围，避免并行覆盖同一对象。在已加载桌面发布 R2 环境变量且装有 `rclone`、`curl` 的环境中运行以下命令。
+
+```bash
+bash scripts/publish-changelog.sh "$RELEASE_SHA" "$VERSION"
+```
+
+脚本从同一 SHA 重新生成文件，核对本地标签，只允许在历史开头添加正式版本，拒绝删除、重排或改写任何已发布版本的日期与正文，并回读 R2 与公网地址比对。回读失败时区分上传与 CDN 刷新结果，排查后单独补做，不能宣称已同步或重新创建 Release。清理本次临时文件。只做合并、GitHub 发布或安装包回滚时不改线上历史。
 
 ### 4. 发布桌面产物与验收
 

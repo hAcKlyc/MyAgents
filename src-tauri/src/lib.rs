@@ -494,6 +494,8 @@ pub fn run() {
             browser_resource::cmd_browser_resource_maintain,
             // Updater commands
             updater::check_and_download_update,
+            updater::fetch_release_history,
+            updater::available_update_version,
             updater::restart_app,
             updater::test_update_connectivity,
             updater::check_pending_update,

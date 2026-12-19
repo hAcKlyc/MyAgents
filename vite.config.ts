@@ -3,6 +3,7 @@ import { resolve } from 'path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { bundledReleaseHistory } from './scripts/bundled-release-history';
 import { dshBuildDefines } from './scripts/integrated-runtimes/dsh-build-selection.mjs';
 
 // Read version info from package.json and Cargo.toml at build time
@@ -32,7 +33,7 @@ const buildVersions = getBuildVersions();
 
 export default defineConfig({
   root: resolve(__dirname, 'src/renderer'),
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), bundledReleaseHistory(__dirname)],
   resolve: {
     alias: [
       { find: '@', replacement: resolve(__dirname, 'src/renderer') },

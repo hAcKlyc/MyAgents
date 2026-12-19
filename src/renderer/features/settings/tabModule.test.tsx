@@ -24,7 +24,7 @@ vi.mock('@/pages/Settings', () => ({
 const updater = {
   updateReady: false, updateVersion: null, updateChecking: false, updateDownloading: false,
   updateInstalling: false, updatePreparing: false, onCheckForUpdate: async () => 'up-to-date' as const,
-  onRestartAndUpdate: () => {},
+  onRestartAndUpdate: () => {}, onOpenReleaseNotes: vi.fn(),
 };
 
 function Harness({ kind, initialIntent = true }: { kind: 'settings' | 'capabilities'; initialIntent?: boolean }) {

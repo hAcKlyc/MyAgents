@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 160" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+<defs>
+                  <linearGradient id="mx-fold" x1="0" x2="1" y1=".75" y2=".1"><stop stop-color="#e6712a"/><stop offset="1" stop-color="#ffb25c"/></linearGradient>
+                  <linearGradient id="mx-light" x1="0" x2=".92" y1=".8" y2=".06"><stop stop-color="#ffdc9f"/><stop offset="1" stop-color="#fffbea"/></linearGradient></defs>
+                <g class="mx-flight">
+                  <path d="M393 47L512 21L440 66Z" fill="url(#mx-light)" stroke="#fffbea" stroke-width=".6"/>
+                  <path d="M428 61L512 21L444 69L440 88Z" fill="#e6712a"/>
+                  <path d="M440 88L444 69L512 21Z" fill="#a6461e"/>
+                  <path d="M440 88L444 69L462 77Z" fill="#ffb25c"/>
+                  <path d="M440 65L512 21L479 86Z" fill="url(#mx-light)" stroke="#fffbea" stroke-width=".6"/>
+                  <path d="M440 65L512 21L445 70L479 86Z" fill="url(#mx-fold)"/>
+                </g>
+</svg>

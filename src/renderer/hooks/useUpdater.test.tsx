@@ -20,6 +20,7 @@ it('Linux deb never checks, downloads, subscribes, or restarts for an update', a
   const { result, unmount } = renderHook(() => useUpdater());
   await act(async () => {
     await vi.advanceTimersByTimeAsync(31 * 60 * 1000);
+    await result.current.inspectUpdate();
     expect(await result.current.checkForUpdate()).toBe('error');
     expect(await result.current.restartAndUpdate()).toBe('blocked');
   });
@@ -31,8 +32,37 @@ it('Linux deb never checks, downloads, subscribes, or restarts for an update', a
   unmount();
 });
 
+it('ends a failed transfer when a periodic check confirms the feed was rolled back', async () => {
+  vi.useFakeTimers();
+  mocks.platform = 'windows-x86_64';
+  const idle = { revision: 0, ready: null, transfer: null };
+  const failed = { revision: 1, ready: null, transfer: { version: '0.6.2', stage: 'failed' } };
+  mocks.invoke.mockResolvedValueOnce(idle).mockResolvedValueOnce(failed).mockResolvedValueOnce({ ...idle, revision: 2 });
+  const { result, unmount } = renderHook(() => useUpdater());
+  await act(async () => {});
+  await act(async () => { expect(await result.current.checkForUpdate()).toBe('error'); });
+  expect(result.current.failedVersion).toBe('0.6.2');
+  await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
+  expect(result.current.failedVersion).toBeNull();
+  expect(result.current.availability.kind).toBe('current');
+  expect(result.current.checking).toBe(false);
+  unmount();
+});
+
+it('returns ready to About after a manual download has landed', async () => {
+  mocks.platform = 'darwin-aarch64';
+  mocks.invoke.mockResolvedValueOnce({ revision: 0, ready: null, transfer: null })
+    .mockResolvedValueOnce({ revision: 2, ready: '0.6.2', transfer: null });
+  const { result, unmount } = renderHook(() => useUpdater());
+  await act(async () => {});
+  await act(async () => { expect(await result.current.checkForUpdate()).toBe('ready'); });
+  expect(result.current.updateReady).toBe(true);
+  unmount();
+});
+
 it.each(['darwin-aarch64', 'windows-x86_64'])('keeps background updates on %s', async platform => {
   mocks.platform = platform;
+  mocks.invoke.mockResolvedValue({ revision: 0, ready: null, transfer: null });
   vi.useFakeTimers();
   const { unmount } = renderHook(() => useUpdater());
   await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60 * 1000); });
@@ -55,4 +85,49 @@ it('does not log the expected development updater rejection as an error', async 
     await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60 * 1000); });
     expect(error).not.toHaveBeenCalled();
   } finally { unmount(); error.mockRestore(); mocks.invoke.mockReset(); }
+});
+
+it('coalesces checks, ignores stale results and never installs the replacement on an old confirmation', async () => {
+  mocks.platform = 'darwin-aarch64';
+  const pending = { revision: 0, ready: null, transfer: null };
+  const events = new Map<string, (event: { payload: unknown }) => void>();
+  mocks.listen.mockImplementation((name, fn) => { events.set(name, fn); });
+  let finish!: (version: string | null) => void;
+  let downloaded!: (result: unknown) => void;
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'available_update_version') return new Promise(resolve => { finish = resolve; });
+    if (command === 'check_and_download_update') return new Promise(resolve => { downloaded = resolve; });
+    return pending;
+  });
+  const { result, unmount } = renderHook(() => useUpdater());
+  await act(async () => {});
+  act(() => { void result.current.inspectUpdate(); void result.current.inspectUpdate(); });
+  expect(mocks.invoke.mock.calls.filter(([name]) => name === 'available_update_version')).toHaveLength(1);
+  expect(mocks.invoke).not.toHaveBeenCalledWith('check_and_download_update');
+  act(() => { void result.current.checkForUpdate(); void result.current.checkForUpdate(); });
+  expect(mocks.invoke.mock.calls.filter(([name]) => name === 'check_and_download_update')).toHaveLength(1);
+  const emit = (name: string, revision: number, transfer: unknown, ready: string | null = null) =>
+    act(() => events.get('updater:' + name)!({ payload: { revision, ready, transfer } }));
+  emit('download-started', 1, { stage: 'downloading', version: '0.6.2', percent: null });
+  expect(result.current.progress.read()).toBeNull();
+  emit('download-progress', 2, { stage: 'downloading', version: '0.6.2', percent: 43 });
+  await act(async () => { finish(null); });
+  expect(result.current.progress.read()).toBe(43);
+  expect(result.current.downloading).toBe(true);
+  emit('download-progress', 3, { stage: 'preparing', version: '0.6.2' });
+  expect(result.current.verifying).toBe(true);
+  expect(result.current.updateReady).toBe(false);
+  emit('ready-to-restart', 4, null, '0.6.2');
+  await act(async () => { downloaded(pending); });
+  expect(result.current.updateReady).toBe(true);
+  emit('download-started', 5, { stage: 'downloading', version: '0.6.3', percent: null }, '0.6.2');
+  expect(result.current.updateReady).toBe(false);
+  expect(result.current.progress.read()).toBeNull();
+  emit('ready-to-restart', 6, null, '0.6.3');
+  emit('download-failed', 5, { stage: 'failed', version: '0.6.3' });
+  expect(await result.current.restartAndUpdate('0.6.2')).toBe('target-changed');
+  expect(mocks.invoke).not.toHaveBeenCalledWith('install_pending_update', expect.any(Object));
+  await act(async () => { await result.current.restartAndUpdate('0.6.3'); });
+  expect(mocks.invoke).toHaveBeenCalledWith('install_pending_update', { expectedVersion: '0.6.3' });
+  unmount();
 });

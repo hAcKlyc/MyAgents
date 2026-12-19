@@ -5,7 +5,7 @@ import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentat
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, useRef } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -142,7 +142,7 @@ import type { TaskCreateReturn } from '@/features/task-center/navigation';
 import { recordGet } from '@/api/taskCenter';
 import { createSession, deleteSession, getSessions, updateSession } from '@/api/sessionClient';
 import { dismissTopmost } from '@/utils/closeLayer';
-import { dispatchAppShortcut } from '@/utils/appShortcuts';
+import { dispatchAppShortcut, matchAppShortcut } from '@/utils/appShortcuts';
 import { handleSelectAllKeydown } from '@/utils/selectAllRouter';
 import {
   forceFlushLogs,
@@ -374,21 +374,30 @@ export interface LaunchProjectAnalyticsContext {
   assistantEntry?: AssistantEntry;
 }
 
+const ReleaseNotesPanel = lazy(() => import('@/features/updates/ReleaseNotesPanel'));
+
 export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: { rendererAttachment?: RendererAttachment } = {}) {
   const { t } = useTranslation('app');
-  // Auto-update state (silent background updates)
+  const updater = useUpdater();
+  const [releaseTrigger, setReleaseTrigger] = useState<HTMLElement | null>(null);
+  const openReleaseNotes = useCallback((trigger: HTMLElement) => setReleaseTrigger(previous => previous ?? trigger), []);
+  const closeReleaseNotes = useCallback(() => setReleaseTrigger(null), []);
+  const restartTargetRef = useRef<string | null>(null);
+  const [confirmingRestart, setConfirmingRestart] = useState(false);
   const {
     updateReady,
     updateVersion,
     restartAndUpdate,
     checking: updateChecking,
     downloading: updateDownloading,
-    installing: updateInstalling,
+    progress: updateProgress,
+    verifying: updateVerifying,
     preparing: updatePreparing,
     checkForUpdate,
     pendingUpdateOnStartup,
     dismissPendingUpdate,
-  } = useUpdater();
+  } = updater;
+  const updateInstalling = updater.installing || confirmingRestart;
 
   // Stable callback for Settings prop — ref pattern ensures memo comparator correctness
   const restartAndUpdateRef = useRef(restartAndUpdate);
@@ -863,7 +872,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       | Awaited<ReturnType<typeof restartAndUpdateRef.current>>
       | undefined;
     try {
-      outcome = await restartAndUpdateRef.current();
+      outcome = await restartAndUpdateRef.current(restartTargetRef.current ?? undefined);
     } finally {
       // Drop the durable handoff UNLESS the restart is actually proceeding
       // (outcome 'ok' → the process is exiting and boot will consume it). Any
@@ -875,7 +884,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         await clearOpenTabsDurable();
       }
     }
-    if (outcome === 'network-error') {
+    if (outcome === 'target-changed') {
+      toastRef.current?.info(t('releaseNotes.reviewTarget'));
+    } else if (outcome === 'network-error') {
       toastRef.current?.error(t('appChrome.updateVerifyFailed'));
     } else if (outcome === 'version-mismatch') {
       toastRef.current?.info(t('appChrome.updateExpiredRedownloading'));
@@ -1826,6 +1837,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const isMac = navigator.platform.toLowerCase().includes('mac');
+      if (releaseTrigger) {
+        const shortcut = matchAppShortcut(e, isMac);
+        if (shortcut && shortcut.id !== 'close-tab') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+      }
       if (
         dispatchAppShortcut(e, isMac, {
           tabs: tabWorkspaceController.getSnapshot().tabs,
@@ -1866,7 +1885,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     return () =>
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- workspace commands and callbacks are stable
-  }, [setActiveTabId]);
+  }, [setActiveTabId, releaseTrigger]);
 
   // Stable capability passed to TabProvider recovery so it shares the same
   // fixed-identity admission boundary as App opens and deletion.
@@ -4749,7 +4768,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [tabWorkspaceController],
   );
 
-  const requestLifecycleExitConfirmation =
+  const inspectLifecycleForExit =
     useCallback(async (): Promise<boolean> => {
       // Query both authoritative owners before presenting one confirmation.
       // Ordinary Cron lists intentionally exclude Goal and cannot protect exit.
@@ -4796,10 +4815,31 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       return true;
     }, []);
 
+  // Tray exit and restart share one dialog. Each caller must obtain its
+  // own consent, and a second request cannot replace a pending resolver.
+  const exitConfirmationPending = useRef(false);
+  const requestLifecycleExitConfirmation = useCallback(async () => {
+    if (exitConfirmationPending.current) return false;
+    exitConfirmationPending.current = true;
+    try {
+      return await inspectLifecycleForExit();
+    } finally {
+      exitConfirmationPending.current = false;
+    }
+  }, [inspectLifecycleForExit]);
+
   const handleRestartAndUpdate = useCallback(async () => {
-    if (!(await requestLifecycleExitConfirmation())) return;
-    await performRestartAndUpdate();
-  }, [performRestartAndUpdate, requestLifecycleExitConfirmation]);
+    if (!updateReady || !updateVersion || restartTargetRef.current || updateInstalling) return;
+    restartTargetRef.current = updateVersion;
+    setConfirmingRestart(true);
+    try {
+      if (!(await requestLifecycleExitConfirmation())) return;
+      await performRestartAndUpdate();
+    } finally {
+      restartTargetRef.current = null;
+      setConfirmingRestart(false);
+    }
+  }, [performRestartAndUpdate, requestLifecycleExitConfirmation, updateReady, updateVersion, updateInstalling]);
 
   // System tray event handling (minimize to tray, exit confirmation)
   useTrayEvents({
@@ -4990,11 +5030,17 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       updateDownloading,
       updateInstalling,
       updatePreparing,
+      updateProgress,
+      updateVerifying,
+      onOpenReleaseNotes: openReleaseNotes,
       onCheckForUpdate: checkForUpdate,
       onRestartAndUpdate: () => void handleRestartAndUpdate(),
     }),
     [
       checkForUpdate,
+      openReleaseNotes,
+      updateProgress,
+      updateVerifying,
       handleRestartAndUpdate,
       updateChecking,
       updateDownloading,
@@ -5130,6 +5176,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               updateVersion={updateVersion}
               updateInstalling={updateInstalling}
               updatePreparing={updatePreparing}
+              onOpenReleaseNotes={openReleaseNotes}
               onRestartAndUpdate={() => void handleRestartAndUpdate()}
               restoreCount={restorePillCount}
               onRestoreSession={handleRestoreLastSession}
@@ -5253,13 +5300,26 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             />
           )}
 
+          {releaseTrigger && (
+            <Suspense fallback={null}>
+              <ReleaseNotesPanel
+                trigger={releaseTrigger}
+                currentVersion={appVersion}
+                updater={updater}
+                confirming={confirmingRestart}
+                onRestart={handleRestartAndUpdate}
+                onClose={closeReleaseNotes}
+              />
+            </Suspense>
+          )}
+
           {/* Windows/macOS: startup dialog for a deferred update from the previous session.
           Hidden while a silent download is replacing the pending bytes —
           confirming "安装" mid-replacement could land on inconsistent
           cache/disk state. Comes back into view automatically when the
           download completes (the dialog reads pendingUpdateOnStartup, which
           is unchanged; only the visibility gate is `updatePreparing`). */}
-          {pendingUpdateOnStartup && !updatePreparing && (
+          {pendingUpdateOnStartup && !updatePreparing && !releaseTrigger && (
             <ConfirmDialog
               title={t('appChrome.newVersionTitle')}
               message={t('appChrome.newVersionMessage', {
