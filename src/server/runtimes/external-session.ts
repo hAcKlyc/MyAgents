@@ -14,7 +14,7 @@ import {
   prepareSiblingBoardForBinding,
 } from '../session-engine/product-session-binding';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from '../tools/channel-messaging';
-import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from '../session-core/channel-context';
+import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from '../session-core/channel-context';
 import {
   getExternalChannelSnapshot,
   setExternalChannelSnapshot,
@@ -2213,20 +2213,61 @@ async function captureExternalChannelSnapshot(context: ExternalSendContext, real
     ? activeSnapshot : current;
 }
 
-async function prepareExternalChannelInput(text: string, context: ExternalSendContext, workers?: WorkspaceWorkersCursor): Promise<string> {
+function ownsExternalEnvelope(context: ExternalSendContext): boolean {
+  return !!(context.desktopQuery?.primaryContext || context.desktopQuery?.sessionQuotes?.length || context.desktopQuery?.agentMentions?.length)
+    || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox'
+    || context.analyticsOrigin?.surface === 'task_notification';
+}
+
+// These are protocol-specific exceptions to ordinary prompt decoration. A slash
+// menu entry (including a Skill, plugin command or desktop action) is not enough.
+const CLAUDE_CODE_CHANNEL_COMMANDS = new Set(['compact', 'context', 'cost', 'init', 'security-review']);
+
+function isExternalNativeCommand(
+  text: string,
+  images: ImagePayload[] | undefined,
+  context: ExternalSendContext,
+  inputSource: ExternalMessageOperation['inputSource'],
+): boolean {
+  const name = /^\/([^\s]+)/u.exec(text)?.[1];
+  if (!name || images?.length || ownsExternalEnvelope(context) || context.asyncQuestionReply) return false;
+  const runtime = getCurrentRuntimeType();
+  const supported = (runtime === 'antigravity' && name === 'compact')
+    || (runtime === 'claude-code' && CLAUDE_CODE_CHANNEL_COMMANDS.has(name));
+  if (!supported) return false;
+  const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner);
+  if (inputSource === 'desktop') return source === 'desktop';
+  if (inputSource !== 'im' || source !== 'im') return false;
+  const request = getExternalImRequest(context.requestId);
+  if (!request?.channelInbound || !isSingleChannelText(request.channelInbound)) return false;
+  if (request.admittedChannel) return request.admittedChannel.sourceType === 'private';
+  return (context.scenario.type === 'im' || context.scenario.type === 'agent-channel')
+    && context.scenario.sourceType === 'private';
+}
+
+async function prepareExternalChannelInput(
+  text: string, operation: ExternalMessageOperation, workers?: WorkspaceWorkersCursor,
+): Promise<Pick<RuntimeInitialTurn, 'message' | 'commandReminder'>> {
+  const { context } = operation;
   const snapshot = context.channelSnapshot;
-  context.siblingBoard = snapshot?.scope.isPrimarySession
+  context.channelDelivery = effectiveChannelDelivery(snapshot ?? null, context.channelDelivery);
+  const nativeCommand = (operation.inputSource !== 'im' || snapshot?.scope.sourceType === 'private')
+    && isExternalNativeCommand(text, operation.images, context, operation.inputSource);
+  context.siblingBoard = !nativeCommand && snapshot?.scope.isPrimarySession
     ? await prepareSiblingBoardForBinding(context.sessionId, snapshot.scope.liveSiblingSessionIds ?? [])
     : undefined;
-  context.channelDelivery = effectiveChannelDelivery(snapshot ?? null, context.channelDelivery);
-  context.workerUpdate = workers?.prepare();
-  return decoratePreparedExternalChannelInput(text, context);
+  context.workerUpdate = nativeCommand ? undefined : workers?.prepare();
+  if (nativeCommand) {
+    // Still validate the binding and freeze delivery. Deferred updates must
+    // remain available for the next ordinary turn, even on a restored session.
+    const commandReminder = decoratePreparedExternalChannelInput('', context);
+    return { message: text, commandReminder: commandReminder || undefined };
+  }
+  return { message: decoratePreparedExternalChannelInput(text, context) };
 }
 
 function decoratePreparedExternalChannelInput(text: string, context: ExternalSendContext): string {
-  const ownsEnvelope = !!(context.desktopQuery?.primaryContext || context.desktopQuery?.sessionQuotes?.length || context.desktopQuery?.agentMentions?.length)
-    || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox'
-    || context.analyticsOrigin?.surface === 'task_notification';
+  const ownsEnvelope = ownsExternalEnvelope(context);
   let decorated = text;
   if (context.channelSnapshot) {
     const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner);
@@ -5312,6 +5353,7 @@ async function _doStartExternalSession(options: {
   let turnAdmissionActivated = false;
   const initialOperationGeneration = getExternalOperationGeneration();
   let persistInitialAfterDispatch: (() => Promise<void>) | undefined;
+  let preparedInitial: Pick<RuntimeInitialTurn, 'message' | 'commandReminder'> | undefined;
   const prepareInitialMessage = async () => {
     if (!options.initialMessage || turnAdmissionActivated) return;
     const initialMessage = options.initialMessage;
@@ -5334,10 +5376,11 @@ async function _doStartExternalSession(options: {
             ? options.scenario.surface
             : undefined,
       });
-    options.initialRuntimeMessage = await prepareExternalChannelInput(options.initialRuntimeMessage ?? options.initialMessage, messageOperation.context, workersCursor);
+    preparedInitial = await prepareExternalChannelInput(options.initialRuntimeMessage ?? options.initialMessage, messageOperation, workersCursor);
     options.channelDelivery = messageOperation.context.channelDelivery;
     return {
       operation: messageOperation,
+      input: preparedInitial,
       admit: (process?: RuntimeProcess) => commitGuardedExternalInput(lateGuard, async () => {
         if (lateGuard && process && (process.exited || getExternalActiveProcess() !== process)) {
           throw new ExternalTurnPromotionCanceledError();
@@ -5615,7 +5658,7 @@ async function _doStartExternalSession(options: {
           );
         }
         runtimeInitialTurn = {
-          message: options.initialRuntimeMessage ?? options.initialMessage,
+          ...initial.input,
           clientUserMessageId: initial.operation.userProjection.message.id,
           clientOperationId: initial.operation.dshClientOperationId,
           images: options.initialImages,
@@ -5800,9 +5843,10 @@ async function _doStartExternalSession(options: {
         if (!guardedDsh && !validateSpeed) await admit();
         await runtime.sendMessage(
           process,
-          options.initialRuntimeMessage ?? options.initialMessage!,
+          initial.input.message,
           options.initialImages,
           {
+            commandReminder: initial.input.commandReminder,
             clientUserMessageId: operation.userProjection.message.id,
             codexServiceTier: operation.context.codexServiceTier,
             clientOperationId: operation.dshClientOperationId,
@@ -5824,7 +5868,7 @@ async function _doStartExternalSession(options: {
     }
     if (
       options.dispatchPromotion &&
-      options.initialMessage &&
+      preparedInitial &&
       !deferredInitialDispatched
     ) {
       assertExternalTurnPromotionCurrent(options.dispatchPromotion);
@@ -5834,9 +5878,10 @@ async function _doStartExternalSession(options: {
       });
       await runtime.sendMessage(
         process,
-        options.initialRuntimeMessage ?? options.initialMessage,
+        preparedInitial.message,
         options.initialImages,
         {
+          commandReminder: preparedInitial.commandReminder,
           clientUserMessageId:
             options.messageOperation?.userProjection.message.id,
           codexServiceTier: options.messageOperation?.context.codexServiceTier,
@@ -6791,7 +6836,7 @@ async function dispatchExternalMessageOperation(
       return { queued: false, error: applyResult.error };
     }
     assertExternalTurnPromotionCurrent(dispatchPromotion);
-    runtimeText = await prepareExternalChannelInput(runtimeText, operation.context, runtimeWorkersCursors.get(activeProcess));
+    const prepared = await prepareExternalChannelInput(runtimeText, operation, runtimeWorkersCursors.get(activeProcess));
     const lateGuard = context?.beforeDispatch?.recheckBeforeAdmission;
     const guardedDsh = activeRuntime.type === 'dsh' && Boolean(lateGuard);
     const userMsg = operation.userProjection.message;
@@ -6899,9 +6944,10 @@ async function dispatchExternalMessageOperation(
     if (!deferAdmission) beginNativeDispatch();
     await activeRuntime.sendMessage(
       activeProcess,
-      runtimeText,
+      prepared.message,
       hasImages ? resolvedImages : undefined,
       {
+        commandReminder: prepared.commandReminder,
         clientUserMessageId: userMsg.id,
         codexServiceTier: operation.context.codexServiceTier,
         clientOperationId: operation.dshClientOperationId,
@@ -7082,7 +7128,7 @@ async function steerExternalMessage(input: {
   }
   const originalUserContent = userMsg.content;
   input.context.channelSnapshot = await captureExternalChannelSnapshot(input.context, true);
-  const channelRuntimeText = await prepareExternalChannelInput(input.text, input.context, runtimeWorkersCursors.get(active.process));
+  const { message: channelRuntimeText } = await prepareExternalChannelInput(input.text, input.operation, runtimeWorkersCursors.get(active.process));
   if (input.operation.userProjection.retracted) return { result: { queued: false } };
   const lateGuard = input.context.beforeDispatch?.recheckBeforeAdmission;
   if (lateGuard && active.runtime.type !== 'dsh') {
@@ -7738,8 +7784,10 @@ function enqueueExternalManualInput(
   context: ExternalSendContext,
   inputSource: 'desktop' | 'im',
 ): ReturnType<typeof enqueueExternalInput> {
+  // Native commands own a turn and must never steer an in-progress prompt.
+  const turnBoundaryOnly = context.turnBoundaryOnly || isExternalNativeCommand(text, images, context, inputSource);
   return enqueueExternalInput(text, images, permissionMode, model, context, inputSource,
-    resolveManualInputResponseMode(loadAdminConfig().chatQueueResponseMode, context.turnBoundaryOnly));
+    resolveManualInputResponseMode(loadAdminConfig().chatQueueResponseMode, turnBoundaryOnly));
 }
 
 /** Desktop and IM human queries share one timing/capability admission policy. */

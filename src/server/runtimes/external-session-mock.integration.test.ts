@@ -7980,6 +7980,159 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  describe('native command delivery', () => {
+    function bindChannel() {
+      const scope = {
+        channels: [{channelId: 'c', platform: 'openclaw:feishu', name: null, mode: 'auto', groupActivation: null, targetTypes: [], mediaTypes: []}],
+        defaultTarget: {channelId: 'c', type: 'user', id: 'chat', idType: 'open_id'},
+        conversationRef: {channelId: 'c', sessionKey: 'private:chat'},
+        sourceType: 'private',
+      };
+      vi.doMock('../tools/channel-messaging', async original => ({
+        ...await original<typeof import('../tools/channel-messaging')>(),
+        readChannelScope: async () => scope,
+        readChannelPromptOptions: async () => ({channelBound: true}),
+      }));
+      return scope;
+    }
+
+    it('preserves one bare ACP /compact on cold and queued turns without stealing a realtime turn', async () => {
+      bindChannel();
+      const harness = await createHarness([{kind: 'silent'}, {kind: 'success', text: 'done'}], {
+        runtimeType: 'antigravity', realtimeSteering: true, config: {chatQueueResponseMode: 'realtime'},
+      });
+      const send = () => harness.engine.sendDesktopMessage({
+        ...desktopRequest('agy-compact', join(harness.home, 'workspace'), '/compact'), permissionMode: 'default',
+      });
+      await (await send()).dispatchAcceptance;
+      expect(harness.runtime.sentMessages).toEqual(['/compact']);
+      const queued = await send();
+      expect(queued.deliveryMode).toBe('turn');
+      harness.runtime.emitForTest({kind: 'turn_complete', status: 'completed'});
+      await queued.dispatchAcceptance;
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      expect(harness.runtime.steeredMessages).toEqual([]);
+      expect(harness.runtime.sentMessages).toEqual(['/compact', '/compact']);
+      await waitFor(() => harness.mirrorCalls.filter(m => m.role === 'user').length === 2, 'two desktop mirrors');
+      expect(harness.mirrorCalls.filter(m => m.role === 'user').map(m => m.text)).toEqual(['/compact', '/compact']);
+    });
+
+    it('keeps the ACP follow-up in command position and leaves ordinary slash text alone', async () => {
+      bindChannel();
+      const ordinary = ['/compact-extra', '/COMPACT', '解释 /compact', '/other', '/goal', '/local-skill', '<system-reminder>x</system-reminder>\n/compact'];
+      const inputs = ['/compact 继续检查\n下一项', ...ordinary];
+      const harness = await createHarness(inputs.map(() => ({kind: 'success', text: 'done'})), {runtimeType: 'antigravity'});
+      const sent = vi.spyOn(harness.runtime, 'sendMessage');
+      for (const text of inputs) {
+        const result = await harness.engine.sendDesktopMessage({
+          ...desktopRequest('agy-follow-up', join(harness.home, 'workspace'), text), permissionMode: 'default',
+        });
+        await result.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      }
+      const [followUp, ...others] = harness.runtime.sentMessages;
+      expect(followUp).toBe(inputs[0]);
+      expect(sent.mock.calls[0][3]?.commandReminder).toContain('<CHANNEL_CONTEXT ');
+      expect(sent.mock.calls.slice(1).every(call => !call[3]?.commandReminder)).toBe(true);
+      expect(others.map(t => t.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>\n/, ''))).toEqual(ordinary);
+    });
+
+    it('accepts a private IM command but passes /goal, quotes, media, merged input and groups through', async () => {
+      const scope = bindChannel();
+      const ordinary = [
+        ['goal', '/goal'], ['alias', '/loop'], ['reply', '/compact'], ['reply-no-body', '/compact'],
+        ['media', '/compact'], ['merged', '/compact'], ['group', '/compact'],
+      ];
+      const harness = await createHarness(Array.from({length: 1 + ordinary.length}, () => ({kind: 'success' as const, text: 'done'})), {runtimeType: 'antigravity'});
+      const { imRequestRegistry } = await import('../utils/im-request-registry');
+      const { normalizeImInbound, admitChannelOrigin } = await import('../session-core/channel-context');
+      const sessionId = 'agy-private-command';
+      const workspacePath = join(harness.home, 'workspace');
+      const send = async (requestId: string, message = '/compact') => {
+        const entry = imRequestRegistry.register(requestId, sessionId);
+        entry.channelInbound = normalizeImInbound({
+          botId: 'c', requestId, receivedAt: '2026-11-14T02:00:00Z',
+          originSessionKey: scope.conversationRef.sessionKey,
+          replyToBody: requestId === 'reply' ? 'quoted text' : undefined,
+          sourceMetadata: {
+            replyToSelf: requestId === 'reply-no-body',
+            isPlainText: requestId === 'media' ? false : undefined,
+            parts: (requestId === 'merged' ? ['a', 'b'] : ['a']).map(eventId => ({
+              eventId, platformMessageId: null, senderId: 'user', senderName: null, senderUsername: null, senderIsBot: false, sentAt: null,
+            })),
+          },
+        });
+        entry.admittedChannel = await admitChannelOrigin(entry.channelInbound);
+        const result = await harness.engine.enqueueImMessage({
+          message, requestId, sessionId, workspacePath, permissionMode: 'default', metadataBirthPending: true,
+          scenario: {type: 'agent-channel', platform: 'feishu', sourceType: scope.sourceType === 'group' ? 'group' : 'private'},
+        });
+        expect(result.success).toBe(true);
+        await result.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+        return entry;
+      };
+      expect((await send('private')).channelDeliveryMode).toBe('auto');
+      for (const [id, text] of ordinary) {
+        if (id === 'group') {
+          scope.sourceType = 'group';
+          scope.conversationRef.sessionKey = 'group:chat';
+        }
+        await send(id, text);
+      }
+      const [command, ...others] = harness.runtime.sentMessages;
+      expect(command).toBe('/compact');
+      expect(others.every(t => t.startsWith('<system-reminder>') && t.includes('<CHANNEL_CONTEXT '))).toBe(true);
+      expect(others.map(t => t.split('\n').at(-1))).toEqual(ordinary.map(([, text]) => text));
+    });
+
+    it('defers sibling and Worker updates until an ordinary unbound input', async () => {
+      vi.doMock('../tools/channel-messaging', async original => ({
+        ...await original<typeof import('../tools/channel-messaging')>(),
+        readChannelScope: async () => ({ isPrimarySession: true, channels: [], defaultTarget: null, sourceType: null }),
+      }));
+      const harness = await createHarness([1,2,3].map(() => ({kind: 'success', text: 'ok'})), {runtimeType: 'antigravity'});
+      const sessionId = 'agy-workers';
+      const workspacePath = join(harness.home, 'workspace');
+      const config = (workerAgents: unknown[]) => writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({
+        agents: [{id: 'a', enabled: true, name: 'Agent', path: workspacePath, workerAgents}],
+      }));
+      writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([{id: 'p', path: workspacePath, agentId: 'a'}]));
+      config([]);
+      const send = async (text: string) => {
+        const sent = await harness.engine.sendDesktopMessage({...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default'});
+        await sent.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      };
+      await send('first');
+      await harness.sessionStore.saveSessionMetadata(createSessionMetadata(workspacePath, {id: 'other', title: 'other', projectId: 'p'}));
+      for (const id of [sessionId, 'other']) await harness.sessionStore.getActiveSessionTranscript(id)!.writer.flush();
+      config([{id: 'w', name: 'Worker', runtime: 'builtin', permissionMode: 'default'}]);
+      await send('/compact');
+      await send('next');
+      expect(harness.runtime.sentMessages[1]).toBe('/compact');
+      expect(harness.runtime.sentMessages[2]).toContain('<SIBLING_SESSIONS ');
+      expect(harness.runtime.sentMessages[2]).toContain('<WORKSPACE_WORKERS_UPDATE ');
+    });
+
+    it('keeps Claude Code command arguments separate from the channel reminder', async () => {
+      bindChannel();
+      const harness = await createHarness([{kind: 'success', text: 'result'}], { runtimeType: 'claude-code' });
+      const start = vi.spyOn(harness.runtime, 'startSession');
+      const send = vi.spyOn(harness.runtime, 'sendMessage');
+      const text = '/compact\t保留决策\n和后续计划';
+      const first = await harness.engine.sendDesktopMessage({
+        ...desktopRequest('cc-direct', join(harness.home, 'workspace'), text), permissionMode: getMaxPermissionForRuntime('claude-code'),
+      });
+      await expect(first.dispatchAcceptance).resolves.toMatchObject({accepted: true});
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      expect(harness.runtime.sentMessages).toEqual([text]);
+      const options = start.mock.calls[0][0].initialTurn ?? send.mock.calls[0][3];
+      expect(options?.commandReminder).toContain('<CHANNEL_CONTEXT ');
+      expect(options?.commandReminder).not.toContain('/compact');
+    });
+  });
+
   it('retains the first sibling board when an external realtime steer falls back to a queued turn', async () => {
     const peerA = { channelId: 'channel-a', sessionKey: 'private-a' };
     const peerB = { channelId: 'channel-b', sessionKey: 'private-b' };

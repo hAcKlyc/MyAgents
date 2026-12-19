@@ -352,7 +352,7 @@ Context 指示器展示最近一次主模型 API 调用的输入侧占用，而�
 
 外部 adapter 仅在 `UnifiedEvent` 显式携带 `contextOccupiedTokens` 时才广播上下文用量，缺失时宁可不展示，不拿累计值猜测。轮次结束时的快照同步写入 Session 元数据供重开恢复，并校验来源与当前 Runtime 一致。
 
-原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。
+原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。Antigravity 的手输 `/compact` 经普通 ACP `session/prompt` 交给 CLI 解析，遵循[原生命令输入规则](system_reminder_protocol.md#捕获时机与原生命令)，不声明独立压缩 API 能力。
 
 ## 10. 安全与日志边界
 

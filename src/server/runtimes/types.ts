@@ -77,6 +77,8 @@ export type ResolvedImagePayload = InlineImagePayload & { data: string };
  */
 export interface RuntimeInitialTurn {
   message: string;
+  /** Trusted per-turn channel facts, kept separate from native command syntax. */
+  commandReminder?: string;
   clientUserMessageId: string;
   /** Product-owned stable operation identity for runtimes with durable admission. */
   clientOperationId?: string;
@@ -691,6 +693,7 @@ export interface AgentRuntime {
     images?: ResolvedImagePayload[],
     options?: {
       clientUserMessageId?: string;
+      commandReminder?: string;
       codexServiceTier?: string;
       clientOperationId?: string;
       /** Complete Product admission after asynchronous native input preparation. */

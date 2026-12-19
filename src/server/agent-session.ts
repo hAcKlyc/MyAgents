@@ -2,7 +2,7 @@ import { retrySourceFailure } from './session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor, type PreparedWorkersUpdate } from './session-engine/workspace-workers-cursor';
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
-import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource } from './session-core/channel-context';
+import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from './session-core/channel-context';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from './tools/channel-messaging';
 import { desktopContextOf, restoreDesktopQueryText } from '../shared/agentMentions';
 import { buildTurnProviderAnalytics } from './session-core/turn-analytics';
@@ -14594,8 +14594,7 @@ async function* messageGenerator(
         // An IM group or combined media message is not a direct session command.
         const directInput = source === 'desktop' || (source === 'im'
           && item.channelSnapshot?.scope.sourceType === 'private'
-          && (inbound?.data?.parts.length ?? 0) <= 1 && !inbound?.data?.reply
-          && !inbound?.data?.attachments.length);
+          && !!inbound && isSingleChannelText(inbound));
         const commandName = directInput && !ownedEnvelope && Array.isArray(content) && content.length === 1
           && !item.attachments?.length && textBlock?.type === 'text'
           && textBlock.text === item.messageText

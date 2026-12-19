@@ -499,7 +499,7 @@ export class ClaudeCodeRuntime implements AgentRuntime {
 
     try {
       if (!proc.stdout || !proc.stderr) throw new Error('Claude Code process: stdout/stderr pipes unavailable');
-      if (options.initialTurn) await this.sendMessage(handle, options.initialTurn.message, options.initialTurn.images);
+      if (options.initialTurn) await this.sendMessage(handle, options.initialTurn.message, options.initialTurn.images, options.initialTurn);
     } catch (error) {
       await this.stopSession(handle);
       throw error;
@@ -552,8 +552,14 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     return handle;
   }
 
-  async sendMessage(process: RuntimeProcess, message: string, images?: ResolvedImagePayload[]): Promise<void> {
-    const content = buildMessageContent(message, images);
+  async sendMessage(
+    process: RuntimeProcess, message: string, images?: ResolvedImagePayload[],
+    options?: { commandReminder?: string },
+  ): Promise<void> {
+    // Claude parses the final text block. Keep earlier context out of its arguments.
+    const content = options?.commandReminder && !images?.length
+      ? [{ type: 'text', text: options.commandReminder }, { type: 'text', text: message }]
+      : buildMessageContent(message, images);
     const userMsg = {
       type: 'user',
       message: { role: 'user', content },

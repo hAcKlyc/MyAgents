@@ -206,7 +206,9 @@ Node 侧消息、Heartbeat 与 Memory 路由只能用 `engine.kind === 'builtin'
 
 ### 7.2 Prompt 上下文
 
-Rust 管理群激活、待注入群历史与群元数据；原生 `inbound_metadata.rs` 与 Bridge `channel-context.ts` 提取可验证来源事实传入 Sidecar，实际轮次开始时渲染 `CHANNEL_CONTEXT version="1"`（私聊与群聊逐条注入；内置 Claude Agent SDK 私聊单条输入保留 SDK 原生命令与别名）。群名称按「用户配置 → 平台/插件提示 → chat ID」降级解析。`groupToolsDeny` 仅作附加禁用层，不替代权限模式或工具自身校验。模板、转义与预算见 [System Reminder：Channel Context](system_reminder_protocol.md#channel-context)。
+Rust 管理群激活、待注入群历史与群元数据；原生 `inbound_metadata.rs` 与 Bridge `channel-context.ts` 提取可验证来源事实传入 Sidecar，实际轮次开始时渲染 `CHANNEL_CONTEXT version="1"`（私聊与群聊逐条捕获，桌面直接输入与单条私聊纯文本按 [Runtime 原生命令规则](system_reminder_protocol.md#捕获时机与原生命令) 投递）。群名称按「用户配置 → 平台/插件提示 → chat ID」降级解析。`groupToolsDeny` 仅作附加禁用层，不替代权限模式或工具自身校验。模板、转义与预算见 [System Reminder：Channel Context](system_reminder_protocol.md#channel-context)。
+
+原生渠道在接收时用 `sourceMetadata.isPlainText` 保留消息是否为纯文本，避免媒体下载失败或缓冲重放丢失附件后把说明文字识别成命令。Bridge 与旧数据缺少该字段时沿用已有结构化信息。即使没有引用正文，明确的回复标记也会让消息走普通路径。
 
 ## 8. OpenClaw Plugin Bridge 集成边界
 

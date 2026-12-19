@@ -54,6 +54,7 @@ export const channelInboundSchema = z
     addressedToBot: z.boolean().nullable(),
     mentionsSelf: z.boolean().nullable(),
     replyToSelf: z.boolean().nullable(),
+    isPlainText: z.boolean().nullish(),
     data: channelContextDataSchema.optional(),
     configuredInstructions: z.string().optional(),
   })
@@ -171,6 +172,7 @@ export function normalizeImInbound(input: {
     addressedToBot: input.isMention ?? null,
     mentionsSelf: boolean("mentionsSelf"),
     replyToSelf: boolean("replyToSelf"),
+    isPlainText: boolean("isPlainText"),
     data,
     configuredInstructions: string("configuredInstructions") ?? undefined,
   });
@@ -209,6 +211,16 @@ export function channelInputSource(
     return source;
   if (source === "inbox" || source === "session_event") return "session_event";
   return "other";
+}
+
+/** Only one plain private message is eligible for native command handling.
+ * The caller separately verifies the admitted conversation and prompt shape. */
+export function isSingleChannelText(inbound: ChannelInbound): boolean {
+  const { data } = inbound;
+  // Bridges and older buffered messages may only carry structured context.
+  return inbound.isPlainText !== false && !inbound.replyToSelf
+    && (data?.parts.length ?? 0) <= 1 && !data?.reply
+    && !data?.attachments.length && !data?.platformContext.length && !data?.history.length;
 }
 
 export async function captureChannelTurn(
