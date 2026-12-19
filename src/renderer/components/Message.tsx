@@ -326,12 +326,16 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
   // Measure content height after DOM commit to determine if collapse is needed.
   // Uses rAF to avoid synchronous setState in effect body (react-hooks/set-state-in-effect).
   useEffect(() => {
-    if (message.role !== 'user' || userExpanded || userOverflows) return;
+    if (message.role !== 'user' || userExpanded) return;
     const rafId = requestAnimationFrame(() => {
       const el = userContentRef.current;
-      if (el && el.scrollHeight > USER_COLLAPSE_HEIGHT) {
+      // A mount-time estimate can also overpredict (e.g. Markdown with many
+      // blank lines). Do not use measurements from a hidden Tab.
+      if (!el || !el.clientHeight) return;
+      const overflows = el.scrollHeight > Math.ceil(USER_COLLAPSE_HEIGHT);
+      if (overflows !== userOverflows) {
         notifyRowLayoutChanged('user-message-collapse-measured');
-        setUserOverflows(true);
+        setUserOverflows(overflows);
       }
     });
     return () => cancelAnimationFrame(rafId);
@@ -354,7 +358,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     }
 
     const hasAttachments = Boolean(message.attachments?.length);
-    const quotes=message.desktopQuery?.sessionQuotes;
+    const quotes = message.desktopQuery?.sessionQuotes;
 
     // Pure hidden reminders are transport/control messages, not user chat.
     // If a visible tail exists, render only that tail plus a small badge.
@@ -448,7 +452,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                 className={!userExpanded && userOverflows ? 'overflow-hidden' : ''}
                 style={!userExpanded && userOverflows ? { maxHeight: `${USER_COLLAPSE_HEIGHT}px` } : undefined}
               >
-                {!!quotes?.length&&<SentQuotes items={quotes}/>}
+                {!!quotes?.length && <SentQuotes items={quotes} />}
                 {hasAttachments && (
                   <div className={hasText ? 'mb-2' : ''}>
                     <AttachmentPreviewList

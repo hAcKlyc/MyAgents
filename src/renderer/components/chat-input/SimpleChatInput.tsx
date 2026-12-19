@@ -937,7 +937,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       if (clearedImages > 0) {
         setImages([]);
       }
-      return { strippedReferences: strippedCount, clearedImages };
+      return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
   }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
@@ -1619,7 +1619,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-start"
                 className="composer-toolbar-menu-enter w-48 py-1"
               >
-                {historyQuoteMode&&!isLauncherMode&&<button type="button" onMouseDown={retainFocusOnMouseDown}
+                {historyQuoteMode && <button type="button" onMouseDown={retainFocusOnMouseDown}
                   className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                   onClick={event=>{
                     event.stopPropagation();setShowPlusMenu(false);

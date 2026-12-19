@@ -2567,7 +2567,7 @@ export default function Chat({
               undefined,
               launchTurnEffort,
               inputUsesExternalRuntimeControls ? undefined : providerRoute, undefined, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
-              undefined, startupClientRequestId,
+              undefined, startupClientRequestId, undefined, launchMessage.sessionQuotes,
             );
             if (admitted === false) throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
           } else {
@@ -2591,7 +2591,7 @@ export default function Chat({
             launchTurnEffort,
             inputUsesExternalRuntimeControls ? undefined : providerRoute,
             launchMessage.requiredSystemSkill, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
-            undefined, startupClientRequestId,
+            undefined, startupClientRequestId, undefined, launchMessage.sessionQuotes,
           );
           if (admitted === false) throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
         }
@@ -2613,7 +2613,12 @@ export default function Chat({
         // without losing what they typed. Pre-PRD-0.2.7 the toast just said
         // "请重试" while the textarea was empty, silently dropping the draft.
         try {
-          chatInputRef.current?.setValue(launchMessage.text,{agentMentions:launchMessage.agentMentions, primaryContext:launchMessage.primaryContext, requiredSystemSkill:launchMessage.requiredSystemSkill});
+          chatInputRef.current?.setValue(launchMessage.text, {
+            agentMentions: launchMessage.agentMentions,
+            primaryContext: launchMessage.primaryContext,
+            requiredSystemSkill: launchMessage.requiredSystemSkill,
+            sessionQuotes: launchMessage.sessionQuotes,
+          });
           if (launchMessage.images && launchMessage.images.length > 0) {
             chatInputRef.current?.setImages(launchMessage.images);
           }
@@ -6473,11 +6478,14 @@ export default function Chat({
           {/* Compact header - single row */}
           <div data-chat-header className="relative z-10 flex shrink-0 items-center justify-between px-4">
             <div className="flex min-w-0 items-center gap-2">
+              {isActive && sessionId && (
+                <div id={`history-return-${sessionId}`} className="shrink-0 empty:hidden" />
+              )}
               {/* Project name */}
               {agentDir && (
-                <span className="flex flex-shrink-0 items-center gap-1.5 text-sm font-medium text-[var(--ink)]">
+                <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-[var(--ink)]">
                   <WorkspaceIcon icon={currentProject?.icon} size={16} />
-                  {agentDir.split(/[/\\]/).filter(Boolean).pop()}
+                  <span className="truncate">{agentDir.split(/[/\\]/).filter(Boolean).pop()}</span>
                 </span>
               )}
               {isPrimarySession && <span className="shrink-0 rounded bg-[var(--accent-warm-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">{t('shell.header.primarySession')}</span>}

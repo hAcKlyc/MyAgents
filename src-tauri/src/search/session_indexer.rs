@@ -717,136 +717,84 @@ fn find_highlights(text: &str, query_lower: &str) -> Vec<[usize; 2]> {
         .collect()
 }
 
-/// Build a snippet around the first match, with highlight positions returned
-/// in UTF-16 code units relative to the returned snippet string.
-///
-/// All byte slicing is clamped to UTF-8 char boundaries so Chinese / emoji
-/// content cannot panic.
-fn build_snippet(
-    text: &str,
-    query_lower: &str,
-    max_len: usize,
-) -> (Option<String>, Vec<[usize; 2]>) {
-    let text_lower = text.to_lowercase();
-    if text_lower.len() != text.len() {
-        // Exotic locale — fall back to lowercase-only snippet to stay safe.
-        return build_snippet_from_lowercased(&text_lower, query_lower, max_len);
-    }
-
-    // Find first query word match in the lowercased text.
-    let first_word = query_lower.split_whitespace().next().unwrap_or(query_lower);
-    if first_word.is_empty() {
-        return (None, vec![]);
-    }
-    let match_pos = match text_lower.find(first_word) {
-        Some(pos) => pos,
-        None => return (None, vec![]),
+/// Build one excerpt per matched message. Keep the original order and
+/// punctuation between nearby hits. Only a real gap warrants an ellipsis.
+fn build_snippet(text: &str, words: &[String], multi_message: bool) -> Option<String> {
+    let lower = text.to_lowercase();
+    let source = if lower.len() == text.len() {
+        text
+    } else {
+        &lower
     };
-
-    // Window in UTF-8 bytes — clamp all indices to char boundaries.
-    let half = max_len / 2;
-    let raw_start = match_pos.saturating_sub(half);
-    let raw_end = std::cmp::min(text.len(), match_pos + first_word.len() + half);
-    let start = floor_char_boundary(text, raw_start);
-    let end = ceil_char_boundary(text, raw_end);
-
-    // Prefer breaking at whitespace / Chinese punctuation to avoid cutting
-    // mid-word. We must use `char_indices` (not `find`/`rfind` which return
-    // byte offsets) and advance by `char.len_utf8()` — `p + 1` lands inside
-    // the next codepoint for multi-byte punctuation like `，` / `。`, which
-    // then panics when the returned `end` is used to slice `text`.
-    let start = text[start..match_pos]
-        .char_indices()
-        .find(|(_, c)| c.is_whitespace() || *c == '，' || *c == '。')
-        .map(|(p, c)| start + p + c.len_utf8())
-        .unwrap_or(start);
-    let end_min = std::cmp::min(text.len(), match_pos + first_word.len());
-    let end = text[end_min..end]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace() || *c == '，' || *c == '。')
-        .map(|(p, c)| end_min + p + c.len_utf8())
-        .unwrap_or(end);
-    let end = std::cmp::max(end, end_min);
-
-    let slice = &text[start..end];
-    let trimmed = slice.trim();
-    let mut result = String::new();
-    if start > 0 {
-        result.push_str("...");
-    }
-    result.push_str(trimmed);
-    if end < text.len() {
-        result.push_str("...");
-    }
-
-    // Find highlights inside the produced snippet, then convert to UTF-16.
-    let highlights = find_highlights_in_str(&result, query_lower);
-    (Some(result), highlights)
-}
-
-/// Build a snippet directly from already-lowercased text. Used as a
-/// degraded-but-safe fallback for locales where `text.to_lowercase()` changes
-/// byte length (so we can no longer map offsets back to the original text).
-fn build_snippet_from_lowercased(
-    text_lower: &str,
-    query_lower: &str,
-    max_len: usize,
-) -> (Option<String>, Vec<[usize; 2]>) {
-    let first_word = query_lower.split_whitespace().next().unwrap_or(query_lower);
-    if first_word.is_empty() {
-        return (None, vec![]);
-    }
-    let match_pos = match text_lower.find(first_word) {
-        Some(pos) => pos,
-        None => return (None, vec![]),
-    };
-    let half = max_len / 2;
-    let start = floor_char_boundary(text_lower, match_pos.saturating_sub(half));
-    let end = ceil_char_boundary(
-        text_lower,
-        std::cmp::min(text_lower.len(), match_pos + first_word.len() + half),
-    );
-    let slice = &text_lower[start..end];
-    let mut result = String::new();
-    if start > 0 {
-        result.push_str("...");
-    }
-    result.push_str(slice.trim());
-    if end < text_lower.len() {
-        result.push_str("...");
-    }
-    let highlights = find_highlights_in_str(&result, query_lower);
-    (Some(result), highlights)
-}
-
-/// Find `[start, end]` UTF-16 highlight ranges for every occurrence of any
-/// whitespace-separated query word inside `haystack` (case-insensitive).
-fn find_highlights_in_str(haystack: &str, query_lower: &str) -> Vec<[usize; 2]> {
-    let haystack_lower = haystack.to_lowercase();
-    let mut byte_ranges: Vec<[usize; 2]> = Vec::new();
-
-    for word in query_lower.split_whitespace() {
-        if word.is_empty() {
-            continue;
-        }
-        let mut search_from = 0;
-        while let Some(pos) = haystack_lower[search_from..].find(word) {
-            let abs = search_from + pos;
-            byte_ranges.push([abs, abs + word.len()]);
-            search_from = abs + word.len();
-        }
-    }
-    byte_ranges.sort_by_key(|h| h[0]);
-
-    byte_ranges
-        .into_iter()
-        .map(|[s, e]| {
-            let s = floor_char_boundary(haystack, s.min(haystack.len()));
-            let e = ceil_char_boundary(haystack, e.min(haystack.len()));
-            [byte_to_utf16(haystack, s), byte_to_utf16(haystack, e)]
+    let mut matches: Vec<_> = words
+        .iter()
+        .filter_map(|word| {
+            let start = lower.find(word)?;
+            Some((
+                floor_char_boundary(source, start),
+                ceil_char_boundary(source, start + word.len()),
+            ))
         })
-        .collect()
+        .collect();
+    matches.sort_unstable();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in matches {
+        if let Some((_, prev)) = groups.last_mut() {
+            if start <= *prev || source[*prev..start].chars().nth(20).is_none() {
+                *prev = (*prev).max(end);
+                continue;
+            }
+        }
+        groups.push((start, end));
+    }
+    let first = groups.first()?.0;
+    let compact = multi_message || groups.len() > 1;
+    let left = if compact {
+        4
+    } else if source.as_bytes()[first.saturating_sub(18)..first].is_ascii() {
+        18
+    } else {
+        9
+    };
+    // Two lines fit more Latin text. Bound the script check to the excerpt,
+    // even for matches near the end of very long messages.
+    let right = if compact {
+        6
+    } else if source.as_bytes()[first..].iter().take(96).all(u8::is_ascii) {
+        96
+    } else {
+        48
+    };
+    let mut fragments = Vec::new();
+    for (at, end) in groups {
+        let start = source[..at]
+            .char_indices()
+            .rev()
+            .nth(left - 1)
+            .map_or(0, |(i, _)| i);
+        let stop = source[end..]
+            .char_indices()
+            .nth(right)
+            .map_or(source.len(), |(i, _)| end + i);
+        let mut slice = &source[start..stop];
+        if start > 0 {
+            if let Some((i, c)) = source[start..at]
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace() || matches!(c, '。' | '！' | '？'))
+            {
+                slice = &slice[i + c.len_utf8()..];
+            }
+        }
+        let mut fragment = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact && start > 0 {
+            fragment.insert(0, '…');
+        }
+        if !compact && stop < source.len() {
+            fragment.push('…');
+        }
+        fragments.push(fragment);
+    }
+    Some(fragments.join(" … "))
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ import {
   RadioIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
   EyeIcon,
   EyeOffIcon,
   FolderOpenIcon,
@@ -324,17 +325,14 @@ function SidebarNavButton({
   onClick,
 }: SidebarNavButtonProps) {
   const labelRef = useRef<HTMLSpanElement>(null);
-  const [clipped, setClipped] = useState(false);
-  // Read the actual text width on demand after locale, font or sidebar changes.
-  const measureLabel = () => {
+  // Check on the actual hover/keyboard visit, after locale, font or width changes.
+  const isClipped = () => {
     const node = labelRef.current;
-    if (expanded && node) setClipped(node.scrollWidth > node.clientWidth);
+    return !!node && node.scrollWidth > node.clientWidth;
   };
   const button = (
     <button
       type="button"
-      onMouseEnter={measureLabel}
-      onFocus={measureLabel}
       onClick={onClick}
       disabled={disabled}
       aria-haspopup={hasPopup}
@@ -360,7 +358,8 @@ function SidebarNavButton({
     <Tip
       label={label}
       position="right"
-      disabled={tooltipDisabled || (expanded && !clipped)}
+      disabled={tooltipDisabled}
+      showWhen={expanded ? isClipped : undefined}
       className={`global-sidebar-nav-tip ${expanded ? 'w-full' : 'w-10'}`}
     >
       {button}
@@ -476,16 +475,24 @@ function HistorySearchOverlayFrame({
 
 function HistorySearchOverlayFallback({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation('app');
-  return <div className="history-root" aria-busy="true" data-drill="false">
-    <header className="history-toolbar">
-      <div className="flex items-center gap-3">
-        <div className="history-input" data-history-search-bar><SearchIcon className="size-5"/>{t('historyOverlay.searchPlaceholder')}</div>
-        <button onClick={onClose} aria-label={t('historyOverlay.exitSearch')}><CloseIcon className="size-5"/></button>
+  return (
+    <div className="history-root" aria-busy="true" data-drill="false">
+      <header className="history-toolbar">
+        <div className="history-controls" data-history-search-fallback-filters />
+        <div className="history-input" data-history-search-bar>
+          <SearchIcon className="size-4 shrink-0" />
+          {t('historyOverlay.searchPlaceholder')}
+        </div>
+        <button type="button" className="history-close" onClick={onClose} aria-label={t('historyOverlay.exitSearch')}>
+          <CloseIcon className="size-5" />
+        </button>
+      </header>
+      <div className="history-split">
+        <div className="history-list" />
+        <div className="history-detail" />
       </div>
-      <div className="history-controls h-8" data-history-search-fallback-filters/>
-    </header>
-    <div className="history-split"><div className="history-list"/><div className="history-detail"/></div>
-  </div>;
+    </div>
+  );
 }
 
 export default memo(function GlobalSidebar({
@@ -545,7 +552,8 @@ export default memo(function GlobalSidebar({
   const searchOrigin = useRef<HTMLElement | null>(null);
   const [picker,setPicker]=useState<HistoryPicker>();
   const [resume,setResume]=useState<HistoryReturn>();
-  const [returnTo,setReturnTo]=useState<HistoryReturn>();
+  const [returnTo, setReturnTo] = useState<HistoryReturn>();
+  const [returnHost, setReturnHost] = useState<HTMLElement | null>(null);
   const pendingNavigation=useRef<HistoryReturn|undefined>(undefined);
   const startHistory=useCallback((pick?:HistoryPicker,restore?:HistoryReturn)=>{
     pendingNavigation.current=undefined;
@@ -1257,24 +1265,30 @@ export default memo(function GlobalSidebar({
     return true;
   };
   const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
-  useEffect(()=>{
-    if(!returnTo)return;
-    if(activeSessionId!==returnTo.sessionId){
-      setReturnTo(undefined);pendingNavigation.current=undefined;return;
+  useEffect(() => {
+    if (!returnTo || activeSessionId !== returnTo.sessionId) {
+      setReturnHost(null);
+      if (returnTo) {
+        setReturnTo(undefined);
+        pendingNavigation.current = undefined;
+      }
+      return;
     }
-    // An already mounted Chat consumes now. A newly mounted Chat asks
-    // for the same single-use intent once its initial transcript is ready.
-    const offer=()=>{
-      const item=pendingNavigation.current;
-      if(item?.messageId&&item.sessionId===activeSessionId){
-        const event=new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION,{detail:item,cancelable:true});
-        if(!window.dispatchEvent(event))pendingNavigation.current=undefined;
+    // Chat owns the available header width. Mount inside the active header
+    // even for title-only hits, which have no message navigation to consume.
+    const offer = () => {
+      setReturnHost(document.getElementById(`history-return-${activeSessionId}`));
+      const item = pendingNavigation.current;
+      if (item?.messageId && item.sessionId === activeSessionId) {
+        const event = new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION, { detail: item, cancelable: true });
+        if (!window.dispatchEvent(event)) pendingNavigation.current = undefined;
       }
     };
-    window.addEventListener('myagents:chat-history-ready',offer);
+    window.addEventListener('myagents:chat-history-ready', offer);
     offer();
-    return ()=>window.removeEventListener('myagents:chat-history-ready',offer);
-  },[activeSessionId,returnTo]);
+    return () => window.removeEventListener('myagents:chat-history-ready', offer);
+  }, [activeSessionId, returnTo]);
+  const returnLabel = t(returnTo?.query ? 'historyOverlay.returnSearch' : 'historyOverlay.returnHistory');
   const activeProjectId = resolveGlobalSidebarProjectId(activeTab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
   const searchAvailable = isTauriEnvironment();
   const isWindows = typeof navigator !== 'undefined'
@@ -1760,11 +1774,18 @@ export default memo(function GlobalSidebar({
         </OverlayOwnerActiveContext.Provider>
       ))}
 
-      {returnTo && activeSessionId===returnTo.sessionId && !searchOpen && createPortal(
-        <div className="fixed left-1/2 top-12 z-40 flex -translate-x-1/2 items-center rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-2 py-1 text-xs shadow-sm">
-          <button className="px-2 py-1" onClick={()=>startHistory(undefined,returnTo)}>{t(returnTo.query?'historyOverlay.returnSearch':'historyOverlay.returnHistory')}</button>
-          <button aria-label={t('historyOverlay.exitSearch')} onClick={()=>setReturnTo(undefined)}><CloseIcon className="size-3.5"/></button>
-        </div>, document.body)}
+      {returnHost && returnTo && activeSessionId === returnTo.sessionId && !searchOpen && createPortal(
+        <div className="history-return">
+          <button type="button" aria-label={returnLabel} title={returnLabel} onClick={() => startHistory(undefined, returnTo)}>
+            <ChevronLeftIcon className="size-4" />
+            <span>{returnLabel}</span>
+          </button>
+          <button type="button" aria-label={t('historyOverlay.dismissReturn')} onClick={() => setReturnTo(undefined)}>
+            <CloseIcon className="size-3.5" />
+          </button>
+        </div>,
+        returnHost,
+      )}
       {searchOpen && (
         <HistorySearchOverlayFrame onClose={handleSearchClose}>
           <Suspense fallback={<HistorySearchOverlayFallback onClose={handleSearchClose} />}>

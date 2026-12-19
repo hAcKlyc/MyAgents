@@ -114,7 +114,7 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
     taskCenterData,
   }: {
     onClose: () => void;
-    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>) => void;
+    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>, history: { sessionId: unknown; query: string }) => void;
     projects: Array<Record<string, unknown>>;
     taskCenterData: { sessions: Array<Record<string, unknown>> };
   }) => (
@@ -123,7 +123,7 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
       {taskCenterData.sessions[0] && projects[0] && (
         <button
           type="button"
-          onClick={() => onOpenSession(taskCenterData.sessions[0], projects[0])}
+          onClick={() => onOpenSession(taskCenterData.sessions[0], projects[0], { sessionId: taskCenterData.sessions[0].id, query: 'packaging' })}
         >
           Open search session test
         </button>
@@ -852,9 +852,11 @@ describe('GlobalSidebar rail flyout', () => {
     const input = screen.getByLabelText(String(i18n.t('launcher:rightRail.renameDialogLabel')));
     expect(input).toHaveValue('Before rename');
     fireEvent.change(input, { target: { value: 'After rename' } });
-    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('common:actions.save')) }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('common:actions.save')) }));
+    });
 
-    await vi.waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('session-rename', 'After rename'));
+    expect(onRenameSession).toHaveBeenCalledWith('session-rename', 'After rename');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
@@ -1844,7 +1846,8 @@ describe('GlobalSidebar rail flyout', () => {
     expect(coldPanel).toBeInTheDocument();
     const coldFilters = document.querySelector('[data-history-search-fallback-filters]');
     expect(coldFilters).toBeInTheDocument();
-    expect(coldPanel?.querySelector('[data-history-search-bar]')).toBeInTheDocument();
+    expect(coldFilters?.nextElementSibling).toHaveAttribute('data-history-search-bar');
+    expect(coldFilters?.parentElement?.lastElementChild).toHaveClass('history-close');
 
     const backdrop = coldPanel?.parentElement ?? null;
     expect(container).not.toContainElement(backdrop);
@@ -1858,6 +1861,59 @@ describe('GlobalSidebar rail flyout', () => {
     expect(document.querySelector('[data-history-search-overlay-panel]')).toBe(coldPanel);
     fireEvent.click(screen.getByRole('button', { name: 'Close search test overlay' }));
     expect(search).toHaveFocus();
+  });
+
+  it('closes history from the surrounding backdrop and returns focus to search', async () => {
+    mocks.isTauri = true;
+    renderSidebar();
+    const trigger = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) });
+    fireEvent.mouseEnter(trigger.parentElement!);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(trigger.getAttribute('aria-label')!);
+    fireEvent.click(trigger);
+    fireEvent.mouseLeave(trigger.parentElement!);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    const panel = document.querySelector('[data-history-search-overlay-panel]')!;
+    fireEvent.mouseDown(panel);
+    expect(panel).toBeInTheDocument();
+    fireEvent.mouseDown(panel.parentElement!);
+    expect(panel).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.mouseEnter(trigger.parentElement!);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    fireEvent.mouseLeave(trigger.parentElement!);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('places the search return action inside the matching Chat header and drops it on Tab change', async () => {
+    mocks.isTauri = true;
+    mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
+    mocks.taskData.sessions.push({
+      id: 'found', agentDir: '/work/project-one', title: 'History target',
+      createdAt: '2026-07-20T00:00:00.000Z', lastActiveAt: '2026-07-20T00:00:00.000Z',
+    });
+    const tab: ChatTab = {
+      id: 'found-tab', view: 'chat', title: 'Chat', agentDir: '/work/project-one', sessionId: 'found', sidecarConfigDisposition: 'adopt',
+    };
+    const host = document.createElement('div');
+    host.id = 'history-return-found';
+    document.body.appendChild(host);
+    try {
+      const { rerender } = renderSidebar({ tabs: [tab], activeTab: tab, onOpenSession: async () => true });
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) }));
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Open search session test' }));
+      });
+      const label = String(i18n.t('app:historyOverlay.returnSearch'));
+      expect(host).toContainElement(screen.getByRole('button', { name: label }));
+      rerender(sidebar());
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+    } finally {
+      host.remove();
+    }
   });
 
   it('consumes a Tag navigation intent when the search surface closes before content handles it', async () => {

@@ -19,6 +19,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -49,6 +50,7 @@ import {
 } from '@/components/task-center/ThoughtInput';
 import { useToast } from '@/components/Toast';
 import { track } from '@/analytics';
+import { isTauriEnvironment } from '@/utils/browserMock';
 import { thoughtList, taskCenterAvailable } from '@/api/taskCenter';
 import { useThoughtTagCandidates } from '@/hooks/useThoughtTagCandidates';
 import { useFileDropZone } from '@/hooks/useFileDropZone';
@@ -94,7 +96,7 @@ interface BrandSectionProps {
     images?: ImageAttachment[],
     cron?: import('@/types/tab').InitialMessageCron,
     context?: import('../../../shared/agentMentions').QueryMentionContext,
-  ) => void;
+  ) => boolean | void | Promise<boolean | void>;
   onStartRecording: () => void | Promise<void>;
   onOpenRecord: (recordId: string) => void;
   recordingBusy?: boolean;
@@ -343,7 +345,7 @@ export default memo(function BrandSection({
   const inputRef = useRef<SimpleChatInputHandle>(null);
   const thoughtInputRef = useRef<ThoughtInputHandle>(null);
   const inputDropZoneRef = useRef<HTMLDivElement>(null);
-  const canAcceptFileDrop = isActive && mode === 'chat';
+  const chatInputActive = isActive && mode === 'chat';
 
   const handleDroppedFiles = useCallback((files: File[]) => {
     void inputRef.current?.processDroppedFiles(files);
@@ -361,7 +363,7 @@ export default memo(function BrandSection({
     activeZoneId: nativeDropZoneId,
     registerZone,
     unregisterZone,
-  } = useTauriFileDrop({ enabled: canAcceptFileDrop });
+  } = useTauriFileDrop({ enabled: chatInputActive });
 
   useLayoutEffect(() => {
     registerZone(
@@ -373,12 +375,12 @@ export default memo(function BrandSection({
   }, [handleDroppedFilePaths, registerZone, unregisterZone]);
 
   useEffect(() => {
-    if (canAcceptFileDrop) return;
+    if (chatInputActive) return;
     resetHtmlFileDragState();
-  }, [canAcceptFileDrop, resetHtmlFileDragState]);
+  }, [chatInputActive, resetHtmlFileDragState]);
 
   const showInputDropOverlay =
-    canAcceptFileDrop &&
+    chatInputActive &&
     (isHtmlFileDragActive ||
       (isNativeFileDragging &&
         nativeDropZoneId === LAUNCHER_INPUT_DROP_ZONE_ID));
@@ -425,36 +427,23 @@ export default memo(function BrandSection({
     }
   }, [mode]);
 
-  // PRD 0.2.7 D3: switching workspaces in the launcher invalidates any
-  // workspace-bound draft state — `@myagents_files/...` references point to
-  // files in the previous workspace's `myagents_files/`, `images[]`
-  // captured via Tauri drag-drop / copyPaths similarly belong to the prior
-  // tree, and a staged cron task that referenced those files would now
-  // execute against an inconsistent prompt. Strip them silently and surface
-  // a toast (text outside references survives, so this is a soft reset).
-  // Cross-review (CC) caught the stagedCron-not-cleared subtle UX trap.
-  const lastWorkspacePathRef = useRef<string | null>(
-    selectedProject?.path ?? null,
-  );
-  useEffect(() => {
-    const next = selectedProject?.path ?? null;
-    if (lastWorkspacePathRef.current === next) return;
-    // Skip the first run (initial selection — no draft to clear yet).
-    if (lastWorkspacePathRef.current !== null) {
-      const result = inputRef.current?.clearWorkspaceBoundDraft();
-      const total =
-        (result?.strippedReferences ?? 0) + (result?.clearedImages ?? 0);
-      const hadCron = stagedCron !== null;
-      if (hadCron) setStagedCron(null);
-      if (total > 0 || hadCron) {
-        toastRef.current.info(
-          tRef.current('toasts.workspaceAttachmentsCleared'),
-        );
-      }
+  // Keep free text, but never transfer quotes, uploads or their schedule
+  // to another destination. Two workspaces can share a directory.
+  const clearWorkspaceDraft = useEffectEvent(() => {
+    const result = inputRef.current?.clearWorkspaceBoundDraft();
+    if (stagedCron) setStagedCron(null);
+    if (result?.strippedReferences || result?.clearedImages || stagedCron) {
+      toast.info(t('toasts.workspaceAttachmentsCleared'));
     }
-    lastWorkspacePathRef.current = next;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- stagedCron read intentionally; we don't want this effect to re-fire when the user merely stages a new cron, only when workspace changes
-  }, [selectedProject?.path]);
+  });
+  const lastWorkspace = useRef(selectedProject);
+  useLayoutEffect(() => {
+    const previous = lastWorkspace.current;
+    lastWorkspace.current = selectedProject;
+    if (previous && (previous.id !== selectedProject?.id || previous.path !== selectedProject?.path)) {
+      clearWorkspaceDraft();
+    }
+  }, [selectedProject]);
 
   // Dialogue-mode submit is a straight pass-through to the parent's `onSend`.
   // Thought-mode submit is owned entirely by ThoughtInput (below) — it
@@ -462,7 +451,7 @@ export default memo(function BrandSection({
   // this handler never sees thought content anymore.
   const handleSend = useCallback(
     (text: string, images?: ImageAttachment[], _permissionMode?: PermissionMode, context?: import('../../../shared/agentMentions').QueryMentionContext) => {
-      if (recordingBusy) return;
+      if (recordingBusy) return false;
       // Repackage staged cron config into the InitialMessageCron shape so
       // Chat's autoSend can dispatch to startCronTask without poking back
       // into the modal's `CronSettingsResult` schema. Schedule fallback
@@ -490,7 +479,7 @@ export default memo(function BrandSection({
             executionTarget: stagedCron.executionTarget,
           }
         : undefined;
-      onSend(text, images, cron, context);
+      return onSend(text, images, cron, context);
     },
     [onSend, recordingBusy, stagedCron],
   );
@@ -521,6 +510,11 @@ export default memo(function BrandSection({
 
   const handleConfirmCronSettings = useCallback(
     (config: CronSettingsResult) => {
+      // A scheduled task stores only its prompt. Never silently drop a quote.
+      if (config.taskKind === 'cron' && inputRef.current?.getQueryContext().sessionQuotes?.length) {
+        toastRef.current.warning(tRef.current('toasts.quoteWithSchedule'));
+        return;
+      }
       setStagedCron(config);
       setShowCronSettings(false);
       setCronOpenPreset(null);
@@ -704,12 +698,12 @@ export default memo(function BrandSection({
               className={mode === 'record' ? 'hidden' : 'relative'}
               aria-hidden={mode === 'record'}
               inert={mode === 'record'}
-              {...(canAcceptFileDrop ? htmlFileDragHandlers : {})}
+              {...(chatInputActive ? htmlFileDragHandlers : {})}
             >
               <SimpleChatInput
                 ref={inputRef}
                 mode="launcher"
-                active={canAcceptFileDrop}
+                active={chatInputActive}
                 onSend={handleSend}
                 isLoading={!!isStarting || recordingBusy}
                 provider={provider}
@@ -725,6 +719,13 @@ export default memo(function BrandSection({
                  * is the launcher's "current workspace" from WorkspaceSelector. */
                 workspacePath={selectedProject?.path ?? null}
                 sessionId={attachmentSessionId}
+                historyQuoteMode={
+                  isTauriEnvironment() && chatInputActive && selectedProject?.id &&
+                  selectedProject.purpose !== 'team-ai' && !isStarting && !recordingBusy &&
+                  stagedCron?.taskKind !== 'cron'
+                    ? 'personal'
+                    : undefined
+                }
                 /* PRD 0.2.7 cron staging — StatusBar shows iff a config is staged. */
                 cronModeEnabled={stagedCron !== null}
                 cronConfig={cronStatusBarConfig}

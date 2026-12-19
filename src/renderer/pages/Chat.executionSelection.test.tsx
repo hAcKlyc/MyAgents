@@ -1306,6 +1306,29 @@ describe("Chat execution selection (#685)", () => {
     expect(screen.getByTestId("model")).toHaveTextContent(futureModel);
   });
 
+  it("passes a quote-only launcher draft to the first desktop message", async () => {
+    const sessionQuotes = [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }];
+    render(
+      <Harness source="managed-provider" initialMessage={{ ...launchMessage(), text: "", sessionQuotes }} />,
+    );
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("");
+    expect(mocks.send.mock.calls[0]?.[15]).toEqual(sessionQuotes);
+  });
+
+  it("restores the launcher quote and text in the composer when the first message is rejected", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    render(<Harness source="managed-provider" initialMessage={initialMessage} />);
+    expect(await screen.findByText("Earlier chat")).toBeVisible();
+    expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
   it("waits for the launch runtime source, then sends once without waiting for metadata", async () => {
     const initialMessage = launchMessage();
     const view = render(

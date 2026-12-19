@@ -103,7 +103,7 @@
 ### 5.5 浮层、菜单与遮罩
 
 - 动作菜单复用 [DropdownMenu](../src/renderer/components/ui/DropdownMenu.tsx) 或 [ContextMenu](../src/renderer/components/ContextMenu.tsx)，表单选择用 [CustomSelect](../src/renderer/components/CustomSelect.tsx) 或已有领域选择器。同一菜单的同级选项保持字阶一致，选中项有可辨识标记。
-- 用 [Tip](../src/renderer/components/Tip.tsx) 补充图标含义，悬停和聚焦均可见，点击后收起。避免同时出现原生 `title` 提示。
+- 用 [Tip](../src/renderer/components/Tip.tsx) 补充图标含义，悬停或键盘导航聚焦时显示，点击或打开弹层时收起。关闭弹层时保留焦点恢复，提示等到再次悬停或键盘导航时才出现。避免同时出现原生 `title` 提示。
 - [Popover](../src/renderer/components/ui/Popover.tsx) 完成定位后再显示，受可用视口约束。长菜单内部滚动，定位和聚焦不得滚动外层页面。动效不覆盖浮层的定位变换。
 - 浮层跟随所属 Tab 的可见性，隐藏层不接收快捷键。打开交互面板时合理移入焦点，关闭后还给触发点。接入[统一关闭层](../src/renderer/hooks/useCloseLayer.ts)，Escape 逐层退出。任务深链遇到未保存编辑时[暂存目标](design/task_center.md#评论与深链导航)，处理草稿后再跳转。
 - 模态复用 [OverlayBackdrop](../src/renderer/components/OverlayBackdrop.tsx)，允许点外部关闭时只响应直接按下遮罩。跨页模态通过 portal 挂到 `body`，检查底层滚动、点击和[内嵌浏览器遮挡](../src/renderer/hooks/useBrowserOverlayGuard.ts)。

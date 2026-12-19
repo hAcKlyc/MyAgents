@@ -6,6 +6,7 @@
     }
   },
   "toasts": {
+    "quoteWithSchedule": "定时任务只保存提示词，请先移除历史引用。",
     "workspaceAttachmentsCleared": "已切换工作区，已清理上一工作区的附件草稿",
     "thoughtSaved": "已保存到「记录」",
     "runtimeNeedsAgent": "该工作区未配置 Agent，无法切换 Runtime",

@@ -85,9 +85,19 @@ export function useHistoryNavigation(input: Navigation) {
           return;
         }
         if (!valid) {
-          valid = scroll.scrollToMessage(id, { align: 'center', behavior: 'auto' });
-          readyAt = performance.now();
-          return again();
+          // A newly mounted window can still move as preceding rows are measured.
+          // Painting immediately would cancel Virtuoso's own index correction.
+          if (!scroll.virtuosoRef.current) return again();
+          valid = scroll.scrollToMessage(id, {
+            align: 'center',
+            behavior: 'auto',
+            onIndexSettled: () => {
+              readyAt = performance.now();
+              again();
+            },
+          });
+          if (!valid) again();
+          return;
         }
         clear = paintHistoryLocation(element, id, intent.terms ?? [], scroll.pauseAutoScroll);
         if (clear) abort.abort();

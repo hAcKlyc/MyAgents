@@ -308,7 +308,11 @@ test('bundled workspace templates are committed, clean, and setup-independent', 
 });
 
 test('macOS dev build replaces every mutable native resource staging directory', () => {
-  for (const resource of ['claude-agent-sdk', 'sharp-runtime', 'tsx-runtime']) {
+  // sharp uses the release staging helper, which validates and replaces the entire runtime.
+  const sharpAt = buildDev.indexOf('npm run build:sharp-runtime -- darwin "$SDK_ARCH"');
+  assert.ok(sharpAt >= 0 && sharpAt < buildDev.indexOf('npm run tauri:build:prepared'));
+  assert.doesNotMatch(buildDev, /sharp-runtime\/\.dev-placeholder/);
+  for (const resource of ['claude-agent-sdk', 'tsx-runtime']) {
     const remove = `rm -rf "\${PROJECT_DIR}/src-tauri/resources/${resource}"`;
     const create = `mkdir -p "\${PROJECT_DIR}/src-tauri/resources/${resource}"`;
     const removeAt = buildDev.indexOf(remove);

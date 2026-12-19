@@ -853,15 +853,15 @@ export default function Launcher({
     ) => {
       if (!selectedWorkspace) {
         toastRef.current.error(t('toasts.selectWorkspaceFirst'));
-        return;
+        return false;
       }
       if (runtimeExecutionUnavailable) {
         toastRef.current.warning(t('toasts.runtimeUnavailable'));
-        return;
+        return false;
       }
       if (launcherProviderModelIncomplete) {
         toastRef.current.warning(t('toasts.selectCompatibleProviderModel'));
-        return;
+        return false;
       }
 
       // PRD 0.2.3 + cross-review: split provider/model by runtime dimension. For builtin,
@@ -892,7 +892,8 @@ export default function Launcher({
       );
 
       const initialMessage: InitialMessage = {
-        agentMentions:context?.agentMentions,
+        agentMentions: context?.agentMentions,
+        sessionQuotes: context?.sessionQuotes,
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
@@ -1021,7 +1022,7 @@ export default function Launcher({
         }
       }
 
-      onLaunchProject(selectedWorkspace, initialMessage, {
+      return onLaunchProject(selectedWorkspace, initialMessage, {
         surface: 'launcher_input',
         entryIntent: 'send_message',
       });

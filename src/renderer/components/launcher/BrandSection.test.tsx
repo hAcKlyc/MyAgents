@@ -26,7 +26,7 @@ const simpleInputHandle = vi.hoisted(() => ({
     clearedImages: 0,
   })),
   clearQueryContext: vi.fn(),
-      getQueryContext: vi.fn(() => ({})),
+  getQueryContext: vi.fn(() => ({})),
   getCurrentValue: vi.fn(() => ''),
   getImages: vi.fn(() => []),
 }));
@@ -50,18 +50,19 @@ const nativeFileDrop = vi.hoisted(() => ({
   unregisterZone: vi.fn(),
 }));
 
-const taskCenterMock = vi.hoisted(() => ({ available: false, success: vi.fn() }));
+const taskCenterMock = vi.hoisted(() => ({ available: false, success: vi.fn(), warning: vi.fn() }));
 
 vi.mock('@/components/SimpleChatInput', () => ({
   default: forwardRef<
     SimpleChatInputHandle,
     {
       active?: boolean;
+      historyQuoteMode?: 'personal' | 'shared';
       onSlashAction?: (name: string) => void;
       showBuiltinSdkSlashCommands?: boolean;
     }
   >(function SimpleChatInputMock(
-    { active, onSlashAction, showBuiltinSdkSlashCommands },
+    { active, historyQuoteMode, onSlashAction, showBuiltinSdkSlashCommands },
     _ref,
   ) {
     useImperativeHandle(_ref, () => simpleInputHandle, []);
@@ -69,6 +70,7 @@ vi.mock('@/components/SimpleChatInput', () => ({
       <div
         data-testid="launcher-input"
         data-active={String(active)}
+        data-quote-mode={historyQuoteMode}
         data-show-builtin-sdk-commands={String(showBuiltinSdkSlashCommands)}
       >
         input
@@ -106,15 +108,19 @@ vi.mock('@/components/cron/CronTaskSettingsModal', () => ({
   default: ({
     isOpen,
     initialConfig,
+    onConfirm,
   }: {
     isOpen: boolean;
+    onConfirm: (config: { taskKind: string }) => void;
     initialConfig?: { taskKind?: string };
   }) =>
     isOpen ? (
       <div
         data-testid="cron-settings"
         data-task-kind={initialConfig?.taskKind}
-      />
+      >
+        <button type="button" onClick={() => onConfirm({ taskKind: 'cron' })}>stage schedule</button>
+      </div>
     ) : null,
 }));
 
@@ -156,7 +162,7 @@ vi.mock('@/components/Toast', () => ({
   useToast: () => ({
     error: vi.fn(),
     success: taskCenterMock.success,
-    warning: vi.fn(),
+    warning: taskCenterMock.warning,
   }),
 }));
 
@@ -225,6 +231,37 @@ describe('BrandSection', () => {
     nativeFileDrop.unregisterZone.mockClear();
     taskCenterMock.available = false;
     taskCenterMock.success.mockClear();
+  });
+
+  it('enables the launcher history picker only for an active personal desktop destination', () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    try {
+      const view = renderBrandSection();
+      expect(screen.getByTestId('launcher-input')).toHaveAttribute('data-quote-mode', 'personal');
+      view.unmount();
+      for (const props of [
+        { selectedProject: null },
+        { selectedProject: { ...project, purpose: 'team-ai' as const } },
+        { isActive: false },
+      ]) {
+        const hidden = renderBrandSection(props);
+        expect(screen.getByTestId('launcher-input')).not.toHaveAttribute('data-quote-mode');
+        hidden.unmount();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('prevents replacing a quoted draft with a prompt-only schedule', () => {
+    simpleInputHandle.getQueryContext.mockReturnValueOnce({
+      sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier chat' }],
+    });
+    renderBrandSection();
+    fireEvent.click(screen.getByText('open goal'));
+    fireEvent.click(screen.getByText('stage schedule'));
+    expect(taskCenterMock.warning).toHaveBeenCalledWith(i18n.t('launcher:toasts.quoteWithSchedule'));
+    expect(screen.getByTestId('cron-settings')).toBeVisible();
   });
 
   it('routes native file paths dropped on the task input to the existing input import pipeline', () => {

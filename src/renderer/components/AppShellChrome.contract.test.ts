@@ -380,16 +380,16 @@ describe('App Shell chrome contract', () => {
       '<Suspense fallback={null}>\n          <HistorySearchOverlayContent',
     );
     expect(sidebar).toContain('data-history-search-fallback-filters');
-    expect(sidebar).toContain('data-history-search-fallback-compact');
+    const styles = source('src/renderer/components/history-search.css');
+    expect(styles).toMatch(/\[data-history-search-overlay-panel\]\s*\{[^}]*width: min\(92%, 1024px\);\s*height: 85%;/);
+    expect(styles).toMatch(/\.history-toolbar\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\) 288px 32px;/);
     expect(sidebar).not.toContain('initialMode="search"');
 
-    expect(overlay).toContain("import { Virtuoso } from 'react-virtuoso'");
+    expect(overlay).toMatch(/import \{ Virtuoso\b[^}]*\} from 'react-virtuoso'/);
     expect(overlay).not.toContain('<OverlayBackdrop');
     expect(overlay).not.toContain('overlayFadeIn');
     expect(overlay).not.toContain('overlayPanelIn');
-    expect(overlay).toContain('data={browseRows}');
-    expect(overlay).toContain('data-history-search-compact-trigger');
-    expect(overlay).toContain('data-history-search-expanding-surface');
+    expect(overlay).toContain('data={rows}');
     expect(overlay).not.toContain('filteredSessions.map');
     expect(overlay).not.toContain('task-center-overlay-open');
     expect(storeProjection).toContain(

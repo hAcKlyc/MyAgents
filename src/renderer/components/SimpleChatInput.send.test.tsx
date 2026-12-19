@@ -226,11 +226,31 @@ describe('SimpleChatInput send paths', () => {
     expect(input).toHaveValue(text);
   });
 
-  it('keeps quotes inert, sends them with images, and restores the draft on invalidation', async () => {
+  it('opens the history picker in Launcher and discards stale picks on a workspace switch', () => {
+    const pick = vi.spyOn(historyActions, 'pickHistory').mockImplementation(() => {});
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      renderInput({ ref, mode: 'launcher', historyQuoteMode: 'personal' });
+      fireEvent.click(screen.getByTitle('添加上下文'));
+      fireEvent.click(screen.getByRole('button', { name: '引用历史对话' }));
+      const picker = pick.mock.calls[0][0];
+      expect(picker.shared).toBe(false);
+      const quote = { kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' };
+      act(() => { expect(picker.accept(quote)).toBe(true); });
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([quote]);
+      act(() => { expect(ref.current!.clearWorkspaceBoundDraft().strippedReferences).toBe(1); });
+      expect(ref.current!.getQueryContext().sessionQuotes).toBeUndefined();
+      expect(picker.accept(quote)).toBe(false);
+    } finally {
+      pick.mockRestore();
+    }
+  });
+
+  it.each(['chat', 'launcher'] as const)('keeps %s quotes inert, sends them with images, and restores the draft on invalidation', async (mode) => {
     const verify=vi.spyOn(historyActions,'verifyQuotes').mockRejectedValueOnce(new Error('gone')).mockResolvedValue(undefined);
     try {
       const ref=createRef<SimpleChatInputHandle>();
-      const onSend=renderInput({ref,sessionId:'destination',historyQuoteMode:'personal'});
+      const onSend=renderInput({ref,mode,sessionId:'destination',historyQuoteMode:'personal'});
       const first={kind:'session' as const,sessionId:'source',title:'Earlier chat'};
       const second={...first,sessionId:'other',title:'Second chat'};
       const image={id:'img',preview:'data:image/png;base64,aW1hZ2U=',file:new File(['image'],'image.png',{type:'image/png'})};

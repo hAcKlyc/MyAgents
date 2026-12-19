@@ -12,6 +12,7 @@ import type { SessionMetadata } from '@/api/sessionClient';
 import type { SessionSearchHit } from '@/api/searchClient';
 import type { HistoryWindow, HistoryRow, SessionQuote } from '../../../shared/sessionQuotes';
 import { readWindow, type HistoryPicker } from './history';
+import Tip from '@/components/Tip';
 import { useToast } from '@/components/Toast';
 
 function markText(words: string[]) {
@@ -401,23 +402,27 @@ export default function HistoryPreview(props: Props) {
                   <HistoryText row={m} terms={evidence?.terms} />
                   {m.state && <small>{t('historyOverlay.' + m.state)}</small>}
                   <div className="history-message-actions">
-                    <button
-                      aria-label={t('historyOverlay.copy')}
-                      title={t('historyOverlay.copy')}
-                      onClick={() => {
-                        void copyPlainText(m.text).catch(() => toast.error(t('historyOverlay.readFailed')));
-                      }}
-                    >
-                      <CopyIcon className="size-4" />
-                    </button>
-                    {picker && !m.unanchored && !m.collaboration && (
+                    <Tip label={t('historyOverlay.copy')} position="bottom">
                       <button
-                        title={t('historyOverlay.quoteMessage')}
-                        aria-label={t('historyOverlay.quoteMessage')}
-                        onClick={() => quote(m, 'message')}
+                        className="compact-action"
+                        aria-label={t('historyOverlay.copy')}
+                        onClick={() => {
+                          void copyPlainText(m.text).catch(() => toast.error(t('historyOverlay.readFailed')));
+                        }}
                       >
-                        <QuoteIcon className="size-4" />
+                        <CopyIcon className="size-4" />
                       </button>
+                    </Tip>
+                    {picker && !m.unanchored && !m.collaboration && (
+                      <Tip label={t('historyOverlay.quoteMessage')} position="bottom">
+                        <button
+                          className="compact-action"
+                          aria-label={t('historyOverlay.quoteMessage')}
+                          onClick={() => quote(m, 'message')}
+                        >
+                          <QuoteIcon className="size-4" />
+                        </button>
+                      </Tip>
                     )}
                   </div>
                 </div>
@@ -435,11 +440,15 @@ export default function HistoryPreview(props: Props) {
         {picker && navigable && (
           <>
             {picker.shared && <span className="text-xs text-[var(--ink-muted)]">{t('historyOverlay.shared')}</span>}
-            <button onClick={() => onQuote({ kind: 'session', sessionId, title: title.slice(0, 320) })}>
+            <button
+              className="action-button"
+              onClick={() => onQuote({ kind: 'session', sessionId, title: title.slice(0, 320) })}
+            >
               {t('historyOverlay.quoteSession')}
             </button>
             {(selection || active?.turn) && (
               <button
+                className="action-button"
                 data-history-quote
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() =>

@@ -59,6 +59,18 @@ export function DraftQuotes({
   );
 }
 
+// A window cursor may point outside the quoted message or turn.
+function canPage(item: SessionQuote, page: HistoryWindow, direction: 'previous' | 'next') {
+  if (!page[direction] || item.kind === 'selection') return false;
+  if (item.kind === 'session') return true;
+  const previous = direction === 'previous';
+  const edge = previous ? page.rows[0] : page.rows.at(-1);
+  if (!edge || (item.kind === 'turn' ? edge.turn?.id !== item.turnId : edge.id !== item.messageId)) return false;
+  return previous
+    ? edge.start > 0 || (item.kind === 'turn' && edge.id !== item.firstMessageId)
+    : edge.start + edge.text.length < edge.length || (item.kind === 'turn' && edge.id !== item.lastMessageId);
+}
+
 function QuoteDetails({ item, onClose }: { item: SessionQuote; onClose: () => void }) {
   const { t } = useTranslation('app');
   const [page, setPage] = useState<HistoryWindow>();
@@ -92,8 +104,10 @@ function QuoteDetails({ item, onClose }: { item: SessionQuote; onClose: () => vo
           !cursor &&
           item.kind !== 'session' &&
           item.fingerprint !== (item.kind === 'turn' ? row?.turn?.fingerprint : row?.fingerprint)
-        )
+        ) {
+          void readWindow({ sessionId, version: data.version, release: true }).catch(() => {});
           throw Error();
+        }
         current.current = data;
         setPage(data);
       })
@@ -113,6 +127,9 @@ function QuoteDetails({ item, onClose }: { item: SessionQuote; onClose: () => vo
     },
     [item],
   );
+  const directions = page && !failed
+    ? (['previous', 'next'] as const).filter((direction) => canPage(item, page, direction))
+    : [];
   return (
     <OverlayBackdrop portal onClose={onClose} className="z-[300]">
       <section
@@ -129,7 +146,7 @@ function QuoteDetails({ item, onClose }: { item: SessionQuote; onClose: () => vo
       >
         <header className="mb-4 flex items-center justify-between gap-2">
           <h3 className="truncate font-medium">{item.title}</h3>
-          <button type="button" autoFocus onClick={onClose} aria-label={t('historyOverlay.exitSearch')}>
+          <button type="button" autoFocus onClick={onClose} aria-label={t('common:actions.close')}>
             <CloseIcon className="size-4" />
           </button>
         </header>
@@ -154,25 +171,13 @@ function QuoteDetails({ item, onClose }: { item: SessionQuote; onClose: () => vo
               ))
           )}
         </div>
-        {!failed && item.kind !== 'selection' && page && (page.previous || page.next) && (
-          <div className="mt-4 flex justify-between text-xs">
-            {(['previous', 'next'] as const).map((d) => (
+        {directions.length > 0 && (
+          <div className="mt-4 flex text-xs">
+            {directions.map((d) => (
               <button
                 key={d}
-                disabled={
-                  !page[d] ||
-                  (item.kind !== 'session' &&
-                    !page.rows.some(
-                      (row) =>
-                        (item.kind === 'turn' ? row.turn?.id === item.turnId : row.id === item.messageId) &&
-                        (d === 'previous'
-                          ? row.start > 0 ||
-                            (item.kind === 'turn' && row.id !== item.firstMessageId && row === page.rows[0])
-                          : row.start + row.text.length < row.length ||
-                            (item.kind === 'turn' && row.id !== item.lastMessageId && row === page.rows.at(-1))),
-                    ))
-                }
-                className="disabled:opacity-40"
+                type="button"
+                className={d === 'next' ? 'ml-auto' : undefined}
                 onClick={() => {
                   setPage(undefined);
                   setRequest({ direction: d });

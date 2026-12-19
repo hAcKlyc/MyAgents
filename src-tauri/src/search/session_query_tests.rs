@@ -1272,3 +1272,22 @@ async fn desktop_history_prototype_counts_and_occurrences() {
         .iter()
         .any(|h| h.snippet_highlights.len() >= 2));
 }
+
+#[test]
+fn preview_keeps_context_and_joins_only_real_gaps() {
+    let line = "建议让删除确认框默认选中「取消」，这样连续按回车时就不会误删对话。";
+    let words = ["回车".to_owned(), "删除".to_owned()];
+    let preview = build_snippet(line, &words, false).unwrap();
+    assert_eq!(preview, line);
+    assert_eq!(highlight_matches(&preview, &words).len(), 2);
+    let english = "I checked the git history and the packaging scripts. The remaining item is the session recovery path.";
+    assert_eq!(
+        build_snippet(english, &["history".into()], false).as_deref(),
+        Some(english)
+    );
+    let distant = format!("😊删除{}按回车确认", "长".repeat(100));
+    let preview = build_snippet(&distant, &words, false).unwrap();
+    assert_eq!(preview.matches('…').count(), 1);
+    assert_eq!(highlight_matches(&preview, &words)[0], [2, 4]);
+    assert!(preview.ends_with("按回车确认"));
+}

@@ -124,15 +124,9 @@ rm -rf "${PROJECT_DIR}/dist"
 # release build 留下的 package.json/node_modules。dev build 因此必须先取得这些
 # staging 目录的完整 authority，再创建本次构建需要的精确内容。
 #
-# sharp / tsx 在 debug runtime 会 fallback 到项目根 node_modules，这里只保留
-# bundler 要求的空目录标记。Claude native binary 会在下方按 host arch 重新拷贝。
+# Claude 和 sharp 在下方按本机架构准备，tsx 由 Rust 的开发路径查找。
 rm -rf "${PROJECT_DIR}/src-tauri/resources/claude-agent-sdk"
 mkdir -p "${PROJECT_DIR}/src-tauri/resources/claude-agent-sdk"
-
-rm -rf "${PROJECT_DIR}/src-tauri/resources/sharp-runtime"
-mkdir -p "${PROJECT_DIR}/src-tauri/resources/sharp-runtime"
-echo "dev mode: sharp loads from top-level node_modules/sharp; this dir is prod-only" \
-    > "${PROJECT_DIR}/src-tauri/resources/sharp-runtime/.dev-placeholder"
 
 # 填充 tsx-runtime（dev 模式 bridge.rs::find_tsx_runtime_loader 优先 fallback
 # 到项目根 node_modules/tsx，但 Tauri bundler 仍要求资源目录存在；填一个最小
@@ -227,6 +221,15 @@ else
     SDK_ARCH="x64"
     SDK_TRIPLE="darwin-x64"
 fi
+# 打包后的 Sidecar 位于 .app/Contents/Resources，不能依赖源码树的 node_modules。
+# 与 Release 共用按架构校验、替换 staging 并执行图片转换冒烟的入口。
+npm run build:sharp-runtime -- darwin "$SDK_ARCH"
+if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+    while IFS= read -r -d '' binary; do
+        codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$binary"
+    done < <(find "${PROJECT_DIR}/src-tauri/resources/sharp-runtime/node_modules/@img" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
+fi
+
 "${PROJECT_DIR}/scripts/ensure_claude_sdk_package.sh" "$SDK_ARCH"
 CLAUDE_SRC="${PROJECT_DIR}/node_modules/@anthropic-ai/claude-agent-sdk-${SDK_TRIPLE}/claude"
 CLAUDE_DEST="${PROJECT_DIR}/src-tauri/resources/claude-agent-sdk/claude"

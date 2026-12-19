@@ -140,21 +140,59 @@ describe('HistorySearchOverlayContent', () => {
         });
     });
 
+    it('uses shared tips for message actions and a secondary button for quoting the session', async () => {
+        const accept = vi.fn(() => true);
+        const onClose = vi.fn();
+        mocks.window.mockResolvedValue({
+            sessionId: session.id, version: 'a',
+            rows: [{ id: 'm', start: 0, role: 'assistant', text: 'Preview', fingerprint: 'm1' }],
+        });
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            picker={{ accept }} onClose={onClose} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        fireEvent.click(screen.getByRole('button', { name: session.title }));
+        const quote = await screen.findByRole('button', { name: '引用整个对话' });
+        expect(quote).toHaveClass('action-button');
+        for (const name of ['复制原文', '引用这条消息']) {
+            const action = screen.getByRole('button', { name });
+            expect(action).not.toHaveAttribute('title');
+            fireEvent.mouseEnter(action);
+            expect(screen.getByRole('tooltip')).toHaveTextContent(name);
+            fireEvent.mouseLeave(action);
+            expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+        }
+        fireEvent.click(quote);
+        await waitFor(() => expect(accept).toHaveBeenCalledWith({
+            sessionId: session.id, kind: 'session', title: session.title,
+        }));
+        expect(onClose).toHaveBeenCalledOnce();
+    });
+
     it('keeps a stable search field, previews a single click and opens only on double click', async () => {
         const onOpenSession = vi.fn();
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
             onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
         const field=enterSearchMode();
+        const toolbar = field.closest('header');
+        const inputSlot = field.closest('[data-history-search-bar]');
+        expect(toolbar?.firstElementChild).toHaveClass('history-controls');
+        expect(toolbar?.firstElementChild?.nextElementSibling).toBe(inputSlot);
+        expect(toolbar?.lastElementChild).toHaveClass('history-close');
         const row=screen.getByRole('button',{name: session.title});
+        expect(row.querySelector('.history-heading')?.firstElementChild).toHaveTextContent(session.title);
+        expect(row.querySelector('.history-meta')).toHaveTextContent('Workspace');
+        expect(row.querySelector('.history-meta time')).toBeInTheDocument();
         expect(mocks.window).not.toHaveBeenCalled();
         fireEvent.click(row);
         expect(onOpenSession).not.toHaveBeenCalled();
         expect(row).toHaveAttribute('aria-pressed','true');
+        expect(row).toHaveFocus();
         await waitFor(()=>expect(mocks.window).toHaveBeenCalledOnce());
         fireEvent.doubleClick(row);
         expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({sessionId:session.id}));
         fireEvent.change(field,{target:{value:'missing'}});
         expect(enterSearchMode()).toBe(field);
+        expect(toolbar?.firstElementChild?.nextElementSibling).toBe(inputSlot);
+        expect(inputSlot).toContainElement(field);
         expect(row).not.toBeInTheDocument();
         expect(mocks.window).toHaveBeenCalledTimes(2);
         expect(mocks.window.mock.calls[1][1]).toMatchObject({sessionId:session.id,release:true,version:'a'});
@@ -174,6 +212,48 @@ describe('HistorySearchOverlayContent', () => {
         expect(onOpenSession).not.toHaveBeenCalled();
         fireEvent.keyDown(item,{key:'Enter'});
         expect(onOpenSession).toHaveBeenCalledOnce();
+    });
+
+    it('uses the launcher rows and scopes duplicate workspace names by id in browse and search', async () => {
+        const first = { ...project, path: '/Users/example/one/demo', displayName: 'Demo' };
+        const second = { ...first, id: 'second', path: '/Users/example/two/demo', icon: 'companion-star' };
+        const other = { ...session, id: 'other', projectId: second.id, title: 'Other conversation' };
+        const data = taskCenterData({ sessions: [{ ...session, projectId: first.id }, other] });
+        const onClose = vi.fn();
+        render(<HistorySearchOverlayContent projects={[first, second]} taskCenterData={data}
+            onClose={onClose} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        const all = String(i18n.t('app:historyOverlay.allWorkspaces'));
+        const trigger = screen.getByRole('button', { name: all });
+        fireEvent.click(trigger);
+        expect(screen.queryByText(i18n.t('launcher:workspaceSelector.title'))).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Demo.*~\/one\/demo/ })).toBeInTheDocument();
+        const row = screen.getByRole('button', { name: /Demo.*~\/two\/demo/ });
+        await waitFor(() => expect(row).toBeVisible());
+        expect(row.querySelector('img, [data-workspace-icon]')).toBeInTheDocument();
+        row.focus();
+        fireEvent.keyDown(row, { key: 'Enter' });
+        expect(trigger).toHaveFocus();
+        expect(trigger).toHaveTextContent('Demo');
+        expect(trigger).not.toHaveTextContent('/two/');
+        expect(screen.queryByText('~/two/demo')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: session.title })).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: other.title })).toBeInTheDocument();
+
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: 'needle' } });
+        await waitFor(() => expect(mocks.searchSessions).toHaveBeenCalledWith(expect.objectContaining({
+            filters: expect.objectContaining({ projectId: second.id }),
+        })));
+        fireEvent.click(trigger);
+        fireEvent.keyDown(screen.getByRole('button', { name: /Demo.*~\/two\/demo/ }), { key: 'Escape' });
+        expect(onClose).not.toHaveBeenCalled();
+        expect(trigger).toHaveFocus();
+        expect(field).toHaveValue('needle');
+        fireEvent.click(trigger);
+        fireEvent.click(screen.getByRole('button', { name: all }));
+        expect(trigger).toHaveTextContent(all);
+        fireEvent.change(field, { target: { value: '' } });
+        expect(screen.getByRole('button', { name: session.title })).toBeInTheDocument();
     });
 
     it('does not attribute a legacy path to a replacement workspace when an archived one shares it', () => {

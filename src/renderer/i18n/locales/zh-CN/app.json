@@ -1201,6 +1201,7 @@
     "streaming": "生成中",
     "interrupted": "已中断",
     "collaboration": "协作请求",
+    "dismissReturn": "隐藏返回入口",
     "returnSearch": "返回搜索结果",
     "returnHistory": "返回历史对话",
     "invalidQuote": "无法核实引用，请移除或重新选择",

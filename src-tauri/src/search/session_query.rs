@@ -567,21 +567,8 @@ impl SessionIndexState {
                 let message_id = get_text_field(&doc, self.fields.message_id);
                 matched_role.get_or_insert_with(|| get_text_field(&doc, self.fields.role));
                 let words = snap.plan.terms(proof.mask);
-                let mut covered = String::new();
-                for word in &words {
-                    if covered.contains(word.as_str()) {
-                        continue;
-                    }
-                    if let Some(fragment) = build_snippet(
-                        &content,
-                        word,
-                        160 / body.fragments.len().max(words.len()).min(4),
-                    )
-                    .0
-                    {
-                        covered.push_str(&fragment.to_lowercase());
-                        excerpts.push(fragment);
-                    }
+                if let Some(fragment) = build_snippet(&content, &words, body.fragments.len() > 1) {
+                    excerpts.push(fragment);
                 }
                 terms.extend(words.clone());
                 if !message_id.is_empty() {

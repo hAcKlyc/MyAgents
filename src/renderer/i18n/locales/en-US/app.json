@@ -1201,6 +1201,7 @@
     "streaming": "Generating",
     "interrupted": "Interrupted",
     "collaboration": "Collaboration request",
+    "dismissReturn": "Dismiss back button",
     "returnSearch": "Back to results",
     "returnHistory": "Back to history",
     "invalidQuote": "Could not verify the reference. Remove or reselect it.",

@@ -4,10 +4,10 @@ import HistoryPreview, { NoHistorySelection } from './search/HistoryPreview';
 import SearchHighlight from './search/SearchHighlight';
 import type { SessionQuote } from '../../shared/sessionQuotes';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { memo, useCallback, useEffect, useMemo, useState, useRef } from 'react';
+import { memo, useCallback, useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { SearchIcon, LoaderIcon, CloseIcon } from '@/components/icons';
+import { SearchIcon, LoaderIcon, CloseIcon, LayersIcon } from '@/components/icons';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 
 import type { SessionSearchHit } from '@/api/searchClient';
@@ -19,9 +19,12 @@ import SessionStatsModal from '@/components/SessionStatsModal';
 import SessionContextMenu from '@/components/SessionContextMenu';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import CustomSelect from '@/components/CustomSelect';
+import { PopoverAnchorContext } from '@/components/ui/Popover';
+import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
+import { WorkspaceRow, orderWorkspaceSelectorProjects, workspaceDisplayName } from '@/components/launcher/WorkspaceSelector';
 import { useToast } from '@/components/Toast';
 import { useSessionDeletion } from '@/context/SessionDeletionContext';
-import { getFolderName, getSessionDisplayText } from '@/utils/taskCenterUtils';
+import { getSessionDisplayText } from '@/utils/taskCenterUtils';
 import { getFullSessionDisplayText } from '@/utils/sessionDisplay';
 import type { SessionMetadata } from '@/api/sessionClient';
 import { normalizeWorkspacePathIdentity } from '@/../shared/workspacePath';
@@ -53,6 +56,42 @@ const BROWSE_FILTER_OPTIONS: { key: BrowseFilter; labelKey: string }[] = [
   { key: 'favorite', labelKey: 'historyOverlay.filters.favorite' },
 ];
 
+function HistoryWorkspaceMenu({ projects, value, onSelect }: {
+  projects: Project[];
+  value: string;
+  onSelect: (id: string) => void;
+}) {
+  const { t } = useTranslation('app');
+  const anchor = useContext(PopoverAnchorContext);
+  function select(id: string) {
+    // Restore focus before the portaled row unmounts so Escape stays in history.
+    anchor?.current?.focus({ preventScroll: true });
+    onSelect(id);
+  }
+  return (
+    <div className="max-h-80 overflow-y-auto py-1">
+      <button
+        type="button"
+        aria-pressed={value === 'all'}
+        onClick={() => select('all')}
+        className="flex w-full items-center gap-3 border-b border-[var(--line-subtle)] px-3 py-2 text-left text-sm font-medium text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-pressed:bg-[var(--accent)]/10 aria-pressed:text-[var(--accent)]"
+      >
+        <span className="grid size-7 place-items-center"><LayersIcon className="size-4" /></span>
+        {t('historyOverlay.allWorkspaces')}
+      </button>
+      {projects.map((project) => (
+        <WorkspaceRow
+          key={project.id}
+          project={project}
+          isSelected={value === project.id}
+          isDefault={false}
+          onSelect={(p) => select(p.id)}
+        />
+      ))}
+    </div>
+  );
+}
+
 function focusHistoryRow(
   panel: HTMLElement,
   origin: HTMLElement,
@@ -83,7 +122,7 @@ function focusHistoryRow(
 
 const HIGHLIGHT = 'history-keyword';
 type Row = { session: SessionMetadata; project?: Project; hit?: SessionSearchHit };
-const nameOf = (p?: Project) => p?.name || (p?.path ? getFolderName(p.path) : '');
+const nameOf = (p?: Project) => p ? workspaceDisplayName(p) : '';
 function description(session: SessionMetadata, title: string) {
   const text = [session.lastMessagePreview, session.lastTurnPreview].find((value) => {
     const s = value?.trim();
@@ -283,22 +322,13 @@ export default memo(function HistorySearchOverlayContent({
     [actions],
   );
 
-  const workspaceOptions = useMemo(() => {
-    const seen = new Set<string>();
-    const duplicate = new Set<string>();
-    for (const p of projects) {
-      const name = nameOf(p);
-      if (seen.has(name)) duplicate.add(name);
-      seen.add(name);
-    }
-    return [
-      { value: 'all', label: t('historyOverlay.allWorkspaces') },
-      ...projects.map((p) => ({
-        value: p.id,
-        label: duplicate.has(nameOf(p)) ? nameOf(p) + ' · ' + p.path : nameOf(p),
-      })),
-    ];
-  }, [projects, t]);
+  const orderedProjects = useMemo(() => orderWorkspaceSelectorProjects(projects), [projects]);
+  const allWorkspaces = t('historyOverlay.allWorkspaces');
+  const workspaceOptions = useMemo(() => [
+    { value: 'all', label: allWorkspaces },
+    ...orderedProjects.map((project) => ({ value: project.id, label: workspaceDisplayName(project) })),
+  ], [allWorkspaces, orderedProjects]);
+  const selectedProject = projectsById.get(workspaceFilter);
   const rows = useMemo(() => {
     if (composing || (full && search.status !== 'ready')) return [];
     const list: Row[] = [];
@@ -604,36 +634,8 @@ export default memo(function HistorySearchOverlayContent({
         onKeyDown={keys}
       >
         <header className="history-toolbar">
-          <div className="flex items-center gap-3">
-            <div className="history-input" data-history-search-bar>
-              <SearchIcon className="size-5 shrink-0" />
-              <input
-                ref={searchInputRef}
-                aria-label={t('historyOverlay.searchPlaceholder')}
-                placeholder={t('historyOverlay.searchPlaceholder')}
-                value={searchQuery}
-                onChange={(e) => {
-                  restoring.current = undefined;
-                  setSearchQuery(e.target.value);
-                }}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={(e) => {
-                  setComposing(false);
-                  setSearchQuery(e.currentTarget.value);
-                }}
-              />
-              {searchQuery && (
-                <button aria-label={t('historyOverlay.clear')} onClick={clearQuery}>
-                  <CloseIcon className="size-4" />
-                </button>
-              )}
-            </div>
-            <button aria-label={t('historyOverlay.exitSearch')} onClick={onClose}>
-              <CloseIcon className="size-5" />
-            </button>
-          </div>
           <div className="history-controls">
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               {BROWSE_FILTER_OPTIONS.map(({ key: filter, labelKey }) => (
                 <button
                   type="button"
@@ -651,16 +653,21 @@ export default memo(function HistorySearchOverlayContent({
               value={workspaceFilter}
               onChange={setWorkspaceFilter}
               compact
-              ariaLabel={t('historyOverlay.allWorkspaces')}
+              triggerIcon={selectedProject && <WorkspaceIcon icon={selectedProject.icon} size={16} />}
               className="max-w-44"
+              popoverMinWidth={288}
+              renderMenu={(select) => (
+                <HistoryWorkspaceMenu projects={orderedProjects} value={workspaceFilter} onSelect={select} />
+              )}
             />
             <UserTagFilter tags={userTagSummaries} value={selectedUserTag} onChange={setSelectedUserTag} />
             {full && (
               <CustomSelect
                 compact
+                popoverMinWidth={152}
                 value={speaker ?? 'all'}
                 onChange={(v) => setSpeaker(v === 'user' || v === 'assistant' ? v : undefined)}
-                ariaLabel={t('historyOverlay.speaker')}
+                ariaLabel={speaker ? undefined : t('historyOverlay.speaker')}
                 options={[
                   { value: 'all', label: t('historyOverlay.speaker') },
                   { value: 'user', label: t('historyOverlay.me') },
@@ -668,21 +675,47 @@ export default memo(function HistorySearchOverlayContent({
                 ]}
               />
             )}
-            <span className="grow" />
             {full && (
               <>
-                <span className="history-total" role="status">
-                  {search.status === 'ready' && t('historyOverlay.total', { count: search.total })}
-                </span>
                 <CustomSelect
                   compact
+                  popoverMinWidth={160}
                   value={relevant ? 'relevant' : 'recent'}
                   onChange={(v) => setRelevant(v === 'relevant')}
                   options={['recent', 'relevant'].map((value) => ({ value, label: t('historyOverlay.' + value) }))}
                 />
+                <span className="history-total" role="status">
+                  {search.status === 'ready' && t('historyOverlay.total', { count: search.total })}
+                </span>
               </>
             )}
           </div>
+          <div className="history-input" data-history-search-bar>
+            <SearchIcon className="size-4 shrink-0" />
+            <input
+              ref={searchInputRef}
+              aria-label={t('historyOverlay.searchPlaceholder')}
+              placeholder={t('historyOverlay.searchPlaceholder')}
+              value={searchQuery}
+              onChange={(e) => {
+                restoring.current = undefined;
+                setSearchQuery(e.target.value);
+              }}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={(e) => {
+                setComposing(false);
+                setSearchQuery(e.currentTarget.value);
+              }}
+            />
+            {searchQuery && (
+              <button className="history-clear" aria-label={t('historyOverlay.clear')} onClick={clearQuery}>
+                <CloseIcon className="size-4" />
+              </button>
+            )}
+          </div>
+          <button type="button" className="history-close" aria-label={t('historyOverlay.exitSearch')} onClick={onClose}>
+            <CloseIcon className="size-5" />
+          </button>
         </header>
         <div className="history-split">
           <div className="history-list">
@@ -728,7 +761,7 @@ export default memo(function HistorySearchOverlayContent({
                 computeItemKey={(_, r) => r.session.id}
                 className="flex-1 overscroll-contain"
                 increaseViewportBy={250}
-                defaultItemHeight={70}
+                defaultItemHeight={full ? 84 : 70}
                 onScroll={(e) => {
                   scrollTop.current = e.currentTarget.scrollTop;
                   if (!searchQuery) remembered.current = { scope, top: scrollTop.current };
@@ -755,6 +788,7 @@ export default memo(function HistorySearchOverlayContent({
                   const group = grouped && (!index || present(rows[index - 1]).group !== date.group);
                   const subtitle = hit?.snippet || description(session, title);
                   const name = workspaceFilter === 'all' ? nameOf(project) : '';
+                  const favoriteLabel = t(session.favorite ? 'historyOverlay.unfavorite' : 'historyOverlay.favorite');
                   return (
                     <div className="history-item">
                       {group && <h3>{t('historyOverlay.' + date.group)}</h3>}
@@ -774,37 +808,41 @@ export default memo(function HistorySearchOverlayContent({
                           aria-pressed={active}
                           aria-label={title}
                           data-history-open={session.id}
-                          onClick={() => select(r)}
+                          onClick={(event) => {
+                            // WebKit leaves focus on the scroller after a mouse click.
+                            // Keep Enter and arrow navigation on the selected row.
+                            event.currentTarget.focus({ preventScroll: true });
+                            select(r);
+                          }}
                           onDoubleClick={() => void open(r)}
                         >
-                          <span className="history-title">
-                            {name && <span className="history-workspace">{name}</span>}
-                            {name && (
-                              <span aria-hidden className="text-[var(--ink-muted)]">
-                                ·
-                              </span>
-                            )}
+                          <span className="history-heading">
                             <SearchHighlight
                               text={title}
                               highlights={title === hit?.title ? hit.titleHighlights : []}
-                              className="truncate"
+                              className="history-title truncate"
                               highlightClassName={HIGHLIGHT}
                             />
+                            <span className="history-meta" data-action={favoriteLabel}>
+                              {name && <span className="truncate" title={name}>{name}</span>}
+                              {date.label && <time>{date.label}</time>}
+                            </span>
                           </span>
-                          <SearchHighlight
-                            className="history-summary"
-                            text={subtitle}
-                            highlights={hit?.snippetHighlights ?? []}
-                            highlightClassName={HIGHLIGHT}
-                          />
+                          {subtitle && (
+                            <SearchHighlight
+                              className="history-summary"
+                              text={subtitle}
+                              highlights={hit?.snippetHighlights ?? []}
+                              highlightClassName={HIGHLIGHT}
+                            />
+                          )}
                         </button>
-                        <time>{date.label}</time>
                         <button
                           className="history-favorite"
                           aria-pressed={!!session.favorite}
                           onClick={() => void toggleFavorite(session)}
                         >
-                          {t(session.favorite ? 'historyOverlay.unfavorite' : 'historyOverlay.favorite')}
+                          {favoriteLabel}
                         </button>
                       </div>
                     </div>

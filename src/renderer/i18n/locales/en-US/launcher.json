@@ -6,6 +6,7 @@
     }
   },
   "toasts": {
+    "quoteWithSchedule": "Scheduled tasks only save the prompt. Remove history references first.",
     "workspaceAttachmentsCleared": "Workspace switched. Attachment drafts from the previous workspace were cleared.",
     "thoughtSaved": "Saved to Records.",
     "runtimeNeedsAgent": "This workspace has no Agent configured, so Runtime cannot be changed.",

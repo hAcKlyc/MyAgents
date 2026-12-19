@@ -18,6 +18,8 @@ export interface ScrollAnchorSnapshot {
 export interface ScrollToMessageOptions {
   align?: 'start' | 'center' | 'end';
   behavior?: 'smooth' | 'auto';
+  /** Refine a mounted row only after Virtuoso has measured its predecessors. */
+  onIndexSettled?: (reached: boolean) => void;
 }
 
 export interface ChatScrollController {
@@ -590,17 +592,22 @@ export function useChatScrollController({
     const version = navigationVersionRef.current;
     const generation = presentationGenerationRef.current;
     const navigationSessionId = sessionIdRef.current;
-    virtuosoRef.current?.scrollToIndex({
-      index,
-      behavior: options.behavior ?? 'smooth',
-      align: options.align ?? 'start',
-      ...chatIndexOffset(scrollerRef.current, options.align),
-    });
-    return () => version === navigationVersionRef.current
+    const isCurrent = () => version === navigationVersionRef.current
       && generation === presentationGenerationRef.current
       && navigationSessionId === sessionIdRef.current
       && isActiveRef.current
       && isCurrentViewportAdmitted();
+    const location = {
+      index,
+      behavior: options.behavior ?? 'smooth',
+      align: options.align ?? 'start',
+      ...chatIndexOffset(scrollerRef.current, options.align),
+      onIndexSettled: options.onIndexSettled && ((reached: boolean) => {
+        if (isCurrent()) options.onIndexSettled?.(reached);
+      }),
+    };
+    virtuosoRef.current?.scrollToIndex(location);
+    return isCurrent;
   }, [isCurrentViewportAdmitted, pauseAutoScroll, scrollerRef, virtuosoRef]);
 
   const scrollToTool = useCallback((toolId: string, hostMessageId?: string) => {

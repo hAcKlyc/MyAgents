@@ -127,6 +127,21 @@ describe('useChatScrollController', () => {
     });
   });
 
+  it('only refines a settled history target while its navigation still owns the viewport', () => {
+    const { result } = renderHook(() => useChatScrollController({ messages: [msg('m1')], isActive: true }));
+    act(() => result.current.onViewportAdmissionChanged(true, 0));
+    const refine = vi.fn();
+    act(() => { result.current.scrollToMessage('m1', { align: 'center', onIndexSettled: refine }); });
+    const previous = controls.scrollToIndex.mock.lastCall?.[0];
+    expect(refine).not.toHaveBeenCalled();
+    act(() => controls.onUserScrollIntent?.());
+    act(() => previous.onIndexSettled(true));
+    expect(refine).not.toHaveBeenCalled();
+    act(() => { result.current.scrollToMessage('m1', { align: 'center', onIndexSettled: refine }); });
+    act(() => controls.scrollToIndex.mock.lastCall?.[0].onIndexSettled(true));
+    expect(refine).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it('invalidates a navigation refinement on newer viewport input and navigation', () => {
     const { result } = renderHook(() => useChatScrollController({ messages: [msg('m1')], isActive: true }));
     act(() => result.current.onViewportAdmissionChanged(true, 0));

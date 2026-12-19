@@ -29,6 +29,7 @@ export interface InitialMessage {
   primaryContext?: import("../../../shared/agentMentions").DesktopPrimaryContext;
   text: string;
   agentMentions?: import("../../../shared/agentMentions").AgentMentionSnapshot[];
+  sessionQuotes?: import("../../../shared/sessionQuotes").SessionQuote[];
   images?: ImageAttachment[];
   permissionMode?: string;
   mcpEnabledServers?: string[];
