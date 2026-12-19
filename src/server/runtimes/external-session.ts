@@ -396,6 +396,7 @@ import {
   isExternalLifecycleRunning,
   isExternalLifecycleStarting,
   getExternalStopReason,
+  isFailureStop,
   setExternalStopReason,
   type ExternalStopReason,
   nextExternalLiveRevision,
@@ -464,7 +465,6 @@ import {
   markExternalSessionComplete,
   getExternalExecutionTurnId,
   markExternalTurnComplete,
-  externalTurnFailureMessage,
   isSuccessfulExternalTurnCompletion,
   markExternalTurnStarted,
   notifyExternalTurnOutcome,
@@ -3316,7 +3316,7 @@ function finalizeAcceptedExternalFailure(message: string): void {
   const terminalGenerationBefore = getExternalTurnTerminalGeneration();
   markExternalTurnComplete(
     { kind: 'turn_complete', status: 'failed', error: message },
-    { intentionalStopInProgress: false },
+    { pendingStopReason: null },
   );
   const terminalGeneration = getExternalTurnTerminalGeneration();
   if (terminalGeneration > terminalGenerationBefore) {
@@ -8560,10 +8560,6 @@ export async function cancelExternalImRequest(
   return { aborted: false, mode: 'unknown' };
 }
 
-function isFailureStop(reason: ExternalStopReason | null): boolean {
-  return reason === 'watchdog_timeout' || reason === 'failure';
-}
-
 /**
  * Stop the active external session.
  */
@@ -8764,7 +8760,7 @@ export async function stopExternalSession(options?: {
       finalizeExternalSubagentLifecycleProjection('failed');
       markExternalTurnComplete(
         { kind: 'turn_complete', status: 'failed', error: failureMessage },
-        { intentionalStopInProgress: false },
+        { pendingStopReason: null },
       );
       completionTerminal = notifyFailedExternalTurn(
         getExternalTurnTerminalGeneration(), stoppedTurnText, failureMessage,
@@ -12520,14 +12516,10 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       }
       const terminalGenerationBefore = getExternalTurnTerminalGeneration();
       const forceTransferInProgress = externalForceTransferQueueId !== null;
-      // Cancellation is a teardown receipt. Advancing turnCompleted before
-      // confirmed exit would disarm monitoring if escalation failed.
-      const turnPlan = isFailureStop(getExternalStopReason())
-        ? { kind: 'defer-to-stop' as const, message: externalTurnFailureMessage(event) }
-        : markExternalTurnComplete(event, {
-            intentionalStopInProgress: isExternalStopping(),
-            forceTransferInProgress,
-          });
+      const turnPlan = markExternalTurnComplete(event, {
+        pendingStopReason: getExternalStopReason(),
+        forceTransferInProgress,
+      });
       if (forceTransferInProgress) externalForceTransferQueueId = null;
       const terminalGeneration = getExternalTurnTerminalGeneration();
 

@@ -332,6 +332,10 @@ export function getExternalStopReason(): ExternalStopReason | null {
   return stopReason;
 }
 
+export function isFailureStop(reason: ExternalStopReason | null): boolean {
+  return reason === 'watchdog_timeout' || reason === 'failure';
+}
+
 export function isExternalStopping(): boolean {
   return stopReason !== null;
 }
