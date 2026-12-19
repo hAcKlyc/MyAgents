@@ -11,23 +11,11 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type WheelEvent,
 } from 'react';
-import {
-  DndContext,
-  closestCenter,
-  KeyboardSensor,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from '@dnd-kit/core';
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  horizontalListSortingStrategy,
-} from '@dnd-kit/sortable';
 import { ListIcon, PlusIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
@@ -40,10 +28,7 @@ import {
   TAB_BAR_GAP_PX,
   getTabStripIdealWidth,
 } from '@/components/tabBarLayout';
-import {
-  TabPointerSensor,
-  TAB_POINTER_SENSOR_OPTIONS,
-} from '@/components/tabPointerSensor';
+import { useTabReorder } from '@/components/useTabReorder';
 import { Popover } from '@/components/ui/Popover';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { type Tab, MAX_TABS } from '@/types/tab';
@@ -83,6 +68,7 @@ export default memo(function TabBar({
       }),
     [t],
   );
+  const tabChrome = useMemo(() => tabs.map(chromeFor), [tabs, chromeFor]);
   const canAddTab = tabs.length < MAX_TABS;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const overflowButtonRef = useRef<HTMLButtonElement>(null);
@@ -109,7 +95,7 @@ export default memo(function TabBar({
       {
         label: t('tabs.closeTab'),
         shortcut: formatAccelerator('CmdOrCtrl+W'),
-        disabled: (tabs.length === 1 && target.view === 'launcher') || chromeFor(target).closeDisabled,
+        disabled: (tabs.length === 1 && target.view === 'launcher') || tabChrome[tabs.indexOf(target)].closeDisabled,
         onClick: () => onCloseTab(target.id),
       },
       {
@@ -141,6 +127,8 @@ export default memo(function TabBar({
     menuOpen ? 260 : -1,
   );
 
+  const { onPointerDown, onKeyDown, announcement, checkWidth } = useTabReorder(tabs, onReorderTabs);
+
   // Track scroll state for fade indicators
   const [scrollState, setScrollState] = useState({
     canScrollLeft: false,
@@ -154,6 +142,7 @@ export default memo(function TabBar({
     if (!container) return;
 
     const { scrollLeft, scrollWidth, clientWidth } = container;
+    checkWidth(clientWidth);
     const isOverflowing = scrollWidth > clientWidth + 1; // +1 for subpixel rounding
     if (!isOverflowing) {
       setMenuOpen((open) => (open ? false : open));
@@ -174,7 +163,7 @@ export default memo(function TabBar({
       }
       return next;
     });
-  }, []);
+  }, [checkWidth]);
 
   // Update scroll state on mount, resize, and tab changes
   useEffect(() => {
@@ -223,26 +212,8 @@ export default memo(function TabBar({
         block: 'nearest',
         inline: 'nearest',
       });
-      // Update scroll state after scroll animation
-      setTimeout(updateScrollState, 300);
     }
-  }, [activeTabId, updateScrollState]);
-
-  // Configure sensors for drag detection
-  const sensors = useSensors(
-    useSensor(TabPointerSensor, TAB_POINTER_SENSOR_OPTIONS),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
-  );
-
-  // Handle drag end
-  const handleDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
-    if (over && active.id !== over.id) {
-      onReorderTabs(active.id as string, over.id as string);
-    }
-  };
+  }, [activeTabId]);
 
   const handleWheel = useCallback(
     (event: WheelEvent<HTMLDivElement>) => {
@@ -306,41 +277,32 @@ export default memo(function TabBar({
             />
           )}
 
-          {/* Sortable tab list */}
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={handleDragEnd}
+          <div
+            ref={scrollContainerRef}
+            className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
+            style={{
+              gap: TAB_BAR_GAP_PX,
+              scrollbarWidth: 'none',
+              msOverflowStyle: 'none',
+            }}
+            aria-label={t('tabs.openTabs')}
+            onWheel={handleWheel}
+            onPointerDown={onPointerDown}
+            onKeyDown={onKeyDown}
           >
-            <SortableContext
-              items={tabs.map((t) => t.id)}
-              strategy={horizontalListSortingStrategy}
-            >
-              <div
-                ref={scrollContainerRef}
-                className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
-                style={{
-                  gap: TAB_BAR_GAP_PX,
-                  scrollbarWidth: 'none',
-                  msOverflowStyle: 'none',
-                }}
-                aria-label={t('tabs.openTabs')}
-                onWheel={handleWheel}
-              >
-                {tabs.map((tab) => (
-                  <SortableTabItem
-                    key={tab.id}
-                    tab={tab}
-                    chrome={chromeFor(tab)}
-                    isActive={tab.id === activeTabId}
-                    onSelectTab={onSelectTab}
-                    onCloseTab={onCloseTab}
-                    onTabContextMenu={openContext}
-                  />
-                ))}
-              </div>
-            </SortableContext>
-          </DndContext>
+            {tabs.map((tab, index) => (
+              <SortableTabItem
+                key={tab.id}
+                tab={tab}
+                chrome={tabChrome[index]}
+                isActive={tab.id === activeTabId}
+                onSelectTab={onSelectTab}
+                onCloseTab={onCloseTab}
+                onTabContextMenu={openContext}
+              />
+            ))}
+          </div>
+          <span className="sr-only" role="status">{announcement}</span>
         </div>
 
         {scrollState.isOverflowing && (
@@ -371,8 +333,8 @@ export default memo(function TabBar({
               <div className="px-3 py-2 text-xs font-semibold tracking-[0.04em] text-[var(--ink-muted)]/60">
                 {t('tabs.genericTab')}
               </div>
-              {tabs.map((tab) => {
-                const chrome = chromeFor(tab);
+              {tabs.map((tab, index) => {
+                const chrome = tabChrome[index];
                 const isActive = tab.id === activeTabId;
                 return (
                   <button

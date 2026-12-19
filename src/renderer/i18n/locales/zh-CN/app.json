@@ -12,6 +12,8 @@
     "team": "Space 协作空间",
     "launcher": "启动页",
     "newTab": "新建标签页",
+    "reorderHelp": "按空格或回车开始排序，用左右方向键移动，再按空格或回车确认，按 Esc 取消。",
+    "reorderPosition": "第 {{position}} 个，共 {{total}} 个标签页",
     "closeTab": "关闭标签页",
     "closeOthers": "关闭其他标签页",
     "closeRight": "关闭右侧标签页",

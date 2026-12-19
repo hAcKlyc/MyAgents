@@ -86,6 +86,18 @@
   cursor: default;
 }
 
+/* Keep the grabbed title legible as it crosses its neighbors. */
+[data-reordering] > [data-dragging] {
+  background-color: var(--paper-elevated);
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-reordering] > [data-tab-id]:not([data-dragging]) {
+    transition: transform var(--duration-fast) var(--ease-out);
+  }
+}
+
 /* All elements in titlebar have default cursor by default */
 .custom-titlebar * {
   cursor: default;

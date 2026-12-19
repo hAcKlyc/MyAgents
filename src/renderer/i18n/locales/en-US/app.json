@@ -12,6 +12,8 @@
     "team": "Space Collaboration",
     "launcher": "Launcher",
     "newTab": "New tab",
+    "reorderHelp": "Press Space or Enter to reorder, use the left and right arrows to move, then Space or Enter to confirm or Escape to cancel.",
+    "reorderPosition": "Tab {{position}} of {{total}}",
     "closeTab": "Close tab",
     "closeOthers": "Close other tabs",
     "closeRight": "Close tabs to the right",
