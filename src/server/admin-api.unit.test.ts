@@ -5383,6 +5383,27 @@ describe('admin-api Agent workspace archive', () => {
 
 
 describe('admin config discovery and MCP observations', () => {
+  it('keeps values for existing launchers protected after the CLI registry is retired', async () => {
+    const cliToolEnv = { example: { CUSTOM_AUTH: 'synthetic-legacy-value' } };
+    writeJson(join(scratch, '.myagents', 'config.json'), { cliToolRegistryEnabled: true, cliToolEnv });
+    const { handleConfigGet, handleConfigList, handleConfigSet, handleConfigUnset, handleHelp } = await import('./admin-api');
+
+    expect(handleHelp({ path: ['tool'] })).toMatchObject({ success: false, error: expect.stringContaining('Unknown command group') });
+    expect(handleConfigList().data).toMatchObject({
+      keys: expect.arrayContaining([expect.objectContaining({ key: 'cliToolEnv', sensitive: true, settable: false })]),
+    });
+    for (const key of ['cliToolEnv', 'cliToolEnv.example', 'cliToolEnv.example.CUSTOM_AUTH']) {
+      const result = handleConfigGet({ key });
+      expect(result.success).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(cliToolEnv.example.CUSTOM_AUTH);
+      expect(handleConfigList({ prefix: key }).success).toBe(false);
+      expect((await handleConfigSet({ key, value: 'changed' })).success).toBe(false);
+      expect((await handleConfigUnset({ key })).success).toBe(false);
+    }
+    expect((await handleConfigSet({ key: 'appearanceMode', value: 'dark' })).success).toBe(true);
+    expect(readConfig().cliToolEnv).toEqual(cliToolEnv);
+  });
+
   it('redacts serialized Agent credentials and secret maps through both parent and leaf reads', async () => {
     const secret = 'synthetic-provider-credential-123456789';
     const snapshot = JSON.stringify({ apiKey: secret, baseUrl: 'https://fixture.invalid' });

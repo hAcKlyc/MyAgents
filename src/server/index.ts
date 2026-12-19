@@ -145,6 +145,7 @@ import { sanitizeFolderName, isWindowsReservedName } from '../shared/utils';
 import {
   assertKnownProductSystemSkillRequirement,
   isRequiredSystemSkill,
+  RETIRED_SYSTEM_SKILLS,
   type ProductSystemSkillRequirement,
   withoutRequiredSystemSkills,
 } from '../shared/systemSkills';
@@ -1178,12 +1179,6 @@ const SYSTEM_SKILLS: readonly string[] = [
   // v35: stable product-use knowledge and expected-behaviour contract for
   // every MyAgents session. Live operations remain in myagents-cli.
   'myagents-docs',
-  // v18: tool-creator — meta-skill for the CLI tool registry (PRD 0.2.36).
-  // Teaches AI to author standards-compliant Agent-CLI tools and register
-  // them via `myagents tool add`. Force-synced because its contract (eight
-  // rules / description cap / readme template) must track registry
-  // validation in lockstep.
-  'tool-creator',
   // v33: hidden memory-maintenance flows target these skills by exact name.
   // Force-sync so the injected prompt, managed tasks, and skill workflow stay
   // consistent across app upgrades.
@@ -1234,8 +1229,9 @@ function seedBundledSkills(): void {
 
     let changed = false;
     for (const folder of bundledFolders) {
-      if (isSystemSkillName(folder)) {
-        // Owned by Rust version gate — skip silently.
+      // In-place updates can leave old bundle directories on disk. Never
+      // re-seed a retired system skill as an ordinary user skill.
+      if (isSystemSkillName(folder) || RETIRED_SYSTEM_SKILLS.includes(folder.toLowerCase())) {
         continue;
       }
       const dst = join(userSkillsDir, folder);
@@ -1577,37 +1573,6 @@ async function routeAdminApi(
   if (route === 'mcp/oauth/revoke')
     return await api.handleMcpOAuthRevoke(
       payload as Parameters<typeof api.handleMcpOAuthRevoke>[0],
-    );
-
-  // CLI tool registry commands (PRD 0.2.36)
-  if (route === 'tool/list') return api.handleToolList();
-  if (route === 'tool/info')
-    return api.handleToolInfo(
-      payload as Parameters<typeof api.handleToolInfo>[0],
-    );
-  if (route === 'tool/add')
-    return await api.handleToolAdd(
-      payload as Parameters<typeof api.handleToolAdd>[0],
-    );
-  if (route === 'tool/remove')
-    return await api.handleToolRemove(
-      payload as Parameters<typeof api.handleToolRemove>[0],
-    );
-  if (route === 'tool/enable')
-    return await api.handleToolEnable(
-      payload as Parameters<typeof api.handleToolEnable>[0],
-    );
-  if (route === 'tool/disable')
-    return await api.handleToolDisable(
-      payload as Parameters<typeof api.handleToolDisable>[0],
-    );
-  if (route === 'tool/readme')
-    return await api.handleToolReadme(
-      payload as Parameters<typeof api.handleToolReadme>[0],
-    );
-  if (route === 'tool/env')
-    return await api.handleToolEnv(
-      payload as Parameters<typeof api.handleToolEnv>[0],
     );
 
   // Official MyAgents CLI tools
@@ -7107,9 +7072,6 @@ async function main() {
           }
           if (!createGlobalSkillInventorySnapshot().entries.some(entry => entry.folderName === folderName)) {
             return jsonResponse({ success: false, error: 'User skill not found' }, 404);
-          }
-          if (enabled && folderName === 'tool-creator' && loadConfig().cliToolRegistryEnabled !== true) {
-            return jsonResponse({ success: false, error: 'tool-creator requires the CLI tool registry in Settings → About & Feedback → Lab' }, 409);
           }
           const config = readSkillsConfig();
           if (enabled) {

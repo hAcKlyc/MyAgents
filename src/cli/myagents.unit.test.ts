@@ -237,7 +237,7 @@ describe('CLI dry-run admission', () => {
   it('preserves every documented preview leaf and ordinary commands', () => {
     for (const command of [
       ['mcp', 'add'], ['model', 'add'], ['config', 'set'],
-      ['cron', 'add'], ['skill', 'add'], ['tool', 'add'],
+      ['cron', 'add'], ['skill', 'add'],
     ]) {
       expect(validateDryRunSupport(command, { dryRun: true })).toBeUndefined();
     }
@@ -510,6 +510,14 @@ describe('skill source normalization', () => {
 });
 
 describe('myagents CLI command grammar', () => {
+  it('rejects the retired tool group before dispatch, including help and preview', () => {
+    expect(validateCliCommand(['tool'], true)).toMatchObject({ code: 'UNKNOWN_COMMAND_GROUP' });
+    expect(validateCliCommand(['tool', 'list'])).toMatchObject({ code: 'UNKNOWN_COMMAND_GROUP' });
+    expect(validateDryRunSupport(['tool', 'add'], { dryRun: true })).toMatchObject({ code: 'DRY_RUN_UNSUPPORTED' });
+    expect(validateCliCommand(['vision', 'readme'])).toBeUndefined();
+    expect(validateCliCommand(['mcp', 'list'])).toBeUndefined();
+  });
+
   it.each(['diagnose', 'vision', 'im'])('identifies bare %s as missing a subcommand', group => {
     expect(validateCliCommand([group])).toMatchObject({ code: 'SUBCOMMAND_REQUIRED' });
     expect(validateCliCommand([group], true)).toBeUndefined();

@@ -189,7 +189,6 @@ import { isManagedCodexProviderReady } from '../utils/managed-codex-readiness';
 import {
   findProjectAgentByWorkspacePath,
   getEffectiveOfficialToolIdsForSession,
-  isCliToolRegistryEnabled,
   loadConfig as loadAdminConfig,
   resolveWorkspaceConfig,
 } from '../utils/admin-config';
@@ -5105,7 +5104,6 @@ async function _doStartExternalSession(options: {
     ...(options.messageOperation
       ? channelPromptOptionsFromScope(options.messageOperation.context.channelSnapshot?.scope)
       : await readChannelPromptOptions()),
-    userCliToolsEnabled: isCliToolRegistryEnabled(),
     enabledOfficialToolIds,
     workspaceDirectories,
     workspaceWorkersPrompt: workersCursor?.systemPrompt,

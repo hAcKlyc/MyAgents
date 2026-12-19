@@ -138,7 +138,6 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 | `/api/admin/skill/*` | Skills 列表、详情、安装、卸载、启停与 `~/.claude/skills/` 同步 |
 | `/api/admin/cc-plugin/*` | Claude Plugin 安装、卸载、列表与全局启停 |
 | `/api/admin/plugin/*` | OpenClaw 第三方渠道插件安装、卸载与列表 |
-| `/api/admin/tool/*` | 用户自定义 CLI 工具注册表（受实验开关门控） |
 | `/api/admin/im/*` | 渠道发现、显式消息/媒体发送与心跳唤醒 |
 | `/api/admin/space/*` | Cloud Space 空间、Issue、Goal、评论、认领与附件操作 |
 | `/api/admin/readme/*` | 外部 Runtime 渐进式文档读取（`task` / `cron` / `im` / `widget` / `thought`） |
@@ -184,10 +183,10 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理工作区的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
 
-- **Record 与官方内置工具（AnyDoc / Speech / Vision / 用户工具注册表）**：
+- **Record 与官方内置工具（AnyDoc / Speech / Vision）**：
   - `myagents record`（`list/get/create/delete`）为统一入口，`get` 返回含正文的完整记录，`delete` 先取消关联转写再经 Rust `RecordStore` 删除；`myagents thought` 仅作历史兼容保留。
   - `myagents anydoc`（`convert/status/wait/cancel/list`）与 `myagents speech`（`transcribe/status/wait/cancel/list`）均为官方稳定异步命令组：`wait` 是 CLI 端有界退避轮询（Ctrl-C 退出 130 不取消后台任务）；`anydoc` 文本输出以 `output.artifactAvailable` 为准；`speech` 严格绑定当前 Session 与工作区（不接受外部传入 scope 参数，由 Rust 凭 Sidecar 代次冻结，详见 [`document_processing.md`](document_processing.md) 与 [`recording_and_speech_recognition.md`](recording_and_speech_recognition.md)）。
-  - `myagents vision` 为官方读图工具（仅接受当前工作区内图片与 `--prompt-file`，不受用户工具实验开关限制）。用户注册工具 `myagents tool *` 与 `tool-creator` Skill 受 `config.cliToolRegistryEnabled` 实验室开关控制（默认关闭，禁止通用 `config set` 修改）。
+  - `myagents vision` 为官方读图工具，仅接受当前工作区内图片与 `--prompt-file`。
 - **渠道消息发送（`myagents im`）**：`im channels` 返回当前 Agent 连接能力与默认目标；`im send-message` 接受且仅接受单一 `--input-json` 或 `--input-file`（`-` 为 stdin，旧 `send-media` 转发同一 handler），全 Runtime 共用同一校验与 Rust 跨会话交接链路，详见 [`im_integration_architecture.md`](im_integration_architecture.md#53-渠道发送模式与显式发送)。
 
 <a id="cloud-space-cli-身份与错误边界"></a>
@@ -204,7 +203,7 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
 
 ```text
 优先级顺序（前置插入并去重继承路径，防止旧同名命令遮蔽）：
-  1. ~/.myagents/bin                → 官方 myagents 启动器与用户注册工具 shim（最高优先）
+  1. ~/.myagents/bin                → 官方 myagents 启动器（最高优先）
   2. getSystemNodeDirs()            → 用户本机 Node.js（优先确保 npm 兼容）
   3. bundledNodeDir                 → 应用内置 Node.js（回退保障）
   4. ~/.myagents/npm-global/bin     → MyAgents 推荐的 AI 自装 CLI 落点
@@ -212,6 +211,8 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
                                       Windows: ~/.bun/bin、Program Files / LocalAppData 下的 Git\cmd
   6. 继承的系统 PATH（去重后追加）
 ```
+
+**旧版工具兼容**。升级时将识别出的旧内置 `tool-creator` 移至 `~/.myagents/retired-skills/`，保留同名用户技能。旧安装目录残留的退役技能不会重新分发。应用不再读取旧注册表或向新会话注入工具描述。保留用户的 `~/.myagents/tools/`、已有启动器及其依赖的 `config.json` 中的 `cliToolEnv`。通用配置命令继续对该字段脱敏并禁止修改。
 
 **Windows 路径差异**：环境变量键使用 `Path`（POSIX 为 `PATH`），分隔符为 `;`（POSIX 为 `:`），去重比较忽略大小写。会话环境只注入 `MYAGENTS_NPM_GLOBAL_PREFIX`，不设置全局 `npm_config_prefix` / `PREFIX`，避免触发 nvm 兼容警告。
 

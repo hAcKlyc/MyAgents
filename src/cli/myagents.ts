@@ -157,7 +157,6 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
         key === 'clear-runtime-override' ||
         key === 'clear-mcp-override' ||
         key === 'clear-trigger' ||
-        key === 'purge' ||
         key === 'stdin' ||
         key === 'active' ||
         key === 'archived' ||
@@ -435,7 +434,6 @@ Commands:
   speech    Transcribe one local audio/video attachment with local models
   mcp       Manage MCP tool servers
   vision    Official image-understanding CLI tool
-  tool      Manage registered CLI tools (Lab-gated; enable in Settings first)
   model     Manage model providers
   agent     Discover local/network Agents; manage local settings and channels
   runtime   Inspect Agent Runtimes (list installed + describe models/modes)
@@ -1012,28 +1010,6 @@ export function printResult(
   }
   if (group === 'mcp' && action === 'test') {
     printMcpTest(result.data as Record<string, unknown>, result.hint);
-    return;
-  }
-  if (group === 'tool' && action === 'list') {
-    const data = result.data as { tools?: Array<Record<string, unknown>> } | undefined;
-    printToolList(data?.tools ?? []);
-    if (result.hint) console.log(`\n${result.hint}`);
-    return;
-  }
-  if (group === 'tool' && action === 'env') {
-    const data = (result.data as Record<string, unknown>) ?? {};
-    const env = (data.env as Record<string, unknown>) ?? {};
-    if (Object.keys(env).length > 0) {
-      console.log(formatObject(env));
-    } else {
-      console.log('(no env vars set)');
-    }
-    const missing = data.missingKeys as string[] | undefined;
-    if (missing && missing.length > 0) {
-      console.log(`\nDeclared but unconfigured: ${missing.join(', ')}`);
-      console.log(`  → Run: myagents tool env ${String(data.name)} set ${missing[0]}=<value>`);
-    }
-    if (result.hint) console.log(`\n${result.hint}`);
     return;
   }
   if (group === 'model' && action === 'list') {
@@ -2153,24 +2129,6 @@ function printTaskNextExecution(value: unknown): void {
   } else if (value === null) {
     console.log('  next:     none');
   }
-}
-
-function printToolList(tools: Array<Record<string, unknown>>): void {
-  if (!tools || tools.length === 0) {
-    console.log('No CLI tools registered.');
-    return;
-  }
-  const pad = (s: string, n: number) => s.padEnd(n);
-  console.log(pad('NAME', 22) + pad('KIND', 8) + pad('STATUS', 10) + 'DESCRIPTION');
-  for (const t of tools) {
-    const status = t.enabled ? 'enabled' : 'disabled';
-    const desc = String(t.description ?? '').replace(/\s+/g, ' ');
-    const missing = (t.missingEnvKeys as string[] | undefined) ?? [];
-    const warn = missing.length > 0 ? `  [missing env: ${missing.join(', ')}]` : '';
-    console.log(pad(String(t.name), 22) + pad(String(t.kind ?? ''), 8) + pad(status, 10) + desc.slice(0, 80) + warn);
-  }
-  const enabled = tools.filter(t => t.enabled).length;
-  console.log(`\n${tools.length} CLI tools (${enabled} in AI context)`);
 }
 
 function printMcpList(servers: Array<Record<string, unknown>>): void {
@@ -3647,7 +3605,6 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'speech/transcribe', 'speech/status', 'speech/cancel', 'speech/list',
   'mcp/list', 'mcp/show', 'mcp/add', 'mcp/remove', 'mcp/enable', 'mcp/disable', 'mcp/env', 'mcp/test',
   'mcp/oauth/discover', 'mcp/oauth/start', 'mcp/oauth/status', 'mcp/oauth/revoke',
-  'tool/list', 'tool/info', 'tool/add', 'tool/remove', 'tool/enable', 'tool/disable', 'tool/readme', 'tool/env',
   'vision/readme', 'vision/models', 'vision/analyze',
   'model/list', 'model/add', 'model/remove', 'model/set-key', 'model/set-default', 'model/verify',
   'agent/list', 'agent/create', 'agent/templates', 'agent/current', 'agent/show', 'agent/enable', 'agent/disable', 'agent/archive', 'agent/unarchive', 'agent/remove',
@@ -3674,7 +3631,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
-  'anydoc', 'speech', 'mcp', 'tool', 'vision', 'model', 'agent', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
+  'anydoc', 'speech', 'mcp', 'vision', 'model', 'agent', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
   'plugin', 'cc-plugin', 'skill', 'config', 'task', 'thought', 'record', 'space', 'issue', 'session',
   'status', 'reload', 'version',
 ]);
@@ -3736,7 +3693,6 @@ const DRY_RUN_PREVIEW_COMMANDS = new Set([
   'cron add',
   'skill add',
   'skill remove',
-  'tool add',
 ]);
 
 export function validateDryRunSupport(
@@ -5215,9 +5171,7 @@ export function buildRequestBody(
   if (group === 'speech') {
     return buildSpeechRequestBody(action, rest, flags);
   }
-  // Official image understanding tool. Unlike the user-defined CLI tool
-  // registry, this is a built-in product capability backed by AppConfig model
-  // settings, so it routes directly to the official vision admin handlers.
+  // Official image understanding uses the configured model settings.
   if (group === 'vision') {
     if (action === 'readme') return {};
     if (action === 'analyze') {
@@ -5298,33 +5252,6 @@ export function buildRequestBody(
       return { status, reason: reason || undefined };
     }
     return {};
-  }
-
-  // CLI tool registry commands (PRD 0.2.36)
-  if (group === 'tool') {
-    if (action === 'add') {
-      // `myagents tool add <dir>` — dir is positional; --dir also accepted
-      return { dir: rest[0] ?? flags.dir, dryRun: flags.dryRun };
-    }
-    if (action === 'env') {
-      // Same surface as `mcp env`: tool env <name> set|get|delete KEY[=VALUE]...
-      const toolName = rest[0];
-      const subAction = rest[1] ?? 'get';
-      const envPairs = rest.slice(2);
-      const envInput = subAction === 'delete'
-        ? envPairs.map(k => (k.includes('=') ? k : `${k}=`))
-        : envPairs;
-      return {
-        name: toolName,
-        action: subAction,
-        env: parseEnvFlags(envInput.length > 0 ? envInput : (flags.env as string[] | undefined)),
-      };
-    }
-    if (action === 'remove') {
-      return { name: rest[0], purge: flags.purge };
-    }
-    // list / info / enable / disable / readme — single positional name (or none)
-    return rest[0] ? { name: rest[0] } : {};
   }
 
   if (group === 'space') {

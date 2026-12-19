@@ -7,7 +7,6 @@
 | MCP | 让模型在回合里调用结构化工具或访问外部服务 |
 | Skill | 教 Agent 稳定地执行一套方法、流程或领域任务 |
 | 官方 CLI Tool | MyAgents 内置、跨 Runtime 可调用的产品工具，例如图片理解 |
-| 用户 CLI Tool | 用户封装的本地非交互命令，注册后进入 Agent 可发现能力（实验室） |
 | Claude Plugin | 一包包含 Skills、Agents、MCP、Hooks 等 Claude 生态组件 |
 | OpenClaw Plugin | 给 Agent Channel 增加新的 IM 平台或渠道能力 |
 | Generative UI Widget | 让 Agent 按产品协议输出图表、仪表盘、交互卡或 SVG 视觉内容 |
@@ -54,11 +53,11 @@ Skill 可从 GitHub 仓库、支持的压缩包或本地来源安装。安装成
 
 如果用户需要把一段稳定流程沉淀下来，应选择 Skill；如果只是一次性执行，不必为了复用而强行创建 Skill。
 
-## 官方与用户 CLI Tool
+## 官方 CLI 工具
 
 ### MyAgents 官方 CLI
 
-`myagents` 是产品管理入口，用于查询和操作 Provider、MCP、Task、Agent、Space 等能力。它不是用户 CLI Tool 注册表的一部分。
+`myagents` 是产品管理入口，用于查询和操作 Provider、MCP、Task、Agent、Space 等能力。
 
 ### 官方图片理解
 
@@ -71,12 +70,6 @@ AnyDoc 可离线转换本地文档/OCR，使用 `/myagents-anydoc`。`/myagents-
 ### 桌面操作
 
 macOS/Windows 随应用提供 Cuse Skill 与桌面操作 CLI，可在全局 Skills 启停。是否启用、系统权限和当前平台支持需现场确认；普通用户不应为此寻找已移除的内置 Cuse MCP。
-
-### 用户 CLI Tool（实验室）
-
-用户可以把符合 Agent-CLI 契约的非交互工具注册到 MyAgents。启用后，新 Session 能看到工具描述并从 PATH 调用。该能力受「设置 → 关于 → 实验室 → CLI 工具注册表」控制；关闭时不会自动发现或管理用户工具，但官方 `myagents` CLI 不受影响。
-
-适合：已经有稳定命令，希望多个 Runtime 和工作区都能调用。复杂的模型工具协议或持续服务更适合 MCP。
 
 ## 两种 Plugin
 
@@ -107,5 +100,4 @@ macOS/Windows 随应用提供 Cuse Skill 与桌面操作 CLI，可在全局 Skil
 - “装了 Skill 就多了一个可执行程序”：不一定。Skill 可以只是方法说明。
 - “Plugin 都是 IM 插件”：Claude Plugin 与 OpenClaw Channel Plugin 是两套体系。
 - “MCP 刚启用，当前正在生成的回复就能调用”：不会 retroactive 改变已经开始的回合。
-- “CLI 工具注册表关了，`myagents` 也不能用”：官方 CLI 始终可用。
 - “媒体路径出现在文本里就算附件成功”：还要能在工具结果中打开或预览真实文件。

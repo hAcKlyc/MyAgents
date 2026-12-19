@@ -1,5 +1,13 @@
 /** Version shared with Rust's SYSTEM_SKILLS_VERSION contract. */
-export const SYSTEM_SKILLS_VERSION = '69';
+export const SYSTEM_SKILLS_VERSION = '70';
+
+/** Obsolete bundle entries only. User skills can reuse these names. */
+export const RETIRED_SYSTEM_SKILLS: readonly string[] = [
+  'myagents-sensor',
+  'task-alignment',
+  'task-implement',
+  'tool-creator',
+];
 
 /**
  * Canonical Skill names that are part of MyAgents' always-available runtime

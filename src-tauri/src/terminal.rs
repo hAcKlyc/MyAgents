@@ -405,7 +405,7 @@ fn default_shell() -> String {
 /// Inject environment variables into the terminal shell process.
 ///
 /// This ensures the terminal has access to:
-/// 1. App-owned CLI launchers and registered tool shims
+/// 1. App-owned CLI launchers and existing legacy tool shims
 /// 2. Proxy configuration (NO_PROXY protects localhost)
 /// 3. Bundled Bun and Node.js (same PATH as SDK subprocesses)
 fn inject_terminal_env(cmd: &mut CommandBuilder, app: &AppHandle, sidecar_port: Option<u16>) {
@@ -413,7 +413,7 @@ fn inject_terminal_env(cmd: &mut CommandBuilder, app: &AppHandle, sidecar_port: 
     // npm/AppData/inherited commands with the same name.
     let mut extra_paths: Vec<String> = Vec::new();
 
-    // ~/.myagents/bin (CLI launchers and registered tools)
+    // ~/.myagents/bin (CLI launchers)
     if let Some(home) = dirs::home_dir() {
         let cli_bin = home.join(".myagents").join("bin");
         extra_paths.push(cli_bin.to_string_lossy().into());

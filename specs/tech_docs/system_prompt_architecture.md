@@ -9,14 +9,14 @@
 - MyAgents 产品级 system prompt append 的分层、场景选择和预设片段矩阵；
 - 工作区指令文件与产品级 Prompt 的边界；
 - 各 Runtime 的投送方式和 Session 生命周期约定；
-- CLI 能力提示、用户注册工具与真实工具/Skill 接口的边界。
+- CLI 能力提示与真实工具/Skill 接口的边界。
 
 以下协议的正文由各自专篇维护，本文不重复复制：
 
 - 每轮隐藏消息的 envelope、badge、可见正文（visible tail）与逐轮 `CHANNEL_CONTEXT` 细节，见 [`system_reminder_protocol.md`](./system_reminder_protocol.md)；
 - Space IssueDelivery 内部的 Registered Agent 提示词规范，见 [`space_issue_delivery_protocol.md`](./space_issue_delivery_protocol.md)；
 - 各 Runtime 原生协议与启动参数，见 [`multi_agent_runtime.md`](./multi_agent_runtime.md)；
-- `myagents` CLI 命令规范、工具注册表与实验开关，见 [`cli_architecture.md`](./cli_architecture.md)。
+- `myagents` CLI 命令规范与调用权限，见 [`cli_architecture.md`](./cli_architecture.md)。
 
 模板原文、注入条件和 Runtime 参数以当前代码、类型与测试为准；本文聚焦职责划分、边界与数据流。
 
@@ -61,7 +61,6 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 - `channelBound` / `isPrimarySession`：由 Rust 精确绑定结果提供的渠道绑定标记与主对话标记；
 - `workspaceDirectories` / `workspaceWorkersPrompt`：主目录与关联目录快照、工作区工作 Agent（Worker Agent）清单；
 - `cliToolsEnabled`：是否追加稳定的 MyAgents CLI 能力提示（当前内置与外部 Runtime 均传 `true`）；
-- `userCliToolsEnabled`：是否注入用户注册的 CLI 工具（受实验开关控制）；
 - `enabledOfficialToolIds`：当前 Session 实际启用的官方 CLI 工具集合。
 
 所有模板直接内联在 TypeScript 源码中，不从运行时文件系统读取，确保单文件打包产物与源码保持一致。
@@ -91,7 +90,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | L1 基础身份 | MyAgents 身份、当前 Runtime、`~/.myagents` 目录、时间校验要求 | 始终包含 |
 | L2 交互渠道 | 静态渠道概念与固定发送规则；逐轮事实由 `CHANNEL_CONTEXT` 提供 | 仅在精确渠道绑定存在时加载，不按桌面 Tab 猜测 |
 | L3 场景与产品交互 | Task、Heartbeat、主对话、Registered Agent、浮球、Widget、Session 协作、工作 Agent | 按场景与条件叠加 |
-| L4 CLI 能力发现 | Task、Goal、Record、Vision、Speech、用户注册工具 | 按场景与功能开关叠加 |
+| L4 CLI 能力发现 | Task、Goal、Record、Vision、Speech | 按场景与功能开关叠加 |
 
 ### 当前预设片段矩阵
 
@@ -115,7 +114,6 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `<myagents-cli-record>` | 仅在用户明确要求「记一下」时保存文字 Record | `desktop` 以及私聊 `im` / `agent-channel` |
 | `<myagents-cli-vision>` | 当前模型不支持读图时调用图片理解 CLI | Session 启用 `image-understanding` 官方工具 |
 | `<myagents-cli-speech>` | 本地音视频附件转写及 `myagents-speech-recognition` Skill 路由 | Session 启用 `speech-recognition` 官方工具 |
-| `<myagents-user-tools>` | 用户注册 CLI 工具名称、摘要与发现命令 | 实验开关开启且注册表存在已启用工具 |
 
 `cron` 与 `registeredAgent` 保持各自场景边界：即便存在渠道绑定，也不会注入 Widget、Record 或 Goal 的桌面能力提示。
 
@@ -125,14 +123,11 @@ System Prompt 的职责是让模型在合适时机意识到可用能力，而非
 
 1. 稳定产品能力仅注入触发条件、高代价边界和发现命令。
 2. 完整参数与文档由模型按需运行 `myagents <topic> readme` 或 `--help` 获取。
-3. 用户注册工具只注入已启用工具的名称与简介；实际执行由 `~/.myagents/bin` 轻量启动器和工具目录负责。
-4. 用户工具最多展开 `CLI_TOOL_PROMPT_MAX_TOOLS` 项，超出部分降级为 `myagents tool list` 指引；每条简介也设长度上限，防止挤占上下文。
-5. 注册表读取基于 `mtime + size` 缓存。开关或注册表变更只影响下一次 Session 创建或 pre-warm，不回改运行中 Session 的 Prompt。
 
 Prompt 中提及某项能力并不代表对应工具已注册或已授权：
 
 - SDK 内置工具、MCP 工具与 Codex dynamic tools 的 schema 由各自 Runtime 和 Session 配置提供。
-- 工具是否可见、能否执行，由工具注册表、权限策略、hook 与 adapter 共同校验，不能仅靠 Prompt 文案充当权限控制。
+- 工具是否可见、能否执行，由 Runtime 的工具定义、权限策略、hook 与 adapter 共同校验，不能仅靠 Prompt 文案充当权限控制。
 - Skill 正文由 Runtime 的 Skill 机制按需加载；Prompt 可引导调用必需的 system Skill，但不得复制整份 `SKILL.md`。
 - `.claude/agents/*.md` 的正文是委派子 Agent 时的角色 Prompt，不属于本节的全局产品 append。
 
@@ -265,7 +260,6 @@ Task 智能讨论遵循「薄 reminder + 应用内置 Skill」的分工：`TASK_
 | `src/server/system-prompt-cli-tools.ts` | 稳定 CLI 能力、Widget、Session 协作等 Prompt 片段 |
 | `src/shared/channelPrompt.ts` | 固定渠道身份原则、统一发送与澄清提示模板 |
 | `src/server/session-engine/workspace-workers-cursor.ts` | 工作区工作 Agent 初始清单生成与续轮增量同步 |
-| `src/server/utils/cli-tools-registry.ts` | 用户 CLI 工具注册表的 Prompt 生成与缓存 |
 | `src/server/agent-session.ts` | Builtin SDK `systemPrompt.append` 投送与常驻 Query 生命周期 |
 | `src/server/runtimes/external-session.ts` | 外部与集成 Runtime 的统一组装、工作区指令合并及专属补充 |
 | `src/server/runtimes/workspace-instructions.ts` | Codex / Antigravity 指令兼容去重、DSH companion 收集与安全上限 |
@@ -277,4 +271,3 @@ Task 智能讨论遵循「薄 reminder + 应用内置 Skill」的分工：`TASK_
 | `src/renderer/components/SystemPromptsPanel.tsx` | 工作区 `CLAUDE.md` / rules 用户编辑界面 |
 | `src/server/system-prompt.unit.test.ts` | 场景级产品 Prompt 与 DSH snapshot 回归测试 |
 | `src/server/system-prompt-cli-tools.unit.test.ts` | CLI 能力条件矩阵回归测试 |
-| `src/server/utils/cli-tools-registry.unit.test.ts` | 用户工具注册表生成与预算上限测试 |

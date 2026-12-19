@@ -560,6 +560,20 @@ describe("production external CLI Session collaboration routing", () => {
 });
 
 
+describe("retired CLI tool registry", () => {
+  it("removes every tool route even for an authenticated internal caller", async () => {
+    for (const action of ["list", "info", "add", "remove", "enable", "disable", "readme", "env"]) {
+      const path = `/api/admin/tool/${action}`;
+      const response = await fetch(`http://127.0.0.1:${hosts.global.port}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [INTERNAL_CLI_TOKEN_HEADER]: internalToken },
+        body: "{}",
+      });
+      expect(await response.json()).toMatchObject({ success: false, error: `Unknown admin route: ${path}` });
+    }
+  });
+});
+
 describe("shipped channel CLI through the production Session router", () => {
   it("discovers only the CLI channel entrypoint in the shipped readme", async () => {
     const { stdout } = await run(process.execPath, [cliBundle, "im", "readme", "--json"], {

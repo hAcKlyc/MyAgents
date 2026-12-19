@@ -47,7 +47,6 @@ function compileManagedCodexExtensionSnapshot(
       rootPath: input.userConfigRoot
         ? join(input.userConfigRoot, 'skills')
         : join(input.workspacePath, '.test-global-skills'),
-      cliToolRegistryEnabled: true,
     });
   return compileManagedCodexExtensionSnapshotWithInventory({
     ...input,
@@ -428,7 +427,6 @@ describe('Managed Codex extension compiler', () => {
     write(skillPath, admitted);
     const globalSkillInventory = createGlobalSkillInventorySnapshot({
       rootPath: join(userRoot, 'skills'),
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
     const inventoryEntry = globalSkillInventory.entries.find(entry => entry.folderName === 'review');
@@ -490,7 +488,6 @@ describe('Managed Codex extension compiler', () => {
     );
     const globalSkillInventory = createGlobalSkillInventorySnapshot({
       rootPath: join(userRoot, 'skills'),
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
     const healthyEntry = globalSkillInventory.entries.find(entry => entry.folderName === 'healthy');

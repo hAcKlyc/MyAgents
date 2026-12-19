@@ -68,12 +68,11 @@ AI 的 Bash 工具需尊重用户本地开发环境，`buildClaudeSessionEnv()` 
 
 不设置会干扰 nvm 的全局 `npm_config_prefix`；系统 Node 失败时不自动切换内置 Node。
 
-### 外部 Runtime、应用内终端与用户注册工具
+### 外部 Runtime 与应用内终端
 
 - **外部 Runtime（Claude Code / Codex 等）**：环境经 `runtimes/env-utils.ts::getShellEnv()`。macOS / Linux 按「用户交互登录 Shell PATH → 继承 PATH → 常见备用目录」合并，Windows 按「继承 PATH → 备用目录」合并，保留用户目录顺序。检测、查询与启动前须先等待 `ensureShellPath()` 完成（异步 5 秒超时，不阻塞 Sidecar 启动），再用同一份 env 解析 CLI 绝对路径；Rust `system_binary` 遵循相同规则，并通过 `src/shared/fixtures/runtime-search-path.json` 锁定一致。已运行 Sidecar 保留启动时快照，点击「重新检测」可刷新供新 Sidecar 继承。
 - **CC SessionStart forwarder**：使用当前 Sidecar 的 `process.execPath`（按 Bash 参数安全引用并显式声明 hook shell），兼容旧版 command-hook 协议，不改变外部 Runtime 的 AI Shell PATH。
 - **应用内 PTY 终端**：由 `src-tauri/src/terminal.rs::inject_terminal_env()` 注入（`~/.myagents/bin` → 应用资源目录 → 内置 Node → 继承 PATH），随后终端 Shell 初始化脚本仍可重排。
-- **用户工具（`myagents tool add`）**：POSIX 启动器使用 `#!/usr/bin/env node`；Windows shim 优先写入时的内置 Node 绝对路径，失效后回退 PATH。
 
 ### Task command Detector
 

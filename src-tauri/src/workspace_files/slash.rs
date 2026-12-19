@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::path_safety::validate_external_read_path;
-use super::skills_config::{
-    is_required_system_skill, read_cli_tool_registry_enabled, read_disabled_list,
-};
+use super::skills_config::{is_required_system_skill, read_disabled_list};
 
 // These are *text-insertion* builtins: selecting one inserts `/name ` and the
 // text is sent to the AI/CLI. Do NOT add UI-action commands here (e.g. `loop`,
@@ -95,7 +93,7 @@ pub async fn cmd_list_slash_commands(workspace: String) -> Result<SlashCommandsR
     let home_dir = dirs::home_dir().ok_or_else(|| "home dir unavailable".to_string())?;
     let myagents_root = home_dir.join(".myagents");
 
-    let disabled = disabled_skill_names_for_slash(&myagents_root);
+    let disabled = read_disabled_list(&myagents_root);
 
     let mut commands: Vec<SlashCommand> = Vec::new();
 
@@ -162,16 +160,6 @@ pub async fn cmd_list_slash_commands(workspace: String) -> Result<SlashCommandsR
         commands: unique,
         global_skill_folder_names,
     })
-}
-
-fn disabled_skill_names_for_slash(myagents_root: &Path) -> Vec<String> {
-    let mut disabled = read_disabled_list(myagents_root);
-    if !read_cli_tool_registry_enabled(myagents_root)
-        && !disabled.iter().any(|name| name == "tool-creator")
-    {
-        disabled.push("tool-creator".to_string());
-    }
-    disabled
 }
 
 const MAX_COMMAND_SCAN_DEPTH: usize = 8;
@@ -944,33 +932,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_skill_names_include_tool_creator_when_cli_tool_registry_gate_is_off() {
-        let root = make_test_workspace("slash_gate_off_home").join(".myagents");
-        fs::create_dir_all(&root).unwrap();
-
-        let disabled = disabled_skill_names_for_slash(&root);
-
-        assert!(disabled.iter().any(|name| name == "tool-creator"));
-        let _ = fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
-    fn disabled_skill_names_do_not_include_tool_creator_when_cli_tool_registry_gate_is_on() {
-        let root = make_test_workspace("slash_gate_on_home").join(".myagents");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("config.json"),
-            r#"{"cliToolRegistryEnabled":true}"#,
-        )
-        .unwrap();
-
-        let disabled = disabled_skill_names_for_slash(&root);
-
-        assert!(!disabled.iter().any(|name| name == "tool-creator"));
-        let _ = fs::remove_dir_all(root.parent().unwrap());
-    }
-
-    #[test]
     fn disabled_skill_names_keep_required_system_skills_available() {
         let root = make_test_workspace("slash_required_home").join(".myagents");
         fs::create_dir_all(&root).unwrap();
@@ -980,7 +941,7 @@ mod tests {
         )
         .unwrap();
 
-        let disabled = disabled_skill_names_for_slash(&root);
+        let disabled = read_disabled_list(&root);
 
         for name in [
             "myagents-memory-update",

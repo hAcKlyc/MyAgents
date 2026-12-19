@@ -88,41 +88,9 @@ myagents mcp oauth revoke <id>                          # 撤销授权
 - "X 工具用不了，是不是登录过期了" → `mcp oauth status <id>`，过期就重跑 `oauth start`
 - "给 fetch 加个 API Key 环境变量" → `mcp env fetch set FETCH_API_KEY=sk-xxx`
 
-### CLI 工具注册表（tool）
-
-这是实验功能，默认关闭。使用前先运行 `myagents tool --help`：
-
-- 如果 help 提示去「设置 → 关于 → 实验室 → CLI 工具注册表」开启，说明当前会话不能创建、注册或管理用户 CLI 工具；不要继续尝试 `tool-creator` / `myagents tool add`，转而完成一次性任务或请用户打开实验开关。
-- 如果 help 返回完整 `list/add/remove/env` 用法，才按下面流程处理。
-
-注册的 CLI 工具会投 shim 到 `~/.myagents/bin/`（全 runtime + 终端的 PATH 上），
-description 自动注入所有新 session 的上下文——未来的 AI 会自己发现并使用它。
-**写一个新工具**用 `tool-creator` skill（钉死 Agent-CLI 契约：非交互 / 退出码 /
---json / readme 子命令 / ≤800 字 description）；这里只管注册与管理。
-
-```bash
-myagents tool list                       # 注册表总览（含 enabled 状态 + 缺失 env key）
-myagents tool add <dir>                  # 注册（dir 须含 tool.json + 入口脚本；不在
-                                         #  ~/.myagents/tools/ 下会自动拷入）[--dry-run]
-myagents tool info <name>                # 看 manifest + enabled + 缺失 env
-myagents tool enable <name>              # 进新 session 的上下文
-myagents tool disable <name>             # 从上下文隐藏（shim 仍在 PATH，可手动调）
-myagents tool remove <name> [--purge]    # 反注册（--purge 连工具目录一起删）
-myagents tool env <name> set KEY=val     # 设 per-tool 环境变量（API key；工具启动时读）
-myagents tool env <name> get             # 读（值已脱敏）
-myagents tool env <name> delete KEY      # 删
-```
-
-**何时用：**
-- 用户说"把这个脚本/能力注册成工具、以后直接用" → 先走 `tool-creator` skill 把它规范化，再 `tool add`
-- "我有哪些自己的工具" → `tool list`
-- 工具报缺 API key（退出码 3）→ `tool env <name> set KEY=<用户提供的值>`
-- 注册名撞系统命令会被打回（`~/.myagents/bin` 在 PATH 前列，重名会遮蔽系统命令）→ 换带领域前缀的名字
-- 注册成功后 MUST 在回复中告知用户：工具名 + 干什么 + 可在 技能与工具 → 工具 管理
-
 ### 官方图片理解工具（vision）
 
-这是 MyAgents 内置官方 CLI 工具，不属于 MCP，也不属于用户注册 `tool` 实验功能。它用于在当前会话启用“图片理解”工具时，让不支持多模态的主模型把本地工作区图片交给用户在「技能与工具 → 工具」里配置好的读图模型分析。
+这是 MyAgents 内置官方 CLI 工具。它用于在当前会话启用“图片理解”工具时，让不支持多模态的主模型把本地工作区图片交给用户在「技能与工具 → 工具」里配置好的读图模型分析。
 
 ```bash
 myagents vision readme

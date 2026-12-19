@@ -179,12 +179,6 @@ export interface AdminAppConfig {
   mcpEnabledServers?: string[];
   mcpServerEnv?: Record<string, Record<string, string>>;
   mcpServerArgs?: Record<string, string[]>;
-  // CLI tool registry (PRD 0.2.36): per-tool env (API keys etc.), same shape as
-  // mcpServerEnv. Read at launch by the ~/.myagents/bin shims — env changes
-  // need no shim rewrite.
-  cliToolEnv?: Record<string, Record<string, string>>;
-  // Experimental gate for user-registered CLI tools. Omitted means disabled.
-  cliToolRegistryEnabled?: boolean;
   // MyAgents official CLI tools
   enabledOfficialToolIds?: OfficialToolId[];
   officialToolSettings?: OfficialToolSettings;
@@ -360,12 +354,6 @@ export function assertNoRecoverableAgentWorkspace(
 
 type AuthorityReadOptions = { requireExisting?: boolean };
 type ConfigWriteOptions = AuthorityReadOptions & { preserveRecoveryFiles?: boolean };
-
-export function isCliToolRegistryEnabled(
-  config: AdminAppConfig = loadConfig(),
-): boolean {
-  return config.cliToolRegistryEnabled === true;
-}
 
 /**
  * Cross-process serialized read-modify-write on config.json.

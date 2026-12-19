@@ -27,6 +27,7 @@ pub const CLI_BOOTSTRAP_ARG: &str = "--myagents-cli-entry";
 const CLI_COMMANDS: &[&str] = &[
     "mcp", "vision", "model", "agent", "runtime", "config", "status", "reload", "version", "cron",
     "goal", "plugin", "skill", "task", "thought", "im", "session", "widget", "space", "diagnose",
+    // Route retired direct invocations to the CLI error path instead of opening a window.
     "tool",
 ];
 
@@ -830,6 +831,7 @@ mod tests {
     fn direct_binary_groups_remain_backwards_compatible() {
         assert!(is_cli_mode(&["--version".to_string()]));
         assert!(is_cli_mode(&["mcp".to_string(), "list".to_string()]));
+        assert!(is_cli_mode(&["tool".to_string(), "list".to_string()]));
         assert!(!is_cli_mode(&["myagents://open".to_string()]));
     }
 

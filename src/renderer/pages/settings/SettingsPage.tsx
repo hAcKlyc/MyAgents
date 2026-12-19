@@ -5081,12 +5081,8 @@ function SettingsPage({
           </div>
         )}
 
-        {/* 工具箱 section（原 MCP tab 原位改造，PRD 0.2.36：section id 保持 'mcp' 深链接零迁移）。
-                    纵向两分区：MCP（现状内容）+ CLI 工具（注册表）。视觉以
-                    specs/playgrounds/toolbox_settings_tab.html 定稿版为准。 */}
         {activeSection === 'mcp' && (
           <ToolboxSection
-            cliToolRegistryEnabled={config.cliToolRegistryEnabled}
             mcpServers={mcpServers}
             mcpEnabledIds={mcpEnabledIds}
             mcpEnabling={mcpEnabling}
@@ -6128,38 +6124,6 @@ function SettingsPage({
                     <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
                       config.teamAiPanelEnabled === true ? 'translate-x-5' : 'translate-x-0'
                     }`} />
-                  </button>
-                </div>
-
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('about.cliRegistryTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('about.cliRegistryDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() =>
-                      updateConfig({
-                        cliToolRegistryEnabled:
-                          config.cliToolRegistryEnabled !== true,
-                      })
-                    }
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.cliToolRegistryEnabled === true
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.cliToolRegistryEnabled === true
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
-                      }`}
-                    />
                   </button>
                 </div>
               </div>

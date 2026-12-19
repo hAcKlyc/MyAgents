@@ -1,12 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { IMAGE_UNDERSTANDING_TOOL_ID, SPEECH_RECOGNITION_TOOL_ID } from '../shared/official-tools';
 import type { InteractionScenario } from './system-prompt';
-
-vi.mock('./utils/cli-tools-registry', () => ({
-  getUserToolsPromptSection: () => '<myagents-user-tools>registered</myagents-user-tools>',
-}));
-
-const { buildCliToolsAppend, buildSessionInboxSection } = await import('./system-prompt-cli-tools');
-const { IMAGE_UNDERSTANDING_TOOL_ID, SPEECH_RECOGNITION_TOOL_ID } = await import('../shared/official-tools');
+import { buildCliToolsAppend, buildSessionInboxSection } from './system-prompt-cli-tools';
 
 describe('buildCliToolsAppend', () => {
   it('discovers local capabilities and local/network collaboration without conflating Task or permission scope', () => {
@@ -37,8 +32,8 @@ describe('buildCliToolsAppend', () => {
     expect(text).toContain('Treat them as system-delivered');
   });
 
-  it('keeps stable CLI capabilities while user-registered tools are gated off', () => {
-    const text = buildCliToolsAppend({ type: 'desktop' }, { includeUserTools: false });
+  it('exposes product commands without the retired user tools section', () => {
+    const text = buildCliToolsAppend({ type: 'desktop' });
 
     expect(text).toContain('<myagents-cli-task-automation>');
     expect(text).toContain('myagents-task-automation');
@@ -58,11 +53,9 @@ describe('buildCliToolsAppend', () => {
   it('injects Goal Mode into private user-facing channel prompts', () => {
     const imText = buildCliToolsAppend(
       { type: 'im', platform: 'feishu', sourceType: 'private' },
-      { includeUserTools: false },
     );
     const channelText = buildCliToolsAppend(
       { type: 'agent-channel', platform: 'feishu', sourceType: 'private' },
-      { includeUserTools: false },
     );
 
     expect(imText).toContain('<myagents-cli-goal>');
@@ -74,19 +67,15 @@ describe('buildCliToolsAppend', () => {
   it('does not inject Goal Mode into headless or semi-open prompts', () => {
     const cronText = buildCliToolsAppend(
       { type: 'cron', taskId: 'task-1', intervalMinutes: 5, aiCanExit: true },
-      { includeUserTools: false },
     );
     const registeredAgentText = buildCliToolsAppend(
       { type: 'registeredAgent', platform: 'space', spaceId: 'space-1', registeredAgentId: 'ra-1' },
-      { includeUserTools: false },
     );
     const imGroupText = buildCliToolsAppend(
       { type: 'im', platform: 'feishu', sourceType: 'group' },
-      { includeUserTools: false },
     );
     const agentChannelGroupText = buildCliToolsAppend(
       { type: 'agent-channel', platform: 'feishu', sourceType: 'group' },
-      { includeUserTools: false },
     );
 
     expect(cronText).not.toContain('<myagents-cli-goal>');
@@ -132,14 +121,8 @@ describe('buildCliToolsAppend', () => {
     }
   });
 
-  it('includes user-registered CLI tools only when explicitly enabled', () => {
-    const text = buildCliToolsAppend({ type: 'desktop' }, { includeUserTools: true });
-
-    expect(text).toContain('<myagents-user-tools>registered</myagents-user-tools>');
-  });
-
   it('does not inject official image understanding by default', () => {
-    const text = buildCliToolsAppend({ type: 'desktop' }, { includeUserTools: false });
+    const text = buildCliToolsAppend({ type: 'desktop' });
 
     expect(text).not.toContain('<myagents-cli-vision>');
   });
@@ -147,7 +130,7 @@ describe('buildCliToolsAppend', () => {
   it('injects official image understanding when the session enables it', () => {
     const text = buildCliToolsAppend(
       { type: 'desktop' },
-      { includeUserTools: false, enabledOfficialToolIds: [IMAGE_UNDERSTANDING_TOOL_ID] },
+      { enabledOfficialToolIds: [IMAGE_UNDERSTANDING_TOOL_ID] },
     );
 
     expect(text).toContain('<myagents-cli-vision>');
@@ -162,7 +145,7 @@ describe('buildCliToolsAppend', () => {
   it('injects only the thin speech discovery hint when the session authorizes it', () => {
     const text = buildCliToolsAppend(
       { type: 'desktop' },
-      { includeUserTools: false, enabledOfficialToolIds: [SPEECH_RECOGNITION_TOOL_ID] },
+      { enabledOfficialToolIds: [SPEECH_RECOGNITION_TOOL_ID] },
     );
 
     expect(text).toContain('<myagents-cli-speech>');

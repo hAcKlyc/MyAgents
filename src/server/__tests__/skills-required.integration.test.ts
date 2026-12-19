@@ -84,7 +84,7 @@ describe('required system skill API contract', () => {
     mkdirSync(projectSkills, { recursive: true });
     mkdirSync(join(scratch, 'tmp'), { recursive: true });
 
-    for (const name of [...REQUIRED_SYSTEM_SKILLS, OPTIONAL_SYSTEM_SKILL, 'cuse', 'tool-creator', 'user-skill']) {
+    for (const name of [...REQUIRED_SYSTEM_SKILLS, OPTIONAL_SYSTEM_SKILL, 'cuse', 'user-skill']) {
       writeSkill(userSkills, name);
     }
     writeSkill(projectSkills, 'local-skill');
@@ -174,12 +174,6 @@ describe('required system skill API contract', () => {
         body: JSON.stringify({ folderName: 'does-not-exist', enabled: true }),
       });
       expect(missingToggle.status).toBe(404);
-      const toolCreatorEnable = await fetch(`${baseUrl}/api/skill/toggle-enable`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folderName: 'tool-creator', enabled: true }),
-      });
-      expect(toolCreatorEnable.status).toBe(409);
-      expect(byFolder((await (await fetch(`${baseUrl}/api/skills?scope=user`)).json() as SkillsListResponse).skills, 'tool-creator').enabled).toBe(false);
       const projectToggle = await fetch(`${baseUrl}/api/project-capability/toggle`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentDir: workspace, capabilityId: 'project:skill:local-skill', enabled: false }),

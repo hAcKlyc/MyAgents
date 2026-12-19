@@ -1,6 +1,6 @@
 # 实验门控与功能入口诊断
 
-使用场景：功能入口、设置项、Runtime、CLI 工具注册表或 Team Space 看不到。
+使用场景：功能入口、设置项、Runtime或 Team Space 看不到。
 
 先读 `/myagents-docs/references/settings-safety.md`。实验功能不可见通常是正常门控；只有满足门控后仍不出现才进入 Bug 诊断。
 
@@ -27,18 +27,6 @@ myagents runtime list --json
 myagents agent show <agent-id> --json
 node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "runtimeSource|defaultIntegratedRuntime|integrated-dsh|managed-provider|codex-sub" | tail -120
 ```
-
-## CLI 工具注册表
-
-- 设置：设置 → 关于 → 实验室 → CLI 工具注册表
-- 字段：`cliToolRegistryEnabled`，默认关闭
-- 关闭时用户 CLI Tool 与 `tool-creator` 不注入；稳定内置 `myagents` CLI 不受影响
-
-```bash
-myagents tool --help
-```
-
-若关闭，help 只显示开启指引属于正常行为。开启后当前 Session 仍看不到工具描述时，再核对 Session 刷新边界和 tool registry sync。
 
 ## 协作空间 / Team Space
 

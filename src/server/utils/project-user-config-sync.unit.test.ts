@@ -59,12 +59,12 @@ describe('project-user-config-sync', () => {
     const movedWorkspace = `${workspace}-moved`;
     renameSync(workspace, movedWorkspace);
 
-    expect(trySyncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(false);
+    expect(trySyncProjectUserConfigFiles(workspace).changed).toBe(false);
     expect(existsSync(workspace)).toBe(false);
     expect(existsSync(join(movedWorkspace, '.claude'))).toBe(false);
 
     renameSync(movedWorkspace, workspace);
-    expect(syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(true);
+    expect(syncProjectUserConfigFiles(workspace).changed).toBe(true);
     expect(lstatSync(join(workspace, '.claude', 'skills', 'review-helper')).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(workspace, '.claude', 'commands', 'review.md')).isSymbolicLink()).toBe(true);
   });
@@ -76,7 +76,7 @@ describe('project-user-config-sync', () => {
     renameSync(workspace, replacement);
     symlinkSync(replacement, workspace, 'dir');
 
-    expect(trySyncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true }).changed).toBe(false);
+    expect(trySyncProjectUserConfigFiles(workspace).changed).toBe(false);
     expect(existsSync(join(replacement, '.claude'))).toBe(false);
   });
 
@@ -84,12 +84,30 @@ describe('project-user-config-sync', () => {
     const { home, workspace } = makeEnv();
     writeUserSkill(home, 'review-helper');
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     const linkPath = join(workspace, '.claude', 'skills', 'review-helper');
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
     expect(existsSync(join(linkPath, 'SKILL.md'))).toBe(true);
     expect(getMyAgentsUserDir()).toBe(join(home, '.myagents'));
+  });
+
+  it('cleans the old tool-creator link after system skill retirement without claiming a project copy', () => {
+    const { home, workspace } = makeEnv();
+    writeFileSync(join(home, '.myagents', 'config.json'), JSON.stringify({ cliToolRegistryEnabled: true }));
+    writeUserSkill(home, 'tool-creator');
+    syncProjectUserConfigFiles(workspace);
+    const projected = join(workspace, '.claude', 'skills', 'tool-creator');
+    expect(lstatSync(projected).isSymbolicLink()).toBe(true);
+
+    rmSync(join(home, '.myagents', 'skills', 'tool-creator'), { recursive: true });
+    syncProjectUserConfigFiles(workspace);
+    expect(lstatSync(projected, { throwIfNoEntry: false })).toBeUndefined();
+
+    mkdirSync(projected);
+    writeFileSync(join(projected, 'SKILL.md'), 'project-owned');
+    syncProjectUserConfigFiles(workspace);
+    expect(readFileSync(join(projected, 'SKILL.md'), 'utf8')).toBe('project-owned');
   });
 
   it('keeps the Cuse CLI and references together and preserves disable across content updates', () => {
@@ -101,20 +119,20 @@ describe('project-user-config-sync', () => {
     const binary = process.platform === 'win32' ? 'cuse.exe' : 'cuse';
     writeFileSync(join(source, 'scripts', binary), 'native CLI');
     writeFileSync(join(source, 'references', 'setup.md'), 'setup');
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     const projected = join(workspace, '.claude', 'skills', 'cuse');
     expect(readFileSync(join(projected, 'scripts', binary), 'utf8')).toBe('native CLI');
     expect(readFileSync(join(projected, 'references', 'setup.md'), 'utf8')).toBe('setup');
     const config = join(home, '.myagents', 'skills-config.json');
     writeFileSync(config, JSON.stringify({ disabled: ['cuse'] }));
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     expect(existsSync(projected)).toBe(false);
     writeFileSync(join(source, 'scripts', binary), 'updated CLI');
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     expect(existsSync(projected)).toBe(false);
     expect(JSON.parse(readFileSync(config, 'utf8')).disabled).toEqual(['cuse']);
     writeFileSync(config, JSON.stringify({ disabled: [] }));
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     expect(readFileSync(join(projected, 'scripts', binary), 'utf8')).toBe('updated CLI');
   });
 
@@ -122,14 +140,14 @@ describe('project-user-config-sync', () => {
     const { home, workspace } = makeEnv();
     writeUserSkill(home, 'review-helper');
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     const linkPath = join(workspace, '.claude', 'skills', 'review-helper');
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
 
     const configPath = join(home, '.myagents', 'skills-config.json');
     writeFileSync(configPath, JSON.stringify({ disabled: ['review-helper'] }));
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     expect(existsSync(linkPath)).toBe(false);
   });
@@ -149,7 +167,7 @@ describe('project-user-config-sync', () => {
       JSON.stringify({ disabled: [...required, 'prompt-writer'] }),
     );
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     for (const name of required) {
       const linkPath = join(workspace, '.claude', 'skills', name);
@@ -165,7 +183,7 @@ describe('project-user-config-sync', () => {
     mkdirSync(projectSkillDir, { recursive: true });
     writeFileSync(join(projectSkillDir, 'SKILL.md'), 'project-owned');
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     expect(lstatSync(projectSkillDir).isSymbolicLink()).toBe(false);
     expect(readFileSync(join(projectSkillDir, 'SKILL.md'), 'utf-8')).toBe('project-owned');
   });
@@ -174,7 +192,7 @@ describe('project-user-config-sync', () => {
     const { home, workspace } = makeEnv();
     const globalName = 'review-helper';
     writeUserSkill(home, globalName);
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     const globalLink = join(workspace, '.claude', 'skills', globalName);
     expect(lstatSync(globalLink).isSymbolicLink()).toBe(true);
 
@@ -210,7 +228,6 @@ describe('project-user-config-sync', () => {
     };
 
     const result = syncProjectUserConfigFiles(workspace, {
-      cliToolRegistryEnabled: true,
       capabilitySnapshot,
     });
 
@@ -229,7 +246,7 @@ describe('project-user-config-sync', () => {
       join(globalSkill, 'SKILL.md'),
       `---\nname: ${canonicalName}\ndescription: Global review\n---\n`,
     );
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
     const projectSkillsDir = join(workspace, '.claude', 'skills');
     const staleGlobalLink = join(projectSkillsDir, globalFolder);
     expect(lstatSync(staleGlobalLink).isSymbolicLink()).toBe(true);
@@ -247,7 +264,6 @@ describe('project-user-config-sync', () => {
     const result = (() => {
       try {
         return syncProjectUserConfigFiles(workspace, {
-          cliToolRegistryEnabled: true,
           capabilitySnapshot,
         });
       } finally {
@@ -268,7 +284,7 @@ describe('project-user-config-sync', () => {
     symlinkSync(join(home, '.myagents', 'skills', 'missing-old-skill'), linkPath, 'dir');
     expect(existsSync(linkPath)).toBe(false);
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(linkPath, 'SKILL.md'), 'utf-8')).toContain('review-helper');
@@ -278,7 +294,7 @@ describe('project-user-config-sync', () => {
     const { home, workspace } = makeEnv();
     writeUserCommand(home, 'ship-it');
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     const linkPath = join(workspace, '.claude', 'commands', 'ship-it.md');
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
@@ -294,7 +310,6 @@ describe('project-user-config-sync', () => {
     const capabilitySnapshot = resolveEffectiveProjectCapabilities(workspace);
 
     const result = trySyncProjectUserConfigFiles(workspace, {
-      cliToolRegistryEnabled: true,
       capabilitySnapshot,
     });
 
@@ -309,12 +324,12 @@ describe('project-user-config-sync', () => {
     const { home, workspace } = makeEnv();
     writeUserSkill(home, 'review-helper');
     writeUserCommand(home, 'ship-it');
-    const first = syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    const first = syncProjectUserConfigFiles(workspace);
     const skillLink = join(workspace, '.claude', 'skills', 'review-helper');
     const commandLink = join(workspace, '.claude', 'commands', 'ship-it.md');
     const before = { skill: lstatSync(skillLink).ino, command: lstatSync(commandLink).ino };
 
-    const second = syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    const second = syncProjectUserConfigFiles(workspace);
 
     expect(first.changed).toBe(true);
     expect(second.changed).toBe(false);
@@ -332,7 +347,7 @@ describe('project-user-config-sync', () => {
     symlinkSync(join(globalSkills, 'real-skill'), join(globalSkills, 'inside-alias'), 'dir');
     symlinkSync(outsideSkill, join(globalSkills, 'outside-alias'), 'dir');
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     expect(existsSync(join(workspace, '.claude', 'skills', 'real-skill'))).toBe(true);
     expect(existsSync(join(workspace, '.claude', 'skills', 'inside-alias'))).toBe(false);
@@ -352,7 +367,6 @@ describe('project-user-config-sync', () => {
     const capabilitySnapshot = resolveEffectiveProjectCapabilities(workspace);
 
     syncProjectUserConfigFiles(workspace, {
-      cliToolRegistryEnabled: true,
       capabilitySnapshot,
     });
 
@@ -371,7 +385,6 @@ describe('project-user-config-sync', () => {
     symlinkSync(damaged, link, 'dir');
 
     const result = syncProjectUserConfigFiles(workspace, {
-      cliToolRegistryEnabled: true,
     });
 
     expect(result.changed).toBe(true);
@@ -388,7 +401,7 @@ describe('project-user-config-sync', () => {
     symlinkSync(join(home, '.myagents', 'commands', 'missing-old-command.md'), linkPath);
     expect(existsSync(linkPath)).toBe(false);
 
-    syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    syncProjectUserConfigFiles(workspace);
 
     expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(linkPath, 'utf-8')).toBe('# ship-it\n');
@@ -405,7 +418,7 @@ describe('project-user-config-sync', () => {
     const linkPath = join(projectSkillsDir, 'review-helper');
     symlinkSync(foreignTarget, linkPath, 'dir');
 
-    const result = syncProjectUserConfigFiles(workspace, { cliToolRegistryEnabled: true });
+    const result = syncProjectUserConfigFiles(workspace);
     expect(readFileSync(join(linkPath, 'SKILL.md'), 'utf8')).toBe('foreign-project-skill');
     expect(result.unavailableSkillNames).toContain('review-helper');
   });
@@ -419,7 +432,7 @@ describe('project-user-config-sync', () => {
 
     expect(trySyncProjectUserConfigFiles(
       workspaceFile,
-      { cliToolRegistryEnabled: true },
+      {},
       'test-sync',
     )).toEqual({ changed: false, unavailableSkillNames: [] });
 

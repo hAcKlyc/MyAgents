@@ -174,7 +174,7 @@ import {
   type SessionMaterializationScenario,
 } from './utils/session-materialization';
 import { isManagedCodexProviderReady } from './utils/managed-codex-readiness';
-import { canonicalizeManagedProviderEnv, findEffectiveProvider, findProjectAgentByWorkspacePath, getDefaultEnabledOfficialToolIdsForWorkspace, getEffectiveMcpServers, getEffectiveOfficialToolIdsForSession, isCliToolRegistryEnabled, loadConfig as loadAdminConfig, resolveWorkspaceConfig } from './utils/admin-config';
+import { canonicalizeManagedProviderEnv, findEffectiveProvider, findProjectAgentByWorkspacePath, getDefaultEnabledOfficialToolIdsForWorkspace, getEffectiveMcpServers, getEffectiveOfficialToolIdsForSession, loadConfig as loadAdminConfig, resolveWorkspaceConfig } from './utils/admin-config';
 import type { AgentConfig } from '../shared/types/agent';
 import {
   invalidateMcpEffectiveSnapshot,
@@ -11073,8 +11073,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     console.log('[agent] applying deferred provider history boundary reset before SDK start');
     await resetForProviderHistoryBoundary();
   }
-  const adminConfigForSession = loadAdminConfig();
-  const cliToolRegistryEnabled = isCliToolRegistryEnabled(adminConfigForSession);
   // One resolver owns UI and Runtime admission. The same inventory and
   // project-winner snapshot also drive the compatibility projection before
   // launch, so every Runtime observes one canonical result.
@@ -11082,10 +11080,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let unavailableBuiltinSkillNames: string[] = [];
   try {
     assertSessionPrimaryDirectory(agentDir);
-    const globalSkillInventory = createGlobalSkillInventorySnapshot({ cliToolRegistryEnabled });
+    const globalSkillInventory = createGlobalSkillInventorySnapshot();
     launchCapabilitySnapshot = resolveEffectiveProjectCapabilities(agentDir, { globalSkillInventory });
     unavailableBuiltinSkillNames = trySyncProjectUserConfigFiles(agentDir, {
-      cliToolRegistryEnabled,
       globalSkillInventory,
       capabilitySnapshot: launchCapabilitySnapshot,
     }).unavailableSkillNames;
@@ -11709,7 +11706,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           // same prompt now. Single CLI, single source of truth across all runtimes.
           cliToolsEnabled: true,
           ...channelPrompt,
-          userCliToolsEnabled: cliToolRegistryEnabled,
           enabledOfficialToolIds,
           workspaceDirectories,
           workspaceWorkersPrompt: workersCursor?.systemPrompt,

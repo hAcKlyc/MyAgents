@@ -11,7 +11,6 @@ import {
 } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
-import { CliToolsSection } from '@/components/CliToolsSection';
 import type { McpServerDefinition } from '@/config/types';
 import {
   SPEECH_RECOGNITION_TOOL_ID,
@@ -29,7 +28,6 @@ import {
 import { SpeechModelResourceControls } from './SpeechModelResourceControls';
 
 interface ToolboxSectionProps {
-  cliToolRegistryEnabled?: boolean;
   mcpServers: McpServerDefinition[];
   mcpEnabledIds: string[];
   mcpEnabling: Record<string, boolean>;
@@ -55,7 +53,6 @@ interface ToolboxSectionProps {
 }
 
 export function ToolboxSection({
-  cliToolRegistryEnabled,
   mcpServers,
   mcpEnabledIds,
   mcpEnabling,
@@ -405,8 +402,6 @@ export function ToolboxSection({
           );
         })}
       </div>
-
-      {cliToolRegistryEnabled === true && <CliToolsSection />}
     </div>
   );
 }

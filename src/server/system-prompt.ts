@@ -130,13 +130,6 @@ export interface SystemPromptOptions {
    * desktop scenarios via `buildWidgetSection()`.
    */
   cliToolsEnabled?: boolean;
-  /**
-   * Include user-registered CLI tools from ~/.myagents/tools/registry.json in
-   * the prompt. Separate from `cliToolsEnabled` because Task / Record / IM
-   * media are stable product CLI capabilities, while the user tool registry is
-   * an experimental feature gate.
-   */
-  userCliToolsEnabled?: boolean;
   /** Effective MyAgents official CLI tools enabled for this session. */
   enabledOfficialToolIds?: readonly OfficialToolId[];
 }
@@ -232,14 +225,9 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
   if (sessionInboxSection) parts.push(sessionInboxSection);
   if (options?.workspaceWorkersPrompt) parts.push(options.workspaceWorkersPrompt);
 
-  // L4: CLI-backed capability hints — universal across runtimes since v0.2.11
-  // (both agent-session.ts and external-session.ts pass cliToolsEnabled: true;
-  // see SystemPromptOptions.cliToolsEnabled doc above). Carries the static
-  // capability sections (Task / IM media / Record) plus the dynamic
-  // user-registered CLI tools section (PRD 0.2.36).
+  // L4: Shared product commands and the official tools enabled for this session.
   if (options?.cliToolsEnabled) {
     const cliTools = buildCliToolsAppend(scenario, {
-      includeUserTools: options.userCliToolsEnabled === true,
       enabledOfficialToolIds: options.enabledOfficialToolIds,
     });
     if (cliTools) parts.push(cliTools);
