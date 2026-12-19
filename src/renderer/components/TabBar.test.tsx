@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import TabBar from './TabBar';
@@ -91,7 +92,7 @@ describe('TabBar', () => {
         expect(props.onReopenTabs).toHaveBeenCalledOnce();
     });
 
-    it('disables empty actions for a lone launcher and dismisses without acting', () => {
+    it('disables empty actions for a lone launcher and dismisses without acting', async () => {
         const props = renderTabBar({ tabs: [{ id: 'tab-1', view: 'launcher', title: 'New Tab' }] });
         const tab = screen.getByText('启动页');
         fireEvent.contextMenu(tab);
@@ -101,9 +102,32 @@ describe('TabBar', () => {
         fireEvent.keyDown(document, { key: 'Escape' });
         expect(screen.queryByText('关闭标签页')).toBeNull();
         fireEvent.contextMenu(tab);
-        fireEvent.mouseDown(document.body);
+        await userEvent.click(document.body);
         expect(screen.queryByText('关闭标签页')).toBeNull();
         expect(props.onCloseTab).not.toHaveBeenCalled();
+    });
+
+    it('dismisses the menu when Tauri consumes the title bar press for window dragging', async () => {
+        const props = renderTabBar();
+        const spacer = props.container.querySelector<HTMLElement>('[data-tauri-drag-region]')!;
+        // The native drag script is registered before the menu mounts.
+        const startDrag = vi.fn((event: MouseEvent) => {
+            if (event.target !== spacer) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        });
+        document.addEventListener('mousedown', startDrag);
+        try {
+            fireEvent.contextMenu(screen.getByText('Session 1'));
+            expect(screen.getByText('关闭其他标签页')).toBeVisible();
+            await userEvent.click(spacer);
+            expect(startDrag).toHaveBeenCalledOnce();
+            expect(screen.queryByText('关闭其他标签页')).toBeNull();
+            expect(props.onCloseTab).not.toHaveBeenCalled();
+            expect(props.onSelectTab).not.toHaveBeenCalled();
+        } finally {
+            document.removeEventListener('mousedown', startDrag);
+        }
     });
 
     it('offers the same menu from overflow and honors protected tabs', () => {

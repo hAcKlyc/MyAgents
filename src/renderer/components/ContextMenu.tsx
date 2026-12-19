@@ -39,7 +39,7 @@ export default function ContextMenu({ x, y, items, onClose, zIndex = 320 }: Cont
 
     useEffect(() => {
         if (!active) return;
-        const handleClickOutside = (event: MouseEvent) => {
+        const handlePointerDown = (event: PointerEvent) => {
             if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
                 onClose();
             }
@@ -52,11 +52,13 @@ export default function ContextMenu({ x, y, items, onClose, zIndex = 320 }: Cont
             }
         };
 
-        document.addEventListener('mousedown', handleClickOutside);
+        // Tauri consumes bubbling mousedown on title bar drag regions. Resize
+        // handles can also cancel pointerdown and suppress mousedown entirely.
+        document.addEventListener('pointerdown', handlePointerDown, true);
         document.addEventListener('keydown', handleEscape);
 
         return () => {
-            document.removeEventListener('mousedown', handleClickOutside);
+            document.removeEventListener('pointerdown', handlePointerDown, true);
             document.removeEventListener('keydown', handleEscape);
         };
     }, [onClose, active]);

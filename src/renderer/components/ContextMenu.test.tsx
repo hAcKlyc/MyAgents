@@ -19,15 +19,34 @@ describe('ContextMenu', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('dismisses when an outside control consumes the press without generating a mousedown', async () => {
+    const onClose = vi.fn();
+    const onClick = vi.fn();
+    const startResize = vi.fn((event: React.PointerEvent) => {
+      event.stopPropagation();
+      event.preventDefault();
+    });
+    render(<>
+      <div role="separator" onPointerDown={startResize} />
+      <ContextMenu x={0} y={0} items={[{ label: 'Preview', onClick }]} onClose={onClose} />
+    </>);
+    await userEvent.click(screen.getByRole('separator'));
+    expect(startResize).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClick).not.toHaveBeenCalled();
+  });
+
   it('does not fire onClick for a disabled item', async () => {
     const onClick = vi.fn();
+    const onClose = vi.fn();
     render(
-      <ContextMenu x={0} y={0} items={[{ label: 'Delete', disabled: true, onClick }]} onClose={vi.fn()} />,
+      <ContextMenu x={0} y={0} items={[{ label: 'Delete', disabled: true, onClick }]} onClose={onClose} />,
     );
     const item = screen.getByRole('button', { name: 'Delete' });
     expect(item).toBeDisabled();
     await userEvent.click(item).catch(() => { /* user-event refuses to click a disabled element */ });
     expect(onClick).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('renders separators as non-button dividers', () => {
