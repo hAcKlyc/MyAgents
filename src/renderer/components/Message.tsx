@@ -49,7 +49,7 @@ interface MessageProps {
   citationSources?: CitationSources;
   isLoading?: boolean;
   onRewind?: (messageId: string) => void;
-  onRetry?: (assistantMessageId: string) => void;
+  onRetry?: (messageId: string) => void;
   onFork?: (assistantMessageId: string) => void;
   /** Slot rendered after the BlockGroup containing ExitPlanMode tool */
   exitPlanModeSlot?: ReactNode;
@@ -487,7 +487,14 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
               )}
             </article>
             {message.deliveryStatus === 'failed' && (
-              <p className="mr-2 mt-1 text-xs text-[var(--error)]">{t('app:tabProvider.sendFailed')}</p>
+              <div className="mr-2 mt-1 flex items-center gap-2 text-xs text-[var(--error)]">
+                <span>{t('app:tabProvider.sendFailed')}</span>
+                {onRetry && (
+                  <button type="button" className="text-[var(--accent)] hover:underline" onClick={() => onRetry(message.id)}>
+                    {t('chat:shell.agentError.resend')}
+                  </button>
+                )}
+              </div>
             )}
             {/* 操作栏：时间 + 图标按钮，随气泡/操作栏局部 hover 或键盘 focus 淡入 */}
             <div className="mr-2 flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/user-actions:opacity-100 group-focus-within/user-actions:opacity-100">

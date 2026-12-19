@@ -53,7 +53,7 @@ export function createScheduledDispatchGuard(input: {
   };
   guard.cancel = () => {
     canceled = true;
-    input.preceding.cancel?.();
+    return input.preceding.cancel?.();
   };
   return guard;
 }

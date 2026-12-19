@@ -159,6 +159,7 @@ Rewind、Fork 与 Retry 统一由 `SessionEngine` 入口编排：adapter 负责�
 - **输入关联与恢复锚点分离**：SDK 输入队列 UUID（`sdkInputUuid`）仅作提交关联，不是恢复锚点；Replay、assistant-start、result handoff、`tool_result`、子 Agent、本地命令与 `isQueuedCommand` 均不得写入 `sdkUuid` 锚点。恢复锚点只能来自真实原生 user / assistant 内容事件或经 SDK 历史核验的普通 root user 记录。文件 checkpoint 同样仅使用经核验的 root user UUID。
 - **截断边界规则**：Builtin Rewind 以保留前缀末条原生内容的精确 chain UUID 为边界（可跳过显式标记 `messageKind: 'diagnostic'` 且无原生锚点的纯产品诊断；第一条真实内容缺锚点时在文件操作前直接报错，不向前猜测；原生前缀为空或全为诊断时才分配新 SDK 执行身份）。
 - **可恢复性判定**：仅靠 UUID 出现在产品历史、原始 JSONL 或 `getSessionMessages()` 中，不能证明它位于当前可恢复分支——Query 启动是唯一验证点。启动拒绝时保留显式边界并报错（不清除锚点、不恢复更长历史、不自动重放；遇 `No message found with message.uuid` 展示恢复提示，用户可通过从更早合法消息重新 Rewind / Retry 覆盖坏锚点）。显式边界随 `sdkResumeSessionAt` 提交，新一轮成功后先正常结束该 Query 让 CLI 发布新 selected head，再解除边界并发布产品终态（配置重启仅可在此之后）。
+- **显式边界失效**。SDK 启动抛错或零轮失败明确指向本次发出的 Rewind / Fork UUID 时，停止在本次加载期间重试这个位置。先终止输入准备，再统一结算未派发的消息。已经展示的用户输入保留一份，尚未展示的桌面排队输入在当前 Tab 保留为可重试消息。空预热失败没有权限改变上一轮终态。回溯到其他位置后可继续，冷启动由 SDK 重新验证原边界。
 - **文件回退与 `reloadAnchor`**：文件恢复经现有 Query `rewindFiles` 完成（独立 Fork 只重映射对话 UUID，不继承源会话文件检查点，分支内新消息支持新检查点）。旧记录加载时推导的 `reloadAnchor` 优先级低于显式边界；若 SDK 在零模型轮次明确拒绝该临时推导锚点，清掉临时锚点后以 bare resume 重试（宽松兼容策略，严禁用于显式 `sdkResumeSessionAt` 或 Fork 边界）。
 
 #### Fork、Retry 与响应确认

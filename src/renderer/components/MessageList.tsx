@@ -135,7 +135,7 @@ interface MessageListProps {
    */
   sessionState?: SessionState;
   onRewind?: (messageId: string) => void;
-  onRetry?: (assistantMessageId: string) => void;
+  onRetry?: (messageId: string) => void;
   onFork?: (assistantMessageId: string) => void;
   conversationOperations?: 'builtin' | 'codex' | 'dsh';
   /** Stable projection of persisted native root-turn anchors for user-row eligibility. */

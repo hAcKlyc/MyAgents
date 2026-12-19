@@ -9751,11 +9751,105 @@ describe('external SessionEngine with fake runtime', () => {
     );
   });
 
+  it.each(['antigravity', 'codex'] as const)('settles a %s watchdog kill once as a failure even when Stop emits cancellation and exit', async runtimeType => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], {
+      runtimeType, emitInterruptedOnStop: true, emitSessionCompleteOnStop: true,
+    });
+    const sessionId = 'watchdog-failure-' + runtimeType;
+    const onTerminal = vi.fn();
+    const log = vi.spyOn(console, 'log');
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, join(harness.home, 'workspace'), 'silent after text'),
+      ...(runtimeType === 'antigravity' && { permissionMode: 'accept-edits' as const }),
+      turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await vi.waitFor(() => expect(broadcastEvents.some(entry => entry.event === 'chat:system-init')).toBe(true));
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'partial answer' });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledTimes(1));
+    expect(onTerminal).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'error', error: 'External runtime timed out', text: 'partial answer',
+    }));
+    await vi.waitFor(() => expect(broadcastEvents.filter(e => e.event === 'chat:message-error')).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({
+        message: 'External runtime timed out', completionTerminal: expect.objectContaining({ status: 'error' }),
+      }) }),
+    ]));
+    expect(broadcastEvents.filter(e => e.event === 'chat:agent-error')).toHaveLength(1);
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+    await vi.waitFor(async () => {
+      const rows = (await harness.sessionStore.getSessionData(sessionId))?.messages;
+      expect(rows?.at(-1)).toMatchObject({ role: 'assistant', completionState: 'partial', terminalStatus: 'error' });
+    });
+    const finals = log.mock.calls.map(([line]) => String(line)).filter(line => line.includes('trace=turn phase=final '));
+    expect(finals).toHaveLength(1);
+    expect(finals[0]).toContain('detail.source=watchdog_timeout');
+    expect(finals[0]).toContain('detail.lastActivity=text_delta');
+    expect(finals[0]).toContain('detail.timeoutMs=600000');
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(false);
+  });
+
+  it('keeps monitoring after a cancellation receipt when watchdog teardown is unconfirmed', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity', unconfirmedStop: true });
+    const onTerminal = vi.fn();
+    const stop = vi.spyOn(harness.runtime, 'stopSession').mockImplementationOnce(async () => {
+      harness.runtime.emitForTest({ kind: 'turn_complete', status: 'interrupted' });
+      throw new Error('not yet confirmed');
+    }).mockImplementationOnce(async process => { process.kill(); });
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('watchdog-unconfirmed', join(harness.home, 'workspace'), 'hang'),
+      permissionMode: 'accept-edits', turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(true);
+    expect(onTerminal).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'error', error: 'External runtime timed out',
+    })));
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+  });
+
+  it('fails the deferred Antigravity turn when the background work times out', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], {
+      runtimeType: 'antigravity', emitInterruptedOnStop: true, emitSessionCompleteOnStop: true,
+    });
+    const sessionId = 'watchdog-failure-background';
+    const onTerminal = vi.fn();
+    const log = vi.spyOn(console, 'log');
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, join(harness.home, 'workspace'), 'delegate'),
+      permissionMode: 'accept-edits', turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    harness.runtime.pendingBackgroundWork = true;
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'Delegating.' });
+    harness.runtime.emitForTest({ kind: 'text_stop' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    await vi.waitFor(async () => {
+      expect((await harness.sessionStore.getSessionData(sessionId))?.messages.at(-1)?.role).toBe('assistant');
+    });
+    expect(onTerminal).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'error', text: 'Delegating.', error: 'External runtime timed out',
+    })));
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+    expect(log.mock.calls.filter(([line]) => String(line).includes('trace=turn phase=final '))).toHaveLength(1);
+  });
+
   it('keeps an active async-work turn alive past 10 minutes and restores the 10-minute budget after background settlement', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     const harness = await createHarness([{ kind: 'silent' }], {
       runtimeType: 'antigravity',
     });
+    const log = vi.spyOn(console, 'log');
     const sessionId = 'session-antigravity-async-watchdog';
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
@@ -9785,25 +9879,22 @@ describe('external SessionEngine with fake runtime', () => {
       expect(
         broadcastEvents.some(
           (entry) =>
-            entry.event === 'chat:message-error' &&
-            entry.data === 'External runtime timed out',
+            entry.event === 'chat:message-error',
         ),
       ).toBe(false);
 
       // Background task settles and bumps lastAsyncProgressAt, giving the parent a fresh 10-minute foreground budget.
       watchdogState = { activeAsyncWork: false, lastAsyncProgressAt: Date.now() };
+      await vi.advanceTimersByTimeAsync(7_000);
+      harness.runtime.emitForTest({ kind: 'text_delta', text: 'after tool result' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(true);
 
       // After >10 minutes of total silence with no activeAsyncWork, watchdog still catches a real hang.
       await vi.advanceTimersByTimeAsync(6 * 60_000);
-      expect(
-        broadcastEvents.some(
-          (entry) =>
-            entry.event === 'chat:message-error' &&
-            entry.data === 'External runtime timed out',
-        ),
-      ).toBe(true);
+      await vi.waitFor(() => expect(harness.externalSession.getExternalSessionCompletionTerminal()?.status).toBe('error'));
+      expect(log.mock.calls.find(([line]) => String(line).includes('trace=turn phase=final '))?.[0])
+        .toContain('detail.lastActivity=text_delta');
     } finally {
       vi.useRealTimers();
     }

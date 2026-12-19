@@ -61,7 +61,7 @@ let currentTurnSourceItem: MessageQueueItem | null = null;
 let lastSessionCompletionTerminal: SessionCompletionTerminal | null = null;
 let terminalObserverBarrier: Promise<void> = Promise.resolve();
 
-function notifyTurnItemTerminal(
+export function notifyTurnItemTerminal(
   item: Pick<MessageQueueItem, 'onTerminal'>,
   outcome: TurnTerminalOutcome,
 ): Promise<void> {

@@ -188,6 +188,7 @@ export type BuiltinTurnLifecycle = {
   ) => boolean;
   stopTurn: () => SessionCompletionTerminal | null;
   failTurn: (error: string, localizedError?: string) => SessionCompletionTerminal | null;
+  failSdkTurn: (error: string) => SessionCompletionTerminal | null;
   failAdmittedTurnSetup: (error: string) => SessionCompletionTerminal | null;
   getLastTurnEndPersist: () => Promise<unknown>;
 };
@@ -492,6 +493,22 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     return completionTerminal;
   };
 
+  const failSdkTurn = (finalError: string, replyMetas = takeCurrentTurnInboxMetas()): SessionCompletionTerminal | null => {
+    const resultTurnId = getCurrentTurnSourceItem()?.id;
+    const replyText = getCurrentTurnText();
+    const replySessionId = deps.getSessionId();
+    const completionTerminal = failTurn(finalError);
+    void import('../inbox/watch-deliver').then(({ deliverSessionWatchEvents }) =>
+      deliverSessionWatchEvents(replySessionId, {
+        text: replyText, turnId: resultTurnId, terminalStatus: 'error',
+        requestEventIds: replyMetas.map(meta => meta.originalMessageId),
+        error: { code: 'turn_failed', message: finalError },
+      }, replyMetas),
+    ).catch(err => console.error('[session-watch] provider-error watch push failed:', err));
+    clearCurrentTurnTextBlocks();
+    return completionTerminal;
+  };
+
   const failAdmittedTurnSetup = (error: string): SessionCompletionTerminal | null => {
     const completionTerminal = failTurn(error);
     // This failure happens after active-owner transfer but before an SDK
@@ -605,21 +622,11 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         `\n\n原始错误：${terminalTransientProviderError.rawText}`;
       deps.setLastAgentError(finalError);
       deps.broadcast('chat:agent-error', { message: finalError });
-      const replyText = getCurrentTurnText();
-      const replySessionId = deps.getSessionId();
-      const completionTerminal = failTurn(finalError);
+      const completionTerminal = failSdkTurn(finalError, replyMetas);
       deps.broadcast(
         'chat:message-error',
         withSessionCompletionTerminal(finalError, completionTerminal),
       );
-      void import('../inbox/watch-deliver').then(({ deliverSessionWatchEvents }) =>
-        deliverSessionWatchEvents(replySessionId, {
-          text: replyText, turnId: resultTurnId, terminalStatus: 'error',
-          requestEventIds: replyMetas.map(meta => meta.originalMessageId),
-          error: { code: 'turn_failed', message: finalError },
-        }, replyMetas),
-      ).catch(err => console.error('[session-watch] provider-error watch push failed:', err));
-      clearCurrentTurnTextBlocks();
       deps.handleTerminalRecovery(undefined);
       deps.applyDeferredRestartIfNeeded();
       return 'terminal';
@@ -937,6 +944,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     completeTurn,
     stopTurn,
     failTurn,
+    failSdkTurn,
     failAdmittedTurnSetup,
     getLastTurnEndPersist: () => lastTurnEndPersist,
   };

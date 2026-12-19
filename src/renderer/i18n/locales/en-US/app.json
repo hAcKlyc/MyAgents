@@ -59,6 +59,14 @@
     "workspaceSection": "Agent Workspaces",
     "projectWorkspaces": "Project Workspaces",
     "workspaceViewOptions": "Workspace and session view options",
+    "sort": {
+      "label": "Sort sessions",
+      "recent": "Recent activity",
+      "nameAsc": "Name A → Z",
+      "nameDesc": "Name Z → A",
+      "createdDesc": "Created · newest first",
+      "createdAsc": "Created · oldest first"
+    },
     "allSessions": "All sessions",
     "favoriteSessions": "Favorites only",
     "showAutomationHistory": "Show automation history",

@@ -49,8 +49,8 @@ import {
   type ModelContextLengthSnapshot,
 } from './utils/model-capabilities';
 import { modelAliasEnvChangesForModel, resolveSessionModelAliases } from './utils/model-aliases';
-import { isRejectedReloadAnchor, resolveEffectiveResumeAt } from './utils/rewind-anchor';
-import { nativeResumeBoundaryRecoveryMessage } from '../shared/nativeResumeBoundary';
+import { isRejectedResumeAnchor, resolveEffectiveResumeAt } from './utils/rewind-anchor';
+import { NATIVE_RESUME_BOUNDARY_MESSAGE, nativeResumeBoundaryRecoveryMessage } from '../shared/nativeResumeBoundary';
 import { attemptFileRewind, type FileRewindStatus } from './utils/rewind-file-result';
 import { summarizeSensitiveSdkMessage } from './utils/sdk-log-summary';
 import { buildForkUuidRemap, remapStoredSdkUuids } from './utils/fork-remap';
@@ -62,7 +62,7 @@ import {
 } from './utils/inflight-terminal';
 import { shouldBlockToolInPlanMode, planModeDenyMessage, isPlanModeInEffect, PLAN_MODE_READONLY_TOOLS, PLAN_MODE_HOST_INTERACTION_TOOLS, applyPermissionModeSelection, computePlanExitState, computeRestoredPlanState } from './utils/plan-mode-gate';
 import { planRetraction } from './utils/message-retraction';
-import type { TransientProviderTextRetryDecision } from './session-core/turn-result-policy';
+import { classifyBuiltinSdkTerminalResult, type TransientProviderTextRetryDecision } from './session-core/turn-result-policy';
 import { diagnoseSdkSubprocessFailure } from './utils/sdk-subprocess-diagnostics';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
 import { assertManagedProviderPrepared, getPreparedModelPolicy, ManagedProxyError, prepareProviderBinding, type PreparedProvider } from './utils/managed-proxy-binding';
@@ -391,6 +391,7 @@ import {
   queuedWorkCount as queueQueuedWorkCount,
   releaseDetachedAdmissionTicket,
   requeuePromotedItemBeforeSdkDispatch,
+  rollbackPromotedDispatchGuard,
   releaseTurnAdmissionTicket as queueReleaseTurnAdmissionTicket,
   removeQueuedItemByQueueId,
   rescuePendingMidTurnToMessageFront,
@@ -425,6 +426,7 @@ import {
   markAssistantMessageError,
   markCurrentTurnHasOutput,
   notifyQueuedTurnStopped,
+  notifyTurnItemTerminal,
   popPendingOutputOwner as turnPopPendingOutputOwner,
   admitPendingOutputOwnerForYield as turnAdmitPendingOutputOwnerForYield,
   removePendingOutputOwnerByQueueId as turnRemovePendingOutputOwnerByQueueId,
@@ -2089,6 +2091,7 @@ function startNextTurnQueuedItem(
   reason: 'complete' | 'stopped' | 'error' | 'recovery',
   options?: { forceQueueId?: string; allowRealtimePending?: boolean },
 ): boolean {
+  if (transcriptState.rejectedResumeAt) return false;
   const turnBoundaryQueue = getTurnBoundaryQueue();
   if (turnBoundaryQueue.length === 0) return false;
   const requestedQueueId = options?.forceQueueId ?? getForceTurnBoundaryQueueId();
@@ -2177,6 +2180,7 @@ function startNextTurnQueuedItem(
 
 function schedulePostTerminalQueueDrain(reason: 'complete' | 'stopped' | 'error' | 'recovery'): void {
   setTimeout(() => {
+    if (transcriptState.rejectedResumeAt) return;
     if (
       getForceTurnBoundaryQueueId()
       && startNextTurnQueuedItem(reason, {
@@ -2272,6 +2276,10 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
   // flag; this facade performs the cross-owner cleanup chain below.
   requestAbort();
   managedQueryController?.abort();
+  // A rejected resume already owns the terminal result, including local
+  // inputs awaiting rollback. A later reset joins its cleanup below via
+  // awaitSessionTermination and must leave those observers intact.
+  if (transcriptState.rejectedResumeAt) return;
   clearBuiltinQueryMcpOwner(lifecycleState.query ?? undefined);
   // Unconfirmed in-flight items belong to the SDK subprocess that is about
   // to die. Do not silently clear them (leaves UI pills behind) and do not
@@ -3763,6 +3771,7 @@ async function resetForProviderHistoryBoundary(): Promise<void> {
     clearCurrentSessionUuids();
     clearLiveSessionUuids();
     setPendingReloadAnchor(undefined);
+    transcriptState.rejectedResumeAt = undefined;
     setSystemInitInfo(null);
     setSdkControlReady(false);
   });
@@ -3913,7 +3922,8 @@ export function forceReloadActiveSession(reason: RestartReason = 'mcp'): void {
 }
 
 function schedulePreWarm(delayMs = 500): void {
-  if (lifecycleState.preWarmTimer) clearTimeout(lifecycleState.preWarmTimer);
+  clearPreWarmTimer();
+  if (transcriptState.rejectedResumeAt) return;
   if (!agentDir) return;
   if (lifecycleState.preWarmDisabled) return;
   if (!isLazySessionMaterializationAllowed() && !getCurrentProductSessionMetadata()) return;
@@ -7929,12 +7939,12 @@ function clearMessageState(): void {
   // Queue clearing is always explicit (broadcast queue:cancelled to the frontend).
   // Defensive: in practice, resetSession / switchToSession drain earlier (before
   // awaitSessionTermination); initializeAgent is typically called on an empty queue.
-  drainQueueWithCancellation();
-  // PRD 0.2.18 — same treatment as drainQueueWithCancellation: if any
+  settleUndispatchedQueue();
+  // PRD 0.2.18 — same treatment as settleUndispatchedQueue: if any
   // queueState.pendingMidTurnQueue items carry inboxMeta.replyBack=true, push a reply
   // before drop. In normal flow rescuePendingToQueue (called by
   // abortPersistentSession) has already moved these into queueState.messageQueue and
-  // drainQueueWithCancellation handled them — so this is a defensive cleanup
+  // settleUndispatchedQueue handled them — so this is a defensive cleanup
   // for paths that hit clearMessageState without going through abort first.
   const pendingItems = [...getPendingMidTurnQueue()];
   for (const pending of pendingItems) {
@@ -7989,52 +7999,60 @@ function clearMessageState(): void {
  *   - abortPersistentSession（只转移 pending，不清 queueState.messageQueue；
  *     队列的清除由 abort 的上游调用者决定）
  */
-function drainQueueWithCancellation(): void {
-  const queuedMessages = getMessageQueue();
-  const queuedTurnBoundary = getTurnBoundaryQueue();
-  if (queuedMessages.length === 0 && queuedTurnBoundary.length === 0) return;
-  console.log(`[agent] Draining ${queuedMessages.length + queuedTurnBoundary.length} queued transcriptState.messages (explicit cancel)`);
-  // PRD 0.2.18 — items carrying inboxMeta.replyBack=true are inbox transcriptState.messages
-  // queued but never yielded. Drop them without telling the caller and they
-  // hang forever (cross-review CC HIGH #3). Push a session_aborted reply
-  // before resolving (fire-and-forget; we don't block teardown).
+function settleUndispatchedQueue(failure?: string): void {
+  // A concurrent reset cannot cancel inputs claimed by the failed Query.
+  if (transcriptState.rejectedResumeAt && !failure) return;
   const drained = drainQueuedItems();
-  for (const item of drained.messages) {
-    pushInboxAbortReplyForQueuedItem(item, 'message_dropped_on_reset');
-    releaseTurnAdmissionTicket(item.id);
-    item.settleDispatchAcceptance?.({ accepted: false, error: 'Queue item was cancelled' });
-    void notifyQueuedTurnStopped(item, 'Session reset before queue dispatch');
+  const settle = (item: Pick<MessageQueueItem, 'settleDispatchAcceptance' | 'onTerminal' | 'requestId'>) => {
+    item.settleDispatchAcceptance?.({ accepted: false, error: failure ?? 'Queue item was cancelled' });
+    if (failure) {
+      finalizeImRequest(item.requestId, 'error', 'failed', buildImErrorPayload(failure));
+      void notifyTurnItemTerminal(item, { status: 'error', text: '', assistantMessagePresent: false, error: failure });
+    } else {
+      void notifyQueuedTurnStopped(item, 'Session reset before queue dispatch');
+    }
+  };
+  const settleSource = (item: MessageQueueItem) => {
+    pushInboxAbortReplyForQueuedItem(item, failure ? 'input_not_consumed' : 'message_dropped_on_reset', failure);
+    settle(item);
     item.resolve();
     if (!item.deferVisibleAdmission) {
-      broadcast('queue:cancelled', { queueId: item.id });
+      broadcastUndispatchedItem(item, Boolean(failure && item.fromDesktopChatSend && !item.surfacedUserMessageId));
     }
+  };
+  for (const item of drained.messages) {
+    releaseTurnAdmissionTicket(item.id);
+    settleSource(item);
   }
   for (const item of drained.turnBoundary) {
-    const invisibleAdmission = item.admissionTicket?.beforeUserPersistence !== undefined
-      || item.sourceItem?.deferVisibleAdmission === true;
     if (item.admissionTicket) {
       cancelDetachedAdmissionTicket(item.admissionTicket);
-      item.admissionTicket.settleDispatchAcceptance?.({
-        accepted: false,
-        error: 'Queue item was cancelled',
-      });
-      void notifyQueuedTurnStopped(item.admissionTicket, 'Session reset before queue dispatch');
+      settle(item.admissionTicket);
     }
-    if (item.sourceItem) {
-      pushInboxAbortReplyForQueuedItem(item.sourceItem, 'message_dropped_on_reset');
-      item.sourceItem.settleDispatchAcceptance?.({ accepted: false, error: 'Queue item was cancelled' });
-      void notifyQueuedTurnStopped(item.sourceItem, 'Session reset before queue dispatch');
-      item.sourceItem.resolve();
-    }
-    if (item.queueId === getForceTurnBoundaryQueueId()) {
-      setForceTurnBoundaryQueueId(null);
-    }
+    if (item.sourceItem) settleSource(item.sourceItem);
+    else if (!item.admissionTicket?.beforeUserPersistence) broadcast('queue:cancelled', { queueId: item.queueId });
+    if (item.queueId === getForceTurnBoundaryQueueId()) setForceTurnBoundaryQueueId(null);
     releaseTurnAdmissionTicket(item.queueId);
-    if (!invisibleAdmission) {
-      broadcast('queue:cancelled', { queueId: item.queueId });
-    }
   }
-  releaseTurnAdmissionTicket();
+  if (drained.messages.length || drained.turnBoundary.length) releaseTurnAdmissionTicket();
+}
+
+function broadcastUndispatchedItem(item: MessageQueueItem, retainForRetry: boolean): void {
+  if (!retainForRetry) {
+    broadcast('queue:cancelled', { queueId: item.id });
+    return;
+  }
+  const failed = item.deferredUserSurface?.message ?? {
+    id: item.id, timestamp: new Date().toISOString(), metadata: item.metadata, attachments: item.attachments,
+  };
+  broadcast('queue:cancelled', {
+    queueId: item.id, clientRequestId: failed.metadata?.clientRequestId,
+    sessionId: getCurrentProductSessionMetadata()?.id,
+    failedUserMessage: {
+      id: failed.id, role: 'user', content: item.messageText, timestamp: failed.timestamp,
+      metadata: failed.metadata, attachments: failed.attachments, desktopQuery: item.desktopQuery,
+    },
+  });
 }
 
 /** Push a session_aborted-style inbox reply for a queued item that will be
@@ -8086,7 +8104,7 @@ export async function resetSession(options?: { sessionId?: string }): Promise<vo
     console.log('[agent] resetSession: terminating existing SDK session');
     abortPersistentSession();
     // Explicit cancel — broadcasts queue:cancelled so frontend clears pills immediately.
-    drainQueueWithCancellation();
+    settleUndispatchedQueue();
 
     await awaitSessionTermination(10_000, 'resetSession');
     console.log('[agent] resetSession: SDK session terminated (or timed out)');
@@ -8128,6 +8146,7 @@ export async function resetSession(options?: { sessionId?: string }): Promise<vo
 
   // 4. Clear SDK resume state - CRITICAL: prevents SDK from resuming old context!
   sessionRegistered = false;
+  transcriptState.rejectedResumeAt = undefined;
   setPendingReloadAnchor(undefined);   // PRD 0.2.27 — symmetric reset (don't leak reload anchor across sessions)
   clearGeneratorResolver();
   setSystemInitInfo(null); // Clear old system info so new session gets fresh init
@@ -8202,7 +8221,7 @@ async function recoverFromStaleSession(): Promise<void> {
       // Explicit cancel — this recovery path preserves visible message history but
       // the queue is discarded. Without broadcast, queued pills would linger forever
       // (no chat:init follows this path — that's the whole point of stale recovery).
-      drainQueueWithCancellation();
+      settleUndispatchedQueue();
       await awaitSessionTermination(10_000, 'recoverFromStaleSession');
       setQuerySession(null);
     }
@@ -8212,6 +8231,7 @@ async function recoverFromStaleSession(): Promise<void> {
     //    sessionId (see startStreamingSession UUID path), so the session
     //    identity is preserved end-to-end.
     sessionRegistered = false;
+    transcriptState.rejectedResumeAt = undefined;
     setPendingReloadAnchor(undefined); // PRD 0.2.27 — symmetric reset
 
     // 3. Reset SDK ready signal + pre-warm bookkeeping (mirrors resetSession
@@ -8532,7 +8552,7 @@ export async function switchToSession(targetSessionId: string): Promise<boolean>
     abortPersistentSession();
     // Explicit cancel — broadcasts queue:cancelled so frontend clears pills immediately
     // (chat:init follows but that's seconds later, after awaitSessionTermination).
-    drainQueueWithCancellation();
+    settleUndispatchedQueue();
     await awaitSessionTermination(10_000, 'switchToSession');
     setQuerySession(null);
   }
@@ -8555,6 +8575,7 @@ export async function switchToSession(targetSessionId: string): Promise<boolean>
   resetAbortFlag();
   setSessionProcessing(false);
   sessionRegistered = false; // Will re-set from sessionMeta below
+  transcriptState.rejectedResumeAt = undefined;
   setPendingReloadAnchor(undefined);   // PRD 0.2.27 — symmetric reset
   clearGeneratorResolver();
   setSessionState('idle');
@@ -9028,6 +9049,8 @@ export async function enqueueUserMessage(
     return { queued: false };
   }
 
+  if (transcriptState.rejectedResumeAt) return { queued: false, error: NATIVE_RESUME_BOUNDARY_MESSAGE };
+
   const canLazyMaterializeForThisMessage = () =>
     isLazySessionMaterializationAllowed() || options?.allowLazySessionMaterialization === true;
   if (!options?.channelDelivery) {
@@ -9375,7 +9398,7 @@ export async function enqueueUserMessage(
     if (getTurnAdmissionTicket()?.queueId === queueId) {
       console.log('[agent] provider/history restart preserving turn-mode admission queue');
     } else {
-      drainQueueWithCancellation();
+      settleUndispatchedQueue();
     }
     // Clear stream state mappings (will be rebuilt by new session)
     streamIndexToToolId.clear();
@@ -9754,6 +9777,9 @@ export async function enqueueUserMessage(
     contentBlocks.push({ type: 'text', text: effectiveText });
   }
 
+  // Attachment preparation may have raced the active Query's rejection.
+  if (transcriptState.rejectedResumeAt) return { queued: false, error: NATIVE_RESUME_BOUNDARY_MESSAGE };
+
   // Queue if session is busy: either AI is streaming or there are pending transcriptState.messages
   // in the queue waiting to be processed.
   // IMPORTANT: Do NOT push to transcriptState.messages[] or broadcast here — queued transcriptState.messages
@@ -9793,6 +9819,7 @@ export async function enqueueUserMessage(
       analyticsOrigin,
       providerAnalytics: turnProviderAnalytics,
       inboxMeta,
+      fromDesktopChatSend: options?.fromDesktopChatSend,
       inputSource: options?.inputSource,
       turnOwner: options?.turnOwner,
       onTerminal: admissionCallbacks.onTerminal,
@@ -9967,6 +9994,9 @@ export async function enqueueUserMessage(
       throw error;
     }
   }
+  if (transcriptState.rejectedResumeAt) {
+    return { queued: false, error: NATIVE_RESUME_BOUNDARY_MESSAGE };
+  }
   if (!deferVisibleAdmission) {
     setSessionState((lifecycleState.systemInitInfo || lifecycleState.sdkControlReady) ? 'running' : 'starting');
   }
@@ -9991,6 +10021,7 @@ export async function enqueueUserMessage(
     sessionBirthOrigin: options?.sessionBirthOrigin,
     providerAnalytics: turnProviderAnalytics,
     inboxMeta,
+    fromDesktopChatSend: options?.fromDesktopChatSend,
     inputSource: options?.inputSource,
     turnOwner: options?.turnOwner,
     onTerminal: admissionCallbacks.onTerminal,
@@ -10176,6 +10207,7 @@ function settleCancelledInputActivity(): boolean {
 }
 
 export async function interruptCurrentResponse(reason: CancelReason = 'user'): Promise<boolean> {
+  if (transcriptState.rejectedResumeAt) return false;
   traceBuiltinInputProgress('stop-requested');
   if (transientProviderRetryTimer) {
     clearTransientProviderRetryTimer(`interrupt:${reason}`);
@@ -10230,7 +10262,7 @@ export async function interruptCurrentResponse(reason: CancelReason = 'user'): P
       // (empty during startup) — it doesn't touch queueState.messageQueue. Order
       // matters: drain here, then abort sets lifecycleState.abortRequested so the
       // pre-launch guard inside startStreamingSession bails out cleanly.
-      drainQueueWithCancellation();
+      settleUndispatchedQueue();
       abortPersistentSession();
       // Cold-start race: if the deferred startStreamingSession setTimeout(0)
       // hasn't fired yet, lifecycleState.query is null and lifecycleState.processing is false,
@@ -10311,6 +10343,7 @@ export async function cancelImRequest(
   requestId: string,
   reason: CancelReason = 'user',
 ): Promise<{ aborted: boolean; mode: 'running' | 'queued' | 'unknown' }> {
+  if (transcriptState.rejectedResumeAt) return { aborted: false, mode: 'unknown' };
   const localQueueId = getMessageQueue().find(item => item.requestId === requestId)?.id
     ?? getPendingMidTurnQueue().find(item => item.sourceItem.requestId === requestId)?.queueId
     ?? getTurnBoundaryQueue().find(item => item.requestId === requestId
@@ -10382,6 +10415,7 @@ export async function cancelImRequest(
  *     cancel_async_message; it succeeds only before SDK dequeues execution.
  */
 export async function cancelQueueItem(queueId: string): Promise<QueueCancelResult> {
+  if (transcriptState.rejectedResumeAt) return { status: 'unavailable' };
   // The durable prepared-session claim is the final admission CAS. Once it
   // starts, cancellation can no longer truthfully report a pre-dispatch win:
   // either rollback wins the same lock and this item is rejected, or admission
@@ -10550,6 +10584,7 @@ export async function cancelQueuedTurnsByOwner(owner: TurnOwner): Promise<number
  * and report unavailable handoff. Query presence alone is not readiness.
  */
 export async function forceExecuteQueueItem(queueId: string): Promise<boolean> {
+  if (transcriptState.rejectedResumeAt) return false;
   traceBuiltinInputProgress('force-requested');
   const location = findQueueLocation({
     messageIndex: getMessageQueue().findIndex(item => item.id === queueId),
@@ -10698,6 +10733,10 @@ export async function rewindSession(userMessageId: string): Promise<{
     }
     const resumeSessionAt = boundary.kind === 'exact' ? boundary.sdkUuid : undefined;
 
+    if (resumeSessionAt && resumeSessionAt === transcriptState.rejectedResumeAt) {
+      return { success: false as const, error: NATIVE_RESUME_BOUNDARY_MESSAGE };
+    }
+
     // An eager fork remaps the conversation UUIDs and omits file undo history.
     // Fork publication clears inherited input receipts. Older branch-local rows
     // can still be identified after the retained product fork point.
@@ -10745,7 +10784,7 @@ export async function rewindSession(userMessageId: string): Promise<{
     // 4. 中止当前 session（需要新 session 用 resumeSessionAt 截断 SDK 历史）
     abortPersistentSession();
     // Explicit cancel — broadcasts queue:cancelled so frontend clears pills.
-    drainQueueWithCancellation();
+    settleUndispatchedQueue();
     await awaitSessionTermination(10_000, 'rewind');
     resetAbortFlag();
 
@@ -10778,6 +10817,11 @@ export async function rewindSession(userMessageId: string): Promise<{
       clearLiveSessionUuids();
     }
 
+    if (transcriptState.rejectedResumeAt) {
+      transcriptState.rejectedResumeAt = undefined;
+      lastAgentError = null;
+      resetPreWarmFailCount();
+    }
     // 8. 预热下次 session
     schedulePreWarm();
 
@@ -10956,6 +11000,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   if (sessionMutationBarrier) await sessionMutationBarrier;
   await resolvePendingBuiltinConversationMutationForActiveSession();
   await awaitSessionTermination(10_000, 'startStreamingSession');
+  if (transcriptState.rejectedResumeAt) return;
 
   // (issue #174) Cold-start abort race: enqueueUserMessage schedules this
   // function via setTimeout(0) after pushing to queueState.messageQueue. If the user
@@ -10987,7 +11032,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       `[agent] startStreamingSession: aborted pre-launch by stop during starting (droppedQueued=${droppedCount})`,
     );
     resetAbortFlag();
-    drainQueueWithCancellation();
+    settleUndispatchedQueue();
     if (droppedCount > 0) {
       const errorMessage = '消息发送被中断，请重新发送';
       lastAgentError = errorMessage;
@@ -11050,7 +11095,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     lastAgentError = message;
     const hadQueuedInput = getMessageQueue().length > 0;
     if (!preWarm || hadQueuedInput) {
-      drainQueueWithCancellation();
+      settleUndispatchedQueue();
       broadcast('chat:agent-error', { message });
     }
     // Capability projection happens before the ordinary Query try/finally.
@@ -11153,9 +11198,27 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   let preparedProvider: PreparedProvider | undefined;
   let needsQueuedInputReplay = false;
 
+  let explicitResumeAt: string | undefined;
+  let resumeInput: AsyncGenerator<SDKUserMessage> | undefined;
+  const resumeRetirement = new AbortController();
+  let boundaryRejected = false;
+  const rejectExplicitBoundary = (error: string): boolean => {
+    if (!explicitResumeAt || lifecycleState.abortRequested || sessionId !== queryProductSessionId
+      || (activeQueryAuthority && !isCurrentQueryAuthority(activeQueryAuthority))
+      || !isRejectedResumeAnchor(error, explicitResumeAt)) return false;
+    // Rewind/Fork encodes the user's selected history. Neither a retry with the
+    // same UUID nor a bare resume can safely make progress on this branch.
+    boundaryRejected = true;
+    transcriptState.rejectedResumeAt = explicitResumeAt;
+    clearPreWarmTimer();
+    if (rewindInputGate) retireRewoundQueryInput(rewindInputGate);
+    console.warn('[agent] SDK rejected explicit resume boundary, awaiting a new branch');
+    return true;
+  };
+
   const recoverRejectedReloadAnchor = (rawError: string): boolean => {
     if (lifecycleState.abortRequested || sessionId !== queryProductSessionId
-      || !isRejectedReloadAnchor(rawError, sentReloadAnchor)
+      || !isRejectedResumeAnchor(rawError, sentReloadAnchor)
       || transcriptState.pendingReloadAnchor !== sentReloadAnchor) return false;
 
     // This was inferred from Product history, not a persisted Rewind/Fork boundary.
@@ -11165,9 +11228,16 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const rejected = sentReloadAnchor!;
     setPendingReloadAnchor(undefined);
     deleteCurrentSessionUuid(rejected);
-    const source = getCurrentTurnSourceItem();
-    abortPersistentSession({ notifyPendingRequests: false });
-    if (source) unshiftMessage({ ...source, resolve: () => {} });
+    if (isTurnInFlight()) {
+      const source = getCurrentTurnSourceItem();
+      abortPersistentSession({ notifyPendingRequests: false });
+      if (source) unshiftMessage({ ...source, resolve: () => {} });
+    } else {
+      // A pending MCP observation still owns local input. Retire the
+      // Query without cancelling the user's admission ticket or observer.
+      resumeRetirement.abort();
+      requestAbort();
+    }
     needsQueuedInputReplay = true;
     console.warn(`[agent] inferred reload anchor ${rejected} rejected by SDK; retrying with native selected head`);
     schedulePreWarm();
@@ -11430,7 +11500,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       scenario: currentScenario,
     }, Boolean(resumeFrom || forkMode || effectiveResumeAt));
     const promptGen = messageGenerator(preparedProvider, rewindInputGate, inputTrace,
-      () => { needsQueuedInputReplay = true; }, workersCursor);
+      () => { needsQueuedInputReplay = true; }, workersCursor, effectiveResumeAt ? resumeRetirement.signal : undefined);
+    if (effectiveResumeAt) {
+      if (!reloadAnchor) explicitResumeAt = effectiveResumeAt;
+      resumeInput = promptGen;
+    }
 
     // Set session cron context so the im-cron tool can create tasks for non-IM sessions
     // IM sessions set imCronContext separately (in the IM message handler in index.ts)
@@ -13727,6 +13801,13 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       } else if (sdkMessage.type === 'result') {
         await preparedProvider?.reportTerminal(sdkMessage.subtype === 'success');
         const resultMessage = sdkMessage as BuiltinSdkResultMessage;
+        if (explicitResumeAt && resultMessage.num_turns === 0
+          && classifyBuiltinSdkTerminalResult({
+            isError: resultMessage.is_error, terminalReason: resultMessage.terminal_reason,
+          }) === 'error'
+          && rejectExplicitBoundary([resultMessage.result, ...(resultMessage.errors ?? [])].join('; '))) {
+          break;
+        }
         if (
           rewindResumeAt
           && isCurrentQueryAuthority(activeQueryAuthority)
@@ -13771,7 +13852,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       console.log('[agent] session start aborted pre-launch by user stop');
       return;
     }
-    if (recoverRejectedReloadAnchor(errorMessage)) return;
+    if (boundaryRejected || rejectExplicitBoundary(errorMessage) || recoverRejectedReloadAnchor(errorMessage)) return;
     const errorStack = error instanceof Error ? error.stack : String(error);
     console.error('[agent] session error:', errorMessage);
     console.error('[agent] session error stack:', errorStack);
@@ -13917,7 +13998,45 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         deferredRewindResult = null;
       }
     }
-    if (!wasPreWarming && isCurrentQueryAuthority(activeQueryAuthority)
+    if (boundaryRejected || resumeRetirement.signal.aborted) {
+      // The SDK can reject initialization concurrently with streamInput.
+      // Retire that owner before taking a queue snapshot, otherwise an MCP
+      // waiter can requeue the promoted item after the final drain.
+      resumeRetirement.abort();
+      forceWakeGeneratorWithNull();
+      // A storage claim can still be awaiting its commit. Before the turn
+      // owner transfers, release its domain reservation before onTerminal.
+      const cancellation = boundaryRejected ? cancelPromotedItemWithSettlement() : null;
+      const cleanup = Promise.all([
+        cancellation?.settlement.catch(error => console.error('[agent] admission rollback failed:', error)),
+        resumeInput?.return(undefined).catch(() => console.warn('[agent] rejected Query input already closed')),
+      ]).then(() => undefined);
+      // The generator can return its item while the claim is still rolling
+      // back. A concurrent restart must wait even if Query shutdown times out.
+      registerSessionAbortCleanup(cleanup);
+      await cleanup;
+    }
+    if (boundaryRejected) {
+      const error = NATIVE_RESUME_BOUNDARY_MESSAGE;
+      lastAgentError = error;
+      // A legacy lazy Fork can yield a realtime follow-up before the first
+      // SDK result. The original input still owns this failed turn. Return
+      // the unconsumed follow-up to the same error settlement as local input.
+      const queueId = getInFlightQueueId();
+      const primary = peekPendingOutputOwner()?.sourceItem;
+      const followup = queueId && getPendingOutputOwnerByQueueId(queueId)?.sourceItem;
+      if (primary && followup && primary !== followup) {
+        removePendingOutputOwnerByQueueId(followup.id);
+        clearInFlightSlot();
+        setCurrentTurnSourceItem(primary);
+        followup.workerUpdate?.uncertain();
+        unshiftMessage(followup);
+      }
+      // An empty pre-warm has no authority to fail the previous turn.
+      const terminal = isTurnInFlight() ? builtinTurnLifecycle.failSdkTurn(error) : null;
+      if (wasPreWarming && !terminal) broadcast('chat:agent-error', { message: error });
+      else broadcast('chat:message-error', withSessionCompletionTerminal(error, terminal));
+    } else if (!wasPreWarming && isCurrentQueryAuthority(activeQueryAuthority)
       && getBuiltinProductContent()?.currentTurn?.status === 'running'
       && !lifecycleState.abortRequested && !builtinInterrupt.isInterrupting()) {
       const error = 'AI runtime ended before completing this turn';
@@ -13965,6 +14084,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       console.log(`[agent] finally: rescuing ${pendingMidTurnCount} pending mid-turn item(s) into queueState.messageQueue`);
       rescuePendingToQueue();
     }
+    if (boundaryRejected) settleUndispatchedQueue(NATIVE_RESUME_BOUNDARY_MESSAGE);
     dropInFlightQueueItem('session exited before SDK consumption confirmation', 'failed');
 
     // Queue lifecycle invariant: queueState.messageQueue survives session restarts by default.
@@ -13980,7 +14100,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     //     queue so the restarted session picks up pending work. The abort also
     //     rescues pending mid-turn items back into queueState.messageQueue.
     //   - resetSession / switchToSession / recoverFromStaleSession / rewindSession:
-    //     explicitly call drainQueueWithCancellation (broadcasts queue:cancelled).
+    //     explicitly call settleUndispatchedQueue (broadcasts queue:cancelled).
     //   - Subprocess crash without explicit abort: preserve queue — the safety net
     //     below reschedules pre-warm so the new session drains it.
 
@@ -14039,7 +14159,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     // sessionRegistered 已在 system_init handler 中设置，无需重复
 
     // Don't broadcast state changes from pre-warm sessions
-    if (!wasPreWarming) {
+    if (boundaryRejected) {
+      setSessionState('idle');
+    } else if (!wasPreWarming) {
       if (sessionState !== 'error') {
         setSessionState('idle');
       }
@@ -14055,7 +14177,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     // They are cleared when the Sidecar Owner is fully released (IM Bot stops).
     resolveTermination!();
 
-    if (wasPreWarming) {
+    if (boundaryRejected) {
+      clearPreWarmTimer();
+    } else if (wasPreWarming) {
       // sessionRegistered 不修改 — pre-warm 永不触碰此标志
 
       if (!preWarmStartedOk) {
@@ -14119,7 +14243,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         // preparation is exhausted, settle unsent input; a user/config action
         // can explicitly start a new recovery context.
         console.warn(`[agent] Safety net: ${messageQueueLength + turnBoundaryQueueLength} orphaned message(s), pre-warm unavailable → draining`);
-        drainQueueWithCancellation();
+        settleUndispatchedQueue();
       } else if (hasOnlyTurnBoundaryQueue) {
         if (lifecycleState.preWarmTimer) {
           clearPreWarmTimer();
@@ -14157,6 +14281,11 @@ async function rejectPromotedMessageBeforeDispatch(
       console.error('[agent] pre-dispatch durable rollback failed:', error);
     }
   }
+  if (transcriptState.rejectedResumeAt) {
+    // The rejected Query owns one ordered settlement for all unsent input.
+    requeuePromotedItemBeforeSdkDispatch(item);
+    return;
+  }
   releaseTurnAdmissionTicket(item.id);
   if (getInFlightQueueId() === item.id) clearInFlightSlot();
   const withdrawn = result.code === 'dispatch_canceled' || isPromotedItemCanceled(item.id);
@@ -14165,22 +14294,7 @@ async function rejectPromotedMessageBeforeDispatch(
   await notifyQueuedTurnStopped(item, result.error ?? 'Queue item was rejected before dispatch');
   item.resolve();
   if (!item.deferVisibleAdmission) {
-    // Queued inputs have no deferred surface until promoted. Preserve their
-    // stored attachment references and the optimistic client identity as well.
-    const failed = !withdrawn && item.desktopQuery?.sessionQuotes?.length ? item.deferredUserSurface?.message ?? {
-      id: item.id, timestamp: new Date().toISOString(), metadata: item.metadata, attachments: item.attachments,
-    } : undefined;
-    broadcast('queue:cancelled', {
-      queueId: item.id,
-      ...(failed ? {
-        clientRequestId: failed.metadata?.clientRequestId,
-        sessionId: getCurrentProductSessionMetadata()?.id,
-        failedUserMessage: {
-          id: failed.id, role: 'user', content: item.messageText, timestamp: failed.timestamp,
-          metadata: failed.metadata, attachments: failed.attachments, desktopQuery: item.desktopQuery,
-        },
-      } : {}),
-    });
+    broadcastUndispatchedItem(item, !withdrawn && Boolean(item.desktopQuery?.sessionQuotes?.length));
   }
   console.warn(`[goal] pre-dispatch gate rejected builtin queue item ${item.id}: ${result.error ?? result.code ?? 'stale admission'}`);
   settleCancelledInputActivity();
@@ -14224,6 +14338,7 @@ async function* messageGenerator(
   inputTrace?: BuiltinInputTrace,
   requestInputReplay?: () => void,
   workersCursor?: WorkspaceWorkersCursor,
+  resumeRetirement?: AbortSignal,
 ): AsyncGenerator<SDKUserMessage> {
   // (v0.2.12) Mid-turn injection restored.
   //
@@ -14274,6 +14389,7 @@ async function* messageGenerator(
         traceBuiltinInputProgress('input-retired', inputTrace);
         return;
       }
+      if (resumeRetirement?.aborted) return;
       traceBuiltinInputProgress('terminal-ready', inputTrace);
       // 等待队列中的消息（事件驱动，无轮询）
       item = await waitForMessage();
@@ -14283,6 +14399,17 @@ async function* messageGenerator(
       traceBuiltinInputProgress('input-retired', inputTrace);
       return; // generator return → SDK endInput() → stdin EOF → subprocess 退出
     }
+    // The SDK can reject its resume point at any await before admission.
+    // Return the same local owner, preserving its guard and acceptance promise.
+    // An explicit cancellation or a rejected guard still wins over replay.
+    const requeueRetiredInput = (): boolean => {
+      if (!resumeRetirement?.aborted) return false;
+      if (!transcriptState.rejectedResumeAt && isPromotedItemCanceled(item.id)) return false;
+      if (getCommittingTurnAdmissionQueueId() === item.id) setCommittingTurnAdmissionQueueId(null);
+      requeuePromotedItemBeforeSdkDispatch(item);
+      return true;
+    };
+    if (requeueRetiredInput()) return;
     beginPromotedItem(item);
     traceBuiltinInputProgress('provider-wait', inputTrace);
     try {
@@ -14322,7 +14449,7 @@ async function* messageGenerator(
         accepted: false,
         code: 'dispatch_canceled',
         error: 'Queue item was cancelled',
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
@@ -14359,7 +14486,7 @@ async function* messageGenerator(
       await rejectPromotedMessageBeforeDispatch(item, {
         accepted: false,
         error: `Workspace capabilities are unavailable: ${error instanceof Error ? error.message : String(error)}`,
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
@@ -14368,7 +14495,7 @@ async function* messageGenerator(
       await rejectPromotedMessageBeforeDispatch(item, {
         accepted: false,
         error: `/${disabledCapability.canonicalName} is disabled for this workspace`,
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
@@ -14398,7 +14525,7 @@ async function* messageGenerator(
           accepted: false,
           code: 'dispatch_canceled',
           error: 'Queue item was cancelled',
-          rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+          rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
         });
         continue;
       }
@@ -14437,7 +14564,7 @@ async function* messageGenerator(
         accepted: false,
         code: 'dispatch_canceled',
         error: 'Queue item was cancelled',
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
@@ -14451,7 +14578,10 @@ async function* messageGenerator(
       | { kind: 'outcome'; outcome: McpPrewarmOutcome | null }
       | { kind: 'cancelled' };
     try {
-      const observation = observeCurrentQueryMcpPrewarm({ signal: prewarmController.signal })
+      const signal = resumeRetirement
+        ? AbortSignal.any([resumeRetirement, prewarmController.signal])
+        : prewarmController.signal;
+      const observation = observeCurrentQueryMcpPrewarm({ signal })
         .then(outcome => ({ kind: 'outcome' as const, outcome }));
       prewarmObservation = promotionCancellation
         ? await Promise.race([
@@ -14466,6 +14596,7 @@ async function* messageGenerator(
       if (isPromotedItemCanceled(item.id)) {
         prewarmObservation = { kind: 'cancelled' };
       } else {
+        if (requeueRetiredInput()) return;
         // A control-plane observer must never become an AI-turn failure.
         console.warn('[agent] MCP pre-warm observation degraded:', error instanceof Error ? error.message : error);
         prewarmObservation = { kind: 'outcome', outcome: null };
@@ -14476,10 +14607,11 @@ async function* messageGenerator(
         accepted: false,
         code: 'dispatch_canceled',
         error: 'Queue item was cancelled',
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
+    if (requeueRetiredInput()) return;
     if (prewarmObservation.outcome?.state === 'owner_replaced') {
       requeuePromotedItemBeforeSdkDispatch(item);
       console.log(`[agent] Requeued ${item.id}: MCP pre-warm owner was replaced before SDK dispatch`);
@@ -14507,11 +14639,12 @@ async function* messageGenerator(
           accepted: false,
           code: 'dispatch_canceled',
           error: 'Queue item was cancelled',
-          rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+          rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
         });
         continue;
       }
     }
+    if (requeueRetiredInput()) return;
     const turnOrigin = item.analyticsOrigin ?? originFromTurnAttribution({
       source: item.analyticsSource,
       scenarioType: currentScenario.type,
@@ -14550,7 +14683,7 @@ async function* messageGenerator(
       await rejectPromotedMessageBeforeDispatch(item, {
         accepted: false,
         error: admissionError,
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
@@ -14560,10 +14693,11 @@ async function* messageGenerator(
         accepted: false,
         code: 'dispatch_canceled',
         error: 'Queue item was cancelled',
-        rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+        rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
       });
       continue;
     }
+    if (requeueRetiredInput()) return;
     let workerUpdate: PreparedWorkersUpdate | undefined;
     try {
       if (item.channelSnapshot === undefined) {
@@ -14607,12 +14741,13 @@ async function* messageGenerator(
             promotedQuery.supportedCommands().catch(() => []),
             ...(promotionCancellation ? [promotionCancellation.then(() => [])] : []),
           ]);
+          if (requeueRetiredInput()) return;
           if (isPromotedItemCanceled(item.id) || lifecycleState.abortRequested) {
             await rejectPromotedMessageBeforeDispatch(item, {
               accepted: false,
               code: 'dispatch_canceled',
               error: 'Queue item was cancelled before Claude command dispatch',
-              rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+              rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
             });
             continue;
           }
@@ -14673,6 +14808,7 @@ async function* messageGenerator(
       await rejectPromotedMessageBeforeDispatch(item, { accepted: false, error: error instanceof Error ? error.message : String(error) });
       continue;
     }
+    if (requeueRetiredInput()) return;
     // Native effort is a Query setting, so realtime inputs joining an active
     // turn must retain that turn's choice. At a fresh boundary, drain every
     // idle write and freeze the latest desired value before the durable
@@ -14687,6 +14823,7 @@ async function* messageGenerator(
           await applyQueryReasoningEffort(promotedQuery, isSdkEffortLevel(appliedEffort) ? appliedEffort : null);
         } while (appliedEffort !== configState.currentReasoningEffort);
       } catch (error) {
+        if (requeueRetiredInput()) return;
         const failure = error instanceof Error ? error.message : String(error);
         if (!isPromotedItemCanceled(item.id) && lifecycleState.query === promotedQuery && !lifecycleState.abortRequested) {
           broadcast('chat:message-error', `Failed to apply reasoning effort: ${failure}`);
@@ -14694,7 +14831,7 @@ async function* messageGenerator(
         await rejectPromotedMessageBeforeDispatch(item, {
           accepted: false,
           error: failure,
-          rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+          rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
         });
         continue;
       }
@@ -14703,12 +14840,13 @@ async function* messageGenerator(
           accepted: false,
           code: 'dispatch_canceled',
           error: 'Queue item was cancelled',
-          rollbackBeforeReject: Promise.resolve(item.beforeDispatch?.cancel?.()),
+          rollbackBeforeReject: rollbackPromotedDispatchGuard(item),
         });
         continue;
       }
     }
 
+    if (requeueRetiredInput()) return;
     setCommittingTurnAdmissionQueueId(item.id);
     const materialized = await claimPreparedMaterializationForTurnAdmission(item.messageText, item.sessionBirthOrigin);
     if (!materialized) {
@@ -14739,6 +14877,7 @@ async function* messageGenerator(
       }
       setCommittingTurnAdmissionQueueId(item.id);
     }
+    if (requeueRetiredInput()) return;
     if (guardResult?.validateAtCommit) {
       let commitResult: DispatchGuardResult;
       try {

@@ -876,6 +876,46 @@ describe('GlobalSidebar rail flyout', () => {
     expect(ordered.map((session) => session.id)).toEqual(['pin-new', 'pin-old', 'recent', 'older']);
   });
 
+  it('sorts full titles naturally with stable ties and keeps pin order for every mode', () => {
+    const rows = ['项目10', '项目2', '阿', 'New Chat', 'A10', 'a2', 'a2'].map((title, index) => ({
+      id: String(index), title, lastMessagePreview: '笔记', createdAt: '2026-01-0' + (index + 1),
+      lastActiveAt: '2026-02-01', agentDir: '/work',
+    }));
+    const ids = (mode: Parameters<typeof sortWorkspaceSessions>[1]) =>
+      sortWorkspaceSessions([...rows].reverse(), mode).map(row => row.id);
+    expect(ids('nameAsc').filter(id => +id < 4)).toEqual(['2', '3', '1', '0']);
+    expect(ids('nameDesc').filter(id => +id >= 4)).toEqual(['4', '5', '6']);
+    expect(ids('createdAsc')).toEqual(['0', '1', '2', '3', '4', '5', '6']);
+    expect(ids('createdDesc')).toEqual(['6', '5', '4', '3', '2', '1', '0']);
+    const prefix = 'x'.repeat(40);
+    const pinned = [
+      { ...rows[0], pinnedAt: '2026-02-02' }, { ...rows[1], pinnedAt: '2026-02-01' },
+      { ...rows[2], title: prefix + 'b' }, { ...rows[3], title: prefix + 'a' },
+    ];
+    expect(sortWorkspaceSessions(pinned, 'nameAsc').map(row => row.id)).toEqual(['0', '1', '3', '2']);
+    expect(sortWorkspaceSessions(pinned, 'createdDesc').map(row => row.id)).toEqual(['0', '1', '3', '2']);
+  });
+
+  it('applies session sort before pagination and restores the view after remount', () => {
+    mocks.forcedRail = false;
+    mocks.projects.push({ id: 'p', name: 'Work', path: '/work' });
+    mocks.taskData.sessions = [6, 5, 4, 3, 2, 1].map(n => ({
+      id: 's' + n, projectId: 'p', title: '项目' + n, createdAt: '', lastActiveAt: '2026-02-0' + n,
+    }));
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['/work'], hasSeededDefaultExpansion: true,
+    }));
+    const titles = () => [...document.querySelectorAll('[data-global-sidebar-session-title]')].map(el => el.textContent);
+    const first = renderSidebar();
+    expect(titles()).toEqual(['项目6', '项目5', '项目4', '项目3', '项目2']);
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.workspaceViewOptions')) }));
+    fireEvent.click(screen.getByRole('button', { name: '名称 A → Z' }));
+    expect(titles()).toEqual(['项目1', '项目2', '项目3', '项目4', '项目5']);
+    first.unmount();
+    renderSidebar();
+    expect(titles()[0]).toBe('项目1');
+  });
+
   it('keeps pinned favorites first without leaking non-favorites into the favorites view', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     mocks.taskData.sessions.push(

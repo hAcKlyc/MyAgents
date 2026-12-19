@@ -120,6 +120,8 @@ import {
   resolveGlobalSidebarMode,
   saveGlobalSidebarPreference,
   seedDefaultWorkspaceExpansion,
+  SESSION_SORTS,
+  type SessionSort,
   type GlobalSidebarPreferenceV1,
 } from '@/utils/globalSidebarPreference';
 import { isTauriEnvironment } from '@/utils/browserMock';
@@ -169,18 +171,23 @@ function sessionTime(value: string | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/** Sidebar-only order: pins first, then each partition's own canonical time. */
-export function sortWorkspaceSessions(sessions: readonly SessionMetadata[]): SessionMetadata[] {
-  return [...sessions].sort((a, b) => {
-    const aPinned = Boolean(a.pinnedAt);
-    const bPinned = Boolean(b.pinnedAt);
-    if (aPinned !== bPinned) return bPinned ? 1 : -1;
-    const primary = aPinned
-      ? sessionTime(b.pinnedAt) - sessionTime(a.pinnedAt)
-      : sessionTime(b.lastActiveAt) - sessionTime(a.lastActiveAt);
-    if (primary !== 0) return primary;
-    return a.id.localeCompare(b.id);
-  });
+const titleOrder = new Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+
+/** Sort the full workspace before paging. Pins always keep their own most-recent-first order. */
+export function sortWorkspaceSessions(sessions: readonly SessionMetadata[], sort: SessionSort = 'recent'): SessionMetadata[] {
+  const byName = sort === 'nameAsc' || sort === 'nameDesc';
+  const direction = sort === 'nameAsc' || sort === 'createdAsc' ? 1 : -1;
+  return sessions.map(session => ({
+    session,
+    title: byName ? getFullSessionDisplayText(session) : '',
+    time: sessionTime(session.pinnedAt || (sort === 'recent' ? session.lastActiveAt : session.createdAt)),
+  })).sort((a, b) => {
+    if (Boolean(a.session.pinnedAt) !== Boolean(b.session.pinnedAt)) return a.session.pinnedAt ? -1 : 1;
+    const primary = a.session.pinnedAt
+      ? b.time - a.time
+      : direction * (byName ? titleOrder.compare(a.title, b.title) : a.time - b.time);
+    return primary || a.session.id.localeCompare(b.session.id);
+  }).map(row => row.session);
 }
 
 function primaryPreview(session?: SessionMetadata): string {
@@ -1315,6 +1322,8 @@ export default memo(function GlobalSidebar({
       sessionLimits={sessionLimits}
       showAutomationSessions={preference.showAutomationSessions}
       sessionView={preference.sessionView}
+      sessionSort={preference.sessionSort}
+      onSetSessionSort={(sessionSort) => updatePreference(current => ({ ...current, sessionSort }))}
       archivedExpanded={archivedExpanded}
       sessionNotificationBadgeCounts={sessionNotificationBadgeCounts}
       onToggleWorkspace={handleToggleWorkspace}
@@ -1838,6 +1847,8 @@ interface WorkspaceTreeProps {
   onRetryProjects: () => void;
   onLoadMore: (project: Project, total: number) => void;
   onToggleArchived: () => void;
+  sessionSort: SessionSort;
+  onSetSessionSort: (sort: SessionSort) => void;
   onSetSessionView: (view: 'all' | 'favorites') => void;
   onToggleAutomation: () => void;
   onCreateAgent: (origin?: HTMLElement | null) => void;
@@ -1953,6 +1964,8 @@ function WorkspaceTree({
   onLoadMore,
   onToggleArchived,
   onSetSessionView,
+  sessionSort,
+  onSetSessionSort,
   onToggleAutomation,
   onCreateAgent,
   recentlyCreatedWorkspaceKey,
@@ -1994,10 +2007,10 @@ function WorkspaceTree({
       map.set(projectId, list);
     }
     for (const [key, list] of map) {
-      map.set(key, sortWorkspaceSessions(list));
+      map.set(key, sortWorkspaceSessions(list, sessionSort));
     }
     return map;
-  }, [historyProjectIds, sessionView, showAutomationSessions, taskCenterData.sessions]);
+  }, [historyProjectIds, sessionView, sessionSort, showAutomationSessions, taskCenterData.sessions]);
 
   const tabBySession = useMemo(() => {
     const map = new Map<string, Tab>();
@@ -2054,7 +2067,7 @@ function WorkspaceTree({
           onClose={() => setViewMenu(false)}
           anchorRef={viewMenuRef}
           placement="bottom-end"
-          className="global-sidebar-nested-layer w-56 py-1"
+          className="global-sidebar-nested-layer max-h-[calc(100vh-2rem)] w-56 overflow-y-auto py-1"
         >
           <MenuItem
             icon={sessionView === 'all' ? <CheckIcon className="h-3.5 w-3.5" /> : <GridIcon className="h-3.5 w-3.5" />}
@@ -2075,6 +2088,19 @@ function WorkspaceTree({
               : t('globalSidebar.showAutomationHistory')}
             onClick={() => { onToggleAutomation(); setViewMenu(false); }}
           />
+          <div role="group" aria-label={t('globalSidebar.sort.label')} className="mt-1 border-t border-[var(--line-subtle)] pt-1">
+            <div className="px-3 py-1 text-xs text-[var(--ink-muted)]">{t('globalSidebar.sort.label')}</div>
+            {SESSION_SORTS.map(sort => (
+              <MenuItem
+                key={sort}
+                icon={sessionSort === sort ? <CheckIcon className="h-3.5 w-3.5" /> : <span className="block w-3.5" />}
+                label={t(`globalSidebar.sort.${sort}`)}
+                active={sessionSort === sort}
+                aria-pressed={sessionSort === sort}
+                onClick={() => { onSetSessionSort(sort); setViewMenu(false); }}
+              />
+            ))}
+          </div>
         </Popover>
         <Tip label={tLauncher('newAgentPanel.title')} position="bottom" align="end">
           <button

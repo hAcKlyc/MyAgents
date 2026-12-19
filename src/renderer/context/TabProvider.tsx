@@ -6371,13 +6371,14 @@ export default function TabProvider({
           // A canonical replay can resolve a response loss. Otherwise even a
           // busy send needs an identity-bearing failed row after its pill retires.
           if (hasCanonicalRow()) return true;
-          retainFailedSend(true);
+          const rejectedBoundary = error instanceof Error && error.message === NATIVE_RESUME_BOUNDARY_MESSAGE;
+          retainFailedSend(!rejectedBoundary);
           console.error(`[TabProvider ${tabId}] Send message failed:`, error);
           const msg =
             error instanceof Error
               ? error.message
               : appText('tabProvider.networkError');
-          setAgentError(`${appText('tabProvider.sendUnconfirmed')} ${msg === 'Failed to fetch' ? appText('tabProvider.networkDisconnected') : msg}`);
+          setAgentError(rejectedBoundary ? msg : `${appText('tabProvider.sendUnconfirmed')} ${msg === 'Failed to fetch' ? appText('tabProvider.networkDisconnected') : msg}`);
           pendingAttachmentsRef.current = null;
           if (!isSessionActiveRef.current && !isStreamingRef.current) {
             setIsLoading(false);

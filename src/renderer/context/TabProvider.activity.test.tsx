@@ -909,7 +909,7 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('agent-error')).toHaveTextContent('');
   });
 
-  it.each(['rejected', 'network-error'] as const)('retains a failed query after %s and ends pending loading', async failure => {
+  it.each(['rejected', 'network-error', 'rejected-boundary'] as const)('retains a failed query after %s and ends pending loading', async failure => {
     let respond!: (response: Response) => void;
     let reject!: (error: Error) => void;
     const receipt = new Promise<Response>((resolve, fail) => { respond = resolve; reject = fail; });
@@ -922,6 +922,7 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('send-receipt')).toHaveTextContent('null');
     await act(async () => {
       if (failure === 'rejected') respond(new Response(JSON.stringify({ success: false, error: 'send rejected' })));
+      else if (failure === 'rejected-boundary') respond(new Response(JSON.stringify({ error: NATIVE_RESUME_BOUNDARY_MESSAGE }), { status: 429 }));
       else reject(new Error('connection closed'));
     });
     expect(readActivity()).toMatchObject({ isLoading: false, historyCount: 1 });
@@ -929,7 +930,8 @@ describe('TabProvider session activity ownership', () => {
     expect(JSON.parse(screen.getByTestId('history-delivery').textContent!)).toEqual(['failed']);
     expect(screen.getByTestId('send-receipt')).toHaveTextContent('false');
     expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([failure === 'network-error']);
-    expect(screen.getByTestId('agent-error')).toHaveTextContent(failure === 'rejected' ? 'send rejected' : 'connection closed');
+    if (failure === 'rejected-boundary') expect(screen.getByTestId('agent-error').textContent).toBe(NATIVE_RESUME_BOUNDARY_MESSAGE);
+    else expect(screen.getByTestId('agent-error')).toHaveTextContent(failure === 'rejected' ? 'send rejected' : 'connection closed');
   });
 
   it('resends a local failure through ordinary send and replaces its failed bubble', async () => {

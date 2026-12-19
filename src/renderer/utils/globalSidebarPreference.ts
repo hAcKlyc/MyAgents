@@ -33,6 +33,9 @@ export function moveNavItem(order: NavId[], visible: NavId[], from: number, to: 
   return order.map(id => visible.includes(id) ? moved[index++] : id);
 }
 
+export const SESSION_SORTS = ['recent', 'nameAsc', 'nameDesc', 'createdDesc', 'createdAsc'] as const;
+export type SessionSort = typeof SESSION_SORTS[number];
+
 export interface GlobalSidebarPreferenceV1 {
   navOrder?: NavId[];
   version: 1;
@@ -42,6 +45,7 @@ export interface GlobalSidebarPreferenceV1 {
   hasSeededDefaultExpansion: boolean;
   showAutomationSessions: boolean;
   sessionView: 'all' | 'favorites';
+  sessionSort: SessionSort;
 }
 
 export const DEFAULT_GLOBAL_SIDEBAR_PREFERENCE: GlobalSidebarPreferenceV1 = {
@@ -52,6 +56,7 @@ export const DEFAULT_GLOBAL_SIDEBAR_PREFERENCE: GlobalSidebarPreferenceV1 = {
   hasSeededDefaultExpansion: false,
   showAutomationSessions: false,
   sessionView: 'all',
+  sessionSort: 'recent',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -83,6 +88,7 @@ export function parseGlobalSidebarPreference(value: unknown): GlobalSidebarPrefe
     showAutomationSessions: typeof value.showAutomationSessions === 'boolean'
       ? value.showAutomationSessions
       : false,
+    sessionSort: SESSION_SORTS.find(sort => sort === value.sessionSort) ?? 'recent',
     sessionView: value.sessionView === 'favorites' ? 'favorites' : 'all',
   };
 }

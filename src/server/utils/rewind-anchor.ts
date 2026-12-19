@@ -41,8 +41,8 @@ export function deriveReloadResumeAnchor(
   return tail.sdkUuid;
 }
 
-/** Only a rejection of the exact inferred UUID permits a bare native resume. */
-export function isRejectedReloadAnchor(errorMessage: string, sentAnchor?: string): boolean {
+/** Match only the UUID sent by this Query. Only inferred anchors permit a bare resume. */
+export function isRejectedResumeAnchor(errorMessage: string, sentAnchor?: string): boolean {
   if (!sentAnchor) return false;
   const rejected = /No message found with message\.uuid of:\s*([^\s;,]+)/u.exec(errorMessage)?.[1];
   return rejected === sentAnchor;

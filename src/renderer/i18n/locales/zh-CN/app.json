@@ -59,6 +59,14 @@
     "workspaceSection": "Agent 工作区",
     "projectWorkspaces": "项目工作区",
     "workspaceViewOptions": "工作区与会话显示选项",
+    "sort": {
+      "label": "会话排序",
+      "recent": "最近活跃",
+      "nameAsc": "名称 A → Z",
+      "nameDesc": "名称 Z → A",
+      "createdDesc": "创建时间 · 最新优先",
+      "createdAsc": "创建时间 · 最早优先"
+    },
     "allSessions": "全部会话",
     "favoriteSessions": "只看收藏",
     "showAutomationHistory": "显示自动化历史",

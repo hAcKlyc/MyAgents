@@ -138,6 +138,7 @@ export type MessageQueueItem = {
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;
   channelPrimaryReminder?: boolean;
   surfacedUserMessageId?: string;
+  fromDesktopChatSend?: boolean;
   mirrorImages?: MirrorImage[];
   metadata?: MessageWire['metadata'];
   id: string;

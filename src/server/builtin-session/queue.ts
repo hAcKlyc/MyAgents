@@ -278,6 +278,12 @@ export function beginPromotedItem(sourceItem: MessageQueueItem): void {
   };
 }
 
+/** Query teardown and generator rejection can observe the same pending claim. */
+export function rollbackPromotedDispatchGuard(item: MessageQueueItem): Promise<void> {
+  if (promotedItem?.sourceItem !== item) return startGuardCancellation(item.beforeDispatch);
+  return promotedItem.guardSettlement ??= startGuardCancellation(item.beforeDispatch);
+}
+
 export function cancelPromotedItemWithSettlement(queueId?: string): {
   item: MessageQueueItem;
   settlement: Promise<void>;
@@ -285,11 +291,8 @@ export function cancelPromotedItemWithSettlement(queueId?: string): {
   if (!promotedItem || (queueId && promotedItem.sourceItem.id !== queueId)) return null;
   promotedItem.canceled = true;
   promotedItem.resolveCanceled();
-  promotedItem.guardSettlement ??= startGuardCancellation(promotedItem.sourceItem.beforeDispatch);
-  return {
-    item: promotedItem.sourceItem,
-    settlement: promotedItem.guardSettlement,
-  };
+  const item = promotedItem.sourceItem;
+  return { item, settlement: rollbackPromotedDispatchGuard(item) };
 }
 
 export function cancelPromotedItem(queueId?: string): MessageQueueItem | null {

@@ -1,4 +1,5 @@
 import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
+import { NATIVE_RESUME_BOUNDARY_MESSAGE } from '../../shared/nativeResumeBoundary';
 import { codexTierAfterModelChange } from '../../shared/codexSpeed';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
@@ -6092,6 +6093,7 @@ export default function Chat({
             t('shell.toasts.rewindFailedWithError', { error }),
           );
         } else {
+          if (agentError === NATIVE_RESUME_BOUNDARY_MESSAGE) setAgentError(null);
           if (isCodexRewind || r?.rewindScope === 'conversation-only') {
             if (r?.errorCode === 'restore_failed') {
               toastRef.current.warning(t('shell.toasts.codexRestoreFailed'));
@@ -6169,6 +6171,8 @@ export default function Chat({
       });
   }, [
     tabId,
+    agentError,
+    setAgentError,
     rewindTarget,
     sendBlocked,
     apiPost,
@@ -6230,12 +6234,35 @@ export default function Chat({
       });
   }, [sendBlocked, apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, reasoningEffort, currentRuntime, currentRuntimeSource, tabId]);
 
+  const [unconfirmedRetry, setUnconfirmedRetry] = useState<Message | null>(null);
+  const resendFailedMessage = useCallback(async (userMsg: Message) => {
+    if (!messagesRef.current.some(message => message.id === userMsg.id)) return;
+    // A lost response can be repaired by replay while the confirmation is open.
+    // Recheck the current projection before issuing another request.
+    if (userMsg.metadata?.clientRequestId && messagesRef.current.some(message =>
+      message.role === 'user' && message.deliveryStatus === undefined &&
+      message.metadata?.clientRequestId === userMsg.metadata?.clientRequestId)) return;
+    const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
+    // This action resends the failed row, not the current composer draft.
+    // Equal text typed later is still a different draft and must be preserved.
+    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { sessionQuotes:userMsg.desktopQuery?.sessionQuotes, agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
+  }, []);
+  const retryFailedInput = useCallback((message: Message) => {
+    if (message.deliveryUnconfirmed) setUnconfirmedRetry(message);
+    else void resendFailedMessage(message);
+  }, [resendFailedMessage]);
+
   // Uses refs for messagesRef/toastRef/handleSendMessageRef — deps are all stable → reference stable
   const handleRetry = useCallback(
-    (assistantMessageId: string) => {
+    (messageId: string) => {
       const msgs = messagesRef.current;
-      const aIdx = msgs.findIndex((m) => m.id === assistantMessageId);
+      const aIdx = msgs.findIndex((m) => m.id === messageId);
       if (aIdx < 0) return;
+      const selected = msgs[aIdx];
+      if (selected.role === 'user') {
+        if (selected.deliveryStatus === 'failed') retryFailedInput(selected);
+        return;
+      }
 
       // Find the nearest real user message before this assistant message
       // (skip synthetic task-notification messages which are injected as role='user')
@@ -6252,24 +6279,11 @@ export default function Chat({
       if (!userMsg) return;
       performRetryFromUserMessage(userMsg);
     },
-    [performRetryFromUserMessage],
+    [performRetryFromUserMessage, retryFailedInput],
   );
 
   // Banner-level retry: find the last real user message in the session and rewind+resend it.
   // Used by the agentError banner's 「重新发送」 button (issue #183).
-  const [unconfirmedRetry, setUnconfirmedRetry] = useState<Message | null>(null);
-  const resendFailedMessage = useCallback(async (userMsg: Message) => {
-    if (!messagesRef.current.some(message => message.id === userMsg.id)) return;
-    // A lost response can be repaired by replay while the confirmation is open.
-    // Recheck the current projection before issuing another request.
-    if (userMsg.metadata?.clientRequestId && messagesRef.current.some(message =>
-      message.role === 'user' && message.deliveryStatus === undefined &&
-      message.metadata?.clientRequestId === userMsg.metadata?.clientRequestId)) return;
-    const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
-    // This action resends the failed row, not the current composer draft.
-    // Equal text typed later is still a different draft and must be preserved.
-    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { sessionQuotes:userMsg.desktopQuery?.sessionQuotes, agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
-  }, []);
   const handleRetryLastUserMessage = useCallback(() => {
     if (sendBlocked) return;
     const msgs = messagesRef.current;
@@ -6292,13 +6306,12 @@ export default function Chat({
     }
     if (!userMsg) return;
     if (userMsg.deliveryStatus === 'failed') {
-      if (userMsg.deliveryUnconfirmed) setUnconfirmedRetry(userMsg);
-      else resendFailedMessage(userMsg);
+      retryFailedInput(userMsg);
       return;
     }
     setAgentError(null);
     performRetryFromUserMessage(userMsg);
-  }, [sendBlocked, agentErrorUserMessageId, performRetryFromUserMessage, setAgentError, resendFailedMessage]);
+  }, [sendBlocked, agentErrorUserMessageId, performRetryFromUserMessage, setAgentError, retryFailedInput]);
 
   // Fork = create a new independent session branch at a specific assistant message
   const handleFork = useCallback((assistantMessageId: string) => {
@@ -6813,7 +6826,8 @@ export default function Chat({
                     }
                   }
                 }
-                const canRetry = !!lastUserMsg && !isLoading && (
+                const needsNewBoundary = agentError === NATIVE_RESUME_BOUNDARY_MESSAGE;
+                const canRetry = !needsNewBoundary && !!lastUserMsg && !isLoading && (
                   lastUserMsg.deliveryStatus === 'failed' || currentRuntime !== 'antigravity'
                 );
                 return (
@@ -6866,6 +6880,16 @@ export default function Chat({
                         >
                           <HelperIcon className="h-3.5 w-3.5" />
                         </button>
+                        {needsNewBoundary && !reader && (
+                          <button
+                            type="button"
+                            disabled={sendBlocked || isLoading}
+                            onClick={() => void handleNewSession()}
+                            className="rounded-md px-2 py-0.5 text-sm font-medium text-[var(--accent)] enabled:hover:bg-[var(--accent-warm-subtle)] disabled:opacity-50"
+                          >
+                            {t('shell.header.newChat')}
+                          </button>
+                        )}
                         {canRetry && (
                           <button
                             type="button"
@@ -6965,7 +6989,7 @@ export default function Chat({
                   }
                   sessionState={sessionState}
                   onRewind={!reader && canBranchConversation ? handleRewind : undefined}
-                  onRetry={!reader && !sendBlocked && currentRuntime !== 'antigravity' ? handleRetry : undefined}
+                  onRetry={!reader && !sendBlocked && !rewindStatus && agentError !== NATIVE_RESUME_BOUNDARY_MESSAGE && currentRuntime !== 'antigravity' ? handleRetry : undefined}
                   onFork={!reader && canBranchConversation ? handleFork : undefined}
                   conversationOperations={
                     currentRuntime === 'codex' || currentRuntime === 'dsh'

@@ -76,6 +76,7 @@ function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?
       if (args.options.resumeSessionAt === state.rejectedResumeAt) {
         if (rejectedResume) return { done: true, value: undefined };
         rejectedResume = true;
+        await state.beforeFrame({ type: 'resume-rejected' });
         return { done: false, value: {
           type: 'result', subtype: 'error_during_execution', is_error: true,
           result: `No message found with message.uuid of: ${state.rejectedResumeAt}`,
@@ -1310,6 +1311,230 @@ it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinar
   });
 });
 
+async function prepareRejectedRewind() {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  const rows = ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'].map(id => ({
+    id, role: id.startsWith('u') ? 'user' as const : 'assistant' as const,
+    timestamp: 't', content: id, sdkUuid: 'native-' + id,
+  }));
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+  state.sdkRead.mockResolvedValue(rows.filter(row => row.id !== 'a2').map(row => ({
+    type: row.role, uuid: row.sdkUuid, message: { role: row.role, content: row.content },
+  })));
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  expect(await agent.rewindSession('u3')).toMatchObject({ success: true });
+  state.rejectedResumeAt = 'native-a2';
+  return meta.id;
+}
+
+it('stops pre-warming a rejected explicit rewind without changing the previous turn', async () => {
+  const id = await prepareRejectedRewind();
+  const { lifecycleState } = await import('../builtin-session/lifecycle');
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:agent-error')).toBe(true), { timeout: 3000 });
+  await vi.waitFor(() => expect(lifecycleState.processing).toBe(false));
+  agent.setMcpServers([]);
+  expect(lifecycleState.preWarmTimer).toBeNull();
+  expect(agent.getMessages().map(row => row.id)).toEqual(['u1', 'a1', 'u2', 'a2']);
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('native-a2');
+  expect(state.query).toHaveBeenCalledTimes(1);
+  expect(agent.isSessionBusy()).toBe(false);
+});
+
+it.each(['turn', 'realtime'] as const)('settles promoted and queued %s inputs once on explicit rewind rejection', async mode => {
+  const id = await prepareRejectedRewind();
+  const rejected = Promise.withResolvers<void>();
+  const mcp = Promise.withResolvers<never[]>();
+  state.independentInputPump = true;
+  state.beforeFrame.mockImplementationOnce(() => rejected.promise);
+  state.query.mockImplementation(args => ({ ...fakeQuery(args), mcpServerStatus: () => mcp.promise }));
+  agent.setMcpServers([{ id: 'testserver', name: 'testserver', type: 'http', url: 'http://127.0.0.1:1/mcp', isBuiltin: false }]);
+  const send = (text: string, onTerminal = vi.fn()) => agent.enqueueUserMessage(text,
+    text === 'second' ? [{ id: 'pic', name: 'sample.png', mimeType: 'image/png', data: 'AQID' }] : [],
+    undefined, undefined, undefined,
+    undefined, { source: 'desktop', clientRequestId: text }, undefined, undefined, undefined, undefined, {
+      fromDesktopChatSend: true, queueResponseModeOverride: mode, channelDelivery: NO_CHANNEL_DELIVERY, onTerminal,
+    });
+  const firstTerminal = vi.fn();
+  const secondTerminal = vi.fn();
+  const first = await send('first', firstTerminal);
+  const { getPromotedSourceItem } = await import('../builtin-session/queue');
+  await vi.waitFor(() => expect(getPromotedSourceItem()?.id).toBe(first.queueId));
+  const second = await send('second', secondTerminal);
+  expect(second.queued).toBe(true);
+  rejected.resolve();
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+  mcp.resolve([]);
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(agent.getQueueStatus()).toEqual([]);
+  expect(state.sdkInputs).toHaveLength(0);
+  expect(state.query).toHaveBeenCalledTimes(1);
+  for (const terminal of [firstTerminal, secondTerminal]) {
+    expect(terminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error' }));
+  }
+  const cancellations = state.events.filter(([name]) => name === 'queue:cancelled').map(([, data]) => data);
+  expect(cancellations).toHaveLength(2);
+  expect(cancellations).toContainEqual({ queueId: first.queueId });
+  expect(cancellations).toContainEqual(expect.objectContaining({
+    queueId: second.queueId, sessionId: id, clientRequestId: 'second',
+    failedUserMessage: expect.objectContaining({
+      content: 'second', metadata: { source: 'desktop', clientRequestId: 'second' },
+      attachments: [expect.objectContaining({ id: 'pic', name: 'sample.png', relativePath: expect.any(String) })],
+    }),
+  }));
+  expect(agent.getMessages().map(row => row.content)).toEqual(['u1', 'a1', 'u2', 'a2', 'first']);
+  expect(await send('blocked')).toMatchObject({ queued: false, error: expect.stringContaining('恢复点') });
+  expect(await agent.rewindSession(agent.getMessages().at(-1)!.id)).toMatchObject({ success: false });
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('native-a2');
+  agent.setMcpServers([]);
+  expect(await agent.rewindSession('u2')).toMatchObject({ success: true });
+  await send('new branch');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toContain('answer 1'));
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('native-a1');
+});
+
+it('reports the rejected branch to the admitted Inbox request once', async () => {
+  const sessionId = await prepareRejectedRewind();
+  const delivery = vi.spyOn(await import('../inbox/watch-deliver'), 'deliverSessionWatchEvents').mockResolvedValue(undefined);
+  state.independentInputPump = true;
+  state.beforeFrame.mockImplementationOnce(() => vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1)));
+  await agent.enqueueUserMessage('inbox', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, {
+      fromSessionId: 'sender', fromLabel: 'sender', originalMessageId: 'receipt', originalSnippet: 'inbox', replyBack: true,
+    }, undefined, undefined, { inputSource: 'inbox', channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(delivery).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+    terminalStatus: 'error', requestEventIds: ['receipt'], error: expect.objectContaining({ code: 'turn_failed' }),
+  }), [expect.objectContaining({ originalMessageId: 'receipt' })]));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query).toHaveBeenCalledTimes(1);
+  expect(delivery).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { skill: false, rewindAgain: false },
+  { skill: true, rewindAgain: false },
+  { skill: false, rewindAgain: true },
+  { skill: true, rewindAgain: true },
+])('rolls back a claimed guard before publishing explicit rewind failure (skill=$skill, rewindAgain=$rewindAgain)', async ({ skill, rewindAgain }) => {
+  await prepareRejectedRewind();
+  state.independentInputPump = true;
+  const { transcriptState } = await import('../builtin-session/transcript');
+  const claim = store.claimPreparedSessionForTurnAdmission;
+  const entered = Promise.withResolvers<void>();
+  vi.spyOn(store, 'claimPreparedSessionForTurnAdmission').mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await vi.waitFor(() => expect(transcriptState.rejectedResumeAt).toBe('native-a2'));
+    return claim(...args);
+  });
+  state.beforeFrame.mockImplementationOnce(() => entered.promise);
+  const order: string[] = [];
+  const rollback = Promise.withResolvers<void>();
+  const preceding = Object.assign(async () => ({ accepted: true }), {
+    cancel: vi.fn(async () => { await rollback.promise; order.push('rollback'); }),
+  });
+  const { createScheduledDispatchGuard } = await import('../session-engine/scheduled-turn-preparation');
+  const { TASK_ALIGNMENT_SKILL_REQUIREMENT } = await import('../../shared/systemSkills');
+  const beforeDispatch = createScheduledDispatchGuard({
+    preceding, requiredSystemSkill: skill ? TASK_ALIGNMENT_SKILL_REQUIREMENT : undefined,
+    requireNativeSystemSkill: async () => {},
+  });
+  const turn = await agent.enqueueUserMessage('guarded', [], undefined, undefined, undefined, undefined,
+    undefined, rewindAgain ? 'guarded-request' : undefined, undefined, undefined, undefined, {
+      channelDelivery: NO_CHANNEL_DELIVERY, beforeDispatch,
+      onTerminal: outcome => { order.push(outcome.status); },
+    });
+  await vi.waitFor(() => expect(preceding.cancel).toHaveBeenCalledOnce());
+  const { getPromotedSourceItem } = await import('../builtin-session/queue');
+  await vi.waitFor(() => expect(getPromotedSourceItem()).toBeNull());
+  const { snapshotLifecycle } = await import('../builtin-session/lifecycle');
+  const pendingCleanup = snapshotLifecycle().abortCleanupInFlight;
+  const rewind = rewindAgain ? agent.rewindSession('u2') : undefined;
+  try {
+    if (rewind) {
+      await vi.waitFor(() => expect(snapshotLifecycle().abortRequested).toBe(true));
+      expect(await agent.cancelQueueItem(turn.queueId!)).toMatchObject({ status: 'unavailable' });
+      expect(await agent.cancelImRequest('guarded-request')).toMatchObject({ aborted: false });
+      expect(await agent.interruptCurrentResponse()).toBe(false);
+      expect(await agent.forceExecuteQueueItem(turn.queueId!)).toBe(false);
+    }
+    expect(order).toEqual([]);
+  } finally {
+    rollback.resolve();
+  }
+  if (rewind) await expect(rewind).resolves.toMatchObject({ success: true });
+  await expect(turn.dispatchAcceptance).resolves.toMatchObject({ accepted: false, error: expect.stringContaining('恢复点') });
+  expect(preceding.cancel).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(order).toEqual(['rollback', 'error']));
+  expect(pendingCleanup).toBe(true);
+  expect(snapshotLifecycle().abortCleanupInFlight).toBe(false);
+  expect(state.sdkInputs).toHaveLength(0);
+  expect(agent.isSessionBusy()).toBe(false);
+});
+
+it.each([false, true])('honors a rejected explicit fork point without retrying the full source (steer=%s)', async steer => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const source = await store.createSession(workspace, { runtime: 'builtin' });
+  const { createSessionMetadata } = await import('../types/session');
+  await mkdir(join(state.home, '.myagents'), { recursive: true });
+  const forkFrom = { sourceSessionId: source.id, messageUuid: 'native-a' };
+  const branch = createSessionMetadata(workspace, { runtime: 'builtin', forkFrom });
+  await store.publishForkSession(branch, [
+    { id: 'u', role: 'user', content: 'question', timestamp: 't', sdkUuid: 'native-u' },
+    { id: 'a', role: 'assistant', content: 'answer', timestamp: 't', sdkUuid: 'native-a' },
+  ], source.id);
+  state.sdkRead.mockImplementation(async id => id === branch.id ? [] : [
+    { type: 'user', uuid: 'native-u' }, { type: 'assistant', uuid: 'native-a' },
+  ]);
+  state.rejectedResumeAt = 'native-a';
+  if (steer) {
+    // Like SDK streamInput, read both user messages before emitting a result.
+    state.query.mockImplementation(args => {
+      const query = fakeQuery(args);
+      const input = args.prompt[Symbol.asyncIterator]();
+      state.beforeFrame.mockImplementationOnce(async () => {
+        for (let i = 0; i < 2; i++) state.sdkInputs.push((await input.next()).value);
+      });
+      return query;
+    });
+  }
+  await agent.initializeAgent(workspace, null, branch.id, { preWarmDisabled: false });
+  const terminal = vi.fn();
+  await agent.enqueueUserMessage('on branch', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: terminal });
+  const followup = vi.fn();
+  if (steer) {
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+    const result = await agent.enqueueUserMessage('follow-up', [{ id: 'pic', name: 'test.png', mimeType: 'image/png', data: 'AQID' }],
+      undefined, undefined, undefined, undefined, { source: 'desktop', clientRequestId: 'steer' },
+      undefined, undefined, undefined, undefined, {
+        channelDelivery: NO_CHANNEL_DELIVERY, fromDesktopChatSend: true, queueResponseModeOverride: 'realtime', onTerminal: followup,
+      });
+    expect(result.queued).toBe(true);
+  }
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+  await vi.waitFor(() => expect(agent.isSessionActive()).toBe(false));
+  expect(state.query).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    options: expect.objectContaining({ resume: source.id, resumeSessionAt: 'native-a', forkSession: true }),
+  }));
+  expect(store.getSessionMetadata(branch.id)?.forkFrom).toMatchObject(forkFrom);
+  expect((await import('../builtin-session/lifecycle')).getPreWarmTimer()).toBeNull();
+  if (steer) {
+    expect(state.sdkInputs).toHaveLength(2);
+    expect(state.events.filter(([name]) => name === 'queue:cancelled')).toEqual([
+      ['queue:cancelled', expect.objectContaining({
+        clientRequestId: 'steer', failedUserMessage: expect.objectContaining({
+          content: 'follow-up', attachments: [expect.objectContaining({ id: 'pic', relativePath: expect.any(String) })],
+        }),
+      })],
+    ]);
+    await vi.waitFor(() => expect(terminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error' })));
+    expect(followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error' }));
+  }
+});
+
 it('retains an exact rewind boundary across rejection and cold reopen', async () => {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);
@@ -1335,11 +1560,12 @@ it('retains an exact rewind boundary across rejection and cold reopen', async ()
   expect(agent.getMessages().some(message => message.role === 'user' && message.content === 'after reopen')).toBe(true);
   expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
   expect(state.query.mock.calls.at(-1)?.[0].options.resume).toBe(meta.id);
+  expect(agent.isSessionBusy()).toBe(false);
 });
 
 it.each([
   ['v1', 'result', false], ['v2', 'result', false], ['v1', 'throw', false], ['v2', 'throw', false],
-  ['v1', 'result', true], ['v2', 'throw', true],
+  ['v1', 'result', true], ['v2', 'throw', true], ['v2', 'mcp', true], ['v2', 'guard', true],
 ] as const)('recovers a rejected derived reload anchor for %s (%s, no-pre-warm=%s) without repeating the user turn', async (format, failure, noPreWarm) => {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);
@@ -1352,7 +1578,28 @@ it.each([
     { id: 'a1', role: 'assistant', content: 'prior answer', timestamp: 't', sdkUuid: 'native-tail' },
   ])).toMatchObject({ ok: true });
   state.sdkRead.mockResolvedValue([{ type: 'user', uuid: 'native-user' }, { type: 'assistant', uuid: 'native-tail' }]);
-  if (failure === 'result') state.rejectedResumeAt = 'native-tail';
+  const onTerminal = vi.fn();
+  const beforeDispatch = vi.fn(async () => ({ accepted: true }));
+  if (failure === 'guard') {
+    state.rejectedResumeAt = 'native-tail';
+    state.independentInputPump = true;
+    const { lifecycleState } = await import('../builtin-session/lifecycle');
+    state.beforeFrame.mockImplementationOnce(() => vi.waitFor(() => expect(beforeDispatch).toHaveBeenCalled()));
+    beforeDispatch.mockImplementationOnce(async () => {
+      await vi.waitFor(() => expect(lifecycleState.abortRequested).toBe(true));
+      return { accepted: true };
+    });
+  } else if (failure === 'mcp') {
+    state.rejectedResumeAt = 'native-tail';
+    state.independentInputPump = true;
+    const pending = Promise.withResolvers<never[]>();
+    const probing = vi.fn(() => pending.promise);
+    state.beforeFrame.mockImplementationOnce(() => vi.waitFor(() => expect(probing).toHaveBeenCalled()));
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), mcpServerStatus: args.options.resumeSessionAt ? probing
+        : async () => [{ name: 'testserver', status: 'connected' }],
+    }));
+  } else if (failure === 'result') state.rejectedResumeAt = 'native-tail';
   else state.query.mockImplementation((args: Parameters<typeof fakeQuery>[0]) => {
     if (args.options.resumeSessionAt === 'native-tail') {
       throw new Error('No message found with message.uuid of: native-tail');
@@ -1362,8 +1609,14 @@ it.each([
   await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
   if (!noPreWarm) (await import('../builtin-session/lifecycle')).setPreWarmDisabled(false);
 
-  await agent.enqueueUserMessage('continue once', [], undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  if (failure === 'mcp') {
+    agent.setMcpServers([{ id: 'testserver', name: 'testserver', type: 'http', url: 'http://127.0.0.1:1/mcp', isBuiltin: false }]);
+  }
+  const turn = await agent.enqueueUserMessage('continue once', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, {
+      channelDelivery: NO_CHANNEL_DELIVERY,
+      ...(failure === 'guard' && { beforeDispatch, onTerminal }),
+    });
 
   await vi.waitFor(() => expect(state.query.mock.calls.some(([args]) =>
     args.options.resume === id && args.options.resumeSessionAt === undefined)).toBe(true));
@@ -1371,6 +1624,10 @@ it.each([
   await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
   expect(state.query.mock.calls[0][0].options.resumeSessionAt).toBe('native-tail');
   expect(state.sdkInputs).toHaveLength(1);
+  if (failure === 'guard') {
+    await expect(turn.dispatchAcceptance).resolves.toMatchObject({ accepted: true });
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'complete' })));
+  }
   expect(agent.getMessages().filter(message => message.role === 'user' && message.content === 'continue once')).toHaveLength(1);
   expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(false);
   expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined();

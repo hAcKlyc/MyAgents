@@ -1,5 +1,5 @@
 import { composeQueryReminder } from '../../shared/agentMentions';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Message as MessageType } from '@/types/chat';
@@ -60,6 +60,13 @@ describe('Message — user bubble spacing', () => {
     expect(container.querySelector('article')).toHaveTextContent('hello');
     expect(container.querySelector('[data-rewind-btn]')).toBeNull();
     if (status === 'failed') expect(screen.getByText('发送失败')).toBeInTheDocument();
+  });
+
+  it('resends only the selected failed bubble and never offers a rewind for it', () => {
+    const retry = vi.fn();
+    render(<Message message={userMsg('hello', { deliveryStatus: 'failed' })} onRetry={retry} onRewind={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: '重新发送' }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith('u1');
   });
 
   it('keeps background task notifications hidden from the chat flow', () => {

@@ -29,13 +29,14 @@ export interface MenuItemProps {
     onClick?: () => void;
     disabled?: boolean;
     active?: boolean;
+    'aria-pressed'?: boolean;
     tone?: 'default' | 'danger';
     /** Native browser tooltip for contextual action hints. */
     title?: string;
 }
 
 export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(function MenuItem(
-    { icon, label, trailing, onClick, disabled = false, active = false, tone = 'default', title },
+    { icon, label, trailing, onClick, disabled = false, active = false, tone = 'default', title, 'aria-pressed': pressed },
     ref,
 ) {
     const toneClass = tone === 'danger'
@@ -46,6 +47,7 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(function Me
             ref={ref}
             type="button"
             disabled={disabled}
+            aria-pressed={pressed}
             onMouseDown={(event: MouseEvent<HTMLButtonElement>) => {
                 event.stopPropagation();
             }}

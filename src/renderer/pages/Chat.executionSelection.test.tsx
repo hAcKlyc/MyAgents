@@ -1972,6 +1972,27 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.post).toHaveBeenCalledWith("/chat/rewind", { userMessageId: "user-turn" });
   });
 
+  it("keeps failed inputs individually retryable after choosing an earlier rewind boundary", async () => {
+    const { NATIVE_RESUME_BOUNDARY_MESSAGE } = await import("../../shared/nativeResumeBoundary");
+    const historyMessages: TabContextValue["historyMessages"] = [
+      { id: "original", role: "user", content: "original", timestamp: new Date(0) },
+      { id: "reply", role: "assistant", content: "reply", timestamp: new Date(1) },
+      { id: "unsent", role: "user", content: "prepared", desktopQuery: { visibleText: "Question" },
+        timestamp: new Date(2), deliveryStatus: "failed" },
+      { id: "other", role: "user", content: "Another", timestamp: new Date(3), deliveryStatus: "failed" },
+    ];
+    const view = render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} agentError={NATIVE_RESUME_BOUNDARY_MESSAGE} />);
+    expect(screen.queryByRole("button", { name: i18n.t("chat:shell.agentError.resend") })).toBeNull();
+    act(() => { mocks.messageList?.onRewind?.("original"); });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.codexRewind.confirm") }));
+    await waitFor(() => expect(mocks.setAgentError).toHaveBeenCalledWith(null));
+    view.rerender(<Harness metadata={ownedMetadata()} historyMessages={historyMessages.slice(2)} />);
+    act(() => { mocks.messageList?.onRetry?.("unsent"); });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("Question");
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("unsent");
+  });
+
   it("resends the original input of an undelivered prepared query", async () => {
     const historyMessages: TabContextValue["historyMessages"] = [{
       id: "failed-turn",
