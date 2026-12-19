@@ -274,11 +274,12 @@ import type {
   RuntimeDiagnostics,
   RuntimeExtensionDiagnostics,
 } from '../../shared/types/runtime';
-import type {
-  FilePreviewIntent,
-  InitialMessage,
-  LaunchSessionBirthHint,
-  SidecarConfigDisposition,
+import {
+  getFolderName,
+  type FilePreviewIntent,
+  type InitialMessage,
+  type LaunchSessionBirthHint,
+  type SidecarConfigDisposition,
 } from '@/types/tab';
 import type { FilePreviewTarget } from '@/types/filePreview';
 import { filePreviewErrorMessage, type LoadedFilePreview, type ResolvedFilePreview } from '@/utils/filePreview';
@@ -525,6 +526,9 @@ function coerceReasoningEffortForUi(
   return coerceReasoningEffortForRuntime(effort, runtime);
 }
 
+const headerTitleButtonClass =
+  'flex h-8 min-w-0 items-center rounded-lg px-1.5 text-sm font-medium transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]';
+
 /** Imperative handle exposed by SessionTitleEditor — lets the SessionMenuButton's
  *  "重命名" item drive the same inline editor that title-click triggers. */
 export interface SessionTitleEditorHandle {
@@ -545,7 +549,9 @@ const SessionTitleEditor = forwardRef<
     setDraft(title);
   }, [title]);
   useEffect(() => {
-    if (editing) inputRef.current?.select();
+    if (!editing) return;
+    inputRef.current?.focus({ preventScroll: true });
+    inputRef.current?.select();
   }, [editing]);
 
   useImperativeHandle(
@@ -566,7 +572,7 @@ const SessionTitleEditor = forwardRef<
   };
 
   return (
-    <div className="min-w-0 max-w-[360px]">
+    <div className="flex min-w-0 max-w-[360px]">
       {editing ? (
         <input
           ref={inputRef}
@@ -584,13 +590,16 @@ const SessionTitleEditor = forwardRef<
           }}
         />
       ) : (
-        <span
-          className="block truncate cursor-pointer px-1.5 py-0.5 text-sm font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] transition-colors"
-          onClick={() => setEditing(true)}
-          title={t('shell.sessionTitle.renameTitle')}
-        >
-          {title}
-        </span>
+        <Tip label={t('shell.sessionTitle.renameTitle')} position="bottom" className="min-w-0">
+          <button
+            type="button"
+            className={`${headerTitleButtonClass} text-[var(--ink-secondary)]`}
+            aria-description={t('shell.sessionTitle.renameTitle')}
+            onClick={() => setEditing(true)}
+          >
+            <span className="truncate">{title}</span>
+          </button>
+        </Tip>
       )}
     </div>
   );
@@ -6528,12 +6537,27 @@ export default function Chat({
               {isActive && sessionId && (
                 <div id={`history-return-${sessionId}`} className="shrink-0 empty:hidden" />
               )}
-              {/* Project name */}
               {agentDir && (
-                <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-[var(--ink)]">
-                  <WorkspaceIcon icon={currentProject?.icon} size={16} />
-                  <span className="truncate">{agentDir.split(/[/\\]/).filter(Boolean).pop()}</span>
-                </span>
+                <Tip
+                  label={t('workspaceFiles.directory.openAgentSettings')}
+                  position="bottom"
+                  className="-mx-1.5 min-w-0"
+                  disabled={!currentProject || showWorkspaceConfig}
+                >
+                  <button
+                    type="button"
+                    className={`${headerTitleButtonClass} gap-1.5 text-[var(--ink)] disabled:pointer-events-none`}
+                    aria-haspopup="dialog"
+                    aria-description={t('workspaceFiles.directory.openAgentSettings')}
+                    disabled={!currentProject}
+                    onClick={handleOpenAgentSettings}
+                  >
+                    <WorkspaceIcon icon={currentProject?.icon} size={16} />
+                    <span className="truncate">
+                      {currentProject?.displayName || getFolderName(agentDir)}
+                    </span>
+                  </button>
+                </Tip>
               )}
               {isPrimarySession && <span className="shrink-0 rounded bg-[var(--accent-warm-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">{t('shell.header.primarySession')}</span>}
               {/* Session title — click to rename */}

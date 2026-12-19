@@ -193,7 +193,11 @@ vi.mock("@/components/RuntimeDiagnosticsBanner", () => ({
 vi.mock("@/components/UnifiedLogsPanel", () => ({
   UnifiedLogsPanel: () => null,
 }));
-vi.mock("@/components/WorkspaceConfigPanel", () => ({ default: () => null }));
+vi.mock("@/components/WorkspaceConfigPanel", () => ({
+  default: ({ projectId, onClose }: { projectId?: string; onClose: () => void }) => (
+    <div role="dialog">{projectId}<button onClick={onClose}>Close settings</button></div>
+  ),
+}));
 vi.mock("@/components/cron/CronTaskSettingsModal", () => ({
   default: () => null,
   GOAL_SLASH_PRESET: {},
@@ -414,6 +418,59 @@ beforeEach(() => {
       configSnapshotAt: "2026-11-02T00:00:01Z",
     }),
   );
+});
+
+describe("Chat header", () => {
+  it("opens settings for the session's workspace from the icon and name button", () => {
+    mocks.config.projects[0].displayName = "Mino";
+    const metadata = { ...ownedMetadata(), projectId: "workspace" };
+    render(<Harness metadata={metadata} />);
+
+    const workspace = screen.getByRole("button", { name: "Mino" });
+    fireEvent.mouseEnter(workspace);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(i18n.t("chat:workspaceFiles.directory.openAgentSettings"));
+    fireEvent.click(workspace.querySelector("img")!);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("workspace");
+    fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Mino"));
+    expect(screen.getByRole("dialog")).toHaveTextContent("workspace");
+  });
+
+  it("does not offer settings for a detached session even if the path matches", () => {
+    render(<Harness metadata={{ ...ownedMetadata(), projectId: null }} />);
+    const folder = screen.getByText("workspace");
+    fireEvent.mouseEnter(folder);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.click(folder);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("uses the shared rename hint and keeps inline title editing", () => {
+    const rename = vi.fn();
+    render(<Harness sessionTitle="Selection" onRenameSession={rename} />);
+
+    const title = screen.getByRole("button", { name: "Selection" });
+    expect(title).not.toHaveAttribute("title");
+    fireEvent.mouseEnter(title);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(i18n.t("chat:shell.sessionTitle.renameTitle"));
+    fireEvent.click(title);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    const input = screen.getByDisplayValue("Selection");
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "Discard" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(rename).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Selection" }));
+    const reopened = screen.getByDisplayValue("Selection");
+    fireEvent.change(reopened, { target: { value: "Revised" } });
+    fireEvent.keyDown(reopened, { key: "Enter" });
+    expect(rename).toHaveBeenCalledWith("Revised");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 });
 
 describe("Chat execution selection (#685)", () => {
