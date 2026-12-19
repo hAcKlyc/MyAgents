@@ -44,8 +44,18 @@ describe('stripSystemWrapper', () => {
     expect(stripSystemWrapper(truncated)).toBe('请你帮 Ethan 查收今天的所有邮件');
   });
 
-  it('strips HEARTBEAT markers', () => {
-    expect(stripSystemWrapper('<HEARTBEAT> mino，心跳唤醒，看看 wishpool')).toBe('mino，心跳唤醒，看看 wishpool');
+  it.each([
+    '<HEARTBEAT> mino，心跳唤醒，看看 wishpool',
+    '<HEARTBEAT>内部通知</HEARTBEAT>',
+    '<system-reminder>\n<HEARTBEAT>\n<heartbeat-delivery ackMaxChars="300" primary="true"/>\n内部通知\n</HEARTBEAT>\n</system-reminder>',
+    '<system-reminder>\n<MEMORY_UPDATE>内部提示</MEMORY_UPDATE>\n</system-reminder>',
+    '<system-reminder>\n<HEARTBEAT>\n<heartbeat-delivery ack...',
+  ])('keeps hidden maintenance text out of default titles: %s', raw => {
+    expect(deriveSessionTitle(raw)).toBe('');
+  });
+
+  it('retains visible text following a hidden envelope', () => {
+    expect(deriveSessionTitle('<system-reminder><HEARTBEAT>隐藏</HEARTBEAT></system-reminder>\n日报已生成')).toBe('日报已生成');
   });
 
   it('returns empty for whitespace / empty input', () => {
@@ -222,10 +232,49 @@ describe('buildTitleRoundsFromMessages', () => {
       u('automatic issue delivery'), a('processed automatically'),
       u('human follow-up'), a('human answer'),
     ], {
-      isUserTitleable: index => index === 2,
+      isUserTitleable: message => message.content === 'human follow-up',
     });
 
     expect(rounds).toEqual([{ user: 'human follow-up', assistant: 'human answer' }]);
+  });
+
+  it('drops partial, failed, diagnostic, silent and tool-only replies', () => {
+    const invalid: TitleRoundMessage[] = [
+      { ...a('正在查'), completionState: 'partial' },
+      { ...a('我先看'), terminalStatus: 'stopped' },
+      { ...a('读取失败'), terminalStatus: 'error' },
+      { ...a('未完成'), transcriptState: 'interrupted' },
+      { ...a('生成中'), transcriptState: 'streaming' },
+      { ...a('系统诊断'), messageKind: 'diagnostic' },
+      { ...a('HEARTBEAT_OK'), silentHeartbeat: true },
+      a('  '), a('[{"type":"thinking","thinking":"internal"}]'),
+      { role: 'assistant', content: [{ id: 'tool', type: 'tool_use' }] },
+    ];
+    expect(buildTitleRoundsFromMessages(invalid.flatMap(answer => [u('问题'), answer]))).toEqual([]);
+  });
+
+  it('uses the terminal turn status and counts split V2 turns only once', () => {
+    const rounds = buildTitleRoundsFromMessages([
+      { ...u('失败的请求'), turnId: 'failed' },
+      { ...a('先查一下'), turnId: 'failed', transcriptState: 'complete' },
+      { ...u('另一个问题'), turnId: 'other' }, { ...a('不相关'), turnId: 'unrelated' },
+      { ...u('第一段'), turnId: 'ok' }, { ...a('先看'), turnId: 'ok' },
+      { ...u('再补充'), turnId: 'ok' },
+      { ...a('系统诊断'), turnId: 'ok', messageKind: 'diagnostic' },
+      { role: 'assistant', turnId: 'ok', content: [{ type: 'text', id: 'block', text: '完成' }] },
+    ], { turns: new Map([
+      ['failed', { id: 'failed', status: 'error', startedAt: '' }],
+      ['ok', { id: 'ok', status: 'complete', startedAt: '' }],
+    ]) });
+    expect(rounds).toEqual([{ user: '再补充', assistant: '完成' }]);
+  });
+
+  it('bounds the window by human inputs, including unsuccessful requests', () => {
+    const messages = Array.from({ length: TITLE_GEN_MESSAGE_LIMIT }, () => [
+      u('<system-reminder>后台任务</system-reminder>'), a('收到'), u('用户请求'), a('回答'),
+    ]).flat();
+    expect(buildTitleRoundsFromMessages(messages)).toHaveLength(TITLE_GEN_MESSAGE_LIMIT);
+    expect(buildTitleRoundsFromMessages([u('未完成'), a(''), ...messages])).toEqual([]);
   });
 });
 
@@ -244,8 +293,12 @@ describe('shouldAttemptAutoTitle', () => {
     expect(shouldAttemptAutoTitle({ userMessageCount: AUTO_TITLE_MIN_ROUNDS - 1 })).toBe(false);
   });
 
-  it('stops past the message-count upper bound (system-driven session backstop)', () => {
-    expect(shouldAttemptAutoTitle({ userMessageCount: TITLE_GEN_MESSAGE_LIMIT + 1 })).toBe(false);
+  it('lets an old neutral auto title retry within the human input window, preserving user titles', () => {
+    const input = { title: '新对话', userMessageCount: TITLE_GEN_MESSAGE_LIMIT + 1 };
+    expect(shouldAttemptAutoTitle({ ...input, titleSource: 'auto' })).toBe(true);
+    expect(shouldAttemptAutoTitle({ ...input, titleSource: 'auto', title: '“新对话”' })).toBe(true);
+    expect(shouldAttemptAutoTitle({ ...input, titleSource: 'user' })).toBe(false);
+    expect(shouldAttemptAutoTitle({ ...input, titleSource: 'auto', title: '新对话按钮修复' })).toBe(false);
   });
 
   it('stops after the retry cap is exhausted', () => {

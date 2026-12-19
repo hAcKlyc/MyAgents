@@ -48,6 +48,7 @@ import type {
   ResolvedImagePayload,
   RuntimeConfigCapabilities,
   RuntimeProcess,
+  RuntimeTitleQuery,
   SessionStartOptions,
   UnboundRuntime,
   UnifiedEvent,
@@ -687,6 +688,21 @@ class DshProcess implements RuntimeProcess {
 
   get exited(): boolean {
     return this.host.state === 'stopped' || this.host.state === 'failed';
+  }
+
+  captureTitleQuery(sessionId: string): RuntimeTitleQuery | undefined {
+    if (this.resourcesClosed || this.options.sessionId !== sessionId || this.host.state !== 'protocol-ready') return;
+    const modelProfileRevision = this.configuration.profile.revision;
+    return async ({ prompt, systemPrompt, signal }) => {
+      if (this.resourcesClosed || this.host.state !== 'protocol-ready'
+        || this.configuration.profile.revision !== modelProfileRevision) return null;
+      const result = await this.host.request('utility/run', {
+        clientOperationId: randomUUID(), modelProfileRevision, prompt, systemPrompt,
+        // The shared model may spend part of the budget on reasoning.
+        maxTokens: 2048,
+      }, { signal });
+      return result.state === 'succeeded' ? result.text ?? null : null;
+    };
   }
 
   writeLine(): Promise<void> {

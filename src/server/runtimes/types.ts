@@ -171,11 +171,17 @@ export interface RuntimeWatchdogState {
   lastAsyncProgressAt?: number;
 }
 
-/**
- * A handle to a running runtime subprocess
- */
+/** A text-only request bound to the process and model that completed the turn. */
+export type RuntimeTitleQuery = (input: {
+  prompt: string;
+  systemPrompt: string;
+  signal: AbortSignal;
+}) => Promise<string | null>;
+
+/** A handle to a running runtime subprocess. */
 export interface RuntimeProcess {
   readonly pid: number;
+  captureTitleQuery?(sessionId: string): RuntimeTitleQuery | undefined;
   readonly sessionMcpFingerprint?: string;
   /** Native settings confirmed by this CLI generation. */
   readonly confirmedCliConfig?: { model?: string; permissionMode?: string; reasoningEffort?: string };

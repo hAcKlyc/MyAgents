@@ -76,6 +76,7 @@ import type {
   RuntimeInitialTurn,
   SessionStartOptions,
   RuntimeProcess,
+  RuntimeTitleQuery,
   UnifiedEvent,
   ImagePayload,
   ResolvedImagePayload,
@@ -10671,6 +10672,15 @@ async function persistTurnResult(
   let providerAnalytics = runtimeProviderAnalytics(runtimeType);
   const activeRuntime = getExternalActiveRuntime();
   const activeProcess = getExternalActiveProcess();
+  // Snapshot the owner before persistence can yield to a model switch.
+  let titleQuery: RuntimeTitleQuery | undefined;
+  if (turnSucceededAtTerminal && lifecycleSessionId && activeProcess?.captureTitleQuery) {
+    try {
+      titleQuery = activeProcess.captureTitleQuery(lifecycleSessionId);
+    } catch {
+      // Optional title generation must never fail terminal settlement.
+    }
+  }
   if (activeRuntime?.getTurnProviderAnalytics && activeProcess) {
     try {
       providerAnalytics = { ...activeRuntime.getTurnProviderAnalytics(activeProcess) };
@@ -10970,14 +10980,14 @@ async function persistTurnResult(
     // #296 — backend-owned auto session titling for external runtimes. Gate on a
     // real successful turn (`lastTurnSucceeded`), not just "persistTurnResult ran".
     // Fired through the `turn-hooks` leaf slot (dependency inversion) — see
-    // turn-hooks.ts. Non-blocking + best-effort. External runtimes use CLI-owned
-    // auth, so no providerEnv is passed.
+    // turn-hooks.ts. CLI runtimes own their auth, DSH uses its bound process.
     if (turnSucceededAtTerminal && !persistFailed && lifecycleSessionId) {
       firePostTurnTitleHook(
         lifecycleSessionId,
         runtimeType,
         getExternalRuntimeDesiredModel() || undefined,
         undefined,
+        titleQuery,
       );
     }
   } catch (error) {

@@ -3,6 +3,7 @@
  *
  * Runtime-aware:
  *   - builtin  → Claude Agent SDK query() with provider-env (current behavior)
+ *   - dsh      → tool-free utility/run on the owning process
  *   - external → spawns a fresh short-lived process of the session's runtime
  *                (claude-code / codex) with the title system prompt.
  *                Model, CLI auth, etc. are inherited from the active runtime
@@ -24,7 +25,7 @@ import { SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { isLikelyErrorTitle } from '../shared/titleFilters';
 import { capTitleAtBoundary } from '../shared/sessionTitle';
 import { createExternalRuntime } from './runtimes/factory';
-import type { AgentRuntime, RuntimeProcess, SessionStartOptions } from './runtimes/types';
+import type { AgentRuntime, RuntimeProcess, RuntimeTitleQuery, SessionStartOptions } from './runtimes/types';
 import type { RuntimeSource, RuntimeType } from '../shared/types/runtime';
 import { ensureDirSync } from './utils/fs-utils';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
@@ -324,6 +325,23 @@ async function generateTitleInner(
     clearTimeout(timeout);
     controller.abort();
     try { titleQuery?.close(); } catch { /* process already exited */ }
+  }
+}
+
+export async function generateTitleWithRuntimeQuery(
+  rounds: TitleRound[],
+  run: RuntimeTitleQuery,
+): Promise<string | null> {
+  try {
+    const text = await run({
+      prompt: buildUserPrompt(rounds),
+      systemPrompt: SYSTEM_PROMPT,
+      signal: AbortSignal.timeout(EXTERNAL_TIMEOUT_MS),
+    });
+    return text ? cleanTitle(text) || null : null;
+  } catch {
+    // The owning process may be closing. Never retry on a different model.
+    return null;
   }
 }
 
