@@ -5,7 +5,7 @@ import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentat
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
-import { useCallback, useEffect, useEffectEvent, useMemo, useState, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -106,6 +106,8 @@ import {
 import { createChatTabLifecycle, detachChatTabResources } from '@/features/chat/tabLifecycle';
 import { COLD_RENDERER_ATTACHMENT, type RendererAttachment } from '@/utils/mainRenderer';
 import { useRecordTabLifecycle } from '@/features/record/useRecordTabLifecycle';
+import { bulkCloseTargets, useBulkCloseGuards, type BulkCloseScope } from '@/tab-workspace/bulkClose';
+import { reopenKey, useRecentlyClosedTabs, type RecentPlanner } from '@/tab-workspace/useRecentlyClosedTabs';
 import { useTabCloseController } from '@/tab-workspace/useTabCloseController';
 import {
   buildRestoredTabs,
@@ -887,6 +889,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
   // Per-tab loading state (keyed by tabId)
   const [loadingTabs, setLoadingTabs] = useState<Record<string, boolean>>({});
+  const loadingTabsRef = useRef(loadingTabs);
+  useLayoutEffect(() => { loadingTabsRef.current = loadingTabs; }, [loadingTabs]);
   const recordingAdmissionTabsRef = useRef(new Set<string>());
   const recordingSnapshotEpochRef = useRef(0);
   const recordingChangeSequenceRef = useRef(0);
@@ -969,13 +973,19 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }),
     [chatTabLifecycle, recordTabLifecycle],
   );
+  const { remember, reopen, count: recentlyClosedCount } = useRecentlyClosedTabs(tabs);
+  const { register: registerBulkCloseBlocker, canClose } = useBulkCloseGuards();
+  const canCloseInBulk = useCallback((tab: Tab) =>
+    !recordingAdmissionTabsRef.current.has(tab.id) && !loadingTabsRef.current[tab.id] && canClose(tab),
+    [canClose]);
   const requestCloseTab = useTabCloseController({
     workspace: tabWorkspaceController,
     lifecycle: tabLifecycle,
     defaultReason: builtinTabWorkspacePolicy.defaultCloseReason,
     createFallback: builtinTabWorkspacePolicy.createFallback,
     onBeforeDetach: (tab) => clearPendingSessionBirth(tab.id),
-    onDetached: (result) => {
+    onDetached: (result, reason) => {
+      if (reason === 'user' || reason === 'batch') remember(result.tab, result.index);
       // A tab explicitly closed during restore must never become a retry.
       const pending = restoreCandidateRef.current;
       if (pending) {
@@ -2872,9 +2882,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // candidates are validated through RecordStore before the shell commits them.
   // A deleted Record becomes the existing Record-list surface at the same Tab
   // position instead of creating an empty detail owner.
-  const restoreTabs = useCallback(async (candidate: ReturnType<typeof buildRestoredTabs>) => {
+  const restoreTabs = useCallback(async (
+    candidate: ReturnType<typeof buildRestoredTabs>,
+    planRecent?: RecentPlanner,
+  ) => {
     if (!candidate || candidate.tabs.length === 0) return null;
 
+    const initialFocusRevision = focusRevision.current;
+    const retry = new Set<string>();
     type ValidatedRestoreTarget =
       | {
           kind: 'chat';
@@ -2887,15 +2902,18 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           releaseTransition: null;
         }
       | {
-          kind: 'list' | 'record-fallback';
-          tab: Extract<Tab, { view: 'taskcenter' | 'records' }>;
+          kind: 'page' | 'record-fallback';
+          tab: Exclude<Tab, ChatTab | RecordTab>;
           releaseTransition: null;
         };
     const validated = (
       await Promise.all(
         candidate.tabs.map(
           async (tab): Promise<ValidatedRestoreTarget | null> => {
-            if (tab.view === 'records' || tab.view === 'taskcenter') return { kind: 'list', tab, releaseTransition: null };
+            if (tab.view === 'space' && !teamSpaceAvailable) return null;
+            if (tab.view !== 'chat' && tab.view !== 'record') {
+              return { kind: 'page', tab, releaseTransition: null };
+            }
             if (tab.view === 'record') {
               try {
                 const record = await recordGet(tab.recordId);
@@ -2915,11 +2933,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   `[App] Restore candidate ${tab.id}: Record ${tab.recordId} is gone`,
                 );
               } catch (error) {
+                if (planRecent) retry.add(tab.id);
                 console.error(
                   `[App] Failed to validate Record restore candidate ${tab.id}:`,
                   error,
                 );
               }
+              if (planRecent) return null;
               return {
                 kind: 'record-fallback',
                 tab: {
@@ -2940,7 +2960,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               'opening',
               target.id,
             );
-            if (!releaseTransition) return null;
+            if (!releaseTransition) {
+              if (planRecent) retry.add(tab.id);
+              return null;
+            }
             try {
               const savedDiscussion = target.discussionId
                 ? await tauriInvoke<import('../shared/taskDiscussion').TaskDiscussionInput | null>('cmd_task_read_discussion_input', { discussionId: target.discussionId }).catch(() => null)
@@ -2952,6 +2975,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 `[App] Restore candidate ${target.id}: session ${target.sessionId} or workspace is gone`,
               );
             } catch (error) {
+              if (planRecent) retry.add(tab.id);
               console.error(
                 `[App] Failed to validate restore candidate ${target.id}:`,
                 error,
@@ -2964,7 +2988,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       )
     ).filter((target): target is ValidatedRestoreTarget => target !== null);
 
-    if (validated.length === 0) return null;
+    if (planRecent && validated.length < candidate.tabs.length) toastRef.current.warning(t('tabs.reopenFailed'));
     const validTabs = validated.map(({ tab }) => tab);
     const validActiveTabId = validTabs.some(
       (tab) => tab.id === candidate.activeTabId,
@@ -2974,14 +2998,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const remainingCandidate = () => {
       const liveTabs = tabWorkspaceController.getSnapshot().tabs;
       const remainingIds = new Set(validTabs.filter(tab => !liveTabs.some(live =>
-        live.id === tab.id ||
-        (tab.view === 'chat' && live.view === 'chat' && tab.sessionId === live.sessionId) ||
-        (tab.view === 'record' && live.view === 'record' && tab.recordId === live.recordId) ||
-        ((tab.view === 'taskcenter' || tab.view === 'records') && live.view === tab.view),
+        live.id === tab.id || reopenKey(live) === reopenKey(tab),
       )).map(tab => tab.id));
-      const remaining = candidate.tabs.filter(tab => remainingIds.has(tab.id));
+      const remaining = candidate.tabs.filter(tab => retry.has(tab.id) || remainingIds.has(tab.id));
       return remaining.length ? { tabs: remaining, activeTabId: candidate.activeTabId } : null;
     };
+    if (validated.length === 0) return remainingCandidate();
     let restoreResult:
       | ReturnType<typeof tabWorkspaceController.restoreWithPolicy>
       | undefined;
@@ -2990,6 +3012,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       restoreResult = tabWorkspaceController.restoreWithPolicy(
         { tabs: validTabs, activeTabId: validActiveTabId },
         (currentTabs, restoreCandidate) => {
+          if (planRecent) {
+            const plan = planRecent(currentTabs, restoreCandidate.tabs);
+            restoreBlockedByCapacity = currentTabs.length + restoreCandidate.tabs.length > MAX_TABS;
+            if (plan && initialFocusRevision !== focusRevision.current) {
+              plan.activeTabId = tabWorkspaceController.getSnapshot().activeTabId;
+            }
+            return plan;
+          }
           const plan = planRestoreTabs(currentTabs, restoreCandidate);
           restoreBlockedByCapacity =
             plan === null &&
@@ -3008,6 +3038,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       return remainingCandidate();
     }
 
+    if (restoreBlockedByCapacity) toastRef.current.info(t('appChrome.maxTabsReached'));
     const { addedTabs, previousActiveTabId } = committedRestore;
     const addedTabIds = new Set(addedTabs.map((tab) => tab.id));
     const addedTargets = validated.filter(({ tab }) => addedTabIds.has(tab.id));
@@ -3019,7 +3050,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       toastRef.current.info(t('appChrome.recordRestoreMissing'));
     }
 
-    track('restore_last_session', { count: addedTargets.length });
+    if (!planRecent) track('restore_last_session', { count: addedTargets.length });
 
     const addedChatTargets = addedTargets.filter(
       (target): target is Extract<ValidatedRestoreTarget, { kind: 'chat' }> =>
@@ -3027,6 +3058,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     );
     const results = await Promise.allSettled(
       addedChatTargets.map(async ({ tab, releaseTransition }) => {
+        // Roll back this exact optimistic view before releasing its opening
+        // claim. A slower sibling must never remove a later successful reopen.
+        const captured = tabWorkspaceController.capture(tab.id);
+        let opened = false;
         try {
           if (tab.discussionId && isPendingSessionId(tab.sessionId)) {
             // Reload restores custody only. A pending managed birth must use
@@ -3034,39 +3069,34 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             setTabErrors(current => ({ ...current, [tab.id]: t('appChrome.taskDiscussionStartFailed') }));
             return true;
           }
-          return await materializeExistingSessionTab(
-            tab.id,
-            tab.sessionId,
-            tab.agentDir,
-          );
+          opened = await materializeExistingSessionTab(tab.id, tab.sessionId, tab.agentDir);
+          return opened;
         } finally {
-          releaseTransition();
+          try {
+            if (!opened && captured && !tab.discussionId) {
+              // A parallel manual retry may still be pending when siblings
+              // settle. Only its confirmed attachment can consume this entry.
+              if (planRecent) retry.add(tab.id);
+              tabWorkspaceController.removeMany([{ captured }], createNewTab, previousActiveTabId);
+            }
+          } finally {
+            releaseTransition();
+          }
         }
       }),
     );
-    const failedTabIds = new Set<string>();
-    results.forEach((result, index) => {
-      if ((result.status === 'rejected' || !result.value) && !addedChatTargets[index].tab.discussionId) {
-        failedTabIds.add(addedChatTargets[index].tab.id);
-      }
-    });
-    if (failedTabIds.size === 0) return remainingCandidate();
-
-    flushSync(() => {
-      const removals = [...failedTabIds]
-        .map((tabId) => tabWorkspaceController.capture(tabId))
-        .filter((captured): captured is NonNullable<typeof captured> =>
-          Boolean(captured),
-        )
-        .map((captured) => ({ captured }));
-      tabWorkspaceController.removeMany(
-        removals,
-        createNewTab,
-        previousActiveTabId,
-      );
-    });
+    if (planRecent && results.some(result => result.status === 'rejected' || !result.value)) {
+      toastRef.current.warning(t('tabs.reopenFailed'));
+    }
     return remainingCandidate();
-  }, [materializeExistingSessionTab, t, tabWorkspaceController]);
+  }, [materializeExistingSessionTab, t, tabWorkspaceController, teamSpaceAvailable]);
+
+  const handleReopenTabs = useCallback(() => {
+    void reopen(restoreTabs).catch(error => {
+      console.error('[App] Failed to reopen recently closed tabs', error);
+      toastRef.current.warning(t('tabs.reopenFailed'));
+    });
+  }, [reopen, restoreTabs, t]);
 
   const restoreInProgressRef = useRef(false);
   const handleRestoreLastSession = useCallback(async () => {
@@ -3300,6 +3330,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     void closeTabWithConfirmation(tabId);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- workspace commands and callbacks are stable
   }, []);
+
+  const handleCloseGroup = useCallback((keepId: string, scope: BulkCloseScope) => {
+    const targets = bulkCloseTargets(tabWorkspaceController.getSnapshot().tabs, keepId, scope);
+    for (const tab of targets) {
+      requestCloseTab(tab.id, 'batch', { keepId, canClose: canCloseInBulk });
+    }
+  }, [canCloseInBulk, requestCloseTab, tabWorkspaceController]);
 
   const handleNewTab = useCallback(() => {
     const currentLength = tabWorkspaceController.getSnapshot().tabs.length;
@@ -5059,6 +5096,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       <LinkContextMenuProvider>
         <div className="flex h-screen bg-[var(--paper)]" data-app-shell>
           <GlobalSidebar
+            registerBulkCloseBlocker={registerBulkCloseBlocker}
             newAgentPanelOpen={newAgentPanelOpen}
             newAgentPurpose={newAgentPurpose}
             onTeamAiCreated={project => tabWorkspaceController.open('teamai', { title: t('tabs.teamAi'), projectId: project.id })}
@@ -5102,6 +5140,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 activeTabId={activeTabId}
                 onSelectTab={handleSelectTab}
                 onCloseTab={handleCloseTab}
+                canCloseInBulk={canCloseInBulk}
+                onCloseGroup={handleCloseGroup}
+                recentlyClosedCount={recentlyClosedCount}
+                onReopenTabs={handleReopenTabs}
                 onNewTab={handleNewTab}
                 onReorderTabs={handleReorderTabs}
               />
@@ -5120,6 +5162,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   isActive={tab.id === activeTabId}
                   isDeferred={deferredMountTabIds.has(tab.id)}
                   bindings={tabBindings}
+                  registerBulkCloseBlocker={registerBulkCloseBlocker}
                 />
               ))}
             </div>

@@ -91,7 +91,8 @@ export class TabPointerSensor implements SensorInstance {
         {
             eventName: 'onPointerDown',
             handler: ({ nativeEvent: event }: ReactPointerEvent) => {
-                return event.isPrimary && event.button === 0;
+                return event.isPrimary && event.button === 0 &&
+                    !(event.ctrlKey && navigator.platform.toLowerCase().includes('mac'));
             },
         },
     ];

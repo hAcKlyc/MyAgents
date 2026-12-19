@@ -1,6 +1,7 @@
 import { CUSTOM_EVENTS } from '../../../shared/constants';
 import type {HistoryPicker,HistoryReturn} from '../search/history';
 import '../history-search.css';
+import { BulkCloseContext, type RegisterBulkCloseBlocker } from '@/tab-workspace/bulkClose';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } from '../../../shared/agentWorkspaceIdentity';
@@ -198,6 +199,7 @@ function primaryActivity(session?: SessionMetadata): number {
 export type CapabilitySection = 'skills' | 'plugins' | 'mcp';
 
 interface GlobalSidebarProps {
+  registerBulkCloseBlocker?: RegisterBulkCloseBlocker;
   tabs: readonly Tab[];
   activeTab: Tab | undefined;
   sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
@@ -498,6 +500,7 @@ function HistorySearchOverlayFallback({ onClose }: { onClose: () => void }) {
 export default memo(function GlobalSidebar({
   tabs,
   activeTab,
+  registerBulkCloseBlocker,
   sessionNotificationBadgeCounts,
   teamSpaceAvailable,
   onNewTab,
@@ -1754,23 +1757,25 @@ export default memo(function GlobalSidebar({
 
       {openSettings.map(({ owner, path, projectId }) => (
         <OverlayOwnerActiveContext.Provider key={JSON.stringify([owner, projectId])} value={owner === activeTab?.id}>
-          <Suspense fallback={null}>
-            <WorkspaceConfigPanel
-              agentDir={path}
-              projectId={projectId}
-              initialTab="agent"
-              onClose={() => {
-                dismissSettings(owner);
-                if (activeTabIdRef.current === owner) restoreChildLayerFocus();
-              }}
-              onRequestInit={() => {
-                const project = activeProjects.find(candidate => candidate.id === projectId);
-                dismissSettings(owner);
-                childLayerReturnFocusRef.current = null;
-                if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
-              }}
-            />
-          </Suspense>
+          <BulkCloseContext.Provider value={registerBulkCloseBlocker ? blocked => registerBulkCloseBlocker(owner, blocked) : null}>
+            <Suspense fallback={null}>
+              <WorkspaceConfigPanel
+                agentDir={path}
+                projectId={projectId}
+                initialTab="agent"
+                onClose={() => {
+                  dismissSettings(owner);
+                  if (activeTabIdRef.current === owner) restoreChildLayerFocus();
+                }}
+                onRequestInit={() => {
+                  const project = activeProjects.find(candidate => candidate.id === projectId);
+                  dismissSettings(owner);
+                  childLayerReturnFocusRef.current = null;
+                  if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
+                }}
+              />
+            </Suspense>
+          </BulkCloseContext.Provider>
         </OverlayOwnerActiveContext.Provider>
       ))}
 

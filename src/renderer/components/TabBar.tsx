@@ -31,6 +31,9 @@ import {
 import { ListIcon, PlusIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
+import { formatAccelerator } from '@/utils/formatAccelerator';
+import ContextMenu, { type ContextMenuItem } from '@/components/ContextMenu';
+import { bulkCloseTargets, type BulkCloseScope } from '@/tab-workspace/bulkClose';
 import SortableTabItem from '@/components/SortableTabItem';
 import {
   TAB_BAR_BUTTON_WIDTH_PX,
@@ -52,6 +55,10 @@ interface TabBarProps {
   activeTabId: string | null;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  canCloseInBulk: (tab: Tab) => boolean;
+  onCloseGroup: (tabId: string, scope: BulkCloseScope) => void;
+  recentlyClosedCount: number;
+  onReopenTabs: () => void;
   onNewTab: () => void;
   onReorderTabs: (activeId: string, overId: string) => void;
 }
@@ -61,6 +68,10 @@ export default memo(function TabBar({
   activeTabId,
   onSelectTab,
   onCloseTab,
+  canCloseInBulk,
+  onCloseGroup,
+  recentlyClosedCount,
+  onReopenTabs,
   onNewTab,
   onReorderTabs,
 }: TabBarProps) {
@@ -76,6 +87,49 @@ export default memo(function TabBar({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const overflowButtonRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [context, setContext] = useState<{
+    id: string; view: Tab['view']; x: number; y: number; closable: ReadonlySet<string>;
+  } | null>(null);
+  const openContext = useCallback((event: React.MouseEvent, tab: Tab) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenuOpen(false);
+    // Editor guards may read live documents. Sample once on right click for
+    // the menu hints. The close controller checks again before each detach.
+    const closable = new Set(bulkCloseTargets(tabs, tab.id, 'others')
+      .filter(candidate => canCloseInBulk(candidate)).map(candidate => candidate.id));
+    setContext({ id: tab.id, view: tab.view, x: event.clientX, y: event.clientY, closable });
+  }, [canCloseInBulk, tabs]);
+  const closeContext = useCallback(() => setContext(null), []);
+  const target = context && tabs.find(tab => tab.id === context.id && tab.view === context.view);
+  const items: ContextMenuItem[] = [];
+  if (context && target) {
+    const eligible = (tab: Tab) => context.closable.has(tab.id);
+    items.push(
+      {
+        label: t('tabs.closeTab'),
+        shortcut: formatAccelerator('CmdOrCtrl+W'),
+        disabled: (tabs.length === 1 && target.view === 'launcher') || chromeFor(target).closeDisabled,
+        onClick: () => onCloseTab(target.id),
+      },
+      {
+        label: t('tabs.closeOthers'),
+        disabled: !bulkCloseTargets(tabs, target.id, 'others').some(eligible),
+        onClick: () => onCloseGroup(target.id, 'others'),
+      },
+      {
+        label: t('tabs.closeRight'),
+        disabled: !bulkCloseTargets(tabs, target.id, 'right').some(eligible),
+        onClick: () => onCloseGroup(target.id, 'right'),
+      },
+    );
+    if (recentlyClosedCount > 0) {
+      items.push({ separator: true }, {
+        label: t('tabs.reopenRecent', { count: recentlyClosedCount }),
+        onClick: onReopenTabs,
+      });
+    }
+  }
   const stripIdealWidth = getTabStripIdealWidth(tabs.length, { canAddTab });
 
   useCloseLayer(
@@ -216,6 +270,7 @@ export default memo(function TabBar({
 
   return (
     <div className="flex h-full min-w-0 flex-1 items-center select-none overflow-hidden">
+      {context && target && <ContextMenu x={context.x} y={context.y} items={items} onClose={closeContext} />}
       <div
         data-testid="tabbar-layout-strip"
         className="flex h-full min-w-0 max-w-full flex-shrink items-center overflow-hidden"
@@ -280,6 +335,7 @@ export default memo(function TabBar({
                     isActive={tab.id === activeTabId}
                     onSelectTab={onSelectTab}
                     onCloseTab={onCloseTab}
+                    onTabContextMenu={openContext}
                   />
                 ))}
               </div>
@@ -329,6 +385,7 @@ export default memo(function TabBar({
                         ? 'bg-[var(--accent-warm-subtle)] text-[var(--ink)]'
                         : 'text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                     }`}
+                    onContextMenu={event => openContext(event, tab)}
                     onClick={() => handleSelectFromMenu(tab.id)}
                   >
                     <span

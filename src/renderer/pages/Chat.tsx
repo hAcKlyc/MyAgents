@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { codexTierAfterModelChange } from '../../shared/codexSpeed';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import type { OpenPublishedSession, PreparedDesktopSession } from '@/context/desktopSessionTransition';
@@ -1149,6 +1150,8 @@ export default function Chat({
   // Should the terminal component stay mounted? (for xterm.js state preservation)
   const terminalMounted =
     terminalAlive || (terminalPinned && splitActiveView === 'terminal');
+  useBlockBulkClose(terminalMounted || !!terminalId || !!pendingAskUserQuestion ||
+    (!!pendingExitPlanMode && pendingExitPlanMode.resolved === undefined));
 
   const splitWidthTransitionTimerRef = useRef<number | null>(null);
   const startSplitWidthTransitionSuspension = useCallback(() => {

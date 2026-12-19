@@ -7,6 +7,7 @@ import { retainFocusOnMouseDown } from '@/utils/focusRetention';
 
 export type ContextMenuItem = {
     label: string;
+    shortcut?: string;
     icon?: React.ReactNode;
     disabled?: boolean;
     danger?: boolean;
@@ -122,6 +123,7 @@ export default function ContextMenu({ x, y, items, onClose, zIndex = 320 }: Cont
                     >
                         {item.icon && <span className="h-4 w-4">{item.icon}</span>}
                         <span>{item.label}</span>
+                        {item.shortcut && <span className="ml-auto pl-4 text-xs opacity-70">{item.shortcut}</span>}
                     </button>
                 )
             )}

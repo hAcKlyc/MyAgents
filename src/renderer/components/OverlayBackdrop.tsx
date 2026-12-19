@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import {
   forwardRef,
   type CSSProperties,
@@ -47,6 +48,9 @@ const OverlayBackdrop = forwardRef<HTMLDivElement, OverlayBackdropProps>(functio
   portal = false,
 }, ref) {
   const ownerActive = useOverlayOwnerActive();
+  // Hidden tab dialogs retain local forms. Bulk close must leave them mounted.
+  // An empty backdrop (e.g. the narrow workspace click-away layer) has no draft.
+  useBlockBulkClose(children != null);
   // Keep the dialog subtree mounted so switching tabs preserves unsaved form fields.
   const bg = variant === 'dark' ? 'bg-black/80' : 'bg-black/30';
 

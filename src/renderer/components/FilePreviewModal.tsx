@@ -13,6 +13,7 @@
  * 2. Explicit `onSave` — when caller provides save logic directly
  *    (e.g. Settings panels editing `~/.myagents/agents/...`)
  */
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import {
   AtIcon,
@@ -951,6 +952,8 @@ export default function FilePreviewModal({
             void doAutoSave(newValue);
         }, AUTO_SAVE_DELAY);
     }, [doAutoSave]);
+
+    useBlockBulkClose(() => isDirectEdit && (isSavingRef.current || readEditContent() !== savedContentRef.current));
 
     const flushForTransition = useCallback(async (): Promise<boolean> => {
         const generation = documentGenerationRef.current;

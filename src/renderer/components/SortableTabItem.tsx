@@ -26,9 +26,10 @@ interface SortableTabItemProps {
   onSelectTab: (tabId: string) => void;
   /** Stable callback — receives tabId so parent doesn't need inline closures */
   onCloseTab: (tabId: string) => void;
+  onTabContextMenu: (event: React.MouseEvent, tab: Tab) => void;
 }
 
-export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTab, onCloseTab }: SortableTabItemProps) {
+export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTab, onCloseTab, onTabContextMenu }: SortableTabItemProps) {
   const { t } = useTranslation('app');
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: tab.id });
 
@@ -69,10 +70,11 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
                     : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                 }
             `}
+      onContextMenu={event => onTabContextMenu(event, tab)}
       onMouseDown={(e) => {
         // Selection is owned by press, not click: a real drag may
         // intentionally swallow the later click event.
-        if (e.button !== 0) return; // Left click only
+        if (e.button !== 0 || (e.ctrlKey && navigator.platform.toLowerCase().includes('mac'))) return;
         if ((e.target as HTMLElement).closest('button')) return; // Skip close button
         onSelectTab(tab.id);
       }}

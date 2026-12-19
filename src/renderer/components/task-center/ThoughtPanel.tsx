@@ -1,5 +1,6 @@
 // Records tab: fixed composer with an independently scrolling history.
 
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -87,6 +88,7 @@ export function ThoughtPanel({
   // Rows unmount when scrolling or revealing a source in another archive
   // scope. Only this records tab owns unsaved edits, keyed by stable id.
   const [edits, setEdits] = useState(() => new Map<string, NoteEdit>());
+  useBlockBulkClose(edits.size > 0);
   const changeEdit = useCallback((id: string, edit?: NoteEdit) => {
     setEdits(previous => {
       const next = new Map(previous);

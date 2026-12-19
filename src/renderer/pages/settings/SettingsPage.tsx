@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
@@ -696,6 +697,10 @@ function SettingsPage({
   );
   const [proxyPortDraft, setProxyPortDraft] = useState<string>(() =>
     String(config.proxySettings?.port || PROXY_DEFAULTS.port),
+  );
+  useBlockBulkClose(
+    proxyHostDraft !== (config.proxySettings?.host || PROXY_DEFAULTS.host) ||
+    proxyPortDraft !== String(config.proxySettings?.port || PROXY_DEFAULTS.port),
   );
   const [proxyProbeState, setProxyProbeState] = useState<ProxyProbeState>({
     status: 'idle',

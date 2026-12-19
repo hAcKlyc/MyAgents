@@ -55,6 +55,21 @@ describe('useTabCloseController', () => {
     expect(calls).toEqual(['before-detach', 'detached']);
   });
 
+  it('rechecks bulk protection after an asynchronous admission', async () => {
+    let blocked = false;
+    const afterDetach = vi.fn();
+    const hook = renderHook(() => useHarness(recordTab(), { prepareClose: async () => 'allow' as const, afterDetach }));
+    act(() => {
+      hook.result.current.controller.append({ id: 'keep', view: 'launcher', title: 'Keep' });
+    });
+    await act(async () => {
+      hook.result.current.close('record-tab', 'user', { keepId: 'keep', canClose: () => !blocked });
+      blocked = true;
+    });
+    expect(hook.result.current.state.tabs).toHaveLength(2);
+    expect(afterDetach).not.toHaveBeenCalled();
+  });
+
   it('deduplicates concurrent close and refuses to detach a rebound identity', async () => {
     const calls: string[] = [];
     let settle!: (admission: TabCloseAdmission) => void;

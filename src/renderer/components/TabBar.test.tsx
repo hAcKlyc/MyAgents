@@ -23,6 +23,10 @@ function renderTabBar(over: Partial<React.ComponentProps<typeof TabBar>> = {}) {
         activeTabId: 'tab-1',
         onSelectTab: vi.fn(),
         onCloseTab: vi.fn(),
+        onCloseGroup: vi.fn(),
+        canCloseInBulk: () => true,
+        recentlyClosedCount: 0,
+        onReopenTabs: vi.fn(),
         onNewTab: vi.fn(),
         onReorderTabs: vi.fn(),
         ...over,
@@ -43,6 +47,79 @@ function setTabTrackMetrics(track: HTMLElement, scrollWidth: number, clientWidth
 }
 
 describe('TabBar', () => {
+    it('targets the right-clicked background tab without selecting it, and hides undo when empty', () => {
+        const props = renderTabBar();
+        const title = screen.getByText('Session 2');
+        fireEvent.mouseDown(title, { button: 2 });
+        expect(fireEvent.contextMenu(title, { clientX: 120, clientY: 48 })).toBe(false);
+        expect(props.onSelectTab).not.toHaveBeenCalled();
+        expect(screen.queryByText(/重新打开/)).toBeNull();
+        expect(screen.getByText('关闭右侧标签页').closest('button')).toBeDisabled();
+        fireEvent.click(screen.getByText('关闭其他标签页'));
+        expect(props.onCloseGroup).toHaveBeenCalledWith('tab-2', 'others');
+        expect(screen.queryByText('关闭其他标签页')).toBeNull();
+        fireEvent.contextMenu(title);
+        fireEvent.click(screen.getByText('关闭标签页'));
+        expect(props.onCloseTab).toHaveBeenCalledWith('tab-2');
+    });
+
+    it('reads each editor once on right click and skips editor reads while rendering countdown changes', () => {
+        const canCloseInBulk = vi.fn(() => false);
+        const { rerender, ...props } = renderTabBar({ canCloseInBulk });
+        const tab = screen.getByText('Session 1');
+        fireEvent.contextMenu(tab);
+        expect(screen.getByText('关闭其他标签页').closest('button')).toBeDisabled();
+        rerender(<TabBar {...props} recentlyClosedCount={1} />);
+        expect(canCloseInBulk).toHaveBeenCalledOnce();
+        expect(canCloseInBulk).toHaveBeenCalledWith(props.tabs[1]);
+        fireEvent.keyDown(document, { key: 'Escape' });
+        canCloseInBulk.mockReturnValue(true);
+        fireEvent.contextMenu(tab);
+        expect(screen.getByText('关闭右侧标签页').closest('button')).toBeEnabled();
+    });
+
+    it('updates and removes the restore item while open, including its divider', () => {
+        const { rerender, ...props } = renderTabBar({ recentlyClosedCount: 4 });
+        fireEvent.contextMenu(screen.getByText('Session 1'));
+        expect(screen.getByText('重新打开刚刚关闭的标签页 (4)')).toBeInTheDocument();
+        const menu = screen.getByText('关闭标签页').closest('button')!.parentElement!;
+        expect(menu.children).toHaveLength(5);
+        rerender(<TabBar {...props} recentlyClosedCount={0} />);
+        expect(menu.children).toHaveLength(3);
+        rerender(<TabBar {...props} recentlyClosedCount={3} />);
+        fireEvent.click(screen.getByText('重新打开刚刚关闭的标签页 (3)'));
+        expect(props.onReopenTabs).toHaveBeenCalledOnce();
+    });
+
+    it('disables empty actions for a lone launcher and dismisses without acting', () => {
+        const props = renderTabBar({ tabs: [{ id: 'tab-1', view: 'launcher', title: 'New Tab' }] });
+        const tab = screen.getByText('启动页');
+        fireEvent.contextMenu(tab);
+        for (const label of ['关闭标签页', '关闭其他标签页', '关闭右侧标签页']) {
+            expect(screen.getByText(label).closest('button')).toBeDisabled();
+        }
+        fireEvent.keyDown(document, { key: 'Escape' });
+        expect(screen.queryByText('关闭标签页')).toBeNull();
+        fireEvent.contextMenu(tab);
+        fireEvent.mouseDown(document.body);
+        expect(screen.queryByText('关闭标签页')).toBeNull();
+        expect(props.onCloseTab).not.toHaveBeenCalled();
+    });
+
+    it('offers the same menu from overflow and honors protected tabs', () => {
+        const props = renderTabBar({ canCloseInBulk: () => false });
+        const track = screen.getByLabelText('打开的标签页');
+        setTabTrackMetrics(track, 600, 240);
+        fireEvent.scroll(track);
+        fireEvent.click(screen.getByLabelText('所有标签页'));
+        fireEvent.contextMenu(screen.getByRole('button', { name: '切换到 Session 1' }));
+        expect(screen.getByText('关闭右侧标签页').closest('button')).toBeDisabled();
+        expect(screen.getByText('关闭其他标签页').closest('button')).toBeDisabled();
+        expect(props.onSelectTab).not.toHaveBeenCalled();
+        act(() => { expect(dismissTopmost()).toBe(true); });
+        expect(screen.queryByText('关闭标签页')).toBeNull();
+    });
+
     beforeEach(() => {
         Element.prototype.scrollIntoView = vi.fn();
     });

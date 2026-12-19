@@ -13,6 +13,7 @@ import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { useTabStateOptional } from '@/context/TabContext';
 
 const tauriCoreMocks = vi.hoisted(() => ({
@@ -368,15 +369,20 @@ vi.mock('@/context/TabProvider', async () => {
 vi.mock('@/pages/Chat', () => {
   function MockChat(props: Record<string, unknown>) {
     const [streamChunks, setStreamChunks] = useState(0);
+    const [draft, setDraft] = useState('');
+    useBlockBulkClose(!!draft);
     const tabState = useTabStateOptional();
     mocks.chatProps.push(props);
     const historyText = tabState?.historyMessages
       .map((message) => typeof message.content === 'string' ? message.content : JSON.stringify(message.content))
       .join('\n');
     return (
-      <button data-testid="chat-page" onClick={() => setStreamChunks((count) => count + 1)}>
-        {historyText || streamChunks}
-      </button>
+      <>
+        <input aria-label="Mock chat draft" value={draft} onChange={event => setDraft(event.target.value)} />
+        <button data-testid="chat-page" onClick={() => setStreamChunks((count) => count + 1)}>
+          {historyText || streamChunks}
+        </button>
+      </>
     );
   }
   return { default: MockChat };
@@ -938,6 +944,10 @@ describe('App helper launch', () => {
       activeTabId: string | null;
       onSelectTab: (tabId: string) => void;
       onCloseTab: (tabId: string) => void;
+      onCloseGroup: (tabId: string, scope: 'others' | 'right') => void;
+      onReorderTabs: (source: string, target: string) => void;
+      onReopenTabs: () => void;
+      recentlyClosedCount: number;
       onNewTab: () => void;
     };
   }
@@ -957,6 +967,160 @@ describe('App helper launch', () => {
       onStartRecording: (selection: { microphone: boolean; system: boolean }) => Promise<void>;
     };
   }
+
+  it('reopens the reordered right side with a fresh chat owner and consumes manual reopens', async () => {
+    render(<App />);
+    const session = { id: 'recent-session', agentDir: mocks.project.path, title: 'History' };
+    await act(async () => latestSidebarProps().onOpenSettings());
+    await act(async () => { await latestSidebarProps().onOpenSession(session, mocks.project); });
+    act(() => latestSidebarProps().onOpenCapabilities());
+    const [launcher, settings, chat, tools] = latestTabbarProps().tabs;
+    act(() => latestTabbarProps().onReorderTabs(tools.id, settings.id));
+    await act(async () => latestTabbarProps().onCloseGroup(tools.id, 'right'));
+    expect(latestTabbarProps().tabs).toEqual([launcher, tools]);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(2);
+    expect(mocks.startBackgroundCompletion).toHaveBeenCalledWith(session.id);
+    await act(async () => latestTabbarProps().onReopenTabs());
+    const restored = latestTabbarProps();
+    expect(restored.tabs.map(tab => tab.view)).toEqual(['launcher', 'capabilities', 'settings', 'chat']);
+    expect(restored.tabs[3].id).not.toBe(chat.id);
+    expect(restored.tabs[3]).not.toHaveProperty('initialMessage');
+    expect(mocks.ensureSessionSidecar).toHaveBeenLastCalledWith(session.id, session.agentDir, 'tab', restored.tabs[3].id);
+    expect(restored.recentlyClosedCount).toBe(0);
+    await act(async () => latestTabbarProps().onCloseGroup(tools.id, 'others'));
+    expect(latestTabbarProps().tabs).toEqual([tools]);
+    expect(latestTabbarProps().activeTabId).toBe(tools.id);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(3);
+    await act(async () => latestSidebarProps().onOpenSettings());
+    expect(latestTabbarProps().recentlyClosedCount).toBe(2);
+    await act(async () => latestTabbarProps().onReopenTabs());
+    expect(latestTabbarProps().tabs.filter(tab => tab.view === 'settings')).toHaveLength(1);
+  });
+
+  it('protects background drafts and lets the user explicitly close them', async () => {
+    render(<App />);
+    const keep = latestTabbarProps().activeTabId!;
+    await act(async () => {
+      await latestSidebarProps().onOpenSession({ id: 'drafted', agentDir: mocks.project.path, title: 'Draft' }, mocks.project);
+    });
+    fireEvent.change(await screen.findByLabelText('Mock chat draft'), { target: { value: 'keep me' } });
+    const chatId = latestTabbarProps().activeTabId!;
+    act(() => latestSidebarProps().onOpenCapabilities());
+    await act(async () => latestTabbarProps().onCloseGroup(keep, 'others'));
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual([keep, chatId]);
+    expect(screen.getByLabelText('Mock chat draft')).toHaveValue('keep me');
+    expect(latestTabbarProps().recentlyClosedCount).toBe(1);
+    await act(async () => latestTabbarProps().onCloseTab(chatId));
+    expect(latestTabbarProps().recentlyClosedCount).toBe(2);
+  });
+
+  it('does not steal focus or recreate a singleton opened during recent-session checks', async () => {
+    render(<App />);
+    const keep = latestTabbarProps().activeTabId!;
+    await act(async () => latestSidebarProps().onOpenSettings());
+    await act(async () => {
+      await latestSidebarProps().onOpenSession({ id: 'slow', agentDir: mocks.project.path, title: 'Slow' }, mocks.project);
+    });
+    await act(async () => latestTabbarProps().onCloseGroup(keep, 'others'));
+    let resolve!: (valid: boolean) => void;
+    mocks.canRestoreSession.mockReturnValueOnce(new Promise<boolean>(done => { resolve = done; }));
+    act(() => latestTabbarProps().onReopenTabs());
+    await act(async () => latestSidebarProps().onOpenSettings());
+    const selected = latestTabbarProps().activeTabId;
+    await act(async () => resolve(true));
+    expect(latestTabbarProps().activeTabId).toBe(selected);
+    expect(latestTabbarProps().tabs.filter(tab => tab.view === 'settings')).toHaveLength(1);
+    expect(latestTabbarProps().tabs.some(tab => tab.sessionId === 'slow')).toBe(true);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+  });
+
+  it('keeps the first message before Chat has consumed it, even after startup', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project, { text: 'still queued' }); });
+    const first = latestTabbarProps().tabs[0];
+    expect(first).toMatchObject({ view: 'chat', initialMessage: { text: 'still queued' } });
+    act(() => latestTabbarProps().onNewTab());
+    const keep = latestTabbarProps().activeTabId!;
+    await act(async () => latestTabbarProps().onCloseGroup(keep, 'others'));
+    expect(latestTabbarProps().tabs).toContain(first);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+  });
+
+  it('retains undo when a manual history open rolls back, consuming it only after success', async () => {
+    render(<App />);
+    const session = { id: 'manual', agentDir: mocks.project.path, title: 'Manual' };
+    const open = async () => { await latestSidebarProps().onOpenSession(session, mocks.project); };
+    await act(open);
+    await act(async () => latestTabbarProps().onCloseTab(latestTabbarProps().activeTabId!));
+    mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('manual open failed'));
+    await act(open);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(1);
+    await act(open);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+  });
+
+  it.each([true, false])('settles an independent manual retry during a slow restore (success: %s)', async success => {
+    render(<App />);
+    const keep = latestTabbarProps().activeTabId!;
+    const open = (id: string) => latestSidebarProps().onOpenSession({ id, agentDir: mocks.project.path, title: id }, mocks.project);
+    await act(async () => { await open('slow'); await open('retry'); });
+    await act(async () => latestTabbarProps().onCloseGroup(keep, 'others'));
+    let finish!: () => void;
+    mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('offline')).mockImplementationOnce(() =>
+      new Promise(resolve => { finish = () => resolve({ port: 31417, isNew: true }); }));
+    await act(async () => latestTabbarProps().onReopenTabs());
+    expect(latestTabbarProps().tabs.some(tab => tab.sessionId === 'retry')).toBe(false);
+    let failRetry!: () => void;
+    if (!success) {
+      mocks.ensureSessionSidecar.mockImplementationOnce(() =>
+        new Promise((_resolve, reject) => { failRetry = () => reject(new Error('still offline')); }));
+    }
+    let retry!: Promise<boolean>;
+    await act(async () => { retry = open('retry'); });
+    const selected = latestTabbarProps().activeTabId;
+    await act(async () => finish());
+    expect(latestTabbarProps().activeTabId).toBe(selected);
+    expect(latestTabbarProps().tabs.map(tab => tab.sessionId).filter(Boolean)).toEqual(['slow', 'retry']);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+    await act(async () => {
+      if (!success) failRetry();
+      expect(await retry).toBe(success);
+    });
+    expect(latestTabbarProps().recentlyClosedCount).toBe(success ? 0 : 1);
+  });
+
+  it('keeps overflow from a single undo eligible without exceeding capacity', async () => {
+    render(<App />);
+    const keep = latestTabbarProps().activeTabId!;
+    act(() => latestSidebarProps().onOpenCapabilities());
+    await act(async () => latestSidebarProps().onOpenSettings());
+    act(() => latestTabbarProps().onCloseGroup(keep, 'right'));
+    for (let i = 1; i < MAX_TABS - 1; i++) act(() => latestTabbarProps().onNewTab());
+    await act(async () => latestTabbarProps().onReopenTabs());
+    expect(latestTabbarProps().tabs).toHaveLength(MAX_TABS);
+    expect(latestTabbarProps().tabs[1].view).toBe('settings');
+    expect(latestTabbarProps().recentlyClosedCount).toBe(1);
+    expect(mocks.toast.info).toHaveBeenCalledWith('已达到窗口上限，请关闭一些窗口哦');
+  });
+
+  it('drops missing sessions and retries failed attachment without reopening other successes', async () => {
+    render(<App />);
+    const keep = latestTabbarProps().activeTabId!;
+    await act(async () => latestSidebarProps().onOpenSettings());
+    for (const id of ['missing', 'unavailable']) {
+      await act(async () => { await latestSidebarProps().onOpenSession({ id, agentDir: mocks.project.path, title: id }, mocks.project); });
+    }
+    await act(async () => latestTabbarProps().onCloseGroup(keep, 'others'));
+    mocks.canRestoreSession.mockImplementation(async (...args: unknown[]) => args[0] !== 'missing');
+    mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('unavailable'));
+    await act(async () => latestTabbarProps().onReopenTabs());
+    expect(latestTabbarProps().tabs.map(tab => tab.view)).toEqual(['launcher', 'settings']);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(1);
+    await act(async () => latestTabbarProps().onReopenTabs());
+    expect(latestTabbarProps().tabs.map(tab => tab.sessionId).filter(Boolean)).toEqual(['unavailable']);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+  });
 
   it('reuses the leftmost Launcher from the sidebar while the Tab plus keeps creating', () => {
     render(<App />);

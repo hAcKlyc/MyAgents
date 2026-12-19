@@ -28,7 +28,7 @@ interface ConfirmationState {
   resolve: (result: TabCloseAdmission) => void;
 }
 
-export type RecordTabCloseReason = 'user' | 'record-deleted';
+export type RecordTabCloseReason = 'user' | 'batch' | 'record-deleted';
 
 export function useRecordTabLifecycle(dependencies: RecordLifecycleDependencies): {
   adapter: TabLifecycleAdapter<RecordTab, RecordTabCloseReason>;
@@ -61,6 +61,7 @@ export function useRecordTabLifecycle(dependencies: RecordLifecycleDependencies)
         return 'blocked';
       }
       if (active?.recordId !== tab.recordId) return 'allow';
+      if (reason === 'batch') return 'blocked';
       return new Promise<TabCloseAdmission>((resolve) => {
         setConfirmation({ tab, snapshot: active, loading: false, resolve });
       });

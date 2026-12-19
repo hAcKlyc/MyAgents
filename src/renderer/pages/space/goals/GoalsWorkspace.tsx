@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -183,6 +184,7 @@ export function GoalsWorkspace({
 
   const titleReady = draftTitle.trim().length > 0;
   const contextReady = draftContext.trim().length > 0;
+  useBlockBulkClose(mode === 'edit' || (mode === 'create' && !!(draftTitle || draftContext)));
   const dirty = selectedGoal ? draftTitle.trim() !== selectedGoal.title || draftContext.trim() !== selectedGoal.context : false;
   const canSave =
     admin &&

@@ -10,6 +10,7 @@
 // `splitWithTagHighlights` (the shared parser with Rust + ThoughtCard, so
 // highlight ≡ server-extracted `thought.tags[]`).
 
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import {
   forwardRef,
   useCallback,
@@ -496,6 +497,7 @@ export const ThoughtInput = forwardRef<ThoughtInputHandle, Props>(
       [tagMenu, filteredTags, tagIndex, insertTag, handleSubmit],
     );
 
+    useBlockBulkClose(!!value.trim() || busy);
     const canSend = value.trim().length > 0 && !interactionBusy;
 
     return (

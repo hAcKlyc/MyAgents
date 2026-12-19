@@ -68,12 +68,20 @@ function dependencies(overrides: Partial<Dependencies> = {}): Dependencies {
   };
 }
 
-async function requestAdmission(reason: 'user' | 'record-deleted' = 'user'): Promise<TabCloseAdmission> {
+async function requestAdmission(reason: 'user' | 'batch' | 'record-deleted' = 'user'): Promise<TabCloseAdmission> {
   const result = adapterRef.current?.prepareClose?.(tab, reason) ?? 'allow';
   return Promise.resolve(result);
 }
 
 describe('useRecordTabLifecycle', () => {
+  it('never stops active capture or opens a confirmation during bulk close', async () => {
+    const deps = dependencies();
+    render(<Harness dependencies={deps} lifecycleRef={adapterRef} />);
+    await expect(requestAdmission('batch')).resolves.toBe('blocked');
+    expect(deps.stopRecording).not.toHaveBeenCalled();
+    expect(screen.queryByText('Close recording')).toBeNull();
+  });
+
   it.each([
     ['Cancel', 'blocked'],
     ['Stop', 'allow'],

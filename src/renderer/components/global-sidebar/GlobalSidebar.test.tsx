@@ -3,10 +3,11 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/components/WorkspaceConfigPanel', async () => {
+  const { default: OverlayBackdrop } = await import('@/components/OverlayBackdrop');
   const { useOverlayOwnerActive } = await import('@/context/OverlayOwnerActiveContext');
   return { default: function TestSettings({ projectId }: { projectId: string }) {
     const active = useOverlayOwnerActive();
-    return <input hidden={!active} aria-label={'draft-' + projectId} />;
+    return <OverlayBackdrop><input hidden={!active} aria-label={'draft-' + projectId} /></OverlayBackdrop>;
   } };
 });
 
@@ -732,7 +733,9 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.projects.push({ id: 'a', name: 'Alpha', path: '/work/a' }, { id: 'b', name: 'Beta', path: '/work/b' });
     const other: Tab = { id: 'other', view: 'launcher', title: 'Other' };
     const tabs = [launcherTab, other];
-    const { rerender } = renderSidebar({ tabs });
+    const release = vi.fn();
+    const registerBulkCloseBlocker = vi.fn(() => release);
+    const { rerender } = renderSidebar({ tabs, registerBulkCloseBlocker });
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     function open(name: string) {
       fireEvent.contextMenu(screen.getByText(name).closest('[data-global-sidebar-workspace-row]')!);
@@ -741,7 +744,8 @@ describe('GlobalSidebar rail flyout', () => {
     open('Alpha');
     const draft = await screen.findByLabelText('draft-a');
     fireEvent.change(draft, { target: { value: 'keep' } });
-    rerender(sidebar({ tabs, activeTab: other }));
+    rerender(sidebar({ tabs, activeTab: other, registerBulkCloseBlocker }));
+    expect(registerBulkCloseBlocker).toHaveBeenLastCalledWith(launcherTab.id, expect.any(Function));
     expect(draft).not.toBeVisible();
     if (!screen.queryByText('Beta')) fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     open('Beta');
@@ -752,6 +756,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getByLabelText('draft-b')).not.toBeVisible();
     rerender(sidebar({ tabs: [other], activeTab: other }));
     expect(draft).not.toBeInTheDocument();
+    expect(release).toHaveBeenCalled();
   });
 
   it('opens a workspace context menu without allowing right-click text selection', () => {

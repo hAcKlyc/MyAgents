@@ -62,24 +62,32 @@ export function useTabCloseController<
   const inFlightRef = useRef(new Set<string>());
 
   return useCallback(
-    (tabId: string, reason?: TReason): void => {
+    (tabId: string, reason?: TReason, batch?: { keepId: string; canClose: (tab: TTab) => boolean }): void => {
       const closeReason = reason ?? optionsRef.current.defaultReason;
       if (inFlightRef.current.has(tabId)) return;
       const captured = workspace.capture(tabId);
       if (!captured) return;
       const tab = workspace.getSnapshot().tabs.find((candidate) => candidate.id === tabId);
-      if (!tab) return;
+      if (!tab || (batch && !batch.canClose(tab))) return;
       const adapter = optionsRef.current.lifecycle[tab.view as TTab['view']] as
         | TabLifecycleAdapter<TTab, TReason>
         | undefined;
       const detach = () => {
-        const result = workspace.detach(captured, optionsRef.current.createFallback, (acceptedTab) =>
-          optionsRef.current.onBeforeDetach?.(acceptedTab, closeReason),
+        if (batch) {
+          const current = workspace.getSnapshot().tabs;
+          const live = current.find(candidate => candidate.id === tabId);
+          if (!live || !current.some(candidate => candidate.id === batch.keepId) || !batch.canClose(live)) return;
+        }
+        const result = workspace.detach(
+          captured,
+          optionsRef.current.createFallback,
+          acceptedTab => optionsRef.current.onBeforeDetach?.(acceptedTab, closeReason),
+          batch?.keepId,
         );
         if (result.kind !== 'detached') return;
         optionsRef.current.onDetached?.(result, closeReason);
         if (!adapter?.afterDetach) return;
-        Promise.resolve(adapter.afterDetach(tab, closeReason)).catch((error) =>
+        Promise.resolve(adapter.afterDetach(result.tab, closeReason)).catch((error) =>
           optionsRef.current.onCleanupError?.(tab, error),
         );
       };

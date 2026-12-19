@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { useRecordPlayback } from '@/hooks/useRecordPlayback';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -263,6 +264,8 @@ export default function RecordDetail({
   const tagDraftRef = useRef('');
   const titleDirtyRef = useRef(false);
   const tagDirtyRef = useRef(false);
+  useBlockBulkClose(() => !!noteDraft.trim() || !!editingNoteId || titleDirtyRef.current || tagDirtyRef.current ||
+    !!diarization?.speakers.some(speaker => (speakerNameDrafts[speaker.speakerId] ?? '') !== (speaker.customName ?? '')));
   const playbackSessionTrackedRef = useRef(false);
   const playbackErrorShownRef = useRef(false);
   const refreshGenerationRef = useRef(0);

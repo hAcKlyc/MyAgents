@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { pickHistory, verifyQuotes } from '../search/history';
 import { DraftQuotes } from '../search/SessionQuotes';
 import { CodexSpeedOptions, useCodexSpeed } from '../CodexSpeedOptions';
@@ -1338,6 +1339,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     && cronConfig?.taskKind === 'cron'
     && !visibleGoal
     && !showDraftGoalBar;
+  useBlockBulkClose(!!inputValue.trim() || !!images.length || !!sessionQuotes.length || showDraftGoalBar || showDraftCronBar);
   const activeCronTask = !isLauncherMode && cronTask?.status === 'running' && cronTask.runMode !== 'new_session'
     ? cronTask
     : null;
