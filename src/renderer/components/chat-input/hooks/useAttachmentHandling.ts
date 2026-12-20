@@ -108,17 +108,19 @@ export function useAttachmentHandling({
   const workspaceIdentity = normalizeWorkspacePathIdentity(workspacePath ?? '');
   const currentImportScopeRef = useRef<AttachmentImportScope>({ workspaceIdentity });
 
-  useLayoutEffect(() => {
-    if (currentImportScopeRef.current.workspaceIdentity === workspaceIdentity) return;
+  const invalidateImports = useCallback(() => {
+    // A conversation change can replace the draft within the same workspace.
     currentImportScopeRef.current = { workspaceIdentity };
-    // FileReader has no AbortSignal. Abort reads owned by the previous workspace
-    // so a paste/drop cannot finish into the newly selected workspace draft.
     for (const reader of activeReadersRef.current) {
       if (reader.readyState === FileReader.LOADING) {
         reader.abort();
       }
     }
   }, [workspaceIdentity]);
+
+  useLayoutEffect(() => {
+    if (currentImportScopeRef.current.workspaceIdentity !== workspaceIdentity) invalidateImports();
+  }, [workspaceIdentity, invalidateImports]);
 
   useEffect(
     () => {
@@ -530,13 +532,14 @@ export function useAttachmentHandling({
   const handleUploadButtonClick = useCallback(async () => {
     setShowPlusMenu(false);
     if (isTauriEnvironment()) {
+      const importScope = currentImportScopeRef.current;
       try {
         const selected = await open({
           multiple: true,
           directory: false,
           title: t('input.attachments.pickFilesTitle'),
         });
-        if (!mountedRef.current) return;
+        if (!isImportScopeCurrent(importScope)) return;
         const paths = Array.isArray(selected)
           ? selected.filter((path): path is string => typeof path === 'string')
           : (typeof selected === 'string' ? [selected] : []);
@@ -544,14 +547,14 @@ export function useAttachmentHandling({
           await processDroppedFilePaths(paths);
         }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!isImportScopeCurrent(importScope)) return;
         console.error('[SimpleChatInput] File picker error:', err);
         toastRef.current.error(t('input.attachments.pickFilesFailed'));
       }
       return;
     }
     fileInputRef.current?.click();
-  }, [processDroppedFilePaths, setShowPlusMenu, fileInputRef, toastRef, t]);
+  }, [processDroppedFilePaths, isImportScopeCurrent, setShowPlusMenu, fileInputRef, toastRef, t]);
 
   const handleFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -590,6 +593,7 @@ export function useAttachmentHandling({
   return {
     images,
     setImages,
+    invalidateImports,
     removeImage,
     processDroppedFiles,
     processDroppedFilePaths,

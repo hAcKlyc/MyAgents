@@ -803,6 +803,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const {
     images,
     setImages,
+    invalidateImports,
     removeImage,
     processDroppedFiles,
     processDroppedFilePaths,
@@ -927,7 +928,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     setImages,
     focus: () => textareaRef.current?.focus(),
     getCurrentValue: () => inputValueRef.current,
-    clearQueryContext: () => { draftGeneration.current++;setSessionQuotes([]);setAgentMentions([]); setPrimaryContext(undefined); setRequiredSystemSkill(undefined); },
+    clearQueryContext: () => {
+      draftGeneration.current++;
+      invalidateImports();
+      setImages([]);
+      setSessionQuotes([]);
+      setAgentMentions([]);
+      setPrimaryContext(undefined);
+      setRequiredSystemSkill(undefined);
+    },
     getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
     clearWorkspaceBoundDraft: () => {
@@ -951,7 +960,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {

@@ -134,6 +134,7 @@ vi.mock("@/config/configService", async (original) => ({
   ...(await original<typeof import("@/config/configService")>()),
   getAllMcpServers: vi.fn(async () => []),
   getEnabledMcpServerIds: vi.fn(async () => []),
+  loadAppConfig: vi.fn(async () => mocks.config.config),
 }));
 
 vi.mock("@/config/useConfigData", () => ({ useConfigData: () => mocks.config }));
@@ -1473,6 +1474,33 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send.mock.calls[0]?.[7]).toBeUndefined();
     expect(screen.getByTestId("model")).toHaveTextContent(futureModel);
   });
+
+  it.each(["replace", "unmount", "background"] as const)(
+    "checks the launch owner after waiting for launcher configuration (%s)", async action => {
+      const { loadAppConfig } = await import("@/config/configService");
+      let resume!: () => void;
+      vi.mocked(loadAppConfig).mockImplementationOnce(() => new Promise(resolve => {
+        resume = () => resolve(mocks.config.config);
+      }));
+      const initialMessage: InitialMessage = {
+        ...launchMessage(),
+        mcpEnabledServers: ["launcher-only"],
+        sessionQuotes: [{ kind: "session", sessionId: "history", title: "Earlier chat" }],
+        images: [{ id: "image", source: "attachment_ref", relativePath: "pending-tab/image.png",
+          file: new File([], "image.png", { type: "image/png" }), preview: "" }],
+      };
+      const view = render(<Harness initialMessage={initialMessage} />);
+      await waitFor(() => expect(resume).toBeDefined());
+      if (action === "unmount") view.unmount();
+      else if (action === "replace") view.rerender(<Harness sessionId="next-session" />);
+      else view.rerender(<Harness initialMessage={initialMessage} active={false} />);
+      await act(async () => resume());
+      const pushed = mocks.post.mock.calls.some(([path, body]) =>
+        path === "/api/mcp/set" && (body as { selectedIds?: string[] }).selectedIds?.includes("launcher-only"));
+      expect(mocks.send).toHaveBeenCalledTimes(action === "background" ? 1 : 0);
+      expect(pushed).toBe(action === "background");
+    },
+  );
 
   it("passes a quote-only launcher draft to the first desktop message", async () => {
     const sessionQuotes = [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }];

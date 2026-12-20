@@ -8,15 +8,18 @@ export function useChatDraftScope(
   sessionId: string | null,
   discussionId: string | undefined,
   input: RefObject<Pick<SimpleChatInputHandle, "clearQueryContext"> | null>,
+  restoringInitialHistory: boolean,
 ) {
   const previous = useRef({ sessionId, discussionId });
   useLayoutEffect(() => {
     const old = previous.current;
     const discussionChanged = old.discussionId !== discussionId;
-    const sameBirth =
-      old.sessionId && isPendingSessionId(old.sessionId) && !discussionChanged;
+    // An explicit new conversation restores its own history even when the
+    // previous one was still pending. An SSE birth keeps the original draft.
+    const sameBirth = old.sessionId && isPendingSessionId(old.sessionId) &&
+      sessionId && !isPendingSessionId(sessionId) && !restoringInitialHistory;
     if (discussionChanged || (old.sessionId !== sessionId && !sameBirth))
       input.current?.clearQueryContext();
     previous.current = { sessionId, discussionId };
-  }, [sessionId, discussionId, input]);
+  }, [sessionId, discussionId, input, restoringInitialHistory]);
 }

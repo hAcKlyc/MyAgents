@@ -1,12 +1,13 @@
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../../shared/systemSkills";
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { StrictMode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BulkCloseContext } from '@/tab-workspace/bulkClose';
 import { track } from '@/analytics';
 import * as largeValueRefs from '@/api/largeValueRef';
-import { releaseTabSession } from '@/api/tauriClient';
+import { releaseTabSession, sessionSidecarFetch } from '@/api/tauriClient';
 import type { SseEventMetadata } from '@/api/SseConnection';
 import {
   createSessionResourceTransitionState,
@@ -1109,6 +1110,40 @@ describe('TabProvider session activity ownership', () => {
     expect(tab.historyMessages[0]).toMatchObject({ content: 'image', attachments: [{ id: 'image-1', relativePath: 'attachments/test.png', previewUrl: 'data:image/png;base64,aW1hZ2U=' }] });
   });
 
+  it.each([
+    ['pending-tab-a/picture.png', 'pending-tab-a'],
+    ['session-created/picture.png', 'session-created'],
+    ['pending-tab-ab/picture.png', 'session-created'],
+  ])('routes a quoted first send to the prepared Session while preserving the image owner for %s', async (relativePath, owner) => {
+    const sessionId = 'session-created';
+    let tab!: ReturnType<typeof useTabState>;
+    function SendProbe() {
+      const value = useTabState();
+      useEffect(() => { tab = value; }, [value]);
+      return <Probe />;
+    }
+    tauriHarness.proxyFetch.mockImplementation(async () => Response.json({ success: true }));
+    const props = { tabId: 'tab-a', agentDir: '/tmp/workspace', claimSessionOpeningTransition: allowSessionOpening };
+    const view = render(<TabProvider {...props} sessionId="pending-tab-a" sidecarConfigDisposition="pending"><SendProbe /></TabProvider>);
+    view.rerender(<TabProvider {...props} sessionId={sessionId} sidecarConfigDisposition="push"><SendProbe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2 });
+    const sessionQuotes = [{ kind: 'session' as const, sessionId: 'quoted-session', title: 'Source' }];
+    await act(async () => {
+      await tab.sendMessage('compare', [{
+        id: 'picture', source: 'attachment_ref', relativePath, preview: '',
+        file: new File([], 'picture.png', { type: 'image/png' }),
+      }], undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, sessionQuotes);
+    });
+    const send = vi.mocked(sessionSidecarFetch).mock.calls.find(call => call[2] === '/chat/send');
+    expect(send?.slice(0, 2)).toEqual([sessionId, { type: 'tab', id: 'tab-a' }]);
+    expect(JSON.parse(String(send?.[3]?.body))).toMatchObject({
+      sessionId: owner, sessionQuotes,
+      images: [{ kind: 'attachment_ref', id: 'picture', relativePath }],
+    });
+  });
+
   it('keeps pending image previews on their own message when full cold history replays older users first', async () => {
     const sessionId = 'pending-v2-preview-reconnect';
     let tab!: ReturnType<typeof useTabState>;
@@ -1964,6 +1999,40 @@ describe('TabProvider session activity ownership', () => {
       expect(tab.isSessionLoading).toBe(false);
     },
   );
+
+  it('keeps the pending image and bulk-close protection when the parent commits the birth before its callback returns', async () => {
+    let blocked = () => false;
+    let tab!: ReturnType<typeof useTabState>;
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => url.endsWith('/chat/send')
+      ? new Promise<Response>(resolve => { finish = resolve; })
+      : Response.json({ success: true, session: { id: 'real-birth', runtime: 'builtin' } }));
+    function Capture() {
+      const state = useTabState();
+      useLayoutEffect(() => { tab = state; });
+      return null;
+    }
+    function Owner() {
+      const [id, setId] = useState('pending-birth');
+      return <TabProvider tabId="birth" agentDir="/tmp/workspace" sessionId={id}
+        onSessionIdChange={next => { flushSync(() => setId(next)); return true; }}
+        claimSessionOpeningTransition={allowSessionOpening}><Capture /></TabProvider>;
+    }
+    render(<BulkCloseContext.Provider value={test => {
+      blocked = test;
+      return () => { blocked = () => false; };
+    }}><Owner /></BulkCloseContext.Provider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    act(() => { void tab.sendMessage('first', [{
+      id: 'picture', file: new File([], 'image.png', { type: 'image/png' }), preview: 'local-image',
+    }]); });
+    expect(blocked()).toBe(true);
+    emit('chat:system-init', { sessionId: 'real-birth', info: { model: 'model-a' } });
+    await waitFor(() => expect(tab.sessionId).toBe('real-birth'));
+    expect(blocked()).toBe(true);
+    expect(tab.historyMessages[0]?.attachments?.[0]?.previewUrl).toBe('local-image');
+    await act(async () => finish(Response.json({ success: true })));
+  });
 
   it('loads the frozen metadata for an SSE-native birth after App adopts its id', async () => {
     const onSessionIdChange = vi.fn(async () => true);
@@ -3798,6 +3867,29 @@ describe('TabProvider question receipts and Task history ownership', () => {
     const payload = JSON.parse(tauriHarness.proxyFetch.mock.calls.at(-1)![1].body as string);
     expect(payload).toEqual({ requestId: 'q1', answers: { '0': 'Yes' } });
   });
+  it('does not transfer an in-flight image preview to a replacement Session', async () => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    let receipt!: Promise<boolean>;
+    act(() => {
+      receipt = get().sendMessage('image', [{
+        id: 'old-image', file: new File([], 'test.png', { type: 'image/png' }), preview: 'data:image/png;base64,aW1hZ2U=',
+      }]);
+    });
+    expect(get().historyMessages[0]?.attachments?.[0]?.id).toBe('old-image');
+    await act(async () => { await get().adoptMigratedSession('next-session', { sidecarAlreadyMigrated: true }); });
+    emit('chat:init', { sessionId: 'next-session', transcriptFormat: 2 });
+    emit('chat:transcript-operation', { sessionId: 'next-session', operation: { kind: 'message-create', message: {
+      id: 'new-user', role: 'user', content: 'text only', timestamp: new Date(0).toISOString(),
+      metadata: { source: 'desktop', clientRequestId: 'new-request' },
+    } } });
+    await act(async () => { finish(Response.json({ success: true })); await receipt; });
+    expect(get().historyMessages.map(row => row.id)).toEqual(['new-user']);
+    expect(get().historyMessages[0]?.attachments?.length ?? 0).toBe(0);
+  });
+
   it('does not dismiss a new question with an old successful receipt', async () => {
     const { get } = capture();
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());

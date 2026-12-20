@@ -83,7 +83,7 @@ import type {
   EnterPlanModeRequest,
   ExitPlanModeAllowedPrompt,
 } from '../../shared/types/planMode';
-import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { CUSTOM_EVENTS, createPendingSessionId, isPendingSessionId } from '../../shared/constants';
 import {
   TabContext,
   TabApiContext,
@@ -1441,6 +1441,14 @@ export default function TabProvider({
   useBlockBulkClose(useCallback(() =>
     queueReceiptsRef.current.size > 0 || pendingDesktopMessagesRef.current.length > 0, []));
   const previousSessionPropRef = useRef<string | null>(sessionId);
+  const pendingAttachmentsRef = useRef<MessageAttachment[] | null>(null);
+  const clearPendingSends = useCallback(() => {
+    pendingAttachmentsRef.current = null;
+    setPendingDesktopMessages([]);
+    setQueuedMessages([]);
+    startedQueueIdsRef.current.clear();
+    queueReceiptsRef.current.clear();
+  }, [setPendingDesktopMessages]);
 
   // Sync currentSessionId when prop changes (e.g., from parent re-initializing)
   useEffect(() => {
@@ -1471,12 +1479,11 @@ export default function TabProvider({
     setContextUsage(null);
     setMcpEffectiveSnapshot((previous) => previous?.sessionId === sessionId ? previous : null);
     if (!shouldPreservePendingBirthSnapshots) {
-      if (previousSessionId !== sessionId) { setPendingDesktopMessages([]); setQueuedMessages([]); }
       setAgentPlanTodos(null);
       setSdkSlashCommands([]);
       setSystemInitInfo(null);
     }
-  }, [sessionId, setPendingDesktopMessages]);
+  }, [sessionId]);
 
   // Store callbacks in refs to avoid triggering effects on every render
   const onGeneratingChangeRef = useRef(onGeneratingChange);
@@ -1685,19 +1692,6 @@ export default function TabProvider({
   // render, not during setState call — so reading a local variable set inside an
   // updater is unreliable). This ref is always synchronously up-to-date.
   const toolNameMapRef = useRef<Map<string, string>>(new Map());
-  // Pending local previews transfer to the next admitted user message (V2 create or V1 replay).
-  const pendingAttachmentsRef = useRef<
-    | {
-        id: string;
-        name: string;
-        size: number;
-        mimeType: string;
-        previewUrl: string;
-        relativePath?: string;
-        isImage: boolean;
-      }[]
-    | null
-  >(null);
 
   /**
    * Reset session for "新对话" functionality
@@ -1742,7 +1736,7 @@ export default function TabProvider({
 
     // Clear only after the replacement has been admitted and prepared.
     transcriptSessionIdRef.current = null;
-    setPendingDesktopMessages([]);
+    clearPendingSends();
     setHistoryMessages([]);
     resetPaginationState();
     setStreamingMessage(null);
@@ -1797,16 +1791,13 @@ export default function TabProvider({
     setSessionMeta(null);
     firstUserTitleProjectionRef.current = null;
     setSessionRuntimeSource(null);
-    setQueuedMessages([]);
-    startedQueueIdsRef.current.clear();
-    queueReceiptsRef.current.clear();
     clearInteractiveState();
 
     // Reset tab title so SortableTabItem falls back to folder name.
     currentSessionTitleRef.current = 'New Chat';
     onTitleChangeRef.current?.('New Chat');
   }, [
-    abortActiveRestoreRequest, setPendingDesktopMessages, setHistoryMessages,
+    abortActiveRestoreRequest, clearPendingSends, setHistoryMessages,
     resetPaginationState, setStreamingMessage, setNeedsParkReconcile,
     publishPersistedRestoreLifecycle, clearSessionActive, setAgentError,
     clearInteractiveState,
@@ -1830,6 +1821,7 @@ export default function TabProvider({
       return;
     }
     if (!sessionId) {
+      clearPendingSends();
       liveRevisionFenceRef.current = {
         ...EMPTY_LIVE_REVISION_FENCE,
         restoreToken: liveRevisionFenceRef.current.restoreToken + 1,
@@ -1864,7 +1856,10 @@ export default function TabProvider({
       return;
     }
 
+    // A pending birth may commit in App before its callback returns. Only a
+    // replacement drops local sends, previews and their bulk-close protection.
     if (published) clearNewConversationProjection(true);
+    else clearPendingSends();
     beginPersistedRestore(
       sessionId,
       published ? 0 : sseRef.current?.getConnectionGeneration() ?? 0,
@@ -1873,6 +1868,7 @@ export default function TabProvider({
   }, [
     sessionId,
     clearNewConversationProjection,
+    clearPendingSends,
     abortActiveRestoreRequest,
     beginPersistedRestore,
     releasePredecessors,
@@ -6113,22 +6109,27 @@ export default function TabProvider({
       setLastTerminalReason(null);
       setSystemNotice(null);
 
-      // Store attachments for merging with SSE replay
-      if (hasImages) {
-        pendingAttachmentsRef.current = images.map((img) => ({
-          id: img.id,
-          name: imageAttachmentName(img),
-          size: imageAttachmentSize(img),
-          mimeType: imageAttachmentMimeType(img),
-          previewUrl: img.preview,
-          relativePath: img.relativePath,
-          isImage: true,
-        }));
-      }
+      // The optimistic row and its SSE replay share one local preview.
+      const attachments = images?.map(img => ({
+        id: img.id,
+        name: imageAttachmentName(img),
+        size: imageAttachmentSize(img),
+        mimeType: imageAttachmentMimeType(img),
+        previewUrl: img.preview,
+        relativePath: img.relativePath,
+        isImage: true,
+      }));
+      if (attachments?.length) pendingAttachmentsRef.current = attachments;
 
       // Prepare image data for backend. Path-backed attachments carry refs;
       // only legacy no-path File/paste fallback carries base64.
       const imageData = images?.map(imagePayloadForSend);
+      // A launcher upload can predate Session creation. /chat/send uses the body
+      // sessionId as the copy source only. postJson still routes to the live Session.
+      const pendingOwner = createPendingSessionId(tabId);
+      const hasPendingImages = imageData?.some(image =>
+        image.kind === 'attachment_ref' && image.relativePath.startsWith(`${pendingOwner}/`),
+      );
 
       // Optimistic queue: immediately show badge when AI is streaming.
       // We don't know the real queueId yet (backend assigns it), so use a local ID.
@@ -6171,7 +6172,7 @@ export default function TabProvider({
         timestamp: new Date(), metadata: { source: 'desktop', clientRequestId },
         desktopQuery: { visibleText: trimmed, sessionQuotes, primaryContext, agentMentions, requiredSystemSkill },
         asyncQuestionReply,
-        attachments: images?.map(img => ({ id: img.id, name: imageAttachmentName(img), size: imageAttachmentSize(img), mimeType: imageAttachmentMimeType(img), previewUrl: img.preview, relativePath: img.relativePath, isImage: true })),
+        attachments,
         deliveryStatus: 'sending',
       };
       const hasCanonicalRow = () => historyMessagesRef.current.some(row => row.role === 'user' && row.metadata?.clientRequestId === clientRequestId && (row.content !== '' || trimmed === ''));
@@ -6204,7 +6205,7 @@ export default function TabProvider({
         agentMentions,
         primaryContext,
         images: imageData,
-        sessionId: sessionIdForSend,
+        sessionId: hasPendingImages ? pendingOwner : sessionIdForSend,
         permissionMode: permissionMode ?? 'auto',
         // #264 — echo the global background-agent permission policy so the
         // builtin PermissionRequest hook applies it to run_in_background sub-agents.

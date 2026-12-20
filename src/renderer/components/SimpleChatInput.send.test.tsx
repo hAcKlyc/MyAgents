@@ -382,6 +382,34 @@ describe('SimpleChatInput send paths', () => {
     expect(ref.current!.getQueryContext()).toEqual({ agentMentions: [], primaryContext, requiredSystemSkill });
   });
 
+  it('drops restored and still importing images on conversation change in the same workspace', async () => {
+    const ref = createRef<SimpleChatInputHandle>();
+    const onSend = renderInput({ ref, workspacePath: '/workspace', sessionId: 'prepared-session' });
+    const image = { id: 'old', name: 'old.png', mimeType: 'image/png', sizeBytes: 5,
+      relativePath: 'pending-tab/old.png' };
+    act(() => {
+      ref.current!.setValue('keep text');
+      ref.current!.setImages([{ ...image, source: 'attachment_ref', file: new File([], image.name), preview: 'preview' }]);
+    });
+    expect(ref.current!.getImages()).toHaveLength(1);
+    const pending = deferred<{ attachments: typeof image[]; errors: [] }>();
+    workspaceMocks.service.prepareUserImageAttachments.mockReturnValueOnce(pending.promise);
+    const importPaths = ref.current?.processDroppedFilePaths;
+    if (!importPaths) throw new Error('SimpleChatInput ref was not mounted');
+    const importing = importPaths(['/tmp/late.png']);
+    expect(workspaceMocks.service.prepareUserImageAttachments).toHaveBeenCalledWith({
+      sessionId: 'prepared-session', paths: ['/tmp/late.png'],
+    });
+    act(() => ref.current!.clearQueryContext());
+    await act(async () => {
+      pending.resolve({ attachments: [{ ...image, id: 'late', relativePath: 'prepared-session/late.png' }], errors: [] });
+      await importing;
+    });
+    expect(ref.current!.getImages()).toEqual([]);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('keep text', undefined, undefined, undefined, expect.any(Function)));
+  });
+
   it('drops restored discussion annotations on conversation change while keeping visible draft text', async () => {
     const ref = createRef<SimpleChatInputHandle>();
     const onSend = vi.fn().mockResolvedValue(false);

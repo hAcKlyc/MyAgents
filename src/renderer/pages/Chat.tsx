@@ -200,6 +200,7 @@ import { syncMcpServerNames } from '@/components/tools/toolBadgeConfig';
 import {
   getAllMcpServers,
   getEnabledMcpServerIds,
+  loadAppConfig,
   isImageUnderstandingSelectionAvailable,
   isProviderAvailable,
   resolveProvider,
@@ -1661,7 +1662,7 @@ export default function Chat({
 
   // Ref for SimpleChatInput to call processDroppedFiles
   const chatInputRef = useRef<SimpleChatInputHandle>(null);
-  useChatDraftScope(sessionId, discussionId, chatInputRef);
+  useChatDraftScope(sessionId, discussionId, chatInputRef, isInitialSessionLoading);
 
   // Ref for DirectoryPanel to trigger refresh
   const directoryPanelRef = useRef<DirectoryPanelHandle>(null);
@@ -2362,7 +2363,14 @@ export default function Chat({
   // Auto-send initial message from Launcher
   const initialMessageConsumedRef = useRef(false);
   const currentLaunchMessageRef = useRef(initialMessage);
-  useLayoutEffect(() => { currentLaunchMessageRef.current = initialMessage; }, [initialMessage]);
+  useLayoutEffect(() => {
+    currentLaunchMessageRef.current = initialMessage;
+    if (!initialMessage) {
+      launcherOwnsInitialMcpRef.current = false;
+      launcherOwnsInitialOfficialToolsRef.current = false;
+    }
+    return () => { currentLaunchMessageRef.current = undefined; };
+  }, [initialMessage]);
   const onInitialMessageConsumedRef = useRef(onInitialMessageConsumed);
   onInitialMessageConsumedRef.current = onInitialMessageConsumed;
   const initialMessageRuntimeReady = useMemo(() => {
@@ -2403,6 +2411,9 @@ export default function Chat({
       return;
 
     const launchMessage = initialMessage;
+    // A Tab can be reused while setup is suspended. Follow this launch through
+    // pending → real identity changes, but never continue in a replacement.
+    const ownsLaunch = () => currentLaunchMessageRef.current === launchMessage;
     initialMessageConsumedRef.current = true;
     const cliBirthSnapshot = systemCliBirth && sessionMeta?.configSnapshotAt ? sessionMeta : undefined;
 
@@ -2484,9 +2495,11 @@ export default function Chat({
         const launcherMcp = launchMessage.mcpEnabledServers;
         // System CLIs read their tool selection from the Session created by App.
         if (!systemCliBirth && launcherMcp?.length) {
-          const allServers = await getAllMcpServers();
+          const snapshot = await loadAppConfig();
+          if (!ownsLaunch()) return;
+          const allServers = getAllMcpServersFromConfig(snapshot);
+          const globalEnabled = Array.isArray(snapshot.mcpEnabledServers) ? snapshot.mcpEnabledServers : [];
           syncMcpServerNames(allServers);
-          const globalEnabled = await getEnabledMcpServerIds();
           const effective = allServers.filter(
             (s) =>
               globalEnabled.includes(s.id) &&
@@ -2498,6 +2511,7 @@ export default function Chat({
             { servers: effective, selectedIds: launcherMcp },
             'explicit',
           );
+          if (!ownsLaunch()) return;
         }
         launcherOwnsInitialMcpRef.current = false;
 
@@ -2510,6 +2524,7 @@ export default function Chat({
           await apiPost('/api/cc-plugin/session-enable', {
             enabledIds: launchMessage.enabledPluginIds,
           });
+          if (!ownsLaunch()) return;
         }
 
         if (!cliBirthSnapshot && launchMessage.enabledOfficialToolIds !== undefined) {
@@ -2519,6 +2534,7 @@ export default function Chat({
           await apiPost('/api/official-tools/session-enable', {
             enabledIds: launchMessage.enabledOfficialToolIds,
           });
+          if (!ownsLaunch()) return;
         }
         launcherOwnsInitialOfficialToolsRef.current = false;
 
@@ -2590,6 +2606,7 @@ export default function Chat({
           // scheduler failed to start. Restaging it would clear that identity.
           restoreSchedule = false;
           const started = await startScheduledTask(launchMessage.text, launchSchedule);
+          if (!ownsLaunch()) return;
           if (!started) throw new Error('Scheduled start canceled');
         }
         if (launchSchedule?.taskKind === 'cron') {
@@ -2616,12 +2633,12 @@ export default function Chat({
           if (admitted === false) throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
         }
 
-        if (currentLaunchMessageRef.current !== launchMessage) return;
+        if (!ownsLaunch()) return;
         // Retire the launch payload; the boot shell waits for MessageList to
         // commit the corresponding server user row, independently of this prop.
         onInitialMessageConsumedRef.current?.();
       } catch (err) {
-        if (currentLaunchMessageRef.current !== launchMessage) return;
+        if (!ownsLaunch()) return;
         console.error('[Chat] Auto-send failed:', err);
         if (launcherOwnsInitialMcpRef.current) {
           launcherOwnsInitialMcpRef.current = false;
@@ -6439,8 +6456,12 @@ export default function Chat({
           },
         };
       },
+    }).then(opened => {
+      // A new conversation has no row matching the previous launch request.
+      if (opened) dismissStartupOverlay();
+      return opened;
     }),
-    [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
+    [currentProject, dismissStartupOverlay, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
 
   const stagedSchedule = cronState.isEnabled && !cronState.task && cronState.config?.taskKind === 'cron';
