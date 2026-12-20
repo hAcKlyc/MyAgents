@@ -235,7 +235,7 @@ describe('App Shell chrome contract', () => {
     expect(sidebar).toContain(
       'isPointerWithinBounds(bounds, event.clientX, event.clientY)',
     );
-    expect(sidebar).toContain('previousActiveTabIdRef');
+    // Active Tab updates and rollbacks are exercised in GlobalSidebar.test.tsx.
     expect(sidebar).not.toContain('pendingSessionNavigationRef');
   });
 

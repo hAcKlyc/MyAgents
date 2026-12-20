@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/api/sessionClient', () => ({
     getSessions: mocks.getSessions,
+    getSessionStats: vi.fn(async () => null),
     updateSession: mocks.updateSession,
 }));
 vi.mock('@/context/SessionDeletionContext', () => ({
@@ -156,6 +157,18 @@ describe('SessionHistoryDropdown row actions', () => {
         expect(screen.queryByRole('button', { name: '在新 tab 打开' })).toBeNull();
         // 更多 still present so the actions remain reachable.
         expect(screen.getByRole('button', { name: '更多操作' })).toBeInTheDocument();
+    });
+
+    it('returns keyboard focus to the originating row after closing statistics', async () => {
+        const { onClose } = renderDropdown();
+        const trigger = await screen.findByRole('button', { name: '更多操作' });
+        fireEvent.click(trigger);
+        fireEvent.click(screen.getByText('查看统计'));
+        expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement);
+        fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(trigger).toHaveFocus();
     });
 
     it('toggles favorite from the 更多 menu', async () => {

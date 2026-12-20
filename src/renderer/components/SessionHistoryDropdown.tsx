@@ -79,7 +79,11 @@ export default function SessionHistoryDropdown({
     const locale = currentSupportedLocale();
     const [sessions, setSessions] = useState<FetchState>(null);
     const [cronTasks, setCronTasks] = useState<CronTaskFetchState>(null);
-    const [statsSession, setStatsSession] = useState<{ id: string; title: string } | null>(null);
+    const [statsSession, setStatsSession] = useState<{
+        id: string;
+        title: string;
+        trigger: HTMLButtonElement | null;
+    } | null>(null);
     const [showAutomationSessions, setShowAutomationSessions] = useState(() => {
         if (typeof window === 'undefined') return false;
         return window.localStorage.getItem(SHOW_AUTOMATION_HISTORY_STORAGE_KEY) === 'true';
@@ -369,7 +373,8 @@ export default function SessionHistoryDropdown({
     };
 
     const handleShowStats = (session: SessionMetadata) => {
-        setStatsSession({ id: session.id, title: getSessionDisplayText(session) });
+        setStatsSession({ id: session.id, title: getSessionDisplayText(session), trigger: menuAnchorRef.current });
+        closeMenu();
     };
 
     // Per-session in-flight guard — rapid double-click on the same star
@@ -564,7 +569,7 @@ export default function SessionHistoryDropdown({
                                     <div className={`absolute inset-y-0 right-0 flex items-center transition-opacity ${
                                         menuOpen
                                             ? 'pointer-events-auto opacity-100'
-                                            : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
+                                            : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
                                     }`}>
                                         <div className="h-full w-10 bg-gradient-to-r from-[var(--paper-inset-a0)] to-[var(--paper-inset)]" />
                                         <div className="flex h-full items-center gap-1 bg-[var(--paper-inset)] pr-3">
@@ -640,7 +645,7 @@ export default function SessionHistoryDropdown({
                         <MenuItem
                             icon={<ChartIcon className="h-3.5 w-3.5" />}
                             label={t('shell.history.viewStats')}
-                            onClick={() => { closeMenu(); handleShowStats(menuSession); }}
+                            onClick={() => handleShowStats(menuSession)}
                         />
                         <div className="my-1 border-t border-[var(--line-subtle)]" />
                         <MenuItem
@@ -672,7 +677,11 @@ export default function SessionHistoryDropdown({
                 <SessionStatsModal
                     sessionId={statsSession.id}
                     sessionTitle={statsSession.title}
-                    onClose={() => setStatsSession(null)}
+                    onClose={() => {
+                        setStatsSession(null);
+                        const origin = statsSession.trigger;
+                        (origin?.isConnected ? origin : triggerRef.current)?.focus({ preventScroll: true });
+                    }}
                 />,
                 document.body,
             )}

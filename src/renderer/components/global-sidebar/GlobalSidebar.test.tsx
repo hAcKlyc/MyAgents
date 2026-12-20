@@ -1523,6 +1523,10 @@ describe('GlobalSidebar rail flyout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     expect(screen.getByRole('region', { name: 'Agent 工作区' })).toBeInTheDocument();
 
+    const refreshed = { ...launcherTab, title: 'Updated title' };
+    view.rerender(sidebar({ tabs: [refreshed], activeTab: refreshed }));
+    expect(screen.getByRole('region', { name: 'Agent 工作区' })).toBeInTheDocument();
+
     const activeSessionTab: Tab = {
       id: 'active-session-tab',
       agentDir: '/work/project-one',

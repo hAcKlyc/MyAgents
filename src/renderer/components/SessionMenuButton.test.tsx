@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/api/sessionClient', () => ({
   updateSession: mocks.updateSession,
+  getSessionStats: vi.fn(async () => null),
 }));
 
 vi.mock('@/context/SessionDeletionContext', () => ({
@@ -76,6 +77,17 @@ describe('SessionMenuButton', () => {
     expect(screen.getByText('SessionID:')).toBeInTheDocument();
     expect(screen.getByText(SESSION_ID)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '复制 SessionID' })).toBeInTheDocument();
+  });
+
+  it('returns keyboard focus to the chat menu after closing statistics', () => {
+    renderMenu();
+    const trigger = screen.getByRole('button', { name: '对话操作' });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByText(i18n.t('chat:shell.sessionMenu.tokenStats')));
+    expect(screen.getByRole('dialog')).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(trigger).toHaveFocus();
   });
 
   it('protects the current primary from deletion and single-channel handover', () => {
