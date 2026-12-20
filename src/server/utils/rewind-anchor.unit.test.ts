@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { deriveReloadResumeAnchor, isRejectedReloadAnchor, resolveEffectiveResumeAt, type ReloadAnchorMessage } from './rewind-anchor';
+import { deriveReloadResumeAnchor, isRejectedResumeAnchor, resolveEffectiveResumeAt, type ReloadAnchorMessage } from './rewind-anchor';
 import { nativeResumeBoundaryRecoveryMessage } from '../../shared/nativeResumeBoundary';
 
 it('recognizes an SDK native boundary refusal without exposing its UUID', () => {
@@ -56,12 +56,12 @@ describe('deriveReloadResumeAnchor (PRD 0.2.27 window-B reconcile)', () => {
   });
 });
 
-describe('isRejectedReloadAnchor', () => {
+describe('isRejectedResumeAnchor', () => {
   it('matches only the exact derived UUID rejected by native resume', () => {
-    expect(isRejectedReloadAnchor('Claude Code returned an error result: No message found with message.uuid of: tail-2', 'tail-2')).toBe(true);
-    expect(isRejectedReloadAnchor('No message found with message.uuid of: tail-20', 'tail-2')).toBe(false);
-    expect(isRejectedReloadAnchor('No conversation found', 'tail-2')).toBe(false);
-    expect(isRejectedReloadAnchor('No message found with message.uuid of: tail-2')).toBe(false);
+    expect(isRejectedResumeAnchor('Claude Code returned an error result: No message found with message.uuid of: tail-2', 'tail-2')).toBe(true);
+    expect(isRejectedResumeAnchor('No message found with message.uuid of: tail-20', 'tail-2')).toBe(false);
+    expect(isRejectedResumeAnchor('No conversation found', 'tail-2')).toBe(false);
+    expect(isRejectedResumeAnchor('No message found with message.uuid of: tail-2')).toBe(false);
   });
 });
 

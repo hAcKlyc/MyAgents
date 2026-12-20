@@ -57,7 +57,7 @@ Registry 递增的 revision 用于隔离迟到的拓扑与选择更新；单连�
 
 ### 寻址、入站与权限
 
-CLI 沿用统一的 `agent list/show` 与 `session list/get/state/start/send/watch` 命令。`src/shared/agentNetworkRouting.ts` 只负责区分本地 ID 与完整跨设备引用（`ma-agent:1:service:network:mount` / `ma-session:1:service:network:mount:localSession`）：本地调用走原本地链路，远端调用经「来源 Node → Rust Management API → App 连接器 → 中继 → 目标本地链路」。传输层严格禁止发送任意 Admin 路径、配置覆盖或远端文件路径。
+CLI 沿用统一的 `agent list/show` 与 `session list/search/get/state/start/send/watch` 命令。`src/shared/agentNetworkRouting.ts` 只负责区分本地 ID 与完整跨设备引用（`ma-agent:1:service:network:mount` / `ma-session:1:service:network:mount:localSession`）：本地调用走原本地链路，远端调用经「来源 Node → Rust Management API → App 连接器 → 中继 → 目标本地链路」。传输层严格禁止发送任意 Admin 路径、配置覆盖或远端文件路径。
 
 Rust 来源入口通过协议层的 `SourceRequest::reference()` 按操作类型解析完整引用，再提取 Agent scope 交给连接注册表。`get/state/send/watch` 的 Session 引用不得直接交由 `AgentReference::parse` 解析，必须保留精确的 Session ID，待目标 mount 解析后再通过 `bind()` 组装最终业务请求。连接选择只消费 `service/network` 范围，不重新定义引用类型。
 
@@ -71,7 +71,7 @@ Rust 来源入口通过协议层的 `SourceRequest::reference()` 按操作类型
 
 ### 跨设备 `session get`、状态与展示标签
 
-- **`session get` 协议协商**：内层 TLS 双方优先协商 `myagents-agent/1+session-get-blocks`，旧端回退为 `myagents-agent/1`。目标端在数据提取和分页前锁定所选格式：新格式下设备间仅传输有序文本与顶层工具名，由来源端还原公开 JSON 的 `content`；旧端继续收到纯正文分页。中继控制消息、TLS 分帧与内存预算沿用现有协议。
+- **`session get` 协议协商**：协议 1.4.0 的内层 TLS 按顺序协商 `myagents-agent/1+session-search`、`myagents-agent/1+session-get-blocks` 与 `myagents-agent/1`。首种支持 `session.search` 与 `get` 的 after、around、offset。新操作不能降级，缺少能力时返回 `NETWORK_UPGRADE_REQUIRED`。来源宿主仅将个人或受限权限类别传给对端，回传所需的完整范围留在本机 ReturnIntent。受限请求不能跨设备读取或向旧端委派。新目标拒绝无法核实的旧端内部读取。目标端在开放范围内检索并保留快照，来源端只包装目标句柄、恢复完整引用。目标端在数据提取和分页前锁定所选格式：新格式下设备间仅传输有序文本与顶层工具名，由来源端还原公开 JSON 的 `content`；允许兼容读取且未协商有序块时仅传输正文。中继控制消息、TLS 分帧与内存预算沿用现有协议。
 - **`session state` 只读查询**：按需返回 `idle`、`running` 或 `waiting_user_action`。`SessionEngine` 根据真实执行状态及阻塞主 Agent 的工具/计划审批、必答提问计算状态；非阻塞异步问题、普通文本问句以及子 Agent 单独交互不构成整个 Session 的等待状态。Rust 无活跃 Sidecar 且持久化历史可见时返回 `idle`，尚未就绪或不可观测时返回查询错误，绝不为此启动 Sidecar 或模型。不支持远端审批、配置修改、中间状态推送或轮询；`idle` 也不等同于任务成功。
 - **空闲 `watch` 回读**：目标已空闲时优先返回内存中的最新结果，缺失时回读目标 `SessionStore` 中最近一条助手回复。回执标明 `latest-session-result` 范围及来源（`live` / `history` / `none` / `unavailable`），历史记录保留自身时间戳与已知 `terminalStatus` / `turnId`，不借用其他轮次的终态，也不冒充某次请求的专属回答，且完整保留 `partial` / `stopped` / `error` 文本。V2 历史终态取自 `transcriptTurns` 对应 turn 的 `status`；消息封口不代表执行成功，`transcriptRecovery=unavailable` 不能误判为无回答。
 - **跨设备来源标签与诊断**：跨设备内部 Agent 的初始请求通过 `VerifiedCaller.label` 携带 `Agent名称@来源设备名称`；Rust 来源入口按当前账号/网络/设备范围经元数据控制面读取网络显示名（含用户昵称），计入本次调用的 deadline 与代次。目标端 `start` / `send` 的 Inbox 与请求气泡直接使用该展示标签。CLI 参数与传输层始终使用完整稳定 selector，名称仅作展示；本地跨会话标签格式不变，历史数据不改写。`agent network-diagnose --json` 按需报告协议能力、设备 `appVersion` 与目录连接状态（`isLocal` 通过设备 ID 比较得出，读不到本机 ID 时为 `null`）；Schema 校验失败日志只记录字段路径。

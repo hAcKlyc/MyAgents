@@ -1,3 +1,4 @@
+import { SentQuotes } from './search/SessionQuotes';
 import { AGENT_MENTIONS_TAG } from "../../shared/agentMentions";
 import AsyncQuestionCard from '@/components/AsyncQuestionCard';
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -48,7 +49,7 @@ interface MessageProps {
   citationSources?: CitationSources;
   isLoading?: boolean;
   onRewind?: (messageId: string) => void;
-  onRetry?: (assistantMessageId: string) => void;
+  onRetry?: (messageId: string) => void;
   onFork?: (assistantMessageId: string) => void;
   /** Slot rendered after the BlockGroup containing ExitPlanMode tool */
   exitPlanModeSlot?: ReactNode;
@@ -325,12 +326,16 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
   // Measure content height after DOM commit to determine if collapse is needed.
   // Uses rAF to avoid synchronous setState in effect body (react-hooks/set-state-in-effect).
   useEffect(() => {
-    if (message.role !== 'user' || userExpanded || userOverflows) return;
+    if (message.role !== 'user' || userExpanded) return;
     const rafId = requestAnimationFrame(() => {
       const el = userContentRef.current;
-      if (el && el.scrollHeight > USER_COLLAPSE_HEIGHT) {
+      // A mount-time estimate can also overpredict (e.g. Markdown with many
+      // blank lines). Do not use measurements from a hidden Tab.
+      if (!el || !el.clientHeight) return;
+      const overflows = el.scrollHeight > Math.ceil(USER_COLLAPSE_HEIGHT);
+      if (overflows !== userOverflows) {
         notifyRowLayoutChanged('user-message-collapse-measured');
-        setUserOverflows(true);
+        setUserOverflows(overflows);
       }
     });
     return () => cancelAnimationFrame(rafId);
@@ -353,10 +358,11 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
     }
 
     const hasAttachments = Boolean(message.attachments?.length);
+    const quotes = message.desktopQuery?.sessionQuotes;
 
     // Pure hidden reminders are transport/control messages, not user chat.
     // If a visible tail exists, render only that tail plus a small badge.
-    if (reminder.hasReminder && !reminder.visibleText.trim() && !sessionSendRequest && !hasAttachments) {
+    if (reminder.hasReminder && !reminder.visibleText.trim() && !sessionSendRequest && !hasAttachments && !quotes?.length) {
       return null;
     }
 
@@ -446,6 +452,7 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
                 className={!userExpanded && userOverflows ? 'overflow-hidden' : ''}
                 style={!userExpanded && userOverflows ? { maxHeight: `${USER_COLLAPSE_HEIGHT}px` } : undefined}
               >
+                {!!quotes?.length && <SentQuotes items={quotes} />}
                 {hasAttachments && (
                   <div className={hasText ? 'mb-2' : ''}>
                     <AttachmentPreviewList
@@ -480,7 +487,14 @@ const Message = memo(function Message({ message, citationSources, isLoading = fa
               )}
             </article>
             {message.deliveryStatus === 'failed' && (
-              <p className="mr-2 mt-1 text-xs text-[var(--error)]">{t('app:tabProvider.sendFailed')}</p>
+              <div className="mr-2 mt-1 flex items-center gap-2 text-xs text-[var(--error)]">
+                <span>{t('app:tabProvider.sendFailed')}</span>
+                {onRetry && (
+                  <button type="button" className="text-[var(--accent)] hover:underline" onClick={() => onRetry(message.id)}>
+                    {t('chat:shell.agentError.resend')}
+                  </button>
+                )}
+              </div>
             )}
             {/* 操作栏：时间 + 图标按钮，随气泡/操作栏局部 hover 或键盘 focus 淡入 */}
             <div className="mr-2 flex items-center gap-2 opacity-0 transition-opacity duration-150 group-hover/user-actions:opacity-100 group-focus-within/user-actions:opacity-100">

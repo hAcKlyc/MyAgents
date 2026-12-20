@@ -11,36 +11,24 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type WheelEvent,
 } from 'react';
-import {
-  DndContext,
-  closestCenter,
-  KeyboardSensor,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from '@dnd-kit/core';
-import {
-  SortableContext,
-  sortableKeyboardCoordinates,
-  horizontalListSortingStrategy,
-} from '@dnd-kit/sortable';
 import { ListIcon, PlusIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
+import { formatAccelerator } from '@/utils/formatAccelerator';
+import ContextMenu, { type ContextMenuItem } from '@/components/ContextMenu';
+import { bulkCloseTargets, type BulkCloseScope } from '@/tab-workspace/bulkClose';
 import SortableTabItem from '@/components/SortableTabItem';
 import {
   TAB_BAR_BUTTON_WIDTH_PX,
   TAB_BAR_GAP_PX,
   getTabStripIdealWidth,
 } from '@/components/tabBarLayout';
-import {
-  TabPointerSensor,
-  TAB_POINTER_SENSOR_OPTIONS,
-} from '@/components/tabPointerSensor';
+import { useTabReorder } from '@/components/useTabReorder';
 import { Popover } from '@/components/ui/Popover';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { type Tab, MAX_TABS } from '@/types/tab';
@@ -52,6 +40,10 @@ interface TabBarProps {
   activeTabId: string | null;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  canCloseInBulk: (tab: Tab) => boolean;
+  onCloseGroup: (tabId: string, scope: BulkCloseScope) => void;
+  recentlyClosedCount: number;
+  onReopenTabs: () => void;
   onNewTab: () => void;
   onReorderTabs: (activeId: string, overId: string) => void;
 }
@@ -61,6 +53,10 @@ export default memo(function TabBar({
   activeTabId,
   onSelectTab,
   onCloseTab,
+  canCloseInBulk,
+  onCloseGroup,
+  recentlyClosedCount,
+  onReopenTabs,
   onNewTab,
   onReorderTabs,
 }: TabBarProps) {
@@ -72,10 +68,54 @@ export default memo(function TabBar({
       }),
     [t],
   );
+  const tabChrome = useMemo(() => tabs.map(chromeFor), [tabs, chromeFor]);
   const canAddTab = tabs.length < MAX_TABS;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const overflowButtonRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [context, setContext] = useState<{
+    id: string; view: Tab['view']; x: number; y: number; closable: ReadonlySet<string>;
+  } | null>(null);
+  const openContext = useCallback((event: React.MouseEvent, tab: Tab) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setMenuOpen(false);
+    // Editor guards may read live documents. Sample once on right click for
+    // the menu hints. The close controller checks again before each detach.
+    const closable = new Set(bulkCloseTargets(tabs, tab.id, 'others')
+      .filter(candidate => canCloseInBulk(candidate)).map(candidate => candidate.id));
+    setContext({ id: tab.id, view: tab.view, x: event.clientX, y: event.clientY, closable });
+  }, [canCloseInBulk, tabs]);
+  const closeContext = useCallback(() => setContext(null), []);
+  const target = context && tabs.find(tab => tab.id === context.id && tab.view === context.view);
+  const items: ContextMenuItem[] = [];
+  if (context && target) {
+    const eligible = (tab: Tab) => context.closable.has(tab.id);
+    items.push(
+      {
+        label: t('tabs.closeTab'),
+        shortcut: formatAccelerator('CmdOrCtrl+W'),
+        disabled: (tabs.length === 1 && target.view === 'launcher') || tabChrome[tabs.indexOf(target)].closeDisabled,
+        onClick: () => onCloseTab(target.id),
+      },
+      {
+        label: t('tabs.closeOthers'),
+        disabled: !bulkCloseTargets(tabs, target.id, 'others').some(eligible),
+        onClick: () => onCloseGroup(target.id, 'others'),
+      },
+      {
+        label: t('tabs.closeRight'),
+        disabled: !bulkCloseTargets(tabs, target.id, 'right').some(eligible),
+        onClick: () => onCloseGroup(target.id, 'right'),
+      },
+    );
+    if (recentlyClosedCount > 0) {
+      items.push({ separator: true }, {
+        label: t('tabs.reopenRecent', { count: recentlyClosedCount }),
+        onClick: onReopenTabs,
+      });
+    }
+  }
   const stripIdealWidth = getTabStripIdealWidth(tabs.length, { canAddTab });
 
   useCloseLayer(
@@ -86,6 +126,8 @@ export default memo(function TabBar({
     },
     menuOpen ? 260 : -1,
   );
+
+  const { onPointerDown, onKeyDown, announcement, checkWidth } = useTabReorder(tabs, onReorderTabs);
 
   // Track scroll state for fade indicators
   const [scrollState, setScrollState] = useState({
@@ -100,6 +142,7 @@ export default memo(function TabBar({
     if (!container) return;
 
     const { scrollLeft, scrollWidth, clientWidth } = container;
+    checkWidth(clientWidth);
     const isOverflowing = scrollWidth > clientWidth + 1; // +1 for subpixel rounding
     if (!isOverflowing) {
       setMenuOpen((open) => (open ? false : open));
@@ -120,7 +163,7 @@ export default memo(function TabBar({
       }
       return next;
     });
-  }, []);
+  }, [checkWidth]);
 
   // Update scroll state on mount, resize, and tab changes
   useEffect(() => {
@@ -169,26 +212,8 @@ export default memo(function TabBar({
         block: 'nearest',
         inline: 'nearest',
       });
-      // Update scroll state after scroll animation
-      setTimeout(updateScrollState, 300);
     }
-  }, [activeTabId, updateScrollState]);
-
-  // Configure sensors for drag detection
-  const sensors = useSensors(
-    useSensor(TabPointerSensor, TAB_POINTER_SENSOR_OPTIONS),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
-  );
-
-  // Handle drag end
-  const handleDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
-    if (over && active.id !== over.id) {
-      onReorderTabs(active.id as string, over.id as string);
-    }
-  };
+  }, [activeTabId]);
 
   const handleWheel = useCallback(
     (event: WheelEvent<HTMLDivElement>) => {
@@ -216,6 +241,7 @@ export default memo(function TabBar({
 
   return (
     <div className="flex h-full min-w-0 flex-1 items-center select-none overflow-hidden">
+      {context && target && <ContextMenu x={context.x} y={context.y} items={items} onClose={closeContext} />}
       <div
         data-testid="tabbar-layout-strip"
         className="flex h-full min-w-0 max-w-full flex-shrink items-center overflow-hidden"
@@ -251,40 +277,32 @@ export default memo(function TabBar({
             />
           )}
 
-          {/* Sortable tab list */}
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragEnd={handleDragEnd}
+          <div
+            ref={scrollContainerRef}
+            className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
+            style={{
+              gap: TAB_BAR_GAP_PX,
+              scrollbarWidth: 'none',
+              msOverflowStyle: 'none',
+            }}
+            aria-label={t('tabs.openTabs')}
+            onWheel={handleWheel}
+            onPointerDown={onPointerDown}
+            onKeyDown={onKeyDown}
           >
-            <SortableContext
-              items={tabs.map((t) => t.id)}
-              strategy={horizontalListSortingStrategy}
-            >
-              <div
-                ref={scrollContainerRef}
-                className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
-                style={{
-                  gap: TAB_BAR_GAP_PX,
-                  scrollbarWidth: 'none',
-                  msOverflowStyle: 'none',
-                }}
-                aria-label={t('tabs.openTabs')}
-                onWheel={handleWheel}
-              >
-                {tabs.map((tab) => (
-                  <SortableTabItem
-                    key={tab.id}
-                    tab={tab}
-                    chrome={chromeFor(tab)}
-                    isActive={tab.id === activeTabId}
-                    onSelectTab={onSelectTab}
-                    onCloseTab={onCloseTab}
-                  />
-                ))}
-              </div>
-            </SortableContext>
-          </DndContext>
+            {tabs.map((tab, index) => (
+              <SortableTabItem
+                key={tab.id}
+                tab={tab}
+                chrome={tabChrome[index]}
+                isActive={tab.id === activeTabId}
+                onSelectTab={onSelectTab}
+                onCloseTab={onCloseTab}
+                onTabContextMenu={openContext}
+              />
+            ))}
+          </div>
+          <span className="sr-only" role="status">{announcement}</span>
         </div>
 
         {scrollState.isOverflowing && (
@@ -315,8 +333,8 @@ export default memo(function TabBar({
               <div className="px-3 py-2 text-xs font-semibold tracking-[0.04em] text-[var(--ink-muted)]/60">
                 {t('tabs.genericTab')}
               </div>
-              {tabs.map((tab) => {
-                const chrome = chromeFor(tab);
+              {tabs.map((tab, index) => {
+                const chrome = tabChrome[index];
                 const isActive = tab.id === activeTabId;
                 return (
                   <button
@@ -329,6 +347,7 @@ export default memo(function TabBar({
                         ? 'bg-[var(--accent-warm-subtle)] text-[var(--ink)]'
                         : 'text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                     }`}
+                    onContextMenu={event => openContext(event, tab)}
                     onClick={() => handleSelectFromMenu(tab.id)}
                   >
                     <span

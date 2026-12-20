@@ -7,17 +7,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::super::searcher::{DesktopEvidence, DesktopFilters, Speaker};
 use serde_json::Value;
-use tantivy::collector::{Collector, SegmentCollector};
-use tantivy::columnar::StrColumn;
-use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermSetQuery, Weight};
-use tantivy::{DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED};
+use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::{DocAddress, Score, Searcher, TERMINATED};
+#[path = "session_matches.rs"]
+mod matches;
+use matches::{Occurrence, Plan};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use super::super::searcher::{SessionSearchPageRequest, SessionSearchRequest};
 
 pub(super) const PAGE_SIZE: usize = 20;
-const IDLE_TTL: Duration = Duration::from_secs(600);
+pub(super) const IDLE_TTL: Duration = Duration::from_secs(600);
 const CANCELLED: &str = "[search-cancelled]";
 const EXPIRED: &str = "[search-expired]";
 
@@ -28,12 +30,12 @@ pub(super) struct Cancellation {
 }
 
 impl Cancellation {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.changed.notify_waiters();
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             Err(CANCELLED.to_string())
         } else {
@@ -67,7 +69,7 @@ struct Intent {
 
 pub(super) struct QueryControl {
     intents: StdMutex<HashMap<String, Intent>>,
-    gate: Arc<Semaphore>,
+    pub(super) gate: Arc<Semaphore>,
 }
 
 impl Default for QueryControl {
@@ -138,8 +140,9 @@ impl QueryControl {
 pub(super) struct SearchSnapshot {
     query_id: String,
     generation: u64,
-    text_query: Box<dyn Query>,
-    highlight_terms: Vec<String>,
+    plan: Plan,
+    filters: DesktopFilters,
+    partial: bool,
     tag: Option<String>,
     workspaces: Option<Vec<String>>,
     searcher: Searcher,
@@ -152,6 +155,8 @@ struct SearchCandidate {
     id: String,
     last_active_at: String,
     excluded: AtomicBool,
+    title_mask: u128,
+    body: Option<Occurrence>,
 }
 
 fn consumer_key(window: &str, consumer: &str) -> Result<String, String> {
@@ -184,7 +189,8 @@ impl SessionIndex {
                     &request.query,
                     &index.data_dir,
                     request.tag.as_deref(),
-                    Some(&request.workspaces),
+                    (!request.filters.all_visible).then_some(request.workspaces.as_slice()),
+                    &request.filters,
                     request.generation,
                     cancellation.clone(),
                 )?);
@@ -226,6 +232,9 @@ impl SessionIndex {
                         .ok_or_else(|| EXPIRED.to_string())?
                 };
                 *snapshot.touched.lock().map_err(|e| e.to_string())? = Instant::now();
+                if let Some(id) = &request.session_id {
+                    return state.read_occurrence(&snapshot, &index.data_dir, id, request.cursor);
+                }
                 state.read_search_page(&snapshot, &index.data_dir, request.cursor, PAGE_SIZE)
             })
         })
@@ -282,6 +291,9 @@ impl SessionIndex {
         }
         if let Ok(state) = self.state.try_read() {
             if let Some(state) = state.as_ref() {
+                if let Ok(mut pages) = state.history_pages.try_lock() {
+                    pages.retain(|_, page| page.touched.elapsed() < IDLE_TTL);
+                }
                 if let Ok(mut snapshots) = state.searches.lock() {
                     snapshots.retain(|_, s| !s.is_expired());
                 }
@@ -304,7 +316,7 @@ fn metadata_text<'a>(session: &'a Value, field: &str) -> &'a str {
     session.get(field).and_then(Value::as_str).unwrap_or("")
 }
 
-fn read_eligible_metadata(
+pub(super) fn read_eligible_metadata(
     data_dir: &Path,
     tag: Option<&str>,
     workspaces: Option<&[String]>,
@@ -346,74 +358,116 @@ fn read_eligible_metadata(
         .collect())
 }
 
+fn desktop_metadata(
+    data: &Path,
+    tag: Option<&str>,
+    workspaces: Option<&[String]>,
+    filters: &DesktopFilters,
+) -> Result<HashMap<String, Value>, String> {
+    let mut rows = read_eligible_metadata(data, tag, workspaces)?;
+    if filters.favorite {
+        rows.retain(|_, s| s["favorite"] == true);
+    }
+    if let Some(project) = &filters.project_id {
+        if project.is_empty() {
+            return Err("Invalid workspace".into());
+        }
+        let projects = crate::config_io::read_config_json(&data.join("projects.json"))?;
+        let projects = projects.as_array().ok_or("Invalid workspace catalog")?;
+        let folder = projects
+            .iter()
+            .find(|p| p["id"] == project.as_str())
+            .map(|p| crate::cron_task::normalize_path(metadata_text(p, "path")));
+        let legacy = folder.filter(|path| {
+            !path.is_empty()
+                && projects
+                    .iter()
+                    .filter(|p| crate::cron_task::normalize_path(metadata_text(p, "path")) == *path)
+                    .count()
+                    == 1
+        });
+        rows.retain(|_, s| {
+            s["origin"]["kind"] != "registered-agent"
+                && match s.get("projectId") {
+                    Some(owner) => owner.as_str() == Some(project.as_str()),
+                    None => legacy.as_ref().is_some_and(|p| {
+                        crate::cron_task::normalize_path(metadata_text(s, "agentDir")) == *p
+                    }),
+                }
+        });
+    }
+    Ok(rows)
+}
+
 impl SessionIndexState {
+    #[allow(clippy::too_many_arguments)]
     fn prepare_search(
         &self,
         query_text: &str,
         data_dir: &Path,
         tag: Option<&str>,
         workspaces: Option<&[String]>,
+        filters: &DesktopFilters,
         generation: u64,
         cancellation: Arc<Cancellation>,
     ) -> Result<SearchSnapshot, String> {
         cancellation.check()?;
-        let metadata = read_eligible_metadata(data_dir, tag, workspaces)?;
-        cancellation.check()?;
+        let plan = Plan::parse(query_text)?;
+        let metadata = desktop_metadata(data_dir, tag, workspaces, filters)?;
         let searcher = self.reader.searcher();
-        let mut parser =
-            QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.content]);
-        parser.set_field_boost(self.fields.title, 3.0);
-        parser.set_conjunction_by_default();
-        let text_query = parser
-            .parse_query(query_text)
-            .map_err(|e| format!("Query parse error: {e}"))?;
-        let mut highlight_terms = HashSet::new();
-        text_query.query_terms(&mut |term, _| {
-            if term.field() == self.fields.title || term.field() == self.fields.content {
-                if let Some(text) = term.value().as_str() {
-                    if !text.is_empty() {
-                        highlight_terms.insert(text.to_string());
-                    }
-                }
-            }
-        });
-        let mut highlight_terms: Vec<_> = highlight_terms.into_iter().collect();
-        highlight_terms.sort_by_key(|term| (std::cmp::Reverse(term.len()), term.clone()));
-        let eligible_terms = metadata
-            .keys()
-            .map(|id| Term::from_field_text(self.fields.session_id, id));
-        let query: Box<dyn Query> = Box::new(BooleanQuery::new(vec![
-            (Occur::Must, text_query.box_clone()),
-            (Occur::Must, Box::new(TermSetQuery::new(eligible_terms))),
-        ]));
-        let matches = searcher
-            .search(
-                &query,
-                &SessionCollector {
-                    scoring: false,
-                    cancellation: cancellation.clone(),
-                },
-            )
-            .map_err(|e| tantivy_error("Session aggregation failed", e))?;
-        cancellation.check()?;
-        let mut sessions: Vec<_> = metadata
-            .into_iter()
-            .filter_map(|(id, s)| {
-                matches.contains_key(&id).then(|| SearchCandidate {
+        let partial = self
+            .index
+            .load_metas()
+            .map_err(|e| tantivy_error("index coverage", e))?
+            .payload
+            .as_deref()
+            .and_then(source::decode)
+            .is_none_or(|stamps| {
+                metadata
+                    .keys()
+                    .any(|id| stamps.get(id).is_none_or(|s| s.unreadable))
+            });
+        let mut matches = plan.collect(
+            &searcher,
+            &self.fields,
+            filters,
+            &metadata,
+            None,
+            &cancellation,
+        )?;
+        let mut sessions = Vec::new();
+        for (id, s) in metadata {
+            cancellation.check()?;
+            let title_mask = if filters.speaker.is_some() {
+                0
+            } else {
+                plan.title(metadata_text(&s, "title"))
+            };
+            let body = matches.remove(&id).and_then(|mut v| v.pop());
+            if title_mask != 0 || body.is_some() {
+                sessions.push(SearchCandidate {
                     id,
-                    last_active_at: metadata_text(&s, "lastActiveAt").to_string(),
+                    last_active_at: metadata_text(&s, "lastActiveAt").to_owned(),
                     excluded: AtomicBool::new(false),
-                })
-            })
-            .collect();
-        // Parse once per Session, never inside the O(N log N) comparator.
+                    body,
+                    title_mask,
+                });
+            }
+        }
         sessions.sort_by_cached_key(|s| {
+            let time = chrono::DateTime::parse_from_rfc3339(&s.last_active_at)
+                .ok()
+                .map(|t| t.timestamp_millis());
+            let quality = filters.relevant.then(|| {
+                (
+                    s.body.as_ref().map_or(0, Occurrence::rank),
+                    s.title_mask != 0,
+                    s.body.as_ref().map_or(0, |m| m.score.to_bits()),
+                )
+            });
             (
-                std::cmp::Reverse(
-                    chrono::DateTime::parse_from_rfc3339(&s.last_active_at)
-                        .ok()
-                        .map(|time| time.timestamp_millis()),
-                ),
+                std::cmp::Reverse(quality),
+                std::cmp::Reverse(time),
                 s.id.clone(),
             )
         });
@@ -421,14 +475,132 @@ impl SessionIndexState {
         Ok(SearchSnapshot {
             query_id: uuid::Uuid::new_v4().to_string(),
             generation,
-            text_query,
-            highlight_terms,
+            plan,
+            filters: filters.clone(),
+            partial,
             tag: tag.map(str::to_string),
             workspaces: workspaces.map(<[String]>::to_vec),
             searcher,
             sessions,
             cancellation,
             touched: StdMutex::new(Instant::now()),
+        })
+    }
+
+    fn read_occurrence(
+        &self,
+        snap: &SearchSnapshot,
+        dir: &Path,
+        id: &str,
+        at: usize,
+    ) -> Result<SessionSearchResult, String> {
+        let start = Instant::now();
+        let candidate = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == id && !s.excluded.load(Ordering::Relaxed))
+            .ok_or(EXPIRED)?;
+        let metadata = desktop_metadata(
+            dir,
+            snap.tag.as_deref(),
+            snap.workspaces.as_deref(),
+            &snap.filters,
+        )?;
+        let session = metadata.get(id).ok_or(EXPIRED)?;
+        let hits = snap
+            .plan
+            .collect(
+                &snap.searcher,
+                &self.fields,
+                &snap.filters,
+                &metadata,
+                Some(id),
+                &snap.cancellation,
+            )?
+            .remove(id)
+            .ok_or(EXPIRED)?;
+        let hit = self.hit(
+            snap,
+            candidate,
+            session,
+            Some(hits.get(at).ok_or(EXPIRED)?),
+            Some(hits.len()),
+        )?;
+        snap.cancellation.check()?;
+        Ok(SessionSearchResult {
+            query_id: snap.query_id.clone(),
+            next_cursor: None,
+            removed_session_ids: Vec::new(),
+            total_count: 1,
+            hits: vec![hit],
+            partial: snap.partial,
+            query_time_ms: start.elapsed().as_secs_f64() * 1000.,
+        })
+    }
+
+    fn hit(
+        &self,
+        snap: &SearchSnapshot,
+        candidate: &SearchCandidate,
+        session: &Value,
+        body: Option<&Occurrence>,
+        occurrence_count: Option<usize>,
+    ) -> Result<SessionSearchHit, String> {
+        use sha2::{Digest, Sha256};
+        let title = metadata_text(session, "title").to_string();
+        let title_mask = if snap.filters.speaker.is_some() {
+            0
+        } else {
+            snap.plan.title(&title)
+        };
+        let mut evidence = Vec::new();
+        let mut excerpts = Vec::new();
+        let mut matched_role = None;
+        let mut terms = Vec::new();
+        if let Some(body) = body {
+            for proof in &body.fragments {
+                let doc = snap
+                    .searcher
+                    .doc::<tantivy::TantivyDocument>(proof.address)
+                    .map_err(|e| tantivy_error("Read desktop search match", e))?;
+                let content = get_text_field(&doc, self.fields.content);
+                let message_id = get_text_field(&doc, self.fields.message_id);
+                matched_role.get_or_insert_with(|| get_text_field(&doc, self.fields.role));
+                let words = snap.plan.terms(proof.mask);
+                if let Some(fragment) = build_snippet(&content, &words, body.fragments.len() > 1) {
+                    excerpts.push(fragment);
+                }
+                terms.extend(words.clone());
+                if !message_id.is_empty() {
+                    evidence.push(DesktopEvidence {
+                        message_id,
+                        terms: words,
+                        fingerprint: format!("{:x}", Sha256::digest(content.as_bytes())),
+                    });
+                }
+            }
+        }
+        let snippet = (!excerpts.is_empty()).then(|| excerpts.join(" … "));
+        let snippet_highlights = snippet
+            .as_ref()
+            .map_or_else(Vec::new, |text| highlight_matches(text, &terms));
+        Ok(SessionSearchHit {
+            session_id: candidate.id.clone(),
+            title_highlights: highlight_matches(&title, &snap.plan.terms(title_mask)),
+            title,
+            agent_dir: metadata_text(session, "agentDir").to_owned(),
+            score: body.map_or(0., |b| b.score),
+            match_type: if body.is_some() { "content" } else { "title" }.to_owned(),
+            snippet,
+            snippet_highlights,
+            matched_role,
+            message_id: evidence.first().map(|e| e.message_id.clone()),
+            evidence,
+            occurrence_count,
+            last_active_at: candidate.last_active_at.clone(),
+            source: session["source"].as_str().map(str::to_owned),
+            turn_count: session["stats"]["turnCount"].as_u64().map(|v| v as u32),
+            session: session.clone(),
         })
     }
 
@@ -446,10 +618,11 @@ impl SessionIndexState {
         }
         // Current visibility can shrink a frozen candidate set, but cannot add
         // new Sessions or replace its ordering dates during paging.
-        let current = read_eligible_metadata(
+        let current = desktop_metadata(
             data_dir,
             snapshot.tag.as_deref(),
             snapshot.workspaces.as_deref(),
+            &snapshot.filters,
         )?;
         let removed_session_ids: Vec<_> = snapshot
             .sessions
@@ -457,7 +630,9 @@ impl SessionIndexState {
             .filter(|s| {
                 // A forward-only cursor cannot reinsert a Session it already
                 // skipped. Eligibility restoration belongs to the next query.
-                if !current.contains_key(&s.id) {
+                if current.get(&s.id).is_none_or(|m| {
+                    s.body.is_none() && snapshot.plan.title(metadata_text(m, "title")) == 0
+                }) {
                     s.excluded.store(true, Ordering::Relaxed);
                 }
                 s.excluded.load(Ordering::Relaxed)
@@ -476,78 +651,15 @@ impl SessionIndexState {
                 page.push((session, metadata));
             }
         }
-        let terms = page
-            .iter()
-            .map(|(s, _)| Term::from_field_text(self.fields.session_id, &s.id));
-        // Initial admission is already frozen in `sessions`; retaining its
-        // archive-wide TermSet here would eagerly scan all eligible postings on
-        // every page before intersection. Only text + these page IDs is needed.
-        let query = BooleanQuery::new(vec![
-            (Occur::Must, snapshot.text_query.box_clone()),
-            (Occur::Must, Box::new(TermSetQuery::new(terms))),
-        ]);
-        let representatives = snapshot
-            .searcher
-            .search(
-                &query,
-                &SessionCollector {
-                    scoring: true,
-                    cancellation: snapshot.cancellation.clone(),
-                },
-            )
-            .map_err(|e| tantivy_error("Session page failed", e))?;
         let mut hits = Vec::with_capacity(page.len());
-        for (candidate, session) in page {
+        for (s, metadata) in page {
             snapshot.cancellation.check()?;
-            let id = metadata_text(session, "id");
-            let (score, address) = representatives
-                .get(id)
-                .ok_or_else(|| "Missing representative in search snapshot".to_string())?;
-            let doc = snapshot
-                .searcher
-                .doc::<tantivy::TantivyDocument>(*address)
-                .map_err(|e| tantivy_error("Doc retrieval error", e))?;
-            let role = get_text_field(&doc, self.fields.role);
-            let title = metadata_text(session, "title").to_string();
-            let content = get_text_field(&doc, self.fields.content);
-            let content_lower = content.to_lowercase();
-            let anchor = snapshot
-                .highlight_terms
-                .iter()
-                .find(|term| content_lower.contains(term.as_str()));
-            let snippet = if role == "title" {
-                None
-            } else {
-                anchor.and_then(|term| build_snippet(&content, term, 160).0)
-            };
-            let snippet_highlights = snippet.as_ref().map_or_else(Vec::new, |text| {
-                highlight_matches(text, &snapshot.highlight_terms)
-            });
-            hits.push(SessionSearchHit {
-                session_id: id.to_string(),
-                title: title.clone(),
-                agent_dir: metadata_text(session, "agentDir").to_string(),
-                score: *score,
-                match_type: if role == "title" { "title" } else { "content" }.to_string(),
-                snippet,
-                snippet_highlights,
-                title_highlights: highlight_matches(&title, &snapshot.highlight_terms),
-                matched_role: (role != "title").then_some(role),
-                last_active_at: candidate.last_active_at.clone(),
-                source: session
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                turn_count: session
-                    .pointer("/stats/turnCount")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32),
-                session: session.clone(),
-            });
+            hits.push(self.hit(snapshot, s, metadata, s.body.as_ref(), None)?);
         }
         snapshot.cancellation.check()?;
         Ok(SessionSearchResult {
             query_id: snapshot.query_id.clone(),
+            partial: snapshot.partial,
             next_cursor: (end < snapshot.sessions.len()).then_some(end),
             total_count: snapshot.sessions.len() - removed_session_ids.len(),
             removed_session_ids,
@@ -569,6 +681,7 @@ impl SessionIndexState {
             data_dir,
             tag,
             None,
+            &DesktopFilters::default(),
             1,
             Arc::new(Cancellation::default()),
         )?;
@@ -593,123 +706,6 @@ fn highlight_matches(text: &str, terms: &[String]) -> Vec<[usize; 2]> {
         merged.push(range);
     }
     merged
-}
-
-type Representatives = HashMap<String, (Score, DocAddress)>;
-struct SessionCollector {
-    scoring: bool,
-    cancellation: Arc<Cancellation>,
-}
-struct SessionSegmentCollector {
-    ids: StrColumn,
-    segment: SegmentOrdinal,
-    winners: Vec<Option<(Score, DocId)>>,
-    matched: Vec<usize>,
-}
-
-impl Collector for SessionCollector {
-    type Fruit = Representatives;
-    type Child = SessionSegmentCollector;
-    fn for_segment(
-        &self,
-        segment: SegmentOrdinal,
-        reader: &SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        let ids = reader.fast_fields().str("session_id")?.ok_or_else(|| {
-            TantivyError::InvalidArgument("Missing Session fast field; rebuild index".to_string())
-        })?;
-        let winners = vec![None; ids.num_terms()];
-        Ok(SessionSegmentCollector {
-            ids,
-            segment,
-            winners,
-            matched: Vec::new(),
-        })
-    }
-    fn requires_scoring(&self) -> bool {
-        self.scoring
-    }
-    fn collect_segment(
-        &self,
-        weight: &dyn Weight,
-        segment: SegmentOrdinal,
-        reader: &SegmentReader,
-    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
-        let check = || {
-            self.cancellation
-                .check()
-                .map_err(TantivyError::InvalidArgument)
-        };
-        check()?;
-        let mut collector = self.for_segment(segment, reader)?;
-        let mut scorer = weight.scorer(reader, 1.0)?;
-        let alive = reader.alive_bitset();
-        let mut count = 0usize;
-        while scorer.doc() != TERMINATED {
-            if count & 1023 == 0 {
-                check()?;
-            }
-            let doc = scorer.doc();
-            if alive.map_or(true, |a| a.is_alive(doc)) {
-                collector.collect(doc, if self.scoring { scorer.score() } else { 0.0 });
-            }
-            scorer.advance();
-            count += 1;
-        }
-        check()?;
-        Ok(collector.harvest())
-    }
-    fn merge_fruits(
-        &self,
-        segments: Vec<<Self::Child as SegmentCollector>::Fruit>,
-    ) -> tantivy::Result<Self::Fruit> {
-        let mut winners: Representatives = HashMap::new();
-        for segment in segments {
-            self.cancellation
-                .check()
-                .map_err(TantivyError::InvalidArgument)?;
-            for (id, score, address) in segment? {
-                winners
-                    .entry(id)
-                    .and_modify(|old| {
-                        if score > old.0 || (score == old.0 && address < old.1) {
-                            *old = (score, address);
-                        }
-                    })
-                    .or_insert((score, address));
-            }
-        }
-        Ok(winners)
-    }
-}
-
-impl SegmentCollector for SessionSegmentCollector {
-    type Fruit = tantivy::Result<Vec<(String, Score, DocAddress)>>;
-    fn collect(&mut self, doc: DocId, score: Score) {
-        for ord in self.ids.term_ords(doc) {
-            let ord = ord as usize;
-            let winner = &mut self.winners[ord];
-            if winner.is_none() {
-                self.matched.push(ord);
-            }
-            if winner.map_or(true, |(best, old_doc)| {
-                score > best || (score == best && doc < old_doc)
-            }) {
-                *winner = Some((score, doc));
-            }
-        }
-    }
-    fn harvest(self) -> Self::Fruit {
-        self.matched
-            .into_iter()
-            .map(|ord| {
-                let (score, doc) = self.winners[ord].expect("matched ordinal has a winner");
-                let mut id = String::new();
-                self.ids.ord_to_str(ord as u64, &mut id)?;
-                Ok((id, score, DocAddress::new(self.segment, doc)))
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]

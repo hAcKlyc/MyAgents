@@ -398,3 +398,26 @@ describe('explicit Team Runtime switch', () => {
     expect(snapshotForImRuntimeSwitch(source,'codex')).toMatchObject({runtime:'codex',runtimeSource:'system-cli',model:undefined,providerId:undefined,reasoningEffort:undefined});
   });
 });
+
+describe('desktop Codex speed intent', () => {
+  it.each(['system-cli', 'managed-provider'] as const)('keeps %s defaults, fork and IM separate', source => {
+    const agent = makeAgent({
+      runtime: 'codex',
+      runtimePreference: source === 'managed-provider'
+        ? { family: 'managed-provider', id: 'managed-codex' }
+        : { family: 'external', id: 'codex' },
+      runtimeConfig: { source, codexServiceTier: 'priority' },
+    });
+    const opts = { managedCodexProviderReady: true };
+    const snapshot = snapshotForOwnedSession(agent, opts);
+    expect(snapshot.codexServiceTier).toBe('priority');
+    expect(snapshotForOwnedSession(agent, { ...opts, runtimeOverride: 'codex' }).codexServiceTier)
+      .toBe(source === 'system-cli' ? 'priority' : undefined);
+    const session = createSessionMetadata('/workspace', snapshot);
+    expect(snapshotForForkedSession(session).codexServiceTier).toBe('priority');
+    expect(snapshotForForkedSession({ ...session, configSnapshotAt: undefined, codexServiceTier: undefined }, snapshot).codexServiceTier).toBeUndefined();
+    expect(snapshotForImSession(agent, opts).codexServiceTier).toBeUndefined();
+    expect(snapshotForOwnedSession(agent, { ...opts, runtimeOverride: 'codex',
+      runtimeSourceOverride: source === 'system-cli' ? 'managed-provider' : 'system-cli' }).codexServiceTier).toBeUndefined();
+  });
+});

@@ -16,7 +16,8 @@ let isRunning = false;
 let startingPromise: Promise<void> | null = null;
 let startingSessionId: string | null = null;
 let promotedSession: { pending: string; product: string } | null = null;
-let userRequestedExternalStop = false;
+export type ExternalStopReason = 'user' | 'config-restart' | 'conversation-mutation' | 'failure' | 'watchdog_timeout';
+let stopReason: ExternalStopReason | null = null;
 
 let lastSessionId = '';
 let lastWorkspacePath = '';
@@ -70,7 +71,7 @@ export function resetExternalLifecycleState(): void {
   startingPromise = null;
   startingSessionId = null;
   promotedSession = null;
-  userRequestedExternalStop = false;
+  stopReason = null;
   lastRuntimeSessionId = '';
   lastAnalyticsSource = 'desktop';
   lastAnalyticsOrigin = null;
@@ -323,16 +324,20 @@ export function clearExternalPrewarmingSession(): void {
   }
 }
 
-export function markExternalUserRequestedStop(): void {
-  userRequestedExternalStop = true;
+export function setExternalStopReason(reason: ExternalStopReason | null): void {
+  stopReason = reason;
 }
 
-export function getExternalUserRequestedStop(): boolean {
-  return userRequestedExternalStop;
+export function getExternalStopReason(): ExternalStopReason | null {
+  return stopReason;
 }
 
-export function resetExternalUserRequestedStop(): void {
-  userRequestedExternalStop = false;
+export function isFailureStop(reason: ExternalStopReason | null): boolean {
+  return reason === 'watchdog_timeout' || reason === 'failure';
+}
+
+export function isExternalStopping(): boolean {
+  return stopReason !== null;
 }
 
 export function buildExternalSystemInitPayload(input: {

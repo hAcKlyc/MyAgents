@@ -139,17 +139,39 @@ function isContentBlockJson(content: string): boolean {
   return content.startsWith('[') && content.includes('"type"');
 }
 
+/** All retained top-level assistant segments belong to the turn, including
+ * segments before a steer. Native replacements and retractions are folded here. */
+export function summarizeExternalProductTurn(product: ProductTranscriptContent, turnId: string) {
+  let text = '';
+  let blocks = 0;
+  let toolCount = 0;
+  for (const message of product.writer.projection.messages.values()) {
+    if (message.turnId !== turnId || message.role !== 'assistant') continue;
+    if (typeof message.content === 'string') {
+      text += message.content;
+      if (message.content) blocks++;
+      continue;
+    }
+    blocks += message.content.length;
+    for (const block of message.content) {
+      if (block.type === 'text' && typeof block.text === 'string') text += block.text;
+      if (block.type === 'tool_use' || block.type === 'server_tool_use') toolCount++;
+    }
+  }
+  return { text, blocks, toolCount };
+}
+
 export function getLastExternalAssistantTextFromTranscript(): string {
   const product = getExternalProductContent();
   if (product) {
+    if (product.currentTurn) return summarizeExternalProductTurn(product, product.currentTurn.id).text;
     const timeline = [...product.writer.projection.messages.values()];
-    const turnId = product.currentTurn?.id ?? timeline.at(-1)?.turnId;
-    if (!turnId && timeline.at(-1)?.role === 'user') return '';
-    const messages = timeline.filter(message => message.role === 'assistant');
-    return messages.filter(message => turnId ? message.turnId === turnId : message.id === messages.at(-1)?.id)
-      .map(message => typeof message.content === 'string' ? message.content : message.content
-        .filter(block => block.type === 'text').map(block => typeof block.text === 'string' ? block.text : '').join(''))
-      .join('');
+    const last = timeline.at(-1);
+    if (last?.turnId) return summarizeExternalProductTurn(product, last.turnId).text;
+    if (last?.role === 'user') return '';
+    const content = timeline.findLast(message => message.role === 'assistant')?.content;
+    if (typeof content === 'string') return content;
+    return content?.filter(block => block.type === 'text').map(block => typeof block.text === 'string' ? block.text : '').join('') ?? '';
   }
   for (let i = allSessionMessages.length - 1; i >= 0; i--) {
     const msg = allSessionMessages[i];
@@ -317,6 +339,7 @@ export async function retryUnadmittedDshTranscript(
   error?: string;
   content?: string;
   desktopQuery?: SessionMessage['desktopQuery'];
+  retryHistoryScope?: string;
   attachments?: SessionMessage['attachments'];
 }> {
   const messages = getExternalSessionMessagesSnapshot();
@@ -358,7 +381,10 @@ export async function retryUnadmittedDshTranscript(
       error: err instanceof Error ? err.message : 'Failed to persist truncation',
     };
   }
-  return { success: true, content, desktopQuery: target.desktopQuery, attachments };
+  return {
+    success: true, content, desktopQuery: target.desktopQuery, attachments,
+    retryHistoryScope: target.metadata?.historyScope,
+  };
 }
 
 export interface ExternalAssistantTurnPersistInput {

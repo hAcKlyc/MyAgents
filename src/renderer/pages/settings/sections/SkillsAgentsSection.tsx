@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { useCallback, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -25,6 +26,7 @@ export function SkillsAgentsSection({ initialSelect, onSelectConsumed }: SkillsA
   const [revision, setRevision] = useState({ skills: 0, agents: 0 });
   const editor = useRef<{ isEditing: () => boolean }>(null);
   const consumed = useRef<CapabilityInitialSelect | undefined>(undefined);
+  useBlockBulkClose(() => !!editor.current?.isEditing());
   const navigate = (next: Detail | null) => {
     if (editor.current?.isEditing()) {
       toast.warning(t('agentSettings.panel.unsavedWarning'));

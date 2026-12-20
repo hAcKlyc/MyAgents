@@ -50,6 +50,10 @@ interface WorkspaceSelectorProps {
     onSetDefault?: (project: Project) => void;
 }
 
+export function workspaceDisplayName(project: Project): string {
+    return project.displayName || project.name || getFolderName(project.path);
+}
+
 /** The start page and Settings project the same default workspace. */
 export function resolveDefaultWorkspaceProject(
     projects: readonly Project[],
@@ -129,7 +133,7 @@ export default function WorkspaceSelector({
                 {(selectedProject || !followDefault) && <WorkspaceIcon icon={selectedProject?.icon} size={16} />}
                 <span className={variant === 'panel' ? 'min-w-0 flex-1 truncate' : 'max-w-[120px] truncate'}>
                     {selectedProject
-                        ? selectedProject.displayName || getFolderName(selectedProject.path)
+                        ? workspaceDisplayName(selectedProject)
                         : followDefault?.label ?? t('workspaceSelector.selectWorkspace')}
                 </span>
                 <ChevronUpIcon className={`h-3 w-3 shrink-0 transition-transform ${isOpen ? '' : 'rotate-180'}`} />
@@ -226,10 +230,11 @@ export function WorkspaceRow({
     showDefaultBadge = true,
 }: WorkspaceRowProps) {
     const { t } = useTranslation('launcher');
-    const displayName = project.displayName || getFolderName(project.path);
+    const displayName = workspaceDisplayName(project);
     return (
         <div
             role="button"
+            aria-pressed={isSelected}
             tabIndex={0}
             onClick={() => onSelect(project)}
             onKeyDown={(e) => {

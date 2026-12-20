@@ -1,4 +1,4 @@
-import { ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID, CODEX_SUBSCRIPTION_PROVIDER_ID, isProviderSuspended, type Provider } from './config-types';
+import { RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID, CODEX_SUBSCRIPTION_PROVIDER_ID, isRetiredProviderId, type Provider } from './config-types';
 import {
   getProviderExecutionConstraint,
   isDshModelSelectable,
@@ -10,10 +10,10 @@ import type { RuntimeType, RuntimeSource } from './types/runtime';
 import { resolveAgentRuntimePreference } from './integrated-runtimes/identity';
 import { AGENT_RUNTIME_DISTRIBUTION_POLICY, resolveDefaultIntegratedRuntime } from './integrated-runtimes/distribution-policy';
 
-const LINUX_HIDDEN_PROVIDER_IDS = [CODEX_SUBSCRIPTION_PROVIDER_ID, ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID];
+const LINUX_HIDDEN_PROVIDER_IDS = [CODEX_SUBSCRIPTION_PROVIDER_ID, RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID];
 export function platformHiddenProviderIds(platform: string): readonly string[] {
   if (platform === 'linux' || platform.startsWith('linux-')) return LINUX_HIDDEN_PROVIDER_IDS;
-  return isProviderSuspended(ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) ? [ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID] : [];
+  return [RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID];
 }
 
 /** Project Product Provider choices through the selected Runtime's execution owners. */
@@ -22,7 +22,7 @@ export function projectProvidersForRuntime(
   runtime: RuntimeType,
   selectedProviderId?: string | null,
 ): Provider[] {
-  const available = providers.filter(provider => !isProviderSuspended(provider.id));
+  const available = providers.filter(provider => !isRetiredProviderId(provider.id));
   if (runtime === 'builtin') return available.filter(provider => !isRuntimeBackedProvider(provider));
   if (runtime !== 'dsh') return available;
   return available.filter((provider) => {
@@ -37,7 +37,7 @@ export function isProviderModelCompatibleWithRuntime(
   provider: Provider | undefined,
   model: string | undefined,
 ): boolean {
-  if (isProviderSuspended(provider?.id)) return false;
+  if (isRetiredProviderId(provider?.id)) return false;
   if ((runtime === 'builtin' || runtime === 'dsh') && isRuntimeBackedProviderId(provider?.id)) return false;
   if (runtime !== 'dsh') return true;
   return !!provider && isDshModelSelectable(provider, model);

@@ -166,9 +166,10 @@ pub(crate) async fn execute_managed_task(
         success: batch.success,
         turn_dispatched: true,
         termination_unconfirmed: batch.termination_unconfirmed,
-        error: batch
-            .termination_unconfirmed
-            .then(|| "Memory update turn termination was not confirmed".to_string()),
+        error: batch.scan_error.map(str::to_owned).or_else(|| {
+            batch.termination_unconfirmed
+                .then(|| "Memory update turn termination was not confirmed".to_string())
+        }),
         failure_retryable: !batch.termination_unconfirmed,
         ai_exit_reason: None,
         output_text: Some(batch.output_text),

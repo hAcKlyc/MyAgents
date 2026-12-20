@@ -19,6 +19,7 @@ export type ProductSessionSnapshotPatch = Pick<
   SessionMetadata,
   | 'model'
   | 'reasoningEffort'
+  | 'codexServiceTier'
   | 'permissionMode'
   | 'mcpEnabledServers'
   | 'enabledPluginIds'
@@ -192,6 +193,7 @@ export function applyProductSessionSnapshotPatch(
   };
   apply('model', patch.model);
   apply('reasoningEffort', patch.reasoningEffort);
+  apply('codexServiceTier', patch.codexServiceTier);
   apply('permissionMode', patch.permissionMode);
   apply('mcpEnabledServers', patch.mcpEnabledServers);
   apply('enabledPluginIds', patch.enabledPluginIds);
@@ -220,6 +222,7 @@ function buildProductSessionSnapshotMetadataPatch(
   };
   apply('model', patch.model);
   apply('reasoningEffort', patch.reasoningEffort);
+  apply('codexServiceTier', patch.codexServiceTier);
   apply('permissionMode', patch.permissionMode);
   apply('mcpEnabledServers', patch.mcpEnabledServers);
   apply('enabledPluginIds', patch.enabledPluginIds);

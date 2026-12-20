@@ -29,6 +29,7 @@ export interface InitialMessage {
   primaryContext?: import("../../../shared/agentMentions").DesktopPrimaryContext;
   text: string;
   agentMentions?: import("../../../shared/agentMentions").AgentMentionSnapshot[];
+  sessionQuotes?: import("../../../shared/sessionQuotes").SessionQuote[];
   images?: ImageAttachment[];
   permissionMode?: string;
   mcpEnabledServers?: string[];
@@ -41,6 +42,7 @@ export interface InitialMessage {
   runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   requiredSystemSkill?: ProductSystemSkillRequirement;
   cron?: InitialMessageCron;
 }
@@ -57,6 +59,7 @@ export interface LaunchSessionBirthHint {
   runtimeModel?: string | null;
   providerExecutionIdentity?: RuntimeBackedProviderIdentity;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   origin?: SessionOrigin;
 }
 

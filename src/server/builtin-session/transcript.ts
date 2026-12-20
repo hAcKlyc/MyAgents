@@ -52,6 +52,9 @@ export const transcriptState = {
   persistChainBySession,
   currentSessionUuids,
   liveSessionUuids,
+  // Native rejection is authoritative for this loaded branch only. A cold
+  // reopen revalidates the durable boundary against the SDK.
+  rejectedResumeAt: undefined as string | undefined,
   get pendingReloadAnchor(): string | undefined {
     return pendingReloadAnchor;
   },
@@ -263,6 +266,7 @@ export function clearTranscriptState(): void {
   currentSessionUuids.clear();
   liveSessionUuids.clear();
   pendingReloadAnchor = undefined;
+  transcriptState.rejectedResumeAt = undefined;
 }
 
 export function snapshotTranscript() {

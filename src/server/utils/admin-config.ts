@@ -6,6 +6,7 @@
  * Atomicity is guaranteed by write-to-tmp → rename pattern.
  */
 
+import { assertProviderEnvAvailable, hasRetiredProviderSnapshot, isRetiredProviderEnv } from '../provider-types';
 import type { WorkerAgentConfig } from '../../shared/workerAgents';
 import {
   readFileSync,
@@ -28,9 +29,8 @@ import { stripBom } from '../../shared/utils';
 import { resolveProviderForModel } from '../../shared/provider-model-routing';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { promoteAgentMcpJsonToGlobal } from '../../shared/mcpConfig';
-import type { AppConfig, ManagedProviderCredential, ManagedProviderEndpoint, McpServerDefinition, Project, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
+import type { AppConfig, ManagedProviderCredential, McpServerDefinition, Project, Provider, ProviderVerifyStatus, SubscriptionAuthPolicy } from '../../shared/config-types';
 import {
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
   applyManagedCodexProviderReadiness,
   applyProviderEnablementAndOrder,
   applyProviderPrimaryModels,
@@ -38,7 +38,8 @@ import {
   completeModelAliases,
   getManagedCodexProviderReadiness,
   isProviderEnabled,
-  isProviderSuspended,
+  isRetiredProviderId,
+  RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID,
   mergePresetCustomModels,
   PRESET_MCP_SERVERS,
   PRESET_PROVIDERS,
@@ -179,12 +180,6 @@ export interface AdminAppConfig {
   mcpEnabledServers?: string[];
   mcpServerEnv?: Record<string, Record<string, string>>;
   mcpServerArgs?: Record<string, string[]>;
-  // CLI tool registry (PRD 0.2.36): per-tool env (API keys etc.), same shape as
-  // mcpServerEnv. Read at launch by the ~/.myagents/bin shims — env changes
-  // need no shim rewrite.
-  cliToolEnv?: Record<string, Record<string, string>>;
-  // Experimental gate for user-registered CLI tools. Omitted means disabled.
-  cliToolRegistryEnabled?: boolean;
   // MyAgents official CLI tools
   enabledOfficialToolIds?: OfficialToolId[];
   officialToolSettings?: OfficialToolSettings;
@@ -360,12 +355,6 @@ export function assertNoRecoverableAgentWorkspace(
 
 type AuthorityReadOptions = { requireExisting?: boolean };
 type ConfigWriteOptions = AuthorityReadOptions & { preserveRecoveryFiles?: boolean };
-
-export function isCliToolRegistryEnabled(
-  config: AdminAppConfig = loadConfig(),
-): boolean {
-  return config.cliToolRegistryEnabled === true;
-}
 
 /**
  * Cross-process serialized read-modify-write on config.json.
@@ -1083,6 +1072,7 @@ export async function deleteCustomProviderFile(
 
 /** Find a provider by ID: checks PRESET_PROVIDERS first, then custom files in ~/.myagents/providers/ */
 export function findProvider(id: string): Record<string, unknown> | null {
+  if (isRetiredProviderId(id)) return null;
   // Check presets first (statically imported — see top of file).
   // Cast via `unknown` because Provider lacks a string index signature.
   const preset = (
@@ -1156,7 +1146,7 @@ export function getAllEffectiveProviders(
   // the in-app picker accepts it.
   const providerConfig = c as unknown as AppConfig;
   const providersWithManagedCodex = withManagedCodexProviderCatalog(
-    [...presetProviders, ...customProviders].filter(provider => !isProviderSuspended(provider.id)) as unknown as Provider[],
+    [...presetProviders, ...customProviders].filter(provider => !isRetiredProviderId(provider.id)) as unknown as Provider[],
     providerConfig,
     runtimeModels,
   );
@@ -1234,7 +1224,7 @@ export function isProviderDisabled(
   providerId: string,
   config?: AdminAppConfig,
 ): boolean {
-  if (isProviderSuspended(providerId)) return true;
+  if (isRetiredProviderId(providerId)) return true;
   const provider = findEffectiveProvider(providerId, config);
   return !!provider && !isProviderEnabled(provider);
 }
@@ -1300,7 +1290,6 @@ export interface ResolvedProviderEnv {
     haiku?: string;
   };
   credentialSource?: ManagedProviderCredential;
-  endpointSource?: ManagedProviderEndpoint;
 }
 
 export function resolveSubscriptionAuthKind(
@@ -1353,19 +1342,6 @@ export function resolveProviderEnv(
   const mergedAliases = presetAliases || userOverrides
     ? { ...presetAliases, ...userOverrides }
     : undefined;
-  if (subscriptionAuthKind === 'proxy-managed') {
-    if (providerId !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
-        || subscriptionAuth?.kind !== 'proxy-managed'
-        || subscriptionAuth.proxy !== 'cliproxy') return undefined;
-    return {
-      providerId,
-      providerName: typeof provider.name === 'string' ? provider.name : providerId,
-      apiProtocol: 'anthropic',
-      authType: 'api_key',
-      endpointSource: { kind: 'cliproxy', providerId },
-      modelAliases: completeModelAliases(mergedAliases, model),
-    };
-  }
   if (provider.type === 'subscription' && !isManagedOauth) return undefined;
   if (isManagedOauth && providerId !== XAI_SUBSCRIPTION_PROVIDER_ID)
     return undefined;
@@ -1437,7 +1413,7 @@ export function materializeProviderRouteEnv(
   if (!isConcreteProviderRoute(route)) return undefined;
   if (route.kind === 'subscription') {
     const kind = resolveSubscriptionAuthKind(route.providerId, config);
-    if (kind !== 'host-managed-oauth' && kind !== 'proxy-managed') return undefined;
+    if (kind !== 'host-managed-oauth') return undefined;
   }
   return resolveProviderEnv(route.providerId, config, route.model);
 }
@@ -1446,24 +1422,8 @@ export function materializeProviderRouteEnv(
 export function canonicalizeManagedProviderEnv(
   providerEnv: ResolvedProviderEnv,
 ): ResolvedProviderEnv {
-  if (isProviderSuspended(providerEnv.providerId) || isProviderSuspended(providerEnv.endpointSource?.providerId)) {
-    throw new Error('Antigravity 订阅暂不可用，请选择其他模型供应商。');
-  }
+  assertProviderEnvAvailable(providerEnv);
   const source = providerEnv.credentialSource;
-  if (providerEnv.endpointSource || providerEnv.providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
-    if (source || providerEnv.providerId !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
-      || providerEnv.endpointSource?.kind !== 'cliproxy'
-      || providerEnv.endpointSource.providerId !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID) {
-      throw new Error('Unsupported managed proxy provider identity');
-    }
-    return {
-      providerId: ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
-      providerName: providerEnv.providerName,
-      authType: 'api_key', apiProtocol: 'anthropic',
-      modelAliases: providerEnv.modelAliases,
-      endpointSource: { kind: 'cliproxy', providerId: ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID },
-    };
-  }
   if (!source) return providerEnv;
   if (
     source.kind !== 'managed-oauth' ||
@@ -1812,7 +1772,7 @@ export function decodeProviderEnvSnapshot(
   if (providerId && isProviderDisabled(providerId, config)) return undefined;
   try {
     const parsed = JSON.parse(snapshotJson) as ResolvedProviderEnv;
-    if (isProviderSuspended(parsed.providerId) || isProviderSuspended(parsed.endpointSource?.providerId)) return undefined;
+    if (isRetiredProviderEnv(parsed)) return undefined;
     if (!parsed.providerName && providerId) {
       const provider = findEffectiveProvider(providerId, config);
       if (typeof provider?.name === 'string')
@@ -1990,7 +1950,12 @@ export function resolveWorkspaceConfig(
   let providerId: string | undefined;
   const usesIntegratedProvider =
     resolvedRuntime === 'builtin' || resolvedRuntime === 'dsh';
-  if (usesIntegratedProvider && snapshotOwnsConfig) {
+  // A route or explicit ID owns the selection. With neither, an old proxy snapshot
+  // must not be inferred as a same-name model under someone else's credentials.
+  if (usesIntegratedProvider && hasRetiredProviderSnapshot(sessionMeta)) {
+    providerId = RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID;
+    if (isConcreteProviderRoute(sessionMeta?.providerRoute)) providerRoute = sessionMeta.providerRoute;
+  } else if (usesIntegratedProvider && snapshotOwnsConfig) {
     providerRoute = resolveOwnedBuiltinProviderRoute({ sessionMeta, config });
     providerId = isConcreteProviderRoute(providerRoute)
       ? providerRoute.providerId
@@ -2037,9 +2002,9 @@ export function resolveWorkspaceConfig(
     );
     if (decoded) providerEnv = decoded;
   }
-  if (isProviderSuspended(providerId)) {
+  if (isRetiredProviderId(providerId)) {
     // Retain the selected identity so a headless builtin session cannot fall
-    // through to native Anthropic authentication after a release suspension.
+    // through to native Anthropic authentication after retirement.
     providerEnv = { providerId };
   }
 

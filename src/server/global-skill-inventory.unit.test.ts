@@ -49,7 +49,6 @@ describe('global Skill inventory', () => {
 
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
 
@@ -71,7 +70,6 @@ describe('global Skill inventory', () => {
     mkdirSync(join(root, 'optional-broken'), { recursive: true });
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
 
@@ -93,7 +91,6 @@ describe('global Skill inventory', () => {
 
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
 
@@ -107,7 +104,6 @@ describe('global Skill inventory', () => {
     const root = makeSkillsRoot();
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
       testHooks: {
         afterRootEnumeration: () => mkdirSync(join(root, 'late-arrival')),
@@ -124,7 +120,6 @@ describe('global Skill inventory', () => {
     write(join(root, 'unstable', 'SKILL.md'), skill('unstable'));
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
       testHooks: {
         beforeSlotRecheck: folderName => {
@@ -143,13 +138,11 @@ describe('global Skill inventory', () => {
     const root = makeSkillsRoot();
     const before = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
     write(join(root, 'new-healthy-skill', 'SKILL.md'), skill('new-healthy-skill'));
     const after = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
 
@@ -165,7 +158,6 @@ describe('global Skill inventory', () => {
     symlinkSync(outside, join(root, 'alias'), 'dir');
     const snapshot = createGlobalSkillInventorySnapshot({
       rootPath: root,
-      cliToolRegistryEnabled: true,
       disabledSkillNames: new Set(),
     });
     expect(snapshot.entries.map(entry => entry.folderName)).not.toContain('alias');

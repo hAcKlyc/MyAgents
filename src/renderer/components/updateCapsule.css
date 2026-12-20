@@ -1,0 +1,61 @@
+.update-capsule {
+  display: flex;
+  flex: none;
+  border-radius: 999px;
+  background: var(--success);
+  color: var(--on-success);
+  box-shadow: var(--theme-shadow-sm);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+@supports (color: color-mix(in srgb, currentColor, transparent)) {
+  html[data-color-scheme="dark"] .update-capsule {
+    background: color-mix(in srgb, var(--success) 50%, var(--ink));
+  }
+}
+.update-capsule button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  transition: background-color 150ms;
+  white-space: nowrap;
+}
+.update-capsule button:enabled:hover {
+  background: var(--line);
+}
+.update-capsule button:enabled:active {
+  background: var(--line-strong);
+}
+.update-capsule button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+.update-capsule button:disabled {
+  opacity: 0.8;
+  cursor: wait;
+}
+.update-question {
+  width: 34px;
+}
+.update-question::before {
+  content: "";
+  position: absolute;
+  inset: 6px auto 6px 0;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.45;
+}
+@media (pointer: coarse) {
+  .update-capsule button {
+    height: 44px;
+    min-width: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-capsule button {
+    transition: none;
+  }
+}

@@ -3,10 +3,11 @@ import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/components/WorkspaceConfigPanel', async () => {
+  const { default: OverlayBackdrop } = await import('@/components/OverlayBackdrop');
   const { useOverlayOwnerActive } = await import('@/context/OverlayOwnerActiveContext');
   return { default: function TestSettings({ projectId }: { projectId: string }) {
     const active = useOverlayOwnerActive();
-    return <input hidden={!active} aria-label={'draft-' + projectId} />;
+    return <OverlayBackdrop><input hidden={!active} aria-label={'draft-' + projectId} /></OverlayBackdrop>;
   } };
 });
 
@@ -114,7 +115,7 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
     taskCenterData,
   }: {
     onClose: () => void;
-    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>) => void;
+    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>, history: { sessionId: unknown; query: string }, isCurrent: () => boolean) => void;
     projects: Array<Record<string, unknown>>;
     taskCenterData: { sessions: Array<Record<string, unknown>> };
   }) => (
@@ -123,7 +124,11 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
       {taskCenterData.sessions[0] && projects[0] && (
         <button
           type="button"
-          onClick={() => onOpenSession(taskCenterData.sessions[0], projects[0])}
+          onClick={event => {
+            const field = event.currentTarget;
+            onOpenSession(taskCenterData.sessions[0], projects[0], { sessionId: taskCenterData.sessions[0].id, query: 'packaging' },
+              () => field.isConnected && !field.dataset.superseded);
+          }}
         >
           Open search session test
         </button>
@@ -732,7 +737,9 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.projects.push({ id: 'a', name: 'Alpha', path: '/work/a' }, { id: 'b', name: 'Beta', path: '/work/b' });
     const other: Tab = { id: 'other', view: 'launcher', title: 'Other' };
     const tabs = [launcherTab, other];
-    const { rerender } = renderSidebar({ tabs });
+    const release = vi.fn();
+    const registerBulkCloseBlocker = vi.fn(() => release);
+    const { rerender } = renderSidebar({ tabs, registerBulkCloseBlocker });
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     function open(name: string) {
       fireEvent.contextMenu(screen.getByText(name).closest('[data-global-sidebar-workspace-row]')!);
@@ -741,7 +748,8 @@ describe('GlobalSidebar rail flyout', () => {
     open('Alpha');
     const draft = await screen.findByLabelText('draft-a');
     fireEvent.change(draft, { target: { value: 'keep' } });
-    rerender(sidebar({ tabs, activeTab: other }));
+    rerender(sidebar({ tabs, activeTab: other, registerBulkCloseBlocker }));
+    expect(registerBulkCloseBlocker).toHaveBeenLastCalledWith(launcherTab.id, expect.any(Function));
     expect(draft).not.toBeVisible();
     if (!screen.queryByText('Beta')) fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
     open('Beta');
@@ -752,6 +760,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getByLabelText('draft-b')).not.toBeVisible();
     rerender(sidebar({ tabs: [other], activeTab: other }));
     expect(draft).not.toBeInTheDocument();
+    expect(release).toHaveBeenCalled();
   });
 
   it('opens a workspace context menu without allowing right-click text selection', () => {
@@ -852,9 +861,11 @@ describe('GlobalSidebar rail flyout', () => {
     const input = screen.getByLabelText(String(i18n.t('launcher:rightRail.renameDialogLabel')));
     expect(input).toHaveValue('Before rename');
     fireEvent.change(input, { target: { value: 'After rename' } });
-    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('common:actions.save')) }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('common:actions.save')) }));
+    });
 
-    await vi.waitFor(() => expect(onRenameSession).toHaveBeenCalledWith('session-rename', 'After rename'));
+    expect(onRenameSession).toHaveBeenCalledWith('session-rename', 'After rename');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
@@ -867,6 +878,46 @@ describe('GlobalSidebar rail flyout', () => {
     ]);
 
     expect(ordered.map((session) => session.id)).toEqual(['pin-new', 'pin-old', 'recent', 'older']);
+  });
+
+  it('sorts full titles naturally with stable ties and keeps pin order for every mode', () => {
+    const rows = ['项目10', '项目2', '阿', 'New Chat', 'A10', 'a2', 'a2'].map((title, index) => ({
+      id: String(index), title, lastMessagePreview: '笔记', createdAt: '2026-01-0' + (index + 1),
+      lastActiveAt: '2026-02-01', agentDir: '/work',
+    }));
+    const ids = (mode: Parameters<typeof sortWorkspaceSessions>[1]) =>
+      sortWorkspaceSessions([...rows].reverse(), mode).map(row => row.id);
+    expect(ids('nameAsc').filter(id => +id < 4)).toEqual(['2', '3', '1', '0']);
+    expect(ids('nameDesc').filter(id => +id >= 4)).toEqual(['4', '5', '6']);
+    expect(ids('createdAsc')).toEqual(['0', '1', '2', '3', '4', '5', '6']);
+    expect(ids('createdDesc')).toEqual(['6', '5', '4', '3', '2', '1', '0']);
+    const prefix = 'x'.repeat(40);
+    const pinned = [
+      { ...rows[0], pinnedAt: '2026-02-02' }, { ...rows[1], pinnedAt: '2026-02-01' },
+      { ...rows[2], title: prefix + 'b' }, { ...rows[3], title: prefix + 'a' },
+    ];
+    expect(sortWorkspaceSessions(pinned, 'nameAsc').map(row => row.id)).toEqual(['0', '1', '3', '2']);
+    expect(sortWorkspaceSessions(pinned, 'createdDesc').map(row => row.id)).toEqual(['0', '1', '3', '2']);
+  });
+
+  it('applies session sort before pagination and restores the view after remount', () => {
+    mocks.forcedRail = false;
+    mocks.projects.push({ id: 'p', name: 'Work', path: '/work' });
+    mocks.taskData.sessions = [6, 5, 4, 3, 2, 1].map(n => ({
+      id: 's' + n, projectId: 'p', title: '项目' + n, createdAt: '', lastActiveAt: '2026-02-0' + n,
+    }));
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['/work'], hasSeededDefaultExpansion: true,
+    }));
+    const titles = () => [...document.querySelectorAll('[data-global-sidebar-session-title]')].map(el => el.textContent);
+    const first = renderSidebar();
+    expect(titles()).toEqual(['项目6', '项目5', '项目4', '项目3', '项目2']);
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.workspaceViewOptions')) }));
+    fireEvent.click(screen.getByRole('button', { name: '名称 A → Z' }));
+    expect(titles()).toEqual(['项目1', '项目2', '项目3', '项目4', '项目5']);
+    first.unmount();
+    renderSidebar();
+    expect(titles()[0]).toBe('项目1');
   });
 
   it('keeps pinned favorites first without leaking non-favorites into the favorites view', () => {
@@ -1337,6 +1388,30 @@ describe('GlobalSidebar rail flyout', () => {
     expect(mocks.toast.success).toHaveBeenCalledWith(String(i18n.t('launcher:rightRail.copySessionIdSuccess')));
   });
 
+  it('shows the full AgentNet label on hover and focus only when expanded text is clipped', async () => {
+    mocks.forcedRail = false;
+    await i18n.changeLanguage('en-US');
+    const name = 'AgentNet Multi-Device Network';
+    renderSidebar({ onOpenAgentNetwork: vi.fn() });
+    const button = screen.getByRole('button', { name });
+    const label = within(button).getByText(name);
+    Object.defineProperty(label, 'clientWidth', { configurable: true, value: 200 });
+    Object.defineProperty(label, 'scrollWidth', { configurable: true, value: 198 });
+    fireEvent.mouseEnter(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.mouseLeave(button);
+
+    Object.defineProperty(label, 'scrollWidth', { configurable: true, value: 240 });
+    fireEvent.mouseEnter(button);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(name);
+    fireEvent.mouseLeave(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.focus(button);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(name);
+    fireEvent.click(button);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
   it('reserves tooltips for non-workspace rail actions', () => {
     renderSidebar();
 
@@ -1446,6 +1521,10 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     const view = renderSidebar();
     fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
+    expect(screen.getByRole('region', { name: 'Agent 工作区' })).toBeInTheDocument();
+
+    const refreshed = { ...launcherTab, title: 'Updated title' };
+    view.rerender(sidebar({ tabs: [refreshed], activeTab: refreshed }));
     expect(screen.getByRole('region', { name: 'Agent 工作区' })).toBeInTheDocument();
 
     const activeSessionTab: Tab = {
@@ -1819,9 +1898,9 @@ describe('GlobalSidebar rail flyout', () => {
     const coldPanel = document.querySelector('[data-history-search-overlay-panel]');
     expect(coldPanel).toBeInTheDocument();
     const coldFilters = document.querySelector('[data-history-search-fallback-filters]');
-    expect(coldFilters).toHaveTextContent(String(i18n.t('app:historyOverlay.filters.all')));
-    expect(coldFilters).toHaveTextContent(String(i18n.t('app:historyOverlay.filters.favorite')));
-    expect(document.querySelector('[data-history-search-fallback-compact]')).toBeInTheDocument();
+    expect(coldFilters).toBeInTheDocument();
+    expect(coldFilters?.nextElementSibling).toHaveAttribute('data-history-search-bar');
+    expect(coldFilters?.parentElement?.lastElementChild).toHaveClass('history-close');
 
     const backdrop = coldPanel?.parentElement ?? null;
     expect(container).not.toContainElement(backdrop);
@@ -1833,6 +1912,118 @@ describe('GlobalSidebar rail flyout', () => {
 
     expect(screen.getByTestId('task-center-overlay')).toBeInTheDocument();
     expect(document.querySelector('[data-history-search-overlay-panel]')).toBe(coldPanel);
+    fireEvent.click(screen.getByRole('button', { name: 'Close search test overlay' }));
+    expect(search).toHaveFocus();
+  });
+
+  it('closes history from the surrounding backdrop and returns focus to search', async () => {
+    mocks.isTauri = true;
+    renderSidebar();
+    const trigger = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) });
+    fireEvent.mouseEnter(trigger.parentElement!);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(trigger.getAttribute('aria-label')!);
+    fireEvent.click(trigger);
+    fireEvent.mouseLeave(trigger.parentElement!);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    const panel = document.querySelector('[data-history-search-overlay-panel]')!;
+    fireEvent.mouseDown(panel);
+    expect(panel).toBeInTheDocument();
+    fireEvent.mouseDown(panel.parentElement!);
+    expect(panel).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    fireEvent.mouseEnter(trigger.parentElement!);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    fireEvent.mouseLeave(trigger.parentElement!);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('retains the same search after optimistic activation rolls back and closes on confirmed retry', async () => {
+    mocks.isTauri = true;
+    mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
+    mocks.taskData.sessions.push({
+      id: 'found', agentDir: '/work/project-one', title: 'History target',
+      createdAt: '2026-07-20T00:00:00.000Z', lastActiveAt: '2026-07-20T00:00:00.000Z',
+    });
+    const tab: ChatTab = {
+      id: 'found-tab', view: 'chat', title: 'Chat', agentDir: '/work/project-one', sessionId: 'found', sidecarConfigDisposition: 'pending',
+    };
+    let finish!: (ok: boolean) => void;
+    const onOpenSession = () => new Promise<boolean>(resolve => { finish = resolve; });
+    const { container, rerender } = renderSidebar({ onOpenSession });
+    const workspace = document.createElement('div');
+    workspace.dataset.tabWorkspace = '';
+    workspace.dataset.chatConversation = '';
+    const header = document.createElement('div');
+    header.id = 'history-return-found';
+    const composer = document.createElement('textarea');
+    composer.dataset.chatComposer = '';
+    workspace.append(header, composer);
+    container.append(workspace);
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) }));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const open = screen.getByRole('button', { name: 'Open search session test' });
+    for (const outcome of ['rollback', 'superseded', 'confirmed']) {
+      fireEvent.click(open);
+      rerender(sidebar({ onOpenSession, tabs: [launcherTab, tab], activeTab: tab }));
+      expect(open).toBeInTheDocument();
+      expect(workspace.inert).toBe(true);
+      if (outcome === 'rollback') rerender(sidebar({ onOpenSession }));
+      if (outcome === 'superseded') open.dataset.superseded = 'true';
+      await act(async () => finish(outcome !== 'rollback'));
+      delete open.dataset.superseded;
+      expect(open.isConnected).toBe(outcome !== 'confirmed');
+      expect(workspace.inert).toBe(open.isConnected);
+    }
+    expect(composer).toHaveFocus();
+  });
+
+  it('keeps a reopened search through a previous pending Tab rollback but closes on a manual switch', async () => {
+    mocks.isTauri = true;
+    const pending: ChatTab = {
+      id: 'pending', view: 'chat', title: 'Waiting', agentDir: '/work/project-one', sessionId: 'opening', sidecarConfigDisposition: 'pending',
+    };
+    const both = [launcherTab, pending];
+    const { rerender } = renderSidebar({ tabs: both, activeTab: pending });
+    const trigger = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) });
+    fireEvent.click(trigger);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const search = screen.getByTestId('task-center-overlay');
+    rerender(sidebar({ tabs: [launcherTab], activeTab: launcherTab }));
+    expect(search).toBeInTheDocument();
+    rerender(sidebar({ tabs: both, activeTab: pending }));
+    expect(search).not.toBeInTheDocument();
+  });
+
+  it('places the search return action inside the matching Chat header and drops it on Tab change', async () => {
+    mocks.isTauri = true;
+    mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
+    mocks.taskData.sessions.push({
+      id: 'found', agentDir: '/work/project-one', title: 'History target',
+      createdAt: '2026-07-20T00:00:00.000Z', lastActiveAt: '2026-07-20T00:00:00.000Z',
+    });
+    const tab: ChatTab = {
+      id: 'found-tab', view: 'chat', title: 'Chat', agentDir: '/work/project-one', sessionId: 'found', sidecarConfigDisposition: 'adopt',
+    };
+    const host = document.createElement('div');
+    host.id = 'history-return-found';
+    document.body.appendChild(host);
+    try {
+      const { rerender } = renderSidebar({ tabs: [tab], activeTab: tab, onOpenSession: async () => true });
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) }));
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Open search session test' }));
+      });
+      const label = String(i18n.t('app:historyOverlay.returnSearch'));
+      expect(host).toContainElement(screen.getByRole('button', { name: label }));
+      rerender(sidebar());
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+    } finally {
+      host.remove();
+    }
   });
 
   it('consumes a Tag navigation intent when the search surface closes before content handles it', async () => {
@@ -1858,7 +2049,7 @@ describe('GlobalSidebar rail flyout', () => {
       .not.toBeInTheDocument();
     expect(onOpenSpace).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.agentNetwork')) })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: String(i18n.t('app:tabs.agentNetwork')) })).toBeInTheDocument();
   });
 
   it('does not let an old Session completion close a newly reopened search overlay', async () => {
@@ -2312,7 +2503,7 @@ describe('Agent network and Space navigation', () => {
     const buttons = screen.getAllByRole('button').filter(button => button.hasAttribute('data-global-sidebar-nav-button'));
     const labels = buttons.map(button => button.getAttribute('aria-label'));
     expect(labels).toEqual(['新对话', '自动化任务', '技能与工具', 'AgentNet 多设备组网', '更多', '小助理', '设置']);
-    const network = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.agentNetwork')) });
+    const network = screen.getByRole('button', { name: String(i18n.t('app:tabs.agentNetwork')) });
     const more = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) });
     expect(network).toHaveAttribute('aria-current', 'page');
     expect(more).not.toHaveAttribute('aria-current');
@@ -2321,7 +2512,7 @@ describe('Agent network and Space navigation', () => {
     fireEvent.pointerEnter(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) }));
     expect(await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();
     expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['记录', String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot', '自定义侧栏']);
-    expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:globalSidebar.agentNetwork')) })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:tabs.agentNetwork')) })).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();

@@ -34,11 +34,11 @@
 
 这是 runtime-backed Provider。MyAgents 管理 Codex Runtime 资源和订阅登录；新 Session 的执行身份是 `runtime=codex`、`runtimeSource=managed-provider`。由自己的安装、版本、登录和 Provider readiness 决定，不要求安装系统 Codex。
 
-### Antigravity 订阅（`antigravity-sub`）
-
-当前版本暂停此订阅。供应商设置和模型选择均隐藏该入口，已有账号资料和会话历史保留。独立的 Antigravity CLI Runtime 仍可从运行环境菜单选择，并使用本机 CLI 的登录状态。
-
 订阅卡片的信息按钮说明接入方式。Claude 使用官方 Agent SDK，Codex 使用内置 Codex CLI，Grok 由 MyAgents 代管登录。
+
+### 曾使用 Antigravity 订阅的会话
+
+Antigravity 订阅（`antigravity-sub`）已下线。已有账号资料和会话历史保留。继续使用旧会话或自动化任务时，请改选可用的模型供应商。独立的 Antigravity CLI 仍可从运行环境菜单选择，使用本机 CLI 的登录状态。
 
 ## Runtime 类型
 
@@ -52,9 +52,11 @@ MyAgents 自带的一种集成执行引擎，无需用户另装外部 CLI，并�
 
 通用设置的「Agent 功能设置」可选择默认集成运行环境（Claude Agent SDK / DeepSeek Harness）；Agent 设置中的明确选择优先。修改默认值不改变已有 Session。官方 Claude 订阅/API 固定使用 Claude Agent SDK，Codex 订阅固定使用 Managed Codex；其他 Provider 的可用组合以当前产品选项为准。
 
-### Claude Code CLI / Codex CLI
+### 本机 Claude Code CLI / Codex CLI / Antigravity CLI
 
 这些属于 `runtimeSource=system-cli`：使用用户本机安装和登录的外部 CLI。Agent 运行环境选择已直接开放，不需要旧「更多 Agent Runtime」实验开关；仍需安装、登录并满足该 Runtime readiness。它们的模型、权限模式、MCP、登录和恢复能力各不相同，不能套用 builtin 的固定值。Gemini CLI 已不在当前支持的 Runtime 列表中。
+
+在启动页的运行环境选择器查看本机 Agent CLI 的探测状态。未安装时可按入口查看官方安装指南，已识别且支持更新时可查看版本并更新。Antigravity CLI 使用本机 `agy` 和自己的登录，订阅下线不影响这个独立入口。托管 Codex 的下载、更新与登录另行管理。
 
 ## `runtimeSource` 为什么重要
 
@@ -71,7 +73,7 @@ MyAgents 自带的一种集成执行引擎，无需用户另装外部 CLI，并�
 - Provider 可用模型会变化，外部 Runtime 还会动态报告自己的模型列表。
 - 不同 Runtime 的 permission mode 名称和含义不同。例如 builtin 的选择不能直接套给 Codex。
 - Codex 的审批、自动审查与完全访问有不同含义；DSH 的计划状态又独立于权限模式。按 `runtime describe` 和当前 Session 设置选择，不沿用旧 CLI 模式名称。
-- Task 可以覆盖该次执行的 Runtime、Model、Permission 和 MCP，不必修改 Agent 默认值。
+- 任务的运行环境、供应商、模型和 MCP 覆盖在初始化新执行会话时应用。复用已有会话沿用其快照，任务权限单独按轮应用，见 `automation.md`。
 - Session 出生后会保留必要的 Runtime identity；切换 Agent 默认值不会把历史 Session 静默变成另一种 Runtime。
 
 需要现场值时使用 `myagents runtime list`、`runtime describe`、`agent show` 或设置页，不猜模型 ID。
@@ -80,19 +82,19 @@ MyAgents 自带的一种集成执行引擎，无需用户另装外部 CLI，并�
 
 - builtin Session 使用 MyAgents MCP 配置，并在会话边界应用变化。
 - DSH 使用 MyAgents 管理的 MCP、Skills、命令与支持的产品扩展；每个组件的实际支持/admission 以现场状态为准，不承诺所有 SDK Plugin 组件都能等价执行。
-- `codex/system-cli` 的 MCP 由用户 Codex 自己的配置管理，可通过 Runtime diagnostics 查看，MyAgents 不把自己的 MCP 列表注入它。
+- 本机 Codex 和 Antigravity CLI 保留自己的原生 MCP，还可为会话追加兼容的 MyAgents MCP。原生同名冲突或无法确认原生清单时，追加项会被跳过。检查会话工具状态，不覆盖原生配置。
 - `codex/managed-provider` 可以使用当前 Workspace 中安全且兼容的 MyAgents MCP，但并非每种 MCP 都适用；以当前 Session 实际显示的工具为准。
 - Claude Code 的工具与扩展支持以当前 Runtime 实际显示的能力为准。
 
 ## 代理与环境
 
-MyAgents 自身的 Provider 请求、插件安装、远程 MCP 与外部 Runtime 是不同网络链路。外部 system-cli Runtime 可以选择跟随 MyAgents 代理或终端环境；订阅管理的 Runtime 跟随对应 Provider 设置。
+MyAgents 自身的 Provider 请求、插件安装、远程 MCP 与外部 Runtime 是不同网络链路。本机 CLI 可选择跟随 MyAgents 设置或本机终端。选择前者时，检查「设置 → 网络代理」中对应 CLI 的代理范围；订阅管理的 Runtime 跟随对应 Provider 设置。
 
 “终端能用、MyAgents 里不行”不一定是 Runtime 没安装，可能是 PATH、代理、认证 home 或所选 Runtime 身份不同。Codex system-cli 可使用 Runtime diagnostics 对比实际 auth、MCP、apps 和 effective env；DSH 使用 `myagents diagnose runtime dsh` 读取资源、进程及有效配置，不启动新的 Session。
 
 ## 正确预期与生效时机
 
-- 新建 Session 会采用当时选择的 Runtime identity；切换到不兼容 Runtime 通常应新开 Session，而不是原地恢复。
+- 新建 Session 会采用当时选择的 Runtime identity；兼容的模型切换可在当前对话内完成。需要更换执行身份时按提示新建对话。选择接续只会引导新会话读取旧记录，详见 `workspaces-sessions-files.md`。
 - Model/Permission 是否能在当前 Session 即时切换取决于 Runtime 能力；产品会选择 live RPC、下轮生效或重启 Session。
 - 由 MyAgents 管理的 Runtime 更新不会为了升级而中断已验证的活跃 Session；下载完成后主要影响后续新 Session。
 - Provider 验证会实际消耗一次请求并可能受到网络、额度、权限和模型可用性的影响。

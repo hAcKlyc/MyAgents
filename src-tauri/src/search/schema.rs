@@ -19,7 +19,7 @@ use super::tokenizer::TOKENIZER_NAME;
 pub const SCHEMA_VERSION: u32 = 3;
 // Session grouping uses raw string fast fields; workspace file indices keep
 // their existing schema so a history-search upgrade does not rebuild them.
-pub const SESSION_SCHEMA_VERSION: u32 = 4;
+pub const SESSION_SCHEMA_VERSION: u32 = 6;
 pub const RECORD_SCHEMA_VERSION: u32 = 2;
 
 fn chinese_text_options() -> TextOptions {
@@ -41,6 +41,11 @@ pub fn session_schema() -> (Schema, SessionFields) {
     let agent_dir = builder.add_text_field("agent_dir", STRING | STORED);
     let role = builder.add_text_field("role", STRING | STORED);
     let title = builder.add_text_field("title", text_opts.clone());
+    let history = builder.add_text_field("history", text_opts.clone());
+    // Desktop aggregation reads only these columns. Keep the CLI proof stored.
+    let turn_key = builder.add_text_field("turn_key", TextOptions::default().set_fast(None));
+    let position = builder.add_u64_field("position", FAST);
+    let evidence = builder.add_text_field("evidence", STORED);
     let content = builder.add_text_field("content", text_opts);
     let timestamp = builder.add_text_field("timestamp", STRING | STORED);
     let last_active_at = builder.add_text_field("last_active_at", STRING | STORED);
@@ -55,6 +60,10 @@ pub fn session_schema() -> (Schema, SessionFields) {
         role,
         title,
         content,
+        history,
+        evidence,
+        position,
+        turn_key,
         timestamp,
         last_active_at,
         source,
@@ -73,6 +82,10 @@ pub struct SessionFields {
     pub role: Field,
     pub title: Field,
     pub content: Field,
+    pub history: Field,
+    pub evidence: Field,
+    pub position: Field,
+    pub turn_key: Field,
     pub timestamp: Field,
     pub last_active_at: Field,
     pub source: Field,

@@ -14,11 +14,14 @@ import {
   StopIcon,
   CloseIcon,
   RefreshIcon,
+  QuestionMarkIcon,
   UndoIcon,
   CopyIcon,
 } from '@/components/icons';
 import { type CSSProperties, type ReactNode, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import Tip from './Tip';
+import './updateCapsule.css';
 import { isTauri } from '@/api/tauriClient';
 
 interface CustomTitleBarProps {
@@ -36,6 +39,7 @@ interface CustomTitleBarProps {
      *  new version once the replacement commits. */
     updatePreparing?: boolean;
     /** Callback when user clicks "Restart to Update" */
+    onOpenReleaseNotes?: (trigger: HTMLElement) => void;
     onRestartAndUpdate?: () => void;
     /** Number of tabs in App's pending restore offer. */
     restoreCount?: number;
@@ -68,6 +72,7 @@ export default function CustomTitleBar({
     updateInstalling,
     updatePreparing,
     onRestartAndUpdate,
+    onOpenReleaseNotes,
     restoreCount = 0,
     onRestoreSession,
     onDismissRestore,
@@ -225,18 +230,35 @@ export default function CustomTitleBar({
                     replacement commits (with the new version). */}
                 {updateReady && !updatePreparing && (
                     <>
-                        <button
-                            onClick={updateInstalling ? undefined : onRestartAndUpdate}
-                            disabled={updateInstalling}
-                            className="flex h-7 items-center gap-1.5 px-3 rounded-full text-xs font-medium text-[var(--on-success)] bg-[var(--success)] shadow-sm transition-all hover:bg-[var(--success)] active:scale-95 disabled:opacity-80 disabled:cursor-wait"
-                            title={updateInstalling
+                        <div data-no-drag className="update-capsule">
+                            <Tip position="bottom" label={updateInstalling
                                 ? t('titlebar.installingUpdate')
-                                : (updateVersion ? t('titlebar.updateToVersion', { version: updateVersion }) : t('titlebar.restartAndUpdate'))}
-                            data-no-drag
-                        >
-                            <RefreshIcon className={`h-3.5 w-3.5 ${updateInstalling ? 'animate-spin' : ''}`} />
-                            <span>{updateInstalling ? t('titlebar.installing') : t('titlebar.restartUpdate')}</span>
-                        </button>
+                                : (updateVersion ? t('titlebar.updateToVersion', { version: updateVersion }) : t('titlebar.restartAndUpdate'))}>
+                                <button
+                                    type="button"
+                                    onClick={onRestartAndUpdate}
+                                    disabled={updateInstalling}
+                                    className="gap-1.5 rounded-l-full px-3"
+                                    data-no-drag
+                                >
+                                    <RefreshIcon className={`h-3.5 w-3.5 ${updateInstalling ? 'motion-safe:animate-spin' : ''}`} />
+                                    <span>{updateInstalling ? t('titlebar.installing') : t('titlebar.restartUpdate')}</span>
+                                </button>
+                            </Tip>
+                            <Tip position="bottom" label={t('releaseNotes.open')}>
+                                <button
+                                    type="button"
+                                    data-no-drag
+                                    aria-haspopup="dialog"
+                                    aria-label={t('releaseNotes.open')}
+                                    onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
+                                    disabled={updateInstalling}
+                                    className="update-question rounded-r-full"
+                                >
+                                    <QuestionMarkIcon size={16} />
+                                </button>
+                            </Tip>
+                        </div>
                         <TitlebarDragSpacer className="w-1" />
                     </>
                 )}

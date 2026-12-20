@@ -54,6 +54,7 @@ export const channelInboundSchema = z
     addressedToBot: z.boolean().nullable(),
     mentionsSelf: z.boolean().nullable(),
     replyToSelf: z.boolean().nullable(),
+    isPlainText: z.boolean().nullish(),
     data: channelContextDataSchema.optional(),
     configuredInstructions: z.string().optional(),
   })
@@ -171,11 +172,15 @@ export function normalizeImInbound(input: {
     addressedToBot: input.isMention ?? null,
     mentionsSelf: boolean("mentionsSelf"),
     replyToSelf: boolean("replyToSelf"),
+    isPlainText: boolean("isPlainText"),
     data,
     configuredInstructions: string("configuredInstructions") ?? undefined,
   });
 }
 export type ChannelTurnSnapshot = {
+  /** Only a real inbound message identifies the source. The default notification
+   * target of a desktop or scheduled turn is never an authority. */
+  inboundConversation?: { channelId: string; sessionKey: string };
   scope: z.infer<typeof scopeSchema>;
   startedAt: string;
   timezone: string;
@@ -208,6 +213,16 @@ export function channelInputSource(
   return "other";
 }
 
+/** Only one plain private message is eligible for native command handling.
+ * The caller separately verifies the admitted conversation and prompt shape. */
+export function isSingleChannelText(inbound: ChannelInbound): boolean {
+  const { data } = inbound;
+  // Bridges and older buffered messages may only carry structured context.
+  return inbound.isPlainText !== false && !inbound.replyToSelf
+    && (data?.parts.length ?? 0) <= 1 && !data?.reply
+    && !data?.attachments.length && !data?.platformContext.length && !data?.history.length;
+}
+
 export async function captureChannelTurn(
   askUserQuestion: AskUserQuestionHostCapability,
   inbound?: ChannelInbound,
@@ -234,6 +249,9 @@ export async function captureChannelTurn(
     throw new Error("channel_context_invalid: binding has no matching connection");
   return {
     scope: parsed,
+    ...(inbound?.originSessionKey ? { inboundConversation: {
+      channelId: inbound.channelId, sessionKey: inbound.originSessionKey,
+    } } : {}),
     startedAt: new Date().toISOString(),
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     askUserQuestion,

@@ -18,7 +18,6 @@ import {
 } from '../shared/skillIntegrity';
 import { parseFullSkillContent, parseSkillFrontmatter } from '../shared/slashCommands';
 import { isRequiredSystemSkill, REQUIRED_SYSTEM_SKILLS } from '../shared/systemSkills';
-import { isCliToolRegistryEnabled, loadConfig } from './utils/admin-config';
 import { getCrossPlatformEnv } from './utils/platform';
 
 const MAX_SKILL_FILE_BYTES = 1024 * 1024;
@@ -46,7 +45,6 @@ export interface GlobalSkillInventorySnapshot {
 export interface GlobalSkillInventoryOptions {
   rootPath?: string;
   disabledSkillNames?: ReadonlySet<string>;
-  cliToolRegistryEnabled?: boolean;
   /** Deterministic filesystem-race injection; never set by production callers. */
   testHooks?: {
     afterRootEnumeration?: () => void;
@@ -133,8 +131,6 @@ export function createGlobalSkillInventorySnapshot(
 ): GlobalSkillInventorySnapshot {
   const rootPath = resolve(options.rootPath ?? defaultSkillsRoot());
   const disabledSkillNames = options.disabledSkillNames ?? readDisabledGlobalSkillNames(rootPath);
-  const cliToolRegistryEnabled = options.cliToolRegistryEnabled
-    ?? isCliToolRegistryEnabled(loadConfig());
 
   let rootEntries: Dirent[] = [];
   const rootBefore = lstatIfPresent(rootPath);
@@ -270,10 +266,7 @@ export function createGlobalSkillInventorySnapshot(
       description: parsed.frontmatter.description?.trim() || '',
       ...(parsed.frontmatter.author ? { author: parsed.frontmatter.author } : {}),
       required: isRequiredSystemSkill(folderName),
-      enabledForProjection: (
-        (isRequiredSystemSkill(folderName) || !disabledSkillNames.has(folderName))
-        && (cliToolRegistryEnabled || folderName !== 'tool-creator')
-      ),
+      enabledForProjection: isRequiredSystemSkill(folderName) || !disabledSkillNames.has(folderName),
     }));
   }
 

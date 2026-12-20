@@ -115,12 +115,31 @@ impl Channel {
     pub(crate) fn supports_session_history_blocks(&self) -> bool {
         self.ready() && self.tls.supports_session_history_blocks()
     }
+    pub(crate) fn supports_session_search(&self) -> bool {
+        self.ready() && self.tls.supports_session_search()
+    }
     fn validate_response_format(&self, object: &BusinessObject) -> Result<(), NetworkError> {
-        let BusinessObject::Response(response) = object else { return Ok(()) };
-        let Outcome::Get { result } = &response.outcome else { return Ok(()) };
+        let BusinessObject::Response(response) = object else {
+            return Ok(());
+        };
+        if !self.supports_session_search() && matches!(&response.outcome, Outcome::Search { .. }) {
+            return Err(NetworkError::new("PROTOCOL_INVALID"));
+        }
+        let Outcome::Get { result } = &response.outcome else {
+            return Ok(());
+        };
+        if !self.supports_session_search()
+            && ["hasMoreAfter", "offset", "nextOffset"]
+                .iter()
+                .any(|k| result.get(*k).is_some())
+        {
+            return Err(NetworkError::new("PROTOCOL_INVALID"));
+        }
         if !self.supports_session_history_blocks()
             && result["messages"].as_array().is_some_and(|messages| {
-                messages.iter().any(|message| message.get("blocks").is_some())
+                messages
+                    .iter()
+                    .any(|message| message.get("blocks").is_some())
             })
         {
             return Err(NetworkError::new("PROTOCOL_INVALID"));
@@ -243,6 +262,37 @@ impl Channel {
 }
 fn protocol_error(error: myagents_agent_network_protocol::ProtocolError) -> NetworkError {
     NetworkError::cloud(error.0, 400)
+}
+
+pub(super) fn enforce_history_capability(
+    invocation: &mut myagents_agent_network_protocol::Invocation,
+    extended: bool,
+) -> Result<(), NetworkError> {
+    use myagents_agent_network_protocol::{HistoryAccess, Operation, VerifiedCaller};
+    let operation = &invocation.operation;
+    if !extended
+        && (matches!(operation, Operation::Search(_))
+            || matches!(operation,Operation::Get(p) if p.after.is_some() || p.around.is_some() || p.offset.is_some()))
+    {
+        return Err(NetworkError::new("NETWORK_UPGRADE_REQUIRED"));
+    }
+    if let VerifiedCaller::Internal { history_access, .. } = &mut invocation.caller {
+        if *history_access != Some(HistoryAccess::Personal) {
+            if matches!(
+                operation,
+                Operation::Search(_) | Operation::Get(_) | Operation::List(_)
+            ) {
+                return Err(NetworkError::new("SESSION_HISTORY_UNAVAILABLE"));
+            }
+            if !extended && matches!(operation, Operation::Start(_) | Operation::Send(_)) {
+                return Err(NetworkError::new("NETWORK_UPGRADE_REQUIRED"));
+            }
+        }
+        if !extended {
+            *history_access = None;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

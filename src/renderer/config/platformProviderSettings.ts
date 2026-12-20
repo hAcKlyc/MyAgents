@@ -1,4 +1,4 @@
-import { CODEX_SUBSCRIPTION_PROVIDER_ID, PRESET_PROVIDERS, type AppConfig } from './types';
+import { CODEX_SUBSCRIPTION_PROVIDER_ID, PRESET_PROVIDERS, isRetiredProviderId, type AppConfig } from './types';
 import { normalizeProxyScope } from '../../shared/proxyScope';
 
 /** Replace the editable subset while keeping hidden entries in their old slots. */
@@ -51,10 +51,13 @@ export function preserveHiddenProviderSettings(
         if (!editable.has(id)) proxyHidden.add(id);
       }
     }
+    // Keep explicit legacy selections, but never add retired IDs to new custom scopes.
+    const previousIds = previous.mode === 'all'
+      ? [...proxyHidden].filter(id => !isRetiredProviderId(id))
+      : previous.providerIds;
     merged.proxySettings = { ...updates.proxySettings, scope: {
       ...next,
-      providerIds: mergeHiddenIds(previous.mode === 'all' ? [...proxyHidden] : previous.providerIds,
-        next.providerIds, proxyHidden),
+      providerIds: mergeHiddenIds(previousIds, next.providerIds, proxyHidden),
     } };
   }
   return merged;

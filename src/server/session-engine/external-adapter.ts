@@ -1,3 +1,4 @@
+import { inboxHistoryRestrictions } from '../runtimes/external-session';
 import { recordExternalNotificationEvent } from '../runtimes/external-session';
 import { getExternalChannelSnapshot } from '../runtimes/external-session';
 import { updateExternalRuntimeConfig } from '../runtimes/external-session';
@@ -347,7 +348,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         success: true,
         runtime: getActiveRuntimeType(),
         runtimeSource: getActiveRuntimeSource(),
-        model: getExternalSessionModel(),
+        model: getExternalSessionModel(session),
         mcpServerIds: extensions.mcpServerIds,
         agentNames: extensions.agentNames,
         enabledPluginIds: extensions.enabledPluginIds,
@@ -410,6 +411,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
 
     recordNotificationEvent: recordExternalNotificationEvent,
 
+    getHistoryRestrictions: inboxHistoryRestrictions,
+    getHistoryOrigin() { return getExternalChannelSnapshot()?.inboundConversation ?? null; },
+
     getNotificationConversation() { return getExternalChannelSnapshot()?.scope.conversationRef ?? null; },
 
     getExecutionTurnId() { return getExternalExecutionTurnId(); },
@@ -448,6 +452,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
           clientRequestId: request.clientRequestId,
           asyncQuestionReply: request.asyncQuestionReply,
           desktopQuery: request.desktopQuery,
+          retryHistoryScope: request.retryHistoryScope,
           workspacePath: request.workspacePath,
           scenario: request.scenario,
           analyticsSource: request.analyticsSource,
@@ -1032,9 +1037,9 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         }
       };
       if (getActiveRuntimeType() === 'dsh') {
-        return retryDshConversation(userMessageId, replay);
+        return retryDshConversation(userMessageId, replay, options?.guardQuotes);
       }
-      return rewindExternalConversation(userMessageId, replay);
+      return rewindExternalConversation(userMessageId, replay, options?.guardQuotes);
     },
 
     forkAtAssistantMessage(messageId, options) {

@@ -158,6 +158,7 @@ export async function handleFreshSessionStart(
   if (workerOrigin) {
     metadata.workerOrigin = { workerId: workerOrigin.workerId, workerName: workerOrigin.workerName };
   }
+  if (message.historyScope) metadata.historyScope = message.historyScope;
   metadata.materializationState = 'prepared';
   metadata.materializationSourceSessionId = message.messageId;
   await saveSessionMetadata(metadata);

@@ -122,6 +122,7 @@ function Probe() {
         {JSON.stringify({
           defaultProviderId: config.defaultProviderId,
           model: config.agents?.[0]?.model,
+          primarySessionId: config.agents?.[0]?.primarySessionId,
           projects: projects.map(project => project.id),
           providers: providers.map(item => item.id),
           apiKeys: Object.keys(apiKeys),
@@ -593,9 +594,11 @@ describe('workspace composite catalog notification', () => {
     mocks.ensureBundledWorkspace.mockResolvedValue(false);
   });
   it.each([
-    { hidden: false, team: false }, { hidden: true, team: false }, { hidden: false, team: true },
+    { hidden: false, team: false }, { hidden: true, team: false }, { hidden: false, team: true }, { hidden: true, team: true },
   ])('publishes committed catalog and mode changes (hidden=$hidden, team=$team)', async ({ hidden, team }) => {
     let intentHeld = false;
+    const agent = { id: 'agent', name: 'Agent', enabled: true, channels: [], primarySessionId: 'personal', permissionMode: 'auto' as const };
+    mocks.config = { ...mocks.config, agents: [agent] };
     mocks.projects = [{ ...project('old-project', 'Old', '/old'), agentId: 'agent', hidden }];
     mocks.loadProjects.mockImplementation(async () => mocks.projects);
     mocks.loadAppConfig.mockImplementation(async () => mocks.config);
@@ -604,9 +607,11 @@ describe('workspace composite catalog notification', () => {
       intentHeld = true;
       try { return await run(); } finally { intentHeld = false; }
     });
-    vi.mocked(reconcileProjectAgentMode).mockImplementation(async () => {
+    vi.mocked(reconcileProjectAgentMode).mockImplementation(async (_id, scope = 'primary') => {
       expect(intentHeld).toBe(false);
-      expect(mocks.projects[0].purpose).toBe('team-ai');
+      expect(mocks.projects[0].purpose).toBe(team ? 'team-ai' : undefined);
+      expect(mocks.projects[0].hidden).toBe(false);
+      if (scope === 'primary') mocks.config = { ...mocks.config, agents: [{ ...agent, primarySessionId: null }] };
     });
     mocks.reconcileIdentities.mockImplementation(async () => ({ config: mocks.config, projects: mocks.projects, changed: false, createdAgents: [], agentProjections: [], diagnostics: [] }));
     vi.mocked(addProjectService).mockImplementation(async () => {
@@ -616,7 +621,7 @@ describe('workspace composite catalog notification', () => {
     vi.mocked(patchProjectInIntent).mockImplementation(async (_id, patch) => {
       expect(intentHeld).toBe(true);
       mocks.projects = [{ ...mocks.projects[0], ...patch }];
-      return { project: mocks.projects[0], reconcileMode: 'purpose' in patch };
+      return { project: mocks.projects[0], reconcileMode: 'purpose' in patch ? 'primary' : 'hidden' in patch ? 'heartbeat' : undefined };
     });
     vi.mocked(reconcilePersistedAgentWorkspaceIdentitiesLocked).mockImplementation(async () => ({
       config: mocks.config, projects: mocks.projects, changed: false, createdAgents: [], agentProjections: [], diagnostics: [],
@@ -626,6 +631,8 @@ describe('workspace composite catalog notification', () => {
     mocks.notifyConfigChanged.mockClear();
     await act(async () => { await mocks.addProjectAction!('/old', team ? { purpose: 'team-ai' } : {}); });
     expect(mocks.notifyConfigChanged).toHaveBeenCalledTimes(hidden || team ? 1 : 0);
-    expect(reconcileProjectAgentMode).toHaveBeenCalledTimes(team ? 1 : 0);
+    expect(reconcileProjectAgentMode).toHaveBeenCalledTimes(hidden || team ? 1 : 0);
+    if (hidden || team) expect(reconcileProjectAgentMode).toHaveBeenCalledWith('agent', team ? 'primary' : 'heartbeat');
+    expect(JSON.parse(screen.getByTestId('snapshot').textContent!).primarySessionId).toBe(team ? null : 'personal');
   });
 });

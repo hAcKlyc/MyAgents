@@ -1,5 +1,6 @@
 import { TurnFinalizationGate } from '../external-turn-finalization';
 import { decideSessionCompleteErrorAction } from '../external-abort-policy';
+import { isFailureStop, type ExternalStopReason } from './lifecycle';
 import type { ExternalTurnUsage } from './types';
 import type { AgentPlanTodo, UnifiedEvent } from '../types';
 import type { ContextUsage } from '../../../shared/types/context-usage';
@@ -53,6 +54,7 @@ let currentTurnChannelDeliveryState: ExternalTurnChannelDeliveryState = {
   pendingAssistantDeliveries: [],
 };
 let currentTurnBinding: {
+  retryHistoryScope?: string;
   queueId: string;
   owner?: TurnOwner;
   onTerminal?: TurnTerminalObserver;
@@ -260,8 +262,13 @@ export function bindExternalTurn(
   queueId: string,
   owner?: TurnOwner,
   onTerminal?: TurnTerminalObserver,
+  retryHistoryScope?: string,
 ): void {
-  currentTurnBinding = { queueId, owner, onTerminal };
+  currentTurnBinding = { queueId, owner, onTerminal, retryHistoryScope };
+}
+
+export function externalRetryHistoryScope(): string | undefined {
+  return (currentTurnBinding ?? activeTurnPromotion)?.retryHistoryScope;
 }
 
 export function getExternalCurrentTurnIdentity(): TurnIdentity | null {
@@ -348,6 +355,7 @@ export function clearExternalTurnActivityFacts(facts?: SessionActivityTurnFacts 
 }
 
 export type ExternalTurnPromotionToken = {
+  readonly retryHistoryScope?: string;
   readonly generation: number;
   readonly queueId?: string;
   readonly owner?: TurnOwner;
@@ -364,6 +372,7 @@ export type ExternalTurnPromotionSettlement = {
 };
 
 export function beginExternalTurnPromotion(input?: {
+  retryHistoryScope?: string;
   queueId?: string;
   owner?: TurnOwner;
   cancelDispatch?: () => void;
@@ -607,7 +616,7 @@ export function classifyExternalTurnFailureCleanup(
   return 'error';
 }
 
-export function externalTurnFailureMessage(event: Extract<UnifiedEvent, { kind: 'turn_complete' }>): string {
+function externalTurnFailureMessage(event: Extract<UnifiedEvent, { kind: 'turn_complete' }>): string {
   return event.error
     || event.result
     || (event.status ? `External runtime turn ended with status ${event.status}` : 'External runtime turn failed');
@@ -615,8 +624,13 @@ export function externalTurnFailureMessage(event: Extract<UnifiedEvent, { kind: 
 
 export function markExternalTurnComplete(
   event: Extract<UnifiedEvent, { kind: 'turn_complete' }>,
-  input: { intentionalStopInProgress: boolean; forceTransferInProgress?: boolean },
+  input: { pendingStopReason: ExternalStopReason | null; forceTransferInProgress?: boolean },
 ): ExternalTurnCompletePlan {
+  // Cancellation during failure teardown is only a receipt. Keep the turn live
+  // until process exit is confirmed so monitoring can resume if stopping fails.
+  if (isFailureStop(input.pendingStopReason)) {
+    return { kind: 'defer-to-stop', message: externalTurnFailureMessage(event) };
+  }
   recordExternalTurnTerminal();
   turnCompleted = true;
   const turnSucceeded = isSuccessfulExternalTurnCompletion(event);
@@ -626,7 +640,7 @@ export function markExternalTurnComplete(
   const message = externalTurnFailureMessage(event);
   const cleanup = classifyExternalTurnFailureCleanup(
     event,
-    input.intentionalStopInProgress,
+    input.pendingStopReason !== null,
     input.forceTransferInProgress,
   );
   if (cleanup === 'defer-to-stop') {

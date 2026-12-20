@@ -92,13 +92,18 @@ export function createTaskDispatchGuard(
     if (canceled) {
       return { accepted: false, code: 'task_dispatch_canceled', error: 'Task execution was canceled before dispatch' };
     }
-    return response.ok === true
-      ? { accepted: true }
-      : {
-          accepted: false,
-          code: typeof response.code === 'string' ? response.code : 'task_dispatch_rejected',
-          error: String(response.error ?? 'Task execution is no longer authorized'),
-        };
+    if (response.ok === true) {
+      const scope = typeof response.historyScope === 'string' ? response.historyScope : 'deny';
+      const { guardHistoryMix } = await import('../session-history');
+      await guardHistoryMix(sessionId, scope);
+      if (canceled) return { accepted: false, code: 'task_dispatch_canceled', error: 'Task canceled before dispatch' };
+      return { accepted: true, historyScope: scope };
+    }
+    return {
+      accepted: false,
+      code: typeof response.code === 'string' ? response.code : 'task_dispatch_rejected',
+      error: String(response.error ?? 'Task execution is no longer authorized'),
+    };
   };
   guard.cancel = () => {
     canceled = true;
@@ -145,6 +150,8 @@ async function initializeTaskSession(
       })
     : {};
   const taskSnapshot = bindOwnedSnapshotToRuntimeIdentity(agentSnapshot, runtimeIdentity);
+  // Agent speed is a desktop default, never a background task setting.
+  delete taskSnapshot.codexServiceTier;
   taskSnapshot.id = payload.sessionId;
   taskSnapshot.origin = origin;
   taskSnapshot.cronTaskId = payload.taskId;
@@ -183,7 +190,7 @@ async function initializeTaskSession(
   const admission = await runTaskSessionBirthAdmission(
     lease,
     guard,
-    () => createSession(workspacePath, taskSnapshot),
+    ({ historyScope }) => createSession(workspacePath, { ...taskSnapshot, historyScope: historyScope ?? 'deny' }),
   );
   return admission.accepted
     ? { accepted: true, sessionId: admission.value.id }

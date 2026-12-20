@@ -1,3 +1,4 @@
+import { restoreDesktopQueryText } from '../../shared/agentMentions';
 import type { ContentBlock, Message as MessageType, ToolUseSimple } from '@/types/chat';
 
 export type RowGrowthClass = 'fixed-ish' | 'can-grow';
@@ -26,6 +27,7 @@ const PROSE_LINE_HEIGHT = 26;
 const BLOCK_HEADER_HEIGHT = 44;
 const BLOCK_GROUP_CHROME_HEIGHT = 28;
 const ATTACHMENT_PLACEHOLDER_HEIGHT = 160;
+const QUOTE_ROW_HEIGHT = 60; // Two lines, padding and the gap between sent quotes.
 
 function clampHeight(value: number): number {
   return Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, Math.ceil(value)));
@@ -81,6 +83,8 @@ function estimateAttachmentHeight(message: MessageType): number {
   const attachments = message.attachments ?? [];
   if (attachments.length === 0) return 0;
   const imageCount = attachments.filter(att => att.isImage || att.mimeType.startsWith('image/')).length;
+  // Compact user attachments share one horizontal strip, including multiple images.
+  if (message.role === 'user') return (imageCount ? 96 : 56) + 12;
   const fileCount = attachments.length - imageCount;
   return imageCount * ATTACHMENT_PLACEHOLDER_HEIGHT + fileCount * 56 + 16;
 }
@@ -169,13 +173,16 @@ function computeMessageRowHeight(message: MessageType, viewportHeight: number): 
   const attachmentHeight = estimateAttachmentHeight(message);
 
   if (message.role === 'user') {
-    const text = typeof message.content === 'string' ? message.content : '';
+    // Estimate the same visible body that Message renders. Hidden instructions can
+    // dwarf a one-line prompt, especially when the quote contains a selection.
+    const text = restoreDesktopQueryText(typeof message.content === 'string' ? message.content : '', message.desktopQuery);
     const markdown = estimateMarkdownHeight(text);
-    const naturalHeight = USER_ROW_CHROME + markdown.height + attachmentHeight;
+    const quoteHeight = (message.desktopQuery?.sessionQuotes?.length ?? 0) * QUOTE_ROW_HEIGHT;
+    const naturalHeight = USER_ROW_CHROME + markdown.height + attachmentHeight + quoteHeight;
     const collapseThreshold = userCollapseThreshold(safeViewportHeight);
-    const likelyUserCollapsed = naturalHeight > collapseThreshold * USER_COLLAPSE_CONFIDENCE_MULTIPLIER;
+    const likelyUserCollapsed = markdown.height > collapseThreshold * USER_COLLAPSE_CONFIDENCE_MULTIPLIER;
     const estimatedHeight = likelyUserCollapsed
-      ? collapseThreshold + USER_ROW_CHROME + 24 + Math.min(attachmentHeight, 220)
+      ? collapseThreshold + USER_ROW_CHROME + 24
       : naturalHeight;
     return {
       messageId: message.id,
@@ -248,7 +255,8 @@ function computeMessageLayoutFingerprint(message: MessageType, viewportHeight: n
   const viewportBucket = bucket(userCollapseThreshold(viewportHeight), 80);
   const attachmentPart = `${message.attachments?.length ?? 0}:${message.attachments?.filter(a => a.isImage || a.mimeType.startsWith('image/')).length ?? 0}`;
   if (typeof message.content === 'string') {
-    return `${message.id}|${message.role}|${viewportBucket}|${attachmentPart}|${textFingerprint(message.content)}|${message.streamingTextActive ? 1 : 0}`;
+    const quoteCount = message.desktopQuery?.sessionQuotes?.length ?? 0;
+    return `${message.id}|${message.role}|${viewportBucket}|${attachmentPart}:${quoteCount}|${textFingerprint(message.content)}|${message.streamingTextActive ? 1 : 0}`;
   }
   return `${message.id}|${message.role}|${viewportBucket}|${attachmentPart}|${message.content.map(blockFingerprint).join('|')}`;
 }

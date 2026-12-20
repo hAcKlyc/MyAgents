@@ -72,6 +72,7 @@ import {
   type SseEventMetadata,
 } from '@/api/SseConnection';
 import type { ImageAttachment } from '@/components/SimpleChatInput';
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import type { PermissionRequest } from '@/components/PermissionPrompt';
 import type {
   AskUserQuestionRequest,
@@ -82,7 +83,7 @@ import type {
   EnterPlanModeRequest,
   ExitPlanModeAllowedPrompt,
 } from '../../shared/types/planMode';
-import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { CUSTOM_EVENTS, createPendingSessionId, isPendingSessionId } from '../../shared/constants';
 import {
   TabContext,
   TabApiContext,
@@ -262,7 +263,7 @@ function queueDisplayText(raw: string): string {
 
 type QueueSnapshotItem = Pick<QueuedMessageInfo,
   'clientRequestId' | 'isInFlight' | 'deliveryMode' | 'asyncQuestionReply' |
-  'agentMentions' | 'primaryContext' | 'canCancel' | 'canForceExecute'
+  'sessionQuotes' | 'agentMentions' | 'primaryContext' | 'canCancel' | 'canForceExecute'
 > & { id: string; messagePreview: string };
 
 function restoreQueueSnapshot(previous: QueuedMessageInfo[], snapshot: QueueSnapshotItem[]): QueuedMessageInfo[] {
@@ -346,6 +347,20 @@ type WireSessionMessage = {
 };
 
 type PersistedRestoreMode = 'initial' | 'live-recovery';
+
+// A metadata GET can outlive a desktop PATCH. Restore the history normally,
+// but never replace a newer selection committed while the read was in flight.
+function metadataAfterRead(
+  current: SessionMetadata | null,
+  before: SessionMetadata | null,
+  incoming: SessionMetadata,
+): SessionMetadata {
+  if (current?.id === incoming.id && current.configSnapshotAt &&
+      current !== before && current.configSnapshotAt >= (incoming.configSnapshotAt ?? '')) {
+    return current;
+  }
+  return incoming;
+}
 
 type PersistedRestoreLifecycle = {
   phase: 'inactive' | 'restoring' | 'ready' | 'failed';
@@ -1267,6 +1282,7 @@ export default function TabProvider({
   const [olderPageFailed, setOlderPageFailed] = useState(false);
   const olderRequest = useRef<{
     before: string;
+    window?: boolean;
     sessionId: string;
     token: number;
     generation: number;
@@ -1274,7 +1290,7 @@ export default function TabProvider({
     adopting: boolean;
     page: TranscriptPage | null;
     response: Promise<{ success: boolean; session?: {
-      messages: WireSessionMessage[]; snapshotRevision?: number; hasMoreBefore?: boolean;
+      messages: WireSessionMessage[]; snapshotRevision?: number; hasMoreBefore?: boolean; hasMoreAfter?: boolean;
     }}>;
   } | null>(null);
   const discardOlderRequest = useCallback(() => {
@@ -1326,7 +1342,8 @@ export default function TabProvider({
   ]);
   const [sessionMeta, setSessionMeta] = useState<SessionMetadata | null>(null);
   const sessionMetaRef = useRef(sessionMeta);
-  sessionMetaRef.current = sessionMeta;
+  useLayoutEffect(() => { sessionMetaRef.current = sessionMeta; }, [sessionMeta]);
+  const configRefreshRef = useRef(0);
   const loadBornSessionMetadata = useCallback((bornSessionId: string) => {
     if (sessionMetaRef.current?.id === bornSessionId) return;
     void apiGetJson<{ success: boolean; session?: SessionMetadata }>(
@@ -1419,7 +1436,19 @@ export default function TabProvider({
   const startedQueueIdsRef = useRef(new Set<string>());
   // An exact queue event outranks its earlier HTTP receipt, even during live restore.
   const queueReceiptsRef = useRef(new Map<string, boolean>());
+  // Busy sends start in the optimistic queue. Before admission or replay
+  // this Tab may still hold the only copy of the input and attachments.
+  useBlockBulkClose(useCallback(() =>
+    queueReceiptsRef.current.size > 0 || pendingDesktopMessagesRef.current.length > 0, []));
   const previousSessionPropRef = useRef<string | null>(sessionId);
+  const pendingAttachmentsRef = useRef<MessageAttachment[] | null>(null);
+  const clearPendingSends = useCallback(() => {
+    pendingAttachmentsRef.current = null;
+    setPendingDesktopMessages([]);
+    setQueuedMessages([]);
+    startedQueueIdsRef.current.clear();
+    queueReceiptsRef.current.clear();
+  }, [setPendingDesktopMessages]);
 
   // Sync currentSessionId when prop changes (e.g., from parent re-initializing)
   useEffect(() => {
@@ -1450,12 +1479,11 @@ export default function TabProvider({
     setContextUsage(null);
     setMcpEffectiveSnapshot((previous) => previous?.sessionId === sessionId ? previous : null);
     if (!shouldPreservePendingBirthSnapshots) {
-      if (previousSessionId !== sessionId) { setPendingDesktopMessages([]); setQueuedMessages([]); }
       setAgentPlanTodos(null);
       setSdkSlashCommands([]);
       setSystemInitInfo(null);
     }
-  }, [sessionId, setPendingDesktopMessages]);
+  }, [sessionId]);
 
   // Store callbacks in refs to avoid triggering effects on every render
   const onGeneratingChangeRef = useRef(onGeneratingChange);
@@ -1664,19 +1692,6 @@ export default function TabProvider({
   // render, not during setState call — so reading a local variable set inside an
   // updater is unreliable). This ref is always synchronously up-to-date.
   const toolNameMapRef = useRef<Map<string, string>>(new Map());
-  // Pending local previews transfer to the next admitted user message (V2 create or V1 replay).
-  const pendingAttachmentsRef = useRef<
-    | {
-        id: string;
-        name: string;
-        size: number;
-        mimeType: string;
-        previewUrl: string;
-        relativePath?: string;
-        isImage: boolean;
-      }[]
-    | null
-  >(null);
 
   /**
    * Reset session for "新对话" functionality
@@ -1721,7 +1736,7 @@ export default function TabProvider({
 
     // Clear only after the replacement has been admitted and prepared.
     transcriptSessionIdRef.current = null;
-    setPendingDesktopMessages([]);
+    clearPendingSends();
     setHistoryMessages([]);
     resetPaginationState();
     setStreamingMessage(null);
@@ -1776,16 +1791,13 @@ export default function TabProvider({
     setSessionMeta(null);
     firstUserTitleProjectionRef.current = null;
     setSessionRuntimeSource(null);
-    setQueuedMessages([]);
-    startedQueueIdsRef.current.clear();
-    queueReceiptsRef.current.clear();
     clearInteractiveState();
 
     // Reset tab title so SortableTabItem falls back to folder name.
     currentSessionTitleRef.current = 'New Chat';
     onTitleChangeRef.current?.('New Chat');
   }, [
-    abortActiveRestoreRequest, setPendingDesktopMessages, setHistoryMessages,
+    abortActiveRestoreRequest, clearPendingSends, setHistoryMessages,
     resetPaginationState, setStreamingMessage, setNeedsParkReconcile,
     publishPersistedRestoreLifecycle, clearSessionActive, setAgentError,
     clearInteractiveState,
@@ -1809,6 +1821,7 @@ export default function TabProvider({
       return;
     }
     if (!sessionId) {
+      clearPendingSends();
       liveRevisionFenceRef.current = {
         ...EMPTY_LIVE_REVISION_FENCE,
         restoreToken: liveRevisionFenceRef.current.restoreToken + 1,
@@ -1843,7 +1856,10 @@ export default function TabProvider({
       return;
     }
 
+    // A pending birth may commit in App before its callback returns. Only a
+    // replacement drops local sends, previews and their bulk-close protection.
     if (published) clearNewConversationProjection(true);
+    else clearPendingSends();
     beginPersistedRestore(
       sessionId,
       published ? 0 : sseRef.current?.getConnectionGeneration() ?? 0,
@@ -1852,6 +1868,7 @@ export default function TabProvider({
   }, [
     sessionId,
     clearNewConversationProjection,
+    clearPendingSends,
     abortActiveRestoreRequest,
     beginPersistedRestore,
     releasePredecessors,
@@ -1869,7 +1886,11 @@ export default function TabProvider({
       console.log(
         `[TabProvider ${tabId}] adoptMigratedSession: ${previousSessionId?.slice(0, 8) ?? 'none'} → ${newSessionId.slice(0, 8)}`,
       );
-      clearNewConversationProjection();
+      const source = options?.expectedSourceSessionId;
+      if (source && previousSessionId !== source && previousSessionId !== newSessionId) return false;
+      // A config change can materialize the current draft without sending it.
+      // Preserve its receipts and retry rows just like an SSE-native birth.
+      if (options?.newConversation || !source || !isPendingSessionId(source)) clearNewConversationProjection();
 
       const relabeledAttachment = Boolean(
         sseRef.current?.isActive() &&
@@ -5147,6 +5168,7 @@ export default function TabProvider({
             queueId: string;
             clientRequestId?: string | null;
             messageText: string;
+            sessionQuotes?: import('../../shared/sessionQuotes').SessionQuote[];
             agentMentions?: import('../../shared/agentMentions').AgentMentionSnapshot[];
             primaryContext?: import('../../shared/agentMentions').DesktopPrimaryContext;
             asyncQuestionReply?: AsyncQuestionReply;
@@ -5178,6 +5200,7 @@ export default function TabProvider({
                   : visibleMessageText,
                 timestamp: existing?.timestamp ?? Date.now(),
                 asyncQuestionReply: payload.asyncQuestionReply ?? existing?.asyncQuestionReply,
+                sessionQuotes:payload.sessionQuotes??existing?.sessionQuotes,
                 agentMentions: payload.agentMentions ?? existing?.agentMentions,
                 primaryContext: payload.primaryContext ?? existing?.primaryContext,
                 isInFlight: !!payload.isInFlight,
@@ -5443,12 +5466,18 @@ export default function TabProvider({
         case 'chat:session-config-changed': {
           const id = (data as { sessionId?: string })?.sessionId;
           if (!id || !shouldAcceptInteractiveEvent(id)) break;
+          const request = ++configRefreshRef.current;
+          const before = sessionMetaRef.current;
+          // A reconnect alone does not replace this read. IM config changes
+          // do not advance the transcript revision or replay on chat:init.
+          const restoreToken = liveRevisionFenceRef.current.restoreToken;
           void apiGetJson<{ success: boolean; session?: SessionMetadata }>(
             `/sessions/${encodeURIComponent(id)}?limit=1`,
-          ).then(response => {
-            if (currentSessionIdRef.current === id && response.success && response.session?.id === id) {
-              setSessionMeta(response.session);
-            }
+          ).then(({ success, session }) => {
+            if (!success || session?.id !== id || currentSessionIdRef.current !== id ||
+                request !== configRefreshRef.current ||
+                restoreToken !== liveRevisionFenceRef.current.restoreToken) return;
+            setSessionMeta(current => metadataAfterRead(current, before, session));
           }).catch(error => console.warn('[TabProvider] Session configuration refresh failed', error));
           break;
         }
@@ -6041,10 +6070,11 @@ export default function TabProvider({
       retryFailedMessageId?: string,
       suppliedClientRequestId?: string,
       onSubmitted?: () => void,
+      sessionQuotes?:import('../../shared/sessionQuotes').SessionQuote[],
     ): Promise<boolean> => {
       const trimmed = text.trim();
       if (sidecarConfigDisposition === 'pending' && (!currentSessionIdRef.current || isPendingSessionId(currentSessionIdRef.current))) return false;
-      if (!trimmed && (!images || images.length === 0)) return false;
+      if (!trimmed && (!images || images.length === 0) && !sessionQuotes?.length) return false;
       if (isRestoreActionBlocked(persistedRestoreLifecycleRef.current.phase, parkingPausesMutationsRef.current || needsParkReconcile.current))
         return false;
       const visibleQueueText = queueDisplayText(trimmed);
@@ -6083,22 +6113,27 @@ export default function TabProvider({
       setLastTerminalReason(null);
       setSystemNotice(null);
 
-      // Store attachments for merging with SSE replay
-      if (hasImages) {
-        pendingAttachmentsRef.current = images.map((img) => ({
-          id: img.id,
-          name: imageAttachmentName(img),
-          size: imageAttachmentSize(img),
-          mimeType: imageAttachmentMimeType(img),
-          previewUrl: img.preview,
-          relativePath: img.relativePath,
-          isImage: true,
-        }));
-      }
+      // The optimistic row and its SSE replay share one local preview.
+      const attachments = images?.map(img => ({
+        id: img.id,
+        name: imageAttachmentName(img),
+        size: imageAttachmentSize(img),
+        mimeType: imageAttachmentMimeType(img),
+        previewUrl: img.preview,
+        relativePath: img.relativePath,
+        isImage: true,
+      }));
+      if (attachments?.length) pendingAttachmentsRef.current = attachments;
 
       // Prepare image data for backend. Path-backed attachments carry refs;
       // only legacy no-path File/paste fallback carries base64.
       const imageData = images?.map(imagePayloadForSend);
+      // A launcher upload can predate Session creation. /chat/send uses the body
+      // sessionId as the copy source only. postJson still routes to the live Session.
+      const pendingOwner = createPendingSessionId(tabId);
+      const hasPendingImages = imageData?.some(image =>
+        image.kind === 'attachment_ref' && image.relativePath.startsWith(`${pendingOwner}/`),
+      );
 
       // Optimistic queue: immediately show badge when AI is streaming.
       // We don't know the real queueId yet (backend assigns it), so use a local ID.
@@ -6116,6 +6151,7 @@ export default function TabProvider({
             clientRequestId,
             text: visibleQueueText,
             asyncQuestionReply,
+            sessionQuotes,
             agentMentions,
             primaryContext,
             images: images?.map(queuedImageInfo),
@@ -6132,18 +6168,15 @@ export default function TabProvider({
           row.id !== retryFailedMessageId || row.deliveryStatus !== 'failed',
         ));
       }
-      const sendRestoreToken = liveRevisionFenceRef.current.restoreToken;
-      const stillTargetsConversation = () => currentSessionIdRef.current === sessionIdForSend ||
-        (!!sessionIdForSend && isPendingSessionId(sessionIdForSend) && liveRevisionFenceRef.current.restoreToken === sendRestoreToken);
       const pendingMessage: Message = {
         id: `pending-send-${clientRequestId}`, role: 'user', content: trimmed,
         timestamp: new Date(), metadata: { source: 'desktop', clientRequestId },
-        desktopQuery: { visibleText: trimmed, primaryContext, agentMentions, requiredSystemSkill },
+        desktopQuery: { visibleText: trimmed, sessionQuotes, primaryContext, agentMentions, requiredSystemSkill },
         asyncQuestionReply,
-        attachments: images?.map(img => ({ id: img.id, name: imageAttachmentName(img), size: imageAttachmentSize(img), mimeType: imageAttachmentMimeType(img), previewUrl: img.preview, relativePath: img.relativePath, isImage: true })),
+        attachments,
         deliveryStatus: 'sending',
       };
-      const hasCanonicalRow = () => historyMessagesRef.current.some(row => row.role === 'user' && row.metadata?.clientRequestId === clientRequestId && row.content !== '');
+      const hasCanonicalRow = () => historyMessagesRef.current.some(row => row.role === 'user' && row.metadata?.clientRequestId === clientRequestId && (row.content !== '' || trimmed === ''));
       const retainFailedSend = (deliveryUnconfirmed = false) => {
         if (hasCanonicalRow()) return;
         setPendingDesktopMessages(rows => {
@@ -6169,10 +6202,11 @@ export default function TabProvider({
       const sendPayload = {
         clientRequestId,
         text: trimmed,
+        sessionQuotes,
         agentMentions,
         primaryContext,
         images: imageData,
-        sessionId: sessionIdForSend,
+        sessionId: hasPendingImages ? pendingOwner : sessionIdForSend,
         permissionMode: permissionMode ?? 'auto',
         // #264 — echo the global background-agent permission policy so the
         // builtin PermissionRequest hook applies it to run_in_background sub-agents.
@@ -6191,7 +6225,20 @@ export default function TabProvider({
           : { providerEnv: providerEnv ?? 'subscription' }),
       };
 
+      // Reconnecting can replace a history snapshot without replacing this send.
+      // Only a conversation change retires its outstanding receipts.
       queueReceiptsRef.current.set(clientRequestId, false);
+      const ownsReceipt = () => isMountedRef.current && queueReceiptsRef.current.has(clientRequestId);
+      const confirmedBySession = () => {
+        if (hasCanonicalRow()) return true;
+        if (!queueReceiptsRef.current.get(clientRequestId)) return false;
+        // An exact queue event proves admission even if HTTP failed. A
+        // started or cancelled item must not reappear as a failed retry.
+        setPendingDesktopMessages(rows => rows.filter(row => row.id !== pendingMessage.id));
+        if (pendingAttachmentsRef.current === attachments) pendingAttachmentsRef.current = null;
+        if (!localQueueId) setIsLoading(isSessionActiveRef.current || isStreamingRef.current);
+        return true;
+      };
       const admission = postJson<{
         success: boolean;
         agentMentionsNeedReselect?: boolean;
@@ -6205,7 +6252,7 @@ export default function TabProvider({
         canForceExecute?: boolean;
       }>('/chat/send', sendPayload)
         .then((response) => {
-          if (!isMountedRef.current || !stillTargetsConversation()) return false;
+          if (!ownsReceipt()) return false;
           if (response.success) {
             if (response.agentMentionsNeedReselect) setSystemNotice({ kind: 'agent-mention', level: 'warning', message: appText('tabProvider.agentMentionsNeedReselect') });
             trackTabEvent('message_send', {
@@ -6235,7 +6282,7 @@ export default function TabProvider({
               }
               const receivedEntry: QueuedMessageInfo = {
                 queueId: realQueueId, clientRequestId, text: visibleQueueText,
-                images: images?.map(queuedImageInfo), agentMentions, primaryContext,
+                images: images?.map(queuedImageInfo), sessionQuotes, agentMentions, primaryContext,
                 asyncQuestionReply, timestamp: Date.now(), isInFlight: !!response.isInFlight,
                 deliveryMode: response.deliveryMode,
                 canCancel: response.canCancel, canForceExecute: response.canForceExecute,
@@ -6277,6 +6324,7 @@ export default function TabProvider({
                           canCancel: response.canCancel,
                           canForceExecute: response.canForceExecute,
                           images: images?.map(queuedImageInfo),
+                          sessionQuotes,
                           agentMentions,
                           primaryContext,
                         }
@@ -6300,6 +6348,7 @@ export default function TabProvider({
                             images: images?.length
                               ? images.map(queuedImageInfo)
                               : q.images,
+                            sessionQuotes,
                             agentMentions,
                             primaryContext,
                           }
@@ -6316,17 +6365,10 @@ export default function TabProvider({
               );
             }
           } else {
+            if (localQueueId) setQueuedMessages(rows => rows.filter(row => row.queueId !== localQueueId));
+            if (confirmedBySession()) return true;
             retainFailedSend();
-            // Backend rejected: queue full, validation error, etc.
-            console.error(
-              `[TabProvider ${tabId}] Send rejected:`,
-              response.error,
-            );
-            if (localQueueId) {
-              setQueuedMessages((prev) =>
-                prev.filter((q) => q.queueId !== localQueueId),
-              );
-            }
+            console.error(`[TabProvider ${tabId}] Send rejected:`, response.error);
             setAgentError(response.error ?? appText('tabProvider.sendFailed'));
             pendingAttachmentsRef.current = null;
             if (!isSessionActiveRef.current && !isStreamingRef.current) {
@@ -6336,19 +6378,17 @@ export default function TabProvider({
           return response.success;
         })
         .catch((error) => {
-          if (!isMountedRef.current) return false;
+          if (!ownsReceipt()) return false;
           if (localQueueId) setQueuedMessages(rows => rows.filter(row => row.queueId !== localQueueId));
-          if (!stillTargetsConversation()) return false;
-          // A canonical replay can resolve a response loss. Otherwise even a
-          // busy send needs an identity-bearing failed row after its pill retires.
-          if (hasCanonicalRow()) return true;
-          retainFailedSend(true);
+          if (confirmedBySession()) return true;
+          const rejectedBoundary = error instanceof Error && error.message === NATIVE_RESUME_BOUNDARY_MESSAGE;
+          retainFailedSend(!rejectedBoundary);
           console.error(`[TabProvider ${tabId}] Send message failed:`, error);
           const msg =
             error instanceof Error
               ? error.message
               : appText('tabProvider.networkError');
-          setAgentError(`${appText('tabProvider.sendUnconfirmed')} ${msg === 'Failed to fetch' ? appText('tabProvider.networkDisconnected') : msg}`);
+          setAgentError(rejectedBoundary ? msg : `${appText('tabProvider.sendUnconfirmed')} ${msg === 'Failed to fetch' ? appText('tabProvider.networkDisconnected') : msg}`);
           pendingAttachmentsRef.current = null;
           if (!isSessionActiveRef.current && !isStreamingRef.current) {
             setIsLoading(false);
@@ -6483,6 +6523,7 @@ export default function TabProvider({
         controller,
       };
       activeRestoreRequestRef.current = restoreRequest;
+      const metadataBeforeRead = sessionMetaRef.current;
 
       const ownsCurrentRestore = (): boolean => {
         const fence = liveRevisionFenceRef.current;
@@ -6684,7 +6725,7 @@ export default function TabProvider({
         const { messages: _metaMessages, ...metaOnly } =
           response.session as SessionMetadata & { messages?: unknown };
         void _metaMessages;
-        setSessionMeta(metaOnly as SessionMetadata);
+        setSessionMeta(current => metadataAfterRead(current, metadataBeforeRead, metaOnly));
         firstUserTitleProjectionRef.current =
           response.session.titleSource === 'user' ||
           (response.session.title && response.session.title !== 'New Chat') ||
@@ -6802,14 +6843,16 @@ export default function TabProvider({
       }
       const sid = currentSessionIdRef.current;
       const oldest = historyMessagesRef.current[0];
-      if (!sid || !oldest || !hasMoreBeforeRef.current || liveRevisionFenceRef.current.restoring) return;
+      const target = options?.window;
+      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || liveRevisionFenceRef.current.restoring) return;
       const speculative = options?.action === 'prefetch';
       const v2 = transcriptSessionIdRef.current === sid;
       if ((speculative && !v2) || (v2 && !connectedRef.current)) return;
       const token = liveRevisionFenceRef.current.restoreToken;
       const generation = sseRef.current?.getConnectionGeneration() ?? 0;
       let request = olderRequest.current;
-      if (request && (request.before !== oldest.id || request.sessionId !== sid ||
+      if (request?.window && !target) return;
+      if (request && (target || request.before !== oldest.id || request.sessionId !== sid ||
           request.token !== token || request.generation !== generation)) {
         discardOlderRequest();
         request = null;
@@ -6818,8 +6861,9 @@ export default function TabProvider({
       if (!request) {
         const controller = new AbortController();
         const page = v2 ? new TranscriptPage(sid, token, generation) : null;
-        request = { before: oldest.id, sessionId: sid, token, generation, controller, page, adopting: false,
-          response: apiGetJson(`/sessions/${encodeURIComponent(sid)}?limit=${OLDER_PAGE_SIZE}&before=${encodeURIComponent(oldest.id)}`,
+        const cursor = target?.cursor ?? 'before';
+        request = { before: oldest.id, window: !!target, sessionId: sid, token, generation, controller, page, adopting: false,
+          response: apiGetJson(`/sessions/${encodeURIComponent(sid)}?limit=${OLDER_PAGE_SIZE}&${cursor}=${encodeURIComponent(target?.id ?? oldest.id)}`,
             { signal: controller.signal }) };
         olderRequest.current = request;
       }
@@ -6847,6 +6891,16 @@ export default function TabProvider({
         );
         const adopt = (older: Message[]) => {
           if (!current()) return;
+          // A non-contiguous navigation page belongs only to the reader.
+          // Never splice a gap into the live transcript or alter its cursor.
+          if (target) {
+            target.accept({
+              sessionId: sid, rows: older,
+              hasMoreBefore: !!resp.session?.hasMoreBefore,
+              hasMoreAfter: target.cursor === 'before' || !!resp.session?.hasMoreAfter,
+            });
+            return;
+          }
           if (older.length === 0 && resp.session?.hasMoreBefore) {
             // Every row in the candidate was removed during replay. Its cursor
             // cannot advance. A user retry obtains the new authoritative page.
@@ -6892,12 +6946,12 @@ export default function TabProvider({
             const baseUrl = await getDataPlaneBaseUrl(tabId, sid);
             return fetchJsonLargeValueRef(baseUrl, ref);
           }, adopt);
-          if (!rows && current()) setOlderPageFailed(true);
+          if (!rows && current() && !target) setOlderPageFailed(true);
         } else {
           adopt(snapshotRows);
         }
       } catch (err) {
-        if (current()) {
+        if (current() && !target) {
           setOlderPageFailed(true);
           console.warn(`[TabProvider ${tabId}] loadOlderMessages failed:`, err);
         }

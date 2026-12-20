@@ -40,7 +40,6 @@ import {
 } from './global-skill-inventory';
 import {
   atomicModifyConfig,
-  isCliToolRegistryEnabled,
   loadConfig,
   loadProjects,
   withAgentConfigIntentLock,
@@ -343,12 +342,10 @@ export function resolveEffectiveProjectCapabilities(
   const globalSkillsRoot = resolve(userRoot, 'skills');
   const globalCommandsRoot = resolve(userRoot, 'commands');
   const config = loadConfig();
-  const cliToolRegistryEnabled = isCliToolRegistryEnabled(config);
   const globalSkillInventory = options.globalSkillInventory
     ?? createGlobalSkillInventorySnapshot({
       rootPath: globalSkillsRoot,
       disabledSkillNames: readDisabledGlobalSkillNames(globalSkillsRoot),
-      cliToolRegistryEnabled,
     });
   let agentId = '';
   let selection = emptyProjectCapabilitySelection();

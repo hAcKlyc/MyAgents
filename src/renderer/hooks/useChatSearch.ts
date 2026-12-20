@@ -100,7 +100,7 @@ function ensureHighlightStyles(): void {
       background-color: color-mix(in srgb, var(--accent) 30%, transparent);
       color: var(--ink);
     }
-    ${hl}(chat-search-current) {
+    ${hl}(history-location), ${hl}(chat-search-current) {
       background-color: var(--accent);
       color: var(--on-accent);
     }
@@ -707,4 +707,24 @@ function rangesEqual(a: Range, b: Range): boolean {
     && a.endContainer === b.endContainer
     && a.endOffset === b.endOffset
   );
+}
+
+// History navigation uses an independent, transient range so that an open
+// in-page finder retains its query, match count and focused result.
+export function paintHistoryLocation(scroller: HTMLElement, id: string, terms: string[], pause: () => void) {
+  const scope = findMessageScope(scroller, id);
+  if (!scope) return;
+  pause();
+  ensureHighlightStyles();
+  pulseMessageCard(scope);
+  const ranges = terms.filter(Boolean).flatMap(term => buildRangesInScope(scope, term));
+  scrollIntoCenter(scroller, ranges[0] ?? scope);
+  const RegistryEntry = getHighlightCtor();
+  const marks = getCssHighlights()?.highlights;
+  if (!marks || !RegistryEntry || !ranges.length) return () => {};
+  const entry = new RegistryEntry(...ranges);
+  marks.set('history-location', entry);
+  const clear = () => entry.clear();
+  const timer = window.setTimeout(clear, 3000);
+  return () => { window.clearTimeout(timer); clear(); };
 }

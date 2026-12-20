@@ -102,6 +102,8 @@ pub struct FreshSessionStartRequest {
     pub workspace_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_scope: Option<String>,
     #[serde(default)]
     pub source_kind: InboxSourceKind,
     pub from_label: String,
@@ -480,6 +482,7 @@ pub(crate) async fn prepare_fresh_session(
             request.reply_back,
         )
     };
+    message.history_scope = request.history_scope.clone();
     if let Some(id) = network_message_id {
         message.message_id = id;
     }
@@ -791,6 +794,7 @@ mod tests {
         let request = FreshSessionStartRequest {
             agent_id: "agent-1".to_string(),
             workspace_path: "/workspace".to_string(),
+            history_scope: None,
             from_session_id: Some("source-session".to_string()),
             source_kind: InboxSourceKind::InternalSession,
             from_label: "Source Agent".to_string(),
@@ -818,6 +822,7 @@ mod tests {
         let request = FreshSessionStartRequest {
             agent_id: "agent-1".to_string(),
             workspace_path: "/workspace".to_string(),
+            history_scope: None,
             from_session_id: Some("source-session".to_string()),
             source_kind: InboxSourceKind::InternalSession,
             from_label: "Source Agent".to_string(),
@@ -898,6 +903,7 @@ mod tests {
         let request = FreshSessionStartRequest {
             agent_id: "agent-1".to_string(),
             workspace_path: "/workspace".to_string(),
+            history_scope: None,
             from_session_id: None,
             source_kind: InboxSourceKind::ExternalCli,
             from_label: "External CLI".to_string(),

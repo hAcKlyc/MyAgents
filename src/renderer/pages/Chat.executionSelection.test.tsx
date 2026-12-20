@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
     async <T,>() => ({ success: true }) as T,
   ),
   patchSession: vi.fn(),
+  materialize: vi.fn(),
   patchAgentConfig: vi.fn(async () => undefined),
   patchAgentProjectConfig: vi.fn(async () => undefined),
   patchProject: vi.fn(async () => undefined),
@@ -49,9 +50,13 @@ const mocks = vi.hoisted(() => ({
     loadSkillsAndCommands: vi.fn(),
   },
   cron: {
+    confirm: null as null | ((config: { taskKind: "cron" }) => Promise<void>),
+    enableCronMode: vi.fn(),
+    disableCronMode: vi.fn(),
+    startTask: vi.fn(async () => true),
     state: { isEnabled: false, task: null, config: null, isExecuting: false },
   },
-  goal: { state: { goal: null, isExecuting: false } },
+  goal: { state: { goal: null, isExecuting: false }, start: vi.fn(async (): Promise<object | null> => ({})) },
   files: { isAvailable: false },
 }));
 
@@ -59,6 +64,7 @@ const mocks = vi.hoisted(() => ({
 // Only peripheral UI and external owners are replaced; assertions inspect Chat's
 // actual send callback and the picker props wired to its user-action handlers.
 vi.mock("@/hooks/useConfig", () => ({ useConfig: () => mocks.config }));
+vi.mock("@/api/sessionMaterialize", () => ({ materializePendingSessionConfig: mocks.materialize }));
 vi.mock("@/api/sessionClient", () => ({ updateSession: mocks.patchSession }));
 vi.mock("@/api/apiFetch", async (original) => {
   const api = await original<typeof import("@/api/apiFetch")>();
@@ -101,7 +107,7 @@ vi.mock("@/hooks/useWorkspaceChangeSignal", () => ({
 vi.mock("@/hooks/useProjectCapabilities", () => ({
   useProjectCapabilities: () => mocks.capabilities,
 }));
-vi.mock("@/hooks/useCronTask", () => ({ useCronTask: () => mocks.cron }));
+vi.mock("@/hooks/useCronTask", () => ({ useCronTask: vi.fn(() => mocks.cron) }));
 vi.mock("@/hooks/useSessionGoal", () => ({ useSessionGoal: () => mocks.goal }));
 vi.mock("@/hooks/useSessionCronRestore", () => ({
   useSessionCronRestore: vi.fn(),
@@ -128,6 +134,7 @@ vi.mock("@/config/configService", async (original) => ({
   ...(await original<typeof import("@/config/configService")>()),
   getAllMcpServers: vi.fn(async () => []),
   getEnabledMcpServerIds: vi.fn(async () => []),
+  loadAppConfig: vi.fn(async () => mocks.config.config),
 }));
 
 vi.mock("@/config/useConfigData", () => ({ useConfigData: () => mocks.config }));
@@ -191,9 +198,16 @@ vi.mock("@/components/RuntimeDiagnosticsBanner", () => ({
 vi.mock("@/components/UnifiedLogsPanel", () => ({
   UnifiedLogsPanel: () => null,
 }));
-vi.mock("@/components/WorkspaceConfigPanel", () => ({ default: () => null }));
+vi.mock("@/components/WorkspaceConfigPanel", () => ({
+  default: ({ projectId, onClose }: { projectId?: string; onClose: () => void }) => (
+    <div role="dialog">{projectId}<button onClick={onClose}>Close settings</button></div>
+  ),
+}));
 vi.mock("@/components/cron/CronTaskSettingsModal", () => ({
-  default: () => null,
+  default: ({ onConfirm }: { onConfirm: typeof mocks.cron.confirm }) => {
+    mocks.cron.confirm = onConfirm;
+    return null;
+  },
   GOAL_SLASH_PRESET: {},
 }));
 vi.mock("@/components/scheduled-tasks/CronTaskCard", () => ({
@@ -268,6 +282,7 @@ function Harness({
   source = "managed-provider",
   metadata = null,
   sessionId = "session-selection",
+  pendingProductSessionId,
   connected = true,
   active = true,
   restoring = false,
@@ -288,6 +303,7 @@ function Harness({
   source?: RuntimeSource | null;
   metadata?: SessionMetadata | null;
   sessionId?: string;
+  pendingProductSessionId?: string;
   connected?: boolean;
   active?: boolean;
   restoring?: boolean;
@@ -316,6 +332,8 @@ function Harness({
           tabId: "tab-selection",
           agentDir: "/workspace",
           sessionId,
+          systemInitInfo: pendingProductSessionId ? { timestamp: '2026-12-19', pendingProductSessionId } : null,
+          adoptMigratedSession: vi.fn().mockResolvedValue(true),
           sessionRuntime: runtime,
           sessionRuntimeSource: source,
           sessionMeta,
@@ -364,6 +382,8 @@ beforeEach(() => {
   mocks.input = null;
   mocks.messageList = null;
   mocks.realPicker = false;
+  mocks.cron.confirm = null;
+  Object.assign(mocks.cron.state, { isEnabled: false, config: null });
   mocks.publishMetadata = null;
   mocks.getInstalledManagedModels.mockResolvedValue({ models: [] });
   mocks.config = {
@@ -408,6 +428,59 @@ beforeEach(() => {
       configSnapshotAt: "2026-11-02T00:00:01Z",
     }),
   );
+});
+
+describe("Chat header", () => {
+  it("opens settings for the session's workspace from the icon and name button", () => {
+    mocks.config.projects[0].displayName = "Mino";
+    const metadata = { ...ownedMetadata(), projectId: "workspace" };
+    render(<Harness metadata={metadata} />);
+
+    const workspace = screen.getByRole("button", { name: "Mino" });
+    fireEvent.mouseEnter(workspace);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(i18n.t("chat:workspaceFiles.directory.openAgentSettings"));
+    fireEvent.click(workspace.querySelector("img")!);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toHaveTextContent("workspace");
+    fireEvent.click(screen.getByRole("button", { name: "Close settings" }));
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Mino"));
+    expect(screen.getByRole("dialog")).toHaveTextContent("workspace");
+  });
+
+  it("does not offer settings for a detached session even if the path matches", () => {
+    render(<Harness metadata={{ ...ownedMetadata(), projectId: null }} />);
+    const folder = screen.getByText("workspace");
+    fireEvent.mouseEnter(folder);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.click(folder);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("uses the shared rename hint and keeps inline title editing", () => {
+    const rename = vi.fn();
+    render(<Harness sessionTitle="Selection" onRenameSession={rename} />);
+
+    const title = screen.getByRole("button", { name: "Selection" });
+    expect(title).not.toHaveAttribute("title");
+    fireEvent.mouseEnter(title);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(i18n.t("chat:shell.sessionTitle.renameTitle"));
+    fireEvent.click(title);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    const input = screen.getByDisplayValue("Selection");
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: "Discard" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(rename).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Selection" }));
+    const reopened = screen.getByDisplayValue("Selection");
+    fireEvent.change(reopened, { target: { value: "Revised" } });
+    fireEvent.keyDown(reopened, { key: "Enter" });
+    expect(rename).toHaveBeenCalledWith("Revised");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 });
 
 describe("Chat execution selection (#685)", () => {
@@ -515,6 +588,69 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.input?.reasoningEffort).toBe(level);
     await act(async () => { await mocks.input?.onSend("follow-up"); });
     expect(mocks.send.mock.calls[0]?.[6]).toBe(level);
+  });
+
+  it('can reset speed before the first accepted turn on a prewarmed real UUID, without inheriting into history', async () => {
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.config.agents = [{
+      id: "agent", name: "Agent", enabled: true, channels: [], runtime: "codex", permissionMode: "auto",
+      runtimePreference: { family: "external", id: "codex" }, runtimeConfig: { source: "system-cli", codexServiceTier: "priority" },
+    }];
+    const sessionId = "session-selection";
+    const view = render(<Harness sessionId={sessionId} pendingProductSessionId="other" source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBeUndefined();
+    expect(mocks.input?.onCodexServiceTierChange).toBeUndefined();
+    view.rerender(<Harness sessionId={sessionId} pendingProductSessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    const metadata = { ...ownedMetadata(), runtimeSource: "system-cli", providerId: undefined,
+      providerExecutionIdentity: undefined, codexServiceTier: "default" };
+    mocks.patchSession.mockResolvedValueOnce(null);
+    mocks.materialize.mockResolvedValueOnce({ sessionId, metadata });
+    await act(async () => { await mocks.input?.onCodexServiceTierChange?.("default"); });
+    expect(mocks.materialize).toHaveBeenCalledWith(expect.objectContaining({
+      pendingSessionId: sessionId, snapshotPatch: { codexServiceTier: "default" },
+    }));
+    expect(mocks.input?.codexServiceTier).toBe("default");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it('patches the real owner during the first turn even before the birth read returns', async () => {
+    const sessionId = "session-selection";
+    const metadata = { ...ownedMetadata(), runtimeSource: "system-cli", providerId: undefined,
+      providerExecutionIdentity: undefined, codexServiceTier: "default" };
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...metadata, ...patch }));
+    render(<Harness sessionId={sessionId} pendingProductSessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />);
+    expect(mocks.input?.codexServiceTier).toBeUndefined();
+    await act(async () => { await mocks.input?.onCodexServiceTierChange?.("priority"); });
+    expect(mocks.patchSession).toHaveBeenCalledWith(sessionId, { codexServiceTier: "priority" }, { type: "tab", id: "tab-selection" });
+    expect(mocks.materialize).not.toHaveBeenCalled();
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(["managed-provider", "system-cli"] as const)("writes %s speed only to this Tab's Session", async runtimeSource => {
+    mocks.realPicker = true;
+    const snapshot = { ...ownedMetadata(), runtimeSource, ...(runtimeSource === "system-cli"
+      ? { providerId: undefined, providerExecutionIdentity: undefined } : {}) };
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path.startsWith("/api/runtime/models")
+      ? Promise.resolve({ models: [{
+        value: chosenModel, displayName: chosenModel, isDefault: true,
+        serviceTiers: [{ id: "priority", name: "Fast", description: "1.5x speed" }],
+      }] }) : get(path));
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...snapshot, ...patch }));
+    render(<Harness metadata={snapshot} sidecarConfigDisposition="adopt" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels?.[0]?.value).toBe(chosenModel));
+    fireEvent.click(await screen.findByTitle("切换模型"));
+    fireEvent.click(await screen.findByText("速度"));
+    await act(async () => { fireEvent.click(await screen.findByText("高速")); });
+    expect(mocks.patchSession.mock.calls.map(([id, patch]) => [id, patch])).toEqual([
+      [snapshot.id, { codexServiceTier: "priority" }],
+    ]);
+    expect(mocks.input?.codexServiceTier).toBe("priority");
+    expect(mocks.patchAgentConfig).not.toHaveBeenCalled();
+    expect(mocks.patchAgentProjectConfig).not.toHaveBeenCalled();
+    expect(mocks.patchProject).not.toHaveBeenCalled();
   });
 
   it("keeps the managed Codex model picker inside the frozen runtime", async () => {
@@ -654,6 +790,34 @@ describe("Chat execution selection (#685)", () => {
     }), { type: "tab", id: "tab-selection" });
   });
 
+  it.each([true, false])("blocks silent fallback from a retired subscription and isolates Anthropic history (stamped=%s)", async stamped => {
+    const direct = { ...apiProvider, id: "anthropic-api", config: { baseUrl: "https://api.anthropic.com" } };
+    mocks.config.providers = [direct, apiProvider];
+    const metadata: SessionMetadata = {
+      ...ownedMetadata("explicit-api-model"), runtime: "builtin", runtimeSource: undefined,
+      configSnapshotAt: stamped ? "2026-11-02T00:00:00Z" : undefined,
+      providerId: "antigravity-sub", providerExecutionIdentity: undefined,
+    };
+    render(<Harness runtime="builtin" source={null} metadata={metadata}
+      historyMessages={[{ id: "previous", role: "user", content: "question", timestamp: new Date(0) }]}
+      sidecarConfigDisposition="push" />);
+    await act(async () => { await mocks.input?.onSend("follow-up"); });
+    expect(mocks.send).not.toHaveBeenCalled();
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: direct.id, model: "explicit-api-model" });
+    });
+    expect(screen.getByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).toBeInTheDocument();
+    expect(mocks.patchSession).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.common.cancel") }));
+    await act(async () => {
+      await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
+    });
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, expect.objectContaining({
+      providerId: apiProvider.id, model: "explicit-api-model",
+    }), { type: "tab", id: "tab-selection" });
+  });
+
   it("still asks before leaving a known SDK history family after a model is retired", async () => {
     const direct = { ...apiProvider, id: "anthropic-api", config: { baseUrl: "https://api.anthropic.com" } };
     mocks.config.providers = [direct, apiProvider];
@@ -668,7 +832,12 @@ describe("Chat execution selection (#685)", () => {
       await mocks.input?.onBuiltinModelSelect?.({ providerId: apiProvider.id, model: "explicit-api-model" });
     });
     expect(screen.getByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.common.cancel") }));
+    expect(screen.queryByText(i18n.t("chat:shell.providerSwitch.newSessionTitle"))).not.toBeInTheDocument();
+    expect(mocks.input?.selectedModel).toBe("retired");
     expect(mocks.patchSession).not.toHaveBeenCalled();
+    expect(mocks.patchProject).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it("waits for the prepared helper Session to finish restoring before consuming its explicit send", async () => {
@@ -1062,6 +1231,60 @@ describe("Chat execution selection (#685)", () => {
     }
   });
 
+  it.each(["system-cli", "managed-provider"] as const)("recovers once from Codex prewarm taking over the %s catalog", async source => {
+    const get = mocks.get.getMockImplementation()!;
+    const models = [{ value: "live", displayName: "Live" }];
+    const catalog = vi.fn()
+      .mockRejectedValueOnce({ status: 409, errorCode: "catalog_invalidated" })
+      .mockResolvedValue({ models });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog(path) : get(path));
+    render(<Harness source={source} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(models));
+    expect(catalog).toHaveBeenCalledTimes(2);
+    expect(catalog.mock.calls[1]).toEqual(catalog.mock.calls[0]);
+    expect(catalog.mock.calls[1][0]).toContain(`source=${source}`);
+    expect(mocks.input?.runtimeModelsError).toBe(false);
+  });
+
+  it.each([
+    ["catalog_invalidated", 2], ["auth_required", 1], ["session_changed", 1], ["cli_failed", 1],
+  ] as const)("surfaces %s without an unbounded retry", async (errorCode, attempts) => {
+    const get = mocks.get.getMockImplementation()!;
+    const catalog = vi.fn().mockRejectedValue({ errorCode });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog() : get(path));
+    render(<Harness source="system-cli" sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.runtimeModelsError).toBe(true));
+    expect(catalog).toHaveBeenCalledTimes(attempts);
+    expect(mocks.input?.runtimeModelsErrorDetail?.code).toBe(errorCode);
+    expect(mocks.input?.runtimeModelsLoading).toBe(false);
+  });
+
+  it("drops Codex rows and late invalidations across Session changes", async () => {
+    const get = mocks.get.getMockImplementation()!;
+    const first = [{ value: "first", displayName: "First" }];
+    const last = [{ value: "last", displayName: "Last" }];
+    let invalidate!: (error: unknown) => void;
+    const pending = new Promise((_resolve, reject) => { invalidate = reject; });
+    const catalog = vi.fn().mockResolvedValueOnce({ models: first })
+      .mockReturnValueOnce(pending).mockResolvedValue({ models: last });
+    mocks.get.mockImplementation(path => path.startsWith("/api/runtime/models?type=codex")
+      ? catalog() : get(path));
+    const tab = (sessionId: string) => <Harness sessionId={sessionId} source="system-cli" sidecarConfigDisposition="push" />;
+    const view = render(tab("first"));
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(first));
+    view.rerender(tab("pending"));
+    await waitFor(() => expect(catalog).toHaveBeenCalledTimes(2));
+    expect(mocks.input?.runtimeModels).toEqual([]);
+    view.rerender(tab("last"));
+    await waitFor(() => expect(mocks.input?.runtimeModels).toEqual(last));
+    await act(async () => { invalidate({ errorCode: "catalog_invalidated" }); });
+    expect(catalog).toHaveBeenCalledTimes(3);
+    expect(mocks.input?.runtimeModels).toEqual(last);
+    expect(mocks.input?.runtimeModelsError).toBe(false);
+  });
+
   it("shows catalog loading again on reconnect while keeping available CLI models", async () => {
     const get = mocks.get.getMockImplementation()!;
     const models = [{ value: "cli-model", displayName: "CLI model" }];
@@ -1252,6 +1475,307 @@ describe("Chat execution selection (#685)", () => {
     expect(screen.getByTestId("model")).toHaveTextContent(futureModel);
   });
 
+  it.each(["replace", "unmount", "background"] as const)(
+    "checks the launch owner after waiting for launcher configuration (%s)", async action => {
+      const { loadAppConfig } = await import("@/config/configService");
+      let resume!: () => void;
+      vi.mocked(loadAppConfig).mockImplementationOnce(() => new Promise(resolve => {
+        resume = () => resolve(mocks.config.config);
+      }));
+      const initialMessage: InitialMessage = {
+        ...launchMessage(),
+        mcpEnabledServers: ["launcher-only"],
+        sessionQuotes: [{ kind: "session", sessionId: "history", title: "Earlier chat" }],
+        images: [{ id: "image", source: "attachment_ref", relativePath: "pending-tab/image.png",
+          file: new File([], "image.png", { type: "image/png" }), preview: "" }],
+      };
+      const view = render(<Harness initialMessage={initialMessage} />);
+      await waitFor(() => expect(resume).toBeDefined());
+      if (action === "unmount") view.unmount();
+      else if (action === "replace") view.rerender(<Harness sessionId="next-session" />);
+      else view.rerender(<Harness initialMessage={initialMessage} active={false} />);
+      await act(async () => resume());
+      const pushed = mocks.post.mock.calls.some(([path, body]) =>
+        path === "/api/mcp/set" && (body as { selectedIds?: string[] }).selectedIds?.includes("launcher-only"));
+      expect(mocks.send).toHaveBeenCalledTimes(action === "background" ? 1 : 0);
+      expect(pushed).toBe(action === "background");
+    },
+  );
+
+  it("passes a quote-only launcher draft to the first desktop message", async () => {
+    const sessionQuotes = [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }];
+    render(
+      <Harness source="managed-provider" initialMessage={{ ...launchMessage(), text: "", sessionQuotes }} />,
+    );
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("");
+    expect(mocks.send.mock.calls[0]?.[15]).toEqual(sessionQuotes);
+  });
+
+  it.each([true, false])("retains the launch task only if creation committed (committed=%s)", async committed => {
+    const { useCronTask } = await import("@/hooks/useCronTask");
+    const real = await vi.importActual<typeof import("@/hooks/useCronTask")>("@/hooks/useCronTask");
+    const client = await import("@/api/cronTaskClient");
+    const create = vi.spyOn(client, "createAndStartCronTask");
+    const cron = { taskKind: "cron" as const, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "new_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    const task = { ...cron, id: "committed", sessionId: "session-selection", workspacePath: "/workspace",
+      prompt: initialMessage.text, status: "stopped" as const, executionCount: 0, createdAt: "2026-12-19T00:00:00Z" };
+    if (committed) create.mockResolvedValue({ task, error: "scheduler failure" });
+    else create.mockRejectedValue(new Error("not created"));
+    try {
+      const consumed = vi.fn();
+      await vi.mocked(useCronTask).withImplementation(real.useCronTask, async () => {
+        const view = render(<Harness initialMessage={initialMessage} onInitialMessageConsumed={consumed} />);
+        await waitFor(() => expect(consumed).toHaveBeenCalledOnce());
+        expect(create).toHaveBeenCalledOnce();
+        if (committed) expect(mocks.input?.cronTask).toMatchObject({ status: "stopped" });
+        else expect(mocks.input?.cronTask).toBeNull();
+        await act(async () => { await mocks.input?.onSend("follow-up"); });
+        expect(create).toHaveBeenCalledTimes(committed ? 1 : 2);
+        expect(mocks.send).toHaveBeenCalledTimes(committed ? 1 : 0);
+        view.unmount();
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  it.each([null, "running", "stopped"] as const)("keeps an uncommitted schedule with its prompt (replacement task=%s)", async replacement => {
+    mocks.realPicker = true;
+    const { useCronTask } = await import("@/hooks/useCronTask");
+    const real = await vi.importActual<typeof import("@/hooks/useCronTask")>("@/hooks/useCronTask");
+    const client = await import("@/api/cronTaskClient");
+    let reject!: (error: Error) => void;
+    const create = vi.spyOn(client, "createAndStartCronTask").mockImplementationOnce(
+      () => new Promise((_, fail) => { reject = fail; }),
+    );
+    const cron = { taskKind: "cron" as const, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "single_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    try {
+      await vi.mocked(useCronTask).withImplementation(real.useCronTask, async () => {
+        const view = render(<Harness initialMessage={initialMessage} />);
+        await waitFor(() => expect(reject).toBeDefined());
+        const composer = view.container.querySelector("textarea")!;
+        fireEvent.change(composer, { target: { value: "Later draft" } });
+        await act(async () => reject(new Error("not created")));
+        expect(composer).toHaveValue("Later draft");
+        expect(mocks.input?.cronModeEnabled).toBe(false);
+        if (replacement) {
+          const task = { ...cron, id: "second", sessionId: "session-selection", workspacePath: "/workspace",
+            prompt: "Later draft", status: replacement, executionCount: 0, createdAt: "2026-12-19T00:00:00Z" };
+          create.mockResolvedValueOnce({ task, error: null });
+          await act(async () => { await mocks.cron.confirm!({ ...cron }); });
+          await act(async () => { await mocks.input?.onSend("Later draft"); });
+          expect(mocks.input?.cronTask).toMatchObject({ id: task.id });
+        }
+        fireEvent.change(composer, { target: { value: "" } });
+        const restore = screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+        fireEvent.click(restore);
+        if (replacement === "running") {
+          expect(mocks.input?.cronTask).toMatchObject({ id: "second" });
+          expect(composer).toHaveValue("");
+          expect(restore).toBeVisible();
+          expect(create).toHaveBeenCalledTimes(2);
+          return;
+        }
+        expect(composer).toHaveValue(initialMessage.text);
+        expect(mocks.input?.cronModeEnabled).toBe(true);
+        expect(mocks.input?.cronConfig).toMatchObject({ taskKind: "cron", intervalMinutes: 10 });
+        expect(create).toHaveBeenCalledTimes(replacement ? 2 : 1);
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  it.each(["goal", "cron"] as const)("starts a launcher %s without relying on the next render", async taskKind => {
+    const cron = { taskKind, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "single_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    render(<Harness initialMessage={initialMessage} />);
+    await waitFor(() => expect(mocks.cron.enableCronMode).toHaveBeenCalledOnce());
+    if (taskKind === "goal") {
+      expect(mocks.goal.start).toHaveBeenCalledWith(expect.objectContaining({ taskKind }), initialMessage.text);
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    } else {
+      expect(mocks.cron.startTask).toHaveBeenCalledWith(initialMessage.text);
+      expect(mocks.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["goal", "cron"] as const)("preserves a canceled %s draft and resends only the failed row", async taskKind => {
+    Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind } });
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "failed", role: "user", timestamp: new Date(), deliveryStatus: "failed", content: "earlier",
+      desktopQuery: { visibleText: "earlier", sessionQuotes: [{ kind: "session", sessionId: "source", title: "Original" }] },
+    }]} />);
+    await act(async () => { mocks.messageList?.onRetry?.("failed"); });
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("failed");
+    expect(mocks.send.mock.calls[0]?.[15]?.[0].sessionId).toBe("source");
+    expect(mocks.goal.start).not.toHaveBeenCalled();
+    expect(mocks.cron.startTask).not.toHaveBeenCalled();
+    if (taskKind === "goal") mocks.goal.start.mockResolvedValueOnce(null);
+    else mocks.cron.startTask.mockResolvedValueOnce(false);
+    await act(async () => {
+      expect(await mocks.input?.onSend("later")).toBe(false);
+    });
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it.each(["", "same text", "updated reply"])("distinguishes new references from an unconfirmed draft (%s)", async text => {
+    const source = { sessionId: "earlier", title: "Earlier chat" };
+    const original = text === "updated reply"
+      ? { ...source, kind: "message" as const, role: "assistant" as const, messageId: "answer",
+          fingerprint: "a".repeat(64), excerpt: "Stream" }
+      : { ...source, kind: "session" as const };
+    const replacement = original.kind === "message"
+      ? { ...original, fingerprint: "b".repeat(64), excerpt: "Stream finished" }
+      : { ...original, sessionId: "later" };
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "lost", role: "user", timestamp: new Date(), deliveryStatus: "failed", deliveryUnconfirmed: true,
+      content: text, desktopQuery: { visibleText: text, sessionQuotes: [original] },
+    }]} />);
+    await act(async () => { await mocks.input?.onSend(text, undefined, undefined, { sessionQuotes: [replacement] }); });
+    expect(mocks.send.mock.calls[0]?.[15]).toEqual([replacement]);
+    expect(mocks.send.mock.calls[0]?.[12]).toBeUndefined();
+    await act(async () => { await mocks.input?.onSend(text, undefined, undefined, { sessionQuotes: [original] }); });
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("blocks a schedule when the composer holds a restored quote", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    render(<Harness source="managed-provider" initialMessage={initialMessage} />);
+    expect(await screen.findByText("Earlier chat")).toBeVisible();
+    await act(async () => { await mocks.cron.confirm!({ taskKind: "cron" }); });
+    expect(mocks.cron.enableCronMode).not.toHaveBeenCalled();
+    expect(mocks.toast.warning).toHaveBeenCalled();
+    expect(screen.getByText("Earlier chat")).toBeVisible();
+  });
+
+  it("warns for the currently shared primary and hides quoting for a staged schedule or former primary", async () => {
+    vi.stubGlobal("__TAURI__", {});
+    try {
+      mocks.config.projects[0].agentId = "personal";
+      const personal = { id: "personal", name: "Agent", enabled: true, channels: [],
+        permissionMode: "auto" as const, primarySessionId: "session-selection",
+        primarySessionImBindings: [{ channelId: "test", sessionKey: "dm" }] };
+      mocks.config.config.agents = [personal];
+      const view = render(<Harness metadata={ownedMetadata()} />);
+      expect(mocks.input?.historyQuoteMode).toBe("shared");
+      Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind: "cron" } });
+      view.rerender(<Harness metadata={ownedMetadata()} />);
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      await act(async () => {
+        const sessionQuotes = [{ kind: "session" as const, sessionId: "earlier", title: "Earlier chat" }];
+        expect(await mocks.input?.onSend("schedule", undefined, undefined, { sessionQuotes })).toBe(false);
+      });
+      expect(mocks.toast.warning).toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      Object.assign(mocks.cron.state, { isEnabled: false, config: null });
+      mocks.config.config.agents = [{ ...personal, primarySessionId: "other" }];
+      act(() => { mocks.publishMetadata!({ ...ownedMetadata(), historyScope: "primary" }); });
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      const delegated = { ...ownedMetadata(), origin: { kind: "session-inbox", surface: "session_send" } as const };
+      act(() => { mocks.publishMetadata!(delegated); });
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      act(() => { mocks.publishMetadata!({ ...delegated, historyScope: "personal" }); });
+      expect(mocks.input?.historyQuoteMode).toBe("personal");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("restores the launcher quote and text in the composer when the first message is rejected", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    render(<Harness source="managed-provider" initialMessage={initialMessage} />);
+    expect(await screen.findByText("Earlier chat")).toBeVisible();
+    expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("recovers the original launcher draft without overwriting later edits", async () => {
+    mocks.realPicker = true;
+    const { loadAppConfig } = await import("@/config/configService");
+    let reject!: (error: Error) => void;
+    vi.mocked(loadAppConfig).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const initialMessage = { ...launchMessage(), mcpEnabledServers: ["slow"],
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Original quote" }],
+      images: [{ id: "launch-image", file: new File([], "launch.png", { type: "image/png" }), preview: "launch.png" }],
+    };
+    function Owner() {
+      const [launch, setLaunch] = useState<InitialMessage | undefined>(initialMessage);
+      return <Harness initialMessage={launch} onInitialMessageConsumed={() => setLaunch(undefined)} />;
+    }
+    const view = render(<Owner />);
+    await waitFor(() => expect(reject).toBeDefined());
+    const composer = view.container.querySelector("textarea")!;
+    expect(composer.readOnly).toBe(false);
+    fireEvent.change(composer, { target: { value: "Later draft" } });
+    await act(async () => reject(new Error("config unavailable")));
+    const restore = screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+    fireEvent.click(restore);
+    expect(composer).toHaveValue("Later draft");
+    expect(screen.queryByText("Original quote")).toBeNull();
+    fireEvent.change(composer, { target: { value: "" } });
+    fireEvent.click(restore);
+    expect(restore).not.toBeInTheDocument();
+    expect(screen.getByText("Original quote")).toBeVisible();
+    expect(view.container.querySelector('img[src="launch.png"]')).toBeTruthy();
+    expect(composer).toHaveValue(initialMessage.text);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["cron", "goal"] as const)("starts a %s instead of retrying an unconfirmed message with the same prompt", async taskKind => {
+    Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind } });
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "lost", role: "user", timestamp: new Date(), deliveryStatus: "failed", deliveryUnconfirmed: true, content: "same",
+    }]} />);
+    await act(async () => { await mocks.input?.onSend("same"); });
+    if (taskKind === "goal") {
+      expect(mocks.goal.start).toHaveBeenCalledWith(expect.objectContaining({ taskKind }), "same");
+      expect(mocks.send).toHaveBeenCalledOnce();
+      expect(mocks.send.mock.calls[0]?.[12]).toBeUndefined();
+    } else {
+      expect(mocks.cron.startTask).toHaveBeenCalledExactlyOnceWith("same");
+      expect(mocks.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it("leaves a new draft alone when an already submitted launch fails late", async () => {
+    mocks.realPicker = true;
+    let fail!: () => void;
+    mocks.send.mockImplementationOnce((...args) => {
+      args[14]?.();
+      return new Promise<boolean>(resolve => { fail = () => resolve(false); });
+    });
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    const consumed = vi.fn();
+    const view = render(<Harness source="managed-provider" initialMessage={initialMessage} onInitialMessageConsumed={consumed} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    const composer = view.container.querySelector("textarea")!;
+    fireEvent.change(composer, { target: { value: "Next draft" } });
+    await act(async () => fail());
+    expect(composer).toHaveValue("Next draft");
+    expect(screen.queryByText("Earlier chat")).toBeNull();
+    expect(consumed).toHaveBeenCalledOnce();
+  });
+
   it("waits for the launch runtime source, then sends once without waiting for metadata", async () => {
     const initialMessage = launchMessage();
     const view = render(
@@ -1424,6 +1948,27 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send.mock.calls[0]?.[2]).toBe(permission);
     },
   );
+
+  it('ignores an earlier adoption after the same Session starts adopting again', async () => {
+    const reads: Array<(snapshot: unknown) => void> = [];
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation((path: string) => path === '/api/session/config'
+      ? new Promise(resolve => reads.push(resolve)) : get(path));
+    const adopted = vi.fn();
+    const view = (state: 'adopt' | 'pending') => <Harness metadata={ownedMetadata()}
+      sidecarConfigDisposition={state} onSidecarConfigAdopted={adopted} />;
+    const tab = render(view('adopt'));
+    tab.rerender(view('pending'));
+    tab.rerender(view('adopt'));
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]({ ...ownedMetadata(laterModel), success: true }));
+    expect(adopted).not.toHaveBeenCalled();
+    await act(async () => reads[1]({ ...ownedMetadata(chosenModel), success: true }));
+    expect(adopted).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByText('Send'));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[3]).toBe(chosenModel);
+  });
 
   it('keeps the native default intent when adopting a running system Codex session', async () => {
     const get = mocks.get.getMockImplementation()!;
@@ -1798,6 +2343,27 @@ describe("Chat execution selection (#685)", () => {
 
     await waitFor(() => expect(view.container.querySelector("textarea")).toHaveValue(expectedDraft));
     expect(mocks.post).toHaveBeenCalledWith("/chat/rewind", { userMessageId: "user-turn" });
+  });
+
+  it("keeps failed inputs individually retryable after choosing an earlier rewind boundary", async () => {
+    const { NATIVE_RESUME_BOUNDARY_MESSAGE } = await import("../../shared/nativeResumeBoundary");
+    const historyMessages: TabContextValue["historyMessages"] = [
+      { id: "original", role: "user", content: "original", timestamp: new Date(0) },
+      { id: "reply", role: "assistant", content: "reply", timestamp: new Date(1) },
+      { id: "unsent", role: "user", content: "prepared", desktopQuery: { visibleText: "Question" },
+        timestamp: new Date(2), deliveryStatus: "failed" },
+      { id: "other", role: "user", content: "Another", timestamp: new Date(3), deliveryStatus: "failed" },
+    ];
+    const view = render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages} agentError={NATIVE_RESUME_BOUNDARY_MESSAGE} />);
+    expect(screen.queryByRole("button", { name: i18n.t("chat:shell.agentError.resend") })).toBeNull();
+    act(() => { mocks.messageList?.onRewind?.("original"); });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.codexRewind.confirm") }));
+    await waitFor(() => expect(mocks.setAgentError).toHaveBeenCalledWith(null));
+    view.rerender(<Harness metadata={ownedMetadata()} historyMessages={historyMessages.slice(2)} />);
+    act(() => { mocks.messageList?.onRetry?.("unsent"); });
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("Question");
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("unsent");
   });
 
   it("resends the original input of an undelivered prepared query", async () => {

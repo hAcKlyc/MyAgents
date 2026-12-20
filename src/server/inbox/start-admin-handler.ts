@@ -300,6 +300,7 @@ export async function handleAdminSessionStart(
   callerSessionId: string,
   body: AdminSessionStartRequest,
   sourceKind: 'internal-session' | 'external-cli',
+  historyScope?: string,
 ): Promise<{ status: number; response: AdminSessionStartResponse }> {
   let agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
   const startsWorker = body.worker !== undefined;
@@ -801,6 +802,7 @@ export async function handleAdminSessionStart(
           agentId,
           workspacePath: identity.workspacePath,
           sourceKind,
+          historyScope,
           ...(sourceKind === 'internal-session'
             ? {
                 fromSessionId: callerSessionId,

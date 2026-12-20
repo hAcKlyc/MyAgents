@@ -55,8 +55,8 @@ Rust `ensure_launcher()` 在三个边界调用：
 
 `ADMIN_AGENT_VERSION`（管理 `bundled-agents/myagents_helper/`）与 `SYSTEM_SKILLS_VERSION`（管理版本化系统 Skill）独立于 CLI bundle 生命周期；CLI 契约变化影响 Agent 使用方式时同步更新 `bundled-skills/myagents-cli/SKILL.md` 并递增 `SYSTEM_SKILLS_VERSION`。
 
-- **系统 Skill 清单**：`SYSTEM_SKILLS`（版本化安装集合）与 `REQUIRED_SYSTEM_SKILLS`（不可关闭的必选子集）以 `src/shared/systemSkills.ts` 为单一定义，Rust `src-tauri/src/workspace_files/skills_config.rs` 维护受跨语言测试锁定的镜像。用户级系统 Skill 内容由应用只读持有，启停权独立控制（必选项禁用返回 409）；项目级同名实体 Skill 仍归项目所有。
-- **格式规范与加载校验**：Skill frontmatter 以 `metadata.author` 为规范字段（`src/shared/slashCommands.ts` 兼容读取旧顶层 `author` / `Author`，保存统一写回 `metadata.author`）。Task 讨论 Skill 的内容校验在统一换行符（CRLF → LF）后按 UTF-8 文本计算；Runtime 扩展资源仍校验原始字节。系统同步后由 Node `global-skill-inventory.ts` 统一扫描全局 Skill 完整性，强冲突项保留磁盘但不加载，必选项缺失或受阻则拒绝启动 Runtime（详见 [`pit_of_success.md`](pit_of_success.md#system-skill-sync)）。
+- **系统 Skill 清单**。Rust [`SYSTEM_SKILLS`](../../src-tauri/src/commands.rs) 定义版本化安装集合，[Node 初始化](../../src/server/index.ts)按同名清单跳过这些目录。[`REQUIRED_SYSTEM_SKILLS`](../../src/shared/systemSkills.ts) 定义不可关闭的必选子集，Rust [配置读写](../../src-tauri/src/workspace_files/skills_config.rs)维护受跨语言测试校验的镜像。应用管理用户级系统 Skill 的内容，禁用必选项返回 409。项目级同名实体 Skill 仍归项目所有。
+- **格式规范与加载校验**：Skill frontmatter 以 `metadata.author` 为规范字段（`src/shared/slashCommands.ts` 兼容读取旧顶层 `author` / `Author`，保存统一写回 `metadata.author`）。Task 讨论 Skill 的内容校验在统一换行符（CRLF → LF）后按 UTF-8 文本计算；Runtime 扩展资源仍校验原始字节。Node 检查全局 Skill 的[完整性](pit_of_success.md#system-skill-sync)，保留冲突文件并排除受阻候选。需要特定系统 Skill 的请求另行校验，缺失时拒绝依赖它的轮次。
 - **已下线的内置 Cuse MCP**：旧 `__bundled_cuse__` 内置 MCP 已移除，由 `isRetiredBundledMcpServer` 在目录与启动配置中过滤（不跨模块改写旧配置文件）；桌面控制能力改由可关闭的系统 Skill + 独立 CLI 提供，详见 [`cuse_bundle.md`](cuse_bundle.md)。
 
 ## 执行入口、端口选择与双轨鉴权
@@ -79,9 +79,17 @@ Windows 端因 `windows_subsystem = "windows"` 隐藏控制台，CLI 模式先�
 
 所有 `/api/admin/*` 请求先经统一调用方校验，再进入具体处理器：
 
-1. **内部能力令牌（`MYAGENTS_INTERNAL_CLI_TOKEN`）**：应用启动时生成进程级随机令牌，自动注入 Global/Session Sidecar、内嵌终端与受管 Runtime，保留全部 CLI 能力（含未向外部开放的内部子命令与 `internalCliFlags.ts` 标志）。Rust Management API 与目标 Sidecar 的内部端点同样校验该进程令牌。
+1. **内部能力令牌（`MYAGENTS_INTERNAL_CLI_TOKEN`）**：应用启动时生成随机管理令牌。Session Sidecar 为受管 Runtime 派生绑定进程 ID 和代次的 HMAC 凭据，Rust 在同一锁内为已就绪 Session 的内嵌终端解析端口与凭据。无绑定终端只使用 Global CLI 凭据。管理 API 与目标内部端点校验宿主管理令牌。
 2. **外部 Bearer 令牌（`MYAGENTS_API_TOKEN`）**：默认关闭，由 Rust 在 `config.json.externalCliAccess` 锁内管理开关与单枚令牌（不向普通 `AppConfig` 或 `config get/set` 暴露，仅「设置 → 外部调用」可查看、复制、重置与启停）。设置页提供的「发给其他 AI 的提示词」展示 `<token>` 占位，仅在点击复制且功能开启时即时填入真实令牌；外部指南同步若遇父目录为符号链接/reparse point 则直接拒绝并标记 `skillReady = false`。外部调用仅允许访问 `src/shared/externalCliCapabilities.ts` 中登记的静态公开路由与参数，不接受任何自报的 Session / Agent 身份。
 3. **Session 作用域校验**：带 Session 身份的 CLI 为每个请求附加 `x-myagents-session-id`，由 Sidecar 经 `SessionEngine.currentSessionContext()` 与 `cli-session-scope.ts` 统一核对（与 Renderer 日志关联头 `x-myagents-log-session-id` 完全独立）；Session 与 Global 路由错配在业务逻辑前直接拒绝。
+
+### Session 历史读取
+
+`session-history.ts` 在分流前统一校验 `session list/get/search`。内部调用必须携带匹配当前 Session 的头和进程凭据，向 Rust 核对存活代次、当前聊天绑定与任务来源。外部授权可指定实际 Agent 或 Session，无默认工作区。工作区优先 `projectId`，仅缺字段且主路径唯一的旧记录使用路径。群聊、独立私聊及委派工作按来源交集过滤，无法证明归属的历史对受限调用不可用。列表先过滤再截取，未知与无权访问的 ID 使用相同错误。
+
+`search` 返回索引快照中的分组摘录。来源 Sidecar 用 AES-GCM 保护续页目标和目标端随机句柄，并绑定调用身份。每次续页都要重新准入，重启后重新首搜。`get` 仍通过活跃 owner 或持久历史读取，`before/after` 排除锚点，`around` 包含锚点，`around + offset` 按公开正文码点读取一个窗口。历史搜索的 JSON 采用紧凑输出，整页限制 12 KiB。
+
+应用内分组和子命令帮助由 `admin-api.ts::handleHelp` 提供。外部调用的离线帮助由 `myagents.ts::publicCliHelp` 读取 `externalCliCapabilities.ts` 中的公开契约。修改历史检索或回读参数时，两种帮助均须核对，尤其是外部首搜必选目标与游标续页的区别。
 
 ## 请求协议、错误处理与输出规范
 
@@ -120,7 +128,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 | `/api/admin/model/*` | 模型 Provider 定义管理、密钥设置、连通校验与默认切换 |
 | `/api/admin/agent/*` | Agent 身份与模板发现、创建/归档/移除、配置修改、渠道管理与网络目录/诊断 |
 | `/api/admin/runtime/*`、`/api/admin/diagnose/runtime` | 跨 Runtime 列表、能力描述与自诊断（`codex` / `dsh`） |
-| `/api/admin/session/*` | 跨 Session 发现、启动、发消息、读记录、状态查询、观察管理与工作 Agent 预设 |
+| `/api/admin/session/*` | 跨 Session 发现、历史检索、定位回读、启动、发消息、状态查询、观察管理与工作 Agent 预设 |
 | `/api/admin/goal/*` | 当前 Session 的 Goal Mode 查询、创建与终态更新 |
 | `/api/admin/task/*`、`/api/admin/cron/*` | Task 中心全生命周期、Trigger 校验/测试、评论、通知管理及旧 Cron 兼容转发 |
 | `/api/admin/record/*`、`/api/admin/thought/*` | Record 增删查（`thought/*` 仅作历史兼容映射） |
@@ -130,7 +138,6 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 | `/api/admin/skill/*` | Skills 列表、详情、安装、卸载、启停与 `~/.claude/skills/` 同步 |
 | `/api/admin/cc-plugin/*` | Claude Plugin 安装、卸载、列表与全局启停 |
 | `/api/admin/plugin/*` | OpenClaw 第三方渠道插件安装、卸载与列表 |
-| `/api/admin/tool/*` | 用户自定义 CLI 工具注册表（受实验开关门控） |
 | `/api/admin/im/*` | 渠道发现、显式消息/媒体发送与心跳唤醒 |
 | `/api/admin/space/*` | Cloud Space 空间、Issue、Goal、评论、认领与附件操作 |
 | `/api/admin/readme/*` | 外部 Runtime 渐进式文档读取（`task` / `cron` / `im` / `widget` / `thought`） |
@@ -168,7 +175,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 本节仅记录跨命令路由与 CLI 自身接入边界，各业务域完整架构请参阅对应专题文档：
 
-- **Session 协作、工作 Agent 与 AgentNet**：`session list/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
+- **Session 协作、工作 Agent 与 AgentNet**：`session list/search/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
 - **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（含 `trigger validate/test`、`check-now`、`run-now`、`start/stop/runs/comments/comment`，已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
 
 <a id="task-通知"></a>
@@ -176,10 +183,10 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理工作区的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
 
-- **Record 与官方内置工具（AnyDoc / Speech / Vision / 用户工具注册表）**：
+- **Record 与官方内置工具（AnyDoc / Speech / Vision）**：
   - `myagents record`（`list/get/create/delete`）为统一入口，`get` 返回含正文的完整记录，`delete` 先取消关联转写再经 Rust `RecordStore` 删除；`myagents thought` 仅作历史兼容保留。
   - `myagents anydoc`（`convert/status/wait/cancel/list`）与 `myagents speech`（`transcribe/status/wait/cancel/list`）均为官方稳定异步命令组：`wait` 是 CLI 端有界退避轮询（Ctrl-C 退出 130 不取消后台任务）；`anydoc` 文本输出以 `output.artifactAvailable` 为准；`speech` 严格绑定当前 Session 与工作区（不接受外部传入 scope 参数，由 Rust 凭 Sidecar 代次冻结，详见 [`document_processing.md`](document_processing.md) 与 [`recording_and_speech_recognition.md`](recording_and_speech_recognition.md)）。
-  - `myagents vision` 为官方读图工具（仅接受当前工作区内图片与 `--prompt-file`，不受用户工具实验开关限制）。用户注册工具 `myagents tool *` 与 `tool-creator` Skill 受 `config.cliToolRegistryEnabled` 实验室开关控制（默认关闭，禁止通用 `config set` 修改）。
+  - `myagents vision` 为官方读图工具，仅接受当前工作区内图片与 `--prompt-file`。
 - **渠道消息发送（`myagents im`）**：`im channels` 返回当前 Agent 连接能力与默认目标；`im send-message` 接受且仅接受单一 `--input-json` 或 `--input-file`（`-` 为 stdin，旧 `send-media` 转发同一 handler），全 Runtime 共用同一校验与 Rust 跨会话交接链路，详见 [`im_integration_architecture.md`](im_integration_architecture.md#53-渠道发送模式与显式发送)。
 
 <a id="cloud-space-cli-身份与错误边界"></a>
@@ -196,7 +203,7 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
 
 ```text
 优先级顺序（前置插入并去重继承路径，防止旧同名命令遮蔽）：
-  1. ~/.myagents/bin                → 官方 myagents 启动器与用户注册工具 shim（最高优先）
+  1. ~/.myagents/bin                → 官方 myagents 启动器（最高优先）
   2. getSystemNodeDirs()            → 用户本机 Node.js（优先确保 npm 兼容）
   3. bundledNodeDir                 → 应用内置 Node.js（回退保障）
   4. ~/.myagents/npm-global/bin     → MyAgents 推荐的 AI 自装 CLI 落点
@@ -204,6 +211,8 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
                                       Windows: ~/.bun/bin、Program Files / LocalAppData 下的 Git\cmd
   6. 继承的系统 PATH（去重后追加）
 ```
+
+**旧版工具兼容**。升级时将识别出的旧内置 `tool-creator` 移至 `~/.myagents/retired-skills/`，保留同名用户技能。旧安装目录残留的退役技能不会重新分发。应用不再读取旧注册表或向新会话注入工具描述。保留用户的 `~/.myagents/tools/`、已有启动器及其依赖的 `config.json` 中的 `cliToolEnv`。通用配置命令继续对该字段脱敏并禁止修改。
 
 **Windows 路径差异**：环境变量键使用 `Path`（POSIX 为 `PATH`），分隔符为 `;`（POSIX 为 `:`），去重比较忽略大小写。会话环境只注入 `MYAGENTS_NPM_GLOBAL_PREFIX`，不设置全局 `npm_config_prefix` / `PREFIX`，避免触发 nvm 兼容警告。
 

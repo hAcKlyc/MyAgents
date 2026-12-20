@@ -68,7 +68,10 @@ describe('external transcript persistence owner', () => {
 
   it('truncates only the proven unadmitted DSH retry target', async () => {
     const desktopQuery = { visibleText: 'target', primaryContext: { kind: 'floating-context' as const, input: { appName: 'Editor', selectedText: 'context' } } };
-    setExternalSessionMessages('session-a', [message('prior'), { ...message('target'), desktopQuery }], cursor(2));
+    const historyScope = 'peer:' + 'a'.repeat(64);
+    setExternalSessionMessages('session-a', [
+      message('prior'), { ...message('target'), desktopQuery, metadata: { source: 'desktop', historyScope } },
+    ], cursor(2));
     vi.mocked(mutateSessionTranscript).mockResolvedValueOnce({
       ok: true,
       action: 'replaced',
@@ -79,6 +82,7 @@ describe('external transcript persistence owner', () => {
       success: true,
       content: 'target',
       desktopQuery,
+      retryHistoryScope: historyScope,
     });
     expect(mutateSessionTranscript).toHaveBeenCalledWith(
       'session-a',

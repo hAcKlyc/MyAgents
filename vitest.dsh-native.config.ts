@@ -16,9 +16,12 @@ export default defineConfig({
     name: 'selected-dsh-native-test-contract',
     enforce: 'pre',
     resolveId(id) {
-      if (id.endsWith('/contracts/myagents-dsh/public-contract.generated')) {
-        return resolve(resourceRoot, 'integrated-runtimes/dsh/contracts/public-contract.generated.ts');
-      }
+      // protocol-types checks the generated client against both metadata files.
+      // All three must come from the same selected Runtime, even across protocol upgrades.
+      const contract = id.match(/\/contracts\/myagents-dsh\/(public-contract\.generated|protocol-meta\.json|batch-1-candidate-profile-v1\.json)$/)?.[1];
+      if (!contract) return;
+      const file = contract === 'public-contract.generated' ? `${contract}.ts` : contract;
+      return resolve(resourceRoot, 'integrated-runtimes/dsh/contracts', file);
     },
   }],
   test: {

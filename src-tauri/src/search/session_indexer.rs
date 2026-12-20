@@ -9,7 +9,6 @@ use crate::perf_trace::{elapsed_ms, emit_perf_trace, trace_start, PerfTrace, Per
 use crate::session_transcript::{self, Transcript};
 use crate::ulog_warn;
 use crate::utils::bom::strip_bom;
-use crate::utils::system_reminder::strip_leading_system_reminder;
 
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
@@ -18,6 +17,8 @@ use super::searcher::{SessionSearchHit, SessionSearchResult};
 use super::tokenizer;
 use super::util::{byte_to_utf16, ceil_char_boundary, floor_char_boundary};
 
+#[path = "session_history.rs"]
+pub(super) mod history;
 #[path = "session_query.rs"]
 mod query;
 
@@ -48,6 +49,7 @@ pub struct SessionIndex {
 }
 
 struct SessionIndexState {
+    history_pages: StdMutex<HashMap<String, history::Snapshot>>,
     searches: StdMutex<HashMap<String, std::sync::Arc<query::SearchSnapshot>>>,
     index: Index,
     reader: IndexReader,
@@ -253,6 +255,7 @@ impl SessionIndexState {
             .map_err(|e| tantivy_error("Failed to create index reader", e))?;
 
         Ok(Self {
+            history_pages: StdMutex::new(HashMap::new()),
             searches: StdMutex::new(HashMap::new()),
             index,
             reader,
@@ -343,10 +346,11 @@ impl SessionIndexState {
             }
             match source::read(data, id, meta, metadata, matching, cursors) {
                 Ok(None) => {}
-                Ok(Some((stamp, change))) => {
+                Ok(Some((mut stamp, change))) => {
                     let existed = manifest.contains_key(id);
-                    let full =
-                        self.apply_change(writer, cursors, meta, change, existed, started)?;
+                    let full = self.apply_change(
+                        writer, cursors, meta, change, existed, started, &mut stamp,
+                    )?;
                     if full {
                         stats.rebuilt += 1;
                     } else {
@@ -399,6 +403,7 @@ impl SessionIndexState {
         change: source::Change,
         existed: bool,
         started: std::time::Instant,
+        stamp: &mut source::Stamp,
     ) -> Result<bool, String> {
         let id = meta["id"].as_str().ok_or("Missing session ID")?;
         let full = match &change {
@@ -412,13 +417,44 @@ impl SessionIndexState {
         } else {
             delete_message(writer, &self.fields, id, &format!("{id}_title"))?;
         }
-        index_message(writer, &self.fields, meta, None)?;
+        index_message(writer, &self.fields, meta, None, None, 0)?;
         match change {
             source::Change::Legacy { lines, .. } => {
-                for line in lines.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    match serde_json::from_str(line) {
-                        Ok(message) => index_message(writer, &self.fields, meta, Some(&message))?,
-                        Err(e) => ulog_warn!("[search] Invalid legacy message for {}: {}", id, e),
+                let cursor = stamp.legacy.get_or_insert_with(Default::default);
+                for line in lines.lines() {
+                    let position = cursor.next_line;
+                    cursor.next_line += 1;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<serde_json::Value>(line) {
+                        Ok(message) => {
+                            stamp.unreadable |= history::damaged(&message);
+                            if message["role"] != "assistant" || message["turnId"].is_string() {
+                                cursor.root = (message["role"] == "user"
+                                    && !message["turnId"].is_string()
+                                    && !message["content"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .trim_start()
+                                        .starts_with("<system-reminder>"))
+                                .then(|| message["id"].as_str().map(str::to_owned))
+                                .flatten();
+                            }
+                            index_message(
+                                writer,
+                                &self.fields,
+                                meta,
+                                Some(&message),
+                                cursor.root.as_deref(),
+                                position,
+                            )?;
+                        }
+                        Err(e) => {
+                            cursor.root = None;
+                            stamp.unreadable = true;
+                            ulog_warn!("[search] Invalid legacy message for {}: {}", id, e);
+                        }
                     }
                 }
                 let name = if full {
@@ -439,17 +475,32 @@ impl SessionIndexState {
                 touched,
             } => {
                 let messages = &transcript.projection.messages;
+                stamp.unreadable |= messages.values().any(|m| history::damaged(m));
+                let order: HashMap<_, _> = transcript
+                    .projection
+                    .order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (id.as_str(), i))
+                    .collect();
+                let index_one = |writer: &mut IndexWriter, message: &serde_json::Value| {
+                    let pos = order
+                        .get(message["id"].as_str().unwrap_or(""))
+                        .copied()
+                        .unwrap_or_default();
+                    index_message(writer, &self.fields, meta, Some(message), None, pos)
+                };
                 let count = if let Some(touched) = touched {
                     for message_id in &touched {
                         delete_message(writer, &self.fields, id, message_id)?;
                         if let Some(message) = messages.get(message_id) {
-                            index_message(writer, &self.fields, meta, Some(message))?;
+                            index_one(writer, message)?;
                         }
                     }
                     touched.len()
                 } else {
                     for message in messages.values() {
-                        index_message(writer, &self.fields, meta, Some(message))?;
+                        index_one(writer, message)?;
                     }
                     messages.len()
                 };
@@ -525,15 +576,22 @@ fn index_message(
     f: &SessionFields,
     meta: &serde_json::Value,
     message: Option<&serde_json::Value>,
+    legacy_root: Option<&str>,
+    position: usize,
 ) -> Result<(), String> {
     let session_id = meta["id"].as_str().ok_or("Missing session ID")?;
     let title = meta["title"].as_str().unwrap_or("New Chat");
     let text = message
         .map(extract_text_content)
         .unwrap_or_else(|| title.to_owned());
-    if text.is_empty() {
+    let turn = message.and_then(|m| history::turn_key(m, legacy_root));
+    let (history, evidence) = message
+        .map(|m| history::project(m, turn.clone(), position))
+        .unwrap_or_default();
+    if text.is_empty() && history.is_empty() && evidence.is_empty() {
         return Ok(());
     }
+    let title = if text.is_empty() { "" } else { title };
     let title_id = format!("{session_id}_title");
     let active = meta["lastActiveAt"].as_str().unwrap_or("");
     writer
@@ -543,7 +601,11 @@ fn index_message(
             f.agent_dir => meta["agentDir"].as_str().unwrap_or(""),
             f.role => message.map_or("title", |m| m["role"].as_str().unwrap_or("")),
             f.title => title,
-            f.content => text,
+            f.content => if message.is_some() {text.as_str()} else {""},
+            f.history => history,
+            f.evidence => evidence,
+            f.turn_key => turn.as_deref().unwrap_or(""),
+            f.position => position as u64,
             f.timestamp => message.and_then(|m| m["timestamp"].as_str()).unwrap_or(active),
             f.last_active_at => active,
             f.source => meta["source"].as_str().unwrap_or("desktop"),
@@ -596,38 +658,9 @@ fn reset_session_index_dir(index_dir: &Path) -> Result<(), String> {
 /// We must extract just the `text` blocks, skipping `tool_use` / `tool_result`
 /// / `thinking` blocks so only user-facing text is searchable.
 fn extract_text_content(msg: &serde_json::Value) -> String {
-    if msg.get("silentHeartbeat").and_then(|value| value.as_bool()) == Some(true) {
-        return String::new();
-    }
-    let content = match msg.get("content") {
-        Some(c) => c,
-        None => return String::new(),
-    };
-
-    let text_blocks = |blocks: &[serde_json::Value]| {
-        let text = blocks
-            .iter()
-            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if msg.get("role").and_then(|v| v.as_str()) == Some("user") {
-            strip_leading_system_reminder(&text)
-        } else {
-            text
-        }
-    };
-    if let Some(s) = content.as_str() {
-        if let Ok(blocks) = serde_json::from_str::<Vec<serde_json::Value>>(s) {
-            return text_blocks(&blocks);
-        }
-        return strip_leading_system_reminder(s);
-    }
-    if let Some(arr) = content.as_array() {
-        return text_blocks(arr);
-    }
-
-    String::new()
+    history::visible_text(msg)
+        .and_then(|(text, collaboration)| (!collaboration).then_some(text))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -684,136 +717,84 @@ fn find_highlights(text: &str, query_lower: &str) -> Vec<[usize; 2]> {
         .collect()
 }
 
-/// Build a snippet around the first match, with highlight positions returned
-/// in UTF-16 code units relative to the returned snippet string.
-///
-/// All byte slicing is clamped to UTF-8 char boundaries so Chinese / emoji
-/// content cannot panic.
-fn build_snippet(
-    text: &str,
-    query_lower: &str,
-    max_len: usize,
-) -> (Option<String>, Vec<[usize; 2]>) {
-    let text_lower = text.to_lowercase();
-    if text_lower.len() != text.len() {
-        // Exotic locale — fall back to lowercase-only snippet to stay safe.
-        return build_snippet_from_lowercased(&text_lower, query_lower, max_len);
-    }
-
-    // Find first query word match in the lowercased text.
-    let first_word = query_lower.split_whitespace().next().unwrap_or(query_lower);
-    if first_word.is_empty() {
-        return (None, vec![]);
-    }
-    let match_pos = match text_lower.find(first_word) {
-        Some(pos) => pos,
-        None => return (None, vec![]),
+/// Build one excerpt per matched message. Keep the original order and
+/// punctuation between nearby hits. Only a real gap warrants an ellipsis.
+fn build_snippet(text: &str, words: &[String], multi_message: bool) -> Option<String> {
+    let lower = text.to_lowercase();
+    let source = if lower.len() == text.len() {
+        text
+    } else {
+        &lower
     };
-
-    // Window in UTF-8 bytes — clamp all indices to char boundaries.
-    let half = max_len / 2;
-    let raw_start = match_pos.saturating_sub(half);
-    let raw_end = std::cmp::min(text.len(), match_pos + first_word.len() + half);
-    let start = floor_char_boundary(text, raw_start);
-    let end = ceil_char_boundary(text, raw_end);
-
-    // Prefer breaking at whitespace / Chinese punctuation to avoid cutting
-    // mid-word. We must use `char_indices` (not `find`/`rfind` which return
-    // byte offsets) and advance by `char.len_utf8()` — `p + 1` lands inside
-    // the next codepoint for multi-byte punctuation like `，` / `。`, which
-    // then panics when the returned `end` is used to slice `text`.
-    let start = text[start..match_pos]
-        .char_indices()
-        .find(|(_, c)| c.is_whitespace() || *c == '，' || *c == '。')
-        .map(|(p, c)| start + p + c.len_utf8())
-        .unwrap_or(start);
-    let end_min = std::cmp::min(text.len(), match_pos + first_word.len());
-    let end = text[end_min..end]
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace() || *c == '，' || *c == '。')
-        .map(|(p, c)| end_min + p + c.len_utf8())
-        .unwrap_or(end);
-    let end = std::cmp::max(end, end_min);
-
-    let slice = &text[start..end];
-    let trimmed = slice.trim();
-    let mut result = String::new();
-    if start > 0 {
-        result.push_str("...");
-    }
-    result.push_str(trimmed);
-    if end < text.len() {
-        result.push_str("...");
-    }
-
-    // Find highlights inside the produced snippet, then convert to UTF-16.
-    let highlights = find_highlights_in_str(&result, query_lower);
-    (Some(result), highlights)
-}
-
-/// Build a snippet directly from already-lowercased text. Used as a
-/// degraded-but-safe fallback for locales where `text.to_lowercase()` changes
-/// byte length (so we can no longer map offsets back to the original text).
-fn build_snippet_from_lowercased(
-    text_lower: &str,
-    query_lower: &str,
-    max_len: usize,
-) -> (Option<String>, Vec<[usize; 2]>) {
-    let first_word = query_lower.split_whitespace().next().unwrap_or(query_lower);
-    if first_word.is_empty() {
-        return (None, vec![]);
-    }
-    let match_pos = match text_lower.find(first_word) {
-        Some(pos) => pos,
-        None => return (None, vec![]),
-    };
-    let half = max_len / 2;
-    let start = floor_char_boundary(text_lower, match_pos.saturating_sub(half));
-    let end = ceil_char_boundary(
-        text_lower,
-        std::cmp::min(text_lower.len(), match_pos + first_word.len() + half),
-    );
-    let slice = &text_lower[start..end];
-    let mut result = String::new();
-    if start > 0 {
-        result.push_str("...");
-    }
-    result.push_str(slice.trim());
-    if end < text_lower.len() {
-        result.push_str("...");
-    }
-    let highlights = find_highlights_in_str(&result, query_lower);
-    (Some(result), highlights)
-}
-
-/// Find `[start, end]` UTF-16 highlight ranges for every occurrence of any
-/// whitespace-separated query word inside `haystack` (case-insensitive).
-fn find_highlights_in_str(haystack: &str, query_lower: &str) -> Vec<[usize; 2]> {
-    let haystack_lower = haystack.to_lowercase();
-    let mut byte_ranges: Vec<[usize; 2]> = Vec::new();
-
-    for word in query_lower.split_whitespace() {
-        if word.is_empty() {
-            continue;
-        }
-        let mut search_from = 0;
-        while let Some(pos) = haystack_lower[search_from..].find(word) {
-            let abs = search_from + pos;
-            byte_ranges.push([abs, abs + word.len()]);
-            search_from = abs + word.len();
-        }
-    }
-    byte_ranges.sort_by_key(|h| h[0]);
-
-    byte_ranges
-        .into_iter()
-        .map(|[s, e]| {
-            let s = floor_char_boundary(haystack, s.min(haystack.len()));
-            let e = ceil_char_boundary(haystack, e.min(haystack.len()));
-            [byte_to_utf16(haystack, s), byte_to_utf16(haystack, e)]
+    let mut matches: Vec<_> = words
+        .iter()
+        .filter_map(|word| {
+            let start = lower.find(word)?;
+            Some((
+                floor_char_boundary(source, start),
+                ceil_char_boundary(source, start + word.len()),
+            ))
         })
-        .collect()
+        .collect();
+    matches.sort_unstable();
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in matches {
+        if let Some((_, prev)) = groups.last_mut() {
+            if start <= *prev || source[*prev..start].chars().nth(20).is_none() {
+                *prev = (*prev).max(end);
+                continue;
+            }
+        }
+        groups.push((start, end));
+    }
+    let first = groups.first()?.0;
+    let compact = multi_message || groups.len() > 1;
+    let left = if compact {
+        4
+    } else if source.as_bytes()[first.saturating_sub(18)..first].is_ascii() {
+        18
+    } else {
+        9
+    };
+    // Two lines fit more Latin text. Bound the script check to the excerpt,
+    // even for matches near the end of very long messages.
+    let right = if compact {
+        6
+    } else if source.as_bytes()[first..].iter().take(96).all(u8::is_ascii) {
+        96
+    } else {
+        48
+    };
+    let mut fragments = Vec::new();
+    for (at, end) in groups {
+        let start = source[..at]
+            .char_indices()
+            .rev()
+            .nth(left - 1)
+            .map_or(0, |(i, _)| i);
+        let stop = source[end..]
+            .char_indices()
+            .nth(right)
+            .map_or(source.len(), |(i, _)| end + i);
+        let mut slice = &source[start..stop];
+        if start > 0 {
+            if let Some((i, c)) = source[start..at]
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace() || matches!(c, '。' | '！' | '？'))
+            {
+                slice = &slice[i + c.len_utf8()..];
+            }
+        }
+        let mut fragment = slice.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact && start > 0 {
+            fragment.insert(0, '…');
+        }
+        if !compact && stop < source.len() {
+            fragment.push('…');
+        }
+        fragments.push(fragment);
+    }
+    Some(fragments.join(" … "))
 }
 
 #[cfg(test)]
@@ -1008,7 +989,8 @@ mod tests {
         })
         .to_string();
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
-        file.write_all(partial.as_bytes()).unwrap();
+        file.write_all(&partial.as_bytes()[..partial.len() - 1])
+            .unwrap();
         drop(file);
 
         assert_eq!(index.reindex_one(session_id).errors, 0);
@@ -1016,7 +998,7 @@ mod tests {
         assert_eq!(index.search("latercompleted", 10).unwrap().total_count, 0);
 
         let mut file = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
-        file.write_all(b"\n").unwrap();
+        file.write_all(b"}\n").unwrap();
         drop(file);
 
         assert_eq!(index.reindex_one(session_id).errors, 0);

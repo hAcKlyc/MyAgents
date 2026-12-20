@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
+import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { Popover, type PopoverPlacement } from './ui/Popover';
 
 /** Lightweight portaled tooltip — appears instantly on hover, no timers.
@@ -29,6 +30,7 @@ export default function Tip({
   position = 'top',
   align = 'center',
   disabled = false,
+  showWhen,
   className = '',
   wrap = false,
 }: {
@@ -38,29 +40,80 @@ export default function Tip({
   position?: 'top' | 'bottom' | 'right';
   align?: 'center' | 'end';
   disabled?: boolean;
+  /** Optional on-demand test, e.g. whether the label is clipped. */
+  showWhen?: () => boolean;
   className?: string;
   wrap?: boolean;
 }) {
   const anchorRef = useRef<HTMLSpanElement>(null);
+  const coveredAt = useRef<{ x: number; y: number } | null>(null);
   const [hovered, setHovered] = useState(false);
   const [focusedWithin, setFocusedWithin] = useState(false);
-  const visible = (hovered || focusedWithin) && !disabled;
+  const [activated, setActivated] = useState(false);
+  const ownerActive = useOverlayOwnerActive();
+  const enabled = ownerActive && !disabled;
+  const visible = hovered || focusedWithin;
+  const canShow = () => enabled && (showWhen?.() ?? true);
   const dismiss = () => {
     setHovered(false);
     setFocusedWithin(false);
   };
 
+  const activate = () => {
+    dismiss();
+    setActivated(true);
+  };
+
+  // A menu can also return focus *after* it unmounts. Only a new keyboard
+  // navigation should re-arm focus hints before that return. No timeout: the
+  // popup can stay open for arbitrarily long.
+  useEffect(() => {
+    if (!activated || !enabled) return;
+    const doc = anchorRef.current?.ownerDocument;
+    const navigate = (event: KeyboardEvent) => {
+      if (event.key === 'Tab' || event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') {
+        setActivated(false);
+      }
+    };
+    doc?.addEventListener('keydown', navigate, true);
+    return () => doc?.removeEventListener('keydown', navigate, true);
+  }, [activated, enabled]);
+
+  // A hidden owner or open popup ends the interaction. Never replay the
+  // previous hover/focus when the owner becomes available again.
+  if (!enabled && visible) dismiss();
+
   return (
     <span
       ref={anchorRef}
       className={`relative inline-flex ${className}`}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={(event) => {
+        // WebKit synthesizes leave/enter at the same point when a modal
+        // covers and uncovers a stationary pointer. Consume just that pair.
+        const point = coveredAt.current;
+        coveredAt.current = null;
+        if (point && point.x === event.clientX && point.y === event.clientY) return;
+        if (!canShow()) return;
+        setHovered(true);
+        setActivated(false);
+      }}
+      onMouseLeave={({ clientX, clientY }) => {
+        coveredAt.current = (!enabled || activated) && (clientX || clientY)
+          ? { x: clientX, y: clientY }
+          : null;
+        setHovered(false);
+      }}
       // Activation consumes the hint, even if the child stops bubbling or
       // hides/reparents its surface. Keep native focus for keyboard users.
-      onClickCapture={dismiss}
-      onContextMenuCapture={dismiss}
-      onFocusCapture={() => setFocusedWithin(true)}
+      onPointerDownCapture={activate}
+      onClickCapture={activate}
+      onContextMenuCapture={activate}
+      onFocusCapture={(event) => {
+        // A closing popup may focus its trigger before React commits the close.
+        if (!event.currentTarget.contains(event.target)) return;
+        if (!activated && canShow()) setFocusedWithin(true);
+        setActivated(false);
+      }}
       onBlurCapture={(event) => {
         const nextTarget = event.relatedTarget;
         if (!(nextTarget instanceof Node) || !event.currentTarget.contains(nextTarget)) {
@@ -69,7 +122,7 @@ export default function Tip({
       }}
     >
       {children}
-      {visible && (
+      {enabled && visible && (
         <Popover
           open
           onClose={dismiss}

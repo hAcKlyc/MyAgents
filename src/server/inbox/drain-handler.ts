@@ -102,23 +102,24 @@ export function buildSessionEventPrompt(msg: PendingInboxMessage): string {
   return renderSessionEventPrompt(legacySendRequestEvent(msg));
 }
 
-/// Build per-turn InboxTurnMeta to bind on the dequeued message. Only present
-/// for Request kind with replyBack=true — Reply kind never triggers further reply.
+/// Scope follows the consumed work even when no automatic reply is due.
 export function buildTurnMeta(msg: PendingInboxMessage): InboxTurnMeta | undefined {
   const networkReturn = msg.networkReturn == null ? undefined : parseNetworkReturnReference(msg.networkReturn);
   if (networkReturn === null || networkReturn && msg.sourceKind === 'external-cli') {
     throw new Error('invalid network return context');
   }
-  if (msg.kind === 'reply') return undefined;
-  if (msg.kind === 'event') return undefined;
-  if (!msg.replyBack) return undefined;
-  if (!msg.fromSessionId) {
+  const response = msg.kind === 'reply' || msg.kind === 'event';
+  if (response && !msg.historyScope) return undefined;
+  const source = msg.fromSessionId ?? (response && msg.historyScope ? msg.toSessionId : undefined);
+  if (!msg.replyBack && (!source || !msg.historyScope)) return undefined;
+  if (!source) {
     throw new Error('replyBack requires an internal source Session');
   }
   return {
-    fromSessionId: msg.fromSessionId,
+    fromSessionId: source,
     fromLabel: msg.fromLabel,
-    replyBack: true,
+    replyBack: !response && msg.replyBack,
+    ...(msg.historyScope ? { historyScope: msg.historyScope } : {}),
     originalMessageId: msg.messageId,
     originalSnippet: buildInReplyToSnippet(msg.text),
     ...(networkReturn ? { networkReturn } : {}),
@@ -205,7 +206,7 @@ export async function handleInboxDrain(
         acceptedAny = true;
         console.log(
           `[inbox/drain] accepted ${msg.kind} from=${msg.fromSessionId} msg_id=${msg.messageId} (queued=${result.queued})` +
-            (meta ? ` (reply_back=true, will push reply on turn-end)` : ''),
+            (meta?.replyBack ? ` (reply_back=true, will push reply on turn-end)` : ''),
         );
       } else {
         const reason = result.error;

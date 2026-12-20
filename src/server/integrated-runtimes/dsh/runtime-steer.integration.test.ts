@@ -33,7 +33,7 @@ vi.mock('./process-host', async original => ({
     state = 'protocol-ready';
     pid = 1;
     start = async () => this.identity;
-    request = (method: string, params: DshRpcObject) => fixture.request(method, params);
+    request = (method: string, params: DshRpcObject, options?: unknown) => fixture.request(method, params, options);
     stop = async () => { this.state = 'stopped'; };
   },
 }));
@@ -45,7 +45,8 @@ afterEach(async () => {
 });
 
 describe('DSH native collaboration boundaries', () => {
-  it('keeps Plan independent of permission and reports definite realtime rejection through the actual adapter', async () => {
+  async function bindRuntime() {
+    fixture.request.mockReset();
     fixture.home = await mkdtemp(join(tmpdir(), 'myagents-dsh-steer-'));
     await writeFile(join(fixture.home, 'node'), 'synthetic fixture');
     await mkdir(join(fixture.home, 'integrated-runtimes/dsh/runtime-artifact'), { recursive: true });
@@ -78,6 +79,34 @@ describe('DSH native collaboration boundaries', () => {
     expect(fixture.request).not.toHaveBeenCalled();
     expect(events).toEqual([]);
     const process = await warm.bind(options, event => events.push(event));
+    return { runtime, process, options, events, workspacePath };
+  }
+
+  it('binds title generation to the owning session and model without creating another turn', async () => {
+    const { runtime, process, options } = await bindRuntime();
+    try {
+      expect(process.captureTitleQuery?.('another-session')).toBeUndefined();
+      const query = process.captureTitleQuery?.(options.sessionId);
+      const revision = fixture.request.mock.calls.find(call => call[0] === 'session/create')![1].provider.revision;
+      const request = { prompt: '摘要', systemPrompt: '生成标题', signal: new AbortController().signal };
+      fixture.request.mockClear().mockResolvedValueOnce({ state: 'succeeded', text: '登录修复' });
+      await expect(query?.(request)).resolves.toBe('登录修复');
+      expect(fixture.request).toHaveBeenCalledOnce();
+      expect(fixture.request).toHaveBeenCalledWith('utility/run', {
+        clientOperationId: expect.any(String), modelProfileRevision: revision,
+        prompt: request.prompt, systemPrompt: request.systemPrompt, maxTokens: expect.any(Number),
+      }, { signal: request.signal });
+      fixture.request.mockResolvedValueOnce({ state: 'failed', text: '未完成' });
+      await expect(query?.(request)).resolves.toBeNull();
+      await runtime.stopSession(process);
+      fixture.request.mockClear();
+      await expect(query?.(request)).resolves.toBeNull();
+      expect(fixture.request).not.toHaveBeenCalled();
+    } finally { await runtime.stopSession(process); }
+  });
+
+  it('keeps Plan independent of permission and reports definite realtime rejection through the actual adapter', async () => {
+    const { runtime, process, events, workspacePath } = await bindRuntime();
     try {
       const liveSource = { revision: 'live-extensions', workspacePath,
         skills: [], commands: [], agents: [], mcpServers: [], dynamicTools: [] };

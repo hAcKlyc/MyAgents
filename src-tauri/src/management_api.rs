@@ -180,6 +180,8 @@ pub async fn start_management_api() -> Result<u16, String> {
             "/api/runtime/model-catalog-target",
             get(runtime_model_catalog_target_handler),
         )
+        .route("/api/session/history-context", post(channel_messaging::history_context_handler))
+        .route("/api/session/search", post(session_history_handler))
         .route("/api/session/text-page", post(session_text_page_handler))
         .route(
             "/api/agent-network/discovery",
@@ -418,18 +420,6 @@ pub async fn start_management_api() -> Result<u16, String> {
         // Secret-bearing internal route. Identity is validated against the
         // live Session:Sidecar generation; responses are never cacheable.
         .route("/api/grok/bearer", post(grok_bearer_handler))
-        .route(
-            "/api/cliproxy/binding/acquire",
-            post(cliproxy_acquire_handler).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/api/cliproxy/binding/check",
-            post(cliproxy_check_handler).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            "/api/cliproxy/binding/release",
-            post(cliproxy_release_handler).layer(DefaultBodyLimit::max(4096)),
-        )
         // Bridge messages carry base64-encoded media attachments (images/files).
         // Default axum 2MB limit is too small — raise to 50MB for this API.
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
@@ -503,8 +493,16 @@ struct SessionTextPageRequest {
     limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    around: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
     #[serde(default)]
     projection: SessionReadProjection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -514,7 +512,23 @@ enum SessionReadProjection {
     Text,
     History,
     HistoryWire,
+    Desktop,
     Activity,
+}
+
+async fn session_history_handler(
+    Json(request): Json<crate::search::HistoryRequest>,
+) -> (HeaderMap, Json<serde_json::Value>) {
+    use tauri::Manager;
+    let engine = crate::logger::get_app_handle()
+        .and_then(|app| app.try_state::<Arc<crate::search::SearchEngine>>().map(|s| s.inner().clone()));
+    let Some(engine) = engine else {
+        return no_store_json(serde_json::json!({"ok":false,"code":"SESSION_INDEX_NOT_READY"}));
+    };
+    no_store_json(match engine.history(request).await {
+        Ok(data) => serde_json::json!({"ok":true,"data":data}),
+        Err(code) => serde_json::json!({"ok":false,"code": if code.starts_with("SESSION_") {code.as_str()} else {"SESSION_INDEX_NOT_READY"}}),
+    })
 }
 
 const SESSION_OWNER_READ_ATTEMPTS: u8 = 2;
@@ -542,11 +556,15 @@ async fn session_text_page_handler(
         // Re-resolve the owner for each attempt. A failed request may have
         // raced a generation replacement; retrying the captured URL would
         // only pin the stale owner for longer.
-        let dispatch = match manager
-            .lock()
-            .unwrap()
-            .acquire_session_dispatch(&request.session_id)
-        {
+        let resolved = {
+            let mut state = manager.lock().unwrap();
+            if matches!(request.projection, SessionReadProjection::Desktop) {
+                state.acquire_history_preview_dispatch(&request.session_id)
+            } else {
+                state.acquire_session_dispatch(&request.session_id)
+            }
+        };
+        let dispatch = match resolved {
             Ok(dispatch) => dispatch,
             Err(error) => {
                 return no_store_json(serde_json::json!({
@@ -632,6 +650,13 @@ async fn session_text_page_handler(
                         .map_err(|error| error.to_string())
                 }) {
                     Ok(result) => {
+                        if matches!(request.projection, SessionReadProjection::Desktop)
+                            && !manager.lock().unwrap().is_live(&request.session_id, generation)
+                        {
+                            return no_store_json(serde_json::json!({
+                                "ok": false, "code": "session_history_changed"
+                            }));
+                        }
                         return no_store_json(serde_json::json!({
                             "ok": true,
                             "active": true,
@@ -1685,76 +1710,6 @@ async fn browser_identity_checkpoint_handler(
             "error": error,
         })),
     }
-}
-
-fn cliproxy_identity(headers: &HeaderMap, sidecar_id: &str) -> Result<u64, serde_json::Value> {
-    validate_current_sidecar_request(headers, sidecar_id)?;
-    request_sidecar_generation(headers).map_err(|Json(value)| value)
-}
-
-async fn cliproxy_acquire_handler(
-    headers: HeaderMap,
-    Json(request): Json<crate::cliproxy::types::BindingRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let generation = match cliproxy_identity(&headers, &request.sidecar_id) {
-        Ok(generation) => generation,
-        Err(error) => return no_store_json(error),
-    };
-    let sidecar_id = request.sidecar_id.clone();
-    let operation_id = request.operation_id.clone();
-    match crate::cliproxy::acquire_binding(request, generation).await {
-        Ok(binding) => {
-            // The process may die during component startup. Settle the exact
-            // acquire before returning; a later same-ID Sidecar cannot adopt it.
-            if let Err(error) = validate_current_sidecar_request(&headers, &sidecar_id) {
-                let _ = crate::cliproxy::release_binding(
-                    crate::cliproxy::types::LeaseRequest {
-                        sidecar_id,
-                        operation_id,
-                        lease_id: Some(binding.lease_id),
-                        terminal: None,
-                    },
-                    generation,
-                )
-                .await;
-                return no_store_json(error);
-            }
-            no_store_json(serde_json::json!({ "ok": true, "binding": binding }))
-        }
-        Err(error) => no_store_json(
-            serde_json::json!({ "ok": false, "code": error.code, "error": error.message }),
-        ),
-    }
-}
-async fn cliproxy_check_handler(
-    headers: HeaderMap,
-    Json(request): Json<crate::cliproxy::types::LeaseRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let generation = match cliproxy_identity(&headers, &request.sidecar_id) {
-        Ok(generation) => generation,
-        Err(error) => return no_store_json(error),
-    };
-    cliproxy_result(crate::cliproxy::check_binding(request, generation).await)
-}
-async fn cliproxy_release_handler(
-    headers: HeaderMap,
-    Json(request): Json<crate::cliproxy::types::LeaseRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let generation = match cliproxy_identity(&headers, &request.sidecar_id) {
-        Ok(generation) => generation,
-        Err(error) => return no_store_json(error),
-    };
-    cliproxy_result(crate::cliproxy::release_binding(request, generation).await)
-}
-fn cliproxy_result(
-    result: Result<(), crate::cliproxy::types::Error>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    no_store_json(match result {
-        Ok(()) => serde_json::json!({ "ok": true }),
-        Err(error) => {
-            serde_json::json!({ "ok": false, "code": error.code, "error": error.message })
-        }
-    })
 }
 
 async fn grok_bearer_handler(
@@ -4464,7 +4419,11 @@ async fn task_turn_authorize_handler(
             "error": "Task execution was canceled before dispatch",
         }));
     }
-    Json(serde_json::json!({ "ok": true }))
+    let history_scope = match crate::task::get_task_store() {
+        Some(store) => store.get(task_id).await.and_then(|task| task.history_scope),
+        None => None,
+    };
+    Json(serde_json::json!({ "ok": true, "historyScope": history_scope.unwrap_or_else(||"deny".into()) }))
 }
 
 async fn task_turn_admitted_handler(

@@ -182,6 +182,21 @@ describe("Settings image-understanding enable flow", () => {
     });
   });
 
+  it("ignores the old CLI registry flag in Lab and Tools while keeping official tools", async () => {
+    Object.assign(settingsMocks.config, { cliToolRegistryEnabled: true });
+    const lab = render(
+      <ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>,
+    );
+    expect(await screen.findByText("实验室")).toBeVisible();
+    expect(screen.queryByText(/CLI 工具注册表|about\.cliRegistryTitle/)).toBeNull();
+    lab.unmount();
+
+    renderSettings();
+    expect(getImageToolSwitch()).toBeVisible();
+    expect(screen.queryByText(/^(CLI 工具|toolbox\.cliTools\.title)$/)).toBeNull();
+    expect(settingsMocks.apiPostJson.mock.calls.some(([path]) => path === "/api/admin/tool/list")).toBe(false);
+  });
+
   it("places Codex and tool dialogs above the shell only while their tab is active", async () => {
     const user = userEvent.setup();
     stableProviders.push(MANAGED_CODEX_PROVIDER);

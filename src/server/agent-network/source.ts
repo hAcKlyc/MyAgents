@@ -31,7 +31,8 @@ export function networkRequest(
     key,
     ...(route === "agent/show" ? ["id"] : []),
     ...(method === "session.list" ? ["limit"] : []),
-    ...(method === "session.get" ? ["limit", "before"] : []),
+    ...(method === "session.get" ? ["limit", "before", "after", "around", "offset"] : []),
+    ...(method === "session.search" ? ["agentId", "query", "cursor", "match", "sort", "role", "since", "until", "limit"] : []),
     ...(method === "session.start" || method === "session.send"
       ? ["prompt", "replyBack"]
       : []),
@@ -52,7 +53,8 @@ export function networkRequest(
       "External CLI cannot register a Session watch.",
     );
   }
-  const params =
+  const { agentId: _agent, sessionId: _session, ...fields } = payload;
+  const params = method === "session.search" ? fields :
     method === "session.start" || method === "session.send"
       ? {
           prompt: payload.prompt,
@@ -61,10 +63,8 @@ export function networkRequest(
         }
       : method === "session.list" || method === "session.get"
         ? {
-            limit: payload.limit === undefined ? 5 : Number(payload.limit),
-            ...(method === "session.get" && payload.before !== undefined
-              ? { before: payload.before }
-              : {}),
+            ...fields,
+            limit: payload.offset !== undefined ? 1 : Number(payload.limit ?? 5),
           }
         : method === "session.watch"
           ? { watchId: randomUUID() }
@@ -100,6 +100,7 @@ export function networkOutcome(
       "The reply does not match the requested operation.",
     );
   const agent =
+    (request.operation.method === "session.search" && request.selector.startsWith("ma-agent:")) ||
     request.operation.method === "agent.show" ||
     request.operation.method === "session.list" ||
     request.operation.method === "session.start"
@@ -119,6 +120,18 @@ export function networkOutcome(
         sessionId: qualifySession(agent, item.sessionId),
       })),
     };
+  if (outcome.method === "session.search") {
+    const page = outcome.result;
+    const sessionId = page.pageUnit === 'turn' ? qualifySession(agent, page.scope.sessionId) : undefined;
+    if ((sessionId ?? agentId) !== request.selector || (page.pageUnit === 'turn' &&
+      page.hits.some(hit => hit.sessionId !== page.scope.sessionId))) {
+      throw new NetworkProtocolError("NETWORK_RECEIPT_INVALID", "Search scope mismatch.");
+    }
+    return { success: true, data: {
+      ...page, scope: { ...page.scope, agentId, ...(sessionId ? { sessionId } : {}) },
+      hits: page.hits.map(hit => ({ ...hit, sessionId: qualifySession(agent, hit.sessionId) })),
+    } };
+  }
   if (outcome.method === "session.get")
     return {
       success: true,
@@ -185,6 +198,7 @@ export async function routeNetworkRequest(
   payload: Record<string, unknown>,
   kind: SourceKind,
   signal?: AbortSignal,
+  historyScope?: string,
 ): Promise<Record<string, unknown> | null> {
   let request: Request | null = null;
   try {
@@ -200,7 +214,8 @@ export async function routeNetworkRequest(
     const result = await managementApi(
       "/api/agent-network/invoke",
       "POST",
-      { sidecarId, sourceKind: kind, request },
+      { sidecarId, sourceKind: kind, request, ...(kind === "internal-session" && historyScope
+        ? { historyScope } : {}) },
       {
         timeoutMs: REMOTE_DEADLINES[request.operation.method].admin,
         parentSignal: signal,
@@ -240,7 +255,7 @@ export async function routeNetworkRequest(
       };
     }
     const projected = networkOutcome(request, result.outcome);
-    if (result.identity) {
+    if (result.identity && request.operation.method !== "session.search") {
       const identity = z.strictObject({ agentId: z.string(), agentName: z.string(), deviceId: z.string(), deviceName: z.string() }).parse(result.identity);
       return { ...projected, identity };
     }

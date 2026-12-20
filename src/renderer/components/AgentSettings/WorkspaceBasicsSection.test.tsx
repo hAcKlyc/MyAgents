@@ -150,6 +150,20 @@ describe('Workspace basics menus', () => {
       { providerId: 'test-provider', model: 'test-model' }, 'test-project', expect.anything()));
   });
 
+  it('saves managed speed independently of model and effort', async () => {
+    const user = userEvent.setup();
+    mocks.managedCodexRuntimeModels = [{
+      value: 'native', displayName: 'Native', isDefault: true,
+      serviceTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed' }],
+    }];
+    render(<WorkspaceBasicsSection project={project} agent={managedAgent} />);
+    await user.click(screen.getByRole('button', { name: '标准' }));
+    await user.click(await screen.findByRole('button', { name: /高速.*消耗更多额度/ }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(managedAgent.id, {
+      runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { codexServiceTier: 'priority' } },
+    }));
+  });
+
   it('shows only the effort labels and preserves native selection and saving', async () => {
     const user = userEvent.setup();
     mocks.managedCodexRuntimeModels = [{

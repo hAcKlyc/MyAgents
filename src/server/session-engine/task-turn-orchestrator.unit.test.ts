@@ -3,11 +3,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionEngine } from './types';
 import { cancelTaskSessionBirth } from './task-session-birth';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
-import { createTaskTurnOrchestrator } from './task-turn-orchestrator';
+import { createTaskDispatchGuard, createTaskTurnOrchestrator } from './task-turn-orchestrator';
 
 const mocks = vi.hoisted(() => ({
   metadata: new Map<string, Record<string, unknown>>(),
-  authorize: vi.fn(async (..._args: unknown[]) => ({ ok: true })),
+  authorize: vi.fn(async (..._args: unknown[]): Promise<{ok: boolean; historyScope?: string; code?: string; error?: string}> => ({ ok: true })),
   createSession: vi.fn(async (_workspacePath: string, snapshot: Record<string, unknown>) => ({
     id: String(snapshot.id),
     ...snapshot,
@@ -143,6 +143,22 @@ describe('Task turn orchestrator', () => {
     mocks.consumeCronTaskExitRequest.mockReturnValue(null);
   });
 
+  it('returns the verified scope with each admission and fails closed for a missing scope', async () => {
+    const guard = createTaskDispatchGuard('task-1', 'queue-1', 'session-1');
+    const scope = 'peer:' + 'e'.repeat(64);
+    mocks.authorize.mockResolvedValueOnce({ ok: true, historyScope: scope });
+    expect(await guard()).toEqual({ accepted: true, historyScope: scope });
+    expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
+  });
+
+  it.each([true,false])('isolates existing peer history before scheduled dispatch, same peer = %s', async same => {
+    const peer='peer:'+'a'.repeat(64);
+    mocks.metadata.set('session-1', {id:'session-1',historyScope:peer});
+    mocks.authorize.mockResolvedValue({ok:true, historyScope:same ? peer : 'peer:'+'b'.repeat(64)});
+    const {engine}=fakeEngine();
+    expect(await createTaskTurnOrchestrator().runScheduledTurn(engine,payload(),'/workspace')).toMatchObject({success:true});
+    expect(mocks.metadata.get('session-1')?.historyScope).toBe(same ? peer : 'deny');
+  });
   it('runs an existing Session through preparation and the exact Task guard', async () => {
     mocks.metadata.set('session-1', { id: 'session-1', origin: { kind: 'desktop', surface: 'unknown' } });
     const { engine, prepareScheduledTurn, runInjectedTurn } = fakeEngine({

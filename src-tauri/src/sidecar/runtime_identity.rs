@@ -9,7 +9,7 @@ use crate::utils::bom::strip_bom;
 const CODEX_SUBSCRIPTION_PROVIDER_ID: &str = "codex-sub";
 const ANTHROPIC_SUBSCRIPTION_PROVIDER_ID: &str = "anthropic-sub";
 #[cfg(test)]
-const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID: &str = "antigravity-sub";
+const XAI_SUBSCRIPTION_PROVIDER_ID: &str = "xai-sub";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeIdentity {
@@ -1035,8 +1035,8 @@ mod tests {
                     "runtimePreference": { "family": "integrated", "id": "dsh" }
                 },
                 {
-                    "id": "antigravity",
-                    "providerId": ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
+                    "id": "grok",
+                    "providerId": XAI_SUBSCRIPTION_PROVIDER_ID,
                     "runtimePreference": { "family": "integrated", "id": "dsh" }
                 },
                 {
@@ -1070,8 +1070,8 @@ mod tests {
             "builtin"
         );
         assert_eq!(
-            resolve_agent_runtime_identity_by_id_from_value(&config, "antigravity")
-                .expect("Antigravity API route")
+            resolve_agent_runtime_identity_by_id_from_value(&config, "grok")
+                .expect("Grok API route")
                 .runtime,
             "dsh"
         );
@@ -1119,8 +1119,8 @@ mod tests {
                     "providerId": ANTHROPIC_SUBSCRIPTION_PROVIDER_ID
                 },
                 {
-                    "id": "antigravity-subscription",
-                    "providerId": ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
+                    "id": "grok-subscription",
+                    "providerId": XAI_SUBSCRIPTION_PROVIDER_ID
                 },
                 {
                     "id": "claude-api",
@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!(ordinary.runtime, "dsh");
         assert_eq!(ordinary.runtime_source.as_deref(), Some("integrated"));
         assert_eq!(
-            resolve_agent_runtime_identity_by_id_with_policy(&config, "antigravity-subscription", &policy)
+            resolve_agent_runtime_identity_by_id_with_policy(&config, "grok-subscription", &policy)
                 .expect("portable Provider identity")
                 .runtime,
             "dsh"

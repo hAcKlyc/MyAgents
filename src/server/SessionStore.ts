@@ -1859,7 +1859,22 @@ export async function withSessionReadSource<T>(sessionId: string,
     return attached ? read(2, () => snapshotActiveReadSource(attached)) : read(stored.metadata.transcriptFormat, () => stored);
 }
 
-async function readStoredSessionSource(metadata: SessionMetadata): Promise<SessionReadSource> {
+/** Read-only history surfaces must never trigger lazy JSON migration. */
+export function historyFileStamp(id: string) {
+    return JSON.stringify([getV2SessionFilePath(id), getSessionFilePath(id), getLegacySessionFilePath(id)]
+        .map(path => {
+            const info = statSync(path, { throwIfNoEntry: false });
+            return info ? [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs] : null;
+        }));
+}
+
+export async function storedHistoryRows(metadata: SessionMetadata) {
+    const source = await readStoredSessionSource(metadata, true);
+    if (source.metadata.transcriptRecovery) throw new Error('SESSION_CONTENT_UNREADABLE');
+    return 'projection' in source.rows ? transcriptMessages(source.rows.projection) : source.rows.messages;
+}
+
+async function readStoredSessionSource(metadata: SessionMetadata, readOnly = false): Promise<SessionReadSource> {
     const sessionId = metadata.id;
     let format: Awaited<ReturnType<typeof sessionTranscriptFormat>>;
     try {
@@ -1891,6 +1906,11 @@ async function readStoredSessionSource(metadata: SessionMetadata): Promise<Sessi
 
     let messages: SessionMessage[] = [];
 
+    if (readOnly) {
+        const snapshot = readJsonlSnapshot(jsonlPath);
+        if (snapshot.hasMalformedRows) throw new Error('SESSION_CONTENT_UNREADABLE');
+        return { metadata, rows: { messages: existsSync(jsonlPath) ? snapshot.messages : readMessagesFromLegacyJson(legacyPath) } };
+    }
     // Check for JSONL file first
     if (existsSync(jsonlPath)) {
         messages = readMessagesFromJsonl(jsonlPath);
@@ -4325,6 +4345,7 @@ export async function updateSessionMetadata(
         | 'unifiedSession'
         | 'stats'
         | 'cronTaskId'
+        | 'historyScope'
         | 'source'
         | 'origin'
         | 'favorite'
@@ -4341,6 +4362,7 @@ export async function updateSessionMetadata(
         | 'lastContextUsage'
         | 'model'
         | 'reasoningEffort'
+        | 'codexServiceTier'
         | 'permissionMode'
         | 'mcpEnabledServers'
         | 'systemCodexMcpSelectionVersion'

@@ -60,6 +60,7 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 |------|------|
 | `mod.rs` | `SearchEngine` 单例、Tauri IPC 门面与后台索引启动 |
 | `schema.rs` | Tantivy Schema 定义与各索引版本号 |
+| `session_matches.rs` | 桌面词项、短语、同轮覆盖、代表命中及排序 |
 | `session_query.rs` | Session 分组、排序快照、取消与分页（`SessionIndex` 子模块） |
 | `tokenizer.rs` | 中英混合分词器：`JiebaTokenizer → RemoveLongFilter(40) → LowerCaser` |
 | `session_indexer.rs` | Session 索引对账、批量提交与损坏恢复 |
@@ -94,8 +95,14 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 元数据字段包括 `session_id`、`message_id`、`agent_dir`、`role`、`timestamp`、`last_active_at`、`source` 与 `message_count`；`title` 与 `content` 同时存储并通过 `chinese` 分词器索引。
 
 - `content` 仅索引可见正文：Rust 剥离产品系统提醒头部并保留用户字面输入，跳过纯隐藏提醒、工具块、思考块及 `silentHeartbeat` 确认。V2 按固定格式读取连续有效操作，按 Session 与消息 ID 增量更新并校验代次与末批边界；重启补扫覆盖离线变更（详见 [Session Transcript V2](./session_transcript_v2.md)）。
-- `session_id` 为 `STRING | STORED | FAST` 字段，供自定义 collector 在不回取正文、不算 BM25 的前提下完整聚合全部命中会话，严禁先对消息文档截断 `TopDocs`。
-- 用户 Session Tag 不写入 Tantivy schema，也不参与分词或高亮。每次查询与翻页在 blocking worker 上实时读取 `sessions.json`，按工作区、Tag 与可见性过滤候选并将 `TermSetQuery` 在分页前组合为 `Must` 条件；metadata 读取/解析失败显式报错，不伪装为零结果。
+- `session_id` 为 `STRING | STORED | FAST`。第 6 版增加 `turn_key` 和 `position` 快速字段，用产品轮次键和记录顺序关联消息。旧记录只在可验证的用户发言边界内合并。升级仅重建 Session 派生索引。标题从当前元数据独立匹配，正文文档上的历史标题不作证据。
+- 用户 Session Tag 不写入 Tantivy schema，也不参与分词或高亮。每次查询与翻页在 blocking worker 上实时读取 `sessions.json`，按工作区、收藏、Tag 与可见性构建合格会话集合，聚合时以会话 ID 查表，翻页前重新核验；metadata 读取/解析失败显式报错，不伪装为零结果。
+
+### CLI 历史检索
+
+Session schema 6 沿用第 5 版的 `history` 公开正文与 `evidence` 轮次、顺序、来源及状态。索引可以重建。命令读取走原有 Admin、Rust Management API 和 `SearchEngine`，桌面由 `session_query.rs` 独立排序。`session_history.rs` 将获准的 Session ID 与关键词集合用 Tantivy 的 Must 条件组合。只在同轮内合并完整关键词，默认优先覆盖更多关键词和单条完整命中，再比较分词相关性和匹配时间。`recent` 优先匹配时间。标题单独匹配并排在正文之后。
+
+工作区按会话翻页，单会话按轮次翻页。CLI 快照由 Session 索引持有，保留 10 分钟空闲时间，最多 16 个。每次返回前检查范围、可见性和本页来源摘要。V2 追加可能修改既有消息，需要复核涉及的旧消息。当前轮以产品 transcript 正在执行的根消息为界，仅匹配已证明早于根消息的 ID，边界不明时跳过自身并警告，单查则失败。已知投影损坏或索引未覆盖返回 partial。V1 增量写入时将下一行序号、尚可关联的用户消息 ID 与字节摘要在同一个索引提交中保存，保证跨批次问答与重建的顺序和分组一致。完整无换行的末条 JSON 与冷读等价，后续增长须重建该会话。未写完的末行不推进有效偏移并标记 partial。缺时间的旧记录在搜索返回 null，回读沿用字符串契约，以空串代表时间未知。旧版独存 JSON 快照按原始字节摘要只读投影，迁移到 JSONL 后重建该会话，禁止复用旧偏移。索引写入有去抖延迟，不能把未命中当成不存在。
 
 ### File Schema（`schema::file_schema`）
 
@@ -132,12 +139,18 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 
 ### 会话查询与分页生命周期
 
-1. 普通多词查询默认 `AND`，保留显式 `OR`、引号与 jieba 短语语义；关键词匹配即入选，不设跨查询不可比的 BM25 固定阈值。
-2. Collector 聚合全部命中 `session_id`，结合当前 `lastActiveAt` 按实际时间倒序（同时间按 ID 升序，非法/缺失置尾）排序，总数为可展示唯一会话数。
-3. `SessionIndexState` 持有所用 `Searcher`、原查询与轻量 ID/日期数组（全库过滤 `TermSet` 仅用于首轮聚合，避免每页重扫全库）。每页取至多 20 个仍符合条件的会话，仅在该批 ID 内以 BM25 选每会话最佳摘要并回取正文与脱敏元数据。返回 `queryId`、`nextCursor`、`totalCount`、`removedSessionIds` 与 `hits`；cursor 指向冻结数组位置，不推进共享指针。
+1. `Plan` 为每个不同的字面词或短语建立独立的 Tantivy 查询。短语只在单条消息或标题内成立。空格默认 AND，显式 OR 分组。发言人筛选先限定消息角色并排除标题。仅当整组词由同一轮的可见正文覆盖时才合并，不跨轮或用标题补词。
+2. 按工作区稳定 ID、收藏与标签限制候选。只有缺失 ID 的旧会话才按唯一目录回退。先聚合完整会话集合，默认按最后活跃倒序、同时间按 ID 正序，无时间置尾。最相关模式按单条完整、同轮组合、仅标题依次排列，同档考虑标题命中、相关性与最近活跃。默认查询跳过 BM25。限定会话与发言人的过滤项不贡献相关性。
+3. `SessionIndexState` 冻结 Searcher、查询计划、条件与排序后的会话和代表文档地址。每次按游标取至多 20 个有效会话，仅回取当前页正文。选择后以同一 `queryId`、`sessionId` 与轮次游标解析具体命中、数量与证据。按产品消息 ID 和可见正文 SHA-256 核实原文，失效时要求刷新。
 4. 翻页时若候选会话已删除或失去权限/Tag/可见性，将其剔除并补满当页，同时通过 `removedSessionIds` 同步前端；剔除在当前快照内单向生效，页内 `hit.lastActiveAt` 保持排序快照值。
 5. 按窗口 label + overlay `consumerId` 隔离查询，单一信号量控制重计算并发；新版本查询或关闭立即取消旧令牌（collector 每 1,024 篇命中检查取消），防旧清理误取消新查询或已关闭请求复活。
 6. 关闭面板、销毁窗口、切换查询或损坏恢复均释放 reader；watcher 每分钟清扫空闲超 10 分钟的快照。过期分页返回 `[search-expired]`，初始索引未完成返回 `[search-indexing]`（UI 每 500 ms 重试）。
+
+### 原文窗口与引用
+
+`HistoryPreview` 按选择向 Global Sidecar 的 `/api/session/history-window` 读取正文。Rust 复用 `/api/session/text-page` 分发，活动来源交给当前持有者，校验进程代次。无持有者时按 `SessionStore` 的只读路径读取，不迁移历史或启动目标。`history-window.ts` 以产品消息 ID 和 UTF-16 偏移分页，每次至多 32 段和 128 KiB 可见正文。来源进程最多临时保留一份文本投影，相邻页检查文件版本，活跃来源另核对会话身份和实时版本。切换、主动释放或空闲 30 秒后失效。持有者尚未就绪或正在恢复时阻止从磁盘读取。发送引用的校验始终读取新数据。窗口限制约束传输量，首次回放成本仍与来源大小有关。
+
+默认从最后一轮提问开始。正文命中按锚点读取前后各至多两轮。界面保留至多 96 段，前插和淘汰时按可见节点校正位置。打开后由 [Chat 导航](chat_scroll_presentation_lifecycle.md#61-阅读意图与导航取消) 接管，引用遵循 [QUOTE_SESSION 协议](system_reminder_protocol.md#历史对话引用)。
 
 ## Record 索引策略
 
@@ -185,7 +198,7 @@ Node `SessionStore` 负责写权威文件，Rust `watcher.rs` 以 `notify-deboun
 |------|------|------|
 | **Session 搜索弹层** | `components/global-sidebar/GlobalSidebar.tsx` + `components/HistorySearchOverlayContent.tsx`（懒加载） | App Shell 持有外框、遮罩、`useCloseLayer` 与入场动画，fallback 与真实内容共享同一面板节点防闪烁；空查询展示 Virtuoso 虚拟化浏览列表，非空查询由 `useHistorySearch`（200 ms 去抖 + IME 隔离 + 距底 8 行预取）分页查询 |
 | **工作区文件搜索** | `components/DirectoryPanel.tsx` → `components/directory-panel/DirectoryPanel.tsx` + `components/directory-panel/hooks/useDirectorySearch.ts` | 目录结果置于文件上方，执行 SWR 流程并原子提交 `{ folderHits, hits }` |
-| **结果项与高亮** | `search/SessionSearchItem.tsx`、`search/FileSearchResults.tsx`、`search/SearchHighlight.tsx` | 消费 UTF-16 偏移渲染高亮；每个文件默认展示 2 条命中（每条最多 2 行），可展开至最多 10 条（`matchCount = 0` 的纯文件名命中不显示 badge 与展开控件） |
+| **结果项与高亮** | `HistorySearchOverlayContent.tsx`、`search/HistoryPreview.tsx`、`search/FileSearchResults.tsx`、`search/SearchHighlight.tsx` | 消费 UTF-16 偏移渲染高亮；每个文件默认展示 2 条命中（每条最多 2 行），可展开至最多 10 条（`matchCount = 0` 的纯文件名命中不显示 badge 与展开控件） |
 | **跳转定位行** | `FilePreviewModal.tsx` + `markdown-editor/focusTarget.ts` / `MonacoEditor.tsx` | 通过 `FilePreviewFocusTarget` 驱动已挂载编辑器重新定位（Markdown 保持 Live Preview 并显露命中语法，详见 [工作区 Markdown 编辑器](./workspace_markdown_editor.md)） |
 | **目录树定位** | `workspace-tree/WorkspaceTreeViewport.tsx` | 逐层展开祖先目录并经 Virtuoso 滚入视口后消费 `revealRequest` |
 

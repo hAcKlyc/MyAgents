@@ -338,7 +338,6 @@ pub async fn cmd_shutdown_for_update(
             "[sidecar] Shutdown for update requested".to_string(),
         );
         let _guard = begin_update_shutdown()?;
-        crate::cliproxy::quiesce_for_update().await.map_err(|error| error.message)?;
         shutdown_for_update_verified(&app_handle, &state)
     }
 }
@@ -1153,7 +1152,7 @@ pub fn cmd_copy_folder_to_templates(
 
 // ============= Admin Agent Sync =============
 
-const ADMIN_AGENT_VERSION: &str = "29";
+const ADMIN_AGENT_VERSION: &str = "32";
 
 /// Helper-bundled paths (relative to `~/.myagents/`) that previous versions
 /// shipped but that have since been retired.
@@ -1270,7 +1269,7 @@ fn sync_admin_agent_blocking<R: Runtime>(app_handle: AppHandle<R>) -> Result<boo
 // matching exclusion list in src/server/index.ts::seedBundledSkills
 // MUST be kept in sync (comment there points back here).
 
-const SYSTEM_SKILLS_VERSION: &str = "67";
+const SYSTEM_SKILLS_VERSION: &str = "71";
 
 /// One process-wide transaction owner for the versioned system-skill
 /// snapshot. Startup automation and ConfigProvider may request convergence at
@@ -1320,13 +1319,6 @@ const SYSTEM_SKILLS: &[&str] = &[
     // expected behaviour; live state/actions stay in myagents-cli and the
     // helper-local support skill owns diagnosis.
     "myagents-docs",
-    // v18: tool-creator — meta-skill for the CLI tool registry (PRD 0.2.36
-    // cli_first_tool_registry). Teaches AI to author standards-compliant
-    // Agent-CLI tools (tool.json + entry + readme/--help contract) and
-    // register them via `myagents tool add`. System skill because its
-    // contract must track the registry's server-side validation (800-char
-    // description cap, reserved names) in lockstep.
-    "tool-creator",
     // v33: MyAgents memory maintenance skills. These are managed flow
     // targets, so their bundled contracts must stay in lockstep with the
     // hidden scheduler, injected-turn prompt, and rule-substrate templates.
@@ -1346,9 +1338,13 @@ const SYSTEM_SKILLS: &[&str] = &[
 ];
 
 /// Product-owned system skills whose former independent workflow must not
-/// survive an upgrade. These directories were force-overwritten by MyAgents,
-/// so removing the exact retired names cannot delete a user-owned skill.
-const RETIRED_SYSTEM_SKILLS: &[&str] = &["myagents-sensor", "task-alignment", "task-implement"];
+/// survive an upgrade. Keep in sync with the Sidecar's bundle seed exclusions.
+const RETIRED_SYSTEM_SKILLS: &[&str] = &[
+    "myagents-sensor",
+    "task-alignment",
+    "task-implement",
+    "tool-creator",
+];
 
 /// Force-sync every system skill from the app bundle to
 /// `~/.myagents/skills/<name>/`. Runs once per `SYSTEM_SKILLS_VERSION`
@@ -1578,29 +1574,58 @@ fn all_installed_system_skills_complete(skills_dir: &Path) -> bool {
     })
 }
 
+// After retirement users can import their own tool-creator. Match the old
+// product instructions, never a directory name or a link to another skill.
+fn retired_skill_metadata(path: &Path, name: &str) -> std::io::Result<Option<fs::Metadata>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if name == "tool-creator" {
+        if !metadata.is_dir() {
+            return Ok(None);
+        }
+        let file = path.join("SKILL.md");
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let bytes = fs::read(file)?;
+        let body = String::from_utf8_lossy(&bytes);
+        if !body.lines().any(|line| line == "# Tool Creator — 创建并注册 Agent-CLI 工具")
+            || !body.contains("`myagents tool add`")
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(metadata))
+}
+
 fn retired_system_skills_absent(skills_dir: &Path) -> bool {
-    RETIRED_SYSTEM_SKILLS.iter().all(|name| {
-        fs::symlink_metadata(skills_dir.join(name))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    })
+    RETIRED_SYSTEM_SKILLS
+        .iter()
+        .all(|name| matches!(retired_skill_metadata(&skills_dir.join(name), name), Ok(None)))
 }
 
 fn remove_retired_system_skills(skills_dir: &Path) -> Result<Vec<&'static str>, String> {
     let mut removed = Vec::new();
     for name in RETIRED_SYSTEM_SKILLS {
         let path = skills_dir.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(format!(
-                    "failed to inspect retired system skill {}: {}",
-                    path.display(),
-                    error
-                ));
-            }
+        let Some(metadata) = retired_skill_metadata(&path, name)
+            .map_err(|error| format!("failed to inspect retired skill {}: {error}", path.display()))?
+        else {
+            continue;
         };
-        let result = if metadata.file_type().is_symlink() || metadata.is_file() {
+        let result = if *name == "tool-creator" {
+            // Preserve any user additions outside the discoverable skill tree.
+            let archive = skills_dir.with_file_name("retired-skills");
+            fs::create_dir_all(&archive).and_then(|_| {
+                fs::rename(&path, archive.join(format!("{name}-{}", uuid::Uuid::new_v4())))
+            })
+        } else if metadata.file_type().is_symlink() || metadata.is_file() {
             fs::remove_file(&path)
         } else {
             fs::remove_dir_all(&path)
@@ -1998,13 +2023,15 @@ mod system_skills_tests {
 
     #[test]
     fn system_skill_version_keeps_cuse_and_product_skills_aligned() {
-        assert_eq!(SYSTEM_SKILLS_VERSION, "67");
+        assert_eq!(SYSTEM_SKILLS_VERSION, "71");
         assert!(SYSTEM_SKILLS.contains(&"cuse"));
         assert!(!REQUIRED_SYSTEM_SKILLS.contains(&"cuse"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-alignment"));
         assert!(RETIRED_SYSTEM_SKILLS.contains(&"task-alignment"));
         assert!(RETIRED_SYSTEM_SKILLS.contains(&"task-implement"));
         assert!(SYSTEM_SKILLS.contains(&"skill-creator"));
+        assert!(!SYSTEM_SKILLS.contains(&"tool-creator"));
+        assert!(RETIRED_SYSTEM_SKILLS.contains(&"tool-creator"));
         let bundled = include_str!("../../bundled-skills/myagents-cli/SKILL.md");
         let anydoc = include_str!("../../bundled-skills/myagents-anydoc/SKILL.md");
         let speech = include_str!("../../bundled-skills/myagents-speech-recognition/SKILL.md");
@@ -2103,6 +2130,66 @@ mod system_skills_tests {
     }
 
     #[test]
+    fn retiring_tool_creator_preserves_workspace_skills_and_user_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".myagents");
+        let skills = root.join("skills");
+        let retired = skills.join("tool-creator");
+        fs::create_dir_all(&retired).unwrap();
+        fs::write(
+            retired.join("SKILL.md"),
+            "# Tool Creator — 创建并注册 Agent-CLI 工具\r\n`myagents tool add`",
+        )
+        .unwrap();
+        fs::write(retired.join("my-notes"), "extra").unwrap();
+        let preserved = [
+            tmp.path()
+                .join("project/.claude/skills/tool-creator/SKILL.md"),
+            root.join(".claude/skills/tool-install/SKILL.md"),
+            skills.join("skill-creator/SKILL.md"),
+            root.join("tools/registry.json"),
+            root.join("tools/example/run.mjs"),
+            root.join("bin/example"),
+            root.join("bin/example.cmd"),
+            root.join("bin/example.launcher.cjs"),
+            root.join("config.json"),
+        ];
+        for path in &preserved {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "unchanged").unwrap();
+        }
+
+        assert!(!retired_system_skills_absent(&skills));
+        assert_eq!(
+            remove_retired_system_skills(&skills).unwrap(),
+            vec!["tool-creator"]
+        );
+        assert!(retired_system_skills_absent(&skills));
+        assert!(remove_retired_system_skills(&skills).unwrap().is_empty());
+        let archived = fs::read_dir(root.join("retired-skills"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_to_string(archived.join("my-notes")).unwrap(), "extra");
+        assert!(!retired.exists());
+
+        // A later import with the same folder name is user-owned.
+        fs::create_dir_all(&retired).unwrap();
+        fs::write(retired.join("SKILL.md"), "my own tool creator").unwrap();
+        assert!(retired_system_skills_absent(&skills));
+        assert!(remove_retired_system_skills(&skills).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(retired.join("SKILL.md")).unwrap(),
+            "my own tool creator"
+        );
+        for path in preserved {
+            assert_eq!(fs::read_to_string(path).unwrap(), "unchanged");
+        }
+    }
+
+    #[test]
     fn system_skill_sync_removes_only_the_retired_product_owned_sensor_skill() {
         let tmp = tempfile::tempdir().unwrap();
         let skills = tmp.path().join("skills");
@@ -2193,7 +2280,7 @@ mod system_skills_tests {
 
     #[test]
     fn helper_routes_product_knowledge_diagnosis_and_tool_install() {
-        assert_eq!(ADMIN_AGENT_VERSION, "29");
+        assert_eq!(ADMIN_AGENT_VERSION, "32");
         let helper = include_str!("../../bundled-agents/myagents_helper/CLAUDE.md");
         let support =
             include_str!("../../bundled-agents/myagents_helper/.claude/skills/support/SKILL.md");
@@ -2268,25 +2355,30 @@ mod system_skills_tests {
     #[test]
     fn rust_and_node_system_skill_lists_match() {
         let node = include_str!("../../src/server/index.ts");
-        let body = node
-            .split_once("const SYSTEM_SKILLS: readonly string[] = [")
-            .expect("Node SYSTEM_SKILLS declaration")
-            .1
-            .split_once("];")
-            .expect("Node SYSTEM_SKILLS terminator")
-            .0;
-        let node_skills: Vec<&str> = body
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix('\'')?;
-                rest.split_once('\'').map(|(name, _)| name)
-            })
-            .collect();
-
-        assert_eq!(node_skills, SYSTEM_SKILLS);
-
+        fn skill_names<'a>(source: &'a str, declaration: &str) -> Vec<&'a str> {
+            source
+                .split_once(declaration)
+                .expect("Skill list declaration")
+                .1
+                .split_once("];")
+                .expect("Skill list terminator")
+                .0
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.trim().strip_prefix('\'')?;
+                    rest.split_once('\'').map(|(name, _)| name)
+                })
+                .collect()
+        }
+        assert_eq!(
+            skill_names(node, "const SYSTEM_SKILLS: readonly string[] = ["),
+            SYSTEM_SKILLS
+        );
         let shared_contract = include_str!("../../src/shared/systemSkills.ts");
+        assert_eq!(
+            skill_names(shared_contract, "const RETIRED_SYSTEM_SKILLS: readonly string[] = ["),
+            RETIRED_SYSTEM_SKILLS
+        );
         assert!(shared_contract.contains(&format!(
             "export const SYSTEM_SKILLS_VERSION = '{}';",
             SYSTEM_SKILLS_VERSION

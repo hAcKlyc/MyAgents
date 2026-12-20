@@ -1,4 +1,5 @@
-import { memo, type ComponentType } from 'react';
+import { BulkCloseContext, type RegisterBulkCloseBlocker } from './bulkClose';
+import { memo, useCallback, type ComponentType } from 'react';
 
 import type { Tab, TabKind, TabOf } from '@/types/tab';
 import type { TabRenderProps } from '@/tab-workspace/contracts';
@@ -25,6 +26,7 @@ export interface BuiltinTabSlotProps {
   isActive: boolean;
   isDeferred: boolean;
   bindings: BuiltinTabBindings;
+  registerBulkCloseBlocker?: RegisterBulkCloseBlocker;
 }
 
 function sameBindingForVisibleProjection(previous: BuiltinTabSlotProps, next: BuiltinTabSlotProps): boolean {
@@ -44,17 +46,22 @@ function sameBindingForVisibleProjection(previous: BuiltinTabSlotProps, next: Bu
 /** Runtime dispatch is centralized at the registry's proven key/kind boundary;
  * App and the individual renderer never enumerate Tab kinds. */
 export const BuiltinTabSlot = memo(
-  function BuiltinTabSlot({ tab, isActive, isDeferred, bindings }: BuiltinTabSlotProps) {
+  function BuiltinTabSlot({ tab, isActive, isDeferred, bindings, registerBulkCloseBlocker }: BuiltinTabSlotProps) {
+    const register = useCallback((blocked: () => boolean) =>
+      registerBulkCloseBlocker?.(tab.id, blocked) ?? (() => {}), [registerBulkCloseBlocker, tab.id]);
     return (
       <div
         className={`absolute inset-0 ${isActive ? '' : 'pointer-events-none invisible'}`}
         style={isActive ? undefined : { contentVisibility: 'hidden' }}
       >
-        {renderSlot(tab, isActive, isDeferred, bindings)}
+        <BulkCloseContext.Provider value={register}>
+          {renderSlot(tab, isActive, isDeferred, bindings)}
+        </BulkCloseContext.Provider>
       </div>
     );
   },
   (previous, next) =>
+    previous.registerBulkCloseBlocker === next.registerBulkCloseBlocker &&
     previous.tab === next.tab &&
     previous.isActive === next.isActive &&
     previous.isDeferred === next.isDeferred &&

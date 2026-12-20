@@ -1,29 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
-vi.mock('../../shared/managed-cliproxy-available.json', () => ({ default: true }));
+import { describe, expect, it } from 'vitest';
 
 import { canonicalizeManagedProviderEnv, materializeProviderRouteEnv, resolveProviderEnv } from './admin-config';
 
 describe('xai-sub managed ProviderEnv materialization', () => {
-  it('preserves persisted split model aliases when materializing a CLIProxy route', () => {
-    const env = materializeProviderRouteEnv({
-      kind: 'subscription', providerId: 'antigravity-sub', model: 'main-model',
-    }, { providerModelAliases: { 'antigravity-sub': { sonnet: 'child-model', opus: 'main-model' } } });
-    expect(env?.modelAliases).toMatchObject({ sonnet: 'child-model', opus: 'main-model' });
-    expect(canonicalizeManagedProviderEnv(env!)?.modelAliases).toEqual(env?.modelAliases);
-  });
-
-  it('materializes Antigravity routes as a non-secret builtin endpoint reference', () => {
-    const env = materializeProviderRouteEnv({ kind: 'subscription', providerId: 'antigravity-sub', model: 'tested-model' }, {});
-    expect(env).toMatchObject({ providerId: 'antigravity-sub', apiProtocol: 'anthropic',
-      endpointSource: { kind: 'cliproxy', providerId: 'antigravity-sub' } });
-    expect(env).not.toHaveProperty('baseUrl');
-    expect(env).not.toHaveProperty('apiKey');
-    expect(env).not.toHaveProperty('credentialSource');
-    const restored = canonicalizeManagedProviderEnv({ ...env, baseUrl: 'http://127.0.0.1:19999', apiKey: 'persisted-key' });
-    expect(restored).not.toHaveProperty('baseUrl');
-    expect(restored).not.toHaveProperty('apiKey');
-    expect(restored?.endpointSource).toEqual(env?.endpointSource);
-  });
   it('materializes a non-secret Responses provider reference without an API key', () => {
     const env = resolveProviderEnv('xai-sub', {});
 

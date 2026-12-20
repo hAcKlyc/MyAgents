@@ -7,7 +7,7 @@
 ## Ground truth
 
 - MyAgents 有自己的代理设置，Rust 启动子进程时会注入 proxy env，并保护 localhost/127.0.0.1 不走代理。
-- `runtimeSource=system-cli` 的外部 Runtime 有 `envPolicy.proxy`：`myagents` 使用 MyAgents 设置的代理，`terminal` 尝试复现用户交互式 shell 的 proxy env。
+- `runtimeSource=system-cli` 的外部 Runtime 有 `envPolicy.proxy`：`myagents` 使用「设置 → 网络代理」为该 CLI 选择的范围，`terminal` 尝试复现用户交互式 shell 的 proxy env。
 - builtin Provider 路径和 external Runtime envPolicy 不是同一套机制。
 - DSH 进程的一般出站代理与模型请求的 Provider 代理分别判断；模型设置按对应配置边界应用，进程代理不能仅凭当前全局设置推断。使用 `myagents diagnose runtime dsh` 查看实际配置。
 - `runtimeSource=managed-provider` 的 `codex-sub` 走 Provider 管理的 runtime 链路，要同时看 Provider 状态和 `[managed-codex]` 日志，不要只按用户系统 Codex CLI 的环境判断。
@@ -19,10 +19,10 @@
 
 ```bash
 myagents status --json
-rg -n "proxy|NO_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|502|npm install|registry|provider/verify|runtime_diagnostics|effectiveEnv|runtimeSource|managed-codex|codex-sub" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -180
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "proxy|NO_PROXY|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|502|npm install|registry|provider/verify|runtime_diagnostics|effectiveEnv|runtimeSource|managed-codex|codex-sub" | tail -180
 ```
 
-system-cli Codex env 差异：
+对比系统 Codex CLI 环境时，先向用户说明会启动临时进程，按 `runtime.md` 的主动检查流程执行。
 
 ```bash
 myagents runtime diagnose codex --workspacePath <absolute-workspace-path> --json
@@ -31,7 +31,7 @@ myagents runtime diagnose codex --workspacePath <absolute-workspace-path> --json
 ## 判断
 
 - 用户终端能访问，MyAgents 不能：优先查 external runtime `effectiveEnv` 或 MyAgents proxy 设置，而不是直接让用户重装。
-- `terminal` policy 下 proxy 为空：用户 shell 没导出 proxy，不是 MyAgents 漏读。
+- `terminal` policy 下 proxy 为空：只说明该次捕获中没有代理变量，继续核对 Shell 初始化和实际使用的终端环境。
 - localhost 502：关注本地代理是否劫持 localhost，日志里通常有 Rust proxy/reqwest 连接错误。
 - npm registry 拉不到：查 `[bridge] npm install` stderr、registry、代理、证书。
 - Provider timeout 无 401：更可能是网络/代理/供应商不可达。

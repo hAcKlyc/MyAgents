@@ -2,10 +2,17 @@ const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
 const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 const MAX_NESTED_REMINDERS: usize = 8;
 
+// Match ECMAScript trim so a leading BOM cannot reveal a hidden event.
+pub(crate) fn reminder_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
 /// Return the first XML-like tag inside a leading system-reminder envelope.
 pub fn leading_system_reminder_kind(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim_start();
-    let body = trimmed.strip_prefix(SYSTEM_REMINDER_OPEN)?.trim_start();
+    let trimmed = raw.trim_start_matches(reminder_whitespace);
+    let body = trimmed
+        .strip_prefix(SYSTEM_REMINDER_OPEN)?
+        .trim_start_matches(reminder_whitespace);
     let tag = body.strip_prefix('<')?;
     let end = tag.find(|character: char| {
         !(character.is_ascii_alphanumeric() || character == '_' || character == '-')
@@ -20,30 +27,32 @@ pub fn leading_system_reminder_kind(raw: &str) -> Option<&str> {
 /// the Rust mirror of `src/shared/systemReminder.ts::stripLeadingSystemReminder`.
 pub fn strip_leading_system_reminder(raw: &str) -> String {
     let mut text = raw;
-    let mut found_reminder = false;
 
-    for _ in 0..MAX_NESTED_REMINDERS {
-        let trimmed = text.trim_start();
+    // JS parses the outer envelope and then at most eight nested envelopes.
+    for depth in 0..=MAX_NESTED_REMINDERS {
+        let trimmed = text.trim_start_matches(reminder_whitespace);
         if !trimmed.starts_with(SYSTEM_REMINDER_OPEN) {
-            return if found_reminder {
-                trimmed.trim().to_string()
-            } else {
-                raw.to_string()
-            };
+            return text.to_owned();
         }
-
-        found_reminder = true;
         let Some(close_idx) = trimmed.find(SYSTEM_REMINDER_CLOSE) else {
             return String::new();
         };
         let body = &trimmed[SYSTEM_REMINDER_OPEN.len()..close_idx];
         text = &trimmed[close_idx + SYSTEM_REMINDER_CLOSE.len()..];
-        if body.contains("<CHANNEL_CONTEXT version=\"1\">") || body.contains("<SIBLING_SESSIONS version=\"1\"") || body.contains("<WORKSPACE_WORKERS_UPDATE version=\"1\"") || body.contains("<LITERAL_TAIL version=\"1\"/>") {
-            return text.strip_prefix('\n').unwrap_or(text).to_owned();
+        if body.contains("<CHANNEL_CONTEXT version=\"1\">")
+            || body.contains("<SIBLING_SESSIONS version=\"1\"")
+            || body.contains("<WORKSPACE_WORKERS_UPDATE version=\"1\"")
+            || body.contains("<LITERAL_TAIL version=\"1\"/>")
+        {
+            text = text.strip_prefix('\n').unwrap_or(text);
+            if depth == 0 {
+                return text.to_owned();
+            }
+        } else {
+            text = text.trim_matches(reminder_whitespace);
         }
     }
-
-    text.trim().to_string()
+    text.to_owned()
 }
 
 #[cfg(test)]
@@ -82,7 +91,12 @@ mod tests {
     #[test]
     fn versioned_board_keeps_the_literal_searchable_tail() {
         let tail = "  <system-reminder>literal</system-reminder>\n";
-        for fragment in ["<SIBLING_SESSIONS version=\"1\" count=\"1\">", "<CHANNEL_CONTEXT version=\"1\">", "<WORKSPACE_WORKERS_UPDATE version=\"1\" mode=\"replace\">", "<LITERAL_TAIL version=\"1\"/>"] {
+        for fragment in [
+            "<SIBLING_SESSIONS version=\"1\" count=\"1\">",
+            "<CHANNEL_CONTEXT version=\"1\">",
+            "<WORKSPACE_WORKERS_UPDATE version=\"1\" mode=\"replace\">",
+            "<LITERAL_TAIL version=\"1\"/>",
+        ] {
             let query = format!("<system-reminder>{fragment}</system-reminder>\n{tail}");
             assert_eq!(strip_leading_system_reminder(&query), tail);
         }

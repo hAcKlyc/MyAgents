@@ -40,7 +40,7 @@ function paginateMessages(
   messages: SessionMessage[],
   url: URL,
   transcriptFormat?: number,
-): { messages: SessionMessage[]; totalCount: number; hasMoreBefore: boolean } {
+): { messages: SessionMessage[]; totalCount: number; hasMoreBefore: boolean; hasMoreAfter?: boolean } {
   const request = messagePageRequest(url);
   return selectMessagePage(messages, { ...request, from: transcriptFormat === 2 ? request.from : null }, row => row.id);
 }
@@ -48,6 +48,7 @@ function paginateMessages(
 async function handleSessionWatchRegister(request: Request): Promise<Response> {
   const body = (await request.json().catch(() => null)) as {
     watchId?: string;
+    historyScope?: string;
     watcherSessionId?: string;
     watcherResumeWorkspacePath?: string;
     targetSessionId?: string;
@@ -60,6 +61,9 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     return jsonResponse({ accepted: false, reason: 'invalid body' }, 400);
   }
   const networkReturn = body.networkReturn == null ? undefined : parseNetworkReturnReference(body.networkReturn);
+  if (body.historyScope != null && (typeof body.historyScope !== 'string' || !hasValidInternalCliCredential(request))) {
+    return jsonResponse({ accepted: false, reason: 'invalid watch source' }, 401);
+  }
   if (networkReturn === null || networkReturn && (!body.observerScope || !hasValidInternalCliCredential(request))) {
     return jsonResponse({ accepted: false, reason: 'invalid network return context' }, 401);
   }
@@ -91,6 +95,7 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
   // No await between observing the execution owner and registering its turn.
   const watch = registerPendingSessionWatch({
     watchId: body.watchId,
+    historyScope: body.historyScope ?? undefined,
     watcherSessionId: body.watcherSessionId,
     watcherResumeWorkspacePath: body.watcherResumeWorkspacePath,
     targetSessionId: body.targetSessionId,
@@ -171,7 +176,7 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
     } else {
       page = paginateMessages(mergeActiveOverlayMessages(storedRows.messages, overlay.inMemoryMessages), url, session.transcriptFormat);
     }
-    const { messages, totalCount, hasMoreBefore } = page;
+    const { messages, totalCount, hasMoreBefore, hasMoreAfter } = page;
     const liveStreamingMessage = overlay.liveStreamingMessage
       ? shrinkSessionMessageForClient(overlay.liveStreamingMessage)
       : null;
@@ -186,6 +191,7 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
       messages: shrinkSessionMessagesForClient(messages),
       totalCount,
       hasMoreBefore,
+      hasMoreAfter,
     };
 
     const response = jsonResponse({ success: true, session: sessionWithPreview });

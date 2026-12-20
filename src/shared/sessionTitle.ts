@@ -1,10 +1,10 @@
 import { isLikelyErrorTitle } from './titleFilters';
+import type { TranscriptMessage, TranscriptTurn } from './sessionTranscript';
+import type { SessionMessage } from './types/session-message';
 import {
-  FLOATING_BALL_CONTEXT_TAG,
-  GOAL_CONTEXT_TAG,
-  GOAL_CONTINUATION_TAG,
-  SESSION_EVENT_TAG,
+  LOCAL_COMMAND_OUTPUT_TAG,
   parseLeadingSystemReminder,
+  parseSessionSendRequestDisplay,
   hasLiteralReminderTail,
 } from './systemReminder';
 
@@ -39,15 +39,11 @@ export function stripSystemWrapper(raw: string): string {
   const isCronReminder = reminder.hasReminder && reminder.kind === 'CRON_TASK';
   if (reminder.hasReminder) {
     if (hasLiteralReminderTail(reminder.body)) return reminder.visibleText.replace(/\s+/g, ' ').trim();
-    const isPureGoalReminder = !reminder.visibleText && (
-      reminder.kind === GOAL_CONTINUATION_TAG
-      || reminder.kind === GOAL_CONTEXT_TAG
-    );
-    if (isPureGoalReminder) return '';
-    if (!reminder.visibleText && reminder.kind === SESSION_EVENT_TAG
-        && /^\s*<myagents-session-event\b[^>]*\btype="task\.result"/.test(reminder.body)) return '';
-    if (!reminder.visibleText && reminder.kind === FLOATING_BALL_CONTEXT_TAG) return '';
-    text = reminder.visibleText || reminder.body;
+    if (reminder.kind === LOCAL_COMMAND_OUTPUT_TAG) return '';
+    // Only visible text may become a title. Older scheduled tasks embedded
+    // their name in the envelope itself, which we extract below.
+    text = reminder.visibleText || parseSessionSendRequestDisplay(reminder)?.payload
+      || (isCronReminder ? reminder.body : '');
   }
 
   // The `执行任务：<name>` extraction is a CRON-specific convention. Gate it on an
@@ -65,6 +61,8 @@ export function stripSystemWrapper(raw: string): string {
     }
   }
 
+  if (isCronReminder && !reminder.visibleText) return '';
+  if (/^<(?:HEARTBEAT|MEMORY_UPDATE)>/u.test(text)) return '';
   return text
     .replace(/<\/?(?:CRON_TASK|HEARTBEAT|MEMORY_UPDATE)>/g, ' ')
     .replace(/\s+/g, ' ')
@@ -109,14 +107,7 @@ export function deriveSessionTitle(rawMessage: string | null | undefined, maxLen
 /** Minimum number of completed, titleable QA rounds before auto-title fires. */
 export const AUTO_TITLE_MIN_ROUNDS = 2;
 
-/**
- * Upper bound on a session's user-message count past which we stop *attempting*
- * auto-title. A session that has accrued this many user turns without ever
- * reaching {@link AUTO_TITLE_MIN_ROUNDS} titleable rounds is almost certainly
- * system-driven (IM/cron/heartbeat noise) — continuing to read its (growing)
- * transcript from disk every turn is wasted work. Cheap `stats.messageCount`
- * pre-filter; bounds the expensive disk read to a session's opening window.
- */
+// Count human inputs only. Persisted messageCount also includes maintenance.
 export const TITLE_GEN_MESSAGE_LIMIT = 20;
 
 /**
@@ -131,115 +122,91 @@ export interface TitleRound {
   assistant: string;
 }
 
-/** Minimal message shape needed to reconstruct rounds — matches both the disk
- *  `SessionMessage` (content always string) and the renderer's in-memory form. */
-export interface TitleRoundMessage {
-  role: 'user' | 'assistant';
-  content: string;
-}
+export type TitleRoundMessage = Pick<TranscriptMessage,
+  'role' | 'content' | 'attachments' | 'turnId' | 'transcriptState' | 'messageKind'
+  | 'completionState' | 'terminalStatus' | 'silentHeartbeat' | 'runtimeTurnAnchor'>;
 
-/** Per-side context cap when building rounds (keeps the title-gen prompt small). */
 const PER_SIDE_ROUND_CHARS = 200;
 
-/**
- * Extract the plain text of a persisted message. Disk assistant content may be a
- * JSON-stringified `ContentBlock[]` (see agent-session.ts persistence mapping) —
- * pull the `text` blocks out of it. User content (and plain-text assistant turns)
- * is stored as a raw string and passes through untouched. A user message that
- * merely *starts* with `[` (e.g. "[引用回复] …") is not valid JSON, so JSON.parse
- * throws and we fall back to the raw string.
- */
-function extractMessageText(content: string): string {
-  if (typeof content !== 'string') return '';
-  const trimmed = content.trim();
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+// V2 has structured blocks in memory. V1 and exported history may encode
+// those blocks as JSON. Never serialize tools or thinking for title generation.
+function assistantText(content: TitleRoundMessage['content']): string {
+  if (typeof content === 'string' && content.trimStart().startsWith('[')) {
     try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (Array.isArray(parsed)) {
-        return parsed
-          .filter((b): b is { type: string; text: string } =>
-            !!b && typeof b === 'object' && (b as { type?: unknown }).type === 'text'
-            && typeof (b as { text?: unknown }).text === 'string')
-          .map(b => b.text)
-          .join('');
-      }
-    } catch {
-      // Not JSON — fall through to the raw string.
-    }
+      const parsed: unknown = JSON.parse(content);
+      if (Array.isArray(parsed)) content = parsed;
+    } catch { /* Plain text starting with a bracket. */ }
   }
-  return content;
+  if (typeof content === 'string') return content.trim();
+  return content.filter(b => b?.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text).join('').trim();
 }
 
-/**
- * Reconstruct completed QA rounds (user → assistant pairs) from an ordered
- * message list, dropping the rounds that must never seed a title:
- *   - pure system-injected user turns (`<HEARTBEAT>` / `<MEMORY_UPDATE>` /
- *     `<system-reminder>` without a user-visible tail) — pure noise, not a
- *     user's real ask. Mixed reminder + user-query turns keep the query tail.
- *   - error-shaped assistant turns (`isLikelyErrorTitle`) — an upstream 4xx/5xx
- *     surfaced as assistant text would otherwise name the session after the error.
- *
- * This is the backend mirror of the renderer's loaded-history reconstruction.
- * It cannot use `shouldRecordTurnForTitle` (that needs the live SDK
- * `terminal_reason`, which is not persisted) — the error-text pattern match is
- * the disk-side equivalent gate.
- */
+/** Count a split V2 turn once, and keep adjacent-pair compatibility for V1. */
 export function buildTitleRoundsFromMessages(
-  messages: readonly TitleRoundMessage[],
-  options?: { isUserTitleable?: (messageIndex: number) => boolean },
+  messages: Iterable<TitleRoundMessage>,
+  options?: {
+    turns?: ReadonlyMap<string, TranscriptTurn>;
+    isUserTitleable?: (message: Pick<SessionMessage, 'content' | 'attachments'>) => boolean;
+    isSilentReply?: (text: string) => boolean;
+    requireLatestRound?: boolean;
+  },
 ): TitleRound[] {
-  const rounds: TitleRound[] = [];
-  for (let i = 0; i < messages.length - 1; i++) {
-    const msg = messages[i];
-    const next = messages[i + 1];
-    if (msg.role !== 'user' || next.role !== 'assistant') continue;
-    if (options?.isUserTitleable && !options.isUserTitleable(i)) {
-      i++;
+  const rounds = new Map<string | number, TitleRound>();
+  let humanInputs = 0;
+  let latestUserAnswered = false;
+  let pending: { user: string; turnId?: string } | undefined;
+  for (const message of messages) {
+    if (message.role === 'user') {
+      pending = undefined;
+      latestUserAnswered = false;
+      const { content, attachments, turnId } = message;
+      if (typeof content !== 'string' || /^\s*<(?:HEARTBEAT|MEMORY_UPDATE)>/.test(content)) continue;
+      if (options?.isUserTitleable && !options.isUserTitleable({ content, attachments })) continue;
+      const reminder = parseLeadingSystemReminder(content);
+      const user = reminder.visibleText.trim();
+      if (!user && (reminder.hasReminder || !attachments?.length)) continue;
+      if (++humanInputs > TITLE_GEN_MESSAGE_LIMIT) return [];
+      pending = { user: user.slice(0, PER_SIDE_ROUND_CHARS), turnId };
       continue;
     }
-
-    const rawUserText = extractMessageText(msg.content);
-    const reminder = parseLeadingSystemReminder(rawUserText);
-    const userText = reminder.hasReminder ? reminder.visibleText : rawUserText;
-    if (rawUserText.includes('<HEARTBEAT>')
-      || rawUserText.includes('<MEMORY_UPDATE>')
-      || (reminder.hasReminder && !reminder.visibleText)) {
-      i++; // consume the paired assistant turn too
-      continue;
-    }
-    const assistantText = extractMessageText(next.content);
-    if (isLikelyErrorTitle(assistantText)) {
-      i++;
-      continue;
-    }
-    rounds.push({
-      user: userText.slice(0, PER_SIDE_ROUND_CHARS),
-      assistant: assistantText.slice(0, PER_SIDE_ROUND_CHARS),
-    });
-    i++; // skip the assistant message we just paired
+    // Diagnostics and native collaboration can be interleaved with the real reply.
+    if (!pending || message.messageKind === 'diagnostic' || message.runtimeTurnAnchor?.origin === 'collaboration') continue;
+    const { user, turnId } = pending;
+    if (message.turnId && turnId && message.turnId !== turnId) continue;
+    pending = undefined;
+    const id = message.turnId ?? turnId;
+    const turn = id ? options?.turns?.get(id) : undefined;
+    if ((turn && (turn.status !== 'complete' || turn.origin === 'collaboration'))
+      || message.silentHeartbeat
+      || message.completionState === 'partial' || message.terminalStatus
+      || (message.transcriptState && message.transcriptState !== 'complete')) continue;
+    const text = assistantText(message.content);
+    if (!text || isLikelyErrorTitle(text) || options?.isSilentReply?.(text)) continue;
+    rounds.set(id ?? humanInputs, { user, assistant: text.slice(0, PER_SIDE_ROUND_CHARS) });
+    latestUserAnswered = true;
   }
-  return rounds;
+  // A background heartbeat must not retry a failed title on old rounds.
+  if (options?.requireLatestRound && !latestUserAnswered) return [];
+  return [...rounds.values()];
 }
 
-/**
- * Pure policy: should we attempt auto-title generation for a session right now?
- * Cheap signals only (no disk read) so the caller can short-circuit before
- * loading the transcript. The expensive round count is checked separately, after
- * this passes.
- */
+/** Exact neutral labels only. Never reject a real topic containing these words. */
+export function isPlaceholderTitle(title: string): boolean {
+  const label = title.trim().replace(/^["'“‘「『]|["'”’」』]$/gu, '').trim();
+  return /^(?:新对话|新会话|新聊天|未命名(?:对话|会话)?|new (?:chat|tab|conversation|session)|untitled(?: chat| conversation)?)$/iu.test(label);
+}
+
+/** The raw count can rule out short histories, but cannot bound human inputs. */
 export function shouldAttemptAutoTitle(input: {
+  title?: string;
   titleSource?: 'default' | 'auto' | 'user';
   titleGenAttempts?: number;
   userMessageCount: number;
 }): boolean {
-  // 'auto' = already AI-titled; 'user' = manually renamed — both are final.
-  if (input.titleSource === 'auto' || input.titleSource === 'user') return false;
-  if ((input.titleGenAttempts ?? 0) >= MAX_TITLE_GEN_ATTEMPTS) return false;
-  // messageCount counts ALL user turns (incl. system) ≥ titleable rounds, so it's
-  // a valid cheap lower bound; the upper bound caps wasted disk reads.
-  if (input.userMessageCount < AUTO_TITLE_MIN_ROUNDS) return false;
-  if (input.userMessageCount > TITLE_GEN_MESSAGE_LIMIT) return false;
-  return true;
+  if (input.titleSource === 'user') return false;
+  if (input.titleSource === 'auto' && !isPlaceholderTitle(input.title ?? '')) return false;
+  return (input.titleGenAttempts ?? 0) < MAX_TITLE_GEN_ATTEMPTS && input.userMessageCount >= AUTO_TITLE_MIN_ROUNDS;
 }
 
 /**

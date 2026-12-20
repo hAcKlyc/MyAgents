@@ -188,7 +188,11 @@ export default function CustomSelect({
                 <button
                   key={option.value}
                   type="button"
-                  onClick={() => handleSelect(option.value)}
+                  onClick={() => {
+                    // Restore focus before the portaled option unmounts. onChange may then move it.
+                    triggerRef.current?.focus({ preventScroll: true });
+                    handleSelect(option.value);
+                  }}
                   // Item font size mirrors the trigger's: `size='md'`
                   // → `text-sm` (14px) so options read at parity with
                   // what the closed trigger shows. Default `size='sm'`

@@ -263,7 +263,7 @@ describe('ConfigProvider Managed Codex startup update lifecycle', () => {
     });
 
 
-    it('omits the suspended Antigravity provider from the macOS catalog even with saved settings', async () => {
+    it('omits the retired Antigravity provider from the macOS catalog even with saved settings', async () => {
         mocks.loadAppConfig.mockResolvedValue({ ...DEFAULT_CONFIG, providerOrder: ['antigravity-sub'],
             providerVerifyStatus: { 'antigravity-sub': { status: 'valid', verifiedAt: '2026-11-28' } } });
         function ProviderProbe() {

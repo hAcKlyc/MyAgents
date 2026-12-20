@@ -90,18 +90,29 @@ it('drops a candidate when focus changes while Rust resolves its generation', as
   expect(t.getTabs()[0].parking).toBeUndefined();
 });
 
+it('reports the result of explicit history navigation only after owner acquisition', async () => {
+  const t = setup([chat('a', { parking: { phase: 'parking' } })]);
+  await expect(t.result.current('a')).resolves.toBe(false);
+  t.render('active', [chat('a', { parking: { phase: 'parked' } })]);
+  t.ensure.mockResolvedValueOnce(false);
+  await expect(t.result.current('a')).resolves.toBe(false);
+  await expect(t.result.current('a')).resolves.toBe(true);
+  await expect(t.result.current('a')).resolves.toBe(true);
+  expect(t.ensure).toHaveBeenCalledTimes(2);
+});
+
 it('waits for a single owner acquisition and lets the user retry a failed wake', async () => {
   const t = setup([chat('a', { parking: { phase: 'parked' } })]);
   const first = Promise.withResolvers<boolean>();
   t.ensure.mockReturnValueOnce(first.promise);
   t.render('a');
-  await act(async () => { await t.result.current('a'); });
+  await act(async () => { await expect(t.result.current('a')).resolves.toBe(false); });
   expect(t.ensure).toHaveBeenCalledTimes(1);
   await act(async () => { first.resolve(false); });
   t.render('a');
   expect(t.getTabs()[0].parking).toEqual({ phase: 'parked', failed: true });
   expect(t.ensure).toHaveBeenCalledTimes(1);
-  await act(async () => { await t.result.current('a'); });
+  await act(async () => { await expect(t.result.current('a')).resolves.toBe(true); });
   expect(t.ensure).toHaveBeenCalledTimes(2);
   expect(t.getTabs()[0].parking).toEqual({ phase: 'waking', ownerReady: true });
 });

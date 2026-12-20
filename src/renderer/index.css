@@ -86,6 +86,18 @@
   cursor: default;
 }
 
+/* Keep the grabbed title legible as it crosses its neighbors. */
+[data-reordering] > [data-dragging] {
+  background-color: var(--paper-elevated);
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-reordering] > [data-tab-id]:not([data-dragging]) {
+    transition: transform var(--duration-fast) var(--ease-out);
+  }
+}
+
 /* All elements in titlebar have default cursor by default */
 .custom-titlebar * {
   cursor: default;
@@ -524,6 +536,17 @@ html[data-color-scheme='dark'] {
   border-radius: min(var(--radius-lg), var(--space-2));
 }
 
+/* The title opens the complete history row. Tag and action buttons keep
+   their own focus indicators instead of highlighting the primary action. */
+.history-session-row:has([data-history-open]:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.history-session-row:has([data-history-open]:focus-visible) [data-history-open] {
+  outline: none;
+}
+
 /* One row surface drives both the resource and its action mask. Selection
    wins over pointer/menu focus; it remains distinct while another row hovers. */
 .global-sidebar-resource-row {
@@ -540,6 +563,8 @@ html[data-color-scheme='dark'] {
 }
 
 .global-sidebar-session-title {
+  /* The smaller text needs less lift than 14px labels, including in the flyout. */
+  translate: 0 -0.5px;
   font-size: calc((var(--text-xs) + var(--text-sm)) / 2);
   line-height: var(--text-sm--line-height);
 }

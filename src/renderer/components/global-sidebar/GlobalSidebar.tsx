@@ -1,3 +1,7 @@
+import { CUSTOM_EVENTS } from '../../../shared/constants';
+import type {HistoryPicker,HistoryReturn} from '../search/history';
+import '../history-search.css';
+import { BulkCloseContext, type RegisterBulkCloseBlocker } from '@/tab-workspace/bulkClose';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import { resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } from '../../../shared/agentWorkspaceIdentity';
@@ -8,11 +12,11 @@ import {
   RadioIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
   EyeIcon,
   EyeOffIcon,
   FolderOpenIcon,
   GridIcon,
-  LoaderIcon,
   PinIcon,
   PinOffIcon,
   RefreshIcon,
@@ -28,6 +32,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -116,6 +121,8 @@ import {
   resolveGlobalSidebarMode,
   saveGlobalSidebarPreference,
   seedDefaultWorkspaceExpansion,
+  SESSION_SORTS,
+  type SessionSort,
   type GlobalSidebarPreferenceV1,
 } from '@/utils/globalSidebarPreference';
 import { isTauriEnvironment } from '@/utils/browserMock';
@@ -165,18 +172,23 @@ function sessionTime(value: string | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/** Sidebar-only order: pins first, then each partition's own canonical time. */
-export function sortWorkspaceSessions(sessions: readonly SessionMetadata[]): SessionMetadata[] {
-  return [...sessions].sort((a, b) => {
-    const aPinned = Boolean(a.pinnedAt);
-    const bPinned = Boolean(b.pinnedAt);
-    if (aPinned !== bPinned) return bPinned ? 1 : -1;
-    const primary = aPinned
-      ? sessionTime(b.pinnedAt) - sessionTime(a.pinnedAt)
-      : sessionTime(b.lastActiveAt) - sessionTime(a.lastActiveAt);
-    if (primary !== 0) return primary;
-    return a.id.localeCompare(b.id);
-  });
+const titleOrder = new Intl.Collator('zh-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+
+/** Sort the full workspace before paging. Pins always keep their own most-recent-first order. */
+export function sortWorkspaceSessions(sessions: readonly SessionMetadata[], sort: SessionSort = 'recent'): SessionMetadata[] {
+  const byName = sort === 'nameAsc' || sort === 'nameDesc';
+  const direction = sort === 'nameAsc' || sort === 'createdAsc' ? 1 : -1;
+  return sessions.map(session => ({
+    session,
+    title: byName ? getFullSessionDisplayText(session) : '',
+    time: sessionTime(session.pinnedAt || (sort === 'recent' ? session.lastActiveAt : session.createdAt)),
+  })).sort((a, b) => {
+    if (Boolean(a.session.pinnedAt) !== Boolean(b.session.pinnedAt)) return a.session.pinnedAt ? -1 : 1;
+    const primary = a.session.pinnedAt
+      ? b.time - a.time
+      : direction * (byName ? titleOrder.compare(a.title, b.title) : a.time - b.time);
+    return primary || a.session.id.localeCompare(b.session.id);
+  }).map(row => row.session);
 }
 
 function primaryPreview(session?: SessionMetadata): string {
@@ -195,6 +207,7 @@ function primaryActivity(session?: SessionMetadata): number {
 export type CapabilitySection = 'skills' | 'plugins' | 'mcp';
 
 interface GlobalSidebarProps {
+  registerBulkCloseBlocker?: RegisterBulkCloseBlocker;
   tabs: readonly Tab[];
   activeTab: Tab | undefined;
   sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
@@ -321,6 +334,12 @@ function SidebarNavButton({
   ariaExpanded,
   onClick,
 }: SidebarNavButtonProps) {
+  const labelRef = useRef<HTMLSpanElement>(null);
+  // Check on the actual hover/keyboard visit, after locale, font or width changes.
+  const isClipped = () => {
+    const node = labelRef.current;
+    return !!node && node.scrollWidth > node.clientWidth;
+  };
   const button = (
     <button
       type="button"
@@ -340,7 +359,7 @@ function SidebarNavButton({
       data-global-sidebar-nav-button
     >
       <span className="absolute left-3 flex h-4 w-4 shrink-0 items-center justify-center">{icon}</span>
-      <span className="global-sidebar-copy global-sidebar-nav-label global-sidebar-label min-w-0 truncate text-left" aria-hidden={!expanded}>
+      <span ref={labelRef} className="global-sidebar-copy global-sidebar-nav-label global-sidebar-label min-w-0 truncate text-left" aria-hidden={!expanded}>
         {label}
       </span>
     </button>
@@ -349,7 +368,8 @@ function SidebarNavButton({
     <Tip
       label={label}
       position="right"
-      disabled={expanded || tooltipDisabled}
+      disabled={tooltipDisabled}
+      showWhen={expanded ? isClipped : undefined}
       className={`global-sidebar-nav-tip ${expanded ? 'w-full' : 'w-10'}`}
     >
       {button}
@@ -453,8 +473,8 @@ function HistorySearchOverlayFrame({
     >
       <div
         data-history-search-overlay-panel
-        className="glass-panel flex h-[85vh] w-full max-w-5xl flex-col"
-        style={{ padding: '2vh 2vw', animation: 'overlayPanelIn 160ms ease-out' }}
+        className="glass-panel flex flex-col"
+        style={{ animation: 'overlayPanelIn 160ms ease-out' }}
       >
         {children}
       </div>
@@ -465,51 +485,30 @@ function HistorySearchOverlayFrame({
 
 function HistorySearchOverlayFallback({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation('app');
-
   return (
-    <>
-      <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-[var(--ink)]">{t('historyOverlay.title')}</h2>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={t('historyOverlay.exitSearch')}
-          className="rounded-md p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-        >
-          <CloseIcon className="h-4 w-4" />
+    <div className="history-root" aria-busy="true" data-drill="false">
+      <header className="history-toolbar">
+        <div className="history-controls" data-history-search-fallback-filters />
+        <div className="history-input" data-history-search-bar>
+          <SearchIcon className="size-4 shrink-0" />
+          {t('historyOverlay.searchPlaceholder')}
+        </div>
+        <button type="button" className="history-close" onClick={onClose} aria-label={t('historyOverlay.exitSearch')}>
+          <CloseIcon className="size-5" />
         </button>
+      </header>
+      <div className="history-split">
+        <div className="history-list" />
+        <div className="history-detail" />
       </div>
-      <div className="flex h-8 items-center justify-between gap-4">
-        <div
-          aria-hidden="true"
-          className="flex items-center gap-1"
-          data-history-search-fallback-filters
-        >
-          <span className="rounded-full bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)]">
-            {t('historyOverlay.filters.all')}
-          </span>
-          <span className="rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)]">
-            {t('historyOverlay.filters.favorite')}
-          </span>
-        </div>
-        <div
-          className="flex h-full w-[30%] min-w-72 shrink-0 items-center justify-between gap-3 rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-[var(--ink-muted)]/50"
-          data-history-search-fallback-compact
-        >
-          <span className="truncate text-sm">{t('historyOverlay.searchPlaceholder')}</span>
-          <SearchIcon className="h-3.5 w-3.5 shrink-0" />
-        </div>
-      </div>
-      <div aria-busy="true" className="flex min-h-0 flex-1 items-center justify-center">
-        <LoaderIcon className="h-4 w-4 animate-spin text-[var(--ink-muted)]/50" />
-      </div>
-    </>
+    </div>
   );
 }
 
 export default memo(function GlobalSidebar({
   tabs,
   activeTab,
+  registerBulkCloseBlocker,
   sessionNotificationBadgeCounts,
   teamSpaceAvailable,
   onNewTab,
@@ -561,11 +560,45 @@ export default memo(function GlobalSidebar({
   const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const searchOrigin = useRef<HTMLElement | null>(null);
+  const [picker,setPicker]=useState<HistoryPicker>();
+  const [resume,setResume]=useState<HistoryReturn>();
+  const [returnTo, setReturnTo] = useState<HistoryReturn>();
+  const [returnHost, setReturnHost] = useState<HTMLElement | null>(null);
+  const pendingNavigation=useRef<HistoryReturn|undefined>(undefined);
+  // The portal remains interactive while App activates or rolls back a Tab.
+  // Block background autofocus for the entire lifetime, including Suspense.
+  useLayoutEffect(() => {
+    if (!searchOpen) {
+      const trigger = searchOrigin.current;
+      searchOrigin.current = null;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      // A slow open may have exhausted both of Chat's autofocus attempts.
+      if (returnTo && document.activeElement === document.body) {
+        document.getElementById(`history-return-${returnTo.sessionId}`)
+          ?.closest('[data-chat-conversation]')
+          ?.querySelector<HTMLTextAreaElement>('[data-chat-composer]')?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const workspace = document.querySelector<HTMLElement>('[data-tab-workspace]');
+    if (!workspace || workspace.inert) return;
+    workspace.inert = true;
+    return () => { workspace.inert = false; };
+  }, [searchOpen, returnTo]);
+
+  const startHistory=useCallback((pick?:HistoryPicker,restore?:HistoryReturn)=>{
+    pendingNavigation.current=undefined;
+    setPicker(pick);
+    setResume(restore);
+    setReturnTo(undefined);
+    setSearchOpen(true);
+  },[]);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
   const [notificationOpen, setNotificationOpen] = useState(false);
   const notificationCenter = useNotificationCenter();
   const refreshNotificationCenter = notificationCenter.refresh;
-  const previousActiveTabIdRef = useRef(activeTab?.id ?? null);
+  const previousActiveTabRef = useRef(activeTab);
   const activeTabIdRef = useRef(activeTab?.id ?? null);
   activeTabIdRef.current = activeTab?.id ?? null;
   const resourceSurfaceInteractionGenerationRef = useRef(0);
@@ -888,14 +921,23 @@ export default memo(function GlobalSidebar({
   }, [closeFlyout, closeNotificationCenter]);
 
   useEffect(() => {
-    const activeTabId = activeTab?.id ?? null;
-    const activeTabChanged = previousActiveTabIdRef.current !== activeTabId;
-    previousActiveTabIdRef.current = activeTabId;
-    if (!activeTabChanged) return;
-    setSearchOpen(false);
+    const previous = previousActiveTabRef.current;
+    previousActiveTabRef.current = activeTab;
+    if (previous?.id === activeTab?.id) return;
+    // A failed optimistic Tab can disappear even after the user dismissed the
+    // originating search and opened another. Its removal is not a manual switch.
+    const rollback = previous?.view === 'chat' && previous.sidecarConfigDisposition === 'pending'
+      && !tabs.some(tab => tab.id === previous.id);
+    const opening = pendingNavigation.current && activeTab?.view === 'chat'
+      && pendingNavigation.current.sessionId === activeTab.sessionId;
+    if (searchOpen && !opening && !rollback) {
+      pendingNavigation.current = undefined;
+      searchOrigin.current = null;
+      setSearchOpen(false);
+    }
     closeFlyout();
     closeNotificationCenter();
-  }, [activeTab?.id, closeFlyout, closeNotificationCenter]);
+  }, [activeTab, tabs, searchOpen, closeFlyout, closeNotificationCenter]);
 
   useCloseLayer(() => {
     if (!flyoutOpen) return false;
@@ -1104,28 +1146,33 @@ export default memo(function GlobalSidebar({
     }
   }, [closeFlyout, onOpenWorkspace, touchProject]);
 
-  const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project) => {
+  const handleOpenSession = useCallback(async (
+    session: SessionMetadata, project?: Project, history?: HistoryReturn, isCurrent?: () => boolean,
+  ) => {
     const sourceActiveTabId = activeTabIdRef.current;
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
+    if (history) pendingNavigation.current = history;
     try {
       const opened = await onOpenSession(session, project);
-      if (!opened) return;
-      // A newly activated target already closes through the active-Tab
-      // projection above. This success fallback covers same-Tab navigation,
-      // where the authoritative active identity does not change. Correlate it
-      // to the original interaction generation so an old ensure completion
-      // cannot dismiss a flyout the user has since reopened.
+      if (!opened) return false;
+      if (history && pendingNavigation.current === history && isCurrent?.()) {
+        searchOrigin.current = null;
+        setReturnTo(history);
+        setSearchOpen(false);
+      }
+      // A late ensure completion must not dismiss a reopened flyout.
       if (
         activeTabIdRef.current === sourceActiveTabId
         && resourceSurfaceInteractionGenerationRef.current === interactionGeneration
       ) {
-        setSearchOpen(false);
         closeFlyout();
       }
       if (project) void touchProject(project.id).catch(() => {});
+      return true;
     } catch (error) {
       // Navigation rejection keeps the resource surface available for retry.
       console.error('[GlobalSidebar] Failed to open Session:', error);
+      return false;
     }
   }, [closeFlyout, onOpenSession, touchProject]);
 
@@ -1175,16 +1222,18 @@ export default memo(function GlobalSidebar({
     }
   }, [tLauncher]);
 
-  const handleSearchOpen = useCallback(() => {
+  const handleSearchOpen = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     if (!isTauriEnvironment()) return;
+    searchOrigin.current = event.currentTarget;
     closeFlyout();
     closeNotificationCenter();
     setShowFeedback(false);
     resourceSurfaceInteractionGenerationRef.current += 1;
-    setSearchOpen(true);
-  }, [closeFlyout, closeNotificationCenter]);
+    startHistory();
+  }, [closeFlyout, closeNotificationCenter, startHistory]);
 
   const handleSearchClose = useCallback(() => {
+    pendingNavigation.current = undefined;
     resourceSurfaceInteractionGenerationRef.current += 1;
     setSearchOpen(false);
     if (historyTagIntent) onHistoryTagIntentConsumed?.(historyTagIntent.id);
@@ -1192,13 +1241,35 @@ export default memo(function GlobalSidebar({
 
   useEffect(() => {
     if (!historyTagIntent || !isTauriEnvironment()) return;
+    searchOrigin.current = null;
     void loadHistorySearchOverlayContent();
     closeFlyout();
     closeNotificationCenter();
     setShowFeedback(false);
     resourceSurfaceInteractionGenerationRef.current += 1;
-    setSearchOpen(true);
-  }, [closeFlyout, closeNotificationCenter, historyTagIntent]);
+    startHistory();
+  }, [closeFlyout, closeNotificationCenter, historyTagIntent, startHistory]);
+
+  useEffect(()=>{
+    if(!searchOpen){setPicker(undefined);setResume(undefined);}
+    const open=(event:Event)=>{
+      if(!isTauriEnvironment())return;
+      const detail=(event as CustomEvent<HistoryPicker|undefined>).detail;
+      const top=Array.from(document.querySelectorAll<HTMLElement>('[data-overlay-backdrop]')).filter(el=>!el.classList.contains('hidden')).at(-1);
+      if(top&&!top.querySelector('[data-history-search-overlay-panel]'))return;
+      if(searchOpen){
+        const input=document.querySelector<HTMLInputElement>('[data-history-search-bar] input');
+        input?.focus();input?.select();return;
+      }
+      searchOrigin.current=document.activeElement instanceof HTMLElement?document.activeElement:null;
+      closeFlyout();closeNotificationCenter();setShowFeedback(false);
+      resourceSurfaceInteractionGenerationRef.current+=1;
+      void loadHistorySearchOverlayContent();
+      startHistory(detail??undefined);
+    };
+    window.addEventListener(CUSTOM_EVENTS.OPEN_HISTORY,open);
+    return ()=>window.removeEventListener(CUSTOM_EVENTS.OPEN_HISTORY,open);
+  },[searchOpen,closeFlyout,closeNotificationCenter,startHistory]);
 
   const activeView = activeTab?.view;
   const attention = useTaskAttention();
@@ -1206,7 +1277,7 @@ export default memo(function GlobalSidebar({
   const items: Record<NavId, NavItem> = {
     tasks: { label: t('globalSidebar.tasks'), icon: <TasksIcon className="size-4" />, active: activeView === 'taskcenter', open: handleOpenTaskCenter },
     capabilities: { label: t('globalSidebar.capabilities'), icon: <CapabilitiesIcon className="size-4" />, active: activeView === 'capabilities', open: () => onOpenCapabilities() },
-    agentnetwork: { label: t('globalSidebar.agentNetwork'), icon: <RadioIcon className="size-4" />, active: activeView === 'agentnetwork', disabled: !onOpenAgentNetwork, open: () => onOpenAgentNetwork?.() },
+    agentnetwork: { label: t('tabs.agentNetwork'), icon: <RadioIcon className="size-4" />, active: activeView === 'agentnetwork', disabled: !onOpenAgentNetwork, open: () => onOpenAgentNetwork?.() },
     records: { label: t('tabs.records'), icon: <NoteIcon className="size-4" />, active: activeView === 'records' || activeView === 'record', open: () => onOpenRecords?.() },
     space: { label: t('globalSidebar.team'), icon: <TeamIcon className="size-4" />, active: activeView === 'space', available: teamSpaceAvailable, open: onOpenSpace },
     bot: { label: t('sidebar.nav.bots', { ns: 'settings' }), icon: <MessageIcon className="size-4" />, open: () => onOpenSettings('agent') },
@@ -1232,6 +1303,30 @@ export default memo(function GlobalSidebar({
     return true;
   };
   const activeSessionId = activeTab?.view === 'chat' ? activeTab.sessionId : null;
+  useEffect(() => {
+    if (!returnTo || activeSessionId !== returnTo.sessionId) {
+      setReturnHost(null);
+      if (returnTo) {
+        setReturnTo(undefined);
+        pendingNavigation.current = undefined;
+      }
+      return;
+    }
+    // Chat owns the available header width. Mount inside the active header
+    // even for title-only hits, which have no message navigation to consume.
+    const offer = () => {
+      setReturnHost(document.getElementById(`history-return-${activeSessionId}`));
+      const item = pendingNavigation.current;
+      if (item?.messageId && item.sessionId === activeSessionId) {
+        const event = new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION, { detail: item, cancelable: true });
+        if (!window.dispatchEvent(event)) pendingNavigation.current = undefined;
+      }
+    };
+    window.addEventListener('myagents:chat-history-ready', offer);
+    offer();
+    return () => window.removeEventListener('myagents:chat-history-ready', offer);
+  }, [activeSessionId, returnTo]);
+  const returnLabel = t(returnTo?.query ? 'historyOverlay.returnSearch' : 'historyOverlay.returnHistory');
   const activeProjectId = resolveGlobalSidebarProjectId(activeTab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
   const searchAvailable = isTauriEnvironment();
   const isWindows = typeof navigator !== 'undefined'
@@ -1255,6 +1350,8 @@ export default memo(function GlobalSidebar({
       sessionLimits={sessionLimits}
       showAutomationSessions={preference.showAutomationSessions}
       sessionView={preference.sessionView}
+      sessionSort={preference.sessionSort}
+      onSetSessionSort={(sessionSort) => updatePreference(current => ({ ...current, sessionSort }))}
       archivedExpanded={archivedExpanded}
       sessionNotificationBadgeCounts={sessionNotificationBadgeCounts}
       onToggleWorkspace={handleToggleWorkspace}
@@ -1697,34 +1794,51 @@ export default memo(function GlobalSidebar({
 
       {openSettings.map(({ owner, path, projectId }) => (
         <OverlayOwnerActiveContext.Provider key={JSON.stringify([owner, projectId])} value={owner === activeTab?.id}>
-          <Suspense fallback={null}>
-            <WorkspaceConfigPanel
-              agentDir={path}
-              projectId={projectId}
-              initialTab="agent"
-              onClose={() => {
-                dismissSettings(owner);
-                if (activeTabIdRef.current === owner) restoreChildLayerFocus();
-              }}
-              onRequestInit={() => {
-                const project = activeProjects.find(candidate => candidate.id === projectId);
-                dismissSettings(owner);
-                childLayerReturnFocusRef.current = null;
-                if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
-              }}
-            />
-          </Suspense>
+          <BulkCloseContext.Provider value={registerBulkCloseBlocker ? blocked => registerBulkCloseBlocker(owner, blocked) : null}>
+            <Suspense fallback={null}>
+              <WorkspaceConfigPanel
+                agentDir={path}
+                projectId={projectId}
+                initialTab="agent"
+                onClose={() => {
+                  dismissSettings(owner);
+                  if (activeTabIdRef.current === owner) restoreChildLayerFocus();
+                }}
+                onRequestInit={() => {
+                  const project = activeProjects.find(candidate => candidate.id === projectId);
+                  dismissSettings(owner);
+                  childLayerReturnFocusRef.current = null;
+                  if (project) void handleOpenWorkspace(project, { text: '/init' }, 'workspace_init');
+                }}
+              />
+            </Suspense>
+          </BulkCloseContext.Provider>
         </OverlayOwnerActiveContext.Provider>
       ))}
 
+      {returnHost && returnTo && activeSessionId === returnTo.sessionId && !searchOpen && createPortal(
+        <div className="history-return">
+          <button type="button" aria-label={returnLabel} title={returnLabel} onClick={() => startHistory(undefined, returnTo)}>
+            <ChevronLeftIcon className="size-4" />
+            <span>{returnLabel}</span>
+          </button>
+          <button type="button" aria-label={t('historyOverlay.dismissReturn')} onClick={() => setReturnTo(undefined)}>
+            <CloseIcon className="size-3.5" />
+          </button>
+        </div>,
+        returnHost,
+      )}
       {searchOpen && (
         <HistorySearchOverlayFrame onClose={handleSearchClose}>
           <Suspense fallback={<HistorySearchOverlayFallback onClose={handleSearchClose} />}>
             <HistorySearchOverlayContent
               projects={activeProjects}
+              workspaceCatalog={projects}
               taskCenterData={taskCenterData}
               onClose={handleSearchClose}
-              onOpenSession={(session, project) => { void handleOpenSession(session, project); }}
+              picker={picker}
+              restore={resume}
+              onOpenSession={handleOpenSession}
               onRenameSession={onRenameSession}
               tagIntent={historyTagIntent}
               onTagIntentConsumed={onHistoryTagIntentConsumed}
@@ -1761,6 +1875,8 @@ interface WorkspaceTreeProps {
   onRetryProjects: () => void;
   onLoadMore: (project: Project, total: number) => void;
   onToggleArchived: () => void;
+  sessionSort: SessionSort;
+  onSetSessionSort: (sort: SessionSort) => void;
   onSetSessionView: (view: 'all' | 'favorites') => void;
   onToggleAutomation: () => void;
   onCreateAgent: (origin?: HTMLElement | null) => void;
@@ -1876,6 +1992,8 @@ function WorkspaceTree({
   onLoadMore,
   onToggleArchived,
   onSetSessionView,
+  sessionSort,
+  onSetSessionSort,
   onToggleAutomation,
   onCreateAgent,
   recentlyCreatedWorkspaceKey,
@@ -1917,10 +2035,10 @@ function WorkspaceTree({
       map.set(projectId, list);
     }
     for (const [key, list] of map) {
-      map.set(key, sortWorkspaceSessions(list));
+      map.set(key, sortWorkspaceSessions(list, sessionSort));
     }
     return map;
-  }, [historyProjectIds, sessionView, showAutomationSessions, taskCenterData.sessions]);
+  }, [historyProjectIds, sessionView, sessionSort, showAutomationSessions, taskCenterData.sessions]);
 
   const tabBySession = useMemo(() => {
     const map = new Map<string, Tab>();
@@ -1977,7 +2095,7 @@ function WorkspaceTree({
           onClose={() => setViewMenu(false)}
           anchorRef={viewMenuRef}
           placement="bottom-end"
-          className="global-sidebar-nested-layer w-56 py-1"
+          className="global-sidebar-nested-layer max-h-[calc(100vh-2rem)] w-56 overflow-y-auto py-1"
         >
           <MenuItem
             icon={sessionView === 'all' ? <CheckIcon className="h-3.5 w-3.5" /> : <GridIcon className="h-3.5 w-3.5" />}
@@ -1998,6 +2116,19 @@ function WorkspaceTree({
               : t('globalSidebar.showAutomationHistory')}
             onClick={() => { onToggleAutomation(); setViewMenu(false); }}
           />
+          <div role="group" aria-label={t('globalSidebar.sort.label')} className="mt-1 border-t border-[var(--line-subtle)] pt-1">
+            <div className="px-3 py-1 text-xs text-[var(--ink-muted)]">{t('globalSidebar.sort.label')}</div>
+            {SESSION_SORTS.map(sort => (
+              <MenuItem
+                key={sort}
+                icon={sessionSort === sort ? <CheckIcon className="h-3.5 w-3.5" /> : <span className="block w-3.5" />}
+                label={t(`globalSidebar.sort.${sort}`)}
+                active={sessionSort === sort}
+                aria-pressed={sessionSort === sort}
+                onClick={() => { onSetSessionSort(sort); setViewMenu(false); }}
+              />
+            ))}
+          </div>
         </Popover>
         <Tip label={tLauncher('newAgentPanel.title')} position="bottom" align="end">
           <button

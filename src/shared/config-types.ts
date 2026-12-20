@@ -17,7 +17,6 @@ import type { UiLanguage } from './i18n';
 import type { OfficialToolId, OfficialToolSettings } from './official-tools';
 import type { SubscriptionVerifyFailureKind } from './subscription';
 import managedCodexRuntimeLock from './managed-codex-runtime.json';
-import managedCliProxyAvailable from './managed-cliproxy-available.json';
 import {
   MANAGED_BROWSER_MCP_ID,
   STANDARD_PLAYWRIGHT_MCP_ID,
@@ -95,7 +94,7 @@ export interface ModelConversationUpdates {
 /**
  * Model entity representing a single model configuration
  */
-export interface ModelEntity extends Pick<RuntimeModelInfo, 'supportedReasoningEfforts' | 'defaultReasoningEffort'> {
+export interface ModelEntity extends Pick<RuntimeModelInfo, 'supportedReasoningEfforts' | 'defaultReasoningEffort' | 'serviceTiers' | 'defaultServiceTier'> {
   // === 核心字段（必填）===
   model: string; // API 代码，如 "claude-sonnet-4-6"
   modelName: string; // 显示名称，如 "Claude Sonnet 4.6"
@@ -253,17 +252,18 @@ export const XAI_SUBSCRIPTION_PROVIDER_ID = 'xai-sub';
 export const XAI_SUBSCRIPTION_API_BASE_URL = 'https://api.x.ai/v1';
 export const XAI_SUBSCRIPTION_PRIMARY_MODEL = 'grok-4.6';
 
-/** OAuth and protocol translation are owned by the managed CLIProxy process. */
-export const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID = 'antigravity-sub';
+/** Reserved for reading old routes and protecting saved settings. Never offer it for execution. */
+export const RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID = 'antigravity-sub';
 
-export function isProviderSuspended(providerId: string | null | undefined): boolean {
-  return providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !managedCliProxyAvailable;
+export function isRetiredProviderId(providerId: string | null | undefined): boolean {
+  return providerId === RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID;
 }
 
+// Persisted subscription routes must still decode even when their provider is retired.
 export type BuiltinSubscriptionProviderId =
   | typeof SUBSCRIPTION_PROVIDER_ID
   | typeof XAI_SUBSCRIPTION_PROVIDER_ID
-  | typeof ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID;
+  | typeof RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID;
 
 export function isBuiltinSubscriptionProviderId(
   providerId: string | null | undefined,
@@ -271,7 +271,7 @@ export function isBuiltinSubscriptionProviderId(
   return (
     providerId === SUBSCRIPTION_PROVIDER_ID ||
     providerId === XAI_SUBSCRIPTION_PROVIDER_ID ||
-    providerId === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
+    providerId === RETIRED_ANTIGRAVITY_SUBSCRIPTION_ID
   );
 }
 
@@ -283,7 +283,6 @@ type ProviderOrderable = {
 const MISSING_PROVIDER_INSERT_AFTER: Record<string, string> = {
   [CODEX_SUBSCRIPTION_PROVIDER_ID]: SUBSCRIPTION_PROVIDER_ID,
   [XAI_SUBSCRIPTION_PROVIDER_ID]: CODEX_SUBSCRIPTION_PROVIDER_ID,
-  [ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID]: XAI_SUBSCRIPTION_PROVIDER_ID,
 };
 
 export function normalizeProviderOrder(
@@ -376,7 +375,7 @@ export function applyProviderEnablementAndOrder<T extends ProviderOrderable>(
 export function isProviderEnabled(
   provider: { id?: string; enabled?: unknown } | null | undefined,
 ): boolean {
-  return !isProviderSuspended(provider?.id) && provider?.enabled !== false;
+  return !isRetiredProviderId(provider?.id) && provider?.enabled !== false;
 }
 
 /**
@@ -480,14 +479,7 @@ export type ProviderExecution =
 export type SubscriptionAuthPolicy =
   | { kind: 'sdk-native' }
   | { kind: 'host-managed-oauth' }
-  | { kind: 'proxy-managed'; proxy: 'cliproxy' }
   | { kind: 'runtime-managed' };
-
-/** Persistent routing may refer to this owner, never to its port or local key. */
-export type ManagedProviderEndpoint = {
-  kind: 'cliproxy';
-  providerId: typeof ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID;
-};
 
 /** Non-secret reference carried by builtin ProviderEnv for host-owned OAuth. */
 export type ManagedProviderCredential = {
@@ -1028,10 +1020,6 @@ export interface AppConfig {
    *  已有 Session 保持冻结 identity；Provider 固定运行要求仍优先。 */
   defaultIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
   experimentalSplitView?: boolean; // 实验性：文件预览在右侧分屏而非弹窗
-  /** 实验室：用户注册 CLI 工具注册表（PRD 0.2.36）。默认关。
-   *  只控制工具箱里的 CLI 工具注册/管理/AI 自动发现；不影响 myagents CLI
-   *  本身以及 cron / task / widget / thought 等已发布 CLI 能力。 */
-  cliToolRegistryEnabled?: boolean;
   /** 实验室：显示 Team AI 面板入口。默认关闭；只控制导航，不停用 Agent 或 Channel。 */
   teamAiPanelEnabled?: boolean;
   /** 隐藏开发者开关：桌面宠物功能门控。默认开；普通用户不可见。 */
@@ -1140,15 +1128,8 @@ export interface AppConfig {
   // undefined = never customized, [] = user explicitly cleared
   mcpServerArgs?: Record<string, string[]>;
 
-  // ===== CLI Tool Registry (PRD 0.2.36) =====
-  // Per-tool environment variables (API keys etc.) for registered CLI tools
-  // (~/.myagents/tools/). Same shape as mcpServerEnv. The ~/.myagents/bin
-  // launcher shims read this at runtime, so env changes apply on next launch
-  // without re-registration.
-  cliToolEnv?: Record<string, Record<string, string>>;
-
   // ===== Official CLI Tools =====
-  // Global visibility gate for MyAgents-owned CLI tools (not user registry tools).
+  // Global visibility gate for MyAgents-owned CLI tools.
   enabledOfficialToolIds?: OfficialToolId[];
   officialToolSettings?: OfficialToolSettings;
 
@@ -1396,6 +1377,8 @@ export function managedCodexModelsFromRuntime(
       source: 'discovered',
       supportedReasoningEfforts: runtimeModel.supportedReasoningEfforts,
       defaultReasoningEffort: runtimeModel.defaultReasoningEffort,
+      serviceTiers: runtimeModel.serviceTiers,
+      defaultServiceTier: runtimeModel.defaultServiceTier,
     });
   }
   return models;
@@ -1753,21 +1736,6 @@ export const PRESET_PROVIDERS: Provider[] = [
         source: 'preset',
       },
     ],
-  },
-  {
-    id: ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
-    name: 'Antigravity（订阅）',
-    subtitle: '使用 Google Antigravity 订阅账户额度',
-    vendor: 'Google',
-    cloudProvider: '官方',
-    type: 'subscription',
-    subscriptionAuth: { kind: 'proxy-managed', proxy: 'cliproxy' },
-    execution: { kind: 'builtin' },
-    primaryModel: '',
-    isBuiltin: true,
-    apiProtocol: 'anthropic',
-    config: {},
-    models: [],
   },
   {
     id: OPENCODE_GO_PROVIDER_ID,
@@ -2922,7 +2890,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   chatQueueResponseMode: 'realtime',
   showDevTools: false,
   showChatHistoryEntry: false,
-  cliToolRegistryEnabled: false, // 默认关闭用户注册 CLI 工具注册表（实验室）
   teamAiPanelEnabled: false,
   teamSpaceDevGate: true, // 默认开放协作空间；开发者可关闭
   agentNetworkSelfhostDevGate: false,

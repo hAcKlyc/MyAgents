@@ -51,7 +51,7 @@ vi.mock('@tauri-apps/api/path', () => ({
   basename: async (path: string) => path.split('/').filter(Boolean).pop() ?? '',
 }));
 
-import { addProject, patchProject, findBlockingProject, ProjectAlreadyExistsError } from './projectService';
+import { addProject, hideSystemPresetProject, patchProject, findBlockingProject, ProjectAlreadyExistsError } from './projectService';
 
 function project(overrides: Partial<Project> & Pick<Project, 'id' | 'path'>): Project {
   return {
@@ -154,6 +154,23 @@ describe('persisted workspace purpose', () => {
       state.timeline.push('reconcile');
       return '';
     });
+  });
+
+  it('projects preset hiding and restoration after the projects lock without changing Agent defaults', async () => {
+    state.projects[0] = { ...state.projects[0], workspaceType: 'system-preset', systemPresetId: 'mino', purpose: undefined };
+    const agent = structuredClone(state.config.agents![0]);
+    await hideSystemPresetProject('p');
+    expect(state.projects[0].hidden).toBe(true);
+    await patchProject('p', { hidden: false, hiddenAt: undefined });
+    expect(state.timeline).toEqual([
+      'write-projects', 'release-projects', 'reconcile',
+      'write-projects', 'release-projects', 'reconcile',
+    ]);
+    expect(state.config.agents![0]).toEqual(agent);
+    expect(state.resolvePrimary.mock.calls).toEqual([
+      ['cmd_reconcile_agent_heartbeat', { agentId: 'agent' }],
+      ['cmd_reconcile_agent_heartbeat', { agentId: 'agent' }],
+    ]);
   });
 
   it('arms a newly personal Agent before exposing the mode and reconciles after releasing both locks', async () => {

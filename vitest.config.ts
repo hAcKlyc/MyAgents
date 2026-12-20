@@ -1,4 +1,5 @@
 import { resolve } from 'path';
+import { bundledReleaseHistory } from './scripts/bundled-release-history';
 import { defineConfig } from 'vitest/config';
 
 // MUST mirror vite.config.ts `resolve.alias` for raw-imported widget libraries;
@@ -103,6 +104,7 @@ export default defineConfig({
       },
       {
         resolve: { alias },
+        plugins: [bundledReleaseHistory(__dirname)],
         test: {
           name: 'dom',
           environment: 'jsdom',

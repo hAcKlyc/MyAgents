@@ -210,6 +210,7 @@ export interface ExternalAssistantSnapshotState {
 }
 
 export interface ExternalSendContext {
+  retryHistoryScope?: string;
   channelPrimaryReminder?: boolean;
   siblingBoard?: PreparedSiblingBoard;
   workerUpdate?: PreparedWorkersUpdate;
@@ -231,6 +232,8 @@ export interface ExternalSendContext {
   model?: string;
   /** Raw effort setting from caller. PRESENT = authoritative; absent = unmanaged desktop state. */
   reasoningEffort?: string;
+  /** Frozen at desktop admission, including the queue wait. */
+  codexServiceTier?: string;
   /** Pattern B — IM trace ID. */
   requestId?: string;
   /** IM router says this sidecar/session id is a newly rotated channel birth. */

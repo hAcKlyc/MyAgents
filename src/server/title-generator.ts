@@ -3,6 +3,7 @@
  *
  * Runtime-aware:
  *   - builtin  → Claude Agent SDK query() with provider-env (current behavior)
+ *   - dsh      → tool-free utility/run on the owning process
  *   - external → spawns a fresh short-lived process of the session's runtime
  *                (claude-code / codex) with the title system prompt.
  *                Model, CLI auth, etc. are inherited from the active runtime
@@ -24,11 +25,10 @@ import { SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { isLikelyErrorTitle } from '../shared/titleFilters';
 import { capTitleAtBoundary } from '../shared/sessionTitle';
 import { createExternalRuntime } from './runtimes/factory';
-import type { AgentRuntime, RuntimeProcess, SessionStartOptions } from './runtimes/types';
+import type { AgentRuntime, RuntimeProcess, RuntimeTitleQuery, SessionStartOptions } from './runtimes/types';
 import type { RuntimeSource, RuntimeType } from '../shared/types/runtime';
 import { ensureDirSync } from './utils/fs-utils';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
-import { getPreparedSdkSystemPrompt, prepareProviderBinding, type PreparedProvider } from './utils/managed-proxy-binding';
 
 const TITLE_MAX_LENGTH = 30;
 export const BUILTIN_TITLE_TIMEOUT_MS = 30_000;
@@ -201,16 +201,12 @@ export async function generateTitle(
     ? startOneShotBridge(providerEnv, model, `title-gen:${providerEnv.baseUrl ?? 'anthropic'}`, undefined, requestConversationId)
     : null;
   const controller = new AbortController();
-  let prepared: PreparedProvider | undefined;
   try {
-    prepared = await prepareProviderBinding({ providerEnv, model, controller });
-    await prepared.beforeTurn();
-    return await generateTitleInner(rounds, model, prepared.providerEnv, bridge?.token, controller, prepared, requestConversationId);
+    return await generateTitleInner(rounds, model, providerEnv, bridge?.token, controller, requestConversationId);
   } catch {
     return null;
   } finally {
     controller.abort();
-    await prepared?.release().catch(() => console.warn('[cliproxy] Title binding release was not confirmed'));
     bridge?.release();
   }
 }
@@ -221,7 +217,6 @@ async function generateTitleInner(
   providerEnv?: ProviderEnv,
   bridgeToken?: string,
   controller = new AbortController(),
-  prepared?: PreparedProvider,
   conversationId?: string,
 ): Promise<string | null> {
   const startTime = Date.now();
@@ -268,7 +263,7 @@ async function generateTitleInner(
         allowDangerouslySkipPermissions: true,
         pathToClaudeCodeExecutable: cliPath,
         env,
-        systemPrompt: getPreparedSdkSystemPrompt(providerEnv, SYSTEM_PROMPT),
+        systemPrompt: SYSTEM_PROMPT,
         // Title generation is a short text-classification task. Adaptive thinking
         // can spend the whole one-shot budget on hidden reasoning or delay first
         // text on strong reasoning models, so force the cheapest text path.
@@ -295,8 +290,6 @@ async function generateTitleInner(
       },
     }));
 
-    let titleText: string | null = null;
-
     // Race: SDK response vs timeout
     const timeoutPromise = new Promise<null>((resolve) => {
       timeout = setTimeout(() => { controller.abort(); resolve(null); }, BUILTIN_TITLE_TIMEOUT_MS);
@@ -305,18 +298,12 @@ async function generateTitleInner(
     const queryPromise = (async (): Promise<string | null> => {
       for await (const message of titleQuery!) {
         const text = extractTitleTextFromSdkMessage(message);
-        if (!providerEnv?.endpointSource) { if (text) return text; continue; }
-        if (text) titleText = text;
-        if (message.type === 'result') {
-          await prepared?.reportTerminal(message.subtype === 'success');
-          return message.subtype === 'success' ? titleText : null;
-        }
+        if (text) return text;
       }
-      await prepared?.reportTerminal(false);
       return null;
     })();
 
-    titleText = await Promise.race([queryPromise, timeoutPromise]);
+    const titleText = await Promise.race([queryPromise, timeoutPromise]);
 
     // If timeout won, terminate the SDK iterator to release the subprocess
     if (titleText === null) {
@@ -332,13 +319,29 @@ async function generateTitleInner(
     console.log(`[title-generator] Generated title: "${cleaned}" (${Date.now() - startTime}ms, ${rounds.length} rounds)`);
     return cleaned.length > 0 ? cleaned : null;
   } catch (err) {
-    await prepared?.reportTerminal(false);
     console.warn('[title-generator] SDK query failed:', err);
     return null;
   } finally {
     clearTimeout(timeout);
     controller.abort();
     try { titleQuery?.close(); } catch { /* process already exited */ }
+  }
+}
+
+export async function generateTitleWithRuntimeQuery(
+  rounds: TitleRound[],
+  run: RuntimeTitleQuery,
+): Promise<string | null> {
+  try {
+    const text = await run({
+      prompt: buildUserPrompt(rounds),
+      systemPrompt: SYSTEM_PROMPT,
+      signal: AbortSignal.timeout(EXTERNAL_TIMEOUT_MS),
+    });
+    return text ? cleanTitle(text) || null : null;
+  } catch {
+    // The owning process may be closing. Never retry on a different model.
+    return null;
   }
 }
 

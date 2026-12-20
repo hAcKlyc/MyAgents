@@ -1,3 +1,4 @@
+import { inboxHistoryRestrictions } from '../agent-session';
 import { broadcast } from "../sse";
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
@@ -71,7 +72,8 @@ import {
   tryReserveIdleBuiltinRuntime,
 } from '../agent-session';
 import type { MessageWire, PermissionMode } from '../agent-session';
-import type { ProviderEnv } from '../provider-types';
+import { isRetiredProviderId } from '../../shared/config-types';
+import { RETIRED_PROVIDER_MESSAGE, isRetiredProviderEnv, type ProviderEnv } from '../provider-types';
 import type { AgentDefinition } from '@anthropic-ai/claude-agent-sdk';
 import type { CancelReason } from '../utils/cancellation';
 import { createConcreteProviderRoute, isConcreteProviderRoute, type ProviderRoute } from '../../shared/providerRoute';
@@ -175,6 +177,9 @@ function providerEnvForRouteRequest(request: {
   model?: string;
 }): { providerEnv: ProviderEnv | 'subscription' | undefined; model?: string; error?: string; status?: number } {
   if (!request.providerRoute) {
+    if (request.providerEnv !== 'subscription' && isRetiredProviderEnv(request.providerEnv)) {
+      return { providerEnv: undefined, status: 409, error: RETIRED_PROVIDER_MESSAGE };
+    }
     return { providerEnv: request.providerEnv, model: request.model };
   }
   if (!isConcreteProviderRoute(request.providerRoute)) {
@@ -183,6 +188,9 @@ function providerEnvForRouteRequest(request: {
       error: 'Provider/model selection is incomplete. Select a provider-model pair before sending.',
       status: 409,
     };
+  }
+  if (isRetiredProviderId(request.providerRoute.providerId)) {
+    return { providerEnv: undefined, status: 409, error: RETIRED_PROVIDER_MESSAGE };
   }
   if (request.model && request.model !== request.providerRoute.model) {
     return {
@@ -196,7 +204,7 @@ function providerEnvForRouteRequest(request: {
     if (authKind === 'sdk-native') {
       return { providerEnv: 'subscription', model: request.providerRoute.model };
     }
-    if (authKind !== 'host-managed-oauth' && authKind !== 'proxy-managed') {
+    if (authKind !== 'host-managed-oauth') {
       return {
         providerEnv: undefined,
         error: `Subscription provider '${request.providerRoute.providerId}' cannot execute in builtin runtime`,
@@ -392,6 +400,9 @@ export function createBuiltinSessionEngine(): SessionEngine {
 
     recordNotificationEvent,
 
+    getHistoryRestrictions: inboxHistoryRestrictions,
+    getHistoryOrigin() { return getCurrentChannelSnapshot()?.inboundConversation ?? null; },
+
     getNotificationConversation() { return getCurrentChannelSnapshot()?.scope.conversationRef ?? null; },
 
     getExecutionTurnId() { return getBuiltinDispatchedTurnIdentity()?.queueId ?? null; },
@@ -436,7 +447,8 @@ export function createBuiltinSessionEngine(): SessionEngine {
         routed.model,
         routed.providerEnv,
         request.reasoningEffort,
-        { source: 'desktop', ...(request.clientRequestId ? { clientRequestId: request.clientRequestId } : {}) },
+        { source: 'desktop', ...(request.clientRequestId ? { clientRequestId: request.clientRequestId } : {}),
+          ...(request.retryHistoryScope !== undefined ? { historyScope: request.retryHistoryScope } : {}) },
         undefined,
         undefined,
         request.analyticsSource,
@@ -564,7 +576,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         model,
         providerEnv,
         resolved ? (resolved.reasoningEffort ?? 'default') : undefined,
-        undefined,
+        request.inboxMeta ? { source: 'desktop', historyScope: request.inboxMeta.historyScope ?? 'deny' } : undefined,
         undefined,
         request.inboxMeta,
         undefined,
@@ -980,7 +992,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         } catch (error) {
           return { ...rewound, success: false, conversationCommitted: true, retryQueued: false, error: String(error) };
         }
-      });
+      }, options?.guardQuotes);
     },
 
     forkAtAssistantMessage(messageId, options) {

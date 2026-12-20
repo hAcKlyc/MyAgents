@@ -38,6 +38,20 @@ describe('deliverSessionWatchEvents', () => {
     delete process.env.MYAGENTS_MANAGEMENT_PORT;
   });
 
+  it('separates and carries the original history scope on delayed returns', async () => {
+    process.env.MYAGENTS_MANAGEMENT_PORT = '8123';
+    for (const historyScope of ['peer:' + 'a'.repeat(64), 'personal']) {
+      registerPendingSessionWatch({ watchId: historyScope, watcherSessionId: 'caller', targetSessionId: 'target-session',
+        targetLabel: 'Target', targetStateAtRegistration: 'running', registeredAt: 'now', turnId: 'turn', historyScope });
+    }
+    expect(pendingSessionWatchCount()).toBe(2);
+    fetchMock.cancellableFetch.mockImplementation(async () => new Response(
+      JSON.stringify({ok: true, outcome: {status: 'delivered', message_id: 'ok'}})));
+    await deliverSessionWatchEvents('target-session', {text:'done',turnId:'turn'});
+    expect(fetchMock.cancellableFetch.mock.calls.map(([, init]) => JSON.parse(init.body).message.historyScope))
+      .toEqual(['peer:' + 'a'.repeat(64), 'personal']);
+  });
+
   it('acks a watch only after confirmed delivery', async () => {
     process.env.MYAGENTS_MANAGEMENT_PORT = '8123';
     registerWatch();

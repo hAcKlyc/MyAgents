@@ -63,6 +63,7 @@ pub(super) fn telegram(
         .filter_map(|entry| entry.get("user").map(|user| actor(user, "user_id")))
         .collect();
     ImSourceMetadata {
+        is_plain_text: Some(message["text"].is_string()),
         platform_message_id: id(&message["message_id"]),
         sent_at: message["date"]
             .as_i64()
@@ -104,6 +105,7 @@ pub(super) fn feishu(
         .map(|id| json!({"messageId":id,"sender":null,"sentAt":null,"text":null}))
         .unwrap_or(Value::Null);
     ImSourceMetadata {
+        is_plain_text: message["message_type"].as_str().map(|kind| kind == "text"),
         platform_message_id: message["message_id"].as_str().map(String::from),
         sent_at: message["create_time"]
             .as_str()
@@ -124,6 +126,7 @@ pub(super) fn feishu(
 
 pub(super) fn dingtalk(data: &Value) -> ImSourceMetadata {
     ImSourceMetadata {
+        is_plain_text: data["msgtype"].as_str().map(|kind| kind == "text"),
         platform_message_id: data["msgId"].as_str().map(String::from),
         sent_at: data["createAt"]
             .as_i64()

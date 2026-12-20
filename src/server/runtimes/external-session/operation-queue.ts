@@ -122,6 +122,8 @@ export function createExternalMessageOperation(input: {
   queueId?: string;
 }): ExternalMessageOperation {
   const queueId = input.queueId ?? input.context.queueId ?? nextExternalQueueId();
+  const historyScope = input.context.inboxMeta
+    ? input.context.inboxMeta.historyScope ?? 'deny' : input.context.retryHistoryScope;
   let settleDispatchAcceptance!: (result: ExternalSendResult) => void;
   const dispatchAcceptance = new Promise<ExternalSendResult>((resolve) => {
     settleDispatchAcceptance = resolve;
@@ -142,8 +144,10 @@ export function createExternalMessageOperation(input: {
       message: {
         ...input.userMessage,
         desktopQuery: input.context.desktopQuery,
-        ...(input.context.clientRequestId ? {
-          metadata: { ...input.userMessage.metadata, source: 'desktop' as const, clientRequestId: input.context.clientRequestId },
+        ...(input.context.clientRequestId || historyScope !== undefined ? {
+          metadata: { ...input.userMessage.metadata, source: 'desktop' as const,
+            ...(input.context.clientRequestId ? { clientRequestId: input.context.clientRequestId } : {}),
+            ...(historyScope !== undefined ? { historyScope } : {}) },
         } : {}),
         ...(input.context.asyncQuestionReply ? { asyncQuestionReply: input.context.asyncQuestionReply } : {}),
       },
@@ -429,7 +433,7 @@ export function getExternalQueueStatusSnapshot(includeDesktopReceipt = false): Q
     .map(q => ({
       id: q.queueId,
       messagePreview: stripLeadingSystemReminder(q.text).slice(0, 100),
-      agentMentions: q.context.desktopQuery?.agentMentions,
+      sessionQuotes: q.context.desktopQuery?.sessionQuotes, agentMentions: q.context.desktopQuery?.agentMentions,
       primaryContext: desktopContextOf(q.context.desktopQuery?.primaryContext),
       ...(q.context.asyncQuestionReply ? { asyncQuestionReply: q.context.asyncQuestionReply } : {}),
       ...(includeDesktopReceipt ? {

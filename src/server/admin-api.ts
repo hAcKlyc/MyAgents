@@ -21,14 +21,12 @@ import { CLAUDE_AGENT_SDK_IMPLEMENTATION_VERSION, resolveAgentRuntimePreference 
 
 import { channelExecutionConfigChangeError } from '../shared/types/agent';
 import type { PluginEntry } from '../shared/types/plugin';
-import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
-import { cp as fsCp } from 'node:fs/promises';
-import { promisify } from 'node:util';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import {
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   PRESET_TEMPLATES,
   isProviderEnabled,
+  isRetiredProviderId,
   isProjectArchived,
   isProjectVisibleToUser,
   splitProviderModelInput,
@@ -55,10 +53,6 @@ import {
   isDshProviderEligible,
   providerRequiresClaudeSdk,
 } from '../shared/integrated-runtimes/provider-constraints';
-import {
-  deriveCliToolKind,
-  type CliToolRegistryEntry,
-} from '../shared/types/cliTools';
 import { AGENT_RUNTIME_DISTRIBUTION_POLICY, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import {
@@ -71,19 +65,6 @@ import {
   McpRemovalError,
 } from './services/mcp-removal';
 import { SDK_RESERVED_MCP_NAMES } from './sdk-builtin-tools';
-import {
-  findMissingEnvKeys,
-  findPathCollision,
-  getCliToolsBinDir,
-  getCliToolsDir,
-  assertCliToolTreeSelfContained,
-  modifyCliToolsRegistry,
-  readCliToolManifest,
-  readCliToolsRegistry,
-  removeCliToolDir,
-  removeCliToolShim,
-  writeCliToolShim,
-} from './utils/cli-tools-registry';
 import {
   loadConfig,
   atomicModifyConfig,
@@ -104,7 +85,6 @@ import {
   saveCustomProviderFile,
   deleteCustomProviderFile,
   withAvailableProvidersProjection,
-  isCliToolRegistryEnabled,
   listImageUnderstandingModelOptions,
   getEffectiveOfficialToolIdsForSession,
   type AdminAppConfig,
@@ -113,7 +93,6 @@ import {
   type ProjectSlim,
 } from './utils/admin-config';
 import { cancellableFetch, fetchWithGeneralProxy } from './utils/cancellation';
-import { ensureShellPath } from './utils/shell';
 import { buildCronScope } from './utils/cron-scope';
 import { readLoopbackJson } from './utils/loopback-response';
 import {
@@ -121,7 +100,8 @@ import {
   managementApi,
 } from './utils/management-api-client';
 import { getSessionEngine, inspectRuntime } from './session-engine';
-import { bindLegacyWorkspaceSessions, getSessionsByAgentDir, isHistoryVisibleSession } from './SessionStore';
+import { bindLegacyWorkspaceSessions, getAllSessionMetadata, isHistoryVisibleSession } from './SessionStore';
+import { sessionBelongsToWorkspace } from './utils/session-workspace-directories';
 import {
   agentWorkspaceIdentityFailure,
   registerWorkspaceAgent,
@@ -1435,6 +1415,7 @@ export async function handleModelAdd(payload: {
 
   // Validate required fields
   if (!p.id) return { success: false, error: 'Missing required field: id' };
+  if (isRetiredProviderId(String(p.id))) return { success: false, error: 'Reserved provider ID' };
   if (!isValidId(String(p.id)))
     return {
       success: false,
@@ -1573,7 +1554,7 @@ export async function handleModelRemove(payload: {
 
   // Check if it's a preset
   const provider = findProvider(id);
-  if (provider?.isBuiltin) {
+  if (provider?.isBuiltin || isRetiredProviderId(id)) {
     return {
       success: false,
       error: `Cannot remove built-in provider '${id}'. Only custom providers can be removed.`,
@@ -3271,13 +3252,10 @@ function configKeyDistance(a: string, b: string): number {
 function validateConfigMutationKey(key: string, action: 'set' | 'unset'): AdminResponse | null {
   if (!key || hasDangerousKeySegment(key)) return { success: false, error: 'Invalid config key path' };
   const root = key.split('.')[0];
-  if (root === 'cliToolRegistryEnabled') {
-    return { success: false, error: "Use Settings → About & Feedback → Lab to change 'cliToolRegistryEnabled'." };
-  }
   if (SENSITIVE_TOP_KEYS.has(root) || SENSITIVE_KEY_PATTERNS.test(key) ||
       ['agents', 'providers', 'providerVerifyStatus', 'defaultProviderId', 'presetCustomModels',
         'presetRemovedModels', 'mcpServers', 'mcpEnabledServers', 'imBotConfigs', 'externalCliAccess',
-        'proxySettings', 'themeId', 'themeSelectionExplicit', 'forceWakeLock', 'cliToolRegistryEnabled',
+        'proxySettings', 'themeId', 'themeSelectionExplicit', 'forceWakeLock',
         'dshCollaboration', 'floatingBallSessionId', 'floatingBallSessionDate',
         'floatingBallSessionWorkspace', 'unlinkedAgentCleanup0519'].includes(root)) {
     return { success: false, error: `Cannot ${action} '${key}' via config ${action}. Use its dedicated command or Settings.` };
@@ -3524,14 +3502,6 @@ export async function handleReload(workspacePath?: string): Promise<AdminRespons
 // This prevents silent drift between docs and validator — if a runtime is
 // added to the RuntimeType union, `--help` picks it up automatically.
 const RUNTIMES_ENUM_LINE = VALID_RUNTIMES.join(' | ');
-
-const CLI_TOOL_REGISTRY_DISABLED_HELP = `myagents tool — CLI tool registry
-
-This experimental feature is currently disabled.
-
-Enable it from Settings → About & Feedback → Lab → CLI tool registry before
-using 'myagents tool ...'. The stable built-in myagents CLI commands
-(cron, record, im, widget, task, runtime, etc.) remain available.`;
 
 function taskLeafHelp(input: {
   usage: string;
@@ -3925,7 +3895,7 @@ ERROR RECOVERY
 
 Commands:
   list                     List all MCP servers
-  show <id>                Show one MCP server's config + enable state (env/headers redacted)
+  show <id>                Show config and switches. Env/headers redacted. URL/args may contain secrets.
   add                      Add a new MCP server
   remove <id>              Remove a custom MCP server
   enable <id>              Enable an MCP server
@@ -5035,7 +5005,7 @@ Related:
     when: 'For an explicit manual execution that must bypass activation filtering.',
     effect: 'Dispatches one AI execution without running the Detector.',
     options:
-      '  <taskId>             Required Running ordinary Task id\n  --json               Machine-readable admission result',
+      '  <taskId>             Required running or stopped ordinary Task id\n  --json               Machine-readable admission result',
     mutation:
       'Starts AI asynchronously; schedule anchor and Detector checkpoint are unchanged.',
     output:
@@ -5245,14 +5215,15 @@ Commands:
                                       Send text and/or local attachments; - reads stdin
   send-media --file <path> [--caption <text>]
                                       Compatibility alias for one attachment
-  wake [--text <text>]                Trigger a heartbeat wake (IM session only)
+  wake [--text <text>]                Request a heartbeat in IM or a personal Agent's main chat
   readme                              Full reference + when-to-use guidance
 
 Use 'myagents im channels' to discover channels; --notificationTarget selects off, current, a conversation, or a recent-private scope.
 on 'myagents task create-direct / update'.
 
 Read recorded visible Session history: myagents session get <sessionId>
-Find Session IDs with myagents session list --agent <agentId>; see session get --help.
+Find a past message with myagents session search "<keywords>" --json.
+For recent Sessions use myagents session list --agent <agentId>.
 This reads MyAgents records, not the platform's complete chat history.
 
 Identity: channelId (botId in the global listing) identifies a connection.
@@ -5365,34 +5336,6 @@ all previewed candidates or the specified names into the user skill directory.
 New imports are disabled until skill enable. --json returns applied, synced or
 preview folders and failures in data. Preview again if a candidate disappeared.`,
 
-  tool: `myagents tool — CLI tool registry (user tools live under ~/.myagents/tools/)
-
-Registered tools get a shim on ~/.myagents/bin (already on PATH in every agent
-session and terminal) and their description is injected into every new
-session's context, so future AI sessions discover them automatically.
-Create standards-compliant tools with the tool-creator skill.
-
-Commands:
-  list                       List registered tools + enabled state [--json]
-  add <dir>                  Register a tool dir (must contain tool.json + entry)
-                             [--dry-run]. Copies the dir into ~/.myagents/tools/
-                             unless it is already there.
-  remove <name>              Unregister (keeps the tool dir; --purge deletes it)
-  enable <name>              Show the tool in new sessions' context
-  disable <name>             Hide from context (shim stays on PATH)
-  info <name>                Show manifest + enabled state + missing env keys
-  readme <name>              Run the tool's readme subcommand (full usage doc)
-  env <name> get             Show configured env (values redacted)
-  env <name> set KEY=VALUE   Set per-tool env (API keys etc.; tool reads at launch)
-  env <name> delete KEY      Remove env keys
-
-Notes:
-  - Tool names must not shadow existing commands (~/.myagents/bin precedes
-    system paths on PATH) — add rejects collisions.
-  - description in tool.json is capped at 800 chars (it goes into the system
-    prompt of every session).
-  - Registry changes affect other sessions at their next start.`,
-
   diagnose: `myagents diagnose — Diagnostic helpers
 
 Commands:
@@ -5456,6 +5399,7 @@ Collaboration flow:
   myagents agent list
   myagents agent show <agentId>
   myagents session list --agent <agentId>
+  myagents session search "<keywords>" --agent <agentId> --json
   myagents session start --agent <agentId> -p "<prompt>"
 
 agent list includes local Agents and callable Agents on other devices in the
@@ -5560,6 +5504,7 @@ EFFECT
 OPTIONS
   --active      Visible, non-archived Agents (default)
   --archived    Visible archived Agents; mutually exclusive with --active
+  --network N   Filter active network rows by network name or connection ID
   --json        Machine-readable records
 
 OUTPUT
@@ -5648,6 +5593,8 @@ ma-agent:1 / ma-session:1 qualified network references. Remote execution uses
 the target device's original Session and configuration; no cloud execution.
 
 Choose by context intent:
+  Find past decisions: session search "<keywords>" --json
+  Read the evidence:   session get <sessionId> --around <messageId> --json
   Fresh context:       session start --agent <agentId> -p "<prompt>"
   Worker Agent (工作 Agent): session workers → session start --worker <name> -p "<prompt>"
   Reuse known context: session send <sessionId> -p "<prompt>"
@@ -5666,6 +5613,7 @@ get reads visible text and top-level tool names; state reads the current three-s
 watch observes completion without assigning work or approving it remotely.
 
 Run exact leaf help for flags, output, exit codes, and recovery:
+  myagents session search --help
   myagents session list --help
   myagents session start --help
   myagents session workers --help
@@ -5679,7 +5627,8 @@ Run exact leaf help for flags, output, exit codes, and recovery:
   'session/list': `myagents session list --agent <agentId> — Recent reusable contexts
 
 WHEN TO CALL
-  After agent list, when deciding whether prior context should be preserved.
+  Find recent Sessions for an Agent. To find an older discussion by keyword,
+  use myagents session search "<keywords>" --agent <agentId> --json.
 
 EFFECT
   Read-only persisted-history lookup. Does not wake Sessions, probe live state,
@@ -5696,16 +5645,69 @@ OUTPUT
   proof that a Session is currently running.
 
 IDENTITY / PERMISSIONS
-  Agent IDs are selectors; workspace paths are not. Listing never changes or
-  adopts the target Session's configuration.
+  Use the full Agent ID. Paths and names cannot select an Agent. The same
+  chat restrictions apply to list, search and get, including previews.
 
 EXAMPLE
   myagents session list --agent <agentId> --limit 10
 
 RECOVERY
   Run myagents agent list (or agent list --archived) for a valid Agent ID.
-  Archived Agent history remains readable; hidden targets are rejected and
-  identity conflicts fail closed with diagnostics.`,
+  Local archived history may remain readable. Remote access requires a
+  shared, available Agent and a peer that can verify the caller.`,
+
+  'session/search': `myagents session search "<keywords>" [--agent <id>] [--session <id|current>] [--json]
+myagents session search --cursor <nextCursor> [--json]
+
+WHEN TO CALL
+  Find earlier wording or decisions. Use session list for recent Sessions
+  and session get for a known message.
+
+EFFECT
+  Read-only. Searching never starts AI.
+
+IDENTITY / PERMISSIONS
+  Defaults to this workspace, including prior turns here. Your executing
+  turn is excluded. --session current searches only this Session's history.
+  Use --agent from agent list or --session from a hit. If both are given,
+  they must agree. Copy remote ma-agent:1 or ma-session:1 references intact.
+  Chat and delegation restrictions apply to list, search and get.
+
+OPTIONS
+  "<keywords>"             One argument, 1–8 whitespace-separated terms, up to 256 characters
+  --match all|any|phrase   All in one turn (default, same message preferred),
+                           any term, or consecutive tokens in one message
+  --sort relevance|recent  Best evidence (default) or newest matching message
+  --role user|assistant    Filter messages before matching
+  --since <time>           Inclusive RFC 3339 start with timezone
+  --until <time>           Exclusive RFC 3339 end with timezone
+  --limit <1..20>          Sessions, or matching turns with --session (default 5)
+
+OUTPUT
+  With --json, data contains scope, pageUnit, hits, coverage, warnings and nextCursor.
+  Use data.hits[].sessionId and chunks[].messageId with get --around. A matchId
+  groups excerpts from a turn. A title alone may have no chunks.
+  Keep kind=collaboration_request when checking a user-role hit. The role
+  alone cannot establish who approved a decision.
+
+PAGING
+  pageUnit=session: if a hit hasMoreMatches, repeat the query and filters
+  with --session <sessionId> to explore that one Session.
+  pageUnit=turn: already searching one Session. Continue with the cursor.
+  For either page type, pass data.nextCursor alone as --cursor (plus
+  optional --json) to continue the same search. Stop at null.
+
+EXAMPLE
+  myagents session search "database rollback" --sort recent --json
+  myagents session get <sessionId> --around <messageId> --json
+  myagents session get <sessionId> --after <lastMessageId> --json
+
+RECOVERY
+  Check scope and warnings. Partial coverage and index lag can hide matches.
+  Restart an expired search with the original filters. If the active turn
+  cannot be separated, try after it finishes. Remote search requires support
+  on both devices. An unavailable target is an error, not an empty page.
+  Exit 0 on success, 2 for local CLI syntax errors, nonzero on failure.`,
 
   'session/get': `myagents session get <sessionId> — Read visible transcript and tool names
 
@@ -5715,17 +5717,26 @@ EFFECT
   Read-only. Reads the target's live owner when available, otherwise its durable
   history. Never wakes a Session, starts AI or changes its configuration.
 OPTIONS
-  <sessionId>          Exact ID or full ma-session:1 reference from session list
+  <sessionId>          Exact ID or full ma-session:1 reference from search or list
   --limit <1..500>     Maximum readable messages (default 5)
   --before <messageId> Exclusive earlier-page anchor from a previous response
+  --after <messageId>  Exclusive later-page anchor
+  --around <messageId> Center on and include the message. Choose only one direction.
+  --offset <N>         Use with --around, without --limit. Start at chunk.start
+                       or nextOffset, in zero-based Unicode code points.
   --json              Machine-readable response
 OUTPUT
-  success and session: id, messages, hasMoreBefore, isLive, liveSessionState,
+  success and session: id, messages, hasMoreBefore, hasMoreAfter (when supported),
+  isLive, liveSessionState,
   snapshotRevision. Messages contain id, role, timestamp, content and available
   turnId/transcriptState. content is plain visible text. Assistant messages with
   named top-level tool calls also have ordered blocks in JSON, or toolCalls[...]
   lines in plain output. Tool-only messages count toward pagination and have empty
-  content. Cross-device reads use text-only pagination when either device is older.
+  content. An offset page contains one message with up to 4096 code points.
+  Follow session.nextOffset until null. For adjacent messages use the first ID
+  with --before or the last ID with --after. Both exclude the anchor.
+  Remote --after, --around and --offset require support on both devices.
+  Older peers may return only text for basic reads or require an upgrade.
   Tool arguments and results, nested calls, thinking and hidden events are omitted.
   Active liveSessionState uses idle/running/waiting_user_action, as session state does.
   waiting_user_action requires the target user to approve, confirm or answer.
@@ -5733,13 +5744,15 @@ OUTPUT
   live observation. An early turn may have no assistant text yet. A recorded tool
   name does not prove execution, approval or success.
 IDENTITY / PERMISSIONS
-  Read the original target Session; the caller does not adopt or override it.
+  The same chat restrictions apply to list, search and get.
 EXAMPLE
-  myagents session get <sessionId> --limit 20 --json
+  myagents session get <sessionId> --around <messageId> --json
+  myagents session get <sessionId> --around <messageId> --offset 0 --json
 RECOVERY
-  Copy the full selector from session list. If an anchor disappeared, read the
-  latest page again. Exit 0 means the read succeeded; CLI argument errors exit 2,
-  owner/query errors exit nonzero. Use session state for current activity.`,
+  Find anchors with myagents session search "<keywords>" --json. Search again
+  if an anchor disappeared. For large pages reduce --limit or read a window.
+  Exit 0 on success, 2 for invalid arguments, nonzero on failure.
+  Use session state for current activity.`,
 
   'session/workers': `myagents session workers [--agent <agentId>] [--json]
 
@@ -5768,6 +5781,7 @@ EFFECT
 OPTIONS
   --agent <agentId>          Target from agent list. Optional for Workers inside their workspace.
   --worker <name>            Worker Agent (工作 Agent) preset from session workers.
+                             Inside the app, start only in the caller's own workspace.
                              Cannot combine with execution overrides.
   -p, --prompt TEXT          Short single-line prompt; exclusive with --prompt-file
   --prompt-file <path|->     Prompt file or '-' for stdin/heredoc (maximum 1 MB)
@@ -5863,8 +5877,9 @@ A return already being delivered remains pending until its settlement.`,
   'agent/network-diagnose': `myagents agent network-diagnose [--network <name-or-connection-id>] [--cursor <cursor>] [--limit 1..100] --json
 
 Read network protocol/capabilities and paginated device appVersion and identity
-metadata on demand. Correlate deviceId with agent list; errors contain stage,
-code and requestId without task contents. Both devices need this dev protocol.`,
+metadata on demand. For each data.networks[] entry, use its connectionId
+with --network and its data.nextCursor with --cursor for the next device page.
+Check each network's data.complete and data.error before inferring absence.`,
   'session/watch': `myagents session watch <sessionId> — Observe without assigning work
 
 WHEN TO CALL
@@ -5917,9 +5932,6 @@ export function handleHelp(payload: { path?: string[] }): AdminResponse {
   }
 
   if (matchedKey) {
-    if (group === 'tool' && !isCliToolRegistryEnabled()) {
-      return { success: true, data: { text: CLI_TOOL_REGISTRY_DISABLED_HELP } };
-    }
     const sharedReference = matchedKey === group && lookupPath.length > 1 && !Object.hasOwn(LEAF_HELP, matchedKey)
       ? `Help for "myagents ${path.join(' ')}" uses the shared "myagents ${matchedKey.replaceAll('/', ' ')}" reference below. This is not a separate help page for the full invocation; use the options documented for the selected action.\n\n`
       : '';
@@ -7735,8 +7747,9 @@ DO NOT
 const README_IM = `myagents im — Channel messaging
 
 Read recorded visible Session history with myagents session get <sessionId>.
-Find IDs with myagents session list --agent <agentId>; see myagents session get --help
-for pagination. This reads MyAgents records, not the platform's complete chat history.
+Find a past message with myagents session search "<keywords>" --json.
+Use its Session and message IDs with session get --around. Access is scoped
+to the caller. MyAgents records may omit parts of the platform chat history.
 Connection identity is channelId (legacy global alias: botId). platform is the
 registered protocol, pluginId the installation identity; platform=null means unknown.
 
@@ -7782,7 +7795,7 @@ Other commands:
   send-media --file <path> [--caption <text>]
       Published compatibility alias for one attachment to the default target.
   wake [--text <text>]
-      Request the existing heartbeat wake for the bound channel.
+      Request a heartbeat for the bound channel or the personal Agent's main chat.
   channels
       Session: scoped Agent connections and exact default target.
       App administration: configured channels for notification settings.
@@ -9176,14 +9189,6 @@ export async function handleSessionList(payload: {
       },
     };
   }
-  const limit = payload.limit === undefined ? 5 : Number(payload.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-    return {
-      success: false,
-      error: '--limit must be an integer from 1 to 50.',
-    };
-  }
-
   let registry: Awaited<
     ReturnType<typeof resolvePersistedAgentWorkspaceRegistry>
   >;
@@ -9215,8 +9220,30 @@ export async function handleSessionList(payload: {
     };
   }
 
-  const sessions = getSessionsByAgentDir(identity.workspacePath)
-    .filter(isHistoryVisibleSession)
+  const uniquePath = registry.agentProjections.filter(item => workspacePathsEqual(item.workspacePath, identity.workspacePath)).length === 1;
+  const sessions = getAllSessionMetadata().filter(session =>
+    (session.projectId !== undefined || uniquePath)
+    && sessionBelongsToWorkspace(session, identity.projectId ?? undefined, identity.workspacePath)
+    && isHistoryVisibleSession(session));
+  return projectSessionList(identity, sessions, payload.limit);
+}
+
+/** Project only the rows selected in the caller's own authorization snapshot. */
+export function projectSessionList(
+  identity: { agentId: string; projectId?: string | null; workspacePath: string },
+  rows: ReturnType<typeof getAllSessionMetadata>,
+  requestedLimit: unknown,
+): AdminResponse {
+  const limit = requestedLimit === undefined ? 5 : Number(requestedLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return {
+      success: false,
+      error: '--limit must be an integer from 1 to 50.',
+    };
+  }
+
+  const sessions = rows
+    .sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt))
     .slice(0, limit)
     .map((session) => ({
       sessionId: session.id,
@@ -9236,7 +9263,7 @@ export async function handleSessionList(payload: {
   return {
     success: true,
     data: sessions,
-    agentId,
+    agentId: identity.agentId,
     projectId: identity.projectId ?? null,
     workspacePath: identity.workspacePath,
     limit,
@@ -9247,6 +9274,9 @@ export async function handleSessionGet(payload: {
   sessionId?: unknown;
   limit?: unknown;
   before?: unknown;
+  after?: unknown;
+  around?: unknown;
+  offset?: unknown;
 }, projection?: import('./session-text-projection').SessionTextPageInput['projection']): Promise<AdminResponse> {
   const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
   if (!sessionId) {
@@ -9258,6 +9288,9 @@ export async function handleSessionGet(payload: {
       sessionId,
       ...(projection ? { projection } : {}),
       ...(payload.limit === undefined ? {} : { limit: Number(payload.limit) }),
+      ...(typeof payload.after === 'string' ? { after: payload.after.trim() } : {}),
+      ...(typeof payload.around === 'string' ? { around: payload.around.trim() } : {}),
+      ...(typeof payload.offset === 'number' ? { offset: payload.offset, limit: 1 } : {}),
       ...(typeof payload.before === 'string' && payload.before.trim()
         ? { before: payload.before.trim() }
         : {}),
@@ -10159,6 +10192,7 @@ const SENSITIVE_KEY_PATTERNS = /apikey|api_key|secret|token|password/i;
 const SENSITIVE_TOP_KEYS = new Set([
   'providerApiKeys',
   'mcpServerEnv',
+  // Existing launchers can still read credentials saved before the registry was retired.
   'cliToolEnv',
 ]);
 // Legacy snapshots serialize credentials into strings rather than nested objects.
@@ -10259,598 +10293,4 @@ function deleteNestedValue(obj: AdminAppConfig, key: string): AdminAppConfig {
     }
   }
   return copy;
-}
-
-// ---------------------------------------------------------------------------
-// CLI tool registry (PRD 0.2.36 cli_first_tool_registry)
-//
-// `myagents tool …` + Settings 工具箱 both land here. Registry truth lives on
-// disk (~/.myagents/tools/), per-tool env lives in config.cliToolEnv (same
-// shape as mcpServerEnv). Prompt injection reads the registry independently
-// (system-prompt-cli-tools.ts) — these handlers only mutate disk state, and
-// changes take effect for other sessions at their next start / pre-warm.
-// ---------------------------------------------------------------------------
-
-const execFileAsync = promisify(execFile);
-
-function requireCliToolRegistryEnabled(): AdminResponse | null {
-  if (isCliToolRegistryEnabled()) return null;
-  return {
-    success: false,
-    error:
-      'CLI tool registry is disabled. Enable it in Settings → About & Feedback → Lab first.',
-    recoveryHint: {
-      message:
-        '打开「设置 → 关于&反馈 → 实验室 → CLI 工具注册表」后再使用 myagents tool。',
-    },
-  };
-}
-
-/** Registry entry + derived display state (kind badge, unconfigured env keys) */
-function enrichCliTool(entry: CliToolRegistryEntry, config?: AdminAppConfig) {
-  const cfg = config ?? loadConfig();
-  return {
-    ...entry,
-    kind: deriveCliToolKind(entry.envKeys),
-    missingEnvKeys: findMissingEnvKeys(entry, cfg.cliToolEnv),
-  };
-}
-
-export function handleToolList(): AdminResponse {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const registry = readCliToolsRegistry();
-  const config = loadConfig();
-  return {
-    success: true,
-    data: { tools: registry.tools.map((t) => enrichCliTool(t, config)) },
-    hint:
-      registry.tools.length === 0
-        ? 'No CLI tools registered yet. Create one with the tool-creator skill, then `myagents tool add <dir>`.'
-        : undefined,
-  };
-}
-
-export function handleToolInfo(payload: { name?: string }): AdminResponse {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const { name } = payload;
-  if (!name) return { success: false, error: 'Missing required field: name' };
-  const entry = readCliToolsRegistry().tools.find((t) => t.name === name);
-  if (!entry) {
-    return {
-      success: false,
-      error: `CLI tool '${name}' is not registered`,
-      recoveryHint: {
-        recoveryCommand: 'myagents tool list',
-        message: 'See registered tools.',
-      },
-    };
-  }
-  return { success: true, data: { tool: enrichCliTool(entry) } };
-}
-
-export async function handleToolAdd(payload: {
-  dir?: string;
-  dryRun?: boolean;
-}): Promise<AdminResponse> {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const { dir, dryRun } = payload;
-  if (!dir) {
-    return {
-      success: false,
-      error:
-        'Missing required field: dir (path to the tool directory containing tool.json)',
-      recoveryHint: {
-        recoveryCommand: 'myagents tool add ~/.myagents/tools/<name>',
-        message:
-          'The dir must contain tool.json + the entry script (see the tool-creator skill).',
-      },
-    };
-  }
-  const srcDir = resolve(dir);
-
-  const read = readCliToolManifest(srcDir);
-  if (!read.ok) {
-    return {
-      success: false,
-      error: `[${read.code}] ${read.error}`,
-      recoveryHint: read.recovery ? { message: read.recovery } : undefined,
-    };
-  }
-  const manifest = read.manifest;
-  try {
-    assertCliToolTreeSelfContained(srcDir);
-  } catch (e) {
-    return {
-      success: false,
-      error: `[TOOL_DIR_NOT_SELF_CONTAINED] ${(e as Error).message}`,
-      recoveryHint: {
-        message:
-          'Replace symlinks with real files inside the tool directory, then re-run tool add.',
-      },
-    };
-  }
-  const destDir = resolve(join(getCliToolsDir(), manifest.name));
-  const needsCopy = srcDir !== destDir;
-  const toolDir = needsCopy ? destDir : srcDir;
-  const entryPath = join(toolDir, manifest.entry);
-
-  // Re-add of an already-registered name from its canonical dir = REFRESH:
-  // re-read manifest into the registry entry (description/version/envKeys/deps),
-  // keep enabled + registeredAt + cliToolEnv, rewrite the shim. This is the
-  // edit-then-re-add flow; without it the only path was remove→add, which by
-  // design drops the tool's stored API keys.
-  const existing = readCliToolsRegistry().tools.find(
-    (t) => t.name === manifest.name,
-  );
-  if (existing) {
-    if (srcDir !== destDir && srcDir !== resolve(existing.dir)) {
-      return {
-        success: false,
-        error: `CLI tool '${manifest.name}' is already registered (dir: ${existing.dir})`,
-        recoveryHint: {
-          recoveryCommand: `myagents tool info ${manifest.name}`,
-          message: `To update it, edit the tool at ${existing.dir} and re-run tool add there; to replace it, remove first (note: remove drops stored env keys).`,
-        },
-      };
-    }
-    if (dryRun) {
-      return {
-        success: true,
-        dryRun: true,
-        preview: { name: manifest.name, action: 'refresh', dir: existing.dir },
-      };
-    }
-    let refreshed: CliToolRegistryEntry | undefined;
-    await modifyCliToolsRegistry((reg) => {
-      const idx = reg.tools.findIndex((t) => t.name === manifest.name);
-      if (idx === -1) return null;
-      const tools = [...reg.tools];
-      refreshed = {
-        ...tools[idx],
-        description: manifest.description,
-        version: manifest.version,
-        envKeys: manifest.envKeys,
-        deps: manifest.deps,
-        entryPath: join(tools[idx].dir, manifest.entry),
-      };
-      tools[idx] = refreshed;
-      // 锁内重写 shim：与并发 remove 的 shim 删除在同一锁下互斥
-      writeCliToolShim(manifest.name, refreshed.entryPath);
-      return { ...reg, tools };
-    });
-    if (!refreshed) {
-      return {
-        success: false,
-        error: `CLI tool '${manifest.name}' disappeared during refresh (concurrent remove?)`,
-        recoveryHint: {
-          recoveryCommand: 'myagents tool add ' + srcDir,
-          message: 'Re-run to register it fresh.',
-        },
-      };
-    }
-    return {
-      success: true,
-      data: { tool: enrichCliTool(refreshed), refreshed: true },
-      hint: 'Refreshed manifest data (description/version/envKeys) and rewrote the shim. Stored env keys and enabled state preserved.',
-    };
-  }
-
-  // PATH shadow check: ~/.myagents/bin precedes system paths in agent sessions,
-  // so a colliding name silently hijacks an existing command everywhere.
-  // ensureShellPath(): the sidecar's own PATH is the launchd minimal set under
-  // GUI launch — it misses /opt/homebrew/bin etc. and would let brew-installed
-  // commands (ffmpeg/jq/gh) slip through the check.
-  const collision = findPathCollision(manifest.name, await ensureShellPath());
-  if (collision) {
-    return {
-      success: false,
-      error: `[NAME_SHADOWS] Tool name '${manifest.name}' collides with an existing executable (${collision}); registering it would shadow that command in every agent session and terminal`,
-      recoveryHint: {
-        message:
-          'Rename the tool with a domain prefix (update tool.json "name") and re-run tool add.',
-      },
-    };
-  }
-
-  if (needsCopy) {
-    // lstat probe (not existsSync): a broken symlink at dest reads as "absent"
-    // to existsSync and then crashes recursive copy (v0.2.5 incident; pit_of_success.md#fs-utils).
-    let destOccupied = false;
-    try {
-      lstatSync(destDir);
-      destOccupied = true;
-    } catch {
-      destOccupied = false;
-    }
-    if (destOccupied) {
-      return {
-        success: false,
-        error: `[DEST_OCCUPIED] ${destDir} already exists but '${manifest.name}' is not registered (leftover from a failed add?)`,
-        recoveryHint: {
-          message: `Inspect/remove ${destDir} manually, or register in place by running tool add on that directory.`,
-        },
-      };
-    }
-  }
-
-  if (dryRun) {
-    return {
-      success: true,
-      dryRun: true,
-      preview: {
-        name: manifest.name,
-        dir: toolDir,
-        wouldCopy: needsCopy,
-        shim: join(
-          getCliToolsBinDir(),
-          process.platform === 'win32' ? `${manifest.name}.cmd` : manifest.name,
-        ),
-        envKeys: manifest.envKeys ?? [],
-      },
-    };
-  }
-
-  const entry: CliToolRegistryEntry = {
-    name: manifest.name,
-    description: manifest.description,
-    version: manifest.version,
-    envKeys: manifest.envKeys,
-    deps: manifest.deps,
-    dir: toolDir,
-    entryPath,
-    enabled: true,
-    registeredAt: new Date().toISOString(),
-  };
-
-  let tempDir: string | null = null;
-  if (needsCopy) {
-    tempDir = join(
-      getCliToolsDir(),
-      `.import-${manifest.name}-${Date.now()}-${crypto.randomUUID()}`,
-    );
-    try {
-      mkdirSync(getCliToolsDir(), { recursive: true });
-      await fsCp(srcDir, tempDir, {
-        recursive: true,
-        dereference: false,
-        force: false,
-        errorOnExist: true,
-      });
-      // Second pass closes the TOCTOU window: if a symlink appeared while fs.cp
-      // was walking the source, the staged payload is rejected before publish.
-      assertCliToolTreeSelfContained(tempDir);
-    } catch (e) {
-      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-      return {
-        success: false,
-        error: `[COPY_FAILED] Failed to stage tool dir for ${destDir}: ${(e as Error).message}`,
-        recoveryHint: {
-          message:
-            'Check the source dir is readable and contains no symlinks, then re-run tool add.',
-        },
-      };
-    }
-  }
-
-  // Publish only after the payload has been staged and re-validated. The
-  // duplicate check, final rename, shim write, and registry write stay under the
-  // same registry lock so concurrent adds cannot interleave into destDir.
-  let duplicate = false;
-  let renamedToDest = false;
-  let publishError: Error | null = null;
-  try {
-    await modifyCliToolsRegistry((reg) => {
-      if (reg.tools.some((t) => t.name === manifest.name)) {
-        duplicate = true;
-        return null;
-      }
-      try {
-        if (needsCopy) {
-          try {
-            lstatSync(destDir);
-            publishError = new Error(
-              `${destDir} already exists but '${manifest.name}' is not registered`,
-            );
-            return null;
-          } catch {
-            // Absent is the expected publish path.
-          }
-          renameSync(tempDir!, destDir);
-          renamedToDest = true;
-          tempDir = null;
-        }
-        writeCliToolShim(manifest.name, entryPath);
-        return { ...reg, tools: [...reg.tools, entry] };
-      } catch (e) {
-        publishError = e as Error;
-        return null;
-      }
-    });
-  } catch (e) {
-    publishError = e as Error;
-  }
-  if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-  if (duplicate) {
-    return {
-      success: false,
-      error: `CLI tool '${manifest.name}' is already registered`,
-      recoveryHint: {
-        recoveryCommand: `myagents tool info ${manifest.name}`,
-        message: 'Remove it first if you want to re-register.',
-      },
-    };
-  }
-  if (publishError) {
-    removeCliToolShim(manifest.name);
-    if (renamedToDest) removeCliToolDir(manifest.name);
-    return {
-      success: false,
-      error: publishError.message.startsWith('[')
-        ? publishError.message
-        : `[PUBLISH_FAILED] Failed to publish tool '${manifest.name}': ${publishError.message}`,
-      recoveryHint: {
-        message: 'Re-run tool add after inspecting the destination directory.',
-      },
-    };
-  }
-
-  const envHint =
-    (manifest.envKeys ?? []).length > 0
-      ? ` It declares env keys [${(manifest.envKeys ?? []).join(', ')}] — set them via \`myagents tool env ${manifest.name} set KEY=value\`.`
-      : '';
-  return {
-    success: true,
-    data: { tool: enrichCliTool(entry) },
-    hint: `Registered. '${manifest.name}' is on PATH now; other sessions discover it on their next start.${envHint} Tell the user it is manageable under 设置 → 工具箱.`,
-  };
-}
-
-export async function handleToolRemove(payload: {
-  name?: string;
-  purge?: boolean;
-}): Promise<AdminResponse> {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const { name, purge } = payload;
-  if (!name) return { success: false, error: 'Missing required field: name' };
-  let removed: CliToolRegistryEntry | undefined;
-  await modifyCliToolsRegistry((reg) => {
-    removed = reg.tools.find((t) => t.name === name);
-    if (!removed) return null;
-    // shim 删除收进同一把锁：与并发 add/refresh 的 shim 写入互斥，
-    // 防止 remove 误删一个刚被并发 add 重建的 shim
-    removeCliToolShim(name);
-    return { ...reg, tools: reg.tools.filter((t) => t.name !== name) };
-  });
-  if (!removed) {
-    return {
-      success: false,
-      error: `CLI tool '${name}' is not registered`,
-      recoveryHint: {
-        recoveryCommand: 'myagents tool list',
-        message: 'See registered tools.',
-      },
-    };
-  }
-  // Drop stored env values with the registration — no stale secrets in config.
-  await atomicModifyConfig((c) => {
-    if (!c.cliToolEnv?.[name]) return c;
-    const cliToolEnv = { ...c.cliToolEnv };
-    delete cliToolEnv[name];
-    return { ...c, cliToolEnv };
-  });
-  // Containment guard: only delete dirs at the canonical registry location.
-  // entry.dir is invariantly ~/.myagents/tools/<name> today, but a registry
-  // file edited by hand could point anywhere — never rm outside our dir.
-  const canonicalDir = resolve(join(getCliToolsDir(), name));
-  const purgeable = resolve(removed.dir) === canonicalDir;
-  if (purge && purgeable) {
-    removeCliToolDir(name);
-  }
-  return {
-    success: true,
-    data: { name, purged: Boolean(purge && purgeable) },
-    hint: purge
-      ? purgeable
-        ? undefined
-        : `Tool dir ${removed.dir} is outside ~/.myagents/tools — not deleted; remove it manually if intended.`
-      : `Tool dir kept at ${removed.dir} (pass --purge to delete it too).`,
-  };
-}
-
-async function setToolEnabled(
-  name: string | undefined,
-  enabled: boolean,
-): Promise<AdminResponse> {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  if (!name) return { success: false, error: 'Missing required field: name' };
-  let found = false;
-  await modifyCliToolsRegistry((reg) => {
-    const idx = reg.tools.findIndex((t) => t.name === name);
-    if (idx === -1) return null;
-    found = true;
-    if (reg.tools[idx].enabled === enabled) return null;
-    const tools = [...reg.tools];
-    tools[idx] = { ...tools[idx], enabled };
-    return { ...reg, tools };
-  });
-  if (!found) {
-    return {
-      success: false,
-      error: `CLI tool '${name}' is not registered`,
-      recoveryHint: {
-        recoveryCommand: 'myagents tool list',
-        message: 'See registered tools.',
-      },
-    };
-  }
-  return {
-    success: true,
-    data: { name, enabled },
-    hint: enabled
-      ? "Tool will appear in new sessions' context. (It was on PATH the whole time.)"
-      : "Tool hidden from new sessions' context; the shim stays on PATH for manual use.",
-  };
-}
-
-export async function handleToolEnable(payload: {
-  name?: string;
-}): Promise<AdminResponse> {
-  return setToolEnabled(payload.name, true);
-}
-
-export async function handleToolDisable(payload: {
-  name?: string;
-}): Promise<AdminResponse> {
-  return setToolEnabled(payload.name, false);
-}
-
-/**
- * Run `<tool> readme` and return its stdout — feeds the Settings 工具箱 detail
- * view so humans read the exact doc the AI reads. Async execFile (never a sync
- * spawn: this runs on the sidecar event loop) with a hard timeout.
- */
-export async function handleToolReadme(payload: {
-  name?: string;
-}): Promise<AdminResponse> {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const { name } = payload;
-  if (!name) return { success: false, error: 'Missing required field: name' };
-  const entry = readCliToolsRegistry().tools.find((t) => t.name === name);
-  if (!entry) {
-    return {
-      success: false,
-      error: `CLI tool '${name}' is not registered`,
-      recoveryHint: {
-        recoveryCommand: 'myagents tool list',
-        message: 'See registered tools.',
-      },
-    };
-  }
-  try {
-    const { stdout } = await execFileAsync(
-      process.execPath,
-      [entry.entryPath, 'readme'],
-      {
-        timeout: 10_000,
-        maxBuffer: 512 * 1024,
-      },
-    );
-    return { success: true, data: { name, readme: stdout } };
-  } catch (e) {
-    const err = e as { stderr?: string; message?: string };
-    return {
-      success: false,
-      error: `Failed to run '${name} readme': ${(err.stderr || err.message || 'unknown error').slice(0, 500)}`,
-      recoveryHint: {
-        message:
-          'The tool may be broken — check its entry script, or remove and re-register it.',
-      },
-    };
-  }
-}
-
-/** Same contract as handleMcpEnv, but against config.cliToolEnv. */
-export async function handleToolEnv(payload: {
-  name?: string;
-  action?: 'set' | 'get' | 'delete';
-  env?: Record<string, string>;
-}): Promise<AdminResponse> {
-  const gate = requireCliToolRegistryEnabled();
-  if (gate) return gate;
-  const { name, action, env } = payload;
-  if (!name) return { success: false, error: 'Missing required field: name' };
-  const entry = readCliToolsRegistry().tools.find((t) => t.name === name);
-  if (!entry) {
-    return {
-      success: false,
-      error: `CLI tool '${name}' is not registered`,
-      recoveryHint: {
-        recoveryCommand: 'myagents tool list',
-        message: 'See registered tools.',
-      },
-    };
-  }
-
-  if (action === 'get' || action === undefined) {
-    const config = loadConfig();
-    const toolEnv = (config.cliToolEnv ?? {})[name] ?? {};
-    const redacted: Record<string, string> = {};
-    for (const [k, v] of Object.entries(toolEnv)) {
-      redacted[k] = redactSecret(v);
-    }
-    return {
-      success: true,
-      data: {
-        name,
-        env: redacted,
-        declaredKeys: entry.envKeys ?? [],
-        missingKeys: findMissingEnvKeys(entry, config.cliToolEnv),
-      },
-    };
-  }
-
-  if (action === 'set') {
-    if (!env || Object.keys(env).length === 0) {
-      return { success: false, error: 'No environment variables provided' };
-    }
-    // The launcher merges these over process.env — overriding process-level
-    // vars would confusingly break the tool's own subprocesses (PATH) or its
-    // Node runtime (NODE_OPTIONS). No legitimate tool config needs them.
-    const forbidden = Object.keys(env).filter((k) =>
-      ['PATH', 'NODE_OPTIONS', 'HOME', 'USERPROFILE'].includes(k.toUpperCase()),
-    );
-    if (forbidden.length > 0) {
-      return {
-        success: false,
-        error: `Refusing to set process-level variables for a tool: ${forbidden.join(', ')}`,
-        recoveryHint: {
-          message:
-            'Tool env is for API keys and tool-specific config declared in tool.json envKeys.',
-        },
-      };
-    }
-    await atomicModifyConfig((c) => {
-      const cliToolEnv = { ...(c.cliToolEnv || {}) };
-      cliToolEnv[name] = { ...(cliToolEnv[name] || {}), ...env };
-      return { ...c, cliToolEnv };
-    });
-    return {
-      success: true,
-      data: { name, keys: Object.keys(env) },
-      hint: 'Environment variables updated. The tool reads them at launch — no re-registration needed.',
-    };
-  }
-
-  if (action === 'delete') {
-    if (!env || Object.keys(env).length === 0) {
-      return { success: false, error: 'No keys specified for deletion' };
-    }
-    await atomicModifyConfig((c) => {
-      const cliToolEnv = { ...(c.cliToolEnv || {}) };
-      if (cliToolEnv[name]) {
-        const toolEnv = { ...cliToolEnv[name] };
-        for (const key of Object.keys(env)) {
-          delete toolEnv[key];
-        }
-        if (Object.keys(toolEnv).length === 0) {
-          delete cliToolEnv[name];
-        } else {
-          cliToolEnv[name] = toolEnv;
-        }
-      }
-      return { ...c, cliToolEnv };
-    });
-    return { success: true, data: { name, deletedKeys: Object.keys(env) } };
-  }
-
-  return {
-    success: false,
-    error: `Unknown action: ${String(action)}. Use 'set', 'get', or 'delete'.`,
-  };
 }

@@ -1,3 +1,4 @@
+import { bindSessionCredential } from './utils/cli-credential';
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
 import { admitChannelOrigin, normalizeImInbound } from './session-core/channel-context';
@@ -144,6 +145,7 @@ import { sanitizeFolderName, isWindowsReservedName } from '../shared/utils';
 import {
   assertKnownProductSystemSkillRequirement,
   isRequiredSystemSkill,
+  RETIRED_SYSTEM_SKILLS,
   type ProductSystemSkillRequirement,
   withoutRequiredSystemSkills,
 } from '../shared/systemSkills';
@@ -656,6 +658,7 @@ import { createGlobalSkillInventorySnapshot } from './global-skill-inventory';
 import { isManagedSymlink } from './utils/project-user-config-sync';
 import { managementApi } from './utils/management-api-client';
 import { bindingCommitEvidence } from './utils/binding-commit';
+import { isCodexTierId } from '../shared/codexSpeed';
 import { snapshotForOwnedSession, snapshotForImSession } from './utils/session-snapshot';
 import { completePeerProfileSnapshot, resolvePeerProfileBirth, type PeerProfile } from './utils/peer-profile';
 import {
@@ -693,7 +696,6 @@ import { existingImRequestResponse, handleImRequestLifecycle } from './routes/im
 import { imRequestRegistry } from './utils/im-request-registry';
 import { raceWithAbortSignal } from './utils/cancellation';
 import { checkAnthropicSubscription, verifyProviderViaSdk, verifySubscription } from './provider-verify';
-import { controlManagedProxyBinding } from './utils/managed-proxy-binding';
 import { cancelSubscriptionLogin, getSubscriptionLoginState, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
 // openai-bridge is lazy-loaded via ensureBridgeHandler() below — only users on
 // OpenAI-protocol providers (DeepSeek/Moonshot/etc.) ever hit /v1/messages, so
@@ -823,6 +825,7 @@ function getCommandDownloadInfo(command: string): {
 
 type SendMessagePayload = {
   primaryContext?: import("../shared/agentMentions").DesktopPrimaryContext;
+  sessionQuotes?: import("../shared/sessionQuotes").SessionQuote[];
   agentMentions?: import("../shared/agentMentions").AgentMentionSnapshot[];
   clientRequestId?: string;
   asyncQuestionReply?: AsyncQuestionReply;
@@ -1175,12 +1178,6 @@ const SYSTEM_SKILLS: readonly string[] = [
   // v35: stable product-use knowledge and expected-behaviour contract for
   // every MyAgents session. Live operations remain in myagents-cli.
   'myagents-docs',
-  // v18: tool-creator — meta-skill for the CLI tool registry (PRD 0.2.36).
-  // Teaches AI to author standards-compliant Agent-CLI tools and register
-  // them via `myagents tool add`. Force-synced because its contract (eight
-  // rules / description cap / readme template) must track registry
-  // validation in lockstep.
-  'tool-creator',
   // v33: hidden memory-maintenance flows target these skills by exact name.
   // Force-sync so the injected prompt, managed tasks, and skill workflow stay
   // consistent across app upgrades.
@@ -1231,8 +1228,9 @@ function seedBundledSkills(): void {
 
     let changed = false;
     for (const folder of bundledFolders) {
-      if (isSystemSkillName(folder)) {
-        // Owned by Rust version gate — skip silently.
+      // In-place updates can leave old bundle directories on disk. Never
+      // re-seed a retired system skill as an ordinary user skill.
+      if (isSystemSkillName(folder) || RETIRED_SYSTEM_SKILLS.includes(folder.toLowerCase())) {
         continue;
       }
       const dst = join(userSkillsDir, folder);
@@ -1472,19 +1470,46 @@ async function routeAdminApi(
   payload: Record<string, unknown>,
   signal: AbortSignal | undefined,
   caller: AdminCaller,
+  credential?: string,
 ): Promise<Record<string, unknown>> {
   // Strip the prefix for matching
   const route = pathname.replace('/api/admin/', '');
   const sourceKind = caller.kind === 'external-cli' ? 'external-cli' : 'internal-session';
+  if (['session/list', 'session/get', 'session/search'].includes(route)) {
+    const { handleHistoryRoute } = await import('./session-history');
+    return handleHistoryRoute(route, payload, caller, signal, credential);
+  }
+  const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
+    'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
+  // Authorize the same representation we forward to Rust. Only the host
+  // validates the set of legal states and transitions.
+  if (route === 'task/update-status' && typeof payload?.status !== 'string') {
+    return { success: false, code: 'INVALID_TASK_STATUS', error: 'Task status must be a string.' };
+  }
+  const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
+    'cron/start', 'cron/run-now'].includes(route)
+    // Running recurring tasks are resumed by the scheduler after restart.
+    || (route === 'task/update-status' && payload.status === 'running');
+  let historyScope: string | undefined;
+  if (delegated || trigger) {
+    const taskId = route === 'task/start' || route.startsWith('cron/') ? payload.taskId : payload.id;
+    const { historyAuthority } = await import('./session-history');
+    const auth = await historyAuthority(caller, credential,
+      trigger && typeof taskId === 'string' ? taskId : undefined);
+    historyScope = auth.delegation ?? auth.scope;
+    if (trigger && (historyScope === 'deny' || typeof taskId !== 'string' || !taskId.trim())) {
+      return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task source not authorized.' };
+    }
+  }
   if (route === 'session/workers') {
     const { handleAdminSessionWorkers } = await import('./inbox/worker-agents');
     return handleAdminSessionWorkers(payload.agentId,
       sourceKind === 'internal-session' ? getRuntimeSessionIdForRequest() : undefined);
   }
   if (!(route === 'session/start' && payload.worker !== undefined)
-    && ['agent/show', 'session/list', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
+    && ['agent/show', 'session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
     const { routeNetworkRequest } = await import('./agent-network/source');
-    const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal);
+    const networkResult = await routeNetworkRequest(route, payload, sourceKind, signal, historyScope);
     if (networkResult) return networkResult;
   }
   if (
@@ -1500,7 +1525,7 @@ async function routeAdminApi(
 
   if (route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
     const { taskNotificationContext } = await import('./session-engine/task-notification');
-    payload = taskNotificationContext(getSessionEngine(), payload, caller);
+    payload = taskNotificationContext(getSessionEngine(), payload, caller, historyScope);
   }
 
   // Lazy-load admin-api (~150ms on first hit, cached thereafter)
@@ -1547,37 +1572,6 @@ async function routeAdminApi(
   if (route === 'mcp/oauth/revoke')
     return await api.handleMcpOAuthRevoke(
       payload as Parameters<typeof api.handleMcpOAuthRevoke>[0],
-    );
-
-  // CLI tool registry commands (PRD 0.2.36)
-  if (route === 'tool/list') return api.handleToolList();
-  if (route === 'tool/info')
-    return api.handleToolInfo(
-      payload as Parameters<typeof api.handleToolInfo>[0],
-    );
-  if (route === 'tool/add')
-    return await api.handleToolAdd(
-      payload as Parameters<typeof api.handleToolAdd>[0],
-    );
-  if (route === 'tool/remove')
-    return await api.handleToolRemove(
-      payload as Parameters<typeof api.handleToolRemove>[0],
-    );
-  if (route === 'tool/enable')
-    return await api.handleToolEnable(
-      payload as Parameters<typeof api.handleToolEnable>[0],
-    );
-  if (route === 'tool/disable')
-    return await api.handleToolDisable(
-      payload as Parameters<typeof api.handleToolDisable>[0],
-    );
-  if (route === 'tool/readme')
-    return await api.handleToolReadme(
-      payload as Parameters<typeof api.handleToolReadme>[0],
-    );
-  if (route === 'tool/env')
-    return await api.handleToolEnv(
-      payload as Parameters<typeof api.handleToolEnv>[0],
     );
 
   // Official MyAgents CLI tools
@@ -2044,16 +2038,6 @@ async function routeAdminApi(
     );
 
   // Session Inbox (PRD 0.2.18) — `myagents session send`
-  if (route === 'session/list') {
-    return await api.handleSessionList(
-      payload as Parameters<typeof api.handleSessionList>[0],
-    );
-  }
-  if (route === 'session/get') {
-    return await api.handleSessionGet(
-      payload as Parameters<typeof api.handleSessionGet>[0],
-    );
-  }
   if (route === 'session/start') {
     const { handleAdminSessionStart } = await import(
       './inbox/start-admin-handler'
@@ -2062,6 +2046,7 @@ async function routeAdminApi(
       getRuntimeSessionIdForRequest(),
       payload,
       sourceKind,
+      historyScope,
     );
     return result.status >= 200 && result.status < 300
       ? { success: true, ...(result.response as Record<string, unknown>) }
@@ -2086,6 +2071,7 @@ async function routeAdminApi(
       getRuntimeSessionIdForRequest(),
       sessionRequest,
       sourceKind,
+      historyScope,
     );
     // PRD 0.2.18 cross-review CC HIGH #4 — the previous shape spread
     // `result.response` AFTER `error: string`, so the nested `error: { code,
@@ -2146,6 +2132,7 @@ async function routeAdminApi(
             ? payload.targetSessionId
             : '',
       },
+      historyScope,
     );
     return result.status >= 200 && result.status < 300
       ? {
@@ -2358,6 +2345,7 @@ async function main() {
       ? 'development-union'
       : sidecarRole;
   process.env.MYAGENTS_SIDECAR_ROLE = sidecarRoleLabel;
+  if (sidecarRoleLabel === 'session') bindSessionCredential();
   const dirDisplay =
     agentDir.length > 50
       ? agentDir.slice(0, 3) + '...' + agentDir.slice(-44)
@@ -3054,6 +3042,12 @@ async function main() {
           if (!primary.success) return jsonResponse({ success: false, error: 'Invalid query context' }, 400);
           payload.primaryContext = primary.data;
         }
+        if (payload.sessionQuotes !== undefined) {
+          const { sessionQuotesSchema } = await import('../shared/sessionQuotes');
+          const parsed = sessionQuotesSchema.safeParse(payload.sessionQuotes);
+          if (!parsed.success) return jsonResponse({ success: false, error: 'Invalid history reference.' }, 400);
+          payload.sessionQuotes = parsed.data;
+        }
         if (payload.agentMentions !== undefined) {
           const { agentMentionSnapshotSchema } = await import('../shared/agentMentions');
           const mentions = agentMentionSnapshotSchema.array().max(5000).safeParse(payload.agentMentions);
@@ -3156,7 +3150,7 @@ async function main() {
         }
 
         // Allow sending with just images or just text
-        if (!text && images.length === 0) {
+        if (!text && images.length === 0 && !payload.sessionQuotes?.length) {
           return jsonResponse(
             { success: false, error: 'Message must have text or images.' },
             400,
@@ -3182,11 +3176,13 @@ async function main() {
               : (providerEnv ?? 'anthropic');
           const runtimeLabel = engine.getRuntimeIdentity().runtime;
           console.log(
-            `[chat] send via ${runtimeLabel}: text="${text.slice(0, 200)}" images=${images.length} mode=${permissionMode}${permissionMode !== requestedPermissionMode ? ` (session authority; caller=${requestedPermissionMode})` : ''} model=${model ?? 'default'} baseUrl=${providerLabel}`,
+            `[chat] send via ${runtimeLabel}: textLength=${text.length} images=${images.length} mode=${permissionMode}${permissionMode !== requestedPermissionMode ? ` (session authority; caller=${requestedPermissionMode})` : ''} model=${model ?? 'default'} baseUrl=${providerLabel}`,
           );
           const result = await goalOrchestrator.sendDesktopMessage(engine, {
             clientRequestId: payload.clientRequestId,
             text,
+            sessionQuotes: payload.sessionQuotes,
+            guardQuotes: payload.sessionQuotes?.length ? (await import('./session-history')).guardDesktopQuotes : undefined,
             agentMentions: payload.agentMentions,
             queryPrimaryContext: payload.primaryContext,
             asyncQuestionReply: payload.asyncQuestionReply,
@@ -3415,7 +3411,7 @@ async function main() {
               error: error instanceof Error ? error.message : 'Unknown error',
               ...(errorCode ? { errorCode } : {}),
             },
-            500,
+            errorCode === 'catalog_invalidated' || errorCode === 'session_changed' ? 409 : 500,
           );
         }
       }
@@ -3909,6 +3905,7 @@ async function main() {
           model?: string | null;
           permissionMode?: string;
           reasoningEffort?: string;
+          codexServiceTier?: string;
           mcpEnabledServers?: string[];
           enabledPluginIds?: string[];
           enabledOfficialToolIds?: import('../shared/official-tools').OfficialToolId[];
@@ -4133,6 +4130,12 @@ async function main() {
             );
           }
           baseSnapshot.permissionMode = payloadPermissionMode;
+        }
+        if (payload.codexServiceTier !== undefined) {
+          if (snapshotRuntime !== 'codex' || !isCodexTierId(payload.codexServiceTier)) {
+            return jsonResponse({ success: false, error: 'Invalid Codex service tier.' }, 400);
+          }
+          baseSnapshot.codexServiceTier = payload.codexServiceTier;
         }
         const effortProviderEnv = payload.reasoningEffort && snapshotRuntime === 'builtin' && baseSnapshot.providerId
           ? resolveProviderEnv(baseSnapshot.providerId, birthConfig, baseSnapshot.model) : undefined;
@@ -4418,6 +4421,7 @@ async function main() {
           model?: string | null;
           /** #324 — reasoning effort snapshot ('default' | level); null clears. */
           reasoningEffort?: string | null;
+          codexServiceTier?: string;
           permissionMode?: string | null;
           mcpEnabledServers?: string[] | null;
           enabledPluginIds?: string[] | null;
@@ -4567,6 +4571,9 @@ async function main() {
           const snapshotRuntime = existingMeta.runtimeBinding
             ? runtimeTypeForBinding(existingMeta.runtimeBinding)
             : (existingMeta.runtime ?? baseSnapshot?.runtime ?? 'builtin') as RuntimeType;
+          if (payload.codexServiceTier !== undefined && (snapshotRuntime !== 'codex' || !isCodexTierId(payload.codexServiceTier))) {
+            return jsonResponse({ success: false, error: 'Invalid Codex service tier.' }, 400);
+          }
           if (snapshotRuntime === 'antigravity' && payload.mcpEnabledServers !== undefined) {
             return jsonResponse(
               { success: false, error: 'Antigravity tool selection is fixed for an existing chat.' },
@@ -5253,17 +5260,6 @@ async function main() {
         }
       }
 
-      if (pathname === '/api/cliproxy/control' && request.method === 'POST') {
-        try {
-          const result = await controlManagedProxyBinding(await request.json(), async () => {
-            const result = await getSessionEngine().stopTurn();
-            if (!result.success) throw new Error('Session stop failed');
-          });
-          return jsonResponse({ success: result.accepted, settled: result.settled }, result.accepted ? 200 : 409);
-        } catch {
-          return jsonResponse({ success: false }, 409);
-        }
-      }
       // Grok uses the existing Responses Bridge and host-managed OAuth owner.
       // normal chat, with a non-secret managed OAuth ProviderEnv.
       if (pathname === '/api/grok/verify' && request.method === 'POST') {
@@ -6332,6 +6328,14 @@ async function main() {
           if (isAdminAdmissionFailure(admission)) {
             return jsonResponse(admission.response, admission.status);
           }
+          if (['agent/network-precheck', 'agent/network-read', 'agent/network-catalog', 'agent/network-watch-result'].includes(route)) {
+            const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+            if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false, code: 'SOURCE_OWNER_UNAVAILABLE' }, 403);
+          }
+          if (admission.kind === 'internal' && ['session/list', 'session/get', 'session/search'].includes(route)
+            && !request.headers.get(CLI_SESSION_HEADER)) {
+            return jsonResponse({ success: false, code: 'CLI_SESSION_SCOPE_MISMATCH', error: 'Retry from the active Session.' }, 403);
+          }
           const scopeError = cliSessionScopeError(
             request.headers.get(CLI_SESSION_HEADER),
             getSessionEngine().getCurrentSessionContext().sessionId,
@@ -6350,6 +6354,7 @@ async function main() {
             payload,
             request.signal,
             admission,
+            request.headers.get('authorization') ?? undefined,
           );
           if (!result.success && (route === 'session/start' || route === 'session/send')) {
             console.warn('[admin/session] admission failed', {
@@ -7055,9 +7060,6 @@ async function main() {
           }
           if (!createGlobalSkillInventorySnapshot().entries.some(entry => entry.folderName === folderName)) {
             return jsonResponse({ success: false, error: 'User skill not found' }, 404);
-          }
-          if (enabled && folderName === 'tool-creator' && loadConfig().cliToolRegistryEnabled !== true) {
-            return jsonResponse({ success: false, error: 'tool-creator requires the CLI tool registry in Settings → About & Feedback → Lab' }, 409);
           }
           const config = readSkillsConfig();
           if (enabled) {
@@ -10691,6 +10693,14 @@ async function main() {
               );
             }
 
+            // A rebound chat must lose its old visibility before the runtime
+            // can persist an incoming message. New metadata is published by admission.
+            const inbound = requestEntry.channelInbound;
+            if (productSessionId && snapshotMetaForConfig && inbound?.originSessionKey) {
+              const { recordChatOwnership } = await import('./session-history');
+              await recordChatOwnership(productSessionId, inbound.channelId, inbound.originSessionKey);
+            }
+
             // Dispatch to runtime through SessionEngine. The route keeps IM
             // payload shaping; the engine owns builtin/external admission.
             if (engine.kind !== 'builtin') {
@@ -10784,6 +10794,10 @@ async function main() {
 
             const currentSessionId = engine.getRuntimeIdentity().sessionId;
             if (currentSessionId) {
+              if (inbound?.originSessionKey && (!snapshotMetaForConfig || currentSessionId !== productSessionId)) {
+                const { recordChatOwnership } = await import('./session-history');
+                await recordChatOwnership(currentSessionId, inbound.channelId, inbound.originSessionKey);
+              }
               const sessionMeta = getSessionMetadata(currentSessionId);
               if (sessionMeta && !sessionMeta.source) {
                 await updateSessionMetadata(currentSessionId, {
@@ -11646,6 +11660,10 @@ description: >
           const input = (await request.json()) as Omit<import('./session-text-projection').SessionTextPageInput, 'projection'> & {
             projection?: import('./session-text-projection').SessionTextPageInput['projection'] | 'activity';
           };
+          if (input.projection === 'desktop') {
+            const {localHistoryWindow} = await import('./history-window');
+            return jsonResponse(await localHistoryWindow(input.sessionId, input.window, true));
+          }
           if (input.projection === 'activity') {
             const { readLocalSessionActivity } = await import('./session-observation');
             return jsonResponse(readLocalSessionActivity(input.sessionId));
@@ -11667,6 +11685,16 @@ description: >
             },
             400,
           );
+        }
+      }
+
+      if (pathname === '/api/session/history-window' && request.method === 'POST') {
+        try {
+          const { readHistoryWindow } = await import('./history-window');
+          return jsonResponse(await readHistoryWindow(await request.json()));
+        } catch (error) {
+          const code = error instanceof Error && 'code' in error ? String(error.code) : 'SESSION_CONTENT_UNREADABLE';
+          return jsonResponse({ error: code }, code === 'SESSION_NOT_FOUND' ? 404 : 400);
         }
       }
 
@@ -11870,6 +11898,10 @@ description: >
                 const validation = await beforeDispatch();
                 if (!validation.accepted) return { queued: false, error: validation.error };
                 images = await channelHandoffImages(handoff, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(), eventId);
+              }
+              if (sessionMeta?.historyScope?.startsWith('peer:') && sessionMeta.historyScope !== inboxMeta?.historyScope) {
+                const { historyDispatchGuard } = await import('./session-history');
+                beforeDispatch = historyDispatchGuard(sessionId, inboxMeta?.historyScope, beforeDispatch);
               }
               return engine.enqueueInboxMessage({
                 text,

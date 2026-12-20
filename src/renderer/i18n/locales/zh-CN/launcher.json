@@ -6,8 +6,9 @@
     }
   },
   "toasts": {
+    "quoteWithSchedule": "定时任务只保存提示词，请先移除历史引用。",
     "workspaceAttachmentsCleared": "已切换工作区，已清理上一工作区的附件草稿",
-    "thoughtSaved": "记录已保存，可在任务中心查看",
+    "thoughtSaved": "已保存到「记录」",
     "runtimeNeedsAgent": "该工作区未配置 Agent，无法切换 Runtime",
     "runtimeSwitchFailed": "切换 Runtime 失败，请重试",
     "runtimeUnavailable": "此 Runtime 产物不可用或未通过完整性校验，请先修复或重新安装 MyAgents",

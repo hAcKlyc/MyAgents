@@ -144,6 +144,10 @@ myagents task run <taskId> --json
 
 ## 通知与结果回报
 
+任务的运行环境、模型、供应商和 MCP 选项在初始化新执行会话时应用，已有会话沿用自己的配置。权限单独按轮应用，未指定时默认采用目标运行环境的最大权限，按任务需要明确限制。
+
+`--notificationPrimarySession true|false` 单独控制投送到主对话。仅 Agent 助理工作区可开启。新建普通任务在这类工作区默认开启，同工作区父任务可传递此选项，旧任务缺省关闭。只投主对话不会自动镜像到 IM。关闭 IM 不会关闭主对话或桌面通知。
+
 执行 Session 与通知收件人是两个独立选择。普通 Agent 和 Team AI 都默认回发起的 Channel + sessionKey；GUI 或无宿主上下文的 CLI 默认关闭 IM。创建后从 `task get` 核对最终规则、来源和可用性，不能从 prompt 中猜来源 ID。
 
 在 Agent 助理工作区，新普通 Task 默认把命中的结果交给主对话 Agent 响应。优先使用同工作区父 Task 已保存的主对话设置。用 `--notificationPrimarySession true|false` 显式覆盖。更新时省略此参数保留原设置；`--notificationTarget off` 只关闭 IM。通过 `task get` 核对主对话策略和交接，`handed-off` 表示该会话已接纳输入。
@@ -170,7 +174,7 @@ myagents task run <taskId> --json
 
 固定某连接最近私聊用 `{"type":"recent-private","scope":"channel","channelId":"..."}`；明确允许跨平台跟随同 Agent 最近私聊用 `{"type":"recent-private","scope":"agent","agentId":"..."}`。`current` 必须有确定来源，否则报错。`--notificationDesktop false` 只关闭桌面，`--notificationEvents '[]'` 不订阅事件；更新省略字段保持原值。
 
-Task 结果由目标聊天当前 Session 转述，自动通知遵守 `auto/tool_only`。`data.receipt.notification.destination` 提供当前有效事件及 `executionResultsSubscribed`；`configured` 只表示目标已配置。`lastExecutionDecision` 是最近一次执行结算时的通知决策，包含当时事件、订阅、原因和可选 `deliveryId`；旧执行缺失时表示未记录，不能按当前配置猜历史。`not-subscribed/disabled/internal-task` 解释为何没有 IM 投递记录；`desktop-only` 仅计划桌面通知；`delivery-recorded` 表示已生成投递记录，实际进度查 `notificationDeliveries`，`handed-off` 只代表主 Session 已接纳。失败用 `task notification <taskId> --deliveryId <id> --action retry` 重试回报；unknown/partial 先核对目标，只有明确接受可能重复时才 `resend`；`cancel` 取消该条回报。以上操作均不重跑 Task。改规则只影响后续产生的回报。
+Task 结果由目标聊天当前 Session 转述，自动通知遵守 `auto/tool_only`。`data.receipt.notification.destination` 提供当前有效事件及 `executionResultsSubscribed`；`configured` 只表示目标已配置。`lastExecutionDecision` 是最近一次执行结算时的通知决策，包含当时事件、订阅、原因和可选 `deliveryId`；旧执行缺失时表示未记录，不能按当前配置猜历史。`not-subscribed/disabled/internal-task` 解释为何没有 IM 投递记录；`desktop-only` 仅计划桌面通知；`delivery-recorded` 表示已生成投递记录，实际进度查 `notificationDeliveries`，`handed-off` 只代表目标会话已接纳，不能证明平台已收到。失败用 `task notification <taskId> --deliveryId <id> --action retry` 重试回报；unknown/partial 先核对目标，只有明确接受可能重复时才 `resend`；`cancel` 取消该条回报。以上操作均不重跑 Task。改规则只影响后续产生的回报。
 
 ## 治理
 

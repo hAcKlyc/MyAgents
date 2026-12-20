@@ -1,9 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   BUILTIN_TITLE_TIMEOUT_MS,
   buildExternalTitleSessionOptions,
   extractTitleTextFromSdkMessage,
+  generateTitleWithRuntimeQuery,
 } from './title-generator';
+
+describe('generateTitleWithRuntimeQuery', () => {
+  const rounds = [{ user: '查 Redis', assistant: '已连接' }, { user: '查延迟', assistant: '5ms' }];
+  it('passes only the title prompts and a deadline, and cleans the answer', async () => {
+    const query = vi.fn().mockResolvedValue('标题：Redis 延迟分析。');
+    const title = await generateTitleWithRuntimeQuery(rounds, query);
+    expect(query).toHaveBeenCalledWith({
+      prompt: expect.stringContaining('[Round 2]\nUser: 查延迟\nAssistant: 5ms'),
+      systemPrompt: expect.stringContaining('title generator'),
+      signal: expect.any(AbortSignal),
+    });
+    expect(title).toBe('Redis 延迟分析');
+  });
+
+  it('silently ignores provider failures and cancelled requests', async () => {
+    await expect(generateTitleWithRuntimeQuery(rounds, async () => 'API Error: 400 invalid request')).resolves.toBeNull();
+    await expect(generateTitleWithRuntimeQuery(rounds, async () => { throw new Error('closed'); })).resolves.toBeNull();
+  });
+});
 
 describe('extractTitleTextFromSdkMessage', () => {
   it('reads text even when a thinking block precedes it', () => {

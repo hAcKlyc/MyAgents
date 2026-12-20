@@ -71,5 +71,25 @@
       "senderIsBot": null,
       "replyToSelf": null
     }
+  },
+  {
+    "platform": "telegram",
+    "message": { "caption": "/compact", "photo": [{ "file_id": "unavailable" }] },
+    "expected": { "isPlainText": false }
+  },
+  {
+    "platform": "feishu",
+    "message": { "message_type": "post", "content": "{\"content\":[[{\"tag\":\"text\",\"text\":\"/compact\"}],[{\"tag\":\"media\"}]]}" },
+    "expected": { "isPlainText": false }
+  },
+  {
+    "platform": "dingtalk",
+    "message": { "msgtype": "richText", "content": { "richText": [{ "text": "/compact" }, { "type": "picture" }] } },
+    "expected": { "isPlainText": false }
+  },
+  {
+    "platform": "feishu",
+    "message": { "message_type": "text", "content": "{\"text\":\"/compact\"}" },
+    "expected": { "isPlainText": true }
   }
 ]

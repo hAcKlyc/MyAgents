@@ -1,10 +1,11 @@
+import { codexServiceTiers, isCodexTierId } from '../../shared/codexSpeed';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
 import { normalizeReasoningEffort, reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 
 type ModelRpc = { call(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> };
 
 /** Read the native catalog, including pagination. Never maintain effort enums here. */
-export async function readCodexModels(rpc: ModelRpc, signal?: AbortSignal): Promise<RuntimeModelInfo[]> {
+export async function readCodexModels(rpc: ModelRpc, signal?: AbortSignal, supportsTurnTier = false): Promise<RuntimeModelInfo[]> {
   const models: RuntimeModelInfo[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -16,6 +17,8 @@ export async function readCodexModels(rpc: ModelRpc, signal?: AbortSignal): Prom
         hidden?: boolean; isDefault?: boolean;
         supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[];
         defaultReasoningEffort?: string;
+        serviceTiers?: unknown;
+        defaultServiceTier?: unknown;
       }>;
       nextCursor?: string | null;
     };
@@ -28,6 +31,10 @@ export async function readCodexModels(rpc: ModelRpc, signal?: AbortSignal): Prom
         isDefault: model.isDefault,
         supportedReasoningEfforts: model.supportedReasoningEfforts,
         defaultReasoningEffort: model.defaultReasoningEffort,
+        ...(supportsTurnTier && Array.isArray(model.serviceTiers) ? {
+          serviceTiers: codexServiceTiers(model.serviceTiers),
+          defaultServiceTier: isCodexTierId(model.defaultServiceTier) ? model.defaultServiceTier : null,
+        } : {}),
       });
     }
     cursor = result.nextCursor || undefined;

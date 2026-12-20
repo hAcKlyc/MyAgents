@@ -13,6 +13,7 @@ import type { SessionMetadata } from './sessionClient';
 // ── Types ──────────────────────────────────────────────────────────
 
 export interface SessionSearchResult {
+    partial?: boolean;
     queryId: string;
     nextCursor: number | null;
     removedSessionIds: string[];
@@ -37,6 +38,9 @@ export interface SessionSearchHit {
     titleHighlights: [number, number][];
     /** "user" or "assistant" for content matches */
     matchedRole: string | null;
+    messageId?: string | null;
+    evidence?: {messageId: string; fingerprint:string; terms:string[]}[];
+    occurrenceCount?: number | null;
     lastActiveAt: string;
     source: string | null;
     turnCount: number | null;
@@ -95,6 +99,14 @@ export interface SessionSearchRequest {
     query: string;
     tag: string | null;
     workspaces: string[];
+    filters?: HistoryFilters;
+}
+export interface HistoryFilters {
+    allVisible: boolean;
+    projectId?: string;
+    speaker?: 'user' | 'assistant';
+    favorite: boolean;
+    relevant: boolean;
 }
 
 export function searchSessions(request: SessionSearchRequest): Promise<SessionSearchResult> {
@@ -106,6 +118,7 @@ export function searchSessionPage(request: {
     generation: number;
     queryId: string;
     cursor: number;
+    sessionId?: string;
 }): Promise<SessionSearchResult> {
     return invoke<SessionSearchResult>('cmd_search_session_page', { request });
 }

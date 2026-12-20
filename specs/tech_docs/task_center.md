@@ -47,6 +47,7 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 ### 2.2 锁序、启停与后台维护
 
 - **统一启动入口**：`TaskApplication::run*` 在 Task control 锁内校验状态与调度、提交 `Running` 并启动定时器（失败转 `Blocked`）。首次接受返回 `attemptOrdinal = executionCount + 1` 与 `changed=true`；并发重复 `run` 等锁后幂等返回 `changed=false`（不重启定时器、不上报重复埋点）。
+- **桌面派发**。任务中心的立即执行和重新派发经 `cmd_task_run` 进入 `TaskApplication`，由宿主标记为 `user/ui`。Global Sidecar 没有发起会话，不能代替桌面用户走会话委派。CLI 的 `run` 和 `rerun` 保留原有的来源校验，经 Management API 进入同一任务层。单次触发 `run-now` 的语义见下节。
 - **固定锁序**：同一 `taskId` 的运行、终态提交、定时器替换、删除、停止与副作用共用按 `taskId` 串行的控制锁，全链路遵守 `Task control → Session lifecycle → TaskStore` 锁序（已持锁路径走显式 `held-guard` 入口，防死锁），杜绝旧 stop 或迟到结果污染新一轮。
 - **精确 Stop**：先撤销本次 `queueId` 权限，再带精确 `queueId` 请求 `SessionEngine` 停止；仅在收到业务确认后才清理执行记录并释放 `SidecarOwner::Task(taskId)`，否则保留 `stop_failed` 与 Session 保护（只允许重试 stop，禁止 rerun / edit / delete）。对 `blocked | stopped | done | archived` 发 stop 仅重试残余执行并保留原终态；worker 异常退出由 RAII guard 转为可见 `stop_failed`。
 - **隐藏 Memory 自动维护批处理**：复用同一 `queueId` 与 `SidecarOwner::Task(taskId)` 机制，逐个将候选存量 Session 发布到瞬时执行表并向 `/api/memory/update` 传入 MyAgents Session ID（不混用外部 Runtime thread ID），收到精确等于 `MEMORY_UPDATE_OK` 且晚于本次 marker 的助手回复才算成功，冷却与重置则以已持久化的 `<MEMORY_UPDATE>` marker 为准。候选限定为最近 7 天有真人输入的会话，且在 Sidecar 接收与晋级两处复检 `SessionStore.lastActiveAt`，要求常规业务活动结束满 30 分钟（维护轮次自身不推进该时间；手动触发不受冷却限制）。
@@ -95,6 +96,7 @@ Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `Sessi
 
 Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 Task 由同一调度器运行（默认从普通任务列表隐藏，保留历史与审计）：
 
+- **自动更新扫描**在首次使用时允许尚未创建 `sessions.json`。读取或解析索引失败、派发前复核时整份索引消失，均使批次失败，摘要的 `scanError` 只记录脱敏原因。单会话失败计数保持独立。复核发现单条会话已删除时跳过该条。
 - **默认记忆规则检测**：`workspace_files::memory_rules` 仅检查工作区 `.claude/rules/` 直接子文件中是否存在文件名含 `memory` 的普通 `.md` 文件（忽略大小写，不读正文、不递归、不跟随符号链接）；存在即整组跳过 `02-SOUL.md`、`03-USER.md`、`04-MEMORY.md` 的默认补齐（不影响 `UPDATE_MEMORY.md`）。三个记忆 Skill 以工作区现有约定为准，按忽略大小写的文件名线索盘点各层。
 - **任务正文同步与调度形态**：Gardener / Molt 的 `task.md` 由 `memory_evolution` 在启动定时器前于控制锁内同步收敛（仅更新正文，不改 Task 行与历史；系统 Skill 通过 `SYSTEM_SKILLS_VERSION` 先行同步）。`memory_auto_update_batch` 绕过 `SessionEngine` 新建流程，执行时逐个绑定存量 Session；Gardener / Molt 则独立创建隐藏执行 Session，不发桌面弹窗与跳转链接，Agent 设置的 Evo 面板直接展示两者的 `lastExecution` 摘要。
 - **配置与权限隔离**：Evo 配置以完整目标 `runtime / runtimeConfig` 语义更新（而非局部 PATCH），并在控制锁内先校验新路由再停旧重启，避免切回内置引擎残留不兼容配置。`memory_auto_update` 按精确 Agent ID 串行读盘，仅在 `Agent.enabled && memoryAutoUpdate.enabled` 时启用，关闭顶层开关不改写子配置。Agent Heartbeat 不属于 Managed Task，仍由 IM 生命周期独立调度，详见 [`im_integration_architecture.md`](im_integration_architecture.md)。

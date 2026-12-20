@@ -20,7 +20,7 @@ use crate::logger;
 use crate::proxy_config;
 use crate::ulog_info;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 #[cfg(any(target_os = "windows", test))]
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, State};
@@ -28,8 +28,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::sidecar::ManagedSidecar;
 
-/// Global flag to prevent concurrent update checks/downloads
-static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+// A check does not own the pending package. Only one writer or installer can own it.
+static UPDATE_IN_PROGRESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // Linux is distributed as deb; the AppImage updater cannot install it.
 fn update_disabled_reason(is_debug_build: bool, platform: &str) -> Option<&'static str> {
@@ -44,9 +44,6 @@ fn update_disabled_reason(is_debug_build: bool, platform: &str) -> Option<&'stat
 
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_UPDATER_TEMP_DIR_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Track the version of the latest downloaded update (latest-wins: skip re-download if same)
-static DOWNLOADED_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Cache the most recent `Update` object obtained via `updater.check()`.
 ///
@@ -90,7 +87,7 @@ fn cached_update_for(wanted: &str) -> Option<Update> {
 }
 
 /// Metadata persisted to disk alongside the update binary
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Serialize, serde::Deserialize)]
 struct PendingUpdateMeta {
     version: String,
@@ -110,28 +107,34 @@ fn save_pending_update_to_disk(version: &str, bytes: &[u8]) -> Result<(), String
     let dir = get_myagents_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create dir: {}", e))?;
 
+    write_pending_files(&dir, version, bytes)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn write_pending_files(dir: &std::path::Path, version: &str, bytes: &[u8]) -> Result<(), String> {
     let bin_path = dir.join("pending_update.bin");
     let bin_tmp = dir.join("pending_update.bin.tmp");
     let meta_path = dir.join("pending_update.json");
-
-    // Write binary atomically: tmp → rename
-    std::fs::write(&bin_tmp, bytes).map_err(|e| format!("Failed to write update binary: {}", e))?;
-    std::fs::rename(&bin_tmp, &bin_path)
-        .map_err(|e| format!("Failed to rename update binary: {}", e))?;
-
-    // Write metadata
-    let meta = PendingUpdateMeta {
-        version: version.to_string(),
-    };
-    let json =
-        serde_json::to_string(&meta).map_err(|e| format!("Failed to serialize metadata: {}", e))?;
-    std::fs::write(&meta_path, json).map_err(|e| format!("Failed to write metadata: {}", e))?;
-
-    Ok(())
+    let meta_tmp = dir.join("pending_update.json.tmp");
+    let meta = serde_json::to_vec(&PendingUpdateMeta {
+        version: version.into(),
+    })
+    .map_err(|e| e.to_string())?;
+    // Stage both before touching the old pair. Invalidate the old version
+    // before replacing bytes, so a crash can never label new bytes as old.
+    std::fs::write(&bin_tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&meta_tmp, meta).map_err(|e| e.to_string())?;
+    match std::fs::remove_file(&meta_path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    std::fs::rename(bin_tmp, bin_path).map_err(|e| e.to_string())?;
+    std::fs::rename(meta_tmp, meta_path).map_err(|e| e.to_string())
 }
 
 /// Remove pending update files from disk AND reset the related in-memory
-/// trackers (DOWNLOADED_VERSION + LATEST_UPDATE cache).
+/// trackers (STATUS.ready + LATEST_UPDATE cache).
 ///
 /// All three are bound by the same invariant — they describe "the bytes
 /// currently waiting to be installed". Resetting only one when the others
@@ -144,8 +147,12 @@ fn clear_pending_update_from_disk() {
         let _ = std::fs::remove_file(dir.join("pending_update.bin"));
         let _ = std::fs::remove_file(dir.join("pending_update.bin.tmp"));
         let _ = std::fs::remove_file(dir.join("pending_update.json"));
+        let _ = std::fs::remove_file(dir.join("pending_update.json.tmp"));
     }
-    *DOWNLOADED_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let prior = status();
+    if prior.ready.is_some() || prior.transfer.is_some() {
+        set_status(None, None);
+    }
     if let Ok(mut guard) = LATEST_UPDATE.lock() {
         *guard = None;
     }
@@ -154,14 +161,20 @@ fn clear_pending_update_from_disk() {
 /// Read the version of the pending update from disk metadata (None if not present or corrupt)
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn read_pending_update_version() -> Option<String> {
-    let dir = get_myagents_dir().ok()?;
+    pending_version_at(&get_myagents_dir().ok()?)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn pending_version_at(dir: &std::path::Path) -> Option<String> {
     let meta_path = dir.join("pending_update.json");
     let bin_path = dir.join("pending_update.bin");
-    if !meta_path.exists() || !bin_path.exists() {
+    let bin = bin_path.metadata().ok()?;
+    if !bin.is_file() || bin.len() == 0 {
         return None;
     }
     let json = std::fs::read_to_string(&meta_path).ok()?;
     let meta: PendingUpdateMeta = serde_json::from_str(&json).ok()?;
+    semver::Version::parse(&meta.version).ok()?;
     Some(meta.version)
 }
 
@@ -399,30 +412,102 @@ async fn cleanup_stale_windows_updater_temp_dirs(app: &AppHandle) {
     }
 }
 
-/// RAII guard to reset UPDATE_IN_PROGRESS on drop
-struct UpdateGuard;
+/// A single ordered view of the pending package and the current replacement.
+/// Events and command replies can arrive out of order on a remounted WebView.
+#[derive(Clone, Serialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    revision: u64,
+    ready: Option<String>,
+    transfer: Option<Transfer>,
+}
 
-impl Drop for UpdateGuard {
-    fn drop(&mut self) {
-        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+#[derive(Clone, Serialize, Debug)]
+#[serde(tag = "stage", rename_all = "lowercase")]
+enum Transfer {
+    Downloading {
+        version: String,
+        percent: Option<u32>,
+    },
+    Preparing {
+        version: String,
+    },
+    Failed {
+        version: String,
+    },
+}
+
+static STATUS: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus {
+    revision: 0,
+    ready: None,
+    transfer: None,
+});
+
+fn status() -> UpdateStatus {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_status(ready: Option<String>, transfer: Option<Transfer>) -> UpdateStatus {
+    let mut state = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    state.revision += 1;
+    state.ready = ready;
+    state.transfer = transfer;
+    state.clone()
+}
+
+fn publish_status(app: &AppHandle, event: &str, ready: Option<String>, transfer: Option<Transfer>) {
+    let snapshot = set_status(ready, transfer);
+    if let Err(e) = app.emit(event, snapshot) {
+        logger::error(app, format!("[Updater] Failed to emit {event}: {e}"));
     }
 }
 
-/// Update information sent to the frontend (only when download is complete)
-#[derive(Clone, Serialize)]
-pub struct UpdateReadyInfo {
-    pub version: String,
+/// Public documentation only. No updater permissions or platform checks are
+/// needed to read release history on Linux. Bound streamed and decoded sizes.
+const HISTORY_LIMIT: usize = 4 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn fetch_release_history() -> Result<String, String> {
+    #[allow(clippy::disallowed_methods)]
+    let builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    let client = proxy_config::build_client_with_proxy(builder).map_err(|e| e.to_string())?;
+    let mut response = client
+        .get("https://download.myagents.io/update/changelog.json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|n| n > HISTORY_LIMIT as u64)
+    {
+        return Err("Invalid release history response".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len().saturating_add(chunk.len()) > HISTORY_LIMIT {
+            return Err("Release history too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| e.to_string())
 }
 
-/// Download progress sent to the frontend during download
-#[derive(Clone, Serialize)]
-pub struct DownloadProgress {
-    /// Bytes downloaded so far
-    pub downloaded: u64,
-    /// Total file size (None if server didn't provide Content-Length)
-    pub total: Option<u64>,
-    /// Progress percentage 0-100 (None if total is unknown)
-    pub percent: Option<u32>,
+/// A read-only check. Never cache a candidate as the installed package.
+#[tauri::command]
+pub async fn available_update_version(app: AppHandle) -> Result<Option<String>, String> {
+    if let Some(reason) = update_disabled_reason(cfg!(debug_assertions), std::env::consts::OS) {
+        return Err(reason.to_string());
+    }
+    let candidate = build_updater_with_proxy(&app)?
+        .check()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(candidate
+        .map(|update| update.version)
+        .filter(|v| is_version_greater(v, &app.package_info().version.to_string())))
 }
 
 /// Build an updater with user's proxy configuration applied.
@@ -504,14 +589,10 @@ pub async fn check_update_on_startup(app: AppHandle) {
 /// Returns the version string if an update was downloaded, None if no update
 /// Protected against concurrent calls
 async fn check_and_download_silently(app: &AppHandle) -> Result<Option<String>, String> {
-    // Prevent concurrent update checks
-    if UPDATE_IN_PROGRESS.swap(true, Ordering::SeqCst) {
-        logger::info(app, "[Updater] Update check already in progress, skipping");
+    let before = status().revision;
+    if UPDATE_IN_PROGRESS.try_lock().is_err() {
         return Ok(None);
     }
-
-    // RAII guard ensures flag is reset even if function panics/errors
-    let _guard = UpdateGuard;
 
     // Get platform target (e.g., "darwin-aarch64", "darwin-x86_64")
     let target = get_update_target();
@@ -530,6 +611,14 @@ async fn check_and_download_silently(app: &AppHandle) -> Result<Option<String>, 
     let mut update = match updater.check().await {
         Ok(Some(update)) => update,
         Ok(None) => {
+            if let Ok(_guard) = UPDATE_IN_PROGRESS.try_lock() {
+                let prior = status();
+                if before == prior.revision
+                    && matches!(prior.transfer, Some(Transfer::Failed { .. }))
+                {
+                    set_status(prior.ready, None);
+                }
+            }
             logger::info(
                 app,
                 "[Updater] Server returned no update (current version is latest or newer)",
@@ -581,263 +670,108 @@ async fn check_and_download_silently(app: &AppHandle) -> Result<Option<String>, 
         return Ok(None);
     }
 
-    // Latest-wins: skip re-download if we already have this exact version ready.
-    // A newer version (e.g., 0.1.61 after 0.1.60) WILL be downloaded and replace the old one.
-    {
-        let downloaded_ver = DOWNLOADED_VERSION.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref dv) = *downloaded_ver {
-            if dv == &version {
-                logger::info(
-                    app,
-                    format!(
-                        "[Updater] v{} already downloaded, skipping re-download",
-                        version
-                    ),
-                );
-                // DOWNLOADED_VERSION is set only after save_pending_update_to_disk
-                // succeeds (line 440), so disk == version here. Cache aligned.
-                cache_update(update.clone());
-                return Ok(None);
+    // The read-only check can overlap an install. Revalidate before taking
+    // ownership and never start a second transfer for a superseded check.
+    let Ok(_guard) = UPDATE_IN_PROGRESS.try_lock() else {
+        return Ok(None);
+    };
+    let prior = status();
+    if before != prior.revision {
+        return Ok(None);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let ready = read_pending_update_version().filter(|v| is_version_greater(v, &current_version));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let ready = prior.ready;
+    if let Some(ref existing) = ready {
+        if !is_version_greater(&version, existing) {
+            if existing == &version {
+                cache_update(update);
             }
-            if !is_version_greater(&version, dv) {
-                logger::info(
-                    app,
-                    format!(
-                        "[Updater] v{} not newer than already downloaded v{}, skipping",
-                        version, dv
-                    ),
-                );
-                // Disk holds `dv`, server returned `version` (older/equal). The
-                // Update object we have describes `version`, NOT `dv` — caching
-                // it here would violate the cache==disk invariant. Leave any
-                // pre-existing cache for `dv` alone.
-                return Ok(None);
+            if status().ready != ready {
+                publish_status(app, "updater:ready-to-restart", ready.clone(), None);
             }
-            logger::info(
-                app,
-                format!(
-                    "[Updater] Newer v{} available (replacing downloaded v{})",
-                    version, dv
-                ),
-            );
+            return Ok(ready);
         }
     }
-
-    logger::info(
-        app,
-        format!(
-            "[Updater] Found update v{}, starting silent download...",
-            version
-        ),
+    logger::info(app, format!("[Updater] Downloading v{version}"));
+    let report =
+        |event: &str, transfer: Transfer| publish_status(app, event, ready.clone(), Some(transfer));
+    report(
+        "updater:download-started",
+        Transfer::Downloading {
+            version: version.clone(),
+            percent: None,
+        },
     );
 
-    // Download with progress events to frontend
-    let app_clone = app.clone();
-    let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let last_emitted_percent = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let downloaded_clone = downloaded.clone();
-    let last_emitted_clone = last_emitted_percent.clone();
-
-    let on_chunk = move |chunk_length: usize, content_length: Option<u64>| {
-        let new_downloaded = downloaded_clone
-            .fetch_add(chunk_length as u64, std::sync::atomic::Ordering::SeqCst)
-            + chunk_length as u64;
-
-        if let Some(total) = content_length.filter(|&t| t > 0) {
-            let percent = ((new_downloaded as f64 / total as f64 * 100.0) as u32).min(100);
-            let last = last_emitted_clone.load(std::sync::atomic::Ordering::SeqCst);
-
-            // Emit event every 2% and log every 25%
-            if percent >= last + 2 || (percent == 100 && last != 100) {
-                last_emitted_clone.store(percent, std::sync::atomic::Ordering::SeqCst);
-
-                let _ = app_clone.emit(
+    let mut downloaded = 0_u64;
+    let mut last_percent = 0;
+    let on_chunk = |length: usize, total: Option<u64>| {
+        downloaded += length as u64;
+        if let Some(total) = total.filter(|&t| t > 0) {
+            let percent = (downloaded.saturating_mul(100) / total).min(100) as u32;
+            if percent >= last_percent + 2 || (percent == 100 && last_percent != 100) {
+                last_percent = percent;
+                report(
                     "updater:download-progress",
-                    DownloadProgress {
-                        downloaded: new_downloaded,
-                        total: Some(total),
+                    Transfer::Downloading {
+                        version: version.clone(),
                         percent: Some(percent),
-                    },
-                );
-
-                // Log at 25% intervals (less verbose)
-                if percent / 25 > last / 25 {
-                    logger::info(
-                        &app_clone,
-                        format!("[Updater] Download progress: {}%", percent),
-                    );
-                }
-            }
-        } else {
-            // No Content-Length: emit byte count every 5MB
-            let mb = new_downloaded / (5 * 1024 * 1024);
-            let prev_mb = (new_downloaded - chunk_length as u64) / (5 * 1024 * 1024);
-            if mb > prev_mb {
-                let _ = app_clone.emit(
-                    "updater:download-progress",
-                    DownloadProgress {
-                        downloaded: new_downloaded,
-                        total: None,
-                        percent: None,
                     },
                 );
             }
         }
     };
-
-    // Windows/macOS: download and persist only. Installing on macOS replaces
-    // the running .app bundle; doing that in the background leaves macOS TCC
-    // unable to resolve the executable path until restart, so permission
-    // prompts silently fail. Installation belongs to the explicit restart
-    // action on both platforms.
+    let on_finish = || {
+        report(
+            "updater:download-progress",
+            Transfer::Preparing {
+                version: version.clone(),
+            },
+        )
+    };
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    {
-        // Skip download if we already have this version cached on disk
-        if let Some(cached_version) = read_pending_update_version() {
-            if cached_version == version {
-                logger::info(
-                    app,
-                    format!(
-                        "[Updater] v{} already cached on disk, skipping re-download",
-                        version
-                    ),
-                );
-                // Disk == version; safe to align cache.
-                cache_update(update.clone());
-                emit_update_ready(app, &version);
-                return Ok(Some(version));
-            }
-        }
-
-        // Tell the renderer we're entering the actual download phase. The
-        // titlebar / Settings "重启更新" button hides while this is in flight
-        // because the version that the button claims is "ready" may be about
-        // to be replaced. Clicking install mid-download lands on inconsistent
-        // cache/disk state — better to hide. The button reappears on
-        // `updater:ready-to-restart` (new bytes committed) or
-        // `updater:download-failed` (kept old bytes, no replacement).
-        let _ = app.emit(
-            "updater:download-started",
-            UpdateReadyInfo {
-                version: version.clone(),
-            },
-        );
-
-        let bytes = match update.download(on_chunk, || {}).await {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = app.emit(
-                    "updater:download-failed",
-                    UpdateReadyInfo {
-                        version: version.clone(),
-                    },
-                );
-                return Err(format!("Silent download failed: {}", e));
-            }
-        };
-
-        logger::info(
-            app,
-            format!(
-                "[Updater] Downloaded {} bytes for v{}, saving to disk...",
-                bytes.len(),
-                version
-            ),
-        );
-
-        // Save to disk — install_pending_update will read from here
-        if let Err(e) = save_pending_update_to_disk(&version, &bytes) {
-            logger::error(
-                app,
-                format!("[Updater] Failed to save update to disk: {}", e),
-            );
-            let _ = app.emit(
-                "updater:download-failed",
-                UpdateReadyInfo {
-                    version: version.clone(),
-                },
-            );
-            return Err(format!("Failed to persist update: {}", e));
-        }
-
-        // CRITICAL: align cache only AFTER disk write commits. The atomic
-        // tmp+rename inside save_pending_update_to_disk means
-        // read_pending_update_version() now sees `version`, so cached
-        // `Update` for the same `version` is safe. Doing this BEFORE
-        // save_pending_update_to_disk (or before the download) is the bug
-        // we're avoiding: it widens the cache=NEW/disk=OLD window so a
-        // pre-replace install click would re-fetch and DELETE the OLD bytes.
-        cache_update(update.clone());
-    }
-
+    let result = match update.download(on_chunk, on_finish).await {
+        Ok(bytes) => save_pending_update_to_disk(&version, &bytes),
+        Err(e) => Err(format!("Silent download failed: {e}")),
+    };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = app.emit(
-            "updater:download-started",
-            UpdateReadyInfo {
-                version: version.clone(),
-            },
-        );
+    let result = update
+        .download_and_install(on_chunk, on_finish)
+        .await
+        .map_err(|e| e.to_string());
 
-        if let Err(e) = update.download_and_install(on_chunk, || {}).await {
-            let _ = app.emit(
-                "updater:download-failed",
-                UpdateReadyInfo {
-                    version: version.clone(),
-                },
-            );
-            return Err(format!("Silent download failed: {}", e));
+    if let Err(error) = result {
+        // A failed write may have invalidated the previous package. Only
+        // restore it if the previously committed pair is still present.
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let ready = ready.filter(|v| read_pending_update_version().as_ref() == Some(v));
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if ready.is_none() {
+            clear_pending_update_from_disk();
         }
+        publish_status(
+            app,
+            "updater:download-failed",
+            ready,
+            Some(Transfer::Failed { version }),
+        );
+        return Err(error);
     }
-
-    // Track this version as the latest downloaded (latest-wins protocol)
-    *DOWNLOADED_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
-
-    // The function that emits download-started also owns its terminal event.
-    // This matters for callers such as the pending-update cache warmup, which
-    // intentionally ignore the return value and previously left the renderer
-    // stuck in `preparing` after a successful replacement download.
-    emit_update_ready(app, &version);
-
+    cache_update(update);
+    publish_status(app, "updater:ready-to-restart", Some(version.clone()), None);
     Ok(Some(version))
 }
 
-fn emit_update_ready(app: &AppHandle, version: &str) {
-    logger::info(
-        app,
-        format!("[Updater] Update v{} is ready; notifying frontend", version),
-    );
-    if let Err(e) = app.emit(
-        "updater:ready-to-restart",
-        UpdateReadyInfo {
-            version: version.to_string(),
-        },
-    ) {
-        logger::error(app, format!("[Updater] Failed to emit ready event: {}", e));
-    }
-}
-
-/// Command: Manual check and silent download (for periodic checks from frontend)
-/// Returns true if an update was downloaded and is ready
+/// Return the same ordered state as the events, including on concurrent calls.
 #[tauri::command]
-pub async fn check_and_download_update(app: AppHandle) -> Result<bool, String> {
-    logger::info(&app, "[Updater] Manual update check requested");
-
+pub async fn check_and_download_update(app: AppHandle) -> Result<UpdateStatus, String> {
     if let Some(reason) = update_disabled_reason(cfg!(debug_assertions), std::env::consts::OS) {
         return Err(reason.to_string());
     }
-
-    match check_and_download_silently(&app).await {
-        Ok(Some(version)) => {
-            logger::info(
-                &app,
-                format!("[Updater] Update v{} downloaded and ready", version),
-            );
-            Ok(true)
-        }
-        Ok(None) => Ok(false),
-        Err(e) => Err(e),
-    }
+    check_and_download_silently(&app).await?;
+    Ok(status())
 }
 
 /// Command: Restart the application to apply the update.
@@ -852,65 +786,37 @@ pub fn restart_app(app: AppHandle) {
 }
 
 /// Command: Check if a deferred update exists on disk (Windows/macOS startup prompt)
-/// Returns the version string if a pending update is ready AND newer than current, None otherwise
+/// Subscribe before calling. A remount during a transfer receives live state
+/// without re-triggering startup work or inspecting an uncommitted file pair.
 #[tauri::command]
-pub fn check_pending_update(app: AppHandle) -> Option<String> {
-    if let Some(reason) = update_disabled_reason(cfg!(debug_assertions), std::env::consts::OS) {
-        logger::info(
-            &app,
-            format!("[Updater] Pending update install disabled: {reason}"),
-        );
-        return None;
+pub fn check_pending_update(app: AppHandle) -> UpdateStatus {
+    if update_disabled_reason(cfg!(debug_assertions), std::env::consts::OS).is_some() {
+        return UpdateStatus::default();
     }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = app;
-        return None;
-    }
-
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        match read_pending_update_version() {
-            Some(version) => {
-                // Reject stale pending updates (e.g., user manually upgraded past the cached version)
-                let current = app.package_info().version.to_string();
-                if !is_version_greater(&version, &current) {
-                    logger::info(
-                        &app,
-                        format!(
-                            "[Updater] Clearing stale pending update v{} (current v{})",
-                            version, current
-                        ),
-                    );
-                    clear_pending_update_from_disk();
-                    return None;
-                }
-                // Pending update exists → warm the LATEST_UPDATE cache in the
-                // background so a click on the startup pending dialog can hit
-                // the network-free install path. Without this, the user would
-                // race the `check_update_on_startup` delay and a fast click
-                // would still hit `resolve_update_with_retries`.
-                let app_for_warmup = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if LATEST_UPDATE.lock().map(|g| g.is_some()).unwrap_or(false) {
-                        return; // already warm
-                    }
-                    logger::info(
-                        &app_for_warmup,
-                        "[Updater] Warming LATEST_UPDATE cache for pending install",
-                    );
-                    let _ = check_and_download_silently(&app_for_warmup).await;
-                });
-                Some(version)
-            }
-            None => {
-                // If metadata is corrupt/missing but bin exists, clean up
-                clear_pending_update_from_disk();
-                None
-            }
+        let Ok(_guard) = UPDATE_IN_PROGRESS.try_lock() else {
+            return status();
+        };
+        if status().revision > 0 {
+            return status();
         }
+        let current = app.package_info().version.to_string();
+        if let Some(version) =
+            read_pending_update_version().filter(|v| is_version_greater(v, &current))
+        {
+            let snapshot = set_status(Some(version), None);
+            drop(_guard);
+            tauri::async_runtime::spawn(async move {
+                let _ = check_and_download_silently(&app).await;
+            });
+            return snapshot;
+        }
+        clear_pending_update_from_disk();
     }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = app;
+    status()
 }
 
 /// Command: Install a previously downloaded update (Windows/macOS).
@@ -933,6 +839,7 @@ pub fn check_pending_update(app: AppHandle) -> Option<String> {
 #[tauri::command]
 pub async fn install_pending_update(
     app: AppHandle,
+    expected_version: String,
     state: State<'_, ManagedSidecar>,
     im_state: State<'_, crate::im::ManagedImBots>,
     agent_state: State<'_, crate::im::ManagedAgents>,
@@ -946,6 +853,7 @@ pub async fn install_pending_update(
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = app;
+        let _ = expected_version;
         let _ = state;
         let _ = im_state;
         let _ = agent_state;
@@ -956,7 +864,16 @@ pub async fn install_pending_update(
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        logger::info(&app, "[Updater] install_pending_update called");
+        let _guard = UPDATE_IN_PROGRESS
+            .try_lock()
+            .map_err(|_| "UPDATE_TARGET_CHANGED")?;
+        if status().ready.as_deref() != Some(expected_version.as_str()) {
+            return Err("UPDATE_TARGET_CHANGED".into());
+        }
+        if read_pending_update_version().as_deref() != Some(expected_version.as_str()) {
+            clear_pending_update_from_disk();
+            return Err("VERSION_MISMATCH".into());
+        }
 
         // Step 1: Read update bytes and version from disk
         let dir = get_myagents_dir()?;
@@ -971,6 +888,9 @@ pub async fn install_pending_update(
         let meta: PendingUpdateMeta = serde_json::from_str(&json)
             .map_err(|e| format!("Failed to parse pending update metadata: {}", e))?;
         let pending_version = meta.version;
+        if pending_version != expected_version {
+            return Err("UPDATE_TARGET_CHANGED".into());
+        }
 
         logger::info(
             &app,
@@ -1063,9 +983,6 @@ pub async fn install_pending_update(
                 ));
             }
             crate::browser::close_all_browsers(browser_state.inner(), &app).await;
-            crate::cliproxy::quiesce_for_update()
-                .await
-                .map_err(|error| error.message)?;
             crate::sidecar::shutdown_for_update_verified(&app, &state)?;
 
             // Step 5: Install — spawns NSIS installer and calls exit(0).
@@ -1297,6 +1214,47 @@ pub async fn test_update_connectivity(app: AppHandle) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_staging_keeps_old_pair_but_failed_replacement_invalidates_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        write_pending_files(dir, "0.6.2", b"old").unwrap();
+        let staged = dir.join("pending_update.json.tmp");
+        std::fs::create_dir(&staged).unwrap();
+        assert!(write_pending_files(dir, "0.6.3", b"new").is_err());
+        assert_eq!(pending_version_at(dir).as_deref(), Some("0.6.2"));
+        std::fs::remove_dir(staged).unwrap();
+        let bin = dir.join("pending_update.bin");
+        std::fs::remove_file(&bin).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        assert!(write_pending_files(dir, "0.6.3", b"new").is_err());
+        assert!(!dir.join("pending_update.json").exists());
+        assert_eq!(pending_version_at(dir), None);
+        std::fs::remove_dir(&bin).unwrap();
+        write_pending_files(dir, "0.6.3", b"new").unwrap();
+        assert_eq!(pending_version_at(dir).as_deref(), Some("0.6.3"));
+        assert_eq!(std::fs::read(bin).unwrap(), b"new");
+    }
+
+    #[test]
+    fn replacement_progress_has_target_and_revision_even_when_total_unknown() {
+        let snapshot = UpdateStatus {
+            revision: 42,
+            ready: Some("0.6.2".into()),
+            transfer: Some(Transfer::Downloading {
+                version: "0.6.3".into(),
+                percent: None,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            serde_json::json!({
+                "revision":42, "ready":"0.6.2",
+                "transfer":{"stage":"downloading","version":"0.6.3","percent":null}
+            })
+        );
+    }
 
     #[test]
     fn updates_require_a_supported_release_package() {

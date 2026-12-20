@@ -17,6 +17,7 @@ export interface SessionBirthOverrides {
   providerId?: string;
   model?: string;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   permissionMode?: string;
 }
 

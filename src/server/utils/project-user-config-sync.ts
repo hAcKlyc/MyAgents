@@ -2,7 +2,6 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, statSync, 
 import type { Stats } from 'fs';
 import { isAbsolute, join, relative, resolve } from 'path';
 
-import { isCliToolRegistryEnabled, loadConfig as loadAdminConfig } from './admin-config';
 import { getCrossPlatformEnv } from './platform';
 import { assertSessionPrimaryDirectory } from './session-workspace-directories';
 import type { EffectiveProjectCapabilitySnapshot } from '../../shared/projectCapabilities';
@@ -25,7 +24,6 @@ export function getMyAgentsUserDir(): string {
 }
 
 export interface ProjectUserConfigSyncOptions {
-  cliToolRegistryEnabled?: boolean;
   /** Reuse the exact inventory admitted by the capability resolver. */
   globalSkillInventory?: GlobalSkillInventorySnapshot;
   /** Keep the shared disk projection aligned with project-over-global winners. */
@@ -143,9 +141,8 @@ export function syncProjectUserConfigFiles(
   const userSkillsDir = join(myagentsDir, 'skills');
   const projectConfigDir = join(projectDir, '.claude');
   const projectSkillsDir = join(projectConfigDir, 'skills');
-  const cliToolRegistryEnabled = options.cliToolRegistryEnabled ?? isCliToolRegistryEnabled(loadAdminConfig());
   const globalSkillInventory = options.globalSkillInventory
-    ?? createGlobalSkillInventorySnapshot({ rootPath: userSkillsDir, cliToolRegistryEnabled });
+    ?? createGlobalSkillInventorySnapshot({ rootPath: userSkillsDir });
   if (!workspacePathsEqual(globalSkillInventory.rootPath, userSkillsDir)) {
     throw new Error('Global Skill inventory does not belong to the configured Skill root');
   }

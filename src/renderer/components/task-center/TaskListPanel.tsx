@@ -319,13 +319,7 @@ export function TaskListPanel({
 
   const handleRun = useCallback(
     (task: Task) =>
-      runAction(task.id, t('tasks.actions.run'), async () => {
-        const result = await taskRun(task.id);
-        track('task_run', {
-          source: 'desktop',
-          run_count: result.attemptOrdinal,
-        });
-      }),
+      runAction(task.id, t('tasks.actions.run'), () => taskRun(task.id)),
     [runAction, t],
   );
   const handleStop = useCallback(
@@ -338,13 +332,7 @@ export function TaskListPanel({
   );
   const handleRerun = useCallback(
     (task: Task) =>
-      runAction(task.id, t('tasks.actions.rerun'), async () => {
-        const result = await taskRerun(task.id);
-        track('task_run', {
-          source: 'desktop',
-          run_count: result.attemptOrdinal,
-        });
-      }),
+      runAction(task.id, t('tasks.actions.rerun'), () => taskRerun(task.id)),
     [runAction, t],
   );
   const handleDelete = useCallback(

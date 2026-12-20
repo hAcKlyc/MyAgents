@@ -109,15 +109,21 @@ pub async fn cmd_terminal_create(
     cmd.args(&["-l"]);
     cmd.cwd(&workspace_path);
 
-    let sidecar_port = session_id.as_deref().and_then(|session_id| {
+    let binding = session_id.as_deref().and_then(|session_id| {
         sidecars
             .lock()
             .ok()
-            .and_then(|mut manager| manager.get_session_port(session_id))
+            .and_then(|mut manager| manager.terminal_binding(session_id))
     });
 
     // Inject environment: bundled runtimes PATH + proxy config + manager-owned sidecar port
-    inject_terminal_env(&mut cmd, &app, sidecar_port);
+    inject_terminal_env(&mut cmd, &app, binding.as_ref().map(|(port, _)| *port));
+    if let (Some(session), Some((_, token))) = (&session_id, binding) {
+        cmd.env("MYAGENTS_SESSION_ID", session);
+        cmd.env(crate::external_cli::INTERNAL_TOKEN_ENV, token);
+    } else {
+        cmd.env(crate::external_cli::INTERNAL_TOKEN_ENV, crate::external_cli::terminal_credential(None));
+    }
 
     // Spawn shell on the slave end
     let child = pair
@@ -399,7 +405,7 @@ fn default_shell() -> String {
 /// Inject environment variables into the terminal shell process.
 ///
 /// This ensures the terminal has access to:
-/// 1. App-owned CLI launchers and registered tool shims
+/// 1. App-owned CLI launchers and existing legacy tool shims
 /// 2. Proxy configuration (NO_PROXY protects localhost)
 /// 3. Bundled Bun and Node.js (same PATH as SDK subprocesses)
 fn inject_terminal_env(cmd: &mut CommandBuilder, app: &AppHandle, sidecar_port: Option<u16>) {
@@ -407,7 +413,7 @@ fn inject_terminal_env(cmd: &mut CommandBuilder, app: &AppHandle, sidecar_port: 
     // npm/AppData/inherited commands with the same name.
     let mut extra_paths: Vec<String> = Vec::new();
 
-    // ~/.myagents/bin (CLI launchers and registered tools)
+    // ~/.myagents/bin (CLI launchers)
     if let Some(home) = dirs::home_dir() {
         let cli_bin = home.join(".myagents").join("bin");
         extra_paths.push(cli_bin.to_string_lossy().into());
@@ -505,7 +511,6 @@ fn inject_terminal_env(cmd: &mut CommandBuilder, app: &AppHandle, sidecar_port: 
     if let Some(port) = sidecar_port {
         cmd.env("MYAGENTS_PORT", port.to_string());
     }
-    crate::external_cli::inject_internal_token_builder(cmd);
 
     // 4. Suppress zsh PROMPT_EOL_MARK (%) — the partial-line indicator that appears
     //    when zsh thinks the cursor is not at column 0 on startup. Previous fixes

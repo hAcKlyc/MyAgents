@@ -23,12 +23,14 @@
 
 import type { RuntimeType } from '../shared/types/runtime';
 import type { ProviderEnv } from './provider-types';
+import type { RuntimeTitleQuery } from './runtimes/types';
 
 export type PostTurnTitleHook = (
   sessionId: string,
   runtime: RuntimeType,
   model: string | undefined,
   providerEnv?: ProviderEnv,
+  titleQuery?: RuntimeTitleQuery,
 ) => void;
 
 let titleHook: PostTurnTitleHook | null = null;
@@ -44,15 +46,10 @@ export function setPostTurnTitleHook(hook: PostTurnTitleHook): void {
  * installed its implementation. Never throws — a titling failure must never
  * affect the turn that triggered it (red-line: title-gen is best-effort).
  */
-export function firePostTurnTitleHook(
-  sessionId: string,
-  runtime: RuntimeType,
-  model: string | undefined,
-  providerEnv?: ProviderEnv,
-): void {
+export function firePostTurnTitleHook(...args: Parameters<PostTurnTitleHook>): void {
   if (!titleHook) return;
   try {
-    titleHook(sessionId, runtime, model, providerEnv);
+    titleHook(...args);
   } catch {
     /* best-effort: swallow so the turn is never affected */
   }

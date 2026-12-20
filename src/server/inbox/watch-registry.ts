@@ -2,6 +2,7 @@ import type { NetworkReturnReference } from '../../shared/agentNetworkReturn';
 
 export interface PendingSessionWatch {
   watchId: string;
+  historyScope?: string;
   watcherSessionId: string;
   watcherResumeWorkspacePath?: string;
   targetSessionId: string;
@@ -19,7 +20,7 @@ const pendingWatches = new Map<string, PendingSessionWatch>();
 export function registerPendingSessionWatch(watch: PendingSessionWatch): PendingSessionWatch {
   if (watch.turnId) {
     const existing = [...pendingWatches.values()].find(item =>
-      item.turnId === watch.turnId && item.targetSessionId === watch.targetSessionId &&
+      item.historyScope === watch.historyScope && item.turnId === watch.turnId && item.targetSessionId === watch.targetSessionId &&
       item.watcherSessionId === watch.watcherSessionId && item.observerScope === watch.observerScope);
     if (existing) return existing;
   }

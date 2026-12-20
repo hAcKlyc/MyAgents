@@ -23,7 +23,7 @@ describe('platform-hidden provider preferences', () => {
     expect(result.proxySettings?.scope?.providerIds).toContain('codex-sub');
     expect(result.proxySettings?.scope?.providerIds).not.toContain('api-b');
     expect(result.proxySettings?.scope?.providerIds).toContain('api-a');
-    expect(result.proxySettings?.scope?.providerIds?.includes('antigravity-sub')).toBe(mode === 'all');
+    expect(result.proxySettings?.scope?.providerIds).not.toContain('antigravity-sub');
     expect(result.proxySettings?.scope?.generalRequests).toBe(true);
   });
 
@@ -45,11 +45,11 @@ describe('platform-hidden provider preferences', () => {
     expect(current.proxySettings?.scope?.providerIds).toEqual(['antigravity-sub', 'new-hidden', 'api-a']);
   });
 
-  it('preserves gated builtins when changing All to a visible custom subset', () => {
+  it('preserves gated builtins without adding a retired subscription to a new custom scope', () => {
     const current: AppConfig = { ...DEFAULT_CONFIG, proxySettings: { ...PROXY_DEFAULTS, enabled: true, scope: { mode: 'all' } } };
     const result = preserveHiddenProviderSettings(current, { proxySettings: { ...PROXY_DEFAULTS, enabled: true,
       scope: { mode: 'custom', generalRequests: false, providerIds: ['deepseek'] } } }, [], ['deepseek']);
-    expect(result.proxySettings?.scope?.providerIds).toContain('antigravity-sub');
+    expect(result.proxySettings?.scope?.providerIds).not.toContain('antigravity-sub');
     expect(result.proxySettings?.scope?.providerIds).toContain('codex-sub');
     expect(result.proxySettings?.scope?.providerIds).toContain('deepseek');
     expect(result.proxySettings?.scope?.generalRequests).toBe(false);
@@ -57,9 +57,9 @@ describe('platform-hidden provider preferences', () => {
 
   it('honors an explicit deselection of an editable provider', () => {
     const current: AppConfig = { ...DEFAULT_CONFIG, proxySettings: { ...PROXY_DEFAULTS, enabled: true,
-      scope: { mode: 'custom', generalRequests: false, providerIds: ['antigravity-sub'] } } };
+      scope: { mode: 'custom', generalRequests: false, providerIds: ['api-a'] } } };
     const result = preserveHiddenProviderSettings(current, { proxySettings: { ...PROXY_DEFAULTS, enabled: true,
-      scope: { mode: 'custom', generalRequests: false, providerIds: [] } } }, [], ['antigravity-sub']);
+      scope: { mode: 'custom', generalRequests: false, providerIds: [] } } }, [], ['api-a']);
     expect(result.proxySettings?.scope).toEqual({ mode: 'custom', generalRequests: false, providerIds: [] });
   });
 });

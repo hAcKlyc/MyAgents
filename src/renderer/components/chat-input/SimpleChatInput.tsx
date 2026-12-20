@@ -1,3 +1,9 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
+import { pickHistory, verifyQuotes } from '../search/history';
+import { DraftQuotes } from '../search/SessionQuotes';
+import { CodexSpeedOptions, useCodexSpeed } from '../CodexSpeedOptions';
+import { QuoteIcon, ZapIcon } from '@/components/icons';
+import { quoteIdentity, type SessionQuote } from '../../../shared/sessionQuotes';
 import type { PermissionModeMenuItem } from '../PermissionModeMenu';
 import { agentMentionToken, activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
 import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
@@ -149,6 +155,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onModelChange,
   reasoningEffort = 'default',
   onReasoningEffortChange,
+  codexServiceTier,
+  onCodexServiceTierChange,
   permissionMode = 'auto',
   onPermissionModeChange,
   apiKeys = {},
@@ -220,6 +228,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onOverlayHeightChange,
   workspacePath = null,
   sessionId = null,
+  historyQuoteMode,
 }, ref) {
   const { t } = useTranslation('chat');
   const isLauncherMode = mode === 'launcher';
@@ -286,6 +295,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const [inputValue, setInputValue] = useState(externalValue ?? '');
   const [agentMentions,setAgentMentions]=useState<AgentMentionSnapshot[]>([]);
   const [requiredSystemSkill, setRequiredSystemSkill] = useState<QueryMentionContext["requiredSystemSkill"]>();
+  const {t:tHistory}=useTranslation('app');
+  const [sessionQuotes,setSessionQuotes]=useState<SessionQuote[]>([]);
+  const draftGeneration = useRef(0);
+  useLayoutEffect(() => () => { draftGeneration.current++; }, []);
   const [primaryContext, setPrimaryContext] = useState<QueryMentionContext["primaryContext"]>();
 
   // Sync with external value when it changes (e.g., after send clears input)
@@ -310,7 +323,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const isCurrentProviderAvailable = providerAvailable ?? (provider ? isProviderAvailable(provider, apiKeys, providerVerifyStatus) : false);
   const currentModelId = selectedModel ?? (usesManagedCodex ? managedDefaultModel?.value : provider?.primaryModel);
   // External runtimes (Claude Code / Codex) authenticate via their own CLI — no MyAgents provider required.
-  const canSendMessage = !sendBlocked && (isExternalRuntime || isCurrentProviderAvailable);
+  const [savingSpeed, setSavingSpeed] = useState(false);
+  const canSendMessage = !savingSpeed && !sendBlocked && (isExternalRuntime || isCurrentProviderAvailable);
   const canSendMessageRef = useRef(canSendMessage);
   canSendMessageRef.current = canSendMessage;
   const availableProviderIdSet = useMemo(
@@ -351,7 +365,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Stabilize toast reference to avoid unnecessary effect re-runs
   const toastRef = useRef(toast);
   toastRef.current = toast;
-  const configControlsLocked = !!composerConfigLockedReason;
+  const configControlsLocked = savingSpeed || !!composerConfigLockedReason;
   const configControlLockTitle = composerConfigLockedReason ?? undefined;
   const showConfigLockedReason = useCallback(() => {
     if (!composerConfigLockedReason) return false;
@@ -375,10 +389,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Undo stack for file reference insertions
   const undoStack = useUndoStack({ maxSize: 20 });
+  // Undo also deletes the copied file through the current workspace service.
+  const { clear: clearUploadUndo } = undoStack;
 
   // Ref for latest inputValue (for stable insertReferences callback)
   const inputValueRef = useRef(inputValue);
-  inputValueRef.current = inputValue;
+  useLayoutEffect(() => { inputValueRef.current = inputValue; }, [inputValue]);
 
   // Plus menu
   const [showPlusMenu, setShowPlusMenu] = useState(false);
@@ -456,9 +472,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // #324 — 推理强度 submenu (fixed bottom row of the model menu). Opens on
   // hover/click of the row; share the 120ms close delay with the portaled
   // flyout so the pointer can cross its 6px gap without closing it.
-  const [showEffortSubmenu, setShowEffortSubmenu] = useState(false);
+  const [modelSubmenu, setModelSubmenu] = useState<'effort' | 'speed' | null>(null);
+  const showEffortSubmenu = modelSubmenu === 'effort';
+  const speedOptionsRef = useRef<HTMLButtonElement>(null);
+  const speedRowRef = useRef<HTMLDivElement>(null);
   const effortRowWrapRef = useRef<HTMLDivElement | null>(null);
-  const effortCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const submenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // null = this surface has no reasoning-effort knob (unknown) → row hidden.
   const antigravitySelection = runtime === 'antigravity'
     ? resolveAntigravityModelSelection(runtimeModels, selectedModel)
@@ -470,6 +489,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     : undefined;
   const usesCodexCatalog = usesManagedCodex || (isExternalRuntime && runtime === 'codex');
   const codexEffortModel = runtimeModels?.find(model => selectedModel ? model.value === selectedModel : model.isDefault);
+  const speed = useCodexSpeed(codexEffortModel, codexServiceTier);
+  const showSpeed = usesCodexCatalog && speed.visible && !!onCodexServiceTierChange;
   const effortModel = usesCodexCatalog && runtimeModels !== undefined
     ? codexEffortModel
     : antigravityEffortModel ?? provider?.models?.find(model => model.model === currentModelId);
@@ -498,21 +519,21 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         provider?.config.baseUrl,
       )
     : null;
-  const openEffortSubmenu = useCallback(() => {
-    if (effortCloseTimerRef.current) {
-      clearTimeout(effortCloseTimerRef.current);
-      effortCloseTimerRef.current = null;
+  const openSubmenu = useCallback((name: 'speed' | 'effort') => {
+    if (submenuCloseTimerRef.current) {
+      clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
     }
-    setShowEffortSubmenu(true);
+    setModelSubmenu(name);
   }, []);
-  const scheduleCloseEffortSubmenu = useCallback(() => {
-    if (effortCloseTimerRef.current) clearTimeout(effortCloseTimerRef.current);
-    effortCloseTimerRef.current = setTimeout(() => setShowEffortSubmenu(false), 120);
+  const scheduleCloseSubmenu = useCallback(() => {
+    if (submenuCloseTimerRef.current) clearTimeout(submenuCloseTimerRef.current);
+    submenuCloseTimerRef.current = setTimeout(() => setModelSubmenu(null), 120);
   }, []);
   function dismissModelMenuLayer() {
-    if (showEffortSubmenu) {
-      setShowEffortSubmenu(false);
-      effortRowWrapRef.current?.querySelector('button')?.focus({ preventScroll: true });
+    if (modelSubmenu) {
+      setModelSubmenu(null);
+      (showEffortSubmenu ? effortRowWrapRef : speedRowRef).current?.querySelector('button')?.focus({ preventScroll: true });
     } else {
       setShowModelMenu(false);
       modelBtnRef.current?.focus({ preventScroll: true });
@@ -522,15 +543,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // Reset submenu state whenever the model menu closes (incl. outside-click).
   useEffect(() => {
     if (!modelMenuOpen) {
-      setShowEffortSubmenu(false);
-      if (effortCloseTimerRef.current) {
-        clearTimeout(effortCloseTimerRef.current);
-        effortCloseTimerRef.current = null;
+      setModelSubmenu(null);
+      if (submenuCloseTimerRef.current) {
+        clearTimeout(submenuCloseTimerRef.current);
+        submenuCloseTimerRef.current = null;
       }
     }
   }, [modelMenuOpen]);
   useEffect(() => () => {
-    if (effortCloseTimerRef.current) clearTimeout(effortCloseTimerRef.current);
+    if (submenuCloseTimerRef.current) clearTimeout(submenuCloseTimerRef.current);
   }, []);
   // Derive current model ID from prop or provider default — no hardcoded fallback
   // Get display name for current model (runtime-aware)
@@ -784,6 +805,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const {
     images,
     setImages,
+    invalidateImports,
     removeImage,
     processDroppedFiles,
     processDroppedFilePaths,
@@ -807,6 +829,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     notifyUnsupportedImageFallback,
     onWorkspaceRefresh,
   });
+
+  // Async picker and verification callbacks must only observe the committed UI.
+  const quoteTarget = useRef({ active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput });
+  useLayoutEffect(() => {
+    quoteTarget.current = { active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput };
+  }, [active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput]);
 
   // Insert @references at cursor position or end of input
   // Uses inputValueRef for stable callback (avoids rebuilding on every input change)
@@ -880,6 +908,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Set input value directly (for restoring content after cron stop)
   const setValue = useCallback((value: string, context?: QueryMentionContext) => {
+    draftGeneration.current++;
+    setSessionQuotes(context?.sessionQuotes??[]);
     setAgentMentions(context?.agentMentions ?? []);
     setPrimaryContext(context?.primaryContext);
     setRequiredSystemSkill(context?.requiredSystemSkill);
@@ -900,10 +930,23 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     setImages,
     focus: () => textareaRef.current?.focus(),
     getCurrentValue: () => inputValueRef.current,
-    clearQueryContext: () => { setAgentMentions([]); setPrimaryContext(undefined); setRequiredSystemSkill(undefined); },
-    getQueryContext: () => ({ agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
+    clearQueryContext: () => {
+      draftGeneration.current++;
+      invalidateImports();
+      clearUploadUndo();
+      setImages([]);
+      setSessionQuotes([]);
+      setAgentMentions([]);
+      setPrimaryContext(undefined);
+      setRequiredSystemSkill(undefined);
+    },
+    getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
     clearWorkspaceBoundDraft: () => {
+      draftGeneration.current++;
+      invalidateImports();
+      clearUploadUndo();
+      setSessionQuotes([]);
       // Match `@<path>` tokens that target the workspace-managed `myagents_files/`
       // upload directory. Plain typed `@something` (not workspace-tied) survives.
       // Trailing whitespace after the token is also consumed (`\s*`) so a
@@ -920,10 +963,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       if (clearedImages > 0) {
         setImages([]);
       }
-      return { strippedReferences: strippedCount, clearedImages };
+      return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images.length, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1036,12 +1079,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (isComposingRef.current) return;
 
     const text = inputValue.trim();
-    if (!text && images.length === 0) return;
+    if (!text && images.length === 0 && !sessionQuotes.length) return;
+    if(sessionQuotes.length&&!historyQuoteMode){toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
     if (images.length > 0 && runtimeSupportsImageInput === false) {
       toastRef.current.warning(t('input.runtimeImageUnsupported'));
       return;
     }
-    if (onSlashAction && images.length === 0 && text.startsWith('/')) {
+    if (onSlashAction && !sessionQuotes.length && images.length === 0 && text.startsWith('/')) {
       const actionName = resolveClientActionName(text, enabledClientActionCommands);
       if (actionName) {
         if (showConfigLockedReason()) return;
@@ -1091,22 +1135,33 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       // callers can keep using the final receipt (e.g. Launcher persistence).
       // Clear at most once: a later receipt must not erase even an identical
       // next draft or its newly attached context/images.
+      if(sessionQuotes.length){
+        const generation=draftGeneration.current;
+        try{await verifyQuotes(sessionQuotes);}catch{toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
+        const target = quoteTarget.current;
+        if (generation !== draftGeneration.current || !target.active || target.historyQuoteMode !== historyQuoteMode ||
+          target.sessionId !== sessionId || inputValueRef.current !== inputValue ||
+          target.images !== images || target.sessionQuotes !== sessionQuotes ||
+          target.runtimeSupportsImageInput !== runtimeSupportsImageInput) return;
+      }
       let submitted = false;
       const clearSubmittedDraft = () => {
         if (submitted) return;
         submitted = true;
+        clearUploadUndo();
         if (inputValueRef.current === inputValue) {
           setInputValue('');
           setAgentMentions([]);
           setPrimaryContext(undefined);
           setRequiredSystemSkill(undefined);
         }
+        if(sessionQuotes.length)setSessionQuotes(current=>current.filter(q=>!sessionQuotes.includes(q)));
         const submittedImages = new Set(images.map(image => image.id));
         setImages(current => current.filter(image => !submittedImages.has(image.id)));
       };
       const mentions = activeAgentSnapshots(text, agentMentions);
-      const context = mentions.length || primaryContext || requiredSystemSkill
-        ? { agentMentions: mentions, primaryContext, requiredSystemSkill }
+      const context = mentions.length || primaryContext || requiredSystemSkill || sessionQuotes.length
+        ? { agentMentions: mentions, primaryContext, requiredSystemSkill, ...(sessionQuotes.length?{sessionQuotes}:{}) }
         : undefined;
       const result = onSend(text, images.length > 0 ? images : undefined, undefined, context, clearSubmittedDraft);
       // If onSend returns a promise, await it; if sync, use directly
@@ -1118,7 +1173,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
@@ -1283,14 +1338,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (event.key === 'Enter') {
       if (resolveEnterKeyAction(event, sendShortcutRef.current) === 'send') {
         event.preventDefault();
-        if ((inputValue.trim() || images.length > 0) && canSendMessageRef.current) {
+        if ((inputValue.trim() || images.length > 0 || sessionQuotes.length > 0) && canSendMessageRef.current) {
           handleSend();
         }
       }
       // 'newline' → fall through, the browser inserts the newline.
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, handleSend, handleSkillSelect, handleSlashSelect]);
+  }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, sessionQuotes.length, handleSend, handleSkillSelect, handleSlashSelect]);
 
   const visibleGoal = !isLauncherMode ? sessionGoal : null;
   const goalDraftFromCronConfig = cronModeEnabled
@@ -1302,6 +1357,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     && cronConfig?.taskKind === 'cron'
     && !visibleGoal
     && !showDraftGoalBar;
+  useBlockBulkClose(!!inputValue.trim() || !!images.length || !!sessionQuotes.length || showDraftGoalBar || showDraftCronBar);
   const activeCronTask = !isLauncherMode && cronTask?.status === 'running' && cronTask.runMode !== 'new_session'
     ? cronTask
     : null;
@@ -1435,6 +1491,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
               }
             }}
           >
+          {sessionQuotes.length>0&&<div className={hasStatusBar?'':'overflow-hidden rounded-t-workspace'}>
+            <DraftQuotes items={sessionQuotes} images={!!images.length} onRemove={item=>{
+                const textarea=textareaRef.current;
+                const start=textarea?.selectionStart??0,end=textarea?.selectionEnd??0;
+                draftGeneration.current++;
+                setSessionQuotes(current=>current.filter(q=>q!==item));
+                textarea?.focus({preventScroll:true});textarea?.setSelectionRange(start,end);
+            }}/>
+          </div>}
           {/* Image attachments preview */}
           {images.length > 0 && (
             <div className="flex gap-2 px-4 pt-3 pb-1 overflow-x-auto">
@@ -1466,9 +1531,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
             </div>
           )}
 
+          {!!images.length&&!!sessionQuotes.length&&<div className="mx-4 mt-1 border-b border-[var(--line-subtle)]"/>}
           {/* Textarea area */}
           <div ref={textareaWrapperRef} className="relative px-4 pt-3">
             <textarea
+              data-chat-composer
               ref={textareaRef}
               value={inputValue}
               // Bug #123: lock the textarea while the repetition-warning
@@ -1582,6 +1649,24 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-start"
                 className="composer-toolbar-menu-enter w-48 py-1"
               >
+                {historyQuoteMode && <button type="button" onMouseDown={retainFocusOnMouseDown}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                  onClick={event=>{
+                    event.stopPropagation();setShowPlusMenu(false);
+                    const element=textareaRef.current;
+                    const start=element?.selectionStart??0,end=element?.selectionEnd??0;
+                    const generation=draftGeneration.current;
+                    pickHistory({shared:historyQuoteMode==='shared',accept:quote=>{
+                      const target=quoteTarget.current;
+                      if(!element?.isConnected||generation!==draftGeneration.current||!target.active||target.sessionId!==sessionId||target.historyQuoteMode!==historyQuoteMode)return false;
+                      const items = target.sessionQuotes;
+                      if (items.some(q => quoteIdentity(q) === quoteIdentity(quote))) return true;
+                      if (items.length >= 64) return false;
+                      setSessionQuotes([...items, quote]);
+                      requestAnimationFrame(()=>{if(element.isConnected){element.focus({preventScroll:true});element.setSelectionRange(start,end);}});
+                      return true;
+                    }});
+                  }}><QuoteIcon className="size-4"/>{tHistory('historyOverlay.quote')}</button>}
                 {/* PRD 0.2.7: previously gated by `!isLauncherMode`; both
                  *  launcher and chat-tab now route file ops through the
                  *  workspace_files Rust commands, so the launcher's plus menu
@@ -2076,8 +2161,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] ${
                   configControlsLocked ? 'cursor-not-allowed opacity-50 hover:bg-transparent hover:text-[var(--ink-muted)]' : ''
                 }`}
-                title={configControlLockTitle ?? t('input.switchModel')}
+                title={showSpeed && speed.selected !== 'default' ? undefined : configControlLockTitle ?? t('input.switchModel')}
               >
+                {showSpeed && speed.selected !== 'default' && (
+                  <Tip label={speed.hint} disabled={modelMenuOpen}>
+                    <ZapIcon className="size-3.5 shrink-0 fill-current text-[var(--accent)]" />
+                  </Tip>
+                )}
                 <span className="max-w-[140px] truncate">{currentModelName}</span>
                 <ChevronUpIcon className="h-3 w-3 shrink-0" />
               </button>
@@ -2090,7 +2180,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-end"
                 maxHeight="448px"
                 className="flex min-h-[min(332px,var(--popover-available-height,100dvh))] w-[292px] max-w-[calc(100vw-16px)] flex-col [&>[data-model-list]]:grow"
-                closeOnEscape={!showEffortSubmenu}
+                closeOnEscape={!modelSubmenu}
               >
                 {isExternalRuntime && runtimeModels ? (
                   <>
@@ -2234,8 +2324,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   <div
                     ref={effortRowWrapRef}
                     className="relative border-t border-[var(--line)] p-1"
-                    onMouseEnter={openEffortSubmenu}
-                    onMouseLeave={scheduleCloseEffortSubmenu}
+                    onMouseEnter={() => openSubmenu('effort')}
+                    onMouseLeave={scheduleCloseSubmenu}
                   >
                     <button
                       type="button"
@@ -2243,7 +2333,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       onClick={(e) => {
                         e.stopPropagation();
                         // Pointer entry may already have opened the flyout.
-                        openEffortSubmenu();
+                        openSubmenu('effort');
                       }}
                       className={`flex w-full items-center gap-1.5 rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] transition-colors ${
                         showEffortSubmenu ? 'bg-[var(--hover-bg)]' : 'hover:bg-[var(--hover-bg)]'
@@ -2263,7 +2353,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
                     <Popover
                       open={modelMenuOpen && showEffortSubmenu}
-                      onClose={() => setShowEffortSubmenu(false)}
+                      onClose={() => setModelSubmenu(null)}
                       anchorRef={effortRowWrapRef}
                       placement="right-end"
                       fallbackAxisSideDirection="start"
@@ -2271,8 +2361,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                       // Parent Popover must not dismiss on option mousedown.
                       zIndex={261}
                       className="w-56 max-w-[calc(100vw-16px)]"
-                      onMouseEnter={openEffortSubmenu}
-                      onMouseLeave={scheduleCloseEffortSubmenu}
+                      onMouseEnter={() => openSubmenu('effort')}
+                      onMouseLeave={scheduleCloseSubmenu}
                     >
                       <div
                         role="group"
@@ -2291,7 +2381,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onReasoningEffortChange?.(level);
-                                setShowEffortSubmenu(false);
+                                setModelSubmenu(null);
                                 setShowModelMenu(false);
                               }}
                               className={`flex w-full items-center justify-between rounded-md px-3 py-1.5 text-left text-sm transition-colors ${
@@ -2311,6 +2401,61 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           {t('input.reasoningRequirement')}
                         </div>
                       </div>
+                    </Popover>
+                  </div>
+                )}
+
+                {showSpeed && (
+                  <div
+                    ref={speedRowRef}
+                    className="shrink-0 px-1 pb-1"
+                    onMouseEnter={() => openSubmenu('speed')}
+                    onMouseLeave={scheduleCloseSubmenu}
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={modelSubmenu === 'speed'}
+                      onKeyDown={event => {
+                        if (event.key !== 'ArrowRight') return;
+                        event.preventDefault();
+                        event.currentTarget.click();
+                      }}
+                      onClick={event => {
+                        event.stopPropagation();
+                        openSubmenu('speed');
+                        if (event.detail === 0) requestAnimationFrame(() => speedOptionsRef.current?.focus());
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-md px-3 py-1.5 text-left text-sm text-[var(--ink)] hover:bg-[var(--hover-bg)] aria-expanded:bg-[var(--hover-bg)]"
+                    >
+                      <ZapIcon className="size-3.5 shrink-0 text-[var(--ink-muted)]" />
+                      <span className="flex-1">{t('input.speed')}</span>
+                      <span className={speed.selected === 'default' ? 'text-xs text-[var(--ink-muted)]' : 'truncate text-xs font-medium text-[var(--accent)]'}>
+                        {speed.name}
+                      </span>
+                      <ChevronRightIcon className="size-3 shrink-0 text-[var(--ink-muted)]" />
+                    </button>
+                    <Popover
+                      open={modelMenuOpen && modelSubmenu === 'speed'}
+                      onClose={() => setModelSubmenu(null)}
+                      anchorRef={speedRowRef}
+                      placement="right-end"
+                      fallbackAxisSideDirection="start"
+                      offset={6}
+                      zIndex={261}
+                      className="max-h-[min(20rem,70dvh)] w-56 max-w-[calc(100vw-16px)] overflow-y-auto"
+                      onMouseEnter={() => openSubmenu('speed')}
+                      onMouseLeave={scheduleCloseSubmenu}
+                    >
+                      <CodexSpeedOptions speed={speed} focusRef={speedOptionsRef} onBack={dismissModelMenuLayer} onSelect={id => {
+                        setModelSubmenu(null);
+                        setShowModelMenu(false);
+                        modelBtnRef.current?.focus({ preventScroll: true });
+                        if (id === speed.selected || !onCodexServiceTierChange) return;
+                        setSavingSpeed(true);
+                        void onCodexServiceTierChange(id)
+                          .catch(() => toastRef.current.warning(t('shell.toasts.configPartiallySaved')))
+                          .finally(() => setSavingSpeed(false));
+                      }} />
                     </Popover>
                   </div>
                 )}
@@ -2387,7 +2532,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 <button
                   type="button"
                   onClick={handleSend}
-                  disabled={!canSendMessage || (!inputValue.trim() && images.length === 0)}
+                  disabled={!canSendMessage || (!inputValue.trim() && images.length === 0 && !sessionQuotes.length)}
                   className="rounded-lg bg-[var(--button-primary-bg)] p-2 text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:bg-[var(--ink-muted)]/15 disabled:text-[var(--ink-muted)]/60"
                   title={!canSendMessage
                     ? (providerUnavailableMessage ?? t('input.providerUnavailableDefault'))

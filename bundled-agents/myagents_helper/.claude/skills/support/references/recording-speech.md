@@ -9,17 +9,17 @@
 ```bash
 myagents version
 myagents record list --kind audio --json
-rg -n 'RECORDING_|SPEECH_|\[recording\]|\[speech\]|worker-ready|stage-change|worker-completed|terminal' ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -180
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n 'RECORDING_|SPEECH_|\[recording\]|\[speech\]|worker-ready|stage-change|worker-completed|terminal' | tail -180
 ```
 
-先从详情页取得 Record/job/generation、来源音轨、处理 stage、失败 code 和操作时间。`record get` 可能包含完整私密正文，仅在用户授权且确需内容时读取，不把转写、人物名、音频、路径或原始 Worker stderr 发到报告。
+先看详情页的音轨、处理阶段、错误和时间，必要时从脱敏日志关联 Record、job 和 generation。`record get` 可能包含完整私密正文，仅在用户授权且确需内容时读取，不把转写、人物名、音频、路径或原始 Worker stderr 发到报告。
 
 附件 job 必须在发起它的原 Session 运行 `myagents speech status <job-id>` / `list`，小助理自己的 Session 不能读取其它 Session 的 job。`SPEECH_JOB_NOT_FOUND` 可能是 scope 不同，不应通过复制身份环境绕过。
 
 ## 分界判断
 
 - 不能开始采集：查系统权限、选定设备与唯一录音槽；不要先安装模型来修设备权限。
-- 文件保存但没有实时文字：录音 admission 时模型未就绪可只录音。模型安装不会自动处理历史 Record；从详情显式开始转录。
+- 文件保存但没有实时文字：录音 admission 时模型未就绪可只录音。模型安装不会自动处理历史 Record；在详情点「开始转写」。
 - 停止后等待：按 live 收尾、资源排队、全文整理、人物处理、发布与 terminal 区分，不把全部等待称为模型推理慢。录音结束后的旧处理不应一直阻止下一次采集。
 - 推理/发布失败：保留最后确认的 stage 与具体 code；原音频、已有 final 与新候选分别判断，不删旧稿或把 partial 目录当成功。
 - 重转失败/取消：旧稿应继续可读，成功才更新；人工人物标注按有效证据继承，不能承诺每次原样映射。

@@ -3,6 +3,11 @@ declare module '*.png' {
   const src: string;
   export default src;
 }
+
+declare module 'virtual:release-history' {
+  const releases: import('./features/updates/releaseHistory').Release[];
+  export default releases;
+}
 declare module '*.webp' {
   const src: string;
   export default src;

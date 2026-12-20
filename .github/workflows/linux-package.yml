@@ -49,7 +49,7 @@ jobs:
           npm run test:linux-package
           npx vitest run --project unit src/renderer/config/platformProviderSettings.test.ts \
             --project dom src/renderer/config/ConfigProvider.managedCodex.test.tsx \
-            src/renderer/hooks/useCliProxyStatus.test.tsx src/renderer/hooks/useUpdater.test.tsx \
+            src/renderer/hooks/useUpdater.test.tsx \
             src/renderer/pages/settings/SettingsPage.linux.dom.test.tsx
       - name: Build the runnable development version
         run: ./build_dev_linux.sh --build-only

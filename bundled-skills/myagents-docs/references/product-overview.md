@@ -24,35 +24,39 @@ MyAgents 是开源、桌面端、本地优先的个人 Agent 工作台。它把�
       └─ 保存与整理 → 讨论 / 处理 / 转为 Task
 
 云端协作能力
-  ├─ Agent 网络（同账号设备间的在线 Agent-to-Agent 通信）
+  ├─ AgentNet（官方同账号网络，可选自部署网络）
   │   └─ 已入网设备 / 开放的 Agent / Session 请求与回传；目标设备执行
   └─ MyAgents Space（以 Space 成员身份组织的轻量协作服务）
       └─ Member / Issue / Goal / Shared Skill / Shared Tool / Registered Agent
 ```
 
-这张图描述产品关系，不代表所有能力都在同一个进程或同一个页面里。Task 和 Record 是客户端能力，不是 Agent 的内部组成；Session Goal 驱动当前会话持续执行，Space Goal 用来组织协作事项。Agent 网络以同账号设备通信为范围，Space 以空间成员、责任和资源共享为范围。
+这张图描述产品关系，不代表所有能力都在同一个进程或同一个页面里。Task 和 Record 是客户端能力，不是 Agent 的内部组成；Session Goal 驱动当前会话持续执行，Space Goal 用来组织协作事项。AgentNet 按网络管理设备与开放的 Agent，Space 以空间成员、责任和资源共享为范围。
 
 ## 主要用户入口
 
 ### Launcher
 
-用来选择或创建 Agent 工作区、查看历史 Session、进入任务中心，并在还没打开 Chat 前准备工作。首页可切换「对话 / 记录」；侧栏加号、空状态与首页工作区选择器统一打开「新建 Agent」面板，选择本地项目、官方 Agent（如 Mino）或用户模板。
+用来选择或创建 Agent 工作区并开始对话。首页可切换「对话 / 记录」；侧栏加号、空状态与首页工作区选择器统一打开「新建 Agent」面板，选择本地项目、官方 Agent（如 Mino）或用户模板。
 
 ### Chat
 
 适合围绕当前工作区进行长对话、文件操作、工具调用和持续执行。支持多 Tab、历史恢复、模型与权限选择、`@` Agent/想法/文件、`/` Skills、内嵌终端和浏览器。默认集成运行环境可选 Claude Agent SDK 或 DeepSeek Harness；具体 Provider 仍可能限定执行引擎。
 
-### 任务中心
+### 侧栏与常用入口
 
-把 Record 对齐成 Task，安排一次性或周期执行，追踪状态、运行记录、文档和验收结果。适合不应只留在聊天历史里的工作。
+侧栏「新对话」打开或聚焦启动页。默认直接显示「自动化任务」「技能与工具」「AgentNet 多设备组网」。「更多」里有「记录」「Space 协作空间」「聊天机器人 Bot」和开启实验开关后的 Team AI。用户可从「更多 → 自定义侧栏」调整顺序和收纳位置。找不到入口先检查两处，再核对开关和版本。
+
+- 「记录」独立保存文字和录音。「自动化任务」管理可执行、可追踪的 Task。两页能同时打开。
+- 从工作区的 Agent 设置管理模式、目录、新对话配置、渠道和本工作区任务。个人 Agent 助理的主对话可以与绑定的私聊共享，工作 Agent 则在独立会话完成分工。详见 `agents-channels.md`。
+- 「技能与工具」集中管理全局技能、插件和工具连接。每个 Agent 可有自己的选择。
 
 ### 设置
 
-管理 Provider、MCP、Agent、Channel、Skills、插件、代理、实验功能、语言和应用行为。动态可用项以当前版本设置页和 CLI discovery 为准。
+管理模型供应商、聊天机器人、代理、外部调用、桌宠、实验功能、语言和应用行为。动态可用项以当前版本设置页和 CLI discovery 为准。
 
 ### MyAgents 账号与通知
 
-展开全局侧栏最底一行左侧是账号、右侧是通知，上方保留小助理与设置。未登录点击账号会打开 Space 的现有登录页；已登录点击打开账号菜单，菜单顶部账号信息可编辑资料，另有账号套餐和退出登录。该入口供 Space 与 AgentNet 共用，不需要进入 Space 编辑资料；收起侧栏后底部只保留通知。
+展开全局侧栏最底一行左侧是账号、右侧是通知，上方保留小助理与设置。Space 可用时，未登录点击账号会打开登录页；已登录点击打开账号菜单，菜单顶部账号信息可编辑资料，另有账号套餐和退出登录。该入口供 Space 与 AgentNet 共用，不需要进入 Space 编辑资料；收起侧栏后底部只保留通知。
 
 ### AI 小助理
 
@@ -68,7 +72,7 @@ MyAgents 是开源、桌面端、本地优先的个人 Agent 工作台。它把�
 
 ### Agent 网络
 
-从侧栏「更多 → Agent 网络」进入，复用 MyAgents 账号登录。选择设备入网，再开放希望被调用的 Agent；同账号其它设备上的 Agent 可发现并发起即时协作。它不提供离线排队或团队 Issue 管理，详见 `agent-network.md`。
+从侧栏「AgentNet 多设备组网」进入。官方网络复用 MyAgents 账号登录。选择设备入网，再开放希望被调用的 Agent；同账号其他设备上的 Agent 可发现并发起即时协作。它不提供离线排队或团队 Issue 管理，详见 `agent-network.md`。
 
 ### 协作空间 / Team Space
 
@@ -81,10 +85,11 @@ MyAgents 是开源、桌面端、本地优先的个人 Agent 工作台。它把�
 | 临时讨论、立即处理 | Chat Session |
 | 保存文字想法、笔记或会议录音 | Record |
 | 有明确目标、需要状态和验收 | Task |
-| 到时间自动执行 | 带 schedule 的 Task；用户仍可使用 Cron 入口管理 |
+| 到时间自动执行 | 在「自动化任务」设置执行计划，应用内保留 cron 兼容命令 |
 | 当前会话持续推进直到完成 | Goal Mode |
 | 从 IM 与 Agent 互动 | Agent Channel |
-| 让本机或同账号另一台设备的 Agent 立即协助 | Agent 发现 + Session start/send；只观察用 get/state/watch |
+| 找回之前的决定或核实原话 | 桌面搜索会话，或由 AI 使用 `session search` 定位后用 `session get --around` 回读 |
+| 让本机或已授权网络中的其他 Agent 立即协助 | Agent 发现 + Session start/send；只观察用 get/state/watch |
 | 团队分配和跟踪工作 | Team Space Issue + Registered Agent |
 | 接入外部能力 | MCP、Skill、Plugin 或 CLI Tool，按能力形态选择 |
 
@@ -102,4 +107,4 @@ MyAgents 是开源、桌面端、本地优先的个人 Agent 工作台。它把�
 - “Agent 就是一段 system prompt”：不完整。Agent 还关联工作区、模型、Runtime、权限、工具、Channel 和长期行为。
 - “所有自动化都是 Cron”：0.3.0 起 Task 是持久任务与调度权威；Cron 是兼容的用户操作名称。
 - “换了模型就是换 Runtime”：不是。Provider/Model 与 Runtime 是两个维度，订阅型 Provider 还可能选择受管 Runtime。
-- “Cloud Space 会把本地工作区自动上传”：不是。Space 只通过明确的 Issue、附件、Skill 和 Registered Agent 流程交换被选择的数据。
+- “Cloud Space 会把本地工作区自动上传”：不是。注册 Agent 会提交设备、工作区标识与路径、指令和订阅等信息，另有明确分享的 Issue、附件和技能等内容。

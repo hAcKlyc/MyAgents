@@ -1237,9 +1237,13 @@ export async function initializeCodexRpc(
   rpc: Pick<JsonRpcClient, 'call' | 'notify'>,
   timeoutMs = 10_000,
   experimentalApi = false,
-): Promise<void> {
-  await rpc.call('initialize', buildCodexInitializeParams(experimentalApi), timeoutMs);
+): Promise<boolean> {
+  const hello = await rpc.call('initialize', buildCodexInitializeParams(experimentalApi), timeoutMs) as { userAgent?: string };
   rpc.notify('initialized');
+  // serviceTiers alone can predate serviceTierForTurn. 0.171 is the oldest
+  // schema verified by MyAgents. Use this process's handshake, never PATH.
+  const version = hello?.userAgent?.match(/^[^/\s]+\/(\d+)\.(\d+)\.\d+/);
+  return !!version && (Number(version[1]) > 0 || Number(version[2]) >= 171);
 }
 
 export function buildCodexSandboxPolicy(
@@ -1277,6 +1281,8 @@ export function buildCodexTurnStartParams(args: {
    *  Schema: TurnStartParams.effort "Override the reasoning effort for this
    *  turn and subsequent turns" (codex app-server v2). */
   reasoningEffort?: string | null;
+  /** null for pre-override CLI versions. */
+  codexServiceTier?: string | null;
   clientUserMessageId?: string | null;
 }): Record<string, unknown> {
   return {
@@ -1292,6 +1298,9 @@ export function buildCodexTurnStartParams(args: {
     // Omit when default — an explicit null is "no override" per schema, but
     // omitting is the conservative shape older codex builds also accept.
     ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}),
+    // Omitting the tier inherits a possibly paid thread setting. This override
+    // lasts exactly one new turn and never mutates the user's CLI defaults.
+    ...(args.codexServiceTier === null ? {} : { serviceTierForTurn: args.codexServiceTier ?? 'default' }),
     ...(args.clientUserMessageId ? { clientUserMessageId: args.clientUserMessageId } : {}),
   };
 }
@@ -2040,14 +2049,11 @@ export function applyCodexSubAgentActivity(
   const agentThreadId = stringValue(rawItem.agentThreadId);
   const agentPath = stringValue(rawItem.agentPath);
   const kind = rawItem.kind;
-  if (
-    !id
-    || !agentThreadId
-    || !agentPath
-    || (kind !== 'started' && kind !== 'interacted' && kind !== 'interrupted')
-  ) {
-    return null;
-  }
+  if (!id || !agentThreadId || !agentPath) return null;
+  // A completion notice carries neither a child turn ID nor its outcome.
+  // Native turn/thread notifications own settlement, even after a follow-up.
+  if (kind === 'completed') return [];
+  if (kind !== 'started' && kind !== 'interacted' && kind !== 'interrupted') return null;
 
   const senderThreadId = notificationThreadId || mainThreadId;
   const senderRoute = computeCodexItemEventRoute(
@@ -2746,6 +2752,24 @@ type CodexCompactControl = {
   reject: (error: Error) => void;
 };
 
+// model/list marks the provider's default, which can differ from the CLI's.
+// Empty means no override. Null means discovery failed, so don't attach
+// capabilities from a different model to the user's default selection.
+function codexPickerModels(models: RuntimeModelInfo[], nativeDefault: string | null): RuntimeModelInfo[] {
+  if (nativeDefault === '') return models;
+  return models.map(model => ({ ...model, isDefault: model.value === nativeDefault }));
+}
+
+function codexTurnTier(proc: CodexProcess, requested?: string): string | null {
+  if (!requested || requested === 'default') return proc.supportsTurnTier ? 'default' : null;
+  const modelId = proc.model || proc.nativeDefaultModel;
+  const model = proc.models.find(item => modelId ? item.value === modelId : item.isDefault);
+  if (!proc.supportsTurnTier || !model?.serviceTiers?.some(tier => tier.id === requested)) {
+    throw new Error('Codex speed is unavailable for the active model. Select Standard speed or refresh the model list.');
+  }
+  return requested;
+}
+
 function systemCodexTurnEffort(proc: CodexProcess, requested: string): string | undefined {
   const model = proc.models.find(item => item.value === proc.model)
     ?? (!proc.model ? proc.models.find(item => item.isDefault) : undefined);
@@ -2897,6 +2921,7 @@ class CodexProcess implements RuntimeProcess {
   reasoningEffort = '';
   nativeEffortMayBeOverridden = false;
   models: RuntimeModelInfo[] = [];
+  supportsTurnTier = false;
 
   /** MyAgents sessionId (from SessionStartOptions). Used as the attachment scope key
    *  so refPath /api/attachment/tool/<sessionId>/<turnId>/<file> stays consistent
@@ -3612,16 +3637,20 @@ export class CodexRuntime implements AgentRuntime {
     if (options.process && !options.process.exited) {
       const process = options.process as CodexProcess;
       try {
-        const discovery = readCodexModels(process.rpc, signal);
+        const discovery = readCodexModels(process.rpc, signal, process.supportsTurnTier);
         const models = await (signal ? raceWithAbortSignal(discovery, signal) : discovery);
         if (process.exited) throw new Error('Codex process exited during model discovery');
         process.models = models;
-        return models;
       } catch (error) {
         signal?.throwIfAborted();
-        if (!process.exited && process.models.length) return process.models;
-        throw error;
+        if (process.exited || !process.models.length) throw error;
       }
+      if (!process.supportsTurnTier) return process.models;
+      // A resumed CLI thread may already have a concrete model. When a
+      // manual override is active, "Default" instead points to setModel's reset target.
+      const nativeDefault = process.runtimeSource === 'system-cli' && !process.systemModelOverride
+        ? process.model || process.nativeDefaultModel : process.nativeDefaultModel;
+      return codexPickerModels(process.models, nativeDefault || '');
     }
     let context: CodexCommandContext;
     try {
@@ -3697,9 +3726,22 @@ export class CodexRuntime implements AgentRuntime {
     };
     signal?.addEventListener('abort', stop, { once: true });
     try {
-      await initializeCodexRpc(rpc, 10_000);
+      const supportsTurnTier = await initializeCodexRpc(rpc, 10_000);
 
-      return await readCodexModels(rpc, signal);
+      const discovery = readCodexModels(rpc, signal, supportsTurnTier);
+      if (!supportsTurnTier) return await discovery;
+      // Reuse this disposable app-server on a cache miss. Live sessions
+      // already read the workspace-specific config during startup.
+      const [models, nativeDefault] = await Promise.all([
+        discovery,
+        rpc.call('config/read', { includeLayers: false }, 10_000)
+          .then(result => {
+            const config = (result as { config?: { model?: string | null } }).config;
+            return config ? config.model ?? '' : null;
+          })
+          .catch(() => null),
+      ]);
+      return codexPickerModels(models, nativeDefault);
     } finally {
       signal?.removeEventListener('abort', stop);
       stop();
@@ -4355,7 +4397,7 @@ export class CodexRuntime implements AgentRuntime {
       const relatedWorkspacePaths = options.relatedWorkspacePaths ?? [];
       const enableManagedRawEvents = runtimeSource === 'managed-provider'
         && !options.resumeSessionId;
-      await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents || relatedWorkspacePaths.length > 0);
+      codexProc.supportsTurnTier = await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents || relatedWorkspacePaths.length > 0);
       const [skillProjection, models, nativeConfig] = await Promise.all([
         configureCodexSkillExtraRoots(
           codexProc.rpc,
@@ -4365,7 +4407,7 @@ export class CodexRuntime implements AgentRuntime {
           extensionSnapshot ? extensionMaterialization.skills : [],
           CODEX_SKILL_LIST_TIMEOUT_MS,
         ),
-        readCodexModels(codexProc.rpc).catch(error => {
+        readCodexModels(codexProc.rpc, undefined, codexProc.supportsTurnTier).catch(error => {
           console.warn('[codex] Model capabilities unavailable:', summarizeCodexErrorForLog(error));
           return [];
         }),
@@ -4528,6 +4570,7 @@ export class CodexRuntime implements AgentRuntime {
           workspaceRoots: codexProc.workspaceRoots,
           model: options.model || null,
           reasoningEffort,
+          codexServiceTier: codexTurnTier(codexProc, options.codexServiceTier),
           clientUserMessageId,
         }), 15_000) as { turn: { id: string } };
         this.completeRootTurnAdmission(codexProc, turnResult.turn.id, wrappedOnEvent);
@@ -4596,13 +4639,16 @@ export class CodexRuntime implements AgentRuntime {
     process: RuntimeProcess,
     message: string,
     images?: ResolvedImagePayload[],
-    options?: { clientUserMessageId?: string },
+    options?: Parameters<AgentRuntime['sendMessage']>[3],
   ): Promise<void> {
     const codexProc = process as CodexProcess;
     if (codexProc.exited) throw new Error('Codex process has exited');
     const clientUserMessageId = options?.clientUserMessageId;
     if (!clientUserMessageId) throw new Error('Codex root turn is missing clientUserMessageId');
 
+    // Reject invalid paid intent before the Product records an admitted turn.
+    const codexServiceTier = codexTurnTier(codexProc, options?.codexServiceTier);
+    if (options?.beforeDispatch) await options.beforeDispatch();
     this.beginRootTurnAdmission(codexProc, clientUserMessageId);
     const input = buildCodexInput(message, images);
     const admission = codexProc.activeRootTurnAdmission!;
@@ -4620,6 +4666,7 @@ export class CodexRuntime implements AgentRuntime {
         workspaceRoots: codexProc.workspaceRoots,
         model: codexProc.model || null,
         reasoningEffort,
+        codexServiceTier,
         clientUserMessageId,
       }), null) as { turn: { id: string } };
       this.completeRootTurnAdmission(codexProc, turnResult.turn.id, (event) => {
@@ -5923,7 +5970,7 @@ export class CodexRuntime implements AgentRuntime {
             );
             if (!events) {
               console.warn('[codex] item/completed: malformed subAgentActivity');
-            } else {
+            } else if (events.length > 0) {
               codexProc.codexV2SubAgentActivityObserved = true;
               codexProc.codexV2InteractionDeliveryByCallId.delete(item.id);
               if (

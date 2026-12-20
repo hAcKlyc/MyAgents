@@ -108,7 +108,7 @@ test('Windows setup and builds check prerequisites and install dependencies befo
     const download = source.indexOf('download_nodejs.ps1');
     const activate = source.indexOf('Use-BundledNodeBuildTools');
     const install = source.indexOf(name === 'build_windows.ps1' ? '& npm ci' : '& npm install');
-    const prepareResource = source.indexOf(name === 'setup_windows.ps1' ? 'prepare-cliproxy.mjs' : 'prepare-dsh-runtime.mjs');
+    const prepareResource = name === 'setup_windows.ps1' ? source.lastIndexOf('prepare-native-inference.mjs') : source.indexOf('prepare-dsh-runtime.mjs');
     assert.ok(helper >= 0 && helper < msvc && msvc < preflight, `${name}: MSVC must be ready before preflight`);
     assert.ok(preflight >= 0 && preflight < install, `${name}: native prerequisites must be checked before dependency installation`);
     assert.ok(download >= 0 && download < activate && activate < install, `${name}: bundled Node must be active before dependency installation`);

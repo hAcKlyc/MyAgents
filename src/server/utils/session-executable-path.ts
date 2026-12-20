@@ -27,7 +27,7 @@ export function buildSessionExecutablePath(
   const bundledNodeDir = getBundledNodeDir();
   const essentialPaths: string[] = [];
 
-  // Product-owned launchers and registered tool shims are authoritative over
+  // Product-owned launchers and existing legacy tool shims take precedence over
   // stale npm/AppData/inherited commands with the same name.
   if (home) {
     essentialPaths.push(isWindows

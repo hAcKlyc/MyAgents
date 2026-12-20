@@ -1,3 +1,4 @@
+import { composeQueryReminder } from '../../shared/agentMentions';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -24,6 +25,25 @@ describe('chatRowLayout', () => {
 
     expect(estimate.estimatedHeight).toBe(82);
     expect(estimate.likelyUserCollapsed).toBe(false);
+  });
+
+  it('sizes quote cards and one attachment strip without folding a short prompt behind hidden instructions', () => {
+    const desktopQuery = {
+      visibleText: '请校对原文。',
+      sessionQuotes: [{ kind: 'session' as const, sessionId: 'source-session', title: 'Source' }],
+    };
+    const row = message({
+      id: 'quoted', role: 'user', desktopQuery, content: composeQueryReminder(desktopQuery),
+      attachments: [{ id: 'img', name: 'image.png', mimeType: 'image/png', size: 64 }],
+    });
+    const estimate = estimateMessageRowHeight(row, 800);
+    expect(estimate.likelyUserCollapsed).toBe(false);
+    expect(estimate.estimatedHeight).toBeGreaterThan(200);
+    expect(estimate.estimatedHeight).toBeLessThan(300);
+    const multi = { ...row, attachments: Array(5).fill(row.attachments?.[0]) };
+    expect(estimateMessageRowHeight(multi, 800).estimatedHeight).toBe(estimate.estimatedHeight);
+    const long = { ...desktopQuery, visibleText: '一行很长的正文\n'.repeat(90) };
+    expect(estimateMessageRowHeight({ ...row, desktopQuery: long, content: composeQueryReminder(long) }, 800).likelyUserCollapsed).toBe(true);
   });
 
   it('includes the action bar and turn spacing in both reply shapes', () => {

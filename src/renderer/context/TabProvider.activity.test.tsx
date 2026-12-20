@@ -1,11 +1,13 @@
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../../shared/systemSkills";
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { StrictMode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BulkCloseContext } from '@/tab-workspace/bulkClose';
 import { track } from '@/analytics';
 import * as largeValueRefs from '@/api/largeValueRef';
-import { releaseTabSession } from '@/api/tauriClient';
+import { releaseTabSession, sessionSidecarFetch } from '@/api/tauriClient';
 import type { SseEventMetadata } from '@/api/SseConnection';
 import {
   createSessionResourceTransitionState,
@@ -871,18 +873,27 @@ describe('TabProvider session activity ownership', () => {
     const sessionId = 'pending-busy-loss';
     let reject!: (error: Error) => void;
     tauriHarness.proxyFetch.mockImplementation(() => new Promise<Response>((_resolve, fail) => { reject = fail; }));
-    render(<TabProvider tabId="busy-loss" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    let blocked = () => false;
+    render(<BulkCloseContext.Provider value={test => {
+      blocked = test;
+      return () => { blocked = () => false; };
+    }}>
+      <TabProvider tabId="busy-loss" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>
+    </BulkCloseContext.Provider>);
+    expect(blocked()).toBe(false);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     emit('chat:status', { sessionState: 'running' });
     fireEvent.click(screen.getByRole('button', { name: 'send discussion' }));
     await waitFor(() => expect(tauriHarness.proxyFetch).toHaveBeenCalled());
     expect(readActivity().historyCount).toBe(0);
+    expect(blocked()).toBe(true);
     const payload = JSON.parse(String(tauriHarness.proxyFetch.mock.calls[0][1]?.body));
     const accept = () => emit('chat:transcript-operation', { sessionId, operation: { kind: 'message-create', message: { id: 'canonical-busy-user', role: 'user', content: 'hello', timestamp: new Date(0).toISOString(), metadata: { source: 'desktop', clientRequestId: payload.clientRequestId } } } });
     if (canonicalFirst) accept();
     await act(async () => reject(new Error('response lost')));
     expect(readQueueIds()).toEqual([]);
     if (!canonicalFirst) {
+      expect(blocked()).toBe(true);
       expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([true]);
       expect(JSON.parse(screen.getByTestId('history-contracts').textContent!)).toEqual([expect.objectContaining({ requiredSystemSkill: TASK_ALIGNMENT_SKILL_REQUIREMENT, primaryContext: payload.primaryContext })]);
       expect(screen.getByTestId('send-receipt')).toHaveTextContent('false');
@@ -890,6 +901,7 @@ describe('TabProvider session activity ownership', () => {
     }
     expect(JSON.parse(screen.getByTestId('history-identities').textContent!)).toEqual([{ id: 'canonical-busy-user', runtimeTurnAnchor: null }]);
     expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([false]);
+    expect(blocked()).toBe(false);
     if (canonicalFirst) expect(screen.getByTestId('send-receipt')).toHaveTextContent('true');
   });
 
@@ -909,7 +921,7 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('agent-error')).toHaveTextContent('');
   });
 
-  it.each(['rejected', 'network-error'] as const)('retains a failed query after %s and ends pending loading', async failure => {
+  it.each(['rejected', 'network-error', 'rejected-boundary'] as const)('retains a failed query after %s and ends pending loading', async failure => {
     let respond!: (response: Response) => void;
     let reject!: (error: Error) => void;
     const receipt = new Promise<Response>((resolve, fail) => { respond = resolve; reject = fail; });
@@ -922,6 +934,7 @@ describe('TabProvider session activity ownership', () => {
     expect(screen.getByTestId('send-receipt')).toHaveTextContent('null');
     await act(async () => {
       if (failure === 'rejected') respond(new Response(JSON.stringify({ success: false, error: 'send rejected' })));
+      else if (failure === 'rejected-boundary') respond(new Response(JSON.stringify({ error: NATIVE_RESUME_BOUNDARY_MESSAGE }), { status: 429 }));
       else reject(new Error('connection closed'));
     });
     expect(readActivity()).toMatchObject({ isLoading: false, historyCount: 1 });
@@ -929,7 +942,8 @@ describe('TabProvider session activity ownership', () => {
     expect(JSON.parse(screen.getByTestId('history-delivery').textContent!)).toEqual(['failed']);
     expect(screen.getByTestId('send-receipt')).toHaveTextContent('false');
     expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([failure === 'network-error']);
-    expect(screen.getByTestId('agent-error')).toHaveTextContent(failure === 'rejected' ? 'send rejected' : 'connection closed');
+    if (failure === 'rejected-boundary') expect(screen.getByTestId('agent-error').textContent).toBe(NATIVE_RESUME_BOUNDARY_MESSAGE);
+    else expect(screen.getByTestId('agent-error')).toHaveTextContent(failure === 'rejected' ? 'send rejected' : 'connection closed');
   });
 
   it('resends a local failure through ordinary send and replaces its failed bubble', async () => {
@@ -1094,6 +1108,40 @@ describe('TabProvider session activity ownership', () => {
     if (order === 'canonical-first') echo();
     expect(tab.historyMessages).toHaveLength(1);
     expect(tab.historyMessages[0]).toMatchObject({ content: 'image', attachments: [{ id: 'image-1', relativePath: 'attachments/test.png', previewUrl: 'data:image/png;base64,aW1hZ2U=' }] });
+  });
+
+  it.each([
+    ['pending-tab-a/picture.png', 'pending-tab-a'],
+    ['session-created/picture.png', 'session-created'],
+    ['pending-tab-ab/picture.png', 'session-created'],
+  ])('routes a quoted first send to the prepared Session while preserving the image owner for %s', async (relativePath, owner) => {
+    const sessionId = 'session-created';
+    let tab!: ReturnType<typeof useTabState>;
+    function SendProbe() {
+      const value = useTabState();
+      useEffect(() => { tab = value; }, [value]);
+      return <Probe />;
+    }
+    tauriHarness.proxyFetch.mockImplementation(async () => Response.json({ success: true }));
+    const props = { tabId: 'tab-a', agentDir: '/tmp/workspace', claimSessionOpeningTransition: allowSessionOpening };
+    const view = render(<TabProvider {...props} sessionId="pending-tab-a" sidecarConfigDisposition="pending"><SendProbe /></TabProvider>);
+    view.rerender(<TabProvider {...props} sessionId={sessionId} sidecarConfigDisposition="push"><SendProbe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2 });
+    const sessionQuotes = [{ kind: 'session' as const, sessionId: 'quoted-session', title: 'Source' }];
+    await act(async () => {
+      await tab.sendMessage('compare', [{
+        id: 'picture', source: 'attachment_ref', relativePath, preview: '',
+        file: new File([], 'picture.png', { type: 'image/png' }),
+      }], undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined, sessionQuotes);
+    });
+    const send = vi.mocked(sessionSidecarFetch).mock.calls.find(call => call[2] === '/chat/send');
+    expect(send?.slice(0, 2)).toEqual([sessionId, { type: 'tab', id: 'tab-a' }]);
+    expect(JSON.parse(String(send?.[3]?.body))).toMatchObject({
+      sessionId: owner, sessionQuotes,
+      images: [{ kind: 'attachment_ref', id: 'picture', relativePath }],
+    });
   });
 
   it('keeps pending image previews on their own message when full cold history replays older users first', async () => {
@@ -1897,6 +1945,109 @@ describe('TabProvider session activity ownership', () => {
       resolveAdoption(true);
     });
     await waitFor(() => expect(readActivity().sessionId).toBe('real-delayed-upgrade'));
+  });
+
+  it.each(['later refresh', 'desktop edit', 'reconnect', 'edit after reconnect', 'edit during restore'] as const)(
+    'keeps the latest Session selection across a pending config read and %s', async scenario => {
+      const sessionId = 'config-race';
+      let tab!: ReturnType<typeof useTabState>;
+      function ConfigProbe() {
+        const value = useTabState();
+        useLayoutEffect(() => { tab = value; }, [value]);
+        return null;
+      }
+      const snapshot = (model: string, revision: number) => ({
+        id: sessionId, agentDir: '/tmp/workspace', title: 'History', runtime: 'dsh',
+        runtimeSource: 'integrated' as const, model, transcriptFormat: 2 as const,
+        configSnapshotAt: new Date(revision).toISOString(), createdAt: '', lastActiveAt: '',
+      });
+      const reply = (model: string, revision: number) => Response.json({
+        success: true, session: { ...snapshot(model, revision), snapshotRevision: 1, messages: [] },
+      });
+      tauriHarness.proxyFetch.mockResolvedValueOnce(reply('initial', 1));
+      render(<TabProvider tabId="config" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening}><ConfigProbe /></TabProvider>);
+      await waitFor(() => expect(tab.sessionMeta?.model).toBe('initial'));
+
+      let finish!: (value: Response) => void;
+      tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const refresh = () => emit('chat:session-config-changed', { sessionId }, { sessionId });
+      if (scenario === 'edit during restore') {
+        act(() => { void tab.retryCurrentSessionRestore(); });
+      } else {
+        refresh();
+      }
+      await waitFor(() => expect(finish).toBeDefined());
+      if (scenario === 'reconnect' || scenario === 'edit after reconnect') {
+        // An IM model switch does not bump the transcript revision.
+        act(() => {
+          sseHarness.state.statusHandler?.('disconnected');
+          sseHarness.state.generation++;
+          sseHarness.state.statusHandler?.('connected');
+        });
+        emit('chat:init', { sessionId, transcriptFormat: 2, snapshotRevision: 1, sessionState: 'idle' });
+      }
+      if (scenario === 'later refresh') {
+        tauriHarness.proxyFetch.mockResolvedValueOnce(reply('selected', 3));
+        refresh();
+      } else if (scenario !== 'reconnect') {
+        act(() => tab.setSessionMeta(snapshot('selected', 3)));
+      }
+      if (scenario !== 'reconnect') await waitFor(() => expect(tab.sessionMeta?.model).toBe('selected'));
+      await act(async () => finish(reply('from-im', 2)));
+      expect(tab.sessionMeta?.model).toBe(scenario === 'reconnect' ? 'from-im' : 'selected');
+      expect(tab.isSessionLoading).toBe(false);
+    },
+  );
+
+  it.each(['accepted', 'rejected', 'lost'])('keeps pending images and bulk-close protection across birth and reconnect (%s)', async outcome => {
+    let blocked = () => false;
+    let tab!: ReturnType<typeof useTabState>;
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => url.endsWith('/chat/send')
+      ? new Promise<Response>(resolve => { finish = resolve; })
+      : Response.json({ success: true, session: { id: 'real-birth', runtime: 'builtin', agentDir: '/tmp/workspace',
+          messages: [], transcriptFormat: 2, snapshotRevision: 3, liveSessionState: 'idle' } }));
+    function Capture() {
+      const state = useTabState();
+      useLayoutEffect(() => { tab = state; });
+      return null;
+    }
+    function Owner() {
+      const [id, setId] = useState('pending-birth');
+      return <TabProvider tabId="birth" agentDir="/tmp/workspace" sessionId={id}
+        onSessionIdChange={next => { flushSync(() => setId(next)); return true; }}
+        claimSessionOpeningTransition={allowSessionOpening}><Capture /></TabProvider>;
+    }
+    render(<BulkCloseContext.Provider value={test => {
+      blocked = test;
+      return () => { blocked = () => false; };
+    }}><Owner /></BulkCloseContext.Provider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    act(() => { void tab.sendMessage('first', [{
+      id: 'picture', file: new File([], 'image.png', { type: 'image/png' }), preview: 'local-image',
+    }]); });
+    expect(blocked()).toBe(true);
+    if (outcome !== 'accepted') {
+      act(() => {
+        sseHarness.state.statusHandler?.('disconnected');
+        sseHarness.state.generation++;
+        sseHarness.state.statusHandler?.('connected');
+      });
+      emit('chat:init', { sessionId: 'real-birth', transcriptFormat: 2, snapshotRevision: 3 });
+    }
+    emit('chat:system-init', { sessionId: 'real-birth', info: { model: 'model-a' },
+      ...(outcome === 'accepted' ? {} : { snapshotRevision: 3 }) });
+    await waitFor(() => expect(tab.sessionId).toBe('real-birth'));
+    expect(blocked()).toBe(true);
+    expect(tab.historyMessages[0]?.attachments?.[0]?.previewUrl).toBe('local-image');
+    await act(async () => finish(Response.json({ success: outcome === 'accepted' },
+      { status: outcome === 'lost' ? 400 : 200 })));
+    if (outcome !== 'accepted') {
+      expect(tab.historyMessages[0]?.deliveryStatus).toBe('failed');
+      expect(tab.historyMessages[0]?.attachments?.[0]?.previewUrl).toBe('local-image');
+      expect(blocked()).toBe(true);
+    }
   });
 
   it('loads the frozen metadata for an SSE-native birth after App adopts its id', async () => {
@@ -3732,6 +3883,68 @@ describe('TabProvider question receipts and Task history ownership', () => {
     const payload = JSON.parse(tauriHarness.proxyFetch.mock.calls.at(-1)![1].body as string);
     expect(payload).toEqual({ requestId: 'q1', answers: { '0': 'Yes' } });
   });
+  it('preserves an unsent image when settings materialize the pending session', async () => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    tauriHarness.proxyFetch.mockResolvedValueOnce(Response.json({ success: false, error: 'rejected' }));
+    await act(async () => {
+      await get().sendMessage('image', [{ id: 'original', file: new File([], 'test.png'), preview: 'preview' }]);
+    });
+    expect(get().historyMessages[0]?.deliveryStatus).toBe('failed');
+    const options = { sidecarAlreadyMigrated: true, expectedSourceSessionId: 'pending-receipt' };
+    await act(async () => {
+      expect(await get().adoptMigratedSession('materialized', options)).toBe(true);
+      expect(await get().adoptMigratedSession('obsolete', options)).toBe(false);
+    });
+    expect(get().sessionId).toBe('materialized');
+    expect(get().historyMessages[0]).toMatchObject({ deliveryStatus: 'failed', attachments: [{ id: 'original' }] });
+  });
+
+  it.each(['added', 'started', 'cancelled'])('honors queue:%s before a lost response for the same request', async event => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    let receipt!: Promise<boolean>;
+    act(() => { receipt = get().sendMessage('queued'); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const { clientRequestId } = JSON.parse(tauriHarness.proxyFetch.mock.calls.at(-1)![1].body as string);
+    const identity = { clientRequestId, queueId: 'confirmed', sessionId: 'pending-receipt' };
+    emit('queue:added', { ...identity, messageText: 'queued' });
+    if (event !== 'added') emit(`queue:${event}`, identity);
+    await act(async () => {
+      finish(Response.json({ success: false }, { status: 400 }));
+      expect(await receipt).toBe(true);
+    });
+    expect(get().historyMessages).toHaveLength(0);
+    expect(get().queuedMessages.map(row => row.queueId)).toEqual(event === 'added' ? ['confirmed'] : []);
+    expect(get().agentError).toBeNull();
+  });
+
+  it('does not transfer an in-flight image preview to a replacement Session', async () => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    let receipt!: Promise<boolean>;
+    act(() => {
+      receipt = get().sendMessage('image', [{
+        id: 'old-image', file: new File([], 'test.png', { type: 'image/png' }), preview: 'data:image/png;base64,aW1hZ2U=',
+      }]);
+    });
+    expect(get().historyMessages[0]?.attachments?.[0]?.id).toBe('old-image');
+    await act(async () => { await get().adoptMigratedSession('next-session', { sidecarAlreadyMigrated: true }); });
+    emit('chat:init', { sessionId: 'next-session', transcriptFormat: 2 });
+    emit('chat:transcript-operation', { sessionId: 'next-session', operation: { kind: 'message-create', message: {
+      id: 'new-user', role: 'user', content: 'text only', timestamp: new Date(0).toISOString(),
+      metadata: { source: 'desktop', clientRequestId: 'new-request' },
+    } } });
+    await act(async () => { finish(Response.json({ success: true })); await receipt; });
+    expect(get().historyMessages.map(row => row.id)).toEqual(['new-user']);
+    expect(get().historyMessages[0]?.attachments?.length ?? 0).toBe(0);
+  });
+
   it('does not dismiss a new question with an old successful receipt', async () => {
     const { get } = capture();
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());

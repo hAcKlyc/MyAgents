@@ -9,7 +9,7 @@ it("preserves pending birth but drops the restored contract on explicit reset an
   input.current = { clearQueryContext };
   const { rerender } = renderHook(
     ({ sessionId, discussionId }) =>
-      useChatDraftScope(sessionId, discussionId, input),
+      useChatDraftScope(sessionId, discussionId, input, false),
     {
       initialProps: {
         sessionId: "pending-tab",
@@ -24,5 +24,18 @@ it("preserves pending birth but drops the restored contract on explicit reset an
   rerender({ sessionId: "pending-reset", discussionId: "new-discussion" });
   clearQueryContext.mockClear();
   rerender({ sessionId: "reset-session", discussionId: undefined });
+  expect(clearQueryContext).toHaveBeenCalledTimes(1);
+});
+
+it("drops pending attachments when a new conversation restores its own baseline", () => {
+  const clearQueryContext = vi.fn();
+  const input = { current: { clearQueryContext } };
+  const { rerender } = renderHook(
+    ({ id, restoring }) => useChatDraftScope(id, undefined, input, restoring),
+    { initialProps: { id: "pending-tab", restoring: false } },
+  );
+  rerender({ id: "pending-tab", restoring: true });
+  rerender({ id: "replacement", restoring: true });
+  rerender({ id: "replacement", restoring: false });
   expect(clearQueryContext).toHaveBeenCalledTimes(1);
 });

@@ -10,7 +10,6 @@ pub mod browser_identity_store;
 pub mod browser_resource;
 pub mod browser_runtime_authority;
 pub mod cli;
-pub mod cliproxy;
 mod commands;
 mod system_cli_update;
 pub mod config_io;
@@ -495,6 +494,8 @@ pub fn run() {
             browser_resource::cmd_browser_resource_maintain,
             // Updater commands
             updater::check_and_download_update,
+            updater::fetch_release_history,
+            updater::available_update_version,
             updater::restart_app,
             updater::test_update_connectivity,
             updater::check_pending_update,
@@ -537,13 +538,6 @@ pub fn run() {
             grok_auth::cmd_grok_verify_account,
             grok_auth::cmd_grok_fetch_models,
             grok_auth::cmd_grok_logout,
-            cliproxy::cmd_cliproxy_status,
-            cliproxy::cmd_cliproxy_connect,
-            cliproxy::cmd_cliproxy_cancel,
-            cliproxy::cmd_cliproxy_disconnect,
-            cliproxy::cmd_cliproxy_retry_cleanup,
-            cliproxy::cmd_cliproxy_models,
-            cliproxy::cmd_cliproxy_check_update,
             tokendance::cmd_tokendance_auth_open,
             tokendance::cmd_tokendance_auth_status,
             tokendance::cmd_tokendance_auth_close,
@@ -684,6 +678,7 @@ pub fn run() {
             im::team_ai::sync_defaults::cmd_sync_agent_im_defaults,
             im::commands::cmd_agent_status,
             im::commands::cmd_all_agents_status,
+            im::commands::cmd_reconcile_agent_heartbeat,
             im::commands::cmd_update_agent_config,
             im::primary_session::cmd_ensure_primary_session,
             im::primary_session::cmd_list_agent_private_im_candidates,
@@ -839,6 +834,7 @@ pub fn run() {
             task::cmd_task_trigger_validate,
             task::cmd_task_trigger_test,
             task::cmd_task_check_now,
+            task::cmd_task_run,
             task::cmd_task_run_now,
             task::cmd_task_reset_checkpoint,
             task::cmd_task_update,
@@ -1189,6 +1185,7 @@ pub fn run() {
             // NSWindow exists. Do not seed Wry's separate draw-time inset here.
             #[cfg(target_os = "macos")]
             let main_window_builder = main_window_builder
+                .accept_first_mouse(true)
                 .hidden_title(true)
                 .title_bar_style(tauri::TitleBarStyle::Overlay);
 
@@ -1249,7 +1246,6 @@ pub fn run() {
             // this lock handles the "build script killed + macOS restarted" case via PID.
             let lock_state = app_dirs::acquire_lock();
             let had_prior_instance = lock_state.had_prior_instance();
-            cliproxy::initialize(app.handle().clone(), had_prior_instance);
             let spill_manager = app
                 .state::<Arc<proxy_spill::ProxySpillManager>>()
                 .inner()
@@ -1920,9 +1916,6 @@ pub fn run() {
                             false
                         }
                     };
-                    if let Err(error) = tauri::async_runtime::block_on(cliproxy::shutdown()) {
-                        ulog_error!("[cliproxy] shutdown failed code={}", error.code);
-                    }
                     if let Some(manager) = document_processing::global() {
                         if let Err(error) = manager.shutdown() {
                             ulog_error!(

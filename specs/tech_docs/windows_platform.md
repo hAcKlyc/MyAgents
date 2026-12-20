@@ -23,7 +23,6 @@
 
 - Windows PowerShell 使用 .NET Framework `File.SetAccessControl`；PowerShell Core 使用 `FileSystemAclExtensions.SetAccessControl`。
 - 失败时脚本只输出单行 ASCII 异常类型与 HRESULT，Rust 不记录原始 CLIXML、路径或凭据内容。
-- CLIProxy 私有目录使用原生 `SetFileSecurityW` 的 DACL 封装，其继承规则不同，与上述凭据文件分开维护。
 
 ### 进程编码与 BOM
 

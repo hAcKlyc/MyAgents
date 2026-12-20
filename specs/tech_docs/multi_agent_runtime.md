@@ -151,6 +151,9 @@ Codex 使用 JSON-RPC 2.0 `app-server`，同一活跃进程跨轮复用，进程
 - 托管 Provider 的可执行前提为「已启用、安装可用、鉴权有效」，不要求模型目录非空。目录属于 ConfigProvider 临时发现状态：同安装/账号刷新失败保留上次结果，身份变化清空旧目录；未选具体模型时仍可创建新会话（冻结托管绑定、`runtimeSource` 与 `codex-sub`，由 `app-server` 采用原生默认模型），仅选中具体模型时冻结模型与 `providerExecutionIdentity`。
 - Agent 设置将托管 Codex 的具体模型、权限与推理强度写入 `runtimeConfig`，工具选择沿用 Agent MCP 配置。新建桌面会话省略 `model` 时继承 Agent，传 `null` 时由 CLI 选默认模型，传具体 ID 时冻结模型；切换模型保留仍受支持的推理档位（目录缺失时保留现值）。
 - 推理强度存储保留原始字符串及 `default` 哨兵，不对未来档位做固定枚举过滤。系统 Codex 清除已下发覆盖时必须显式下发默认档位（优先原生配置，其次模型目录；省略字段会保留旧值；无法确定默认值时返回可操作错误）。
+- 托管与系统 Codex 的速度独立于推理强度。`initialize` 握手确认进程版本支持逐轮覆盖（目前以已核验的 0.171 为保守下限）后，从当前模型的 `serviceTiers` 读取加速档位。忽略旧版 `additionalSpeedTiers`，不把原生 `defaultServiceTier` 当作产品默认值。没有可信版本时隐藏加速选项，标准保持旧协议，无法覆盖旧 CLI 的线程默认值。
+- 默认模型的能力以原生配置为准。临时目录进程在缓存未命中且支持逐轮速度时并行读取 `config/read` 与 `model/list`。活动进程复用启动配置，跟随系统 CLI 的会话优先采用线程实际模型。原生默认模型不在目录中或配置读取失败时，不借用其他模型的加速能力。
+- 桌面消息在入队时固定速度，首轮和后续 `turn/start` 均通过 `serviceTierForTurn` 显式传 `default` 或本进程模型支持的 ID，例如 `priority`。已选加速但无法确认支持时阻止该次请求，提示切回标准或刷新目录。`turn/steer` 不变。速度不改原生配置、不更新线程默认值、不重启进程。
 - 系统 Codex 使用同一可执行文件、工作目录和环境运行 `codex mcp list --json` 判定原生有效服务名；追加项经独立启动参数传入，遇名称冲突或目录不可确认时在对应工具行发布跳过原因。
 
 #### 权限、沙箱与关联目录
@@ -330,6 +333,8 @@ Codex 进程退出必须清空当前可调用工具目录，但不改写会话�
 
 Codex 模型与推理档位均来自原生分页 `model/list`：已有会话查询自身活跃 `app-server`，无活跃会话时才临时启动已安装 CLI 查询并按「来源 + 可执行文件修订 + 原生 home + PATH」缓存 5 分钟。Rust 安装探测以规范路径、mtime 与大小生成不透明 revision（系统 Codex 额外纳入原生 `auth.json` 元数据），revision 变化即清缓存，同安装刷新失败保留上次结果。
 
+当 Codex 查询期间同一会话有新进程接管，Sidecar 等待启动完成，丢弃旧目录并返回 HTTP 409 和 `catalog_invalidated`。Chat 仅在原请求仍有效时重查一次。切换会话、Runtime 或来源导致的 `session_changed` 不触发重查。模型列表按会话、Runtime、来源和安装修订隔离。
+
 DSH、Codex 与 Antigravity 共用 `runtimeSupportsPrewarm()`。DSH 压缩走 `session/compact`；无独立块生命周期的 reasoning 增量由 Host 补齐起止边界，保持与正文/工具的正确顺序。
 
 ## 9. Context 用量
@@ -347,13 +352,13 @@ Context 指示器展示最近一次主模型 API 调用的输入侧占用，而�
 
 外部 adapter 仅在 `UnifiedEvent` 显式携带 `contextOccupiedTokens` 时才广播上下文用量，缺失时宁可不展示，不拿累计值猜测。轮次结束时的快照同步写入 Session 元数据供重开恢复，并校验来源与当前 Runtime 一致。
 
-原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。
+原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。Antigravity 的手输 `/compact` 经普通 ACP `session/prompt` 交给 CLI 解析，遵循[原生命令输入规则](system_reminder_protocol.md#捕获时机与原生命令)，不声明独立压缩 API 能力。
 
 ## 10. 安全与日志边界
 
 - 二进制、RPC schema 与 CLI 参数必须以当前安装版本的类型或生成物为准，不凭记忆维护；
 - prompt、工具增量、原始 NDJSON / JSON-RPC、Provider 错误正文与密钥禁止写入常规日志，仅记录长度、哈希、枚举与不可逆摘要；
-- 外部 watchdog 只监控活跃轮次与未完成发送，不干扰合法空闲或预热进程；
+- 外部 watchdog 只监控活跃轮次与未完成发送。普通静默预算为 10 分钟，存在可验证的异步工作时延长至 60 分钟，工作结束后恢复默认值。超时清理进程时，宿主保留 `watchdog_timeout` 原因，确认退出后仅将尚未完成的轮次结算为失败，保留部分输出。进程清理产生的取消或退出事件不得将其改记为用户停止。诊断记录最后活动类型、有效静默时长、超时预算和异步工作状态。
 - 路径、附件、MCP 模板与子进程环境统一使用共享安全 helper；
 - restore、pre-warm、send 三个入口均校验 Runtime 一致性，防止跨 Runtime 混入原生历史；
 - 外部终态只认 adapter 的真实成功结果，Task / Goal / Heartbeat 严禁复用旧助手文本。

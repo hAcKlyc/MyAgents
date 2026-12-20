@@ -1,3 +1,4 @@
+import { codexTierAfterModelChange } from './codexSpeed';
 import { parseAgentRuntimePreference, resolveAgentRuntimePreference, runtimeTypeForAgentRuntimePreference, type AgentRuntimePreference } from './integrated-runtimes/identity';
 import type { AgentConfig } from './types/agent';
 import { buildRuntimeChangePatch, getDefaultRuntimePermissionMode, projectPermissionModeForRuntime, type RuntimeConfig, type RuntimeModelInfo, type RuntimeSource, type RuntimeType } from './types/runtime';
@@ -24,7 +25,7 @@ export type AgentConfigMutation = Partial<Omit<AgentConfig, 'id'>> & {
     fields: Partial<RuntimeConfig>;
     modelCatalog?: readonly RuntimeModelInfo[];
   };
-  runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity & { modelCapabilities?: ModelReasoningCapabilities };
+  runtimeBackedProviderSelection?: RuntimeBackedProviderIdentity & { modelCapabilities?: ModelReasoningCapabilities & Pick<RuntimeModelInfo, 'serviceTiers'> };
 };
 
 export function resolveAgentConfigMutation(current: AgentConfig, mutation: AgentConfigMutation): Partial<Omit<AgentConfig, 'id'>> {
@@ -41,6 +42,9 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
     const priorEffort = previous?.family === 'managed-provider' ? current.runtimeConfig?.reasoningEffort : undefined;
     Object.assign(patch, agentDefaultsForRuntimeBackedProvider(runtimeBackedProviderSelection, current.runtimeConfig, {
       permissionMode: mutation.permissionMode,
+      codexServiceTier: previous?.family === 'managed-provider' && current.runtimeConfig?.codexServiceTier
+        ? codexTierAfterModelChange(current.runtimeConfig.codexServiceTier, modelCapabilities)
+        : undefined,
       reasoningEffort: mutation.reasoningEffort ?? (modelCapabilities ? reasoningEffortAfterModelChange(priorEffort, modelCapabilities) : undefined),
     }));
     delete patch.reasoningEffort;
@@ -80,6 +84,10 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
     const base = Object.hasOwn(patch, 'runtimeConfig') ? patch.runtimeConfig : current.runtimeConfig;
     const { fields, modelCatalog } = runtimeConfigPatch;
     patch.runtimeConfig = { ...base, ...fields };
+    if (base?.codexServiceTier && Object.hasOwn(fields, 'model') && fields.codexServiceTier === undefined) {
+      const target = modelCatalog?.find(item => fields.model ? item.value === fields.model : item.isDefault);
+      patch.runtimeConfig.codexServiceTier = codexTierAfterModelChange(base.codexServiceTier, target);
+    }
     if (modelCatalog && Object.hasOwn(fields, 'model') && !Object.hasOwn(fields, 'reasoningEffort')) {
       const selected = modelCatalog.find(item => fields.model ? item.value === fields.model : item.isDefault);
       const legacyEffort = runtimeConfigPatch.preference.id === 'antigravity'

@@ -619,6 +619,20 @@ export const InfoIcon = createAppIcon('info', (
     <circle cx="10" cy="6.65" r="0.95" fill="currentColor" stroke="none" />
   </>
 ));
+export const QuestionMarkIcon = createAppIcon('question-mark', (
+  <g transform="translate(1.75 1.75) scale(1.03125)">
+    <path d="M4.9 5.05C5.22 1.12 11.5 1.44 11.22 5.15C11.04 7.43 8 7.42 8 9.69" strokeWidth="1.95" />
+    <circle cx="8" cy="13.11" r="1.16" fill="currentColor" stroke="none" />
+  </g>
+));
+export const SparklesIcon = createAppIcon('sparkles', (
+  <>
+    <path d="M8.75 3.5c.85 5.05 1.95 6.15 6.5 7-4.55.85-5.65 1.95-6.5 7-.85-5.05-1.95-6.15-6.25-7 4.3-.85 5.4-1.95 6.25-7Z" />
+    <path d="M15.45 2.5v4.2m-2.1-2.1h4.2M4 15v2.5m-1.25-1.25h2.5" />
+  </>
+));
+export const EmptyCircleIcon = createAppIcon('empty-circle', <circle cx="10" cy="10" r="7" />);
+
 export const HelpIcon = createAppIcon('help', (
   <>
     <Tint d="M3.25 10a6.75 6.75 0 1 0 13.5 0a6.75 6.75 0 1 0-13.5 0z" />

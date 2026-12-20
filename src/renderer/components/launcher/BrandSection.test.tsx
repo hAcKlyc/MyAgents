@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { forwardRef, useImperativeHandle } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,7 +26,7 @@ const simpleInputHandle = vi.hoisted(() => ({
     clearedImages: 0,
   })),
   clearQueryContext: vi.fn(),
-      getQueryContext: vi.fn(() => ({})),
+  getQueryContext: vi.fn(() => ({})),
   getCurrentValue: vi.fn(() => ''),
   getImages: vi.fn(() => []),
 }));
@@ -50,18 +50,21 @@ const nativeFileDrop = vi.hoisted(() => ({
   unregisterZone: vi.fn(),
 }));
 
-const taskCenterMock = vi.hoisted(() => ({ available: false }));
+const taskCenterMock = vi.hoisted(() => ({ available: false, success: vi.fn(), warning: vi.fn() }));
 
 vi.mock('@/components/SimpleChatInput', () => ({
   default: forwardRef<
     SimpleChatInputHandle,
     {
       active?: boolean;
+      onSend: (text: string) => unknown;
+      cronModeEnabled?: boolean;
+      historyQuoteMode?: 'personal' | 'shared';
       onSlashAction?: (name: string) => void;
       showBuiltinSdkSlashCommands?: boolean;
     }
   >(function SimpleChatInputMock(
-    { active, onSlashAction, showBuiltinSdkSlashCommands },
+    { active, historyQuoteMode, onSlashAction, showBuiltinSdkSlashCommands, onSend, cronModeEnabled },
     _ref,
   ) {
     useImperativeHandle(_ref, () => simpleInputHandle, []);
@@ -69,9 +72,11 @@ vi.mock('@/components/SimpleChatInput', () => ({
       <div
         data-testid="launcher-input"
         data-active={String(active)}
+        data-scheduled={String(cronModeEnabled)}
+        data-quote-mode={historyQuoteMode}
         data-show-builtin-sdk-commands={String(showBuiltinSdkSlashCommands)}
       >
-        input
+        <button type="button" onClick={() => onSend("Scheduled")}>submit draft</button>
         <button type="button" onClick={() => onSlashAction?.('goal')}>
           open goal
         </button>
@@ -106,15 +111,19 @@ vi.mock('@/components/cron/CronTaskSettingsModal', () => ({
   default: ({
     isOpen,
     initialConfig,
+    onConfirm,
   }: {
     isOpen: boolean;
+    onConfirm: (config: { taskKind: string; executionTarget: string }) => void;
     initialConfig?: { taskKind?: string };
   }) =>
     isOpen ? (
       <div
         data-testid="cron-settings"
         data-task-kind={initialConfig?.taskKind}
-      />
+      >
+        <button type="button" onClick={() => onConfirm({ taskKind: 'cron', executionTarget: 'new_task' })}>stage schedule</button>
+      </div>
     ) : null,
 }));
 
@@ -123,9 +132,9 @@ vi.mock('./LauncherInputContextRow', () => ({
 }));
 
 vi.mock('@/components/task-center/ModeSegment', () => ({
-  default: ({ onChange }: { onChange: (mode: 'task' | 'thought') => void }) => (
-    <button type="button" onClick={() => onChange('thought')}>
-      thought mode
+  default: ({ onChange }: { onChange: (mode: 'chat' | 'record') => void }) => (
+    <button type="button" onClick={() => onChange('record')}>
+      record mode
     </button>
   ),
 }));
@@ -135,16 +144,28 @@ vi.mock('@/components/task-center/RecentThoughtsRow', () => ({
 }));
 
 vi.mock('@/components/task-center/ThoughtInput', () => ({
-  ThoughtInput: forwardRef<HTMLTextAreaElement>(function ThoughtInputMock() {
-    return <textarea aria-label="thought input" />;
-  }),
+  ThoughtInput: forwardRef<HTMLTextAreaElement, { onCreated: (note: { id: string; tags: string[] }) => void }>(
+    function ThoughtInputMock({ onCreated }, ref) {
+      return (
+        <textarea
+          ref={ref}
+          aria-label="record input"
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+              onCreated({ id: 'saved', tags: [] });
+            }
+          }}
+        />
+      );
+    },
+  ),
 }));
 
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({
     error: vi.fn(),
-    success: vi.fn(),
-    warning: vi.fn(),
+    success: taskCenterMock.success,
+    warning: taskCenterMock.warning,
   }),
 }));
 
@@ -212,6 +233,51 @@ describe('BrandSection', () => {
     nativeFileDrop.registerZone.mockClear();
     nativeFileDrop.unregisterZone.mockClear();
     taskCenterMock.available = false;
+    taskCenterMock.success.mockClear();
+  });
+
+  it('enables the launcher history picker only for an active personal desktop destination', () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    try {
+      const view = renderBrandSection();
+      expect(screen.getByTestId('launcher-input')).toHaveAttribute('data-quote-mode', 'personal');
+      view.unmount();
+      for (const props of [
+        { selectedProject: null },
+        { selectedProject: { ...project, purpose: 'team-ai' as const } },
+        { isActive: false },
+      ]) {
+        const hidden = renderBrandSection(props);
+        expect(screen.getByTestId('launcher-input')).not.toHaveAttribute('data-quote-mode');
+        hidden.unmount();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps a rejected schedule and unstages it after creation', async () => {
+    const onSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    renderBrandSection({ onSend });
+    fireEvent.click(screen.getByText('open goal'));
+    fireEvent.click(screen.getByText('stage schedule'));
+    const input = screen.getByTestId('launcher-input');
+    fireEvent.click(screen.getByText('submit draft'));
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    expect(input).toHaveAttribute('data-scheduled', 'true');
+    fireEvent.click(screen.getByText('submit draft'));
+    await waitFor(() => expect(input).toHaveAttribute('data-scheduled', 'false'));
+  });
+
+  it('prevents replacing a quoted draft with a prompt-only schedule', () => {
+    simpleInputHandle.getQueryContext.mockReturnValueOnce({
+      sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier chat' }],
+    });
+    renderBrandSection();
+    fireEvent.click(screen.getByText('open goal'));
+    fireEvent.click(screen.getByText('stage schedule'));
+    expect(taskCenterMock.warning).toHaveBeenCalledWith(i18n.t('launcher:toasts.quoteWithSchedule'));
+    expect(screen.getByTestId('cron-settings')).toBeVisible();
   });
 
   it('routes native file paths dropped on the task input to the existing input import pipeline', () => {
@@ -264,7 +330,7 @@ describe('BrandSection', () => {
       type: 'application/pdf',
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'thought mode' }));
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
 
     expect(nativeFileDrop.options?.enabled).toBe(false);
     expect(input).toHaveAttribute('data-active', 'false');
@@ -343,6 +409,22 @@ describe('BrandSection', () => {
       'data-show-builtin-sdk-commands',
       expected,
     );
+  });
+
+  it.each([
+    ['zh-CN', '已保存到「记录」'],
+    ['en-US', 'Saved to Records.'],
+  ])('names Records after saving and keeps the launcher ready for another note (%s)', async (language, message) => {
+    await i18n.changeLanguage(language);
+    taskCenterMock.available = true;
+    const onOpenRecord = vi.fn();
+    renderBrandSection({ onOpenRecord });
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
+    const input = screen.getByRole('textbox', { name: 'record input' });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    expect(taskCenterMock.success).toHaveBeenCalledWith(message);
+    expect(onOpenRecord).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
   });
 
   it('renders the no-provider CTA in English when the UI language is English', async () => {

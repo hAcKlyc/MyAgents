@@ -1,5 +1,5 @@
 import {
-  isNetworkReference,
+  isNetworkReference, agentReference, NetworkProtocolError,
   parseAgentReference,
   parseSessionReference,
   type SourceRequest,
@@ -7,6 +7,7 @@ import {
 
 export const AGENT_NETWORK_TARGET_FIELDS = {
   "agent/show": "agentId",
+  "session/search": "agentId",
   "session/list": "agentId",
   "session/start": "agentId",
   "session/get": "sessionId",
@@ -21,7 +22,12 @@ export function networkAddress(
   payload: Record<string, unknown>,
 ) {
   if (!(route in AGENT_NETWORK_TARGET_FIELDS)) return null;
-  const key =
+  if (route === "session/search" && typeof payload.sessionId === "string" && typeof payload.agentId === "string"
+    && (isNetworkReference(payload.sessionId) || isNetworkReference(payload.agentId))) {
+    if (agentReference(parseSessionReference(payload.sessionId)) !== payload.agentId)
+      throw new NetworkProtocolError("INVALID_REFERENCE", "Agent and Session must identify the same target.");
+  }
+  const key = route === "session/search" && payload.sessionId !== undefined ? "sessionId" :
     AGENT_NETWORK_TARGET_FIELDS[
       route as keyof typeof AGENT_NETWORK_TARGET_FIELDS
     ];
@@ -35,6 +41,7 @@ export function networkAddress(
     ".",
   ) as SourceRequest["operation"]["method"];
   const reference =
+    (method === "session.search" && key === "agentId") ||
     method === "agent.show" ||
     method === "session.list" ||
     method === "session.start"

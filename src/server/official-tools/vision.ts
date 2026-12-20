@@ -27,7 +27,6 @@ import {
 import { processImage } from '../utils/imageResize';
 import { applyContextWindowSuffixForContextLength } from '../utils/model-capabilities';
 import { createGuardedSdkQuery } from '../utils/sdk-child-launch-guard';
-import { getPreparedModelPolicy, getPreparedSdkSystemPrompt, prepareProviderBinding, type PreparedProvider } from '../utils/managed-proxy-binding';
 import { sdkSubprocessUserMessage } from '../utils/sdk-subprocess-diagnostics';
 import type { ResolvedImagePayload } from '../runtimes/types';
 import type { SessionMetadata } from '../types/session';
@@ -180,8 +179,7 @@ function materializeVisionProviderEnv(
   const env = resolveProviderEnv(providerId, config, model);
   const provider = findEffectiveProvider(providerId, config);
   if (provider?.type === 'subscription') {
-    // Native Anthropic has no materialized credentials; managed subscriptions
-    // must preserve the resolver's execution reference for async preparation.
+    // Native Anthropic uses SDK auth. Grok carries its host-owned OAuth reference.
     return env ?? {};
   }
   if (provider?.type === 'api' && !env) {
@@ -381,16 +379,14 @@ async function runVisionQuery(args: {
     ? startOneShotBridge(args.providerEnv, args.model, `official-vision:${args.providerEnv.baseUrl ?? args.providerId}`, undefined, requestConversationId)
     : null;
   const controller = new AbortController();
-  let prepared: PreparedProvider | undefined;
   const deadline = setTimeout(() => controller.abort(), remainingMs(args.deadlineMs));
   try {
-    prepared = await prepareProviderBinding({ providerEnv: args.providerEnv, model: args.model, controller });
-    await prepared.beforeTurn();
-    return await runVisionQueryInner({ ...args, conversationId: requestConversationId, providerEnv: prepared.providerEnv, bridgeToken: bridge?.token, controller, prepared });
+    return await runVisionQueryInner({
+      ...args, conversationId: requestConversationId, bridgeToken: bridge?.token, controller,
+    });
   } finally {
     clearTimeout(deadline);
     controller.abort();
-    await prepared?.release().catch(() => console.warn('[cliproxy] Vision binding release was not confirmed'));
     bridge?.release();
   }
 }
@@ -406,7 +402,6 @@ async function runVisionQueryInner(args: {
   conversationId?: string;
   bridgeToken?: string;
   controller: AbortController;
-  prepared: PreparedProvider;
 }): Promise<string> {
   const sessionId = randomUUID();
   const abortController = args.controller;
@@ -467,14 +462,13 @@ async function runVisionQueryInner(args: {
       allowDangerouslySkipPermissions: true,
       pathToClaudeCodeExecutable: cliPath,
       env,
-      systemPrompt: getPreparedSdkSystemPrompt(args.providerEnv, SYSTEM_PROMPT),
+      systemPrompt: SYSTEM_PROMPT,
       includePartialMessages: false,
       persistSession: false,
       mcpServers: {},
       tools: [],
       model: launchModel,
       abortController,
-      ...(getPreparedModelPolicy(args.providerEnv) ? { thinking: { type: getPreparedModelPolicy(args.providerEnv)!.thinking ? 'adaptive' as const : 'disabled' as const } } : {}),
     },
   }));
 
@@ -487,10 +481,7 @@ async function runVisionQueryInner(args: {
   });
 
   try {
-    return await Promise.race([extractVisionText(visionQuery, args.providerEnv?.endpointSource ? args.prepared : undefined), timeoutPromise]);
-  } catch (error) {
-    await args.prepared.reportTerminal(false);
-    throw error;
+    return await Promise.race([extractVisionText(visionQuery), timeoutPromise]);
   } finally {
     if (timeout) clearTimeout(timeout);
     if (!abortController.signal.aborted) abortController.abort();
@@ -498,9 +489,8 @@ async function runVisionQueryInner(args: {
   }
 }
 
-async function extractVisionText(visionQuery: AsyncIterable<unknown>, prepared?: PreparedProvider): Promise<string> {
+async function extractVisionText(visionQuery: AsyncIterable<unknown>): Promise<string> {
   let lastText = '';
-  let success = false;
   for await (const message of visionQuery) {
     if (!message || typeof message !== 'object') continue;
     const record = message as Record<string, unknown>;
@@ -508,18 +498,11 @@ async function extractVisionText(visionQuery: AsyncIterable<unknown>, prepared?:
       const text = textFromContent((record.message as { content?: unknown } | undefined)?.content);
       if (text) lastText = text;
     } else if (record.type === 'result') {
-      success = record.subtype === 'success';
-      await prepared?.reportTerminal(success);
-      if (prepared && !success) throw new VisionToolError('Vision model request did not complete.', 502);
       const messages = (record as { messages?: Array<{ role?: string; content?: unknown }> }).messages;
       const assistant = messages?.filter(m => m.role === 'assistant').pop();
       const text = textFromContent(assistant?.content);
       if (text) lastText = text;
     }
-  }
-  if (prepared && !success) {
-    await prepared.reportTerminal(false);
-    throw new VisionToolError('Vision model request did not complete.', 502);
   }
   if (!lastText.trim()) throw new VisionToolError('Vision model returned no text.', 502);
   return lastText.trim();

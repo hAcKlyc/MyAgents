@@ -84,6 +84,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     updatePreparing: false,
     onCheckForUpdate: vi.fn(async () => 'up-to-date' as const),
     onRestartAndUpdate: vi.fn(),
+    onOpenReleaseNotes: vi.fn(),
   };
   return {
     launcher: {

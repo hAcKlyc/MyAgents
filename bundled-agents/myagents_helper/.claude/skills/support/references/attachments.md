@@ -15,20 +15,20 @@
 
 ## 取证
 
-先从诊断信封拿到实际 Workspace 与 Session ID，再在对应位置检查；不要把小助理自己的 cwd 当成用户 Workspace。
+先从诊断信息核对实际 Workspace 与 Session ID，再在对应位置检查；不要把小助理自己的 cwd 当成用户 Workspace。
 
 ```bash
-find <HOME>/.myagents/generated/tool-attachments/<session-id> -maxdepth 3 -type f 2>/dev/null | tail -40
-find <absolute-workspace-path>/myagents_files -maxdepth 4 -type f 2>/dev/null | tail -40
-rg -n "tool-attachment|ToolAttachment|chat:tool-attachment-update|pendingId|imageGeneration|image_generation|savedPath|sourcePath|ToolAttachmentGallery|myagents-resource://|myagents://|error://|rejected_path|too_large|unsupported_url" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -200
-rg -n "\\[AppErrorBoundary\\]|\\[REACT\\] \\[ERROR\\]" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -80
+find "./generated/tool-attachments/<session-id>" -maxdepth 3 -type f 2>/dev/null | node .claude/skills/support/scripts/redact-log-output.mjs | tail -40
+find "<absolute-workspace-path>/myagents_files" -maxdepth 4 -type f 2>/dev/null | node .claude/skills/support/scripts/redact-log-output.mjs | tail -40
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "tool-attachment|ToolAttachment|chat:tool-attachment-update|pendingId|imageGeneration|image_generation|savedPath|sourcePath|ToolAttachmentGallery|myagents-resource://|myagents://|error://|rejected_path|too_large|unsupported_url" | tail -200
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "\\[AppErrorBoundary\\]|\\[REACT\\] \\[ERROR\\]" | tail -80
 ```
 
 只记录：相对路径/脱敏路径、文件名、大小、MIME、Session/turn/tool/pending ID 和错误类别。
 
 ## 分界判断
 
-- tool result 只有文本路径、没有 attachment 事件：Runtime adapter 的提取/归一化问题。
+- 仅返回文本路径的工具不一定产生附件。对支持的工具输出先核对来源文件和适配层提取结果，再查展示。
 - 有 placeholder、没有 update：异步保存、pendingId 匹配或 update SSE 问题。
 - 有 update、磁盘无文件：下载/复制/路径安全/大小限制失败。
 - 文件存在、registry/endpoint 读不到：Session owner、ref 注册、CORS/CSP 或 Sidecar 生命周期问题。
@@ -39,7 +39,7 @@ rg -n "\\[AppErrorBoundary\\]|\\[REACT\\] \\[ERROR\\]" ./logs/unified-*.log | no
 
 ## 验证与报告
 
-修复后必须用原工具、原 Runtime、同一类文件重新生成一次，并确认 placeholder → update → gallery/IM 的完整链路。
+先用已有产物复验。确需重新生成或向 IM 发送时，先说明成本、目标及影响并取得授权。按原路径检查附件事件、异步更新（如有）和实际展示。
 
 Bug report 带：
 

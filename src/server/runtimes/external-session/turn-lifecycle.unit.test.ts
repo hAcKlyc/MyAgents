@@ -11,6 +11,7 @@ import {
   finishExternalTurnPromotion,
   getExternalCurrentTurnIdentity,
   getExternalTurnTerminalGeneration,
+  isExternalTurnCompleted,
   isExternalTurnPromotionCurrent,
   isExternalTurnPromotionInFlight,
   markExternalSessionComplete,
@@ -216,12 +217,44 @@ describe('external turn lifecycle owner', () => {
     expect(getExternalCurrentTurnIdentity()).toEqual({ queueId: 'queue-ambiguous', owner });
   });
 
+  it.each(['watchdog_timeout', 'failure'] as const)(
+    'keeps the turn active until %s teardown is confirmed',
+    pendingStopReason => {
+      markExternalTurnStarted(100);
+      const before = getExternalTurnTerminalGeneration();
+      expect(markExternalTurnComplete(
+        { kind: 'turn_complete', status: 'cancelled', result: 'CLI cancelled' },
+        { pendingStopReason },
+      )).toEqual({ kind: 'defer-to-stop', message: 'CLI cancelled' });
+      expect(isExternalTurnCompleted()).toBe(false);
+      expect(getExternalTurnTerminalGeneration()).toBe(before);
+
+      expect(markExternalTurnComplete(
+        { kind: 'turn_complete', status: 'failed', error: 'Host failure' },
+        { pendingStopReason: null },
+      )).toEqual({ kind: 'failure', cleanup: 'error', message: 'Host failure' });
+      expect(isExternalTurnCompleted()).toBe(true);
+      expect(getExternalTurnTerminalGeneration()).toBe(before + 1);
+    },
+  );
+
+  it('records a user stop receipt while leaving cleanup to the stop handler', () => {
+    markExternalTurnStarted(100);
+    const before = getExternalTurnTerminalGeneration();
+    expect(markExternalTurnComplete(
+      { kind: 'turn_complete', status: 'cancelled', error: 'Stopped by user' },
+      { pendingStopReason: 'user' },
+    )).toEqual({ kind: 'defer-to-stop', message: 'Stopped by user' });
+    expect(isExternalTurnCompleted()).toBe(true);
+    expect(getExternalTurnTerminalGeneration()).toBe(before + 1);
+  });
+
   it('assigns one monotonic terminal generation to each runtime turn', () => {
     const before = getExternalTurnTerminalGeneration();
     markExternalTurnStarted(100);
     markExternalTurnComplete(
       { kind: 'turn_complete', status: 'completed' },
-      { intentionalStopInProgress: false },
+      { pendingStopReason: null },
     );
     expect(getExternalTurnTerminalGeneration()).toBe(before + 1);
 
@@ -244,7 +277,7 @@ describe('external turn lifecycle owner', () => {
     markExternalTurnStarted(100);
     expect(markExternalTurnComplete(
       { kind: 'turn_complete', status: 'failed', error: 'interrupted by Host transfer' },
-      { intentionalStopInProgress: false, forceTransferInProgress: true },
+      { pendingStopReason: null, forceTransferInProgress: true },
     )).toEqual({
       kind: 'failure',
       cleanup: 'stopped',
@@ -264,7 +297,7 @@ describe('external turn lifecycle owner', () => {
     markExternalTurnStarted(100);
     markExternalTurnComplete(
       { kind: 'turn_complete', status: 'completed' },
-      { intentionalStopInProgress: false },
+      { pendingStopReason: null },
     );
     notifyExternalTurnOutcome(before + 1, {
       success: true,

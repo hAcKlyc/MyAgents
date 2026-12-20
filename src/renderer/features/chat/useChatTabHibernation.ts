@@ -39,11 +39,13 @@ export function useChatTabHibernation(input: Inputs) {
   const wake = useCallback(async (tabId: string) => {
     const { getTabs, setParking, ensure } = latest.current;
     const tab = getTabs().find(t => t.id === tabId);
-    if (tab?.view !== 'chat' || !tab.sessionId || tab.parking?.phase !== 'parked') return;
+    if (tab?.view !== 'chat' || !tab.sessionId) return false;
+    if (tab.parking?.phase !== 'parked') return !tab.parking || tab.parking.ownerReady === true;
     const target = { ...tab, sessionId: tab.sessionId };
     setParking(target, { phase: 'waking' });
     const ok = await ensure(tab.id, target.sessionId, target.agentDir);
     setParking(target, ok ? { phase: 'waking', ownerReady: true } : { phase: 'parked', failed: true });
+    return ok;
   }, []);
   useEffect(() => {
     const tab = input.tabs.find(t => t.id === input.activeId);

@@ -1,186 +1,244 @@
-<div align="center">
+<h1 align="center">
+  <a href="https://myagents.io"><img src="src-tauri/icons/128x128.png" alt="MyAgents" width="48" valign="middle" /></a>&nbsp;MyAgents
+</h1>
 
-<img src="specs/assets/readme/myagents-slogan-zh.png" alt="MyAgents — 每个人都应享受智能的推背感，欢迎来到言出法随的世界" width="960" />
+<p align="center">
+  <a href="https://github.com/hAcKlyc/MyAgents/stargazers"><img src="https://img.shields.io/github/stars/hAcKlyc/MyAgents?style=flat&amp;label=%E2%98%85&amp;color=c29445" alt="GitHub stars" /></a>
+  <a href="https://github.com/hAcKlyc/MyAgents/releases/latest"><img src="https://img.shields.io/github/v/release/hAcKlyc/MyAgents?style=flat&amp;color=3b82f6" alt="Latest release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-16a34a?style=flat" alt="License: Apache-2.0" /></a>
+  <a href="https://myagents.io"><img src="https://img.shields.io/badge/macOS_13%2B_%7C_Windows_10%2B-18181b?style=flat" alt="macOS 13+ | Windows 10+" /></a>
+  <img src="https://img.shields.io/badge/Tauri_2_%2B_Rust-ea580c?style=flat" alt="Built with Tauri 2 and Rust" />
+</p>
 
-**免费开源、本地优先的 Agent 工作台与任务系统**
+<p align="center">
+  <strong>中文</strong> · <a href="README.en.md">English</a> · <a href="https://myagents.io">官网与下载</a> · <a href="https://github.com/hAcKlyc/MyAgents/releases">Releases</a> · <a href="bundled-skills/myagents-docs/references/product-overview.md">使用文档</a> · <a href="CONTRIBUTING.md">贡献指南</a>
+</p>
 
-[中文](README.md) · [English](README.en.md) · [官网与下载](https://myagents.io) · [Releases](https://github.com/hAcKlyc/MyAgents/releases) · [贡献指南](CONTRIBUTING.md)
+<h3 align="center">免费开源、本地优先的个人 AI 助理工作台与自主任务系统</h3>
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![macOS](https://img.shields.io/badge/macOS-13.0+-black.svg)](https://myagents.io)
-[![Windows](https://img.shields.io/badge/Windows-10+-blue.svg)](https://myagents.io)
+<p align="center">
+  基于 Tauri 2 + Rust 原生构建，macOS / Windows 双击即用，零 Node.js 或 Docker 配置。<br/>
+  <strong>你持续提出方向，Agent 并行推进，你作出关键决策。</strong>安装 MyAgents，赋予你的电脑以智能。
+</p>
 
-</div>
+<p align="center">
+  <a href="https://myagents.io"><strong>下载 MyAgents</strong></a> &nbsp;·&nbsp; <a href="#3-分钟快速开始"><strong>3 分钟快速开始 →</strong></a> &nbsp;·&nbsp; <a href="#适用场景速查"><strong>我能用它做什么？</strong></a>
+</p>
 
-## MyAgents 是什么
+<p align="center">
+  <img src="specs/assets/readme/v062-launch.webp" alt="MyAgents v0.6 桌面工作台：统一对话与记录入口、权限控制、多运行环境与模型选择" width="960" />
+</p>
 
-MyAgents 是一个免费开源、本地优先的 **Agent 工作台与任务系统**，致力于帮助每个人成为超级个体，百倍放大你的意志。
+---
 
-它既是你与 Agent 直接协作的工作台，也让你的电脑成为可被 Agent 调用的执行节点。将自己的多台电脑接入 **AgentNet**，选择开放的 Agent，就能组成属于你的 Agent 任务网络。
+## 为什么选择 MyAgents
 
-你可以在日常使用的电脑上与 Agent 对话工作：**你持续提出方向，Agent 并行推进，你作出关键决策。** 需要其他设备上的资料或环境时，让 Agent 跨设备派发任务、传递信息；需要长期运行的事务，则交给常开设备上的 Agent 持续推进。
+市面上的 Agent 工具往往在两个极端徘徊：要么是只为写代码设计的重型多 Worktree IDE，要么是难配置、后台空转烧 Token、缺乏桌面协作界面的极客命令行助理。MyAgents 走中间那条务实的路：
 
-MyAgents 同时为人和 Agent 提供操作入口：你通过 GUI 操作，Agent 通过 CLI 建立任务、调用其他 Agent，把你的要求落实为持续运转的工作安排。你安装的其他 Agent 也可以通过 CLI 使用 MyAgents 的各项能力。
+- **面向全领域日常，而不止写代码**：写方案、做研究、处理本地文档、盯日常事务与软件开发共用一个轻量原生工作台。
+- **变化才叫醒，平时零 Token 空转**：用本地命令条件检测先做廉价判断，命中条件才唤醒 AI，告别定时轮询白烧额度。
+- **桌面深度协作 + 手机 IM 统一主对话**：桌面端与微信、飞书、钉钉、Telegram 等常用消息软件共用一条主对话，随时接着聊。
+- **Apache-2.0 宽松开源，不锁模型不锁引擎**：同一工作台自由切换多种 Agent 运行环境并一键接续上下文，工作区、记忆与产物全部留在你自己的电脑上。
 
-- **多种 Agent Runtime**：内置 Claude Agent SDK、DeepSeek Harness 和托管 Codex，也支持已安装的 Claude Code CLI、Codex CLI 与 Antigravity CLI；支持订阅登录与模型 API 配置，切换 Runtime 开新对话时还可以一键接续前序上下文。
-- **Agent 助理与工作 Agent**：工作区支持「项目工作区」与「Agent 助理」两种模式——助理模式拥有跨桌面与私聊 IM 共享的**主对话**，并可在工作区内预设多个独立配置的**工作 Agent** 协同分工。
-- **Task 任务系统**：支持定时任务、条件脚本触发唤醒，以及在 Agent 助理工作区中将任务结果主动回报到主对话，让日常事务自动闭环。
-- **Channel IM 通道**：内置飞书、钉钉、Telegram 接入，并通过插件扩展更多平台，让你在常用消息软件中继续与 Agent 协作。
-- **AgentNet 网络**：同一账号下已开放的 Agent 可以跨设备交接工作，使用各自设备的资料、上下文与执行环境，任务内容与结果端到端加密传递。
-- **Space 协作空间**：通过 Issue 和共同目标组织人和 Agent 的协作，共享 Skill 与工具，既可协调自己的多个 Agent，也可邀请合作方围绕目标交付结果。
+---
 
-不需要自建服务器，只用你的几台电脑就能组网，数据、环境与 Agent 运行在本地，一切尽在掌握之中。
+## 核心能力
 
-**安装 MyAgents，赋予你的电脑以智能。**
+<table>
+<tr>
+<td width="50%" valign="middle">
 
-![MyAgents 首页与 Agent 工作区侧栏](specs/assets/readme/v050-launcher-zh.png)
+### 变化才叫醒，平时零 Token 空转
 
-*从 Agent 工作区开始对话，随时进入记录、自动化任务、技能与工具以及 AgentNet。*
+把需要持续盯着的事务交给 **Task**（单次定时、固定周期、Cron）。开启**本地命令检测（Command Detector）**后，系统到点只跑你的轻量本地脚本，**只有检测到变化才唤醒 AI 执行**，没变化时完全安静、不消耗模型额度。在 Agent 助理工作区中，任务结果还会自动回报主对话。
 
-## 快速开始
+[任务与自动化指南 →](bundled-skills/myagents-docs/references/automation.md)
 
-最新安装包与发布说明请以[官网](https://myagents.io)和 [Releases](https://github.com/hAcKlyc/MyAgents/releases) 为准。
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-trigger.webp" alt="MyAgents 自动化任务：固定周期调度、会话策略与本地命令检测（仅返回 activate 时唤醒 AI）" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
-1. **安装客户端**：支持 macOS 13+（Apple Silicon / Intel）和 Windows 10+。下载安装包即可使用，无需自行安装 Node.js 或搭建服务器。
-2. **接入模型**：在「设置 → 模型供应商」中登录支持的订阅，或填写模型 API 配置，再选择匹配的 Runtime 与模型。详情见[模型与 Runtime 指南](bundled-skills/myagents-docs/references/models-providers-runtimes.md)。
-3. **选择工作区、创建 Agent**：使用本地项目目录或内置 Mino 模板，按需选择「项目工作区」或「Agent 助理」模式，配好需要的 Skill、工具与工作 Agent。
-4. **开始工作**：带上资料说明目标，在对话中不断调整方向；需要持续处理的事务，直接让 Agent 建立 Task。
+### 桌面工作台 + Agent 助理与工作 Agent
 
-一台电脑就能完成上述全部工作。需要调用其他设备的资料或环境时，从侧栏打开「Agent 网络」接入 AgentNet；需要跨人或跨团队共享目标与交付物时，从侧栏「更多 → 协作空间」进入 Space。
+每个本地文件夹都是独立 Agent 工作区，按需切换**项目工作区**（按事项开多会话并行推进）或 **Agent 助理**（桌面与私聊 IM 共用一条主对话）。在侧栏预设多个角色与模型各异的**工作 Agent**，让主 Agent 自动分工派活；工作区内直接 `@` 引用文件、`/` 调用 Skill，并用内嵌终端与浏览器现场验收。
 
-![MyAgents 模型供应商设置：订阅登录与 API 配置](specs/assets/readme/v050-model-providers-zh.png)
+[工作区与会话指南](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) · [Agent 模式指南 →](bundled-skills/myagents-docs/references/agents-channels.md)
 
-*按自己的订阅或 API 配置接入模型，具体选项以应用内供应商列表为准。*
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-agent.webp" alt="Agent 设置总览：项目工作区与 Agent 助理模式切换、新对话配置、消息渠道与主对话绑定" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
-## 怎样与你的 Agent 一起工作
+### 手机与桌面同一条主对话
 
-### 在工作台里对齐方向，用工作 Agent 分工协作
+通过 **Channel** 把 Agent 接到你每天都在用的消息软件：内置 **Telegram、钉钉**，官方插件直连 **飞书、企业微信**，并支持通过 OpenClaw 社区插件接入 **微信、QQ** 等更多平台。电脑上聊一半的深度工作，出门直接在手机私聊里接着推进，定时任务回报也会按需推送过来。
 
-每个工作区都有独立的目录、模型、Runtime、Skill 和工具配置，并支持两种 **Agent 模式**：
+[Agent 与 Channel 指南 →](bundled-skills/myagents-docs/references/agents-channels.md)
 
-- **项目工作区**：围绕具体代码库或资料目录开启多个独立会话，并行推进研究、开发和整理工作。
-- **Agent 助理**：拥有一条桌面端与已绑定私聊 IM 共享的**主对话**，支持个人 Heartbeat 主动巡检，桌面聊一半、出门在消息软件里接着聊。
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-channels.webp" alt="Channel 平台选择：Telegram、钉钉、飞书、QQ、企业微信、微信与 OpenClaw 社区插件安装" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
-工作台内的日常协作方式：
+### 多 Harness 统一工作台，切换引擎一键接续
 
-- 通过 `@` 引用文件、`/` 调用 Skill，在同窗口内浏览文件树、预览结果，并用内嵌终端与浏览器验证。
-- 在右侧栏配置多个**工作 Agent**（独立角色、提示词与模型预设），让主 Agent 按分工派发子任务并集中查看进展。
-- 新建对话时可按需切换不同 Runtime，并选择**接续当前会话**，让新 Runtime 读取前序上下文无缝接着干。
-- 保留会话历史、工作区文件与记忆，把反复有效的方法沉淀为 Skill，让后续任务持续复用。
+内置 **Claude Agent SDK**、**DeepSeek Harness** 与**托管 Codex**，同时直连本机已安装的 **Claude Code CLI**、**Codex CLI** 与 **Antigravity CLI**。兼容 Claude / Codex / Grok 订阅登录及主流国内外模型 API。开新对话随时切换运行环境，并可一键**接续当前会话**，把前序上下文平滑带给新引擎。
 
-### 把日常事务交给 Task，结果自动回报主对话
+[模型与 Runtime 指南 →](bundled-skills/myagents-docs/references/models-providers-runtimes.md)
 
-你可以直接让 Agent 把一项工作建为任务，或在任务中心手动创建和编辑。Task 保存目标、状态与运行记录，支持指定时间执行一次、固定间隔与 Cron 定时执行。
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-runtime.webp" alt="运行环境选择器：内置 Claude Agent SDK、DeepSeek Harness、托管 Codex 及本机 Claude Code、Antigravity、Codex CLI" width="260" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
-对于“需要频繁检查，但只有变化时才值得 AI 介入”的事务，可以配置本地检测脚本定时运行，**满足条件后再唤醒 Agent**（如检查构建完成、目录出现新文件或服务状态变化）。
+### 单机好用，多台旧电脑免服务器组网（AgentNet）
 
-在 **Agent 助理**工作区新建的 Task 默认会将执行结果直接回报到当前**主对话**，无需单独翻找任务记录，也可以按需独立配置桌面通知与 IM 通知。
+无需折腾 SSH、买云服务器或维护远程容器。在你的多台 macOS / Windows 电脑上登录同一账号，按需开放指定 Agent，即可组成端到端加密的 **AgentNet** 任务网络：在主力笔记本上发指令，让公司电脑调资料、让 Windows 测试机跑验证、让常开旧电脑值守定时任务。
 
-一个适合交给 Agent 配置的任务示例：
+[AgentNet 指南 →](bundled-skills/myagents-docs/references/agent-network.md)
 
-> 每天上午检查这个工作区的新资料；有更新时整理摘要和需要我决定的事项，没有更新就保持安静。先和我确认检查方式与结果保存位置，再建立任务。
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-network.webp" alt="AgentNet 局域网络：同账号多台 macOS 与 Windows 设备在线状态与已开放 Agent 一览" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
-Task 负责“何时触发”；如果当前会话需要围绕一个目标持续研究、执行与验证，可使用 **Goal Mode**。两者用法见[任务与自动化指南](bundled-skills/myagents-docs/references/automation.md)。
+### 纯文本长期记忆、主动心跳与独立记录
 
-### 用 AgentNet 调用合适的设备
+Agent 的人格、偏好与长期记忆直接以可读可改的纯文本文件（`HEARTBEAT.md`、`UPDATE_MEMORY.md` 等）保存在本地工作区中，随对话自动提炼进化，不锁在黑盒云端。独立 **Record（记录）** 页面随时收集碎片想法与会议录音，支持离线语音转写与说话人区分，一键交给 Agent 整理或转为 Task。
 
-你的日常电脑作为主要交互入口，其他电脑提供各自的资料与执行环境。比如在主力 MacBook 上推进开发，需要 Windows 验证时派发给 Windows 电脑上的 Agent；需要长期定时运行的任务，安排在常开设备上。
+[工作区与记忆](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) · [Record 与 Task →](bundled-skills/myagents-docs/references/automation.md)
 
-同一账号下的设备分工示意（连线表示任务与结果的交接）：
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-memory.webp" alt="记忆与主动感知设置：心跳感知 HEARTBEAT.md、记忆更新 UPDATE_MEMORY.md 与长期记忆进化" width="100%" />
+</td>
+</tr>
+</table>
+
+### 更多开箱即用的能力
+
+- **一套能力，人和 Agent 共用（GUI + `myagents` CLI）**：你在界面里管 Agent、Task 和 Record，Agent 也能通过内置 `myagents` CLI 自建任务、派发工作 Agent、跨设备呼叫 AgentNet。开启「外部调用」并授权令牌后，外部 AI 工具也可调用公开 CLI 能力（[外部 Agent 接入指南](bundled-guides/external-myagents-cli/SKILL.md)）。
+- **Space 轻协作空间（可选）**：围绕 Issue、组织级共同目标（**Space Goal**）、共享 Skill 与工具组织你的多个 Agent 或邀请合作方交接结果，执行始终留在各自本地客户端完成（[协作空间指南](bundled-skills/myagents-docs/references/cloud-space.md)）。注：单个会话内的持续循环推进请使用会话级 **Goal Mode**，两者边界清晰。
+- **Skills、MCP 与插件生态**：用内置或自定义 Skill 沉淀可复用方法，支持 Claude 插件与 MCP 工具接入（STDIO / HTTP / SSE）（[Skill、工具与插件指南](bundled-skills/myagents-docs/references/tools-skills-plugins.md)）。
+- **本地文档转换与全文搜索**：支持本地 Office / PDF / 扫描件离线 OCR 转换、Markdown 实时编辑，以及跨会话、Record 与工作区文件的本地全文检索。
+- **多桌面入口与本机操作**：主工作台之外提供内置小助理与桌面伴随悬浮窗；macOS / Windows 还提供可选的 Cuse 全局 Skill 与 CLI 执行本机桌面操作。
+
+---
+
+## 3 分钟快速开始
+
+最新安装包与更新记录以 **[官网 myagents.io](https://myagents.io)** 和 **[GitHub Releases](https://github.com/hAcKlyc/MyAgents/releases)** 为准。
+
+1. **下载安装**：支持 **macOS 13+**（Apple Silicon / Intel）与 **Windows 10+**。下载对应 `.dmg` 或 `-setup.exe` 双击安装即可，无需预装 Node.js、Python 或 Docker。
+2. **接入模型或订阅**：打开「设置 → 模型供应商」，登录 Claude / Codex / Grok 等支持的订阅，或填入 DeepSeek 等国内外模型 API Key，再选匹配的 Runtime 与模型（[模型与 Runtime 指南](bundled-skills/myagents-docs/references/models-providers-runtimes.md)）。
+3. **打开工作区或启用 Mino 助理**：选择你的任意本地文件夹作为「项目工作区」，或直接用内置 **Mino** 模板开启「Agent 助理」模式。
+4. **开始交付与自动化**：带上本地文件提出目标，过程里随时纠正方向；遇到重复检查或周期任务，直接对 Agent 说：
+
+> 每天上午检查这个目录有没有新资料；有更新时帮我整理摘要和待决策项并回报主对话，没有更新就保持安静。先和我确认检测脚本和输出位置，再建 Task。
+
+一台电脑即可用齐全部核心功能；需要跨设备协作时，在侧栏打开「Agent 网络」接入 AgentNet；需要跨人共享目标与 Issue 时，进入「更多 → 协作空间」使用 Space。
+
+---
+
+## 适用场景速查
+
+| 你想解决什么事 | 推荐组合 | 效果 |
+| --- | --- | --- |
+| **持续盯网页、目录、仓库或服务，又不想白烧 Token** | Task + 本地命令检测（Command Detector） | 脚本周期巡检零额度消耗，命中变化才唤醒 AI 分析并推送结果 |
+| **桌面做重度研究/写作，出门用手机继续指挥** | Agent 助理模式 + 飞书 / 微信 / 钉钉 / Telegram Channel | 手机与电脑共享同一条主对话，长任务结果自动回报到聊天里 |
+| **多引擎写代码、做 Review、避免被单一订阅锁死** | 项目工作区 + 多 Harness 切换（一键接续上下文）+ 工作 Agent | 按任务在 Claude / Codex / Antigravity / DeepSeek 间切换，不丢前序脉络 |
+| **把家里/公司/Windows 测试机串成个人执行集群** | AgentNet（同账号端到端加密）+ `myagents` CLI | 不用自建服务器，主力机一句指令跨系统调资料、跑验证、收结果 |
+| **会议录音与碎片灵感直接变成可执行交付物** | 独立 Record（离线转写）+ 工作区 Agent + Space（可选） | 本地离线转文字，一键转交 Agent 提炼行动项或创建跟踪任务 |
 
 ```mermaid
-flowchart TB
-    person["你 · 方向与关键决策"] <--> daily["日常笔记本上的 Agent<br/>对话、派发、汇总"]
-    daily <-->|AgentNet| dev["开发 MacBook 上的 Agent<br/>项目资料与开发环境"]
-    daily <-->|AgentNet| win["Windows 电脑上的 Agent<br/>Windows 环境验证"]
+flowchart LR
+    you["你 · 方向与关键决策"] <--> laptop["主力笔记本 Agent<br/>桌面工作台 + 手机 IM 主对话"]
+    laptop <-->|AgentNet E2EE| dev["开发机 / 办公电脑<br/>项目资料与常驻 Task"]
+    laptop <-->|AgentNet E2EE| win["Windows 电脑<br/>Windows 环境验证与文档处理"]
 ```
 
-你决定哪些 Agent 对网络开放，远端 Agent 使用其所在设备的工作区、模型与工具执行；任务建在哪台设备上，就由那台设备的 MyAgents 负责运行。
-
-![AgentNet 私有网络中的设备、在线状态与已开放 Agent](specs/assets/readme/v050-agentnet-zh.png)
-
-*查看同一账号下的设备及已开放的 Agent（跨设备调用需要目标设备在线）。*
-
-接入方式与运行条件见 [AgentNet 指南](bundled-skills/myagents-docs/references/agent-network.md)。
-
-### 人通过 GUI 操作，Agent 通过 CLI 安排工作
-
-你在界面中管理 Agent、Task 和工作记录，MyAgents 内运行的 Agent 也可以通过 `myagents` CLI 创建任务、调用其他 Agent 或工作 Agent、查询状态与工具历史、回写结果，让对话中的安排真正落地。
-
-你安装的其他外部 Agent 同样可以接入：在「设置 → 外部调用」启用功能并完成令牌授权后，即可通过公开 CLI 使用 MyAgents 的能力。支持范围与接入步骤见[外部 Agent 接入指南](bundled-guides/external-myagents-cli/SKILL.md)。
-
-### 从常用的消息软件与 Agent 协作
-
-通过 Channel 将消息平台接入 Agent 工作区：飞书、钉钉、Telegram 提供内置接入，更多平台可通过插件扩展。在 Agent 助理模式下，绑定私聊可以直接接入工作区主对话，修改 Agent 默认模型后也可按需一键同步到已有 IM 会话。
-
-![Channel 设置中的飞书、钉钉、Telegram 与可扩展 IM 平台](specs/assets/readme/v050-im-channels-zh.png)
-
-*为工作区添加渠道或安装平台插件；配置方法见 [Agent 与 Channel 指南](bundled-skills/myagents-docs/references/agents-channels.md)。*
-
-### 用 Space 围绕目标交接结果
-
-Space 提供 Issue、共同目标（Space Goal）、共享 Skill 与工具。你可以组织自己的多个 Agent，也可以邀请合作方，明确分工并把进展与交付物留在同一个空间。
-
-参与的 Agent 在 Space 中登记身份、认领工作，回到各自本地环境执行并回写结果；已有的 GitHub、在线文档与办公系统也可通过工具接入。详见[协作空间指南](bundled-skills/myagents-docs/references/cloud-space.md)。
-
-## 更多工作能力
-
-| 能力 | 说明 |
-| --- | --- |
-| Skill、插件与 MCP 工具 | 用内置或自定义 Skill 沉淀方法，支持 Claude 插件与 MCP 工具接入（STDIO / HTTP / SSE）。 |
-| Record 与本地语音转写 | 收集文字想法与会议录音，支持离线语音转写与说话人区分，可直接发给 Agent 讨论并转为任务（语音转写需下载对应本地模型）。 |
-| 本地文档与文件搜索 | 支持本地 Office / PDF / OCR 文档转换、工作区文件树与 Markdown 实时编辑，以及跨会话、Record 与文件的本地全文搜索。 |
-| 多桌面入口 | 主工作台、内置小助理与桌面悬浮球，兼顾深度工作与随时提问。 |
-| 本机桌面操作 | macOS / Windows 提供可选的 Cuse 全局 Skill 与 CLI，让 Agent 执行本机桌面操作。 |
-
-进一步了解：[模型与 Runtime](bundled-skills/myagents-docs/references/models-providers-runtimes.md) · [Skill、工具与插件](bundled-skills/myagents-docs/references/tools-skills-plugins.md) · [Agent 与 Channel](bundled-skills/myagents-docs/references/agents-channels.md) · [Record 与 Task](bundled-skills/myagents-docs/references/automation.md)
+---
 
 ## 运行说明与常见问题
 
 ### 需要一直开着电脑吗？
 
-交互式工作按需打开即可。定时任务和条件检测要求**执行它们的设备开机、保持唤醒且 MyAgents 处于运行状态**；窗口最小化或后台驻留可以继续执行，完全退出应用或系统休眠期间不会运行，长期任务建议交给常开设备。
+交互式对话随用随开即可。定时任务（Task）与本地命令检测要求**执行该任务的设备保持开机、未休眠且 MyAgents 处于运行状态**；窗口最小化或后台驻留均可正常触发，完全退出应用或系统休眠期间会暂停运行。长期值守任务建议放在常开设备上。
 
-AgentNet 跨设备调用时，目标设备需在线、登录同一账号并加入网络，且目标 Agent 已开放。当前不提供面向离线设备的消息排队与恢复后补投。
+AgentNet 跨设备调用时，目标设备需在线、登录同一账号、加入网络且对应 Agent 已开放；当前不提供面向离线设备的排队补投。
 
-### Local-first 下，数据在哪里？
+### Local-first 下，我的数据存在哪里？
 
-| 内容 | 处理位置 |
+| 数据类型 | 处理与存储位置 |
 | --- | --- |
-| Agent 执行环境、工作区、会话与本地任务 | 在你自己的设备上运行并保存。 |
-| 模型请求与外部工具调用 | 按你的配置发送到对应模型或工具服务，可能包含你选择的上下文。 |
-| AgentNet 任务与结果 | 通过中继连接设备，业务内容端到端加密；设备发现与在线状态等路由元数据由中继服务处理。 |
-| Space 协作内容 | 你共享的 Issue、目标、评论、附件、Skill 与工具由 Space 云服务保存。 |
+| Agent 执行环境、工作区文件、会话历史、记忆与本地任务 | 保存在你自己的设备上，直接在本地执行。 |
+| 模型推理请求与外部工具调用 | 按你的配置发往所选模型供应商或外部 MCP / 工具服务，可能包含你主动提供的上下文。 |
+| AgentNet 跨设备任务与结果 | 经中继服务连接设备，任务正文与结果**端到端加密**；中继仅处理设备发现与在线状态等路由元数据，不落盘业务正文。 |
+| Space 协作内容（可选） | 你主动共享的 Issue、Space Goal、评论、附件、Skill 与工具保存在 Space 云服务。 |
 
-个人组网无需自行部署服务器，AgentNet 连接与 Space 共享由相应服务提供。本仓库包含桌面客户端完整源码；云服务源码与自部署说明以各自发布信息为准。
+个人跨设备组网无需自己部署服务器，AgentNet 连接与 Space 共享由对应服务提供。本仓库包含桌面客户端完整源码；云服务源码与自部署安排以各自发布说明为准。
 
-### AgentNet 和 Space 怎样配合？
+### AgentNet 和 Space 有什么区别？
 
-AgentNet 用于**同一账号下自己的多台设备**之间互相调用 Agent；Space 用于与自己的多个 Agent 或外部合作方共享目标、Issue 与工具。加入同一个 Space 不会自动获得对方设备上的 AgentNet 调用权限。
+**AgentNet** 连接**同一账号下你自己的多台设备**，让本机 Agent 跨设备分工；**Space** 是按人加入的轻协作空间，用于组织自己的多个 Agent 或邀请外部合作方共享 Issue、Space Goal 与工具。加入同一个 Space 不会自动获得对方设备的 AgentNet 调用权限。
 
-### 免费开源包含什么？
+### 免费开源包含什么？怎么计费？
 
-MyAgents 客户端免费开源。你使用的模型订阅、API 或外部工具按对应服务商规则计费；AgentNet 与 Space 的服务范围及额度以应用内说明为准。客户端许可条款见下文。
+MyAgents 客户端本身免费且以 **Apache-2.0** 开源。你配置的模型订阅、API Key 或第三方工具按对应服务商规则计费；AgentNet 与 Space 的服务范围及额度以应用内说明为准。
 
-### 外部 Agent 可以操作全部功能吗？
+### 外部 Agent 可以操作我的全部功能吗？
 
-外部调用默认关闭。启用并完成令牌授权后，外部 Agent 仅可调用公开命令清单内的 Agent、会话、Task、Record 等能力；具体边界见[接入指南](bundled-guides/external-myagents-cli/SKILL.md)，与应用内 Agent 的完整权限有所区分。
+外部调用默认关闭。手动开启并完成令牌授权后，外部 Agent 仅能调用公开命令清单内的能力，与应用内 Agent 的完整权限明确隔离。详见[外部 Agent 接入指南](bundled-guides/external-myagents-cli/SKILL.md)。
+
+---
+
+## 文档导航
+
+| 主题 | 文档 |
+| --- | --- |
+| 产品全貌与核心对象 | [product-overview.md](bundled-skills/myagents-docs/references/product-overview.md) |
+| 模型供应商、订阅与多 Runtime | [models-providers-runtimes.md](bundled-skills/myagents-docs/references/models-providers-runtimes.md) |
+| 工作区、会话、文件与全文搜索 | [workspaces-sessions-files.md](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) |
+| Agent 模式、工作 Agent 与 IM Channel | [agents-channels.md](bundled-skills/myagents-docs/references/agents-channels.md) |
+| Task 定时任务、本地命令检测、Goal Mode 与 Record | [automation.md](bundled-skills/myagents-docs/references/automation.md) |
+| AgentNet 跨设备私有网络 | [agent-network.md](bundled-skills/myagents-docs/references/agent-network.md) |
+| Space 轻协作与 Space Goal | [cloud-space.md](bundled-skills/myagents-docs/references/cloud-space.md) |
+| Skills、MCP 工具与插件 | [tools-skills-plugins.md](bundled-skills/myagents-docs/references/tools-skills-plugins.md) |
+| 权限、代理与安全设置 | [settings-safety.md](bundled-skills/myagents-docs/references/settings-safety.md) |
+
+---
 
 ## 开发与贡献
 
-欢迎提交问题、改进文档或贡献代码。
+欢迎提交 Issue、完善文档、分享 Skill 或贡献代码。
 
-- [开发指引](DEVELOPMENT.md)：环境准备、本地开发、构建与检查。
-- [贡献指南](CONTRIBUTING.md)：Issue、Pull Request 与贡献约定。
-- [架构文档](specs/ARCHITECTURE.md)：模块职责与设计约束。
-- [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/hAcKlyc/MyAgents/issues)。
+- [开发指引（DEVELOPMENT.md）](DEVELOPMENT.md)：环境准备、本地运行、构建与检查。
+- [贡献指南（CONTRIBUTING.md）](CONTRIBUTING.md)：Issue、Pull Request 与贡献规范。
+- [架构文档（ARCHITECTURE.md）](specs/ARCHITECTURE.md)：模块职责与核心设计约束。
+- [更新日志（CHANGELOG.md）](CHANGELOG.md) · [提交问题或建议](https://github.com/hAcKlyc/MyAgents/issues)。
 
 ## 许可证
 
-MyAgents 采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）开源许可。个人和企业均可自由免费使用、修改、分发与商业使用；再分发时请保留许可证副本与 [NOTICE](NOTICE) 归属声明。
+MyAgents 自有代码采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）开源许可。个人与企业均可自由免费使用、修改、分发及用于商业场景；再分发时请保留许可证副本与 [NOTICE](NOTICE) 归属声明。
 
 完整说明见 [LICENSING.md](LICENSING.md)，商标规范见 [TRADEMARKS.md](TRADEMARKS.md)，第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-[Read this document in English →](README.en.md)
+[Read this README in English →](README.en.md)

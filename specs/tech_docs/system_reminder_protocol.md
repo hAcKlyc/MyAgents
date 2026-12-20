@@ -128,15 +128,16 @@ Space IssueDelivery 在本协议的通用外层之内拥有独立的 Registered 
   - `auto` + `forwarded`：说明回复将自动推送（`not_forwarded` 不等同于 `tool_only`）。
   需要向用户确认时，仍按真实宿主交互能力处理。
 
-### 捕获时机与 Claude SDK 原生命令特例
+### 捕获时机与原生命令
 
 逐轮 `CHANNEL_CONTEXT` 由 `session-core/channel-context.ts` 在实际轮次接收时按 Rust 确认的绑定目标生成，并经 `decorateChannelQuery` 仅合并调用方显式声明的产品 envelope，保持用户原文与附件原位不动。IM 入队前校验精确渠道与私聊键；已接收的请求即便在会话换新后出队也保留原始来源。实时插入输入只有在被 Runtime 真正接收后，才接管当前轮次的通知上下文。
 
-内置 Claude Agent SDK 收到桌面直接输入或 IM 单条私聊纯文本时，按当前 Query 的命令清单识别 SDK 原生命令及别名（命令正名优先于别名，同名条目按 SDK 的 builtin 标记决定）：
+桌面快捷操作和渠道管理命令各自只在所属入口消费。例如飞书私聊的 `/goal` 不触发桌面 Goal 交互。送达 SessionEngine 的输入默认按普通消息组合，只有桌面直接输入和 IM 单条私聊纯文本适用下面的命令规则。群聊、合并入站、引用回复、附件、已有产品 envelope、自动化与 Inbox 继续走原路径。未知命令、工作区 Command 和 Skill 的处理不变。
 
-- 原生命令与参数原样留在最后一个 text block；
-- 有效的 `CHANNEL_CONTEXT` 放入独立的前置 text block，并跳过兄弟会话背景板；
-- 工作区自定义命令、已有产品 envelope、群聊入站、合并入站、引用回复和附件仍走常规组合路径。
+- 内置 Claude Agent SDK 按当前 Query 的命令清单识别原生命令及别名，命令正名优先于别名，同名条目按 SDK 的 builtin 标记决定。
+- 系统 Claude Code 只对 `external-session.ts` 的 `CLAUDE_CODE_CHANNEL_COMMANDS` 中的命令做分块。两种 Claude 运行时都将有效的 `CHANNEL_CONTEXT` 放入独立前置 text block，最后一个 text block 原样保留命令和参数。
+- Antigravity 的 [`/compact`](https://antigravity.google/docs/commands/compact/) 必须位于 ACP 输入开头。裸命令单独发送，避免凭空产生后续指令。用户明确提供后续指令时，渠道提醒置于命令词与后续指令之间。其他 ACP 菜单项保持普通输入路径。
+- 上述外部命令等待轮次边界，在实际投递时复核渠道绑定并保留投递策略，产品历史与镜像仍按原有规则生成。原生命令不消耗兄弟会话背景板和工作 Agent 更新，后续普通输入按需携带。发送后不因空回复自动重发。
 
 ## 主对话兄弟会话背景板
 
@@ -154,7 +155,7 @@ Runtime 在进程实例启动时，将实际注入提示词的工作区工作 Ag
 
 - 恢复、Fork、Rewind 或前一次输入接收状态不明后的校正使用 `mode="replace"`；
 - 成功读到空清单时同步清除历史别名，读取失败则保留当前基线；
-- Builtin 原生命令保持原有输入形态，变更延后到下一条普通消息携带。
+- 上述原生命令保持各自的输入形态，变更延后到下一条普通消息携带。
 
 ## Channel Session 交接
 
@@ -163,6 +164,12 @@ Runtime 在进程实例启动时，将实际注入提示词的工作区工作 Ag
 交给模型的结构只包含唯一 `instruction`（首句写明来源为其他渠道会话关联的 Session 或其他 Session，随后要求结合 `context` 转达 `payload` 并提示尚未外发，再由实际执行轮次根据锁定模式追加 `auto` / `tool_only` 发送说明），其后紧跟仅含事实的 `CHANNEL_CONTEXT` 以及 `channel-handoff` 中的 `source` / `payload` / `context`。
 
 交接消息不包含 `event-summary`，`eventId`、`createdAt`、`sourceNotification` 等控制字段保留在内部。名称、正文和背景中的协议标签均须转义；`source_label` 与 `payload` 沿用既有气泡与 badge 展示规则，身份与背景保持隐藏。图片继续作为独立多模态输入，文件沿工作区 `@` 引用处理，不得将附件字节写入 reminder。
+
+## 历史对话引用
+
+Chat 的结构化 `desktopQuery.sessionQuotes` 是引用事实来源。`prepareDesktopQuery` 按目标执行身份检查历史可读范围及来源，排队后再核实。`composeQueryReminder` 在同一个提醒内生成一个 `QUOTE_SESSION` 子段，包含一份两行指引和按顺序转义的 `reference` 数据。会话只给 Session ID，消息增加消息 ID，整轮还给轮次与首尾 ID，只有选区附用户选中的文字。指引通过 `session search --session` 定位或 `session get --around` 回读。用户正文保持字面尾部，标题、摘要和图片不拼入指引。来源不可读时不能靠引用绕过 CLI 权限。
+
+草稿、队列、已发送气泡和重试读取结构化字段。纯引用可无正文。不能从用户手写的同名 XML 反推卡片或授权。
 
 ## 生成侧与接入检查清单
 

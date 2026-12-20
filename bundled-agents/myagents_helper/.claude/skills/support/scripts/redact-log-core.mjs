@@ -1,5 +1,5 @@
 const sensitiveAssignment =
-  /((?:["']?)(?:(?:[A-Za-z0-9]+[-_])*(?:api[-_]?key|access[-_]?key|secret[-_]?key|private[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|token|auth(?:orization)?|bearer|password|passwd|secret|credential|cookie|webhook)(?:[-_][A-Za-z0-9]+)*(?:["']?))\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+  /((?:["']?)(?:(?:[A-Za-z0-9]+[-_])*(?:api[-_]?key|(?:device|enrollment|registration)[-_]?key|access[-_]?key|secret[-_]?key|private[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|token|auth(?:orization)?|bearer|password|passwd|secret|credential|cookie|webhook)(?:[-_][A-Za-z0-9]+)*(?:["']?))\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const camelSensitiveAssignment =
   /(\b[A-Za-z0-9]*(?:apiKey|accessKey(?:Id)?|secretAccessKey|secretKey|privateKey|accessToken|refreshToken|idToken|sessionToken|authToken|clientSecret|password|passwd|credential|webhookUrl)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const sensitiveHeader = /\b(?:proxy[-_])?authorization\s*[:=]\s*.*$/gi;
@@ -13,20 +13,21 @@ const databaseUri =
 const credentialUri =
   /\b[A-Za-z][A-Za-z0-9+.-]*:(?:\\?\/){2}[^\s<>"']*:[^\s<>"'@]+@[^\s<>"']+/gi;
 const url = /\b(?:https?|wss?):(?:\\?\/){2}[^\s<>"']+/gi;
-const unixHome = /\/(?:Users|home)\/[^/\s]+/g;
-const windowsHome = /[A-Za-z]:\\Users\\[^\\\s]+/gi;
+// A home component can contain spaces. Match escaped separators in JSON as well.
+const unixHome = /\/(?:Users|home)\/[^/"'\r\n]+/g;
+const windowsHome = /[A-Za-z]:\\{1,2}Users\\{1,2}[^\\"'\r\n]+/gi;
 const sensitiveLabelOnly =
-  /^\s*["']?(?:api[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|private[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|session[-_ ]?token|token|authorization|password|secret|credential)["']?\s*[:=]\s*$/i;
+  /(?:^|[\s{,])["']?(?:[A-Za-z0-9]+[-_])*(?:(?:device|registration|enrollment)[-_ ]?key|(?:auth|bot)[-_ ]?token|(?:app|client)[-_ ]?secret|api[-_ ]?key|access[-_ ]?key|secret[-_ ]?key|private[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|session[-_ ]?token|token|authorization|password|passwd|secret|credential|cookie|webhook)(?:[-_][A-Za-z0-9]+)*["']?\s*[:=]\s*$/i;
 
 export function createLogRedactor() {
   let redactNextLine = false;
   let insidePrivateKey = false;
 
   return function redact(line) {
-    if (redactNextLine) {
-      redactNextLine = false;
-      return '<redacted-sensitive-value>';
-    }
+    const pendingValue = redactNextLine;
+    // A log prefix can contain identifiers or other secrets. Suppress the
+    // entire split label, and preserve the state for consecutive labels.
+    redactNextLine = sensitiveLabelOnly.test(line) || (pendingValue && !line.trim());
     if (/-----BEGIN .*PRIVATE KEY-----/i.test(line)) {
       insidePrivateKey = true;
       return '<redacted-private-key>';
@@ -36,17 +37,10 @@ export function createLogRedactor() {
       return '<redacted-private-key>';
     }
     if (insidePrivateKey) {
-      if (/^\s*[A-Za-z0-9+/=]{8,}\s*$/.test(line)) {
-        return '<redacted-private-key-data>';
-      }
-      // `rg` output may contain BEGIN without END. Stop carrying state as soon
-      // as the next selected line no longer looks like private-key payload.
-      insidePrivateKey = false;
+      return '<redacted-private-key-data>';
     }
-    if (sensitiveLabelOnly.test(line)) {
-      redactNextLine = true;
-      return `${line.replace(/[:=\s]+$/, '')}: <redacted-next-line>`;
-    }
+    if (redactNextLine) return '<redacted-next-line>';
+    if (pendingValue) return '<redacted-sensitive-value>';
 
     return line
       .replace(databaseUri, '<redacted-database-uri>')
@@ -54,11 +48,11 @@ export function createLogRedactor() {
       .replace(url, '<redacted-url>')
       .replace(sensitiveHeader, 'Authorization: <redacted>')
       .replace(authHeader, '<redacted-auth>')
-      .replace(camelSensitiveAssignment, '$1<redacted>')
-      .replace(sensitiveAssignment, '$1<redacted>')
       .replace(jwt, '<redacted-jwt>')
       .replace(knownToken, '<redacted-token>')
       .replace(longEncodedValue, '<redacted-encoded-value>')
+      .replace(camelSensitiveAssignment, '$1<redacted>')
+      .replace(sensitiveAssignment, '$1<redacted>')
       .replace(unixHome, '<HOME>')
       .replace(windowsHome, '<HOME>');
   };

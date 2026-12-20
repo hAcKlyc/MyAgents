@@ -20,6 +20,8 @@ pub enum SourceOperation {
     List(SourceListParams),
     #[serde(rename = "session.get")]
     Get(SourceGetParams),
+    #[serde(rename = "session.search")]
+    Search(SourceSearchParams),
     #[serde(rename = "session.state")]
     State(EmptyParams),
     #[serde(rename = "session.start")]
@@ -41,6 +43,32 @@ pub struct SourceGetParams {
     pub limit: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub around: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSearchParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -59,6 +87,8 @@ impl SourceRequest {
     }
     pub fn reference(&self) -> Result<ResolvedReference, ProtocolError> {
         match self.operation {
+            SourceOperation::Search(_) if self.selector.starts_with("ma-agent:") =>
+                Ok(ResolvedReference { agent: AgentReference::parse(&self.selector)?, local_session_id: None }),
             SourceOperation::Show(_) | SourceOperation::List(_) | SourceOperation::Start(_) =>
                 Ok(ResolvedReference { agent: AgentReference::parse(&self.selector)?, local_session_id: None }),
             _ => { let session = SessionReference::parse(&self.selector)?;
@@ -68,6 +98,7 @@ impl SourceRequest {
     pub fn method(&self) -> &'static str {
         match self.operation {
             SourceOperation::Show(_) => "agent.show", SourceOperation::List(_) => "session.list",
+            SourceOperation::Search(_) => "session.search",
             SourceOperation::State(_) => "session.state",
             SourceOperation::Get(_) => "session.get", SourceOperation::Start(_) => "session.start",
             SourceOperation::Send(_) => "session.send", SourceOperation::Watch(_) => "session.watch",

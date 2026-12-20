@@ -41,7 +41,6 @@ import { getHomeDir } from '../../utils/platform';
 import { getBundledNodePath } from '../../utils/runtime';
 import { ensureShellPath } from '../../utils/shell';
 import { getSidecarPort } from '../../session-core/sidecar-port';
-import { getPreparedModelPolicy, prepareProviderBinding, type PreparedProvider } from '../../utils/managed-proxy-binding';
 import { getGeneralProxyEnvironment, getProviderRequestProxyPolicy } from '../../proxy-state';
 import { RuntimeSteerUnavailableError } from '../../runtimes/types';
 import type {
@@ -49,6 +48,7 @@ import type {
   ResolvedImagePayload,
   RuntimeConfigCapabilities,
   RuntimeProcess,
+  RuntimeTitleQuery,
   SessionStartOptions,
   UnboundRuntime,
   UnifiedEvent,
@@ -126,8 +126,6 @@ type DshConfiguration = Readonly<{
   providerAnalytics: TurnProviderAnalytics;
   apiKey: string;
   authType: ProviderAuthType;
-  preparedProvider?: PreparedProvider;
-  onManagedDrain?: () => void;
   productPermissionMode: ProductPermissionMode;
   reasoningEffort: DshReasoningEffortSelection;
   revision: string;
@@ -408,87 +406,53 @@ async function installedRuntime() {
 export async function compileConfiguration(
   options: SessionStartOptions,
   overrides?: { model?: string; permissionMode?: string; reasoningEffort?: string },
-  previous?: DshConfiguration,
-  onManagedDrain?: () => void,
 ): Promise<DshConfiguration> {
   const config = loadConfig();
   const selected = resolveDshSessionProvider(options, config, overrides?.model);
   const { credential, constraint } = selected;
   const productMode = productPermissionMode(overrides?.permissionMode ?? options.permissionMode);
   const effort = reasoningSelection(overrides?.reasoningEffort ?? options.reasoningEffort);
-  const reusable = credential.endpointSource && previous?.profile.provider === selected.provider.id
-    && previous.profile.modelId === selected.modelId ? previous.preparedProvider : undefined;
-  const preparedProvider = credential.endpointSource
-    ? reusable ?? await prepareProviderBinding({
-        providerEnv: credential,
-        model: selected.modelId,
-        controller: new AbortController(),
-        onDrain: previous?.onManagedDrain ?? onManagedDrain,
-      })
-    : undefined;
-  try {
-    const effectiveCredential = preparedProvider?.providerEnv ?? credential;
-    const apiKey = effectiveCredential?.apiKey ?? '';
-    const authType = effectiveCredential?.authType ?? selected.provider.authType ?? 'both';
-    if (!apiKey && constraint.credentialKind !== 'host-managed-oauth') {
-      throw new Error(`DSH Provider ${selected.provider.id} has no Host-owned API credential`);
-    }
-    const boundPolicy = getPreparedModelPolicy(effectiveCredential);
-    const effectiveProvider = boundPolicy
-      ? { ...selected.provider, models: selected.provider.models.map(model => model.model === selected.modelId
-          ? { ...model,
-              ...(boundPolicy.contextLength != null ? { contextLength: boundPolicy.contextLength } : {}),
-              ...(boundPolicy.maxOutputTokens != null ? { maxOutputTokens: boundPolicy.maxOutputTokens } : {}),
-            }
-          : model) }
-      : selected.provider;
-    const profile = compileDshModelExecutionProfile({
-      provider: effectiveProvider,
-      modelId: selected.modelId,
-      reasoningEffort: effort,
-      ...(constraint.credentialKind === 'proxy-managed'
-        ? { preparedBaseUrl: effectiveCredential?.baseUrl } : {}),
-    });
-    const collaborative = compileDshCollaboration({
-      profile, apiKey, authType,
-      ...(constraint.credentialKind === 'host-managed-oauth' ? { managedOauth: true as const } : {}),
-    }, config.dshCollaboration, ref => {
-      const provider = findEffectiveProvider(ref.providerId, config) as Provider | null;
-      const refConstraint = provider ? getProviderExecutionConstraint(provider) : undefined;
-      const refCredential = resolveProviderEnv(ref.providerId, config, ref.modelId);
-      if (!provider || refConstraint?.kind !== 'portable' || refConstraint.credentialKind !== 'api-key' || !refCredential?.apiKey) {
-        throw new Error(`DSH collaboration Provider ${ref.providerId} requires a directly configured API key`);
-      }
-      return { provider: resolveProviderForModel(provider, ref.modelId), apiKey: refCredential.apiKey };
-    });
-    return Object.freeze({
-      ...collaborative,
-      profile,
-      providerAnalytics: buildTurnProviderAnalytics({
-        providerId: profile.provider, providerName: selected.provider.name, baseUrl: profile.baseUrl,
-      }, profile.api),
-      apiKey,
-      authType,
-      ...(preparedProvider ? { preparedProvider } : {}),
-      ...(previous?.onManagedDrain ?? onManagedDrain
-        ? { onManagedDrain: previous?.onManagedDrain ?? onManagedDrain } : {}),
-      productPermissionMode: productMode,
-      reasoningEffort: effort === 'off' || profile.effort === effort ? effort : 'default',
-      revision: `myagents-dsh-config-v1:${hash(
-        profile.revision,
-        JSON.stringify(collaborative.collaboration),
-        authType,
-        productMode,
-        OFFICIAL_INTERACTION_REVISION,
-        systemContextFingerprint(options),
-      )}`,
-    });
-  } catch (error) {
-    if (preparedProvider && preparedProvider !== reusable) {
-      await preparedProvider.release().catch(() => console.warn('[dsh] Failed to settle rejected Provider binding'));
-    }
-    throw error;
+  const apiKey = credential.apiKey ?? '';
+  const authType = credential.authType ?? selected.provider.authType ?? 'both';
+  if (!apiKey && constraint.credentialKind !== 'host-managed-oauth') {
+    throw new Error(`DSH Provider ${selected.provider.id} has no Host-owned API credential`);
   }
+  const profile = compileDshModelExecutionProfile({
+    provider: selected.provider,
+    modelId: selected.modelId,
+    reasoningEffort: effort,
+  });
+  const collaborative = compileDshCollaboration({
+    profile, apiKey, authType,
+    ...(constraint.credentialKind === 'host-managed-oauth' ? { managedOauth: true as const } : {}),
+  }, config.dshCollaboration, ref => {
+    const provider = findEffectiveProvider(ref.providerId, config) as Provider | null;
+    const refConstraint = provider ? getProviderExecutionConstraint(provider) : undefined;
+    const refCredential = resolveProviderEnv(ref.providerId, config, ref.modelId);
+    if (!provider || refConstraint?.kind !== 'portable' || refConstraint.credentialKind !== 'api-key' || !refCredential?.apiKey) {
+      throw new Error(`DSH collaboration Provider ${ref.providerId} requires a directly configured API key`);
+    }
+    return { provider: resolveProviderForModel(provider, ref.modelId), apiKey: refCredential.apiKey };
+  });
+  return Object.freeze({
+    ...collaborative,
+    profile,
+    providerAnalytics: buildTurnProviderAnalytics({
+      providerId: profile.provider, providerName: selected.provider.name, baseUrl: profile.baseUrl,
+    }, profile.api),
+    apiKey,
+    authType,
+    productPermissionMode: productMode,
+    reasoningEffort: effort === 'off' || profile.effort === effort ? effort : 'default',
+    revision: `myagents-dsh-config-v1:${hash(
+      profile.revision,
+      JSON.stringify(collaborative.collaboration),
+      authType,
+      productMode,
+      OFFICIAL_INTERACTION_REVISION,
+      systemContextFingerprint(options),
+    )}`,
+  });
 }
 
 async function createOwnedRoots(productSessionId: string): Promise<Readonly<{
@@ -726,6 +690,21 @@ class DshProcess implements RuntimeProcess {
     return this.host.state === 'stopped' || this.host.state === 'failed';
   }
 
+  captureTitleQuery(sessionId: string): RuntimeTitleQuery | undefined {
+    if (this.resourcesClosed || this.options.sessionId !== sessionId || this.host.state !== 'protocol-ready') return;
+    const modelProfileRevision = this.configuration.profile.revision;
+    return async ({ prompt, systemPrompt, signal }) => {
+      if (this.resourcesClosed || this.host.state !== 'protocol-ready'
+        || this.configuration.profile.revision !== modelProfileRevision) return null;
+      const result = await this.host.request('utility/run', {
+        clientOperationId: randomUUID(), modelProfileRevision, prompt, systemPrompt,
+        // The shared model may spend part of the budget on reasoning.
+        maxTokens: 2048,
+      }, { signal });
+      return result.state === 'succeeded' ? result.text ?? null : null;
+    };
+  }
+
   writeLine(): Promise<void> {
     return Promise.reject(new Error('DSH Runtime accepts only generated protocol requests'));
   }
@@ -742,9 +721,6 @@ class DshProcess implements RuntimeProcess {
   closeOwnedResources(reason: string): void {
     if (this.resourcesClosed) return;
     this.resourcesClosed = true;
-    void this.configuration.preparedProvider?.release().catch(() => {
-      console.warn('[dsh] Managed Provider binding release was not confirmed');
-    });
     for (const pending of this.pendingInteractions.values()) if (pending.reviewRefId) void releaseLargeValueRef(pending.reviewRefId);
     this.pendingInteractions.clear();
     this.attachments.close();
@@ -1002,15 +978,8 @@ export class DshRuntime implements AgentRuntime {
     const attachments = new DshAttachmentRegistry(roots.attachmentRoot);
     await attachments.initialize();
     let processValue: DshProcess | undefined;
-    let drainRequested = false;
-    const onManagedDrain = () => {
-      if (drainRequested) return;
-      drainRequested = true;
-      if (processValue) void this.stopSession(processValue).catch(() => undefined);
-    };
     phase('provider-configuration');
-    const configuration = await compileConfiguration(options, undefined, undefined, onManagedDrain);
-    try {
+    const configuration = await compileConfiguration(options);
     const extensionPlane: DshCompiledExtensionPlane = options.dshExtensions
       ? compileDshProductExtensionPlane(await projectDshManagedBrowser(options.dshExtensions, options.sessionId))
       : Object.freeze({
@@ -1205,10 +1174,6 @@ export class DshRuntime implements AgentRuntime {
         onTurnTerminal: terminal => {
           deferProductAction(() => {
             if (processValue?.activeOperationId === terminal.clientOperationId) {
-              void processValue.configuration.preparedProvider?.reportTerminal(terminal.terminal.kind === 'succeeded')
-                .catch(() => console.warn('[dsh] Managed Provider terminal projection failed'));
-            }
-            if (processValue?.activeOperationId === terminal.clientOperationId) {
               processValue.activeOperationId = undefined;
             }
             if (processValue?.realtimeSteerEligibleOperationId === terminal.clientOperationId) {
@@ -1381,7 +1346,6 @@ export class DshRuntime implements AgentRuntime {
         turnReconciliation.activeTurn,
         pendingInteractions,
       );
-      if (drainRequested) throw new Error('Managed Provider binding was drained during DSH admission');
       if (projectedPlan) {
         processValue.planMode = projectedPlan.mode;
         processValue.planRevision = projectedPlan.revision;
@@ -1443,16 +1407,10 @@ export class DshRuntime implements AgentRuntime {
       return processValue;
     } catch (error) {
       if (processValue) processValue.closeOwnedResources('session_admission_failed');
-      else await configuration.preparedProvider?.release().catch(() => undefined);
       attachments.close();
       await canonicalWeb.close().catch(() => undefined);
       extensionPlane.hostToolDispatcher?.dispose('session_admission_failed');
       throw error;
-    }
-    } finally {
-      if (!processValue || processValue.exited) {
-        await configuration.preparedProvider?.release().catch(() => undefined);
-      }
     }
   }
 
@@ -1484,7 +1442,7 @@ export class DshRuntime implements AgentRuntime {
     // Global collaboration choices become effective through the existing
     // configuration owner at the next user-turn boundary, including a warm process.
     const desired = await compileConfiguration(process.options, { model: process.configuration.profile.modelId,
-      permissionMode: process.desiredPermissionMode, reasoningEffort: process.configuration.reasoningEffort }, process.configuration);
+      permissionMode: process.desiredPermissionMode, reasoningEffort: process.configuration.reasoningEffort });
     if (desired.revision !== process.configuration.revision) await this.applyConfiguration(process, desired);
     else process.configuration = desired;
     if (process.activeOperationId) throw new Error('DSH Root acquired collaboration work during configuration admission');
@@ -1507,7 +1465,6 @@ export class DshRuntime implements AgentRuntime {
     process.realtimeSteerEligibleOperationId = undefined;
     process.operationUserMessages.set(clientOperationId, clientUserMessageId);
     try {
-      await process.configuration.preparedProvider?.beforeTurn();
       const input = await this.canonicalInput(process, message, images);
       await beforeDispatch?.();
       const result = await process.host.request('turn/start', {
@@ -1530,7 +1487,6 @@ export class DshRuntime implements AgentRuntime {
         process.realtimeSteerEligibleOperationId = clientOperationId;
       }
     } catch (error) {
-      await process.configuration.preparedProvider?.reportTerminal(false);
       if (process.activeOperationId === clientOperationId) process.activeOperationId = undefined;
       if (process.realtimeSteerEligibleOperationId === clientOperationId) {
         process.realtimeSteerEligibleOperationId = undefined;
@@ -1652,7 +1608,7 @@ export class DshRuntime implements AgentRuntime {
     let desiredState: 'effective' | 'pending' | 'invalid';
     try {
       const desired = await compileConfiguration(process.options, { model: process.configuration.profile.modelId,
-        permissionMode: process.desiredPermissionMode, reasoningEffort: process.configuration.reasoningEffort }, process.configuration);
+        permissionMode: process.desiredPermissionMode, reasoningEffort: process.configuration.reasoningEffort });
       desiredState = desired.revision === process.configuration.revision ? 'effective' : 'pending';
     } catch { desiredState = 'invalid'; }
     return { items, ...(taskLists === undefined ? {} : { taskLists }), configuration: { revision: process.configuration.revision,
@@ -2113,25 +2069,13 @@ export class DshRuntime implements AgentRuntime {
       executionEnvironmentRevision: process.executionEnvironment.revision,
       executionEnvironmentDigest: process.executionEnvironment.digest,
     });
-    } catch (error) {
-      if (configuration.preparedProvider && configuration.preparedProvider !== process.configuration.preparedProvider) {
-        await configuration.preparedProvider.release().catch(() => undefined);
-      }
-      throw error;
     } finally {
       process.pendingConfiguration = undefined;
     }
     if (result.state !== 'applied' || result.effectiveRevision !== configuration.revision) {
-      if (configuration.preparedProvider && configuration.preparedProvider !== process.configuration.preparedProvider) {
-        await configuration.preparedProvider.release().catch(() => undefined);
-      }
       throw new Error('DSH configuration did not become effective');
     }
-    const prior = process.configuration;
     process.configuration = configuration;
-    if (prior.preparedProvider && prior.preparedProvider !== configuration.preparedProvider) {
-      await prior.preparedProvider.release().catch(() => undefined);
-    }
     const permissionRules = await this.refreshPermissionRules(process, false);
     if (permissionRules.permissionMode !== configuration.productPermissionMode) {
       throw new Error('DSH effective permission mode differs from Product configuration');
@@ -2180,7 +2124,7 @@ export class DshRuntime implements AgentRuntime {
       model,
       permissionMode: process.configuration.productPermissionMode,
       reasoningEffort: process.configuration.reasoningEffort,
-    }, process.configuration));
+    }));
   }
 
   async setPermissionMode(runtimeProcess: RuntimeProcess, mode: string | undefined): Promise<void> {
@@ -2195,6 +2139,6 @@ export class DshRuntime implements AgentRuntime {
       model: process.configuration.profile.modelId,
       permissionMode: process.configuration.productPermissionMode,
       reasoningEffort: effort,
-    }, process.configuration));
+    }));
   }
 }

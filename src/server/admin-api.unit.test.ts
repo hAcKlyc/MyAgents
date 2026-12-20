@@ -404,6 +404,7 @@ describe('admin-api help registry', () => {
       ['agent', 'list'],
       ['agent', 'show'],
       ['session', 'list'],
+      ['session', 'search'],
       ['session', 'start'],
       ['session', 'send'],
       ['session', 'watch'],
@@ -422,6 +423,8 @@ describe('admin-api help registry', () => {
       expect(text).toContain('RECOVERY');
     }
     const sessionGroup = String((handleHelp({ path: ['session'] }).data as { text?: string })?.text ?? '');
+    expect(sessionGroup).toContain('session search');
+    expect(sessionGroup).toContain('session get <sessionId> --around');
     expect(sessionGroup).toContain('Fresh context');
     expect(sessionGroup).toContain('Reuse known context');
     expect(sessionGroup).toContain('Observe only');
@@ -458,7 +461,8 @@ describe('admin-api help registry', () => {
     expect(get).toContain('hidden events are omitted');
     expect(get).toContain('toolCalls[...]');
     expect(get).toContain('Tool-only messages count toward pagination');
-    expect(get).toContain('text-only pagination when either device is older');
+    expect(get).toContain('Remote --after, --around and --offset require support on both devices');
+    expect(get).toContain('session.nextOffset');
     for (const path of [
       ['session', 'get', 'session-id'], ['skill', 'info', 'skill-name'],
       ['record', 'get', 'record-id'], ['task', 'comments', 'task-id'],
@@ -4708,6 +4712,7 @@ describe('admin-api Agent / Session discovery', () => {
     for (const path of [['im'], ['im', 'readme']]) {
       const text = String((handleHelp({ path }).data as { text?: string })?.text ?? '');
       expect(text).toContain('myagents session get <sessionId>');
+      expect(text).toContain('myagents session search');
       expect(text).toContain('recorded');
       expect(text).toContain('platform');
     }
@@ -5378,6 +5383,27 @@ describe('admin-api Agent workspace archive', () => {
 
 
 describe('admin config discovery and MCP observations', () => {
+  it('keeps values for existing launchers protected after the CLI registry is retired', async () => {
+    const cliToolEnv = { example: { CUSTOM_AUTH: 'synthetic-legacy-value' } };
+    writeJson(join(scratch, '.myagents', 'config.json'), { cliToolRegistryEnabled: true, cliToolEnv });
+    const { handleConfigGet, handleConfigList, handleConfigSet, handleConfigUnset, handleHelp } = await import('./admin-api');
+
+    expect(handleHelp({ path: ['tool'] })).toMatchObject({ success: false, error: expect.stringContaining('Unknown command group') });
+    expect(handleConfigList().data).toMatchObject({
+      keys: expect.arrayContaining([expect.objectContaining({ key: 'cliToolEnv', sensitive: true, settable: false })]),
+    });
+    for (const key of ['cliToolEnv', 'cliToolEnv.example', 'cliToolEnv.example.CUSTOM_AUTH']) {
+      const result = handleConfigGet({ key });
+      expect(result.success).toBe(true);
+      expect(JSON.stringify(result)).not.toContain(cliToolEnv.example.CUSTOM_AUTH);
+      expect(handleConfigList({ prefix: key }).success).toBe(false);
+      expect((await handleConfigSet({ key, value: 'changed' })).success).toBe(false);
+      expect((await handleConfigUnset({ key })).success).toBe(false);
+    }
+    expect((await handleConfigSet({ key: 'appearanceMode', value: 'dark' })).success).toBe(true);
+    expect(readConfig().cliToolEnv).toEqual(cliToolEnv);
+  });
+
   it('redacts serialized Agent credentials and secret maps through both parent and leaf reads', async () => {
     const secret = 'synthetic-provider-credential-123456789';
     const snapshot = JSON.stringify({ apiKey: secret, baseUrl: 'https://fixture.invalid' });

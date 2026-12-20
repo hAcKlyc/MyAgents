@@ -5,7 +5,7 @@ import { runtimeChoicePatch, runtimeOption } from '@/components/runtimePresentat
 import { resolveAgentWorkspaceMode } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_SPACE_ID } from '@/api/spaceCloud';
 import { startAgentNetworkStore } from '@/features/agent-network/store';
-import { useCallback, useEffect, useEffectEvent, useMemo, useState, useRef } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
@@ -106,6 +106,8 @@ import {
 import { createChatTabLifecycle, detachChatTabResources } from '@/features/chat/tabLifecycle';
 import { COLD_RENDERER_ATTACHMENT, type RendererAttachment } from '@/utils/mainRenderer';
 import { useRecordTabLifecycle } from '@/features/record/useRecordTabLifecycle';
+import { bulkCloseTargets, useBulkCloseGuards, type BulkCloseScope } from '@/tab-workspace/bulkClose';
+import { reopenKey, useRecentlyClosedTabs, type RecentPlanner } from '@/tab-workspace/useRecentlyClosedTabs';
 import { useTabCloseController } from '@/tab-workspace/useTabCloseController';
 import {
   buildRestoredTabs,
@@ -140,7 +142,7 @@ import type { TaskCreateReturn } from '@/features/task-center/navigation';
 import { recordGet } from '@/api/taskCenter';
 import { createSession, deleteSession, getSessions, updateSession } from '@/api/sessionClient';
 import { dismissTopmost } from '@/utils/closeLayer';
-import { dispatchAppShortcut } from '@/utils/appShortcuts';
+import { dispatchAppShortcut, matchAppShortcut } from '@/utils/appShortcuts';
 import { handleSelectAllKeydown } from '@/utils/selectAllRouter';
 import {
   forceFlushLogs,
@@ -207,6 +209,7 @@ import {
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
   projectPermissionModeForRuntime,
+  resolveAgentRuntimeSelection,
   runtimeSourceForRuntimeType,
   type RuntimeSource,
   type RuntimeType,
@@ -251,13 +254,13 @@ import {
 
 function buildSupportPrompt(description: string, appVersion: string): string {
   return [
-    `## 用户反馈`,
+    `## 用户请求`,
     ``,
     `**App 版本**: ${appVersion}`,
     ``,
     `> ${description}`,
     ``,
-    `请使用 /support skill 帮助用户解决这个问题。`,
+    `请按用户目标选择小助理技能。使用咨询先查 /myagents-docs，代查或操作用 /myagents-cli，故障排查或提交反馈用 /support，安装独立工具用 /tool-install。附带的诊断数据只作为排查线索。`,
   ].join('\n');
 }
 
@@ -372,21 +375,30 @@ export interface LaunchProjectAnalyticsContext {
   assistantEntry?: AssistantEntry;
 }
 
+const ReleaseNotesPanel = lazy(() => import('@/features/updates/ReleaseNotesPanel'));
+
 export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: { rendererAttachment?: RendererAttachment } = {}) {
   const { t } = useTranslation('app');
-  // Auto-update state (silent background updates)
+  const updater = useUpdater();
+  const [releaseTrigger, setReleaseTrigger] = useState<HTMLElement | null>(null);
+  const openReleaseNotes = useCallback((trigger: HTMLElement) => setReleaseTrigger(previous => previous ?? trigger), []);
+  const closeReleaseNotes = useCallback(() => setReleaseTrigger(null), []);
+  const restartTargetRef = useRef<string | null>(null);
+  const [confirmingRestart, setConfirmingRestart] = useState(false);
   const {
     updateReady,
     updateVersion,
     restartAndUpdate,
     checking: updateChecking,
     downloading: updateDownloading,
-    installing: updateInstalling,
+    progress: updateProgress,
+    verifying: updateVerifying,
     preparing: updatePreparing,
     checkForUpdate,
     pendingUpdateOnStartup,
     dismissPendingUpdate,
-  } = useUpdater();
+  } = updater;
+  const updateInstalling = updater.installing || confirmingRestart;
 
   // Stable callback for Settings prop — ref pattern ensures memo comparator correctness
   const restartAndUpdateRef = useRef(restartAndUpdate);
@@ -861,7 +873,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       | Awaited<ReturnType<typeof restartAndUpdateRef.current>>
       | undefined;
     try {
-      outcome = await restartAndUpdateRef.current();
+      outcome = await restartAndUpdateRef.current(restartTargetRef.current ?? undefined);
     } finally {
       // Drop the durable handoff UNLESS the restart is actually proceeding
       // (outcome 'ok' → the process is exiting and boot will consume it). Any
@@ -873,7 +885,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         await clearOpenTabsDurable();
       }
     }
-    if (outcome === 'network-error') {
+    if (outcome === 'target-changed') {
+      toastRef.current?.info(t('releaseNotes.reviewTarget'));
+    } else if (outcome === 'network-error') {
       toastRef.current?.error(t('appChrome.updateVerifyFailed'));
     } else if (outcome === 'version-mismatch') {
       toastRef.current?.info(t('appChrome.updateExpiredRedownloading'));
@@ -887,6 +901,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
   // Per-tab loading state (keyed by tabId)
   const [loadingTabs, setLoadingTabs] = useState<Record<string, boolean>>({});
+  const loadingTabsRef = useRef(loadingTabs);
+  useLayoutEffect(() => { loadingTabsRef.current = loadingTabs; }, [loadingTabs]);
   const recordingAdmissionTabsRef = useRef(new Set<string>());
   const recordingSnapshotEpochRef = useRef(0);
   const recordingChangeSequenceRef = useRef(0);
@@ -969,13 +985,19 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }),
     [chatTabLifecycle, recordTabLifecycle],
   );
+  const { remember, reopen, count: recentlyClosedCount } = useRecentlyClosedTabs(tabs);
+  const { register: registerBulkCloseBlocker, canClose } = useBulkCloseGuards();
+  const canCloseInBulk = useCallback((tab: Tab) =>
+    !recordingAdmissionTabsRef.current.has(tab.id) && !loadingTabsRef.current[tab.id] && canClose(tab),
+    [canClose]);
   const requestCloseTab = useTabCloseController({
     workspace: tabWorkspaceController,
     lifecycle: tabLifecycle,
     defaultReason: builtinTabWorkspacePolicy.defaultCloseReason,
     createFallback: builtinTabWorkspacePolicy.createFallback,
     onBeforeDetach: (tab) => clearPendingSessionBirth(tab.id),
-    onDetached: (result) => {
+    onDetached: (result, reason) => {
+      if (reason === 'user' || reason === 'batch') remember(result.tab, result.index);
       // A tab explicitly closed during restore must never become a retry.
       const pending = restoreCandidateRef.current;
       if (pending) {
@@ -1814,7 +1836,16 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // closure resolves them at press time.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const isMac = navigator.platform.toLowerCase().includes('mac');
+      if (releaseTrigger) {
+        const shortcut = matchAppShortcut(e, isMac);
+        if (shortcut && shortcut.id !== 'close-tab') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+      }
       if (
         dispatchAppShortcut(e, isMac, {
           tabs: tabWorkspaceController.getSnapshot().tabs,
@@ -1825,6 +1856,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           dismissTopmost,
           hasBlockingBackdrop: () =>
             !!document.querySelector('.fixed.inset-0[class*="backdrop-blur"]'),
+          openHistory: () => {
+            if (e.isComposing || e.keyCode === 229) return;
+            window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_HISTORY));
+          },
           openTaskCenter: () =>
             window.dispatchEvent(
               new CustomEvent(CUSTOM_EVENTS.OPEN_TASK_CENTER),
@@ -1851,7 +1886,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     return () =>
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- workspace commands and callbacks are stable
-  }, [setActiveTabId]);
+  }, [setActiveTabId, releaseTrigger]);
 
   // Stable capability passed to TabProvider recovery so it shares the same
   // fixed-identity admission boundary as App opens and deletion.
@@ -2013,9 +2048,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
         const launchOrigin = sessionBirthHint?.origin ?? originFromDesktopSurface(pendingSurfaceForLaunch.surface);
         const configForLaunchBirth = configRef.current;
-        const agentForLaunchBirth = configForLaunchBirth
-          ? getProjectAgent(configForLaunchBirth, configProjects, project.path)
-          : undefined;
+        const agentForLaunchBirth = project.agentId
+          ? getAgentById(configForLaunchBirth, project.agentId)
+          : getProjectAgent(configForLaunchBirth, configProjects, project.path);
         const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity;
         const runtimeModel = initialMessage?.runtimeModel !== undefined
           ? initialMessage.runtimeModel : sessionBirthHint?.runtimeModel;
@@ -2026,22 +2061,31 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           (!systemCli && !initialMessage?.builtinSelection && !sessionBirthHint?.builtinSelection &&
             runtimeModel === undefined && agentUsesManagedCodexProvider(agentForLaunchBirth)));
 
-        // Managed Codex binds its execution identity before opening Chat. A
-        // Launcher send to a configurable system CLI uses the same birth path
-        // so the Session already owns the selected settings when Chat opens.
+        // Quote admission needs an owned destination before its first query.
+        // Even a warm runtime with a UUID may not have product metadata yet.
+        const committedRuntime = !managedBirth && (systemCliBirth || initialMessage?.sessionQuotes?.length)
+          ? systemCli ?? resolveEffectiveRuntime(
+              resolveAgentRuntimeSelection(agentForLaunchBirth, configForLaunchBirth.defaultIntegratedRuntime),
+              undefined, undefined, initialMessage?.builtinSelection?.providerId,
+            )
+          : undefined;
         let effectiveSessionId = createPendingSessionId(targetTabId);
-        if (managedBirth || systemCliBirth) {
+        if (managedBirth || committedRuntime) {
           try {
             if (managedBirth && !getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
               throw new Error('MyAgents (Codex) is not ready.');
             }
-            const birth = systemCliBirth ? {
-              runtime: systemCli,
+            const birth = committedRuntime ? {
+              runtime: committedRuntime,
               opts: {
-                runtimeSource: 'system-cli' as const,
-                model: runtimeModel,
-                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, systemCli),
+                runtimeSource: runtimeSourceForRuntimeType(committedRuntime),
+                ...(systemCli ? { model: runtimeModel } : {
+                  ...initialMessage?.builtinSelection,
+                  enabledPluginIds: initialMessage?.enabledPluginIds,
+                }),
+                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, committedRuntime),
                 reasoningEffort: initialMessage?.reasoningEffort,
+                codexServiceTier: systemCli === 'codex' ? initialMessage?.codexServiceTier : undefined,
                 mcpEnabledServers: initialMessage?.mcpEnabledServers,
                 enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds,
               },
@@ -2050,6 +2094,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               model: runtimeModel,
               permissionMode: initialMessage?.permissionMode ?? sessionBirthHint?.permissionMode,
               reasoningEffort: initialMessage?.reasoningEffort ?? sessionBirthHint?.reasoningEffort,
+              codexServiceTier: initialMessage?.codexServiceTier ?? sessionBirthHint?.codexServiceTier,
               mcpEnabledServers: initialMessage?.mcpEnabledServers ?? sessionBirthHint?.mcpEnabledServers,
               enabledPluginIds: initialMessage?.enabledPluginIds ?? sessionBirthHint?.enabledPluginIds,
               enabledOfficialToolIds: initialMessage?.enabledOfficialToolIds ?? sessionBirthHint?.enabledOfficialToolIds,
@@ -2075,7 +2120,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             );
             setTabErrors((prev) => ({
               ...prev,
-              [targetTabId]: systemCliBirth
+              [targetTabId]: committedRuntime
                 ? t('appChrome.launchFailed', { message: err instanceof Error ? err.message : String(err) })
                 : t('appChrome.codexSessionCreateFailed'),
             }));
@@ -2094,19 +2139,19 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // string, which we surface via `setTabErrors` → Launcher.startError.
         // For finer-grained UX (inline phase banner during the brief
         // pending → ready window) callers can use `useSessionReady`.
-        // Explicit CLI births already have a committed ID. For lazy births,
+        // A committed birth already has an ID. For lazy births,
         // make the surface available to the target Tab before system-init.
         track('workspace_open', {
           ...workspaceOpenAnalytics,
           tab_id: targetTabId,
         });
-        if (systemCliBirth) {
+        if (committedRuntime) {
           clearPendingSessionBirth(targetTabId);
           track('session_new', desktopSessionBirthProperties(pendingSurfaceForLaunch, {
             session_id: effectiveSessionId,
             tab_id: targetTabId,
-            runtime: systemCli,
-            runtime_source: 'system-cli',
+            runtime: committedRuntime,
+            runtime_source: analyticsRuntimeSource(committedRuntime, undefined),
             agent_hash: workspaceOpenAnalytics.agent_hash,
           }, launchOrigin));
         } else {
@@ -2732,8 +2777,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           setActiveTabId(targetTabId);
           const existing = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === targetTabId);
           if (existing?.view === 'chat' && existing.parking) {
-            if (existing.parking.phase === 'parked') await wakeParkedTab(targetTabId);
-            return true;
+            return await wakeParkedTab(targetTabId);
           }
           const materialized = await materializeExistingSessionTab(
             targetTabId,
@@ -2865,9 +2909,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // candidates are validated through RecordStore before the shell commits them.
   // A deleted Record becomes the existing Record-list surface at the same Tab
   // position instead of creating an empty detail owner.
-  const restoreTabs = useCallback(async (candidate: ReturnType<typeof buildRestoredTabs>) => {
+  const restoreTabs = useCallback(async (
+    candidate: ReturnType<typeof buildRestoredTabs>,
+    planRecent?: RecentPlanner,
+  ) => {
     if (!candidate || candidate.tabs.length === 0) return null;
 
+    const initialFocusRevision = focusRevision.current;
+    const retry = new Set<string>();
     type ValidatedRestoreTarget =
       | {
           kind: 'chat';
@@ -2880,15 +2929,18 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           releaseTransition: null;
         }
       | {
-          kind: 'list' | 'record-fallback';
-          tab: Extract<Tab, { view: 'taskcenter' | 'records' }>;
+          kind: 'page' | 'record-fallback';
+          tab: Exclude<Tab, ChatTab | RecordTab>;
           releaseTransition: null;
         };
     const validated = (
       await Promise.all(
         candidate.tabs.map(
           async (tab): Promise<ValidatedRestoreTarget | null> => {
-            if (tab.view === 'records' || tab.view === 'taskcenter') return { kind: 'list', tab, releaseTransition: null };
+            if (tab.view === 'space' && !teamSpaceAvailable) return null;
+            if (tab.view !== 'chat' && tab.view !== 'record') {
+              return { kind: 'page', tab, releaseTransition: null };
+            }
             if (tab.view === 'record') {
               try {
                 const record = await recordGet(tab.recordId);
@@ -2908,11 +2960,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   `[App] Restore candidate ${tab.id}: Record ${tab.recordId} is gone`,
                 );
               } catch (error) {
+                if (planRecent) retry.add(tab.id);
                 console.error(
                   `[App] Failed to validate Record restore candidate ${tab.id}:`,
                   error,
                 );
               }
+              if (planRecent) return null;
               return {
                 kind: 'record-fallback',
                 tab: {
@@ -2933,7 +2987,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               'opening',
               target.id,
             );
-            if (!releaseTransition) return null;
+            if (!releaseTransition) {
+              if (planRecent) retry.add(tab.id);
+              return null;
+            }
             try {
               const savedDiscussion = target.discussionId
                 ? await tauriInvoke<import('../shared/taskDiscussion').TaskDiscussionInput | null>('cmd_task_read_discussion_input', { discussionId: target.discussionId }).catch(() => null)
@@ -2945,6 +3002,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 `[App] Restore candidate ${target.id}: session ${target.sessionId} or workspace is gone`,
               );
             } catch (error) {
+              if (planRecent) retry.add(tab.id);
               console.error(
                 `[App] Failed to validate restore candidate ${target.id}:`,
                 error,
@@ -2957,7 +3015,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       )
     ).filter((target): target is ValidatedRestoreTarget => target !== null);
 
-    if (validated.length === 0) return null;
+    if (planRecent && validated.length < candidate.tabs.length) toastRef.current.warning(t('tabs.reopenFailed'));
     const validTabs = validated.map(({ tab }) => tab);
     const validActiveTabId = validTabs.some(
       (tab) => tab.id === candidate.activeTabId,
@@ -2967,14 +3025,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const remainingCandidate = () => {
       const liveTabs = tabWorkspaceController.getSnapshot().tabs;
       const remainingIds = new Set(validTabs.filter(tab => !liveTabs.some(live =>
-        live.id === tab.id ||
-        (tab.view === 'chat' && live.view === 'chat' && tab.sessionId === live.sessionId) ||
-        (tab.view === 'record' && live.view === 'record' && tab.recordId === live.recordId) ||
-        ((tab.view === 'taskcenter' || tab.view === 'records') && live.view === tab.view),
+        live.id === tab.id || reopenKey(live) === reopenKey(tab),
       )).map(tab => tab.id));
-      const remaining = candidate.tabs.filter(tab => remainingIds.has(tab.id));
+      const remaining = candidate.tabs.filter(tab => retry.has(tab.id) || remainingIds.has(tab.id));
       return remaining.length ? { tabs: remaining, activeTabId: candidate.activeTabId } : null;
     };
+    if (validated.length === 0) return remainingCandidate();
     let restoreResult:
       | ReturnType<typeof tabWorkspaceController.restoreWithPolicy>
       | undefined;
@@ -2983,6 +3039,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       restoreResult = tabWorkspaceController.restoreWithPolicy(
         { tabs: validTabs, activeTabId: validActiveTabId },
         (currentTabs, restoreCandidate) => {
+          if (planRecent) {
+            const plan = planRecent(currentTabs, restoreCandidate.tabs);
+            restoreBlockedByCapacity = currentTabs.length + restoreCandidate.tabs.length > MAX_TABS;
+            if (plan && initialFocusRevision !== focusRevision.current) {
+              plan.activeTabId = tabWorkspaceController.getSnapshot().activeTabId;
+            }
+            return plan;
+          }
           const plan = planRestoreTabs(currentTabs, restoreCandidate);
           restoreBlockedByCapacity =
             plan === null &&
@@ -3001,6 +3065,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       return remainingCandidate();
     }
 
+    if (restoreBlockedByCapacity) toastRef.current.info(t('appChrome.maxTabsReached'));
     const { addedTabs, previousActiveTabId } = committedRestore;
     const addedTabIds = new Set(addedTabs.map((tab) => tab.id));
     const addedTargets = validated.filter(({ tab }) => addedTabIds.has(tab.id));
@@ -3012,7 +3077,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       toastRef.current.info(t('appChrome.recordRestoreMissing'));
     }
 
-    track('restore_last_session', { count: addedTargets.length });
+    if (!planRecent) track('restore_last_session', { count: addedTargets.length });
 
     const addedChatTargets = addedTargets.filter(
       (target): target is Extract<ValidatedRestoreTarget, { kind: 'chat' }> =>
@@ -3020,6 +3085,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     );
     const results = await Promise.allSettled(
       addedChatTargets.map(async ({ tab, releaseTransition }) => {
+        // Roll back this exact optimistic view before releasing its opening
+        // claim. A slower sibling must never remove a later successful reopen.
+        const captured = tabWorkspaceController.capture(tab.id);
+        let opened = false;
         try {
           if (tab.discussionId && isPendingSessionId(tab.sessionId)) {
             // Reload restores custody only. A pending managed birth must use
@@ -3027,39 +3096,34 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             setTabErrors(current => ({ ...current, [tab.id]: t('appChrome.taskDiscussionStartFailed') }));
             return true;
           }
-          return await materializeExistingSessionTab(
-            tab.id,
-            tab.sessionId,
-            tab.agentDir,
-          );
+          opened = await materializeExistingSessionTab(tab.id, tab.sessionId, tab.agentDir);
+          return opened;
         } finally {
-          releaseTransition();
+          try {
+            if (!opened && captured && !tab.discussionId) {
+              // A parallel manual retry may still be pending when siblings
+              // settle. Only its confirmed attachment can consume this entry.
+              if (planRecent) retry.add(tab.id);
+              tabWorkspaceController.removeMany([{ captured }], createNewTab, previousActiveTabId);
+            }
+          } finally {
+            releaseTransition();
+          }
         }
       }),
     );
-    const failedTabIds = new Set<string>();
-    results.forEach((result, index) => {
-      if ((result.status === 'rejected' || !result.value) && !addedChatTargets[index].tab.discussionId) {
-        failedTabIds.add(addedChatTargets[index].tab.id);
-      }
-    });
-    if (failedTabIds.size === 0) return remainingCandidate();
-
-    flushSync(() => {
-      const removals = [...failedTabIds]
-        .map((tabId) => tabWorkspaceController.capture(tabId))
-        .filter((captured): captured is NonNullable<typeof captured> =>
-          Boolean(captured),
-        )
-        .map((captured) => ({ captured }));
-      tabWorkspaceController.removeMany(
-        removals,
-        createNewTab,
-        previousActiveTabId,
-      );
-    });
+    if (planRecent && results.some(result => result.status === 'rejected' || !result.value)) {
+      toastRef.current.warning(t('tabs.reopenFailed'));
+    }
     return remainingCandidate();
-  }, [materializeExistingSessionTab, t, tabWorkspaceController]);
+  }, [materializeExistingSessionTab, t, tabWorkspaceController, teamSpaceAvailable]);
+
+  const handleReopenTabs = useCallback(() => {
+    void reopen(restoreTabs).catch(error => {
+      console.error('[App] Failed to reopen recently closed tabs', error);
+      toastRef.current.warning(t('tabs.reopenFailed'));
+    });
+  }, [reopen, restoreTabs, t]);
 
   const restoreInProgressRef = useRef(false);
   const handleRestoreLastSession = useCallback(async () => {
@@ -3293,6 +3357,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     void closeTabWithConfirmation(tabId);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- workspace commands and callbacks are stable
   }, []);
+
+  const handleCloseGroup = useCallback((keepId: string, scope: BulkCloseScope) => {
+    const targets = bulkCloseTargets(tabWorkspaceController.getSnapshot().tabs, keepId, scope);
+    for (const tab of targets) {
+      requestCloseTab(tab.id, 'batch', { keepId, canClose: canCloseInBulk });
+    }
+  }, [canCloseInBulk, requestCloseTab, tabWorkspaceController]);
 
   const handleNewTab = useCallback(() => {
     const currentLength = tabWorkspaceController.getSnapshot().tabs.length;
@@ -4705,7 +4776,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [tabWorkspaceController],
   );
 
-  const requestLifecycleExitConfirmation =
+  const inspectLifecycleForExit =
     useCallback(async (): Promise<boolean> => {
       // Query both authoritative owners before presenting one confirmation.
       // Ordinary Cron lists intentionally exclude Goal and cannot protect exit.
@@ -4752,10 +4823,31 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       return true;
     }, []);
 
+  // Tray exit and restart share one dialog. Each caller must obtain its
+  // own consent, and a second request cannot replace a pending resolver.
+  const exitConfirmationPending = useRef(false);
+  const requestLifecycleExitConfirmation = useCallback(async () => {
+    if (exitConfirmationPending.current) return false;
+    exitConfirmationPending.current = true;
+    try {
+      return await inspectLifecycleForExit();
+    } finally {
+      exitConfirmationPending.current = false;
+    }
+  }, [inspectLifecycleForExit]);
+
   const handleRestartAndUpdate = useCallback(async () => {
-    if (!(await requestLifecycleExitConfirmation())) return;
-    await performRestartAndUpdate();
-  }, [performRestartAndUpdate, requestLifecycleExitConfirmation]);
+    if (!updateReady || !updateVersion || restartTargetRef.current || updateInstalling) return;
+    restartTargetRef.current = updateVersion;
+    setConfirmingRestart(true);
+    try {
+      if (!(await requestLifecycleExitConfirmation())) return;
+      await performRestartAndUpdate();
+    } finally {
+      restartTargetRef.current = null;
+      setConfirmingRestart(false);
+    }
+  }, [performRestartAndUpdate, requestLifecycleExitConfirmation, updateReady, updateVersion, updateInstalling]);
 
   // System tray event handling (minimize to tray, exit confirmation)
   useTrayEvents({
@@ -4946,11 +5038,17 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       updateDownloading,
       updateInstalling,
       updatePreparing,
+      updateProgress,
+      updateVerifying,
+      onOpenReleaseNotes: openReleaseNotes,
       onCheckForUpdate: checkForUpdate,
       onRestartAndUpdate: () => void handleRestartAndUpdate(),
     }),
     [
       checkForUpdate,
+      openReleaseNotes,
+      updateProgress,
+      updateVerifying,
       handleRestartAndUpdate,
       updateChecking,
       updateDownloading,
@@ -5052,6 +5150,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       <LinkContextMenuProvider>
         <div className="flex h-screen bg-[var(--paper)]" data-app-shell>
           <GlobalSidebar
+            registerBulkCloseBlocker={registerBulkCloseBlocker}
             newAgentPanelOpen={newAgentPanelOpen}
             newAgentPurpose={newAgentPurpose}
             onTeamAiCreated={project => tabWorkspaceController.open('teamai', { title: t('tabs.teamAi'), projectId: project.id })}
@@ -5085,6 +5184,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               updateVersion={updateVersion}
               updateInstalling={updateInstalling}
               updatePreparing={updatePreparing}
+              onOpenReleaseNotes={openReleaseNotes}
               onRestartAndUpdate={() => void handleRestartAndUpdate()}
               restoreCount={restorePillCount}
               onRestoreSession={handleRestoreLastSession}
@@ -5095,6 +5195,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                 activeTabId={activeTabId}
                 onSelectTab={handleSelectTab}
                 onCloseTab={handleCloseTab}
+                canCloseInBulk={canCloseInBulk}
+                onCloseGroup={handleCloseGroup}
+                recentlyClosedCount={recentlyClosedCount}
+                onReopenTabs={handleReopenTabs}
                 onNewTab={handleNewTab}
                 onReorderTabs={handleReorderTabs}
               />
@@ -5113,6 +5217,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   isActive={tab.id === activeTabId}
                   isDeferred={deferredMountTabIds.has(tab.id)}
                   bindings={tabBindings}
+                  registerBulkCloseBlocker={registerBulkCloseBlocker}
                 />
               ))}
             </div>
@@ -5203,13 +5308,26 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             />
           )}
 
+          {releaseTrigger && (
+            <Suspense fallback={null}>
+              <ReleaseNotesPanel
+                trigger={releaseTrigger}
+                currentVersion={appVersion}
+                updater={updater}
+                confirming={confirmingRestart}
+                onRestart={handleRestartAndUpdate}
+                onClose={closeReleaseNotes}
+              />
+            </Suspense>
+          )}
+
           {/* Windows/macOS: startup dialog for a deferred update from the previous session.
           Hidden while a silent download is replacing the pending bytes —
           confirming "安装" mid-replacement could land on inconsistent
           cache/disk state. Comes back into view automatically when the
           download completes (the dialog reads pendingUpdateOnStartup, which
           is unchanged; only the visibility gate is `updatePreparing`). */}
-          {pendingUpdateOnStartup && !updatePreparing && (
+          {pendingUpdateOnStartup && !updatePreparing && !releaseTrigger && (
             <ConfirmDialog
               title={t('appChrome.newVersionTitle')}
               message={t('appChrome.newVersionMessage', {

@@ -77,6 +77,8 @@ export type ResolvedImagePayload = InlineImagePayload & { data: string };
  */
 export interface RuntimeInitialTurn {
   message: string;
+  /** Trusted per-turn channel facts, kept separate from native command syntax. */
+  commandReminder?: string;
   clientUserMessageId: string;
   /** Product-owned stable operation identity for runtimes with durable admission. */
   clientOperationId?: string;
@@ -112,6 +114,7 @@ export interface SessionStartOptions {
   /** #324 — NORMALIZED reasoning effort level (never 'default'); absent =
    *  runtime default. CC maps to `--effort`, Codex to `turn/start.effort`. */
   reasoningEffort?: string;
+  codexServiceTier?: string;
   /** Fresh guarded dispatch must execute with its accepted reasoning setting. */
   requireReasoningEffort?: boolean;
   maxTurns?: number;
@@ -168,11 +171,17 @@ export interface RuntimeWatchdogState {
   lastAsyncProgressAt?: number;
 }
 
-/**
- * A handle to a running runtime subprocess
- */
+/** A text-only request bound to the process and model that completed the turn. */
+export type RuntimeTitleQuery = (input: {
+  prompt: string;
+  systemPrompt: string;
+  signal: AbortSignal;
+}) => Promise<string | null>;
+
+/** A handle to a running runtime subprocess. */
 export interface RuntimeProcess {
   readonly pid: number;
+  captureTitleQuery?(sessionId: string): RuntimeTitleQuery | undefined;
   readonly sessionMcpFingerprint?: string;
   /** Native settings confirmed by this CLI generation. */
   readonly confirmedCliConfig?: { model?: string; permissionMode?: string; reasoningEffort?: string };
@@ -690,6 +699,8 @@ export interface AgentRuntime {
     images?: ResolvedImagePayload[],
     options?: {
       clientUserMessageId?: string;
+      commandReminder?: string;
+      codexServiceTier?: string;
       clientOperationId?: string;
       /** Complete Product admission after asynchronous native input preparation. */
       beforeDispatch?: () => Promise<void>;

@@ -1,9 +1,10 @@
+import { isRetiredProviderId } from './config-types';
+
 export type ProviderHistoryEnv = {
   providerId?: string;
   baseUrl?: string;
   apiProtocol?: 'anthropic' | 'openai';
   model?: string;
-  endpointSource?: { kind: 'cliproxy'; providerId: 'antigravity-sub' };
 };
 
 export type ProviderHistoryPolicy = {
@@ -43,9 +44,7 @@ function nonEmpty(value?: string): string | undefined {
 export function getProviderHistoryIsolationCandidates(providerEnv?: ProviderHistoryEnv): string[] {
   if (!providerEnv) return [];
   const apiProtocol = providerEnv.apiProtocol ?? 'anthropic';
-  const normalizedBaseUrl = providerEnv.endpointSource
-    ? `managed:${providerEnv.endpointSource.kind}:${providerEnv.endpointSource.providerId}`
-    : normalizeProviderBaseUrl(providerEnv.baseUrl);
+  const normalizedBaseUrl = normalizeProviderBaseUrl(providerEnv.baseUrl);
   return [
     nonEmpty(providerEnv.providerId) ? `provider:${nonEmpty(providerEnv.providerId)}` : undefined,
     nonEmpty(providerEnv.model) ? `model:${nonEmpty(providerEnv.model)}` : undefined,
@@ -65,9 +64,7 @@ export function getProviderHistoryIdentity(
   providerEnv?: ProviderHistoryEnv,
   policy: ProviderHistoryPolicy = {},
 ): string {
-  const normalizedBaseUrl = providerEnv?.endpointSource
-    ? `managed:${providerEnv.endpointSource.kind}:${providerEnv.endpointSource.providerId}`
-    : normalizeProviderBaseUrl(providerEnv?.baseUrl);
+  const normalizedBaseUrl = normalizeProviderBaseUrl(providerEnv?.baseUrl);
   const isolatedKey = getProviderHistoryIsolationKey(providerEnv, policy);
   if (isolatedKey) {
     const apiProtocol = providerEnv?.apiProtocol ?? 'anthropic';
@@ -76,6 +73,8 @@ export function getProviderHistoryIdentity(
     const model = nonEmpty(providerEnv?.model) ?? '';
     return `isolated:${isolatedKey}:${apiProtocol}:${endpoint}:${providerId}:${model}`;
   }
+  // Retired subscription snapshots have no reusable endpoint but never used native Claude auth.
+  if (isRetiredProviderId(providerEnv?.providerId)) return 'third-party';
   if (!providerEnv || !normalizedBaseUrl || normalizedBaseUrl === 'https://api.anthropic.com') {
     return 'anthropic';
   }

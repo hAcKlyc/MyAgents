@@ -16,11 +16,25 @@ use crate::ulog_warn;
 
 pub(super) type Manifest = HashMap<String, Stamp>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Stamp {
     pub metadata: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub unreadable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<LegacyPosition>,
     digest: String,
+}
+
+// A verified V1 prefix may stop between a question and its answer. Persist
+// only its position and open question ID in the same commit as the documents.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct LegacyPosition {
+    pub next_line: usize,
+    pub root: Option<String>,
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -99,6 +113,9 @@ impl Source {
         Stamp {
             metadata,
             bytes: self.bytes,
+            unreadable: false,
+            json_snapshot: false,
+            legacy: None,
             digest: STANDARD_NO_PAD.encode(self.digest.finish()),
         }
     }
@@ -133,13 +150,52 @@ pub(super) fn read(
         Ok(file) => file,
         // Legacy metadata can predate the first message. Keep title search.
         Err(e) if legacy && e.kind() == io::ErrorKind::NotFound => {
-            if previous.is_some_and(|s| s.bytes == 0) {
+            // SessionStore migrates these snapshots lazily. Search only reads
+            // them, and must never use a byte offset from JSON for JSONL.
+            match std::fs::read(data.join("sessions").join(format!("{id}.json"))) {
+                Ok(bytes) => {
+                    let digest = hash(&bytes);
+                    if previous.is_some_and(|s| s.json_snapshot && s.digest == digest) {
+                        return Ok(None);
+                    }
+                    let snapshot: Value =
+                        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    let rows = snapshot["messages"]
+                        .as_array()
+                        .ok_or("Invalid legacy snapshot")?;
+                    let mut lines = String::new();
+                    for row in rows {
+                        lines.push_str(&row.to_string());
+                        lines.push('\n');
+                    }
+                    return Ok(Some((
+                        Stamp {
+                            metadata,
+                            bytes: bytes.len() as u64,
+                            unreadable: false,
+                            json_snapshot: true,
+                            legacy: None,
+                            digest,
+                        },
+                        Change::Legacy {
+                            lines,
+                            append: false,
+                        },
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Read legacy snapshot: {e}")),
+            }
+            if previous.is_some_and(|s| s.bytes == 0 && !s.json_snapshot) {
                 return Ok(None);
             }
             return Ok(Some((
                 Stamp {
                     metadata,
                     bytes: 0,
+                    unreadable: false,
+                    json_snapshot: false,
+                    legacy: None,
                     digest: hash(&[]),
                 },
                 Change::Legacy {
@@ -157,7 +213,10 @@ pub(super) fn read(
         ends_with_newline: false,
     };
     let mut append = false;
-    if let Some(previous) = previous {
+    let mut incomplete = false;
+    if let Some(previous) =
+        previous.filter(|s| !s.json_snapshot && (!legacy || (s.legacy.is_some() && !s.unreadable)))
+    {
         let len = source.file.metadata().map_err(|e| e.to_string())?.len();
         if len >= previous.bytes && source.matches(previous).map_err(|e| e.to_string())? {
             if len == previous.bytes {
@@ -185,10 +244,12 @@ pub(super) fn read(
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        // The legacy cold reader also accepts a complete final JSON object
-        // without a newline. Never extend that row as an append boundary.
-        if end != bytes.len() && (append || serde_json::from_slice::<Value>(&bytes[end..]).is_err())
-        {
+        // SessionStore accepts a complete object without LF. The next
+        // growth will be a full replay since the prefix does not end in LF.
+        incomplete = end != bytes.len()
+            && !bytes[end..].iter().all(u8::is_ascii_whitespace)
+            && serde_json::from_slice::<Value>(&bytes[end..]).is_err();
+        if incomplete {
             ulog_warn!(
                 "[search] Incomplete legacy tail for {} at byte {}",
                 id,
@@ -196,7 +257,7 @@ pub(super) fn read(
             );
             bytes.truncate(end);
         }
-        if append && bytes.is_empty() {
+        if append && bytes.is_empty() && !incomplete {
             return Ok(None);
         }
         source.digest.update(&bytes);
@@ -223,5 +284,76 @@ pub(super) fn read(
             touched,
         }
     };
-    Ok(Some((source.stamp(metadata), change)))
+    let mut stamp = source.stamp(metadata);
+    stamp.unreadable = match &change {
+        Change::Legacy { append, .. } => {
+            if *append {
+                stamp.legacy = previous.and_then(|s| s.legacy.clone());
+            }
+            incomplete
+        }
+        Change::V2 { transcript, .. } => transcript.tail != session_transcript::Tail::Clean,
+    };
+    Ok(Some((stamp, change)))
+}
+
+/// Check only the Sessions about to be exposed. An appended V2 operation
+/// can edit an existing message, so equality of the old prefix is insufficient.
+pub(super) fn still_current(
+    data: &Path,
+    id: &str,
+    meta: &Value,
+    stamp: &Stamp,
+    prior: Option<&HashSet<String>>,
+) -> bool {
+    if !session_transcript::is_valid_session_id(id) {
+        return false;
+    }
+    let v2 = meta["transcriptFormat"] == 2;
+    let path = data
+        .join(if v2 { "sessions-v2" } else { "sessions" })
+        .join(format!("{id}.jsonl"));
+    if stamp.json_snapshot {
+        return !v2
+            && !path.exists()
+            && std::fs::read(path.with_extension("json"))
+                .is_ok_and(|bytes| hash(&bytes) == stamp.digest);
+    }
+    let Ok(file) = File::open(path) else {
+        return !v2 && stamp.bytes == 0;
+    };
+    let mut source = Source {
+        file,
+        digest: Context::new(&SHA256),
+        bytes: 0,
+        ends_with_newline: false,
+    };
+    if !source.matches(stamp).unwrap_or(false) {
+        return false;
+    }
+    if source.file.metadata().is_ok_and(|m| m.len() == stamp.bytes) {
+        return true;
+    }
+    if !v2 {
+        // An append to an unterminated row can invalidate that row.
+        return stamp.bytes == 0 || source.ends_with_newline;
+    }
+    // A running Session often appends while a page is being collected. Replay
+    // just that candidate to reject changes to any prior message.
+    if source.reset().is_err() {
+        return false;
+    }
+    let Ok(mut transcript) =
+        session_transcript::read_transcript((&mut source).take(stamp.bytes), id)
+    else {
+        return false;
+    };
+    let previous: HashSet<_> = transcript.projection.messages.keys().cloned().collect();
+    let Ok(touched) = transcript.read_tail(&mut BufReader::new(source)) else {
+        return false;
+    };
+    transcript.tail == session_transcript::Tail::Clean
+        && touched
+            .iter()
+            .all(|id| !previous.contains(id) || prior.is_some_and(|set| !set.contains(id)))
 }

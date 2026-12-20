@@ -359,7 +359,6 @@ for TARGET in "${BUILD_TARGETS[@]}"; do
         --source release --target "darwin-${NODE_TARGET_ARCH}"
     sign_dsh_runtime
     npm run build:assets
-    node "${PROJECT_DIR}/scripts/prepare-cliproxy.mjs" "darwin-${NODE_TARGET_ARCH}"
 
     # ---- 重新填充 sharp-runtime 资源以匹配目标架构 ----
     prepare_sharp_runtime "$NODE_TARGET_ARCH"
@@ -485,7 +484,6 @@ echo -e "${CYAN}恢复本地运行资源到当前主机架构 (${HOST_NODE_TARGE
 node "${PROJECT_DIR}/scripts/integrated-runtimes/prepare-dsh-runtime.mjs" \
     --source release --target "darwin-${HOST_NODE_TARGET_ARCH}"
 npm run build:assets
-node "${PROJECT_DIR}/scripts/prepare-cliproxy.mjs" "darwin-${HOST_NODE_TARGET_ARCH}"
 
 echo ""
 

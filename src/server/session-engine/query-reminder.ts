@@ -23,6 +23,10 @@ import type { DesktopMessageRequest } from "./types";
 export async function prepareDesktopQuery(
   request: DesktopMessageRequest,
 ): Promise<{ request: DesktopMessageRequest; needsReselect: boolean }> {
+  // The retry owner has already rebuilt a one-way collaboration event.
+  // Treating its XML as typed desktop input would expose it as literal text.
+  if (request.retryHistoryScope !== undefined && request.analyticsOrigin?.kind === 'session-inbox')
+    return { request, needsReselect: false };
   // Typed product context carries its admission contract, including older
   // annotations created before requirements were persisted. Never infer from XML.
   const requiredSystemSkill =
@@ -33,21 +37,31 @@ export async function prepareDesktopQuery(
   if (requiredSystemSkill)
     assertKnownProductSystemSkillRequirement(requiredSystemSkill);
   request = { ...request, requiredSystemSkill };
+  if (request.sessionQuotes?.length) {
+    const {guardQuotes, ...input} = request;
+    if (!guardQuotes) throw new Error('SESSION_HISTORY_UNAVAILABLE');
+    request = {
+      ...input,
+      beforeDispatch: await guardQuotes(request.sessionId, request.sessionQuotes, request.beforeDispatch, request.retryHistoryScope),
+    };
+  }
   const selectors = queryAgentSelectors(request.text);
   if (!selectors.length)
     return {
       request: {
         ...request,
         desktopQuery:
-          request.queryPrimaryContext || requiredSystemSkill || request.text.trimStart().startsWith("<system-reminder>")
+          request.sessionQuotes?.length || request.queryPrimaryContext || requiredSystemSkill || request.text.trimStart().startsWith("<system-reminder>")
             ? {
                 visibleText: request.text,
+                ...(request.sessionQuotes?.length ? { sessionQuotes: request.sessionQuotes } : {}),
                 requiredSystemSkill,
                 primaryContext: request.queryPrimaryContext,
               }
             : undefined,
         text: composeQueryReminder({
           visibleText: request.text,
+          ...(request.sessionQuotes?.length ? { sessionQuotes: request.sessionQuotes } : {}),
           primaryContext: request.queryPrimaryContext,
         }),
       },
@@ -105,6 +119,7 @@ export async function prepareDesktopQuery(
       ...request,
       desktopQuery: {
         visibleText: request.text,
+        ...(request.sessionQuotes?.length ? { sessionQuotes: request.sessionQuotes } : {}),
         requiredSystemSkill,
         agentMentions: mentions.map(({ agent }) => {
           const scope = discoveryContext(current!, agent)!;
@@ -119,6 +134,7 @@ export async function prepareDesktopQuery(
       },
       text: composeQueryReminder({
         visibleText: request.text,
+        ...(request.sessionQuotes?.length ? { sessionQuotes: request.sessionQuotes } : {}),
         primaryContext: request.queryPrimaryContext,
         agentMentions: mentions,
       }),

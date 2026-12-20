@@ -44,6 +44,7 @@ export type DetachTabResult<TTab extends TabBase<string>> =
       tab: TTab;
       replacement: TTab | null;
       tabCount: number;
+      index: number;
     }
   | { kind: 'no-op'; reason: 'missing' | 'stale' | 'protected' };
 
@@ -100,6 +101,7 @@ export interface TabWorkspaceController<TTab extends TabBase<string>, TModules e
     captured: CapturedTabIdentity,
     createFallback: () => TTab,
     onAccepted?: (tab: TTab) => void,
+    preferredActiveTabId?: string,
   ) => DetachTabResult<TTab>;
   readonly reorder: (activeId: string, overId: string) => void;
   readonly reveal: (tabId: string) => void;
@@ -432,6 +434,7 @@ export function useTabWorkspaceController<TTab extends TabBase<string>, const TM
       captured: CapturedTabIdentity,
       createFallback: () => TTab,
       onAccepted?: (tab: TTab) => void,
+      preferredActiveTabId?: string,
     ): DetachTabResult<TTab> => {
       let result: DetachTabResult<TTab> = { kind: 'no-op', reason: 'missing' };
       commit((current) => {
@@ -451,9 +454,12 @@ export function useTabWorkspaceController<TTab extends TabBase<string>, const TM
         const tabs = replacement ? [replacement] : remaining;
         const deferredMountTabIds = new Set(current.deferredMountTabIds);
         deferredMountTabIds.delete(tab.id);
-        const activeTabId = current.activeTabId === tab.id ? tabs.at(-1)!.id : current.activeTabId;
+        const activeTabId = current.activeTabId === tab.id
+          ? (tabs.find(candidate => candidate.id === preferredActiveTabId) ?? tabs.at(-1)!).id
+          : current.activeTabId;
         result = {
           kind: 'detached',
+          index,
           tab,
           replacement,
           tabCount: tabs.length,

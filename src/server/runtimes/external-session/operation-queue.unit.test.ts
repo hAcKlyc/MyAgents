@@ -630,3 +630,46 @@ describe('external operation queue owner', () => {
     });
   });
 });
+
+it('preserves the original scope across external replay without issuing another reply', async () => {
+  const queue = await loadFreshQueueOwner();
+  const {retryDesktopRequest} = await import('../../session-engine/retry');
+  const lifecycle = await import('./turn-lifecycle');
+  const historyScope = 'peer:' + 'a'.repeat(64);
+  const text = 'forwarded question';
+  const input = { text, runtimeConfig: snapshot(), userMessage: userMessage(text) };
+  const first = queue.createExternalMessageOperation({ ...input, context: context({
+    inboxMeta:{fromLabel:'agent',fromSessionId:'caller',replyBack:true,originalMessageId:'m',originalSnippet:text,historyScope},
+  }) });
+  const original = first.userProjection.message;
+  const current = { sessionId:'s',workspacePath:'/workspace',runtime:'codex' as const };
+  const retry = retryDesktopRequest(current, {success:true,content:original.content,retryHistoryScope:original.metadata?.historyScope});
+  expect(retry).toMatchObject({retryHistoryScope:historyScope,turnBoundaryOnly:true});
+  const repeated = queue.createExternalMessageOperation({ ...input, context: context({ retryHistoryScope:retry.retryHistoryScope }) });
+  expect(repeated.userProjection.message.metadata?.historyScope).toBe(historyScope);
+  expect(repeated.context.inboxMeta).toBeUndefined();
+  const token = lifecycle.beginExternalTurnPromotion({queueId:'retry',retryHistoryScope:retry.retryHistoryScope})!;
+  expect(lifecycle.externalRetryHistoryScope()).toBe(historyScope);
+  lifecycle.bindExternalTurn('retry', undefined, undefined, repeated.context.retryHistoryScope);
+  lifecycle.finishExternalTurnPromotion(token, {status:'dispatched'});
+  expect(lifecycle.externalRetryHistoryScope()).toBe(historyScope);
+  lifecycle.notifyExternalTurnStopped('');
+  expect(lifecycle.externalRetryHistoryScope()).toBeUndefined();
+  const empty = '<system-reminder><myagents-session-event type="send.request"></myagents-session-event></system-reminder>';
+  expect(() => retryDesktopRequest(current, {success:true,content:empty})).toThrow('cannot be retried');
+  const legacy = empty.replace('</myagents-session-event>', '<payload>question</payload></myagents-session-event>');
+  expect(retryDesktopRequest(current, {success:true,content:legacy})).toMatchObject({retryHistoryScope:'deny'});
+  const task = '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion';
+  expect(retryDesktopRequest(current, { success: true, content: task }).retryHistoryScope).toBe('deny');
+  for (const prefix of [
+    '<WORKSPACE_WORKERS_UPDATE version="1" mode="replace">none</WORKSPACE_WORKERS_UPDATE>',
+    '<SIBLING_SESSIONS version="1" mode="replace">sessions</SIBLING_SESSIONS>',
+    '<CHANNEL_CONTEXT version="1">context</CHANNEL_CONTEXT>',
+  ]) {
+    const wrapped = '<system-reminder>\n' + prefix + '\n</system-reminder>\n' + task;
+    expect(retryDesktopRequest(current, { success: true, content: wrapped }).retryHistoryScope).toBe('deny');
+    expect(retryDesktopRequest(current, { success: true, content: wrapped, desktopQuery: { visibleText: wrapped } }).retryHistoryScope).toBeUndefined();
+  }
+  expect(retryDesktopRequest(current, { success: true, content: task, retryHistoryScope: historyScope }).retryHistoryScope).toBe(historyScope);
+  expect(retryDesktopRequest(current, { success: true, content: task, desktopQuery: { visibleText: task } }).retryHistoryScope).toBeUndefined();
+});

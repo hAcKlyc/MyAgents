@@ -7,10 +7,6 @@ import type { BrowserResourceStatus } from '../../../../shared/browserTools';
 import { MANAGED_BROWSER_MCP_ID } from '../../../../shared/browserTools';
 import { ToolboxSection } from './ToolboxSection';
 
-vi.mock('@/components/CliToolsSection', () => ({
-  CliToolsSection: () => null,
-}));
-
 const browserServer: McpServerDefinition = {
   id: MANAGED_BROWSER_MCP_ID,
   name: '浏览器',

@@ -148,9 +148,19 @@ export function resolveVisibleUserTurnText(text: string): string | null {
   return null;
 }
 
+/** Filter whole sessions before scanning their transcript for human queries. */
+export function excludesHumanQueries(origin?: SessionOrigin): boolean {
+  const normalized = normalizeSessionOrigin(origin);
+  return normalized?.kind === 'automation'
+    || normalized?.kind === 'registered-agent'
+    || normalized?.kind === 'session-inbox'
+    || normalized?.surface === 'memory_update'
+    || normalized?.surface === 'channel_heartbeat';
+}
+
 /**
  * Whether a persisted user row represents a human-authored query. This is for
- * Memory and human-query analytics only; Session activity/recency is owned by
+ * Memory, titles and human-query analytics; Session activity/recency is owned by
  * the admitted turn lifecycle and must not use this classifier.
  */
 export function isHumanUserMessage(
@@ -168,20 +178,7 @@ export function isHumanUserMessage(
   ) {
     return false;
   }
-  const normalizedOrigin = normalizeSessionOrigin(origin);
-  const hasKnownOrigin = Boolean(
-    normalizedOrigin
-    && (normalizedOrigin.kind !== 'unknown' || normalizedOrigin.surface !== 'unknown'),
-  );
-  if (hasKnownOrigin) {
-    if (
-      normalizedOrigin!.kind === 'automation'
-      || normalizedOrigin!.kind === 'registered-agent'
-      || normalizedOrigin!.kind === 'session-inbox'
-      || normalizedOrigin!.surface === 'memory_update'
-      || normalizedOrigin!.surface === 'channel_heartbeat'
-    ) return false;
-  }
+  if (excludesHumanQueries(origin)) return false;
 
   const hasVisibleText = reminder.hasReminder
     ? reminder.visibleText.trim().length > 0

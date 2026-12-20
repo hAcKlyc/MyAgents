@@ -1,3 +1,4 @@
+import { CodexSpeedOptions, useCodexSpeed } from '../CodexSpeedOptions';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { agentRuntimePreferenceForRuntime } from '@/../shared/integrated-runtimes/identity';
 import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
@@ -53,12 +54,14 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const credentialedProviders = useAvailableProviders();
   const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
-  const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'mcp' | 'runtimeHelp' | 'proxy' | null>(null);
+  const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'speed' | 'mcp' | 'runtimeHelp' | 'proxy' | null>(null);
   useCloseLayer(() => { if (!openPopup) return false; setOpenPopup(null); return true; }, openPopup ? 260 : -1);
   const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
   const [globalEnabledMcp, setGlobalEnabledMcp] = useState<string[]>([]);
   const isMountedRef = useRef(true);
   const modelButtonRef = useRef<HTMLButtonElement>(null);
+  const speedOptionsRef = useRef<HTMLButtonElement>(null);
+  const speedButtonRef = useRef<HTMLButtonElement>(null);
   const effortButtonRef = useRef<HTMLButtonElement>(null);
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
   const runtimeHelpRef = useRef<HTMLButtonElement>(null);
@@ -81,7 +84,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const systemModelRuntime = usesSystemCli && (currentRuntime === 'codex' || isAntigravity) ? currentRuntime : undefined;
   const usesNativeModelSettings = usesManagedCodexProvider || systemModelRuntime !== undefined;
   const systemCatalog = useRuntimeModelCatalog(systemModelRuntime,
-    openPopup === 'model' || openPopup === 'effort', 'system-cli',
+    systemModelRuntime === 'codex' || openPopup === 'model' || openPopup === 'effort', 'system-cli',
     systemModelRuntime ? runtimeDetection.detections[systemModelRuntime].revision : undefined, { allowFallback: true });
   const nativeCatalog = usesManagedCodexProvider ? {
     models: managedCodexRuntimeModels,
@@ -115,6 +118,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const effortModel = nativeModel
     ? antigravityModel?.model ?? nativeModels.find(model => model.value === nativeModel)
     : nativeDefaultModel;
+  const speed = useCodexSpeed(effortModel, agentRuntimeConfig?.codexServiceTier);
   const defaultModelLabel = nativeDefaultModel
     ? tChat('input.runtimeDefaultModelWithName', { name: nativeDefaultModel.displayName })
     : t('agentSettings.basics.defaultModel');
@@ -404,6 +408,40 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
                   {effectiveReasoningEffort === level && <CheckIcon aria-hidden="true" className="size-4 shrink-0" />}
                 </button>
               ))}
+            </Popover>
+          </div>
+        )}
+
+        {currentRuntime === 'codex' && agent && speed.visible && (
+          <div className="workspace-choice workspace-speed">
+            <label className={workspaceFieldLabelClass}>{tChat('input.speed')}</label>
+            <button
+              type="button"
+              ref={speedButtonRef}
+              aria-expanded={openPopup === 'speed'}
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+              onClick={event => {
+                setOpenPopup(openPopup === 'speed' ? null : 'speed');
+                if (event.detail === 0) requestAnimationFrame(() => speedOptionsRef.current?.focus());
+              }}
+            >
+              <span className="truncate">{speed.name}</span>
+              <ChevronDownIcon className="size-3.5 shrink-0 text-[var(--ink-subtle)]" />
+            </button>
+            <Popover
+              open={openPopup === 'speed'}
+              onClose={() => setOpenPopup(null)}
+              anchorRef={speedButtonRef}
+              placement="bottom-start"
+              className="max-h-[min(20rem,70dvh)] w-56 overflow-y-auto overscroll-contain"
+            >
+              <CodexSpeedOptions speed={speed} focusRef={speedOptionsRef} onSelect={id => {
+                speedButtonRef.current?.focus({ preventScroll: true });
+                setOpenPopup(null);
+                if (id === speed.selected) return;
+                void saveAgentConfig({ runtimeConfigPatch: { preference, fields: { codexServiceTier: id } } })
+                  .catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
+              }} />
             </Popover>
           </div>
         )}

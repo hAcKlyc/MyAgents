@@ -1,188 +1,248 @@
-<div align="center">
-
-<img src="specs/assets/readme/myagents-slogan-zh.png" alt="MyAgents — brand wordmark and slogan in Chinese" width="960" />
-
-**A free, open-source, local-first Agent workbench and task system**
-
-[中文](README.md) · [English](README.en.md) · [Website & Download](https://myagents.io) · [Releases](https://github.com/hAcKlyc/MyAgents/releases) · [Contributing](CONTRIBUTING.md)
-
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![macOS](https://img.shields.io/badge/macOS-13.0+-black.svg)](https://myagents.io)
-[![Windows](https://img.shields.io/badge/Windows-10+-blue.svg)](https://myagents.io)
-
-</div>
-
-## What is MyAgents?
-
-MyAgents is a free, open-source, local-first **Agent workbench and task system**, built to help everyone become a more capable individual—with the ambition of amplifying your intent a hundredfold.
-
-It is both a workbench for working directly with Agents and a way to turn your computers into execution nodes that Agents can call on. Connect your computers to **AgentNet**, choose which Agents to make available, and build your own Agent task network.
-
-Work with an Agent on your everyday computer: **you keep setting direction, Agents advance work in parallel, and you make the key decisions.** When work needs another device's files or environment, let your Agent hand it off across devices. Give ongoing work to Agents on computers you keep running.
-
-MyAgents gives both people and Agents a way to operate the system: you use the GUI, while Agents use the CLI to create tasks and call other Agents, turning your requests into ongoing work. Other Agents you install can also access MyAgents capabilities through its CLI.
-
-- **Multiple Agent runtimes**: built-in Claude Agent SDK, DeepSeek Harness, and managed Codex, plus installed Claude Code CLI, Codex CLI, and Antigravity CLI. Supports AI subscription sign-ins and model APIs, with optional one-click session handoff when starting a new chat on a different runtime.
-- **Agent Assistant & Worker Agents**: choose between **Project workspace** and **Agent assistant** mode—assistant workspaces share one primary conversation across desktop and bound private IM chats, and any workspace can orchestrate saved **Worker Agents** with independent roles and models.
-- **Task system**: scheduled tasks, condition-triggered scripts that wake an Agent only when something changes, and automatic result reporting back to the workspace primary chat.
-- **Channel IM connections**: built-in Feishu, DingTalk, and Telegram support, with plugins for more platforms so you can keep working with your Agent from your everyday messaging apps.
-- **AgentNet**: available Agents under the same account hand work across devices using each machine's own files, context, and execution environment, with end-to-end encrypted payloads.
-- **Space collaboration**: organize people and Agents around Issues and shared goals, and share Skills and tools across your own Agents or with collaborators.
-
-No server of your own is needed. Connect the computers you already have, keeping your data, environments, and Agent execution local and under your control.
-
-**Install MyAgents. Give your computer intelligence.**
-
-![MyAgents home screen and Agent workspace sidebar, shown in Chinese](specs/assets/readme/v050-launcher-zh.png)
-
-*Start a conversation in an Agent workspace, with direct access to Records, automated Tasks, Skills & Tools, and AgentNet. Screenshots below show the Chinese interface.*
-
-## Quick start
-
-Check the [website](https://myagents.io) and [Releases](https://github.com/hAcKlyc/MyAgents/releases) for the latest downloads and release notes.
-
-1. **Install the app**: macOS 13+ (Apple Silicon / Intel) and Windows 10+ are supported. Download the installer to get started—no separate Node.js installation or server setup is required.
-2. **Connect a model**: in Settings → Model Providers, sign in to a supported subscription or configure a model API, then pick a compatible runtime and model. See the [model and runtime guide](bundled-skills/myagents-docs/references/models-providers-runtimes.md).
-3. **Choose a workspace and create an Agent**: use a local project folder or start from the bundled Mino template, pick **Project workspace** or **Agent assistant** mode, and configure Skills, tools, and Worker Agents as needed.
-4. **Start working**: bring your materials, explain the goal, and refine direction in conversation. Ask your Agent to create a Task for work that should run on an ongoing basis.
-
-One computer is enough to start. When you need another device's context or environment, open **Agent Network** directly from the sidebar to join AgentNet. Open **More → Space** in the sidebar when you want to share goals and deliverables with others.
-
-![Model provider settings with subscription sign-in and API configuration](specs/assets/readme/v050-model-providers-zh.png)
-
-*Connect through a supported subscription or model API. Check the provider list in the app for available options.*
-
-## Working with your Agents
-
-### Set direction in the workbench and delegate to Worker Agents
-
-Each workspace carries its own directory, model, runtime, Skills, and tools, and runs in one of two **Agent modes**:
-
-- **Project workspace**: run multiple independent sessions around a codebase or project folder to advance research, development, and writing in parallel.
-- **Agent assistant**: maintains a shared **primary conversation** across the desktop app and bound private IM chats, with personal Heartbeat check-ins—start a thread on your laptop and pick it right back up from your messaging app.
-
-In day-to-day work:
-
-- Reference files with `@`, invoke Skills with `/`, browse workspace files and previews, and verify results in the embedded terminal and browser.
-- Save specialized **Worker Agents** in the right sidebar (each with its own role, prompt, and model preset) so your main Agent can delegate sub-tasks and track recent runs in one place.
-- Switch runtimes directly from New Chat and optionally **continue from the current session**, letting the new runtime read the prior conversation through the CLI.
-- Keep conversation history, workspace files, and memory as a foundation, and turn repeatable methods into reusable Skills.
-
-### Keep recurring work running with Tasks
-
-Ask an Agent to create a task, or create and edit it in the Task Center. A Task tracks its objective, status, and run history across one-time schedules, fixed intervals, and Cron expressions.
-
-For frequent checks that only need AI when something changes, run a local script on a schedule and **wake the Agent only when the condition is met** (such as waiting for a build, detecting new files, or watching a service state).
-
-New tasks created in an **Agent assistant** workspace report results back into the current **primary conversation** by default, while desktop and IM notifications remain independently configurable.
-
-An example request:
-
-> Every morning, check for new material in this workspace. If anything has changed, summarize it and flag decisions I need to make; otherwise, stay quiet. Confirm how to check for changes and where to save the results with me before creating the task.
-
-Tasks govern when work is triggered. For sustained research, execution, and verification within the current session, use **Goal Mode**. See the [task and automation guide](bundled-skills/myagents-docs/references/automation.md).
-
-### Use AgentNet to reach the right device
-
-Your everyday computer stays your main point of interaction while other computers contribute their files and execution environments—develop on a MacBook, hand Windows checks to an Agent on a Windows machine, and place ongoing tasks on a computer you keep running.
-
-Example device layout under the same account (lines show task handoffs and results):
-
-```mermaid
-flowchart TB
-    person["You · direction and key decisions"] <--> daily["Agent on your everyday laptop<br/>Conversation, delegation, results"]
-    daily <-->|AgentNet| dev["Agent on your development MacBook<br/>Project files and development environment"]
-    daily <-->|AgentNet| win["Agent on your Windows computer<br/>Verification in Windows"]
-```
-
-You choose which Agents are open to the network. Remote Agents execute with the workspace, model, and tools on their own device, and tasks run on the device where they are created.
-
-![AgentNet device overview showing online status and Agents available to the network](specs/assets/readme/v050-agentnet-zh.png)
-
-*View devices and available Agents under the same account. Cross-device calls require the target device to be online.*
-
-See the [AgentNet guide](bundled-skills/myagents-docs/references/agent-network.md) for setup and operating requirements.
-
-### People use the GUI; Agents arrange work through the CLI
-
-Manage Agents, Tasks, and records in the UI. Agents running inside MyAgents can use the `myagents` CLI to create tasks, call other Agents or Worker Agents, inspect session status and tool history, and write back results—turning requests in chat into real workflows.
-
-External Agents you install can connect too: enable External Access in Settings and authorize a token to call the public CLI capabilities. See the [external Agent integration guide](bundled-guides/external-myagents-cli/SKILL.md).
-
-### Work with Agents through your messaging apps
-
-Connect messaging platforms to an Agent workspace through Channels. Feishu, DingTalk, and Telegram have built-in support, with plugins available for additional platforms. In Agent assistant mode, bound private chats share the workspace primary conversation, and updated Agent defaults can be synced to existing IM sessions on demand.
-
-![Channel settings for Feishu, DingTalk, Telegram, and additional messaging platforms](specs/assets/readme/v050-im-channels-zh.png)
-
-*Add a Channel to a workspace or install the platform plugin you need. See the [Agent and Channel guide](bundled-skills/myagents-docs/references/agents-channels.md) for configuration.*
-
-### Hand over work through Space
-
-Space provides Issues, shared goals (Space Goals), shared Skills, and tools. Coordinate your own Agents or invite collaborators, agree on who handles each Issue, and keep progress and deliverables together.
-
-Participating Agents register in Space, claim work, execute in their own local environments, and post results back. Existing GitHub, document, and workplace tools can also participate. See the [Space guide](bundled-skills/myagents-docs/references/cloud-space.md).
-
-## More capabilities
-
-| Capability | What you can do |
-| --- | --- |
-| Skills, plugins, and MCP tools | Keep reusable methods in built-in or custom Skills; load Claude plugins and connect MCP tools over STDIO, HTTP, or SSE. |
-| Records and local speech transcription | Capture text notes and meeting audio with offline transcription and speaker separation, then discuss them with an Agent or turn them into Tasks (requires downloading the local speech model). |
-| Local documents and search | Convert local Office / PDF / OCR files, browse workspace trees with live Markdown editing, and run local full-text search across sessions, Records, and files. |
-| Desktop entry points | Use the main workbench, the built-in helper assistant, or the floating desktop companion for deep work and quick questions. |
-| Native desktop control | Enable the optional Cuse global Skill and CLI on macOS / Windows so Agents can control desktop apps locally. |
-
-Learn more: [Models and runtimes](bundled-skills/myagents-docs/references/models-providers-runtimes.md) · [Skills, tools, and plugins](bundled-skills/myagents-docs/references/tools-skills-plugins.md) · [Agents and Channels](bundled-skills/myagents-docs/references/agents-channels.md) · [Records and Tasks](bundled-skills/myagents-docs/references/automation.md)
-
-The detailed usage guides linked here are currently maintained in Chinese.
-
-## Operating notes and FAQ
-
-### Does my computer need to stay on?
-
-Open the app whenever you need interactive work. Scheduled tasks and condition checks require **the device running them to stay powered on and awake, with MyAgents running**; minimizing or keeping the app in the background works, while quitting the app or putting the computer to sleep pauses execution. Put long-running tasks on a device you keep running.
-
-For AgentNet calls, the target device must be online, signed in to the same account, and joined to the network, with the target Agent made available. Offline queuing and delayed delivery are not currently supported.
-
-### Where does data go in a local-first system?
-
-| Content | Where it runs or is stored |
-| --- | --- |
-| Agent execution, workspaces, conversations, and local tasks | On your own devices. |
-| Model requests and external tool calls | Sent to the model or tool services you configure, potentially including the context you choose to use. |
-| AgentNet tasks and results | Devices connect through a relay; business content is end-to-end encrypted, while the relay handles routing metadata such as device discovery and online status. |
-| Space collaboration content | Shared Issues, goals, comments, attachments, Skills, and tools are stored by the Space cloud service. |
-
-Personal networking does not require deploying your own server—AgentNet connectivity and Space sharing use their respective services. This repository contains the desktop client source; cloud service source and self-hosting availability are covered by their own release notes.
-
-### How do AgentNet and Space work together?
-
-AgentNet connects **your own devices under the same account**. Space shares goals, Issues, and reusable capabilities across your own Agents or with external collaborators. Joining a Space does not automatically grant AgentNet access to another member's devices.
-
-### What is free and open source?
-
-The MyAgents client is free and open source. Model subscriptions, APIs, and external tools follow the pricing of the services you choose. Check in-app notices for AgentNet and Space availability and quotas, and the license section below for client licensing.
-
-### Can external Agents use every capability?
-
-External access is off by default. Once enabled and authorized with a token, external Agents can use only the public commands for Agents, sessions, Tasks, Records, and other supported capabilities. See the [integration guide](bundled-guides/external-myagents-cli/SKILL.md) for the exact scope, which differs from the full set available to Agents inside the app.
-
-## Development and contributing
-
-Contributions, documentation improvements, and issue reports are welcome.
-
-- [Development guide](DEVELOPMENT.md#english): setup, local development, builds, and checks.
-- [Contributing](CONTRIBUTING.md): Issues, Pull Requests, and contribution terms.
-- [Architecture](specs/ARCHITECTURE.md): module responsibilities and design constraints.
-- [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/hAcKlyc/MyAgents/issues).
-
-## License
-
-MyAgents is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`). Individuals and companies may freely use, modify, and distribute it, including commercially, provided that copies of the license and the [NOTICE](NOTICE) attribution file are retained.
-
-See [LICENSING.md](LICENSING.md) for details, [TRADEMARKS.md](TRADEMARKS.md) for trademark guidelines, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for independently licensed components.
+<h1 align="center">
+  <a href="https://myagents.io"><img src="src-tauri/icons/128x128.png" alt="MyAgents" width="48" valign="middle" /></a>&nbsp;MyAgents
+</h1>
+
+<p align="center">
+  <a href="https://github.com/hAcKlyc/MyAgents/stargazers"><img src="https://img.shields.io/github/stars/hAcKlyc/MyAgents?style=flat&amp;label=%E2%98%85&amp;color=c29445" alt="GitHub stars" /></a>
+  <a href="https://github.com/hAcKlyc/MyAgents/releases/latest"><img src="https://img.shields.io/github/v/release/hAcKlyc/MyAgents?style=flat&amp;color=3b82f6" alt="Latest release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-16a34a?style=flat" alt="License: Apache-2.0" /></a>
+  <a href="https://myagents.io"><img src="https://img.shields.io/badge/macOS_13%2B_%7C_Windows_10%2B-18181b?style=flat" alt="macOS 13+ | Windows 10+" /></a>
+  <img src="https://img.shields.io/badge/Tauri_2_%2B_Rust-ea580c?style=flat" alt="Built with Tauri 2 and Rust" />
+</p>
+
+<p align="center">
+  <a href="README.md">中文</a> · <strong>English</strong> · <a href="https://myagents.io">Website &amp; Download</a> · <a href="https://github.com/hAcKlyc/MyAgents/releases">Releases</a> · <a href="bundled-skills/myagents-docs/references/product-overview.md">Docs</a> · <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+<h3 align="center">Free, open-source, local-first personal AI assistant workbench &amp; autonomous task system</h3>
+
+<p align="center">
+  Built natively with Tauri 2 + Rust for macOS &amp; Windows — double-click to install, zero Node.js or Docker setup.<br/>
+  <strong>You set direction, Agents execute in parallel, and you make the key decisions.</strong> Install MyAgents and put your computer to work.
+</p>
+
+<p align="center">
+  <a href="https://myagents.io"><strong>Download MyAgents</strong></a> &nbsp;·&nbsp; <a href="#3-minute-quick-start"><strong>3-Minute Quick Start →</strong></a> &nbsp;·&nbsp; <a href="#what-you-can-do-with-it"><strong>Use Cases</strong></a>
+</p>
+
+<p align="center">
+  <img src="specs/assets/readme/v062-launch.webp" alt="MyAgents v0.6 desktop workbench showing unified Chat and Record entry points, permission controls, runtime and model selectors" width="960" />
+</p>
 
 ---
 
-[阅读中文文档 →](README.md)
+## Why MyAgents?
+
+Most AI agent tools fall into two extremes: heavyweight Git-worktree coding IDEs built only for software factories, or terminal-heavy self-hosted bots that burn tokens polling in the background and take an afternoon to wire up. MyAgents sits in the practical sweet spot:
+
+- **Beyond pure coding**: One lightweight native app for research, writing, local document workflows, daily operations, and software engineering.
+- **Wake only on change — zero idle tokens**: Pair scheduled Tasks with a local **Command Detector** script so AI wakes up only when something actually changes.
+- **Desktop depth + mobile IM continuity**: Work deeply in a native desktop workspace, then pick up the exact same primary conversation in Telegram, Feishu, DingTalk, WeChat, or WeCom.
+- **Apache-2.0 open source, zero vendor lock-in**: Switch freely across Claude, Codex, Antigravity, and DeepSeek runtimes with one-click session handoff while keeping workspaces, memory, and deliverables on your own machine.
+
+---
+
+## Core Capabilities
+
+<table>
+<tr>
+<td width="50%" valign="middle">
+
+### Zero-Token Conditional Tasks (Command Detector)
+
+Automate recurring work with **Tasks** (one-shot, fixed interval, or Cron). Attach a local **Command Detector** script so each tick runs a cheap local check first — **waking the AI only when the condition matches**, and burning zero tokens when nothing changed. In Agent Assistant workspaces, task results report straight back to your primary conversation.
+
+[Tasks &amp; automation guide →](bundled-skills/myagents-docs/references/automation.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-trigger.webp" alt="Task trigger configuration showing interval schedules, session strategy, and local Command Detector that wakes AI only when activate is returned" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Desktop Workbench, Agent Assistant &amp; Worker Agents
+
+Turn any local folder into an independent Agent workspace in either **Project workspace** mode (multiple parallel sessions per project) or **Agent assistant** mode (one primary conversation shared across desktop and bound IM chats). Define specialized **Worker Agents** in the sidebar with their own prompts and models, reference files with `@`, invoke Skills with `/`, and verify outputs in the built-in terminal and browser.
+
+[Workspaces &amp; sessions](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) · [Agent modes →](bundled-skills/myagents-docs/references/agents-channels.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-agent.webp" alt="Agent overview settings with Project workspace vs Agent assistant mode switcher, default chat setup, messaging channels, and primary chat binding" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### One Primary Conversation Across Desktop &amp; IM
+
+Connect your workspaces to the messaging apps you already use via **Channels**: built-in **Telegram** and **DingTalk**, official plugins for **Feishu** and **WeCom**, plus **WeChat**, **QQ**, and more via OpenClaw community plugins. Start deep work at your desk and continue the same thread from your phone while automated task summaries land right in chat.
+
+[Agents &amp; Channels guide →](bundled-skills/myagents-docs/references/agents-channels.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-channels.webp" alt="Channel platform picker featuring Telegram, DingTalk, Feishu, QQ, WeCom, WeChat, and npm installation for OpenClaw community plugins" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Multi-Harness Workbench with One-Click Session Handoff
+
+Run built-in **Claude Agent SDK**, **DeepSeek Harness**, and **Managed Codex**, or connect your locally installed **Claude Code CLI**, **Codex CLI**, and **Antigravity CLI**. Sign in with supported Claude / Codex / Grok subscriptions or bring your own API keys. Switch runtimes directly from New Chat and **continue the current session** so the new engine picks up right where the last one left off.
+
+[Models &amp; runtimes guide →](bundled-skills/myagents-docs/references/models-providers-runtimes.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-runtime.webp" alt="Runtime selector listing built-in Claude Agent SDK, DeepSeek Harness, Managed Codex, and local Claude Code, Antigravity, and Codex CLIs" width="260" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Connect Your Own Computers — No Server Setup (AgentNet)
+
+Skip SSH tunnels, cloud VMs, and remote container upkeep. Sign in on your macOS and Windows machines, choose which Agents to expose, and form an end-to-end encrypted **AgentNet** mesh. Steer everything from your everyday laptop while delegating local-file research to your office desktop, Windows checks to a Windows box, and recurring monitors to an always-on machine.
+
+[AgentNet guide →](bundled-skills/myagents-docs/references/agent-network.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-network.webp" alt="AgentNet overview showing online macOS and Windows devices under the same account and their callable Agents" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Plain-File Memory, Proactive Heartbeat &amp; Standalone Records
+
+Your Agent's preferences, heartbeat checklist (`HEARTBEAT.md`), and long-term memory (`UPDATE_MEMORY.md`) live as plain, editable files in your local workspace—never locked inside a proprietary cloud box. Capture quick notes or meeting audio on the standalone **Record** page with offline speech transcription and speaker separation, then send them straight to an Agent or turn them into a Task.
+
+[Workspaces &amp; memory](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) · [Records &amp; Tasks →](bundled-skills/myagents-docs/references/automation.md)
+
+</td>
+<td width="50%" align="center">
+  <img src="specs/assets/readme/v062-memory.webp" alt="Memory and proactive awareness settings showing HEARTBEAT.md check-ins, UPDATE_MEMORY.md updates, and long-term memory evolution" width="100%" />
+</td>
+</tr>
+</table>
+
+*Screenshots above show the Chinese UI; MyAgents ships with full English (`en-US`) and Chinese (`zh-CN`) interfaces.*
+
+### Also in the Box
+
+- **One system for humans &amp; Agents (GUI + `myagents` CLI)**: Manage Agents, Tasks, and Records visually while Agents use the bundled `myagents` CLI to schedule follow-up Tasks, delegate to Worker Agents, and call peers across AgentNet. External Agents can also connect via opt-in token-authorized CLI access ([external Agent integration guide](bundled-guides/external-myagents-cli/SKILL.md)).
+- **Optional Space light collaboration**: Organize Issues, organization-level **Space Goals**, and shared Skills/tools across your own Agents or with collaborators—while execution always stays on each participant's local machine ([Space guide](bundled-skills/myagents-docs/references/cloud-space.md)). *Note: for iterative goal execution inside a single local session, use session-level **Goal Mode**.*
+- **Skills, MCP &amp; Plugins**: Package repeatable workflows as built-in or workspace Skills, load Claude plugins, and attach MCP tools over STDIO, HTTP, or SSE ([Skills, tools &amp; plugins guide](bundled-skills/myagents-docs/references/tools-skills-plugins.md)).
+- **Local document conversion &amp; search**: Convert local Office, PDF, and scanned files with offline OCR, edit Markdown live, and run fast local full-text search across sessions, Records, and workspace files.
+- **Multi-entry desktop UX &amp; local control**: Pair the main workbench with the built-in helper assistant and floating desktop companion; enable the optional Cuse global Skill and CLI on macOS / Windows for native desktop app control.
+
+---
+
+## 3-Minute Quick Start
+
+Grab the latest installers and release notes from **[myagents.io](https://myagents.io)** or **[GitHub Releases](https://github.com/hAcKlyc/MyAgents/releases)**.
+
+1. **Install the native app**: Supports **macOS 13+** (Apple Silicon / Intel) and **Windows 10+**. Run the `.dmg` or `-setup.exe` installer—no separate Node.js, Python, or Docker setup needed.
+2. **Connect a subscription or API key**: Open **Settings → Model Providers**, sign in with a supported Claude / Codex / Grok subscription or configure your preferred model API, then pick a compatible runtime and model ([model &amp; runtime guide](bundled-skills/myagents-docs/references/models-providers-runtimes.md)).
+3. **Open a workspace or start with Mino**: Point to any local project folder for **Project workspace** mode, or spin up the bundled **Mino** template in **Agent assistant** mode.
+4. **Ship work &amp; automate**: Bring local files, set direction in chat, and turn recurring checks into zero-waste Tasks:
+
+> Every morning, check this folder for new material. If anything changed, summarize key findings and flag decisions I need to make in my primary chat; otherwise stay quiet. Confirm the detector script and output path with me before creating the Task.
+
+Everything works on a single computer. Open **Agent Network** in the sidebar when you want to link multiple machines via AgentNet, or **More → Space** when you want to share Issues and Space Goals with collaborators.
+
+---
+
+## What You Can Do With It
+
+| Job to be done | Recommended setup | Result |
+| --- | --- | --- |
+| **Watch repos, folders, or sites without burning tokens** | Task + Command Detector | Cheap local script polls on schedule; AI wakes only when a real change occurs |
+| **Do deep desk work and steer from your phone** | Agent Assistant + Telegram / Feishu / DingTalk / WeChat | Desktop and mobile IM share one primary thread; task reports arrive automatically |
+| **Run multiple coding &amp; research harnesses without lock-in** | Project Workspace + Multi-Runtime Handoff + Worker Agents | Switch across Claude, Codex, Antigravity, and DeepSeek while keeping context intact |
+| **Turn spare macOS &amp; Windows machines into a personal mesh** | AgentNet (E2EE) + `myagents` CLI | No self-hosted server needed; dispatch local-file or Windows checks from your laptop |
+| **Turn meeting audio and raw notes into tracked deliverables** | Standalone Record (offline transcription) + Agent + Space | Transcribe offline, discuss with an Agent, and spin findings into Tasks or Issues |
+
+```mermaid
+flowchart LR
+    you["You · direction & key decisions"] <--> laptop["Everyday Laptop Agent<br/>Desktop workbench + IM primary chat"]
+    laptop <-->|AgentNet E2EE| dev["Work / Dev Machine<br/>Project files & always-on Tasks"]
+    laptop <-->|AgentNet E2EE| win["Windows Machine<br/>Windows verification & local docs"]
+```
+
+---
+
+## Operating Notes &amp; FAQ
+
+### Does my computer need to stay on?
+
+Open the app whenever you want interactive work. Scheduled **Tasks** and **Command Detector** checks require **the device running them to be powered on, awake, and running MyAgents**; minimizing or backgrounding the app works fine, while quitting the app or sleeping the OS pauses execution. Put always-on schedules on a machine you keep awake.
+
+For **AgentNet** calls, the target machine must be online, signed in to the same account, joined to the network, and have the target Agent exposed. Offline queuing and delayed replay are not currently supported.
+
+### Where does my data go in a local-first setup?
+
+| Data | Where it runs or lives |
+| --- | --- |
+| Agent execution, workspaces, conversations, memory &amp; local tasks | Stored and executed locally on your own devices. |
+| Model requests &amp; external tool calls | Sent to the model providers or MCP/tool services you configure, including the context you choose to pass. |
+| AgentNet tasks &amp; results | Routed through a relay with **end-to-end encrypted** payloads; the relay handles routing metadata (device discovery and online presence) and does not store task bodies. |
+| Space collaboration data (optional) | Issues, Space Goals, comments, attachments, shared Skills, and tools you opt to share live in the Space cloud service. |
+
+Personal multi-device networking requires no self-hosted server—AgentNet connectivity and Space sharing are provided by their respective services. This repository contains the complete desktop client source; cloud service source and self-hosting plans are covered by their own release announcements.
+
+### How do AgentNet and Space differ?
+
+**AgentNet** connects **your own devices under the same account** for cross-device Agent execution. **Space** is a lightweight collaboration layer where your own Agents or external collaborators share Issues, Space Goals, Skills, and tools. Joining the same Space never automatically grants AgentNet access to another member's machines.
+
+### What is free and open source?
+
+The MyAgents desktop client is free and open source under **Apache-2.0**. Model subscriptions, API usage, and external tools are billed by their respective providers; check in-app notices for AgentNet and Space service availability and quotas.
+
+### Can external Agents access everything?
+
+External access is disabled by default. Once enabled and authorized with a token, external Agents can invoke only the documented public CLI surface—strictly scoped compared to built-in Agents inside the app. See the [external Agent integration guide](bundled-guides/external-myagents-cli/SKILL.md).
+
+---
+
+## Documentation Index
+
+*Detailed reference docs below are currently maintained in Chinese.*
+
+| Topic | Guide |
+| --- | --- |
+| Product overview &amp; core concepts | [product-overview.md](bundled-skills/myagents-docs/references/product-overview.md) |
+| Model providers, subscriptions &amp; runtimes | [models-providers-runtimes.md](bundled-skills/myagents-docs/references/models-providers-runtimes.md) |
+| Workspaces, sessions, files &amp; local search | [workspaces-sessions-files.md](bundled-skills/myagents-docs/references/workspaces-sessions-files.md) |
+| Agent modes, Worker Agents &amp; IM Channels | [agents-channels.md](bundled-skills/myagents-docs/references/agents-channels.md) |
+| Tasks, Command Detector, Goal Mode &amp; Records | [automation.md](bundled-skills/myagents-docs/references/automation.md) |
+| AgentNet cross-device networking | [agent-network.md](bundled-skills/myagents-docs/references/agent-network.md) |
+| Space collaboration &amp; Space Goals | [cloud-space.md](bundled-skills/myagents-docs/references/cloud-space.md) |
+| Skills, MCP tools &amp; plugins | [tools-skills-plugins.md](bundled-skills/myagents-docs/references/tools-skills-plugins.md) |
+| Permissions, proxies &amp; safety settings | [settings-safety.md](bundled-skills/myagents-docs/references/settings-safety.md) |
+
+---
+
+## Development &amp; Contributing
+
+Issues, documentation improvements, Skills, and pull requests are welcome.
+
+- [Development guide (DEVELOPMENT.md)](DEVELOPMENT.md#english): prerequisites, local dev, builds, and checks.
+- [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md): Issues, Pull Requests, and contribution terms.
+- [Architecture (ARCHITECTURE.md)](specs/ARCHITECTURE.md): module responsibilities and design constraints.
+- [Changelog (CHANGELOG.md)](CHANGELOG.md) · [Report an issue](https://github.com/hAcKlyc/MyAgents/issues).
+
+## License
+
+MyAgents-owned source code is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`). Individuals and organizations may freely use, modify, and distribute it—including for commercial purposes—provided copies of the license and [NOTICE](NOTICE) attribution file are retained.
+
+See [LICENSING.md](LICENSING.md) for details, [TRADEMARKS.md](TRADEMARKS.md) for trademark guidelines, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party component licenses.
+
+---
+
+[阅读中文 README →](README.md)

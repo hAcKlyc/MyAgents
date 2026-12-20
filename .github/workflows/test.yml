@@ -121,11 +121,8 @@ jobs:
           $env:MYAGENTS_TEST_MAKENSIS = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           node --test scripts/windows-node-runtime-install.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Prepare signed CLIProxy build inputs
-        run: |
-          npm ci --ignore-scripts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/prepare-cliproxy.mjs win32-x64
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts
       - name: Verify Claude SDK launch with a long MCP configuration on Windows
         run: node --test scripts/verify-claude-sdk-wrapper.test.mjs
       - name: Verify Windows bootstrap download retry and publication
@@ -207,10 +204,8 @@ jobs:
           path: src-tauri/target/debug/deps/app_lib-*.exe
           retention-days: 1
 
-  # CLIProxy native lifecycle fixtures require a supported Unix platform.
-  # Keep Linux's broad Rust gate; apple-metal requires the Xcode 26 SDK.
-  macos-cliproxy:
-    name: macOS CLIProxy lifecycle
+  macos-file-drop:
+    name: macOS file drop
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -221,21 +216,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - name: Prepare signed CLIProxy build inputs
-        run: |
-          npm ci --ignore-scripts
-          node scripts/prepare-cliproxy.mjs
-      - name: Prepare non-executed Tauri resource paths
-        run: |
-          mkdir -p src-tauri/resources/{claude-agent-sdk,sharp-runtime,tsx-runtime,nodejs,speech-inference,cli,document-processing,integrated-runtimes/dsh}
-          mkdir -p src-tauri/resources/playwright-control/{@playwright/mcp,playwright,playwright-core}
-          for directory in claude-agent-sdk sharp-runtime tsx-runtime nodejs speech-inference cli document-processing integrated-runtimes/dsh playwright-control/@playwright/mcp playwright-control/playwright playwright-control/playwright-core; do
-            touch "src-tauri/resources/$directory/.ci-placeholder"
-          done
-          touch src-tauri/resources/server-dist.js src-tauri/resources/plugin-bridge-dist.mjs
       - name: Test native file-drop pasteboard compatibility
         run: cargo test --manifest-path vendor/tao/Cargo.toml --locked --lib file_drop_tests --target-dir src-tauri/target
-      - name: Test native component lifecycle without provider credentials
-        run: |
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib 'cliproxy::' --config "target.$host.runner = ['env', 'DYLD_FALLBACK_LIBRARY_PATH=/usr/lib/swift']"

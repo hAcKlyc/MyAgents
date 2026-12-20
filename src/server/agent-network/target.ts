@@ -30,6 +30,7 @@ const precheckSchema = z.strictObject({
 // itself retains its original request schema.
 const networkReadSchema = z.union([
   operationSchema,
+  z.strictObject({ operation: operationSchema, historyOwner: z.string().min(1).max(2048) }),
   z.strictObject({ operation: operationSchema, sessionHistoryBlocks: z.literal(true) }),
 ]);
 
@@ -60,6 +61,8 @@ async function resolveTarget(input: z.infer<typeof precheckSchema>) {
     if (
       !metadata ||
       !isHistoryVisibleSession(metadata) ||
+      (metadata.projectId === undefined && registry.agentProjections.filter(item =>
+        sessionBelongsToWorkspace(metadata, item.projectId ?? undefined, item.workspacePath)).length !== 1) ||
       !sessionBelongsToWorkspace(metadata, identity.project.id, identity.workspacePath)
     ) {
       throw new Error("SESSION_NOT_FOUND");
@@ -120,12 +123,16 @@ export async function handleNetworkTargetRead(
     const request = networkReadSchema.parse(payload);
     const extended = 'operation' in request;
     const operation = extended ? request.operation : request;
-    if (extended && operation.method !== 'session.get') {
+    const owner = 'historyOwner' in request ? request.historyOwner : undefined;
+    if ((extended && operation.method !== 'session.get' && operation.method !== 'session.search')
+      || (!owner && (operation.method === 'session.search' || (operation.method === 'session.get'
+        && ('after' in operation.params || 'around' in operation.params))))) {
       return { success: false, code: 'NETWORK_ARGUMENT_INVALID', error: 'NETWORK_ARGUMENT_INVALID' };
     }
     if (
       operation.method !== "agent.show" &&
       operation.method !== "session.list" &&
+      operation.method !== "session.search" &&
       operation.method !== "session.get"
       && operation.method !== 'session.state'
     ) {
@@ -137,7 +144,7 @@ export async function handleNetworkTargetRead(
     }
     await resolveTarget({
       localAgentId: operation.params.localAgentId,
-      ...(operation.method === "session.get" || operation.method === 'session.state'
+      ...(operation.method === "session.get" || operation.method === "session.search" || operation.method === 'session.state'
         ? { localSessionId: operation.params.localSessionId }
         : {}),
     });
@@ -170,6 +177,13 @@ export async function handleNetworkTargetRead(
           enabledOfficialToolIds: defaults.enabledOfficialToolIds,
         },
       };
+    } else if (operation.method === "session.search") {
+      const { searchLocal } = await import("../session-history");
+      const { localAgentId, localSessionId, ...fields } = operation.params;
+      const response = await searchLocal({ ...fields, agentId: localAgentId, sessionId: localSessionId },
+        { scope: 'personal', owner: 'network:' + owner, remote: true });
+      if (!response.success) return response;
+      result = response.data;
     } else if (operation.method === "session.list") {
       const { handleSessionList } = await import("../admin-api");
       const response = await handleSessionList({
@@ -182,23 +196,25 @@ export async function handleNetworkTargetRead(
           code: "AGENT_NOT_AVAILABLE",
           error: "AGENT_NOT_AVAILABLE",
         };
-      result = response.data;
+      result = (response.data as Record<string, unknown>[]).map(({ workerId: _id, workerName: _name, ...row }) => row);
     } else if (operation.method === 'session.state') {
       result = await readSessionActivity(operation.params.localSessionId);
     } else {
       const { handleSessionGet } = await import("../admin-api");
-      const response = await handleSessionGet({
-        sessionId: operation.params.localSessionId,
-        limit: operation.params.limit,
-        before: operation.params.before,
-      }, extended ? 'history-wire' : 'text');
-      if (!response.success)
-        return {
-          success: false,
-          code: "SESSION_READ_FAILED",
-          error: "SESSION_READ_FAILED",
-        };
-      result = response.session;
+      const { localSessionId, localAgentId: _agent, ...fields } = operation.params;
+      const response = await handleSessionGet({ sessionId: localSessionId, ...fields }, extended ? 'history-wire' : 'text');
+      if (!response.success) {
+        const code = owner && response.code ? response.code : "SESSION_READ_FAILED";
+        return { success: false, code, error: code === 'SESSION_RESULT_TOO_LARGE' ? response.error : code };
+      }
+      const page = response.session as Record<string, unknown>;
+      if (!owner) {
+        const { hasMoreAfter: _next, ...legacy } = page;
+        result = legacy;
+      } else result = page;
+    }
+    if (operation.method === "session.get" || operation.method === "session.search") {
+      await resolveTarget({ localAgentId: operation.params.localAgentId, localSessionId: operation.params.localSessionId });
     }
     return {
       success: true,

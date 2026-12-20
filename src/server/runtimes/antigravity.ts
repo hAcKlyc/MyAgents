@@ -2096,7 +2096,7 @@ export class AntigravityRuntime implements AgentRuntime {
         });
       }
       if (options.initialTurn)
-        await s.prompt(options.initialTurn.message, options.initialTurn.images);
+        await this.sendMessage(s, options.initialTurn.message, options.initialTurn.images, options.initialTurn);
       return s;
     } catch (error) {
       await this.stopSession(s);
@@ -2203,8 +2203,15 @@ export class AntigravityRuntime implements AgentRuntime {
     process: RuntimeProcess,
     message: string,
     images?: ResolvedImagePayload[],
+    options?: { commandReminder?: string },
   ) {
-    return session(process).prompt(message, images);
+    // ACP requires /compact first. A bare command must stop at the checkpoint;
+    // only an explicit follow-up has a model prompt that can carry a reminder.
+    const reminder = options?.commandReminder;
+    const prompt = reminder
+      ? message.replace(/^(\/compact\s+)(?=\S)/u, (_, prefix: string) => prefix + reminder + '\n')
+      : message;
+    return session(process).prompt(prompt, images);
   }
   canSteerMessage(process: RuntimeProcess): boolean {
     return session(process).canSteer();

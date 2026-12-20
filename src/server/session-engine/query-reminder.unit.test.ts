@@ -11,7 +11,7 @@ vi.mock("../agent-network/discovery", () => ({
   getAgentDiscovery: mocks.discovery,
 }));
 import { prepareDesktopQuery } from "./query-reminder";
-import { retryDesktopRequest } from "./retry";
+import { retryDesktopRequest, retrySourceFailure } from "./retry";
 const id = (n: number) =>
   `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
 const snapshot: AgentMentionSnapshot = {
@@ -212,6 +212,24 @@ it('keeps historical typed discussions guarded, rejects stale saved requirements
   expect((await prepareDesktopQuery({ ...context, text: raw })).request.requiredSystemSkill).toBeUndefined();
 });
 
+it('never replays an automatic watch receipt as literal desktop input', () => {
+  const content = '<system-reminder><myagents-session-event type="watch.completed"><payload>private</payload></myagents-session-event></system-reminder>';
+  const ctx = {...context,runtime:'builtin' as const};
+  expect(() => retryDesktopRequest(ctx,{success:true,content})).toThrow('cannot be retried');
+  expect(retryDesktopRequest(ctx,{success:true,content,desktopQuery:{visibleText:content}}).text).toBe(content);
+  expect(retryDesktopRequest(ctx,{success:true,content:content + 'visible'}).text).toBe('visible');
+});
+
+it('keeps a replayed delegation inside one envelope through desktop preparation', async () => {
+  const content = '<system-reminder><myagents-session-event type="send.request"><payload>question</payload></myagents-session-event><CHANNEL_CONTEXT version="1">old</CHANNEL_CONTEXT></system-reminder>';
+  const retry = retryDesktopRequest({...context,runtime:'builtin'}, {success:true,content,retryHistoryScope:'deny'});
+  const prepared = await prepareDesktopQuery(retry);
+  expect(prepared.request.desktopQuery).toBeUndefined();
+  expect(prepared.request.text).not.toContain('CHANNEL_CONTEXT');
+  expect(prepared.request.text).toContain('type="send.request"');
+  expect(parseLeadingSystemReminder(prepared.request.text).visibleText).toBe('');
+});
+
 it('retries only the visible tail and retains a literal user-authored envelope', async () => {
   const literal = '<system-reminder>\n<SIBLING_SESSIONS version="1">literal</SIBLING_SESSIONS>\n</system-reminder>\nkeep';
   const stored = '<system-reminder>\n<SIBLING_SESSIONS version="1">old snapshot</SIBLING_SESSIONS>\n</system-reminder>\n' + literal;
@@ -219,4 +237,20 @@ it('retries only the visible tail and retains a literal user-authored envelope',
   const ctx = {...context,runtime:'builtin' as const};
   expect(retryDesktopRequest(ctx,{success:true,content:stored}).text).toBe(literal);
   expect(retryDesktopRequest(ctx,{success:true,content:literal,desktopQuery:saved.request.desktopQuery}).text).toBe(literal);
+});
+
+it('checks references before destructive retry and again before execution', async () => {
+  const sessionQuotes = [{kind:'session' as const, sessionId:id(2),title:'source'}];
+  const target = {desktopQuery:{visibleText:'', sessionQuotes}};
+  const guard = vi.fn().mockRejectedValueOnce(new Error('gone'));
+  expect(await retrySourceFailure(target,id(1),guard)).toMatchObject({success:false,status:409});
+  expect(await retrySourceFailure(target,id(1),undefined)).toMatchObject({success:false});
+  guard.mockResolvedValue(async()=>({accepted:true}));
+  expect(await retrySourceFailure(target,id(1),guard)).toBeUndefined();
+  const prepared = await prepareDesktopQuery({...context,sessionId:id(1),text:'',sessionQuotes,guardQuotes:guard});
+  expect(guard).toHaveBeenCalledTimes(3);
+  expect(prepared.request.desktopQuery).toMatchObject(target.desktopQuery);
+  expect(prepared.request.beforeDispatch).toBeDefined();
+  expect(prepared.request.guardQuotes).toBeUndefined();
+  expect(prepared.request.text).toContain('QUOTE_SESSION');
 });

@@ -1,6 +1,7 @@
 const RECENCY_BUMP_FIELDS = new Set([
   'model',
   'reasoningEffort',
+  'codexServiceTier',
   'permissionMode',
   'mcpEnabledServers',
   'enabledPluginIds',

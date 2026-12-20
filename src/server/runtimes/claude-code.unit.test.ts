@@ -3,6 +3,20 @@ import { describe, expect, it, vi } from 'vitest';
 import type { UnifiedEvent } from './types';
 import { ClaudeCodeRuntime, ClaudeCodeStreamParser } from './claude-code';
 
+it('writes a trusted reminder before the final Claude command block without parsing user XML', async () => {
+  const runtime = new ClaudeCodeRuntime();
+  const writeLine = vi.fn(async (_line: string) => undefined);
+  const proc = {writeLine, pid: 1, exited: false, kill: vi.fn(), waitForExit: async () => 0};
+  const commandReminder = '<system-reminder>channel</system-reminder>';
+  const text = '/init\tkeep the summary';
+  await runtime.sendMessage(proc, text, [], {commandReminder});
+  await runtime.sendMessage(proc, commandReminder + '\n' + text);
+  expect(writeLine.mock.calls.map(([line]) => JSON.parse(line).message.content)).toEqual([
+    [{type: 'text', text: commandReminder}, {type: 'text', text}],
+    commandReminder + '\n' + text,
+  ]);
+});
+
 describe('Claude Code NDJSON log ownership', () => {
   it('honors is_error even when the CLI emits a successful result subtype', () => {
     const runtime = new ClaudeCodeStreamParser();

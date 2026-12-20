@@ -175,7 +175,7 @@ describe('buildProviderSwitchSessionBirth', () => {
   });
 
   it('keeps the official Claude routes on SDK and portable subscriptions on DSH', () => {
-    for (const id of ['anthropic-sub', 'anthropic-api', 'xai-sub', 'antigravity-sub']) {
+    for (const id of ['anthropic-sub', 'anthropic-api', 'xai-sub']) {
       const targetProvider = PRESET_PROVIDERS.find(provider => provider.id === id);
       expect(targetProvider).toBeDefined();
       expect(resolveProviderSwitchIntegratedRuntime({

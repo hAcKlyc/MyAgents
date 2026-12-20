@@ -15,6 +15,7 @@ use std::time::Instant;
 pub(crate) struct InvokeRequest {
     pub sidecar_id: String,
     pub source_kind: SourceKind,
+    pub history_scope: Option<String>,
     pub request: SourceRequest,
 }
 #[derive(Deserialize)]
@@ -145,6 +146,10 @@ pub(crate) async fn invoke(
             snapshot.principal_id.as_deref(),
         )?;
         VerifiedCaller::Internal {
+            history_access: input.history_scope.as_deref().map(|scope| {
+                use myagents_agent_network_protocol::HistoryAccess;
+                if scope == "personal" { HistoryAccess::Personal } else { HistoryAccess::Restricted }
+            }),
             source_session_id: current.product_session_id,
             source_agent_id: identity.local_agent_id.clone(),
             label,
@@ -163,7 +168,7 @@ pub(crate) async fn invoke(
         return Err(NetworkError::new("SOURCE_GENERATION_CHANGED"));
     }
     owner
-        .invoke(request, caller, queued_at, network_generation, allocation)
+        .invoke(request, caller, input.history_scope, queued_at, network_generation, allocation)
         .await
 }
 

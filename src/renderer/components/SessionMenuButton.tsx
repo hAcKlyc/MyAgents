@@ -525,7 +525,10 @@ export default function SessionMenuButton({
                 <SessionStatsModal
                     sessionId={statsTarget.id}
                     sessionTitle={statsTarget.title}
-                    onClose={() => setStatsTarget(null)}
+                    onClose={() => {
+                        setStatsTarget(null);
+                        triggerRef.current?.focus({ preventScroll: true });
+                    }}
                 />,
                 document.body,
             )}

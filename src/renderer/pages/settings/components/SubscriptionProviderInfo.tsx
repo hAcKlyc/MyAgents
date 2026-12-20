@@ -7,14 +7,12 @@ import {
   SUBSCRIPTION_PROVIDER_ID,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
 } from '@/config/types';
 
 const INFO_KEYS: Record<string, string> = {
   [SUBSCRIPTION_PROVIDER_ID]: 'providers.subscriptionInfo.claude',
   [CODEX_SUBSCRIPTION_PROVIDER_ID]: 'providers.subscriptionInfo.codex',
   [XAI_SUBSCRIPTION_PROVIDER_ID]: 'providers.subscriptionInfo.reverseProxy',
-  [ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID]: 'providers.subscriptionInfo.reverseProxy',
 };
 
 export function SubscriptionProviderInfo({ providerId }: { providerId: string }) {

@@ -2,6 +2,7 @@ import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtim
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { isDshReadyForLaunch, runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
+import { codexTierAfterModelChange } from '../../shared/codexSpeed';
 import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
@@ -53,7 +54,7 @@ import {
   getAgentById,
 } from '@/config/services/agentConfigService';
 import { persistInputOptionChange } from '@/api/persistInputOption';
-import { createCronTask, startCronTask } from '@/api/cronTaskClient';
+import { createAndStartCronTask } from '@/api/cronTaskClient';
 import type {
   RuntimePermissionMode,
 } from '../../shared/types/runtime';
@@ -315,6 +316,29 @@ export default function Launcher({
     !usesManagedCodexProvider && (launcherRuntime === 'codex' || launcherRuntime === 'antigravity') ? launcherRuntime : undefined,
     modelMenuOpen, 'system-cli', runtimeDetections[launcherRuntime]?.revision, { allowFallback: true },
   );
+  // The config-changed event rereads disk asynchronously. As with effort,
+  // hand off the committed choice even if Send precedes that refresh.
+  const storedTier = selectedAgent?.runtimeConfig?.codexServiceTier ?? 'default';
+  const tierOwner = launcherRuntime === 'codex' && selectedAgent
+    ? `${selectedAgent.id}/${launcherPreference.family}` : undefined;
+  const [committedSpeed, setCommittedSpeed] = useState<{ owner: string; tier: string }>();
+  useEffect(() => { setCommittedSpeed(undefined); }, [tierOwner, storedTier]);
+  const launcherTier = !tierOwner ? undefined
+    : committedSpeed?.owner === tierOwner ? committedSpeed.tier : storedTier;
+  const handleLauncherTierChange = useCallback(async (codexServiceTier: string) => {
+    if (!selectedWorkspace?.agentId || !tierOwner) return;
+    const result = await persistInputOptionChange({
+      workspaceId: selectedWorkspace.id,
+      agentId: selectedWorkspace.agentId,
+      isExternalRuntime: true,
+      runtimePreference: launcherPreference,
+      fields: { codexServiceTier },
+      patchProject, patchAgentConfig, patchAgentProjectConfig,
+    });
+    if (result.ok) setCommittedSpeed({ owner: tierOwner, tier: codexServiceTier });
+    else toastRef.current.warning(t('chat:shell.toasts.configPartiallySaved'));
+  }, [launcherPreference, tierOwner, selectedWorkspace, patchProject, t]);
+
   const launcherRuntimeModels = usesManagedCodexProvider
     ? managedCodexRuntimeModels
     : launcherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
@@ -612,6 +636,8 @@ export default function Launcher({
       setLauncherSelectedModel(model);
       const usesNativeEffort = launcherRuntime === 'antigravity' || launcherRuntime === 'codex';
       const modelCapabilities = launcherRuntimeModels.find(item => model ? item.value === model : item.isDefault);
+      const resetSpeed = tierOwner && launcherTier && codexTierAfterModelChange(launcherTier, modelCapabilities) !== launcherTier;
+      if (resetSpeed) setCommittedSpeed({ owner: tierOwner, tier: 'default' });
       const requireConfirmedSupport = model !== launcherSelectedModel && Boolean(runtimeModelCatalog.degradedWarning);
       const nextEffort = usesNativeEffort
         ? reasoningEffortAfterModelChange(launcherReasoningEffort, modelCapabilities, { requireConfirmedSupport })
@@ -631,6 +657,10 @@ export default function Launcher({
           patchProject,
           patchAgentConfig,
           patchAgentProjectConfig,
+        }).then(result => {
+          if (!resetSpeed) return;
+          if (result.ok) toastRef.current.info(t('chat:input.speedModelReset'));
+          else toastRef.current.warning(t('chat:input.speedModelResetUnsaved'));
         });
       }
     },
@@ -641,6 +671,8 @@ export default function Launcher({
       launcherPreference,
       launcherReasoningEffort,
       launcherRuntimeModels,
+      tierOwner,
+      launcherTier,
       launcherRuntime,
       launcherSelectedModel,
       runtimeModelCatalog.degradedWarning,
@@ -853,15 +885,15 @@ export default function Launcher({
     ) => {
       if (!selectedWorkspace) {
         toastRef.current.error(t('toasts.selectWorkspaceFirst'));
-        return;
+        return false;
       }
       if (runtimeExecutionUnavailable) {
         toastRef.current.warning(t('toasts.runtimeUnavailable'));
-        return;
+        return false;
       }
       if (launcherProviderModelIncomplete) {
         toastRef.current.warning(t('toasts.selectCompatibleProviderModel'));
-        return;
+        return false;
       }
 
       // PRD 0.2.3 + cross-review: split provider/model by runtime dimension. For builtin,
@@ -892,7 +924,9 @@ export default function Launcher({
       );
 
       const initialMessage: InitialMessage = {
-        agentMentions:context?.agentMentions,
+        agentMentions: context?.agentMentions,
+        sessionQuotes: context?.sessionQuotes,
+        ...(launcherTier ? { codexServiceTier: launcherTier } : {}),
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
@@ -934,22 +968,8 @@ export default function Launcher({
       setLaunchingProjectId(selectedWorkspace.id);
       touchProject(selectedWorkspace.id).catch(() => {});
 
-      // Bug 1 fix — "新开对话" launcher cron should NOT pop a chat tab.
-      // The modal's promise to the user: "创建独立定时任务，不占用当前对话".
-      // Chat.tsx already has the in-chat equivalent (line ~2056: when
-      // `executionTarget === 'new_task'` it creates a standalone task and
-      // toasts "定时任务已创建" instead of dispatching as a chat message).
-      // Mirror that behavior here so the launcher path honors the same
-      // user-visible promise.
-      //
-      // Path:
-      //   1. createCronTask with a freshly-minted standalone session id
-      //      (matches `cron-standalone-<uuid>` convention from Chat.tsx)
-      //   2. startCronTask (persists running and arms the scheduler)
-      //   3. toast + clear loading; stay on launcher
-      // Failure → fall through to the regular tab-launch path so the user
-      // doesn't lose their input — same recovery contract Chat.tsx
-      // autoSend uses.
+      // Stay on the launcher for standalone schedules. A persisted task owns
+      // the prompt even when its scheduler could not start.
       if (cron?.taskKind === 'cron' && cron.executionTarget === 'new_task') {
         try {
           const standaloneSessionId = `cron-standalone-${crypto.randomUUID()}`;
@@ -977,7 +997,7 @@ export default function Launcher({
             effectiveLauncherPermissionMode,
             cronExecution.runtime ?? launcherRuntime,
           );
-          const created = await createCronTask({
+          const created = await createAndStartCronTask({
             workspacePath: selectedWorkspace.path,
             sessionId: standaloneSessionId,
             prompt: text,
@@ -998,14 +1018,16 @@ export default function Launcher({
             // launcher's MCP selection initializes its first Session.
             mcpEnabledServers: launcherWorkspaceMcpEnabled,
           });
-          await startCronTask(created.id);
+          if (created.error) {
+            toastRef.current.error(t('task:dispatch.toast.startFailed', { message: created.error }));
+            return true;
+          }
           track('launcher_cron_create_standalone', {
             interval_minutes: cron.intervalMinutes,
             schedule_kind: cron.schedule.kind,
           });
           toastRef.current.success(t('toasts.standaloneCronCreated'));
-          setLaunchingProjectId(null);
-          return;
+          return true;
         } catch (err) {
           console.error(
             '[Launcher] Failed to create standalone cron task:',
@@ -1016,12 +1038,13 @@ export default function Launcher({
               message: err instanceof Error ? err.message : String(err),
             }),
           );
+          return false;
+        } finally {
           setLaunchingProjectId(null);
-          return;
         }
       }
 
-      onLaunchProject(selectedWorkspace, initialMessage, {
+      return onLaunchProject(selectedWorkspace, initialMessage, {
         surface: 'launcher_input',
         entryIntent: 'send_message',
       });
@@ -1033,6 +1056,7 @@ export default function Launcher({
       effectiveLauncherPermissionMode,
       launcherSelectedModel,
       launcherReasoningEffort,
+      launcherTier,
       launcherWorkspaceMcpEnabled,
       launcherGlobalMcpEnabled,
       launcherEnabledPlugins,
@@ -1092,6 +1116,8 @@ export default function Launcher({
           selectedModel={launcherSelectedModel}
           onProviderChange={handleLauncherProviderChange}
           onModelChange={handleLauncherModelChange}
+          codexServiceTier={launcherTier}
+          onCodexServiceTierChange={launcherTier && selectedWorkspace?.agentId ? handleLauncherTierChange : undefined}
           reasoningEffort={launcherReasoningEffort}
           onReasoningEffortChange={handleLauncherReasoningEffortChange}
           permissionMode={effectiveLauncherPermissionMode}

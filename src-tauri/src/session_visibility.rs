@@ -19,6 +19,8 @@ pub fn is_prepared_session(session: &Value) -> bool {
 
 pub fn is_history_visible_session(session: &Value, sessions_dir: &Path) -> bool {
     !is_prepared_session(session)
+        && !(session["pendingDshMutation"]["kind"] == "dsh-delete"
+            && session["pendingDshMutation"]["runtimeCommitted"] == true)
         && !is_system_maintenance_session(session)
         && !is_legacy_pre_query_managed_codex_draft(session, sessions_dir)
 }

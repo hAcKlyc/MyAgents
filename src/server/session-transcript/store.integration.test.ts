@@ -363,6 +363,40 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(store.getSessionMetadata(metadata.id)).toMatchObject({ stats: { messageCount: 3, totalInputTokens: 13, totalOutputTokens: 24 }, lastMessagePreview: 'latest query' });
   });
 
+  it('titles two complete human turns once across interruptions and background activity', async () => {
+    const { metadata, active } = await create({ runtime: 'dsh' });
+    const { ProductTranscriptContent } = await import('./content');
+    const { maybeGenerateTitleAfterTurn } = await import('../session-title-service');
+    const content = new ProductTranscriptContent(active.writer);
+    const query = vi.fn().mockResolvedValue('标题：修复登录凭据。');
+    const trigger = () => maybeGenerateTitleAfterTurn(metadata.id, 'dsh', undefined, undefined, query);
+    const turn = (id: string, text: string, answer: string, status: 'stopped' | 'complete' = 'complete') => {
+      content.admitUser({ id, role: 'user', content: text, timestamp: 't' });
+      content.append(content.block('reply', 'text'), 'text', answer);
+      content.finishTurn(status);
+    };
+    turn('stop', '无关问题', '未完成', 'stopped');
+    turn('first', '排查登录', '缺少凭据');
+    await trigger();
+    expect(query).not.toHaveBeenCalled();
+    for (let i = 0; i < 22; i++) {
+      turn(`hb-${i}`, '<system-reminder><HEARTBEAT>后台检查</HEARTBEAT></system-reminder>', 'HEARTBEAT_OK');
+    }
+    turn('second', '怎么修复', '配置凭据');
+    await trigger();
+    turn('third', '再验证', '已通过');
+    await trigger();
+    expect(query).toHaveBeenCalledOnce();
+    const { prompt } = query.mock.calls[0][0];
+    expect(prompt).toContain('排查登录');
+    expect(prompt).toContain('配置凭据');
+    expect(prompt).not.toMatch(/未完成|后台检查|HEARTBEAT/);
+    expect(await active.writer.flush()).toBe(true);
+    expect(store.getSessionMetadata(metadata.id)).toMatchObject({
+      title: '修复登录凭据', titleSource: 'auto', titleGenAttempts: 1,
+    });
+  });
+
   it('checks auto-title CAS against the fresh durable row written by another owner', async () => {
     const { metadata, active } = await create();
     expect(await active.writer.flush()).toBe(true);

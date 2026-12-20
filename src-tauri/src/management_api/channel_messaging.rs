@@ -956,3 +956,92 @@ mod tests {
         .is_err());
     }
 }
+
+/// Resolve the actual Session process and its binding on each read. A chat
+/// fingerprint is safe to persist for equality checks, never an access token.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct HistoryContext {
+    sidecar_id: String,
+    origin_channel_id: Option<String>,
+    origin_session_key: Option<String>,
+    queue_id: Option<String>,
+    task_id: Option<String>,
+    target_task_id: Option<String>,
+    #[serde(default)]
+    grants: Vec<String>,
+}
+
+// Retain the exact relationship, not a permanent personal grant. Only the
+// owning device can re-derive this fingerprint from the current configuration.
+fn primary_grant(session: &str, agent: &str, binding: &im::types::PrimaryImBinding) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = json!([session, agent, binding.channel_id, binding.session_key, binding.source_id]);
+    format!("bound:{session}:{:x}", Sha256::digest(identity.to_string().as_bytes()))
+}
+
+fn current_grant(grant: &str) -> bool {
+    let Some((session,_)) = grant.strip_prefix("bound:").and_then(|s|s.rsplit_once(':')) else {
+        return false;
+    };
+    let Some(agent) = im::primary_session::primary_agent_for_session(session) else {
+        return false;
+    };
+    im::primary_session::primary_im_bindings_for_session(session)
+        .is_some_and(|bindings| bindings.iter().any(|b| primary_grant(session,&agent,b)==grant))
+}
+
+pub(super) async fn history_context_handler(
+    headers: HeaderMap, Json(request): Json<HistoryContext>,
+) -> Json<Value> {
+    use sha2::{Digest, Sha256};
+    let result = async {
+        let source = caller(&headers, &request.sidecar_id)?;
+        let origin = match (&request.origin_channel_id, &request.origin_session_key) {
+            (None, None) => None,
+            (Some(c), Some(k)) => Some((c.as_str(), k.as_str())),
+            _ => return Err("Incomplete origin".to_string()),
+        };
+        let resolved = resolve_scope(get_agents(),get_im_bots(),&source.product_session_id,
+            &source.workspace_path,ScopeRequest::TurnContext(origin)).await?;
+        let live=resolved.binding.as_ref().zip(resolved.session_key.as_ref());
+        if origin.is_some_and(|(c,k)|live.is_none_or(|(b,key)|c!=b.channel_id || k!=key)){
+            return Err("Binding changed".to_string());
+        }
+        let grant = match (origin, &resolved.primary_bindings) {
+            (Some((channel,key)),Some(bindings)) => {
+                let agent = resolved.primary_agent_id.as_deref().ok_or("Unknown primary")?;
+                let binding = bindings.iter().find(|b| b.channel_id==channel && b.session_key==key)
+                    .ok_or("Unknown primary binding")?;
+                Some(primary_grant(&source.product_session_id,agent,binding))
+            }
+            _ => None,
+        };
+        let bound = if resolved.primary_bindings.is_some() {
+            Some("primary".to_string())
+        } else if let Some((target,key))=live {
+            let Some(channel)=resolved.channels.iter().find(|c|c.id==target.channel_id) else {return Err("Unknown channel".into())};
+            let identity=json!([channel.agent_id,channel.id,key,resolved.source_type,target.id]);
+            Some(format!("peer:{:x}",Sha256::digest(identity.to_string().as_bytes())))
+        }else{None};
+        let inherited=if let Some(id)=request.task_id {
+            let queue=request.queue_id.ok_or("Missing execution")?;
+            crate::task_scheduler::get_task_scheduler().notification_policy_for_execution(
+                &id,&queue,&source.product_session_id).await?;
+            let task=crate::task::get_task_store().ok_or("Store unavailable")?.get(&id).await.ok_or("Task missing")?;
+            Some(task.history_scope.unwrap_or_else(||"deny".into()))
+        }else{None};
+        let target_scope = if let Some(id) = request.target_task_id {
+            crate::task::get_task_store().ok_or("Store unavailable")?.get(&id).await.and_then(|task| task.history_scope)
+        } else {None};
+        if request.grants.iter().any(|g| !current_grant(g))
+            || inherited.as_deref().is_some_and(|g| g.starts_with("bound:") && !current_grant(g)) {
+            return Err("History binding changed".into());
+        }
+        if caller(&headers,&request.sidecar_id)?.product_session_id!=source.product_session_id {
+            return Err("Session changed".to_string());
+        }
+        Ok::<_,String>(json!({"ok":true,"sessionId":source.product_session_id,"binding":bound,"taskScope":inherited,"targetScope":target_scope,"grant":grant}))
+    }.await;
+    Json(result.unwrap_or_else(|_|json!({"ok":false,"code":"SESSION_HISTORY_UNAVAILABLE"})))
+}

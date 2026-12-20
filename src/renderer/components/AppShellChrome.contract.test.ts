@@ -235,7 +235,7 @@ describe('App Shell chrome contract', () => {
     expect(sidebar).toContain(
       'isPointerWithinBounds(bounds, event.clientX, event.clientY)',
     );
-    expect(sidebar).toContain('previousActiveTabIdRef');
+    // Active Tab updates and rollbacks are exercised in GlobalSidebar.test.tsx.
     expect(sidebar).not.toContain('pendingSessionNavigationRef');
   });
 
@@ -380,21 +380,29 @@ describe('App Shell chrome contract', () => {
       '<Suspense fallback={null}>\n          <HistorySearchOverlayContent',
     );
     expect(sidebar).toContain('data-history-search-fallback-filters');
-    expect(sidebar).toContain('data-history-search-fallback-compact');
+    const styles = source('src/renderer/components/history-search.css');
+    expect(styles).toMatch(/\[data-history-search-overlay-panel\]\s*\{[^}]*width: min\(92%, 1024px\);\s*height: 85%;/);
+    expect(styles).toMatch(/\.history-toolbar\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\) 288px 32px;/);
     expect(sidebar).not.toContain('initialMode="search"');
 
-    expect(overlay).toContain("import { Virtuoso } from 'react-virtuoso'");
+    expect(overlay).toMatch(/import \{ Virtuoso\b[^}]*\} from 'react-virtuoso'/);
     expect(overlay).not.toContain('<OverlayBackdrop');
     expect(overlay).not.toContain('overlayFadeIn');
     expect(overlay).not.toContain('overlayPanelIn');
-    expect(overlay).toContain('data={browseRows}');
-    expect(overlay).toContain('data-history-search-compact-trigger');
-    expect(overlay).toContain('data-history-search-expanding-surface');
+    expect(overlay).toContain('data={rows}');
     expect(overlay).not.toContain('filteredSessions.map');
     expect(overlay).not.toContain('task-center-overlay-open');
     expect(storeProjection).toContain(
       "reason: 'global-sidebar-search', silent: true",
     );
+  });
+
+  it('delivers the activating click to the macOS main WebView', () => {
+    const app = source('src-tauri/src/lib.rs');
+    const macBuilder = app.match(
+      /#\[cfg\(target_os = "macos"\)\]\s*let main_window_builder = main_window_builder\b[^;]*;/,
+    );
+    expect(macBuilder?.[0]).toContain('.accept_first_mouse(true)');
   });
 
   it('owns macOS traffic-light geometry at the native window layout boundary', () => {

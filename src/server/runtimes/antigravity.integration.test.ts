@@ -84,6 +84,10 @@ lines.on('line', line => {
     const promptText = f.params.prompt[0]?.text ?? '';
     const update = (data, sessionId = 'native') => send({method:'session/update',params:{sessionId,update:data}});
     const content = text => ({type:'content',content:{type:'text',text}});
+    if (promptText.includes('/compact')) {
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(f.params.prompt)}});
+      return reply({stopReason:'end_turn'});
+    }
     if (turn !== undefined && ['steer-permission-race', 'steer-stop-race', 'steer-near-permission'].includes(promptText)) {
       const reject = () => send({
         id:f.id,
@@ -493,6 +497,22 @@ it("handshakes an unbound process and applies the latest model on first binding"
     expect(spawn.mock.calls.filter(([argv]) => argv[1] === "acp")).toHaveLength(1);
     expect(events.filter(event => event.kind === 'session_init')).toMatchObject([{ sessionId: 'native', model: 'model-b' }]);
   } finally { if (!processHandle) await ready.stop(); }
+});
+
+it("writes one ACP block and adds channel facts only to an explicit /compact follow-up", async () => {
+  const { options, events, receive } = await setup();
+  const commandReminder = "<system-reminder>\nchannel $&\n</system-reminder>";
+  processHandle = await runtime.startSession({
+    ...options, initialTurn: {message: "/compact", commandReminder, clientUserMessageId: "compact"},
+  }, receive);
+  await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(1);
+  await runtime.sendMessage(processHandle, "/compact keep $1\nnext", [], {commandReminder});
+  await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(2);
+  const prompts = events.filter(e => e.kind === "text_delta").map(e => JSON.parse(e.text));
+  expect(prompts).toEqual([
+    [{ type: "text", text: "/compact" }],
+    [{ type: "text", text: "/compact " + commandReminder + "\nkeep $1\nnext" }],
+  ]);
 });
 
 it("projects real ACP command fields and replaces cumulative output without splitting root text", async () => {

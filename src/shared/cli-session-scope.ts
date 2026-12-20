@@ -1,7 +1,12 @@
+import { isValidProductSessionId } from './transcriptFormat';
+
 export const CLI_SESSION_HEADER = 'x-myagents-session-id';
 
-export function isCliProductSessionId(value: string): boolean {
-  return /^[A-Za-z0-9-]{1,99}$/u.test(value);
+export const isCliProductSessionId = isValidProductSessionId;
+
+/** Desktop browsing can show sessions that an Agent cannot read, even with a quote. */
+export function isAgentHistorySource(session: { id: string; origin?: { kind: string } | null }) {
+  return isCliProductSessionId(session.id) && session.origin?.kind !== 'registered-agent';
 }
 
 export function cliSessionScopeError(requested: string | null, current: string | null | undefined) {

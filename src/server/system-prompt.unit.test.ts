@@ -43,6 +43,11 @@ describe('buildDshSystemContext', () => {
       { id: 'myagents:session', order: 10, scope: 'root' },
     ]);
     expect(snapshot.sections[2]?.text).toContain('MyAgents desktop floating window');
+    expect(snapshot.sections[2]?.text).toContain('myagents session search "<distinctive words>" --json');
+    expect(snapshot.sections[2]?.text).toContain('myagents session get <sessionId> --around <messageId> --json');
+    for (const section of snapshot.sections.filter(item => item.scope === 'global')) {
+      expect(section.text).not.toContain('myagents session search');
+    }
     expect(snapshot.sections[2]?.text).not.toContain('<myagents-identity>');
     expect(snapshot.contexts).toEqual([{
       id: 'workspace-supplement',

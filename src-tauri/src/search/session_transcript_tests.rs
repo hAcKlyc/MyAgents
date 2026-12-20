@@ -320,6 +320,7 @@ fn request(term: &str, generation: u64) -> super::super::SessionSearchRequest {
         query: term.into(),
         tag: None,
         workspaces: vec!["/workspace".into()],
+        filters: Default::default(),
     }
 }
 

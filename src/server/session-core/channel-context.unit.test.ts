@@ -7,7 +7,10 @@ import {
   channelContextForInput,
   decorateChannelQuery,
   channelInputSource,
+  isSingleChannelText,
 } from "./channel-context";
+import nativeInputs from "../../shared/__fixtures__/channel-context/native-inputs.json";
+import { normalizePluginMessage } from "../plugin-bridge/channel-context";
 import { emptyChannelContextData } from "../../shared/channelContext";
 import { parseLeadingSystemReminder } from "../../shared/systemReminder";
 const readScope = vi.hoisted(() => vi.fn());
@@ -47,6 +50,27 @@ const inbound = () =>
   });
 
 describe("channel execution snapshot", () => {
+  it("preserves native media and rich text provenance without downloaded files", () => {
+    for (const { platform, expected } of nativeInputs) {
+      if (expected.isPlainText === undefined) continue;
+      const event = normalizeImInbound({
+        botId: "c", requestId: "event", receivedAt: "2026-10-17T00:00:00Z",
+        sourceMetadata: expected,
+      });
+      expect(isSingleChannelText(event), platform).toBe(expected.isPlainText);
+    }
+  });
+  it.each([
+    ["feishu", { RawBody: "/compact", MyAgentsReplyToSelf: true }],
+    ["qqbot", { Body: "/compact", QQVoiceAttachmentUrls: ["https://example.test/audio"] }],
+    ["feishu", { RawBody: "/compact", MediaPath: "/tmp/image.png" }],
+  ] as const)("keeps replies and media from %s on the ordinary path", (platform, ctx) => {
+    const { sourceMetadata } = normalizePluginMessage(platform, ctx);
+    const event = normalizeImInbound({
+      botId: "c", requestId: "event", receivedAt: "2026-10-17T00:00:00Z", sourceMetadata,
+    });
+    expect(isSingleChannelText(event)).toBe(false);
+  });
   it.each(["auto", "tool_only"] as const)("does not admit Agent capabilities without a Session binding (%s)", async (mode) => {
     readScope.mockResolvedValue({ ...scope(mode), defaultTarget: null, sourceType: null });
     expect(await captureChannelTurn("none")).toBeNull();
@@ -151,12 +175,14 @@ describe("channel execution snapshot", () => {
   it("keeps an admitted IM origin after the Session rotates without retaining primary status", async () => {
     const event = { ...inbound(), originSessionKey: "private:original" };
     readScope.mockResolvedValue({ ...scope("auto"), isPrimarySession: true, liveSiblingSessionIds: ["sibling"] });
+    expect((await captureChannelTurn("none"))?.inboundConversation).toBeUndefined();
     const admitted = await admitChannelOrigin(event);
     expect(admitted?.conversationRef).toEqual({ channelId: "c", sessionKey: "private:original" });
 
     readScope.mockResolvedValue({ channels: [], defaultTarget: null, sourceType: null, isPrimarySession: false });
     await expect(captureChannelTurn("none", event)).rejects.toThrow("disagree");
     const dispatched = (await captureChannelTurn("none", event, admitted))!;
+    expect(dispatched.inboundConversation).toEqual({ channelId: "c", sessionKey: "private:original" });
     expect(dispatched.scope.isPrimarySession).toBe(false);
     expect(dispatched.scope.liveSiblingSessionIds).toBeUndefined();
     const context = channelContextForInput(dispatched, { user: "none", assistant: "reply-router" }, "im", event);

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readCodexModels, resolveManagedCodexEffort } from './codex-models';
-import { CodexRuntime, buildCodexTurnStartParams } from './codex';
+import { CodexRuntime, initializeCodexRpc, buildCodexTurnStartParams } from './codex';
 import type { RuntimeProcess } from './types';
 
 const models = [{ value: 'sol', displayName: 'Sol', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: ['low', 'high', 'ultra', 'future-tier'].map(reasoningEffort => ({ reasoningEffort })) }, { value: 'luna', displayName: 'Luna', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }];
@@ -81,5 +81,78 @@ describe('Codex model capabilities', () => {
     const first = await runtime.queryModels({ runtimeSource, process: proc });
     expect(first[0].value).toBe('old-model');
     expect(await runtime.queryModels({ runtimeSource, process: proc })).toEqual(first);
+  });
+});
+
+describe('Codex per-turn service tiers', () => {
+  const fast = { id: 'priority', name: 'Fast', description: '1.5x speed' };
+
+  it.each([
+    ['system-cli', 'slow', false, 'fast', 'slow'],
+    ['system-cli', 'slow', true, 'fast', 'fast'],
+    ['system-cli', 'fast', true, 'unknown', undefined],
+    ['managed-provider', 'fast', false, 'slow', 'slow'],
+  ] as const)('aligns %s default capabilities with active %s (override %s, configured %s)', async (runtimeSource, model, systemModelOverride, nativeDefaultModel, expected) => {
+    const call = vi.fn().mockResolvedValueOnce({ data: [
+      { id: 'fast', isDefault: true, serviceTiers: [fast] },
+      { id: 'slow', serviceTiers: [] },
+    ] }).mockRejectedValueOnce(new Error('offline'));
+    const process = { runtimeSource, model, systemModelOverride, nativeDefaultModel, supportsTurnTier: true,
+      rpc: { call }, models: [], exited: false } as unknown as RuntimeProcess;
+    const runtime = new CodexRuntime();
+    const result = await runtime.queryModels({ runtimeSource, process });
+    const target = result.find(item => item.isDefault);
+    expect(target?.value).toBe(expected);
+    expect(target?.serviceTiers).toEqual(expected ? expected === 'fast' ? [fast] : [] : undefined);
+    expect(await runtime.queryModels({ runtimeSource, process })).toEqual(result);
+    expect(call.mock.calls.map(([method]) => method)).toEqual(['model/list', 'model/list']);
+  });
+
+  it('requires the running binary and the selected model to support per-turn overrides', async () => {
+    const call = vi.fn();
+    const handshake = (userAgent: string) => {
+      call.mockResolvedValueOnce({ userAgent });
+      return initializeCodexRpc({ call, notify: vi.fn() });
+    };
+    expect(await handshake('MyAgents/0.177.3 (mock)')).toBe(true);
+    expect(await handshake('MyAgents/0.120.0')).toBe(false);
+    expect(await handshake('unknown')).toBe(false);
+    call.mockResolvedValue({ data: [
+      { id: 'one', defaultServiceTier: 'priority', serviceTiers: [
+        fast, fast, { id: 'default', name: 'Default' }, {}, null, { id: 'bad value', name: 'bad' },
+        { id: 'future', name: 'Future' },
+      ] },
+      { id: 'two', additionalSpeedTiers: ['fast'] },
+    ] });
+    expect((await readCodexModels({ call }))[0].serviceTiers).toBeUndefined();
+    const [one, two] = await readCodexModels({ call }, undefined, true);
+    expect(one.serviceTiers).toEqual([fast, { id: 'future', name: 'Future', description: '' }]);
+    expect(two.serviceTiers).toBeUndefined();
+  });
+
+  it.each(['system-cli', 'managed-provider'])('overrides %s every turn without changing effort or inheriting paid defaults', async runtimeSource => {
+    const call = vi.fn().mockResolvedValue({ turn: { id: 'turn' } });
+    const state = { exited: false, runtimeSource, model: 'sol', supportsTurnTier: true, reasoningEffort: 'high',
+      models: [{ ...models[0], serviceTiers: [fast], defaultServiceTier: 'priority' }], rpc: { call },
+      workspacePath: '/tmp', threadId: 'thread', activeRootTurnAdmission: null };
+    const runtime = new CodexRuntime();
+    const beforeDispatch = vi.fn().mockResolvedValue(undefined);
+    const send = (codexServiceTier?: string) => {
+      state.activeRootTurnAdmission = null;
+      return runtime.sendMessage(state as unknown as RuntimeProcess, 'hello', undefined, { clientUserMessageId: 'msg', codexServiceTier, beforeDispatch });
+    };
+    await send();
+    await send('priority');
+    await send('default');
+    expect(call.mock.calls.map(([method, params]) => [method, params.serviceTierForTurn, params.effort])).toEqual([
+      ['turn/start', 'default', 'high'], ['turn/start', 'priority', 'high'], ['turn/start', 'default', 'high'],
+    ]);
+    await expect(send('ultrafast')).rejects.toThrow('unavailable');
+    state.supportsTurnTier = false;
+    await expect(send('priority')).rejects.toThrow('unavailable');
+    await send();
+    expect(call).toHaveBeenCalledTimes(4);
+    expect(beforeDispatch).toHaveBeenCalledTimes(4);
+    expect(call.mock.calls[3][1]).not.toHaveProperty('serviceTierForTurn');
   });
 });

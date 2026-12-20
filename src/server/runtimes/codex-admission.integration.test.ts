@@ -28,7 +28,12 @@ it('launches disposable Codex discovery from the current Rust executable and sea
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
       const { id, method } = JSON.parse(line);
       if (id == null) return;
-      const result = method === 'model/list' ? { data: [{ id: process.argv[1] }] } : {};
+      const result = method === 'initialize' ? { userAgent: 'MyAgents/0.177.3' }
+        : method === 'config/read' ? { config: { model: process.argv[1] } }
+        : { data: [
+          { id: process.argv[1], serviceTiers: [{id: 'priority', name: 'Fast'}] },
+          { id: 'provider-default', isDefault: true, serviceTiers: [] },
+        ] };
       process.stdout.write(JSON.stringify({ id, result }) + String.fromCharCode(10));
     });
   `;
@@ -37,10 +42,11 @@ it('launches disposable Codex discovery from the current Rust executable and sea
   try {
     const runtime = new CodexRuntime();
     const query = (revision: string) => runtime.queryModels({ catalogTarget: { executable, searchPath, revision } });
-    await expect(query('previous')).resolves.toMatchObject([{ value: 'old' }]);
+    expect((await query('previous')).find(item => item.isDefault)?.value).toBe('old');
     model = 'fresh';
-    await expect(query('fresh')).resolves.toMatchObject([{ value: 'fresh' }]);
-    await expect(query('fresh')).resolves.toMatchObject([{ value: 'fresh' }]);
+    const fresh = await query('fresh');
+    expect(fresh.filter(item => item.isDefault)).toMatchObject([{ value: 'fresh', serviceTiers: [{ id: 'priority' }] }]);
+    await expect(query('fresh')).resolves.toEqual(fresh);
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(spawn).toHaveBeenCalledWith(expect.arrayContaining([executable, 'app-server']), expect.objectContaining({
       env: expect.objectContaining({ [process.platform === 'win32' ? 'Path' : 'PATH']: searchPath }),

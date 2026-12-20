@@ -471,12 +471,6 @@ describe('desktop pet defaults', () => {
   });
 });
 
-describe('CLI tool registry defaults', () => {
-  it('keeps the experimental registry off by default', () => {
-    expect(DEFAULT_CONFIG.cliToolRegistryEnabled).toBe(false);
-  });
-});
-
 describe('Managed Codex provider readiness', () => {
   it('derives every shared runtime identity field from the single lock', () => {
     expect(MANAGED_CODEX_REQUIRED_RUNTIME.version).toBe(managedCodexRuntimeLock.version);

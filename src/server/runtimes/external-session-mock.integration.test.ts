@@ -119,6 +119,7 @@ class FakeRuntimeProcess implements RuntimeProcess {
 class FakeRuntime implements AgentRuntime {
   prewarmUnbound?: AgentRuntime['prewarmUnbound'];
   type: RuntimeType = 'codex';
+  readonly sentTiers: (string | undefined)[] = [];
   readonly sentMessages: string[] = [];
   readonly sentModels: string[] = [];
   effectiveModel = '';
@@ -383,6 +384,7 @@ class FakeRuntime implements AgentRuntime {
     this.effectivePermissionMode = options.permissionMode ?? '';
     this.effectiveModel = options.model ?? '';
     this.effectiveEffort = options.reasoningEffort ?? '';
+    if (options.initialTurn) this.sentTiers.push(options.codexServiceTier);
     this.startSessionInitialMessages.push(options.initialTurn?.message);
     this.startSessionResumeIds.push(options.resumeSessionId);
     this.startSessionSystemPrompts.push(options.systemPromptAppend);
@@ -448,6 +450,7 @@ class FakeRuntime implements AgentRuntime {
     _images?: Parameters<AgentRuntime['sendMessage']>[2],
     options?: Parameters<AgentRuntime['sendMessage']>[3],
   ): Promise<void> {
+    this.sentTiers.push(options?.codexServiceTier);
     await options?.beforeDispatch?.();
     if (this.rejectDispatchAck) {
       this.sentMessages.push(message);
@@ -673,7 +676,11 @@ class FakeRuntime implements AgentRuntime {
     this.timers.clear();
   }
 
+  onPlaying?: (message: string) => void;
+  onCompleting?: (message: string) => void;
+
   private playTurn(message: string): void {
+    this.onPlaying?.(message);
     this.sentMessages.push(message);
     const script = this.scripts.shift() ?? {
       kind: 'success',
@@ -797,6 +804,7 @@ class FakeRuntime implements AgentRuntime {
           }
         : event;
     if (event.kind === 'turn_complete') {
+      this.onCompleting?.(this.sentMessages.at(-1)!);
       this.activeRootOperation = null;
       this.activeRootRealtimeSteerEligible = false;
     }
@@ -1182,6 +1190,17 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+function observeTurnDiagnostics() {
+  const log = vi.spyOn(console, 'log');
+  return () => {
+    const lines = log.mock.calls.map(([line]) => String(line));
+    return {
+      finals: lines.filter(line => line.startsWith('[perf] trace=turn phase=final ')),
+      completions: lines.filter(line => line.startsWith('[external-session] turn_complete: text=')),
+    };
+  };
+}
+
 function desktopRequest(
   sessionId: string,
   workspacePath: string,
@@ -1201,6 +1220,22 @@ function desktopRequest(
 }
 
 describe('Runtime turn analytics', () => {
+  it('preserves desktop input when a direct external quote is rejected before dispatch', async () => {
+    const harness = await createHarness([{kind:'silent'}], {runtimeType:'codex'});
+    const sessionId='quote-guard';
+    const sessionQuotes=[{kind:'session' as const,sessionId:'source',title:'Earlier chat'}];
+    const receipt=await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId,join(harness.home,'workspace'),'draft'),clientRequestId:'client-quote',
+      sessionQuotes,guardQuotes: async()=>async()=>({accepted:false,error:'source unavailable'}),
+    });
+    await receipt.dispatchAcceptance;
+    await vi.waitFor(()=>expect(broadcastEvents).toContainEqual({event:'queue:cancelled',data:expect.objectContaining({
+      clientRequestId:'client-quote',failedUserMessage:expect.objectContaining({
+        desktopQuery:expect.objectContaining({visibleText:'draft',sessionQuotes}),
+      }),
+    })}));
+    expect(harness.runtime.sentMessages).toEqual([]);
+  });
   it.each(['fresh', 'orphaned-native'] as const)('creates and resumes an Intel Mac DSH Session from %s state', async (birthState) => {
     const harness = await createHarness([
       { kind: 'success', text: 'first Intel answer' },
@@ -1554,6 +1589,7 @@ describe('external SessionEngine with fake runtime', () => {
         identity,
       );
       const sessionId = 'legacy-cross-surface';
+      const diagnostics = observeTurnDiagnostics();
       const workspacePath = join(harness.home, 'workspace');
       const metadata = {
         id: sessionId,
@@ -1604,6 +1640,7 @@ describe('external SessionEngine with fake runtime', () => {
           sessionId,
           workspacePath,
           scenario: { type: 'desktop' },
+          beforeDispatch: async () => ({ accepted: true, historyScope: 'deny' }),
           timeoutMs: 2_000,
           pollMs: 10,
         }),
@@ -1622,6 +1659,10 @@ describe('external SessionEngine with fake runtime', () => {
       expect(
         harness.sessionStore.getActiveSessionTranscript(sessionId),
       ).toBeUndefined();
+      const inputs = (await harness.sessionStore.getSessionData(sessionId))?.messages.filter(row => row.role === 'user');
+      expect(inputs?.at(-1)?.metadata?.historyScope).toBe('deny');
+      expect(diagnostics().finals).toEqual([2, 5, 10].map(length =>
+        expect.stringContaining(`detail.textChars=${length} detail.blocks=1`)));
       expect(
         (await harness.sessionStore.getSessionData(sessionId))?.messages.filter(
           (row) => row.role === 'assistant',
@@ -1832,9 +1873,9 @@ describe('external SessionEngine with fake runtime', () => {
       runtimeSource,
       throwOnError: true,
     });
-    const rejected = expect(pending).rejects.toThrow(
-      'Session changed during model discovery',
-    );
+    const rejected = expect(pending).rejects.toMatchObject({
+      errorCode: 'catalog_invalidated',
+    });
     await waitFor(
       () => discovery.mock.calls.length === 1,
       'installed model discovery',
@@ -1866,6 +1907,23 @@ describe('external SessionEngine with fake runtime', () => {
         process: expect.any(FakeRuntimeProcess),
       }),
     );
+  });
+
+  it('distinguishes a different Product Session from a retryable Codex process takeover', async () => {
+    const harness = await createHarness([]);
+    const lifecycle = await import('./external-session/lifecycle');
+    const bind = (sessionId: string) => lifecycle.bindExternalSessionContext({
+      sessionId, workspacePath: join(harness.home, 'workspace'), scenario: { type: 'desktop' },
+    });
+    bind('first');
+    const discovery = vi.spyOn(harness.runtime, 'queryModels').mockImplementationOnce(async () => {
+      bind('replacement');
+      return [{ value: 'stale', displayName: 'Stale' }];
+    });
+    await expect(harness.externalSession.queryRuntimeModelCatalog('codex', {
+      runtimeSource: 'system-cli', throwOnError: true,
+    })).rejects.toMatchObject({ errorCode: 'session_changed' });
+    expect(discovery).toHaveBeenCalledOnce();
   });
 
 
@@ -2658,6 +2716,73 @@ describe('external SessionEngine with fake runtime', () => {
       .toEqual(['user', 'assistant', 'user', 'assistant']);
   });
 
+  it.each(['system-cli', 'managed-provider'] as const)(
+    'preserves an unpinned %s Codex snapshot through restore and prewarm with a stale Tab hint', async runtimeSource => {
+      const harness = await createHarness([], { runtimeSource, managedCodexReady: true });
+      const { snapshotRuntimeIdentity } = await import('../utils/session-snapshot');
+      const workspacePath = join(harness.home, 'workspace');
+      const metadata = createSessionMetadata(workspacePath, {
+        ...snapshotRuntimeIdentity('codex', runtimeSource), configSnapshotAt: new Date().toISOString(),
+        model: 'gpt-5.4',
+      });
+      const scenario = { type: 'desktop' } as const;
+      const sessionId = metadata.id;
+      await harness.sessionStore.saveSessionMetadata(metadata);
+      await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+      expect(harness.externalSession.getExternalRuntimeDesiredModel()).toBe('gpt-5.4');
+      await harness.sessionStore.updateSessionMetadata(sessionId, { model: undefined });
+      await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+      expect.soft(harness.externalSession.getExternalRuntimeDesiredModel()).toBe('');
+      await expect(harness.externalSession.prewarmExternalSession({
+        sessionId, workspacePath, scenario, model: 'gpt-5.5',
+      })).resolves.toMatchObject({ prewarmed: true });
+      expect(harness.runtime.effectiveModel).toBe('');
+    },
+  );
+
+  it.each([
+    ['dsh', 'integrated', 'deepseek-pro', 'deepseek-flash'],
+    ['claude-code', 'system-cli', 'opus', 'sonnet'],
+    ['codex', 'system-cli', undefined, 'gpt-5.4'],
+    ['codex', 'managed-provider', undefined, 'gpt-5.4'],
+    ['codex', 'managed-provider', 'gpt-5.5', 'gpt-5.4'],
+    ['antigravity', 'system-cli', 'gemini-flash', 'gemini-pro'],
+  ] as const)('adopts the restored %s/%s selection %s instead of last usage or a live report', async (runtimeType, runtimeSource, model, last) => {
+    const managed = runtimeSource === 'managed-provider';
+    const harness = await createHarness([{ kind: 'success', text: 'ok' }], {
+      runtimeType, runtimeSource, managedCodexReady: managed,
+      config: { providerApiKeys: { deepseek: 'synthetic-test-key' } },
+    });
+    const { managedCodexSessionIdentity } = await import('../../shared/providerExecution');
+    const { snapshotRuntimeIdentity } = await import('../utils/session-snapshot');
+    const workspace = join(harness.home, 'workspace');
+    const snapshot = createSessionMetadata(workspace, {
+      ...snapshotRuntimeIdentity(runtimeType, runtimeSource), model,
+      ...(managed ? managedCodexSessionIdentity(model) : {}),
+      ...(runtimeType === 'dsh' && model ? {
+        providerId: 'deepseek', providerRoute: { kind: 'provider' as const, providerId: 'deepseek', model },
+      } : {}),
+      configSnapshotAt: new Date().toISOString(),
+    });
+    snapshot.runtimeUsageTotals = { inputTokens: 10, outputTokens: 5, model: last };
+    await harness.sessionStore.saveSessionMetadata(snapshot);
+    await expect(harness.externalSession.restoreExternalSessionState(snapshot.id, workspace, { type: 'desktop' }))
+      .resolves.toMatchObject({ success: true });
+    const config = harness.engine.getSessionConfigSnapshot();
+    expect(config).toMatchObject({ runtime: runtimeType, runtimeSource, model: model ?? null });
+    const sent = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(snapshot.id, workspace, 'next turn'),
+      permissionMode: getMaxPermissionForRuntime(runtimeType),
+      model: config.model ?? undefined, providerRoute: snapshot.providerRoute,
+    });
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(harness.runtime.effectiveModel).toBe(model ?? '');
+    harness.runtime.emitForTest({ kind: 'model_update', model: last });
+    expect(harness.engine.getSessionConfigSnapshot().model).toBe(model ?? null);
+    expect(harness.sessionStore.getSessionMetadata(snapshot.id)?.model).toBe(model);
+  });
+
   it('resumes a healthy 0.146 Product Session with the current Host dispatcher', async () => {
     const harness = await createHarness(
       [{ kind: 'success', text: 'historical session continued' }],
@@ -3363,6 +3488,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
   it('records a Claude Code streamed reply once when session_complete repeats its result', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'session-success', streamedText: 'streamed answer', result: 'streamed answer' },
     ], { runtimeType: 'claude-code' });
@@ -3379,9 +3505,11 @@ describe('external SessionEngine with fake runtime', () => {
     expect(JSON.parse(assistant.content)).toEqual([expect.objectContaining({
       type: 'text', text: 'streamed answer', nativeMessageId: 'msg-claude-code',
     })]);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=15 detail.blocks=1')]);
   });
 
   it('keeps result-only Claude Code output when no text was streamed', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'session-success', result: 'slash command output' },
     ], { runtimeType: 'claude-code' });
@@ -3398,6 +3526,7 @@ describe('external SessionEngine with fake runtime', () => {
     expect(JSON.parse(assistant.content)).toEqual([expect.objectContaining({
       type: 'text', text: 'slash command output',
     })]);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=20 detail.blocks=1')]);
   });
 
   it('starts a clean runtime after a held turn terminal is followed by process completion', async () => {
@@ -3855,7 +3984,60 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each(['codex', 'antigravity'] as const)('counts only retained %s output once per turn', async runtimeType => {
+    const harness = await createHarness(Array.from({ length: 5 }, () => ({ kind: 'silent' as const })), { runtimeType });
+    const diagnostics = observeTurnDiagnostics();
+    const turn = async (events: UnifiedEvent[], status: 'success' | 'interrupted' = 'success') => {
+      const sent = await harness.engine.sendDesktopMessage({
+        ...desktopRequest('turn-counters', join(harness.home, 'workspace'), 'question'),
+        model: undefined, permissionMode: getMaxPermissionForRuntime(runtimeType),
+      });
+      await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      for (const event of events) harness.runtime.emitForTest(event);
+      harness.runtime.emitForTest({ kind: 'turn_complete', status, result: '' });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    };
+    await turn([
+      { kind: 'text_delta', traceId: 'draft', text: 'retracted payload' },
+      { kind: 'native_retraction', messageIds: ['draft'] },
+      { kind: 'text_delta', traceId: 'answer', text: 'answer' },
+    ]);
+    await turn([{ kind: 'thinking_delta', index: 0, text: 'private reasoning' }]);
+    await turn([
+      { kind: 'tool_use_start', toolUseId: 'tool', toolName: 'FakeTool', input: {} },
+      { kind: 'tool_use_stop', toolUseId: 'tool' },
+      { kind: 'tool_result', toolUseId: 'tool', content: 'tool payload' },
+    ]);
+    await turn([]);
+    await turn([{ kind: 'text_delta', text: 'partial' }], 'interrupted');
+    const { finals, completions } = diagnostics();
+    expect(finals).toEqual([
+      expect.stringContaining('detail.textChars=6 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=1'),
+      expect.stringContaining('detail.textChars=0 detail.blocks=0'),
+      expect.stringMatching(/status=error .*detail.textChars=7 detail.blocks=1/),
+    ]);
+    expect([...finals, ...completions].join(' ')).not.toMatch(/payload|private reasoning|answer|partial/);
+  });
+
+  it('logs both turn diagnostics only once for a repeated success terminal', async () => {
+    const harness = await createHarness([{ kind: 'silent' }]);
+    const diagnostics = observeTurnDiagnostics();
+    const sent = await harness.engine.sendDesktopMessage(
+      desktopRequest('duplicate-terminal', join(harness.home, 'workspace'), 'question'),
+    );
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'once' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'success' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'success' });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=4 detail.blocks=1')]);
+    expect(diagnostics().completions).toEqual([expect.stringContaining('text=4chars, blocks=1,')]);
+  });
+
   it('uses corrected Codex completion text for history, successful reply and channel mirror', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness([
       { kind: 'success', text: 'initial', completeDelayMs: 60_000 },
     ]);
@@ -3904,6 +4086,8 @@ describe('external SessionEngine with fake runtime', () => {
     expect(harness.mirrorCalls.some((call) => call.text === 'wrong')).toBe(
       false,
     );
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=16 detail.blocks=2')]);
+    expect(diagnostics().completions).toEqual([expect.stringContaining('text=16chars, blocks=2,')]);
   });
 
 
@@ -6378,6 +6562,7 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('keeps the stopped snapshot when session_complete fires during Stop', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [
         {
@@ -6429,6 +6614,7 @@ describe('external SessionEngine with fake runtime', () => {
         usage: { inputTokens: 420, outputTokens: 34 },
       }),
     );
+    expect(diagnostics().finals).toEqual([expect.stringMatching(/status=error .*detail.textChars=34 detail.blocks=1/)]);
   });
 
 
@@ -6467,6 +6653,79 @@ describe('external SessionEngine with fake runtime', () => {
       .toMatchObject({ completed_at: completedAt });
   });
 
+
+  it.each(['cold', 'warming', 'ready'])('freezes Agent speed on a lazy desktop UUID (%s)', async phase => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }], {
+      runtimeSource: 'system-cli', deferStart: phase === 'warming',
+    });
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    const sessionId = await resetProductSessionBinding({ workspacePath });
+    writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({
+      agents: [{ id: 'agent', path: workspacePath, runtime: 'codex',
+        runtimeConfig: { source: 'system-cli', codexServiceTier: 'priority' } }],
+    }));
+    writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([
+      { id: 'project', path: workspacePath, agentId: 'agent' },
+    ]));
+    const warming = phase === 'cold' ? undefined : harness.externalSession.prewarmExternalSession({
+      sessionId, workspacePath, scenario: { type: 'desktop' },
+    });
+    if (phase === 'warming') await waitFor(() => harness.runtime.startSessionInitialMessages.length === 1, 'native startup');
+    if (phase === 'ready') {
+      await warming;
+      await waitFor(() => broadcastEvents.some(entry => entry.event === 'chat:system-init'), 'system init');
+      expect(harness.externalSession.getExternalSystemInitPayload()?.info.pendingProductSessionId).toBe(sessionId);
+      expect(harness.sessionStore.getSessionMetadata(sessionId)).toBeNull();
+    }
+    const first = harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, 'start'));
+    if (phase === 'warming') harness.runtime.releaseStart();
+    await Promise.all([first, warming]);
+    await waitFor(() => harness.runtime.sentMessages.includes('start'), 'initial dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    expect(harness.runtime.sentTiers).toEqual(['priority']);
+    expect(harness.sessionStore.getSessionMetadata(sessionId)?.codexServiceTier).toBe('priority');
+  });
+
+  it('keeps the warm process and transcript intact after local speed rejection', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }, { kind: 'success', text: 'next' }]);
+    const sessionId = 'warm-codex';
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId, join(harness.home, 'workspace'), text));
+    await send('start');
+    await waitFor(() => harness.runtime.sentMessages.includes('start'), 'first dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    const stop = vi.spyOn(harness.runtime, 'stopSession');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'priority' });
+    vi.spyOn(harness.runtime, 'sendMessage').mockRejectedValueOnce(new Error('Codex speed is unavailable'));
+    const result = await send('not admitted');
+    expect(result.dispatchAcceptance ? await result.dispatchAcceptance : result).toMatchObject({ error: expect.stringContaining('unavailable') });
+    expect(stop).not.toHaveBeenCalled();
+    expect(JSON.stringify((await harness.sessionStore.getSessionData(sessionId))?.messages)).not.toContain('not admitted');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'default' });
+    await send('retry at standard');
+    await waitFor(() => harness.runtime.sentMessages.includes('retry at standard'), 'next dispatch');
+    expect(harness.runtime.startSessionInitialMessages).toHaveLength(1);
+  });
+
+  it('freezes the Codex tier at desktop submission even when the snapshot changes before dispatch', async () => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'first answer', completeDelayMs: 160 },
+      { kind: 'success', text: 'second answer' },
+      { kind: 'success', text: 'third answer' },
+    ]);
+    const sessionId = 'session-speed';
+    const send = (text: string) => harness.engine.sendDesktopMessage(desktopRequest(sessionId, join(harness.home, 'workspace'), text));
+    await send('one');
+    await waitFor(() => harness.runtime.sentMessages.includes('one'), 'first dispatch');
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'priority' });
+    expect((await send('two')).queued).toBe(true);
+    await harness.sessionStore.updateSessionMetadata(sessionId, { codexServiceTier: 'default' });
+    await waitFor(() => harness.runtime.sentMessages.includes('two'), 'second dispatch');
+    await harness.engine.waitIdle(2_000, 10);
+    await send('three');
+    await waitFor(() => harness.runtime.sentMessages.includes('three'), 'third dispatch');
+    expect(harness.runtime.sentTiers).toEqual(['default', 'priority', 'default']);
+  });
 
   it('queues a second desktop send until the current external turn reaches a boundary', async () => {
     const harness = await createHarness([
@@ -7422,6 +7681,7 @@ describe('external SessionEngine with fake runtime', () => {
 
 
   it('mirrors post-steer assistant blocks when Desktop joins an automation-origin turn', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [{ kind: 'silent' }],
       { realtimeSteering: true },
@@ -7485,6 +7745,7 @@ describe('external SessionEngine with fake runtime', () => {
       { role: 'assistant', text: 'post-steer automation answer' },
     ]);
     await expect(automationRun).resolves.toMatchObject({ success: true });
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=44 detail.blocks=2')]);
   });
 
 
@@ -7721,6 +7982,159 @@ describe('external SessionEngine with fake runtime', () => {
     ).toEqual(['first', 'second']);
   });
 
+
+  describe('native command delivery', () => {
+    function bindChannel() {
+      const scope = {
+        channels: [{channelId: 'c', platform: 'openclaw:feishu', name: null, mode: 'auto', groupActivation: null, targetTypes: [], mediaTypes: []}],
+        defaultTarget: {channelId: 'c', type: 'user', id: 'chat', idType: 'open_id'},
+        conversationRef: {channelId: 'c', sessionKey: 'private:chat'},
+        sourceType: 'private',
+      };
+      vi.doMock('../tools/channel-messaging', async original => ({
+        ...await original<typeof import('../tools/channel-messaging')>(),
+        readChannelScope: async () => scope,
+        readChannelPromptOptions: async () => ({channelBound: true}),
+      }));
+      return scope;
+    }
+
+    it('preserves one bare ACP /compact on cold and queued turns without stealing a realtime turn', async () => {
+      bindChannel();
+      const harness = await createHarness([{kind: 'silent'}, {kind: 'success', text: 'done'}], {
+        runtimeType: 'antigravity', realtimeSteering: true, config: {chatQueueResponseMode: 'realtime'},
+      });
+      const send = () => harness.engine.sendDesktopMessage({
+        ...desktopRequest('agy-compact', join(harness.home, 'workspace'), '/compact'), permissionMode: 'default',
+      });
+      await (await send()).dispatchAcceptance;
+      expect(harness.runtime.sentMessages).toEqual(['/compact']);
+      const queued = await send();
+      expect(queued.deliveryMode).toBe('turn');
+      harness.runtime.emitForTest({kind: 'turn_complete', status: 'completed'});
+      await queued.dispatchAcceptance;
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      expect(harness.runtime.steeredMessages).toEqual([]);
+      expect(harness.runtime.sentMessages).toEqual(['/compact', '/compact']);
+      await waitFor(() => harness.mirrorCalls.filter(m => m.role === 'user').length === 2, 'two desktop mirrors');
+      expect(harness.mirrorCalls.filter(m => m.role === 'user').map(m => m.text)).toEqual(['/compact', '/compact']);
+    });
+
+    it('keeps the ACP follow-up in command position and leaves ordinary slash text alone', async () => {
+      bindChannel();
+      const ordinary = ['/compact-extra', '/COMPACT', '解释 /compact', '/other', '/goal', '/local-skill', '<system-reminder>x</system-reminder>\n/compact'];
+      const inputs = ['/compact 继续检查\n下一项', ...ordinary];
+      const harness = await createHarness(inputs.map(() => ({kind: 'success', text: 'done'})), {runtimeType: 'antigravity'});
+      const sent = vi.spyOn(harness.runtime, 'sendMessage');
+      for (const text of inputs) {
+        const result = await harness.engine.sendDesktopMessage({
+          ...desktopRequest('agy-follow-up', join(harness.home, 'workspace'), text), permissionMode: 'default',
+        });
+        await result.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      }
+      const [followUp, ...others] = harness.runtime.sentMessages;
+      expect(followUp).toBe(inputs[0]);
+      expect(sent.mock.calls[0][3]?.commandReminder).toContain('<CHANNEL_CONTEXT ');
+      expect(sent.mock.calls.slice(1).every(call => !call[3]?.commandReminder)).toBe(true);
+      expect(others.map(t => t.replace(/^<system-reminder>[\s\S]*?<\/system-reminder>\n/, ''))).toEqual(ordinary);
+    });
+
+    it('accepts a private IM command but passes /goal, quotes, media, merged input and groups through', async () => {
+      const scope = bindChannel();
+      const ordinary = [
+        ['goal', '/goal'], ['alias', '/loop'], ['reply', '/compact'], ['reply-no-body', '/compact'],
+        ['media', '/compact'], ['merged', '/compact'], ['group', '/compact'],
+      ];
+      const harness = await createHarness(Array.from({length: 1 + ordinary.length}, () => ({kind: 'success' as const, text: 'done'})), {runtimeType: 'antigravity'});
+      const { imRequestRegistry } = await import('../utils/im-request-registry');
+      const { normalizeImInbound, admitChannelOrigin } = await import('../session-core/channel-context');
+      const sessionId = 'agy-private-command';
+      const workspacePath = join(harness.home, 'workspace');
+      const send = async (requestId: string, message = '/compact') => {
+        const entry = imRequestRegistry.register(requestId, sessionId);
+        entry.channelInbound = normalizeImInbound({
+          botId: 'c', requestId, receivedAt: '2026-11-14T02:00:00Z',
+          originSessionKey: scope.conversationRef.sessionKey,
+          replyToBody: requestId === 'reply' ? 'quoted text' : undefined,
+          sourceMetadata: {
+            replyToSelf: requestId === 'reply-no-body',
+            isPlainText: requestId === 'media' ? false : undefined,
+            parts: (requestId === 'merged' ? ['a', 'b'] : ['a']).map(eventId => ({
+              eventId, platformMessageId: null, senderId: 'user', senderName: null, senderUsername: null, senderIsBot: false, sentAt: null,
+            })),
+          },
+        });
+        entry.admittedChannel = await admitChannelOrigin(entry.channelInbound);
+        const result = await harness.engine.enqueueImMessage({
+          message, requestId, sessionId, workspacePath, permissionMode: 'default', metadataBirthPending: true,
+          scenario: {type: 'agent-channel', platform: 'feishu', sourceType: scope.sourceType === 'group' ? 'group' : 'private'},
+        });
+        expect(result.success).toBe(true);
+        await result.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+        return entry;
+      };
+      expect((await send('private')).channelDeliveryMode).toBe('auto');
+      for (const [id, text] of ordinary) {
+        if (id === 'group') {
+          scope.sourceType = 'group';
+          scope.conversationRef.sessionKey = 'group:chat';
+        }
+        await send(id, text);
+      }
+      const [command, ...others] = harness.runtime.sentMessages;
+      expect(command).toBe('/compact');
+      expect(others.every(t => t.startsWith('<system-reminder>') && t.includes('<CHANNEL_CONTEXT '))).toBe(true);
+      expect(others.map(t => t.split('\n').at(-1))).toEqual(ordinary.map(([, text]) => text));
+    });
+
+    it('defers sibling and Worker updates until an ordinary unbound input', async () => {
+      vi.doMock('../tools/channel-messaging', async original => ({
+        ...await original<typeof import('../tools/channel-messaging')>(),
+        readChannelScope: async () => ({ isPrimarySession: true, channels: [], defaultTarget: null, sourceType: null }),
+      }));
+      const harness = await createHarness([1,2,3].map(() => ({kind: 'success', text: 'ok'})), {runtimeType: 'antigravity'});
+      const sessionId = 'agy-workers';
+      const workspacePath = join(harness.home, 'workspace');
+      const config = (workerAgents: unknown[]) => writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({
+        agents: [{id: 'a', enabled: true, name: 'Agent', path: workspacePath, workerAgents}],
+      }));
+      writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([{id: 'p', path: workspacePath, agentId: 'a'}]));
+      config([]);
+      const send = async (text: string) => {
+        const sent = await harness.engine.sendDesktopMessage({...desktopRequest(sessionId, workspacePath, text), permissionMode: 'default'});
+        await sent.dispatchAcceptance;
+        expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      };
+      await send('first');
+      await harness.sessionStore.saveSessionMetadata(createSessionMetadata(workspacePath, {id: 'other', title: 'other', projectId: 'p'}));
+      for (const id of [sessionId, 'other']) await harness.sessionStore.getActiveSessionTranscript(id)!.writer.flush();
+      config([{id: 'w', name: 'Worker', runtime: 'builtin', permissionMode: 'default'}]);
+      await send('/compact');
+      await send('next');
+      expect(harness.runtime.sentMessages[1]).toBe('/compact');
+      expect(harness.runtime.sentMessages[2]).toContain('<SIBLING_SESSIONS ');
+      expect(harness.runtime.sentMessages[2]).toContain('<WORKSPACE_WORKERS_UPDATE ');
+    });
+
+    it('keeps Claude Code command arguments separate from the channel reminder', async () => {
+      bindChannel();
+      const harness = await createHarness([{kind: 'success', text: 'result'}], { runtimeType: 'claude-code' });
+      const start = vi.spyOn(harness.runtime, 'startSession');
+      const send = vi.spyOn(harness.runtime, 'sendMessage');
+      const text = '/compact\t保留决策\n和后续计划';
+      const first = await harness.engine.sendDesktopMessage({
+        ...desktopRequest('cc-direct', join(harness.home, 'workspace'), text), permissionMode: getMaxPermissionForRuntime('claude-code'),
+      });
+      await expect(first.dispatchAcceptance).resolves.toMatchObject({accepted: true});
+      expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      expect(harness.runtime.sentMessages).toEqual([text]);
+      const options = start.mock.calls[0][0].initialTurn ?? send.mock.calls[0][3];
+      expect(options?.commandReminder).toContain('<CHANNEL_CONTEXT ');
+      expect(options?.commandReminder).not.toContain('/compact');
+    });
+  });
 
   it('retains the first sibling board when an external realtime steer falls back to a queued turn', async () => {
     const peerA = { channelId: 'channel-a', sessionKey: 'private-a' };
@@ -8354,7 +8768,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('does not split the active stream when realtime Codex steering is rejected', async () => {
+  it.each([false, true])('does not split the active stream when realtime Codex steering is rejected (quote only: %s)', async (quoteOnly) => {
     const harness = await createHarness(
       [
         {
@@ -8378,9 +8792,15 @@ describe('external SessionEngine with fake runtime', () => {
       () => harness.runtime.sentMessages.includes('first'),
       'first dispatch',
     );
-    const second = await harness.engine.sendDesktopMessage(
-      desktopRequest(sessionId, workspacePath, 'second'),
-    );
+    const sessionQuotes = [{ kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' }];
+    const second = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, quoteOnly ? '' : 'second'),
+      ...(quoteOnly ? {
+        sessionQuotes,
+        clientRequestId: 'steer-quote',
+        guardQuotes: async () => async () => ({ accepted: true }),
+      } : {}),
+    });
 
     expect(second).toMatchObject({
       success: true,
@@ -8393,7 +8813,7 @@ describe('external SessionEngine with fake runtime', () => {
       'rejected realtime steer dispatch',
     );
     expect(harness.runtime.steeredMessages[0]).toMatchObject({
-      message: 'second',
+      message: quoteOnly ? expect.stringContaining('QUOTE_SESSION') : 'second',
     });
     await waitFor(
       () => broadcastEvents.some((item) => item.event === 'chat:agent-error'),
@@ -8415,6 +8835,18 @@ describe('external SessionEngine with fake runtime', () => {
         ),
       'rejected realtime steer queue cancellation',
     );
+    if (quoteOnly) {
+      expect(broadcastEvents).toContainEqual({
+        event: 'queue:cancelled',
+        data: expect.objectContaining({
+          queueId: second.queueId,
+          clientRequestId: 'steer-quote',
+          failedUserMessage: expect.objectContaining({
+            desktopQuery: expect.objectContaining({ visibleText: '', sessionQuotes }),
+          }),
+        }),
+      });
+    }
 
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
     const persisted = await harness.sessionStore.getSessionData(sessionId);
@@ -9058,7 +9490,35 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('queues a new Product turn behind the exact active DSH operation recovered on resume', async () => {
+  it('denies history when a damaged DSH prefix retains only the active root', async () => {
+    const sessionId = 'session-dsh-incomplete-recovery';
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'dsh',
+      recoveredActiveRoot: { clientOperationId: 'before-restart', clientUserMessageId: 'root' } });
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, {recursive:true});
+    const store = harness.sessionStore;
+    await store.saveSessionMetadata(createSessionMetadata(workspacePath, {
+      id: sessionId, runtimeBinding: createDshBinding('darwin-arm64'),
+      runtimeSessionId: `runtime-` + sessionId, configSnapshotAt: '2026-08-30T00:00:00.000Z',
+    }));
+    const {cursor} = await store.loadSessionTranscript(sessionId);
+    expect(await store.appendSessionMessages(sessionId, cursor, [
+      { id:'root', role:'user', content:'personal root', timestamp:'2026-08-30T00:00:00.000Z' },
+    ])).toMatchObject({ok:true});
+    expect(await store.publishSessionForHandoff(sessionId)).toBe(true);
+    const path = join(harness.home, '.myagents', 'sessions-v2', sessionId + '.jsonl');
+    writeFileSync(path, '{"invalid":"batch"}\n', {flag:'a'});
+    const scenario = {type:'desktop' as const};
+    expect(await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
+      .toMatchObject({success:true});
+    await harness.externalSession.prewarmExternalSession({sessionId,workspacePath,scenario});
+    const writer = store.getActiveSessionTranscript(sessionId)!.writer;
+    expect(writer.status.reason).toBe('invalid-history');
+    expect(writer.projection.messages.has('root')).toBe(true);
+    expect(harness.engine.getHistoryRestrictions()).toEqual(['deny']);
+  });
+
+  it.each(['turn', 'receipt', 'legacy task'] as const)('queues a new Product turn behind the exact active DSH operation recovered on resume (%s)', async source => {
     const harness = await createHarness(
       [
         {
@@ -9077,6 +9537,14 @@ describe('external SessionEngine with fake runtime', () => {
       },
     );
     const sessionId = 'session-dsh-active-takeover';
+    const scope = 'peer:' + 'f'.repeat(64);
+    const observed = new Map<string, string[]>();
+    harness.runtime.onPlaying = message => {
+      observed.set(message, harness.engine.getHistoryRestrictions());
+    };
+    harness.runtime.onCompleting = message => {
+      if (message === '__recovered_active_turn__') observed.set('resumed', harness.engine.getHistoryRestrictions());
+    };
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
     await harness.sessionStore.saveSessionMetadata(
@@ -9095,6 +9563,21 @@ describe('external SessionEngine with fake runtime', () => {
           id: 'user-before-restart',
           role: 'user',
           content: 'work that survived the Host restart',
+          turnId:'recovered-turn', metadata:{source:'desktop',historyScope:scope},
+          timestamp: '2026-08-30T00:00:00.000Z',
+        },
+        {
+          id:'steer-before-restart', role:'user',
+          // A consumed receipt re-inserts the journaled row before turnId assignment.
+          ...(source === 'turn' ? {turnId:'recovered-turn'} : {runtimeOperationAnchor:{
+            runtime:'dsh' as const, runtimeSessionId:'runtime-dsh-active-takeover',
+            clientOperationId:'operation-before-restart',
+          }}),
+          ...(source === 'legacy task'
+            ? { content: '<system-reminder>\n<SIBLING_SESSIONS version="1" mode="replace">sessions</SIBLING_SESSIONS>\n'
+              + '<WORKSPACE_WORKERS_UPDATE version="1" mode="replace">none</WORKSPACE_WORKERS_UPDATE>\n</system-reminder>\n'
+              + '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion' }
+            : { metadata: { source: 'desktop' as const, historyScope: 'deny' }, content: 'restricted insertion' }),
           timestamp: '2026-08-30T00:00:00.000Z',
         },
       ]),
@@ -9127,8 +9610,12 @@ describe('external SessionEngine with fake runtime', () => {
       '__recovered_active_turn__',
       'run only after recovered work',
     ]);
+    expect(observed.get('__recovered_active_turn__')).toEqual(['deny']);
+    expect(observed.get('resumed')).toEqual([scope, 'deny']);
+    expect(observed.get('run only after recovered work')).toEqual([]);
     expect((await harness.sessionStore.getSessionData(sessionId))?.messages).toEqual([
       expect.objectContaining({ id: 'user-before-restart', role: 'user' }),
+      expect.objectContaining({ id: 'steer-before-restart', role: 'user' }),
       expect.objectContaining({
         role: 'assistant',
         content: expect.stringContaining('recovered turn finished'),
@@ -9163,6 +9650,12 @@ describe('external SessionEngine with fake runtime', () => {
       { runtimeType: 'dsh' },
     );
     const sessionId = 'session-dsh-queued-recovery';
+    const historyScope = 'peer:' + 'd'.repeat(64);
+    const scopesByInput = new Map<string, string[]>();
+    harness.runtime.onPlaying = message => scopesByInput.set(message, harness.engine.getHistoryRestrictions());
+    harness.runtime.onCompleting = message => {
+      if (message === '__recovered_active_turn__') scopesByInput.set('resumed', harness.engine.getHistoryRestrictions());
+    };
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
 
@@ -9172,6 +9665,8 @@ describe('external SessionEngine with fake runtime', () => {
         workspacePath,
         'operation before process stop',
       ),
+      retryHistoryScope: historyScope,
+      turnBoundaryOnly: true,
       permissionMode: 'approval-required',
     });
     await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
@@ -9217,6 +9712,11 @@ describe('external SessionEngine with fake runtime', () => {
       '__recovered_active_turn__',
       'run after exact recovery',
     ]);
+    expect(scopesByInput.get('operation before process stop')).toEqual([historyScope]);
+    expect(scopesByInput.get('__recovered_active_turn__')).toEqual(['deny']);
+    expect(scopesByInput.get('resumed')).toEqual([historyScope]);
+    expect(scopesByInput.get('run after exact recovery')).toEqual([]);
+    expect(harness.engine.getHistoryRestrictions()).toEqual([]);
     expect(
       broadcastEvents.filter(
         (item) =>
@@ -9258,11 +9758,105 @@ describe('external SessionEngine with fake runtime', () => {
     );
   });
 
+  it.each(['antigravity', 'codex'] as const)('settles a %s watchdog kill once as a failure even when Stop emits cancellation and exit', async runtimeType => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], {
+      runtimeType, emitInterruptedOnStop: true, emitSessionCompleteOnStop: true,
+    });
+    const sessionId = 'watchdog-failure-' + runtimeType;
+    const onTerminal = vi.fn();
+    const log = vi.spyOn(console, 'log');
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, join(harness.home, 'workspace'), 'silent after text'),
+      ...(runtimeType === 'antigravity' && { permissionMode: 'accept-edits' as const }),
+      turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await vi.waitFor(() => expect(broadcastEvents.some(entry => entry.event === 'chat:system-init')).toBe(true));
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'partial answer' });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledTimes(1));
+    expect(onTerminal).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'error', error: 'External runtime timed out', text: 'partial answer',
+    }));
+    await vi.waitFor(() => expect(broadcastEvents.filter(e => e.event === 'chat:message-error')).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({
+        message: 'External runtime timed out', completionTerminal: expect.objectContaining({ status: 'error' }),
+      }) }),
+    ]));
+    expect(broadcastEvents.filter(e => e.event === 'chat:agent-error')).toHaveLength(1);
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+    await vi.waitFor(async () => {
+      const rows = (await harness.sessionStore.getSessionData(sessionId))?.messages;
+      expect(rows?.at(-1)).toMatchObject({ role: 'assistant', completionState: 'partial', terminalStatus: 'error' });
+    });
+    const finals = log.mock.calls.map(([line]) => String(line)).filter(line => line.includes('trace=turn phase=final '));
+    expect(finals).toHaveLength(1);
+    expect(finals[0]).toContain('detail.source=watchdog_timeout');
+    expect(finals[0]).toContain('detail.lastActivity=text_delta');
+    expect(finals[0]).toContain('detail.timeoutMs=600000');
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(false);
+  });
+
+  it('keeps monitoring after a cancellation receipt when watchdog teardown is unconfirmed', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity', unconfirmedStop: true });
+    const onTerminal = vi.fn();
+    const stop = vi.spyOn(harness.runtime, 'stopSession').mockImplementationOnce(async () => {
+      harness.runtime.emitForTest({ kind: 'turn_complete', status: 'interrupted' });
+      throw new Error('not yet confirmed');
+    }).mockImplementationOnce(async process => { process.kill(); });
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('watchdog-unconfirmed', join(harness.home, 'workspace'), 'hang'),
+      permissionMode: 'accept-edits', turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(true);
+    expect(onTerminal).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'error', error: 'External runtime timed out',
+    })));
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+  });
+
+  it('fails the deferred Antigravity turn when the background work times out', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const harness = await createHarness([{ kind: 'silent' }], {
+      runtimeType: 'antigravity', emitInterruptedOnStop: true, emitSessionCompleteOnStop: true,
+    });
+    const sessionId = 'watchdog-failure-background';
+    const onTerminal = vi.fn();
+    const log = vi.spyOn(console, 'log');
+    const turn = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, join(harness.home, 'workspace'), 'delegate'),
+      permissionMode: 'accept-edits', turnBoundaryOnly: true, onTerminal,
+    });
+    await expect(turn.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    harness.runtime.pendingBackgroundWork = true;
+    harness.runtime.emitForTest({ kind: 'text_delta', text: 'Delegating.' });
+    harness.runtime.emitForTest({ kind: 'text_stop' });
+    harness.runtime.emitForTest({ kind: 'turn_complete', status: 'completed' });
+    await vi.waitFor(async () => {
+      expect((await harness.sessionStore.getSessionData(sessionId))?.messages.at(-1)?.role).toBe('assistant');
+    });
+    expect(onTerminal).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'error', text: 'Delegating.', error: 'External runtime timed out',
+    })));
+    expect(broadcastEvents.some(e => e.event === 'chat:message-stopped')).toBe(false);
+    expect(log.mock.calls.filter(([line]) => String(line).includes('trace=turn phase=final '))).toHaveLength(1);
+  });
+
   it('keeps an active async-work turn alive past 10 minutes and restores the 10-minute budget after background settlement', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     const harness = await createHarness([{ kind: 'silent' }], {
       runtimeType: 'antigravity',
     });
+    const log = vi.spyOn(console, 'log');
     const sessionId = 'session-antigravity-async-watchdog';
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
@@ -9292,25 +9886,22 @@ describe('external SessionEngine with fake runtime', () => {
       expect(
         broadcastEvents.some(
           (entry) =>
-            entry.event === 'chat:message-error' &&
-            entry.data === 'External runtime timed out',
+            entry.event === 'chat:message-error',
         ),
       ).toBe(false);
 
       // Background task settles and bumps lastAsyncProgressAt, giving the parent a fresh 10-minute foreground budget.
       watchdogState = { activeAsyncWork: false, lastAsyncProgressAt: Date.now() };
+      await vi.advanceTimersByTimeAsync(7_000);
+      harness.runtime.emitForTest({ kind: 'text_delta', text: 'after tool result' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       expect(harness.externalSession.__isExternalWatchdogArmedForTests()).toBe(true);
 
       // After >10 minutes of total silence with no activeAsyncWork, watchdog still catches a real hang.
       await vi.advanceTimersByTimeAsync(6 * 60_000);
-      expect(
-        broadcastEvents.some(
-          (entry) =>
-            entry.event === 'chat:message-error' &&
-            entry.data === 'External runtime timed out',
-        ),
-      ).toBe(true);
+      await vi.waitFor(() => expect(harness.externalSession.getExternalSessionCompletionTerminal()?.status).toBe('error'));
+      expect(log.mock.calls.find(([line]) => String(line).includes('trace=turn phase=final '))?.[0])
+        .toContain('detail.lastActivity=text_delta');
     } finally {
       vi.useRealTimers();
     }
@@ -10292,6 +10883,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
   it('projects DSH thinking, text, tools, usage, and terminal truth through the Product session', async () => {
+    const diagnostics = observeTurnDiagnostics();
     const harness = await createHarness(
       [
         {
@@ -10367,6 +10959,7 @@ describe('external SessionEngine with fake runtime', () => {
       sessionId,
       latestResult: 'integrated DSH answer',
     });
+    expect(diagnostics().finals).toEqual([expect.stringContaining('detail.textChars=21 detail.blocks=3')]);
   });
 
 
@@ -11482,6 +12075,19 @@ describe('external SessionEngine with fake runtime', () => {
       expect(harness.runtime.startSessionResumeIds).toEqual([undefined, native]);
     }
   });
+  it.each(['dsh', 'claude-code'] as const)('authorizes the first Launcher quote after a warm %s birth', async runtime => {
+    const runtimeSource = runtime === 'dsh' ? 'integrated' as const : 'system-cli' as const;
+    const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource });
+    const { engine } = harness;
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    const initialId = '12345678-1234-4234-8234-1234567890ab';
+    await resetProductSessionBinding({ sessionId: initialId, allowLazySessionMaterialization: true });
+    const snapshot = { runtime, runtimeSource, configSnapshotAt: new Date().toISOString() };
+    const { verifyLauncherQuote } = await import('../__tests__/fixtures/launcher-quote');
+    await verifyLauncherQuote(engine, workspacePath, initialId, snapshot);
+  });
+
   it.each(['codex', 'antigravity'] as const)('dispatches the committed %s Launcher settings and names the Session from its first admission', async runtime => {
     const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource: 'system-cli' });
     const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');

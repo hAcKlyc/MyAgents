@@ -122,6 +122,7 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/process/graceful-shutdown',
   '/api/session/messages',
   '/api/session/worker-activity',
+  '/api/session/history-window',
   '/api/session-tags',
   '/api/workspace/directories',
   '/api/subscription/status',
@@ -140,8 +141,6 @@ const GLOBAL_PREFIXES = ['/api/mcp/oauth/', '/api/session-tags/'] as const;
 const COMMON_EXACT_PATHS = new Set([
   '/api/im/model-options',
   '/api/proxy/set',
-  // Both Global one-shots and Session Queries own managed-provider leases.
-  '/api/cliproxy/control',
   '/api/runtime/models',
   '/api/runtime/permission-modes',
   '/api/project-capabilities',
@@ -208,6 +207,7 @@ const COMMON_ADMIN_ROUTES = new Set([
   // they do not require the caller process to own a Product Session. This is
   // what lets the authenticated Global Host serve ordinary local programs.
   'session/list',
+  'session/search',
   'session/start',
   'session/workers',
   'session/send',

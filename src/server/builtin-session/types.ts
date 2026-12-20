@@ -98,12 +98,7 @@ export type MessageWire = {
   sdkUuid?: string;
   sdkInputUuid?: string;
   attachments?: MessageWireAttachment[];
-  metadata?: {
-    clientRequestId?: string;
-    source: SessionSource;
-    sourceId?: string;
-    senderName?: string;
-  };
+  metadata?: import('../../shared/types/session-message').MessageSourceMetadata;
   usage?: MessageUsage;
   toolCount?: number;
   durationMs?: number;
@@ -143,6 +138,7 @@ export type MessageQueueItem = {
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;
   channelPrimaryReminder?: boolean;
   surfacedUserMessageId?: string;
+  fromDesktopChatSend?: boolean;
   mirrorImages?: MirrorImage[];
   metadata?: MessageWire['metadata'];
   id: string;

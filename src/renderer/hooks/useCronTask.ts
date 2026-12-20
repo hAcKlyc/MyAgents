@@ -161,7 +161,16 @@ export function useCronTask(options: UseCronTaskOptions) {
       executionNumber: undefined,
       error: null,
     });
-  }, [setState]);
+    // A launcher draft can move back out of the composer on a conflict.
+    // Never withdraw a persisted Task or a replacement draft.
+    const staged = stateRef.current.config;
+    return () => {
+      const current = stateRef.current;
+      if (current.config !== staged || current.task || current.isStarting) return false;
+      setState(initialState);
+      return true;
+    };
+  }, [setState, stateRef]);
 
   // Disable cron mode (cancel before starting)
   const disableCronMode = useCallback(() => {
@@ -263,7 +272,7 @@ export function useCronTask(options: UseCronTaskOptions) {
 
       // Closing the Tab or canceling Cron mode while pending materialization
       // wins before any durable Task row is created.
-      if (!mountedRef.current || attempt.canceled) return;
+      if (!mountedRef.current || attempt.canceled) return false;
       if (
         currentConfig.runMode === 'single_session'
         && (!owner.sessionId.trim() || isPendingSessionId(owner.sessionId))
@@ -303,9 +312,9 @@ export function useCronTask(options: UseCronTaskOptions) {
         // Explicit user cancellation stops the accepted operation; it does not
         // erase the Task or reinterpret a startup error as an uncommitted row.
         await stopCronTask(result.task.id);
-        return;
+        return false;
       }
-      if (!mountedRef.current || pendingStartRef.current !== attempt) return;
+      if (!mountedRef.current || pendingStartRef.current !== attempt) return false;
       const startedTask = result.task;
       setState(prev => stateWithTaskSnapshot(prev, startedTask, { isStarting: false }));
       if (result.error) throw new Error(result.error);
@@ -316,6 +325,7 @@ export function useCronTask(options: UseCronTaskOptions) {
       }
 
       console.log('[useCronTask] Task scheduler started successfully:', startedTask.id);
+      return true;
     } catch (error) {
       console.error('[useCronTask] Failed to start task:', error);
       // Reset only if state still reflects this in-flight start. If

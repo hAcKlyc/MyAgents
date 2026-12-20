@@ -1,3 +1,4 @@
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
@@ -39,6 +40,7 @@ import { MyAgentsLogotype } from '@/components/brand/MyAgentsLogotype';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { emit } from '@tauri-apps/api/event';
+import { useUpdateProgress } from '@/hooks/useUpdater';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import TokenDanceProvider from '@/components/tokendance/TokenDanceProvider';
 import { TOKENDANCE_PROVIDER_ID } from '../../../shared/tokendance';
@@ -62,9 +64,6 @@ import WorkspaceConfigPanel from '@/components/WorkspaceConfigPanel';
 import AgentIdentityConflicts from '@/components/AgentSettings/AgentIdentityConflicts';
 import ModelManagementPanel from '@/components/ModelManagementPanel';
 import GrokSubscriptionProvider from '@/components/GrokSubscriptionProvider';
-import CliProxySubscriptionProvider from '@/components/CliProxySubscriptionProvider';
-import { useCliProxyStatus } from '@/hooks/useCliProxyStatus';
-import { discoverCliProxyModels, shouldShowCliProxyProvider } from '@/config/services/cliproxyService';
 import SubscriptionProviderCardContent from '@/components/SubscriptionProviderCardContent';
 import { discoverGrokModels } from '@/config/services/grokSubscriptionService';
 import UsageStatsPanel from '@/components/UsageStatsPanel';
@@ -72,8 +71,7 @@ import {
   getEffectiveModelAliases,
   CODEX_SUBSCRIPTION_PROVIDER_ID,
   XAI_SUBSCRIPTION_PROVIDER_ID,
-  ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID,
-  isProviderSuspended,
+  isRetiredProviderId,
   normalizeDisabledProviderIds,
   normalizeProviderOrder,
   type AppConfig,
@@ -168,7 +166,6 @@ import {
 } from '@/floating-ball/nativeFloatingBall';
 import {
   MYAGENTS_GITHUB_URL,
-  MYAGENTS_RELEASES_URL,
   MYAGENTS_SOURCE_CODE_URL,
   PLAYWRIGHT_DEVICE_PRESETS,
 } from './settingsSections';
@@ -362,9 +359,11 @@ function SettingsPage({
   updatePreparing,
   onCheckForUpdate,
   onRestartAndUpdate,
+  updateProgress,
+  updateVerifying,
+  onOpenReleaseNotes,
 }: SettingsProps) {
   const linuxDesktop = isLinuxDesktop();
-  const cliProxy = useCliProxyStatus();
   const {
     apiKeys,
     saveApiKey,
@@ -615,26 +614,8 @@ function SettingsPage({
     [summonEnabled, summonAccelerator],
   );
 
-  // Download progress — listen directly for Tauri events to avoid re-render blast radius
-  // through the MemoizedTabContent tree (only Settings needs this value)
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
-  useEffect(() => {
-    if (mode !== 'settings') return;
-    if (!isTauriEnvironment()) return;
-    const ac = new AbortController();
-    void listenWithCleanup<{ percent: number | null }>(
-      'updater:download-progress',
-      (event) => {
-        setDownloadProgress(event.payload.percent);
-      },
-      ac.signal,
-    );
-    return () => ac.abort();
-  }, [mode]);
-  // Reset progress when download completes (updateReady becomes true)
-  useEffect(() => {
-    if (propUpdateReady) setDownloadProgress(null);
-  }, [propUpdateReady]);
+  const downloadProgress = useUpdateProgress(mode === 'settings' ? updateProgress : undefined);
+  const { t: tApp } = useTranslation('app');
 
   const handleAddBotToWorkspace = useCallback(
     async (
@@ -696,6 +677,10 @@ function SettingsPage({
   );
   const [proxyPortDraft, setProxyPortDraft] = useState<string>(() =>
     String(config.proxySettings?.port || PROXY_DEFAULTS.port),
+  );
+  useBlockBulkClose(
+    proxyHostDraft !== (config.proxySettings?.host || PROXY_DEFAULTS.host) ||
+    proxyPortDraft !== String(config.proxySettings?.port || PROXY_DEFAULTS.port),
   );
   const [proxyProbeState, setProxyProbeState] = useState<ProxyProbeState>({
     status: 'idle',
@@ -3280,10 +3265,8 @@ function SettingsPage({
   };
 
   // providers from useConfig includes both preset and custom providers
-  const showCliProxy = shouldShowCliProxyProvider(cliProxy.status);
   const allProviders = useMemo(() => providers.filter(provider =>
-    !isProviderSuspended(provider.id)
-    && (provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || showCliProxy)), [providers, showCliProxy]);
+    !isRetiredProviderId(provider.id)), [providers]);
   const managedCodexProviderGateEnabled =
     !linuxDesktop && isManagedCodexProviderGateEnabled(config);
   const managedCodexReadiness = useMemo(
@@ -3301,12 +3284,12 @@ function SettingsPage({
     [config.proxySettings?.scope],
   );
   const visibleProxyScope = useMemo(() => proxyScope.mode === 'custom'
-    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isProviderSuspended(id)) }
+    ? { ...proxyScope, providerIds: proxyScope.providerIds?.filter(id => !isRetiredProviderId(id)) }
     : proxyScope, [proxyScope]);
   const proxyScopeSelectedProviderNames = useMemo(
     () => visibleProxyScope.mode === 'custom'
       ? (visibleProxyScope.providerIds ?? []).map(id => providers.find(provider => provider.id === id)?.name ?? id)
-      : providers.filter(provider => !isProviderSuspended(provider.id)).map(provider => provider.name),
+      : providers.filter(provider => !isRetiredProviderId(provider.id)).map(provider => provider.name),
     [providers, visibleProxyScope],
   );
   const proxyScopeSummary = useMemo(() => {
@@ -4994,13 +4977,13 @@ function SettingsPage({
                             </span>
                           )}
                         </div>
-                        {(provider.id !== ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID || provider.models.length > 0) && <p className="mt-1 truncate text-xs text-[var(--ink-muted)]">
+                        <p className="mt-1 truncate text-xs text-[var(--ink-muted)]">
                           {provider.models.length > 0
                             ? provider.models
                                 .map((m) => m.modelName || m.model)
                                 .join(', ')
                             : tSettings('providers.noModels')}
-                        </p>}
+                        </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-1">
                         {provider.websiteUrl && (
@@ -5054,8 +5037,6 @@ function SettingsPage({
                             await refreshProviders();
                           }}
                         />
-                      ) : provider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && cliProxy.status ? (
-                        <CliProxySubscriptionProvider provider={provider} status={cliProxy.status} refresh={cliProxy.refresh} />
                       ) : (
                         renderSubscriptionProviderContent()
                       ))}
@@ -5076,12 +5057,8 @@ function SettingsPage({
           </div>
         )}
 
-        {/* 工具箱 section（原 MCP tab 原位改造，PRD 0.2.36：section id 保持 'mcp' 深链接零迁移）。
-                    纵向两分区：MCP（现状内容）+ CLI 工具（注册表）。视觉以
-                    specs/playgrounds/toolbox_settings_tab.html 定稿版为准。 */}
         {activeSection === 'mcp' && (
           <ToolboxSection
-            cliToolRegistryEnabled={config.cliToolRegistryEnabled}
             mcpServers={mcpServers}
             mcpEnabledIds={mcpEnabledIds}
             mcpEnabling={mcpEnabling}
@@ -6014,12 +5991,14 @@ function SettingsPage({
                         )}
                       </button>
                     )}
-                    <ExternalLink
-                      href={MYAGENTS_RELEASES_URL}
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
                       className="rounded-lg bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-elevated)]"
                     >
                       {tSettings('about.releaseNotes')}
-                    </ExternalLink>
+                    </button>
                   </div>
                   <p className="mt-3 text-base text-[var(--ink-secondary)]">
                     {tSettings('about.slogan')}
@@ -6034,7 +6013,7 @@ function SettingsPage({
                       <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
                         <LoaderIcon className="h-4 w-4 animate-spin text-[var(--accent)]" />
                         <span>
-                          {tSettings('about.downloadingVersion', {
+                          {updateVerifying ? tApp('releaseNotes.preparing') : tSettings('about.downloadingVersion', {
                             version: propUpdateVersion,
                             progress:
                               downloadProgress != null
@@ -6123,38 +6102,6 @@ function SettingsPage({
                     <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
                       config.teamAiPanelEnabled === true ? 'translate-x-5' : 'translate-x-0'
                     }`} />
-                  </button>
-                </div>
-
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('about.cliRegistryTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('about.cliRegistryDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() =>
-                      updateConfig({
-                        cliToolRegistryEnabled:
-                          config.cliToolRegistryEnabled !== true,
-                      })
-                    }
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.cliToolRegistryEnabled === true
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.cliToolRegistryEnabled === true
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
-                      }`}
-                    />
                   </button>
                 </div>
               </div>
@@ -9759,19 +9706,14 @@ function SettingsPage({
             await refreshProviders();
           }}
           discoveryAction={
-            managingProvider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID
-              ? async () => cliProxy.status?.active && cliProxy.status.policy.usable
-                ? discoverCliProxyModels(cliProxy.status.active.generation) : []
-              : managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
+            managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
             providerVerifyStatus[XAI_SUBSCRIPTION_PROVIDER_ID]?.status ===
               'valid'
               ? discoverGrokModels
               : undefined
           }
           discoveryUnavailableMessage={
-            managingProvider.id === ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID && !cliProxy.status?.active
-              ? tSettings('providers.cliproxy.loginToDiscover')
-              : managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
+            managingProvider.id === XAI_SUBSCRIPTION_PROVIDER_ID &&
             providerVerifyStatus[XAI_SUBSCRIPTION_PROVIDER_ID]?.status !==
               'valid'
               ? tSettings('providers.grok.loginToDiscover')

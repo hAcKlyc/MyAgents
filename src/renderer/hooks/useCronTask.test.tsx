@@ -65,11 +65,11 @@ describe('useCronTask surface ownership', () => {
     const { result } = renderHook(() => useCronTask({ workspacePath: '/tmp/workspace', sessionId: 'session-1', materializeOwner: async () => ({ workspacePath: '/tmp/workspace', sessionId: 'session-1' }) }));
     const draft = { taskKind: 'cron' as const, prompt: 'old', intervalMinutes: 5, endConditions: { aiCanExit: true }, runMode: 'single_session' as const, notifyEnabled: false };
     act(() => result.current.enableCronMode(draft));
-    let started!: Promise<void>;
+    let started!: Promise<boolean>;
     act(() => { started = result.current.startTask(); });
     await waitFor(() => expect(createAndStartCronTask).toHaveBeenCalledTimes(1));
     act(() => { result.current.disableCronMode(); result.current.enableCronMode({ ...draft, prompt: 'new' }); });
-    await act(async () => { finish({ task: task() }); await started; });
+    await act(async () => { finish({ task: task() }); await expect(started).resolves.toBe(false); });
     expect(stopCronTask).toHaveBeenCalledWith('task-1');
     expect(deleteCronTask).not.toHaveBeenCalled();
     expect(result.current.state.config?.prompt).toBe('new');
@@ -182,13 +182,13 @@ describe('useCronTask surface ownership', () => {
       notifyEnabled: true,
     }));
 
-    let startPromise!: Promise<void>;
+    let startPromise!: Promise<boolean>;
     act(() => { startPromise = result.current.startTask(); });
     await waitFor(() => expect(materializeOwner).toHaveBeenCalledTimes(1));
     act(() => result.current.disableCronMode());
     await act(async () => {
       resolveOwner({ workspacePath: '/tmp/workspace', sessionId: 'session-real' });
-      await startPromise;
+      await expect(startPromise).resolves.toBe(false);
     });
 
     expect(createAndStartCronTask).not.toHaveBeenCalled();
@@ -214,12 +214,12 @@ describe('useCronTask surface ownership', () => {
       notifyEnabled: true,
     }));
 
-    let startPromise!: Promise<void>;
+    let startPromise!: Promise<boolean>;
     act(() => { startPromise = result.current.startTask(); });
     await waitFor(() => expect(materializeOwner).toHaveBeenCalledTimes(1));
     unmount();
     resolveOwner({ workspacePath: '/tmp/workspace', sessionId: 'session-real' });
-    await startPromise;
+    await expect(startPromise).resolves.toBe(false);
 
     expect(createAndStartCronTask).not.toHaveBeenCalled();
   });

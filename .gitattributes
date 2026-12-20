@@ -5,11 +5,5 @@ src-tauri/media-worker/compatible-model-packs/*.json text eol=lf
 # Vendored crate provenance and the paired event patch verify exact archive bytes.
 vendor/tauri/** -text
 
-# Resource signatures cover exact bytes; Windows checkout must preserve LF.
-.github/cliproxy/manifest-v1.json text eol=lf
-.github/cliproxy/manifest-v1.json.sig text eol=lf
-src-tauri/src/cliproxy/fixtures/internal-manifest.json text eol=lf
-src-tauri/src/cliproxy/fixtures/internal-manifest.json.sig text eol=lf
-
 # Product Skill requirements are authored against canonical LF text.
 bundled-skills/** text eol=lf

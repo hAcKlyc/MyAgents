@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -139,7 +139,11 @@ describe('Session observation CLI', () => {
     ['session', 'unwatch', [' '], {}],
     ['agent', 'network-diagnose', [], { limit: true }],
     ['agent', 'network-diagnose', [], { limit: 'not-a-number' }],
-    ['agent', 'network-diagnose', [], { cursor: true }],
+    ['agent', 'network-diagnose', [], { cursor: true, network: 'office' }],
+    ['agent', 'network-diagnose', [], { cursor: 'next' }],
+    ['agent', 'network-diagnose', [], { network: true }],
+    ['agent', 'list', [], { network: ' ' }],
+    ['agent', 'list', [], { network: 'office', archived: true }],
   ] as const)('rejects incomplete observation values for %s %s before any HTTP request', (group, action, rest, flags) => {
     const exit = vi.spyOn(process, 'exit').mockImplementation((code) => { throw new Error(`exit:${code}`); });
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -149,13 +153,52 @@ describe('Session observation CLI', () => {
     } finally { exit.mockRestore(); error.mockRestore(); }
   });
 
+  it('checks the bundled helper diagnostic recipes against the internal CLI without executing them', () => {
+    const support = join(process.cwd(), 'bundled-agents/myagents_helper/.claude/skills/support');
+    const files = ['SKILL.md', ...readdirSync(join(support, 'references'))
+      .filter(name => name.endsWith('.md')).map(name => join('references', name))];
+    const commands = new Set<string>();
+    for (const file of files) {
+      for (const line of readFileSync(join(support, file), 'utf8').split(/\r?\n/)) {
+        if (line.includes('./logs/unified-')) {
+          expect(line, file).toMatch(/^node \.claude\/skills\/support\/scripts\/redact-log-output\.mjs < /);
+        }
+        // Include inline examples as well as shell blocks. A standalone group
+        // name (e.g. the legacy `myagents thought` alias) is not an invocation.
+        const examples = line.startsWith('myagents ')
+          ? [line]
+          : Array.from(line.matchAll(/`(myagents [\w-]+ [^`]+)`/g), match => match[1]);
+        for (const example of examples) {
+          const { positional, flags } = parseArgs(example.split(/\s+/).slice(1));
+          expect(validateCliCommand(positional), example).toBeUndefined();
+          expect(validateInternalCliInvocation(positional, flags), example).toBeUndefined();
+          commands.add(positional.slice(0, 2).join(' '));
+        }
+      }
+    }
+    expect(commands.has('session search')).toBe(true);
+    expect(commands.has('agent network-diagnose')).toBe(true);
+    expect(commands.has('skill list')).toBe(true);
+  });
+
+  it('supports scoped discovery and diagnostic paging inside the app only', () => {
+    for (const action of ['list', 'network-diagnose']) {
+      const extra = action === 'list' ? [] : ['--cursor', 'next', '--limit', '3'];
+      const { positional, flags } = parseArgs(['agent', action, '--network', 'office', ...extra, '--json']);
+      expect(validateInternalCliInvocation(positional, flags)).toBeUndefined();
+      expect(validateExternalCliInvocation(positional, flags)).toBeDefined();
+      expect(buildRequestBody('agent', action, [], flags)).toEqual(action === 'list'
+        ? { lifecycle: 'active', network: 'office' }
+        : { limit: 3, cursor: 'next', network: 'office' });
+    }
+  });
+
   it('keeps state read-only and binds watch management to the current real Session', () => {
     for (const command of [['session','state','sid'], ['session','watches'], ['session','unwatch','watch']]) {
       expect(validateCliCommand(command)).toBeUndefined();
       expect(validateInternalCliInvocation(command, {})).toBeUndefined();
     }
     expect(buildRequestBody('session','state',['sid'],{})).toEqual({ sessionId: 'sid' });
-    expect(buildRequestBody('agent','network-diagnose',[],{limit:'3',cursor:'next'})).toEqual({limit:3,cursor:'next'});
     expect(buildRequestBody('agent','network-diagnose',[],{})).toEqual({limit:100,cursor:undefined});
     expect(buildRequestBody('session','watches',[],{})).toEqual({});
     expect(buildRequestBody('session','unwatch',[],{all:true})).toEqual({all:true});
@@ -194,7 +237,7 @@ describe('CLI dry-run admission', () => {
   it('preserves every documented preview leaf and ordinary commands', () => {
     for (const command of [
       ['mcp', 'add'], ['model', 'add'], ['config', 'set'],
-      ['cron', 'add'], ['skill', 'add'], ['tool', 'add'],
+      ['cron', 'add'], ['skill', 'add'],
     ]) {
       expect(validateDryRunSupport(command, { dryRun: true })).toBeUndefined();
     }
@@ -467,6 +510,14 @@ describe('skill source normalization', () => {
 });
 
 describe('myagents CLI command grammar', () => {
+  it('rejects the retired tool group before dispatch, including help and preview', () => {
+    expect(validateCliCommand(['tool'], true)).toMatchObject({ code: 'UNKNOWN_COMMAND_GROUP' });
+    expect(validateCliCommand(['tool', 'list'])).toMatchObject({ code: 'UNKNOWN_COMMAND_GROUP' });
+    expect(validateDryRunSupport(['tool', 'add'], { dryRun: true })).toMatchObject({ code: 'DRY_RUN_UNSUPPORTED' });
+    expect(validateCliCommand(['vision', 'readme'])).toBeUndefined();
+    expect(validateCliCommand(['mcp', 'list'])).toBeUndefined();
+  });
+
   it.each(['diagnose', 'vision', 'im'])('identifies bare %s as missing a subcommand', group => {
     expect(validateCliCommand([group])).toMatchObject({ code: 'SUBCOMMAND_REQUIRED' });
     expect(validateCliCommand([group], true)).toBeUndefined();
@@ -2162,6 +2213,15 @@ describe('myagents CLI Agent / Session collaboration contracts', () => {
     expect(TOP_HELP).toContain('agent     Discover local/network Agents');
     expect(TOP_HELP).toContain('session   Discover, start, message, and observe');
     expect(TOP_HELP).toContain('myagents session start --agent <agentId>');
+  });
+
+  it('keeps recovery for unquoted search terms specific to the caller', () => {
+    const command = ['session', 'search', 'database', 'rollback'];
+    const internal = validateInternalCliInvocation(command, {});
+    expect(internal?.suggestion).toContain('myagents session search "database rollback" --json');
+    expect(internal?.suggestion).not.toContain('--agent');
+    expect(validateExternalCliInvocation(command, {})?.suggestion).toContain('(--agent <agentId> | --session <sessionId>)');
+    expect(commandResultExitCode({ success: false, code: 'SESSION_QUERY_INVALID' })).toBe(1);
   });
 
   it('builds explicit Agent discovery and Session list requests', () => {

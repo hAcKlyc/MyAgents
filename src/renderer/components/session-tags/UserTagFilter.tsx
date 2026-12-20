@@ -63,7 +63,6 @@ export default function UserTagFilter({ tags, value, onChange }: UserTagFilterPr
                 onClose={close}
                 anchorRef={triggerRef}
                 placement="bottom-start"
-                matchAnchorWidth
                 className="w-56"
             >
                 <div className="border-b border-[var(--line-subtle)] p-2">

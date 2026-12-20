@@ -357,7 +357,7 @@ impl TlsIdentity {
 
 fn inner_protocols() -> Vec<Vec<u8>> {
     let alpn = inner_alpn();
-    [alpn.session_get_blocks, alpn.legacy]
+    [alpn.session_search, alpn.session_get_blocks, alpn.legacy]
         .map(|name| name.as_bytes().to_vec())
         .to_vec()
 }
@@ -418,7 +418,12 @@ impl InnerTls {
     pub fn verified(&self) -> bool {
         self.verified && !self.failed
     }
+    pub(crate) fn supports_session_search(&self) -> bool {
+        self.verified() && self.connection.alpn_protocol() == Some(inner_alpn().session_search.as_bytes())
+    }
+
     pub(crate) fn supports_session_history_blocks(&self) -> bool {
+        if self.supports_session_search() { return true; }
         self.verified()
             && self.connection.alpn_protocol() == Some(inner_alpn().session_get_blocks.as_bytes())
     }
@@ -462,7 +467,7 @@ impl InnerTls {
                 let alpn = inner_alpn();
                 if certificate_fingerprint(peer) != self.expected_fingerprint
                     || !self.connection.alpn_protocol().is_some_and(|selected| {
-                        selected == alpn.legacy.as_bytes() || selected == alpn.session_get_blocks.as_bytes()
+                        selected == alpn.session_search.as_bytes() || selected == alpn.legacy.as_bytes() || selected == alpn.session_get_blocks.as_bytes()
                     })
                     || self.connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
                 {
@@ -658,14 +663,14 @@ pub(crate) mod tests {
     fn session_history_blocks_require_both_tls_peers_to_support_the_extended_alpn() {
         let fixture = Fixture::new();
         let legacy = inner_alpn().legacy.as_bytes().to_vec();
-        for (legacy_client, legacy_server) in [(false, false), (true, false), (false, true), (true, true)] {
+        let blocks = inner_alpn().session_get_blocks.as_bytes().to_vec();
+        for client_version in 0..=2 {
+          for server_version in 0..=2 {
             let mut client_config = fixture.first.client_config(fixture.roots()).unwrap();
             let mut server_config = fixture.second.server_config(fixture.roots()).unwrap();
-            if legacy_client {
-                client_config.alpn_protocols = vec![legacy.clone()];
-            }
-            if legacy_server {
-                server_config.alpn_protocols = vec![legacy.clone()];
+            for (version, protocols) in [(client_version, &mut client_config.alpn_protocols), (server_version, &mut server_config.alpn_protocols)] {
+                if version == 0 { *protocols = vec![legacy.clone()]; }
+                if version == 1 { *protocols = vec![blocks.clone(),legacy.clone()]; }
             }
             let client_target = ServerName::try_from("second.network.invalid").unwrap();
             let server_target = ServerName::try_from("first.network.invalid").unwrap();
@@ -681,9 +686,12 @@ pub(crate) mod tests {
             );
             assert!(!client.supports_session_history_blocks());
             handshake(&mut client, &mut server).unwrap();
-            let expected = !legacy_client && !legacy_server;
-            assert_eq!(client.supports_session_history_blocks(), expected);
-            assert_eq!(server.supports_session_history_blocks(), expected);
+            let common = client_version.min(server_version);
+            assert_eq!(client.supports_session_search(), common == 2);
+            assert_eq!(server.supports_session_search(), common == 2);
+            assert_eq!(client.supports_session_history_blocks(), common >= 1);
+            assert_eq!(server.supports_session_history_blocks(), common >= 1);
+          }
         }
     }
 

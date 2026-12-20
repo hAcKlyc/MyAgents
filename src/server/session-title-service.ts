@@ -24,16 +24,19 @@
 
 import type { RuntimeType } from '../shared/types/runtime';
 import type { ProviderEnv } from './provider-types';
-import { getSessionData, getSessionMetadata, updateSessionMetadata } from './SessionStore';
+import { getSessionMetadata, updateSessionMetadata, withSessionReadSource } from './SessionStore';
 import { broadcast } from './sse';
 import { setPostTurnTitleHook } from './turn-hooks';
+import type { RuntimeTitleQuery } from './runtimes/types';
+import { isSilentAssistantChannelText } from './session-core/channel-delivery';
 import {
   buildTitleRoundsFromMessages,
+  isPlaceholderTitle,
   shouldAttemptAutoTitle,
   AUTO_TITLE_MIN_ROUNDS,
   type TitleRound,
 } from '../shared/sessionTitle';
-import { isHumanUserMessage } from './utils/session-message-preview';
+import { excludesHumanQueries, isHumanUserMessage } from './utils/session-message-preview';
 
 /** Cap the rounds fed to title-gen — keep the prompt small + bounded cost. The
  *  most RECENT rounds carry the conversation's settled topic, so take the tail. */
@@ -58,16 +61,19 @@ export async function generateAndApplyTitle(
   model: string | undefined,
   providerEnv: ProviderEnv | undefined,
   agentDir: string,
+  titleQuery?: RuntimeTitleQuery,
 ): Promise<string | null> {
   // ACP supplies the title of the actual conversation. Never start a second
   // tool-capable conversation to title the first one.
   if (runtime === 'antigravity') return getSessionMetadata(sessionId)?.title ?? null;
-  const { generateTitle, generateTitleExternal } = await import('./title-generator');
+  const { generateTitle, generateTitleExternal, generateTitleWithRuntimeQuery } = await import('./title-generator');
   let title: string | null;
   if (runtime === 'builtin') {
     // builtin needs providerEnv (third-party / OpenAI-bridge auth); generateTitle
     // applies applyContextWindowSuffix itself, so `model` must be the RAW id.
     title = await generateTitle(rounds, model || '', providerEnv, sessionId);
+  } else if (runtime === 'dsh') {
+    title = titleQuery ? await generateTitleWithRuntimeQuery(rounds, titleQuery) : null;
   } else {
     // External runtimes own their auth. Preserve the Session's persisted
     // runtimeSource so a Managed Codex conversation cannot silently fall back
@@ -80,7 +86,7 @@ export async function generateAndApplyTitle(
 }
 
 export async function applyRuntimeTitle(sessionId: string, title: string): Promise<string | null> {
-  if (!title.trim()) return null;
+  if (!title.trim() || isPlaceholderTitle(title)) return null;
 
   // TOCTOU close (review #3): a user rename may have landed during the
   // (multi-second) LLM call. A plain read-then-write still races — the rename
@@ -112,39 +118,49 @@ export async function applyRuntimeTitle(sessionId: string, title: string): Promi
  * @param sessionId   session whose turn just completed
  * @param runtime     runtime that ran the turn ('builtin' | 'claude-code' | …)
  * @param model       RAW (un-suffixed) model id the turn used, or undefined
- * @param providerEnv live provider env (builtin only; external uses CLI auth)
+ * @param providerEnv live provider env (builtin only)
+ * @param titleQuery tool-free query captured by the DSH process at turn completion
  */
 export async function maybeGenerateTitleAfterTurn(
   sessionId: string,
   runtime: RuntimeType,
   model: string | undefined,
   providerEnv?: ProviderEnv,
+  titleQuery?: RuntimeTitleQuery,
 ): Promise<void> {
   if (runtime === 'antigravity' || !sessionId || inFlight.has(sessionId)) return;
+  if (runtime === 'dsh' && !titleQuery) return;
   inFlight.add(sessionId);
   try {
     const meta = getSessionMetadata(sessionId);
-    if (!meta) return;
+    if (!meta || excludesHumanQueries(meta.origin)) return;
 
-    // Cheap pre-filter (no disk read): titleSource final? attempts exhausted?
-    // user-message count inside the [min, max] window?
     if (!shouldAttemptAutoTitle({
+      title: meta.title,
       titleSource: meta.titleSource,
       titleGenAttempts: meta.titleGenAttempts,
       userMessageCount: meta.stats?.messageCount ?? 0,
     })) return;
 
-    // Expensive step, now justified: read the transcript and reconstruct rounds.
-    const data = (await getSessionData(sessionId));
-    if (!data) return;
-    const rounds = buildTitleRoundsFromMessages(data.messages, {
-      isUserTitleable: index => isHumanUserMessage(data.messages[index], meta.origin),
+    // Read V2 turn status and content at the same revision. Avoid serializing
+    // a long history of tools just to count the first 20 human inputs.
+    const rounds = await withSessionReadSource(sessionId, (_, snapshot) => {
+      const source = snapshot();
+      if (!source || source.metadata.transcriptRecovery) return [];
+      const { rows } = source;
+      return buildTitleRoundsFromMessages('projection' in rows ? rows.projection.messages.values() : rows.messages, {
+        turns: 'projection' in rows ? rows.projection.turns : undefined,
+        isUserTitleable: isHumanUserMessage,
+        isSilentReply: isSilentAssistantChannelText,
+        requireLatestRound: true,
+      });
     });
     if (rounds.length < AUTO_TITLE_MIN_ROUNDS) return; // self-heals on a later turn
 
     // Record the attempt BEFORE generating: a crash / restart mid-call must not
     // let this session retry forever. The bounded counter caps total tries.
-    await updateSessionMetadata(sessionId, { titleGenAttempts: (meta.titleGenAttempts ?? 0) + 1 });
+    const recorded = await updateSessionMetadata(sessionId, { titleGenAttempts: (meta.titleGenAttempts ?? 0) + 1 });
+    if (!recorded) return;
 
     await generateAndApplyTitle(
       sessionId,
@@ -153,6 +169,7 @@ export async function maybeGenerateTitleAfterTurn(
       model,
       providerEnv,
       meta.agentDir,
+      titleQuery,
     );
   } catch (err) {
     console.warn(`[title] post-turn title generation failed for ${sessionId}:`, err);
@@ -169,7 +186,7 @@ export async function maybeGenerateTitleAfterTurn(
  * handling, so the runtime path never awaits or sees a rejection.
  */
 export function installAutoTitleHook(): void {
-  setPostTurnTitleHook((sessionId, runtime, model, providerEnv) => {
-    void maybeGenerateTitleAfterTurn(sessionId, runtime, model, providerEnv);
+  setPostTurnTitleHook((...args) => {
+    void maybeGenerateTitleAfterTurn(...args);
   });
 }

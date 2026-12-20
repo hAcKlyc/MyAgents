@@ -375,82 +375,19 @@ describe('Task Center UX refinements', () => {
     expect(screen.queryByText('归档报告 11')).not.toBeInTheDocument();
   });
 
-  it('tracks a run only after using the ordinal accepted by the Task owner', async () => {
-    const accepted = task({
-      status: 'running',
-      executionMode: 'once',
-      sessionIds: ['shared-session'],
-    });
-    taskApiMocks.taskList.mockResolvedValueOnce([
-      task({
-        status: 'todo',
-        executionMode: 'once',
-        sessionIds: [],
-      }),
-    ]);
-    taskApiMocks.taskRun.mockResolvedValueOnce({
-      task: accepted,
-      attemptOrdinal: 6,
-    });
-
+  it.each([
+    ['todo', '立即执行', taskApiMocks.taskRun],
+    ['stopped', '重新派发', taskApiMocks.taskRerun],
+  ] as const)('dispatches %s through the matching desktop action', async (status, label, dispatch) => {
+    taskApiMocks.taskList.mockResolvedValueOnce([task({ status, executionMode: 'once' })]);
+    dispatch.mockResolvedValueOnce({ task: task({ status: 'running' }), changed: true, attemptOrdinal: 6 });
     render(<TaskListPanel onCreateTask={vi.fn()} />);
-
     await screen.findByText('每日 AI 行业新闻与暴论');
     fireEvent.click(screen.getByTitle(/更多操作|More actions/));
-    fireEvent.click(screen.getByText('立即执行'));
-
-    await waitFor(() =>
-      expect(taskApiMocks.taskRun).toHaveBeenCalledWith('task-1'),
-    );
-    expect(analyticsMocks.track).toHaveBeenCalledWith('task_run', {
-      source: 'desktop',
-      run_count: 6,
-    });
-  });
-
-  it('does not track a run rejected before admission', async () => {
-    taskApiMocks.taskList.mockResolvedValueOnce([
-      task({ status: 'todo', executionMode: 'once' }),
-    ]);
-    taskApiMocks.taskRun.mockRejectedValueOnce(new Error('task is busy'));
-
-    render(<TaskListPanel onCreateTask={vi.fn()} />);
-
-    await screen.findByText('每日 AI 行业新闻与暴论');
-    fireEvent.click(screen.getByTitle(/更多操作|More actions/));
-    fireEvent.click(screen.getByText('立即执行'));
-
-    await waitFor(() =>
-      expect(taskApiMocks.taskRun).toHaveBeenCalledWith('task-1'),
-    );
-    expect(analyticsMocks.track).not.toHaveBeenCalled();
-  });
-
-  it('tracks rerun with the same accepted ordinal contract', async () => {
-    const stopped = task({
-      status: 'stopped',
-      executionMode: 'once',
-      sessionIds: [],
-    });
-    taskApiMocks.taskList.mockResolvedValueOnce([stopped]);
-    taskApiMocks.taskRerun.mockResolvedValueOnce({
-      task: { ...stopped, status: 'running' },
-      attemptOrdinal: 5,
-    });
-
-    render(<TaskListPanel onCreateTask={vi.fn()} />);
-
-    await screen.findByText('每日 AI 行业新闻与暴论');
-    fireEvent.click(screen.getByTitle(/更多操作|More actions/));
-    fireEvent.click(screen.getByText('重新派发'));
-
-    await waitFor(() =>
-      expect(taskApiMocks.taskRerun).toHaveBeenCalledWith('task-1'),
-    );
-    expect(analyticsMocks.track).toHaveBeenCalledWith('task_run', {
-      source: 'desktop',
-      run_count: 5,
-    });
+    fireEvent.click(screen.getByText(label));
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith('task-1'));
+    // The shared desktop adapter owns analytics for list, detail, and creation.
+    expect(analyticsMocks.track).not.toHaveBeenCalledWith('task_run', expect.anything());
   });
 
   it('projects a failed stop separately from the persisted stopped status', () => {

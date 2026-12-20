@@ -61,7 +61,7 @@ let currentTurnSourceItem: MessageQueueItem | null = null;
 let lastSessionCompletionTerminal: SessionCompletionTerminal | null = null;
 let terminalObserverBarrier: Promise<void> = Promise.resolve();
 
-function notifyTurnItemTerminal(
+export function notifyTurnItemTerminal(
   item: Pick<MessageQueueItem, 'onTerminal'>,
   outcome: TurnTerminalOutcome,
 ): Promise<void> {
@@ -680,4 +680,11 @@ export function resetTurnForTest(): void {
   currentTurnSourceItem = null;
   lastSessionCompletionTerminal = null;
   terminalObserverBarrier = Promise.resolve();
+}
+
+export function inboxHistoryRestrictions(): string[] {
+  const scopes = currentTurnInboxMetas.map(meta => meta.historyScope ?? 'deny');
+  const original = currentTurnSourceItem?.metadata?.historyScope;
+  if (original !== undefined && !scopes.includes(original)) scopes.push(original);
+  return scopes;
 }

@@ -225,16 +225,18 @@ export function runtimeConfigForRuntimeBackedProvider(
 export function agentDefaultsForRuntimeBackedProvider(
   identity: { runtimeSource: 'managed-provider'; model?: string },
   current?: RuntimeConfig,
-  overrides?: Pick<RuntimeConfig, 'permissionMode' | 'reasoningEffort'>,
+  overrides?: Pick<RuntimeConfig, 'permissionMode' | 'reasoningEffort' | 'codexServiceTier'>,
 ) {
   const sameSource = current?.source === 'managed-provider';
   const permissionMode = projectManagedCodexPermissionToRuntime(overrides?.permissionMode ?? (sameSource ? current.permissionMode : undefined));
+  const codexServiceTier = overrides?.codexServiceTier ?? (sameSource && current.model === identity.model ? current.codexServiceTier : undefined);
   const reasoningEffort = overrides?.reasoningEffort ?? (sameSource ? current.reasoningEffort : undefined);
   return {
     runtime: 'codex' as const,
     runtimePreference: { family: 'managed-provider', id: 'managed-codex' } as const,
     runtimeConfig: {
       ...runtimeConfigForRuntimeBackedProvider(identity, current),
+      ...(codexServiceTier ? { codexServiceTier } : {}),
       ...(permissionMode ? { permissionMode } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
     },

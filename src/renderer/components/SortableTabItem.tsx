@@ -1,19 +1,9 @@
-/**
- * SortableTabItem - Individual sortable tab component
- * Uses @dnd-kit for high-performance drag-and-drop
- *
- * Drag listeners are bound to the title span only (not the entire tab div)
- * to prevent dnd-kit's document-level click capture from swallowing
- * clicks on the close button.
- */
-
-import { memo, type CSSProperties } from 'react';
-import { useSortable } from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
+import { memo, useRef, type CSSProperties } from 'react';
 import { CloseIcon } from '@/components/icons';
 import { useTranslation } from 'react-i18next';
 
 import { TAB_ITEM_MAX_WIDTH_PX, TAB_ITEM_MIN_WIDTH_PX } from '@/components/tabBarLayout';
+import { isTabPress } from './tabPointerSensor';
 import TabActivityIndicator from '@/components/TabActivityIndicator';
 import type { Tab } from '@/types/tab';
 import type { TabChromeModel } from '@/tab-workspace/contracts';
@@ -26,17 +16,13 @@ interface SortableTabItemProps {
   onSelectTab: (tabId: string) => void;
   /** Stable callback — receives tabId so parent doesn't need inline closures */
   onCloseTab: (tabId: string) => void;
+  onTabContextMenu: (event: React.MouseEvent, tab: Tab) => void;
 }
 
-export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTab, onCloseTab }: SortableTabItemProps) {
+export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTab, onCloseTab, onTabContextMenu }: SortableTabItemProps) {
   const { t } = useTranslation('app');
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: tab.id });
-
+  const titleRef = useRef<HTMLSpanElement>(null);
   const style: CSSProperties = {
-    transform: CSS.Translate.toString(transform),
-    transition,
-    zIndex: isDragging ? 100 : undefined,
-    opacity: isDragging ? 0.8 : 1,
     minWidth: TAB_ITEM_MIN_WIDTH_PX,
     maxWidth: TAB_ITEM_MAX_WIDTH_PX,
     flex: `1 1 ${TAB_ITEM_MAX_WIDTH_PX}px`,
@@ -55,34 +41,38 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
 
   return (
     <div
-      ref={setNodeRef}
       style={style}
       data-tab-id={tab.id}
       title={tooltipTitle}
+      role="group"
+      aria-label={accessibleTitle}
       className={`
                 group/tab relative flex h-8 cursor-default items-center
                 rounded-md px-2.5 transition-colors duration-150
-                ${isDragging ? 'shadow-lg ring-2 ring-[var(--accent)]/30' : ''}
+                data-dragging:z-10 data-dragging:shadow-lg data-dragging:ring-2 data-dragging:ring-[var(--accent)]/30
                 ${
                   isActive
                     ? 'bg-[var(--hover-bg)] text-[var(--ink)]'
                     : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                 }
             `}
+      onContextMenu={event => onTabContextMenu(event, tab)}
       onMouseDown={(e) => {
-        // Selection is owned by press, not click: a real drag may
-        // intentionally swallow the later click event.
-        if (e.button !== 0) return; // Left click only
-        if ((e.target as HTMLElement).closest('button')) return; // Skip close button
+        // Activate on press, before any horizontal drag.
+        if (!isTabPress(e)) return;
+        // Prevent WebKit from starting a text selection in the page below.
+        e.preventDefault();
+        titleRef.current?.focus({ preventScroll: true });
         onSelectTab(tab.id);
       }}
-      {...attributes}
     >
-      {/* Tab title — drag handle is bound here, not on the entire tab */}
       <span
+        ref={titleRef}
         className="flex min-w-0 flex-1 items-center text-xs font-medium select-none"
         aria-label={accessibleTitle}
-        {...listeners}
+        role="button"
+        tabIndex={0}
+        aria-description={t('tabs.reorderHelp')}
       >
         {(isRecording || isPaused) && <span className="mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--error)]" />}
         <span className="min-w-0 truncate">{chrome.title}</span>

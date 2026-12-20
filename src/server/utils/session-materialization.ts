@@ -26,7 +26,9 @@ export function snapshotForMaterializedSession(
 ): Partial<SessionMetadata> {
   if (scenario === 'registeredAgent') return snapshotForRegisteredAgentSession(agent, options);
   if (scenario === 'im' || scenario === 'agent-channel') return snapshotForImSession(agent, options);
-  return snapshotForOwnedSession(agent, options);
+  const snapshot = snapshotForOwnedSession(agent, options);
+  if (scenario !== 'desktop') delete snapshot.codexServiceTier;
+  return snapshot;
 }
 
 export function bindOwnedSnapshotToRuntimeIdentity(

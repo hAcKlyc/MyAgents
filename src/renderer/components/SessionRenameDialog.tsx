@@ -31,7 +31,7 @@ export default function SessionRenameDialog({
     if (saving) return true;
     onCancel();
     return true;
-  }, 100);
+  }, 210);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -40,6 +40,8 @@ export default function SessionRenameDialog({
 
   const submit = async () => {
     if (!canSave) return;
+    // Keep a focusable target while every action button is disabled.
+    inputRef.current?.focus({ preventScroll: true });
     setSaving(true);
     setError(null);
     try {
@@ -110,7 +112,7 @@ export default function SessionRenameDialog({
           type="text"
           maxLength={100}
           value={title}
-          disabled={saving}
+          readOnly={saving}
           onChange={(event) => {
             setTitle(event.target.value);
             if (error) setError(null);
@@ -122,7 +124,7 @@ export default function SessionRenameDialog({
               void submit();
             }
           }}
-          className="w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] outline-none transition-colors focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]/20 disabled:opacity-60"
+          className="w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] outline-none transition-colors focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]/20 read-only:opacity-60"
           aria-invalid={Boolean(error)}
           aria-describedby={error ? 'session-rename-error' : undefined}
         />

@@ -12,6 +12,7 @@ export interface QueuedImageInfo {
 
 export interface QueuedMessageInfo {
   asyncQuestionReply?: AsyncQuestionReply;
+  sessionQuotes?: import("../../shared/sessionQuotes").SessionQuote[];
   agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext;
   queueId: string;
   clientRequestId?: string;

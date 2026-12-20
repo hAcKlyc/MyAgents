@@ -36,12 +36,24 @@ describe('image payload attachment refs', () => {
       sizeBytes: 11,
     }];
 
-    const rehomed = rehomeImagePayloadsForSession('pending-tab-a', 'session-real-a', images);
+    const existing = { ...images[0]!, relativePath: 'session-real-a/existing.png' };
+    const rehomed = rehomeImagePayloadsForSession('pending-tab-a', 'session-real-a', [...images, existing]);
+    expect(rehomed?.[1]).toBe(existing);
 
     expect(rehomed?.[0]).toMatchObject({ relativePath: 'session-real-a/image.png' });
     expect(readFileSync(join(storeMock.root, 'pending-tab-a', 'image.png')).toString()).toBe('image-bytes');
     expect(readFileSync(join(storeMock.root, 'session-real-a', 'image.png')).toString()).toBe('image-bytes');
     expect(resolveImagePayload('session-real-a', rehomed![0]!).data).toBe(Buffer.from('image-bytes').toString('base64'));
+  });
+
+  it('rejects a different pending Tab even if its name starts with the source Tab ID', () => {
+    expect(() => rehomeImagePayloadsForSession('pending-tab-a', 'session-real-a', [{
+      kind: 'attachment_ref',
+      name: 'image.png',
+      mimeType: 'image/png',
+      relativePath: 'pending-tab-ab/image.png',
+      sizeBytes: 11,
+    }])).toThrow('Image attachment does not belong to this session');
   });
 
   it('does not rehome attachments between two non-pending sessions', () => {

@@ -515,6 +515,40 @@ describe('applyCodexSubAgentActivity (Codex 0.144.1 multi-agent v2)', () => {
     });
   });
 
+  it('accepts out-of-order and repeated completed activities without owning a card or a turn', () => {
+    const runtime = new CodexRuntime();
+    const correlation = parserState();
+    const parse = (runtime as unknown as {
+      parseNotification: (proc: typeof correlation, method: string, params: unknown, emit: (event: UnifiedEvent) => void) => UnifiedEvent | UnifiedEvent[] | null;
+    }).parseNotification.bind(runtime);
+    const item = {
+      type: 'subAgentActivity', kind: 'completed', id: 'end', agentThreadId: 'child',
+      agentPath: '/root/reviewer', model: null, reasoningEffort: null,
+    };
+    const complete = () => parse(correlation, 'item/completed', { threadId: 'main', item }, () => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(complete()).toEqual([]);
+      expect(correlation.subThreadToCard.size).toBe(0);
+      expect(correlation.codexV2SubAgentActivityObserved).toBe(false);
+      correlation.subThreadToCard.set('child', 'later-followup');
+      correlation.activeSubAgentTurns.set('child', 'later-turn');
+      correlation.pendingMainTurnCompletion = [{ kind: 'turn_complete', status: 'completed' }];
+      expect(complete()).toEqual([]);
+      expect(complete()).toEqual([]);
+      expect(correlation.subThreadToCard.get('child')).toBe('later-followup');
+      expect(correlation.activeSubAgentTurns.get('child')).toBe('later-turn');
+      expect(correlation.pendingMainTurnCompletion).toHaveLength(1);
+      expect(warn).not.toHaveBeenCalled();
+      for (const patch of [{ kind: 'future' }, { id: '' }, { agentThreadId: null }, { agentPath: undefined }]) {
+        expect(parse(correlation, 'item/completed', { threadId: 'main', item: { ...item, ...patch } }, () => {})).toBeNull();
+      }
+      expect(warn).toHaveBeenCalledTimes(4);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('rejects malformed activity items without mutating correlation state', () => {
     const correlation = state();
     expect(applyCodexSubAgentActivity(correlation, 'main', 'main', {

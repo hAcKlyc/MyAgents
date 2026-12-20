@@ -244,7 +244,7 @@ describe("network reads use original identity/history owners and closed projecti
       workspacePath: '/owned', effectiveDefaults: { scope: 'agent-default-for-future-sessions', permissionModeSource: 'agent-config', runtime: 'dsh', runtimeSource: 'integrated', runtimeConfig: { token: 'private' }, model: null, permissionMode: 'standard', providerId: null, mcpEnabledServers: [], enabledPluginIds: [], enabledOfficialToolIds: [] } } });
     expect(await handleNetworkTargetRead({ method: 'agent.show', params: { localAgentId: 'agent' } }))
       .toMatchObject({ success: true, data: { result: { effectiveDefaults: { runtime: 'dsh', runtimeSource: 'integrated' } } } });
-    mocks.list.mockResolvedValue({ success: true, data: [{ sessionId: 'session', title: 'Session', runtime: 'dsh', runtimeSource: 'integrated', lastActiveAt: 'now', lastMessagePreview: null, model: null, origin: null }] });
+    mocks.list.mockResolvedValue({ success: true, data: [{ workerId: 'private', workerName: 'private', sessionId: 'session', title: 'Session', runtime: 'dsh', runtimeSource: 'integrated', lastActiveAt: 'now', lastMessagePreview: null, model: null, origin: null }] });
     const result = await handleNetworkTargetRead({ method: 'session.list', params: { localAgentId: 'agent', limit: 5 } });
     expect(result.success).toBe(true);
     expect(JSON.stringify(result)).not.toContain('private');

@@ -1,8 +1,7 @@
-import { timingSafeEqual } from 'node:crypto';
+import { matchesCredential, managementCredential, isRemovalCredential, isUnboundTerminal } from './utils/cli-credential';
 
 import {
   INTERNAL_CLI_TOKEN_ENV,
-  INTERNAL_CLI_TOKEN_HEADER,
   isExternalCliPublicRoute,
 } from '../shared/externalCliCapabilities';
 import { managementApi } from './utils/management-api-client';
@@ -40,16 +39,8 @@ export function externalTaskWorkspaceFailure(
       };
 }
 
-function secretsEqual(candidate: string, expected: string): boolean {
-  const left = Buffer.from(candidate);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
 export function hasValidInternalCliCredential(request: Request): boolean {
-  const expected = process.env[INTERNAL_CLI_TOKEN_ENV]?.trim();
-  const supplied = request.headers.get(INTERNAL_CLI_TOKEN_HEADER)?.trim();
-  return Boolean(expected && supplied && secretsEqual(supplied, expected));
+  return matchesCredential(request, managementCredential());
 }
 
 function bearerToken(request: Request): string | undefined {
@@ -62,7 +53,9 @@ export async function admitAdminRequest(
   request: Request,
   route: string,
 ): Promise<AdminCaller | AdminAdmissionFailure> {
-  if (hasValidInternalCliCredential(request)) {
+  if (matchesCredential(request, process.env[INTERNAL_CLI_TOKEN_ENV]?.trim())
+    || isUnboundTerminal(request)
+    || (route === 'agent/remove' && isRemovalCredential(request))) {
     return { kind: 'internal' };
   }
 

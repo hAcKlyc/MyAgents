@@ -68,6 +68,7 @@ export interface InputOptionFields {
    *  Split between `agent.reasoningEffort` (builtin) and
    *  `agent.runtimeConfig.reasoningEffort` (external), mirroring model. */
   reasoningEffort?: string;
+  codexServiceTier?: string;
   /** MCP server ids enabled at the workspace level. */
   mcpEnabledServers?: string[];
   /** PRD 0.2.17 — Claude plugin ids enabled at the workspace level. Mirrors
@@ -96,6 +97,8 @@ export interface PersistInputOptionParams {
   reasoningEffortSource?: ReasoningEffortSource;
   /** Effort derived from the Session's prior setting when changing its model. */
   sessionModelEffort?: string;
+  /** Session-only speed, never copied to the Agent by a managed model change. */
+  sessionCodexTier?: string;
   fields: InputOptionFields;
 
   /** Disk writers — injected so the helper has zero direct module imports
@@ -160,6 +163,7 @@ export interface SessionSnapshotPatch {
   /** #324 — persisted literally (incl. 'default', which meaningfully pins the
    *  session back to default over a non-default agent value). */
   reasoningEffort?: string | null;
+  codexServiceTier?: string;
   permissionMode?: string | null;
   mcpEnabledServers?: string[] | null;
   enabledPluginIds?: string[] | null;
@@ -431,6 +435,7 @@ function buildSnapshotPatch(params: PersistInputOptionParams): SessionSnapshotPa
   // Effort is one snapshot field regardless of runtime (like snapshot.model).
   const effort = params.sessionModelEffort ?? fields.reasoningEffort;
   if (effort !== undefined) patch.reasoningEffort = effort;
+  if (params.sessionCodexTier !== undefined) patch.codexServiceTier = params.sessionCodexTier;
   if (fields.mcpEnabledServers !== undefined) {
     patch.mcpEnabledServers = fields.mcpEnabledServers;
   }
@@ -454,7 +459,7 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
     const model = params.runtimeModelCatalog?.find(option => option.value === providerSwitch.model);
     patch.runtimeBackedProviderSelection = model ? {
       ...providerSwitch,
-      modelCapabilities: { supportedReasoningEfforts: model.supportedReasoningEfforts },
+      modelCapabilities: { supportedReasoningEfforts: model.supportedReasoningEfforts, serviceTiers: model.serviceTiers },
     } : providerSwitch;
     if (fields.permissionMode !== undefined) patch.permissionMode = fields.permissionMode as PermissionMode;
     if (fields.reasoningEffort !== undefined) patch.reasoningEffort = fields.reasoningEffort;
@@ -472,6 +477,7 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
     // A confirmed provider change can establish a different Agent Runtime.
   } else if (managedModel !== undefined || (runtimeOwnsConfiguration && !writesOrdinaryProviderDefault)) {
     const next: Partial<RuntimeConfig> = {};
+    if (fields.codexServiceTier !== undefined) next.codexServiceTier = fields.codexServiceTier;
     if (fields.permissionMode !== undefined) next.permissionMode = fields.permissionMode;
     if (managedModel !== undefined || fields.runtimeModel !== undefined) next.model = managedModel ?? fields.runtimeModel ?? undefined;
     // Model changes derive Agent effort from the locked Agent, independently

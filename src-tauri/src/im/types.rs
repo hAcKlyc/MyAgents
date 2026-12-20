@@ -325,6 +325,9 @@ pub struct ImAttachment {
 pub struct ImSourceMetadata {
     #[serde(default)]
     pub parts: Vec<ImSourcePart>,
+    /// Original message shape, independent of media download and buffer replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_plain_text: Option<bool>,
     pub context_data: Option<serde_json::Value>,
     pub configured_instructions: Option<String>,
     pub platform_message_id: Option<String>,
@@ -1498,7 +1501,7 @@ fn runtime_from_preference(
 
 /// Discard process- and model-specific settings on a Runtime identity change.
 pub(crate) fn clear_runtime_specific_config(config: &mut serde_json::Map<String, serde_json::Value>) {
-    for key in ["source", "model", "permissionMode", "reasoningEffort", "additionalArgs"] {
+    for key in ["source", "model", "permissionMode", "reasoningEffort", "codexServiceTier", "additionalArgs"] {
         config.remove(key);
     }
 }
@@ -1866,9 +1869,8 @@ pub struct AgentConfigPatch {
 mod tests {
     use super::*;
 
-    #[test]
-    fn buffered_openclaw_reply_identity_is_process_scoped() {
-        let message = ImMessage {
+    fn buffer_fixture() -> ImMessage {
+        ImMessage {
             access_admission: None,
             source_metadata: Default::default(),
             chat_id: "chat-1".to_string(),
@@ -1889,8 +1891,41 @@ mod tests {
             group_system_prompt: None,
             request_id: "request-1".to_string(),
             delivery_protocol: Some(ImDeliveryProtocol::OpenClawReply),
-        };
+        }
+    }
 
+    #[test]
+    fn buffered_caption_is_not_plain_text_after_losing_binary_attachments() {
+        let message = ImMessage {
+            platform: ImPlatform::Telegram,
+            delivery_protocol: None,
+            text: "/compact".into(),
+            source_metadata: super::super::inbound_metadata::telegram(
+                &serde_json::json!({"caption":"/compact", "photo":[{"file_id":"img"}]}),
+                None,
+                None,
+                false,
+                false,
+            ),
+            attachments: vec![ImAttachment {
+                file_name: "a.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                data: vec![1],
+                attachment_type: ImAttachmentType::Image,
+            }],
+            ..buffer_fixture()
+        };
+        let saved = serde_json::to_value(BufferedMessage::from_im_message(&message)).unwrap();
+        let replay = serde_json::from_value::<BufferedMessage>(saved)
+            .unwrap()
+            .to_im_message();
+        assert!(replay.attachments.is_empty());
+        assert_eq!(replay.source_metadata.is_plain_text, Some(false));
+    }
+
+    #[test]
+    fn buffered_openclaw_reply_identity_is_process_scoped() {
+        let message = buffer_fixture();
         let buffered = BufferedMessage::from_im_message(&message);
         assert_eq!(buffered.to_im_message().request_id, "request-1");
         assert_eq!(
@@ -2475,6 +2510,7 @@ mod tests {
                 "envPolicy": { "proxy": "terminal" },
                 "permissionMode": "fullAgency",
                 "reasoningEffort": "max",
+                "codexServiceTier": "priority",
                 "additionalArgs": ["--legacy"]
             })),
             ..Default::default()
@@ -2523,6 +2559,11 @@ mod tests {
             .runtime_config
             .as_ref()
             .and_then(|v| v.get("reasoningEffort"))
+            .is_none());
+        assert!(config
+            .runtime_config
+            .as_ref()
+            .and_then(|v| v.get("codexServiceTier"))
             .is_none());
         assert!(config
             .runtime_config

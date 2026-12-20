@@ -53,8 +53,9 @@ describe('globalSidebarPreference', () => {
   it('upgrades old preferences without losing existing choices', () => {
     const old = { version: 1, preferredMode: 'rail', hasSeededDefaultExpansion: true,
       expandedWorkspaceKeys: ['/work/a'], showAutomationSessions: true, sessionView: 'favorites' };
-    expect(parseGlobalSidebarPreference(old)).toEqual({ ...old, expandedWidth: 256 });
-    expect(parseGlobalSidebarPreference({ ...old, expandedWidth: 'broken' })).toEqual({ ...old, expandedWidth: 256 });
+    expect(parseGlobalSidebarPreference(old)).toEqual({ ...old, expandedWidth: 256, sessionSort: 'recent' });
+    expect(parseGlobalSidebarPreference({ ...old, expandedWidth: 'broken' })).toEqual({ ...old, expandedWidth: 256, sessionSort: 'recent' });
+    expect(parseGlobalSidebarPreference({ ...old, sessionSort: 'unknown' })?.sessionSort).toBe('recent');
     const storage = memoryStorage();
     expect(saveGlobalSidebarPreference(storage, { ...DEFAULT_GLOBAL_SIDEBAR_PREFERENCE, expandedWidth: 312 })).toBe(true);
     expect(loadGlobalSidebarPreference(storage).expandedWidth).toBe(312);

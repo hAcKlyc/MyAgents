@@ -8,7 +8,7 @@ import {
     applyManagedCodexProviderReadiness,
     applyProviderEnablementAndOrder,
     isProviderEnabled,
-    isProviderSuspended,
+    isRetiredProviderId,
     withManagedCodexProviderCatalog,
 } from '../types';
 import type { AgentConfig } from '../../../shared/types/agent';
@@ -157,11 +157,12 @@ export async function loadCustomProviders({ persistRepairs = true } = {}): Promi
 export async function getAllProviders(config?: AppConfig, options?: { persistRepairs?: boolean }): Promise<Provider[]> {
     const effectiveConfig = config ?? await loadAppConfig();
     const customProviders = isBrowserDevMode() ? [] : await loadCustomProviders(options);
-    const availableProviders = [...PRESET_PROVIDERS, ...customProviders].filter(provider => !isProviderSuspended(provider.id));
+    const availableProviders = [...PRESET_PROVIDERS, ...customProviders].filter(provider => !isRetiredProviderId(provider.id));
     return withManagedCodexProviderCatalog(availableProviders, effectiveConfig);
 }
 
 export async function saveCustomProvider(provider: Provider): Promise<void> {
+    if (isRetiredProviderId(provider.id)) throw new Error('Reserved provider ID');
     if (isBrowserDevMode()) {
         console.warn('[configService] Custom providers not supported in browser mode');
         return;

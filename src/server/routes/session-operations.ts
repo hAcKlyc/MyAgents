@@ -17,7 +17,7 @@ async function parseJsonObject(request: Request): Promise<Record<string, unknown
 }
 
 function operationResponse(result: CapabilityOperationResult): Response {
-  const { status, ...body } = result;
+  const { status, retryHistoryScope: _scope, ...body } = result;
   return jsonResponse(body, result.success ? 200 : status ?? 200);
 }
 
@@ -73,6 +73,7 @@ export async function handleSessionOperationRoute(
       return jsonResponse({ success: false, error: 'Retry model and reasoningEffort must be strings.' }, 400);
     }
     const result = await getSessionEngine().retryUserMessage(userMessageId, {
+      guardQuotes: async (...args) => (await import('../session-history')).guardDesktopQuotes(...args),
       model: body.model as string | undefined,
       reasoningEffort: body.reasoningEffort as string | undefined,
     });

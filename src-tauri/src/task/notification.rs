@@ -107,6 +107,7 @@ impl TryFrom<serde_json::Value> for NotificationTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreationContext {
+    pub history_scope: Option<String>,
     pub conversation: Option<ConversationRef>,
     pub parent_policy: Option<NotificationConfig>,
     pub allowed_channels: Option<Vec<String>>,

@@ -240,7 +240,6 @@ export function compileDshModelExecutionProfile(args: {
   provider: DshProfileCompilerProvider;
   modelId: string;
   reasoningEffort?: DshReasoningEffortSelection | null;
-  preparedBaseUrl?: string;
 }): DshModelExecutionProfile {
   const provider = resolveProviderForModel(args.provider, args.modelId);
   const providerId = boundedIdentity(provider.id, "Provider id");
@@ -278,13 +277,7 @@ export function compileDshModelExecutionProfile(args: {
 
   let baseUrl: string;
   try {
-    if (constraint.credentialKind === "proxy-managed" && !args.preparedBaseUrl) {
-      throw new Error("Proxy-managed Provider requires its current Host-owned binding");
-    }
-    if (constraint.credentialKind !== "proxy-managed" && args.preparedBaseUrl) {
-      throw new Error("Only proxy-managed Providers may override their endpoint");
-    }
-    baseUrl = canonicalHttpUrl(args.preparedBaseUrl ?? provider.config.baseUrl);
+    baseUrl = canonicalHttpUrl(provider.config.baseUrl);
   } catch (error) {
     throw new DshProfileCompilerError(
       "provider-endpoint-invalid",

@@ -43,6 +43,9 @@ export interface SettingsProps {
   updateDownloading?: boolean;
   updateInstalling?: boolean;
   updatePreparing?: boolean;
-  onCheckForUpdate?: () => Promise<'up-to-date' | 'downloading' | 'error'>;
+  onCheckForUpdate?: () => Promise<import('@/hooks/useUpdater').CheckUpdateResult>;
+  updateProgress?: import('@/hooks/useUpdater').UpdateProgress;
+  updateVerifying?: boolean;
+  onOpenReleaseNotes?: (trigger: HTMLElement) => void;
   onRestartAndUpdate?: () => void;
 }

@@ -32,6 +32,7 @@ import { REMOTE_DEADLINES } from '@myagents/agent-network-protocol';
 import { INTERNAL_CLI_FLAGS } from './internalCliFlags';
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
 import { VISION_ANALYZE_TIMEOUT_MS } from '../shared/official-tools';
+import { historyRead, historySearch } from '../shared/sessionHistoryQuery';
 import type { SessionHistoryBlock } from '../shared/sessionHistoryBlocks';
 
 // Long loopback operations are bounded by callApi's AbortSignal, including
@@ -53,6 +54,7 @@ export function resolveCliPort(portFlag: unknown, inheritedPort: string): string
     ? portFlag
     : inheritedPort;
 }
+
 
 export function validateCliRouting(port: string, sessionId: string | undefined): string | undefined {
   if (sessionId !== undefined && !isCliProductSessionId(sessionId)) return 'CLI_SESSION_SCOPE_INVALID';
@@ -112,6 +114,9 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
       const raw = arg.slice(2);
       const eq = raw.indexOf('=');
       const key = eq >= 0 ? raw.slice(0, eq) : raw;
+      if (spellings.has(camelCase(key)) && positional[0] === 'session' && ['get', 'search'].includes(positional[1])) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: `Repeated option --${key}.` });
+      }
       spellings.set(camelCase(key), `--${key}`);
       const inlineValue = eq >= 0 ? raw.slice(eq + 1) : undefined;
       if (key === 'human-only') {
@@ -152,7 +157,6 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
         key === 'clear-runtime-override' ||
         key === 'clear-mcp-override' ||
         key === 'clear-trigger' ||
-        key === 'purge' ||
         key === 'stdin' ||
         key === 'active' ||
         key === 'archived' ||
@@ -374,6 +378,11 @@ function parseInlineBooleanFlag(key: string, inlineValue: string | undefined): b
   );
 }
 
+function numericOption(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+}
+
 function camelCase(s: string): string {
   return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 }
@@ -425,7 +434,6 @@ Commands:
   speech    Transcribe one local audio/video attachment with local models
   mcp       Manage MCP tool servers
   vision    Official image-understanding CLI tool
-  tool      Manage registered CLI tools (Lab-gated; enable in Settings first)
   model     Manage model providers
   agent     Discover local/network Agents; manage local settings and channels
   runtime   Inspect Agent Runtimes (list installed + describe models/modes)
@@ -437,7 +445,7 @@ Commands:
   thought   Legacy compatibility alias for text Record list/create
   space     Discover Cloud Goals and manage Space Issues/attachments
   im        Channel messages and local attachments (send-message)
-  session   Discover, start, message, and observe Agent execution contexts
+  session   Discover, start, message, and observe Sessions or search their history
   widget    Generative UI widget design guidelines (readme)
   plugin    Manage OpenClaw channel plugins (IM npm-packaged adapters)
   cc-plugin Manage Claude plugin installation and global availability
@@ -460,7 +468,8 @@ Choose by intent:
   Durable work, scheduling and run tracking: task readme
   Work together now: agent list → session start (fresh) or send (reuse)
   Use a workspace Worker Agent (工作 Agent): session workers → session start --worker
-  Read or observe without assigning work: session get / state / watch
+  Verify past decisions: session search → session get --around
+  Check current activity or observe completion: session state / watch
   agent list includes callable Agents on other devices across all active networks; use --network NAME_OR_CONNECTION_ID to filter;
   copy the complete qualified ID and use the same Session commands.
 
@@ -498,10 +507,11 @@ Examples:
   myagents agent current --json               # compact current context diagnostic
   myagents agent show <agentId>                # identity + effective defaults
   myagents agent network-diagnose --json      # protocol/devices/connection state
+  myagents session search "<keywords>" --json   # find prior decisions and original messages
   myagents session list --agent <agentId>      # recent reusable contexts
   myagents session workers                    # workspace presets (inside a Session)
   myagents session start --agent <agentId> --runtime codex --model gpt-5.4 -p "review this" # one-shot fresh context
-  myagents session get <sessionId> --limit 5 --json
+  myagents session get <sessionId> --around <messageId> --json
   myagents agent archive <agent-id>
   myagents agent remove <agent-id> --confirm
   myagents agent unarchive <agent-id>
@@ -565,8 +575,14 @@ Run 'myagents <command> --help' for details on a specific command.`;
 
 export function publicCliHelp(positional: string[]): string | undefined {
   const group = positional[0];
+  const hints: Record<string, string> = {
+    'session list': 'recent Sessions for an Agent',
+    'session search': 'find past messages with --agent or --session',
+    'session get': 'read messages near a match with --around',
+    'session workers': 'list Worker Agents (工作 Agent)',
+  };
   const commandLine = (command: string) =>
-    `  myagents ${command}${command === 'session workers' ? '  # list Worker Agents (工作 Agent)' : ''}`;
+    `  myagents ${command}${hints[command] ? '  # ' + hints[command] : ''}`;
   if (!group) {
     return `myagents — MyAgents local external CLI\n\nUsage: myagents <public-command> [options]\n\nPublic commands:\n${EXTERNAL_CLI_PUBLIC_COMMANDS.map(commandLine).join('\n')}\n\nExternal use requires the MyAgents app to be running, External Calls enabled in Settings, and MYAGENTS_API_TOKEN set.`;
   }
@@ -797,6 +813,7 @@ export function cliRequestTimeoutMs(route: string, body: Record<string, unknown>
   if (address) return REMOTE_DEADLINES[address.method].cli;
   if (route === 'session/start') return 195_000;
   if (route === 'session/send') return 40_000;
+  if (route === 'session/search') return REMOTE_DEADLINES['session.search'].cli;
   if (route === 'session/get') return 20_000;
   if (route === 'session/state') return 22_000;
   if (route === 'session/watches' || route === 'session/unwatch') return 24_000;
@@ -891,7 +908,7 @@ export function printResult(
       delete data.attemptOrdinal;
       output = { ...result, data };
     }
-    console.log(JSON.stringify(output, null, 2));
+    console.log(JSON.stringify(output, null, group === 'session' && action === 'search' ? 0 : 2));
     return;
   }
 
@@ -993,28 +1010,6 @@ export function printResult(
   }
   if (group === 'mcp' && action === 'test') {
     printMcpTest(result.data as Record<string, unknown>, result.hint);
-    return;
-  }
-  if (group === 'tool' && action === 'list') {
-    const data = result.data as { tools?: Array<Record<string, unknown>> } | undefined;
-    printToolList(data?.tools ?? []);
-    if (result.hint) console.log(`\n${result.hint}`);
-    return;
-  }
-  if (group === 'tool' && action === 'env') {
-    const data = (result.data as Record<string, unknown>) ?? {};
-    const env = (data.env as Record<string, unknown>) ?? {};
-    if (Object.keys(env).length > 0) {
-      console.log(formatObject(env));
-    } else {
-      console.log('(no env vars set)');
-    }
-    const missing = data.missingKeys as string[] | undefined;
-    if (missing && missing.length > 0) {
-      console.log(`\nDeclared but unconfigured: ${missing.join(', ')}`);
-      console.log(`  → Run: myagents tool env ${String(data.name)} set ${missing[0]}=<value>`);
-    }
-    if (result.hint) console.log(`\n${result.hint}`);
     return;
   }
   if (group === 'model' && action === 'list') {
@@ -1312,6 +1307,24 @@ export function printResult(
     }
     return;
   }
+  if (group === 'session' && action === 'search') {
+    const data = result.data as { hits: Array<{sessionId: string; title: string | null; origin: string;
+      chunks: Array<{ role: string; messageId: string; timestamp: string | null; text: string; kind?: string; start?: number }> }>;
+      nextCursor: string | null; coverage: string; warnings: string[] };
+    const lines = [`History (${data.coverage}) ${data.warnings.join(' ')}`];
+    if (!data.hits.length) lines.push('(no indexed matches)');
+    for (const hit of data.hits) {
+      lines.push(`${hit.sessionId}  ${hit.title ?? ''}  [${hit.origin}]`);
+      for (const chunk of hit.chunks) {
+        lines.push(`  ${chunk.timestamp ?? '?'}  ${chunk.kind ?? chunk.role}  ${chunk.messageId}  ${chunk.text}`);
+        lines.push(`  myagents session get ${shellQuoteArg(hit.sessionId)} --around ${shellQuoteArg(chunk.messageId)}${chunk.start === undefined ? '' : ' --offset ' + chunk.start}`);
+      }
+    }
+    if (data.nextCursor) lines.push(`myagents session search --cursor ${shellQuoteArg(data.nextCursor)}`);
+    const rendered = lines.join('\n');
+    console.log(Buffer.byteLength(rendered) < 12288 ? rendered : JSON.stringify(result));
+    return;
+  }
   if (group === 'session' && action === 'list') {
     printSessionList(result.data as Array<Record<string, unknown>>, result);
     return;
@@ -1325,6 +1338,12 @@ export function printResult(
       console.log('');
     }
     if (messages.length === 0) console.log('(no readable text messages)');
+    if (typeof session.nextOffset === 'number' && messages[0]?.id) {
+      console.log(`Continue: myagents session get ${String(session.id)} --around ${String(messages[0].id)} --offset ${session.nextOffset}`);
+    }
+    if (session.hasMoreAfter === true && messages.at(-1)?.id) {
+      console.log(`Later: myagents session get ${String(session.id)} --after ${String(messages.at(-1)?.id)}`);
+    }
     if (session.hasMoreBefore === true && messages[0]?.id) {
       console.log(
         `Earlier: myagents session get ${String(session.id)} --before ${String(messages[0].id)}`,
@@ -2112,24 +2131,6 @@ function printTaskNextExecution(value: unknown): void {
   }
 }
 
-function printToolList(tools: Array<Record<string, unknown>>): void {
-  if (!tools || tools.length === 0) {
-    console.log('No CLI tools registered.');
-    return;
-  }
-  const pad = (s: string, n: number) => s.padEnd(n);
-  console.log(pad('NAME', 22) + pad('KIND', 8) + pad('STATUS', 10) + 'DESCRIPTION');
-  for (const t of tools) {
-    const status = t.enabled ? 'enabled' : 'disabled';
-    const desc = String(t.description ?? '').replace(/\s+/g, ' ');
-    const missing = (t.missingEnvKeys as string[] | undefined) ?? [];
-    const warn = missing.length > 0 ? `  [missing env: ${missing.join(', ')}]` : '';
-    console.log(pad(String(t.name), 22) + pad(String(t.kind ?? ''), 8) + pad(status, 10) + desc.slice(0, 80) + warn);
-  }
-  const enabled = tools.filter(t => t.enabled).length;
-  console.log(`\n${tools.length} CLI tools (${enabled} in AI context)`);
-}
-
 function printMcpList(servers: Array<Record<string, unknown>>): void {
   if (!servers || servers.length === 0) {
     console.log('No MCP servers configured.');
@@ -2152,7 +2153,7 @@ function printMcpList(servers: Array<Record<string, unknown>>): void {
  * Parallels printAgentShow — prints the user-visible config + enable state
  * (global / per-project) for a single server. Env and headers are rendered
  * as `key = <redacted>` lines when values exist; AI callers can read the
- * structure without ever seeing a secret.
+ * structure. URLs and command arguments may still contain secrets.
  */
 function printMcpShow(data: Record<string, unknown>): void {
   if (!data) {
@@ -3604,7 +3605,6 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'speech/transcribe', 'speech/status', 'speech/cancel', 'speech/list',
   'mcp/list', 'mcp/show', 'mcp/add', 'mcp/remove', 'mcp/enable', 'mcp/disable', 'mcp/env', 'mcp/test',
   'mcp/oauth/discover', 'mcp/oauth/start', 'mcp/oauth/status', 'mcp/oauth/revoke',
-  'tool/list', 'tool/info', 'tool/add', 'tool/remove', 'tool/enable', 'tool/disable', 'tool/readme', 'tool/env',
   'vision/readme', 'vision/models', 'vision/analyze',
   'model/list', 'model/add', 'model/remove', 'model/set-key', 'model/set-default', 'model/verify',
   'agent/list', 'agent/create', 'agent/templates', 'agent/current', 'agent/show', 'agent/enable', 'agent/disable', 'agent/archive', 'agent/unarchive', 'agent/remove',
@@ -3627,11 +3627,11 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'space/issue-list', 'space/issue-get', 'space/issue-comment', 'space/issue-comments', 'space/issue-comment-get',
   'space/issue-status', 'space/issue-claim', 'space/issue-close', 'space/issue-complete', 'space/issue-cancel-claim',
   'space/claim-local-task', 'space/attachment-download', 'space/attachment-add', 'space/attachment-inspect',
-  'session/list', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
+  'session/list', 'session/search', 'session/workers', 'session/get', 'session/start', 'session/send', 'session/watch', 'session/state', 'session/watches', 'session/unwatch', 'agent/network-diagnose',
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
-  'anydoc', 'speech', 'mcp', 'tool', 'vision', 'model', 'agent', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
+  'anydoc', 'speech', 'mcp', 'vision', 'model', 'agent', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
   'plugin', 'cc-plugin', 'skill', 'config', 'task', 'thought', 'record', 'space', 'issue', 'session',
   'status', 'reload', 'version',
 ]);
@@ -3693,7 +3693,6 @@ const DRY_RUN_PREVIEW_COMMANDS = new Set([
   'cron add',
   'skill add',
   'skill remove',
-  'tool add',
 ]);
 
 export function validateDryRunSupport(
@@ -3741,7 +3740,10 @@ export function validateInternalCliInvocation(positional: string[], flags: Recor
   if (!groupHelp && publicLeaf && publicLeaf.capability.maxPositionals !== undefined) {
     const maximum = route === 'task/create-direct' ? 1 : publicLeaf.capability.maxPositionals;
     if (positional.length - publicLeaf.commandLength > maximum) {
-      return { code: 'ARGUMENT_INVALID', error: `Unexpected positional arguments for '${publicLeaf.capability.command}'.`, suggestion: publicLeaf.capability.usage };
+      const suggestion = route === 'session/search'
+        ? 'Quote the keywords as one argument, e.g. myagents session search "database rollback" --json. See myagents session search --help.'
+        : publicLeaf.capability.usage;
+      return { code: 'ARGUMENT_INVALID', error: `Unexpected positional arguments for '${publicLeaf.capability.command}'.`, suggestion };
     }
   }
   return undefined;
@@ -5169,9 +5171,7 @@ export function buildRequestBody(
   if (group === 'speech') {
     return buildSpeechRequestBody(action, rest, flags);
   }
-  // Official image understanding tool. Unlike the user-defined CLI tool
-  // registry, this is a built-in product capability backed by AppConfig model
-  // settings, so it routes directly to the official vision admin handlers.
+  // Official image understanding uses the configured model settings.
   if (group === 'vision') {
     if (action === 'readme') return {};
     if (action === 'analyze') {
@@ -5252,33 +5252,6 @@ export function buildRequestBody(
       return { status, reason: reason || undefined };
     }
     return {};
-  }
-
-  // CLI tool registry commands (PRD 0.2.36)
-  if (group === 'tool') {
-    if (action === 'add') {
-      // `myagents tool add <dir>` — dir is positional; --dir also accepted
-      return { dir: rest[0] ?? flags.dir, dryRun: flags.dryRun };
-    }
-    if (action === 'env') {
-      // Same surface as `mcp env`: tool env <name> set|get|delete KEY[=VALUE]...
-      const toolName = rest[0];
-      const subAction = rest[1] ?? 'get';
-      const envPairs = rest.slice(2);
-      const envInput = subAction === 'delete'
-        ? envPairs.map(k => (k.includes('=') ? k : `${k}=`))
-        : envPairs;
-      return {
-        name: toolName,
-        action: subAction,
-        env: parseEnvFlags(envInput.length > 0 ? envInput : (flags.env as string[] | undefined)),
-      };
-    }
-    if (action === 'remove') {
-      return { name: rest[0], purge: flags.purge };
-    }
-    // list / info / enable / disable / readme — single positional name (or none)
-    return rest[0] ? { name: rest[0] } : {};
   }
 
   if (group === 'space') {
@@ -5825,7 +5798,17 @@ export function buildRequestBody(
 
   // Agent commands
   if (group === 'agent') {
+    if ((action === 'list' || action === 'network-diagnose') && flags.network !== undefined
+      && (typeof flags.network !== 'string' || !flags.network.trim() || flags.archived || flags.unlinked)) {
+      return exitAgentCliError(flags, {
+        code: 'ARGUMENT_INVALID',
+        error: '--network requires a non-empty network name or connection ID and cannot select archived or unlinked Agents.',
+      });
+    }
     if (action === 'network-diagnose') {
+      if (flags.cursor !== undefined && flags.network === undefined) {
+        return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: 'Use --network <connectionId> with the device cursor from that network.' });
+      }
       if (rest.length) return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: 'network-diagnose accepts no positional arguments.' });
       const limit = flags.limit === undefined ? 100 : Number(flags.limit);
       if (typeof flags.limit === 'boolean' || !Number.isInteger(limit) || limit < 1 || limit > 100
@@ -6720,6 +6703,18 @@ export function buildRequestBody(
 
   // ===== Agent / Session collaboration (PRD 0.4.3) =====
   if (group === 'session') {
+    if (action === 'search') {
+      const parsed = historySearch.safeParse(Object.fromEntries(Object.entries({
+        query: rest[0], agentId: flags.agent, sessionId: flags.session, cursor: flags.cursor,
+        role: flags.role, since: flags.since, until: flags.until, sort: flags.sort, match: flags.match,
+        limit: numericOption(flags.limit),
+      }).filter(([, value]) => value !== undefined)));
+      if (!parsed.success || rest.length > 1) return exitAgentCliError(flags, {
+        code: 'SESSION_QUERY_INVALID', error: 'Supply one quoted query (1–8 keywords), valid filters and limit 1–20, or --cursor alone.',
+        suggestedCommand: 'myagents session search --help',
+      });
+      return parsed.data;
+    }
     if (action === 'workers') {
       return { agentId: flags.agent ?? flags.agentId };
     }
@@ -6865,30 +6860,15 @@ export function buildRequestBody(
           2,
         );
       }
-      const sessionId = rawSessionId.trim();
-      const limit = flags.limit === undefined ? 5 : Number(flags.limit);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-        return exitAgentCliError(flags, {
-          code: 'SESSION_LIMIT_INVALID',
-          error: 'session get --limit must be an integer from 1 to 500.',
-        });
-      }
-      if (
-        flags.before !== undefined &&
-        (typeof flags.before !== 'string' || !flags.before.trim())
-      ) {
-        return exitAgentCliError(flags, {
-          code: 'SESSION_BEFORE_INVALID',
-          error: 'session get --before requires a transcript message id.',
-        });
-      }
-      return {
-        sessionId,
-        limit,
-        ...(typeof flags.before === 'string'
-          ? { before: flags.before.trim() }
-          : {}),
-      };
+      const parsed = historyRead.safeParse({
+        sessionId: rawSessionId, limit: numericOption(flags.limit), before: flags.before,
+        after: flags.after, around: flags.around, offset: numericOption(flags.offset),
+      });
+      if (!parsed.success) return exitAgentCliError(flags, {
+        code: 'SESSION_ANCHOR_INVALID', error: 'session get expects --limit 1..500 and one direction. Use --offset only with --around and without --limit.',
+        suggestedCommand: 'myagents session get --help',
+      });
+      return { ...parsed.data, ...(parsed.data.offset === undefined ? { limit: parsed.data.limit ?? 5 } : {}) };
     }
     if (action === 'state') {
       const sessionId = rest[0] ?? flags.sessionId;

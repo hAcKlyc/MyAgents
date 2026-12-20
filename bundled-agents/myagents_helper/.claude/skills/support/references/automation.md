@@ -7,22 +7,21 @@
 ## Ground truth
 
 - Rust `TaskStore` 是 Task 与 schedule 的持久化权威，`TaskSchedulerController` 从 Running Task 重建 timer。Cron 是兼容操作面，不是另一套 `CronTaskManager` 数据源。
-- Cron 命令默认按当前 Workspace 过滤；空结果不代表其它 Workspace 没有定时 Task。
+- Cron 默认针对当前工作区。小助理代查其他工作区时按目标工作区及 Task ID 查询。`cron runs` 和 `cron run-now` 要校验调用方归属，拒绝或空结果不能证明任务丢失。
 - Goal Mode 属于当前 Session，会复用该 Session 持续推进；它不是 Task Center Task，也不是 Cloud Space Goal。
-- Goal、Task、Agent Channel、Tab 和 Background Completion 都可能持有同一个 Session Sidecar owner。没有可见 Tab 不等于执行一定应停止。
+- Goal、Task、Agent Channel、Tab 和 Background Completion 可以分别持有同一 Session Sidecar。没有可见 Tab 不等于执行一定应停止。
 - 长期记忆维护可由隐藏的系统 Task 触发，普通 Task 列表不一定展示这些内部维护行。
-- `cron run-now`、`task run` / `rerun` 会真实执行，属于 active probe。
+- `task run` 启用待办，`start` 恢复已停止的调度，`rerun` 重新派发。是否立即执行取决于计划。`run-now` 强制一次 AI 执行。上述操作都会改变现场，不用于查状态。
 
 ## Task / Cron 取证
 
 ```bash
-myagents cron status --json
-myagents cron list --json
+myagents cron status --workspace <absolute-workspace-path> --json
 myagents cron list --workspace <absolute-workspace-path> --json
-myagents cron runs <task-id> --limit 20 --json
-myagents task list --json
+myagents task runs <task-id> --limit 20 --json
+myagents task list --workspaceId <project-id> --json
 myagents task get <task-id> --json
-rg -n "task-scheduler|\\[task\\]|CronTask|cron_runs|nextRun|workspacePath|execution failed|runtimeSource|terminal_reason" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -180
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "task-scheduler|\\[task\\]|CronTask|cron_runs|nextRun|workspacePath|execution failed|runtimeSource|terminal_reason" | tail -180
 ```
 
 判断顺序：
@@ -37,13 +36,14 @@ rg -n "task-scheduler|\\[task\\]|CronTask|cron_runs|nextRun|workspacePath|execut
 - 只在别的 Workspace 查得到：作用域误解，不是任务丢失。
 - schedule 合法但应用重启后不再触发：重点查 Task scheduler 重建与 Task 当前状态。
 - 外部 Runtime 执行失败：带上 `runtimeSource` 转 `runtime.md`。
-- Task 做完但 IM/桌面没收到结果：转 `agent-channel-plugin.md` 或 Session owner/投递链路。
+- 执行配置错位时先查本次是否创建了执行会话。已有会话沿用自身运行环境、模型和 MCP。任务权限另按轮次判断。
+- GUI 能编辑已启用任务，执行或检查中保存需保持面板打开，等待本轮结束。CLI 的 `task update` 仍拒绝 running/verifying，不为测试保存而停止任务。
+- 未收到结果时先查订阅事件、桌面、IM 目标与「投送到主对话」各自开关。区分未订阅、提交投递、目标会话已接纳和平台真正送达。仅投主对话不会自动同步 IM。投递异常查通知记录，未知或部分发送不要自动重发，重试通知无需重跑任务。
 
-需要复现调度时，先向用户说明会实际启动一次执行及其可能的工具调用、费用和外部副作用；只有取得明确确认后才运行：
+手动执行会调用工具，可能计费或产生外部副作用。说明影响并取得明确确认后，按任务状态和精确帮助选择一条命令。`task run-now` 对 running 或 stopped 的普通任务跳过检测，直接请求一次 AI 执行，不能据此验证定时器或检测条件。
 
 ```bash
-myagents cron run-now <task-id>
-# 或按 Task 当前状态和精确 help 选择：
+myagents task run-now <task-id>
 myagents task run <task-id>
 myagents task rerun <task-id>
 ```
@@ -51,14 +51,15 @@ myagents task rerun <task-id>
 ## Goal Mode 取证
 
 ```bash
+# 仅在目标会话内。小助理代查其他对话时看原 Goal 状态栏和对应日志。
 myagents goal get
-rg -n "\\[Goal\\]|goal|token_budget|continuation|complete|blocked|pause|cancel|owner|terminal_reason" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -180
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "\\[Goal\\]|goal|token_budget|continuation|complete|blocked|pause|cancel|owner|terminal_reason" | tail -180
 ```
 
 判断要点：
 
 - `goal get` 查的是当前 Session；不要拿另一个 Tab、Task 或 Space Goal 的状态来比较。
-- 一轮正常结束但没有续跑：查 Goal 是否仍 active、Session 是否成功完成、宿主 continuation 是否发起。
+- 一轮正常结束但没有续跑：先核对截止时间与最大轮次，再查 Goal 是否仍 active、Session 是否成功完成、宿主 continuation 是否发起。
 - `complete` 应只表示目标真正完成；`blocked` 应表示达到产品定义的受阻条件。模型自行停止、报错或 token 接近上限不能冒充正确终态。
 - 用户取消由 UI/宿主负责，不要用 `goal update --status blocked` 代替取消。
 - Goal 执行中切换 Tab 或关闭可见入口后异常停止：保留 Session ID 和 owner 证据，转 `session-sidecar.md`。

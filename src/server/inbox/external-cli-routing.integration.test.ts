@@ -180,6 +180,14 @@ beforeAll(async () => {
         JSON.stringify({ ok: true, allowed: body.token === externalToken,
           ...(body.token === 'fixture-disabled' ? { code: 'external_cli_disabled' } : {}) }),
       );
+    } else if (path === '/api/session/history-context' && body.targetTaskId) {
+      const binding = 'peer:' + 'f'.repeat(64);
+      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding,
+        targetScope: body.targetTaskId === 'same-chat' ? binding : 'personal'}));
+    } else if (path === '/api/agent-network/diagnose') {
+      response.end(JSON.stringify({ ok: true, data: { networks: [{ connectionId: body.network, data: { complete: true } }] } }));
+    } else if (path === '/api/task/update-status') {
+      response.end(JSON.stringify({ok:true,task:{id:body.id,status:body.status}}));
     } else if (path === '/api/session/text-page') {
       response.end(JSON.stringify({ ok: true, active: false }));
     } else if (path === "/api/im/send-message") {
@@ -284,6 +292,46 @@ describe("production external CLI Session collaboration routing", () => {
       });
     } finally {
       allowStartupNotification();
+    }
+  });
+
+  it('passes the selected network and device cursor from helper diagnostics to the host', async () => {
+    const { port, home } = hosts.session;
+    const env = {
+      ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_SESSION_ID: 'source-session',
+      [INTERNAL_CLI_TOKEN_ENV]: internalToken,
+    };
+    const { stdout } = await run(process.execPath, [cliBundle, 'agent', 'network-diagnose',
+      '--network', 'office', '--cursor', 'next', '--limit', '3', '--json'], { env });
+    expect(JSON.parse(stdout).data.networks[0].connectionId).toBe('office');
+    expect(calls.findLast(call => call.path === '/api/agent-network/diagnose')?.body)
+      .toMatchObject({ network: 'office', cursor: 'next', limit: 3 });
+  });
+
+  it.each(['internal', 'external'])('connects %s search help to the right scope and read commands', async caller => {
+    const { port, home } = hosts.session;
+    // Public help must work offline without a Session or a bearer token.
+    const env = caller === 'internal' ? {
+      ...fixtureEnv(home), MYAGENTS_PORT: String(port), MYAGENTS_SESSION_ID: 'source-session',
+      [INTERNAL_CLI_TOKEN_ENV]: internalToken,
+    } : fixtureEnv(home);
+    const help = async (...path: string[]) =>
+      (await run(process.execPath, [cliBundle, ...path, '--help'], { env })).stdout;
+    expect(await help()).toContain('session search');
+    expect(await help('session')).toContain('session search');
+    expect(await help('session', 'list')).toContain('session search');
+    const search = await help('session', 'search');
+    expect(search).toContain(caller === 'internal' ? '--session current' : '(--agent <agentId> | --session <sessionId>)');
+    if (caller === 'external') expect(search).not.toContain('--session current');
+    for (const term of [
+      '--cursor <nextCursor>', 'chunks[].messageId', 'hasMoreMatches', '--around', 'coverage',
+      'pageUnit=session', 'pageUnit=turn', 'kind=collaboration_request',
+    ]) {
+      expect(search).toContain(term);
+    }
+    const get = await help('session', 'get');
+    for (const term of ['--before', '--after', '--around', '--offset', 'without --limit', 'session.nextOffset']) {
+      expect(get).toContain(term);
     }
   });
 
@@ -512,6 +560,20 @@ describe("production external CLI Session collaboration routing", () => {
 });
 
 
+describe("retired CLI tool registry", () => {
+  it("removes every tool route even for an authenticated internal caller", async () => {
+    for (const action of ["list", "info", "add", "remove", "enable", "disable", "readme", "env"]) {
+      const path = `/api/admin/tool/${action}`;
+      const response = await fetch(`http://127.0.0.1:${hosts.global.port}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [INTERNAL_CLI_TOKEN_HEADER]: internalToken },
+        body: "{}",
+      });
+      expect(await response.json()).toMatchObject({ success: false, error: `Unknown admin route: ${path}` });
+    }
+  });
+});
+
 describe("shipped channel CLI through the production Session router", () => {
   it("discovers only the CLI channel entrypoint in the shipped readme", async () => {
     const { stdout } = await run(process.execPath, [cliBundle, "im", "readme", "--json"], {
@@ -588,5 +650,28 @@ describe("shipped channel CLI through the production Session router", () => {
       { status: "sent", messageIds: ["fixture-id"] }, { status: "unknown" },
     ] } });
     expect(calls.filter(call => call.path === "/api/im/send-message")).toHaveLength(before + 1);
+  });
+  it('checks a chat before changing a recurring Task to running, preserving stop', async () => {
+    const {port,home} = hosts.session;
+    await writeFile(join(home,'.myagents','sessions.json'), JSON.stringify([{
+      id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
+      title:'Task trigger', createdAt:'t',lastActiveAt:'t',
+    }]));
+    const update = async (id: string, status: unknown) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
+        method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},
+        body:JSON.stringify({id,status}),
+      });
+      return response.json();
+    };
+    const start = calls.length;
+    for (const status of [undefined, null, 1, [], {}]) {
+      expect(await update('personal', status)).toMatchObject({success:false, code:'INVALID_TASK_STATUS'});
+    }
+    expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
+    expect(await update('same-chat','running')).toMatchObject({success:true});
+    expect(await update('personal','stopped')).toMatchObject({success:true});
+    expect(calls.slice(start).filter(c => c.path === '/api/task/update-status').map(c => c.body.id))
+      .toEqual(['same-chat','personal']);
   });
 });

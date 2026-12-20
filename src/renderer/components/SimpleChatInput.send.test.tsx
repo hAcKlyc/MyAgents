@@ -1,7 +1,8 @@
+import * as historyActions from './search/history';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../../shared/systemSkills";
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createRef } from 'react';
+import { createRef, startTransition, Suspense } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ImagePreviewProvider } from '@/context/ImagePreviewContext';
@@ -27,6 +28,7 @@ const workspaceMocks = vi.hoisted(() => ({
     isAvailable: true,
     importBase64Files: vi.fn(),
     copyPaths: vi.fn(),
+    deleteFile: vi.fn(),
     addGitignore: vi.fn(),
     prepareUserImageAttachments: vi.fn(),
     searchFiles: vi.fn(),
@@ -225,6 +227,118 @@ describe('SimpleChatInput send paths', () => {
     expect(input).toHaveValue(text);
   });
 
+  it('opens the history picker in Launcher and discards stale picks on a workspace switch', () => {
+    const pick = vi.spyOn(historyActions, 'pickHistory').mockImplementation(() => {});
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      renderInput({ ref, mode: 'launcher', historyQuoteMode: 'personal' });
+      fireEvent.click(screen.getByTitle('添加上下文'));
+      fireEvent.click(screen.getByRole('button', { name: '引用历史对话' }));
+      const picker = pick.mock.calls[0][0];
+      expect(picker.shared).toBe(false);
+      const quote = { kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' };
+      act(() => { expect(picker.accept(quote)).toBe(true); });
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([quote]);
+      act(() => { expect(ref.current!.clearWorkspaceBoundDraft().strippedReferences).toBe(1); });
+      expect(ref.current!.getQueryContext().sessionQuotes).toBeUndefined();
+      expect(picker.accept(quote)).toBe(false);
+    } finally {
+      pick.mockRestore();
+    }
+  });
+
+  it.each(['suspend', 'unmount'] as const)('checks quotes against the last committed destination during %s', async action => {
+    const gate = deferred<void>();
+    const verify = vi.spyOn(historyActions, 'verifyQuotes').mockReturnValueOnce(gate.promise);
+    const suspended = vi.fn(() => { throw new Promise(() => {}); });
+    function Block() { return suspended(); }
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      const onSend = vi.fn();
+      const input = (moving: boolean) => (
+        <ToastProvider><ImagePreviewProvider><Suspense fallback={null}>
+          <SimpleChatInput ref={ref} mode="chat" sessionId={moving ? 'next' : 'original'} historyQuoteMode="personal"
+            runtime="codex" isLoading={false} onSend={onSend} />
+          {moving && <Block />}
+        </Suspense></ImagePreviewProvider></ToastProvider>
+      );
+      const view = render(input(false));
+      act(() => ref.current!.setValue('draft', { sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier chat' }] }));
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+      expect(verify).toHaveBeenCalled();
+      if (action === 'suspend') {
+        act(() => startTransition(() => view.rerender(input(true))));
+        expect(suspended).toHaveBeenCalled();
+        expect(screen.getByRole('textbox')).toHaveValue('draft');
+      } else view.unmount();
+      await act(async () => { gate.resolve(); });
+      expect(onSend).toHaveBeenCalledTimes(action === 'suspend' ? 1 : 0);
+    } finally {
+      verify.mockRestore();
+    }
+  });
+
+  it('preserves the unsent quote if the destination becomes shared during validation', async () => {
+    const gate = deferred<void>();
+    const verify = vi.spyOn(historyActions, 'verifyQuotes').mockReturnValueOnce(gate.promise);
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      const onSend = vi.fn();
+      const input = (mode: 'personal' | 'shared') => (
+        <ToastProvider><ImagePreviewProvider>
+          <SimpleChatInput ref={ref} mode="chat" sessionId="destination" historyQuoteMode={mode}
+            runtime="codex" isLoading={false} onSend={onSend} />
+        </ImagePreviewProvider></ToastProvider>
+      );
+      const view = render(input('personal'));
+      const quote = { kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' };
+      act(() => ref.current!.setValue('draft', { sessionQuotes: [quote] }));
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+      expect(verify).toHaveBeenCalled();
+      view.rerender(input('shared'));
+      await act(async () => { gate.resolve(); });
+      expect(onSend).not.toHaveBeenCalled();
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([quote]);
+    } finally {
+      verify.mockRestore();
+    }
+  });
+
+  it.each(['chat', 'launcher'] as const)('keeps %s quotes inert, sends them with images, and restores the draft on invalidation', async (mode) => {
+    const verify=vi.spyOn(historyActions,'verifyQuotes').mockRejectedValueOnce(new Error('gone')).mockResolvedValue(undefined);
+    try {
+      const ref=createRef<SimpleChatInputHandle>();
+      const onSend=renderInput({ref,mode,sessionId:'destination',historyQuoteMode:'personal'});
+      const first={kind:'session' as const,sessionId:'source',title:'Earlier chat'};
+      const second={...first,sessionId:'other',title:'Second chat'};
+      const image={id:'img',preview:'data:image/png;base64,aW1hZ2U=',file:new File(['image'],'image.png',{type:'image/png'})};
+      act(()=>{
+        ref.current!.setValue('draft',{sessionQuotes:[first,second]});
+        ref.current!.setImages([image]);
+      });
+      const input=screen.getByRole('textbox') as HTMLTextAreaElement;
+      input.setSelectionRange(2,2);
+      const item=screen.getByText(first.title).closest('[role="listitem"]')!;
+      fireEvent.doubleClick(item);
+      expect(verify).not.toHaveBeenCalled();
+      fireEvent.click(item.querySelector('button')!);
+      expect(input.selectionStart).toBe(2);
+      expect(input).toHaveValue('draft');
+      expect(ref.current!.getImages()).toEqual([image]);
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend).not.toHaveBeenCalled();
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([second]);
+      expect(ref.current!.getImages()).toEqual([image]);
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend.mock.calls[0].slice(0,4)).toEqual(['draft',[image],undefined,expect.objectContaining({sessionQuotes:[second]})]);
+      expect(ref.current!.getQueryContext().sessionQuotes).toBeUndefined();
+      expect(ref.current!.getImages()).toEqual([]);
+      act(()=>ref.current!.setValue('',{sessionQuotes:[second]}));
+      await act(async()=>{fireEvent.keyDown(input,{key:'Enter'});});
+      expect(onSend.mock.calls[1].slice(0,4)).toEqual(['',undefined,undefined,expect.objectContaining({sessionQuotes:[second]})]);
+    } finally { verify.mockRestore(); }
+  });
+
   it('hands off images and typed context together and keeps the next draft on rejection', async () => {
     const admission = deferred<boolean>();
     const ref = createRef<SimpleChatInputHandle>();
@@ -267,6 +381,54 @@ describe('SimpleChatInput send paths', () => {
     await waitFor(() => expect(onSend).toHaveBeenCalledWith('query', undefined, undefined, { agentMentions: [], primaryContext, requiredSystemSkill }, expect.any(Function)));
     expect(input.value).toBe('query');
     expect(ref.current!.getQueryContext()).toEqual({ agentMentions: [], primaryContext, requiredSystemSkill });
+  });
+
+  it.each(['conversation', 'project', 'sent', 'unchanged'])('only undoes an upload in its original draft (%s)', async scope => {
+    const ref = createRef<SimpleChatInputHandle>();
+    renderInput({ ref, workspacePath: '/workspace' });
+    workspaceMocks.service.deleteFile.mockClear();
+    await act(async () => { await ref.current!.processDroppedFilePaths!(['/tmp/report.pdf']); });
+    const input = screen.getByRole('textbox');
+    expect(ref.current!.getCurrentValue()).toContain('report.pdf');
+    act(() => {
+      if (scope === 'project') ref.current!.clearWorkspaceBoundDraft();
+      if (scope === 'conversation') ref.current!.clearQueryContext();
+      if (scope === 'sent') fireEvent.keyDown(input, { key: 'Enter' });
+    });
+    await act(async () => { fireEvent.keyDown(input, { key: 'z', metaKey: true }); });
+    expect(workspaceMocks.service.deleteFile).toHaveBeenCalledTimes(scope === 'unchanged' ? 1 : 0);
+  });
+
+  it.each(['conversation', 'project'] as const)('drops restored and still importing images on %s change at the same path', async scope => {
+    const ref = createRef<SimpleChatInputHandle>();
+    const onSend = renderInput({ ref, mode: scope === 'project' ? 'launcher' : 'chat',
+      workspacePath: '/workspace', sessionId: 'prepared-session' });
+    const image = { id: 'old', name: 'old.png', mimeType: 'image/png', sizeBytes: 5,
+      relativePath: 'pending-tab/old.png' };
+    act(() => {
+      ref.current!.setValue('keep text');
+      ref.current!.setImages([{ ...image, source: 'attachment_ref', file: new File([], image.name), preview: 'preview' }]);
+    });
+    expect(ref.current!.getImages()).toHaveLength(1);
+    const pending = deferred<{ attachments: typeof image[]; errors: [] }>();
+    workspaceMocks.service.prepareUserImageAttachments.mockReturnValueOnce(pending.promise);
+    const importPaths = ref.current?.processDroppedFilePaths;
+    if (!importPaths) throw new Error('SimpleChatInput ref was not mounted');
+    const importing = importPaths(['/tmp/late.png']);
+    expect(workspaceMocks.service.prepareUserImageAttachments).toHaveBeenCalledWith({
+      sessionId: 'prepared-session', paths: ['/tmp/late.png'],
+    });
+    act(() => {
+      if (scope === 'project') ref.current!.clearWorkspaceBoundDraft();
+      else ref.current!.clearQueryContext();
+    });
+    await act(async () => {
+      pending.resolve({ attachments: [{ ...image, id: 'late', relativePath: 'prepared-session/late.png' }], errors: [] });
+      await importing;
+    });
+    expect(ref.current!.getImages()).toEqual([]);
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+    await waitFor(() => expect(onSend).toHaveBeenCalledWith('keep text', undefined, undefined, undefined, expect.any(Function)));
   });
 
   it('drops restored discussion annotations on conversation change while keeping visible draft text', async () => {
@@ -325,6 +487,53 @@ describe('SimpleChatInput send paths', () => {
 
     expect(screen.queryByTitle(/^Runtime:/)).not.toBeInTheDocument();
     expect(screen.getByTitle('切换执行模式')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['chat', 'codex'], ['launcher', 'builtin'], ['chat', 'builtin'], ['launcher', 'codex'],
+  ] as const)('offers independent Codex speed for %s using %s controls', async (mode, runtime) => {
+    await i18n.changeLanguage('zh-CN');
+    const onReasoningEffortChange = vi.fn();
+    const onCodexServiceTierChange = vi.fn().mockResolvedValue(undefined);
+    const provider = { id: 'codex-sub', name: 'Codex', primaryModel: 'sol', models: [{ model: 'sol', modelName: 'Sol' }] } as Provider;
+    const runtimeModels = [{
+      value: 'sol', displayName: 'Sol', supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
+      serviceTiers: [
+        { id: 'priority', name: 'Fast', description: '1.5x speed' },
+        { id: 'ultrafast', name: 'Ultrafast', description: '2× speed' },
+        { id: 'future', name: 'Future', description: '' },
+      ],
+    }];
+    renderInput({ mode, runtime, ...(runtime === 'builtin' ? { provider, providers: [provider] } : {}),
+      runtimeModels, selectedModel: 'sol', reasoningEffort: 'high', onReasoningEffortChange, onCodexServiceTierChange });
+    fireEvent.click(screen.getByTitle('切换模型'));
+    const row = screen.getByRole('button', { name: /速度.*标准/ });
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /推理强度/ }));
+    fireEvent.mouseEnter(row);
+    expect(screen.getByRole('button', { name: '标准', pressed: true })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /极速.*2 倍/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Future.*消耗更多额度/ })).toBeInTheDocument();
+    const fast = screen.getByRole('button', { name: /高速.*1.5 倍/ });
+    fireEvent.keyDown(fast, { key: 'ArrowLeft' });
+    expect(row).toHaveFocus();
+    fireEvent.keyDown(row, { key: 'ArrowRight' });
+    await waitFor(() => expect(screen.getByRole('button', { name: '标准' })).toHaveFocus());
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(screen.getByRole('button', { name: /高速.*1.5 倍/ })).toHaveFocus();
+    fireEvent.click(document.activeElement!);
+    await waitFor(() => expect(onCodexServiceTierChange).toHaveBeenCalledWith('priority'));
+    expect(onReasoningEffortChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('group', { name: '速度' })).not.toBeInTheDocument();
+  });
+
+  it('keeps a saved speed reversible without a catalog', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onCodexServiceTierChange = vi.fn().mockResolvedValue(undefined);
+    renderInput({ mode: 'chat', runtime: 'codex', runtimeModels: [], codexServiceTier: 'priority', onCodexServiceTierChange });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('chat:input.modelDefault') }));
+    fireEvent.click(screen.getByRole('button', { name: /速度.*暂不可用/ }));
+    fireEvent.click(screen.getByRole('button', { name: '标准' }));
+    await waitFor(() => expect(onCodexServiceTierChange).toHaveBeenCalledWith('default'));
   });
 
   it('shows native managed model efforts and default, including future values', async () => {

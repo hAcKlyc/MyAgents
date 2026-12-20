@@ -84,6 +84,8 @@ Project 持有 Agent 当前的主目录 `path` 与关联目录 `relatedWorkspace
 
 单独修改推理强度时，仅当来源会话的 Runtime / source、Provider 与模型与 Agent 一致时才在配置事务内写回 Agent 默认；显式切模时，Session 与 Agent 各自按目标模型保留兼容推理档位或恢复默认，权限保持原作用域不变。
 
+托管 Codex 和系统 Codex CLI 的桌面速度由 `Agent.runtimeConfig.codexServiceTier` 提供新对话默认值。启动页的选择随首条消息创建快照，Chat 只通过对应 Tab 更新 `SessionMetadata.codexServiceTier`。预热先返回真实 UUID 时，只有 `chat:system-init` 中的 `info.pendingProductSessionId` 与当前会话一致且尚无元数据，才沿用待创建会话的默认值与首次配置写入流程。旧会话缺失该字段即标准，升级快照和 Fork 均不从 Agent 补入高速。切换模型时按各自的原有选择检查兼容性，切换来源清除偏好。IM 和自动化执行不读取桌面加速偏好。队列与逐轮覆盖见[多 Runtime 适配](multi_agent_runtime.md#53-codex)。
+
 一旦存在 `configSnapshotAt`，即表示该 Session 独立持有自己的执行配置快照，缺失字段代表产品默认或未固定，不再回退读取 Agent / Project 当前配置。Agent / Project 配置仅用于：新会话模板、尚未建立快照的旧兼容会话、以及独立的 Cloud Registered Agent 跟随场景。IM / Agent Channel 同样拥有完整配置快照，私聊 `/model` 与「全部同步」规则见 [IM 集成 §4.3](im_integration_architecture.md#43-session-配置与默认变更)。
 
 `providerRoute` 为 `builtin` 与 Integrated DSH 持久化产品侧 Provider 类型、ID 与模型；连接参数与凭据在运行时按当前配置动态解析，不写入历史（`providerEnvJson` 仅作旧会话只读兼容输入，新快照移除它）。
@@ -157,6 +159,7 @@ Rewind、Fork 与 Retry 统一由 `SessionEngine` 入口编排：adapter 负责�
 - **输入关联与恢复锚点分离**：SDK 输入队列 UUID（`sdkInputUuid`）仅作提交关联，不是恢复锚点；Replay、assistant-start、result handoff、`tool_result`、子 Agent、本地命令与 `isQueuedCommand` 均不得写入 `sdkUuid` 锚点。恢复锚点只能来自真实原生 user / assistant 内容事件或经 SDK 历史核验的普通 root user 记录。文件 checkpoint 同样仅使用经核验的 root user UUID。
 - **截断边界规则**：Builtin Rewind 以保留前缀末条原生内容的精确 chain UUID 为边界（可跳过显式标记 `messageKind: 'diagnostic'` 且无原生锚点的纯产品诊断；第一条真实内容缺锚点时在文件操作前直接报错，不向前猜测；原生前缀为空或全为诊断时才分配新 SDK 执行身份）。
 - **可恢复性判定**：仅靠 UUID 出现在产品历史、原始 JSONL 或 `getSessionMessages()` 中，不能证明它位于当前可恢复分支——Query 启动是唯一验证点。启动拒绝时保留显式边界并报错（不清除锚点、不恢复更长历史、不自动重放；遇 `No message found with message.uuid` 展示恢复提示，用户可通过从更早合法消息重新 Rewind / Retry 覆盖坏锚点）。显式边界随 `sdkResumeSessionAt` 提交，新一轮成功后先正常结束该 Query 让 CLI 发布新 selected head，再解除边界并发布产品终态（配置重启仅可在此之后）。
+- **显式边界失效**。SDK 启动抛错或零轮失败明确指向本次发出的 Rewind / Fork UUID 时，停止在本次加载期间重试这个位置。先终止输入准备，再统一结算未派发的消息。已经展示的用户输入保留一份，尚未展示的桌面排队输入在当前 Tab 保留为可重试消息。空预热失败没有权限改变上一轮终态。回溯到其他位置后可继续，冷启动由 SDK 重新验证原边界。
 - **文件回退与 `reloadAnchor`**：文件恢复经现有 Query `rewindFiles` 完成（独立 Fork 只重映射对话 UUID，不继承源会话文件检查点，分支内新消息支持新检查点）。旧记录加载时推导的 `reloadAnchor` 优先级低于显式边界；若 SDK 在零模型轮次明确拒绝该临时推导锚点，清掉临时锚点后以 bare resume 重试（宽松兼容策略，严禁用于显式 `sdkResumeSessionAt` 或 Fork 边界）。
 
 #### Fork、Retry 与响应确认
@@ -182,6 +185,11 @@ Goal 只管理 `objective`、状态、结束条件、权限策略、当前轮次
 
 <a id="52-session-inbox-与事件"></a>
 ### 5.2 Session Inbox 与跨设备协作
+
+`historyScope` 记录宿主核实的历史归属。普通聊天以 Agent、连接、会话键、聊天类型和目标的摘要做等值核对。IM 首条入队前已创建快照，首次确权须同时核实当下绑定与无消息、无轮次、无恢复异常的 V2 渠道会话，不能以 metadataBirthPending 判断。出现混用或存量独占归属不可证实时不授予聊天访问权。Inbox 在实际消费时合并来源限制，含无需回执的请求，工作会话在创建时持久化限制。委派消息在产品消息来源中保存原始范围，桌面重试将其带入新的执行轮并重新核验，不重放回执。重试 send.request 时只从可见载荷构建单向事件，重新组合当前环境上下文。自动回执和观察通知在回退历史前拒绝重试。缺少可信来源的旧协作请求在重试时禁止读取历史。DSH 恢复时从原生操作对应的产品输入及同轮插话重新取交集。已消费但尚无轮次 ID 的插话按原生会话与操作 ID 匹配，恢复中无法核实目标时禁止读取。TaskStore 在创建时保存发起范围，执行、改回 running 与结果通知均通过当前任务记录重新校验。任务派发时将 TaskStore 核实的范围写到该条输入，供重试和 DSH 恢复使用，不改变复用的桌面会话默认范围。未保留来源的旧任务输入在重放时禁止读取历史。来源交集为空时拒绝读取，提示词和客户端参数均不能声明权限。
+
+来源随普通回执、观察结果和延迟任务传递。通知默认目标不代表 IM 发起者，只有实际入站消息携带的连接和聊天键参与私聊委派校验。任务历史关联不改变后续桌面轮的发起者。混用会话本身不可供受限聊天回读，同一聊天仍可从已核实的独立轮次搜索其他有明确归属的历史。受限来源只能触发授权一致的已有任务，向已归属某个聊天的工作会话注入其他来源前须撤销该聊天对整段历史的访问。已绑定私聊发起的本地委派记录主会话和绑定摘要，读取时由 Rust 按当前配置复核，解绑后失效。跨设备可以在本机复核后直接查询，远端委派无法复核本地绑定时按受限来源处理。
+
 
 `myagents session start / send / watch` 使用结构化 `<myagents-session-event>` 经管理接口进入目标 Session 的 Inbox 与 `SessionEngine`，包裹在隐藏 `<system-reminder>` 中（外部正文须中和协议标签）。协议以 `sourceKind` 显式区分 `internal-session`（要求真实 `fromSessionId` 且支持回传）与 `external-cli`（无来源 Session 且不注册回传）。
 

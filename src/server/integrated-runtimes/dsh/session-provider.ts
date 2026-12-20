@@ -1,7 +1,8 @@
-import type { Provider } from '../../../shared/config-types';
+import { isRetiredProviderId, type Provider } from '../../../shared/config-types';
 import { getProviderExecutionConstraint } from '../../../shared/integrated-runtimes/provider-constraints';
 import { resolveProviderForModel } from '../../../shared/provider-model-routing';
 import { isConcreteProviderRoute } from '../../../shared/providerRoute';
+import { RETIRED_PROVIDER_MESSAGE } from '../../provider-types';
 import { getSessionMetadata } from '../../SessionStore';
 import type { SessionStartOptions } from '../../runtimes/types';
 import { findEffectiveProvider, resolveProviderEnv, resolveWorkspaceConfig, type AdminAppConfig } from '../../utils/admin-config';
@@ -10,7 +11,7 @@ class DshSessionConfigurationError extends Error {}
 type DshSessionRoute = Pick<SessionStartOptions, 'sessionId' | 'workspacePath' | 'providerRoute'>;
 
 /** Synchronous route and credential checks shared by native startup and Task admission.
- * Proxy leases, OAuth refresh, and other network-dependent work belong to native startup. */
+ * OAuth refresh and other network-dependent work belong to native startup. */
 export function resolveDshSessionProvider(
   options: DshSessionRoute,
   config: AdminAppConfig,
@@ -21,6 +22,7 @@ export function resolveDshSessionProvider(
     : !metadata && isConcreteProviderRoute(options.providerRoute) ? options.providerRoute
       : resolveWorkspaceConfig(options.workspacePath, metadata, { includeMcp: false }).providerRoute;
   if (!isConcreteProviderRoute(route)) throw new DshSessionConfigurationError('DSH Session has no concrete Provider authority');
+  if (isRetiredProviderId(route.providerId)) throw new DshSessionConfigurationError(RETIRED_PROVIDER_MESSAGE);
   const provider = findEffectiveProvider(route.providerId, config) as Provider | null;
   if (!provider || provider.enabled === false) throw new DshSessionConfigurationError(`DSH Provider ${route.providerId} is unavailable or disabled`);
   const modelId = requestedOverride || route.model;

@@ -1,7 +1,7 @@
+import { managementCredential } from './cli-credential';
 import { cancellableFetch } from './cancellation';
 import { readLoopbackJson } from './loopback-response';
 import {
-  INTERNAL_CLI_TOKEN_ENV,
   INTERNAL_CLI_TOKEN_HEADER,
 } from '../../shared/externalCliCapabilities';
 
@@ -11,7 +11,7 @@ const MGMT_PORT = process.env.MYAGENTS_MANAGEMENT_PORT;
 const SIDECAR_GENERATION = process.env.MYAGENTS_SIDECAR_GENERATION;
 
 export function managementRequestHeaders(): Record<string, string> {
-  const internalToken = process.env[INTERNAL_CLI_TOKEN_ENV]?.trim();
+  const internalToken = managementCredential();
   return {
     'Content-Type': 'application/json',
     ...(internalToken ? { [INTERNAL_CLI_TOKEN_HEADER]: internalToken } : {}),

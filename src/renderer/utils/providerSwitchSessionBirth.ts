@@ -18,6 +18,7 @@ export type ProviderSwitchSessionBirth = {
     model?: string | null;
     permissionMode?: string;
     reasoningEffort?: string;
+    codexServiceTier?: string;
     mcpEnabledServers?: string[];
     enabledPluginIds?: string[];
     enabledOfficialToolIds?: OfficialToolId[];
@@ -62,6 +63,7 @@ export function buildRuntimeBackedInitialSessionBirth(args: {
   model?: string | null;
   permissionMode?: string;
   reasoningEffort?: string;
+  codexServiceTier?: string;
   mcpEnabledServers?: string[];
   enabledPluginIds?: string[];
   enabledOfficialToolIds?: OfficialToolId[];
@@ -83,6 +85,7 @@ export function buildRuntimeBackedInitialSessionBirth(args: {
       ...(args.identity ? { providerExecutionIdentity: args.identity } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
+      ...(args.codexServiceTier !== undefined ? { codexServiceTier: args.codexServiceTier } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(args.mcpEnabledServers !== undefined ? { mcpEnabledServers: args.mcpEnabledServers } : {}),
       ...(args.enabledPluginIds !== undefined ? { enabledPluginIds: args.enabledPluginIds } : {}),

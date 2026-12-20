@@ -8,14 +8,14 @@
 
 - `AppErrorBoundary` 位于 React 根附近，任意组件 render 抛错都可能切成整页错误。
 - 发布包组件栈通常压缩；`at t` / `at Dn` 只能作关联证据，不能当根因定位。
-- 白屏/稳定 render crash 通常是产品 Bug，不要用重置 Provider/MCP 掩盖。
+- 白屏先区分窗口未启动、WebView 进程退出、React 渲染崩溃和后台标签正在唤醒。按启动阶段和首个错误判断，不要用重置 Provider/MCP 掩盖。
 - 长文本流式卡顿与 render exception 分开：当前 Markdown 稳定前缀按块缓存，布局估算只重算变化行；巨大单个代码块/首次挂载仍有成本。记录消息形态、长度、是否 streaming、是否能滚动及首个错误，不把所有卡顿都归给网络或历史保存。
 
 ```bash
 myagents status --json
 myagents version
-rg -n "\\[AppErrorBoundary\\]|\\[REACT\\] \\[ERROR\\]|Cannot read properties|Minified React error|render" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -100
-rg '\[boot\]' ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -5
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "\\[AppErrorBoundary\\]|\\[REACT\\] \\[ERROR\\]|Cannot read properties|Minified React error|render" | tail -100
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg '\[boot\]' | tail -5
 ```
 
 补齐：崩溃前最后动作、是否稳定复现、一个 Workspace/Session/消息还是全局、最近是否切换 Runtime/安装插件/打开媒体或历史。
@@ -27,7 +27,7 @@ rg '\[boot\]' ./logs/unified-*.log | node .claude/skills/support/scripts/redact-
 - 悬浮会话链路依次涉及窗口 boot、Global Sidecar、mint/reuse Session、ensure Session Sidecar、sync config、SSE、history 与 send。
 
 ```bash
-rg -n "fb-ball|fb-companion|fb-session|Global sidecar|正在连接 Mino|startup timeout|cmd_get_global_server_url" ./logs/unified-*.log | node .claude/skills/support/scripts/redact-log-output.mjs | tail -200
+node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-MM-DD.log | rg -n "fb-ball|fb-companion|fb-session|Global sidecar|正在连接 Mino|startup timeout|cmd_get_global_server_url" | tail -200
 ```
 
 判断顺序：
@@ -43,7 +43,7 @@ rg -n "fb-ball|fb-companion|fb-session|Global sidecar|正在连接 Mino|startup 
 ## 报告要点
 
 - version、OS、boot 与窗口 label
-- 原始 error、最后动作、最小复现
+- 脱敏错误类别、最后动作、最小复现
 - 主窗口是否正常；ball/companion 哪一层可见
 - `[fb-session]` 首个失败 stage 或 AppErrorBoundary 首个异常
 - 是否关联特定 Workspace/Session/message/attachment

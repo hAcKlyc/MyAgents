@@ -61,6 +61,7 @@ export interface SimpleChatInputProps {
   isLoading: boolean;
   workspacePath?: string | null;
   sessionId?: string | null;
+  historyQuoteMode?: 'personal' | 'shared';
   sessionState?: SessionState;
   systemStatus?: string | null;
   agentDir?: string;
@@ -75,6 +76,8 @@ export interface SimpleChatInputProps {
   onModelChange?: (modelId?: string) => void;
   reasoningEffort?: string;
   onReasoningEffortChange?: (effort: string) => void;
+  codexServiceTier?: string;
+  onCodexServiceTierChange?: (tier: string) => Promise<void>;
   permissionMode?: string;
   onPermissionModeChange?: (mode: string) => void;
   apiKeys?: Record<string, string>;

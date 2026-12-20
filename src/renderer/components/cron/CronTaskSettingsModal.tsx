@@ -10,6 +10,7 @@ import {
   AlertIcon,
   CheckIcon,
 } from '@/components/icons';
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -414,6 +415,7 @@ export default function CronTaskSettingsModal({
   workspacePath,
   editingTask,
 }: CronTaskSettingsModalProps) {
+  useBlockBulkClose(isOpen);
   useCloseLayer(() => { if (!isOpen) return false; onClose(); return true; }, 50);
   if (!isOpen) return null;
 
