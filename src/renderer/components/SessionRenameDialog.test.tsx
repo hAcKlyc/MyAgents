@@ -49,12 +49,17 @@ describe('SessionRenameDialog', () => {
     expect(save).toBeDisabled();
 
     fireEvent.change(input, { target: { value: 'Keep this draft' } });
+    save.focus();
     fireEvent.click(save);
+    expect(input).toHaveFocus();
+    expect(input).toHaveAttribute('readonly');
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
       i18n.t('launcher:rightRail.renameFailedRetry'),
     );
     expect(input).toHaveValue('Keep this draft');
+    expect(input).toHaveFocus();
+    expect(input).not.toHaveAttribute('readonly');
     expect(save).not.toBeDisabled();
   });
 

@@ -42,6 +42,9 @@ export function trackTabPointer(
 ) {
   const { pointerId, clientX: startX, clientY: startY } = press;
   const capture = { signal, capture: true };
+  // Some native WebKit input sources report buttons=0 even on pointerdown.
+  // Until a held button is observed, rely on pointerup and capture loss.
+  let sawPrimary = isPrimaryPointerButtonPressed(press.buttons);
   let x = startX;
   let bounds: DOMRect | undefined;
   let frame = 0;
@@ -90,7 +93,8 @@ export function trackTabPointer(
     if (event.pointerId !== pointerId) return;
     // WebKit can deliver a final move after release. Never promote that move
     // into a new drag or use its coordinates as a drop position.
-    if (!isPrimaryPointerButtonPressed(event.buttons)) return drop();
+    if (isPrimaryPointerButtonPressed(event.buttons)) sawPrimary = true;
+    else if (sawPrimary || event.buttons !== 0) return drop();
     x = event.clientX;
     if (!bounds) {
       const intent = getTabPointerDragDecision({ x: x - startX, y: event.clientY - startY });

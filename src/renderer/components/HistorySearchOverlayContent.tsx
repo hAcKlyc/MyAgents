@@ -5,7 +5,7 @@ import HistoryPreview, { NoHistorySelection } from './search/HistoryPreview';
 import SearchHighlight from './search/SearchHighlight';
 import type { SessionQuote } from '../../shared/sessionQuotes';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
-import { memo, useCallback, useContext, useEffect, useMemo, useState, useRef } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { SearchIcon, LoaderIcon, CloseIcon, LayersIcon, StarIcon } from '@/components/icons';
@@ -94,6 +94,12 @@ function HistoryWorkspaceMenu({ projects, value, onSelect }: {
   );
 }
 
+function historyRowButton(panel: HTMLElement, id: string) {
+  return Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-history-open]')).find(
+    (button) => button.dataset.historyOpen === id,
+  );
+}
+
 function focusHistoryRow(
   panel: HTMLElement,
   origin: HTMLElement,
@@ -101,11 +107,7 @@ function focusHistoryRow(
   index: number,
   id: string,
 ) {
-  const findButton = () =>
-    Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-history-open]')).find(
-      (button) => button.dataset.historyOpen === id,
-    );
-  const button = findButton();
+  const button = historyRowButton(panel, id);
   if (button) {
     // Reveal the entire row including the match snippet, not just its title.
     button.focus({ preventScroll: true });
@@ -117,7 +119,7 @@ function focusHistoryRow(
   list?.scrollIntoView({
     index,
     done: () => {
-      if (document.activeElement === origin) findButton()?.focus({ preventScroll: true });
+      if (document.activeElement === origin) historyRowButton(panel, id)?.focus({ preventScroll: true });
     },
   });
 }
@@ -519,7 +521,26 @@ export default memo(function HistorySearchOverlayContent({
       ? searchResults.find((hit) => hit.sessionId === contextMenu.sessionId)?.session
       : sessions.find((candidate) => candidate.id === contextMenu?.sessionId);
 
-  const childLayerOpen = pendingDeleteSession !== null || statsSession !== null || contextMenu !== null;
+  if (contextMenu && (!menuSession || isSessionDeleted(contextMenu.sessionId))) setContextMenu(null);
+  const childId = pendingDeleteSession?.id ?? statsSession?.id ?? contextMenu?.sessionId;
+  const childLayerOpen = childId !== undefined;
+  // WebKit can leave focus on the document even when a click changes nothing.
+  function recoverFocus() {
+    if (document.activeElement === document.body && window.getSelection()?.isCollapsed) {
+      searchInputRef.current?.focus({ preventScroll: true });
+    }
+  }
+  const previousChild = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const origin = previousChild.current;
+    previousChild.current = childId;
+    if (childId || !panel.current) return;
+    // A child dialog returns to its row. Changing hits or removing a favorite
+    // can unmount the focused control, leaving only the search field stable.
+    if (origin && (document.activeElement === document.body || panel.current.contains(document.activeElement))) {
+      (historyRowButton(panel.current, origin) ?? searchInputRef.current)?.focus({ preventScroll: true });
+    } else recoverFocus();
+  }, [childId, choice?.pos, rows]);
 
   const grouped = !direct && !(full && relevant);
   const filtering = browseFilter !== 'all' || workspaceFilter !== 'all' || selectedUserTag || speaker;
@@ -639,6 +660,9 @@ export default memo(function HistorySearchOverlayContent({
         aria-label={t('historyOverlay.title')}
         aria-modal="true"
         onKeyDown={keys}
+        onClick={event => {
+          if (event.currentTarget.contains(event.target as Node)) recoverFocus();
+        }}
       >
         <header className="history-toolbar">
           <div className="history-controls">
@@ -915,7 +939,7 @@ export default memo(function HistorySearchOverlayContent({
         />,
         document.body,
       )}
-      {contextMenu && menuSession && !isSessionDeleted(menuSession.id) && (
+      {contextMenu && menuSession && (
         <SessionContextMenu
           open
           onClose={() => setContextMenu(null)}

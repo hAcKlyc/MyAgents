@@ -11,6 +11,7 @@ import {
   CloseIcon,
 } from '@/components/icons';
 import { useEffect, useState } from 'react';
+import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { useTranslation } from 'react-i18next';
 
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -71,6 +72,25 @@ export default function SessionStatsModal({
     return (
         <OverlayBackdrop onClose={onClose} className="z-[200]" style={{ padding: '4vh 4vw' }}>
             <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('shell.stats.title')}
+                tabIndex={-1}
+                onKeyDown={event => {
+                    if (event.defaultPrevented || isImeComposingEvent(event)) return;
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onClose();
+                    } else if (event.key === 'Tab') {
+                        const buttons = event.currentTarget.querySelectorAll('button');
+                        const last = buttons.length - 1;
+                        if (event.target === event.currentTarget || event.target === buttons[event.shiftKey ? 0 : last]) {
+                            event.preventDefault();
+                            buttons[event.shiftKey ? last : 0]?.focus();
+                        }
+                    }
+                }}
                 className="glass-panel flex max-h-full w-full max-w-2xl select-text flex-col overflow-hidden"
             >
                 {/* Header */}
@@ -90,6 +110,8 @@ export default function SessionStatsModal({
                     </div>
                     <button
                         type="button"
+                        autoFocus
+                        aria-label={t('common:actions.close')}
                         onClick={onClose}
                         className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
                     >
@@ -98,7 +120,7 @@ export default function SessionStatsModal({
                 </div>
 
                 {/* Content */}
-                <div className="flex-1 overflow-y-auto p-5">
+                <div tabIndex={0} className="flex-1 overflow-y-auto p-5">
                     {isLoading ? (
                         <div className="flex h-32 items-center justify-center gap-2 text-[var(--ink-muted)]">
                             <LoaderIcon className="h-5 w-5 animate-spin" />

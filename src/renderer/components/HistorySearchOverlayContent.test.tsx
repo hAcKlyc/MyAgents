@@ -25,6 +25,7 @@ vi.mock('@/api/apiFetch', async (original) => ({
 vi.mock('@/api/sessionClient', async (importOriginal) => ({
     ...await importOriginal<typeof import('@/api/sessionClient')>(),
     getSessionUserTags: mocks.getSessionUserTags,
+    getSessionStats: vi.fn(async () => null),
     mutateSessionUserTagAssignment: mocks.mutateSessionUserTagAssignment,
 }));
 
@@ -318,6 +319,102 @@ describe('HistorySearchOverlayContent', () => {
         fireEvent.change(field, { target: { value: `SessionID: ${session.id}` } });
         fireEvent.keyDown(field, { key: 'Enter' });
         expect(onOpenSession).toHaveBeenCalledWith(session, undefined, expect.objectContaining({ sessionId: session.id }));
+    });
+
+    it.each([['speaker', 'ai'], ['recent', 'relevant']])('keeps Escape in history after choosing %s', async (triggerKey, optionKey) => {
+        const onClose = vi.fn();
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={onClose} onOpenSession={vi.fn()} onRenameSession={vi.fn()} />);
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: 'needle' } });
+        const trigger = await screen.findByRole('button', { name: String(i18n.t('app:historyOverlay.' + triggerKey)) });
+        fireEvent.click(trigger);
+        const option = screen.getByRole('button', { name: String(i18n.t('app:historyOverlay.' + optionKey)) });
+        option.focus();
+        fireEvent.click(option);
+        expect(trigger).toHaveFocus();
+        fireEvent.keyDown(trigger, { key: 'Escape' });
+        expect(field).toHaveFocus();
+        expect(field).toHaveValue('');
+        expect(onClose).not.toHaveBeenCalled();
+        fireEvent.keyDown(field, { key: 'Escape' });
+        expect(onClose).toHaveBeenCalledOnce();
+    });
+
+    it('keeps Escape inside history when a WebKit click leaves focus on the document', () => {
+        renderOverlay();
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: 'needle' } });
+        const filter = screen.getByRole('button', { name: String(i18n.t('app:historyOverlay.filters.favorite')) });
+        for (let click = 0; click < 2; click++) {
+            field.blur();
+            fireEvent.click(filter);
+            expect(field).toHaveFocus();
+        }
+        fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+        expect(field).toHaveValue('');
+        expect(field).toHaveFocus();
+    });
+
+    it('keeps keyboard control when navigation replaces the focused hit button', async () => {
+        const hit = { session, sessionId: session.id, title: session.title, agentDir: session.agentDir,
+            score: 1, matchType: 'content', snippet: 'Shared', snippetHighlights: [], titleHighlights: [],
+            matchedRole: 'user', lastActiveAt: session.lastActiveAt, source: 'desktop', turnCount: 2, occurrenceCount: 2 };
+        const page = { queryId: 'query', nextCursor: null, totalCount: 1, queryTimeMs: 1, removedSessionIds: [] };
+        mocks.searchSessions.mockResolvedValue({ ...page, hits: [{ ...hit, messageId: 'new' }] });
+        mocks.searchSessionPage.mockImplementation(async ({ cursor }) => ({
+            ...page, hits: [{ ...hit, messageId: cursor === 0 ? 'new' : 'old' }],
+        }));
+        renderOverlay();
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: 'Shared' } });
+        const row = await screen.findByRole('button', { name: session.title });
+        fireEvent.click(row);
+        const next = await screen.findByRole('button', { name: '下一处' });
+        next.focus();
+        fireEvent.click(next);
+        expect(next).not.toBeInTheDocument();
+        expect(field).toHaveFocus();
+        fireEvent.keyDown(field, { key: 'Escape' });
+        expect(field).toHaveValue('');
+    });
+
+    it.each(['viewStats', 'delete', 'rename'])('returns focus from %s without exiting history', async action => {
+        renderOverlay();
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: 'SessionID: ' + session.id } });
+        const row = screen.getByRole('button', { name: session.title });
+        fireEvent.contextMenu(row);
+        fireEvent.click(screen.getByRole('button', { name: String(i18n.t('launcher:rightRail.' + action)) }));
+        if (action === 'delete') fireEvent.keyDown(document, { key: 'Tab' });
+        if (action === 'viewStats') {
+            const [top, bottom] = screen.getAllByRole('button', { name: '关闭' });
+            expect(top).toHaveFocus();
+            fireEvent.keyDown(top, { key: 'Tab', shiftKey: true });
+            expect(bottom).toHaveFocus();
+            fireEvent.keyDown(bottom, { key: 'Tab' });
+            expect(top).toHaveFocus();
+        }
+        fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+        await waitFor(() => expect(row).toHaveFocus());
+        expect(field).toHaveValue('SessionID: ' + session.id);
+        expect(mocks.deleteSession).not.toHaveBeenCalled();
+        fireEvent.keyDown(row, { key: 'Escape' });
+        expect(field).toHaveValue('');
+    });
+
+    it('returns focus to search when the focused favorite disappears', () => {
+        const view = (favorite: boolean) => <HistorySearchOverlayContent projects={[project]}
+            taskCenterData={taskCenterData({ sessions: [{ ...session, favorite }] })} onClose={vi.fn()}
+            onOpenSession={vi.fn()} onRenameSession={vi.fn()} />;
+        const { rerender } = render(view(true));
+        fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:historyOverlay.filters.favorite')) }));
+        const star = screen.getByRole('button', { name: String(i18n.t('app:historyOverlay.unfavorite')) });
+        star.focus();
+        fireEvent.click(star);
+        rerender(view(false));
+        expect(star).not.toBeInTheDocument();
+        expect(enterSearchMode()).toHaveFocus();
     });
 
     it('opens an exact ID without searching and handles Escape in order', () => {

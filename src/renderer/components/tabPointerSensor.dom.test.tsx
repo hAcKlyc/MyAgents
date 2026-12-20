@@ -63,6 +63,22 @@ describe('horizontal tab reorder', () => {
     expect(first.style.transform).toBe('');
   });
 
+  it('tracks captured native drags when even the initial press reports zero buttons', () => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    pointer(document, 'pointermove', 102, { buttons: 0 });
+    paint();
+    expect(first).toHaveAttribute('data-dragging');
+    expect(reorder).not.toHaveBeenCalled();
+    pointer(document, 'pointerup', 112);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('a', 'b');
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    pointer(document, 'pointermove', 208, { buttons: 0 });
+    pointer(first, 'lostpointercapture', 208, { buttons: 0 });
+    pointer(document, 'pointerup', 208);
+    expect(reorder).toHaveBeenCalledTimes(1);
+  });
+
   it('previews the threshold-crossing move on the horizontal axis, clamps both ends and commits once', () => {
     const { first, second, last, reorder } = setup();
     pointer(second, 'pointerdown', 150);
