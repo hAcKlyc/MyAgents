@@ -115,7 +115,7 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
     taskCenterData,
   }: {
     onClose: () => void;
-    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>, history: { sessionId: unknown; query: string }) => void;
+    onOpenSession: (session: Record<string, unknown>, project: Record<string, unknown>, history: { sessionId: unknown; query: string }, isCurrent: () => boolean) => void;
     projects: Array<Record<string, unknown>>;
     taskCenterData: { sessions: Array<Record<string, unknown>> };
   }) => (
@@ -124,7 +124,11 @@ vi.mock('@/components/HistorySearchOverlayContent', () => ({
       {taskCenterData.sessions[0] && projects[0] && (
         <button
           type="button"
-          onClick={() => onOpenSession(taskCenterData.sessions[0], projects[0], { sessionId: taskCenterData.sessions[0].id, query: 'packaging' })}
+          onClick={event => {
+            const field = event.currentTarget;
+            onOpenSession(taskCenterData.sessions[0], projects[0], { sessionId: taskCenterData.sessions[0].id, query: 'packaging' },
+              () => field.isConnected && !field.dataset.superseded);
+          }}
         >
           Open search session test
         </button>
@@ -1944,18 +1948,49 @@ describe('GlobalSidebar rail flyout', () => {
     };
     let finish!: (ok: boolean) => void;
     const onOpenSession = () => new Promise<boolean>(resolve => { finish = resolve; });
-    const { rerender } = renderSidebar({ onOpenSession });
+    const { container, rerender } = renderSidebar({ onOpenSession });
+    const workspace = document.createElement('div');
+    workspace.dataset.tabWorkspace = '';
+    workspace.dataset.chatConversation = '';
+    const header = document.createElement('div');
+    header.id = 'history-return-found';
+    const composer = document.createElement('textarea');
+    composer.dataset.chatComposer = '';
+    workspace.append(header, composer);
+    container.append(workspace);
     fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) }));
     await act(async () => { await vi.dynamicImportSettled(); });
     const open = screen.getByRole('button', { name: 'Open search session test' });
-    for (const success of [false, true]) {
+    for (const outcome of ['rollback', 'superseded', 'confirmed']) {
       fireEvent.click(open);
       rerender(sidebar({ onOpenSession, tabs: [launcherTab, tab], activeTab: tab }));
       expect(open).toBeInTheDocument();
-      if (!success) rerender(sidebar({ onOpenSession }));
-      await act(async () => finish(success));
-      expect(open.isConnected).toBe(!success);
+      expect(workspace.inert).toBe(true);
+      if (outcome === 'rollback') rerender(sidebar({ onOpenSession }));
+      if (outcome === 'superseded') open.dataset.superseded = 'true';
+      await act(async () => finish(outcome !== 'rollback'));
+      delete open.dataset.superseded;
+      expect(open.isConnected).toBe(outcome !== 'confirmed');
+      expect(workspace.inert).toBe(open.isConnected);
     }
+    expect(composer).toHaveFocus();
+  });
+
+  it('keeps a reopened search through a previous pending Tab rollback but closes on a manual switch', async () => {
+    mocks.isTauri = true;
+    const pending: ChatTab = {
+      id: 'pending', view: 'chat', title: 'Waiting', agentDir: '/work/project-one', sessionId: 'opening', sidecarConfigDisposition: 'pending',
+    };
+    const both = [launcherTab, pending];
+    const { rerender } = renderSidebar({ tabs: both, activeTab: pending });
+    const trigger = screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) });
+    fireEvent.click(trigger);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const search = screen.getByTestId('task-center-overlay');
+    rerender(sidebar({ tabs: [launcherTab], activeTab: launcherTab }));
+    expect(search).toBeInTheDocument();
+    rerender(sidebar({ tabs: both, activeTab: pending }));
+    expect(search).not.toBeInTheDocument();
   });
 
   it('places the search return action inside the matching Chat header and drops it on Tab change', async () => {

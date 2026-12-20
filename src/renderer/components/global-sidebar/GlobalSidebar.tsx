@@ -32,6 +32,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -565,6 +566,27 @@ export default memo(function GlobalSidebar({
   const [returnTo, setReturnTo] = useState<HistoryReturn>();
   const [returnHost, setReturnHost] = useState<HTMLElement | null>(null);
   const pendingNavigation=useRef<HistoryReturn|undefined>(undefined);
+  // The portal remains interactive while App activates or rolls back a Tab.
+  // Block background autofocus for the entire lifetime, including Suspense.
+  useLayoutEffect(() => {
+    if (!searchOpen) {
+      const trigger = searchOrigin.current;
+      searchOrigin.current = null;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      // A slow open may have exhausted both of Chat's autofocus attempts.
+      if (returnTo && document.activeElement === document.body) {
+        document.getElementById(`history-return-${returnTo.sessionId}`)
+          ?.closest('[data-chat-conversation]')
+          ?.querySelector<HTMLTextAreaElement>('[data-chat-composer]')?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const workspace = document.querySelector<HTMLElement>('[data-tab-workspace]');
+    if (!workspace || workspace.inert) return;
+    workspace.inert = true;
+    return () => { workspace.inert = false; };
+  }, [searchOpen, returnTo]);
+
   const startHistory=useCallback((pick?:HistoryPicker,restore?:HistoryReturn)=>{
     pendingNavigation.current=undefined;
     setPicker(pick);
@@ -576,7 +598,7 @@ export default memo(function GlobalSidebar({
   const [notificationOpen, setNotificationOpen] = useState(false);
   const notificationCenter = useNotificationCenter();
   const refreshNotificationCenter = notificationCenter.refresh;
-  const previousActiveTabIdRef = useRef(activeTab?.id ?? null);
+  const previousActiveTabRef = useRef(activeTab);
   const activeTabIdRef = useRef(activeTab?.id ?? null);
   activeTabIdRef.current = activeTab?.id ?? null;
   const resourceSurfaceInteractionGenerationRef = useRef(0);
@@ -899,19 +921,18 @@ export default memo(function GlobalSidebar({
   }, [closeFlyout, closeNotificationCenter]);
 
   useEffect(() => {
-    const activeTabId = activeTab?.id ?? null;
-    const previous = previousActiveTabIdRef.current;
-    previousActiveTabIdRef.current = activeTabId;
-    if (previous === activeTabId) return;
-    // App activates the candidate before ensuring its Sidecar. Keep the picker
-    // mounted until confirmation, including rollback of a newly appended Tab.
-    const opening = pendingNavigation.current;
-    const transitioning = opening && (
-      (activeTab?.view === 'chat' && opening.sessionId === activeTab.sessionId)
-      || !tabs.some(tab => tab.id === previous)
-    );
-    if (searchOpen && !transitioning) {
+    const previous = previousActiveTabRef.current;
+    previousActiveTabRef.current = activeTab;
+    if (previous?.id === activeTab?.id) return;
+    // A failed optimistic Tab can disappear even after the user dismissed the
+    // originating search and opened another. Its removal is not a manual switch.
+    const rollback = previous?.view === 'chat' && previous.sidecarConfigDisposition === 'pending'
+      && !tabs.some(tab => tab.id === previous.id);
+    const opening = pendingNavigation.current && activeTab?.view === 'chat'
+      && pendingNavigation.current.sessionId === activeTab.sessionId;
+    if (searchOpen && !opening && !rollback) {
       pendingNavigation.current = undefined;
+      searchOrigin.current = null;
       setSearchOpen(false);
     }
     closeFlyout();
@@ -1125,14 +1146,17 @@ export default memo(function GlobalSidebar({
     }
   }, [closeFlyout, onOpenWorkspace, touchProject]);
 
-  const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project, history?:HistoryReturn) => {
+  const handleOpenSession = useCallback(async (
+    session: SessionMetadata, project?: Project, history?: HistoryReturn, isCurrent?: () => boolean,
+  ) => {
     const sourceActiveTabId = activeTabIdRef.current;
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
     if (history) pendingNavigation.current = history;
     try {
       const opened = await onOpenSession(session, project);
       if (!opened) return false;
-      if (history && pendingNavigation.current === history) {
+      if (history && pendingNavigation.current === history && isCurrent?.()) {
+        searchOrigin.current = null;
         setReturnTo(history);
         setSearchOpen(false);
       }
@@ -1212,9 +1236,6 @@ export default memo(function GlobalSidebar({
     pendingNavigation.current = undefined;
     resourceSurfaceInteractionGenerationRef.current += 1;
     setSearchOpen(false);
-    // Dismissal returns to the trigger. Opening a session owns its own focus.
-    if (searchOrigin.current?.isConnected) searchOrigin.current.focus({ preventScroll: true });
-    searchOrigin.current = null;
     if (historyTagIntent) onHistoryTagIntentConsumed?.(historyTagIntent.id);
   }, [historyTagIntent, onHistoryTagIntentConsumed]);
 

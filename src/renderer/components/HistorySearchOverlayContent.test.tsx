@@ -221,7 +221,7 @@ describe('HistorySearchOverlayContent', () => {
         expect(row).toHaveFocus();
         await waitFor(()=>expect(mocks.window).toHaveBeenCalledOnce());
         fireEvent.doubleClick(row);
-        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({sessionId:session.id}));
+        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({sessionId:session.id}), expect.any(Function));
         fireEvent.change(field,{target:{value:'missing'}});
         expect(enterSearchMode()).toBe(field);
         expect(toolbar?.firstElementChild?.nextElementSibling).toBe(inputSlot);
@@ -318,7 +318,7 @@ describe('HistorySearchOverlayContent', () => {
         const field = enterSearchMode();
         fireEvent.change(field, { target: { value: `SessionID: ${session.id}` } });
         fireEvent.keyDown(field, { key: 'Enter' });
-        expect(onOpenSession).toHaveBeenCalledWith(session, undefined, expect.objectContaining({ sessionId: session.id }));
+        expect(onOpenSession).toHaveBeenCalledWith(session, undefined, expect.objectContaining({ sessionId: session.id }), expect.any(Function));
     });
 
     it.each([['speaker', 'ai'], ['recent', 'relevant']])('keeps Escape in history after choosing %s', async (triggerKey, optionKey) => {
@@ -417,6 +417,34 @@ describe('HistorySearchOverlayContent', () => {
         expect(enterSearchMode()).toHaveFocus();
     });
 
+    it('supersedes a slow open when the search changes or a child menu opens', async () => {
+        const finishes: Array<(ok: boolean) => void> = [];
+        const onOpenSession = vi.fn((..._args: unknown[]) => new Promise<boolean>(resolve => finishes.push(resolve)));
+        render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+            onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+        const field = enterSearchMode();
+        fireEvent.change(field, { target: { value: `SessionID: ${session.id}` } });
+        fireEvent.keyDown(field, { key: 'Enter' });
+        fireEvent.keyDown(field, { key: 'Enter' });
+        expect(onOpenSession).toHaveBeenCalledOnce();
+        fireEvent.change(field, { target: { value: '' } });
+        const row = screen.getByRole('button', { name: session.title });
+        fireEvent.doubleClick(row);
+        expect(onOpenSession).toHaveBeenCalledTimes(2);
+        const current = (i: number) => (onOpenSession.mock.calls[i][3] as () => boolean)();
+        expect(current(0)).toBe(false);
+        expect(current(1)).toBe(true);
+        finishes[0](false);
+        await onOpenSession.mock.results[0].value;
+        fireEvent.doubleClick(row);
+        expect(onOpenSession).toHaveBeenCalledTimes(2);
+        fireEvent.contextMenu(row);
+        expect(current(1)).toBe(false);
+        finishes[1](false);
+        await onOpenSession.mock.results[1].value;
+        expect(mocks.toast.error).not.toHaveBeenCalled();
+    });
+
     it('opens an exact ID without searching and handles Escape in order', () => {
         const onOpenSession = vi.fn(), onClose=vi.fn();
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
@@ -424,7 +452,7 @@ describe('HistorySearchOverlayContent', () => {
         const field=enterSearchMode();
         fireEvent.change(field,{target:{value: `SessionID: ${session.id}`}});
         fireEvent.keyDown(field,{key:'Enter'});
-        expect(onOpenSession).toHaveBeenCalledWith(session,project,expect.objectContaining({sessionId:session.id}));
+        expect(onOpenSession).toHaveBeenCalledWith(session,project,expect.objectContaining({sessionId:session.id}), expect.any(Function));
         expect(mocks.searchSessions).not.toHaveBeenCalled();
         fireEvent.keyDown(field,{key:'Escape'});
         expect(field).toHaveValue('');
@@ -454,7 +482,7 @@ describe('HistorySearchOverlayContent', () => {
         resolve({...page,hits:[{...base,messageId:'earlier',occurrenceCount:2}]});
         await waitFor(()=>expect(mocks.window).toHaveBeenCalledWith('/api/session/history-window',expect.objectContaining({around:'earlier'})));
         fireEvent.keyDown(row,{key:'Enter'});
-        expect(open).toHaveBeenCalledWith(session,project,expect.objectContaining({messageId:'earlier'}));
+        expect(open).toHaveBeenCalledWith(session,project,expect.objectContaining({messageId:'earlier'}), expect.any(Function));
     });
 
     it('keeps search offsets in the original snippet even when the browse preview strips Markdown', async () => {
@@ -496,7 +524,7 @@ describe('HistorySearchOverlayContent', () => {
         const row=await screen.findByRole('button',{name:session.title});
         expect(mocks.window).not.toHaveBeenCalled();
         fireEvent.doubleClick(row);
-        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({query:'Shared'}));
+        expect(onOpenSession).toHaveBeenCalledWith(session, project, expect.objectContaining({query:'Shared'}), expect.any(Function));
     });
 
     it('does not resurrect a deleted final-page result when the store prunes its tombstone', async () => {

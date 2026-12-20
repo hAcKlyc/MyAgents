@@ -1548,9 +1548,15 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send).toHaveBeenCalledOnce();
   });
 
-  it.each(["", "same text"])("distinguishes new references from an unconfirmed draft (%s)", async text => {
-    const original = { kind: "session" as const, sessionId: "earlier", title: "Earlier chat" };
-    const replacement = { ...original, sessionId: "later" };
+  it.each(["", "same text", "updated reply"])("distinguishes new references from an unconfirmed draft (%s)", async text => {
+    const source = { sessionId: "earlier", title: "Earlier chat" };
+    const original = text === "updated reply"
+      ? { ...source, kind: "message" as const, role: "assistant" as const, messageId: "answer",
+          fingerprint: "a".repeat(64), excerpt: "Stream" }
+      : { ...source, kind: "session" as const };
+    const replacement = original.kind === "message"
+      ? { ...original, fingerprint: "b".repeat(64), excerpt: "Stream finished" }
+      : { ...original, sessionId: "later" };
     render(<Harness metadata={ownedMetadata()} historyMessages={[{
       id: "lost", role: "user", timestamp: new Date(), deliveryStatus: "failed", deliveryUnconfirmed: true,
       content: text, desktopQuery: { visibleText: text, sessionQuotes: [original] },
@@ -1621,6 +1627,28 @@ describe("Chat execution selection (#685)", () => {
     expect(await screen.findByText("Earlier chat")).toBeVisible();
     expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
     expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a new draft alone when an already submitted launch fails late", async () => {
+    mocks.realPicker = true;
+    let fail!: () => void;
+    mocks.send.mockImplementationOnce((...args) => {
+      args[14]?.();
+      return new Promise<boolean>(resolve => { fail = () => resolve(false); });
+    });
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    const consumed = vi.fn();
+    const view = render(<Harness source="managed-provider" initialMessage={initialMessage} onInitialMessageConsumed={consumed} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    const composer = view.container.querySelector("textarea")!;
+    fireEvent.change(composer, { target: { value: "Next draft" } });
+    await act(async () => fail());
+    expect(composer).toHaveValue("Next draft");
+    expect(screen.queryByText("Earlier chat")).toBeNull();
+    expect(consumed).toHaveBeenCalledOnce();
   });
 
   it("waits for the launch runtime source, then sends once without waiting for metadata", async () => {

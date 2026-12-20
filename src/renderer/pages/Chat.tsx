@@ -540,7 +540,9 @@ function draftIdentity(
   reply: AsyncQuestionReply | undefined,
 ) {
   return JSON.stringify([
-    query?.sessionQuotes?.map(quoteIdentity) ?? [],
+    // Editor deduplication uses the range alone. Resending must also match
+    // the source revision that passed validation, including streaming replies.
+    query?.sessionQuotes?.map(q => [quoteIdentity(q), q.kind === 'session' ? null : q.fingerprint]) ?? [],
     images?.map(image => image.id) ?? [],
     query?.agentMentions ?? [],
     query?.primaryContext, query?.requiredSystemSkill, reply,
@@ -2475,8 +2477,9 @@ export default function Chat({
       // Match the MCP set used to warm the launcher's Session.
       mcpEnabledServers: launchMessage.mcpEnabledServers,
     };
-    let restoreSchedule = true;
     const autoSend = async () => {
+      let restoreSchedule = true;
+      let submitted = false;
       try {
         const launcherMcp = launchMessage.mcpEnabledServers;
         // System CLIs read their tool selection from the Session created by App.
@@ -2608,7 +2611,7 @@ export default function Chat({
             launchTurnEffort,
             inputUsesExternalRuntimeControls ? undefined : providerRoute,
             launchMessage.requiredSystemSkill, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
-            undefined, startupClientRequestId, undefined, launchMessage.sessionQuotes,
+            undefined, startupClientRequestId, () => { submitted = true; }, launchMessage.sessionQuotes,
           );
           if (admitted === false) throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
         }
@@ -2625,10 +2628,13 @@ export default function Chat({
           setLauncherMcpFallbackRevision((revision) => revision + 1);
         }
         dismissStartupOverlay();
-        // PRD 0.2.7 §4.5 failure recovery: restore the launcher draft (text /
-        // images / cron config) into the chat input so the user can retry
-        // without losing what they typed. Pre-PRD-0.2.7 the toast just said
-        // "请重试" while the textarea was empty, silently dropping the draft.
+        // Once the Tab owns the message, its failed row is the retry surface.
+        // A delayed receipt must never replace the user's next draft.
+        if (submitted) {
+          onInitialMessageConsumedRef.current?.();
+          return;
+        }
+        // Before handoff the launcher draft is still the only retryable copy.
         try {
           chatInputRef.current?.setValue(launchMessage.text, {
             agentMentions: launchMessage.agentMentions,
@@ -4358,10 +4364,14 @@ export default function Chat({
   // Auto-focus input when Tab becomes active
   useEffect(() => {
     if (isActive && inputRef.current) {
-      // Small delay to ensure DOM is ready
-      setTimeout(() => {
-        inputRef.current?.focus();
+      // Do not take focus back after a dialog or a new control claimed it.
+      const previous = document.activeElement;
+      const timer = setTimeout(() => {
+        if (document.activeElement === previous || document.activeElement === document.body) {
+          inputRef.current?.focus();
+        }
       }, 50);
+      return () => clearTimeout(timer);
     }
   }, [isActive]);
 

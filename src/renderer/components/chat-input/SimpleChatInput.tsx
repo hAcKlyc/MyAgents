@@ -1519,6 +1519,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           {/* Textarea area */}
           <div ref={textareaWrapperRef} className="relative px-4 pt-3">
             <textarea
+              data-chat-composer
               ref={textareaRef}
               value={inputValue}
               // Bug #123: lock the textarea while the repetition-warning

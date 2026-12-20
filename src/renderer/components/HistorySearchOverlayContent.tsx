@@ -41,7 +41,7 @@ interface HistorySearchOverlayContentProps {
   projects: Project[];
   /** Inactive and hidden entries also count when resolving a legacy path. */
   workspaceCatalog?: Project[];
-  onOpenSession: (session: SessionMetadata, project?: Project, restore?: HistoryReturn) => void | Promise<boolean>;
+  onOpenSession: (session: SessionMetadata, project: Project | undefined, restore: HistoryReturn, isCurrent: () => boolean) => void | Promise<boolean>;
   picker?: HistoryPicker;
   restore?: HistoryReturn;
   onRenameSession: (sessionId: string, title: string) => Promise<SessionMetadata | null>;
@@ -206,7 +206,8 @@ export default memo(function HistorySearchOverlayContent({
   const restoring = useRef(restore);
   const remembered = useRef({ top: 0, scope: '' });
   const scrollTop = useRef(restore?.scrollTop ?? 0);
-  const opening = useRef(false);
+  const pending = useRef(0);
+  const opening = useRef<number | undefined>(undefined);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<VirtuosoHandle>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -391,10 +392,12 @@ export default memo(function HistorySearchOverlayContent({
     }
   }
   async function open(row: Row, ordinary = false) {
-    if (opening.current) return;
+    if (opening.current === pending.current) return;
     if (!ordinary && choice?.id === row.session.id && (choice.pos || choice.expectedMessageId) && !choice.resolved)
       return;
-    opening.current = true;
+    const attempt = ++pending.current;
+    opening.current = attempt;
+    const isCurrent = () => pending.current === attempt;
     const match = ordinary ? undefined : choice?.id === row.session.id ? (choice.resolved ?? row.hit) : row.hit;
     const proof = match?.evidence?.[0];
     try {
@@ -409,21 +412,14 @@ export default memo(function HistorySearchOverlayContent({
         fingerprint: proof?.fingerprint,
         evidence: match?.evidence?.map(({ messageId, fingerprint }) => ({ messageId, fingerprint })),
         terms: proof?.terms,
-      });
-      if (result === false) toast.error(t('historyOverlay.openFailed'));
+      }, isCurrent);
+      if (result === false && isCurrent()) toast.error(t('historyOverlay.openFailed'));
     } catch {
-      toast.error(t('historyOverlay.openFailed'));
+      if (isCurrent()) toast.error(t('historyOverlay.openFailed'));
     } finally {
-      opening.current = false;
+      if (opening.current === attempt) opening.current = undefined;
     }
   }
-  const pending = useRef(0);
-  useEffect(
-    () => () => {
-      pending.current++;
-    },
-    [key, choice?.id, choice?.pos],
-  );
   async function quote(q: SessionQuote) {
     if (!picker || q.sessionId !== selected?.session.id) return;
     const attempt = ++pending.current;
@@ -524,6 +520,11 @@ export default memo(function HistorySearchOverlayContent({
   if (contextMenu && (!menuSession || isSessionDeleted(contextMenu.sessionId))) setContextMenu(null);
   const childId = pendingDeleteSession?.id ?? statsSession?.id ?? contextMenu?.sessionId;
   const childLayerOpen = childId !== undefined;
+  // Invalidate both delayed opens and quote verification when the user moves
+  // on. Resolving the current preview in place must not cancel its own open.
+  useLayoutEffect(() => () => {
+    pending.current++;
+  }, [key, choice?.id, choice?.pos, selected?.session.id, drill, childId]);
   // WebKit can leave focus on the document even when a click changes nothing.
   function recoverFocus() {
     if (document.activeElement === document.body && window.getSelection()?.isCollapsed) {
