@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { forwardRef, useImperativeHandle } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,12 +57,14 @@ vi.mock('@/components/SimpleChatInput', () => ({
     SimpleChatInputHandle,
     {
       active?: boolean;
+      onSend: (text: string) => unknown;
+      cronModeEnabled?: boolean;
       historyQuoteMode?: 'personal' | 'shared';
       onSlashAction?: (name: string) => void;
       showBuiltinSdkSlashCommands?: boolean;
     }
   >(function SimpleChatInputMock(
-    { active, historyQuoteMode, onSlashAction, showBuiltinSdkSlashCommands },
+    { active, historyQuoteMode, onSlashAction, showBuiltinSdkSlashCommands, onSend, cronModeEnabled },
     _ref,
   ) {
     useImperativeHandle(_ref, () => simpleInputHandle, []);
@@ -70,10 +72,11 @@ vi.mock('@/components/SimpleChatInput', () => ({
       <div
         data-testid="launcher-input"
         data-active={String(active)}
+        data-scheduled={String(cronModeEnabled)}
         data-quote-mode={historyQuoteMode}
         data-show-builtin-sdk-commands={String(showBuiltinSdkSlashCommands)}
       >
-        input
+        <button type="button" onClick={() => onSend("Scheduled")}>submit draft</button>
         <button type="button" onClick={() => onSlashAction?.('goal')}>
           open goal
         </button>
@@ -111,7 +114,7 @@ vi.mock('@/components/cron/CronTaskSettingsModal', () => ({
     onConfirm,
   }: {
     isOpen: boolean;
-    onConfirm: (config: { taskKind: string }) => void;
+    onConfirm: (config: { taskKind: string; executionTarget: string }) => void;
     initialConfig?: { taskKind?: string };
   }) =>
     isOpen ? (
@@ -119,7 +122,7 @@ vi.mock('@/components/cron/CronTaskSettingsModal', () => ({
         data-testid="cron-settings"
         data-task-kind={initialConfig?.taskKind}
       >
-        <button type="button" onClick={() => onConfirm({ taskKind: 'cron' })}>stage schedule</button>
+        <button type="button" onClick={() => onConfirm({ taskKind: 'cron', executionTarget: 'new_task' })}>stage schedule</button>
       </div>
     ) : null,
 }));
@@ -251,6 +254,19 @@ describe('BrandSection', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('keeps a rejected schedule and unstages it after creation', async () => {
+    const onSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    renderBrandSection({ onSend });
+    fireEvent.click(screen.getByText('open goal'));
+    fireEvent.click(screen.getByText('stage schedule'));
+    const input = screen.getByTestId('launcher-input');
+    fireEvent.click(screen.getByText('submit draft'));
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    expect(input).toHaveAttribute('data-scheduled', 'true');
+    fireEvent.click(screen.getByText('submit draft'));
+    await waitFor(() => expect(input).toHaveAttribute('data-scheduled', 'false'));
   });
 
   it('prevents replacing a quoted draft with a prompt-only schedule', () => {

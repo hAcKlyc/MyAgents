@@ -483,7 +483,12 @@ export default memo(function BrandSection({
             executionTarget: stagedCron.executionTarget,
           }
         : undefined;
-      return onSend(text, images, cron, context);
+      const result = onSend(text, images, cron, context);
+      if (cron?.taskKind !== 'cron' || cron.executionTarget !== 'new_task') return result;
+      return Promise.resolve(result).then(accepted => {
+        if (accepted === true) setStagedCron(current => current === stagedCron ? null : current);
+        return accepted;
+      });
     },
     [onSend, recordingBusy, stagedCron],
   );

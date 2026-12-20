@@ -1886,7 +1886,11 @@ export default function TabProvider({
       console.log(
         `[TabProvider ${tabId}] adoptMigratedSession: ${previousSessionId?.slice(0, 8) ?? 'none'} → ${newSessionId.slice(0, 8)}`,
       );
-      clearNewConversationProjection();
+      const source = options?.expectedSourceSessionId;
+      if (source && previousSessionId !== source && previousSessionId !== newSessionId) return false;
+      // A config change can materialize the current draft without sending it.
+      // Preserve its receipts and retry rows just like an SSE-native birth.
+      if (options?.newConversation || !source || !isPendingSessionId(source)) clearNewConversationProjection();
 
       const relabeledAttachment = Boolean(
         sseRef.current?.isActive() &&
@@ -6164,9 +6168,6 @@ export default function TabProvider({
           row.id !== retryFailedMessageId || row.deliveryStatus !== 'failed',
         ));
       }
-      const sendRestoreToken = liveRevisionFenceRef.current.restoreToken;
-      const stillTargetsConversation = () => currentSessionIdRef.current === sessionIdForSend ||
-        (!!sessionIdForSend && isPendingSessionId(sessionIdForSend) && liveRevisionFenceRef.current.restoreToken === sendRestoreToken);
       const pendingMessage: Message = {
         id: `pending-send-${clientRequestId}`, role: 'user', content: trimmed,
         timestamp: new Date(), metadata: { source: 'desktop', clientRequestId },
@@ -6224,7 +6225,20 @@ export default function TabProvider({
           : { providerEnv: providerEnv ?? 'subscription' }),
       };
 
+      // Reconnecting can replace a history snapshot without replacing this send.
+      // Only a conversation change retires its outstanding receipts.
       queueReceiptsRef.current.set(clientRequestId, false);
+      const ownsReceipt = () => isMountedRef.current && queueReceiptsRef.current.has(clientRequestId);
+      const confirmedBySession = () => {
+        if (hasCanonicalRow()) return true;
+        if (!queueReceiptsRef.current.get(clientRequestId)) return false;
+        // An exact queue event proves admission even if HTTP failed. A
+        // started or cancelled item must not reappear as a failed retry.
+        setPendingDesktopMessages(rows => rows.filter(row => row.id !== pendingMessage.id));
+        if (pendingAttachmentsRef.current === attachments) pendingAttachmentsRef.current = null;
+        if (!localQueueId) setIsLoading(isSessionActiveRef.current || isStreamingRef.current);
+        return true;
+      };
       const admission = postJson<{
         success: boolean;
         agentMentionsNeedReselect?: boolean;
@@ -6238,7 +6252,7 @@ export default function TabProvider({
         canForceExecute?: boolean;
       }>('/chat/send', sendPayload)
         .then((response) => {
-          if (!isMountedRef.current || !stillTargetsConversation()) return false;
+          if (!ownsReceipt()) return false;
           if (response.success) {
             if (response.agentMentionsNeedReselect) setSystemNotice({ kind: 'agent-mention', level: 'warning', message: appText('tabProvider.agentMentionsNeedReselect') });
             trackTabEvent('message_send', {
@@ -6351,17 +6365,10 @@ export default function TabProvider({
               );
             }
           } else {
+            if (localQueueId) setQueuedMessages(rows => rows.filter(row => row.queueId !== localQueueId));
+            if (confirmedBySession()) return true;
             retainFailedSend();
-            // Backend rejected: queue full, validation error, etc.
-            console.error(
-              `[TabProvider ${tabId}] Send rejected:`,
-              response.error,
-            );
-            if (localQueueId) {
-              setQueuedMessages((prev) =>
-                prev.filter((q) => q.queueId !== localQueueId),
-              );
-            }
+            console.error(`[TabProvider ${tabId}] Send rejected:`, response.error);
             setAgentError(response.error ?? appText('tabProvider.sendFailed'));
             pendingAttachmentsRef.current = null;
             if (!isSessionActiveRef.current && !isStreamingRef.current) {
@@ -6371,12 +6378,9 @@ export default function TabProvider({
           return response.success;
         })
         .catch((error) => {
-          if (!isMountedRef.current) return false;
+          if (!ownsReceipt()) return false;
           if (localQueueId) setQueuedMessages(rows => rows.filter(row => row.queueId !== localQueueId));
-          if (!stillTargetsConversation()) return false;
-          // A canonical replay can resolve a response loss. Otherwise even a
-          // busy send needs an identity-bearing failed row after its pill retires.
-          if (hasCanonicalRow()) return true;
+          if (confirmedBySession()) return true;
           const rejectedBoundary = error instanceof Error && error.message === NATIVE_RESUME_BOUNDARY_MESSAGE;
           retainFailedSend(!rejectedBoundary);
           console.error(`[TabProvider ${tabId}] Send message failed:`, error);

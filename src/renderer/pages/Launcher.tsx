@@ -54,7 +54,7 @@ import {
   getAgentById,
 } from '@/config/services/agentConfigService';
 import { persistInputOptionChange } from '@/api/persistInputOption';
-import { createCronTask, startCronTask } from '@/api/cronTaskClient';
+import { createAndStartCronTask } from '@/api/cronTaskClient';
 import type {
   RuntimePermissionMode,
 } from '../../shared/types/runtime';
@@ -968,22 +968,8 @@ export default function Launcher({
       setLaunchingProjectId(selectedWorkspace.id);
       touchProject(selectedWorkspace.id).catch(() => {});
 
-      // Bug 1 fix — "新开对话" launcher cron should NOT pop a chat tab.
-      // The modal's promise to the user: "创建独立定时任务，不占用当前对话".
-      // Chat.tsx already has the in-chat equivalent (line ~2056: when
-      // `executionTarget === 'new_task'` it creates a standalone task and
-      // toasts "定时任务已创建" instead of dispatching as a chat message).
-      // Mirror that behavior here so the launcher path honors the same
-      // user-visible promise.
-      //
-      // Path:
-      //   1. createCronTask with a freshly-minted standalone session id
-      //      (matches `cron-standalone-<uuid>` convention from Chat.tsx)
-      //   2. startCronTask (persists running and arms the scheduler)
-      //   3. toast + clear loading; stay on launcher
-      // Failure → fall through to the regular tab-launch path so the user
-      // doesn't lose their input — same recovery contract Chat.tsx
-      // autoSend uses.
+      // Stay on the launcher for standalone schedules. A persisted task owns
+      // the prompt even when its scheduler could not start.
       if (cron?.taskKind === 'cron' && cron.executionTarget === 'new_task') {
         try {
           const standaloneSessionId = `cron-standalone-${crypto.randomUUID()}`;
@@ -1011,7 +997,7 @@ export default function Launcher({
             effectiveLauncherPermissionMode,
             cronExecution.runtime ?? launcherRuntime,
           );
-          const created = await createCronTask({
+          const created = await createAndStartCronTask({
             workspacePath: selectedWorkspace.path,
             sessionId: standaloneSessionId,
             prompt: text,
@@ -1032,14 +1018,16 @@ export default function Launcher({
             // launcher's MCP selection initializes its first Session.
             mcpEnabledServers: launcherWorkspaceMcpEnabled,
           });
-          await startCronTask(created.id);
+          if (created.error) {
+            toastRef.current.error(t('task:dispatch.toast.startFailed', { message: created.error }));
+            return true;
+          }
           track('launcher_cron_create_standalone', {
             interval_minutes: cron.intervalMinutes,
             schedule_kind: cron.schedule.kind,
           });
           toastRef.current.success(t('toasts.standaloneCronCreated'));
-          setLaunchingProjectId(null);
-          return;
+          return true;
         } catch (err) {
           console.error(
             '[Launcher] Failed to create standalone cron task:',
@@ -1050,8 +1038,9 @@ export default function Launcher({
               message: err instanceof Error ? err.message : String(err),
             }),
           );
+          return false;
+        } finally {
           setLaunchingProjectId(null);
-          return;
         }
       }
 

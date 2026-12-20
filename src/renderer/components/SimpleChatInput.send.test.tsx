@@ -28,6 +28,7 @@ const workspaceMocks = vi.hoisted(() => ({
     isAvailable: true,
     importBase64Files: vi.fn(),
     copyPaths: vi.fn(),
+    deleteFile: vi.fn(),
     addGitignore: vi.fn(),
     prepareUserImageAttachments: vi.fn(),
     searchFiles: vi.fn(),
@@ -382,9 +383,26 @@ describe('SimpleChatInput send paths', () => {
     expect(ref.current!.getQueryContext()).toEqual({ agentMentions: [], primaryContext, requiredSystemSkill });
   });
 
-  it('drops restored and still importing images on conversation change in the same workspace', async () => {
+  it.each(['conversation', 'project', 'sent', 'unchanged'])('only undoes an upload in its original draft (%s)', async scope => {
     const ref = createRef<SimpleChatInputHandle>();
-    const onSend = renderInput({ ref, workspacePath: '/workspace', sessionId: 'prepared-session' });
+    renderInput({ ref, workspacePath: '/workspace' });
+    workspaceMocks.service.deleteFile.mockClear();
+    await act(async () => { await ref.current!.processDroppedFilePaths!(['/tmp/report.pdf']); });
+    const input = screen.getByRole('textbox');
+    expect(ref.current!.getCurrentValue()).toContain('report.pdf');
+    act(() => {
+      if (scope === 'project') ref.current!.clearWorkspaceBoundDraft();
+      if (scope === 'conversation') ref.current!.clearQueryContext();
+      if (scope === 'sent') fireEvent.keyDown(input, { key: 'Enter' });
+    });
+    await act(async () => { fireEvent.keyDown(input, { key: 'z', metaKey: true }); });
+    expect(workspaceMocks.service.deleteFile).toHaveBeenCalledTimes(scope === 'unchanged' ? 1 : 0);
+  });
+
+  it.each(['conversation', 'project'] as const)('drops restored and still importing images on %s change at the same path', async scope => {
+    const ref = createRef<SimpleChatInputHandle>();
+    const onSend = renderInput({ ref, mode: scope === 'project' ? 'launcher' : 'chat',
+      workspacePath: '/workspace', sessionId: 'prepared-session' });
     const image = { id: 'old', name: 'old.png', mimeType: 'image/png', sizeBytes: 5,
       relativePath: 'pending-tab/old.png' };
     act(() => {
@@ -400,7 +418,10 @@ describe('SimpleChatInput send paths', () => {
     expect(workspaceMocks.service.prepareUserImageAttachments).toHaveBeenCalledWith({
       sessionId: 'prepared-session', paths: ['/tmp/late.png'],
     });
-    act(() => ref.current!.clearQueryContext());
+    act(() => {
+      if (scope === 'project') ref.current!.clearWorkspaceBoundDraft();
+      else ref.current!.clearQueryContext();
+    });
     await act(async () => {
       pending.resolve({ attachments: [{ ...image, id: 'late', relativePath: 'prepared-session/late.png' }], errors: [] });
       await importing;

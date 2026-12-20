@@ -161,7 +161,16 @@ export function useCronTask(options: UseCronTaskOptions) {
       executionNumber: undefined,
       error: null,
     });
-  }, [setState]);
+    // A launcher draft can move back out of the composer on a conflict.
+    // Never withdraw a persisted Task or a replacement draft.
+    const staged = stateRef.current.config;
+    return () => {
+      const current = stateRef.current;
+      if (current.config !== staged || current.task || current.isStarting) return false;
+      setState(initialState);
+      return true;
+    };
+  }, [setState, stateRef]);
 
   // Disable cron mode (cancel before starting)
   const disableCronMode = useCallback(() => {

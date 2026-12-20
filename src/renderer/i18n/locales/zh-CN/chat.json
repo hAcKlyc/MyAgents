@@ -1183,6 +1183,7 @@
       "previewWorkspaceUnavailable": "无法打开预览：工作区文件服务不可用",
       "previewUnsupportedType": "这个文件类型暂不支持 MyAgents 预览",
       "previewOpenFailed": "打开文件预览失败",
+      "launchDraftPending": "首条消息未发送。请先发送或清空当前草稿，再恢复首条消息。",
       "autoSendRestoredDraft": "发送失败，已恢复草稿，请重试",
       "skillSyncedToGlobal": "已同步至全局技能",
       "syncFailed": "同步失败",

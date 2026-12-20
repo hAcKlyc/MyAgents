@@ -1183,6 +1183,7 @@
       "previewWorkspaceUnavailable": "Cannot open preview because the workspace file service is unavailable.",
       "previewUnsupportedType": "This file type is not supported by MyAgents preview yet.",
       "previewOpenFailed": "Failed to open file preview.",
+      "launchDraftPending": "The first message failed to send. Send or clear the current draft before restoring it.",
       "autoSendRestoredDraft": "Send failed. Your draft was restored; please try again.",
       "skillSyncedToGlobal": "Synced to global Skills.",
       "syncFailed": "Sync failed",

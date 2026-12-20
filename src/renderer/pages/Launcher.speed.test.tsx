@@ -6,7 +6,7 @@ import Launcher from './Launcher';
 
 const mocks = vi.hoisted(() => ({
   input: undefined as ComponentProps<typeof BrandSection> | undefined,
-  patch: vi.fn(), warning: vi.fn(), info: vi.fn(),
+  patch: vi.fn(), warning: vi.fn(), info: vi.fn(), error: vi.fn(), success: vi.fn(), create: vi.fn(),
   workspace: { id: 'project', path: '/workspace', agentId: 'agent' },
   agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' } },
 }));
@@ -26,7 +26,8 @@ vi.mock('@/hooks/useSystemCliUpdates', () => ({ useSystemCliUpdates: () => ({}) 
 vi.mock('@/hooks/useRuntimeDetections', () => ({ useRuntimeDetections: () => ({ detections: {} }) }));
 vi.mock('@/hooks/useRuntimeModelCatalog', () => ({ useRuntimeModelCatalog: () => ({ models: [{ value: 'slow', displayName: 'Slow', serviceTiers: [] }] }) }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
-vi.mock('@/components/Toast', () => ({ useToast: () => ({ warning: mocks.warning, info: mocks.info }) }));
+vi.mock('@/components/Toast', () => ({ useToast: () => mocks }));
+vi.mock('@/api/cronTaskClient', () => ({ createAndStartCronTask: mocks.create }));
 vi.mock('@/config/services/agentConfigService', () => ({
   patchAgentConfig: mocks.patch, getAgentById: () => mocks.agent, patchAgentProjectConfig: vi.fn(),
 }));
@@ -34,6 +35,26 @@ vi.mock('@/config/configService', () => ({
   getAllMcpServers: async () => [], getEnabledMcpServerIds: async () => [],
   isImageUnderstandingSelectionAvailable: () => false, resolveProvider: () => undefined,
 }));
+
+it.each(['rejected', 'stopped', 'started'])('consumes a standalone schedule only after creation (%s)', async outcome => {
+  mocks.create.mockClear();
+  mocks.error.mockClear();
+  if (outcome === 'rejected') mocks.create.mockRejectedValueOnce(new Error('write failed'));
+  else mocks.create.mockResolvedValueOnce({ task: { id: 'created' }, error: outcome === 'stopped' ? 'scheduler failed' : null });
+  const launch = vi.fn();
+  render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
+    onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+  await act(async () => {
+    const accepted = await mocks.input?.onSend('scheduled', undefined, {
+      taskKind: 'cron', executionTarget: 'new_task', schedule: { kind: 'every', minutes: 10 },
+      intervalMinutes: 10, runMode: 'new_session', endConditions: { aiCanExit: true }, notifyEnabled: false,
+    });
+    expect(accepted).toBe(outcome !== 'rejected');
+  });
+  expect(mocks.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: 'scheduled', runMode: 'new_session' }));
+  expect(mocks.error).toHaveBeenCalledTimes(outcome === 'started' ? 0 : 1);
+  expect(launch).not.toHaveBeenCalled();
+});
 
 describe('Launcher Codex speed handoff', () => {
   it('warns if a model change resets speed for this launch but fails to save the defaults', async () => {

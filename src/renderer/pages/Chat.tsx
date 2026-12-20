@@ -2363,6 +2363,8 @@ export default function Chat({
   // Auto-send initial message from Launcher
   const initialMessageConsumedRef = useRef(false);
   const currentLaunchMessageRef = useRef(initialMessage);
+  const [pendingRecovery, setPendingRecovery] = useState<{ message: InitialMessage; restore: () => void }>();
+  if (pendingRecovery && pendingRecovery.message !== initialMessage) setPendingRecovery(undefined);
   useLayoutEffect(() => {
     currentLaunchMessageRef.current = initialMessage;
     if (!initialMessage) {
@@ -2490,6 +2492,7 @@ export default function Chat({
     };
     const autoSend = async () => {
       let restoreSchedule = true;
+      let withdrawSchedule: (() => boolean) | undefined;
       let submitted = false;
       try {
         const launcherMcp = launchMessage.mcpEnabledServers;
@@ -2601,7 +2604,7 @@ export default function Chat({
         // The first render has no cron state yet. Start from the actual
         // launcher draft, just as we do for the first model selection.
         if (launchSchedule) {
-          enableCronMode(launchSchedule);
+          withdrawSchedule = enableCronMode(launchSchedule);
           // The hook now owns the draft, including a durable task whose
           // scheduler failed to start. Restaging it would clear that identity.
           restoreSchedule = false;
@@ -2651,24 +2654,33 @@ export default function Chat({
           onInitialMessageConsumedRef.current?.();
           return;
         }
-        // Before handoff the launcher draft is still the only retryable copy.
-        try {
-          chatInputRef.current?.setValue(launchMessage.text, {
+        // The launcher still owns this message. Defer recovery if a newer
+        // draft occupies the composer, and recheck on each explicit restore.
+        const restore = () => {
+          if (!ownsLaunch()) return;
+          const input = chatInputRef.current;
+          const context = input?.getQueryContext();
+          if (input?.getCurrentValue() || input?.getImages().length || context?.sessionQuotes?.length ||
+              context?.primaryContext || context?.requiredSystemSkill || goalDraftConfigRef.current ||
+              (restoreSchedule && cronStateRef.current.isEnabled && !cronStateRef.current.task)) {
+            if (withdrawSchedule?.()) restoreSchedule = true;
+            setPendingRecovery({ message: launchMessage, restore });
+            toastRef.current.warning(tRef.current('shell.toasts.launchDraftPending'));
+            return;
+          }
+          input?.setValue(launchMessage.text, {
             agentMentions: launchMessage.agentMentions,
             primaryContext: launchMessage.primaryContext,
             requiredSystemSkill: launchMessage.requiredSystemSkill,
             sessionQuotes: launchMessage.sessionQuotes,
           });
-          if (launchMessage.images && launchMessage.images.length > 0) {
-            chatInputRef.current?.setImages(launchMessage.images);
-          }
+          if (launchMessage.images?.length) input?.setImages(launchMessage.images);
           if (launchSchedule && restoreSchedule) enableCronMode(launchSchedule);
-        } catch (restoreErr) {
-          // Restore is best-effort; don't double-fail the user.
-          console.warn('[Chat] failed to restore launcher draft:', restoreErr);
-        }
-        onInitialMessageConsumedRef.current?.();
-        toast.error(tRef.current('shell.toasts.autoSendRestoredDraft'));
+          setPendingRecovery(undefined);
+          onInitialMessageConsumedRef.current?.(launchMessage);
+          toastRef.current.error(tRef.current('shell.toasts.autoSendRestoredDraft'));
+        };
+        restore();
       }
     };
     void autoSend();
@@ -2700,6 +2712,7 @@ export default function Chat({
     });
     const adopted = await adoptMigratedSession(result.sessionId, {
       sidecarAlreadyMigrated: true,
+      expectedSourceSessionId: sessionId,
     });
     if (!adopted)
       throw new Error(`Failed to adopt Goal session ${result.sessionId}.`);
@@ -3326,6 +3339,7 @@ export default function Chat({
       });
       const adopted = await adoptMigratedSession(result.sessionId, {
         sidecarAlreadyMigrated: true,
+        expectedSourceSessionId: sessionId,
       });
       if (!adopted) {
         throw new Error(
@@ -4896,7 +4910,7 @@ export default function Chat({
         toastRef.current.warning(t('launcher:toasts.quoteWithSchedule'));
         return false;
       }
-      if (!retryFailedMessageId) {
+      if (!retryFailedMessageId && !schedule) {
         const uncertain = messagesRef.current.find(message =>
           message.role === 'user' && message.deliveryUnconfirmed && message.content === text.trim() &&
           draftIdentity(restoreQueryContext(message.desktopQuery), message.attachments, message.asyncQuestionReply) ===
@@ -6809,6 +6823,15 @@ export default function Chat({
                 diagnostics={runtimeDiagnostics}
                 onDiagnose={handleDiagnoseRuntimeDiagnostics}
               />
+
+              {pendingRecovery && (
+                <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-sm text-[var(--ink)]">
+                  <span>{t('shell.toasts.launchDraftPending')}</span>
+                  <button type="button" className="shrink-0 underline" onClick={pendingRecovery.restore}>
+                    {t('discussionRecovery.restore')}
+                  </button>
+                </div>
+              )}
 
               {discussionId && <TaskDiscussionRecovery discussionId={discussionId} messages={historyMessages} active={!showStartupOverlay || !!agentError || !!startupError} onRetryStartup={startupError ? onRetryStartup : undefined} onRestore={input => {
                 initialMessageConsumedRef.current = true;

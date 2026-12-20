@@ -389,6 +389,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Undo stack for file reference insertions
   const undoStack = useUndoStack({ maxSize: 20 });
+  // Undo also deletes the copied file through the current workspace service.
+  const { clear: clearUploadUndo } = undoStack;
 
   // Ref for latest inputValue (for stable insertReferences callback)
   const inputValueRef = useRef(inputValue);
@@ -931,6 +933,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     clearQueryContext: () => {
       draftGeneration.current++;
       invalidateImports();
+      clearUploadUndo();
       setImages([]);
       setSessionQuotes([]);
       setAgentMentions([]);
@@ -940,7 +943,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
     clearWorkspaceBoundDraft: () => {
-      draftGeneration.current++;setSessionQuotes([]);
+      draftGeneration.current++;
+      invalidateImports();
+      clearUploadUndo();
+      setSessionQuotes([]);
       // Match `@<path>` tokens that target the workspace-managed `myagents_files/`
       // upload directory. Plain typed `@something` (not workspace-tied) survives.
       // Trailing whitespace after the token is also consumed (`\s*`) so a
@@ -960,7 +966,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1142,6 +1148,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       const clearSubmittedDraft = () => {
         if (submitted) return;
         submitted = true;
+        clearUploadUndo();
         if (inputValueRef.current === inputValue) {
           setInputValue('');
           setAgentMentions([]);
@@ -1166,7 +1173,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path

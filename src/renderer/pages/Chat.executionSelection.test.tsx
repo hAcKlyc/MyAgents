@@ -1542,6 +1542,39 @@ describe("Chat execution selection (#685)", () => {
     }
   });
 
+  it("keeps an uncommitted schedule with the original prompt during a draft conflict", async () => {
+    mocks.realPicker = true;
+    const { useCronTask } = await import("@/hooks/useCronTask");
+    const real = await vi.importActual<typeof import("@/hooks/useCronTask")>("@/hooks/useCronTask");
+    const client = await import("@/api/cronTaskClient");
+    let reject!: (error: Error) => void;
+    const create = vi.spyOn(client, "createAndStartCronTask").mockImplementationOnce(
+      () => new Promise((_, fail) => { reject = fail; }),
+    );
+    const cron = { taskKind: "cron" as const, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "single_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    try {
+      await vi.mocked(useCronTask).withImplementation(real.useCronTask, async () => {
+        const view = render(<Harness initialMessage={initialMessage} />);
+        await waitFor(() => expect(reject).toBeDefined());
+        const composer = view.container.querySelector("textarea")!;
+        fireEvent.change(composer, { target: { value: "Later draft" } });
+        await act(async () => reject(new Error("not created")));
+        expect(composer).toHaveValue("Later draft");
+        expect(mocks.input?.cronModeEnabled).toBe(false);
+        fireEvent.change(composer, { target: { value: "" } });
+        fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") }));
+        expect(composer).toHaveValue(initialMessage.text);
+        expect(mocks.input?.cronModeEnabled).toBe(true);
+        expect(mocks.input?.cronConfig).toMatchObject({ taskKind: "cron", intervalMinutes: 10 });
+        expect(create).toHaveBeenCalledOnce();
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
   it.each(["goal", "cron"] as const)("starts a launcher %s without relying on the next render", async taskKind => {
     const cron = { taskKind, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
       runMode: "single_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
@@ -1655,6 +1688,54 @@ describe("Chat execution selection (#685)", () => {
     expect(await screen.findByText("Earlier chat")).toBeVisible();
     expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
     expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("recovers the original launcher draft without overwriting later edits", async () => {
+    mocks.realPicker = true;
+    const { loadAppConfig } = await import("@/config/configService");
+    let reject!: (error: Error) => void;
+    vi.mocked(loadAppConfig).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const initialMessage = { ...launchMessage(), mcpEnabledServers: ["slow"],
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Original quote" }],
+      images: [{ id: "launch-image", file: new File([], "launch.png", { type: "image/png" }), preview: "launch.png" }],
+    };
+    function Owner() {
+      const [launch, setLaunch] = useState<InitialMessage | undefined>(initialMessage);
+      return <Harness initialMessage={launch} onInitialMessageConsumed={() => setLaunch(undefined)} />;
+    }
+    const view = render(<Owner />);
+    await waitFor(() => expect(reject).toBeDefined());
+    const composer = view.container.querySelector("textarea")!;
+    expect(composer.readOnly).toBe(false);
+    fireEvent.change(composer, { target: { value: "Later draft" } });
+    await act(async () => reject(new Error("config unavailable")));
+    const restore = screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+    fireEvent.click(restore);
+    expect(composer).toHaveValue("Later draft");
+    expect(screen.queryByText("Original quote")).toBeNull();
+    fireEvent.change(composer, { target: { value: "" } });
+    fireEvent.click(restore);
+    expect(restore).not.toBeInTheDocument();
+    expect(screen.getByText("Original quote")).toBeVisible();
+    expect(view.container.querySelector('img[src="launch.png"]')).toBeTruthy();
+    expect(composer).toHaveValue(initialMessage.text);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["cron", "goal"] as const)("starts a %s instead of retrying an unconfirmed message with the same prompt", async taskKind => {
+    Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind } });
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "lost", role: "user", timestamp: new Date(), deliveryStatus: "failed", deliveryUnconfirmed: true, content: "same",
+    }]} />);
+    await act(async () => { await mocks.input?.onSend("same"); });
+    if (taskKind === "goal") {
+      expect(mocks.goal.start).toHaveBeenCalledWith(expect.objectContaining({ taskKind }), "same");
+      expect(mocks.send).toHaveBeenCalledOnce();
+      expect(mocks.send.mock.calls[0]?.[12]).toBeUndefined();
+    } else {
+      expect(mocks.cron.startTask).toHaveBeenCalledExactlyOnceWith("same");
+      expect(mocks.send).not.toHaveBeenCalled();
+    }
   });
 
   it("leaves a new draft alone when an already submitted launch fails late", async () => {

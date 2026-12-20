@@ -2000,13 +2000,14 @@ describe('TabProvider session activity ownership', () => {
     },
   );
 
-  it('keeps the pending image and bulk-close protection when the parent commits the birth before its callback returns', async () => {
+  it.each(['accepted', 'rejected', 'lost'])('keeps pending images and bulk-close protection across birth and reconnect (%s)', async outcome => {
     let blocked = () => false;
     let tab!: ReturnType<typeof useTabState>;
     let finish!: (response: Response) => void;
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => url.endsWith('/chat/send')
       ? new Promise<Response>(resolve => { finish = resolve; })
-      : Response.json({ success: true, session: { id: 'real-birth', runtime: 'builtin' } }));
+      : Response.json({ success: true, session: { id: 'real-birth', runtime: 'builtin', agentDir: '/tmp/workspace',
+          messages: [], transcriptFormat: 2, snapshotRevision: 3, liveSessionState: 'idle' } }));
     function Capture() {
       const state = useTabState();
       useLayoutEffect(() => { tab = state; });
@@ -2027,11 +2028,26 @@ describe('TabProvider session activity ownership', () => {
       id: 'picture', file: new File([], 'image.png', { type: 'image/png' }), preview: 'local-image',
     }]); });
     expect(blocked()).toBe(true);
-    emit('chat:system-init', { sessionId: 'real-birth', info: { model: 'model-a' } });
+    if (outcome !== 'accepted') {
+      act(() => {
+        sseHarness.state.statusHandler?.('disconnected');
+        sseHarness.state.generation++;
+        sseHarness.state.statusHandler?.('connected');
+      });
+      emit('chat:init', { sessionId: 'real-birth', transcriptFormat: 2, snapshotRevision: 3 });
+    }
+    emit('chat:system-init', { sessionId: 'real-birth', info: { model: 'model-a' },
+      ...(outcome === 'accepted' ? {} : { snapshotRevision: 3 }) });
     await waitFor(() => expect(tab.sessionId).toBe('real-birth'));
     expect(blocked()).toBe(true);
     expect(tab.historyMessages[0]?.attachments?.[0]?.previewUrl).toBe('local-image');
-    await act(async () => finish(Response.json({ success: true })));
+    await act(async () => finish(Response.json({ success: outcome === 'accepted' },
+      { status: outcome === 'lost' ? 400 : 200 })));
+    if (outcome !== 'accepted') {
+      expect(tab.historyMessages[0]?.deliveryStatus).toBe('failed');
+      expect(tab.historyMessages[0]?.attachments?.[0]?.previewUrl).toBe('local-image');
+      expect(blocked()).toBe(true);
+    }
   });
 
   it('loads the frozen metadata for an SSE-native birth after App adopts its id', async () => {
@@ -3867,6 +3883,45 @@ describe('TabProvider question receipts and Task history ownership', () => {
     const payload = JSON.parse(tauriHarness.proxyFetch.mock.calls.at(-1)![1].body as string);
     expect(payload).toEqual({ requestId: 'q1', answers: { '0': 'Yes' } });
   });
+  it('preserves an unsent image when settings materialize the pending session', async () => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    tauriHarness.proxyFetch.mockResolvedValueOnce(Response.json({ success: false, error: 'rejected' }));
+    await act(async () => {
+      await get().sendMessage('image', [{ id: 'original', file: new File([], 'test.png'), preview: 'preview' }]);
+    });
+    expect(get().historyMessages[0]?.deliveryStatus).toBe('failed');
+    const options = { sidecarAlreadyMigrated: true, expectedSourceSessionId: 'pending-receipt' };
+    await act(async () => {
+      expect(await get().adoptMigratedSession('materialized', options)).toBe(true);
+      expect(await get().adoptMigratedSession('obsolete', options)).toBe(false);
+    });
+    expect(get().sessionId).toBe('materialized');
+    expect(get().historyMessages[0]).toMatchObject({ deliveryStatus: 'failed', attachments: [{ id: 'original' }] });
+  });
+
+  it.each(['added', 'started', 'cancelled'])('honors queue:%s before a lost response for the same request', async event => {
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    let finish!: (response: Response) => void;
+    tauriHarness.proxyFetch.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    let receipt!: Promise<boolean>;
+    act(() => { receipt = get().sendMessage('queued'); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const { clientRequestId } = JSON.parse(tauriHarness.proxyFetch.mock.calls.at(-1)![1].body as string);
+    const identity = { clientRequestId, queueId: 'confirmed', sessionId: 'pending-receipt' };
+    emit('queue:added', { ...identity, messageText: 'queued' });
+    if (event !== 'added') emit(`queue:${event}`, identity);
+    await act(async () => {
+      finish(Response.json({ success: false }, { status: 400 }));
+      expect(await receipt).toBe(true);
+    });
+    expect(get().historyMessages).toHaveLength(0);
+    expect(get().queuedMessages.map(row => row.queueId)).toEqual(event === 'added' ? ['confirmed'] : []);
+    expect(get().agentError).toBeNull();
+  });
+
   it('does not transfer an in-flight image preview to a replacement Session', async () => {
     const { get } = capture();
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
