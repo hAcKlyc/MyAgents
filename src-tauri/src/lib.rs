@@ -834,6 +834,7 @@ pub fn run() {
             task::cmd_task_trigger_validate,
             task::cmd_task_trigger_test,
             task::cmd_task_check_now,
+            task::cmd_task_run,
             task::cmd_task_run_now,
             task::cmd_task_reset_checkpoint,
             task::cmd_task_update,

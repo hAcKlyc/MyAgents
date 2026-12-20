@@ -1,3 +1,4 @@
+import { track } from '@/analytics';
 import type { PickerPage } from './pickerPage';
 // Task Center API — thin wrappers around Tauri invoke()
 // Handles both Tauri (desktop) and browser dev mode (no-op fallback).
@@ -392,47 +393,32 @@ export function searchTasks(
 }
 
 // ============================================================
-// Execution triggers (renderer → Global Sidecar → Rust Management API)
+// Execution triggers
 // ============================================================
-//
-// `taskRun` / `taskRerun` go through the Admin API path (Node Sidecar forwards
-// to Rust `/api/task/run|rerun`) because the execution primitive binds a
-// CronTask to the Task Center task and kicks the Rust scheduler. The Tauri
-// IPC shortcut (`cmd_task_update_status`) would skip CronTask registration
-// and the task would never fire.
-
-interface AdminResponse<T = unknown> {
-  success: boolean;
-  data?: T;
-  error?: string;
-}
 
 export interface TaskRunResult {
   task: Task;
-  /** One-based ordinal assigned by the Task execution owner after admission. */
-  attemptOrdinal: number;
+  /** An idempotent run has no newly accepted attempt. */
+  attemptOrdinal: number | null;
+  changed: boolean;
 }
 
-async function postAdmin<T = unknown>(
-  path: string,
-  body: Record<string, unknown>,
-): Promise<T> {
-  const { apiPostJson } = await import('@/api/apiFetch');
-  const result = await apiPostJson<AdminResponse<T>>(path, body);
-  if (!result.success) {
-    throw new Error(result.error ?? `${path} failed`);
+// Task Center actions come from the desktop user. The Global Sidecar has no
+// calling Session with which to authorize a delegated Admin API request.
+async function dispatchTask(id: string, rerun: boolean): Promise<TaskRunResult> {
+  const result = await inv<TaskRunResult>('cmd_task_run', { id, rerun });
+  if (result.changed && result.attemptOrdinal != null) {
+    track('task_run', { source: 'desktop', run_count: result.attemptOrdinal });
   }
-  return result.data as T;
+  return result;
 }
 
-/** Dispatch task execution (PRD §11.1 unified primitive). */
 export function taskRun(id: string): Promise<TaskRunResult> {
-  return postAdmin('/api/admin/task/run', { id });
+  return dispatchTask(id, false);
 }
 
-/** Reset status → todo, then dispatch (PRD §10.2.2 row "rerun"). */
 export function taskRerun(id: string): Promise<TaskRunResult> {
-  return postAdmin('/api/admin/task/rerun', { id });
+  return dispatchTask(id, true);
 }
 
 /** True if the current environment exposes Task Center commands (Tauri-only). */

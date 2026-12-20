@@ -5232,6 +5232,29 @@ pub async fn cmd_task_check_now(
         .await
 }
 
+/// Desktop actions have no calling Session. Stamp their origin here, just as
+/// for cmd_task_update_status, and keep lifecycle admission in TaskApplication.
+#[tauri::command]
+pub async fn cmd_task_run(
+    state: tauri::State<'_, ManagedTaskStore>,
+    id: String,
+    rerun: bool,
+) -> Result<crate::task_application::TaskRunResult, String> {
+    let application = crate::task_application::TaskApplication::new(state.inner().as_ref(), None);
+    let actor = TransitionActor::User;
+    let source = Some(TransitionSource::Ui);
+    if rerun {
+        application
+            .rerun_ordinary_with_origin(&id, actor, source)
+            .await
+    } else {
+        application
+            .run_ordinary_with_origin(&id, actor, source)
+            .await
+    }
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn cmd_task_run_now(
     state: tauri::State<'_, ManagedTaskStore>,
