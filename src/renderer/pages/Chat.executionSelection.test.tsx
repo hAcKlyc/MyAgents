@@ -1542,7 +1542,7 @@ describe("Chat execution selection (#685)", () => {
     }
   });
 
-  it("keeps an uncommitted schedule with the original prompt during a draft conflict", async () => {
+  it.each([null, "running", "stopped"] as const)("keeps an uncommitted schedule with its prompt (replacement task=%s)", async replacement => {
     mocks.realPicker = true;
     const { useCronTask } = await import("@/hooks/useCronTask");
     const real = await vi.importActual<typeof import("@/hooks/useCronTask")>("@/hooks/useCronTask");
@@ -1563,12 +1563,28 @@ describe("Chat execution selection (#685)", () => {
         await act(async () => reject(new Error("not created")));
         expect(composer).toHaveValue("Later draft");
         expect(mocks.input?.cronModeEnabled).toBe(false);
+        if (replacement) {
+          const task = { ...cron, id: "second", sessionId: "session-selection", workspacePath: "/workspace",
+            prompt: "Later draft", status: replacement, executionCount: 0, createdAt: "2026-12-19T00:00:00Z" };
+          create.mockResolvedValueOnce({ task, error: null });
+          await act(async () => { await mocks.cron.confirm!({ ...cron }); });
+          await act(async () => { await mocks.input?.onSend("Later draft"); });
+          expect(mocks.input?.cronTask).toMatchObject({ id: task.id });
+        }
         fireEvent.change(composer, { target: { value: "" } });
-        fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") }));
+        const restore = screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+        fireEvent.click(restore);
+        if (replacement === "running") {
+          expect(mocks.input?.cronTask).toMatchObject({ id: "second" });
+          expect(composer).toHaveValue("");
+          expect(restore).toBeVisible();
+          expect(create).toHaveBeenCalledTimes(2);
+          return;
+        }
         expect(composer).toHaveValue(initialMessage.text);
         expect(mocks.input?.cronModeEnabled).toBe(true);
         expect(mocks.input?.cronConfig).toMatchObject({ taskKind: "cron", intervalMinutes: 10 });
-        expect(create).toHaveBeenCalledOnce();
+        expect(create).toHaveBeenCalledTimes(replacement ? 2 : 1);
       });
     } finally {
       create.mockRestore();

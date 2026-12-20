@@ -2660,9 +2660,16 @@ export default function Chat({
           if (!ownsLaunch()) return;
           const input = chatInputRef.current;
           const context = input?.getQueryContext();
+          const cron = cronStateRef.current;
+          // Restaging would replace the task that now controls this session.
+          if (launchSchedule && restoreSchedule && (cron.task?.status === 'running' || cron.isStarting)) {
+            setPendingRecovery({ message: launchMessage, restore });
+            toastRef.current.warning(tRef.current('shell.toasts.composerLockedByCron'));
+            return;
+          }
           if (input?.getCurrentValue() || input?.getImages().length || context?.sessionQuotes?.length ||
               context?.primaryContext || context?.requiredSystemSkill || goalDraftConfigRef.current ||
-              (restoreSchedule && cronStateRef.current.isEnabled && !cronStateRef.current.task)) {
+              (restoreSchedule && cron.isEnabled && !cron.task)) {
             if (withdrawSchedule?.()) restoreSchedule = true;
             setPendingRecovery({ message: launchMessage, restore });
             toastRef.current.warning(tRef.current('shell.toasts.launchDraftPending'));
