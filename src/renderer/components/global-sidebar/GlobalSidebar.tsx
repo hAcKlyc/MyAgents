@@ -900,13 +900,23 @@ export default memo(function GlobalSidebar({
 
   useEffect(() => {
     const activeTabId = activeTab?.id ?? null;
-    const activeTabChanged = previousActiveTabIdRef.current !== activeTabId;
+    const previous = previousActiveTabIdRef.current;
     previousActiveTabIdRef.current = activeTabId;
-    if (!activeTabChanged) return;
-    setSearchOpen(false);
+    if (previous === activeTabId) return;
+    // App activates the candidate before ensuring its Sidecar. Keep the picker
+    // mounted until confirmation, including rollback of a newly appended Tab.
+    const opening = pendingNavigation.current;
+    const transitioning = opening && (
+      (activeTab?.view === 'chat' && opening.sessionId === activeTab.sessionId)
+      || !tabs.some(tab => tab.id === previous)
+    );
+    if (searchOpen && !transitioning) {
+      pendingNavigation.current = undefined;
+      setSearchOpen(false);
+    }
     closeFlyout();
     closeNotificationCenter();
-  }, [activeTab?.id, closeFlyout, closeNotificationCenter]);
+  }, [activeTab, tabs, searchOpen, closeFlyout, closeNotificationCenter]);
 
   useCloseLayer(() => {
     if (!flyoutOpen) return false;
@@ -1118,23 +1128,19 @@ export default memo(function GlobalSidebar({
   const handleOpenSession = useCallback(async (session: SessionMetadata, project?: Project, history?:HistoryReturn) => {
     const sourceActiveTabId = activeTabIdRef.current;
     const interactionGeneration = resourceSurfaceInteractionGenerationRef.current;
+    if (history) pendingNavigation.current = history;
     try {
       const opened = await onOpenSession(session, project);
       if (!opened) return false;
-      if(history){
-        pendingNavigation.current=history;
+      if (history && pendingNavigation.current === history) {
         setReturnTo(history);
+        setSearchOpen(false);
       }
-      // A newly activated target already closes through the active-Tab
-      // projection above. This success fallback covers same-Tab navigation,
-      // where the authoritative active identity does not change. Correlate it
-      // to the original interaction generation so an old ensure completion
-      // cannot dismiss a flyout the user has since reopened.
+      // A late ensure completion must not dismiss a reopened flyout.
       if (
         activeTabIdRef.current === sourceActiveTabId
         && resourceSurfaceInteractionGenerationRef.current === interactionGeneration
       ) {
-        setSearchOpen(false);
         closeFlyout();
       }
       if (project) void touchProject(project.id).catch(() => {});
@@ -1203,6 +1209,7 @@ export default memo(function GlobalSidebar({
   }, [closeFlyout, closeNotificationCenter, startHistory]);
 
   const handleSearchClose = useCallback(() => {
+    pendingNavigation.current = undefined;
     resourceSurfaceInteractionGenerationRef.current += 1;
     setSearchOpen(false);
     // Dismissal returns to the trigger. Opening a session owns its own focus.

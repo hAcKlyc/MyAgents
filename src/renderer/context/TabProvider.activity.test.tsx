@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { StrictMode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { BulkCloseContext } from '@/tab-workspace/bulkClose';
 import { track } from '@/analytics';
 import * as largeValueRefs from '@/api/largeValueRef';
 import { releaseTabSession } from '@/api/tauriClient';
@@ -871,18 +872,27 @@ describe('TabProvider session activity ownership', () => {
     const sessionId = 'pending-busy-loss';
     let reject!: (error: Error) => void;
     tauriHarness.proxyFetch.mockImplementation(() => new Promise<Response>((_resolve, fail) => { reject = fail; }));
-    render(<TabProvider tabId="busy-loss" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    let blocked = () => false;
+    render(<BulkCloseContext.Provider value={test => {
+      blocked = test;
+      return () => { blocked = () => false; };
+    }}>
+      <TabProvider tabId="busy-loss" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>
+    </BulkCloseContext.Provider>);
+    expect(blocked()).toBe(false);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     emit('chat:status', { sessionState: 'running' });
     fireEvent.click(screen.getByRole('button', { name: 'send discussion' }));
     await waitFor(() => expect(tauriHarness.proxyFetch).toHaveBeenCalled());
     expect(readActivity().historyCount).toBe(0);
+    expect(blocked()).toBe(true);
     const payload = JSON.parse(String(tauriHarness.proxyFetch.mock.calls[0][1]?.body));
     const accept = () => emit('chat:transcript-operation', { sessionId, operation: { kind: 'message-create', message: { id: 'canonical-busy-user', role: 'user', content: 'hello', timestamp: new Date(0).toISOString(), metadata: { source: 'desktop', clientRequestId: payload.clientRequestId } } } });
     if (canonicalFirst) accept();
     await act(async () => reject(new Error('response lost')));
     expect(readQueueIds()).toEqual([]);
     if (!canonicalFirst) {
+      expect(blocked()).toBe(true);
       expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([true]);
       expect(JSON.parse(screen.getByTestId('history-contracts').textContent!)).toEqual([expect.objectContaining({ requiredSystemSkill: TASK_ALIGNMENT_SKILL_REQUIREMENT, primaryContext: payload.primaryContext })]);
       expect(screen.getByTestId('send-receipt')).toHaveTextContent('false');
@@ -890,6 +900,7 @@ describe('TabProvider session activity ownership', () => {
     }
     expect(JSON.parse(screen.getByTestId('history-identities').textContent!)).toEqual([{ id: 'canonical-busy-user', runtimeTurnAnchor: null }]);
     expect(JSON.parse(screen.getByTestId('history-unconfirmed').textContent!)).toEqual([false]);
+    expect(blocked()).toBe(false);
     if (canonicalFirst) expect(screen.getByTestId('send-receipt')).toHaveTextContent('true');
   });
 

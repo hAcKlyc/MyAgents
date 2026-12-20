@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isAgentHistorySource } from '../shared/cli-session-scope';
 import {
   historyWindowSchema,
   type HistoryRow,
@@ -25,9 +26,9 @@ const unavailable = (code = 'SESSION_HISTORY_CHANGED'): never => {
 const limit = 128 * 1024;
 const maxRows = 32;
 const failMissing = () => unavailable('SESSION_NOT_FOUND');
-function visible(id: string) {
-  const meta = getSessionMetadata(id);
-  if (!meta || !isHistoryVisibleSession(meta)) return failMissing();
+function visible({ sessionId, verify }: HistoryWindowRequest) {
+  const meta = getSessionMetadata(sessionId);
+  if (!meta || !isHistoryVisibleSession(meta) || (verify && !isAgentHistorySource(meta))) return failMissing();
   return meta;
 }
 
@@ -245,7 +246,7 @@ export async function localHistoryWindow(id: string, raw?: HistoryWindowRequest,
     if (selection?.id === id && selection.version === input.version) release();
     return { success: true };
   }
-  const meta = visible(id);
+  const meta = visible(input);
   // The caller can itself be a Session Sidecar checking a quote from an
   // inactive source. Only the host's explicit dispatch denotes an active owner.
   if (owned && process.env.MYAGENTS_SIDECAR_ROLE !== 'session') return unavailable('SESSION_OWNER_UNAVAILABLE');
@@ -278,7 +279,7 @@ export async function localHistoryWindow(id: string, raw?: HistoryWindowRequest,
     stored = await storedHistoryRows(meta);
     if ((engine && currentRevision() !== live?.snapshotRevision) || stamp !== historyFileStamp(id))
       return unavailable();
-    visible(id);
+    visible(input);
   }
   const merged = live
     ? mergeSessionMessagesByIdentity(stored, live.inMemoryMessages, live.liveStreamingMessage)
@@ -295,13 +296,13 @@ export async function localHistoryWindow(id: string, raw?: HistoryWindowRequest,
 
 export async function readHistoryWindow(raw: HistoryWindowRequest): Promise<HistoryWindow> {
   const input = historyWindowSchema.parse(raw);
-  if (!input.release) visible(input.sessionId);
+  if (!input.release) visible(input);
   const result = await readSessionTextPage({ sessionId: input.sessionId, projection: 'desktop', window: input }, () =>
     localHistoryWindow(input.sessionId, input),
   );
   if (input.release) return { sessionId: input.sessionId, version: '', rows: [] };
   const data = result.window as HistoryWindow;
   if (!data || data.sessionId !== input.sessionId || !Array.isArray(data.rows)) return unavailable();
-  visible(input.sessionId);
+  visible(input);
   return data;
 }

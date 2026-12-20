@@ -2,7 +2,7 @@ import * as historyActions from './search/history';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../../shared/systemSkills";
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { createRef } from 'react';
+import { createRef, startTransition, Suspense } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ImagePreviewProvider } from '@/context/ImagePreviewContext';
@@ -243,6 +243,63 @@ describe('SimpleChatInput send paths', () => {
       expect(picker.accept(quote)).toBe(false);
     } finally {
       pick.mockRestore();
+    }
+  });
+
+  it.each(['suspend', 'unmount'] as const)('checks quotes against the last committed destination during %s', async action => {
+    const gate = deferred<void>();
+    const verify = vi.spyOn(historyActions, 'verifyQuotes').mockReturnValueOnce(gate.promise);
+    const suspended = vi.fn(() => { throw new Promise(() => {}); });
+    function Block() { return suspended(); }
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      const onSend = vi.fn();
+      const input = (moving: boolean) => (
+        <ToastProvider><ImagePreviewProvider><Suspense fallback={null}>
+          <SimpleChatInput ref={ref} mode="chat" sessionId={moving ? 'next' : 'original'} historyQuoteMode="personal"
+            runtime="codex" isLoading={false} onSend={onSend} />
+          {moving && <Block />}
+        </Suspense></ImagePreviewProvider></ToastProvider>
+      );
+      const view = render(input(false));
+      act(() => ref.current!.setValue('draft', { sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier chat' }] }));
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+      expect(verify).toHaveBeenCalled();
+      if (action === 'suspend') {
+        act(() => startTransition(() => view.rerender(input(true))));
+        expect(suspended).toHaveBeenCalled();
+        expect(screen.getByRole('textbox')).toHaveValue('draft');
+      } else view.unmount();
+      await act(async () => { gate.resolve(); });
+      expect(onSend).toHaveBeenCalledTimes(action === 'suspend' ? 1 : 0);
+    } finally {
+      verify.mockRestore();
+    }
+  });
+
+  it('preserves the unsent quote if the destination becomes shared during validation', async () => {
+    const gate = deferred<void>();
+    const verify = vi.spyOn(historyActions, 'verifyQuotes').mockReturnValueOnce(gate.promise);
+    try {
+      const ref = createRef<SimpleChatInputHandle>();
+      const onSend = vi.fn();
+      const input = (mode: 'personal' | 'shared') => (
+        <ToastProvider><ImagePreviewProvider>
+          <SimpleChatInput ref={ref} mode="chat" sessionId="destination" historyQuoteMode={mode}
+            runtime="codex" isLoading={false} onSend={onSend} />
+        </ImagePreviewProvider></ToastProvider>
+      );
+      const view = render(input('personal'));
+      const quote = { kind: 'session' as const, sessionId: 'source', title: 'Earlier chat' };
+      act(() => ref.current!.setValue('draft', { sessionQuotes: [quote] }));
+      fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
+      expect(verify).toHaveBeenCalled();
+      view.rerender(input('shared'));
+      await act(async () => { gate.resolve(); });
+      expect(onSend).not.toHaveBeenCalled();
+      expect(ref.current!.getQueryContext().sessionQuotes).toEqual([quote]);
+    } finally {
+      verify.mockRestore();
     }
   });
 

@@ -1,4 +1,5 @@
-import { retrySourceFailure } from '../session-engine/retry';
+import { parseLeadingSystemReminder } from '../../shared/systemReminder';
+import { legacyHistoryRestriction, retrySourceFailure } from '../session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor } from '../session-engine/workspace-workers-cursor';
 import { managementApi } from '../utils/management-api-client';
 import type { SystemCliCatalogTarget } from './types';
@@ -6054,12 +6055,12 @@ function resolveTurnReasoningEffort(
 
 async function evaluateExternalDispatchGuard(
   guard: ExternalSendContext['beforeDispatch'],
-): Promise<({ accepted: true } & Pick<DispatchGuardResult, 'withBindingAuthority' | 'validateAtCommit'>) | { accepted: false; error: string }> {
+): Promise<({ accepted: true } & Pick<DispatchGuardResult, 'withBindingAuthority' | 'validateAtCommit' | 'historyScope'>) | { accepted: false; error: string }> {
   if (!guard) return { accepted: true };
   try {
     const result = await guard();
     return result.accepted
-      ? { accepted: true, withBindingAuthority: result.withBindingAuthority, validateAtCommit: result.validateAtCommit }
+      ? { ...result, accepted: true }
       : {
           accepted: false,
           error: result.error ?? result.code ?? 'Goal admission is stale',
@@ -6422,6 +6423,11 @@ async function dispatchExternalMessageOperation(
   }
   if (dispatchPromotion && !isExternalTurnPromotionCurrent(dispatchPromotion)) {
     return canceledBeforeDispatch();
+  }
+
+  if (guarded.historyScope !== undefined) {
+    const message = operation.userProjection.message;
+    message.metadata = { source: 'desktop', ...message.metadata, historyScope: guarded.historyScope };
   }
 
   let runtimeText = text;
@@ -13211,7 +13217,6 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 export { getExternalChannelSnapshot } from './external-session/turn-lifecycle';
 
 import { inboxHistoryRestrictions as activeRestrictions } from './external-session/interactive';
-import { parseLeadingSystemReminder, SESSION_EVENT_TAG } from '../../shared/systemReminder';
 
 // A recovered DSH operation may run before any new JS queue item is bound.
 // Re-read its journal and the exact Product turn, including consumed steers.
@@ -13241,9 +13246,9 @@ function dshHistoryRestrictions(): string[] {
   if (!root || root.id !== id || root.role !== 'user') return ['deny'];
   const scopes = new Set<string>();
   const include = (row: Pick<SessionMessage, 'metadata' | 'desktopQuery'> & {content:unknown}) => {
-    if (row.metadata?.historyScope !== undefined) scopes.add(row.metadata.historyScope);
-    else if (!row.desktopQuery && typeof row.content === 'string'
-      && parseLeadingSystemReminder(row.content).kind === SESSION_EVENT_TAG) scopes.add('deny');
+    const scope = row.metadata?.historyScope ?? (!row.desktopQuery && typeof row.content === 'string'
+      ? legacyHistoryRestriction(parseLeadingSystemReminder(row.content)) : undefined);
+    if (scope !== undefined) scopes.add(scope);
   };
   include(root);
   // A consumed steer can be restored directly from its journal before a

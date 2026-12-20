@@ -209,6 +209,7 @@ import {
 import type { SessionMetadata } from '@/api/sessionClient';
 import {
   projectPermissionModeForRuntime,
+  resolveAgentRuntimeSelection,
   runtimeSourceForRuntimeType,
   type RuntimeSource,
   type RuntimeType,
@@ -2047,9 +2048,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
         const launchOrigin = sessionBirthHint?.origin ?? originFromDesktopSurface(pendingSurfaceForLaunch.surface);
         const configForLaunchBirth = configRef.current;
-        const agentForLaunchBirth = configForLaunchBirth
-          ? getProjectAgent(configForLaunchBirth, configProjects, project.path)
-          : undefined;
+        const agentForLaunchBirth = project.agentId
+          ? getAgentById(configForLaunchBirth, project.agentId)
+          : getProjectAgent(configForLaunchBirth, configProjects, project.path);
         const identity = initialMessage?.providerExecutionIdentity ?? sessionBirthHint?.providerExecutionIdentity;
         const runtimeModel = initialMessage?.runtimeModel !== undefined
           ? initialMessage.runtimeModel : sessionBirthHint?.runtimeModel;
@@ -2060,21 +2061,29 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           (!systemCli && !initialMessage?.builtinSelection && !sessionBirthHint?.builtinSelection &&
             runtimeModel === undefined && agentUsesManagedCodexProvider(agentForLaunchBirth)));
 
-        // Managed Codex binds its execution identity before opening Chat. A
-        // Launcher send to a configurable system CLI uses the same birth path
-        // so the Session already owns the selected settings when Chat opens.
+        // Quote admission needs an owned destination before its first query.
+        // Even a warm runtime with a UUID may not have product metadata yet.
+        const committedRuntime = !managedBirth && (systemCliBirth || initialMessage?.sessionQuotes?.length)
+          ? systemCli ?? resolveEffectiveRuntime(
+              resolveAgentRuntimeSelection(agentForLaunchBirth, configForLaunchBirth.defaultIntegratedRuntime),
+              undefined, undefined, initialMessage?.builtinSelection?.providerId,
+            )
+          : undefined;
         let effectiveSessionId = createPendingSessionId(targetTabId);
-        if (managedBirth || systemCliBirth) {
+        if (managedBirth || committedRuntime) {
           try {
             if (managedBirth && !getManagedCodexProviderReadiness(configForLaunchBirth).selectable) {
               throw new Error('MyAgents (Codex) is not ready.');
             }
-            const birth = systemCliBirth ? {
-              runtime: systemCli,
+            const birth = committedRuntime ? {
+              runtime: committedRuntime,
               opts: {
-                runtimeSource: 'system-cli' as const,
-                model: runtimeModel,
-                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, systemCli),
+                runtimeSource: runtimeSourceForRuntimeType(committedRuntime),
+                ...(systemCli ? { model: runtimeModel } : {
+                  ...initialMessage?.builtinSelection,
+                  enabledPluginIds: initialMessage?.enabledPluginIds,
+                }),
+                permissionMode: projectPermissionModeForRuntime(initialMessage?.permissionMode, committedRuntime),
                 reasoningEffort: initialMessage?.reasoningEffort,
                 codexServiceTier: systemCli === 'codex' ? initialMessage?.codexServiceTier : undefined,
                 mcpEnabledServers: initialMessage?.mcpEnabledServers,
@@ -2111,7 +2120,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             );
             setTabErrors((prev) => ({
               ...prev,
-              [targetTabId]: systemCliBirth
+              [targetTabId]: committedRuntime
                 ? t('appChrome.launchFailed', { message: err instanceof Error ? err.message : String(err) })
                 : t('appChrome.codexSessionCreateFailed'),
             }));
@@ -2130,19 +2139,19 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         // string, which we surface via `setTabErrors` → Launcher.startError.
         // For finer-grained UX (inline phase banner during the brief
         // pending → ready window) callers can use `useSessionReady`.
-        // Explicit CLI births already have a committed ID. For lazy births,
+        // A committed birth already has an ID. For lazy births,
         // make the surface available to the target Tab before system-init.
         track('workspace_open', {
           ...workspaceOpenAnalytics,
           tab_id: targetTabId,
         });
-        if (systemCliBirth) {
+        if (committedRuntime) {
           clearPendingSessionBirth(targetTabId);
           track('session_new', desktopSessionBirthProperties(pendingSurfaceForLaunch, {
             session_id: effectiveSessionId,
             tab_id: targetTabId,
-            runtime: systemCli,
-            runtime_source: 'system-cli',
+            runtime: committedRuntime,
+            runtime_source: analyticsRuntimeSource(committedRuntime, undefined),
             agent_hash: workspaceOpenAnalytics.agent_hash,
           }, launchOrigin));
         } else {
@@ -2768,8 +2777,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           setActiveTabId(targetTabId);
           const existing = tabWorkspaceController.getSnapshot().tabs.find(tab => tab.id === targetTabId);
           if (existing?.view === 'chat' && existing.parking) {
-            if (existing.parking.phase === 'parked') await wakeParkedTab(targetTabId);
-            return true;
+            return await wakeParkedTab(targetTabId);
           }
           const materialized = await materializeExistingSessionTab(
             targetTabId,

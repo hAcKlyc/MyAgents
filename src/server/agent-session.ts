@@ -14555,6 +14555,10 @@ async function* messageGenerator(
       }
     }
     if (requeueRetiredInput()) return;
+    if (guardResult?.historyScope !== undefined) {
+      item.metadata = { source: 'desktop', ...item.metadata, historyScope: guardResult.historyScope };
+      if (item.deferredUserSurface) item.deferredUserSurface.message.metadata = item.metadata;
+    }
     const turnOrigin = item.analyticsOrigin ?? originFromTurnAttribution({
       source: item.analyticsSource,
       scenarioType: currentScenario.type,

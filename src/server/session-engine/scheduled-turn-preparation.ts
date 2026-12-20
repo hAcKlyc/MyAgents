@@ -42,7 +42,7 @@ export function createScheduledDispatchGuard(input: {
       await input.requireNativeSystemSkill?.(requiredSystemSkill);
       return canceled
         ? { accepted: false, code: 'system_skill_dispatch_canceled', error: 'System skill dispatch was canceled' }
-        : { accepted: true };
+        : prior;
     } catch (error) {
       return {
         accepted: false,

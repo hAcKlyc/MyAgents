@@ -1179,6 +1179,58 @@ describe('App helper launch', () => {
     expect(current.tabs.find((tab) => tab.id === current.activeTabId)?.view).toBe('launcher');
   });
 
+  it.each(['builtin', 'dsh', 'claude-code'] as const)('owns the %s quote destination before the first message', async runtime => {
+    mocks.agent.runtime = runtime;
+    if (runtime === 'dsh') mocks.agent.runtimeConfig = { source: 'integrated' };
+    render(<App />);
+    await act(async () => {
+      await latestLauncherProps().onLaunchProject(mocks.project, {
+        text: '', sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier' }],
+        ...(runtime === 'claude-code' ? { systemCliRuntime: runtime, runtimeModel: 'native-model' }
+          : { builtinSelection: { providerId: 'api', model: 'chosen' } }),
+      });
+    });
+    expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, runtime,
+      expect.objectContaining(runtime === 'claude-code' ? { runtimeSource: 'system-cli', model: 'native-model' }
+        : { providerId: 'api', model: 'chosen', runtimeSource: runtime === 'dsh' ? 'integrated' : undefined }),
+      expect.objectContaining({ type: 'tab', pendingSessionId: expect.stringMatching(/^pending-/) }));
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('prepared-managed-session', mocks.project.path, 'tab', expect.any(String));
+    expect(mocks.createSession.mock.invocationCallOrder[0]).toBeLessThan(mocks.ensureSessionSidecar.mock.invocationCallOrder[0]);
+  });
+
+  it.each([['api', 'dsh'], ['anthropic-api', 'builtin']] as const)(
+    'uses the selected workspace and provider %s for quote birth with ambiguous paths', async (providerId, expected) => {
+      const service = await import('@/config/services/agentConfigService');
+      const byPath = vi.mocked(service.getProjectAgent);
+      mocks.agent.runtime = 'dsh';
+      mocks.agent.runtimeConfig = { source: 'integrated' };
+      await byPath.withImplementation(() => undefined, async () => {
+        render(<App />);
+        await act(async () => {
+          await latestLauncherProps().onLaunchProject(mocks.project, {
+            text: 'first', sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier' }],
+            builtinSelection: { providerId, model: 'chosen' },
+          });
+        });
+        expect(service.getAgentById).toHaveBeenCalledWith(expect.anything(), mocks.project.agentId);
+        expect(mocks.createSession).toHaveBeenCalledWith(mocks.project.path, expected,
+          expect.objectContaining({ projectId: mocks.project.id, providerId }), expect.objectContaining({ type: 'tab' }));
+      });
+    },
+  );
+
+  it('reports the actual non-Codex birth failure and keeps the Launcher open', async () => {
+    mocks.createSession.mockRejectedValueOnce(new Error('Quote birth rejected'));
+    render(<App />);
+    await act(async () => {
+      await expect(latestLauncherProps().onLaunchProject(mocks.project, {
+        text: 'first', sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier' }],
+      })).resolves.toBe(false);
+    });
+    expect(mocks.launcherProps.at(-1)?.startError).toContain('Quote birth rejected');
+    expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
+  });
+
   it('binds Managed Codex and leaves Agent defaults to the Session birth owner', async () => {
     Object.assign(mocks.agent, {
       runtime: 'codex', runtimePreference: { family: 'managed-provider', id: 'managed-codex' },

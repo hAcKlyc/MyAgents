@@ -1,4 +1,5 @@
 import './history-search.css';
+import { isAgentHistorySource } from '../../shared/cli-session-scope';
 import { verifyQuotes, type HistoryPicker, type HistoryReturn } from './search/history';
 import HistoryPreview, { NoHistorySelection } from './search/HistoryPreview';
 import SearchHighlight from './search/SearchHighlight';
@@ -381,7 +382,11 @@ export default memo(function HistorySearchOverlayContent({
   function select(row: Row, keyboard = false) {
     restoring.current = undefined;
     if (choice?.id !== row.session.id) choose({ id: row.session.id, pos: 0, delay: keyboard ? 100 : 0 });
-    if (!keyboard) setDrill(true);
+    if (!keyboard) {
+      // Narrow layouts hide the list, including the previously focused row.
+      if (narrow) searchInputRef.current?.focus({ preventScroll: true });
+      setDrill(true);
+    }
   }
   async function open(row: Row, ordinary = false) {
     if (opening.current) return;
@@ -592,7 +597,7 @@ export default memo(function HistorySearchOverlayContent({
       }
       if (rows[n]) {
         select(rows[n], true);
-        focusHistoryRow(panel.current, origin, listRef.current, n, rows[n].session.id);
+        if (!narrow || !drill) focusHistoryRow(panel.current, origin, listRef.current, n, rows[n].session.id);
       }
       return;
     }
@@ -879,7 +884,7 @@ export default memo(function HistorySearchOverlayContent({
                 delay={choice.delay}
                 position={choice.pos}
                 expectedMessageId={choice.expectedMessageId}
-                picker={picker}
+                picker={isAgentHistorySource(selected.session) ? picker : undefined}
                 resolveHit={search.occurrence}
                 onResolved={(resolved) =>
                   choose((prev) => (prev && prev.id === resolved.sessionId ? { ...prev, resolved } : prev))

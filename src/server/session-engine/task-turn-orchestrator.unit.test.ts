@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionEngine } from './types';
 import { cancelTaskSessionBirth } from './task-session-birth';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
-import { createTaskTurnOrchestrator } from './task-turn-orchestrator';
+import { createTaskDispatchGuard, createTaskTurnOrchestrator } from './task-turn-orchestrator';
 
 const mocks = vi.hoisted(() => ({
   metadata: new Map<string, Record<string, unknown>>(),
@@ -141,6 +141,14 @@ describe('Task turn orchestrator', () => {
     mocks.clearCronTaskContext.mockClear();
     mocks.consumeCronTaskExitRequest.mockReset();
     mocks.consumeCronTaskExitRequest.mockReturnValue(null);
+  });
+
+  it('returns the verified scope with each admission and fails closed for a missing scope', async () => {
+    const guard = createTaskDispatchGuard('task-1', 'queue-1', 'session-1');
+    const scope = 'peer:' + 'e'.repeat(64);
+    mocks.authorize.mockResolvedValueOnce({ ok: true, historyScope: scope });
+    expect(await guard()).toEqual({ accepted: true, historyScope: scope });
+    expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
   });
 
   it.each([true,false])('isolates existing peer history before scheduled dispatch, same peer = %s', async same => {

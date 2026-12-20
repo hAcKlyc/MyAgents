@@ -659,4 +659,17 @@ it('preserves the original scope across external replay without issuing another 
   expect(() => retryDesktopRequest(current, {success:true,content:empty})).toThrow('cannot be retried');
   const legacy = empty.replace('</myagents-session-event>', '<payload>question</payload></myagents-session-event>');
   expect(retryDesktopRequest(current, {success:true,content:legacy})).toMatchObject({retryHistoryScope:'deny'});
+  const task = '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion';
+  expect(retryDesktopRequest(current, { success: true, content: task }).retryHistoryScope).toBe('deny');
+  for (const prefix of [
+    '<WORKSPACE_WORKERS_UPDATE version="1" mode="replace">none</WORKSPACE_WORKERS_UPDATE>',
+    '<SIBLING_SESSIONS version="1" mode="replace">sessions</SIBLING_SESSIONS>',
+    '<CHANNEL_CONTEXT version="1">context</CHANNEL_CONTEXT>',
+  ]) {
+    const wrapped = '<system-reminder>\n' + prefix + '\n</system-reminder>\n' + task;
+    expect(retryDesktopRequest(current, { success: true, content: wrapped }).retryHistoryScope).toBe('deny');
+    expect(retryDesktopRequest(current, { success: true, content: wrapped, desktopQuery: { visibleText: wrapped } }).retryHistoryScope).toBeUndefined();
+  }
+  expect(retryDesktopRequest(current, { success: true, content: task, retryHistoryScope: historyScope }).retryHistoryScope).toBe(historyScope);
+  expect(retryDesktopRequest(current, { success: true, content: task, desktopQuery: { visibleText: task } }).retryHistoryScope).toBeUndefined();
 });

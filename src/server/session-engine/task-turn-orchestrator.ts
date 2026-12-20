@@ -78,9 +78,9 @@ export function createTaskDispatchGuard(
   taskId: string,
   queueId: string,
   sessionId: string,
-): DispatchGuard & { historyScope?: string } {
+): DispatchGuard {
   let canceled = false;
-  const guard: DispatchGuard & { historyScope?: string } = async () => {
+  const guard: DispatchGuard = async () => {
     if (canceled) {
       return { accepted: false, code: 'task_dispatch_canceled', error: 'Task execution was canceled before dispatch' };
     }
@@ -97,15 +97,13 @@ export function createTaskDispatchGuard(
       const { guardHistoryMix } = await import('../session-history');
       await guardHistoryMix(sessionId, scope);
       if (canceled) return { accepted: false, code: 'task_dispatch_canceled', error: 'Task canceled before dispatch' };
-      guard.historyScope = scope;
+      return { accepted: true, historyScope: scope };
     }
-    return response.ok === true
-      ? { accepted: true }
-      : {
-          accepted: false,
-          code: typeof response.code === 'string' ? response.code : 'task_dispatch_rejected',
-          error: String(response.error ?? 'Task execution is no longer authorized'),
-        };
+    return {
+      accepted: false,
+      code: typeof response.code === 'string' ? response.code : 'task_dispatch_rejected',
+      error: String(response.error ?? 'Task execution is no longer authorized'),
+    };
   };
   guard.cancel = () => {
     canceled = true;
@@ -127,7 +125,7 @@ async function initializeTaskSession(
   payload: TaskExecutePayload,
   workspacePath: string,
   origin: SessionOrigin,
-  guard: DispatchGuard & { historyScope?: string },
+  guard: DispatchGuard,
   lease: NonNullable<ReturnType<typeof beginTaskSessionBirth>>,
 ): Promise<{ accepted: true; sessionId: string } | { accepted: false; error: string; code?: string }> {
   const agent = findProjectAgentByWorkspacePath(workspacePath, payload.workspaceSnapshot?.projectId ?? undefined) as AgentConfig | undefined;
@@ -192,7 +190,7 @@ async function initializeTaskSession(
   const admission = await runTaskSessionBirthAdmission(
     lease,
     guard,
-    () => createSession(workspacePath, { ...taskSnapshot, historyScope: guard.historyScope ?? 'deny' }),
+    ({ historyScope }) => createSession(workspacePath, { ...taskSnapshot, historyScope: historyScope ?? 'deny' }),
   );
   return admission.accepted
     ? { accepted: true, sessionId: admission.value.id }

@@ -478,6 +478,13 @@ pub(super) struct Snapshot {
     positions: HashMap<usize, String>,
 }
 
+fn check_history(cancellation: &query::Cancellation, deadline: Instant) -> Result<(), String> {
+    if cancellation.check().is_err() || Instant::now() > deadline {
+        return Err("SESSION_SEARCH_TIMEOUT".into());
+    }
+    Ok(())
+}
+
 impl SessionIndexState {
     fn collect_history(
         &self,
@@ -572,9 +579,7 @@ impl SessionIndexState {
         addresses.sort_unstable();
         let mut cost = 0;
         for addr in addresses {
-            if cancellation.check().is_err() || Instant::now() > deadline {
-                return Err("SESSION_SEARCH_TIMEOUT".into());
-            }
+            check_history(cancellation, deadline)?;
             let doc = searcher
                 .doc::<tantivy::TantivyDocument>(addr)
                 .map_err(|e| tantivy_error("read history evidence", e))?;
@@ -654,9 +659,7 @@ impl SessionIndexState {
                 chunks: vec![],
             });
         for hit in hits.into_iter().chain(titles) {
-            if cancellation.check().is_err() || Instant::now() > deadline {
-                return Err("SESSION_SEARCH_TIMEOUT".into());
-            }
+            check_history(cancellation, deadline)?;
             if single.is_none() {
                 if let Some(slot) = slots.get(&hit.id) {
                     let previous = &mut entries[*slot];
@@ -753,7 +756,15 @@ fn compact_chunk(chunk: &mut Value, width: usize) -> Result<(), String> {
 }
 
 impl Snapshot {
-    fn page(&mut self, input: &HistoryRequest, data: &Path, start: usize) -> Result<Value, String> {
+    fn page(
+        &mut self,
+        input: &HistoryRequest,
+        data: &Path,
+        start: usize,
+        deadline: Instant,
+        cancellation: &query::Cancellation,
+    ) -> Result<Value, String> {
+        check_history(cancellation, deadline)?;
         if self.owner != input.owner
             || self.scope != input.scope
             || self.current != input.current
@@ -777,6 +788,7 @@ impl Snapshot {
         let mut next = start;
         let mut checked = HashSet::new();
         for entry in self.entries.iter().skip(start).take(self.limit) {
+            check_history(cancellation, deadline)?;
             let id = entry["sessionId"].as_str().ok_or(EXPIRED)?;
             if checked.insert(id) {
                 let stamp = self.proofs.get(id).ok_or(EXPIRED)?;
@@ -854,6 +866,8 @@ impl Snapshot {
             next += 1;
             result = candidate;
         }
+        // Do not extend a cursor's lifetime after its caller went away.
+        check_history(cancellation, deadline)?;
         let more = next < self.entries.len();
         if more {
             let token = self
@@ -896,6 +910,7 @@ impl SessionIndex {
         tauri::async_runtime::spawn_blocking(move || {
             let _permit = permit;
             index.with_recovery("CLI history", |state| {
+                check_history(&cancellation, deadline)?;
                 if let Some(token) = &input.cursor {
                     let mut pages = state.history_pages.lock().map_err(|_| UNAVAILABLE)?;
                     for snapshot in pages.values_mut() {
@@ -904,22 +919,29 @@ impl SessionIndex {
                             .iter()
                             .find_map(|(k, v)| (v == token).then_some(*k));
                         if let Some(start) = pos {
-                            return snapshot.page(&input, &index.data_dir, start);
+                            return snapshot.page(
+                                &input,
+                                &index.data_dir,
+                                start,
+                                deadline,
+                                &cancellation,
+                            );
                         }
                     }
                     return Err(EXPIRED.into());
                 }
                 let mut snapshot =
                     state.collect_history(&input, &index.data_dir, deadline, &cancellation)?;
-                cancellation.check()?;
-                let page = snapshot.page(&input, &index.data_dir, 0).map_err(|error| {
-                    if error == EXPIRED {
-                        UNAVAILABLE.to_string()
-                    } else {
-                        error
-                    }
-                })?;
-                cancellation.check()?;
+                let page = snapshot
+                    .page(&input, &index.data_dir, 0, deadline, &cancellation)
+                    .map_err(|error| {
+                        if error == EXPIRED {
+                            UNAVAILABLE.to_string()
+                        } else {
+                            error
+                        }
+                    })?;
+                check_history(&cancellation, deadline)?;
                 if page["nextCursor"].is_string() {
                     let mut pages = state.history_pages.lock().map_err(|_| UNAVAILABLE)?;
                     if pages.len() >= 16 {
@@ -938,5 +960,49 @@ impl SessionIndex {
         })
         .await
         .map_err(|_| UNAVAILABLE)?
+    }
+}
+
+#[test]
+fn canceled_or_expired_page_cannot_read_or_renew_a_cursor() {
+    let input: HistoryRequest = serde_json::from_value(json!({
+        "owner": "owner", "allowed": ["sample"], "scope": {"agentId": "agent"},
+        "cursor": "cursor"
+    }))
+    .unwrap();
+    let touched = Instant::now();
+    let mut snapshot = Snapshot {
+        owner: input.owner.clone(),
+        scope: input.scope.clone(),
+        current: None,
+        prior: HashSet::new(),
+        touched,
+        entries: vec![json!({"sessionId":"sample"}); 3],
+        proofs: HashMap::new(),
+        limit: 1,
+        warnings: vec![],
+        positions: HashMap::from([(1, "cursor".to_string())]),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // Without the early check this nonexistent store gives a different error.
+    let missing = temp.path().join("missing");
+    for canceled in [true, false] {
+        let signal = query::Cancellation::default();
+        let deadline = if canceled {
+            signal.cancel();
+            Instant::now() + Duration::from_secs(10)
+        } else {
+            Instant::now() - Duration::from_secs(1)
+        };
+        for start in [0, 1] {
+            assert_eq!(
+                snapshot
+                    .page(&input, &missing, start, deadline, &signal)
+                    .unwrap_err(),
+                "SESSION_SEARCH_TIMEOUT"
+            );
+            assert_eq!(snapshot.touched, touched);
+            assert_eq!(snapshot.positions.len(), 1);
+        }
     }
 }

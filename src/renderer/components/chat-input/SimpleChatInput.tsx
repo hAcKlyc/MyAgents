@@ -297,10 +297,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const [requiredSystemSkill, setRequiredSystemSkill] = useState<QueryMentionContext["requiredSystemSkill"]>();
   const {t:tHistory}=useTranslation('app');
   const [sessionQuotes,setSessionQuotes]=useState<SessionQuote[]>([]);
-  const quoteTarget=useRef({active,sessionId,historyQuoteMode});
-  quoteTarget.current={active,sessionId,historyQuoteMode};
-  const draftGeneration=useRef(0);
-  useEffect(()=>()=>{draftGeneration.current++;},[]);
+  const draftGeneration = useRef(0);
+  useLayoutEffect(() => () => { draftGeneration.current++; }, []);
   const [primaryContext, setPrimaryContext] = useState<QueryMentionContext["primaryContext"]>();
 
   // Sync with external value when it changes (e.g., after send clears input)
@@ -394,7 +392,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Ref for latest inputValue (for stable insertReferences callback)
   const inputValueRef = useRef(inputValue);
-  inputValueRef.current = inputValue;
+  useLayoutEffect(() => { inputValueRef.current = inputValue; }, [inputValue]);
 
   // Plus menu
   const [showPlusMenu, setShowPlusMenu] = useState(false);
@@ -829,8 +827,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     onWorkspaceRefresh,
   });
 
-  const attachments = useRef({ images, sessionQuotes, runtimeSupportsImageInput });
-  attachments.current = { images, sessionQuotes, runtimeSupportsImageInput };
+  // Async picker and verification callbacks must only observe the committed UI.
+  const quoteTarget = useRef({ active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput });
+  useLayoutEffect(() => {
+    quoteTarget.current = { active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput };
+  }, [active, sessionId, historyQuoteMode, images, sessionQuotes, runtimeSupportsImageInput]);
 
   // Insert @references at cursor position or end of input
   // Uses inputValueRef for stable callback (avoids rebuilding on every input change)
@@ -1122,10 +1123,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       if(sessionQuotes.length){
         const generation=draftGeneration.current;
         try{await verifyQuotes(sessionQuotes);}catch{toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
-        if(generation!==draftGeneration.current||!quoteTarget.current.active||!quoteTarget.current.historyQuoteMode||
-          quoteTarget.current.sessionId!==sessionId||inputValueRef.current!==inputValue||
-          attachments.current.images!==images || attachments.current.sessionQuotes!==sessionQuotes ||
-          attachments.current.runtimeSupportsImageInput!==runtimeSupportsImageInput)return;
+        const target = quoteTarget.current;
+        if (generation !== draftGeneration.current || !target.active || target.historyQuoteMode !== historyQuoteMode ||
+          target.sessionId !== sessionId || inputValueRef.current !== inputValue ||
+          target.images !== images || target.sessionQuotes !== sessionQuotes ||
+          target.runtimeSupportsImageInput !== runtimeSupportsImageInput) return;
       }
       let submitted = false;
       const clearSubmittedDraft = () => {
@@ -1640,7 +1642,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     pickHistory({shared:historyQuoteMode==='shared',accept:quote=>{
                       const target=quoteTarget.current;
                       if(!element?.isConnected||generation!==draftGeneration.current||!target.active||target.sessionId!==sessionId||target.historyQuoteMode!==historyQuoteMode)return false;
-                      const items = attachments.current.sessionQuotes;
+                      const items = target.sessionQuotes;
                       if (items.some(q => quoteIdentity(q) === quoteIdentity(quote))) return true;
                       if (items.length >= 64) return false;
                       setSessionQuotes([...items, quote]);

@@ -41,6 +41,8 @@ export type QueueCancelResult =
 
 export type DispatchGuardResult = {
   accepted: boolean;
+  /** Host-verified Task origin, retained on this input for replay after the owner exits. */
+  historyScope?: string;
   error?: string;
   code?: string;
   /** Synchronous lease check immediately before admission side effects commit. */

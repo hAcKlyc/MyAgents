@@ -111,7 +111,7 @@ function rejectedAdmission(result: DispatchGuardResult): TaskSessionBirthAdmissi
 export async function runTaskSessionBirthAdmission<T>(
   lease: TaskSessionBirthLease,
   authorize: DispatchGuard,
-  materialize: () => Promise<T>,
+  materialize: (authorization: DispatchGuardResult) => Promise<T>,
 ): Promise<TaskSessionBirthAdmission<T>> {
   const entry = taskSessionBirthEntries.get(lease);
   if (!entry) {
@@ -153,7 +153,7 @@ export async function runTaskSessionBirthAdmission<T>(
   // prevents materialization, or `materializing` and waits for settlement.
   entry.phase = 'materializing';
   try {
-    const value = await materialize();
+    const value = await materialize(authorization);
     if (entry.canceled) {
       return rejectedAdmission({
         accepted: false,

@@ -50,9 +50,13 @@ const mocks = vi.hoisted(() => ({
     loadSkillsAndCommands: vi.fn(),
   },
   cron: {
+    confirm: null as null | ((config: { taskKind: "cron" }) => Promise<void>),
+    enableCronMode: vi.fn(),
+    disableCronMode: vi.fn(),
+    startTask: vi.fn(async () => true),
     state: { isEnabled: false, task: null, config: null, isExecuting: false },
   },
-  goal: { state: { goal: null, isExecuting: false } },
+  goal: { state: { goal: null, isExecuting: false }, start: vi.fn(async (): Promise<object | null> => ({})) },
   files: { isAvailable: false },
 }));
 
@@ -103,7 +107,7 @@ vi.mock("@/hooks/useWorkspaceChangeSignal", () => ({
 vi.mock("@/hooks/useProjectCapabilities", () => ({
   useProjectCapabilities: () => mocks.capabilities,
 }));
-vi.mock("@/hooks/useCronTask", () => ({ useCronTask: () => mocks.cron }));
+vi.mock("@/hooks/useCronTask", () => ({ useCronTask: vi.fn(() => mocks.cron) }));
 vi.mock("@/hooks/useSessionGoal", () => ({ useSessionGoal: () => mocks.goal }));
 vi.mock("@/hooks/useSessionCronRestore", () => ({
   useSessionCronRestore: vi.fn(),
@@ -199,7 +203,10 @@ vi.mock("@/components/WorkspaceConfigPanel", () => ({
   ),
 }));
 vi.mock("@/components/cron/CronTaskSettingsModal", () => ({
-  default: () => null,
+  default: ({ onConfirm }: { onConfirm: typeof mocks.cron.confirm }) => {
+    mocks.cron.confirm = onConfirm;
+    return null;
+  },
   GOAL_SLASH_PRESET: {},
 }));
 vi.mock("@/components/scheduled-tasks/CronTaskCard", () => ({
@@ -374,6 +381,8 @@ beforeEach(() => {
   mocks.input = null;
   mocks.messageList = null;
   mocks.realPicker = false;
+  mocks.cron.confirm = null;
+  Object.assign(mocks.cron.state, { isEnabled: false, config: null });
   mocks.publishMetadata = null;
   mocks.getInstalledManagedModels.mockResolvedValue({ models: [] });
   mocks.config = {
@@ -1473,6 +1482,132 @@ describe("Chat execution selection (#685)", () => {
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[0]).toBe("");
     expect(mocks.send.mock.calls[0]?.[15]).toEqual(sessionQuotes);
+  });
+
+  it.each([true, false])("retains the launch task only if creation committed (committed=%s)", async committed => {
+    const { useCronTask } = await import("@/hooks/useCronTask");
+    const real = await vi.importActual<typeof import("@/hooks/useCronTask")>("@/hooks/useCronTask");
+    const client = await import("@/api/cronTaskClient");
+    const create = vi.spyOn(client, "createAndStartCronTask");
+    const cron = { taskKind: "cron" as const, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "new_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    const task = { ...cron, id: "committed", sessionId: "session-selection", workspacePath: "/workspace",
+      prompt: initialMessage.text, status: "stopped" as const, executionCount: 0, createdAt: "2026-12-19T00:00:00Z" };
+    if (committed) create.mockResolvedValue({ task, error: "scheduler failure" });
+    else create.mockRejectedValue(new Error("not created"));
+    try {
+      const consumed = vi.fn();
+      await vi.mocked(useCronTask).withImplementation(real.useCronTask, async () => {
+        const view = render(<Harness initialMessage={initialMessage} onInitialMessageConsumed={consumed} />);
+        await waitFor(() => expect(consumed).toHaveBeenCalledOnce());
+        expect(create).toHaveBeenCalledOnce();
+        if (committed) expect(mocks.input?.cronTask).toMatchObject({ status: "stopped" });
+        else expect(mocks.input?.cronTask).toBeNull();
+        await act(async () => { await mocks.input?.onSend("follow-up"); });
+        expect(create).toHaveBeenCalledTimes(committed ? 1 : 2);
+        expect(mocks.send).toHaveBeenCalledTimes(committed ? 1 : 0);
+        view.unmount();
+      });
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  it.each(["goal", "cron"] as const)("starts a launcher %s without relying on the next render", async taskKind => {
+    const cron = { taskKind, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
+      runMode: "single_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
+    const initialMessage = { ...launchMessage(), cron };
+    render(<Harness initialMessage={initialMessage} />);
+    await waitFor(() => expect(mocks.cron.enableCronMode).toHaveBeenCalledOnce());
+    if (taskKind === "goal") {
+      expect(mocks.goal.start).toHaveBeenCalledWith(expect.objectContaining({ taskKind }), initialMessage.text);
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    } else {
+      expect(mocks.cron.startTask).toHaveBeenCalledWith(initialMessage.text);
+      expect(mocks.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["goal", "cron"] as const)("preserves a canceled %s draft and resends only the failed row", async taskKind => {
+    Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind } });
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "failed", role: "user", timestamp: new Date(), deliveryStatus: "failed", content: "earlier",
+      desktopQuery: { visibleText: "earlier", sessionQuotes: [{ kind: "session", sessionId: "source", title: "Original" }] },
+    }]} />);
+    await act(async () => { mocks.messageList?.onRetry?.("failed"); });
+    expect(mocks.send.mock.calls[0]?.[12]).toBe("failed");
+    expect(mocks.send.mock.calls[0]?.[15]?.[0].sessionId).toBe("source");
+    expect(mocks.goal.start).not.toHaveBeenCalled();
+    expect(mocks.cron.startTask).not.toHaveBeenCalled();
+    if (taskKind === "goal") mocks.goal.start.mockResolvedValueOnce(null);
+    else mocks.cron.startTask.mockResolvedValueOnce(false);
+    await act(async () => {
+      expect(await mocks.input?.onSend("later")).toBe(false);
+    });
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it.each(["", "same text"])("distinguishes new references from an unconfirmed draft (%s)", async text => {
+    const original = { kind: "session" as const, sessionId: "earlier", title: "Earlier chat" };
+    const replacement = { ...original, sessionId: "later" };
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "lost", role: "user", timestamp: new Date(), deliveryStatus: "failed", deliveryUnconfirmed: true,
+      content: text, desktopQuery: { visibleText: text, sessionQuotes: [original] },
+    }]} />);
+    await act(async () => { await mocks.input?.onSend(text, undefined, undefined, { sessionQuotes: [replacement] }); });
+    expect(mocks.send.mock.calls[0]?.[15]).toEqual([replacement]);
+    expect(mocks.send.mock.calls[0]?.[12]).toBeUndefined();
+    await act(async () => { await mocks.input?.onSend(text, undefined, undefined, { sessionQuotes: [original] }); });
+    expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("blocks a schedule when the composer holds a restored quote", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+    };
+    render(<Harness source="managed-provider" initialMessage={initialMessage} />);
+    expect(await screen.findByText("Earlier chat")).toBeVisible();
+    await act(async () => { await mocks.cron.confirm!({ taskKind: "cron" }); });
+    expect(mocks.cron.enableCronMode).not.toHaveBeenCalled();
+    expect(mocks.toast.warning).toHaveBeenCalled();
+    expect(screen.getByText("Earlier chat")).toBeVisible();
+  });
+
+  it("warns for the currently shared primary and hides quoting for a staged schedule or former primary", async () => {
+    vi.stubGlobal("__TAURI__", {});
+    try {
+      mocks.config.projects[0].agentId = "personal";
+      const personal = { id: "personal", name: "Agent", enabled: true, channels: [],
+        permissionMode: "auto" as const, primarySessionId: "session-selection",
+        primarySessionImBindings: [{ channelId: "test", sessionKey: "dm" }] };
+      mocks.config.config.agents = [personal];
+      const view = render(<Harness metadata={ownedMetadata()} />);
+      expect(mocks.input?.historyQuoteMode).toBe("shared");
+      Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind: "cron" } });
+      view.rerender(<Harness metadata={ownedMetadata()} />);
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      await act(async () => {
+        const sessionQuotes = [{ kind: "session" as const, sessionId: "earlier", title: "Earlier chat" }];
+        expect(await mocks.input?.onSend("schedule", undefined, undefined, { sessionQuotes })).toBe(false);
+      });
+      expect(mocks.toast.warning).toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      Object.assign(mocks.cron.state, { isEnabled: false, config: null });
+      mocks.config.config.agents = [{ ...personal, primarySessionId: "other" }];
+      act(() => { mocks.publishMetadata!({ ...ownedMetadata(), historyScope: "primary" }); });
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      const delegated = { ...ownedMetadata(), origin: { kind: "session-inbox", surface: "session_send" } as const };
+      act(() => { mocks.publishMetadata!(delegated); });
+      expect(mocks.input?.historyQuoteMode).toBeUndefined();
+      act(() => { mocks.publishMetadata!({ ...delegated, historyScope: "personal" }); });
+      expect(mocks.input?.historyQuoteMode).toBe("personal");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("restores the launcher quote and text in the composer when the first message is rejected", async () => {

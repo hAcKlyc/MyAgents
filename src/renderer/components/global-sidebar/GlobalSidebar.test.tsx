@@ -1932,6 +1932,32 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   });
 
+  it('retains the same search after optimistic activation rolls back and closes on confirmed retry', async () => {
+    mocks.isTauri = true;
+    mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
+    mocks.taskData.sessions.push({
+      id: 'found', agentDir: '/work/project-one', title: 'History target',
+      createdAt: '2026-07-20T00:00:00.000Z', lastActiveAt: '2026-07-20T00:00:00.000Z',
+    });
+    const tab: ChatTab = {
+      id: 'found-tab', view: 'chat', title: 'Chat', agentDir: '/work/project-one', sessionId: 'found', sidecarConfigDisposition: 'pending',
+    };
+    let finish!: (ok: boolean) => void;
+    const onOpenSession = () => new Promise<boolean>(resolve => { finish = resolve; });
+    const { rerender } = renderSidebar({ onOpenSession });
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.search')) }));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const open = screen.getByRole('button', { name: 'Open search session test' });
+    for (const success of [false, true]) {
+      fireEvent.click(open);
+      rerender(sidebar({ onOpenSession, tabs: [launcherTab, tab], activeTab: tab }));
+      expect(open).toBeInTheDocument();
+      if (!success) rerender(sidebar({ onOpenSession }));
+      await act(async () => finish(success));
+      expect(open.isConnected).toBe(!success);
+    }
+  });
+
   it('places the search return action inside the matching Chat header and drops it on Tab change', async () => {
     mocks.isTauri = true;
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });

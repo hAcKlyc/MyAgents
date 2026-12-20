@@ -230,6 +230,27 @@ describe('HistorySearchOverlayContent', () => {
         expect(mocks.window.mock.calls[1][1]).toMatchObject({sessionId:session.id,release:true,version:'a'});
     });
 
+    it('keeps the keyboard in the narrow preview after hiding the list', async () => {
+        vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+        try {
+            const onOpenSession = vi.fn();
+            render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}
+                onClose={vi.fn()} onOpenSession={onOpenSession} onRenameSession={vi.fn()} />);
+            const field = enterSearchMode();
+            field.focus();
+            fireEvent.keyDown(field, { key: 'ArrowDown' });
+            const row = screen.getByRole('button', { name: session.title });
+            await waitFor(() => expect(row).toHaveFocus());
+            fireEvent.keyDown(row, { key: 'Enter' });
+            expect(field).toHaveFocus();
+            expect(onOpenSession).not.toHaveBeenCalled();
+            fireEvent.keyDown(field, { key: 'Enter' });
+            expect(onOpenSession).toHaveBeenCalledOnce();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it('skips IME navigation, previews on arrows and opens the focused item on Enter', async () => {
         const onOpenSession = vi.fn();
         render(<HistorySearchOverlayContent projects={[project]} taskCenterData={taskCenterData()}

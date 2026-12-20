@@ -40,7 +40,7 @@ export interface ChatRenderBinding {
   startupError?: (tabId: string) => string | null;
   onParkingIdle?: (tabId: string, idle: boolean) => void;
   onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
-  onRetryWake?: (tabId: string) => Promise<void>;
+  onRetryWake?: (tabId: string) => Promise<boolean>;
   onRetryStartup?: (tabId: string) => Promise<void>;
   registerFileEditSubmitter?: (tabId: string, submit: () => Promise<boolean>) => () => void;
   windowPresentation: MainWindowPresentation;

@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { isNetworkReference, sessionSearchResultSchema } from '@myagents/agent-network-protocol';
-import { isCliProductSessionId } from '../shared/cli-session-scope';
+import { isAgentHistorySource, isCliProductSessionId } from '../shared/cli-session-scope';
 import { isProjectVisibleToUser } from '../shared/config-types';
 import { historyRead, historySearch, type HistorySearch } from '../shared/sessionHistoryQuery';
 import { workspacePathsEqual } from '../shared/workspacePath';
@@ -223,8 +223,7 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
 
 function readable(meta: SessionMetadata, auth: Authority, get = false) {
   return (
-    isCliProductSessionId(meta.id) &&
-    meta.origin?.kind !== 'registered-agent' &&
+    isAgentHistorySource(meta) &&
     (auth.scope === 'personal' || (peer(auth.scope) && auth.scope === meta.historyScope)) &&
     (isHistoryVisibleSession(meta) || (get && meta.materializationState === 'prepared'))
   );
@@ -277,18 +276,16 @@ async function resolveSelection(auth: Authority, agentId?: string, sessionId?: s
   const unique =
     registry.agentProjections.filter((item) => workspacePathsEqual(item.workspacePath, target.workspacePath))
       .length === 1;
-  const allowed = rows
-    .filter(
-      (row) =>
-        (!sessionId || row.id === sessionId) &&
-        (row.projectId !== undefined || unique) &&
-        sessionBelongsToWorkspace(row, target.projectId ?? undefined, target.workspacePath) &&
-        readable(row, auth),
-    )
-    .map((row) => row.id);
-  if (sessionId && !allowed.includes(sessionId)) return null;
+  const sessions = rows.filter(row =>
+    (!sessionId || row.id === sessionId) &&
+    (row.projectId !== undefined || unique) &&
+    sessionBelongsToWorkspace(row, target.projectId ?? undefined, target.workspacePath) &&
+    readable(row, auth),
+  );
+  if (sessionId && !sessions.length) return null;
   return {
-    allowed,
+    target,
+    sessions,
     scope: {
       agentId: target.agentId,
       workspaceId: target.projectId ?? null,
@@ -319,7 +316,8 @@ export async function searchLocal(input: Search, auth: Authority, signal?: Abort
   if (!validated.success) return invalid;
   const selection = await resolveSelection(auth, agentId, sessionId);
   if (!selection) return unavailable;
-  const { allowed, scope } = selection;
+  const { scope } = selection;
+  const allowed = selection.sessions.map(row => row.id);
   const current = auth.executing && auth.current && allowed.includes(auth.current) ? auth.current : undefined;
   const prior = current ? activeBoundary(current) : undefined;
   const uncertain = Boolean(current && !prior);
@@ -361,7 +359,7 @@ export async function searchLocal(input: Search, auth: Authority, signal?: Abort
   if (
     !check ||
     check.scope.workspaceId !== scope.workspaceId ||
-    page.data.hits.some((hit) => !check.allowed.includes(hit.sessionId))
+    page.data.hits.some((hit) => !check.sessions.some(row => row.id === hit.sessionId))
   )
     return expired;
   return { success: true, data: page.data };
@@ -457,15 +455,8 @@ async function readHistory(
       if (!agentId) return missing;
       const selection = await resolveSelection(auth, agentId);
       if (!selection) return unavailable;
-      const result = await api.handleSessionList(payload, new Set(selection.allowed));
-      if (!result.success) return auth.scope === 'personal' ? result : unavailable;
-      const check = await resolveSelection(auth, agentId);
-      if (
-        !check ||
-        (result.data as Array<{ sessionId: string }>).some((row) => !check.allowed.includes(row.sessionId))
-      )
-        return unavailable;
-      return result;
+      const result = api.projectSessionList(selection.target, selection.sessions, payload.limit);
+      return result.success || auth.scope === 'personal' ? result : unavailable;
     }
     if (!sessionId || !isCliProductSessionId(sessionId)) return unavailable;
     const canRead = () => {

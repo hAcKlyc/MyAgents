@@ -9176,7 +9176,7 @@ export async function handleAgentShow(payload: {
 export async function handleSessionList(payload: {
   agentId?: unknown;
   limit?: unknown;
-}, allowed?: ReadonlySet<string>): Promise<AdminResponse> {
+}): Promise<AdminResponse> {
   const agentId =
     typeof payload.agentId === 'string' ? payload.agentId.trim() : '';
   if (!agentId) {
@@ -9189,14 +9189,6 @@ export async function handleSessionList(payload: {
       },
     };
   }
-  const limit = payload.limit === undefined ? 5 : Number(payload.limit);
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-    return {
-      success: false,
-      error: '--limit must be an integer from 1 to 50.',
-    };
-  }
-
   let registry: Awaited<
     ReturnType<typeof resolvePersistedAgentWorkspaceRegistry>
   >;
@@ -9229,10 +9221,28 @@ export async function handleSessionList(payload: {
   }
 
   const uniquePath = registry.agentProjections.filter(item => workspacePathsEqual(item.workspacePath, identity.workspacePath)).length === 1;
-  const sessions = getAllSessionMetadata()
-    .filter(session => (!allowed || allowed.has(session.id)) && (session.projectId !== undefined || uniquePath)
-      && sessionBelongsToWorkspace(session, identity.projectId ?? undefined, identity.workspacePath)
-      && isHistoryVisibleSession(session))
+  const sessions = getAllSessionMetadata().filter(session =>
+    (session.projectId !== undefined || uniquePath)
+    && sessionBelongsToWorkspace(session, identity.projectId ?? undefined, identity.workspacePath)
+    && isHistoryVisibleSession(session));
+  return projectSessionList(identity, sessions, payload.limit);
+}
+
+/** Project only the rows selected in the caller's own authorization snapshot. */
+export function projectSessionList(
+  identity: { agentId: string; projectId?: string | null; workspacePath: string },
+  rows: ReturnType<typeof getAllSessionMetadata>,
+  requestedLimit: unknown,
+): AdminResponse {
+  const limit = requestedLimit === undefined ? 5 : Number(requestedLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return {
+      success: false,
+      error: '--limit must be an integer from 1 to 50.',
+    };
+  }
+
+  const sessions = rows
     .sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt))
     .slice(0, limit)
     .map((session) => ({
@@ -9253,7 +9263,7 @@ export async function handleSessionList(payload: {
   return {
     success: true,
     data: sessions,
-    agentId,
+    agentId: identity.agentId,
     projectId: identity.projectId ?? null,
     workspacePath: identity.workspacePath,
     limit,

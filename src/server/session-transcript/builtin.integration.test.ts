@@ -308,6 +308,17 @@ afterEach(async () => {
 });
 
 describe('builtin V2 execution independent of product storage', () => {
+  it('authorizes the first Launcher quote after a cold owned birth and a rejected source', async () => {
+    const workspacePath = join(state.home, 'launcher-quote');
+    await mkdir(workspacePath);
+    const initialId = 'pending-quote';
+    await agent.initializeAgent(workspacePath, null, initialId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const snapshot = { runtime: 'builtin' as const, configSnapshotAt: new Date().toISOString() };
+    const { verifyLauncherQuote } = await import('../__tests__/fixtures/launcher-quote');
+    await verifyLauncherQuote(engine, workspacePath, initialId, snapshot);
+  });
+
   it('publishes the first desktop user row of a cold prepared Session before its live echo', async () => {
     const workspace = join(state.home, 'handoff-workspace');
     await mkdir(workspace);
@@ -1238,6 +1249,32 @@ it.each([false, true])('refuses an automatic receipt before retry can truncate h
   expect(await engine.retryUserMessage(original[0].id)).toMatchObject({success:false, status:409});
   expect((await store.getSessionData(meta.id))!.messages).toEqual(original);
   expect(state.rewindFiles).not.toHaveBeenCalled();
+});
+
+it('retains Task authority only on the task input and its desktop retry', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const { id: sessionId } = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const scope = 'peer:' + 'a'.repeat(64);
+  const observed: string[][] = [];
+  state.beforeResult.mockImplementation(() => { observed.push(engine.getHistoryRestrictions()); });
+  const prompt = '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion';
+  expect(await engine.runInjectedTurn({
+    prompt, sessionId, workspacePath: workspace, turnOwner: { kind: 'task', id: 't' },
+    scenario: { type: 'cron', taskId: 't', intervalMinutes: 15, aiCanExit: false },
+    beforeDispatch: async () => ({ accepted: true, historyScope: scope }),
+    assistantChannelDelivery: 'caller-owned', timeoutMs: 2_000, pollMs: 10,
+  })).toMatchObject({ success: true });
+  const task = (await store.getSessionData(sessionId))!.messages[0];
+  expect(task.metadata?.historyScope).toBe(scope);
+  expect(await engine.retryUserMessage(task.id)).toMatchObject({ success: true, retryQueued: true });
+  await vi.waitFor(() => expect(observed).toEqual([[scope], [scope]]));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  await engine.sendDesktopMessage({ text: 'later', sessionId, workspacePath: workspace, scenario: { type: 'desktop' } });
+  await vi.waitFor(() => expect(observed).toEqual([[scope], [scope], []]));
+  expect(store.getSessionMetadata(sessionId)?.historyScope).toBeUndefined();
 });
 
 it.each([false, true])('keeps a chat delegation restricted across desktop retry (worker update %s)', async updated => {

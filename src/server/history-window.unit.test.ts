@@ -17,7 +17,7 @@ const mocks = vi.hoisted(() => ({
   stamp: vi.fn(),
 }));
 vi.mock('./SessionStore', () => ({
-  getSessionMetadata: (id: string) => ({ id, transcriptFormat: 2 }),
+  getSessionMetadata: (id: string) => ({ id, transcriptFormat: 2, origin: id === 'space' ? { kind: 'registered-agent' } : undefined }),
   historyFileStamp: mocks.stamp,
   isHistoryVisibleSession: () => true,
   storedHistoryRows: mocks.read,
@@ -46,6 +46,12 @@ describe('history reader', () => {
     mocks.overlay.mockReturnValue({ isActive: true, inMemoryMessages: messages, snapshotRevision: 1 });
   });
   afterEach(() => vi.unstubAllEnvs());
+  it('allows desktop browsing of registered sessions but rejects quotes before dispatch', async () => {
+    expect((await readHistoryWindow({ sessionId: 'space' })).rows.length).toBeGreaterThan(0);
+    await expect(readHistoryWindow({
+      sessionId: 'space', verify: [{ kind: 'session', sessionId: 'space', title: 'Space' }],
+    })).rejects.toThrow('SESSION_NOT_FOUND');
+  });
   it('shows two recent rounds starting at the final question, or up to two either side of the anchor', () => {
     const recent = historyWindow(sample, request, version);
     expect(recent.anchor).toBe('m20');

@@ -15,7 +15,8 @@ import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '..
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
-import { desktopContextOf, restoreDesktopQueryText } from "../../shared/agentMentions";
+import { desktopContextOf, restoreDesktopQueryText, type QueryMentionContext } from "../../shared/agentMentions";
+import { quoteIdentity } from '../../shared/sessionQuotes';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import {
   acceptedAsyncQuestionReplies,
@@ -79,7 +80,6 @@ import DirectoryPanel, {
 import DropZoneOverlay from '@/components/DropZoneOverlay';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
 import MessageList from '@/components/MessageList';
-import type { Message as MessageType } from '@/types/chat';
 import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
 import SessionSurfaceTags from '@/components/SessionSurfaceTags';
 import SessionMenuButton, {
@@ -140,7 +140,7 @@ import { sameSessionUserTags } from '../../shared/session-user-tags';
 import { useConfig } from '@/hooks/useConfig';
 import { useFileDropZone } from '@/hooks/useFileDropZone';
 import { useTauriFileDrop } from '@/hooks/useTauriFileDrop';
-import { useCronTask } from '@/hooks/useCronTask';
+import { useCronTask, type CronTaskState } from '@/hooks/useCronTask';
 import { useSessionGoal } from '@/hooks/useSessionGoal';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { useWorkspaceChangeSignal } from '@/hooks/useWorkspaceChangeSignal';
@@ -527,6 +527,26 @@ function coerceReasoningEffortForUi(
   return coerceReasoningEffortForRuntime(effort, runtime);
 }
 
+function restoreQueryContext(query: Message['desktopQuery']): QueryMentionContext | undefined {
+  if (!query) return;
+  const { sessionQuotes, agentMentions, primaryContext, requiredSystemSkill } = query;
+  return { sessionQuotes, agentMentions, primaryContext: desktopContextOf(primaryContext), requiredSystemSkill };
+}
+
+// A lost receipt must not turn another image or quote-only draft into a resend.
+function draftIdentity(
+  query: QueryMentionContext | undefined,
+  images: readonly { id: string }[] | undefined,
+  reply: AsyncQuestionReply | undefined,
+) {
+  return JSON.stringify([
+    query?.sessionQuotes?.map(quoteIdentity) ?? [],
+    images?.map(image => image.id) ?? [],
+    query?.agentMentions ?? [],
+    query?.primaryContext, query?.requiredSystemSkill, reply,
+  ]);
+}
+
 const headerTitleButtonClass =
   'flex h-8 min-w-0 items-center rounded-lg px-1.5 text-sm font-medium transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]';
 
@@ -644,7 +664,7 @@ interface ChatProps {
   /** Called when user renames the session */
   onRenameSession?: (newTitle: string) => void;
   /** Called when user forks session at a specific assistant message — App creates new tab */
-  onForkSession?: (newSessionId: string, agentDir: string, title: string, initialMessage?: string, context?: import("../../shared/agentMentions").QueryMentionContext) => Promise<boolean>;
+  onForkSession?: (newSessionId: string, agentDir: string, title: string, initialMessage?: string, context?: QueryMentionContext) => Promise<boolean>;
   /** App-owned fresh-session launch for a runtime-backed provider switch. */
   onLaunchRuntimeBackedProviderSession?: (
     project: Project,
@@ -2443,6 +2463,19 @@ export default function Chat({
       ? (systemCliBirth ? (cliBirthSnapshot ? cliBirthSnapshot.reasoningEffort : launchMessage.reasoningEffort) : undefined)
       : (launchMessage.reasoningEffort ?? reasoningEffort);
 
+    const launchExecution = launchMessage.cron && buildCronExecutionOverrides({
+      providerId: inputUsesExternalRuntimeControls ? undefined : provider?.id,
+      model: launchModel,
+    });
+    const launchSchedule = launchMessage.cron && {
+      ...launchMessage.cron,
+      ...launchExecution,
+      prompt: launchMessage.text,
+      permissionMode: coerceRuntimeBirthPermissionMode(effectivePermission, launchExecution?.runtime ?? currentRuntime),
+      // Match the MCP set used to warm the launcher's Session.
+      mcpEnabledServers: launchMessage.mcpEnabledServers,
+    };
+    let restoreSchedule = true;
     const autoSend = async () => {
       try {
         const launcherMcp = launchMessage.mcpEnabledServers;
@@ -2546,70 +2579,20 @@ export default function Chat({
         // TabProvider marks execution active when the message is admitted.
         scrollToBottom();
 
-        // 5a. Cron handoff (PRD 0.2.7): if launcher staged a cron config, switch
-        //     from the normal send path to startCronTask. This both creates the
-        //     CronTask via Rust and triggers the first execution — same as if the
-        //     user had typed in the chat input and clicked send with cron enabled.
-        if (launchMessage.cron) {
-          const cronExecution = buildCronExecutionOverrides({
-            providerId:
-              !inputUsesExternalRuntimeControls && provider
-                ? provider.id
-                : undefined,
-            model: launchModel,
-          });
-          const cronPermissionMode = coerceRuntimeBirthPermissionMode(
-            effectivePermission,
-            cronExecution.runtime ?? currentRuntime,
-          );
-          enableCronMode({
-            taskKind: launchMessage.cron.taskKind,
-            prompt: launchMessage.text,
-            intervalMinutes: launchMessage.cron.intervalMinutes,
-            endConditions: launchMessage.cron.endConditions,
-            runMode: launchMessage.cron.runMode,
-            notifyEnabled: launchMessage.cron.notifyEnabled,
-            schedule: launchMessage.cron.schedule,
-            notification: launchMessage.cron.notification,
-            delivery: launchMessage.cron.delivery,
-            model: cronExecution.model,
-            permissionMode: cronPermissionMode,
-            providerId: cronExecution.providerId,
-            runtime: cronExecution.runtime,
-            runtimeConfig: cronExecution.runtimeConfig,
-            // Without this, the editor reopens defaulting to 'current_session'
-            // because cronState.config.executionTarget is undefined → modal's
-            // computed runMode lies about the user's choice. (Bug 2A.)
-            executionTarget: launchMessage.cron.executionTarget,
-            // Pin the cron task's MCP set to the launcher's chosen list so
-            // /cron/execute-sync's `applyMcpOverrideAndAwaitReady` matches
-            // the pre-warm fingerprint and short-circuits as a no-op
-            // (agent-session.ts:1282) instead of an abort+restart that
-            // wastes ~5s on every launcher cron handoff.
-            mcpEnabledServers: launchMessage.mcpEnabledServers,
-          });
-          const startedKind = await startScheduledTask(launchMessage.text);
-          if (startedKind === 'goal') {
-            const admitted = await sendMessage(
-              launchMessage.text,
-              launchMessage.images,
-              effectivePermission,
-              launchModel,
-              inputUsesExternalRuntimeControls || providerRoute
-                ? undefined
-                : providerEnv,
-              undefined,
-              launchTurnEffort,
-              inputUsesExternalRuntimeControls ? undefined : providerRoute, undefined, undefined, launchMessage.agentMentions, launchMessage.primaryContext,
-              undefined, startupClientRequestId, undefined, launchMessage.sessionQuotes,
-            );
-            if (admitted === false) throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
-          } else {
-            // Cron creation completes this handoff without a desktop query row.
-            dismissStartupOverlay();
-          }
+        // The first render has no cron state yet. Start from the actual
+        // launcher draft, just as we do for the first model selection.
+        if (launchSchedule) {
+          enableCronMode(launchSchedule);
+          // The hook now owns the draft, including a durable task whose
+          // scheduler failed to start. Restaging it would clear that identity.
+          restoreSchedule = false;
+          const started = await startScheduledTask(launchMessage.text, launchSchedule);
+          if (!started) throw new Error('Scheduled start canceled');
+        }
+        if (launchSchedule?.taskKind === 'cron') {
+          dismissStartupOverlay();
         } else {
-          // 5b. Normal send path.
+          // A Goal still needs its first visible desktop query.
           const admitted = await sendMessage(
             launchMessage.text,
             launchMessage.images,
@@ -2656,37 +2639,7 @@ export default function Chat({
           if (launchMessage.images && launchMessage.images.length > 0) {
             chatInputRef.current?.setImages(launchMessage.images);
           }
-          if (launchMessage.cron) {
-            const cronExecution = buildCronExecutionOverrides({
-              providerId:
-                !inputUsesExternalRuntimeControls && provider
-                  ? provider.id
-                  : undefined,
-              model: launchModel,
-            });
-            const cronPermissionMode = coerceRuntimeBirthPermissionMode(
-              effectivePermission,
-              cronExecution.runtime ?? currentRuntime,
-            );
-            enableCronMode({
-              taskKind: launchMessage.cron.taskKind,
-              prompt: launchMessage.text,
-              intervalMinutes: launchMessage.cron.intervalMinutes,
-              endConditions: launchMessage.cron.endConditions,
-              runMode: launchMessage.cron.runMode,
-              notifyEnabled: launchMessage.cron.notifyEnabled,
-              schedule: launchMessage.cron.schedule,
-              notification: launchMessage.cron.notification,
-              delivery: launchMessage.cron.delivery,
-              model: cronExecution.model,
-              permissionMode: cronPermissionMode,
-              providerId: cronExecution.providerId,
-              runtime: cronExecution.runtime,
-              runtimeConfig: cronExecution.runtimeConfig,
-              executionTarget: launchMessage.cron.executionTarget,
-              mcpEnabledServers: launchMessage.mcpEnabledServers,
-            });
-          }
+          if (launchSchedule && restoreSchedule) enableCronMode(launchSchedule);
         } catch (restoreErr) {
           // Restore is best-effort; don't double-fail the user.
           console.warn('[Chat] failed to restore launcher draft:', restoreErr);
@@ -2798,25 +2751,13 @@ export default function Chat({
   const surfaces = useSessionSurfaces(sessionId, agentStatuses, cronState.task);
   channelSurfaceRef.current = surfaces.channel;
   const startScheduledTask = useCallback(
-    async (prompt: string): Promise<'goal' | 'cron' | null> => {
-      const goalConfig = goalDraftConfigRef.current;
-      if (goalConfig) {
-        const goal = await startGoal(
-          { ...goalConfig, taskKind: 'goal' },
-          prompt,
-        );
-        setGoalDraftConfig(null);
-        return goal ? 'goal' : null;
-      }
-      const config = cronStateRef.current.config;
-      if (!config) throw new Error('[Chat] Scheduled task draft is missing');
-      if (config.taskKind === 'goal') {
-        const goal = await startGoal({ ...config, taskKind: 'goal' }, prompt);
-        disableCronMode();
-        return goal ? 'goal' : null;
-      }
-      await startCronTask(prompt);
-      return 'cron';
+    async (prompt: string, config: SessionGoalDraftConfig | NonNullable<CronTaskState['config']>) => {
+      if (config.taskKind === 'cron') return startCronTask(prompt);
+      const goal = await startGoal({ ...config, taskKind: 'goal' }, prompt);
+      if (!goal) return false;
+      if (config === goalDraftConfigRef.current) setGoalDraftConfig(null);
+      else disableCronMode();
+      return true;
     },
     [disableCronMode, startCronTask, startGoal],
   );
@@ -4910,19 +4851,31 @@ export default function Chat({
       text: string,
       images?: ImageAttachment[],
       _permissionMode?: PermissionMode,
-      context?: import('../../shared/agentMentions').QueryMentionContext,
+      context?: QueryMentionContext,
       onSubmitted?: () => void,
       explicitReply?: AsyncQuestionReply,
       retryFailedMessageId?: string,
     ): Promise<boolean | void> => {
       readIntent.current++;
       setReading(undefined);
-      if (!retryFailedMessageId) {
-        const uncertain = messagesRef.current.find(message => message.role === 'user' && message.deliveryUnconfirmed && typeof message.content === 'string' && message.content === text.trim());
-        if (uncertain) { setUnconfirmedRetry(uncertain); return false; }
-      }
       const draft = captureQuestionDraft(explicitReply, retryFailedMessageId);
       const reply = explicitReply ?? draft?.reply;
+      const cron = cronStateRef.current;
+      // A failed row owns its original input. Resending it must never
+      // consume the Goal or schedule staged in a different draft.
+      const schedule = reply || retryFailedMessageId ? null
+        : goalDraftConfigRef.current ?? (cron.isEnabled && !cron.task ? cron.config : null);
+      if (schedule?.taskKind === 'cron' && context?.sessionQuotes?.length) {
+        toastRef.current.warning(t('launcher:toasts.quoteWithSchedule'));
+        return false;
+      }
+      if (!retryFailedMessageId) {
+        const uncertain = messagesRef.current.find(message =>
+          message.role === 'user' && message.deliveryUnconfirmed && message.content === text.trim() &&
+          draftIdentity(restoreQueryContext(message.desktopQuery), message.attachments, message.asyncQuestionReply) ===
+            draftIdentity(context, images, reply));
+        if (uncertain) { setUnconfirmedRetry(uncertain); return false; }
+      }
       // Must have content and not be in stopping / restore / paused-transport state
       if (
         sendBlocked ||
@@ -4988,47 +4941,39 @@ export default function Chat({
           ? undefined
           : buildProviderEnv(currentProviderRef.current);
 
-        // If cron mode is enabled and task hasn't started yet, start the task
-        const cron = cronStateRef.current;
-        if (!reply && goalDraftConfigRef.current) {
-          const startedKind = await startScheduledTask(text);
-          if (startedKind !== 'goal') return;
-        } else if (!reply && cron.isEnabled && !cron.task && cron.config) {
+        if (schedule) {
           setStoppedCronRecovery(null);
-          if (
-            cron.config.taskKind === 'cron' &&
-            cron.config.executionTarget === 'new_task'
-          ) {
+          if (schedule.taskKind === 'cron' && schedule.executionTarget === 'new_task') {
             // ── New standalone task: create independently, show card in chat ──
             try {
               const sessionId = `cron-standalone-${crypto.randomUUID()}`;
               const cronExecution = projectTaskExecutionOverrides({
                 providers,
-                runtime: cron.config.runtime,
-                providerId: cron.config.providerId,
-                model: cron.config.model,
-                runtimeConfig: cron.config.runtimeConfig,
+                runtime: schedule.runtime,
+                providerId: schedule.providerId,
+                model: schedule.model,
+                runtimeConfig: schedule.runtimeConfig,
               });
               const cronPermissionMode = coerceRuntimeBirthPermissionMode(
-                cron.config.permissionMode,
+                schedule.permissionMode,
                 cronExecution.runtime ?? currentRuntime,
               );
               const created = await createAndStartCronTask({
                 workspacePath: agentDir,
                 sessionId,
                 prompt: text,
-                intervalMinutes: cron.config.intervalMinutes,
-                endConditions: cron.config.endConditions,
+                intervalMinutes: schedule.intervalMinutes,
+                endConditions: schedule.endConditions,
                 runMode: 'new_session',
-                notifyEnabled: cron.config.notifyEnabled,
+                notifyEnabled: schedule.notifyEnabled,
                 model: cronExecution.model,
                 permissionMode: cronPermissionMode,
                 providerId: cronExecution.providerId,
                 runtime: cronExecution.runtime,
                 runtimeConfig: cronExecution.runtimeConfig,
-                schedule: cron.config.schedule,
-                notification: cron.config.notification,
-                delivery: cron.config.delivery,
+                schedule: schedule.schedule,
+                notification: schedule.notification,
+                delivery: schedule.delivery,
               });
               setCronCardTask(created.task);
               disableCronMode();
@@ -5036,22 +4981,18 @@ export default function Chat({
               if (created.error) toastRef.current?.error(created.error);
               else toastRef.current?.success(t('shell.toasts.cronTaskCreated'));
             } catch (err) {
-              disableCronMode();
               setIsLoading(false);
               toastRef.current?.error(
                 t('shell.toasts.createFailedWithError', {
                   error: err instanceof Error ? err.message : String(err),
                 }),
               );
+              return false;
             }
             return;
           }
-          // ── Current session: legacy cron behavior ──
-          const startedKind = await startScheduledTask(text);
-          if (startedKind !== 'goal') return;
-          // A Goal is Session state. Its first user query still follows the
-          // ordinary chat path so the visible tail produces the normal bubble
-          // and all streaming blocks arrive live.
+          if (!await startScheduledTask(text, schedule)) return false;
+          if (schedule.taskKind === 'cron') return;
         }
 
         // Hand off the composer with the local projection; keep awaiting the
@@ -5928,7 +5869,7 @@ export default function Chat({
 
   const historyTargetId = chatScrollModel.data.at(-1)?.id;
   const reportedHistoryTrace = useRef<string | null>(null);
-  const handleStartupItemsRendered = useCallback((rows: readonly MessageType[]) => {
+  const handleStartupItemsRendered = useCallback((rows: readonly Message[]) => {
     onItemsRendered();
     onStartupItemsRendered(rows);
     const scroller = scrollerRef.current;
@@ -6075,8 +6016,8 @@ export default function Chat({
       const idx = prev.findIndex((m) => m.id === messageId);
       return idx >= 0 ? prev.slice(0, idx) : prev;
     });
-    const restoredQuery=snapshot.find(m=>m.id===messageId)?.desktopQuery;
-    chatInputRef.current?.setValue(content,restoredQuery?{sessionQuotes:restoredQuery.sessionQuotes,agentMentions:restoredQuery.agentMentions,primaryContext:desktopContextOf(restoredQuery.primaryContext),requiredSystemSkill:restoredQuery.requiredSystemSkill}:undefined);
+    const restoredQuery = snapshot.find(m => m.id === messageId)?.desktopQuery;
+    chatInputRef.current?.setValue(content, restoreQueryContext(restoredQuery));
     chatInputRef.current?.setImages(restoreMessageImages(attachments));
 
     // 2. 后端回溯（rewindPromise 会阻塞 enqueueUserMessage 防止竞态）
@@ -6261,7 +6202,7 @@ export default function Chat({
     const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
-    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, { sessionQuotes:userMsg.desktopQuery?.sessionQuotes, agentMentions: userMsg.desktopQuery?.agentMentions, primaryContext: desktopContextOf(userMsg.desktopQuery?.primaryContext), requiredSystemSkill: userMsg.desktopQuery?.requiredSystemSkill }, undefined, userMsg.asyncQuestionReply, userMsg.id);
+    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, restoreQueryContext(userMsg.desktopQuery), undefined, userMsg.asyncQuestionReply, userMsg.id);
   }, []);
   const retryFailedInput = useCallback((message: Message) => {
     if (message.deliveryUnconfirmed) setUnconfirmedRetry(message);
@@ -6491,6 +6432,18 @@ export default function Chat({
     }),
     [currentProject, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
+
+  const stagedSchedule = cronState.isEnabled && !cronState.task && cronState.config?.taskKind === 'cron';
+  const personalHistory = sessionMeta?.historyScope === 'primary'
+    ? isPrimarySession
+    : (sessionMeta?.historyScope === 'personal' ||
+        (!sessionMeta?.historyScope && !sessionMeta?.workerOrigin && sessionMeta?.origin?.kind !== 'session-inbox')) &&
+      sessionMeta?.origin?.kind !== 'agent-channel' && (!sessionMeta?.source || sessionMeta.source === 'desktop');
+  const canQuote = isTauriEnvironment() && isActive && !sendBlocked && !stagedSchedule &&
+    sessionId && sessionMeta?.id === sessionId && currentProject?.purpose !== 'team-ai' &&
+    sessionMeta.origin?.kind !== 'registered-agent' && personalHistory;
+  const historyQuoteMode = !canQuote ? undefined
+    : isPrimarySession && currentAgent?.primarySessionImBindings?.length ? 'shared' : 'personal';
 
   return (
     <BrowserPanelContext.Provider value={browserPanelCtx}>
@@ -7096,10 +7049,7 @@ export default function Chat({
               agentDir={agentDir}
               workspacePath={agentDir}
               sessionId={sessionId}
-              historyQuoteMode={isTauriEnvironment()&&isActive&&!sendBlocked&&sessionId&&sessionMeta?.id===sessionId&&currentProject?.purpose!=='team-ai'&&
-                sessionMeta.origin?.kind!=='registered-agent'&&(!sessionMeta.historyScope||sessionMeta.historyScope==='primary')&&
-                (sessionMeta.historyScope==='primary'||(sessionMeta.origin?.kind!=='agent-channel'&&(!sessionMeta.source||sessionMeta.source==='desktop')))
-                ?sessionMeta.historyScope==='primary'?'shared':'personal':undefined}
+              historyQuoteMode={historyQuoteMode}
               showBuiltinSdkSlashCommands={showBuiltinSdkSlashCommands}
               clientActionSlashCommands={runtimeClientActionSlashCommands}
               workspaceSlashCommands={workspaceCapabilitySlashCommands}
@@ -7900,6 +7850,10 @@ export default function Chat({
         workspacePath={agentDir}
         editingTask={Boolean(cronState.task)}
         onConfirm={async (config: CronSettingsResult) => {
+          if (config.taskKind === 'cron' && !cronState.task && chatInputRef.current?.getQueryContext().sessionQuotes?.length) {
+            toastRef.current.warning(t('launcher:toasts.quoteWithSchedule'));
+            return;
+          }
           if (composerConfigLockedReason && config.taskKind !== 'goal') {
             toastRef.current.warning(composerConfigLockedReason, 3500);
             setShowCronSettings(false);

@@ -1640,6 +1640,7 @@ describe('external SessionEngine with fake runtime', () => {
           sessionId,
           workspacePath,
           scenario: { type: 'desktop' },
+          beforeDispatch: async () => ({ accepted: true, historyScope: 'deny' }),
           timeoutMs: 2_000,
           pollMs: 10,
         }),
@@ -1658,6 +1659,8 @@ describe('external SessionEngine with fake runtime', () => {
       expect(
         harness.sessionStore.getActiveSessionTranscript(sessionId),
       ).toBeUndefined();
+      const inputs = (await harness.sessionStore.getSessionData(sessionId))?.messages.filter(row => row.role === 'user');
+      expect(inputs?.at(-1)?.metadata?.historyScope).toBe('deny');
       expect(diagnostics().finals).toEqual([2, 5, 10].map(length =>
         expect.stringContaining(`detail.textChars=${length} detail.blocks=1`)));
       expect(
@@ -9515,7 +9518,7 @@ describe('external SessionEngine with fake runtime', () => {
     expect(harness.engine.getHistoryRestrictions()).toEqual(['deny']);
   });
 
-  it.each(['turn', 'receipt'] as const)('queues a new Product turn behind the exact active DSH operation recovered on resume (%s)', async source => {
+  it.each(['turn', 'receipt', 'legacy task'] as const)('queues a new Product turn behind the exact active DSH operation recovered on resume (%s)', async source => {
     const harness = await createHarness(
       [
         {
@@ -9570,7 +9573,11 @@ describe('external SessionEngine with fake runtime', () => {
             runtime:'dsh' as const, runtimeSessionId:'runtime-dsh-active-takeover',
             clientOperationId:'operation-before-restart',
           }}),
-          metadata:{source:'desktop',historyScope:'deny'}, content:'restricted insertion',
+          ...(source === 'legacy task'
+            ? { content: '<system-reminder>\n<SIBLING_SESSIONS version="1" mode="replace">sessions</SIBLING_SESSIONS>\n'
+              + '<WORKSPACE_WORKERS_UPDATE version="1" mode="replace">none</WORKSPACE_WORKERS_UPDATE>\n</system-reminder>\n'
+              + '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion' }
+            : { metadata: { source: 'desktop' as const, historyScope: 'deny' }, content: 'restricted insertion' }),
           timestamp: '2026-08-30T00:00:00.000Z',
         },
       ]),
@@ -12068,6 +12075,19 @@ describe('external SessionEngine with fake runtime', () => {
       expect(harness.runtime.startSessionResumeIds).toEqual([undefined, native]);
     }
   });
+  it.each(['dsh', 'claude-code'] as const)('authorizes the first Launcher quote after a warm %s birth', async runtime => {
+    const runtimeSource = runtime === 'dsh' ? 'integrated' as const : 'system-cli' as const;
+    const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource });
+    const { engine } = harness;
+    const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');
+    const workspacePath = join(harness.home, 'workspace');
+    const initialId = '12345678-1234-4234-8234-1234567890ab';
+    await resetProductSessionBinding({ sessionId: initialId, allowLazySessionMaterialization: true });
+    const snapshot = { runtime, runtimeSource, configSnapshotAt: new Date().toISOString() };
+    const { verifyLauncherQuote } = await import('../__tests__/fixtures/launcher-quote');
+    await verifyLauncherQuote(engine, workspacePath, initialId, snapshot);
+  });
+
   it.each(['codex', 'antigravity'] as const)('dispatches the committed %s Launcher settings and names the Session from its first admission', async runtime => {
     const harness = await createHarness([{ kind: 'success', text: 'hello' }], { runtimeType: runtime, runtimeSource: 'system-cli' });
     const { resetProductSessionBinding } = await import('../session-engine/product-session-binding');

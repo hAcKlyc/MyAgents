@@ -72,6 +72,7 @@ import {
   type SseEventMetadata,
 } from '@/api/SseConnection';
 import type { ImageAttachment } from '@/components/SimpleChatInput';
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import type { PermissionRequest } from '@/components/PermissionPrompt';
 import type {
   AskUserQuestionRequest,
@@ -1435,6 +1436,10 @@ export default function TabProvider({
   const startedQueueIdsRef = useRef(new Set<string>());
   // An exact queue event outranks its earlier HTTP receipt, even during live restore.
   const queueReceiptsRef = useRef(new Map<string, boolean>());
+  // Busy sends start in the optimistic queue. Before admission or replay
+  // this Tab may still hold the only copy of the input and attachments.
+  useBlockBulkClose(useCallback(() =>
+    queueReceiptsRef.current.size > 0 || pendingDesktopMessagesRef.current.length > 0, []));
   const previousSessionPropRef = useRef<string | null>(sessionId);
 
   // Sync currentSessionId when prop changes (e.g., from parent re-initializing)
@@ -6169,7 +6174,7 @@ export default function TabProvider({
         attachments: images?.map(img => ({ id: img.id, name: imageAttachmentName(img), size: imageAttachmentSize(img), mimeType: imageAttachmentMimeType(img), previewUrl: img.preview, relativePath: img.relativePath, isImage: true })),
         deliveryStatus: 'sending',
       };
-      const hasCanonicalRow = () => historyMessagesRef.current.some(row => row.role === 'user' && row.metadata?.clientRequestId === clientRequestId && row.content !== '');
+      const hasCanonicalRow = () => historyMessagesRef.current.some(row => row.role === 'user' && row.metadata?.clientRequestId === clientRequestId && (row.content !== '' || trimmed === ''));
       const retainFailedSend = (deliveryUnconfirmed = false) => {
         if (hasCanonicalRow()) return;
         setPendingDesktopMessages(rows => {

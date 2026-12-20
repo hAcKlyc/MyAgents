@@ -40,6 +40,17 @@ export async function retrySourceFailure(
   return {success: false as const, status: 409, error: 'History reference is no longer available.'};
 }
 
+// A historical reminder can restrict a replay, never grant it access. User-authored
+// reminder text is distinguished by the desktop draft retained at admission.
+export function legacyHistoryRestriction(reminder: ReturnType<typeof parseLeadingSystemReminder>) {
+  // Older clients could prepend a channel, sibling or worker update.
+  // Inspect the second envelope only for authorization, never to rewrite text.
+  if (reminder.kind === SESSION_EVENT_TAG || reminder.kind === 'CRON_TASK') return 'deny';
+  if (!hasLiteralReminderTail(reminder.body)) return;
+  const { kind } = parseLeadingSystemReminder(reminder.visibleText);
+  return kind === SESSION_EVENT_TAG || kind === 'CRON_TASK' ? 'deny' : undefined;
+}
+
 /** Replay the stored user input through ordinary desktop admission. */
 export function retryDesktopRequest(
   context: SessionEngineCurrentContext,
@@ -64,7 +75,7 @@ export function retryDesktopRequest(
   // Old collaboration events have no durable proof. Their text may only
   // tighten access. A retry never reuses the original reply-back envelope.
   const event = !rewind.desktopQuery && reminder.kind === SESSION_EVENT_TAG;
-  const retryHistoryScope = rewind.retryHistoryScope ?? (event ? 'deny' : undefined);
+  const retryHistoryScope = rewind.retryHistoryScope ?? (!rewind.desktopQuery ? legacyHistoryRestriction(reminder) : undefined);
   // Only replay the displayed request. Drop stale channel, worker, and
   // notification fields and keep the payload inside a single owned event.
   const request = event && !reminder.visibleText.trim() ? parseSessionSendRequestDisplay(reminder) : null;

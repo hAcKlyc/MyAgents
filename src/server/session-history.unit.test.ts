@@ -25,7 +25,7 @@ vi.mock('./utils/agent-workspace-identity', () => ({
   resolvePersistedAgentWorkspaceRegistry: mocks.registry,
 }));
 vi.mock('./utils/management-api-client', () => ({ managementApi: mocks.manage }));
-vi.mock('./admin-api', () => ({ handleSessionGet: mocks.get, handleSessionList: mocks.list }));
+vi.mock('./admin-api', () => ({ handleSessionGet: mocks.get, projectSessionList: mocks.list }));
 import {
   guardHistoryMix,
   historyAuthority,
@@ -109,9 +109,11 @@ describe('history callers, workspace and snapshot routing', () => {
       }),
       expect.anything(),
     );
-    mocks.list.mockResolvedValue({ success: true, data: [] });
+    mocks.registry.mockClear();
+    mocks.list.mockReturnValue({ success: true, data: [] });
     await handleHistoryRoute('session/list', { agentId: 'agent' }, local);
-    expect(mocks.list).toHaveBeenCalledWith({ agentId: 'agent' }, new Set(['a', 'past']));
+    expect(mocks.registry).toHaveBeenCalledOnce();
+    expect(mocks.list).toHaveBeenCalledWith(identity, [rows[0], rows[1]], undefined);
     expect(await search({ sessionId: 'current', query: 'database' })).toMatchObject({
       data: { pageUnit: 'turn', scope: { sessionId: 'a' } },
     });
