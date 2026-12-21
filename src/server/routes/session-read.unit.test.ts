@@ -59,6 +59,15 @@ describe('handleSessionReadRoute', () => {
     mocks.pendingSessionWatchCount.mockReturnValue(1);
   });
 
+  it('distinguishes a blocked turn from a running or idle session', async () => {
+    const waiting = { sessionState: 'running', isBusy: true, waitingForUser: true };
+    mocks.engine.getLiveSessionState.mockReturnValueOnce(waiting);
+    const url = new URL('http://local/api/session-state');
+    const read = async () => readJson(await handleSessionReadRoute(url.pathname, new Request(url), url) as Response);
+    expect(await read()).toMatchObject({ activity: 'waiting_user_action' });
+    expect(await read()).toMatchObject({ activity: 'idle' });
+  });
+
   it('reads live session state and latest result from the active engine', async () => {
     mocks.engine.getLiveSessionState.mockReturnValue({ sessionState: 'idle', isBusy: true });
     mocks.engine.getSessionCompletionTerminal.mockReturnValue({
@@ -82,6 +91,7 @@ describe('handleSessionReadRoute', () => {
     expect(await readJson(stateResponse as Response)).toEqual({
       sessionId: 'sid',
       sessionState: 'idle',
+      activity: 'running',
       isBusy: true,
       completionTerminal: {
         sessionId: 'sid',

@@ -61,7 +61,7 @@ export interface ChatRenderBinding {
     },
     title: string,
   ) => Promise<string | null>;
-  onUpdateGenerating: (tabId: string, isGenerating: boolean) => void;
+  onUpdateGenerating: (tabId: string, isGenerating: boolean | undefined, waitingForUser: boolean) => void;
   onUpdateTitle: (tabId: string, title: string) => void;
   onUpdateUnread: (tabId: string, hasUnread: boolean) => void;
   onRenameSession: (tabId: string, newTitle: string) => void;
@@ -104,7 +104,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
       parking={tab.parking}
       onParkingIdle={binding.onParkingIdle}
       onTabWakeSettled={binding.onTabWakeSettled}
-      onGeneratingChange={(isGenerating) => binding.onUpdateGenerating(tab.id, isGenerating)}
+      onGeneratingChange={(isGenerating, waitingForUser) => binding.onUpdateGenerating(tab.id, isGenerating, waitingForUser)}
       onTitleChange={(title) => binding.onUpdateTitle(tab.id, title)}
       onUnreadChange={(hasUnread) => binding.onUpdateUnread(tab.id, hasUnread)}
       onSessionIdChange={(newSessionId, options) => binding.onUpdateSessionId(tab.id, newSessionId, options)}

@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   refreshConfig: vi.fn(),
   configError: null as string | null,
   forcedRail: true,
+  background: [] as import('@/api/tauriClient').SidebarSessionActivity[],
   isTauri: false,
   openExternal: vi.fn(async () => undefined),
   openPathExternal: vi.fn(async () => undefined),
@@ -72,6 +73,8 @@ vi.mock('@/features/account/useMyAgentsAccount', () => ({
     avatarPresets: { people: [], agents: [], lastFetchedAt: 0, isLoading: false, error: null },
   }),
 }));
+
+vi.mock('./useSidebarActivity', () => ({ useSidebarActivity: () => mocks.background }));
 
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
@@ -235,6 +238,7 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.config.agents = [];
     mocks.configError = null;
     mocks.forcedRail = true;
+    mocks.background = [];
     mocks.isTauri = false;
     mocks.notificationSnapshot.hasUnread = false;
     mocks.notificationSnapshot.items = [];
@@ -269,7 +273,7 @@ describe('GlobalSidebar rail flyout', () => {
     window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
       version: 1, preferredMode: 'expanded', hasSeededDefaultExpansion: true, navOrder: ['more', 'tasks'],
     }));
-    const attention = vi.spyOn(taskAttention, 'useTaskAttention').mockReturnValue(2);
+    const attention = vi.spyOn(taskAttention, 'useTaskAttention').mockReturnValue({ count: 2, scheduled: new Set() });
     try {
       renderSidebar();
       const dot = screen.getByLabelText('2 个任务待恢复');
@@ -1124,7 +1128,7 @@ describe('GlobalSidebar rail flyout', () => {
     const statusSlot = row?.querySelector('[data-global-sidebar-workspace-activity]');
     expect(row).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByRole('button', { name: '主对话' }).closest('[data-global-sidebar-session-row]')).toHaveAttribute('aria-current', 'page');
-    expect(statusSlot).toHaveClass('w-1.5', 'shrink-0');
+    expect(statusSlot).toHaveClass('shrink-0');
     expect(statusSlot?.querySelector('[data-tab-activity-indicator]')).toBeNull();
     view.rerender(sidebar({ tabs: [{ ...activeTab, isGenerating: true }], activeTab }));
     expect(row?.querySelector('[data-global-sidebar-workspace-activity]')).toBe(statusSlot);
@@ -1246,7 +1250,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(mocks.taskData.actions.applySessionMetadata).toHaveBeenCalledWith(updated, 1);
   });
 
-  it('shows a truncated Session title only after a one-second hover', () => {
+  it('keeps truncated Session titles free of extra hover information', () => {
     const title = 'A very long historical conversation title that cannot fit in the sidebar';
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     mocks.taskData.sessions.push({
@@ -1277,7 +1281,8 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 
     act(() => vi.advanceTimersByTime(1));
-    expect(screen.getByRole('tooltip')).toHaveTextContent(title);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(trigger).not.toHaveAttribute('title');
   });
 
   it('routes sidebar Session deletion through the App-owned lifecycle capability', async () => {
@@ -2210,12 +2215,12 @@ describe('GlobalSidebar rail flyout', () => {
     expect(firstSession.className).toContain('focus-visible:ring-2');
     expect(firstSession.firstElementChild?.textContent).toBe('Session 1');
     expect(firstSession).toHaveTextContent('Telegram');
-    expect(firstSession).toHaveTextContent(String(i18n.t('app:sessionTags.cron')));
+    expect(firstSession).not.toHaveTextContent(String(i18n.t('app:sessionTags.cron')));
     const firstSessionRow = firstSession.closest('[data-global-sidebar-session-row]');
-    expect(firstSessionRow).toHaveClass('h-7.5', 'pl-4');
+    expect(firstSessionRow).toHaveClass('h-7.5');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).toHaveClass('global-sidebar-session-title');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).not.toHaveClass('text-xs');
-    expect(screen.getByText('Telegram')).toHaveClass('text-xs', 'font-medium');
+    expect(screen.getByText('Telegram').parentElement).toHaveClass('global-sidebar-channel', 'text-xs');
     expect(firstSession).toHaveClass('w-full');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-date]')).toHaveClass('ml-auto');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-action-overlay]')).toHaveClass('absolute', 'justify-end');
@@ -2240,7 +2245,59 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.queryByRole('button', { name: String(i18n.t('app:globalSidebar.loadMore')) })).not.toBeInTheDocument();
   });
 
-  it('projects only the shared generating and unread Tab signals into Session rows', () => {
+  it('keeps channel, schedule, live work and unread state independent across Tab handoff', async () => {
+    mocks.forcedRail = false;
+    mocks.projects.push({ id: 'p', path: '/work/p', name: 'Project' });
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: ['/work/p'], hasSeededDefaultExpansion: true,
+    }));
+    const session = { id: 's', title: 'Review report', agentDir: '/work/p', projectId: 'p',
+      createdAt: '2026-07-20T00:00:00.000Z', lastActiveAt: '2026-07-20T00:00:00.000Z' };
+    mocks.taskData.sessions.push(session);
+    mocks.taskData.openSessionProjects.set('s', 'p');
+    mocks.taskData.sessionTagsMap.set('s', [{ type: 'im', platform: '企业微信' }, { type: 'background' }]);
+    const attention = vi.spyOn(taskAttention, 'useTaskAttention').mockReturnValue({ count: 0, scheduled: new Set(['s']) });
+    const onOpenSession = vi.fn(async () => true);
+    const view = renderSidebar({ onOpenSession, sessionNotificationBadgeCounts: new Map([['s', 23]]) });
+    const row = screen.getByText('Review report').closest<HTMLElement>('[data-global-sidebar-session-row]')!;
+    expect(row.querySelector('.global-sidebar-channel-short')).toHaveTextContent('企微');
+    expect(within(row).getByLabelText(String(i18n.t('app:globalSidebar.scheduled')))).toBeInTheDocument();
+    expect(row.querySelector('[data-global-sidebar-session-date]')).not.toBeNull();
+    expect(row.querySelector('[data-session-activity]')).toBeNull();
+    expect(row).not.toHaveTextContent('后台');
+    expect(row.querySelectorAll('[data-tab-activity-indicator=unread]')).toHaveLength(1);
+    expect(row).not.toHaveTextContent('23');
+    await act(async () => { fireEvent.click(row.querySelector('.global-sidebar-session-unread')!); });
+    expect(onOpenSession).toHaveBeenCalledWith(session, mocks.projects[0]);
+    const tab: ChatTab = { view: 'chat', title: session.title, id: 't', agentDir: session.agentDir,
+      sessionId: 's', sidecarConfigDisposition: 'adopt', isGenerating: true };
+    view.rerender(sidebar({ tabs: [tab], activeTab: tab }));
+    expect(row).toHaveAttribute('aria-current', 'page');
+    expect(row.querySelector('.global-sidebar-session-unread')).toBeNull();
+    expect(row.querySelector('[data-session-activity=running]')).toHaveTextContent('进行中');
+    expect(row.querySelector('[data-global-sidebar-session-date]')).toBeNull();
+    mocks.background = [{ sessionId: 's', activity: 'running' }];
+    view.rerender(sidebar({ tabs: [{ ...tab, waitingForUser: true }], activeTab: tab }));
+    expect(row.querySelector('[data-session-activity=waitingForUser]')).toHaveTextContent('待确认');
+    view.rerender(sidebar({ tabs: [{ ...tab, isGenerating: false }], activeTab: tab }));
+    expect(row.querySelector('[data-session-activity]')).toBeNull();
+    view.rerender(sidebar({ tabs: [{ ...tab, isGenerating: undefined }], activeTab: tab }));
+    expect(row.querySelector('[data-session-activity=running]')).not.toBeNull();
+    mocks.background = [{ sessionId: 's', activity: 'stopping' }];
+    view.rerender(sidebar({ tabs: [tab], activeTab: tab }));
+    expect(row.querySelector('[data-session-activity=stopping]')).toHaveTextContent('收尾中');
+    mocks.background = [{ sessionId: 's', activity: 'running' }];
+    view.rerender(sidebar());
+    expect(row.querySelector('[data-tab-activity-indicator=generating]')).not.toBeNull();
+    expect(document.querySelector('[data-global-sidebar-workspace-activity] [data-tab-activity-indicator]')).toBeNull();
+    mocks.background = [];
+    view.rerender(sidebar());
+    expect(row.querySelector('[data-global-sidebar-session-date]')).not.toBeNull();
+    expect(within(row).getByLabelText(String(i18n.t('app:globalSidebar.scheduled')))).toBeInTheDocument();
+    attention.mockRestore();
+  });
+
+  it('projects the shared generating and unread Tab signals into Session rows', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
       version: 1,
@@ -2318,7 +2375,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(unreadIndicator).toHaveAttribute('data-tab-activity-indicator', 'unread');
     expect(unreadIndicator).toHaveClass('bg-[var(--accent-warm)]');
 
-    const generatingIndicator = rowFor('Generating session').querySelector('[data-tab-activity-indicator]');
+    const generatingIndicator = rowFor('Generating session').querySelector('[data-tab-activity-indicator=generating]');
     expect(generatingIndicator).toHaveAttribute('data-tab-activity-indicator', 'generating');
     expect(generatingIndicator?.children).toHaveLength(2);
     Array.from(generatingIndicator?.children ?? []).forEach((dot) => {
@@ -2359,9 +2416,9 @@ describe('GlobalSidebar rail flyout', () => {
     const statusSlot = workspaceRow('Project A').querySelector('[data-global-sidebar-workspace-activity]');
     expect(workspaceRow('Project A')).toHaveAttribute('aria-expanded', 'false');
     expect(document.querySelector('[data-global-sidebar-session-row]')).toBeNull();
-    expect(statusSlot).toHaveClass('w-6', 'shrink-0', 'pointer-events-none');
+    expect(statusSlot).toHaveClass('min-w-6', 'shrink-0', 'pointer-events-none');
     expect(statusSlot).not.toHaveClass('absolute');
-    expect(indicator('Project A')).toHaveAttribute('data-tab-activity-indicator', 'generating');
+    expect(statusSlot?.querySelector('[data-tab-activity-indicator]')).toHaveAttribute('data-tab-activity-indicator', 'generating');
     expect(within(workspaceRow('Project A')).getByText(String(i18n.t('app:tabs.generating')))).toHaveClass('sr-only');
     expect(indicator('Project B')).toHaveAttribute('data-tab-activity-indicator', 'unread');
     expect(indicator('Empty project')).toBeNull();

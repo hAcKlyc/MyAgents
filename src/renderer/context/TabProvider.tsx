@@ -761,7 +761,7 @@ interface TabProviderProps {
   parking?: import('@/features/chat/tabContract').ChatTab['parking'];
   onParkingIdle?: (tabId: string, idle: boolean) => void;
   onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
-  onGeneratingChange?: (isGenerating: boolean) => void;
+  onGeneratingChange?: (isGenerating: boolean | undefined, waitingForUser: boolean) => void;
   /** Callback when sessionId changes (e.g., backend creates real session from pending-xxx) */
   onSessionIdChange?: (
     newSessionId: string,
@@ -1545,15 +1545,17 @@ export default function TabProvider({
   // shared deterministic first-query title at the accepted-user boundary and
   // displays later backend title changes.
 
-  // Notify parent when generating state changes (for close confirmation)
+  const waitingForUser = Boolean(pendingPermission || pendingAskUserQuestion
+    || (pendingExitPlanMode && !pendingExitPlanMode.resolved)
+    || (pendingEnterPlanMode && !pendingEnterPlanMode.resolved));
   useEffect(() => {
-    onGeneratingChangeRef.current?.(isLoading);
-  }, [isLoading]);
+    // An unattached or disconnected Tab cannot certify that a shared
+    // session is idle. Keep positive local signals while the stream recovers.
+    onGeneratingChangeRef.current?.(isLoading || isConnected ? isLoading : undefined, waitingForUser);
+  }, [isConnected, isLoading, waitingForUser]);
 
   const idleForParking = isConnected && sessionState === 'idle' && !isLoading && !isSessionLoading
-    && !queuedMessages.length && !pendingPermission && !pendingAskUserQuestion
-    && !(pendingExitPlanMode && !pendingExitPlanMode.resolved)
-    && !(pendingEnterPlanMode && !pendingEnterPlanMode.resolved);
+    && !queuedMessages.length && !waitingForUser;
   useEffect(() => {
     if (!parking) onParkingIdle?.(tabId, idleForParking);
   }, [parking, tabId, onParkingIdle, idleForParking]);

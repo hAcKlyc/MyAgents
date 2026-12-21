@@ -212,6 +212,7 @@ export async function handleSessionReadRoute(
     return jsonResponse({
       sessionId: engine.getRuntimeIdentity().sessionId,
       sessionState: liveState.sessionState,
+      activity: projectSessionActivity(liveState),
       isBusy: liveState.isBusy,
       completionTerminal: engine.getSessionCompletionTerminal(),
     });

@@ -316,6 +316,21 @@ describe('Tab-owned query clock integration', () => {
     expect(JSON.stringify(vi.mocked(track).mock.calls)).not.toContain('private error');
   });
 
+  it('does not report confirmed idle while a Tab stream is disconnected', async () => {
+    const report = vi.fn();
+    sseHarness.state.eventHandler = null;
+    render(<TabProvider onGeneratingChange={report} tabId="activity" agentDir="/tmp/workspace" sessionId="pending-activity" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    expect(report.mock.calls[0]).toEqual([undefined, false]);
+    emit('chat:status', { sessionState: 'running' });
+    expect(report).toHaveBeenLastCalledWith(true, false);
+    act(() => sseHarness.state.statusHandler?.('failed'));
+    expect(report).toHaveBeenLastCalledWith(undefined, false);
+    act(() => sseHarness.state.statusHandler?.('connected'));
+    emit('chat:init', { sessionId: 'pending-activity', sessionState: 'idle' });
+    expect(report).toHaveBeenLastCalledWith(false, false);
+  });
+
   it('records permission decisions only after backend acceptance', async () => {
     let tab: ReturnType<typeof useTabState>;
     function PermissionProbe() {
@@ -324,7 +339,8 @@ describe('Tab-owned query clock integration', () => {
       return null;
     }
     sseHarness.state.eventHandler = null;
-    render(<TabProvider tabId="permission-analytics" agentDir="/tmp/workspace" sessionId="pending-permission-analytics" claimSessionOpeningTransition={allowSessionOpening}><PermissionProbe /></TabProvider>);
+    const reportActivity = vi.fn();
+    render(<TabProvider onGeneratingChange={reportActivity} tabId="permission-analytics" agentDir="/tmp/workspace" sessionId="pending-permission-analytics" claimSessionOpeningTransition={allowSessionOpening}><PermissionProbe /></TabProvider>);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     emit('permission:request', { sessionId: 'pending-permission-analytics', requestId: 'p1', toolName: 'read', input: '{}' });
     vi.mocked(track).mockClear();
@@ -334,12 +350,14 @@ describe('Tab-owned query clock integration', () => {
     });
     expect(track).not.toHaveBeenCalledWith('permission_grant', expect.anything());
     expect(tab!.pendingPermission?.requestId).toBe('p1');
+    expect(reportActivity).toHaveBeenLastCalledWith(expect.any(Boolean), true);
     tauriHarness.proxyFetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true })));
     await act(async () => { await tab.respondPermission('allow_once'); });
     expect(track).toHaveBeenCalledWith('permission_grant', expect.objectContaining({
       session_id: 'pending-permission-analytics', tab_id: 'permission-analytics', tool: 'read', type: 'allow_once',
     }));
     expect(tab!.pendingPermission).toBeNull();
+    expect(reportActivity).toHaveBeenLastCalledWith(expect.any(Boolean), false);
   });
 
   it('shows a native resume refusal while keeping the recoverable error visible', async () => {

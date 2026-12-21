@@ -1591,10 +1591,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
 
   // Update tab isGenerating state (called from TabProvider via callback)
   const updateTabGenerating = useCallback(
-    (tabId: string, isGenerating: boolean) => {
+    (tabId: string, isGenerating: boolean | undefined, waitingForUser: boolean) => {
       tabWorkspaceController.update(tabId, 'chat', (tab) => ({
         ...tab,
         isGenerating,
+        waitingForUser,
       }));
     },
     [tabWorkspaceController],

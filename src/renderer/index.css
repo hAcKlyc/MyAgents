@@ -562,6 +562,91 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+.global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page'] {
+  --global-sidebar-row-bg: var(--paper-inset);
+}
+
+/* Share the branch centre with the selected marker. The transparent hit
+   area belongs to the open button, including the part outside its bounds. */
+.global-sidebar-session-unread {
+  position: absolute;
+  inset-inline-start: calc(-1 * var(--space-1-5) - 10.5px);
+  inset-block: 0;
+  width: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.global-sidebar-session-unread [data-tab-activity-indicator] {
+  box-shadow: 0 0 0 2px var(--global-sidebar-surface);
+}
+
+[data-global-sidebar-workspace-list] {
+  container-type: inline-size;
+}
+
+.global-sidebar-channel {
+  flex: none;
+  max-width: 5em;
+  padding-inline: var(--space-1);
+  line-height: 18px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink-secondary);
+}
+
+.global-sidebar-channel-full {
+  display: none;
+}
+
+@container (min-width: 284px) {
+  .global-sidebar-channel-short { display: none; }
+  .global-sidebar-channel-full { display: inline; }
+}
+
+@container (max-width: 283px) {
+  [data-global-sidebar-session-star]:has(~ [data-global-sidebar-session-pinned]) { display: none; }
+}
+
+@container (max-width: 219px) {
+  [data-global-sidebar-session-row] > button { gap: var(--space-1); }
+  [data-global-sidebar-session-row]:has(.global-sidebar-channel, [data-global-sidebar-session-clock])
+    :is([data-global-sidebar-session-star], [data-global-sidebar-session-pinned]) {
+    display: none;
+  }
+  .global-sidebar-channel { padding-inline: 3px; }
+}
+
+.global-sidebar-session-end {
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.global-sidebar-channel ~ .global-sidebar-session-end {
+  min-width: 52px;
+}
+
+.global-sidebar-session-end[data-session-activity='running'] {
+  color: var(--success);
+  gap: var(--space-1-5);
+}
+
+.global-sidebar-session-end[data-session-activity='stopping'] {
+  gap: var(--space-1);
+}
+
+.global-sidebar-session-end[data-session-activity='waitingForUser'] {
+  color: var(--warning);
+  gap: var(--space-1);
+}
+
+/* Leave the live dot or attention icon visible alongside the row menu. */
+[data-global-sidebar-session-row]:is(:hover, :focus-within, [data-menu-open='true'])
+  [data-session-activity] > span:last-child {
+  opacity: 0;
+}
+
 .global-sidebar-session-title {
   /* The smaller text needs less lift than 14px labels, including in the flyout. */
   translate: 0 -0.5px;

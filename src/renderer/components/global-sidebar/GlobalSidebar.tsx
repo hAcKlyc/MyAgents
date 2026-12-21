@@ -11,6 +11,8 @@ import {
   AtIcon,
   RadioIcon,
   CheckIcon,
+  ClockIcon,
+  StopIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   EyeIcon,
@@ -55,7 +57,6 @@ import { APP_SHELL_POPOVER_CHROME } from '@/components/global-sidebar/appShellPo
 import OverlayBackdrop from '@/components/OverlayBackdrop';
 import SessionStatsModal from '@/components/SessionStatsModal';
 import SessionContextMenu from '@/components/SessionContextMenu';
-import SessionTagBadge from '@/components/SessionTagBadge';
 import TabActivityIndicator from '@/components/TabActivityIndicator';
 import Tip from '@/components/Tip';
 import {
@@ -76,7 +77,6 @@ import {
   TeamIcon,
   FolderIcon,
 } from '@/components/icons';
-import UnreadNotificationIndicator from '@/components/UnreadNotificationIndicator';
 import { useToast } from '@/components/Toast';
 import { NewAgentPanel } from '@/components/launcher';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
@@ -102,6 +102,7 @@ import {
 import { useConfig } from '@/hooks/useConfig';
 import { useSessionDeletion } from '@/context/SessionDeletionContext';
 import { SidebarOrderDialog, type NavItem } from './SidebarOrderDialog';
+import { useSidebarActivity } from './useSidebarActivity';
 import { useTaskAttention } from './useTaskAttention';
 import { normalizeNavOrder, type NavId } from '@/utils/globalSidebarPreference';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -112,7 +113,7 @@ import type { Tab, InitialMessage } from '@/types/tab';
 import { isSupportedLocale } from '../../../shared/i18n';
 import { isAutomationHistoryOrigin } from '../../../shared/session-origin';
 import { indexUniqueProjectIdsByWorkspacePath, normalizeWorkspacePathIdentity } from '../../../shared/workspacePath';
-import { resolveGlobalSidebarProjectId } from '@/utils/globalSidebarProjection';
+import { projectSidebarActivity, resolveGlobalSidebarProjectId, type SidebarActivity } from '@/utils/globalSidebarProjection';
 import { isPendingSessionId } from '../../../shared/constants';
 import {
   DEFAULT_GLOBAL_SIDEBAR_PREFERENCE,
@@ -130,7 +131,6 @@ import { formatTime, relativeTime, getSessionDisplayText } from '@/utils/taskCen
 import { formatMessagePreview, getFullSessionDisplayText } from '@/utils/sessionDisplay';
 import { copyPlainText } from '@/utils/clipboard';
 import { openExternal } from '@/utils/openExternal';
-import { OverflowNameTooltip } from '@/components/workspace-tree/OverflowNameTooltip';
 import NotificationCenterFlyout from '@/notifications/NotificationCenterFlyout';
 import { useNotificationCenter } from '@/notifications/useNotificationCenter';
 import type { AppRoute } from '../../../shared/appRoute';
@@ -688,15 +688,22 @@ export default memo(function GlobalSidebar({
       .filter(project => primaryIdsByProject.has(project.id) || expandedKeys.has(normalizeWorkspacePathIdentity(project.path)))
       .map(project => project.path);
   }, [activeProjects, primaryIdsByProject, preference.expandedWorkspaceKeys]);
+  const effectiveMode = resolveGlobalSidebarMode(preference.preferredMode, forceRail);
+  const expanded = effectiveMode === 'expanded';
+  const background = useSidebarActivity(expanded || flyoutOpen);
   const openSessions = useMemo(() => {
+    // Include unmounted activity in the existing exact metadata demand. A
+    // collapsed workspace may never have loaded its own history page.
     const sessions = new Map<string, string>();
+    for (const { sessionId } of background) sessions.set(sessionId, '');
+    for (const id of sessionNotificationBadgeCounts?.keys() ?? []) sessions.set(id, '');
     for (const tab of tabs) {
       if (tab.view === 'chat' && tab.sessionId && !isPendingSessionId(tab.sessionId)) {
         sessions.set(tab.sessionId, tab.agentDir);
       }
     }
     return sessions;
-  }, [tabs]);
+  }, [tabs, background, sessionNotificationBadgeCounts]);
   const taskCenterData = useGlobalSidebarTaskCenterData(demandedWorkspacePaths, searchOpen, catalogProjects, openSessions);
   const { openSessionProjects } = taskCenterData;
   const projectIdsByPrimarySession = useMemo(() => {
@@ -707,20 +714,6 @@ export default memo(function GlobalSidebar({
     }
     return ids;
   }, [activeProjects, primaryIdsByProject]);
-  const activityByProject = useMemo(() => {
-    const map = new Map<string, { isGenerating: boolean; hasUnread: boolean }>();
-    for (const tab of tabs) {
-      if (tab.view !== 'chat' || (!tab.isGenerating && !tab.hasUnread)) continue;
-      const projectId = resolveGlobalSidebarProjectId(tab, activeProjects, openSessionProjects, projectIdsByPrimarySession);
-      if (!projectId) continue;
-      const activity = map.get(projectId);
-      map.set(projectId, {
-        isGenerating: Boolean(activity?.isGenerating || tab.isGenerating),
-        hasUnread: Boolean(activity?.hasUnread || tab.hasUnread),
-      });
-    }
-    return map;
-  }, [activeProjects, openSessionProjects, projectIdsByPrimarySession, tabs]);
   const historyProjectIds = useMemo(() => {
     const projectByPath = indexUniqueProjectIdsByWorkspacePath(activeProjects);
     const ids = new Map<string, string>();
@@ -737,6 +730,10 @@ export default memo(function GlobalSidebar({
     }
     return ids;
   }, [activeProjects, openSessionProjects, openSessions, taskCenterData.sessions]);
+  const activity = useMemo(() => projectSidebarActivity(
+    tabs, background, sessionNotificationBadgeCounts, activeProjects,
+    openSessionProjects, projectIdsByPrimarySession, historyProjectIds,
+  ), [tabs, background, sessionNotificationBadgeCounts, activeProjects, openSessionProjects, projectIdsByPrimarySession, historyProjectIds]);
   const primaryByProject = useMemo(() => {
     const sessions = new Map(taskCenterData.sessions.map(session => [session.id, session]));
     const primary = new Map<string, SessionMetadata | undefined>();
@@ -767,8 +764,6 @@ export default memo(function GlobalSidebar({
     });
   }, [activeProjects, config.defaultWorkspacePath, projectsLoading, updatePreference]);
 
-  const effectiveMode = resolveGlobalSidebarMode(preference.preferredMode, forceRail);
-  const expanded = effectiveMode === 'expanded';
   const [sidebarMotion, setSidebarMotion] = useState<'expand' | 'collapse' | null>(null);
   const [expandedWorkspaceMounted, setExpandedWorkspaceMounted] = useState(expanded);
   const handleResizeStart = useCallback(() => setSidebarMotion(null), []);
@@ -1272,7 +1267,7 @@ export default memo(function GlobalSidebar({
   },[searchOpen,closeFlyout,closeNotificationCenter,startHistory]);
 
   const activeView = activeTab?.view;
-  const attention = useTaskAttention();
+  const { count: attention, scheduled } = useTaskAttention();
   const [draft, setDraft] = useState<NavId[] | null>(null);
   const items: Record<NavId, NavItem> = {
     tasks: { label: t('globalSidebar.tasks'), icon: <TasksIcon className="size-4" />, active: activeView === 'taskcenter', open: handleOpenTaskCenter },
@@ -1342,10 +1337,10 @@ export default memo(function GlobalSidebar({
       projectsLoading={projectsLoading}
       projectsError={projectsError}
       taskCenterData={taskCenterData}
-      tabs={tabs}
+      scheduled={scheduled}
       activeSessionId={activeSessionId}
       activeProjectId={activeProjectId}
-      activityByProject={activityByProject}
+      activity={activity}
       expandedWorkspaceKeys={preference.expandedWorkspaceKeys}
       sessionLimits={sessionLimits}
       showAutomationSessions={preference.showAutomationSessions}
@@ -1353,7 +1348,6 @@ export default memo(function GlobalSidebar({
       sessionSort={preference.sessionSort}
       onSetSessionSort={(sessionSort) => updatePreference(current => ({ ...current, sessionSort }))}
       archivedExpanded={archivedExpanded}
-      sessionNotificationBadgeCounts={sessionNotificationBadgeCounts}
       onToggleWorkspace={handleToggleWorkspace}
       onRetryProjects={() => { void refreshConfig(); }}
       onLoadMore={handleLoadMore}
@@ -1861,16 +1855,15 @@ interface WorkspaceTreeProps {
   projectsLoading: boolean;
   projectsError: string | null;
   taskCenterData: TaskCenterData;
-  tabs: readonly Tab[];
+  scheduled: ReadonlySet<string>;
   activeSessionId: string | null;
   activeProjectId: string | null;
-  activityByProject: ReadonlyMap<string, { isGenerating: boolean; hasUnread: boolean }>;
+  activity: ReturnType<typeof projectSidebarActivity>;
   expandedWorkspaceKeys: string[];
   sessionLimits: Record<string, number>;
   showAutomationSessions: boolean;
   sessionView: 'all' | 'favorites';
   archivedExpanded: boolean;
-  sessionNotificationBadgeCounts?: ReadonlyMap<string, number>;
   onToggleWorkspace: (project: Project) => void;
   onRetryProjects: () => void;
   onLoadMore: (project: Project, total: number) => void;
@@ -1977,16 +1970,15 @@ function WorkspaceTree({
   projectsLoading,
   projectsError,
   taskCenterData,
-  tabs,
+  scheduled,
   activeSessionId,
   activeProjectId,
-  activityByProject,
+  activity,
   expandedWorkspaceKeys,
   sessionLimits,
   showAutomationSessions,
   sessionView,
   archivedExpanded,
-  sessionNotificationBadgeCounts,
   onToggleWorkspace,
   onRetryProjects,
   onLoadMore,
@@ -2039,16 +2031,6 @@ function WorkspaceTree({
     }
     return map;
   }, [historyProjectIds, sessionView, sessionSort, showAutomationSessions, taskCenterData.sessions]);
-
-  const tabBySession = useMemo(() => {
-    const map = new Map<string, Tab>();
-    for (const tab of tabs) {
-      if (tab.view === 'chat' && tab.sessionId) {
-        map.set(tab.sessionId, tab);
-      }
-    }
-    return map;
-  }, [tabs]);
 
   useEffect(() => {
     if (!activeProjectId) return;
@@ -2201,6 +2183,8 @@ function WorkspaceTree({
               const limit = sessionLimits[key] ?? SESSION_PAGE_SIZE;
               const page = sessions.slice(0, limit);
               const visibleSessions = primary ? [primary, ...page] : page;
+              const hiddenActivity = activity.byProject.get(project.id)?.filter(item =>
+                !expandedSet.has(key) || !visibleSessions.some(session => session.id === item.sessionId));
               const workspaceSessionState = taskCenterData.workspaceSessionStates.get(key);
               const isActiveWorkspaceContext = activeProjectId === project.id;
               const isActivePrimary = isActiveWorkspaceContext && !!activeSessionId && primaryIdsByProject.get(project.id) === activeSessionId;
@@ -2224,8 +2208,10 @@ function WorkspaceTree({
                     onOpenPrimary={() => onOpenPrimarySession(project)}
                     expanded={expandedSet.has(key)}
                     active={isActiveWorkspaceContext}
-                    isGenerating={activityByProject.get(project.id)?.isGenerating ?? false}
-                    hasUnread={activityByProject.get(project.id)?.hasUnread ?? false}
+                    isGenerating={!!hiddenActivity?.some(item => item.status === 'running')}
+                    waitingForUser={!!hiddenActivity?.some(item => item.status === 'waitingForUser')}
+                    stopping={!!hiddenActivity?.some(item => item.status === 'stopping')}
+                    hasUnread={!!hiddenActivity?.some(item => item.hasUnread)}
                     recentlyCreated={recentlyCreatedWorkspaceKey === key}
                     actionTipPosition={index === 0 ? 'bottom' : 'top'}
                     onToggle={() => onToggleWorkspace(project)}
@@ -2286,10 +2272,10 @@ function WorkspaceTree({
                               session={session}
                               primary={session === primary}
                               project={project}
-                              tab={tabBySession.get(session.id)}
+                              activity={activity.bySession.get(session.id)}
                               active={isActiveWorkspaceContext && activeSessionId === session.id}
                               tags={taskCenterData.sessionTagsMap.get(session.id) ?? EMPTY_TAGS}
-                              unreadNotificationCount={sessionNotificationBadgeCounts?.get(session.id) ?? 0}
+                              scheduled={scheduled.has(session.id)}
                               deleteProtected={taskCenterData.deleteProtectedSessionIds.has(session.id)}
                               onOpen={() => session === primary ? onOpenPrimarySession(project) : onOpenSession(session, project)}
                               onToggleFavorite={() => onToggleFavorite(session)}
@@ -2368,6 +2354,8 @@ interface WorkspaceRowProps {
   expanded: boolean;
   active: boolean;
   isGenerating: boolean;
+  waitingForUser: boolean;
+  stopping: boolean;
   hasUnread: boolean;
   recentlyCreated: boolean;
   actionTipPosition: 'top' | 'bottom';
@@ -2389,6 +2377,8 @@ function WorkspaceRow({
   expanded,
   active,
   isGenerating,
+  waitingForUser,
+  stopping,
   hasUnread,
   recentlyCreated,
   actionTipPosition,
@@ -2407,6 +2397,13 @@ function WorkspaceRow({
   const menuRef = useRef<HTMLButtonElement | null>(null);
   const displayName = project.displayName || project.name;
   const activityTime = primaryActivity(primary);
+  const summary = (
+    <>
+      {waitingForUser && <span role="img" aria-label={t('globalSidebar.waitingForUser')} className="text-[var(--warning)]"><AlertIcon className="size-3.5" /></span>}
+      {stopping && <span role="img" aria-label={t('globalSidebar.stopping')} className="text-[var(--ink-muted)]"><StopIcon className="size-3" /></span>}
+      <TabActivityIndicator isGenerating={isGenerating} />
+    </>
+  );
   const excerpt = primary?.lastTurnPreview || primary?.lastMessagePreview;
 
   const setMenu = useCallback((open: boolean) => {
@@ -2435,6 +2432,7 @@ function WorkspaceRow({
         setMenu(true);
       }}
     >
+      {hasUnread && <span className="absolute left-1 top-1.5 pointer-events-none"><TabActivityIndicator hasUnread /></span>}
       {personal ? (
         <>
           <button
@@ -2456,8 +2454,8 @@ function WorkspaceRow({
           >
             <span className="flex w-full min-w-0 items-center gap-1.5">
               <span className="global-sidebar-label min-w-0 truncate text-sm font-medium text-[var(--ink)]" data-global-sidebar-workspace-title>{displayName}</span>
-              <span className="flex w-1.5 shrink-0 justify-center" data-global-sidebar-workspace-activity>
-                <TabActivityIndicator isGenerating={isGenerating} hasUnread={hasUnread} />
+              <span className="flex shrink-0 items-center gap-1.5" data-global-sidebar-workspace-activity>
+                {summary}
               </span>
               {activityTime > 0 && (
                 <time
@@ -2488,10 +2486,10 @@ function WorkspaceRow({
             {displayName}
           </span>
           <span
-            className="pointer-events-none flex h-full w-6 shrink-0 items-center justify-center"
+            className="pointer-events-none flex h-full min-w-6 shrink-0 items-center justify-center gap-1.5"
             data-global-sidebar-workspace-activity
           >
-            <TabActivityIndicator isGenerating={isGenerating} hasUnread={hasUnread} />
+            {summary}
           </span>
         </button>
       )}
@@ -2554,10 +2552,10 @@ interface SessionRowProps {
   primary?: boolean;
   session: SessionMetadata;
   project: Project;
-  tab: Tab | undefined;
+  activity?: SidebarActivity;
   active: boolean;
   tags: SessionTag[];
-  unreadNotificationCount: number;
+  scheduled: boolean;
   deleteProtected: boolean;
   onOpen: () => void;
   onToggleFavorite: () => void;
@@ -2575,10 +2573,10 @@ interface SessionRowProps {
 function SessionRow({
   primary,
   session,
-  tab,
+  activity,
   active,
   tags,
-  unreadNotificationCount,
+  scheduled,
   deleteProtected,
   onOpen,
   onToggleFavorite,
@@ -2596,7 +2594,14 @@ function SessionRow({
   const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
   const [menuOpen, setMenuOpen] = useState(false);
   const displayTitle = primary ? tLauncher('workspaceCard.mainChat') : getSessionDisplayText(session);
-  const fullTitle = primary ? displayTitle : getFullSessionDisplayText(session);
+  const { t } = useTranslation('app');
+  const status = activity?.status;
+  const unread = !active && activity?.hasUnread;
+  const im = tags.find(tag => tag.type === 'im');
+  const pet = tags.some(tag => tag.type === 'floatingBall');
+  const count = (im ? im.bindingCount ?? 1 : 0) + Number(pet);
+  const channel = count > 1 ? t('globalSidebar.channels', { count }) : pet ? t('globalSidebar.pet') : im?.platform;
+  const shortChannel = channel === '企业微信' ? t('globalSidebar.wecom') : channel === 'Telegram' ? 'TG' : channel;
   const menuRef = useRef<HTMLButtonElement | null>(null);
   const setMenu = useCallback((open: boolean) => {
     setMenuOpen(open);
@@ -2608,7 +2613,7 @@ function SessionRow({
     <div
       role="treeitem"
       aria-current={active ? 'page' : undefined}
-      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-7.5 select-none items-center pl-4 pr-1 transition-colors ${
+      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-7.5 select-none items-center pr-1 transition-colors ${
         active ? 'text-[var(--ink)]' : 'text-[var(--ink-secondary)]'
       }`}
       data-menu-open={menuOpen || undefined}
@@ -2627,22 +2632,15 @@ function SessionRow({
       <button
         type="button"
         onClick={onOpen}
-        className="flex h-full w-full min-w-0 items-center gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+        className="flex h-full w-full min-w-0 items-center gap-1.5 rounded-md pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
       >
-        <TabActivityIndicator
-          isGenerating={tab?.view === 'chat' ? tab.isGenerating : undefined}
-          hasUnread={tab?.view === 'chat' ? tab.hasUnread : undefined}
-        />
-        {primary && <MessageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
-        <OverflowNameTooltip
-          label={displayTitle}
-          tooltipLabel={fullTitle}
-          contentIsTruncated={displayTitle !== fullTitle}
-          delayMs={1_000}
+        {unread && <span className="global-sidebar-session-unread"><TabActivityIndicator hasUnread /></span>}
+        {primary && <MessageIcon className="size-3.5 shrink-0 text-[var(--ink-muted)]" />}
+        <span
           className="global-sidebar-label global-sidebar-session-title min-w-0 flex-1 truncate"
           data-global-sidebar-session-title
-        />
-        {session.favorite && <StarIcon className="h-3 w-3 shrink-0 text-[var(--accent)]" fill="currentColor" />}
+        >{displayTitle}</span>
+        {session.favorite && <StarIcon data-global-sidebar-session-star className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" fill="currentColor" />}
         {session.pinnedAt && (
           <PinIcon
             role="img"
@@ -2651,18 +2649,28 @@ function SessionRow({
             data-global-sidebar-session-pinned
           />
         )}
-        {tags.map((tag, index) => <SessionTagBadge key={`${tag.type}-${index}`} tag={tag} />)}
-        <UnreadNotificationIndicator
-          count={unreadNotificationCount}
-          label={tLauncher('rightRail.unreadNotifications', { count: unreadNotificationCount })}
-        />
+        {channel && (
+          <span className="global-sidebar-channel truncate text-xs" aria-label={channel}>
+            <span className="global-sidebar-channel-short">{shortChannel}</span>
+            <span className="global-sidebar-channel-full">{channel}</span>
+          </span>
+        )}
+        {scheduled && <span data-global-sidebar-session-clock role="img" aria-label={t('globalSidebar.scheduled')} className="shrink-0 text-[var(--ink-muted)]"><ClockIcon className="size-3.5" /></span>}
         <span
-          className={`ml-auto shrink-0 text-xs tabular-nums text-[var(--ink-muted)] transition-opacity ${
-            menuOpen ? 'opacity-0' : 'group-hover/session:opacity-0 group-focus-within/session:opacity-0'
+          className={`global-sidebar-session-end ml-auto flex shrink-0 items-center justify-end text-xs tabular-nums transition-opacity ${
+            status ? '' : menuOpen ? 'opacity-0' : 'group-hover/session:opacity-0 group-focus-within/session:opacity-0'
           }`}
-          data-global-sidebar-session-date
+          data-global-sidebar-session-date={!status || undefined}
+          data-session-activity={status ?? undefined}
         >
-          {formatTime(session.lastActiveAt, new Date(), locale)}
+          {status ? (
+            <>
+              {status === 'waitingForUser' && <AlertIcon className="size-3.5" />}
+              {status === 'stopping' && <StopIcon className="size-3" />}
+              {status === 'running' && <span aria-hidden="true" className="flex"><TabActivityIndicator isGenerating /></span>}
+              <span>{t(`globalSidebar.${status}`)}</span>
+            </>
+          ) : formatTime(session.lastActiveAt, new Date(), locale)}
         </span>
       </button>
       <div
@@ -2673,8 +2681,7 @@ function SessionRow({
         }`}
         data-global-sidebar-session-action-overlay
       >
-        <Tip label={tLauncher('rightRail.more')} align="end" disabled={menuOpen}>
-          <button
+        <button
             ref={menuRef}
             type="button"
             onClick={() => setMenu(!menuOpen)}
@@ -2682,8 +2689,7 @@ function SessionRow({
             aria-label={tLauncher('rightRail.more')}
           >
             <MoreIcon className="h-3.5 w-3.5" />
-          </button>
-        </Tip>
+        </button>
       </div>
       <SessionContextMenu
         open={menuOpen}

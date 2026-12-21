@@ -63,7 +63,7 @@ import type { AgentStatusMap } from '@/hooks/useAgentStatuses';
 // ===== Public types (re-exported by useTaskCenterData for back-compat) =====
 
 export type SessionTag =
-    | { type: 'im'; platform: string }
+    | { type: 'im'; platform: string; bindingCount?: number }
     | { type: 'cron' }
     | { type: 'background' }
     | { type: 'floatingBall' };
@@ -155,12 +155,14 @@ export function computeSessionTagsMap(
     floatingBallSessionId: string | null,
 ): Map<string, SessionTag[]> {
     const map = new Map<string, SessionTag[]>();
-    const imSessionPlatformMap = new Map<string, string>();
+    const bindings = new Map<string, Map<string, string>>();
     for (const agentStatus of Object.values(agentStatuses)) {
         for (const channel of agentStatus.channels) {
             if (channel.status !== 'online' && channel.status !== 'connecting') continue;
             for (const activeSession of (channel.activeSessions as { sessionKey: string; sessionId: string }[])) {
-                imSessionPlatformMap.set(activeSession.sessionId, extractPlatformDisplay(activeSession.sessionKey));
+                const platforms = bindings.get(activeSession.sessionId) ?? new Map<string, string>();
+                platforms.set(activeSession.sessionKey, extractPlatformDisplay(activeSession.sessionKey));
+                bindings.set(activeSession.sessionId, platforms);
             }
         }
     }
@@ -175,8 +177,11 @@ export function computeSessionTagsMap(
     }
     for (const session of sessions) {
         const tags: SessionTag[] = [];
-        const imPlatform = imSessionPlatformMap.get(session.id);
-        if (imPlatform) tags.push({ type: 'im', platform: imPlatform });
+        const platforms = bindings.get(session.id);
+        if (platforms) {
+            const platform = [...platforms.values()].at(-1)!;
+            tags.push(platforms.size > 1 ? { type: 'im', platform, bindingCount: platforms.size } : { type: 'im', platform });
+        }
         if (floatingBallSessionId && session.id === floatingBallSessionId) {
             tags.push({ type: 'floatingBall' });
         }

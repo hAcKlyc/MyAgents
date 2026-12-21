@@ -1328,6 +1328,15 @@ export async function releaseTabSession(
     return await invoke<boolean>('cmd_release_tab_session', { sessionId, tabId, ...options });
 }
 
+export interface SidebarSessionActivity {
+    sessionId: string;
+    activity: 'running' | 'waiting_user_action' | 'stopping';
+}
+
+export async function getSidebarSessionActivity(): Promise<SidebarSessionActivity[]> {
+    return isTauri() ? invoke<SidebarSessionActivity[]>('cmd_sidebar_session_activity') : [];
+}
+
 export interface UserSchedulerLifecycleSnapshot {
     runningTaskCount: number;
     /** Exact non-Tab owner projection used by the Rust deletion boundary. */

@@ -31,6 +31,13 @@
     "editProfile": "Edit account profile"
   },
   "globalSidebar": {
+    "running": "Running",
+    "stopping": "Stopping",
+    "waitingForUser": "Review",
+    "wecom": "WeCom",
+    "pet": "Pet",
+    "channels": "{{count}} channels",
+    "scheduled": "Scheduled",
     "customize": "Customize sidebar",
     "orderHint": "Drag to reorder. Items below the line appear in More.",
     "resetNav": "Reset to default",

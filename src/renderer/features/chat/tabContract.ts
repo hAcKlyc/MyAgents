@@ -79,7 +79,9 @@ export interface ChatTab extends TabBase<'chat'> {
   /** Transient Tab projection. The persistence codec omits these fields. */
   idleForParking?: boolean;
   parking?: { phase: 'parking' | 'parked' | 'waking'; ownerReady?: boolean; failed?: boolean };
+  /** Undefined until the stream can confirm idle or local generation starts. */
   isGenerating?: boolean;
+  waitingForUser?: boolean;
   hasUnread?: boolean;
   initialMessage?: InitialMessage;
   /** Locator only: original input belongs to the Rust discussion artifact. */

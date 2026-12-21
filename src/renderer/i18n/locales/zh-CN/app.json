@@ -31,6 +31,13 @@
     "editProfile": "编辑账号资料"
   },
   "globalSidebar": {
+    "running": "进行中",
+    "stopping": "收尾中",
+    "waitingForUser": "待确认",
+    "wecom": "企微",
+    "pet": "桌宠",
+    "channels": "{{count}} 渠道",
+    "scheduled": "有定时计划",
     "customize": "自定义侧栏",
     "orderHint": "拖动排序，横线下的功能收进「更多」。",
     "resetNav": "恢复默认",
