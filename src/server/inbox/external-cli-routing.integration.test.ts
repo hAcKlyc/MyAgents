@@ -588,6 +588,42 @@ describe("shipped channel CLI through the production Session router", () => {
     expect(output.data.text).not.toContain("send_channel_message");
   });
 
+  it.each(["internal", "external"])("keeps %s Task discovery consistent across help and readme", async caller => {
+    const internal = caller === "internal";
+    const { port, home } = internal ? hosts.session : hosts.global;
+    const env = { ...fixtureEnv(home), MYAGENTS_PORT: String(port),
+      ...(internal ? { MYAGENTS_SESSION_ID: "source-session", [INTERNAL_CLI_TOKEN_ENV]: internalToken }
+        : { MYAGENTS_API_TOKEN: externalToken }) };
+    const cli = async (...args: string[]) => (await run(process.execPath, [cliBundle, ...args], {env})).stdout;
+    const guides = [await cli("--help"), await cli("task","--help"), await cli("task","readme")];
+    for (const guide of guides) {
+      expect(guide).toContain("task create");
+      if (internal) expect(guide).toContain("wake");
+      else expect(guide).not.toMatch(/task (wake|reschedule|exit)\b|--session current/);
+    }
+    for (const action of ["create", "enable", "update", "stop", "list", "get", "rerun", "run", "start", "runs", "run-now", "check-now"]) {
+      const help = await cli("task", action, "--help");
+      expect(help).toContain("task " + action);
+      if (!internal) expect(help).not.toMatch(/task (wake|reschedule|exit)\b|--session current/);
+    }
+  });
+
+  it("serves automation help and rejects commands from another turn before management", async () => {
+    const env = { ...fixtureEnv(hosts.session.home), MYAGENTS_PORT: String(hosts.session.port),
+      MYAGENTS_SESSION_ID: "source-session", [INTERNAL_CLI_TOKEN_ENV]: internalToken };
+    const before = calls.length;
+    for (const action of ["wake","create","enable","get","list","update","rerun","stop","reschedule","exit"]) {
+      const { stdout } = await run(process.execPath, [cliBundle, "task", action, "--help", "--json"], { env });
+      expect(JSON.parse(stdout).data.text).toContain("task " + action);
+    }
+    for (const args of [["reschedule","--after","10m"], ["exit","--reason","finished"]]) {
+      const receipt = await run(process.execPath, [cliBundle, "task", ...args, "--turn", "stale", "--json"], {env})
+        .catch((error: { stdout:string }) => error);
+      expect(JSON.parse(receipt.stdout)).toMatchObject({success:false,code:"TASK_TURN_INVALID"});
+    }
+    expect(calls).toHaveLength(before);
+  });
+
   it("serves send-message leaf help without sending or requiring message input", async () => {
     const before = calls.length;
     const { stdout } = await run(process.execPath, [cliBundle, "im", "send-message", "--help", "--json"], {
@@ -651,7 +687,7 @@ describe("shipped channel CLI through the production Session router", () => {
     ] } });
     expect(calls.filter(call => call.path === "/api/im/send-message")).toHaveLength(before + 1);
   });
-  it('checks a chat before changing a recurring Task to running, preserving stop', async () => {
+  it('checks chat ownership for both starting and stopping a recurring Task', async () => {
     const {port,home} = hosts.session;
     await writeFile(join(home,'.myagents','sessions.json'), JSON.stringify([{
       id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
@@ -670,8 +706,9 @@ describe("shipped channel CLI through the production Session router", () => {
     }
     expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
     expect(await update('same-chat','running')).toMatchObject({success:true});
-    expect(await update('personal','stopped')).toMatchObject({success:true});
+    expect(await update('personal','stopped')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
+    expect(await update('same-chat','stopped')).toMatchObject({success:true});
     expect(calls.slice(start).filter(c => c.path === '/api/task/update-status').map(c => c.body.id))
-      .toEqual(['same-chat','personal']);
+      .toEqual(['same-chat','same-chat']);
   });
 });

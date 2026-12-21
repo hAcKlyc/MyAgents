@@ -11,7 +11,7 @@ description: >-
   "上次怎么决定的 / 找之前的会话原话"（→ session search / get --around）、
   "查看工作 Agent / 让工作 Agent 处理"（→ session workers / session start --worker）、"做个图表/仪表盘"
   （→ widget readme）、"看下我有啥任务/定时/Runtime/版本"（→ list / status / version）、"改下应用设置"（→ config）。
-  即使用户没有点名 MyAgents，也可按实际操作意图使用。
+  已授权的工作需要稍后复查或唤醒当前 Session 继续时，也可直接用 myagents-task-automation。
   反向边界：纯业务任务（立即写代码、查资料、读文件）不归这里；需要检索 MyAgents 会话历史、操作产品状态或安排未来自动化时使用本 Skill。
 metadata:
   author: MyAgents
@@ -232,6 +232,11 @@ myagents skill sync [name ...] --apply                   # 导入选定候选；
 ### 定时与未来自动化 Task
 
 ```bash
+myagents task wake --after 20m --prompt "复查构建 42 的结果" --idempotency-key build-42 --json
+myagents task create --every 30m --prompt-file report.md --for 8h --enable --dry-run --json
+myagents task list --session current --active --json
+myagents task enable <taskId> --json
+myagents task stop <taskId> --if-waiting --json
 myagents task readme                                    # 统一自动化模型与当前命令
 myagents agent current --json                          # 仅诊断当前 Agent/workspace/Session
 myagents task get <taskId> --json                       # 权威配置与运行状态
@@ -240,10 +245,10 @@ myagents task start <taskId>                            # 恢复 schedule；看�
 myagents task stop <taskId>                             # 暂停并停止活跃执行
 myagents task runs <taskId> [--limit N]                 # 看 AI 执行历史
 myagents task run-now <taskId>                          # running / stopped 普通任务绕过 Detector 请求执行一次
-myagents task exit [--reason "..."]                     # 仅在允许 AI exit 的 Task run 内
+myagents task exit --turn <turn> --reason "目标已完成" --json  # 仅按本轮提醒
 ```
 
-定时、未来唤醒、循环执行和“满足条件才处理”是同一类 Task 意图。先加载 `myagents-task-automation`，由它选择普通 always 激活或 command Detector，并完成创建、回读和启动。不要让用户先选择 Cron 或 Sensor。
+用户要求定时、持续关注，或你在已授权的工作中发现需要稍后验证、等条件满足再继续时，加载 `myagents-task-automation`。`wake` 直接启用并回到这里一次，`create` 默认只保存且每次新开会话。指定 `--session current` 绑定当前会话，`--enable` 启用，`--dry-run` 只预览。核对回执里的会话、下次检查或执行及限制。已授权持续跟进且仍有预算时，按本轮提醒里的 `task reschedule --turn` 命令申请改约，成功结算后才生效。已有可靠回调时直接等回传。
 
 应用内 `myagents cron ...` 继续作为兼容入口，外部脚本使用公开的 `task` 子命令，但不是 Agent 新建自动化的规范入口。不要调用系统 `cron/crontab/at/launchctl/schtasks`。
 
@@ -267,7 +272,7 @@ myagents goal update --status blocked                  # AI 判断无法继续�
 
 ### 记录与任务中心（record / task）
 
-用户要定时、未来唤醒、循环执行或满足条件才叫醒 AI 时，统一加载 `myagents-task-automation`。command Detector 的协议、fixture 和测试由该 Skill 按需路由到自己的 reference；这里仅保留 Task Center 的通用命令索引。
+仅保存内容用 Record。持久跟踪或未来执行用 Task，调度和条件检测见 `myagents-task-automation`。
 
 ```bash
 myagents record list [--kind text|audio --tag X --query X --limit N]
@@ -290,11 +295,11 @@ myagents task comments <taskId> [--limit 50 --before <cursor>]
                                                         # 读取本地线性评论时间线
 myagents task comment [<taskId>] --body-file <path> [--reply-to <commentId>]
                                                         # Agent 显式写回本地 Task；执行上下文可继承 taskId
-myagents task run <taskId>                              # 派发 todo 任务
+myagents task run <taskId>                              # 按原计划启用 Todo
 myagents task start <taskId>                            # 按保留 anchor 恢复，以 nextExecutionAt 为准
 myagents task stop <taskId>                             # 暂停 schedule 并停止活跃执行
 myagents task runs <taskId> [--limit N]                 # 查看最近 AI 执行历史
-myagents task exit [--reason "..."]                     # 仅在允许 AI exit 的 scheduled Task 内
+myagents task exit --turn <turn> --reason "目标已完成" --json  # 仅按本轮提醒
 myagents task rerun <taskId>                            # 重新派发符合条件的受阻、停止、完成或归档任务
 myagents task update-status <taskId> <status> [--message "..."]
                                                         # 状态机：todo→running→verifying→done（或 →blocked/stopped）、done→archived
@@ -326,7 +331,7 @@ myagents task delete <taskId>                           # 不可恢复地移出�
 
 **何时用：**
 - "看我还有啥没做完的" → `task list --status running` / `task list`
-- "把这条记录派发出去" → 先将完整任务上下文写入 `task.md`，再用 `task create-direct --taskMdFile ... --sourceRecordId <id>` 创建；是否立即 `task run` 取决于用户已确认的动作
+- "把这条记录派发出去" → 先将完整任务上下文写入 `task.md`，再用 `task create --now --prompt-file ... --sourceRecordId <id>` 保存，用户确认启用才加 `--enable`
 - "创个 review PR 的任务用 codex" → 先 `runtime describe codex`，再 `task create-direct ... --runtime codex --model <现场模型> --permissionMode <现场权限模式>`
 - "任务过程中我开了个新对话登记一下" → `task append-session <taskId> <sessionId>`
 - "把重要结果回复到本地任务" → 将正文写入文件，再用 `task comment <taskId> --body-file ...`；普通 assistant 输出不会自动复制到 Task

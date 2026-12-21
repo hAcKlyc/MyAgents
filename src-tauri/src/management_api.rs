@@ -1862,6 +1862,7 @@ struct CreateCronResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListCronQuery {
+    visibility_scope: Option<String>,
     source_bot_id: Option<String>,
     workspace_path: Option<String>,
 }
@@ -1965,6 +1966,8 @@ struct UpdateCronRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskIdRequest {
+    #[serde(default)]
+    if_waiting: bool,
     task_id: String,
     #[serde(default)]
     actor: Option<task::TransitionActor>,
@@ -2178,6 +2181,19 @@ async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_jso
         manager.get_all_tasks().await
     };
     tasks.retain(|t| !is_managed_cron_task(t));
+    if let Some(scope) = query.visibility_scope.filter(|s| s != "personal") {
+        let Some(store) = task::get_task_store() else {
+            return Json(serde_json::json!({"ok":false,"error":"Store unavailable"}));
+        };
+        let visible: std::collections::HashSet<_> = store
+            .list(task::TaskListFilter::default())
+            .await
+            .into_iter()
+            .filter(|t| t.history_scope.as_ref() == Some(&scope))
+            .map(|t| t.id)
+            .collect();
+        tasks.retain(|t| visible.contains(&t.id));
+    }
 
     // PRD 0.2.5 R9 — single snapshot of "currently executing" set, applied
     // to all summaries. Avoids N separate lock acquisitions; correct for
@@ -3366,6 +3382,27 @@ async fn stop_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::V
         }
         return Json(serde_json::json!({ "ok": false, "error": e }));
     }
+    if req.if_waiting {
+        let app = match crate::task_application::TaskApplication::from_globals() {
+            Ok(app) => app,
+            Err(error) => return task_application_error_response(error),
+        };
+        return match app
+            .stop_waiting(
+                &req.task_id,
+                req.actor.unwrap_or(task::TransitionActor::User),
+            )
+            .await
+        {
+            Ok((task, changed)) => {
+                let mut response =
+                    task_lifecycle_success_response(task::project_task(task).await, None);
+                response["changed"] = serde_json::json!(changed);
+                Json(response)
+            }
+            Err(error) => task_application_error_response(error),
+        };
+    }
     match manager
         .stop_task_with_origin(
             &req.task_id,
@@ -3990,16 +4027,33 @@ fn parse_status_filter(raw: &str) -> Option<task::StatusFilter> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskGetQuery {
+    #[serde(default)]
     id: String,
+    key_digest: Option<String>,
 }
 
-async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Value> {
+async fn task_get_handler(Query(mut q): Query<TaskGetQuery>) -> Json<serde_json::Value> {
     let Some(store) = task::get_task_store() else {
         return Json(serde_json::json!({
             "ok": false,
             "error": "task store not initialized"
         }));
     };
+    if let Some(digest) = q.key_digest {
+        match store.find_creation(&digest).await {
+            Some(t) if t.deleted => {
+                return Json(
+                    serde_json::json!({"ok":false,"code":"TASK_DELETED","error":"Task deleted"}),
+                )
+            }
+            Some(t) => q.id = t.id,
+            None => {
+                return Json(
+                    serde_json::json!({"ok":false,"code":"TASK_NOT_FOUND","error":"No Task with this key"}),
+                )
+            }
+        }
+    }
     if let Err(error) = store.ensure_legacy_verify_merged(&q.id).await {
         return Json(serde_json::json!({ "ok": false, "error": error }));
     }
@@ -4030,13 +4084,16 @@ async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Val
             } else {
                 None
             };
-            let next_execution_at = crate::task_scheduler::next_execution_at(&t)
-                .ok()
-                .flatten()
-                .map(|value| value.timestamp_millis());
+            let (target_at, next_execution_at) = task::projected_times(
+                &t,
+                execution.is_some(),
+                trigger_state.as_ref().and_then(|s| s.backoff_until),
+            );
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
+                    target_at,
+                    admission: execution.as_ref().and_then(|e| e.admission_for(&t)),
                     notification_destination: im::task_notification::describe_task_policy(&t),
                     task: t,
                     docs,
@@ -4061,6 +4118,19 @@ fn task_error_response_value(
     fallback_code: crate::task_application::TaskApplicationErrorCode,
     error: String,
 ) -> serde_json::Value {
+    if let Some((code, _)) = error.split_once(':') {
+        if matches!(
+            code,
+            "TASK_DELETED"
+                | "IDEMPOTENCY_CONFLICT"
+                | "TASK_SCHEDULE_INVALID"
+                | "TASK_PLAN_EXPIRED"
+                | "TASK_BUDGET_INVALID"
+                | "TASK_BUSY"
+        ) {
+            return serde_json::json!({"ok": false, "code":code,"error":error});
+        }
+    }
     if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&error) {
         if let (Some(code), Some(message)) = (
             payload.get("code").and_then(serde_json::Value::as_str),
@@ -4084,6 +4154,8 @@ fn task_error_response_value(
 #[serde(rename_all = "camelCase")]
 struct TaskCreateDirectApiRequest {
     #[serde(default)]
+    options: task::automation::CreateOptions,
+    #[serde(default)]
     notification_context: Option<task_notifications::SourceContext>,
     #[serde(flatten)]
     input: task::TaskCreateDirectInput,
@@ -4099,6 +4171,9 @@ async fn task_create_direct_handler(
     headers: HeaderMap,
     Json(mut req): Json<TaskCreateDirectApiRequest>,
 ) -> Json<serde_json::Value> {
+    let enable = req.options.enable;
+    let dry_run = req.options.dry_run;
+    req.input.options = req.options;
     if let Some(candidate_path) = req.task_md_file.as_deref() {
         match task::read_owned_discussion_candidate(candidate_path) {
             Ok(Some(current_content)) => req.input.task_md_content = current_content,
@@ -4120,21 +4195,47 @@ async fn task_create_direct_handler(
         Ok(context) => context,
         Err(error) => return Json(serde_json::json!({"ok":false,"error":error})),
     };
-    match application
-        .create_direct_with_context(
-            req.input,
-            req.actor.unwrap_or(task::TransitionActor::User),
-            req.source.or(Some(task::TransitionSource::Cli)),
-            context,
-        )
+    let actor = req.actor.unwrap_or(task::TransitionActor::User);
+    let source = req.source.or(Some(task::TransitionSource::Cli));
+    let mut task = match application
+        .create_direct_with_context(req.input, actor, source, context)
         .await
     {
-        Ok(task) => Json(serde_json::json!({
-            "ok": true,
-            "task": task::project_task(task).await,
-        })),
-        Err(error) => task_application_error_response(error),
+        Ok(task) => task,
+        Err(error) => return task_application_error_response(error),
+    };
+    if dry_run {
+        let mut preview = serde_json::json!(task::project_task(task).await);
+        if let Some(row) = preview.as_object_mut() {
+            for field in ["id", "createdAt", "updatedAt", "statusHistory", "status"] {
+                row.remove(field);
+            }
+        }
+        preview["wouldEnable"] = serde_json::json!(enable);
+        return Json(serde_json::json!({"ok":true,"dryRun":true,"preview":preview}));
     }
+    let replayed = task.automation.as_ref().is_some_and(|a| a.replayed);
+    let mut startup_error = None;
+    if enable && !replayed {
+        match application
+            .run_ordinary_with_origin(&task.id, actor, source)
+            .await
+        {
+            Ok(result) => task = result.task,
+            Err(error) => {
+                startup_error = Some(error.to_string());
+                if let Some(store) = task::get_task_store() {
+                    if let Some(latest) = store.get(&task.id).await {
+                        task = latest;
+                    }
+                }
+            }
+        }
+    }
+    Json(
+        serde_json::json!({"ok": true, "task":task::project_task(task).await,
+        "replayed":replayed,"startupError":startup_error}),
+    )
 }
 
 async fn task_create_attached_handler(
@@ -4156,6 +4257,8 @@ async fn task_create_attached_handler(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskUpdateApiRequest {
+    #[serde(default)]
+    allow_waiting: bool,
     #[serde(flatten)]
     input: task::TaskUpdateInput,
     notification_context: Option<task_notifications::SourceContext>,
@@ -4168,14 +4271,12 @@ async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateA
         Ok(application) => application,
         Err(error) => return task_application_error_response(error),
     };
-    // Reuses `TaskStore::update`, which:
-    //   * rejects updates on Running/Verifying tasks (state-machine guard),
-    //   * applies mode-transition hygiene (clearing recurring fields when
-    //     `executionMode` flips to Once etc.),
-    //   * projects schedule/notification/override changes back to the linked
-    //     CronTask via `update_task_fields`, so a CLI patch like
-    //     `--intervalMinutes 180` actually re-arms the scheduler.
-    match application.update_ordinary(input).await {
+    let result = if request.allow_waiting && input.is_plan_only() {
+        application.update_waiting(input).await
+    } else {
+        application.update_ordinary(input).await
+    };
+    match result {
         Ok(task) => {
             let docs = match task::build_task_docs(&task.id) {
                 Ok(d) => d,
@@ -4206,13 +4307,16 @@ async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateA
             } else {
                 None
             };
-            let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-                .ok()
-                .flatten()
-                .map(|value| value.timestamp_millis());
+            let (target_at, next_execution_at) = task::projected_times(
+                &task,
+                execution.is_some(),
+                trigger_state.as_ref().and_then(|s| s.backoff_until),
+            );
             Json(serde_json::json!({
                 "ok": true,
                 "task": task::TaskWithDocs {
+                    target_at,
+                    admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
                     notification_destination: im::task_notification::describe_task_policy(&task),
                     task,
                     docs,
@@ -4362,6 +4466,9 @@ struct TaskUpdateStatusApiRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskTurnAuthorizeRequest {
+    #[serde(default)]
+    at_admission: bool,
+    action: Option<task::automation::TurnAction>,
     task_id: String,
     queue_id: String,
     session_id: String,
@@ -4409,9 +4516,25 @@ async fn task_turn_authorize_handler(
             "error": "Task dispatch came from a stale Sidecar",
         }));
     }
-    if !crate::task_scheduler::get_task_scheduler()
-        .authorize_dispatch(task_id, queue_id)
-        .await
+    let scheduler = crate::task_scheduler::get_task_scheduler();
+    if let Some(action) = req.action {
+        return match scheduler
+            .request_turn(task_id, queue_id, session_id, action)
+            .await
+        {
+            Ok((row, changed)) => Json(
+                serde_json::json!({"ok":true,"task":task::project_task(row).await,"changed":changed}),
+            ),
+            Err(error) => {
+                Json(serde_json::json!({"ok":false,"code":error.split(':').next(),"error":error}))
+            }
+        };
+    }
+    if (req.at_admission
+        && !scheduler
+            .begin_admission(task_id, queue_id, session_id)
+            .await)
+        || !scheduler.authorize_dispatch(task_id, queue_id).await
     {
         return Json(serde_json::json!({
             "ok": false,
@@ -5127,14 +5250,19 @@ async fn task_run_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_json:
         Ok(application) => application,
         Err(error) => return task_application_error_response(error),
     };
-    match application
-        .run_ordinary_with_origin(
-            &req.id,
-            req.actor.unwrap_or(task::TransitionActor::User),
-            req.source.or(Some(task::TransitionSource::Cli)),
-        )
-        .await
-    {
+    let actor = req.actor.unwrap_or(task::TransitionActor::User);
+    let source = req.source.or(Some(task::TransitionSource::Cli));
+    let result = if req.enable {
+        if let Err(error) = application.ordinary_task(&req.id).await {
+            return task_application_error_response(error);
+        }
+        application.enable_with_origin(&req.id, actor, source).await
+    } else {
+        application
+            .run_ordinary_with_origin(&req.id, actor, source)
+            .await
+    };
+    match result {
         Ok(result) => {
             let mut response = task_lifecycle_success_response(
                 task::project_task(result.task).await,
@@ -5179,10 +5307,11 @@ async fn task_rerun_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_jso
         Err(error) => return task_application_error_response(error),
     };
     match application
-        .rerun_ordinary_with_origin(
+        .rerun_with_patch(
             &req.id,
             req.actor.unwrap_or(task::TransitionActor::User),
             req.source.or(Some(task::TransitionSource::Cli)),
+            req.patch,
         )
         .await
     {
@@ -5286,6 +5415,9 @@ async fn task_write_doc_handler(Json(req): Json<TaskWriteDocRequest>) -> Json<se
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskIdApiRequest {
+    #[serde(default)]
+    enable: bool,
+    patch: Option<task::TaskUpdateInput>,
     id: String,
     #[serde(default)]
     actor: Option<task::TransitionActor>,
@@ -5840,6 +5972,9 @@ mod channel_discovery_tests {
 }
 
 #[cfg(test)]
+mod task_automation_smoke;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
@@ -6196,6 +6331,8 @@ mod tests {
 
         let response = task_lifecycle_success_response(
             crate::task::TaskProjection {
+                target_at: None,
+                admission: None,
                 notification_destination: serde_json::Value::Null,
                 task,
                 execution_state: None,

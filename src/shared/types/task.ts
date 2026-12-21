@@ -385,6 +385,14 @@ export interface Task {
   deletedAt?: number;
   /** Current concrete turn state. Separate from persisted scheduling status. */
   executionState?: TaskExecutionState;
+  admission?: 'queued' | 'unknown' | 'admitted' | null;
+  automation?: {
+    fixedSession?: boolean;
+    firstAfterInterval?: boolean;
+    progress?: string;
+    pending?: { targetAt?: number | null };
+    lastDecision?: string;
+  };
   /** Stop confirmation failure for the current concrete turn. */
   executionError?: string;
   /** Read-time projection owned by Rust TaskStore; not persisted in tasks.jsonl. */

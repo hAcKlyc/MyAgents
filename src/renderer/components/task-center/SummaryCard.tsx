@@ -70,7 +70,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
 
 
   const showEndConditions =
-    (task.executionMode === 'recurring' || task.executionMode === 'loop') &&
+    (task.executionMode === 'recurring' || task.executionMode === 'scheduled' || task.executionMode === 'loop') &&
     !!(
       task.endConditions?.deadline ||
       task.endConditions?.maxExecutions ||
@@ -124,7 +124,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
             </>
           }
         />
-        {task.executionMode === 'recurring' && task.status === 'running' && nextExecutionAt != null && (
+        {task.status === 'running' && nextExecutionAt != null && (
           <MetaRow
             k={t(task.trigger?.detector.type === 'command' ? 'summary.nextCheck' : 'tasks.orderBy.next')}
             v={
@@ -136,7 +136,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
         )}
         <MetaRow
           k={t('summary.executionCount')}
-          v={t('summary.executionCountValue', { count: stats?.executionCount ?? task.executionCount ?? 0 })}
+          v={t('summary.executionCountValue', { count: task.executionCount ?? stats?.executionCount ?? 0 })}
         />
         {endConditionCell && <MetaRow k={t('summary.endConditions')} v={endConditionCell} />}
         <MetaRow

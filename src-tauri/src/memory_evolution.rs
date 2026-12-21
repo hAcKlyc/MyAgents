@@ -279,6 +279,7 @@ async fn ensure_job_running(
         None => {
             store
                 .create_system_managed_direct(TaskCreateDirectInput {
+                    options: Default::default(),
                     name: spec.name.to_string(),
                     executor: TaskExecutor::Agent,
                     description: Some(
@@ -473,6 +474,11 @@ async fn reconcile_existing_job(
     }
 
     let update = TaskUpdateInput {
+        require_activation: false,
+        permission_check: None,
+        first_after_interval: None,
+        fixed_session: None,
+        budget_patch: None,
         id: existing.id.clone(),
         name: Some(spec.name.to_string()),
         executor: None,

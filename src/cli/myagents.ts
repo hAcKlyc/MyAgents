@@ -114,7 +114,7 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
       const raw = arg.slice(2);
       const eq = raw.indexOf('=');
       const key = eq >= 0 ? raw.slice(0, eq) : raw;
-      if (spellings.has(camelCase(key)) && positional[0] === 'session' && ['get', 'search'].includes(positional[1])) {
+      if (spellings.has(camelCase(key)) && (positional[0] === 'task' || positional[0] === 'session' && ['get', 'search'].includes(positional[1]))) {
         return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: `Repeated option --${key}.` });
       }
       spellings.set(camelCase(key), `--${key}`);
@@ -145,6 +145,7 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
       // --no-reply -p "..."` parsed `noReply='-p'` and dropped the prompt).
       // Add any new presence-only flag here.
       if (
+        (positional[0] === 'task' && ['now', 'enable', 'active', 'ifWaiting', 'clearDeadline', 'clearMaxExecutions'].includes(camelCase(key))) ||
         key === 'help' ||
         key === 'version' ||
         key === 'json' ||
@@ -168,6 +169,9 @@ export function parseArgs(args: string[]): { positional: string[]; flags: Record
         key === 'rollback' ||
         key === 'apply'
       ) {
+        if (positional[0] === 'task' && inlineValue !== undefined) {
+          return exitAgentCliError(flags, { code: 'ARGUMENT_INVALID', error: 'Use --' + key + ' without a value or omit the switch.' });
+        }
         if (key === 'wait' && inlineValue !== undefined) {
           flags.waitInvalidValue = inlineValue;
         }
@@ -515,6 +519,12 @@ Examples:
   myagents agent archive <agent-id>
   myagents agent remove <agent-id> --confirm
   myagents agent unarchive <agent-id>
+  myagents task wake --after 20m --prompt "Check build 42" --idempotency-key build-42 --json
+  myagents task create --every 30m --prompt-file report.md --enable --json
+  myagents task list --session current --active --json
+  myagents task enable <taskId>         # enable or resume the saved plan
+  myagents task stop <taskId> --if-waiting
+  myagents task reschedule --turn <turn> --after 20m  # from this turn’s reminder
   myagents task list --query "review" --limit 20
   myagents task get <taskId>            # returns metadata + docs paths
                                         # (task.md is canonical; retained
@@ -526,7 +536,7 @@ Examples:
   myagents task start <taskId>          # resume a stopped schedule
   myagents task stop <taskId>           # pause schedule and active execution
   myagents task runs <taskId> --limit 5
-  myagents task exit --reason "goal achieved" # only inside an eligible Task run
+  myagents task exit --turn <turn> --reason "goal achieved" # only inside an eligible Task run
   myagents task run-now <taskId>        # bypass Detector; does not change checkpoint
   myagents task rerun <taskId>
   myagents task trigger validate --spec-file trigger.json
@@ -576,6 +586,11 @@ Run 'myagents <command> --help' for details on a specific command.`;
 export function publicCliHelp(positional: string[]): string | undefined {
   const group = positional[0];
   const hints: Record<string, string> = {
+    'task create': 'save a plan, add --enable to schedule or --dry-run to preview',
+    'task enable': 'enable or resume without resetting usage',
+    'task run': 'enable Todo according to its plan',
+    'task run-now': 'skip detection and start AI',
+    'task check-now': 'commit one check, start AI on a match',
     'session list': 'recent Sessions for an Agent',
     'session search': 'find past messages with --agent or --session',
     'session get': 'read messages near a match with --around',
@@ -723,6 +738,10 @@ export async function callApi(
       msg.includes('fetch failed');
     const responseDecodeFailure = err instanceof SyntaxError;
     if (!transportFailure && !responseDecodeFailure) throw err;
+    if (!preConnectFailure && ['task/wake','task/create','task/enable','task/update','task/rerun','task/reschedule','cron/exit'].includes(route)) {
+      return { success: false, code: 'TASK_OUTCOME_UNKNOWN', error: 'No receipt. The request may have completed.',
+        suggestion: 'Check task get by ID or --idempotency-key before retrying. Do not create a second Task.' };
+    }
     if (!preConnectFailure && isSessionMutationRoute(route)) {
       return sessionAdmissionUnconfirmedResult(
         'The request may have reached MyAgents, but its admission acknowledgement was not received.',
@@ -930,6 +949,8 @@ export function printResult(
   }
 
   if (!result.success) {
+    const recovery = objectValue(objectValue(result.data)?.receipt)?.recoveryCommand;
+    if (group === 'task' && recovery) console.error('Saved but not enabled. Inspect with ' + String(recovery));
     console.error(`Error: ${result.error}`);
     if (group === 'task' && action === 'trigger' && rest[0] === 'test') {
       const data = result.data as { result?: Record<string, unknown> } | undefined;
@@ -1460,6 +1481,20 @@ export function printResult(
     return;
   }
 
+  if (group === 'task' && ['create','wake','enable','reschedule','exit','stop','start'].includes(action)) {
+    const receipt = objectValue(objectValue(result.data)?.receipt);
+    if (receipt) {
+      const next = objectValue(receipt.next);
+      const session = objectValue(receipt.session);
+      const budget = objectValue(receipt.budget);
+      console.log([receipt.outcome, receipt.taskId, session?.matchesCurrent ? 'current session' : session?.id ?? session?.mode,
+        next?.eligibleAt ? String(next.kind) + ' ' + String(next.eligibleAt) : null,
+        budget?.remaining != null ? String(budget.remaining) + ' AI runs left' : null].filter(Boolean).join(' · '));
+      if (receipt.enableCommand) console.log('Enable with ' + String(receipt.enableCommand));
+      if (receipt.pendingReschedule) console.log('Pending settlement ' + JSON.stringify(receipt.pendingReschedule));
+      return;
+    }
+  }
   // Task create-* — AI-facing flow: print task_id + docs path + next-step
   // hint + any override echo so the caller doesn't have to guess the id via
   // `ls -lt ~/.myagents/tasks/`. JSON mode above returns the full payload.
@@ -2327,10 +2362,13 @@ function printStatus(data: Record<string, unknown>): void {
 
 export function resolveTaskExecutionMode(flags: Record<string, unknown>, creating: boolean): string | undefined {
   const recurring = flags.cronExpression !== undefined || flags.intervalMinutes !== undefined;
-  const scheduled = flags.dispatchAt !== undefined;
+  const scheduled = flags.dispatchAt !== undefined || flags.after !== undefined;
   const explicit = flags.executionMode;
-  if ((recurring && scheduled) || (explicit !== undefined && (
-    recurring && explicit !== 'recurring' || scheduled && explicit !== 'scheduled' && explicit !== 'once'
+  if ((flags.intervalMinutes !== undefined && flags.cronExpression !== undefined)
+    || (creating && ((flags.startAt !== undefined && flags.intervalMinutes === undefined)
+      || (explicit === 'scheduled' && !scheduled) || (explicit === 'recurring' && !recurring)))
+    || (recurring && scheduled) || (explicit !== undefined && (
+    recurring && explicit !== 'recurring' || scheduled && explicit !== 'scheduled'
   ))) {
     return exitAgentCliError(flags, {
       code: 'TASK_SCHEDULE_INVALID',
@@ -3619,7 +3657,7 @@ const PUBLISHED_ADMIN_ROUTES = new Set([
   'cc-plugin/list', 'cc-plugin/show', 'cc-plugin/install', 'cc-plugin/uninstall', 'cc-plugin/enable', 'cc-plugin/disable',
   'skill/list', 'skill/info', 'skill/add', 'skill/remove', 'skill/enable', 'skill/disable', 'skill/sync',
   'config/list', 'config/get', 'config/set', 'config/unset',
-  'task/list', 'task/get', 'task/notification', 'task/comments', 'task/comment', 'task/create-direct', 'task/create-attached', 'task/run',
+  'task/create', 'task/enable', 'task/wake', 'task/reschedule', 'task/list', 'task/get', 'task/notification', 'task/comments', 'task/comment', 'task/create-direct', 'task/create-attached', 'task/run',
   'task/run-now', 'task/rerun', 'task/trigger/validate', 'task/trigger/test', 'task/check-now',
   'task/reset-checkpoint', 'task/update', 'task/update-status', 'task/start', 'task/stop', 'task/runs', 'task/append-session', 'task/archive', 'task/delete',
   'thought/list', 'thought/create', 'record/list', 'record/create', 'record/get', 'record/delete',
@@ -3686,6 +3724,7 @@ export function validateCliCommand(
 
 /** Only leaves with a real preview implementation may accept --dry-run. */
 const DRY_RUN_PREVIEW_COMMANDS = new Set([
+  'task create', 'task wake',
   'mcp add',
   'model add',
   'config set',
@@ -6055,7 +6094,7 @@ export function buildRequestBody(
       };
     }
     if (action === 'exit') {
-      return { reason: flags.reason || rest[0] };
+      return { reason: flags.reason || rest[0], turn: requireNonEmptyStringFlag(flags.turn, 'turn', 'task exit') };
     }
     if (action === 'readme') {
       return {}; // no body
@@ -6212,6 +6251,16 @@ export function buildRequestBody(
   // The CLI process can observe its own Session identity; the Sidecar process
   // cannot infer that from its server environment.
   if (group === 'task') {
+    if (['create', 'wake', 'reschedule', 'update', 'rerun'].includes(action)) {
+      flags = normalizeTaskFlags(flags, action, rest);
+    }
+    if (action === 'reschedule') {
+      return {
+        turn: requireNonEmptyStringFlag(flags.turn, 'turn', 'task reschedule'),
+        dispatchAt: parseDispatchAtFlag(flags.dispatchAt), afterMinutes: durationMinutes(flags.after),
+        progress: flags.progress,
+      };
+    }
     if (action === 'list') {
       assertStringFlag(flags.workspaceId, 'workspaceId');
       assertStringFlag(flags.workspacePath, 'workspacePath');
@@ -6237,7 +6286,14 @@ export function buildRequestBody(
         query: flags.query,
         limit,
         includeDeleted: flags.includeDeleted,
+        ...(flags.session !== undefined ? { session: requireNonEmptyStringFlag(flags.session, 'session', 'task list') } : {}),
+        ...(flags.active ? { active: true } : {}),
       };
+    }
+    if (action === 'get' && flags.idempotencyKey !== undefined) {
+      if (rest.length || flags.id) throw new Error('Use an ID or --idempotency-key, not both.');
+      return { idempotencyKey: requireNonEmptyStringFlag(flags.idempotencyKey, 'idempotency-key', 'task get'),
+        workspaceId: flags.workspaceId, workspacePath: flags.workspacePath };
     }
     if (action === 'get') return { id: requirePositional(rest[0] ?? (flags.id as string | undefined), 'task-id', 'task get', 'id') };
     if (action === 'notification') {
@@ -6303,11 +6359,12 @@ export function buildRequestBody(
     if (action === 'readme') return {};
     if (action === 'exit') {
       assertStringFlag(flags.reason, 'reason');
-      return { reason: flags.reason || rest[0] };
+      return { reason: flags.reason || rest[0], turn: requireNonEmptyStringFlag(flags.turn, 'turn', 'task exit') };
     }
-    if (action === 'start' || action === 'stop') {
+    if (action === 'start' || action === 'stop' || action === 'enable') {
       assertStringFlag(flags.id, 'id');
       return {
+        ...(flags.ifWaiting ? { ifWaiting: true } : {}),
         taskId: requirePositional(
           rest[0] ?? (flags.id as string | undefined),
           'task-id',
@@ -6397,7 +6454,7 @@ export function buildRequestBody(
         id: requirePositional(rest[0] ?? (flags.id as string | undefined), 'task-id', `task ${action}`, 'id'),
       };
     }
-    if (action === 'create-direct') {
+    if (['create-direct', 'create', 'wake'].includes(action)) {
       assertStringFlag(flags.name, 'name');
       if (
         process.env.MYAGENTS_API_TOKEN?.trim() &&
@@ -6420,14 +6477,22 @@ export function buildRequestBody(
       const executionMode = resolveTaskExecutionMode(flags, true);
       const preselectedSessionId = resolvePreselectedSessionId(flags.preselectedSessionId, flags);
       validateTaskSessionBinding(flags.runMode, preselectedSessionId, flags);
-      maybeWarnRecurringWithoutInterval(executionMode ?? "once", flags);
+      if (action !== 'create-direct' && !taskMdContent?.trim()) {
+        throw new Error('Provide a next action, e.g. myagents task ' + action + ' --after 20m --prompt "Check build 42".');
+      }
       const cronExpression = typeof flags.cronExpression === 'string' ? flags.cronExpression : undefined;
       const cronTimezone = typeof flags.cronTimezone === 'string'
         ? flags.cronTimezone
         : (executionMode === 'recurring' && cronExpression?.trim() ? resolveLocalTimezone() : undefined);
       const endConditions = buildTaskEndConditions(flags);
       return {
-        name: rest[0] || flags.name,
+        ...(action === 'create-direct' ? {} : {
+          afterMinutes: durationMinutes(flags.after), forMinutes: durationMinutes(flags.for),
+          firstAfterInterval: flags.every !== undefined && flags.first !== 'now' && !flags.startAt,
+          enable: action === 'wake' || flags.enable === true, dryRun: flags.dryRun === true,
+          idempotencyKey: flags.idempotencyKey, bindCurrent: flags.preselectedSessionId === 'current',
+        }),
+        name: rest[0] || flags.name || Array.from(taskMdContent?.trim().split(/\r?\n/)[0] ?? '').slice(0, 32).join(''),
         executor: flags.executor ?? 'agent',
         description: flags.description,
         workspaceId: flags.workspaceId,
@@ -6522,7 +6587,7 @@ export function buildRequestBody(
         notification: buildNotificationFromFlags(flags),
       };
     }
-    if (action === 'update') {
+    if (action === 'update' || action === 'rerun') {
       // Patch shape mirrors `create-direct`: the same flag set, but every
       // field is optional. Rust `TaskUpdateInput` treats `None` as
       // "leave unchanged" except for the explicit clear-override flags
@@ -6541,8 +6606,17 @@ export function buildRequestBody(
           ? resolveTaskMdContent(flags)
           : undefined;
       const executionMode = resolveTaskExecutionMode(flags, false);
-      if (executionMode) maybeWarnRecurringWithoutInterval(executionMode ?? "once", flags);
       const body: Record<string, unknown> = { id };
+      if (flags.after !== undefined) body.afterMinutes = durationMinutes(flags.after);
+      if (flags.first !== undefined || flags.firstAt !== undefined) body.firstAfterInterval = flags.first === 'after-interval';
+      if (flags.for !== undefined) body.forMinutes = durationMinutes(flags.for);
+      if (flags.session === 'current') body.bindCurrent = true;
+      if (flags.session !== undefined) body.fixedSession = flags.session !== 'new';
+      const budget = buildTaskEndConditions(flags) ?? {};
+      if (flags.remaining !== undefined) budget.remaining = parseGoalMaxExecutionsFlag(flags.remaining);
+      if (flags.clearDeadline) budget.clearDeadline = true;
+      if (flags.clearMaxExecutions) budget.clearMaxExecutions = true;
+      if (Object.keys(budget).length) body.budgetPatch = budget;
       const preselectedSessionId = resolvePreselectedSessionId(flags.preselectedSessionId, flags);
       if (flags.runMode !== undefined || preselectedSessionId !== undefined) {
         validateTaskSessionBinding(flags.runMode, preselectedSessionId, flags, false);
@@ -6578,9 +6652,11 @@ export function buildRequestBody(
       // Rust merges this field-level patch under the authoritative Task lock.
       if (notification !== undefined) body.notificationPatch = notification;
       if (promptFromTaskMd !== undefined) body.prompt = promptFromTaskMd;
+      if (action === 'rerun') return { id, ...taskCliCaller(), ...(Object.keys(body).length > 1 ? { patch: body } : {}) };
+      if (Object.keys(body).length === 1) throw new Error('task update requires at least one change.');
       return body;
     }
-    if (action === 'run' || action === 'run-now' || action === 'rerun') {
+    if (action === 'run' || action === 'run-now') {
       return {
         id: requirePositional(
           rest[0] ?? (flags.id as string | undefined),
@@ -7514,25 +7590,58 @@ function parseDispatchAtFlag(raw: unknown): number | undefined {
   }
 }
 
-/**
- * Recurring tasks with no explicit interval / cron silently default to 60min
- * on the Rust side (`schedule_from_task` falls through to
- * `interval_minutes.unwrap_or(60).max(5)`). Surface this so the AI / user
- * doesn't ship a "let me poll every minute" task that quietly runs hourly.
- * Print to stderr so JSON output stays parseable.
- */
-function maybeWarnRecurringWithoutInterval(
-  executionMode: string,
-  flags: Record<string, unknown>,
-): void {
-  if (executionMode !== 'recurring') return;
-  if (flags.intervalMinutes !== undefined || flags.cronExpression !== undefined) {
-    return;
+function durationMinutes(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  const match = typeof raw === 'string' && /^([1-9]\d*)([mhd])$/.exec(raw);
+  if (!match) throw new Error('Use a positive whole duration such as 20m, 2h or 1d.');
+  const minutes = Number(match[1]) * (match[2] === 'd' ? 1440 : match[2] === 'h' ? 60 : 1);
+  if (!Number.isSafeInteger(minutes) || minutes > 0xffffffff) throw new Error('Duration exceeds the supported range.');
+  return minutes;
+}
+
+// Keep relative times relative until the authenticated host accepts the request.
+function normalizeTaskFlags(input: Record<string, unknown>, action: string, rest: string[]) {
+  const flags = { ...input };
+  const create = action === 'create' || action === 'wake';
+  if ((create || action === 'reschedule') && rest.length) throw new Error('Unexpected positional arguments.');
+  const assign = (key: string, value: unknown) => {
+    if (value === undefined) return;
+    if (flags[key] !== undefined && String(flags[key]) !== String(value)) throw new Error('Conflicting --' + key + ' values.');
+    flags[key] = value;
+  };
+  if (flags.at !== undefined) {
+    const at = Date.parse(parseZonedInstantFlag(flags.at, 'at')!);
+    if (flags.dispatchAt !== undefined) flags.dispatchAt = parseDispatchAtFlag(flags.dispatchAt);
+    assign('dispatchAt', at);
   }
-  console.error(
-    'Warning: --executionMode recurring without --intervalMinutes or --cronExpression — '
-    + 'task will run every 60 minutes (Rust default). Add --intervalMinutes <n> to set the cadence.',
-  );
+  if (flags.now) assign('executionMode', 'once');
+  if (flags.idempotencyKey !== undefined) requireNonEmptyStringFlag(flags.idempotencyKey, 'idempotency-key', 'task ' + action);
+  assign('intervalMinutes', durationMinutes(flags.every));
+  assign('cronExpression', flags.cron);
+  assign('cronTimezone', flags.timezone);
+  assign('startAt', flags.firstAt);
+  const count = (...keys: string[]) => keys.filter(k => flags[k] !== undefined).length;
+  const times = count('now','after','dispatchAt','intervalMinutes','cronExpression');
+  if (times > 1 || ((create || action === 'reschedule') && !times)
+    || (flags.timezone !== undefined && !flags.cronExpression)
+    || (count('first','startAt') > 1) || (count('first','firstAt') && !flags.intervalMinutes)
+    || (flags.first !== undefined && !['now','after-interval'].includes(String(flags.first)))) {
+    throw new Error('Choose one time. Use --first now|after-interval or --first-at with --every, --timezone with --cron.');
+  }
+  if (count('for','deadline','clearDeadline') > 1 || count('remaining','maxExecutions','clearMaxExecutions') > 1) {
+    throw new Error('Conflicting time or AI run limits.');
+  }
+  assign('taskMdContent', flags.prompt);
+  assign('taskMdFile', flags.promptFile);
+  if (count('taskMdContent','taskMdFile','taskMdContentFile') > 1) throw new Error('Choose --prompt or --prompt-file.');
+  if (action === 'wake') flags.session = 'current';
+  if (flags.session !== undefined) {
+    const target = requireNonEmptyStringFlag(flags.session, 'session', 'task ' + action);
+    assign('runMode', target === 'new' ? 'new-session' : 'single-session');
+    if (target !== 'new') assign('preselectedSessionId', target);
+  }
+  if (create && !flags.runMode) flags.runMode = flags.preselectedSessionId ? 'single-session' : 'new-session';
+  return flags;
 }
 
 /**

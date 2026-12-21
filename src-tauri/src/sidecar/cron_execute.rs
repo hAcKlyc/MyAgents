@@ -7,6 +7,14 @@ pub struct CronExecutePayload {
     pub task_id: String,
     /// Ordinary SessionEngine queue identity for this concrete Task turn.
     pub queue_id: String,
+    #[serde(default)]
+    pub scheduled: bool,
+    #[serde(default)]
+    pub fixed_session: bool,
+    #[serde(default)]
+    pub budget: Option<crate::task::TaskEndConditions>,
+    #[serde(default)]
+    pub progress: Option<String>,
     pub prompt: String,
     /// Product-owned hidden maintenance marker from Task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,6 +464,10 @@ mod tests {
     fn task_payload(initialize_session: bool) -> CronExecutePayload {
         CronExecutePayload {
             task_id: "task-1".to_string(),
+            scheduled: true,
+            fixed_session: false,
+            budget: None,
+            progress: None,
             queue_id: "queue-1".to_string(),
             prompt: "run".to_string(),
             managed_kind: None,

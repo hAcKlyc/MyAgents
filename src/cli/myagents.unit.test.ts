@@ -1136,11 +1136,11 @@ describe('myagents CLI Task Detector contracts', () => {
       taskId: 'task-1',
       limit: 3,
     });
-    expect(buildRequestBody('task', 'exit', [], { reason: 'complete' })).toEqual({
-      reason: 'complete',
+    expect(buildRequestBody('task', 'exit', [], { turn: 'q1', reason: 'complete' })).toEqual({
+      turn: 'q1', reason: 'complete',
     });
     expect(TOP_HELP).toContain('myagents task start <taskId>');
-    expect(TOP_HELP).toContain('myagents task exit --reason');
+    expect(TOP_HELP).toContain('myagents task exit --turn');
   });
 
   it('rejects malformed values on canonical scheduled Task aliases', () => {

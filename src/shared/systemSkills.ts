@@ -1,5 +1,5 @@
 /** Version shared with Rust's SYSTEM_SKILLS_VERSION contract. */
-export const SYSTEM_SKILLS_VERSION = '71';
+export const SYSTEM_SKILLS_VERSION = '74';
 
 /** Obsolete bundle entries only. User skills can reuse these names. */
 export const RETIRED_SYSTEM_SKILLS: readonly string[] = [
@@ -49,7 +49,7 @@ export const TASK_ALIGNMENT_SKILL_REQUIREMENT: ProductSystemSkillRequirement = {
   name: 'myagents-task-alignment',
   sourceLocalId: 'myagents-task-alignment',
   systemSkillsVersion: SYSTEM_SKILLS_VERSION,
-  contentSha256: '9620698adb62b54b5f8f2e700a33d8e417a29b447e6134316bbf9ff3cc35fd58',
+  contentSha256: '9e341c09a5adf0f3c9b5d28ee32e35ff984b796a0c2570175ace9d3e7b362917',
 };
 
 export type SystemSkillAdmissionRequirement =

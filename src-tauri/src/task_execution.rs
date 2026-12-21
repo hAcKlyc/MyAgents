@@ -187,6 +187,7 @@ pub(crate) async fn execute_task(
     session_lifecycle: Arc<SessionLifecycleGuard>,
     activation: Option<crate::task_trigger::TaskActivationPayload>,
     activation_workspace: Option<SessionWorkspace>,
+    scheduled: bool,
 ) -> Result<TaskExecutionOutcome, TaskExecutionFailure> {
     let started = Instant::now();
     let workspace = match (initialize_session, activation_workspace) {
@@ -261,15 +262,24 @@ pub(crate) async fn execute_task(
     let payload = CronExecutePayload {
         task_id: task.id.clone(),
         queue_id: queue_id.to_string(),
+        scheduled,
+        fixed_session: task.automation.as_ref().is_some_and(|m| m.fixed_session),
+        budget: task.end_conditions.clone(),
+        progress: task
+            .automation
+            .as_ref()
+            .and_then(|meta| meta.progress.clone()),
         prompt,
         managed_kind: task.managed_kind.clone(),
         initialize_session,
         workspace_snapshot: initialize_session.then(|| workspace.clone()),
         session_id: Some(session_id.clone()),
         ai_can_exit: Some(
-            task.end_conditions
-                .as_ref()
-                .is_some_and(|conditions| conditions.ai_can_exit),
+            scheduled
+                && task
+                    .end_conditions
+                    .as_ref()
+                    .is_some_and(|conditions| conditions.ai_can_exit),
         ),
         permission_mode: Some(task.permission_mode.clone().unwrap_or_default()),
         model: initialize_session.then(|| task.model.clone()).flatten(),

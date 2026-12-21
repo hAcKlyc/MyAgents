@@ -235,3 +235,10 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
 | `Management API not available` | Sidecar 已启动但 Rust Management API 不可达；按提示执行 `myagents status` 诊断 |
 | `SPEECH_SESSION_REQUIRED` / `SPEECH_JOB_NOT_FOUND` | `myagents speech` 必须在拥有有效 Session 与工作区的对话内执行，且只能操作当前 Session 的任务 |
 | `MyAgents <new-group>` 打开了 GUI | 应用二进制直调仅兼容旧公开命令组；统一使用 `~/.myagents/bin/myagents <group>` |
+
+
+## Task 计划入口
+
+应用内 `task wake` 固定本会话并启用一次，`task create` 默认独立会话且只保存。`--dry-run` 无写入，`--enable` 保存并启用。外部仅允许普通任务操作，创建、列表、按键查询需工作区选择器。会话绑定和来源在宿主核实。新 `--every` 默认首次等满一个间隔，旧 `create-direct` 默认尽快执行。宿主用相对时长、已解析的内容、目标和调用范围计算创建摘要。重试先查原 ID 或原键，不能根据响应丢失认定创建失败。
+
+`task enable` 按已有计划启用或恢复。`task run-now` 跳过检测，`check-now` 提交真实检查。`task reschedule` 与 `task exit` 只接收本轮提供的命令，`pending_settlement` 表示已申请，实际生效看任务结算。

@@ -6,7 +6,7 @@ import {
 } from '../shared/externalCliCapabilities';
 import { managementApi } from './utils/management-api-client';
 
-export type AdminCaller = { kind: 'internal' } | { kind: 'external-cli' };
+export type AdminCaller = { kind: 'internal'; terminal?: boolean } | { kind: 'external-cli' };
 
 export interface AdminAdmissionFailure {
   status: number;
@@ -25,7 +25,7 @@ export function externalTaskWorkspaceFailure(
 ): Record<string, unknown> | undefined {
   if (
     caller.kind !== 'external-cli'
-    || (route !== 'task/list' && route !== 'task/create-direct')
+    || (!['task/list', 'task/create', 'task/create-direct'].includes(route) && !(route === 'task/get' && payload.idempotencyKey !== undefined))
   ) return undefined;
   const hasWorkspace =
     (typeof payload.workspaceId === 'string' && Boolean(payload.workspaceId.trim()))
@@ -53,8 +53,8 @@ export async function admitAdminRequest(
   request: Request,
   route: string,
 ): Promise<AdminCaller | AdminAdmissionFailure> {
+  if (isUnboundTerminal(request)) return { kind: 'internal', terminal: true };
   if (matchesCredential(request, process.env[INTERNAL_CLI_TOKEN_ENV]?.trim())
-    || isUnboundTerminal(request)
     || (route === 'agent/remove' && isRemovalCredential(request))) {
     return { kind: 'internal' };
   }

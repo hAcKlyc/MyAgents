@@ -141,7 +141,7 @@ impl<'a> TaskApplication<'a> {
         Ok(TaskApplication::new(tasks, records))
     }
 
-    async fn ordinary_task(&self, task_id: &str) -> Result<Task, TaskApplicationError> {
+    pub(crate) async fn ordinary_task(&self, task_id: &str) -> Result<Task, TaskApplicationError> {
         let task = self
             .tasks
             .get(task_id)
@@ -219,7 +219,20 @@ impl<'a> TaskApplication<'a> {
         &self, mut input: TaskCreateDirectInput, actor: crate::task::TransitionActor,
         source: Option<crate::task::TransitionSource>, context: crate::task::notification::CreationContext,
     ) -> Result<Task, TaskApplicationError> {
-        let mut config = crate::task::notification::normalize_create(input.notification.take(), &context).map_err(TaskApplicationError::mutation)?;
+        let dry_run = input.options.dry_run;
+        let quiet = input.options.quiet_follow_up
+            && input
+                .notification
+                .as_ref()
+                .is_none_or(|c| c.events.is_none());
+        let mut config =
+            crate::task::notification::normalize_create(input.notification.take(), &context)
+                .map_err(TaskApplicationError::mutation)?;
+        if quiet {
+            let mut events = crate::task::notification::effective_events(Some(&config));
+            events.retain(|event| matches!(event.as_str(), "done" | "blocked" | "endCondition"));
+            config.events = Some(events);
+        }
         let primary_project = crate::im::primary_session::primary_task_project(&input.workspace_id, &input.workspace_path);
         if config.primary_session == Some(true) && primary_project.is_none() {
             return Err(TaskApplicationError::mutation(crate::task::notification::PRIMARY_UNAVAILABLE.into()));
@@ -243,7 +256,9 @@ impl<'a> TaskApplication<'a> {
             .create_direct_with_history(input, actor, source, context.history_scope.or(Some("personal".into())))
             .await
             .map_err(TaskApplicationError::mutation)?;
-        self.link_source_record(&task).await;
+        if !dry_run && !task.automation.as_ref().is_some_and(|a| a.replayed) {
+            self.link_source_record(&task).await;
+        }
         Ok(task)
     }
 
@@ -294,6 +309,78 @@ impl<'a> TaskApplication<'a> {
             .update_from_editor(input)
             .await
             .map_err(TaskApplicationError::mutation)
+    }
+
+    pub async fn update_waiting(
+        &self,
+        mut input: TaskUpdateInput,
+    ) -> Result<Task, TaskApplicationError> {
+        let control = crate::task_scheduler::acquire_task_control(&input.id).await;
+        let current = self.ordinary_task(&input.id).await?;
+        if current.status == TaskStatus::Verifying
+            || !input.is_plan_only()
+            || current.dispatch_origin != crate::task::TaskDispatchOrigin::Direct
+        {
+            return Err(TaskApplicationError::invalid_state(
+                "TASK_BUSY: this Task cannot be edited now",
+            ));
+        }
+        if current.status != TaskStatus::Running {
+            return self.tasks.update_with_task_control_held(input, &control).await
+                .map_err(TaskApplicationError::mutation);
+        }
+        input.require_activation = true;
+        self.tasks
+            .update_with_task_control_and_session_probe(
+                input,
+                &control,
+                true,
+                crate::task::session_metadata_matches_workspace,
+            )
+            .await
+            .map_err(|message| {
+                TaskApplicationError::mutation(match message.as_str() {
+                    "task_editor_execution_busy" | "task_editor_pending_activation" => {
+                        "TASK_BUSY: wait until the current execution has settled".to_owned()
+                    }
+                    _ => message,
+                })
+            })
+    }
+
+    pub async fn stop_waiting(
+        &self,
+        id: &str,
+        actor: crate::task::TransitionActor,
+    ) -> Result<(Task, bool), TaskApplicationError> {
+        let control = crate::task_scheduler::acquire_task_control(id).await;
+        let task = self.ordinary_task(id).await?;
+        if task.status != TaskStatus::Running {
+            return Ok((task, false));
+        }
+        if !crate::task_scheduler::get_task_scheduler()
+            .can_cancel_waiting(id)
+            .await
+        {
+            return Err(TaskApplicationError::invalid_state(
+                "TASK_BUSY: cancellation would interrupt a live execution",
+            ));
+        }
+        let (task, _) = self
+            .tasks
+            .update_status_with_task_control_held(
+                TaskUpdateStatusInput {
+                    id: id.to_string(),
+                    status: TaskStatus::Stopped,
+                    message: Some("Cancelled while waiting".into()),
+                    actor,
+                    source: Some(crate::task::TransitionSource::Cli),
+                },
+                &control,
+            )
+            .await
+            .map_err(TaskApplicationError::mutation)?;
+        Ok((task, true))
     }
 
     pub async fn update_ordinary(
@@ -618,6 +705,40 @@ impl<'a> TaskApplication<'a> {
     ) -> Result<TaskStatusMutationResult, TaskApplicationError> {
         let control = crate::task_scheduler::acquire_task_control(&input.id).await;
         let current = self.ordinary_task(&input.id).await?;
+        if input.status == TaskStatus::Running
+            && current.dispatch_origin != crate::task::TaskDispatchOrigin::AttachedSession
+            && current.executor == crate::task::TaskExecutor::Agent
+        {
+            if current.status == TaskStatus::Running {
+                return Ok(TaskStatusMutationResult {
+                    task: current,
+                    transition: None,
+                });
+            }
+            if let Some(execution) = crate::task_scheduler::get_task_scheduler()
+                .execution_projection(&input.id)
+                .await
+            {
+                return Err(TaskApplicationError::unresolved(
+                    &input.id,
+                    execution.state.as_str(),
+                    false,
+                ));
+            }
+            current
+                .validate_activation()
+                .map_err(TaskApplicationError::schedule)?;
+            let (running, transition) = self
+                .tasks
+                .update_status_with_task_control_held(input, &control)
+                .await
+                .map_err(TaskApplicationError::mutation)?;
+            self.arm_running(&running, &control).await?;
+            return Ok(TaskStatusMutationResult {
+                task: running,
+                transition: Some(transition),
+            });
+        }
         if crate::task::is_terminal_execution_stop_request(current.status, input.status) {
             crate::task_scheduler::get_task_scheduler()
                 .stop_with_control_held(&current.id, &control)
@@ -630,7 +751,7 @@ impl<'a> TaskApplication<'a> {
                     .map_err(TaskApplicationError::mutation)?;
             }
             return Ok(TaskStatusMutationResult {
-                task: current,
+                task: self.ordinary_task(&current.id).await?,
                 transition: None,
             });
         }
@@ -787,7 +908,7 @@ impl<'a> TaskApplication<'a> {
                 false,
             ));
         }
-        crate::task_scheduler::validate_task_schedule(&task)
+        task.validate_activation()
             .map_err(TaskApplicationError::schedule)?;
         let (running, _) = self
             .tasks
@@ -803,6 +924,19 @@ impl<'a> TaskApplication<'a> {
             )
             .await
             .map_err(TaskApplicationError::mutation)?;
+        self.arm_running(&running, control).await?;
+        Ok(TaskRunResult {
+            attempt_ordinal: Some(running.execution_count.saturating_add(1)),
+            task: running,
+            changed: true,
+        })
+    }
+
+    async fn arm_running(
+        &self,
+        running: &Task,
+        control: &TaskControlGuard,
+    ) -> Result<(), TaskApplicationError> {
         if let Err(error) = crate::task_scheduler::get_task_scheduler()
             .start_with_control_held(&running.id, control)
             .await
@@ -829,11 +963,7 @@ impl<'a> TaskApplication<'a> {
             }
             return Err(TaskApplicationError::mutation(error));
         }
-        Ok(TaskRunResult {
-            attempt_ordinal: Some(running.execution_count.saturating_add(1)),
-            task: running,
-            changed: true,
-        })
+        Ok(())
     }
 
     pub async fn rerun_ordinary(
@@ -853,6 +983,16 @@ impl<'a> TaskApplication<'a> {
         task_id: &str,
         actor: crate::task::TransitionActor,
         source: Option<crate::task::TransitionSource>,
+    ) -> Result<TaskRunResult, TaskApplicationError> {
+        self.rerun_with_patch(task_id, actor, source, None).await
+    }
+
+    pub async fn rerun_with_patch(
+        &self,
+        task_id: &str,
+        actor: crate::task::TransitionActor,
+        source: Option<crate::task::TransitionSource>,
+        patch: Option<TaskUpdateInput>,
     ) -> Result<TaskRunResult, TaskApplicationError> {
         let control = crate::task_scheduler::try_acquire_task_control(task_id)
             .await
@@ -876,6 +1016,26 @@ impl<'a> TaskApplication<'a> {
                 execution.state.as_str(),
                 true,
             ));
+        }
+        if task.dispatch_origin == crate::task::TaskDispatchOrigin::AttachedSession {
+            return Err(TaskApplicationError::invalid_state(
+                "attached-session Tasks cannot be rerun",
+            ));
+        }
+        if let Some(mut patch) = patch {
+            if patch.id != task_id || !patch.is_plan_only() {
+                return Err(TaskApplicationError::invalid_state(
+                    "Only time or budget changes are allowed on rerun",
+                ));
+            }
+            patch.require_activation = true;
+            self.tasks
+                .update_with_task_control_held(patch, &control)
+                .await
+                .map_err(TaskApplicationError::mutation)?;
+        } else {
+            task.validate_activation()
+                .map_err(TaskApplicationError::schedule)?;
         }
         self.tasks
             .update_status_with_task_control_held(
@@ -912,29 +1072,25 @@ impl<'a> TaskApplication<'a> {
         actor: crate::task::TransitionActor,
         source: Option<crate::task::TransitionSource>,
     ) -> Result<Task, TaskApplicationError> {
+        self.enable_with_origin(task_id, actor, source)
+            .await
+            .map(|result| result.task)
+    }
+
+    pub async fn enable_with_origin(
+        &self,
+        task_id: &str,
+        actor: crate::task::TransitionActor,
+        source: Option<crate::task::TransitionSource>,
+    ) -> Result<TaskRunResult, TaskApplicationError> {
         let control = crate::task_scheduler::acquire_task_control(task_id).await;
         let mut task = self.any_task(task_id).await?;
         if task.status == TaskStatus::Running {
-            if let Err(error) = crate::task_scheduler::get_task_scheduler()
-                .start_with_control_held(task_id, &control)
-                .await
-            {
-                let _ = self
-                    .tasks
-                    .update_status_with_task_control_held(
-                        TaskUpdateStatusInput {
-                            id: task_id.to_string(),
-                            status: TaskStatus::Blocked,
-                            message: Some(format!("scheduler start failed: {error}")),
-                            actor: crate::task::TransitionActor::System,
-                            source: Some(crate::task::TransitionSource::Scheduler),
-                        },
-                        &control,
-                    )
-                    .await;
-                return Err(TaskApplicationError::mutation(error));
-            }
-            return Ok(task);
+            return Ok(TaskRunResult {
+                task,
+                attempt_ordinal: None,
+                changed: false,
+            });
         }
         if !matches!(task.status, TaskStatus::Todo | TaskStatus::Stopped) {
             return Err(TaskApplicationError::invalid_state(format!(
@@ -943,6 +1099,18 @@ impl<'a> TaskApplication<'a> {
                 task.id
             )));
         }
+        if let Some(execution) = crate::task_scheduler::get_task_scheduler()
+            .execution_projection(task_id)
+            .await
+        {
+            return Err(TaskApplicationError::unresolved(
+                task_id,
+                execution.state.as_str(),
+                false,
+            ));
+        }
+        task.validate_activation()
+            .map_err(TaskApplicationError::schedule)?;
         if task.status == TaskStatus::Stopped {
             task = self
                 .tasks
@@ -962,7 +1130,6 @@ impl<'a> TaskApplication<'a> {
         }
         self.run_with_control_and_origin(&task.id, &control, actor, source)
             .await
-            .map(|result| result.task)
     }
 }
 
@@ -978,6 +1145,7 @@ mod tests {
 
     fn direct_input(workspace: &std::path::Path) -> TaskCreateDirectInput {
         TaskCreateDirectInput {
+            options: Default::default(),
             name: "Application task".to_string(),
             executor: TaskExecutor::Agent,
             description: None,

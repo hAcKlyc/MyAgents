@@ -13,6 +13,7 @@
 //! - §10.2.1 — `update-status` handler: transition validity, actor/source guard,
 //!   atomic history append, side-effect dispatch, progress.md, notification, SSE.
 
+pub mod automation;
 pub mod notification;
 pub mod notification_worker;
 mod provider_routing;
@@ -79,6 +80,28 @@ pub struct TaskEndConditions {
     pub max_executions: Option<u32>,
     #[serde(default = "default_true")]
     pub ai_can_exit: bool,
+}
+
+// Historical Task rows used true when the bit was missing. New requests
+// grant exit only when supplied explicitly, including direct management calls.
+fn requested_end_conditions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<TaskEndConditions>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Requested {
+        deadline: Option<i64>,
+        max_executions: Option<u32>,
+        #[serde(default)]
+        ai_can_exit: bool,
+    }
+    Ok(
+        Option::<Requested>::deserialize(d)?.map(|v| TaskEndConditions {
+            deadline: v.deadline,
+            max_executions: v.max_executions,
+            ai_can_exit: v.ai_can_exit,
+        }),
+    )
 }
 
 impl From<CronEndConditions> for TaskEndConditions {
@@ -148,7 +171,9 @@ pub struct TaskLastExecution {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaskExecutionSettlement {
-    pub result: String,
+    pub admitted: bool,
+    /// None when a separate status transition already owns the notification.
+    pub result: Option<String>,
     pub success: bool,
     pub duration_ms: u64,
     pub session_id: Option<String>,
@@ -532,6 +557,8 @@ pub struct TaskExternalSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<automation::Automation>,
     /// Frozen by the creation owner. A notification target cannot widen it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_scope: Option<String>,
@@ -682,6 +709,12 @@ pub struct Task {
 }
 
 impl Task {
+    pub fn creation_key_matches(&self, key: &str) -> bool {
+        self.automation
+            .as_ref()
+            .and_then(|a| a.creation.as_ref())
+            .is_some_and(|c| c.key_digest == key)
+    }
     pub fn effective_trigger(&self) -> TaskTrigger {
         self.trigger.clone().unwrap_or_default()
     }
@@ -1118,6 +1151,8 @@ pub struct TaskWithDocs {
     pub docs: TaskDocs,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_state: Option<crate::task_scheduler::TaskExecutionState>,
+    pub admission: Option<&'static str>,
+    pub target_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1134,19 +1169,36 @@ pub struct TaskProjection {
     pub task: Task,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_state: Option<crate::task_scheduler::TaskExecutionState>,
+    pub admission: Option<&'static str>,
+    pub target_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_error: Option<String>,
     /// Computed by the scheduler authority; never persisted on the Task row.
     pub next_execution_at: Option<i64>,
 }
 
+pub(crate) fn projected_times(
+    task: &Task,
+    busy: bool,
+    backoff: Option<i64>,
+) -> (Option<i64>, Option<i64>) {
+    let planned = crate::task_scheduler::next_execution_at(task)
+        .ok()
+        .flatten()
+        .map(|t| t.timestamp_millis());
+    let target = task.dispatch_at.or(planned);
+    let eligible = planned
+        .map(|at| backoff.unwrap_or(at).max(at))
+        .filter(|at| !busy && task.limit_reason(*at).is_none());
+    (target, eligible)
+}
+
 impl TaskProjection {
     fn new(task: Task, execution: Option<crate::task_scheduler::TaskExecutionProjection>) -> Self {
-        let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-            .ok()
-            .flatten()
-            .map(|value| value.timestamp_millis());
+        let (target_at, next_execution_at) = projected_times(&task, execution.is_some(), None);
         Self {
+            target_at,
+            admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
             notification_destination: crate::im::task_notification::describe_task_policy(&task),
             task,
             execution_state: execution.as_ref().map(|value| value.state),
@@ -1160,7 +1212,28 @@ pub(crate) async fn project_task(task: Task) -> TaskProjection {
     let execution = crate::task_scheduler::get_task_scheduler()
         .execution_projection(&task.id)
         .await;
-    TaskProjection::new(task, execution)
+    project_with_backoff(task, execution).await
+}
+
+async fn project_with_backoff(
+    task: Task,
+    execution: Option<crate::task_scheduler::TaskExecutionProjection>,
+) -> TaskProjection {
+    let mut row = TaskProjection::new(task, execution);
+    if row.task.effective_trigger().is_command() && row.next_execution_at.is_some() {
+        if let Some(store) = get_task_store() {
+            match store.read_trigger_state(&row.task.id).await {
+                Ok(state) => {
+                    row.next_execution_at = projected_times(&row.task, false, state.backoff_until).1
+                }
+                Err(e) => {
+                    row.next_execution_at = None;
+                    row.execution_error = Some(e);
+                }
+            }
+        }
+    }
+    row
 }
 
 /// Lightweight list projection. Trigger runtime diagnostics intentionally stay
@@ -1170,13 +1243,12 @@ pub(crate) async fn project_task_list(tasks: Vec<Task>) -> Vec<TaskProjection> {
     let executions = crate::task_scheduler::get_task_scheduler()
         .execution_projections_snapshot()
         .await;
-    tasks
-        .into_iter()
-        .map(|task| {
-            let execution = executions.get(&task.id).cloned();
-            TaskProjection::new(task, execution)
-        })
-        .collect()
+    let mut result = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let execution = executions.get(&task.id).cloned();
+        result.push(project_with_backoff(task, execution).await);
+    }
+    result
 }
 
 // ================ Input DTOs ================
@@ -1184,6 +1256,8 @@ pub(crate) async fn project_task_list(tasks: Vec<Task>) -> Vec<TaskProjection> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCreateDirectInput {
+    #[serde(skip)]
+    pub options: automation::CreateOptions,
     pub name: String,
     pub executor: TaskExecutor,
     #[serde(default)]
@@ -1195,7 +1269,7 @@ pub struct TaskCreateDirectInput {
     pub execution_mode: TaskExecutionMode,
     #[serde(default)]
     pub run_mode: Option<TaskRunMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requested_end_conditions")]
     pub end_conditions: Option<TaskEndConditions>,
     // ── Scheduling detail fields (v0.1.69 unified model) ────────────────
     #[serde(default)]
@@ -1339,7 +1413,23 @@ struct TaskDiscussionSkillRequirement {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TaskPermissionCheck {
+    session_id: Option<String>,
+    previous_mode: Option<String>,
+    previous_session_id: Option<String>,
+    previous_runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskUpdateInput {
+    #[serde(skip)]
+    pub require_activation: bool,
+    /// Validate the resolved target and the permission ceiling read before this edit.
+    pub permission_check: Option<TaskPermissionCheck>,
+    pub budget_patch: Option<automation::BudgetPatch>,
+    pub first_after_interval: Option<bool>,
+    pub fixed_session: Option<bool>,
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -1357,7 +1447,7 @@ pub struct TaskUpdateInput {
     pub execution_mode: Option<TaskExecutionMode>,
     #[serde(default)]
     pub run_mode: Option<TaskRunMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requested_end_conditions")]
     pub end_conditions: Option<TaskEndConditions>,
     // ── Scheduling detail fields ────────────────────────────────────────
     #[serde(default)]
@@ -2566,6 +2656,15 @@ impl TaskStore {
 
     // ---- Create ----
 
+    pub async fn find_creation(&self, digest: &str) -> Option<Task> {
+        self.inner
+            .read()
+            .await
+            .values()
+            .find(|task| task.creation_key_matches(digest))
+            .cloned()
+    }
+
     pub async fn create_direct(&self, input: TaskCreateDirectInput) -> Result<Task, String> {
         self.create_direct_with_origin(input, TransitionActor::User, Some(TransitionSource::Ui))
             .await
@@ -2699,6 +2798,7 @@ impl TaskStore {
         }
 
         let t = Task {
+            automation: input.options.metadata(),
             history_scope,
             id: id.clone(),
             name: input.name,
@@ -2753,6 +2853,17 @@ impl TaskStore {
             deleted_at: None,
         };
 
+        if input.task_md_content.trim().is_empty() {
+            return Err("Task prompt is empty".into());
+        }
+        t.validate_timing()?;
+        if input.options.fixed_session
+            && t.preselected_session_id
+                .as_deref()
+                .is_none_or(|id| !session_metadata_matches_workspace(id, &t.workspace_path))
+        {
+            return Err("Fixed Session unavailable in this workspace".into());
+        }
         // Materialize task.md FIRST, commit JSONL LAST (fix cross-review C3):
         // if the docs dir is unwritable (disk full, permissions, etc.) the task.md
         // write fails before the JSONL row is durable. Previous ordering left an
@@ -2763,6 +2874,37 @@ impl TaskStore {
         // cleanup job later.
         self.ensure_writable()?;
         let mut inner = self.inner.write().await;
+        if let Some(key) = &input.options.creation {
+            if let Some(previous) = inner
+                .values()
+                .find(|item| item.creation_key_matches(&key.key_digest))
+            {
+                if previous.deleted {
+                    return Err("TASK_DELETED: the original Task was deleted".into());
+                }
+                if previous
+                    .automation
+                    .as_ref()
+                    .and_then(|a| a.creation.as_ref())
+                    .is_none_or(|old| old.request_digest != key.request_digest)
+                {
+                    return Err(
+                        "IDEMPOTENCY_CONFLICT: this key was used for a different request".into(),
+                    );
+                }
+                let mut result = previous.clone();
+                if let Some(meta) = result.automation.as_mut() {
+                    meta.replayed = true;
+                }
+                return Ok(result);
+            }
+        }
+        if created_source == Some(TransitionSource::Cli) || input.options.enable {
+            t.validate_activation()?;
+        }
+        if input.options.dry_run {
+            return Ok(t);
+        }
         fs::create_dir_all(&task_dir)
             .map_err(|e| format!("Failed to create task doc dir: {}", e))?;
         let task_md = task_dir.join("task.md");
@@ -2878,6 +3020,7 @@ impl TaskStore {
         let task_dir = task_docs_dir(&id)?;
 
         let t = Task {
+            automation: None,
             history_scope: None,
             id: id.clone(),
             name: input.name,
@@ -3060,6 +3203,7 @@ impl TaskStore {
         };
 
         let t = Task {
+            automation: None,
             history_scope: None,
             id: id.clone(),
             name: input.name,
@@ -3411,7 +3555,7 @@ impl TaskStore {
         .await
     }
 
-    async fn update_with_task_control_and_session_probe<F>(
+    pub(crate) async fn update_with_task_control_and_session_probe<F>(
         &self,
         input: TaskUpdateInput,
         _task_control: &crate::task_scheduler::TaskControlGuard,
@@ -3511,12 +3655,36 @@ impl TaskStore {
             .await?;
         let interval_updated = input.interval_minutes.is_some();
         let cron_expression_updated = input.cron_expression.is_some();
-        let execution_mode_updated = input.execution_mode.is_some();
+        let timing_edit = input.require_activation
+            || input.dispatch_at.is_some()
+            || input.start_at.is_some()
+            || input.budget_patch.is_some();
         let existing = inner
             .get(&input.id)
             .ok_or_else(|| String::from(TaskOpError::not_found(&input.id)))?
             .clone();
         input.validate_primary_session_update(&existing)?;
+        input.validate_timing_patch(&existing)?;
+        if input.fixed_session.unwrap_or_else(|| {
+            existing
+                .automation
+                .as_ref()
+                .is_some_and(|a| a.fixed_session)
+        }) && input
+            .run_mode
+            .unwrap_or(existing.run_mode.unwrap_or(TaskRunMode::NewSession))
+            == TaskRunMode::SingleSession
+            && (input.runtime.is_some()
+                || input.runtime_config.is_some()
+                || input.provider_id.is_some()
+                || input.model.is_some()
+                || input.mcp_enabled_servers.is_some())
+        {
+            return Err(
+                "A fixed session uses its own execution settings. Use --session new for overrides."
+                    .into(),
+            );
+        }
         if existing.deleted {
             return Err(String::from(TaskOpError::already_deleted()));
         }
@@ -3572,6 +3740,33 @@ impl TaskStore {
         }
         if let Some(v) = input.end_conditions {
             updated.end_conditions = Some(v);
+        }
+        if updated.run_mode != Some(TaskRunMode::SingleSession) {
+            if let Some(meta) = updated.automation.as_mut() {
+                meta.fixed_session = false;
+            }
+        } else if input.fixed_session == Some(true) && input.preselected_session_id.is_some() {
+            updated.automation.get_or_insert_with(Default::default).fixed_session = true;
+        }
+        if (input.first_after_interval.is_some()
+            || input.start_at.as_deref().is_some_and(|s| !s.is_empty()))
+            && existing.interval_minutes.is_some()
+            && existing.last_scheduled_at.is_some()
+        {
+            return Err("TASK_SCHEDULE_INVALID: the first interval has already fired".into());
+        }
+        if existing.interval_minutes.is_none() && input.interval_minutes.is_some() {
+            updated.last_scheduled_at = None;
+        }
+        if let Some(after) = input.first_after_interval {
+            updated
+                .automation
+                .get_or_insert_with(Default::default)
+                .first_after_interval = after;
+            updated.start_at = None;
+        }
+        if let Some(budget) = &input.budget_patch {
+            budget.apply(&mut updated)?;
         }
         if let Some(v) = input.interval_minutes {
             updated.interval_minutes = Some(v);
@@ -3637,6 +3832,16 @@ impl TaskStore {
         {
             updated.preselected_session_id = None;
         }
+        if let Some(check) = input.permission_check {
+            // Identically named modes can have different tiers across Runtimes.
+            if updated.preselected_session_id != check.session_id
+                || existing.permission_mode != check.previous_mode
+                || existing.preselected_session_id != check.previous_session_id
+                || existing.runtime != check.previous_runtime
+            {
+                return Err("TASK_TARGET_CHANGED: re-read the Task and check the target permissions".into());
+            }
+        }
         if let Some(v) = input.runtime {
             updated.runtime = Some(v);
         }
@@ -3696,39 +3901,43 @@ impl TaskStore {
         )?;
         updated.updated_at = now_ms();
 
-        // Both one-shot modes drop recurring-only settings. Never carry a
-        // previous run limit or deadline into a new one-shot schedule.
+        // Only remove fields belonging to the previous clock. Target, trigger
+        // and limits are independent, including for a scheduled one-shot.
         match updated.execution_mode {
             TaskExecutionMode::Once | TaskExecutionMode::Scheduled => {
-                if execution_mode_updated {
-                    updated.run_mode = Some(TaskRunMode::NewSession);
-                    updated.preselected_session_id = None;
-                    updated.trigger = None;
-                }
                 updated.interval_minutes = None;
                 updated.cron_expression = None;
                 updated.cron_timezone = None;
                 updated.start_at = None;
                 updated.recurring_window = None;
-                if existing.execution_mode == TaskExecutionMode::Recurring {
-                    updated.end_conditions = None;
-                }
                 if updated.execution_mode == TaskExecutionMode::Once {
                     updated.dispatch_at = None;
-                } else if let Some(ref mut ec) = updated.end_conditions {
-                    // Legacy scheduled tasks stored dispatch_at as a deadline.
-                    ec.deadline = None;
+                    if updated.end_conditions.is_some()
+                        && (existing.execution_mode != updated.execution_mode
+                            || input.budget_patch.is_some())
+                    {
+                        if from_editor && !input.require_activation && input.budget_patch.is_none()
+                        {
+                            updated.end_conditions = None;
+                        } else {
+                            return Err("TASK_BUDGET_INVALID: use --clear-deadline --clear-max-executions --ai-can-exit false before switching to now".into());
+                        }
+                    }
                 }
             }
-            TaskExecutionMode::Recurring => {
-                // dispatch_at belongs to Scheduled only.
-                updated.dispatch_at = None;
-            }
-            TaskExecutionMode::Loop => {
-                // dispatch_at and anchored windows belong to time-based modes.
-                updated.dispatch_at = None;
-                updated.start_at = None;
-                updated.recurring_window = None;
+            TaskExecutionMode::Recurring => updated.dispatch_at = None,
+            TaskExecutionMode::Loop => return Err("Loop task mode is retired".into()),
+        }
+        if updated.status == TaskStatus::Running {
+            updated.anchor_interval();
+        }
+        if timing_edit || crate::task_scheduler::schedule_changed(&existing, &updated) {
+            updated.validate_timing()?;
+            if timing_edit
+                || (existing.execution_mode != updated.execution_mode
+                    && updated.dispatch_at.is_some())
+            {
+                updated.validate_activation()?;
             }
         }
 
@@ -3901,6 +4110,13 @@ impl TaskStore {
         let now = now_ms();
         let mut updated = existing;
         updated.status = to;
+        if to == TaskStatus::Running {
+            updated.anchor_interval();
+        } else if let Some(meta) = updated.automation.as_mut() {
+            if meta.pending.take().is_some() {
+                meta.last_decision = Some("cancelled".to_owned());
+            }
+        }
         updated.updated_at = now;
         let transition = StatusTransition {
             from: Some(from),
@@ -3990,7 +4206,8 @@ impl TaskStore {
             return Err(error);
         }
 
-        Ok((updated, transition))
+        // A confirmed stop may have settled an admitted turn under this same control guard.
+        Ok((self.get(&updated.id).await.unwrap_or(updated), transition))
     }
 
     // ---- Execution bookkeeping ----
@@ -4071,6 +4288,7 @@ impl TaskStore {
         &self,
         id: &str,
         session_id: &str,
+        trigger: TaskExecutionTrigger,
     ) -> Result<(Task, Vec<TaskComment>), String> {
         self.ensure_writable()?;
         let projected_session_id = session_id.to_string();
@@ -4135,6 +4353,10 @@ impl TaskStore {
         let changed = !updated.session_ids.iter().any(|value| value == session_id);
         if changed {
             updated.session_ids.push(session_id.to_string());
+        }
+        let meta = updated.automation.get_or_insert_with(Default::default);
+        if changed || meta.admitted_trigger.is_none() {
+            meta.admitted_trigger = Some(trigger);
             updated.updated_at = now_ms();
             let mut next = inner.clone();
             next.insert(updated.id.clone(), updated.clone());
@@ -4256,6 +4478,7 @@ impl TaskStore {
         terminal: Option<TaskExecutionTerminalTransition>,
     ) -> Result<Option<Task>, String> {
         self.ensure_writable()?;
+        let mut terminal = terminal;
         let projected_terminal = terminal.as_ref().map(|transition| transition.status);
         let (mut inner, session_lifecycle) = self
             .lock_for_session_protection(id, move |task| {
@@ -4283,7 +4506,17 @@ impl TaskStore {
         }
         let mut updated = existing;
         let executed_at = now_ms();
-        updated.execution_count = updated.execution_count.saturating_add(1);
+        if let Some(meta) = updated.automation.as_mut() {
+            meta.admitted_trigger = None;
+        }
+        if settlement.admitted {
+            updated.execution_count = updated.execution_count.saturating_add(1);
+        }
+        updated.finish_decision(
+            settlement.admitted && settlement.success,
+            executed_at,
+            &mut terminal,
+        );
         updated.last_executed_at = Some(executed_at);
         if trigger == TaskExecutionTrigger::Scheduled {
             updated.last_scheduled_at = Some(executed_at);
@@ -4331,7 +4564,12 @@ impl TaskStore {
         };
         updated.updated_at = executed_at;
         let result_session = updated.last_execution.as_ref().and_then(|e| e.session_id.clone());
-        let notification_event = notification::record_event(&mut updated, transition.as_ref(), Some((&settlement.result, result_session.as_deref())));
+        let execution_notice = settlement.result.as_deref().map(|text| (text, result_session.as_deref()));
+        let notification_event = if transition.is_some() || execution_notice.is_some() {
+            notification::record_event(&mut updated, transition.as_ref(), execution_notice)
+        } else {
+            None
+        };
 
         let mut next = inner.clone();
         next.insert(updated.id.clone(), updated.clone());
@@ -4893,7 +5131,7 @@ pub(crate) fn validate_task_update_execution_routing(
     validate_task_execution_routing(&provider_id, &model, &runtime, &runtime_config)
 }
 
-fn session_metadata_matches_workspace(session_id: &str, workspace_path: &str) -> bool {
+pub(crate) fn session_metadata_matches_workspace(session_id: &str, workspace_path: &str) -> bool {
     crate::sidecar::runtime_identity::session_metadata_matches_workspace(session_id, workspace_path)
 }
 
@@ -4908,7 +5146,7 @@ fn should_cancel_pending_after_transition(
 ) -> bool {
     exact_stop_confirmed
         && command_trigger
-        && matches!(status, TaskStatus::Stopped | TaskStatus::Archived)
+        && matches!(status, TaskStatus::Stopped | TaskStatus::Archived | TaskStatus::Done)
 }
 
 /// Resolve `~/.myagents/tasks/<id>/` and verify the resolved path stays inside
@@ -5158,11 +5396,14 @@ pub async fn cmd_task_get(
     } else {
         None
     };
-    let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-        .ok()
-        .flatten()
-        .map(|value| value.timestamp_millis());
+    let (target_at, next_execution_at) = projected_times(
+        &task,
+        execution.is_some(),
+        trigger_state.as_ref().and_then(|s| s.backoff_until),
+    );
     Ok(Some(TaskWithDocs {
+        target_at,
+        admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
         notification_destination: crate::im::task_notification::describe_task_policy(&task),
         task,
         docs,
@@ -5922,6 +6163,7 @@ mod tests {
 
     fn sample_direct_input(ws: &Path) -> TaskCreateDirectInput {
         TaskCreateDirectInput {
+            options: Default::default(),
             name: "升级 openclaw lark 适配器".to_string(),
             executor: TaskExecutor::Agent,
             description: None,
@@ -5952,9 +6194,307 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn automation_preview_concurrency_replay_and_conflict() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Scheduled;
+        input.dispatch_at = Some(now_ms() + 60000);
+        input.options.creation = Some(automation::Creation {
+            key_digest: "caller-key".into(),
+            request_digest: "same-action".into(),
+            target_at: input.dispatch_at,
+        });
+        input.options.dry_run = true;
+        store.create_direct(input.clone()).await.unwrap();
+        assert!(store.list(TaskListFilter::default()).await.is_empty());
+        input.options.dry_run = false;
+        let (first, second) = tokio::join!(
+            store.create_direct(input.clone()),
+            store.create_direct(input.clone())
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.id, second.id);
+        assert_ne!(
+            first.automation.unwrap().replayed,
+            second.automation.unwrap().replayed
+        );
+        assert_eq!(store.list(TaskListFilter::default()).await.len(), 1);
+        input.options.creation.as_mut().unwrap().request_digest = "different".into();
+        assert!(store
+            .create_direct(input)
+            .await
+            .unwrap_err()
+            .contains("IDEMPOTENCY_CONFLICT"));
+    }
+
+    #[tokio::test]
+    async fn automation_turn_replay_and_settlement_keep_one_target_and_usage() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Scheduled;
+        input.dispatch_at = Some(now_ms() + 60_000);
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let action = automation::TurnAction {
+            after_minutes: Some(20),
+            dispatch_at: None,
+            progress: Some("Build 42".into()),
+            exit_reason: None,
+        };
+        assert!(store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap_err()
+            .contains("LIMIT_REQUIRED"));
+        let mut row = store.get(&id).await.unwrap();
+        row.end_conditions = Some(TaskEndConditions {
+            max_executions: Some(2),
+            ..Default::default()
+        });
+        store.inner.write().await.insert(id.clone(), row);
+        let (first, changed) = store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap();
+        assert!(changed);
+        let target = first.pending_turn().unwrap().target_at;
+        let (second, changed) = store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(target, second.pending_turn().unwrap().target_at);
+        assert!(store
+            .request_turn_with_control_held(&id, "b", action.clone())
+            .await
+            .is_err());
+        let result = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                Some(TaskExecutionTerminalTransition {
+                    status: TaskStatus::Done,
+                    message: "done".into(),
+                    source: TransitionSource::Scheduler,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, TaskStatus::Running);
+        assert_eq!(result.execution_count, 1);
+        assert_eq!(result.dispatch_at, target);
+        assert!(result.pending_turn().is_none());
+        assert_eq!(
+            result.automation.unwrap().progress.as_deref(),
+            Some("Build 42")
+        );
+        assert!(store
+            .request_turn_with_control_held(&id, "b", action)
+            .await
+            .unwrap_err()
+            .contains("RESCHEDULE_LIMIT"));
+    }
+
+    #[test]
+    fn automation_writes_default_to_no_exit_without_rewriting_history() {
+        let patch: TaskUpdateInput =
+            serde_json::from_str(r#"{"id":"t","endConditions":{"maxExecutions":3}}"#).unwrap();
+        assert!(!patch.end_conditions.unwrap().ai_can_exit);
+        assert!(serde_json::from_str::<TaskUpdateInput>(
+            r#"{"id":"t","endConditions":{"maxExecution":3}}"#
+        )
+        .is_err());
+        let old: TaskEndConditions = serde_json::from_str(r#"{"maxExecutions":3}"#).unwrap();
+        assert!(old.ai_can_exit);
+    }
+
+    #[tokio::test]
+    async fn automation_preserves_anchor_and_budget_and_rejects_destructive_clock_edit() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(30);
+        input.options.first_after_interval = true;
+        input.end_conditions = Some(TaskEndConditions {
+            max_executions: Some(3),
+            ..Default::default()
+        });
+        let id = store.create_direct(input).await.unwrap().id;
+        let (running, _) = store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Stopped,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let mut patch = empty_update_input(&id);
+        patch.interval_minutes = Some(15);
+        let changed = store.update(patch).await.unwrap();
+        assert_eq!(changed.start_at, running.start_at);
+        assert_eq!(changed.last_scheduled_at, running.last_scheduled_at);
+        assert_eq!(changed.end_conditions, running.end_conditions);
+        let mut invalid = empty_update_input(&id);
+        invalid.execution_mode = Some(TaskExecutionMode::Once);
+        let app = crate::task_application::TaskApplication::new(&store,None);
+        assert!(app.update_waiting(invalid.clone()).await.unwrap_err().to_string().contains("TASK_BUDGET_INVALID"));
+        assert!(store
+            .update(invalid)
+            .await
+            .unwrap_err()
+            .contains("TASK_BUDGET_INVALID"));
+        assert_eq!(store.get(&id).await.unwrap().interval_minutes, Some(15));
+    }
+
+    #[tokio::test]
+    async fn automation_switching_to_fresh_sessions_clears_the_fixed_policy() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut row = store.create_direct(sample_direct_input(dir.path())).await.unwrap();
+        let id = row.id.clone();
+        row.run_mode = Some(TaskRunMode::SingleSession);
+        row.preselected_session_id = Some("source".into());
+        row.permission_mode = Some("auto".into());
+        row.runtime = None;
+        row.automation.get_or_insert_with(Default::default).fixed_session = true;
+        store.inner.write().await.insert(id.clone(), row);
+        let check = TaskPermissionCheck {
+            session_id: Some("source".into()),
+            previous_mode: Some("auto".into()),
+            previous_session_id: Some("source".into()),
+            previous_runtime: None,
+        };
+        for invalid in [
+            TaskPermissionCheck { session_id: Some("other".into()), ..check.clone() },
+            TaskPermissionCheck { previous_mode: Some("plan".into()), ..check.clone() },
+            TaskPermissionCheck { previous_session_id: Some("other".into()), ..check.clone() },
+            TaskPermissionCheck { previous_runtime: Some("builtin".into()), ..check },
+        ] {
+            let mut stale = empty_update_input(&id);
+            stale.permission_mode = Some("auto".into());
+            stale.preselected_session_id = Some("source".into());
+            stale.permission_check = Some(invalid);
+            assert!(store.update(stale).await.unwrap_err().contains("TASK_TARGET_CHANGED"));
+        }
+        let mut patch = empty_update_input(&id);
+        patch.run_mode = Some(TaskRunMode::NewSession);
+        let updated = store.update_from_editor(patch).await.unwrap();
+        assert!(!updated.automation.unwrap().fixed_session);
+        assert!(updated.preselected_session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn automation_admission_is_durable_until_settled_and_preserves_stop() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let id = store
+            .create_direct(sample_direct_input(dir.path()))
+            .await
+            .unwrap()
+            .id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .append_session_and_claim_pending_comments(
+                    &id,
+                    "session",
+                    TaskExecutionTrigger::Scheduled,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Stopped,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let stopped = store.get(&id).await.unwrap();
+        assert_eq!(stopped.execution_count, 0);
+        assert_eq!(
+            stopped.automation.unwrap().admitted_trigger,
+            Some(TaskExecutionTrigger::Scheduled)
+        );
+        let charged = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Stopped,
+                TaskExecutionSettlement {
+                    success: false,
+                    result: None,
+                    ..successful_settlement()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(charged.last_execution.as_ref().unwrap().notification.is_none());
+        assert_eq!(charged.status, TaskStatus::Stopped);
+        assert_eq!(charged.execution_count, 1);
+        assert_eq!(charged.automation.unwrap().admitted_trigger, None);
+        assert!(store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                None
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     fn successful_settlement() -> TaskExecutionSettlement {
         TaskExecutionSettlement {
-            result: String::new(),
+            admitted: true,
+            result: Some(String::new()),
             success: true,
             duration_ms: 12,
             session_id: Some("test-session".to_string()),
@@ -5979,6 +6519,11 @@ mod tests {
 
     fn empty_update_input(id: &str) -> TaskUpdateInput {
         TaskUpdateInput {
+            require_activation: false,
+            permission_check: None,
+            first_after_interval: None,
+            fixed_session: None,
+            budget_patch: None,
             id: id.to_string(),
             name: None,
             executor: None,
@@ -6605,7 +7150,8 @@ mod tests {
                     TaskExecutionTrigger::Scheduled,
                     current.status,
                     TaskExecutionSettlement {
-                        result: String::new(),
+                        admitted: true,
+                        result: Some(String::new()),
                         success: false,
                         duration_ms: attempt,
                         session_id: Some(format!("failed-{attempt}")),
@@ -6756,10 +7302,8 @@ mod tests {
             .unwrap();
         assert_eq!(replay.execution_count, 1);
         assert_eq!(replay.status, TaskStatus::Done);
-        recovered
-            .settle_pending_activation(&task.id, "build-319")
-            .await
-            .unwrap();
+        let state = recovered.cancel_pending_activation(&task.id).await.unwrap();
+        assert!(state.recent_event_ids.iter().any(|entry| entry.id == "build-319"));
         assert!(recovered
             .read_trigger_state(&task.id)
             .await
@@ -7409,7 +7953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn editor_drops_recurring_limits_for_both_one_shot_modes() {
+    async fn editor_preserves_limits_for_scheduled_one_shots() {
         ensure_test_docs_root();
         let dir = tempdir().unwrap();
         let store = TaskStore::new(dir.path().join("data"));
@@ -7429,7 +7973,14 @@ mod tests {
                 edit.dispatch_at = Some(now_ms() + 60_000);
             }
             let saved = store.update_from_editor(edit).await.unwrap();
-            assert_eq!(saved.end_conditions, None);
+            assert_eq!(
+                saved.end_conditions,
+                if mode == TaskExecutionMode::Once {
+                    None
+                } else {
+                    task.end_conditions.clone()
+                }
+            );
             assert_eq!(saved.execution_count, task.execution_count);
         }
     }
@@ -7524,6 +8075,11 @@ mod tests {
 
         let err = store
             .update(TaskUpdateInput {
+                require_activation: false,
+                permission_check: None,
+                first_after_interval: None,
+                fixed_session: None,
+                budget_patch: None,
                 id: created.id.clone(),
                 name: Some("new".to_string()),
                 executor: None,
@@ -7646,7 +8202,7 @@ mod tests {
             let first = store.update(first_writer).await.unwrap();
             assert_eq!(first.run_mode, Some(TaskRunMode::NewSession));
             assert!(first.preselected_session_id.is_none());
-            assert!(first.trigger.is_none());
+            assert_eq!(first.trigger.as_ref(), Some(&command_trigger));
 
             // A second full editor still holds the old recurring snapshot. It
             // must submit that structural discriminator alongside its dependent
@@ -7982,6 +8538,8 @@ mod tests {
 
     #[test]
     fn ambiguous_exact_stop_keeps_the_durable_pending_activation() {
+        assert!(should_cancel_pending_after_transition(TaskStatus::Done, true, true));
+        assert!(!should_cancel_pending_after_transition(TaskStatus::Done, true, false));
         assert!(!should_cancel_pending_after_transition(
             TaskStatus::Stopped,
             true,
@@ -8245,6 +8803,11 @@ mod tests {
 
         let err = store
             .update(TaskUpdateInput {
+                require_activation: false,
+                permission_check: None,
+                first_after_interval: None,
+                fixed_session: None,
+                budget_patch: None,
                 id: created.id.clone(),
                 name: None,
                 executor: None,
@@ -8654,6 +9217,8 @@ mod tests {
         let projection = TaskProjection::new(
             task,
             Some(crate::task_scheduler::TaskExecutionProjection {
+                usage_at_admission: None,
+                admission: None,
                 state: crate::task_scheduler::TaskExecutionState::StopFailed,
                 error: Some("stop failed".to_string()),
             }),
@@ -8796,7 +9361,11 @@ mod tests {
         assert_eq!(store.get(&task.id).await.unwrap().status, TaskStatus::Todo);
 
         let (_, claimed) = store
-            .append_session_and_claim_pending_comments(&task.id, "session-exact")
+            .append_session_and_claim_pending_comments(
+                &task.id,
+                "session-exact",
+                TaskExecutionTrigger::Scheduled,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -9006,7 +9575,11 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let error = store
-            .append_session_and_claim_pending_comments(&task.id, "session-new")
+            .append_session_and_claim_pending_comments(
+                &task.id,
+                "session-new",
+                TaskExecutionTrigger::Scheduled,
+            )
             .await
             .unwrap_err();
         assert!(error.contains("injected acceptance comment persist failure"));
@@ -9321,7 +9894,7 @@ mod tests {
         input.notification = Some(NotificationConfig { desktop: false, im: Some(NotificationTarget::RecentPrivate { target: RecentPrivate::Agent { agent_id: "fixture-agent".into() } }), ..Default::default() });
         let created = store.create_direct(input).await.unwrap();
         let (created, _) = store.update_status(status_input(&created.id, TaskStatus::Running, TransitionActor::User, Some(TransitionSource::Ui))).await.unwrap();
-        let mut settlement = successful_settlement(); settlement.result = "Business result".into();
+        let mut settlement = successful_settlement(); settlement.result = Some("Business result".into());
         // Force a disk failure without global hooks or a real profile.
         let path = store.jsonl_path.clone();
         let original = std::fs::read(&path).unwrap();

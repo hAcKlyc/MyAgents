@@ -76,7 +76,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `desktop` | `surface: chat \| floating-ball` | 桌面主聊天窗或浮球小窗 |
 | `im` | `platform`、`private/group`、`botName`、`hostInteraction` | 内置 IM 入口 |
 | `agent-channel` | 任意 `platform`、`private/group`、Agent/Bot 信息、`hostInteraction` | OpenClaw 等扩展渠道入口 |
-| `cron` | `taskId`、`intervalMinutes`、`aiCanExit` | Task/Cron 后台执行（枚举名保留兼容） |
+| `cron` | `taskId`、`aiCanExit` | Task/Cron 后台执行（枚举名保留兼容） |
 | `registeredAgent` | `spaceId`、`registeredAgentId` | Space IssueDelivery 入口 |
 
 `hostInteraction` 主要用于决定工具可用性与交互策略，不会自动转为通用 Prompt 片段；仅当模型确实需要知晓某项 Runtime 或渠道限制时，才显式追加对应提示。
@@ -100,7 +100,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | --- | --- | --- |
 | `<myagents-identity>` | 产品身份、当前 Runtime 名称、`~/.myagents`、日期时间查询提醒 | 全部场景 |
 | `<myagents-channel>` | 渠道身份概念、`auto` / `tool_only` 发送模式、当前直发与跨会话交接、CLI 帮助入口 | Rust 确认当前 Session 存在渠道绑定（无论从桌面还是后台打开） |
-| `<myagents-cron-task-instructions>` | Task ID、触发间隔、可选自结束说明 | `cron` |
+| `<myagents-cron-task-instructions>` | Task ID、核实进展和可选自结束说明。调度事实随本轮 `<CRON_TASK>` 传入 | `cron` |
 | `<myagents-registered-agent-instructions>` | Registered Agent 身份、Issue 行动边界与读取最新状态要求 | `registeredAgent` |
 | `<myagents-primary-session>` | 工作区主对话职责、委派耗时任务与心跳静默约定 | Rust 确认当前 Session 为 Agent 助理主对话 |
 | `<myagents-heartbeat-instructions>` | 周期 Heartbeat 消息的处理指引 | `im`、`agent-channel` 或 Agent 助理主对话 |
@@ -108,7 +108,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `<myagents-generative-ui>` | Widget 触发时机与按需读取设计规范命令 | 未绑定渠道的 `desktop`（含浮球） |
 | `<myagents-session-events>` | Agent/Session 身份模型、用 `search` 定位历史并用 `get --around` 核实原文、`start` / `send` / `watch` 协作方式 | 全部场景 |
 | `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区或 Agent 助理会话（排除团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话） |
-| `<myagents-cli-task-automation>` | 延时、定时或条件触发工作统一使用 Task Skill 与 CLI，禁用系统 cron | 全部场景 |
+| `<myagents-cli-task-automation>` | 用户委托的自动化和已授权工作中的主动跟进，支持独立执行、原会话唤醒或条件检查。优先复用现有回调，用 Task Skill 与 CLI 管理调度，禁用系统 cron | 全部场景 |
 | `<myagents-cli-goal>` | Goal 模式仅在用户明确要求时创建 | `desktop` 以及私聊 `im` / `agent-channel` |
 | `<myagents-cli-task-exit>` | 目标完成后通过 CLI 提前结束 Task | `cron && aiCanExit` |
 | `<myagents-cli-record>` | 仅在用户明确要求「记一下」时保存文字 Record | `desktop` 以及私聊 `im` / `agent-channel` |

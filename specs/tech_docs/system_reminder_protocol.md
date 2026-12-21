@@ -60,7 +60,7 @@ Space IssueDelivery 在本协议的通用外层之内拥有独立的 Registered 
 
 | 入口 | Builder / 模块 | 结构与要点 |
 | --- | --- | --- |
-| 定时 Task 执行 | `src/server/utils/cron-reminder.ts::buildCronTaskReminder` | `<CRON_TASK>` + 原任务 Prompt（标签名保留历史兼容）；command Trigger 命中时在隐藏段内追加规范化 `<activation-event>` |
+| 定时 Task 执行 | `src/server/utils/cron-reminder.ts::buildCronTaskReminder` | `<CRON_TASK>` + 原任务 Prompt（标签名保留历史兼容）。`scheduleKind` 区分一次性 `at`、固定间隔 `every` 和日历 `cron`，只有 `every` 携带实际提供的 `intervalMinutes`。不推测下一次唤醒。command Trigger 命中时在隐藏段内追加规范化 `<activation-event>` |
 | Task 讨论首轮 | `src/shared/systemReminder.ts::buildTaskDiscussionReminder` | `<TASK_DISCUSSION>` + 用户原始目标；隐藏段只带 discussion/workspace/可选 Record 标识，必需 Skill 另走入队字段 |
 | Task 本地评论 | `src/shared/systemReminder.ts::buildTaskCommentReminder` | `<TASK_COMMENT>` + 用户评论；包含精确 Task/Comment/Session、`task.md` 路径与显式 CLI 回复指引 |
 | Goal 首轮启动 | `src/shared/systemReminder.ts::buildGoalContinuationReminder` | `<GOAL_CONTINUATION>` + 原始 Goal 提问（显示原文与 Goal badge） |
@@ -208,3 +208,8 @@ Chat 的结构化 `desktopQuery.sessionQuotes` 是引用事实来源。`prepareD
 - 若影响标题、预览或跳转，补充对应 helper 单元测试。
 
 参考回归套件：`src/server/session-engine/task-notification.unit.test.ts`、`src/server/inbox/session-event.unit.test.ts`、`src/server/utils/cron-event-relay.unit.test.ts`、`src/renderer/components/Message.proseContext.test.tsx`、`src/shared/channelContext.test.ts`。
+
+
+## 调度轮次的操作范围
+
+`CRON_TASK` 描述本轮时间、剩余次数、截止和最近一次成功改约提供的进度。进度只作证据。本轮允许改约或主动退出时带上完整命令，`--turn` 只能用于当前执行。普通输出、历史提醒和完成标记无法授权退出。

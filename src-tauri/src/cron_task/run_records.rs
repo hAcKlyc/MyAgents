@@ -8,6 +8,11 @@ const MAX_RUN_RECORDS: usize = 500;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CronRunRecord {
+    /// Omitted for legacy records or where Runtime admission remains unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<serde_json::Value>,
     pub ts: i64,                 // Unix timestamp (ms)
     pub ok: bool,                // Whether execution succeeded
     pub duration_ms: u64,        // Execution duration

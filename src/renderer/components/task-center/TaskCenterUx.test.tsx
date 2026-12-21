@@ -895,7 +895,7 @@ describe('Task Center UX refinements', () => {
     expect(onSaved).not.toHaveBeenCalled();
   });
 
-  it('keeps Task edit fields and mode-specific controls aligned with manual creation', async () => {
+  it('allows bound sessions and detectors on scheduled and recurring edits', async () => {
     render(
       <TaskEditPanel
         task={task({
@@ -928,8 +928,8 @@ describe('Task Center UX refinements', () => {
     expect(screen.queryByText('会话策略')).not.toBeInTheDocument();
     expect(screen.queryByText('触发前检测')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '定时一次' }));
-    expect(screen.queryByText('会话策略')).not.toBeInTheDocument();
-    expect(screen.queryByText('触发前检测')).not.toBeInTheDocument();
+    expect(screen.getByText('会话策略')).toBeInTheDocument();
+    expect(screen.getByText('触发前检测')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '周期触发' }));
     expect(screen.getByText('会话策略')).toBeInTheDocument();
     expect(screen.getByText('触发前检测')).toBeInTheDocument();

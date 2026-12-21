@@ -482,6 +482,7 @@ describe('admin-api help registry', () => {
       ['task', 'list'],
       ['task', 'get'],
       ['task', 'create-direct'],
+      ['task', 'create'], ['task', 'wake'], ['task', 'reschedule'], ['task', 'enable'],
       ['task', 'create-attached'],
       ['task', 'update'],
       ['task', 'run'],
@@ -512,6 +513,10 @@ describe('admin-api help registry', () => {
       expect(text).toContain('EXAMPLE');
       expect(text).toContain('RECOVERY');
     }
+    const create = (handleHelp({ path: ['task', 'create-direct'] }).data as { text: string }).text;
+    expect(create).toContain('--runMode new-session (default)');
+    expect(create).toContain('--runMode single-session --preselectedSessionId current');
+    expect(create).toContain('task enable <id> --json');
     expect(String((handleHelp({ path: ['task', 'delete'] }).data as { text?: string }).text))
       .toContain('There is no undelete command');
     expect(String((handleHelp({ path: ['task', 'run'] }).data as { text?: string }).text))
@@ -589,6 +594,8 @@ describe('admin-api help registry', () => {
     expect(taskText).toContain('myagents-task-automation');
     expect(taskText).toContain('always');
     expect(taskText).toContain('command Detector');
+    expect(taskText).toContain('--runMode single-session --preselectedSessionId current');
+    expect(taskText).toContain('data.receipt.taskId');
     expect(taskText).toContain('myagents task exit');
     expect(taskText).toContain('deduplicated');
     expect(taskText).toContain('event.id was already handled');
@@ -2171,6 +2178,47 @@ describe('admin-api task runtime model identity', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('Select the Task model again');
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
+  it.each(['task','cron'])('checks a permission-only %s edit against the existing Session', async kind => {
+    const { handleTaskUpdate, handleCronUpdate } = await import('./admin-api');
+    const id = 'task-bound';
+    if (kind === 'cron') managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,tasks:[{id}]});
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok:true, task:{id, runMode:'single-session',preselectedSessionId:'pinned'},
+    });
+    const authorize = vi.fn().mockReturnValue(null);
+    const patch = { permissionMode:'fullAgency' };
+    const result = kind === 'task' ? await handleTaskUpdate({id,...patch},authorize)
+      : await handleCronUpdate({taskId:id,patch},authorize);
+    expect(authorize).toHaveBeenCalledWith('pinned','fullAgency');
+    expect(result).toMatchObject({success:false,code:'TASK_PERMISSION_INVALID'});
+  });
+
+  it('preserves the Task ceiling when a time edit repeats the pinned Session', async () => {
+    const { handleTaskUpdate } = await import('./admin-api');
+    const id = 'task-time';
+    const target = { runMode: 'single-session', preselectedSessionId: 's1' };
+    managementApiMocks.managementApi
+      .mockResolvedValueOnce({ ok: true, task: { id, ...target, permissionMode: 'plan' } })
+      .mockResolvedValueOnce({ ok: true });
+    const authorize = vi.fn((_id: string, mode?: string) => mode ?? 'fullAgency');
+    const result = await handleTaskUpdate({ id, ...target, executionMode: 'scheduled', afterMinutes: 30 }, authorize);
+    expect(result.success).toBe(true);
+    expect(authorize).toHaveBeenCalledWith('s1', 'plan', expect.objectContaining({ sessionId: 's1' }));
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/task/update', 'POST',
+      expect.objectContaining({ permissionMode: 'plan', permissionCheck: { sessionId: 's1', previousMode: 'plan', previousSessionId: 's1', previousRuntime: null } }));
+  });
+
+  it('uses the selected Session runtime when rebinding a Task', async () => {
+    const { handleTaskUpdate } = await import('./admin-api');
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,task:{id:'task-bind',runtime:'builtin'}})
+      .mockResolvedValueOnce({ok:true});
+    const result = await handleTaskUpdate({id:'task-bind',runMode:'single-session',preselectedSessionId:'s1'},
+      id => id === 's1' ? 'suggest' : null);
+    expect(result.success).toBe(true);
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/task/update','POST',
+      expect.objectContaining({permissionMode:'suggest',permissionCheck:{sessionId:'s1', previousMode:null, previousSessionId:null, previousRuntime:'builtin'}}));
   });
 
   it('validates a Task update against the persisted complete runtime identity', async () => {

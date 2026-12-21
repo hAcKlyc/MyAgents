@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { buildSystemPromptAppend } from '../system-prompt';
 import type { SessionEngine } from './types';
 import { cancelTaskSessionBirth } from './task-session-birth';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
@@ -87,7 +88,7 @@ function fakeEngine(options: {
       return { success: false, enqueued: false, error: accepted.error, status: 409 };
     }
     try {
-      if (request.queueId && request.sessionId) {
+      if (options.turnResult?.enqueued !== false && request.queueId && request.sessionId) {
         await request.onDispatched?.(request.queueId, request.sessionId);
       }
     } catch {
@@ -173,6 +174,7 @@ describe('Task turn orchestrator', () => {
 
     expect(result).toMatchObject({ success: true, sessionId: 'session-1', outputText: 'done' });
     expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(runInjectedTurn.mock.calls[0][0].prompt).not.toContain('runMode:');
     expect(prepareScheduledTurn).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: 'session-1',
       operation: expect.objectContaining({ kind: 'task', initializeSession: false }),
@@ -193,6 +195,24 @@ describe('Task turn orchestrator', () => {
       queueId: 'queue-1',
       sessionId: 'session-1',
     });
+  });
+
+  it('wakes the selected Session once without inventing an interval in either prompt', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const { engine, runInjectedTurn } = fakeEngine();
+    await createTaskTurnOrchestrator().runScheduledTurn(
+      engine, payload({ scheduleKind: 'at', runMode: 'single_session' }), '/workspace',
+    );
+
+    const [turn] = runInjectedTurn.mock.calls[0];
+    expect(turn.sessionId).toBe('session-1');
+    expect(turn.prompt).toContain('scheduleKind: at');
+    expect(turn.prompt).toContain('runMode: single_session');
+    expect(turn.prompt).toContain('One-shot schedule');
+    expect(turn.prompt).not.toContain('intervalMinutes:');
+    const system = buildSystemPromptAppend(turn.scenario, { cliToolsEnabled: true });
+    expect(system).toContain('myagents-task-automation');
+    expect(system).not.toMatch(/心跳循环任务|每隔|15 分钟/);
   });
 
   it('carries the durable Activation Event through the shared injected-turn queue', async () => {
@@ -383,6 +403,13 @@ describe('Task turn orchestrator', () => {
       code: 'configuration_failed',
       status: 400,
     });
+  });
+
+  it('keeps confirmed admission when the terminal response is lost', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const { engine } = fakeEngine({turnResult:{ success:false, terminationUnconfirmed:true }});
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload(), '/workspace');
+    expect(result).toMatchObject({success:false, turnDispatched:true, terminationUnconfirmed:true});
   });
 
   it('lets an exact Stop cancel a creator while it waits for the scheduled lock', async () => {

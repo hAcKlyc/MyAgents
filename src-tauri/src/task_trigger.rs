@@ -1499,6 +1499,16 @@ impl crate::task::TaskStore {
     ) -> Result<TaskTriggerRuntimeState, String> {
         self.ensure_writable()?;
         let mut state = self.read_trigger_state(task_id).await?;
+        let Some(pending) = state.pending_activation.as_ref() else {
+            return Ok(state);
+        };
+        // Stop or expiry can race cleanup after an already committed Task
+        // outcome. Preserve that event's deduplication receipt in every path.
+        if self.get(task_id).await.is_some_and(|task|
+            task.last_activation_event_id.as_deref() == Some(pending.event.id.as_str()))
+        {
+            return self.settle_pending_activation(task_id, &pending.event.id).await;
+        }
         state.pending_activation = None;
         self.write_trigger_state(task_id, &state)?;
         Ok(state)
@@ -1723,7 +1733,7 @@ mod tests {
             "../../bundled-skills/myagents-task-automation/references/command-detector.md"
         );
         let index = include_str!("../../bundled-skills/myagents-task-automation/SKILL.md");
-        assert!(index.contains("myagents task start <taskId>"));
+        assert!(index.contains("myagents task enable <taskId>"));
         assert!(!index.contains("myagents cron start <taskId>"));
         let blocks = skill
             .split("```json")

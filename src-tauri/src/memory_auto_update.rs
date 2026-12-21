@@ -53,6 +53,11 @@ async fn normalize_managed_task_session_shape(
     .await?;
     store
         .update(crate::task::TaskUpdateInput {
+            require_activation: false,
+            permission_check: None,
+            first_after_interval: None,
+            fixed_session: None,
+            budget_patch: None,
             id: task.id.clone(),
             name: None,
             executor: None,
@@ -412,6 +417,11 @@ pub async fn configure_memory_auto_update_task(
             .await?;
             store
                 .update(crate::task::TaskUpdateInput {
+                    require_activation: false,
+                    permission_check: None,
+                    first_after_interval: None,
+                    fixed_session: None,
+                    budget_patch: None,
                     id: existing.id,
                     name: Some(MANAGED_AUTO_UPDATE_NAME.to_string()),
                     executor: None,
@@ -459,6 +469,7 @@ pub async fn configure_memory_auto_update_task(
     } else {
         store
             .create_system_managed_direct(crate::task::TaskCreateDirectInput {
+                options: Default::default(),
                 name: MANAGED_AUTO_UPDATE_NAME.to_string(),
                 executor: crate::task::TaskExecutor::Agent,
                 description: Some("System-managed memory auto-update dispatcher.".to_string()),

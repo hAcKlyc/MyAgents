@@ -82,17 +82,13 @@ metadata:
 
 收到明确确认后，按 `myagents-task-automation` 的能力说明调用通用 CLI。创建统一使用候选文件：
 
-执行 mutation 前先运行 `myagents task create-direct --help`，以当前 App 随附 CLI 的 leaf help 核对最终参数名；若提案还包含立即派发，再同样核对 `myagents task run --help`。不要仅凭 Skill 中的示例猜测可能已变化的 CLI 细节。
+用 `myagents task create --help` 核对参数。例如用户确认保存半小时后复查的计划，使用同一个候选文件和已核实的工作区。若源自 Record，保留 `--sourceRecordId`。其他来源省略该参数。时间、键和路径按实际提案填写。
 
 ```bash
-myagents task create-direct --name "<name>" \
-  --workspaceId "<workspaceId>" \
-  --workspacePath "<workspacePath>" \
-  --taskMdFile "<absolute-candidate-task.md>" \
-  <其余已确认参数> --json
+myagents task create --after 30m --workspaceId "<workspaceId>" --sourceRecordId "<recordId>" --prompt-file "<absolute-candidate-task.md>" --idempotency-key "<proposalKey>" --json
 ```
 
-若有 `sourceRecordId`，传入 `--sourceRecordId`；不要创建第二份 Task 文档。解析 JSON 中的权威 `taskId`，回读确认。只有提案明确包含“立即派发/启用”，且用户一并确认时，才继续 `myagents task run <taskId> --json`；否则保持创建后的默认状态。
+只预览时加 `--dry-run`，不会创建任务或关联。仅用户一并确认启用时加 `--enable`。立即执行一次用 `--now --enable`。临时改需求先修订候选稿并核对确认范围。查看 `data.receipt.taskId` 和 `outcome`，`saved` 尚未启用，`enabled` 才是已安排。启用失败先查原 ID，回执丢失按原键查询，不重复创建。
 
 完成后简洁报告 Task 名称、ID、实际模式、下一次执行信息（如有）和 Task Center 入口。创建失败时保留候选稿，说明可重试的具体错误，不伪造成功结果。
 

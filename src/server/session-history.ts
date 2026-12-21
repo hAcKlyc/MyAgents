@@ -221,6 +221,23 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
   };
 }
 
+// Check live channel membership again while draining the target queue.
+export async function taskTargetStillVisible(id: string, task: string, queue: string, scope: string) {
+  const meta = getSessionMetadata(id);
+  if (!meta || scope === 'deny' || meta.historyScope === 'deny') return false;
+  const live = await hostContext(undefined, task, queue, [scope]);
+  if (!live.ok || live.sessionId !== id || live.taskScope !== scope) return false;
+  if (peer(live.binding)) return live.binding === scope;
+  if (peer(scope)) return meta.historyScope === scope && meta.origin?.kind !== 'agent-channel';
+  return !peer(meta.historyScope);
+}
+
+export function canBindTaskSession(id: string, auth: Authority) {
+  if (auth.scope === 'deny' || auth.delegation === 'deny') return false;
+  const meta = getSessionMetadata(id);
+  return !!meta && (id === auth.current || readable(meta, { ...auth, scope: auth.delegation ?? auth.scope }, true));
+}
+
 function readable(meta: SessionMetadata, auth: Authority, get = false) {
   return (
     isAgentHistorySource(meta) &&

@@ -96,6 +96,8 @@ export function TaskListRow(props: TaskListRowProps) {
       </div>
       <div className="task-list-timing flex min-w-0 flex-col gap-1 text-xs tabular-nums text-[var(--ink-muted)]">
         {reason ? <span className="line-clamp-2 text-sm text-[var(--ink-secondary)]" title={reason}>{reason}</span>
+          : task?.automation?.pending ? <span>{t('tasks.pending')}</span>
+          : task?.admission ? <span>{t(`tasks.${task.admission}`)}</span>
           : next != null && <span className="flex items-baseline gap-2" title={format(next)}>
             <span className="shrink-0">{t(command ? 'tasks.checkAt' : 'tasks.next')}</span>
             <span className="text-sm text-[var(--ink-secondary)]">{formatTaskTriggerTime(next, locale)}</span>

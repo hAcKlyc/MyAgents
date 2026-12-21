@@ -228,46 +228,18 @@ impl CronTaskManager {
         let input = task_update_from_cron_patch(&task, patch)?;
         crate::task::validate_task_update_execution_routing(store.data_dir(), &task, &input)?;
         store.validate_notification_update(&input).await?;
-        let was_running = task.status == crate::task::TaskStatus::Running;
-        if was_running {
-            store
-                .update_status_with_task_control_held(
-                    crate::task::TaskUpdateStatusInput {
-                        id: id.to_string(),
-                        status: crate::task::TaskStatus::Stopped,
-                        message: Some("scheduled task settings changed".to_string()),
-                        actor: crate::task::TransitionActor::System,
-                        source: Some(crate::task::TransitionSource::Scheduler),
-                    },
-                    &task_control,
-                )
-                .await?;
-        }
+        // Merge and validate before committing. A rejected compatibility edit must
+        // not pause a running plan or interrupt an in-flight execution.
+        let mut input = input;
+        input.require_activation = task.status == crate::task::TaskStatus::Running;
         task = store
-            .update_with_task_control_held(input, &task_control)
+            .update_with_task_control_and_session_probe(
+                input,
+                &task_control,
+                true,
+                crate::task::session_metadata_matches_workspace,
+            )
             .await?;
-        if was_running {
-            task = store
-                .update_status_with_task_control_held(
-                    crate::task::TaskUpdateStatusInput {
-                        id: id.to_string(),
-                        status: crate::task::TaskStatus::Todo,
-                        message: Some("scheduled task settings saved".to_string()),
-                        actor: crate::task::TransitionActor::System,
-                        source: Some(crate::task::TransitionSource::Scheduler),
-                    },
-                    &task_control,
-                )
-                .await?
-                .0;
-            let application = crate::task_application::TaskApplication::from_globals()
-                .map_err(|error| error.to_string())?;
-            let _ = application
-                .run_with_control(id, &task_control)
-                .await
-                .map_err(|error| error.to_string())?;
-            task = store.get(id).await.unwrap_or(task);
-        }
         Ok(task_to_cron(&task))
     }
 
@@ -398,6 +370,7 @@ pub(super) fn task_input_from_cron_config(
         .unwrap_or_else(|| normalize_path(&config.workspace_path));
 
     Ok(crate::task::TaskCreateDirectInput {
+        options: Default::default(),
         name: config.name.clone().unwrap_or_else(|| {
             config
                 .prompt
@@ -458,6 +431,7 @@ pub(crate) fn task_update_from_cron_patch(
         "model",
         "providerId",
         "permissionMode",
+        "permissionCheck",
         "runtime",
         "runtimeConfig",
         "mcpEnabledServers",
@@ -481,6 +455,7 @@ pub(crate) fn task_update_from_cron_patch(
         "model",
         "providerId",
         "permissionMode",
+        "permissionCheck",
         "runtime",
         "runtimeConfig",
         "mcpEnabledServers",

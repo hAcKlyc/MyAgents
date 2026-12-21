@@ -1479,24 +1479,94 @@ async function routeAdminApi(
     const { handleHistoryRoute } = await import('./session-history');
     return handleHistoryRoute(route, payload, caller, signal, credential);
   }
-  const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
+  const taskSurface = route.startsWith('task/') || route.startsWith('cron/');
+  const internal = caller.kind === 'internal' && !caller.terminal;
+  const owner = taskSurface && internal ? getSessionEngine().getCurrentTurnIdentity()?.owner : undefined;
+  if (taskSurface) {
+    payload = { ...payload };
+    for (const key of ['principal','options','allowWaiting','keyDigest','visibilityScope','callerSession']) delete payload[key];
+    if (owner?.kind === 'task' && [payload.id, payload.taskId].includes(owner.id)
+      && ['task/update-status','task/update','task/rerun','task/stop','task/archive','task/delete','task/enable','task/start','task/run','task/check-now','task/run-now',
+        'cron/remove','cron/stop','cron/start','cron/update','cron/run-now'].includes(route)) {
+      return { success: false, code: 'TASK_SELF_MUTATION', error: 'This turn cannot change its own Task. Use the authorized turn command in the reminder.' };
+    }
+  }
+  const delegated = ['task/create', 'task/wake', 'session/start', 'session/send', 'session/watch', 'task/create-direct',
     'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
   // Authorize the same representation we forward to Rust. Only the host
   // validates the set of legal states and transitions.
   if (route === 'task/update-status' && typeof payload?.status !== 'string') {
     return { success: false, code: 'INVALID_TASK_STATUS', error: 'Task status must be a string.' };
   }
-  const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
+  const trigger = ['task/enable', 'task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
     'cron/start', 'cron/run-now'].includes(route)
     // Running recurring tasks are resumed by the scheduler after restart.
     || (route === 'task/update-status' && payload.status === 'running');
   let historyScope: string | undefined;
-  if (delegated || trigger) {
-    const taskId = route === 'task/start' || route.startsWith('cron/') ? payload.taskId : payload.id;
-    const { historyAuthority } = await import('./session-history');
-    const auth = await historyAuthority(caller, credential,
-      trigger && typeof taskId === 'string' ? taskId : undefined);
+  let checkBoundPermission: import('./admin-api').CheckBoundPermission | undefined;
+  const scoped = taskSurface && !['task/readme','cron/readme','cron/exit','task/reschedule','task/trigger/validate','task/create-attached'].includes(route);
+  if (delegated || trigger || scoped) {
+    if (payload.id && payload.taskId && payload.id !== payload.taskId) {
+      return {success:false,code:'TASK_ID_INVALID',error:'Conflicting Task identifiers.'};
+    }
+    const taskId = payload.taskId ?? payload.id;
+    const { historyAuthority, canBindTaskSession } = await import('./session-history');
+    const auth = await historyAuthority(taskSurface && caller.kind === 'internal' && caller.terminal
+      ? { kind: 'external-cli' } : caller, credential,
+      (trigger || scoped) && typeof taskId === 'string' ? taskId : undefined);
     historyScope = auth.delegation ?? auth.scope;
+    if (scoped) {
+      const current = auth.current;
+      const modern = route === 'task/wake' || route === 'task/create';
+      const requested = route === 'task/list' ? payload.session : payload.preselectedSessionId;
+      const useCurrent = route === 'task/wake' || payload.bindCurrent === true || requested === 'current';
+      const target = useCurrent ? current : requested;
+      if (useCurrent && (!internal || !current)) return { success: false, code: 'CURRENT_SESSION_UNAVAILABLE', error: 'Use current only inside a MyAgents session.' };
+      if (historyScope === 'deny' || (target && (typeof target !== 'string' || !canBindTaskSession(target, auth)))) {
+        return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task or session unavailable.' };
+      }
+      if (internal && current && ['task/create','task/create-direct','task/wake','task/update-status','task/stop','task/enable','task/start','task/run','task/rerun','task/archive','task/delete'].includes(route)) {
+        payload.actor = 'agent';
+        payload.source = 'cli';
+      }
+      if (route === 'cron/list') payload.visibilityScope = historyScope;
+      if (route === 'task/list') {
+        payload.session = target;
+        payload.visibilityScope = historyScope;
+        payload.callerSession = current;
+      }
+      if (useCurrent && route !== 'task/list') payload.preselectedSessionId = current;
+      if (modern || route === 'task/get') payload.principal = internal ? [current, historyScope] : auth.owner;
+      if (route === 'task/wake') {
+        if (!internal || payload.runMode !== 'single-session' || (requested && requested !== current && requested !== 'current'))
+          return { success: false, code: 'TASK_TARGET_INVALID', error: 'wake only targets the current session.' };
+      }
+      if (modern || route === 'task/update' || route === 'cron/update') {
+        const { boundTaskMode } = await import('./task-plan');
+        const config = internal ? getSessionEngine().getSessionConfigSnapshot() : undefined;
+        checkBoundPermission = (id, requestedMode, inherited) => {
+          if (!canBindTaskSession(id, auth)) return null;
+          const meta = getSessionMetadata(id);
+          const runtime = id === current ? config?.runtime : meta?.runtime;
+          const mode = meta?.permissionMode ?? (id === current ? config?.permissionMode : undefined);
+          const sourceId = inherited?.sessionId;
+          const sourceRuntime = sourceId
+            ? sourceId === id ? runtime : sourceId === current ? config?.runtime : getSessionMetadata(sourceId)?.runtime
+            : inherited?.runtime;
+          if (inherited && !sourceRuntime) return null;
+          return runtime && boundTaskMode(runtime, mode, requestedMode, config, sourceRuntime);
+        };
+        if (modern && typeof target === 'string') {
+          const permission = checkBoundPermission(target, payload.permissionMode as string | undefined);
+          if (!permission) return { success: false, code: 'TASK_PERMISSION_INVALID', error: 'Cannot exceed or verify the current or target permission level.' };
+          payload.permissionMode = permission;
+        }
+      }
+      if (route === 'task/update') payload.allowWaiting = internal && !!current && owner?.kind !== 'task';
+      if (route === 'task/rerun' && payload.patch && ((payload.patch as Record<string, unknown>).id !== payload.id ||
+        Object.keys(payload.patch as object).some(k => !['id','executionMode','dispatchAt','afterMinutes','forMinutes','budgetPatch','cronExpression','cronTimezone','intervalMinutes','startAt','firstAfterInterval'].includes(k))))
+        return { success: false, code: 'TASK_PATCH_INVALID', error: 'Use rerun for time and budget changes on the same Task. Use update for other changes.' };
+    }
     if (trigger && (historyScope === 'deny' || typeof taskId !== 'string' || !taskId.trim())) {
       return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task source not authorized.' };
     }
@@ -1523,7 +1593,7 @@ async function routeAdminApi(
     delete payload.localSessionId;
   }
 
-  if (route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
+  if (route === 'task/create' || route === 'task/wake' || route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
     const { taskNotificationContext } = await import('./session-engine/task-notification');
     payload = taskNotificationContext(getSessionEngine(), payload, caller, historyScope);
   }
@@ -1711,7 +1781,7 @@ async function routeAdminApi(
     );
   if (route === 'cron/update')
     return await api.handleCronUpdate(
-      payload as Parameters<typeof api.handleCronUpdate>[0],
+      payload as Parameters<typeof api.handleCronUpdate>[0], checkBoundPermission,
     );
   if (route === 'cron/runs')
     return await api.handleCronRuns(
@@ -1721,11 +1791,8 @@ async function routeAdminApi(
     return await api.handleCronStatus(
       payload as Parameters<typeof api.handleCronStatus>[0],
     );
-  if (route === 'cron/exit')
-    return api.handleCronExit(
-      payload as Parameters<typeof api.handleCronExit>[0],
-    );
-
+  if (route === 'cron/exit' || route === 'task/reschedule')
+    return api.handleTaskTurnAction(payload, route === 'cron/exit' ? 'exit' : 'reschedule');
   // Goal Mode commands
   if (route === 'goal/get') return await api.handleGoalGet();
   if (route === 'goal/create')
@@ -1760,6 +1827,7 @@ async function routeAdminApi(
   ) {
     const topic = route.split('/')[1];
     return api.handleReadme({
+      external: caller.kind === 'external-cli',
       topic,
       modules: Array.isArray(payload.modules)
         ? (payload.modules as string[])
@@ -1874,6 +1942,8 @@ async function routeAdminApi(
     return await api.handleTaskComment(
       payload as Parameters<typeof api.handleTaskComment>[0],
     );
+  if (route === 'task/create' || route === 'task/wake') return api.handleTaskCreateDirect(payload, route === 'task/wake' ? 'wake' : 'create');
+  if (route === 'task/enable') return api.handleTaskRun({ ...payload, id: String(payload.taskId), enable: true });
   if (route === 'task/create-direct')
     return await api.handleTaskCreateDirect(payload);
   if (route === 'task/create-attached')
@@ -1916,7 +1986,7 @@ async function routeAdminApi(
     return await api.handleTaskResetCheckpoint(
       payload as Parameters<typeof api.handleTaskResetCheckpoint>[0],
     );
-  if (route === 'task/update') return await api.handleTaskUpdate(payload);
+  if (route === 'task/update') return await api.handleTaskUpdate(payload, checkBoundPermission);
   if (route === 'task/update-status')
     return await api.handleTaskUpdateStatus(payload);
   if (route === 'task/append-session')

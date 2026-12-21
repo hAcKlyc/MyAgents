@@ -1269,7 +1269,7 @@ fn sync_admin_agent_blocking<R: Runtime>(app_handle: AppHandle<R>) -> Result<boo
 // matching exclusion list in src/server/index.ts::seedBundledSkills
 // MUST be kept in sync (comment there points back here).
 
-const SYSTEM_SKILLS_VERSION: &str = "71";
+const SYSTEM_SKILLS_VERSION: &str = "74";
 
 /// One process-wide transaction owner for the versioned system-skill
 /// snapshot. Startup automation and ConfigProvider may request convergence at
@@ -2023,7 +2023,7 @@ mod system_skills_tests {
 
     #[test]
     fn system_skill_version_keeps_cuse_and_product_skills_aligned() {
-        assert_eq!(SYSTEM_SKILLS_VERSION, "71");
+        assert_eq!(SYSTEM_SKILLS_VERSION, "74");
         assert!(SYSTEM_SKILLS.contains(&"cuse"));
         assert!(!REQUIRED_SYSTEM_SKILLS.contains(&"cuse"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-alignment"));
@@ -2058,7 +2058,7 @@ mod system_skills_tests {
         assert!(bundled.contains("workspace 或系统 temp 均可"));
         assert!(bundled.contains("--max-executions <正整数>"));
         assert!(bundled.contains("myagents-task-automation"));
-        assert!(bundled.contains("myagents task start <taskId>"));
+        assert!(bundled.contains("myagents task enable <taskId>"));
         assert!(bundled.contains("myagents agent current --json"));
         assert!(bundled.contains("enabled/runtime/runtimeConfig/providerId/model/permissionMode"));
         assert!(bundled.contains("--providerId X --model X"));
@@ -2074,13 +2074,19 @@ mod system_skills_tests {
         assert!(automation.contains("Task 与立即执行/Record/Goal 的边界"));
         assert!(!automation.contains("Task 与立即执行/Thought/Goal 的边界"));
         assert!(automation.contains("references/command-detector.md"));
-        assert!(automation.contains("--startAt"));
-        assert!(automation.contains("默认在 `run` 后约 2 秒"));
-        assert!(automation.contains("没有 30 天恢复承诺"));
+        assert!(automation.contains("myagents task wake --after 20m"));
+        assert!(automation.contains("myagents task reschedule --turn <turn>"));
+        assert!(automation.contains("myagents task exit --turn <turn>"));
+        assert!(automation.contains("--first now"));
+        assert!(automation.contains("`--session current`"));
+        let management = include_str!(
+            "../../bundled-skills/myagents-task-automation/references/task-management.md"
+        );
+        assert!(management.contains("不可恢复"));
         assert!(automation.contains("myagents task readme"));
-        assert!(automation.contains("--maxExecutions 1"));
+        assert!(automation.contains("--max-executions 1"));
         assert!(automation.contains("`data.receipt`"));
-        assert!(automation.contains("`changed: false`"));
+        assert!(management.contains("`changed:false`"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-automation"));
 
         let memory_update = include_str!("../../bundled-skills/myagents-memory-update/SKILL.md");

@@ -147,7 +147,7 @@ export function DispatchTaskDialog({
   const [endConditionMode, setEndConditionMode] = useState<EndConditionMode>('forever');
   const [deadline, setDeadline] = useState('');
   const [maxExecutions, setMaxExecutions] = useState('');
-  const [aiCanExit, setAiCanExit] = useState(true);
+  const [aiCanExit, setAiCanExit] = useState(false);
 
   // Notification — uses the shared editor so dispatch / edit stay aligned.
   const [notification, setNotification] = useState<NotificationConfig>({

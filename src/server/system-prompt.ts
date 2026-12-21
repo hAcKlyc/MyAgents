@@ -22,7 +22,7 @@ export type InteractionScenario =
   | { type: 'desktop'; surface?: 'chat' | 'floating-ball' }
   | { type: 'im'; platform: 'telegram' | 'feishu'; sourceType: 'private' | 'group'; botName?: string; hostInteraction?: HostInteractionCapability }
   | { type: 'agent-channel'; platform: string; sourceType: 'private' | 'group'; botName?: string; agentName?: string; hostInteraction?: HostInteractionCapability }
-  | { type: 'cron'; taskId: string; intervalMinutes: number; aiCanExit: boolean }
+  | { type: 'cron'; taskId: string; intervalMinutes?: number; aiCanExit: boolean }
   | {
       type: 'registeredAgent';
       platform: 'space';
@@ -61,9 +61,9 @@ MyAgents 负责会话管理、工具权限、定时任务、IM Bot 集成、工�
 </myagents-identity>`;
 
 const TMPL_CRON_TASK = `<myagents-cron-task-instructions>
-你正处于心跳循环任务模式 (Task ID: {{taskId}})。每隔 {{intervalText}} 系统触发唤醒你一次。{{#if aiCanExit}}
+你正在执行 MyAgents Task（Task ID: {{taskId}}）。根据本轮 CRON_TASK 提供的调度信息和任务正文行动，先核实最新进展，避免重复执行。{{#if aiCanExit}}
 
-如果任务目标已完全达成、或继续执行无意义/有害，请按下方 \`<myagents-cli-task-exit>\` 段落给出的 \`myagents task exit\` 命令结束任务。{{/if}}
+如果任务目标已完全达成、或继续执行无意义/有害，请使用本轮 CRON_TASK 提醒中带 \`--turn\` 的 \`myagents task exit\` 命令申请结束，成功结算后生效。{{/if}}
 </myagents-cron-task-instructions>`;
 
 const TMPL_HEARTBEAT = `<myagents-heartbeat-instructions>
@@ -182,12 +182,8 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
 
   // L3: Scenario instructions (stacked as needed)
   if (scenario.type === 'cron') {
-    const intervalText = scenario.intervalMinutes >= 60
-      ? `${Math.floor(scenario.intervalMinutes / 60)} 小时${scenario.intervalMinutes % 60 > 0 ? ` ${scenario.intervalMinutes % 60} 分钟` : ''}`
-      : `${scenario.intervalMinutes} 分钟`;
     parts.push(renderTemplate(TMPL_CRON_TASK, {
       taskId: scenario.taskId,
-      intervalText,
       aiCanExit: scenario.aiCanExit ? 'true' : '',  // non-empty = truthy for {{#if}}
     }));
   }

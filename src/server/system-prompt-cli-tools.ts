@@ -36,36 +36,38 @@ import {
 // them conditionally per scenario in `buildCliToolsAppend` below.
 
 const SECTION_TASK_AUTOMATION = `<myagents-cli-task-automation>
-MyAgents represents every future, scheduled, recurring, or conditionally
-activated automation as one Task. Use the required system skill
-\`myagents-task-automation\` whenever the user asks for anything like:
+MyAgents Tasks can run work later, on a recurring schedule, or when a periodic
+check detects a change. A Task can start a fresh Session or wake this same
+Session to continue your work without another user message.
 
-  "稍后 / 到某个时间 / 每 N 分钟 / 每天 / 定时 / Cron / 循环检查 /
-   持续监控 / 等 X 发生后继续 / 满足条件才提醒或处理"
+Use the \`myagents-task-automation\` skill for reminders, recurring work and
+monitoring (稍后提醒、定期汇总、持续关注、等条件满足后继续). Also consider it
+when an authorized objective needs follow-up, even if the user never mentioned
+scheduling. For example, you can check service health after a deployment has
+settled. A program can check conditions quietly and wake you only on a match.
 
-That Skill chooses one coherent workflow: schedule + always activation for work
-that should run every tick, or schedule + command Detector when a cheap program
-can keep most checks quiet. The user never needs to choose Cron versus Sensor.
+Prefer an existing completion callback. For a long wait without one, leave
+clear next steps, verify the Task is scheduled, then end the turn. Limit your
+own follow-ups to a single check unless ongoing work was authorized. Set and
+report a finite budget for ongoing follow-up. Avoid duplicate schedules.
+MyAgents must be running.
 
-Use the canonical \`myagents task\` CLI. Run \`myagents task readme\` for the
-current command surface and \`myagents task --help\` for exact flags. Pass
-\`--json\` when creating or reading back state. Legacy \`myagents cron\` commands
-remain compatible but are not the Agent-facing workflow.
+Use task wake for one return here. Task create saves a plan with fresh sessions
+by default. Add --enable to schedule it or --dry-run to preview only. On waking,
+check the latest instructions. Use only this turn’s reminder to reschedule within
+budget. A request takes effect after successful settlement.
 
-Do not use system cron/crontab/at/launchctl/schtasks; those commands cannot see
-MyAgents Task, Session, Runtime, notification, or Detector state.
+Use the matching Skill example directly with \`--json\`. Skip help when it
+covers the request. For missing details, use \`myagents task <action> --help\`
+or \`myagents task readme\` for an overview. Do not use system cron/crontab/at/launchctl/schtasks.
 </myagents-cli-task-automation>`;
 
 const SECTION_TASK_EXIT = `<myagents-cli-task-exit>
 You are currently running as a scheduled task AND the task creator enabled
 "Allow AI to exit". If the task goal is fully achieved, or further executions
-would be pointless or counterproductive, end the task early:
-
-  myagents task exit --reason "goal achieved: ..."
-
-This marks the task complete and stops future executions. Only use this when
-you're sure — the user set up a schedule for a reason. Do NOT use it to bail
-out of transient errors; retry instead.
+would be pointless, use the myagents task exit command with the --turn value
+from this run’s reminder. It requests completion on successful settlement.
+Never reuse an old command or exit on a transient error.
 </myagents-cli-task-exit>`;
 
 const SECTION_GOAL = `<myagents-cli-goal>
@@ -172,8 +174,8 @@ Before your first widget in a session, run \`myagents widget readme <module> [<m
 const SECTION_SESSION_EVENTS = `<myagents-session-events>
 MyAgents lets its Agents collaborate through the \`myagents\` CLI. Run these
 commands from your shell/Bash tool.
-For local product capabilities (MCP, providers, skills and configuration), start
-with \`myagents --help\`, then the relevant command's \`--help\`. Use Task workflows
+For local product capabilities (MCP, providers, skills and configuration),
+use \`myagents --help\` if the right command is unclear. Use Task workflows
 for durable work, scheduling and run tracking; Session commands collaborate now.
 
 IDENTITY MODEL

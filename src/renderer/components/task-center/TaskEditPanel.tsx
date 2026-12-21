@@ -121,18 +121,9 @@ function taskToDraft(task: Task, taskMd: string): Draft {
     workspacePath: task.workspacePath ?? '',
     taskMd,
     executionMode: task.executionMode,
-    runMode: task.executionMode === 'recurring'
-      ? task.runMode ?? 'new-session'
-      : task.executionMode === 'loop'
-        ? 'single-session'
-        : 'new-session',
-    preselectedSessionId:
-      task.executionMode === 'recurring' || task.executionMode === 'loop'
-        ? task.preselectedSessionId ?? ''
-        : '',
-    trigger: task.executionMode === 'recurring'
-      ? task.trigger ?? { source: { type: 'time' }, detector: { type: 'always' } }
-      : { source: { type: 'time' }, detector: { type: 'always' } },
+    runMode: task.runMode ?? 'new-session',
+    preselectedSessionId: task.preselectedSessionId ?? '',
+    trigger: task.trigger ?? { source: { type: 'time' }, detector: { type: 'always' } },
     atDateTime,
     intervalMinutes: task.intervalMinutes ?? 30,
     cronExpression: task.cronExpression ?? '',
@@ -140,7 +131,7 @@ function taskToDraft(task: Task, taskMd: string): Draft {
     endConditionMode,
     deadline: ec?.deadline ? toLocalDateTimeString(new Date(ec.deadline)) : '',
     maxExecutions: ec?.maxExecutions ? String(ec.maxExecutions) : '',
-    aiCanExit: ec?.aiCanExit ?? true,
+    aiCanExit: ec?.aiCanExit ?? false,
     notification: task.notification ?? { desktop: true },
     runtime: task.runtime,
     // PRD 0.2.9 — Per-task provider id (paired with `model`).
@@ -217,7 +208,7 @@ export function TaskEditPanel({
   const isScheduled = draft.executionMode === 'scheduled';
   const isRecurring = draft.executionMode === 'recurring';
   const isLoop = draft.executionMode === 'loop';
-  const showEndConditions = isRecurring || isLoop;
+  const showEndConditions = isScheduled || isRecurring || isLoop;
   const visibleProjects = useMemo(
     () => projects.filter(isProjectActiveForUser),
     [projects],
@@ -257,23 +248,9 @@ export function TaskEditPanel({
     task.workspacePath !== undefined &&
     workspacePathsEqual(task.workspacePath, draft.workspacePath);
 
-  // Keep runMode aligned with PRD §9.2 defaults when user flips mode.
-  const setExecutionMode = useCallback((next: TaskExecutionMode) => {
-    setDraft((d) => {
-      const nextRunMode: TaskRunMode =
-        next === 'loop' ? 'single-session'
-          : next === 'recurring' ? 'new-session'
-            : 'new-session';
-      return {
-        ...d,
-        executionMode: next,
-        runMode: nextRunMode,
-        preselectedSessionId: '',
-        trigger: next === 'recurring'
-          ? d.trigger
-          : { source: { type: 'time' }, detector: { type: 'always' } },
-      };
-    });
+  // Changing the clock leaves the activation and session independent.
+  const setExecutionMode = useCallback((executionMode: TaskExecutionMode) => {
+    setDraft(d => ({ ...d, executionMode }));
   }, []);
 
   const errors = useMemo(() => {
@@ -286,10 +263,11 @@ export function TaskEditPanel({
     if (taskMdReadState === 'ok' && !draft.taskMd.trim())
       errs.push(t('edit.validation.taskRequired'));
     if (!workspace) errs.push(t('dispatch.validation.workspaceRequired'));
-    if (isRecurring && !triggerValid) errs.push(t('trigger.validation.invalid'));
+    if ((isRecurring || isScheduled) && !triggerValid) errs.push(t('trigger.validation.invalid'));
     if (
-      isRecurring &&
+      (isRecurring || isScheduled) &&
       draft.runMode === 'single-session' &&
+      draft.preselectedSessionId !== task.preselectedSessionId &&
       !sessionOptions.some((option) => option.value === draft.preselectedSessionId) &&
       !preservesLegacyMissingBinding
     ) {
@@ -322,7 +300,7 @@ export function TaskEditPanel({
       errs.push(t('edit.validation.endConditionRequired'));
     }
     return errs;
-  }, [conflict, draft, task.executionMode, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
+  }, [conflict, draft, task.executionMode, task.preselectedSessionId, isScheduled, isRecurring, preservesLegacyMissingBinding, sessionOptions, showEndConditions, taskMdReadState, triggerValid, t, workspace]);
 
   const buildEndConditions = useCallback((): EndConditions | undefined => {
     if (!showEndConditions) return undefined;
@@ -407,7 +385,7 @@ export function TaskEditPanel({
     if (draft.name.trim() !== task.name) payload.name = draft.name.trim();
     // Renaming a bound task must not move the preselected session to a
     // project's new main directory. Explicit reassignment still updates both.
-    const targetPath = isRecurring && draft.runMode === 'single-session'
+    const targetPath = draft.runMode === 'single-session'
       ? draft.workspacePath : workspace?.path;
     if (workspace && targetPath && (workspace.id !== task.workspaceId ||
         !task.workspacePath || !workspacePathsEqual(targetPath, task.workspacePath))) {
@@ -431,31 +409,22 @@ export function TaskEditPanel({
     // already changed to Once/Scheduled.
     payload.executionMode = draft.executionMode;
 
-    const nextRunMode: TaskRunMode = isRecurring
-      ? draft.runMode
-      : isLoop
-        ? 'single-session'
-        : 'new-session';
-    if (nextRunMode !== (task.runMode ?? 'new-session')) payload.runMode = nextRunMode;
-    const nextPreselected =
-      (isRecurring || isLoop) && nextRunMode === 'single-session'
-        ? draft.preselectedSessionId
-        : '';
+    if (draft.runMode !== (task.runMode ?? 'new-session')) payload.runMode = draft.runMode;
+    const nextPreselected = draft.runMode === 'single-session' ? draft.preselectedSessionId : '';
     if (nextPreselected !== (task.preselectedSessionId ?? '')) {
       payload.preselectedSessionId = nextPreselected;
     }
 
     if (showEndConditions && (
-      modeChanged ||
       draft.endConditionMode !== initial.endConditionMode ||
       draft.deadline !== initial.deadline ||
       draft.maxExecutions !== initial.maxExecutions ||
       draft.aiCanExit !== initial.aiCanExit
     )) payload.endConditions = buildEndConditions();
 
-    if (!isRecurring) {
-      if (task.trigger) payload.clearTrigger = true;
-    } else {
+    if (payload.workspaceId && draft.executionMode === 'once' && task.trigger) {
+      payload.clearTrigger = true;
+    } else if (isRecurring || isScheduled) {
       const initialTrigger = task.trigger ?? { source: { type: 'time' }, detector: { type: 'always' } };
       if (JSON.stringify(initialTrigger) !== JSON.stringify(draft.trigger)) {
         if (draft.trigger.detector.type === 'always') payload.clearTrigger = true;
@@ -600,7 +569,6 @@ export function TaskEditPanel({
     showEndConditions,
     isScheduled,
     isRecurring,
-    isLoop,
     taskMdReadState,
     onSaved,
     t,
@@ -675,6 +643,7 @@ export function TaskEditPanel({
                         ...current,
                         workspaceId: selected.id,
                         workspacePath: selected.path,
+                        ...(current.executionMode === 'once' ? { runMode: 'new-session' as const } : {}),
                         preselectedSessionId: '',
                       }));
                     }}
@@ -761,9 +730,9 @@ export function TaskEditPanel({
                 setCronExpression={(v) => setDraft((d) => ({ ...d, cronExpression: v }))}
                 cronTimezone={draft.cronTimezone}
                 setCronTimezone={(v) => setDraft((d) => ({ ...d, cronTimezone: v }))}
-                showSessionStrategy={isRecurring}
+                showSessionStrategy={isRecurring || isScheduled}
               />
-              {isRecurring && draft.runMode === 'single-session' && !isLoop && (
+              {(isRecurring || isScheduled) && draft.runMode === 'single-session' && !isLoop && (
                 <div className="mt-5">
                   <label className="mb-2 block text-sm font-medium text-[var(--ink-secondary)]">
                     {t('trigger.targetSession')}
@@ -785,7 +754,7 @@ export function TaskEditPanel({
               )}
             </FormSection>
 
-            {isRecurring && (
+            {(isRecurring || isScheduled) && (
               <>
                 <div className={SECTION_DIVIDER} />
                 <FormSection title={t('trigger.sectionTitle')}>
