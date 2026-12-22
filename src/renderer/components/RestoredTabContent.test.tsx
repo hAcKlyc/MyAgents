@@ -106,6 +106,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
       onUpdateTitle: vi.fn(),
       onUpdateUnread: vi.fn(),
       onRenameSession: vi.fn(),
+      checkForkTabCapacity: () => true,
       onForkSession: vi.fn(async () => true),
       onUpdateSessionId: vi.fn(async () => true),
       claimSessionOpeningTransition: vi.fn(() => () => undefined),

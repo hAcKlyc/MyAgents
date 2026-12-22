@@ -2391,6 +2391,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [renamePersistedSession, tabWorkspaceController, updateTabTitle],
   );
 
+  // Fork creation persists history before opening its Tab. Check both before
+  // creating and after the asynchronous request, without reserving a slot.
+  const checkForkTabCapacity = useCallback(() => {
+    if (tabWorkspaceController.getSnapshot().tabs.length < MAX_TABS) return true;
+    handleTabCapacityRejected();
+    return false;
+  }, [handleTabCapacityRejected, tabWorkspaceController]);
+
   /**
    * Handle fork session: create a new tab for the forked session.
    * Called from Chat after the backend has created the forked session metadata + messages.
@@ -2404,11 +2412,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       initialMessage?: string,
       context?: import("../shared/agentMentions").QueryMentionContext,
     ) => {
-      // Check tab limit
-      if (tabWorkspaceController.getSnapshot().tabs.length >= MAX_TABS) {
-        toastRef.current.info(t('appChrome.maxTabsReached'));
-        return false;
-      }
+      if (!checkForkTabCapacity()) return false;
       const releaseTransition = tryClaimSessionResourceTransition(
         sessionResourceTransitionsRef.current,
         newSessionId,
@@ -2478,7 +2482,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         releaseTransition();
       }
     },
-    [setActiveTabId, t, tabWorkspaceController],
+    [checkForkTabCapacity, setActiveTabId, tabWorkspaceController],
   );
 
   /**
@@ -4953,6 +4957,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       onUpdateTitle: updateTabTitle,
       onUpdateUnread: updateTabUnread,
       onRenameSession: handleRenameSession,
+      checkForkTabCapacity,
       onForkSession: handleForkSession,
       onUpdateSessionId: updateTabSessionId,
       claimSessionOpeningTransition,
@@ -4969,6 +4974,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       claimSessionOpeningTransition,
       clearInitialMessage,
       handleFilePreviewIntentConsumed,
+      checkForkTabCapacity,
       handleForkSession,
       handleLaunchRuntimeBackedProviderSession,
       handleNewSession, prepareChatReplacement,

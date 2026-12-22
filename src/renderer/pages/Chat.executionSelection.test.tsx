@@ -2262,6 +2262,34 @@ describe("Chat execution selection (#685)", () => {
     expect(retryRestore).toHaveBeenCalledOnce();
   });
 
+  it("checks live tab capacity before persisting a branch and allows a later retry", async () => {
+    const checkForkTabCapacity = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const onForkSession = vi.fn(async () => true);
+    render(
+      <Harness
+        checkForkTabCapacity={checkForkTabCapacity}
+        onForkSession={onForkSession}
+        historyMessages={[
+          { id: "user-turn", role: "user", content: "question", timestamp: new Date(0) },
+          { id: "assistant-turn", role: "assistant", content: "reply", timestamp: new Date(1) },
+        ]}
+      />,
+    );
+    const confirm = () => {
+      act(() => { mocks.messageList?.onFork?.("assistant-turn"); });
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.fork.confirm") }));
+    };
+    confirm();
+    expect(mocks.post.mock.calls.filter(([url]) => url === "/sessions/fork")).toHaveLength(0);
+    expect(checkForkTabCapacity).toHaveBeenCalledOnce();
+    expect(onForkSession).not.toHaveBeenCalled();
+
+    mocks.post.mockResolvedValueOnce({ success: true, newSessionId: "branch", agentDir: "/test" });
+    confirm();
+    await waitFor(() => expect(onForkSession).toHaveBeenCalledWith("branch", "/test", "Fork"));
+    expect(mocks.post.mock.calls.filter(([url]) => url === "/sessions/fork")).toHaveLength(1);
+  });
+
   it("keeps recovery reachable and preserves the turn error while history writes are blocked", () => {
     const historyMessages: TabContextValue["historyMessages"] = [
       { id: "user-turn", role: "user", content: "question", timestamp: new Date(0) },

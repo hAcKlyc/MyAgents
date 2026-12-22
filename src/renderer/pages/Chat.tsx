@@ -666,6 +666,7 @@ interface ChatProps {
   sessionTitle?: string;
   /** Called when user renames the session */
   onRenameSession?: (newTitle: string) => void;
+  checkForkTabCapacity?: () => boolean;
   /** Called when user forks session at a specific assistant message — App creates new tab */
   onForkSession?: (newSessionId: string, agentDir: string, title: string, initialMessage?: string, context?: QueryMentionContext) => Promise<boolean>;
   /** App-owned fresh-session launch for a runtime-backed provider switch. */
@@ -706,6 +707,7 @@ export default function Chat({
   onSidecarConfigAdopted,
   sessionTitle,
   onRenameSession,
+  checkForkTabCapacity,
   onForkSession,
   onLaunchRuntimeBackedProviderSession,
   pendingFilePreview,
@@ -5424,6 +5426,7 @@ export default function Chat({
           targetIntegratedRuntime,
         });
         const { createSession } = await import('@/api/sessionClient');
+        if (checkForkTabCapacity && !checkForkTabCapacity()) return;
         const session = await createSession(agentDir, birth.runtime, {
           ...birth.opts,
           origin: DESKTOP_SESSION_FORK_ORIGIN,
@@ -5500,6 +5503,7 @@ export default function Chat({
   }, [
     pendingProviderSwitch,
     agentDir,
+    checkForkTabCapacity,
     onForkSession,
     onLaunchRuntimeBackedProviderSession,
     providerUiProviders,
@@ -6325,6 +6329,10 @@ export default function Chat({
 
   const handleForkConfirm = useCallback(() => {
     if (!forkTarget || forkPending || sendBlocked || conversationOperationPendingRef.current) return;
+    if (checkForkTabCapacity && !checkForkTabCapacity()) {
+      setForkTarget(null);
+      return;
+    }
     conversationOperationPendingRef.current = true;
     const messageId = forkTarget;
     const sourceId = sessionIdRef.current;
@@ -6379,7 +6387,7 @@ export default function Chat({
         conversationOperationPendingRef.current = false;
         setForkPending(false);
       });
-  }, [forkTarget, forkPending, sendBlocked, apiPost, apiGet, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
+  }, [forkTarget, forkPending, sendBlocked, apiPost, apiGet, checkForkTabCapacity, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
 
   const handleSelectSession = useCallback(
     (

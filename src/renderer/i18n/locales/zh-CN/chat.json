@@ -1230,7 +1230,7 @@
       "rewindFilesNotAttempted": "对话已回溯，但没有可用的文件检查点，工作区文件保持当前状态。",
       "retryFailedWithError": "重试失败：{{error}}",
       "retryFailed": "重试失败",
-      "forkOpenFailed": "创建分支失败：无法打开新会话",
+      "forkOpenFailed": "分支已创建，但未能打开。可从历史对话中找回。",
       "forkReconciled": "连接曾中断，但已找回并打开新分支",
       "forkFailedWithError": "创建分支失败：{{error}}",
       "forkFailed": "创建分支失败",

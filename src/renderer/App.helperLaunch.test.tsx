@@ -688,6 +688,7 @@ describe('App helper launch', () => {
     const props = mocks.chatProps.at(-1);
     if (!props) throw new Error('Chat props were not captured');
     return props as {
+      checkForkTabCapacity: () => boolean;
       initialMessage?: InitialMessage;
       onInitialMessageConsumed: (expected?: InitialMessage) => boolean;
       onNewSession: (sourceSessionId: string, target: PreparedDesktopSession) => Promise<boolean>;
@@ -915,6 +916,17 @@ describe('App helper launch', () => {
     expect(primaryTabs).toHaveLength(1);
     expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('shared-primary', '/published-workspace', 'tab', primaryTabs[0].id);
     expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it('uses current capacity even for a fork callback captured before opening other tabs', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    await act(async () => { await latestLauncherProps().onLaunchProject(mocks.project); });
+    const { checkForkTabCapacity } = latestChatProps();
+    expect(checkForkTabCapacity()).toBe(true);
+    for (let i = 1; i < MAX_TABS; i++) act(() => latestTabbarProps().onNewTab());
+    expect(latestTabbarProps().tabs).toHaveLength(MAX_TABS);
+    act(() => { expect(checkForkTabCapacity()).toBe(false); });
   });
 
   it('leaves a stale primary in place and replaces a valid primary even when tabs are full', async () => {

@@ -65,6 +65,7 @@ export interface ChatRenderBinding {
   onUpdateTitle: (tabId: string, title: string) => void;
   onUpdateUnread: (tabId: string, hasUnread: boolean) => void;
   onRenameSession: (tabId: string, newTitle: string) => void;
+  checkForkTabCapacity: () => boolean;
   onForkSession: (
     tabId: string,
     newSessionId: string,
@@ -143,6 +144,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
             onFilePreviewIntentConsumed={(intentId) => binding.onFilePreviewIntentConsumed(tab.id, intentId)}
             sessionTitle={tab.title}
             onRenameSession={(title) => binding.onRenameSession(tab.id, title)}
+            checkForkTabCapacity={binding.checkForkTabCapacity}
             onForkSession={(sessionId, agentDir, title, initialMessage, context) =>
               binding.onForkSession(tab.id, sessionId, agentDir, title, initialMessage, context)
             }
