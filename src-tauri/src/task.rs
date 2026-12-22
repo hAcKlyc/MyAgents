@@ -5066,8 +5066,7 @@ fn validate_task_execution_routing(
 }
 
 /// Validate the execution-routing slice of a Task update against the current
-/// row without mutating it. Cron compatibility uses this while a Running Task
-/// is still Running, before its stop→update→restart sequence begins.
+/// row before the Cron compatibility adapter commits an in-place edit.
 pub(crate) fn validate_task_update_execution_routing(
     data_dir: &Path,
     existing: &Task,

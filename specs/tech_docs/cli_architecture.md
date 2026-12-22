@@ -147,7 +147,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 ### 写盘广播与 Rust Management API 转发
 
 - **配置写盘与全局通知**：配置修改先经 `atomicModifyConfig()` 锁内重读并落盘 `config.json`（Provider 文件单独持 `${providerPath}.lock` 原子替换；新增先写定义文件再重建 `availableProvidersJson` 视图，删除先清 config 再删文件，视图由 `src/shared/availableProvidersProjection.ts` 统一生成），随后推送当前 Sidecar SSE 并调用 Rust `/api/app/config-changed` 广播无载荷应用级失效事件，驱动所有 WebView 与 AgentNet actor 重读磁盘（禁止将密钥放进事件载荷）。
-- **薄转发层**：Task、Record、Cron 兼容、AnyDoc、Speech、OpenClaw Plugin 与 Space 等底层由 Rust 管理的接口，Admin handler 仅做参数规范化并通过 `wrapMgmtResponse()` / `mgmtError()` 透传结构化 `code`、`error` 与 `recoveryHint`（须同步在 `sidecar-composition.ts` 登记路由，避免误报 404）。
+- **管理接口转发**：Record、Cron 兼容、AnyDoc、Speech、OpenClaw Plugin 与 Space 等底层由 Rust 管理的接口，Admin handler 仅做参数规范化并通过 `wrapMgmtResponse()` / `mgmtError()` 透传结构化 `code`、`error` 与 `recoveryHint`（须同步在 `sidecar-composition.ts` 登记路由，避免误报 404）。
 
 ## Runtime 自诊断与 Task 创建前置校验
 
@@ -160,7 +160,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 ### Task 创建前置校验（`validateTaskOverrides`）
 
-普通 Task 创建（`task create-direct`）与兼容 `cron add/update` 在转发 Rust 落盘前，均在 Node `src/server/admin-api.ts::validateTaskOverrides()` 中对 `{ runtime, runtimeSource, providerId, model, permissionMode }` 做联合预检（支持返回带 `recoveryCommand` 的结构化错误）：
+Node `src/server/admin-api.ts::validateTaskOverrides()` 在落盘前联合校验新会话的 Runtime、来源、供应商、模型和权限覆盖。`task wake` 或 `task create` 绑定已有会话时不接受模型、运行环境或 MCP 覆盖，权限按[绑定会话规则](task_provider_routing.md)单独校验。修改路由时 `validateTaskEdit` 结合原有配置检查变更。
 
 1. **字段与组合约束**：`--providerId` 必须同时提供 `--model`（防止跨路由把某 Provider 错配到继承模型），且不得与自管 Provider 的外部 Runtime（`claude-code`、`codex`、`antigravity`）混用；`runtimeConfig.source` 仅接受 `integrated`（要求 `dsh`）、`managed-provider`（要求 `codex`）与 `system-cli`。
 2. **生效 Runtime 解析与自动推导**：
@@ -169,14 +169,24 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
    - 仅传 `--model` / `--permissionMode` / `runtimeConfig.source` 时，从 `--workspacePath` / `--workspaceId` 反查 Agent 默认 Runtime，查不到直接拒绝。
 3. **安装、权限与模型校验**：非 `builtin` Runtime 先校验本机已安装；`permissionMode` 按 `getRuntimePermissionModes(effectiveRuntime)` 全量校验（覆盖 `builtin`、DSH 与外部 Runtime）；`dsh + providerId` 校验 `isDshModelSelectable(provider, model)`；其他非 `builtin` Runtime 调用 `queryRuntimeModels()` 校验模型列表（空列表视为动态或探测暂不可用，放行由执行期报错）。
 
-长正文使用 `--taskMdFile`（硬上限 1 MB，读提交瞬间内容）；cron/interval 标志自动推导 `recurring`，`dispatchAt` 推导 `scheduled`，显式冲突模式直接报错。
+新命令用 `--prompt-file` 读取长正文。兼容 `create-direct` 使用 `--taskMdFile`（硬上限 1 MB，读提交瞬间内容）；cron/interval 标志自动推导 `recurring`，`dispatchAt` 推导 `scheduled`，显式冲突模式直接报错。
+
+### Task 计划入口
+
+应用内 `task wake` 只接受定时单次，固定当前会话并启用。`task create` 默认保存为待办，每次执行新建会话。`--enable` 同时启用，`--dry-run` 仅预览，不占用创建键。新 `--every` 默认等满一个间隔，`--first now` 或 `--first-at` 可指定首次机会。旧 `create-direct --intervalMinutes` 未指定首轮时尽快执行。
+
+`src/server/index.ts` 核实会话、来源权限和目标可见性。外部调用没有当前会话，创建、列表、按键查询须指定工作区。`task-plan.ts` 按工作区和调用身份隔离 `--idempotency-key`，用解析后的正文、目标、相对时长等计算请求摘要。相同请求重试返回原任务，不顺延时间、不重新启用。不同请求复用同键会冲突。启用失败也可能已经保存，先按返回 ID 或原键 `task get` 核实。
+
+`task enable` 启用或恢复原计划。`check-now` 提交真实检查，`run-now` 绕过检测。回执区分计划、当前执行和下一次检查或 AI 执行。`reschedule` 与 `exit` 只能用本轮提醒提供的命令，`pending_settlement` 表示已申请。状态、次数和生效条件见[任务调度与结算](task_center.md#23-scheduled-tick-与-run-now)。
+
+**验证命令与示例**。从仓库根目录执行 `npm run build:server` 和 `npm run build:cli`，再运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib task_cli_smoke -- --ignored --nocapture`。[集成脚本](../../scripts/task-automation-smoke.mjs) 在临时用户目录中使用构建后的 CLI、Session Sidecar 和 Rust Task 路由，覆盖内置 Skill 创建示例、按键重试、启停和计划编辑。测试提供模拟的桌面身份，不调用模型，不验证到点后的 AI 执行与通知送达。
 
 ## 业务域 CLI 接入边界
 
 本节仅记录跨命令路由与 CLI 自身接入边界，各业务域完整架构请参阅对应专题文档：
 
 - **Session 协作、工作 Agent 与 AgentNet**：`session list/search/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
-- **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（含 `trigger validate/test`、`check-now`、`run-now`、`start/stop/runs/comments/comment`，已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
+- **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
 
 <a id="task-通知"></a>
 ### Task 通知
@@ -235,10 +245,3 @@ Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用
 | `Management API not available` | Sidecar 已启动但 Rust Management API 不可达；按提示执行 `myagents status` 诊断 |
 | `SPEECH_SESSION_REQUIRED` / `SPEECH_JOB_NOT_FOUND` | `myagents speech` 必须在拥有有效 Session 与工作区的对话内执行，且只能操作当前 Session 的任务 |
 | `MyAgents <new-group>` 打开了 GUI | 应用二进制直调仅兼容旧公开命令组；统一使用 `~/.myagents/bin/myagents <group>` |
-
-
-## Task 计划入口
-
-应用内 `task wake` 固定本会话并启用一次，`task create` 默认独立会话且只保存。`--dry-run` 无写入，`--enable` 保存并启用。外部仅允许普通任务操作，创建、列表、按键查询需工作区选择器。会话绑定和来源在宿主核实。新 `--every` 默认首次等满一个间隔，旧 `create-direct` 默认尽快执行。宿主用相对时长、已解析的内容、目标和调用范围计算创建摘要。重试先查原 ID 或原键，不能根据响应丢失认定创建失败。
-
-`task enable` 按已有计划启用或恢复。`task run-now` 跳过检测，`check-now` 提交真实检查。`task reschedule` 与 `task exit` 只接收本轮提供的命令，`pending_settlement` 表示已申请，实际生效看任务结算。

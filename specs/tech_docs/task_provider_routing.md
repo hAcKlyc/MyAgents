@@ -21,7 +21,7 @@ Task 配置
 1. **已有 Session 只服从自身配置快照**：Task 投递到已有或预选的 Session 时，Runtime、Provider、模型、推理强度与 MCP 全部继承该 Session 当前状态。
 2. **Task 覆盖仅在新建时生效**：`new-session` 每次新建执行 Session 时应用；`single-session` 仅在其专属 Session 首次创建时应用。
 3. **禁止单轮临时覆盖再回滚**：Task 与用户、Goal 及其他入口可能并发使用同一 Session，临时改写再恢复会产生竞态。
-4. **权限是每轮执行策略**：不改写 Session 的 Runtime 身份；留空时按目标 Runtime 的最高权限解析。
+4. **权限是每轮执行策略**。不改写 Session 的 Runtime 身份。普通未指定权限的执行沿用目标 Runtime 的最高权限规则。`task wake` 和 `task create` 显式绑定已有会话时，宿主先核对目标可见性，按权限等级比较来源与目标，保存两者允许范围内的权限。可显式收紧。执行时再按目标会话当前权限与保存上限取较低者，无法验证则拒绝派发。重新选择会话且未显式修改权限时保留原任务上限，跨 Runtime 按等级映射。Rust 在锁内复核修改所依据的会话、Runtime 和权限快照。
 5. **Goal 独立于 Task 路由**：Goal 属于当前 Session，始终跟随该 Session 配置，不读取 Task 路由（Goal 边界见 [`task_center.md`](task_center.md) §8）。
 
 ## 2. 持久化边界与校验不变量
@@ -48,7 +48,7 @@ Rust `validate_task_execution_routing()` 在所有 create、update 与启动迁�
 | `runtime = 'dsh'` 显式 `source` 不是 `integrated`，或其他 Runtime 声明 `integrated` | 拒绝 |
 | 历史 Cron 携带旧 `provider_env` 凭据快照 | 不复制凭据；迁移后标记 `Blocked` 要求用户重选 |
 
-外部 Runtime 自行管理 Provider，Task 仅保存该 Runtime 支持的模型与参数。Cron 兼容更新入口在同一 Task control 锁内先对合并后的路由配置做无写入校验，校验通过后才对 `Running` Task 执行 `stop → update → restart`，防止非法或冲突补丁误停运行中任务。
+外部 Runtime 自行管理 Provider，Task 仅保存该 Runtime 支持的模型与参数。Cron 兼容更新入口在同一 Task control 锁内先对合并后的路由配置做无写入校验，确认任务空闲且计划仍可启用后提交差量。更新启用中的计划无需先停再重启，冲突或校验失败时保留原计划。
 
 ### MCP 三态覆盖
 

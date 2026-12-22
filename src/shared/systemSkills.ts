@@ -1,5 +1,5 @@
 /** Version shared with Rust's SYSTEM_SKILLS_VERSION contract. */
-export const SYSTEM_SKILLS_VERSION = '74';
+export const SYSTEM_SKILLS_VERSION = '75';
 
 /** Obsolete bundle entries only. User skills can reuse these names. */
 export const RETIRED_SYSTEM_SKILLS: readonly string[] = [

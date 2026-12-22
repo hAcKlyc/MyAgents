@@ -110,7 +110,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区或 Agent 助理会话（排除团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话） |
 | `<myagents-cli-task-automation>` | 用户委托的自动化和已授权工作中的主动跟进，支持独立执行、原会话唤醒或条件检查。优先复用现有回调，用 Task Skill 与 CLI 管理调度，禁用系统 cron | 全部场景 |
 | `<myagents-cli-goal>` | Goal 模式仅在用户明确要求时创建 | `desktop` 以及私聊 `im` / `agent-channel` |
-| `<myagents-cli-task-exit>` | 目标完成后通过 CLI 提前结束 Task | `cron && aiCanExit` |
+| `<myagents-cli-task-exit>` | 目标达成时按本轮提醒申请提前结束，成功结算后生效 | `cron && aiCanExit` |
 | `<myagents-cli-record>` | 仅在用户明确要求「记一下」时保存文字 Record | `desktop` 以及私聊 `im` / `agent-channel` |
 | `<myagents-cli-vision>` | 当前模型不支持读图时调用图片理解 CLI | Session 启用 `image-understanding` 官方工具 |
 | `<myagents-cli-speech>` | 本地音视频附件转写及 `myagents-speech-recognition` Skill 路由 | Session 启用 `speech-recognition` 官方工具 |

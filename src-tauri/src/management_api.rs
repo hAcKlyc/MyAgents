@@ -2310,9 +2310,8 @@ async fn run_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::Va
 }
 
 /// PRD 0.2.5 R4 — POST /api/cron/trigger
-/// Fire one immediate execution of an existing cron task without modifying
-/// its schedule or status. Fire-and-forget: returns as soon as the dispatch
-/// kicks off (does NOT wait for the AI to finish).
+/// Request one AI run without moving the schedule anchor. The response precedes
+/// settlement. Admitted runs consume budget and can finish an enabled plan.
 async fn trigger_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::Value> {
     let manager = cron_task::get_cron_task_manager();
     if let Err(e) = get_ordinary_cron_task(manager, &req.task_id).await {
@@ -5297,10 +5296,8 @@ async fn task_run_now_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_j
     }
 }
 
-/// PRD §10.2.2 `POST /api/task/rerun` — reset the status back to `todo` (via
-/// a proper audited transition) then invoke the `run` flow. Used when a task
-/// is stuck in `blocked` / `stopped` / `done` / `archived` and the user wants
-/// to try again from scratch.
+/// Re-dispatch an eligible Task with an optional time or budget patch.
+/// The Task keeps its execution count and any unchanged limits.
 async fn task_rerun_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_json::Value> {
     let application = match crate::task_application::TaskApplication::from_globals() {
         Ok(application) => application,

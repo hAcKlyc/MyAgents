@@ -109,6 +109,12 @@ Tag 绑定 Product Session ID（pending 转正式会话时保留，新建与 For
 
 `lastTurnPreview`（最近可见输入或成功助手终态）与 `recentUserQueries`（最近 5 条可见用户提问）由 V1 / V2 `SessionStore` 统一维护，回退、重试、Fork 与历史变更同步重算，供主对话侧栏与兄弟会话背景板共用（旧行可用 `lastMessagePreview` 补足）。工作区迁移后，变更事件同时通知旧记录路径与 `projectId` 当前路径。
 
+### 侧栏会话活动
+
+`projectSidebarActivity` 按产品 Session ID 合并活动。已同步且未挂起的 Tab 以本地状态为准，待确认优先，已确认空闲可排除过期的后台结果。没有 Tab、Tab 挂起或 SSE 尚未同步时，可用后台快照补足。未读、渠道绑定和[定时计划](task_center.md#桌面列表的职责)各有来源，只有被折叠或隐藏的会话才需把提示汇总到工作区。
+
+`useSidebarActivity` 在侧栏展开或浮层打开且页面可见时刷新，监听后台完成、任务关联与执行状态变化，查询完成后约两秒再查。Rust `cmd_sidebar_session_activity` 只查询有持久 owner 的现存 Sidecar，读取 `/api/session-state`，不扫描历史或启动进程。返回前复核会话、进程代次和持有关系，只报告运行或等待用户操作的会话。只有运行中的会话与正在停止的 Task 持有关系匹配时才显示收尾中。查询缺失不能作为轮次结束的证据。
+
 ## 4. Runtime 与轮次生命周期
 
 ### 4.1 统一入口与角色隔离

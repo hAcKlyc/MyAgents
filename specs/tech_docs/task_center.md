@@ -7,6 +7,7 @@
 - `features/task-center/tabModule.tsx` 注册两个单实例列表 `records` 与 `taskcenter`。旧任务中心恢复为任务列表。音频详情仍为按 recordId 去重的 `record`。定位意图按代次消费，不持久化临时输入或来源会话。
 - `TaskListPanel` 在全局和 Agent 设置复用。设置传入工作区身份，跨页跳转由页面层组合。两处共用 `taskProjection.ts` 与居中详情面板。侧栏计数采用相同的待恢复判断，不读取页面筛选。软删除持久化成功后也发送 `task:status-changed`，各入口重新读取权威快照。
 - 列表只读任务快照与调度投影，不逐行读取文档、执行统计或会话。历史结果取 lastExecution，下次时间取 nextExecutionAt。详情单独读取统计与会话元数据，禁止用会话数量推断执行次数。
+- 侧栏 `projectTaskAttention` 从任务列表排除已删除与系统托管任务。只有启用中的周期任务或具有 `dispatchAt` 的定时单次任务显示时钟。`single-session` 优先取预选 ID，旧记录回退到首个关联会话。`new-session` 取最近关联会话，缺失时回退到预选 ID。后者只是展示位置，下次仍新建会话。实时状态见[侧栏会话活动](session_architecture.md#侧栏会话活动)。
 
 ## 1. 数据归属
 
@@ -24,6 +25,8 @@
 
 Task 的核心数据范围：用户可见身份/文档/状态机与审计链；`once / scheduled / recurring` 调度配置；`new-session / single-session` 会话策略；新执行 Session 的初始配置与每轮权限策略；通知策略、关联 Session 与执行统计；至多一个时间 Activation Trigger（缺失/`always` 直接运行 AI，`command` 先由本地 Detector 判定）；可选的线性纯文本本地评论时间线（与 Task 调度状态正交）。`Loop` 已退出模型，新建拒绝，旧行启动时转 `Stopped`（不转 Goal）。
 
+普通任务的 `automation` 元数据随 Task 原子持久化，包括创建键和请求摘要、首次目标时间、固定绑定和首轮策略、接纳记录、待结算决定及最近进度。旧行缺省沿用原会话与首轮规则。创建参数与重试语义见 [CLI 计划入口](cli_architecture.md#task-计划入口)。
+
 ## 2. 状态机与调度器
 
 ### 2.1 Task 状态机与内存执行态
@@ -37,16 +40,17 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 ```
 
 - `Archived` 可恢复；`Deleted` 不可逆地从普通列表移除，立即解除定时器、待处理触发事件与 Trigger 状态（保留行级墓碑用于审计和阻止旧 Cron 重迁移；不删除工作区 Detector 脚本及脚本自持数据）。普通 Task 删除后仍可通过 `TaskStore` 审计读取记录、评论与运行历史，拒绝新增评论。
-- 对定时 Task，`Running` 表示调度已启用，不代表当前正在跑 AI 轮次。具体轮次的瞬时状态（`checking | running | stopping | stop_failed`）仅存于 `TaskSchedulerController.executions` 内存表，列表/详情接口附加 `executionState / executionError` 但不落盘 `tasks.jsonl`；列表不读 `trigger-state.json`，避免单个损坏或超大状态文件影响整张列表。
+- 对定时 Task，`Running` 表示调度已启用，不代表当前正在跑 AI 轮次。检查阶段没有 AI 接纳状态。派发后另区分排队（`queued`）、接纳未明（`unknown`）和已接纳（`admitted`）。具体轮次的瞬时状态（`checking | running | stopping | stop_failed`）仅存于 `TaskSchedulerController.executions` 内存表，列表/详情接口附加 `executionState / executionError` 但不落盘 `tasks.jsonl`；列表不读 `trigger-state.json`，避免单个损坏或超大状态文件影响整张列表。
 
 `TaskSchedulerController` 仅维护可重建的内存资源：
 
 - `taskId -> timer JoinHandle` 定时器映射（启动时根据 `Running` Task 重建）；
-- `taskId -> { queueId, canceled, sessionId, pendingSessionBirth?, state, error }` 瞬时执行映射：复用 `SessionEngine` 的 `queueId` 作为执行代次（禁止另建计数器），拒绝重叠执行、撤销未派发轮次，并在元数据尚未落盘前借 `pendingSessionBirth` 持有会话创建锁。
+- `taskId -> { queueId, canceled, sessionId, pendingSessionBirth?, state, error, admitted, usageAtAdmission? }` 瞬时执行映射：复用 `SessionEngine` 的 `queueId` 作为执行代次（禁止另建计数器），拒绝重叠执行、撤销未派发轮次，并在元数据尚未落盘前借 `pendingSessionBirth` 持有会话创建锁。
 
 ### 2.2 锁序、启停与后台维护
 
 - **统一启动入口**：`TaskApplication::run*` 在 Task control 锁内校验状态与调度、提交 `Running` 并启动定时器（失败转 `Blocked`）。首次接受返回 `attemptOrdinal = executionCount + 1` 与 `changed=true`；并发重复 `run` 等锁后幂等返回 `changed=false`（不重启定时器、不上报重复埋点）。
+- **启用和重派**。`enable_with_origin` 接受 `Todo / Stopped`，已启用时返回 `changed=false`。`rerun` 可重新派发符合条件的 `Blocked / Stopped / Done / Archived` 任务，保留累计消耗与未修改的限制，可在同一次操作中调整时间和预算。激活前校验到期时间和剩余额度。`stop --if-waiting` 在控制锁内只取消仍在等待或明确未接纳且可撤销的调度轮次，不能中断已接纳的工作。
 - **桌面派发**。任务中心的立即执行和重新派发经 `cmd_task_run` 进入 `TaskApplication`，由宿主标记为 `user/ui`。Global Sidecar 没有发起会话，不能代替桌面用户走会话委派。CLI 的 `run` 和 `rerun` 保留原有的来源校验，经 Management API 进入同一任务层。单次触发 `run-now` 的语义见下节。
 - **固定锁序**：同一 `taskId` 的运行、终态提交、定时器替换、删除、停止与副作用共用按 `taskId` 串行的控制锁，全链路遵守 `Task control → Session lifecycle → TaskStore` 锁序（已持锁路径走显式 `held-guard` 入口，防死锁），杜绝旧 stop 或迟到结果污染新一轮。
 - **精确 Stop**：先撤销本次 `queueId` 权限，再带精确 `queueId` 请求 `SessionEngine` 停止；仅在收到业务确认后才清理执行记录并释放 `SidecarOwner::Task(taskId)`，否则保留 `stop_failed` 与 Session 保护（只允许重试 stop，禁止 rerun / edit / delete）。对 `blocked | stopped | done | archived` 发 stop 仅重试残余执行并保留原终态；worker 异常退出由 RAII guard 转为可见 `stop_failed`。
@@ -57,9 +61,13 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 两者共用 `task_execution::execute_task()`，但生命周期不同：
 
 - **Scheduled tick** 推进一次性终态、连续失败计数与结束条件，更新 `lastScheduledAt`（recurring 下次触发锚点）与 `lastExecutedAt`。
-- **`task run-now` / `cron run-now`** 允许对 `Running / Stopped` 手动触发一次，不启用调度、不改状态与 `lastScheduledAt`（其他终态须先走 `rerun`）。
+- **`task run-now` / `cron run-now`** 对 `Running / Stopped` 跳过检测，手动触发一次 AI。它不启用计划或移动 `lastScheduledAt`，仍受执行预算约束。手动执行耗尽次数时，启用中的任务可结束，已停止的计划保持停止。
 - 普通 Task 单轮不设固定墙钟超时（依赖 Runtime 无响应检测、用户 Stop 与队列取消）；隐藏维护任务与 Goal 保留各自预算。
 - 每次执行前重读 `task.md`，不按 `dispatchOrigin` 分流不同执行器。终态返回后，先在 `TaskStore` 单次原子写提交 `executionCount`、执行时间、`lastExecution`、失败计数、终态与合并通知意图，再执行桌面通知、IM 投递、`cron_runs/<taskId>.jsonl` 审计日志写入与 owner 释放——后续副作用失败不得回改已提交的 Task 结果。
+
+**执行预算**。定时单次与周期任务可同时限制累计 AI 次数和截止时间，先到的限制生效。`--max-executions` 设置总上限，`--remaining N` 将总上限设为已用次数加 N。即时单次 `--now` 不支持定时预算。检查、静默、排队和明确拒收不计次。接纳未明时预留额度，已接纳的轮次即使失败或被停止也只计一次。不要用运行日志条数代替已用次数。
+
+**本轮决定**。只有按计划触发、直接执行 AI 的定时单次任务可申请 `reschedule`，需有次数或时间限制，且本轮结算后仍容得下新目标。`exit` 需显式开启 `aiCanExit`，新建普通任务默认关闭。使用本轮提醒中的 `--turn`，宿主核对 Sidecar 代次、会话、任务、`queueId` 和调度来源。每轮只接受一个决定，相同请求可重放。`pending_settlement` 仅表示申请已记录。成功结算时一并提交决定、进度和消耗，改约复用原任务和正文。失败、停止或未结算的中断不会据旧申请续跑。
 
 ### 2.4 Activation Trigger 与 Detector
 
@@ -80,8 +88,8 @@ timer / check-now -> Detector -> quiet: 仅更新 checkpoint / health
 
 Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `SessionEngine` 分发。Provider、Runtime、MCP 三态与新 Session 初始化的完整校验与解析规则见 [`task_provider_routing.md`](task_provider_routing.md)。这里聚焦 Session 生命周期与评论边界：
 
-- **已有 vs 新建 Session**：投递到已有 Session 时全部沿用该 Session 的 Runtime、Provider、模型与 MCP（不做单轮覆盖）；Task 配置仅用于新建执行 Session 或首次转为正式会话的 `single-session`。权限为每轮策略，缺省解析为目标 Runtime 最大权限。
-- **创建前校验与重绑**：从当前 Chat 创建 `single-session` Task 前，前端先将当前 Tab 转为正式会话，再在 Session 生命周期锁内拒绝空值、`pending-*` 与不存在的元数据。执行 `single-session` 时若固定 Session 已既无活跃持有者又无元数据，原子更换新 UUID 重绑并发出 `task:session-rebound`，绝不复活已删 ID。`AttachedSession` 终态不可通用 rerun。
+- **已有 vs 新建 Session**：投递到已有 Session 时全部沿用该 Session 的 Runtime、Provider、模型与 MCP（不做单轮覆盖）；Task 配置仅用于新建执行 Session 或首次转为正式会话的 `single-session`。每轮单独校验权限，固定绑定另受来源和目标的权限上限约束。
+- **创建前校验与重绑**：从当前 Chat 创建 `single-session` Task 前，前端先将当前 Tab 转为正式会话，再在 Session 生命周期锁内拒绝空值、`pending-*` 与不存在的元数据。`task wake` 和 `task create --session current|ID` 设置 `fixedSession`，目标失效时阻止派发，不自动换会话。允许重绑的 `single-session` 若原目标既无活跃持有者又无元数据，原子更换新 UUID 重绑并发出 `task:session-rebound`，绝不复活已删 ID。`AttachedSession` 终态不可通用 rerun。
 - **身份与通知隔离**：Task 执行持 `SidecarOwner::Task(taskId)`，其完成描述符带 `{ kind: 'task', id: taskId }` 以抑制通用完成弹窗。每次 ensure 只解析一次 `RuntimeIdentity(runtime + runtimeSource)`；DSH Task 规范身份固定为 `runtime='dsh' + runtimeSource='integrated'`。Task ↔ Session 关联仅在 Runtime 实际接纳首轮后由 `onDispatched(queueId, sessionId)` 经 `/api/task/turn/admitted` 幂等落盘，待投递评论随后按序入队。
 
 ### 本地评论与全局通知
@@ -131,7 +139,7 @@ Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 
 Rust `task::notification` 统一管理通知策略与持久化投递记录：
 
 - **目标与主对话开关继承**：创建 Task 时 IM 目标优先级为「显式参数 → 当前执行父 Task 策略（含关闭）→ 宿主验证的发起聊天 → 关闭」（GUI 与无宿主上下文 CLI 不猜测来源）；桌面开关与订阅事件分别继承。「投送到主对话」为独立开关（仅 Agent 助理工作区具备主对话，按「显式值 → 同工作区父 Task 设置 → 工作区默认」解析，旧任务缺省关闭）。Node 仅从内部 `SessionEngine` 快照生成来源上下文并丢弃调用方自报的 `notificationContext`，Management API 复验 Sidecar 代次、父 Task 与队列项；CLI 接入见 [`cli_architecture.md#task-通知`](cli_architecture.md#task-通知)。
-- **事件订阅与合并**：默认订阅 `notification::DEFAULT_EVENTS`（`execution, done, blocked, endCondition`），未指定时继承父 Task 订阅（含空数组），显式列表替换，空数组关闭全部事件。单次收尾命中的多个事件（如自然结束同时命中 `execution, done, endCondition`）合并为一条通知；`lastExecution.notification` 在同一收尾事务内写入本次决策原因（`not-subscribed / disabled / internal-task / desktop-only / delivery-recorded`）与可选 `deliveryId`，后续策略修改不改写历史快照。
+- **事件订阅与合并**：普通任务默认订阅 `notification::DEFAULT_EVENTS`（`execution, done, blocked, endCondition`），有父任务时继承其订阅。`task wake` 未指定事件时再与 `done, blocked, endCondition` 取交集。显式列表替换默认值，空数组关闭全部事件。事件选择与投递目标独立。单次收尾命中的多个事件（如自然结束同时命中 `execution, done, endCondition`）合并为一条通知；`lastExecution.notification` 在同一收尾事务内写入本次决策原因（`not-subscribed / disabled / internal-task / desktop-only / delivery-recorded`）与可选 `deliveryId`，后续策略修改不改写历史快照。
 - **IM 互斥目标（v1）**：`current` 为输入简写，落盘前须解析为以下四类之一（旧 `botChannelId` 按唯一归属兼容，未知版本使 Store 只读）：
 
 | 目标类型 | 含义 |
@@ -159,7 +167,7 @@ Goal 是 Session 级状态而非 Task 执行模式：
 
 - Rust 业务与调度：`src-tauri/src/task.rs`、`task_application.rs`、`task_scheduler.rs`、`task_execution.rs`、`task/notification.rs`
 - Legacy 兼容：`src-tauri/src/cron_task/`、`legacy_upgrade.rs`
-- Management API：`/api/task/*`（含评论、Trigger、run-now、turn admitted）及兼容 `/api/cron/*`；Node `/api/admin/task/{start,stop,runs}` 复用 Rust `/api/cron/{run,stop,runs}`
+- Management API 使用 `/api/task/*`（含评论、Trigger、run-now、runs、turn admitted）。`enable` 和 `run` 通过 `/api/task/run` 区分操作。`start`、`stop` 仍使用 `/api/cron/run`、`/api/cron/stop` 兼容路由。
 - CLI：`myagents task ...`（标准入口）、`myagents record ...`（`thought` 为兼容别名）、`myagents cron ...`（仅应用内兼容）
 - Renderer：`src/renderer/components/task-center/`、`useCronTask`（兼容展示 hook）
 
@@ -169,13 +177,7 @@ Goal 是 Session 级状态而非 Task 执行模式：
 
 - **Agent 状态订阅**：`cmd_all_agents_status` 实时数据归 Rust。前端统一复用 `taskCenterStore` 的 `agentStatuses` 切片，`useAgentStatuses` 仅作窄订阅（多个 Chat 共享单次 5 秒轮询与状态变更事件监听，TaskCenter 复用该入口不重复发周期请求）；以递增序号防止慢响应覆盖新状态，最后一个订阅退出时释放监听与定时器。
 - **智能创建与讨论持久化**：App Shell 仅挂载单个 `DispatchTaskDialog`，确认前不写 Task。讨论原始输入由 Rust 写入 `task-discussions/<discussionId>/input.json`（含正文、typed `TASK_DISCUSSION` 范围、必需 Skill 契约与 `clientRequestId`），Tab 仅存 locator 且不从磁盘自动重发；HTTP 回执不代表已落盘，真实用户历史到达后接管恢复，原始文件保留至显式清理。文字 Record 直接携带全文，音频 Record 引用源目录刷新的唯一 `content.md`。
-- **交互式编辑**：`cmd_task_update` 经 `TaskApplication::update_from_editor` 在任务控制锁内提交差量。已启用任务允许改配置，变更调度参数时先校验，落盘后唤醒调度器。调度器在下次执行与截止时间中取较早者唤醒，派发前在锁内复核计划和结束条件。已持久化的待投递事件优先恢复。普通管理入口与 Cron 保留原有更新限制。
+- **交互式编辑**：`cmd_task_update` 经 `TaskApplication::update_from_editor` 在任务控制锁内提交差量。已启用任务允许改配置，变更调度参数时先校验，落盘后唤醒调度器。调度器在下次执行与截止时间中取较早者唤醒，派发前在锁内复核计划和结束条件。已持久化的待投递事件优先恢复。
+- **命令行编辑**。应用内非 Task 轮次的会话可通过 `task update` 修改已启用且空闲的计划，仅限时间和预算。Node 核实来源后设置 `allowWaiting`，Rust 再检查补丁范围和占用。外部 `task update` 不能修改已启用的任务。应用内兼容 `cron update` 在控制锁内校验合并结果，可更新空闲的已启用计划，无需停用再重启。
 - **执行中的保存**：编辑器只保留本地草稿，用户明确保存后才等待执行占用释放，事件触发更新并定时补查。撤回等待不改变任务。未确认终止或命令事件尚未投递时，后端拒绝写入，前端保留草稿。没有持久化的待保存队列。
 - **列表与详情边界**：修改正文时提交完整 `task.md` 和打开时读取的 `expectedPrompt`。锁内校验原文，冲突时保留草稿，任务索引写入失败时尝试恢复原文。`workspaceId + workspacePath` 同锁成对更新，周期字段不得渗入一次性 Task。记录页监听 `record:changed` 刷新内容和转写检索结果，并监听 `task:status-changed` 更新派生任务关联；Task 分桶为只读状态映射；详情路由使用递增代次，确保页面已激活时仍响应新的 Task / Comment 跳转。
-
-
-## 普通任务的计划与结算
-
-`TaskStore` 保留创建键摘要、首次目标、固定绑定策略、待结算请求及最近进度。旧任务没有这些字段，按原会话策略和首轮规则运行。时间、检测条件、会话与预算独立更新。`TaskApplication` 在同一任务控制锁内检查激活、编辑、重派和停止。调度已启用、执行排队、Runtime 接纳与结果送达是不同状态。累计次数扣除已接纳的 AI 轮次，程序检查不扣。新任务主动退出默认关闭。
-
-`task wake` 默认为父任务已订阅事件与 done、blocked、endCondition 的交集。`reschedule` 和 `exit` 用本轮提醒提供的 `--turn`，现有授权路由核对 Sidecar 代次、任务、会话、轮次和调度来源。改约不改正文，不新建定时器。成功结算一起提交目标、进度和消耗。失败、停止和未结算的中断不能据旧请求再派发。

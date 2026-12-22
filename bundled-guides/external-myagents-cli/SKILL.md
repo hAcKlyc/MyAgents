@@ -45,7 +45,7 @@ MyAgents 产品内部还可以管理模型 Provider、MCP/工具、Skill/Plugin�
 已有本地目录 → Workspace Agent → Session start → Session send → Session get
 ```
 
-Task 和 Record 可以在这条链路之外保存更长期的工作意图；Runtime discovery 用来了解当前机器真实支持的环境，并为支持 override 的本地 `session start`、`agent create` 或 `task create-direct` 选择合法值。本地 `session start` 支持一次性覆盖本新 Session 的 `runtime`/`providerId`/`model`/`reasoningEffort`/`permissionMode`（严格受目标 Agent 默认权限天花板约束，且绝不改写目标 Agent 默认配置）；跨设备远端 `session start` 与已有 Session 的后续 `send` 仍继承目标配置，不支持覆盖。
+Task 和 Record 可以在这条链路之外保存更长期的工作意图；Runtime discovery 用来了解当前机器真实支持的环境，并为支持 override 的本地 `session start`、`agent create` 或 `task create` 选择合法值。本地 `session start` 支持一次性覆盖本新 Session 的 `runtime`/`providerId`/`model`/`reasoningEffort`/`permissionMode`（严格受目标 Agent 默认权限天花板约束，且绝不改写目标 Agent 默认配置）；跨设备远端 `session start` 与已有 Session 的后续 `send` 仍继承目标配置，不支持覆盖。
 
 ### 开始调用前
 
@@ -154,7 +154,7 @@ Agent 的注册、Task、Record 与 Runtime discovery 仍操作本机 Host；跨
 <CLI> runtime describe <runtime> --json
 ```
 
-在为支持 override 的本地 `session start`、`agent create` 或 `task create-direct` 选择 runtime/model/permissionMode 前先 describe，不要凭经验硬编码值。`models` 可能为空，例如 builtin 的模型来自 Provider；这不表示 Runtime 不支持模型。外部调用可读取 `agent show` 的未来 Session 默认值，未公开的 Provider 目录或诊断需在 App 内查看，不因响应中的恢复建议而调用非公开命令。跨设备远端 `session start` 仍继承目标 Agent 的配置，不接受临时 override。
+在为支持 override 的本地 `session start`、`agent create` 或 `task create` 选择 runtime/model/permissionMode 前先 describe，不要凭经验硬编码值。`models` 可能为空，例如 builtin 的模型来自 Provider；这不表示 Runtime 不支持模型。外部调用可读取 `agent show` 的未来 Session 默认值，未公开的 Provider 目录或诊断需在 App 内查看，不因响应中的恢复建议而调用非公开命令。跨设备远端 `session start` 仍继承目标 Agent 的配置，不接受临时 override。
 
 ### Session 历史检索、委托与续聊
 
@@ -213,19 +213,24 @@ Agent 的注册、Task、Record 与 Runtime discovery 仍操作本机 Host；跨
 <CLI> task --help
 ```
 
-常用入口：
+以下命令按需选择。预览后不会生成可查询的任务。
 
 ```text
-<CLI> task create-direct --help
+<CLI> task create --help
+<CLI> task create --workspaceId <id> --after 30m --prompt "检查构建42的结果" --idempotency-key build-42 --enable --dry-run --json
+<CLI> task get --workspaceId <id> --idempotency-key build-42 --json
+<CLI> task enable <taskId> --json
 <CLI> task get <taskId> --json
 <CLI> task runs <taskId> --limit 5 --json
 ```
 
-- 外部进程没有“当前 MyAgents Workspace/Session”上下文。`task list` 和 `task create-direct` 至少显式提供 `--workspaceId` 或 `--workspacePath` 之一；MyAgents 会补齐并核对这对 identity。不要用 shell cwd 猜目标。
-- `task get/start/stop/runs/run/rerun/run-now/update/archive/delete` 等精确 Task ID 操作以该 ID 为 selector，不要求附带当前 workspace；`task remove` 是 `task delete` 的显式兼容别名。Cron 命令不是外部公开面。
+- 外部进程没有当前工作区或会话。`task create`、兼容入口 `task create-direct`、`task list` 和按键查询至少提供 `--workspaceId` 或 `--workspacePath` 之一。两者同时提供时必须匹配。
+- 上例只预览，不保存、不占用键。核对后去掉 `--dry-run` 才会保存并启用。省略 `--enable` 只保存待办，稍后用 `task enable` 启用或恢复。若写入回执丢失，用同一调用身份、工作区和原键查询，再决定是否重试。
+- 默认每次新建会话。要延续已有会话，显式传 `--session <sessionId>`。`--every` 默认等满一个间隔，`--first now` 尽快开始。`--max-executions` 限制累计 AI 次数，`--for` 或 `--deadline` 限制时间。
+- 已知 Task ID 时，查询、启停和重新派发无需另传工作区。`task remove` 是 `task delete` 的兼容别名。Cron 命令不对外开放。
 - `task readme` 解释 Task/自动化模型；`task --help` 列出当前公开动作；选定动作后再读该 leaf help。
 - 调度、trigger、checkpoint、运行控制、状态更新、归档和删除等细节都按需发现，不需要预先注入整张命令表。
-- 执行接纳不等于最终成功。使用 `task get` 查看权威状态，使用 `task runs` 查看执行历史。
+- Running 表示已启用。用 `task get` 查看当前执行和下次计划，用 `task runs` 核实 AI 接纳与结果。重新派发保留已用次数。
 - 删除等不可逆动作前，核对准确目标并取得用户授权；已有明确授权时不重复确认。
 
 ### Record：轻量记录

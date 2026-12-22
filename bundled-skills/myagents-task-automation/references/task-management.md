@@ -12,7 +12,7 @@ myagents task stop <taskId> --if-waiting --json
 myagents task rerun <taskId> --after 20m --remaining 2 --for 2h --json
 ```
 
-应用内可直接改等待中计划的时间和预算。正在检测、执行或验收时先查状态。`--if-waiting` 保护已开始的工作，普通 `stop` 会请求中断。`stop_failed` 先重试停止。只撤销核实过的同一委托。
+应用内非 Task 轮次的对话可直接改等待中计划的时间和预算。`rerun` 保留消耗和未修改的限制。正在检测、执行或验收时先查状态。`--if-waiting` 保护已开始的工作，普通 `stop` 会请求中断。`stop_failed` 先重试停止。只撤销核实过的同一委托。
 
 `--remaining 2` 将总数设为已用加二。`--clear-max-executions` 和 `--clear-deadline` 只能在授权下使用。清除 Runtime、Provider 或 MCP 覆盖分别用 `--clearRuntimeOverride`、`--clearProviderOverride`、`--clearMcpOverride`。省略保留，MCP 空列表表示关闭。通知排障见 [通知](notification.md)。
 
@@ -33,7 +33,7 @@ myagents task delete <taskId>            # 须有明确删除授权，已有授�
 
 `runs` 的 `admitted:true` 表示 AI 已接纳，失败和叫停也会计数。`false` 表示未接纳。旧记录或接纳未知时可能缺失，先用 `get` 核实在途占用。`decision` 记录本轮改约或退出的结算结果。
 
-`check-now` 会提交真实 MyAgents 状态。部署前不提交 MyAgents 状态的验证使用 `trigger test`（脚本自身副作用仍真实发生）。`run-now` 不改变 schedule anchor 或 Detector checkpoint。
+`check-now` 会提交真实 MyAgents 状态。部署前不提交 MyAgents 状态的验证使用 `trigger test`（脚本自身副作用仍真实发生）。`run-now` 不移动调度锚点或改写检测进度。手动触发的 AI 同样消耗次数，耗尽额度可能结束已启用的计划。已停止的计划仍保持停止。
 
 `archive` 是用户可以恢复的归档操作。`delete` 会立即停止调度、清理检测状态及待激活事件，并从产品中不可恢复地移除 Task。内部保留防止旧 Cron 重新迁移的记录与审计。没有 30 天恢复承诺，也没有 undelete 命令。两者都不会越权清理工作区脚本、脚本数据库或外部状态。
 

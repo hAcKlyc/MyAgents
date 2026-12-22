@@ -130,7 +130,7 @@ myagents task trigger test --spec-file trigger.test-failure.json \
 
 ## 运行故障
 
-进程非零退出、timeout、输出超限、非 UTF-8、非法 JSON、strict schema 或状态持久化失败都属于 failure，不是第三种业务 decision。failure 不唤醒 AI：recurring Task 有界退避，连续 3 次失败后进入 Blocked；once/scheduled failure 立即 Blocked。
+进程非零退出、timeout、输出超限、非 UTF-8、非法 JSON、strict schema 或状态持久化失败都属于 failure，不是第三种业务 decision。failure 不唤醒 AI：recurring Task 有界退避，连续第 5 次可重试失败后进入 Blocked；once/scheduled failure 立即 Blocked。
 
 用下面的权威状态诊断：
 

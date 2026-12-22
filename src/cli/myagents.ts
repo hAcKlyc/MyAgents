@@ -538,19 +538,18 @@ Examples:
   myagents task runs <taskId> --limit 5
   myagents task exit --turn <turn> --reason "goal achieved" # only inside an eligible Task run
   myagents task run-now <taskId>        # bypass Detector; does not change checkpoint
-  myagents task rerun <taskId>
+  myagents task rerun <taskId>          # keep used runs and unchanged limits
   myagents task trigger validate --spec-file trigger.json
   myagents task trigger test <taskId> --expect quiet|activate
     # Test does not commit MyAgents checkpoint/Activation state, but the local
     # command really runs and its own external side effects are not rolled back.
   myagents task check-now <taskId>
   myagents task reset-checkpoint <taskId>
-  myagents task create-direct --name "review PR" \\
-      --taskMdContent "Review this PR and verify the acceptance criteria" \\
-      --runtime codex --model gpt-5.2 --permissionMode full-auto
+  myagents task create --now --prompt-file review.md --runtime codex --json
+    # This saves a Todo. Add --enable to start it.
     # Per-task runtime/model/permissionMode overrides — consult
     #   myagents runtime list  +  myagents runtime describe <runtime>
-    # before choosing values. Omit any flag to inherit the agent workspace default.
+    # before choosing values. Check the saved plan and permission mode before enabling.
   myagents task create-attached --name "Space Issue #123" \\
       --workspaceId proj --workspacePath /path/to/proj \\
       --taskMdContent-file task.md --source space-issue --sourceIssueId iss_123

@@ -4140,7 +4140,7 @@ Examples:
 
 Why this exists:
   'runtime describe' is the command to consult BEFORE choosing values for
-  'task create-direct --runtime / --model / --permissionMode'. The help text
+  'task create --runtime / --model / --permissionMode'. The help text
   for those flags intentionally does NOT list models or modes — values depend
   on which CLI you have installed and are dynamic. Use this command instead.`,
 
@@ -4625,7 +4625,7 @@ Commands:
   get ID|--idempotency-key KEY    Task metadata + .task/ doc paths
   comments <taskId>               Read Task comments
   comment <taskId> --body-file <path>  Publish a comment from this Session
-  create-direct <name>            Create a task (--taskMdFile preferred)
+  create-direct <name>            Legacy creation syntax (--taskMdFile preferred)
   create-attached                 Create a running task attached to the current AI session
   update <taskId>                 Patch task fields (schedule / notification /
                                   prompt / overrides). In-app waiting plans allow time and budget edits.
@@ -4650,7 +4650,7 @@ Commands:
   archive <taskId>                User-only recoverable long-lived archive state
   delete <taskId>                 Irreversible product deletion (alias: remove)
 
-Options for create and wake:
+Options for create and wake (wake accepts only --after or --at and always targets this session):
   --prompt TEXT or --prompt-file PATH. Omit --name to use the first line (32 characters).
   --idempotency-key KEY protects creation retries. Preview does not reserve the key.
   create defaults to --session new. --session current or ID fixes the execution target.
@@ -4681,8 +4681,8 @@ Compatibility options for 'create-direct':
   --sourceRecordId     Link back to the originating Record
 
 End conditions for scheduled/recurring Task creation:
-  --deadline 2026-08-31T23:59:00+08:00  Stop starting AI turns after this instant
-  --maxExecutions <n>                    Cap settled AI turns; quiet checks do not count
+  --deadline <ISO-with-offset>          Stop starting AI turns after this instant
+  --maxExecutions <n>                    Count admitted AI turns, including failures and stops. Quiet checks do not count.
   --aiCanExit true|false                 Allow the Task AI to call 'task exit'
 
 Scheduling (choose one clock, no fallback interval):
@@ -4692,7 +4692,7 @@ Scheduling (choose one clock, no fallback interval):
   --cronExpression "0 */3 * * *"   Cron expression (recurring, cannot combine with interval)
   --cronTimezone Asia/Shanghai     IANA tz id for cronExpression; create-direct
                                   defaults to local timezone when omitted
-  --dispatchAt 2026-06-01T09:00:00+08:00  Epoch-ms or ISO 8601 (scheduled mode;
+  --dispatchAt <time>                     Epoch-ms or ISO 8601 (scheduled mode;
                                           offset/Z required; offset MUST be
                                           +HH:MM, not +HH)
 
@@ -4707,7 +4707,7 @@ Task notifications:
   --notificationPrimarySession true|false Send Task results to the Agent assistant workspace’s main chat. Defaults on for new Tasks in an Agent assistant workspace, unless inherited from a Task in that workspace. Omit on update to keep the saved setting.
   --notificationEvents <comma-separated events>  Optional filter; explicit lists replace the default/inherited events; [] subscribes to none
   For ordinary delegation without a parent Task, omit --notificationEvents to receive every successful/failed AI execution result through enabled notification targets.
-  On create, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
+  For task create and create-direct, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
   Events:
     execution     Every AI execution settles, successfully or unsuccessfully, including each recurring run
     done          Task enters done, including natural/end-condition completion and manual completion; recurring runs need not finish the Task
@@ -4717,18 +4717,20 @@ Task notifications:
     verifying     Task enters verifying (not subscribed by default)
   Use execution for every AI execution result, or done,blocked for Task completion/blocking only. State and end-condition events may coexist; multiple matches in one settlement produce one notification.
   Legacy --notificationBotChannelId/--notificationBotThread remain accepted; thread was never used as an exact destination. Do not mix old and new target flags.
-  Inspect data.receipt.notification using task create-direct/get/run/rerun --json: destination.events/executionResultsSubscribed describe the current filter; configured only describes the address.
+  Inspect data.receipt.notification using task get ID --json: destination.events/executionResultsSubscribed describe the current filter; configured only describes the address.
   lastExecutionDecision records the last execution's events, subscribedEvents, reason and optional deliveryId; null means no execution decision is available (not yet executed or an older execution without a decision). not-subscribed/disabled/internal-task explain a missing IM delivery; desktop-only plans a desktop notification; delivery-recorded links to notificationDeliveries for progress (handed-off means Session admission, not IM sent).
   task notification <taskId> --deliveryId <id> --action retry|resend|cancel
   retry never repeats a sent/unknown notification; resend explicitly accepts possible duplicates. Neither reruns the business Task.
 
-Per-task RUNTIME overrides (all optional; omit to inherit workspace defaults):
+Per-task RUNTIME overrides for new sessions:
+  A fixed session keeps its runtime, provider, model and MCP settings.
+  Its permission mode can be restricted within the caller and target limits.
   --runtime            Override runtime (${RUNTIMES_ENUM_LINE})
                        See: myagents runtime list
-  --providerId         Override builtin provider; must be paired with --model
+  --providerId         A provider override must be paired with --model
   --model              Override model — values depend on runtime
                        See: myagents runtime describe <runtime>
-  --permissionMode     Override permission mode — values depend on runtime
+  --permissionMode     Set the per-run permission mode for the target runtime
                        See: myagents runtime describe <runtime>
   --runtimeConfig      JSON string for runtime-specific extra config
   --mcpEnabledServers  Comma-separated MCP ids; "" means explicit no MCP
@@ -4758,7 +4760,7 @@ Options for 'update' <taskId>:
     --clearRuntimeOverride    Reset runtime + runtimeConfig to follow Agent
     --clearMcpOverride        Reset MCP override to follow Agent
     --clear-trigger           Restore the effective always Detector
-  In-app waiting Tasks permit time and limit edits. Stop before other changes. Verifying is busy.
+  In an ordinary in-app conversation, only time and budget can change on an enabled, idle plan. Busy or verifying Tasks reject edits.
   Notification semantics: --notification* flags MERGE with the existing
   config (CLI sends only provided fields; the Task owner merges them under
   its authoritative write lock). So
@@ -4783,20 +4785,15 @@ Output:
 
 Examples:
   myagents task list --query "review" --limit 20
-  myagents task create-direct --name "review PR" \\
-      --taskMdContent "Review the latest PR and verify the acceptance criteria" \\
-      --runtime codex --model gpt-5.2 --permissionMode full-auto
-  # Recurring + IM push — was GUI-only before issue #205
-  myagents task create-direct --name "issue triage" \\
-      --taskMdFile /tmp/triage-prompt.md \\
-      --executionMode recurring --intervalMinutes 180 \\
-      --notificationBotChannelId feishu_main
+  myagents task wake --after 20m --prompt "Check build 42 here" --json
+  myagents task create --now --prompt-file review.md --json
+  myagents task create --every 3h --prompt-file triage.md --enable --dry-run --json
   myagents task create-attached --name "Space Issue #123" \\
       --workspaceId my-proj --workspacePath /path/to/my-proj \\
       --taskMdContent-file task.md --source space-issue --sourceIssueId iss_123
   myagents task enable t_abc123
   myagents task run-now t_abc123  # force AI without running Detector
-  myagents task update t_abc123 --intervalMinutes 240   # change cadence after the fact
+  myagents task update t_abc123 --every 4h --json
   myagents task update-status t_abc123 done --message "shipped in v0.1.70"
 
 Related:
@@ -4914,9 +4911,9 @@ Related:
       TASK_EDIT_HELP + '\n  --session new|current|ID, --prompt TEXT or --prompt-file PATH.\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride\n  --notificationPrimarySession true|false Set main chat delivery (omit to keep the saved setting)',
     mutation: 'In-app time and budget edits can move a waiting plan. Execution or verification in progress rejects edits.',
     output: 'Authoritative updated Task and docs.',
-    example: 'myagents task update <taskId> --intervalMinutes 30 --json',
+    example: 'myagents task update <taskId> --every 30m --json',
     recovery:
-      'Stop first when a running Task must be edited; inspect task get after failure.',
+      'Inspect task get first. For changes beyond time and budget, stop only when authorized to interrupt.',
   }),
 
   'task/run': taskLeafHelp({
@@ -4952,9 +4949,9 @@ Related:
 
   'task/rerun': taskLeafHelp({
     usage: 'myagents task rerun <taskId> — Re-dispatch a terminal Task',
-    when: 'When blocked, stopped, done, or archived work should start again from Todo.',
+    when: 'When an eligible blocked, stopped, done or archived Task should run again.',
     effect:
-      'Writes the audited rerun transition and arms the same Task scheduler.',
+      'Re-enables the same Task. Keeps used runs and unchanged limits.',
     options:
       TASK_EDIT_HELP,
     mutation:
@@ -5049,8 +5046,8 @@ Related:
 
   'task/exit': taskLeafHelp({
     usage:
-      'myagents task exit --turn <turn> --reason <text> — End the currently executing eligible Task',
-    when: 'Only from inside that Task run when aiCanExit is enabled and the recurring goal is genuinely finished.',
+      'myagents task exit --turn <turn> --reason <text> — Request completion of this Task',
+    when: 'Only from inside that Task run when aiCanExit is enabled and the goal is genuinely finished.',
     effect: 'Requests terminal settlement for the active Task-owned turn.',
     options: 'Copy --turn from this reminder and give a concise --reason.',
     mutation:
@@ -5068,7 +5065,7 @@ Related:
     options:
       '  <taskId>             Required running or stopped ordinary Task id\n  --json               Machine-readable admission result',
     mutation:
-      'Starts AI asynchronously; schedule anchor and Detector checkpoint are unchanged.',
+      'An admitted run consumes budget and can finish an enabled plan. The schedule anchor and Detector checkpoint stay unchanged.',
     output:
       'Admission data including taskId and sessionId. It is not a terminal execution receipt.',
     example: 'myagents task run-now <taskId> --json',
@@ -7304,12 +7301,9 @@ function enrichTaskCreateResponse(
 }
 
 /**
- * Patch a Task's fields after creation. Rust handler reuses `TaskStore::update`,
- * which is rejected on Running/Verifying tasks and projects schedule /
- * notification / override changes back to the linked CronTask. The CLI accepts
- * the same flag set as `task create-direct`, and the same override validator
- * runs first so a bad `--runtime` / `--model` / `--permissionMode` is caught
- * before serde would silently drop it.
+ * Validate edits against the existing Task. A verified in-app conversation
+ * can change only time and budget on an enabled, idle plan. Rust checks the
+ * patch scope and live execution again under the Task control lock.
  *
  * The payload's `id` field is required by Rust (`TaskUpdateInput.id`); CLI
  * promotes the positional `taskId` into `id` so callers don't have to know
@@ -7665,7 +7659,7 @@ CANONICAL COMMANDS
   start <taskId>                    Legacy resume command for Stopped
   stop <taskId>                     Pause schedule and stop active execution
   runs <taskId> [--limit N]         Read attempts. admitted confirms AI usage. decision shows each settled request.
-  run-now <taskId>                  Bypass Detector; does not change schedule/checkpoint
+  run-now <taskId>                  Bypass Detector. Uses AI budget and preserves the schedule anchor and checkpoint.
   check-now <taskId>                Real Detector check; commits state and may activate AI
   trigger validate/test ...         Validate without committing MyAgents state
   reset-checkpoint <taskId>         Clear only platform-managed Detector checkpoint
@@ -7747,8 +7741,8 @@ COMMANDS
   start <taskId>                  Enable scheduled task (resume from stopped).
                                   Does not bypass schedule/Detector; an overdue
                                   interval anchor may make the next tick near now.
-  run-now <taskId>                Fire one execution immediately without
-                                  changing the task's schedule or status.
+  run-now <taskId>                Request one AI run without moving the schedule anchor.
+                                  It counts toward the limit and can finish an enabled plan.
   stop <taskId>                   Pause a running task
   remove <taskId>                 Delete a task
   update <taskId> OPTIONS         Change name / prompt / schedule
@@ -7840,7 +7834,8 @@ EXIT FROM INSIDE A TASK
   If you are currently running as a scheduled Task AND the task creator enabled
   "Allow AI to exit", call:
     myagents task exit --turn <turn> --reason "goal achieved"
-  to mark the task complete and stop future executions.
+  Copy --turn from this run’s reminder. Completion takes effect only after
+  the run succeeds. Check task get for the settled decision.
 
 DO NOT
   Use system cron / crontab / at / launchctl — they can't see MyAgents state.

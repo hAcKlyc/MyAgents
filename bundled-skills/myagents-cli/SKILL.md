@@ -181,7 +181,7 @@ myagents diagnose runtime dsh                           # 资源校验、当前�
 ```
 
 **何时用：**
-- 在跑 `task create-direct --runtime X --model Y --permissionMode Z` **之前**先 `runtime describe X` 把合法值查清楚——`--help` 只列 flag，值靠这俩命令现场查，不会因为文档漂移而错
+- 在为独立任务指定 `--runtime X --model Y --permissionMode Z` 之前先用 `runtime describe X` 核对合法值。
 - "我装了哪些 Agent CLI" → `runtime list`
 - 用户问"codex 支持什么 model" → `runtime describe codex`
 - 「@oai/artifact-tool 我从终端能调用、MyAgents 里就不行」/「Codex MCP 在 MyAgents 里看不到」/「Codex 是不是用错代理了」→ `runtime diagnose codex`。它 spawn 一个临时 codex app-server，跑 `getAuthStatus` / `experimentalFeature/list` / `mcpServerStatus/list` / `app/list` 四个 RPC，把 Codex 自己看到的状态原样吐出来，省得猜。effectiveEnv 节里能看到 MyAgents 注入的代理是不是真到了子进程，feature flag 是不是真生效。
@@ -286,17 +286,13 @@ myagents record create --content-file <abs-path>        # 内容含多行 / CJK 
 myagents task list [--status X --tag X --query X --limit N --includeDeleted]
                                                         # 默认当前 workspace；JSON 是紧凑投影
 myagents task get <taskId>                              # 详情 + statusHistory + 各 .md 文档路径
-myagents task create-direct --name "..." \
-    [--taskMdFile <path> | --taskMdContent "..."] \
-    [--runtime X --providerId X --model X --permissionMode X --runtimeConfig <jsonStr> --mcpEnabledServers a,b] \
-    [--executor agent --executionMode once --runMode X --tags x,y --sourceRecordId X]
-                                                        # 从完整 task.md 物化普通任务（当前 workspace 可自动继承）
+# 只保存待办。派发记录可加 --sourceRecordId X
+myagents task create --now --prompt-file report.md --json
+myagents task enable <taskId>                           # 启用或恢复，保留累计次数
 myagents task comments <taskId> [--limit 50 --before <cursor>]
                                                         # 读取本地线性评论时间线
 myagents task comment [<taskId>] --body-file <path> [--reply-to <commentId>]
                                                         # Agent 显式写回本地 Task；执行上下文可继承 taskId
-myagents task run <taskId>                              # 按原计划启用 Todo
-myagents task start <taskId>                            # 按保留 anchor 恢复，以 nextExecutionAt 为准
 myagents task stop <taskId>                             # 暂停 schedule 并停止活跃执行
 myagents task runs <taskId> [--limit N]                 # 查看最近 AI 执行历史
 myagents task exit --turn <turn> --reason "目标已完成" --json  # 仅按本轮提醒
@@ -308,13 +304,13 @@ myagents task archive <taskId> [--message "..."]        # 归档（仅用户可�
 myagents task delete <taskId>                           # 不可恢复地移出产品使用；不删工作区脚本
 ```
 
-`create-direct` 和 `task list` 正常会继承当前 workspace，不需要先枚举 Agent 再手工拼 `workspaceId/path`；只有明确跨 workspace 时才传两者。`myagents agent current --json` 是紧凑诊断入口，不是 happy path 前置步骤。
+应用内 `task create` 和 `task list` 默认使用当前工作区。明确跨工作区时再指定目标。`myagents agent current --json` 用于诊断，无需每次先查。
 
-创建 scheduled/recurring Task 可用 `--deadline <ISO-8601-with-offset>`、`--maxExecutions <正整数>`、`--aiCanExit true|false` 设置结束条件；quiet Detector 检查不消耗 maxExecutions。固定 interval 第一次 `run` 默认约 2 秒后产生首次 tick；要延后首次机会时传 `--startAt <ISO-8601-with-offset>`。Cron 等下一个墙钟点，scheduled 等 `dispatchAt`。
+定时单次和周期任务可用 `--for` 或 `--deadline` 限制时间，用 `--max-executions <正整数>` 限制累计 AI 次数。静默检测不计次。`--ai-can-exit` 默认关闭。`--every` 默认等满一个间隔，`--first now` 尽快开始，`--first-at` 指定首次时间。旧 `create-direct --intervalMinutes` 省略 `--startAt` 时才默认尽快开始。
 
-`task update` 不接受启用中或验收中的任务。桌面任务编辑器可对启用中的任务等待本轮结束再保存。新建与修改普通任务时，`--notificationPrimarySession true|false` 独立于桌面和 IM 通知，仅 Agent 助理工作区可开启。权限策略按轮应用，未指定时采用目标运行环境的最大权限。运行环境、供应商、模型与 MCP 覆盖用于初始化新会话，复用已有会话要核对其快照。
+应用内普通对话可用 `task update` 修改等待中计划的时间和预算。正在执行、检测或验收时先查状态。桌面编辑器支持等待本轮结束再保存。`--notificationPrimarySession true|false` 独立于桌面和 IM 通知，仅 Agent 助理工作区可开启。
 
-**任务级 runtime/provider/model/permissionMode 覆盖**：`create-direct` 支持仅对该任务生效的覆盖 flag，**不会改 Agent 工作区默认**。典型场景："实现用 Claude Code、review 用 Codex" → 创两个任务，`--runtime` 不一样，工作区配置不变。
+固定已有会话时沿用其配置，权限受来源与目标约束。独立任务可在创建时指定下列覆盖，不会修改工作区默认设置。未指定权限时可能使用目标运行环境的最大权限。
 
 | Flag | 语义 |
 |------|------|
@@ -332,12 +328,12 @@ myagents task delete <taskId>                           # 不可恢复地移出�
 **何时用：**
 - "看我还有啥没做完的" → `task list --status running` / `task list`
 - "把这条记录派发出去" → 先将完整任务上下文写入 `task.md`，再用 `task create --now --prompt-file ... --sourceRecordId <id>` 保存，用户确认启用才加 `--enable`
-- "创个 review PR 的任务用 codex" → 先 `runtime describe codex`，再 `task create-direct ... --runtime codex --model <现场模型> --permissionMode <现场权限模式>`
+- "创个 review PR 的任务用 codex" → 先 `runtime describe codex`，再 `task create --now --prompt-file review.md --runtime codex --model <现场模型> --permissionMode <现场权限模式>`
 - "任务过程中我开了个新对话登记一下" → `task append-session <taskId> <sessionId>`
 - "把重要结果回复到本地任务" → 将正文写入文件，再用 `task comment <taskId> --body-file ...`；普通 assistant 输出不会自动复制到 Task
 - 正在执行 Task turn 时可以省略 `<taskId>`，Sidecar 会从当前 Session 的精确 Task 上下文解析；收到用户 Task 评论后的后续 turn 应使用隐藏提醒里给出的显式 `<taskId>`，不得猜测
-- "标记完成" → `task update-status <taskId> done --message "..."`
-- "重新跑一遍" → `task rerun <taskId>`
+- 用户要求登记任务状态且转换合法时可用 `task update-status`。当前调度轮次按提醒申请退出，不用手动改状态代替结算。
+- "重新跑一遍" → `task rerun <taskId>`，保留已用次数，过期或耗尽时先核对新的时间和预算
 - `task list --json` 只返回紧凑发现字段和 `sessionCount`，不会展开历史 `sessionIds`；拿到 ID 后用 `task get` 读取完整状态与各 `.md` 文档路径
 
 **验证与恢复**：CLI 在转发给 Rust 前会前置校验 `--runtime` / `--model` / `--permissionMode`，不合法直接拒绝并带 `→ Run: myagents runtime describe <rt>` 指引；输出会打印 `overridesRequested` vs `overridden`，传了 override 但没落到持久化态会明确提示 drift。

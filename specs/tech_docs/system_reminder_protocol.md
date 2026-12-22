@@ -77,7 +77,8 @@ Space IssueDelivery 在本协议的通用外层之内拥有独立的 Registered 
 
 补充说明：
 
-- **command Trigger 激活事件**：命中时仍使用兼容标签 `<CRON_TASK>`，并在隐藏段内追加 `<activation-event>`（仅含事件 ID/类型/时间、原因码与不可信 handoff 数据）。Detector checkpoint、`stderr`、命令路径和框架错误永不进入 Session；外部 handoff 必须做 XML 转义并标注为不可信数据，不得覆盖 `task.md` 或 Session 配置。普通 `always` Task 保持原有结构。
+- **调度轮次的操作范围**。`<CRON_TASK>` 携带本轮适用的时间、次数、截止和最近改约进度。进度只作证据。允许改约或主动退出时给出含 `--turn` 的完整命令。宿主校验当前执行身份，历史提醒和普通输出均不能授权。申请与生效条件见[任务调度与结算](task_center.md#23-scheduled-tick-与-run-now)。
+- **command Trigger 激活事件**：命中时仍使用兼容标签 `<CRON_TASK>`，并在隐藏段内追加 `<activation-event>`（仅含事件 ID/类型/时间、原因码与不可信 handoff 数据）。Detector checkpoint、`stderr`、命令路径和框架错误永不进入 Session；外部 handoff 必须做 XML 转义并标注为不可信数据，不得覆盖 `task.md` 或 Session 配置。`always` 不携带激活事件。
 - **`TASK_COMMENT` 与 `myagents-space-issue` 隔离**：前者固定回复到本地 `myagents task comment`，后者固定回复到云端 Issue 命令；即便两者进入同一个 Attached Task Session，也禁止互改来源、自动镜像或双写。
 - **纯内部维护入口**：普通 Heartbeat（`src/server/index.ts` 的纯 `<HEARTBEAT>`）、内存维护（纯 `<MEMORY_UPDATE>`）以及 `src/server/utils/watchdog-auto-resume.ts`（无 badge 标签）均无可见正文，前端不渲染用户气泡，不得当作用户可见模板复用。
 
@@ -208,8 +209,3 @@ Chat 的结构化 `desktopQuery.sessionQuotes` 是引用事实来源。`prepareD
 - 若影响标题、预览或跳转，补充对应 helper 单元测试。
 
 参考回归套件：`src/server/session-engine/task-notification.unit.test.ts`、`src/server/inbox/session-event.unit.test.ts`、`src/server/utils/cron-event-relay.unit.test.ts`、`src/renderer/components/Message.proseContext.test.tsx`、`src/shared/channelContext.test.ts`。
-
-
-## 调度轮次的操作范围
-
-`CRON_TASK` 描述本轮时间、剩余次数、截止和最近一次成功改约提供的进度。进度只作证据。本轮允许改约或主动退出时带上完整命令，`--turn` 只能用于当前执行。普通输出、历史提醒和完成标记无法授权退出。

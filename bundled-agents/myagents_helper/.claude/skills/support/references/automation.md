@@ -11,7 +11,9 @@
 - Goal Mode 属于当前 Session，会复用该 Session 持续推进；它不是 Task Center Task，也不是 Cloud Space Goal。
 - Goal、Task、Agent Channel、Tab 和 Background Completion 可以分别持有同一 Session Sidecar。没有可见 Tab 不等于执行一定应停止。
 - 长期记忆维护可由隐藏的系统 Task 触发，普通 Task 列表不一定展示这些内部维护行。
-- `task run` 启用待办，`start` 恢复已停止的调度，`rerun` 重新派发。是否立即执行取决于计划。`run-now` 强制一次 AI 执行。上述操作都会改变现场，不用于查状态。
+- 先用 `task get` 区分计划已启用、排队、接纳和结算，再用 `task runs` 核实每次尝试。静默检查不消耗 AI 次数。接纳后失败或叫停仍计次。改约或退出返回 `pending_settlement` 时尚未生效。
+- `task enable` 启用或恢复，`rerun` 重新派发并保留消耗。`check-now` 提交真实检查，`run-now` 绕过检测并请求一次 AI 执行。这些命令都会改变现场，排障时不要用来查状态。
+- 用户说“没有回来”时，核对绑定会话 ID、应用是否在线、下次时间、检测结果和预算。`task wake` 固定发起会话，在小助理这里重建会指向错误的会话。
 
 ## Task / Cron 取证
 
@@ -37,14 +39,14 @@ node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-
 - schedule 合法但应用重启后不再触发：重点查 Task scheduler 重建与 Task 当前状态。
 - 外部 Runtime 执行失败：带上 `runtimeSource` 转 `runtime.md`。
 - 执行配置错位时先查本次是否创建了执行会话。已有会话沿用自身运行环境、模型和 MCP。任务权限另按轮次判断。
-- GUI 能编辑已启用任务，执行或检查中保存需保持面板打开，等待本轮结束。CLI 的 `task update` 仍拒绝 running/verifying，不为测试保存而停止任务。
+- GUI 能编辑已启用任务，执行或检查中保存需保持面板打开，等待本轮结束。应用内普通对话可用 `task update` 修改已启用且空闲计划的时间和预算。外部 CLI 不可修改已启用的计划。执行、检查或验收中不能通过该命令保存。不要为测试保存而停止任务。
 - 未收到结果时先查订阅事件、桌面、IM 目标与「投送到主对话」各自开关。区分未订阅、提交投递、目标会话已接纳和平台真正送达。仅投主对话不会自动同步 IM。投递异常查通知记录，未知或部分发送不要自动重发，重试通知无需重跑任务。
 
-手动执行会调用工具，可能计费或产生外部副作用。说明影响并取得明确确认后，按任务状态和精确帮助选择一条命令。`task run-now` 对 running 或 stopped 的普通任务跳过检测，直接请求一次 AI 执行，不能据此验证定时器或检测条件。
+以下操作可能计费或产生外部副作用，仅在已有明确授权时使用。`run-now` 对 running 或 stopped 请求一次 AI 执行，跳过检测，不能用于验证定时器。`enable` 和 `rerun` 按计划调度，不保证立即执行。
 
 ```bash
 myagents task run-now <task-id>
-myagents task run <task-id>
+myagents task enable <task-id>
 myagents task rerun <task-id>
 ```
 

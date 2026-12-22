@@ -198,7 +198,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 
 | 入口 | 状态归属与执行边界 |
 | --- | --- |
-| [Task](./tech_docs/task_center.md) | `TaskApplication` 编排任务，`TaskSchedulerController` 重建调度并跟踪执行。任务启用和轮次运行是两个状态。停止时按 `queueId` 确认终态后释放持有标记 |
+| [Task](./tech_docs/task_center.md) | `TaskApplication` 编排任务，`TaskStore` 持久化计划、预算消耗和本轮决定，`TaskSchedulerController` 重建调度并跟踪执行。启用计划、排队、`SessionEngine` 接纳和结果送达各自确认。停止时按 `queueId` 确认终态后释放持有标记 |
 | [会话 Goal](./tech_docs/session_architecture.md#51-goal) | Rust `SessionGoalManager` 与 Node 编排器协作，管理会话目标、续跑、截止时间和当前轮次保护。Goal 不创建 Task |
 | [IM 渠道](./tech_docs/im_integration_architecture.md) | Rust 管理连接、绑定和投递。Agent 助理的主对话指针与私聊绑定写入 `config.json`，桌面、已绑定私聊与 Heartbeat 共享该会话。渠道在线、是否绑定及会话运行状态相互独立 |
 | [Team AI](./tech_docs/im_integration_architecture.md#team-ai-管理投影) | Project 标记工作区用途，Rust 持久化聊天专属配置。兼容修改通过会话接口同步，不能反向覆盖共享 Agent 默认值 |

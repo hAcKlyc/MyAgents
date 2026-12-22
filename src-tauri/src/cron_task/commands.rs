@@ -205,7 +205,7 @@ pub async fn cmd_get_cron_runs(
 }
 
 /// Update editable fields of a cron task (name, prompt, schedule, endConditions)
-/// If the task is running, it will be stopped, updated, and restarted.
+/// Enabled plans can be edited while idle. A busy execution blocks the edit.
 #[tauri::command]
 pub async fn cmd_update_cron_task_fields(
     app_handle: tauri::AppHandle,
@@ -222,11 +222,7 @@ pub async fn cmd_update_cron_task_fields(
     delivery: Option<CronDelivery>,
     clear_delivery: Option<bool>,
 ) -> Result<CronTask, String> {
-    // Delegate to the single-source-of-truth implementation in
-    // `update_task_fields`. It handles the stop→apply→restart bounce
-    // uniformly for every caller (Tauri command + Task Center projection),
-    // so changing a running cron's schedule through any surface takes effect
-    // immediately.
+    // The manager validates and applies the patch under the Task control lock.
     let manager = get_cron_task_manager();
     get_ordinary_cron_task(manager, &task_id).await?;
     let mut patch = serde_json::Map::new();
