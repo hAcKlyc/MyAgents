@@ -238,6 +238,8 @@ export interface TabContextValue extends TabState {
     sendMessage: (text: string, images?: ImageAttachment[], permissionMode?: PermissionMode, model?: string, providerEnv?: ChatProviderEnv, isCron?: boolean, reasoningEffort?: string, providerRoute?: ProviderRoute, requiredSystemSkill?: ProductSystemSkillRequirement, asyncQuestionReply?: AsyncQuestionReply, agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[], primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext, retryFailedMessageId?: string, clientRequestId?: string, onSubmitted?: () => void, sessionQuotes?: import("../../shared/sessionQuotes").SessionQuote[]) => Promise<boolean>;
     stopResponse: () => Promise<{ success: boolean; alreadyStopped: boolean }>;
     retryCurrentSessionRestore: (targetMessageId?: string) => Promise<CurrentSessionRestoreResult>;
+    /** Read the live restore and transport gates before starting a history page. */
+    canLoadHistoryPage: () => boolean;
     /** Prepend the next page of older messages. Safe to call repeatedly — guarded internally. */
     loadOlderMessages: (options?: LoadOlderMessagesOptions) => Promise<void>;
     resetSession: (options: { open: OpenPublishedSession; prepare: PrepareNewDesktopSession }) => Promise<boolean>;
@@ -328,6 +330,7 @@ const defaultContextValue: TabContextValue = {
     sendMessage: async () => false,
     stopResponse: async () => ({ success: false, alreadyStopped: true }),
     retryCurrentSessionRestore: async () => ({ restored: false, targetMessagePresent: null }),
+    canLoadHistoryPage: () => false,
     loadOlderMessages: async () => { },
     resetSession: async () => false,
     adoptMigratedSession: async () => false,

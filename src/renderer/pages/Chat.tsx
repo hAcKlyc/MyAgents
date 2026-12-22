@@ -729,6 +729,7 @@ export default function Chat({
     hasMoreBefore,
     olderPageFailed,
     historyTrace,
+    canLoadHistoryPage,
     loadOlderMessages,
     isLoading,
     getQueryElapsedSeconds,
@@ -4339,7 +4340,7 @@ export default function Chat({
   useHistoryNavigation({
     sessionId, active: isActive, loading: isSessionLoading,
     controller: chatScrollController, messages: chatScrollModel.data,
-    setReader: page => {readIntent.current++; setReading(page);}, loadOlderMessages,
+    setReader: page => {readIntent.current++; setReading(page);}, canLoadHistoryPage, loadOlderMessages,
     onFailure: () => toastRef.current.warning(t('app:historyOverlay.notLocated')),
   });
   function turnHistoryPage(cursor:'before'|'after') {

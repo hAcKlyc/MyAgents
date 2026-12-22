@@ -1362,18 +1362,21 @@ describe('TabProvider session activity ownership', () => {
     });
     render(<TabProvider tabId="disconnect" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><PagingProbe /></TabProvider>);
     await waitFor(() => expect(tab.hasMoreBefore).toBe(true));
+    expect(tab.canLoadHistoryPage()).toBe(true);
     await act(() => tab.loadOlderMessages({ action: 'prefetch' }));
     const call = tauriHarness.proxyFetch.mock.calls.find(([url]) => String(url).includes('&before='));
     const signal = call?.[1]?.signal;
     expect(signal?.aborted).toBe(false);
     if (path === 'explicit disconnect') {
       act(() => sseHarness.state.statusHandler?.('disconnected'));
+      expect(tab.canLoadHistoryPage()).toBe(false);
       await act(() => tab.loadOlderMessages());
       expect(pageRequests).toBe(1);
     } else {
       sseHarness.state.generation++;
     }
     act(() => sseHarness.state.statusHandler?.('connected'));
+    expect(tab.canLoadHistoryPage()).toBe(true);
     expect(signal?.aborted).toBe(true);
     await act(() => tab.loadOlderMessages());
     expect(pageRequests).toBe(2);

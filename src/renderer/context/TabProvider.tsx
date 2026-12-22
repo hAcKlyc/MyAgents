@@ -6853,6 +6853,14 @@ export default function TabProvider({
       consumeTranscriptSaveStatus,
     ],
   );
+  // The initial HTTP page can arrive before the SSE transport. Only V2
+  // needs a live connection to reconcile changes while paging.
+  const canLoadHistoryPage = useCallback(() => {
+    const sid = currentSessionIdRef.current;
+    return !!sid && !liveRevisionFenceRef.current.restoring &&
+      (transcriptSessionIdRef.current !== sid || connectedRef.current);
+  }, []);
+
   // Fetch the page of messages immediately older than the one currently at
   // the top of the history. Called by MessageList when Virtuoso's
   // viewport approaches or reaches the top. Safe to call repeatedly — the current request
@@ -6867,10 +6875,10 @@ export default function TabProvider({
       const sid = currentSessionIdRef.current;
       const oldest = historyMessagesRef.current[0];
       const target = options?.window;
-      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || liveRevisionFenceRef.current.restoring) return;
+      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || !canLoadHistoryPage()) return;
       const speculative = options?.action === 'prefetch';
       const v2 = transcriptSessionIdRef.current === sid;
-      if ((speculative && !v2) || (v2 && !connectedRef.current)) return;
+      if (speculative && !v2) return;
       const token = liveRevisionFenceRef.current.restoreToken;
       const generation = sseRef.current?.getConnectionGeneration() ?? 0;
       let request = olderRequest.current;
@@ -6983,7 +6991,7 @@ export default function TabProvider({
           olderRequest.current = null;
         }
       }
-    }, [apiGetJson, discardOlderRequest, setHistoryMessages, tabId],
+    }, [apiGetJson, canLoadHistoryPage, discardOlderRequest, setHistoryMessages, tabId],
   );
 
   // Auto-refresh session when a cron task completes and writes data to the session
@@ -7567,6 +7575,7 @@ export default function TabProvider({
       sendMessage,
       stopResponse,
       retryCurrentSessionRestore,
+      canLoadHistoryPage,
       loadOlderMessages,
       resetSession,
       adoptMigratedSession,
@@ -7628,6 +7637,7 @@ export default function TabProvider({
       sendMessage,
       stopResponse,
       retryCurrentSessionRestore,
+      canLoadHistoryPage,
       loadOlderMessages,
       resetSession,
       adoptMigratedSession,
