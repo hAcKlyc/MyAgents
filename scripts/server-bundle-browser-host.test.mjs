@@ -78,6 +78,7 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
     join(resourcesDir, "server-dist.js"),
   );
 
+  cpSync(join(repoRoot, "src-tauri", "resources", "pdfjs"), join(resourcesDir, "pdfjs"), { recursive: true });
   const port = await reservePort();
   const homeDir = join(releaseRoot, "home");
   const agentDir = join(homeDir, "agent");

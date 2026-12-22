@@ -1582,10 +1582,12 @@ function getBuiltinTranscriptPresentation(): TranscriptPresentation | undefined 
   return getBuiltinProductContent() ? builtinTranscriptPresentation : undefined;
 }
 
-function broadcast(event: string, data: unknown): void {
+function broadcast(event: string, data: unknown, source?: 'stream-text'): void {
   // The native tool mutator already confirmed the full result. A preview or
   // later attachment-only update must not replace that canonical body.
-  if (!/^chat:(?:subagent-)?tool-result-(?:start|complete)$/.test(event)) getBuiltinTranscriptPresentation()?.record(event, data);
+  if (!/^chat:(?:subagent-)?tool-result-(?:start|complete)$/.test(event)) {
+    if (getBuiltinTranscriptPresentation()?.record(event, data) && source === 'stream-text') return;
+  }
   publishBuiltinUiEvent(event, data);
 }
 
@@ -8087,19 +8089,12 @@ export async function resetSession(options?: { sessionId?: string }): Promise<vo
     await persistMessagesToStorage();
   }
 
-  // 1c. Pattern 2 §2.3.1 — release any spilled large-value refs tagged with
-  // the old sessionId. Best-effort; fired-and-forget so resetSession isn't
-  // delayed by ref I/O. The periodic GC also catches anything left behind.
-  if (sessionId) {
-    void import('./utils/large-value-store').then(({ clearSessionRefs }) =>
-      clearSessionRefs(sessionId)
-    ).catch(() => { /* swallow — best-effort cleanup */ });
-  }
-
   // 2. Bind before clearing the old presentation and interaction state. A
   // writer that is still doing physical IO keeps its original usable binding.
   // Surface migration supplies the Rust-generated target identity.
   await setCurrentSessionId(options?.sessionId ?? randomUUID());
+  // A successful rebind does not release other consumers of the old
+  // session's previews. Leave those to their interaction owner or TTL.
   clearMessageState();
   clearImBridgeToolsContext();
   hasInitialPrompt = false; // Reset so first message creates a new session in SessionStore
@@ -13054,7 +13049,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                   // Handler first: appendTextChunk → ensureAssistantMessage() may flush
                   // queueState.pendingMidTurnQueue. Broadcast after so frontend splits before new content.
                   if (appendTextChunk(streamEvent.delta.text)) {
-                    broadcast('chat:message-chunk', streamEvent.delta.text);
+                    broadcast('chat:message-chunk', streamEvent.delta.text, 'stream-text');
                     markCurrentTurnHasOutput();
                     // IM stream: forward non-subagent text delta to event bus (Pattern B)
                     emitImEvent('delta', streamEvent.delta.text);

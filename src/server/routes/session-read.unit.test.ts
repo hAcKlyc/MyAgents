@@ -59,6 +59,18 @@ describe('handleSessionReadRoute', () => {
     mocks.pendingSessionWatchCount.mockReturnValue(1);
   });
 
+  it.each([
+    [1, 'limit=1', true], [2, '', true], [2, 'limit=0', true],
+    [2, 'limit=bad', true], [2, 'from=1', true], [2, 'limit=1', false],
+  ] as const)('format %i, query %s preserves full turn index only when needed', async (transcriptFormat, query, keep) => {
+    const transcriptTurns = [{ id: 't' }];
+    mocks.getSessionData.mockReturnValue({ id: 'sid', transcriptFormat, transcriptTurns, messages: [] });
+    const url = new URL('http://local/sessions/sid?' + query);
+    const response = await handleSessionReadRoute(url.pathname, new Request(url), url);
+    const { session } = await response!.json();
+    expect(session.transcriptTurns).toEqual(keep ? transcriptTurns : undefined);
+  });
+
   it('distinguishes a blocked turn from a running or idle session', async () => {
     const waiting = { sessionState: 'running', isBusy: true, waitingForUser: true };
     mocks.engine.getLiveSessionState.mockReturnValueOnce(waiting);

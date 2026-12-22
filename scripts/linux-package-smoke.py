@@ -184,7 +184,14 @@ def main():
         # The SDK package version and the native Claude Code version are distinct.
         if not re.search(r'\d+\.\d+\.\d+', run([str(executables[2]), '--version'], env=env, cwd=scratch)):
             raise ValueError('Bundled Claude executable did not report a version')
-        for script in ('server-dist.js', 'plugin-bridge-dist.mjs', 'cli/myagents.cjs'):
+        entry = (root / 'server-dist.js').read_text(encoding='utf-8')
+        version = re.search(r'\./pdfjs/([a-f0-9]{64})/pdf\.mjs', entry)
+        if not version or f'./pdfjs/{version[1]}/pdf.worker.mjs' not in entry:
+            raise ValueError('Missing lazy PDF module imports')
+        pdf = [f'pdfjs/{version[1]}/{name}' for name in ('pdf.mjs', 'pdf.worker.mjs')]
+        if hashlib.sha256(b''.join((root / name).read_bytes() for name in pdf)).hexdigest() != version[1]:
+            raise ValueError('PDF resources do not match the bundled Sidecar')
+        for script in ('server-dist.js', *pdf, 'plugin-bridge-dist.mjs', 'cli/myagents.cjs'):
             run([str(node), '--check', str(root / script)], env=env, cwd=scratch)
         run([str(node), '-e', '''
             const {createRequire} = require('node:module');

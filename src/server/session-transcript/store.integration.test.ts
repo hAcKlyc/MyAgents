@@ -51,6 +51,14 @@ async function create(patch: Partial<SessionMetadata> = {}) {
 }
 
 describe('SessionStore V2 ownership and compatibility', () => {
+  it('preserves active and revoked owners in a deduplicated batch lookup', async () => {
+    const { active, metadata } = await create();
+    const ids = [metadata.id, 'missing', metadata.id];
+    expect(store.getSessionMetadataBatch(ids)).toEqual([store.getSessionMetadata(metadata.id)]);
+    await active.revoke();
+    expect(store.getSessionMetadataBatch(ids)).toEqual([]);
+  });
+
   it.each(['V1', 'V2'])('persists visible turn summaries across append, fork and rewind (%s)', async format => {
     const { createSessionMetadata } = await import('../types/session');
     const metadata = format === 'V1' ? await createLegacySession(store, '/workspace') : (await create()).metadata;

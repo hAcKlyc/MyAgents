@@ -80,7 +80,7 @@ pub(crate) use manager::{FrontendSidecarBinding, SessionProcessSource};
 #[allow(unused_imports)]
 pub use proxy::cmd_propagate_proxy;
 #[allow(unused_imports)]
-pub use runtime_identity::cmd_can_restore_session;
+pub use runtime_identity::cmd_can_restore_sessions;
 pub(crate) use runtime_identity::resolve_agent_runtime_identity_by_id_from_config;
 #[cfg(test)]
 use runtime_identity::resolve_session_runtime_identity_from_json;

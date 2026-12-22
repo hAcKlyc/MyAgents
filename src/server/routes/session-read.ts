@@ -181,8 +181,14 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
       ? shrinkSessionMessageForClient(overlay.liveStreamingMessage)
       : null;
 
+    // A V2 page already contains its projected rows. Keep the full turn
+    // index for unbounded readers and never mutate the store's snapshot.
+    const metadata: SessionMetadata = { ...session };
+    if (session.transcriptFormat === 2 && request.limit > 0 && 'transcriptTurns' in metadata) {
+      delete metadata.transcriptTurns;
+    }
     const sessionWithPreview = {
-      ...toClientSessionMetadata(session as SessionMetadata),
+      ...toClientSessionMetadata(metadata),
       liveStreamingMessage,
       snapshotRevision: overlay.snapshotRevision ?? 0,
       liveSessionState: overlay.liveSessionState,

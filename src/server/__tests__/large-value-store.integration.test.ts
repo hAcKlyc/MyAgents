@@ -10,6 +10,7 @@
  */
 
 import {
+  promises as fsp,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -303,6 +304,22 @@ describe("expiresAt validity (fix #5B)", () => {
 });
 
 describe("orphan body sweep (fix #5D)", () => {
+  it.each(["aabbccdd", "aabbccdd.part"])("preserves a replaced orphan %s", async name => {
+    const path = join(scratch, name);
+    writeFileSync(path, "old");
+    utimesSync(path, new Date(0), new Date(0));
+    const stale = await fsp.lstat(path);
+    unlinkSync(path);
+    writeFileSync(path, "new owner");
+    const stat = vi.spyOn(fsp, "lstat").mockResolvedValueOnce(stale);
+    try {
+      await clearExpiredRefs();
+      expect(readFileSync(path, "utf-8")).toBe("new owner");
+    } finally {
+      stat.mockRestore();
+    }
+  });
+
   it("removes body files older than 1h without a paired meta.json", async () => {
     // Simulate: a body file that lost its meta (meta-write failed mid-spill).
     // Use a valid id shape so the sweep regex accepts it.
@@ -399,4 +416,35 @@ describe("clearSessionRefs", () => {
     expect(await fetchRef(refA.id)).toBeNull();
     expect(await fetchRef(refB.id)).not.toBeNull();
   });
+});
+
+it("preserves refs on transient metadata read failure and bounds concurrent scans", async () => {
+  for (let i = 0; i < 100; i++) {
+    const id = i.toString(16).padStart(8, "0");
+    writeFileSync(join(scratch, id), "live");
+    writeFileSync(join(scratch, id + ".meta.json"), JSON.stringify({ expiresAt: Date.now() + 60000 }));
+  }
+  const original = fsp.readFile;
+  let peak = 0;
+  let active = 0;
+  const read = vi.spyOn(fsp, "readFile").mockImplementation(async (...args) => {
+    peak = Math.max(peak, ++active);
+    try {
+      if (String(args[0]).endsWith("00000001.meta.json")) throw new Error("EMFILE");
+      if (String(args[0]).endsWith("00000002.meta.json")) return "{";
+      return await original(...args);
+    } finally {
+      active--;
+    }
+  });
+  try {
+    await clearExpiredRefs();
+    await clearSessionRefs("other");
+    expect(existsSync(join(scratch, "00000001"))).toBe(true);
+    expect(existsSync(join(scratch, "00000001.meta.json"))).toBe(true);
+    expect(existsSync(join(scratch, "00000002"))).toBe(true);
+    expect(peak).toBeLessThanOrEqual(8);
+  } finally {
+    read.mockRestore();
+  }
 });

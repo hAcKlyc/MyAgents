@@ -23,6 +23,7 @@ import { readFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { lazyPdfModules } from './lazy-pdf-modules.mjs';
 import { preparePlaywrightControlRuntime } from './prepare-playwright-control-runtime.mjs';
 import { dshBuildDefines } from './integrated-runtimes/dsh-build-selection.mjs';
 import { verifyAgentNetworkProtocol } from './verify-agent-network-protocol.mjs';
@@ -162,6 +163,7 @@ await mkdir(outputDir, { recursive: true });
 
 if (targetName === 'server') {
   preparePlaywrightControlRuntime();
+  cfg.plugins = [lazyPdfModules()];
 }
 
 // The package must contain exactly one CLI business payload. Remove artifacts

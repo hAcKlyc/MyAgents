@@ -251,7 +251,11 @@ describe('DSH execution journals with V2 product history', () => {
     await session.active.revoke();
     await rm(join(state.home, '.myagents/sessions-v2', `${session.metadata.id}.jsonl`));
     vi.resetModules(); store = await import('../SessionStore');
-    expect((await store.activateSessionTranscript(session.metadata.id))?.writer.status.reason).toBe('invalid-history');
+    const damaged = (await store.activateSessionTranscript(session.metadata.id))!;
+    expect(damaged.writer.status.reason).toBe('invalid-history');
+    expect(await damaged.writer.flush()).toBe(false);
+    await store.drainSessionTranscripts();
+    expect(damaged.isRevoked).toBe(true);
   });
 
   it('retains steered display segments and gives only the last segment its native terminal anchor', async () => {
@@ -358,7 +362,10 @@ describe('DSH execution journals with V2 product history', () => {
     await admit(resumed, 'two'); await settle(resumed, 'two');
     expect((await store.getSessionData(session.metadata.id))?.messages.at(-1)?.content).toContain('answer two');
     expect(await active.writer.flush(20)).toBe(false);
+    await expect(store.drainSessionTranscripts()).rejects.toThrow('still saving');
+    expect(active.isRevoked).toBe(false);
     expect(await readFile(path, 'utf8')).toBe(damaged);
+    await active.revoke();
   });
 
   it.each(['replacement', 'metadata'] as const)('retains rewind generation proof when a new root arrives before %s publication', async failure => {

@@ -34,7 +34,7 @@ export interface TranscriptStorage {
   discardCandidate?(): Promise<void>;
 }
 
-type QueuedOperation = { operation?: TranscriptOperation; revision: number; fromRevision?: number; bytes: number; boundary?: boolean };
+type QueuedOperation = { since: number; operation?: TranscriptOperation; revision: number; fromRevision?: number; bytes: number; boundary?: boolean };
 
 export interface TranscriptWriterOptions {
   sessionId: string;
@@ -59,8 +59,13 @@ export class TranscriptWriter {
   private recoveryRevision = 0;
   private queue: QueuedOperation[] = [];
   private queuedBytes = 0;
+  // A failed append retains the same batch until acknowledgement. Replacing
+  // a baseline has no cheap serialized size, so report it as unknown.
+  private outstanding?: { since: number; bytes: number | null; revision: number };
+  private baselineSince?: number;
   private needsBaseline = false;
   private recordingComplete = true;
+  private damagedReadOnly = false;
   private closed = false;
   private retiring = false;
   private blocked = false;
@@ -94,8 +99,26 @@ export class TranscriptWriter {
     };
   }
 
-  get diagnostics(): { queuedBytes: number; inFlight: boolean; needsBaseline: boolean } {
-    return { queuedBytes: this.queuedBytes, inFlight: this.inFlight !== null, needsBaseline: this.needsBaseline };
+  get diagnostics() {
+    const since = this.outstanding?.since ?? this.baselineSince ?? this.queue[0]?.since;
+    return {
+      queuedBytes: this.queuedBytes,
+      unconfirmedBytes: this.needsBaseline || this.outstanding?.bytes === null
+        ? null : this.queuedBytes + (this.outstanding?.bytes ?? 0),
+      oldestMs: since === undefined ? 0 : Math.max(0, Date.now() - since),
+      writingThrough: this.outstanding?.revision,
+      inFlight: this.inFlight !== null,
+      needsBaseline: this.needsBaseline,
+      retryAttempt: this.retryAttempt,
+      pendingRevisions: this.liveRevision - this.durableRevision,
+    };
+  }
+
+  get caughtUp(): boolean {
+    // Cold read of already damaged history creates no new save obligation.
+    // Never report ordinary flush as successful for that invalid source.
+    return !this.closed && (!this.blocked || this.damagedReadOnly) && !this.needsBaseline &&
+      !this.inFlight && this.liveRevision === this.durableRevision;
   }
 
   subscribeOperations(observer: (operation: TranscriptOperation) => void): () => void {
@@ -107,6 +130,7 @@ export class TranscriptWriter {
   /** No disk promise escapes into a content producer. */
   observe(operation: TranscriptOperation, boundary = false): void {
     if (this.closed) return;
+    this.damagedReadOnly = false;
     try {
       applyTranscriptOperation(this.projection, operation);
       this.liveRevision += 1;
@@ -126,7 +150,7 @@ export class TranscriptWriter {
           last.revision = this.liveRevision;
           last.bytes += bytes;
         } else {
-          this.queue.push({ operation: detached, revision: this.liveRevision, bytes, boundary });
+          this.queue.push({ since: Date.now(), operation: detached, revision: this.liveRevision, bytes, boundary });
         }
         this.queuedBytes += bytes;
       }
@@ -149,13 +173,14 @@ export class TranscriptWriter {
 
   /** Birth/metadata publication shares the serial IO queue without inventing a content event. */
   requestCommit(): void {
+    this.damagedReadOnly = false;
     if (this.closed || this.blocked) return;
     this.liveRevision += 1;
     // Adjacent metadata changes need only one barrier and never grow the queue.
     if (!this.needsBaseline) {
       const last = this.queue.at(-1);
       if (last && !last.operation) last.revision = this.liveRevision;
-      else this.queue.push({ revision: this.liveRevision, fromRevision: this.liveRevision, bytes: 0 });
+      else this.queue.push({ since: Date.now(), revision: this.liveRevision, fromRevision: this.liveRevision, bytes: 0 });
     }
     this.watchHealth();
     this.schedule(TRANSCRIPT_BATCH_MS);
@@ -170,6 +195,7 @@ export class TranscriptWriter {
     for (const [id, message] of projection.messages) this.projection.messages.set(id, message);
     for (const [id, turn] of projection.turns) this.projection.turns.set(id, turn);
     this.liveRevision += 1;
+    this.baselineSince ??= this.queue[0]?.since ?? Date.now();
     this.queue = [];
     this.queuedBytes = 0;
     this.needsBaseline = true;
@@ -188,6 +214,7 @@ export class TranscriptWriter {
 
   /** A damaged cold source may be displayed, but cannot become a new baseline. */
   rejectIncompleteSource(): void {
+    this.damagedReadOnly = this.caughtUp;
     this.recordingComplete = false;
     this.blocked = true;
     this.fail('invalid-history', 'degraded');
@@ -205,7 +232,7 @@ export class TranscriptWriter {
     this.reason = reason;
     this.state = state;
     if (changed) {
-      console.warn(`[session-transcript] session=${this.options.sessionId} state=${state} reason=${reason} queuedBytes=${this.queuedBytes} liveRevision=${this.liveRevision} durableRevision=${this.durableRevision}`);
+      console.warn(`[session-transcript] session=${this.options.sessionId} state=${state} reason=${reason} backlog=${JSON.stringify(this.diagnostics)} liveRevision=${this.liveRevision} durableRevision=${this.durableRevision}`);
     }
     // A second invalid-history may turn a degraded writer into a permanently
     // blocked one without changing the visible reason. Wake flush waiters.
@@ -250,6 +277,8 @@ export class TranscriptWriter {
       // Values are immutable across reducer updates; only map membership is copied.
       const snapshot = { messages: new Map(this.projection.messages), turns: new Map(this.projection.turns) };
       targetRevision = this.liveRevision;
+      this.outstanding = { since: this.baselineSince ?? Date.now(), bytes: null, revision: targetRevision };
+      this.baselineSince = undefined;
       this.queue = [];
       this.queuedBytes = 0;
       this.needsBaseline = false;
@@ -260,7 +289,10 @@ export class TranscriptWriter {
           ? await this.options.storage.recoverEmptySource!(expected, snapshot, targetRevision)
           : await this.options.storage.replace(expected, snapshot, targetRevision);
         this.generation = committed.generation;
-        if (committed.revision < targetRevision) this.needsBaseline = true;
+        if (committed.revision < targetRevision) {
+          this.needsBaseline = true;
+          this.baselineSince = this.outstanding?.since;
+        }
         targetRevision = committed.revision;
       });
     } else {
@@ -274,6 +306,7 @@ export class TranscriptWriter {
       const pending = this.queue.splice(0, count);
       this.queuedBytes -= bytes;
       targetRevision = pending[pending.length - 1].revision;
+      this.outstanding = { since: pending[0].since, bytes, revision: targetRevision };
       batch = {
         id: randomUUID(), mode: 'delta', fromRevision: pending[0].fromRevision ?? pending[0].revision,
         revision: targetRevision, operations: pending.flatMap(entry => entry.operation ? [entry.operation] : []),
@@ -283,6 +316,7 @@ export class TranscriptWriter {
 
     const task = work.then(() => {
       this.durableRevision = targetRevision;
+      this.outstanding = undefined;
       this.retryBatch = null;
       this.retryAttempt = 0;
       if (this.healthTimer) clearTimeout(this.healthTimer);
@@ -302,6 +336,8 @@ export class TranscriptWriter {
         if (!this.emptySourceRecoveryAttempted && this.recordingComplete && this.options.storage.recoverEmptySource) {
           this.emptySourceRecoveryAttempted = true;
           this.emptySourceRecoveryPending = true;
+          this.baselineSince = this.outstanding?.since;
+          this.outstanding = undefined;
           this.retryBatch = null;
           this.queue = [];
           this.queuedBytes = 0;
@@ -316,7 +352,11 @@ export class TranscriptWriter {
         // Exact batch identity survives a sync/ack failure; later operations
         // stay queued until this batch has been confirmed.
         if (batch) this.retryBatch = batch;
-        else this.needsBaseline = true;
+        else {
+          this.needsBaseline = true;
+          this.baselineSince = this.outstanding?.since;
+          this.outstanding = undefined;
+        }
         this.fail('io', this.needsBaseline ? 'degraded' : 'retrying');
       }
       if (!this.emptySourceRecoveryPending) this.retryAttempt += 1;
@@ -367,6 +407,19 @@ export class TranscriptWriter {
       this.waiters.add(check);
       check();
     });
+  }
+
+  /** Recheck after acknowledgement, including metadata-only changes and
+   * synchronous writes from observers. A timeout leaves the writer usable. */
+  async flushLatest(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.caughtUp) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || !await this.flush(remaining)) return false;
+      // flush can wake from emit() before the acknowledged task's finally.
+      if (this.inFlight && this.liveRevision === this.durableRevision) await this.inFlight;
+    }
+    return true;
   }
 
   /** An explicit binding change may discard its uncommitted tail, but cannot

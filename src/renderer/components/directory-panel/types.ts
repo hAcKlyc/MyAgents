@@ -25,6 +25,7 @@ export interface WorkspaceTreePersistedState {
 }
 
 export interface DirectoryPanelProps {
+  presentationActive?: boolean;
   agentDir: string;
   workerWorkspace?: { agentId: string; projectId: string; workers?: readonly import('../../../shared/workerAgents').WorkerAgentConfig[] };
   onOpenWorkerSession?: (sessionId: string, projectId: string) => Promise<boolean>;

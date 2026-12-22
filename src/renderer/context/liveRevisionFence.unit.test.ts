@@ -71,3 +71,16 @@ describe('live revision restore fence', () => {
     expect(firstNewProcessEvent.fence.lastAppliedRevision).toBe(1);
   });
 });
+
+it('owns one linear buffer per attempt and rejects late completions over consecutive gaps', () => {
+  const first = beginLiveRevisionRestore(EMPTY_LIVE_REVISION_FENCE, 'session-a', 1);
+  const buffer = first.buffered;
+  for (let i = 3; i <= 20002; i++) ingestLiveRevisionEvent(first, event(i));
+  expect(first.buffered).toBe(buffer);
+  expect(buffer).toHaveLength(20000);
+  const second = completeLiveRevisionRestore(first, first.restoreToken, 0).fence;
+  const third = completeLiveRevisionRestore(second, second.restoreToken, 1).fence;
+  expect(completeLiveRevisionRestore(third, first.restoreToken, 2).stale).toBe(true);
+  expect(completeLiveRevisionRestore(third, third.restoreToken, 2).replay).toHaveLength(20000);
+  expect(EMPTY_LIVE_REVISION_FENCE.buffered).toEqual([]);
+});

@@ -630,6 +630,28 @@ describe('TabProvider session activity ownership', () => {
     expect(JSON.parse(screen.getByTestId('history-contracts').textContent!)).toEqual([desktopQuery]);
   });
 
+  it('drains pending text while hidden and resumes from the complete current stream without pacing it again', async () => {
+    const tab = (isActive: boolean, surfaceAvailable = true) =>
+      <TabProvider tabId="hidden" agentDir="/tmp/workspace" sessionId="pending-hidden" isActive={isActive}
+        surfaceAvailable={surfaceAvailable} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>;
+    const view = render(tab(true));
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    emit('chat:message-chunk', 'start');
+    view.rerender(tab(false));
+    const hidden = screen.getByTestId('streaming-content').textContent;
+    for (let i = 0; i < 40; i++) emit('chat:message-chunk', 'a'.repeat(100));
+    view.rerender(tab(true, false));
+    emit('chat:message-chunk', 'end');
+    expect(screen.getByTestId('streaming-content').textContent).toBe(hidden);
+    view.rerender(tab(true));
+    const text = 'start' + 'a'.repeat(4000) + 'end';
+    expect(screen.getByTestId('streaming-content').textContent).toContain(text);
+    view.rerender(tab(false));
+    emit('chat:message-complete', {});
+    expect(screen.getByTestId('history-content').textContent).toContain(text);
+  });
+
   it('settles a quiet heartbeat without badging an inactive tab', async () => {
     const onUnreadChange = vi.fn();
     render(<TabProvider tabId="heartbeat" agentDir="/tmp/workspace" sessionId="pending-heartbeat" isActive={false} onUnreadChange={onUnreadChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
@@ -1193,6 +1215,22 @@ describe('TabProvider session activity ownership', () => {
     expect(tab.historyMessages).toHaveLength(3);
     emit('chat:transcript-operation', { sessionId, operation: { kind: 'message-create', message: { ...base, id: 'later-text', content: 'next plain text' } } });
     expect(tab.historyMessages[3].attachments).toBeUndefined();
+  });
+
+  it.each([1, 63, 65])('drains a hidden V2 tool tail of %i events on reveal without a frame', async count => {
+    const sessionId = 'pending-hidden-tools';
+    const tab = (active: boolean) => <TabProvider tabId="hidden-tools" agentDir="/tmp/workspace" sessionId={sessionId}
+      isActive={active} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>;
+    const view = render(tab(false));
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2 });
+    const operation = (value: unknown) => emit('chat:transcript-operation', { sessionId, generation: 'g', instanceId: 'i', operation: value });
+    operation({ kind: 'message-create', message: { id: 'a', role: 'assistant', content: [],
+      timestamp: new Date(0).toISOString(), turnId: 'turn', transcriptState: 'streaming' } });
+    operation({ kind: 'block-upsert', messageId: 'a', block: { id: 'b', type: 'tool_use', tool: { id: 'tool', name: 'Read' } } });
+    for (let i = 0; i < count; i++) emit('chat:tool-result-delta', { toolUseId: 'tool', delta: 'x' });
+    view.rerender(tab(true));
+    expect(JSON.parse(screen.getByTestId('streaming-content').textContent!)).toMatchObject([{ tool: { result: 'x'.repeat(count) } }]);
   });
 
   it('keeps V2 interleaved segments and late original-tool results without duplicate legacy chunks', async () => {

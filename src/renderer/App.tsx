@@ -48,7 +48,7 @@ import {
   stopSseProxy,
   startBackgroundCompletion,
   startBackgroundCompletionForDeletion,
-  canRestoreSession,
+  canRestoreSessions,
   getUserSchedulerLifecycleSnapshot,
   querySessionHasPersistentOwners,
   sessionHasPersistentOwners,
@@ -132,7 +132,6 @@ import {
   CRON_EVENTS,
 } from '@/types/cronEvents';
 import { isBrowserDevMode, isTauriEnvironment } from '@/utils/browserMock';
-import { apiGetJson } from '@/api/apiFetch';
 import {
   recordingSnapshot,
   recordingStart,
@@ -295,11 +294,6 @@ function resolveInitialPermissionMode(args: {
   );
 }
 
-interface SessionRuntimeOpenIdentity {
-  runtime: RuntimeType;
-  runtimeSource?: RuntimeSource;
-}
-
 function fallbackRuntimeForOpen(
   fallbackRuntime: RuntimeType,
   defaultIntegratedRuntime?: unknown,
@@ -329,44 +323,9 @@ function analyticsRuntimeSource(
 }
 
 async function readSessionMetadataForOpen(sessionId: string) {
-  const result = await apiGetJson<{ success: boolean; session?: SessionMetadata }>(
-    `/sessions/${encodeURIComponent(sessionId)}?limit=1`,
-  );
-  if (result.session?.id !== sessionId || !result.session.agentDir) {
-    throw new Error(`Session ${sessionId} is unavailable`);
-  }
-  return result.session;
-}
-
-async function resolveSessionRuntimeIdentityForOpen(
-  sessionId: string | null | undefined,
-  fallbackRuntime: RuntimeType,
-  defaultIntegratedRuntime?: unknown,
-): Promise<SessionRuntimeOpenIdentity> {
-  const fallback = fallbackRuntimeForOpen(
-    fallbackRuntime,
-    defaultIntegratedRuntime,
-  );
-  if (!sessionId || isPendingSessionId(sessionId)) {
-    return {
-      runtime: fallback,
-      runtimeSource: normalizeRuntimeSourceForOpen(fallback, undefined),
-    };
-  }
-  try {
-    const metadata = await readSessionMetadataForOpen(sessionId);
-    return sessionRuntimeIdentityFromMetadataForOpen(metadata, fallback);
-  } catch (error) {
-    // Non-fatal: runtime is used only for history-open analytics.
-    console.warn(
-      `[App] Failed to resolve runtime for session ${sessionId}, using fallback ${fallback}:`,
-      error,
-    );
-    return {
-      runtime: fallback,
-      runtimeSource: normalizeRuntimeSourceForOpen(fallback, undefined),
-    };
-  }
+  const session = (await getSessions(undefined, [sessionId])).find(row => row.id === sessionId);
+  if (!session?.agentDir) throw new Error('Session is unavailable');
+  return session;
 }
 
 export interface LaunchProjectAnalyticsContext {
@@ -797,38 +756,22 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       });
   }, [notificationBadgeCount, notificationBadgeEnabled]);
 
-  const resolveSessionOriginFieldsForAnalytics = useCallback(
-    async (sessionId: string, agentDir: string) => {
-      try {
-        const sessions = await getSessions(agentDir);
-        const target = sessions.find((session) => session.id === sessionId);
-        return originAnalyticsFields(originFromSessionMetadataLike(target));
-      } catch (error) {
-        console.warn(
-          `[App] Failed to resolve session origin for ${sessionId}:`,
-          error,
-        );
-        return originAnalyticsFields(null);
-      }
-    },
-    [],
-  );
-
   const trackHistorySessionOpenAsync = useCallback(
-    (sessionId: string, agentDir: string, entrySource: HistoryEntrySource) => {
+    (sessionId: string, agentDir: string, entrySource: HistoryEntrySource, target?: SessionMetadata) => {
       void (async () => {
         const cfg = configRef.current;
         const agent = getProjectAgent(cfg, configProjects, agentDir);
-        const runtimeIdentity = await resolveSessionRuntimeIdentityForOpen(
-          sessionId,
+        const fallback = fallbackRuntimeForOpen(
           resolveEffectiveRuntime(agent?.runtime, agent?.runtimePreference, agent?.runtimeConfig?.source,
             agent?.providerId, undefined, cfg?.defaultIntegratedRuntime),
           cfg?.defaultIntegratedRuntime,
         );
-        const originFields = await resolveSessionOriginFieldsForAnalytics(
-          sessionId,
-          agentDir,
-        );
+        const metadata = isPendingSessionId(sessionId) ? undefined
+          : target?.id === sessionId && target.agentDir === agentDir ? target
+            : await readSessionMetadataForOpen(sessionId).catch(() => undefined);
+        const runtimeIdentity = metadata ? sessionRuntimeIdentityFromMetadataForOpen(metadata, fallback)
+          : { runtime: fallback, runtimeSource: normalizeRuntimeSourceForOpen(fallback, undefined) };
+        const originFields = originAnalyticsFields(originFromSessionMetadataLike(metadata));
         track('history_open', {
           agent_hash: hashAgentNameSync(agent?.name ?? null),
           runtime: runtimeIdentity.runtime,
@@ -847,7 +790,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
       });
     },
-    [configProjects, resolveSessionOriginFieldsForAnalytics],
+    [configProjects],
   );
 
   // Update install handler — toasts on failure so the user sees their click
@@ -1210,7 +1153,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               (tab) => tab.view === 'chat' && tab.sessionId === sessionId,
             );
           if (matchingTab?.view === 'chat') {
-            getSessions(matchingTab.agentDir)
+            getSessions(matchingTab.agentDir, [sessionId])
               .then((sessions) => {
                 if (!mountedRef.current) return;
                 const refreshed = sessions.find(
@@ -2741,7 +2684,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       sessionAgentDir: string,
       title: string,
       historyEntrySource?: HistoryEntrySource,
-      options?: { pendingFilePreview?: FilePreviewIntent },
+      options?: { pendingFilePreview?: FilePreviewIntent; metadata?: SessionMetadata },
     ): Promise<boolean> => {
       const releaseTransition = tryClaimSessionResourceTransition(
         sessionResourceTransitionsRef.current,
@@ -2755,6 +2698,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             sessionId,
             sessionAgentDir,
             historyEntrySource,
+            options?.metadata,
           );
         }
 
@@ -2848,7 +2792,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     try {
       const { sessionId } = await ensurePrimarySession(agent.id);
       const metadata = getTaskCenterSnapshot().sessions.find(session => session.id === sessionId) ?? await readSessionMetadataForOpen(sessionId);
-      await handleOpenTargetSession(sessionId, metadata.agentDir, getSessionDisplayText(metadata), 'global_sidebar');
+      await handleOpenTargetSession(sessionId, metadata.agentDir, getSessionDisplayText(metadata), 'global_sidebar', { metadata });
     } catch (error) {
       toastRef.current.error(t('appChrome.launchFailed', { message: String(error) }));
     }
@@ -2934,6 +2878,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           tab: Exclude<Tab, ChatTab | RecordTab>;
           releaseTransition: null;
         };
+    const chats = candidate.tabs.filter((tab): tab is ChatTab & { sessionId: string } =>
+      tab.view === 'chat' && !!tab.agentDir && !!tab.sessionId);
+    let restoreChecks: Promise<boolean[]> | undefined;
+    const validateChat = async (target: ChatTab & { sessionId: string }) => {
+      restoreChecks ??= canRestoreSessions(chats.map(tab => [tab.sessionId, tab.agentDir]));
+      return (await restoreChecks)[chats.indexOf(target)];
+    };
     const validated = (
       await Promise.all(
         candidate.tabs.map(
@@ -2996,14 +2947,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               const savedDiscussion = target.discussionId
                 ? await tauriInvoke<import('../shared/taskDiscussion').TaskDiscussionInput | null>('cmd_task_read_discussion_input', { discussionId: target.discussionId }).catch(() => null)
                 : null;
-              if ((target.discussionId && isPendingSessionId(target.sessionId)) || (savedDiscussion && savedDiscussion.primaryContext.input.workspacePath === target.agentDir) || await canRestoreSession(target.sessionId, target.agentDir)) {
+              if ((target.discussionId && isPendingSessionId(target.sessionId)) || (savedDiscussion && savedDiscussion.primaryContext.input.workspacePath === target.agentDir) || await validateChat(target)) {
                 return { kind: 'chat', tab: target, releaseTransition };
               }
               console.warn(
                 `[App] Restore candidate ${target.id}: session ${target.sessionId} or workspace is gone`,
               );
             } catch (error) {
-              if (planRecent) retry.add(tab.id);
+              retry.add(tab.id);
               console.error(
                 `[App] Failed to validate restore candidate ${target.id}:`,
                 error,
@@ -3190,7 +3141,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     const target = (await getSessions(undefined, [sessionId])).find(session =>
       session.id === sessionId && session.projectId === projectId && session.workerOrigin);
     if (!target) return false;
-    return handleOpenTargetSession(target.id, target.agentDir, target.title, 'worker_agent');
+    return handleOpenTargetSession(target.id, target.agentDir, target.title, 'worker_agent', { metadata: target });
   }, [handleOpenTargetSession]);
 
   /** Chat-local adapter: all history selections use the canonical new/jump/revive path. */
@@ -3210,12 +3161,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return;
       }
-      const target = await getSessions().then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
+      const target = await getSessions(undefined, [sessionId]).then(sessions => sessions.find(session => session.id === sessionId)).catch(() => undefined);
       await handleOpenTargetSession(
         sessionId,
         target?.agentDir ?? sourceTab.agentDir,
         title,
         historyEntrySource,
+        { metadata: target },
       );
     },
     [handleOpenTargetSession, tabWorkspaceController],
@@ -4398,7 +4350,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       // Task history keeps its execution IDs after a conversation is deleted.
       // Never recreate that session from the task's fallback workspace path.
       const fromTask = historyEntrySource === 'task_run_history';
-      const metadata = await (fromTask ? getSessions(undefined, [sessionId]) : getSessions())
+      const metadata = await getSessions(undefined, [sessionId])
         .then(sessions => sessions.find(session => session.id === sessionId))
         .catch(() => undefined);
       if (fromTask && (!metadata || isSessionDeleted(sessionId))) {
@@ -4430,7 +4382,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         sessionWorkspace,
         metadata ? getSessionDisplayText(metadata) : workspace?.displayName || getFolderName(sessionWorkspace),
         historyEntrySource,
-        { pendingFilePreview },
+        { pendingFilePreview, metadata },
       );
     };
     window.addEventListener(CUSTOM_EVENTS.OPEN_SESSION_IN_NEW_TAB, handler);
@@ -4725,6 +4677,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         session.agentDir,
         getSessionDisplayText(session),
         'global_sidebar',
+        { metadata: session },
       ),
     [handleOpenTargetSession],
   );

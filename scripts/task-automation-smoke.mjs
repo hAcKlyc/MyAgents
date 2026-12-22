@@ -1,7 +1,7 @@
 // Launched by management_api::task_automation_smoke in an isolated home.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +30,7 @@ await writeFile(join(dir, 'report.md'), 'Check the build.');
 const server = join(home, 'server.mjs');
 const cli = join(home, 'myagents.cjs');
 await copyFile('resources/server-dist.js', server);
+await cp('resources/pdfjs', join(home, 'pdfjs'), { recursive: true });
 await copyFile('resources/cli/myagents.cjs', cli);
 const socket = createServer();
 await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));

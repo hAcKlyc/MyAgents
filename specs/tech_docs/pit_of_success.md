@@ -418,9 +418,9 @@ useEffect(() => {
 - Node `maybeSpill(value, { mimetype, sessionId })`（`src/server/utils/large-value-store.ts`）：≤ 256 KiB 内联返回；超过阈值落盘至 `~/.myagents/refs/<id>`，返回 `LargeValueRef`（1 小时 TTL，8 KiB 头部预览），消费方用 `fetchRef(id)` / `getRefStreamPath(id)` 拉取。
 - `/refs/:id` 路由：通过 `createReadStream` 流式返回并绕过 deferred-init 门控；新写入生成 32 位小写十六进制 ID，读取兼容 `^[a-f0-9]{8,32}$`。
 - Node 与 Rust 共用不可覆盖提交协议：独占创建 `<id>.part` → 刷盘 → hard link 发布 body → 独占创建 `<id>.meta.json.part` → 刷盘 → hard link 发布 meta；读侧只消费完整的 body + meta 组合。
-- `startRefsGc` 定期执行 `clearExpiredRefs` 并清理残留 `.part`、`.meta.json.part` 及无 meta 的 body；`builtin` 故障重置可通过 `clearSessionRefs` 提前释放。
+- Global 或开发合并进程独占周期 `startRefsGc`，以有限并发清理过期引用和超过宽限期的临时文件。读失败或短读保留到下一轮。重置会话不能证明最后一个消费者已释放，提前释放由具体交互的持有者按引用 ID 执行。
 - Rust `src-tauri/src/proxy_spill.rs` 边读边判定：loopback 超过 1 MiB 落盘、单响应上限 512 MiB；外部源上限 8 MiB 且仅在内存返回，不创建本地 ref。`ProxySpillManager` 仅统计在途写入与删除失败残留（合计上限 1 GiB），按物理文件身份去重不重复计费；启动清点须等前实例退出后执行一次，若清点或恢复失败则本次运行拒绝新的 Rust spill，不运行长期后台配额任务，仅在后续请求到来且到重试时间时有上限重试。
-- SSE 三档优先级（`src/server/sse.ts`）：`critical`（错误、状态、停止等）、`coalescible`（chunk/delta 等同类合并替换）、`droppable`（日志）；单客户端软上限 1000、硬上限 10×，`critical` 破硬上限时断开慢客户端。
+- SSE 由 `src/server/sse.ts` 按连接排队。已编号事件、正文和工具增量保持原顺序，只有明确登记且未编号的调试日志可丢弃。已有文本时间窗合并发生在编号前。单连接超过 1,000 项时记录慢读，已有 10,000 项仍无法排出时终止该连接。字节和等待年龄是诊断指标，当前没有独立的字节硬上限。
 
 **不变量。**
 - 超过阈值的大载荷走 ref 数据面，不进 SSE / IPC base64；ref 写入不得覆盖已有文件，碰撞时换 128-bit ID 有界重试；`Content-Length` 仅作提前拒绝，实际流式字节仍强制执行上限；外部源绝不返回本地 `/refs/<id>`。

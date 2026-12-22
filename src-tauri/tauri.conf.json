@@ -43,6 +43,7 @@
     ],
     "resources": {
       "../src-tauri/resources/server-dist.js": "server-dist.js",
+      "../src-tauri/resources/pdfjs": "pdfjs",
       "../src-tauri/resources/plugin-bridge-dist.mjs": "plugin-bridge-dist.mjs",
       "../src/server/plugin-bridge/sdk-shim": "plugin-bridge-sdk-shim",
       "../src-tauri/resources/claude-agent-sdk": "claude-agent-sdk",

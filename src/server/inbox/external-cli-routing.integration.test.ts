@@ -155,6 +155,7 @@ beforeAll(async () => {
   const serverBundle = join(scratch, "server.mjs");
   cliBundle = join(scratch, "myagents.cjs");
   await cp(resolve("src-tauri/resources/server-dist.js"), serverBundle);
+  await cp(resolve("src-tauri/resources/pdfjs"), join(scratch, "pdfjs"), { recursive: true });
   await cp(resolve("src-tauri/resources/cli/myagents.cjs"), cliBundle);
   const startupNotification = new Promise<void>(resolveNotification => {
     allowStartupNotification = resolveNotification;

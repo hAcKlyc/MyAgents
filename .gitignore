@@ -59,6 +59,8 @@ src-tauri/media-worker-protocol/target/
 src-tauri/media-worker-protocol/Cargo.lock
 src-tauri/binaries/
 src-tauri/resources/server-dist.js
+src-tauri/resources/pdfjs/*
+!src-tauri/resources/pdfjs/.gitkeep
 src-tauri/resources/server-dist.js.map
 src-tauri/resources/plugin-bridge-dist.mjs
 src-tauri/resources/plugin-bridge-dist.mjs.map

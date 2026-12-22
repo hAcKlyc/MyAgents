@@ -101,6 +101,7 @@ const ChatTabRenderer = memo(function ChatTabRenderer({
       sessionTitle={tab.title}
       sidecarConfigDisposition={tab.sidecarConfigDisposition}
       isActive={isActive}
+      surfaceAvailable={binding.windowPresentation.surfaceAvailable}
       parking={tab.parking}
       onParkingIdle={binding.onParkingIdle}
       onTabWakeSettled={binding.onTabWakeSettled}

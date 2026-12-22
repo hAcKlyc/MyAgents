@@ -606,36 +606,55 @@ pub(super) fn resolve_session_runtime_identity_full_from_json(
     None
 }
 
-/// Lazy validation for tab restore (Issue #232 / PRD 0.2.25).
-///
-/// A persisted tab can read its Session history even if its recorded primary
-/// is gone. Filesystem execution is admitted separately at the turn boundary.
+/// Validate the saved layout against a single snapshot. A missing primary
+/// directory does not prevent reading history. IO errors are retryable.
 #[tauri::command]
-#[allow(non_snake_case)]
-pub fn cmd_can_restore_session(sessionId: String, agentDir: String) -> bool {
-    let Some(sessions_path) = dirs::home_dir().map(|h| h.join(".myagents").join("sessions.json"))
-    else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(&sessions_path) else {
-        return false;
-    };
-    let Ok(sessions) = serde_json::from_str::<serde_json::Value>(strip_bom(&content)) else {
-        return false;
-    };
-    let Some(arr) = sessions.as_array() else {
-        return false;
-    };
-    // The session must exist AND belong to this workspace. Cross-checking
-    // agentDir prevents a corrupted/stale localStorage entry from restoring
-    // session A under workspace B (which would apply the wrong workspace / MCP /
-    // model config to an existing conversation).
-    arr.iter().any(|s| {
-        s.get("id").and_then(|v| v.as_str()) == Some(&sessionId)
-            && s.get("agentDir").and_then(|v| v.as_str()).is_some_and(|path| {
-                crate::cron_task::normalize_path(path) == crate::cron_task::normalize_path(&agentDir)
-            })
+pub async fn cmd_can_restore_sessions(targets: Vec<(String, String)>) -> Result<Vec<bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = dirs::home_dir()
+            .ok_or("Home directory unavailable")?
+            .join(".myagents")
+            .join("sessions.json");
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        validate_restore_sessions(&content, &targets)
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn validate_restore_sessions(
+    content: &str,
+    targets: &[(String, String)],
+) -> Result<Vec<bool>, String> {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(strip_bom(content)).map_err(|e| e.to_string())?;
+    Ok(targets
+        .iter()
+        .map(|(id, dir)| {
+            let expected = crate::cron_task::normalize_path(dir);
+            rows.iter().any(|row| {
+                row["id"].as_str() == Some(id.as_str())
+                    && row["agentDir"]
+                        .as_str()
+                        .is_some_and(|path| crate::cron_task::normalize_path(path) == expected)
+            })
+        })
+        .collect())
+}
+
+#[test]
+fn restore_batch_preserves_order_scope_and_read_failures() {
+    let targets = vec![
+        ("a".into(), "/other".into()),
+        ("a".into(), "/workspace".into()),
+        ("gone".into(), "/workspace".into()),
+    ];
+    let rows = r#"[{"id":"a","agentDir":"/workspace"}]"#;
+    assert_eq!(
+        validate_restore_sessions(rows, &targets).unwrap(),
+        vec![false, true, false]
+    );
+    assert!(validate_restore_sessions("[", &targets).is_err());
 }
 
 /// v0.1.69 T13: Runtime invariant check on Sidecar reuse.

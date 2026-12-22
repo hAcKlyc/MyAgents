@@ -2606,10 +2606,13 @@ async function main() {
     return browserHostPromise;
   };
   gracefulShutdownHook = async () => {
-    await Promise.all([
+    const results = await Promise.allSettled([
       drainSessionTranscripts(),
       browserHostPromise?.then(browserHost => browserHost.shutdown()),
     ]);
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
   };
 
   honoServe({
@@ -3938,9 +3941,14 @@ async function main() {
             ? getSessionsByAgentDir(agentDirParam)
             : getAllSessionMetadata();
           // Apply the shared client projection (credential redaction + wire stats names).
+          const requested = new Set(url.searchParams.getAll('sessionId'));
           const safeSessions = [];
           for (const session of sessions) {
-            if (isHistoryVisibleSession(session)) safeSessions.push(toClientSessionMetadata(await normalizeSessionListPreview(session)));
+            if (requested.size && !requested.has(session.id)) continue;
+            if (!isHistoryVisibleSession(session)) continue;
+            // Exact reads match Rust metadata projection. Repairing a list
+            // preview can require loading an entire external transcript.
+            safeSessions.push(toClientSessionMetadata(requested.size ? session : await normalizeSessionListPreview(session)));
           }
           return jsonResponse({ success: true, sessions: safeSessions });
         } catch (error) {
@@ -11774,11 +11782,8 @@ description: >
           || body.sessionIds.some(id => typeof id !== 'string')) {
           return jsonResponse({ error: 'Expected up to 24 Session IDs.' }, 400);
         }
-        const { readSessionActivity } = await import('./session-observation');
-        const candidates = [...new Set<string>(body.sessionIds)]
-          .filter(id => getSessionMetadata(id)?.workerOrigin);
-        const states = await Promise.all(candidates.map(id => readSessionActivity(id, request.signal).catch(() => null)));
-        return jsonResponse({ running: states.flatMap(state => state?.state === 'running' ? [state.sessionId] : []) });
+        const { runningWorkerSessions } = await import('./session-engine/session-activity-reader');
+        return jsonResponse({ running: await runningWorkerSessions(body.sessionIds, request.signal) });
       }
 
       // POST /api/inbox/start — Fresh Session admission. Unlike ordinary
@@ -12106,18 +12111,12 @@ description: >
     `[startup] Sidecar HTTP server ready on http://127.0.0.1:${port}`,
   );
 
-  // Pattern 2 §2.3.1 — Start the periodic GC for spilled large-value refs.
-  // Runs every 60s; reaps any ref past its TTL (default 1h). The timer is
-  // unref'd inside startRefsGc, so it doesn't keep the event loop alive.
-  void import('./utils/large-value-store')
-    .then(({ startRefsGc }) => {
-      startRefsGc(60_000);
-    })
-    .catch((err) => {
-      console.warn(
-        `[refs] failed to start GC: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+  // One periodic sweep per shared refs directory, including single-process dev.
+  if (sidecarRoleLabel !== 'session') {
+    void import('./utils/large-value-store')
+      .then(({ startRefsGc }) => startRefsGc())
+      .catch(err => console.warn('[refs] failed to start GC', err));
+  }
 
   // ── Deferred heavy init ─────────────────────────────────────────────────
   // Runs AFTER honoServe has bound the port. Rust's TCP health check now

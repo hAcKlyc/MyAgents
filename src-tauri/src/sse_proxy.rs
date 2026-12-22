@@ -699,6 +699,12 @@ fn take_next_sse_event(
     }
 
     if buffer.len() > max_event_bytes {
+        // Only a proper prefix of a terminator may extend the frame budget.
+        for prefix in [b"\n".as_slice(), b"\r", b"\r\n", b"\r\n\r"] {
+            if buffer.ends_with(prefix) && buffer.len() - prefix.len() <= max_event_bytes {
+                return Ok(None);
+            }
+        }
         return Err(buffer.len());
     }
     Ok(None)
@@ -1657,6 +1663,22 @@ mod tests {
             Ok(Some("small".to_string()))
         );
         assert_eq!(take_next_sse_event(&mut buffer, 16), Ok(None));
+    }
+
+    #[test]
+    fn event_budget_allows_every_split_of_a_delimiter_at_the_limit() {
+        for delimiter in [b"\n\n".as_slice(), b"\r\n\r\n"] {
+            for split in 0..delimiter.len() {
+                let mut buffer = vec![b'x'; 16];
+                buffer.extend_from_slice(&delimiter[..split]);
+                assert_eq!(take_next_sse_event(&mut buffer, 16), Ok(None));
+                buffer.extend_from_slice(&delimiter[split..]);
+                assert_eq!(take_next_sse_event(&mut buffer, 16), Ok(Some("x".repeat(16))));
+                assert!(buffer.is_empty());
+            }
+        }
+        let mut over = b"xxxxx\r\n\r".to_vec();
+        assert!(take_next_sse_event(&mut over, 4).is_err());
     }
 
     #[test]

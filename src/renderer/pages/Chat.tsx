@@ -7271,6 +7271,7 @@ export default function Chat({
               />
               <DirectoryPanel
                 ref={directoryPanelRef}
+                presentationActive={isActive && windowPresentation.surfaceAvailable}
                 agentDir={agentDir}
                 workerWorkspace={currentProject && currentAgent && currentProject.purpose !== 'team-ai'
                   ? { agentId: currentAgent.id, projectId: currentProject.id, workers: currentAgent.workerAgents }

@@ -1239,11 +1239,29 @@ export async function bindLegacyWorkspaceSessions(projectId: string | null, agen
  * Get session metadata by ID
  */
 export function getSessionMetadata(sessionId: string): SessionMetadata | null {
+    return resolveSessionMetadata(sessionId, () => getAllSessionMetadata().find(row => row.id === sessionId));
+}
+
+export function getSessionMetadataBatch(sessionIds: readonly string[]): SessionMetadata[] {
+    const requested = new Set(sessionIds);
+    if (!requested.size) return [];
+    const rows = new Map<string, SessionMetadata>();
+    for (const row of getAllSessionMetadata()) {
+        if (requested.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
+    }
+    const selected: SessionMetadata[] = [];
+    for (const id of requested) {
+        const row = resolveSessionMetadata(id, () => rows.get(id));
+        if (row) selected.push(row);
+    }
+    return selected;
+}
+
+function resolveSessionMetadata(sessionId: string, lookup: () => SessionMetadata | undefined): SessionMetadata | null {
     const active = activeTranscripts.get(sessionId);
     if (active?.isRevoked) return null;
     if (active && active.metadata.projectId !== undefined) return active.metadata;
-    const all = getAllSessionMetadata();
-    const persisted = all.find(s => s.id === sessionId);
+    const persisted = lookup();
     if (!active) return persisted ?? null;
     return persisted?.projectId === undefined
         ? active.metadata
@@ -4781,22 +4799,23 @@ export async function releaseSessionTranscriptForBinding(sessionId: string, time
     if (activeTranscripts.get(sessionId) === active) activeTranscripts.delete(sessionId);
 }
 
-/** Last-owner/process shutdown has a finite product-history drain. A timeout
- * revokes producers but does not pretend to cancel an outstanding filesystem
- * operation; Rust still waits for this process to exit before replacement.
- */
+// Recheck all owners together. A fast writer can receive a new revision
+// while a slower one is saving. Never revoke any owner on a failed drain.
 export async function drainSessionTranscripts(timeoutMs = 1500): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    const transcripts = [...activeTranscripts.values()];
-    await Promise.all(transcripts.map(transcript => transcript.writer.flush(timeoutMs)));
-    const closing = Promise.all(transcripts.map(transcript => transcript.revoke()));
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-        await Promise.race([closing, new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); })]);
-    } finally {
-        if (timer) clearTimeout(timer);
+    const owners = () => [...activeTranscripts.values()].filter(owner => !owner.isRevoked);
+    for (;;) {
+        const current = owners();
+        const saved = await Promise.all(current.map(owner => owner.writer.flushLatest(deadline - Date.now())));
+        const latest = owners();
+        if (latest.every(owner => owner.writer.caughtUp)) {
+            // No yield between the final check and synchronous revocation.
+            await Promise.all(latest.map(owner => owner.revoke()));
+            return;
+        }
+        if (saved.includes(false) || Date.now() >= deadline) {
+            throw new Error('Session history is still saving');
+        }
     }
 }
 

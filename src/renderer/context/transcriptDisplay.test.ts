@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@/types/chat';
 import { applyTranscriptDisplayOperation } from './transcriptDisplay';
-import { applyTranscriptToolDisplayEvent } from './transcriptToolDisplay';
+import { applyTranscriptToolDisplayEvent, transcriptToolBatchUpdater } from './transcriptToolDisplay';
 import { TranscriptPage } from './transcriptPage';
 
 function row(): Message {
@@ -76,4 +76,18 @@ describe('V2 displayed rows', () => {
         page.observe({ sessionId: 'session', connectionGeneration: 2, liveRevision: 1, eventName: 'chat:tool-result-delta', data: { toolUseId: 'tool', delta: 'x'.repeat(1024 * 1024) } });
         expect(await page.complete([row()], 0, async () => ({}))).toBeNull();
     });
+});
+
+it.each([[80, 1], [1000, 4], [5000, 32], [10000, 64]])('filters %i rows without changing %i ordered events', (rows, count) => {
+    const events = Array.from({ length: count }, (_, i) => i % 2
+        ? { eventName: 'chat:subagent-tool-result-delta', data: { toolUseId: 'child', parentToolUseId: 'tool', delta: String(i) } }
+        : { eventName: 'chat:tool-result-delta', data: { toolUseId: 'tool', delta: String(i) } });
+    const update = transcriptToolBatchUpdater(events);
+    for (let i = 0; i < rows; i++) {
+        const message = row();
+        if (i % 37) message.content = [{ type: 'text', text: 'unchanged' }];
+        const expected = events.reduce((current, e) => applyTranscriptToolDisplayEvent(current, e.eventName, e.data), message);
+        if (expected === message) expect(update(message)).toBe(message);
+        else expect(update(message)).toEqual(expected);
+    }
 });

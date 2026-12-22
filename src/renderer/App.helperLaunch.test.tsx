@@ -106,7 +106,7 @@ const mocks = vi.hoisted(() => {
     getSessionGeneration: vi.fn(async () => 1 as number | null),
     startBackgroundCompletion: vi.fn(async () => ({ started: false, sessionId: 'session' })),
     querySessionHasPersistentOwners: vi.fn(async () => false),
-    canRestoreSession: vi.fn(async () => true),
+    canRestoreSession: vi.fn(async (..._args: unknown[]) => true),
     recordGet: vi.fn(async (recordId: string) => ({
       id: recordId,
       kind: 'audio' as const,
@@ -236,7 +236,7 @@ vi.mock('@/api/tauriClient', () => ({
   startBackgroundCompletionForDeletion: mocks.startBackgroundCompletion,
   cancelBackgroundCompletion: mocks.cancelBackgroundCompletion,
   updateGlobalServerUrl: vi.fn(),
-  canRestoreSession: mocks.canRestoreSession,
+  canRestoreSessions: (targets: [string, string][]) => Promise.all(targets.map(args => mocks.canRestoreSession(...args))),
   getUserSchedulerLifecycleSnapshot: vi.fn(async () => ({ runningTaskCount: 0, deleteProtectedSessionIds: [] })),
   querySessionHasPersistentOwners: mocks.querySessionHasPersistentOwners,
   sessionHasPersistentOwners: vi.fn(async () => false),
@@ -276,7 +276,10 @@ vi.mock('@/api/cronTaskClient', () => ({
 vi.mock('@/api/sessionClient', () => ({
   createSession: mocks.createSession,
   deleteSession: mocks.deleteSession,
-  getSessions: vi.fn(async () => []),
+  getSessions: vi.fn(async (_dir?: string, ids?: readonly string[]) =>
+    (ids ?? []).filter(id => ['published', 'shared-primary', 'replacement', 'rotated-runtime-session'].includes(id)).map(id => ({
+      id, title: 'Metadata', agentDir: '/published-workspace', projectId: 'published-project',
+    }))),
   updateSession: mocks.updateSession,
 }));
 

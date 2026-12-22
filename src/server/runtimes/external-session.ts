@@ -1640,11 +1640,11 @@ function getTranscriptPresentation(): TranscriptPresentation | undefined {
   return getExternalProductContent() ? transcriptPresentation : undefined;
 }
 
-function broadcast(event: string, data: unknown): void {
+function broadcast(event: string, data: unknown, source?: 'stream-text'): void {
   // Results are recorded from the full native content before asynchronous spill;
   // the SSE preview must never replace that canonical value.
   if (!/^chat:(?:subagent-)?tool-result-(?:start|complete)$/.test(event)) {
-    getTranscriptPresentation()?.record(event, data);
+    if (getTranscriptPresentation()?.record(event, data) && source === 'stream-text') return;
   }
   if (
     getExternalProductContent() &&
@@ -11709,7 +11709,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       appendExternalAssistantText(event.text);
       appendExternalPendingText(event.text);
       }
-      broadcast('chat:message-chunk', event.text);
+      broadcast('chat:message-chunk', event.text, 'stream-text');
       fireExternalImCallback('delta', event.text);
       break;
 

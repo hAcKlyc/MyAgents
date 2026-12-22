@@ -598,7 +598,7 @@ pub fn run() {
             sidecar::session_lifecycle::cmd_session_has_persistent_owners,
             sidecar::session_lifecycle::cmd_delete_session_if_unowned,
             sidecar::session_lifecycle::cmd_release_tab_session,
-            sidecar::runtime_identity::cmd_can_restore_session,
+            sidecar::runtime_identity::cmd_can_restore_sessions,
             // Background session completion
             sidecar::background::cmd_start_background_completion,
             sidecar::background::cmd_cancel_background_completion,

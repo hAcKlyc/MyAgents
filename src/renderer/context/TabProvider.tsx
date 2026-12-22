@@ -167,7 +167,7 @@ import { useTranscriptSaveToast } from './useTranscriptSaveToast';
 import { TranscriptPage } from './transcriptPage';
 import { applyTranscriptDisplayOperation } from './transcriptDisplay';
 import {
-  applyTranscriptToolDisplayEvent,
+  transcriptToolBatchUpdater,
   TRANSCRIPT_TOOL_DISPLAY_EVENTS,
 } from './transcriptToolDisplay';
 import type {
@@ -757,6 +757,7 @@ interface TabProviderProps {
   sidecarConfigDisposition?: import("@/features/chat/tabContract").SidecarConfigDisposition;
   /** Whether this Tab is currently visible — fed into TabActiveContext for useTabActive() consumers */
   isActive?: boolean;
+  surfaceAvailable?: boolean;
   /** Callback when generating state changes (for close confirmation) */
   parking?: import('@/features/chat/tabContract').ChatTab['parking'];
   onParkingIdle?: (tabId: string, idle: boolean) => void;
@@ -1002,6 +1003,7 @@ export default function TabProvider({
   sessionTitle,
   sidecarConfigDisposition = 'push',
   isActive,
+  surfaceAvailable = true,
   parking, onParkingIdle, onTabWakeSettled,
   onGeneratingChange,
   onSessionIdChange,
@@ -1151,6 +1153,8 @@ export default function TabProvider({
     null,
   );
   const streamingMessageRef = useRef<Message | null>(null);
+  const presenting = (isActive ?? true) && surfaceAvailable;
+  const presentingRef = useRef(presenting);
 
   // State and ref share one update entry, including terminal and steer drains.
   const setStreamingMessage = useCallback(
@@ -1159,8 +1163,10 @@ export default function TabProvider({
         typeof action === 'function'
           ? action(streamingMessageRef.current)
           : action;
-        streamingMessageRef.current = next;
-      rawSetStreamingMessage(next);
+      streamingMessageRef.current = next;
+      // History, acceptance, terminal and interaction state have non-visual
+      // consumers. Suppress only the in-progress assistant presentation.
+      if (presentingRef.current || next === null) rawSetStreamingMessage(next);
     },
     [],
   );
@@ -2594,14 +2600,18 @@ export default function TabProvider({
     const events = pendingTranscriptToolEventsRef.current;
     pendingTranscriptToolEventsRef.current = [];
     if (!events.length) return;
-    updateDisplayedMessages((message) =>
-      events.reduce(
-        (row, event) =>
-          applyTranscriptToolDisplayEvent(row, event.eventName, event.data),
-        message,
-      ),
-    );
+    updateDisplayedMessages(transcriptToolBatchUpdater(events));
   }, [updateDisplayedMessages]);
+
+  useLayoutEffect(() => {
+    presentingRef.current = presenting;
+    // A minimized WebView may not receive another animation frame. Drain
+    // before hiding and commit any partial hidden batch before painting.
+    flushPendingTextNow();
+    flushTranscriptToolEvents();
+    flushAllPendingToolDeltas();
+    if (presenting) rawSetStreamingMessage(streamingMessageRef.current);
+  }, [presenting, flushPendingTextNow, flushTranscriptToolEvents, flushAllPendingToolDeltas]);
 
   // Handle SSE events
   const retainFailedQueuedMessage = useCallback((message: WireSessionMessage) => {
@@ -2620,13 +2630,17 @@ export default function TabProvider({
       const isV2 =
         transcriptSessionIdRef.current !== null &&
         shouldAcceptInteractiveEvent(transcriptSessionIdRef.current);
+      if (!presentingRef.current && !eventName.endsWith('-delta')) {
+        if (pendingTranscriptToolEventsRef.current.length) flushTranscriptToolEvents();
+        if (!isV2) flushAllPendingToolDeltas();
+      }
       if (isV2 && TRANSCRIPT_TOOL_DISPLAY_EVENTS.has(eventName)) {
         pendingTranscriptToolEventsRef.current.push({ eventName, data });
         if (
           eventName.endsWith('-delta') &&
           pendingTranscriptToolEventsRef.current.length < 64
         ) {
-          if (transcriptToolRafRef.current === null) {
+          if (presentingRef.current && transcriptToolRafRef.current === null) {
             const pending = pendingTranscriptToolEventsRef.current;
             transcriptToolRafRef.current = requestAnimationFrame(() => {
               if (pendingTranscriptToolEventsRef.current === pending)
@@ -2668,7 +2682,8 @@ export default function TabProvider({
                 ? { ...previous, streamingTextActive: true }
                 : previous,
             );
-            startRevealLoop();
+            if (presentingRef.current) startRevealLoop();
+            else flushPendingTextNow();
             break;
           }
           flushPendingTextNow();
@@ -3287,7 +3302,8 @@ export default function TabProvider({
             // clobbered back to false, making the next chunk spawn a second message.
             isStreamingRef.current = true;
             adoptedStreamRef.current = false;
-            startRevealLoop();
+            if (presentingRef.current) startRevealLoop();
+            else flushPendingTextNow();
             break;
           }
 
@@ -3312,7 +3328,8 @@ export default function TabProvider({
               ? { ...prev, streamingTextActive: true }
               : prev,
           );
-          startRevealLoop();
+          if (presentingRef.current) startRevealLoop();
+          else flushPendingTextNow();
           break;
         }
 
@@ -3607,7 +3624,9 @@ export default function TabProvider({
           buf.fragments.push(delta);
           if (!buf.flushScheduled) {
             buf.flushScheduled = true;
-            requestAnimationFrame(() => flushPendingToolInputDelta(toolId));
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingToolInputDelta(toolId));
+            else if (buf.fragments.length >= 64) flushPendingToolInputDelta(toolId);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -3783,7 +3802,9 @@ export default function TabProvider({
           if (!buf.flushScheduled) {
             buf.flushScheduled = true;
             const toolUseId = payload.toolUseId;
-            requestAnimationFrame(() => flushPendingToolResultDelta(toolUseId));
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingToolResultDelta(toolUseId));
+            else if (buf.fragments.length >= 64) flushPendingToolResultDelta(toolUseId);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -4670,9 +4691,9 @@ export default function TabProvider({
             buf.flushScheduled = true;
             const parent = payload.parentToolUseId;
             const tool = payload.toolId;
-            requestAnimationFrame(() =>
-              flushPendingSubagentToolInputDelta(bufKey, parent, tool),
-            );
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingSubagentToolInputDelta(bufKey, parent, tool));
+            else if (buf.fragments.length >= 64) flushPendingSubagentToolInputDelta(bufKey, parent, tool);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -4729,9 +4750,9 @@ export default function TabProvider({
             buf.flushScheduled = true;
             const parent = payload.parentToolUseId;
             const tool = payload.toolUseId;
-            requestAnimationFrame(() =>
-              flushPendingSubagentToolResultDelta(bufKey, parent, tool),
-            );
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingSubagentToolResultDelta(bufKey, parent, tool));
+            else if (buf.fragments.length >= 64) flushPendingSubagentToolResultDelta(bufKey, parent, tool);
+            else buf.flushScheduled = false;
           }
           break;
         }
