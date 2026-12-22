@@ -84,6 +84,8 @@ Tauri JS event API 与 Rust 注册/清理脚本构成成对补丁契约，由 `s
 
 相关顺序由 `scripts/build-assets.test.mjs` 与 `scripts/linux-package.test.mjs` 验证。
 
+**Sidecar 的 PDF 资源**　`scripts/lazy-pdf-modules.mjs` 只将 DSH WebFetch 动态导入的 `pdf.mjs` 和 `pdf.worker.mjs` 放入 `server-dist.js` 同级的 `pdfjs/<摘要>/`。摘要按上述顺序对两文件原始字节连续计算 SHA-256，入口固定引用该目录。复制或打包入口时必须一起带上对应目录。旧进程在升级后首次解析时，若原目录已不可用，应暴露加载失败，不能借用另一版 worker。隔离测试见 `scripts/server-bundle-dsh-web.test.mjs`。
+
 ---
 
 ## tsx / sharp 的缓存与打包副本

@@ -9250,25 +9250,32 @@ describe('external SessionEngine with fake runtime', () => {
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
     const transcript =
       harness.sessionStore.getActiveSessionTranscript(sessionId)!;
-    transcript.writer.rejectIncompleteSource();
-    const next = await harness.engine.sendDesktopMessage(
-      desktopRequest(sessionId, workspacePath, 'continue'),
-    );
-    await expect(next.dispatchAcceptance).resolves.toEqual({ accepted: true });
-    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
-    const source = (await harness.sessionStore.getSessionData(sessionId))!;
-    const target = source.messages.findLast((row) => row.role === 'assistant')!;
-    expect(target.runtimeTurnAnchor).toBeDefined();
-    await expect(
-      harness.engine.forkAtAssistantMessage(target.id),
-    ).resolves.toMatchObject({
-      success: false,
-      error: 'Cannot fork an incompletely restored conversation',
-    });
-    expect(harness.runtime.conversationBranches).toEqual([]);
-    expect(await harness.engine.getLatestAssistantResult()).toMatchObject({
-      latestResult: 'continued answer',
-    });
+    try {
+      transcript.writer.rejectIncompleteSource();
+      const next = await harness.engine.sendDesktopMessage(
+        desktopRequest(sessionId, workspacePath, 'continue'),
+      );
+      await expect(next.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+      const source = (await harness.sessionStore.getSessionData(sessionId))!;
+      const target = source.messages.findLast((row) => row.role === 'assistant')!;
+      expect(target.runtimeTurnAnchor).toBeDefined();
+      await expect(
+        harness.engine.forkAtAssistantMessage(target.id),
+      ).resolves.toMatchObject({
+        success: false,
+        error: 'Cannot fork an incompletely restored conversation',
+      });
+      expect(harness.runtime.conversationBranches).toEqual([]);
+      expect(await harness.engine.getLatestAssistantResult()).toMatchObject({
+        latestResult: 'continued answer',
+      });
+      await expect(harness.sessionStore.drainSessionTranscripts()).rejects.toThrow('still saving');
+      expect(transcript.isRevoked).toBe(false);
+    } finally {
+      // Only the fixture may discard the deliberately unsavable live tail.
+      await transcript.revoke();
+    }
   });
 
 
@@ -9507,15 +9514,25 @@ describe('external SessionEngine with fake runtime', () => {
     ])).toMatchObject({ok:true});
     expect(await store.publishSessionForHandoff(sessionId)).toBe(true);
     const path = join(harness.home, '.myagents', 'sessions-v2', sessionId + '.jsonl');
-    writeFileSync(path, '{"invalid":"batch"}\n', {flag:'a'});
-    const scenario = {type:'desktop' as const};
-    expect(await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
-      .toMatchObject({success:true});
-    await harness.externalSession.prewarmExternalSession({sessionId,workspacePath,scenario});
-    const writer = store.getActiveSessionTranscript(sessionId)!.writer;
-    expect(writer.status.reason).toBe('invalid-history');
-    expect(writer.projection.messages.has('root')).toBe(true);
-    expect(harness.engine.getHistoryRestrictions()).toEqual(['deny']);
+    try {
+      writeFileSync(path, '{"invalid":"batch"}\n', {flag:'a'});
+      const damaged = readFileSync(path);
+      const scenario = {type:'desktop' as const};
+      expect(await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario))
+        .toMatchObject({success:true});
+      await harness.externalSession.prewarmExternalSession({sessionId,workspacePath,scenario});
+      const active = store.getActiveSessionTranscript(sessionId)!;
+      const { writer } = active;
+      expect(writer.status.reason).toBe('invalid-history');
+      expect(writer.projection.messages.has('root')).toBe(true);
+      expect(harness.engine.getHistoryRestrictions()).toEqual(['deny']);
+      await harness.externalSession.stopExternalSession();
+      await expect(store.drainSessionTranscripts()).rejects.toThrow('still saving');
+      expect(active.isRevoked).toBe(false);
+      expect(readFileSync(path)).toEqual(damaged);
+    } finally {
+      await store.getActiveSessionTranscript(sessionId)?.revoke();
+    }
   });
 
   it.each(['turn', 'receipt', 'legacy task'] as const)('queues a new Product turn behind the exact active DSH operation recovered on resume (%s)', async source => {
@@ -10983,10 +11000,15 @@ describe('external SessionEngine with fake runtime', () => {
       model: 'deepseek-v4-flash',
       permissionMode: getMaxPermissionForRuntime('dsh'),
     });
-    await waitFor(
-      () => broadcastEvents.some(({ event }) => event === 'chat:message-chunk'),
-      'DSH delta-only thinking projection',
-    );
+    const isAnswer = ({ event, data }: (typeof broadcastEvents)[number]) => {
+      if (event !== 'chat:transcript-operation') return false;
+      const payload = data as { sessionId: string; operation: TranscriptOperation };
+      const op = payload.operation;
+      // The user prompt is also a text append, without an assistant block.
+      return payload.sessionId === sessionId && op.kind === 'text-append'
+        && op.field === 'text' && !!op.blockId;
+    };
+    await waitFor(() => broadcastEvents.some(isAnswer), 'DSH delta-only thinking projection');
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
 
     const start = broadcastEvents.findIndex(
@@ -11000,9 +11022,11 @@ describe('external SessionEngine with fake runtime', () => {
         event === 'chat:content-block-stop' &&
         (data as { type?: string }).type === 'thinking',
     );
-    const text = broadcastEvents.findIndex(
-      ({ event }) => event === 'chat:message-chunk',
-    );
+    const text = broadcastEvents.findIndex(isAnswer);
+    expect(broadcastEvents.filter(isAnswer)).toMatchObject([
+      { data: { operation: { text: 'visible answer' } } },
+    ]);
+    expect(broadcastEvents.some(({ event }) => event === 'chat:message-chunk')).toBe(false);
 
     expect(start).toBeGreaterThanOrEqual(0);
     expect(chunk).toBeGreaterThan(start);

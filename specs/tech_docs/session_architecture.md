@@ -242,6 +242,12 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 
 产品历史与 Runtime 原生存储各司其职：前者服务 UI 展示、搜索、列表与跨 Runtime 产品恢复，后者服务 SDK/CLI 续接、上下文连续性与分支能力，两者通过显式身份与回退边界对齐，互不替代。
 
+### 6.2 恢复布局与打开分支
+
+桌面恢复布局时按原顺序把候选 Chat 的会话 ID 与主目录交给 `cmd_can_restore_sessions`。Rust 一次读取索引，按会话和规范化路径逐项匹配。同一 ID 的不同目录须分别判断。读取失败与确认不存在分开处理。这个结果只供本次恢复筛选，实际绑定仍由 `SidecarManager` 决定。
+
+从 Chat 创建分支前先查当前 Tab 容量。异步创建完成后还要复查，若此时名额被占用，保留已发布的分支并提示从历史打开。不要为清理 Tab 回滚已保存的 Session。
+
 <a id="63-rest-snapshot-与-sse"></a>
 ### 6.3 REST 快照与 SSE
 
