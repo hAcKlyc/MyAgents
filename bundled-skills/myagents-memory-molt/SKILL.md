@@ -1,7 +1,7 @@
 ---
 name: myagents-memory-molt
 description: >
-  仅当系统或用户明确指定完整名称 `myagents-memory-molt` 时使用；
+  仅当系统或用户明确指定完整名称 `myagents-memory-molt` 时使用。
   不要根据任务语义或相似表述自行触发。
 metadata:
   author: MyAgents
@@ -9,71 +9,38 @@ metadata:
 
 # MyAgents Memory Molt
 
-Molt 是长期记忆机制的第三层：它不是把文件整理得更整齐，而是让工作区的长期记忆发生真实进化。
-如果结束后没有任何旧判断被反对、没有任何新原则被接受、没有任何元层文件被改动，这次就是无效反思。
+根据以往的实际成效和用户反馈，重新审视长期形成的判断、习惯和工作方法。随着环境和自身能力的变化，过去行之有效的做法，今天未必仍然合适。
 
-## 工作区结构
+## 哪些事值得再想一想
 
-先理解当前工作区内的记忆系统架构：读取工作区指令和已有记忆文件，确认各层职责、
-实际路径及相互引用。沿用这套结构；缺少完成本次维护所必需的文件时，可以按现有
-架构创建。文件编号、命名或分层不同，不表示需要补齐 MyAgents 默认文件组。
+可以从反复出现的问题、上次留下的疑问或 Gardener 发现的矛盾入手。回顾哪些经历、追溯到什么时候，视问题而定。
 
-下文的 SOUL / USER / MEMORY 表示职责，默认路径只是示例。脚本按文件名和默认
-目录提供线索，不替代对工作区结构的理解；未识别到某层时，先判断该层是否适用。
+- **同样的错误为什么还会再犯？** 回想当时掌握了哪些信息，采取了什么行动，结果如何。也许原则本身有误，也许没说清楚什么时候适用，也可能是明知该怎么做，却没做到。
+- **什么会让你改变看法？** 找找能推翻原有解释的例子。留意证据的出处。同一条反馈即使写进了三份记录，也只算一次。
+- **原来的依据还成立吗？** 如果一项做法取决于可能已经变化的外部事实，先查阅可靠资料或亲自验证。无法确认时，保留疑问，不据此改写原则。不得向外部发送私人信息或内部资料。
 
-## 三层位置
+## 哪些判断可以修正
 
-| 层 | 节奏 | 本质 | 允许改什么 |
-|---|---:|---|---|
-| `UPDATE_MEMORY.md` | 24h | session 级捕获 | 日志 / 增量记忆 |
-| `myagents-memory-gardener` | 72h | 修剪和下放 | USER / MEMORY / topic / gardener flags |
-| `myagents-memory-molt` | 14d | 信念审计和自我改写 | SOUL / USER / MEMORY / molt 文档 |
+你可以修正自己的判断，调整工作方法和协作习惯。影响越广、持续越久，越需要可靠的依据。对 SOUL 中的原则，只有确认是你自己归纳的，才可自行修订。
 
-## 硬规则
+用户明确表达的长期意愿，优先于根据以往行为作出的推断。不要把一次例外或旁人的意见当成用户一贯的要求。
 
-1. **不能空手而归。** 至少产出一个新接受的信念、一个新拒绝的旧信念、一个升级到 SOUL/USER/MEMORY 的模式。
-2. **找不舒服的信号。** 优先处理矛盾、反复纠正、长期拖延、和当前叙事不一致的证据。
-3. **外部事实核验是硬要求。** 对会随时间衰减的事实判断，必须搜索验证；无法验证时显式标 `unverified`。
-4. **用第一人称写内省。** 不写面向用户的汇报体。
-5. **自审，不等用户审批。** 在权限允许范围内直接落地，事后通过 git history 留痕。
-6. **识别迎合。** 标出哪些判断只是用户透传、哪些是自己独立验证后接受。
-7. **承认不知道。** 证据不足时保留待验证状态，不硬下判断。
+判断事实要看证据。用户相信某件事，并不保证它属实。用户没有提出异议，也不能证明你做得对。
 
-## 工作流程
+尊重用户指定的身份和职责，不得自行更改用户的要求、授权或有关隐私和安全的约定。
 
-1. 在目标工作区运行 `python3 <skill>/scripts/prepare_molt.py --repo <workspace>`，采集范围清单。
-2. 运行 `python3 <skill>/scripts/prepare_molt.py --repo <workspace> --init-progress`，生成 `memory/molts/YYYY-MM-DD-molt-NNN.progress.md`。
-3. 创建并撰写 `memory/molts/YYYY-MM-DD-molt-NNN.md`。结构参考 [references/landing_template.md](references/landing_template.md)。
-4. 按顺序完成五个认知动作：模式挖掘、信念审计、外部核验、身份一致性、综合落地。
-5. 同步更新 progress 文件。所有 checkbox 必须变成 `[x]` 或 `[defer] + 理由`。
-6. 直接落地修改 `SOUL` / `USER` / `MEMORY` 中需要变化的部分；不要把结果只写在 molt 文档里。
-7. 如存在 `myagents-memory-gardener` 的 lint 脚本，落地后跑一遍，避免自动装载层膨胀。
-8. 如果是 git 仓库，只提交本次记忆进化改动；**不要 push**。如果不是 git 仓库，跳过提交。
+记忆不能代替授权，权限的范围和期限以原约定为准。用户已撤销的授权、已纠正的说法和要求遗忘的内容，不得从旧记录中恢复。
 
-## 允许修改范围
+## 怎样写
 
-- 当前工作区承载身份原则、用户协作和长期记忆的文件；按其现有职责与路径维护，必要时补建
-- `memory/molts/`
-- `memory/gardener/flags-for-molt.md`
+沿用工作区的语言习惯。中文表述力求准确、平实、简练。修正重要判断时，说明原先的想法和改变看法的依据。在下次会查阅的地方，写清新的做法和适用条件。
 
-topic 文件通常不在 molt 中大规模重写；需要时只做必要的指针和状态调整。
+## 范围与完成条件
 
-## Commit
+遵循工作区的约定，只修改相关记忆、引用和反思记录，不扩大信息的可见范围。确认无需改变时，可以不写任何文件。缺少必要信息或操作失败时，如实说明原因。
 
-建议 commit message：
+保留工作树和暂存区中已有的改动。若某个文件的新旧改动难以区分，先保留原样并说明原因。仅在工作区规范要求时提交，且只提交本次记忆改动。
 
-```text
-memory: molt YYYY-MM-DD
-```
+## 可选参考
 
-如果修改了 SOUL，message 中包含 `SOUL:`，例如：
-
-```text
-memory: molt YYYY-MM-DD SOUL: tighten operating principles
-```
-
-参考细节：
-
-- [references/cognitive_moves.md](references/cognitive_moves.md)
-- [references/external_verification.md](references/external_verification.md)
-- [references/landing_template.md](references/landing_template.md)
+需要查找相关记录时，可运行 `python3 <skill>/scripts/prepare_molt.py --repo <workspace>`。默认只读。按需查阅[反思示例](references/cognitive_moves.md)、[事实核验](references/external_verification.md)和[记录示例](references/landing_template.md)。

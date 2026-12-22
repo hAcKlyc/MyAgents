@@ -2100,7 +2100,11 @@ mod system_skills_tests {
         assert!(memory_update.contains("明确限定为“本次/这次/单次”"));
         assert!(memory_update.contains("不从已有 topic 名称或工作区结构猜测事件归属"));
         assert!(memory_update.contains("不要落盘“未升级偏好”"));
-        assert!(memory_update.contains("commit 后 push 当前分支"));
+        assert!(memory_update.lines().any(|line| {
+            line.contains("明确授权远程同步")
+                && line.contains("不会夹带无关提交")
+                && line.contains("commit 后 push 当前分支")
+        }));
         assert!(SYSTEM_SKILLS.contains(&"myagents-memory-update"));
 
         let gardener = include_str!("../../bundled-skills/myagents-memory-gardener/SKILL.md");
