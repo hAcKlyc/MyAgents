@@ -1384,7 +1384,10 @@ describe('Runtime turn analytics', () => {
     const receipt = await harness.engine.sendDesktopMessage(request);
     await receipt.dispatchAcceptance;
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
-    expect(harness.analyticsEvents).toEqual([]);
+    // A failure has its own event. User interruptions remain silent.
+    expect(harness.analyticsEvents).toEqual(status === 'failed'
+      ? [{ event: 'ai_turn_error', params: expect.objectContaining({ runtime: 'dsh' }) }]
+      : []);
   });
 
   it('does not let unavailable optional attribution fail a successful turn', async () => {
@@ -8001,6 +8004,84 @@ describe('external SessionEngine with fake runtime', () => {
       }));
       return scope;
     }
+
+    it('settles the desktop receipt when Stop cancels Antigravity resume before admission', async () => {
+      bindChannel();
+      const h = await createHarness([{ kind: 'silent' }, { kind: 'success', text: 'done' }], {
+        runtimeType: 'antigravity', emitSessionCompleteOnStop: true,
+      });
+      const sessionId = 'agy-stop-resume';
+      const send = (clientRequestId: string) => h.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, join(h.home, 'workspace'), '/compact'),
+        clientRequestId, permissionMode: 'default',
+      });
+      await (await send('first')).dispatchAcceptance;
+      expect(await h.engine.stopTurn()).toMatchObject({ success: true });
+      h.runtime.deferNextStart();
+      const second = await send('cancel-me');
+      await waitFor(() => h.runtime.startSessionInitialMessages.length === 2, 'resume startup');
+      expect(h.runtime.startSessionResumeIds[1]).toBeTruthy();
+      const stopped = h.engine.stopTurn();
+      h.runtime.releaseStart();
+      expect(await stopped).toMatchObject({ success: true });
+      expect(await second.dispatchAcceptance).toMatchObject({ accepted: false });
+      expect(h.runtime.sentMessages).toEqual(['/compact']);
+      expect(broadcastEvents.filter(item => item.event === 'queue:cancelled').map(item => item.data))
+        .toEqual([expect.objectContaining({ sessionId, clientRequestId: 'cancel-me' })]);
+      expect(broadcastEvents.find(item => item.event === 'queue:cancelled')?.data).not.toHaveProperty('failedUserMessage');
+      expect(await (await send('next')).dispatchAcceptance).toMatchObject({ accepted: true });
+      expect(await h.engine.waitIdle(2000, 10)).toBe(true);
+    });
+
+    it('cancels a desktop send waiting on an independent Antigravity prewarm before it can dispatch', async () => {
+      bindChannel();
+      const h = await createHarness([{ kind: 'silent' }, { kind: 'success', text: 'next' }], {
+        runtimeType: 'antigravity', emitSessionCompleteOnStop: true,
+      });
+      const sessionId = 'agy-stop-during-warm';
+      const workspacePath = join(h.home, 'workspace');
+      const send = (text: string) => h.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, text), clientRequestId: text, permissionMode: 'default',
+      });
+      await (await send('first')).dispatchAcceptance;
+      expect(await h.engine.stopTurn()).toMatchObject({ success: true });
+      h.runtime.deferNextStart();
+      const prewarm = h.externalSession.prewarmExternalSession({
+        sessionId, workspacePath, scenario: { type: 'desktop' },
+      });
+      await waitFor(() => h.runtime.startSessionInitialMessages.length === 2, 'independent prewarm');
+      expect(h.runtime.startSessionResumeIds[1]).toBeTruthy();
+      const pending = await send('withdrawn');
+      await new Promise(resolve => setImmediate(resolve));
+      try {
+        expect(await h.engine.stopTurn()).toMatchObject({ success: true, alreadyStopped: false });
+        expect(await pending.dispatchAcceptance).toMatchObject({ accepted: false });
+      } finally {
+        h.runtime.releaseStart();
+      }
+      await prewarm;
+      expect(h.externalSession.hasExternalRuntimeProcess()).toBe(true);
+      expect(await (await send('next')).dispatchAcceptance).toMatchObject({ accepted: true });
+      expect(await h.engine.waitIdle(2000, 10)).toBe(true);
+      expect(h.runtime.sentMessages.map(message => message.split('\n').at(-1))).toEqual(['first', 'next']);
+      expect(h.runtime.startSessionInitialMessages).toHaveLength(2);
+    });
+
+    it('keeps a failed Antigravity startup retryable after retracting its desktop echo', async () => {
+      bindChannel();
+      const h = await createHarness([], { runtimeType: 'antigravity' });
+      vi.spyOn(h.runtime, 'startSession').mockRejectedValue(new Error('fake resume failed'));
+      const sessionId = 'agy-failed-start';
+      const receipt = await h.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, join(h.home, 'workspace'), 'keep me'),
+        clientRequestId: 'failed-start', permissionMode: 'default',
+      });
+      expect(await receipt.dispatchAcceptance).toMatchObject({ accepted: false });
+      await waitFor(() => broadcastEvents.some(item => item.event === 'queue:cancelled'), 'cancelled');
+      expect(broadcastEvents.find(item => item.event === 'queue:cancelled')?.data).toMatchObject({
+        sessionId, clientRequestId: 'failed-start', failedUserMessage: { content: 'keep me' },
+      });
+    });
 
     it('preserves one bare ACP /compact on cold and queued turns without stealing a realtime turn', async () => {
       bindChannel();

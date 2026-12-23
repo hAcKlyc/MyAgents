@@ -97,6 +97,8 @@ export function isInlineImagePayload(img: ImagePayload): img is InlineImagePaylo
  * Options for starting a runtime session
  */
 export interface SessionStartOptions {
+  /** Only the owning promotion can cancel native startup, never a later turn. */
+  startupSignal?: AbortSignal;
   sessionId: string;
   workspacePath: string;
   relatedWorkspacePaths?: readonly string[];

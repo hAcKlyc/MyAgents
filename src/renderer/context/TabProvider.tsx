@@ -2614,7 +2614,18 @@ export default function TabProvider({
   }, [presenting, flushPendingTextNow, flushTranscriptToolEvents, flushAllPendingToolDeltas]);
 
   // Handle SSE events
-  const retainFailedQueuedMessage = useCallback((message: WireSessionMessage) => {
+  const settleCancelledDesktopMessage = useCallback((receipt: {
+    clientRequestId?: string | null; failedUserMessage?: WireSessionMessage;
+  }) => {
+    const message = receipt.failedUserMessage;
+    if (!message) {
+      const id = receipt.clientRequestId;
+      if (id && pendingDesktopMessagesRef.current.some(row => row.metadata?.clientRequestId === id)) {
+        setPendingDesktopMessages(rows => rows.filter(row =>
+          row.deliveryStatus !== 'sending' || row.metadata?.clientRequestId !== id));
+      }
+      return;
+    }
     const failed = { ...wireSessionMessageToMessage(message), deliveryStatus: 'failed' as const };
     const clientRequestId = failed.metadata?.clientRequestId;
     setPendingDesktopMessages(rows => [
@@ -2626,7 +2637,11 @@ export default function TabProvider({
 
   const applySseEvent = useCallback(
     (eventName: string, data: unknown) => {
-      if (eventName.startsWith('chat:') && eventName !== 'chat:log') executionObservationRef.current += 1;
+      // A title or a system notice cannot supersede a stop acknowledgement.
+      if (eventName.startsWith('chat:') && eventName !== 'chat:log' &&
+          eventName !== 'chat:session-title-changed' && eventName !== 'chat:system-status') {
+        executionObservationRef.current += 1;
+      }
       const isV2 =
         transcriptSessionIdRef.current !== null &&
         shouldAcceptInteractiveEvent(transcriptSessionIdRef.current);
@@ -5472,8 +5487,8 @@ export default function TabProvider({
             console.log(
               `[TabProvider] queue:cancelled queueId=${payload.queueId}`,
             );
+            settleCancelledDesktopMessage(payload);
             if (payload.failedUserMessage) {
-              retainFailedQueuedMessage(payload.failedUserMessage);
               startedQueueIdsRef.current.add(payload.queueId);
               setTimeout(() => startedQueueIdsRef.current.delete(payload.queueId), 5000);
             }
@@ -5594,7 +5609,7 @@ export default function TabProvider({
       setHistoryMessages,
       updateDisplayedMessages,
       flushTranscriptToolEvents,
-      retainFailedQueuedMessage,
+      settleCancelledDesktopMessage,
     ],
   );
 
@@ -5719,8 +5734,8 @@ export default function TabProvider({
       if (eventName === 'queue:cancelled' && (decision.action === 'buffer' || decision.action === 'resync')) {
         // The snapshot covers queue membership. A delivered retry row is local
         // presentation and must survive even when the snapshot covers this revision.
-        const cancellation = data as { failedUserMessage?: WireSessionMessage } | null;
-        if (cancellation?.failedUserMessage) retainFailedQueuedMessage(cancellation.failedUserMessage);
+        const cancellation = data as { clientRequestId?: string; failedUserMessage?: WireSessionMessage } | null;
+        if (cancellation) settleCancelledDesktopMessage(cancellation);
       }
       if (decision.action === 'apply') {
         applySseEvent(eventName, data);
@@ -5731,7 +5746,7 @@ export default function TabProvider({
         );
       }
     },
-    [applySseEvent, beginPersistedRestore, discardOlderRequest, retainFailedQueuedMessage, shouldAcceptInteractiveEvent],
+    [applySseEvent, beginPersistedRestore, discardOlderRequest, settleCancelledDesktopMessage, shouldAcceptInteractiveEvent],
   );
 
   // Connect serializer: each caller's task chains onto the *previous*
@@ -6439,6 +6454,12 @@ export default function TabProvider({
         if (stopTimeoutRef.current) clearTimeout(stopTimeoutRef.current);
         stopTimeoutRef.current = null;
         const targetId = currentSessionIdRef.current;
+        // An SSE disconnect can hide the cancellation of a direct send.
+        // Only reconcile already-acknowledged rows that existed at this click.
+        const acknowledged = new Set(pendingDesktopMessagesRef.current.filter(row => {
+            const id = row.metadata?.clientRequestId;
+            return row.deliveryStatus === 'sending' && id && !queueReceiptsRef.current.has(id);
+        }));
         const previousState = sessionState;
         setSessionState('stopping');
         const refreshState = async () => {
@@ -6458,6 +6479,11 @@ export default function TabProvider({
                 setSessionState(state.sessionState);
                 isSessionActiveRef.current = state.isBusy;
                 setIsLoading(state.isBusy);
+                if (state.isBusy === false && state.sessionState === 'idle' && acknowledged.size) {
+                    setPendingDesktopMessages(rows => rows.map(row => acknowledged.has(row)
+                        ? { ...row, deliveryStatus: 'failed', deliveryUnconfirmed: true }
+                        : row));
+                }
                 if (!state.isBusy && state.completionTerminal) {
                     const status = state.completionTerminal.status;
                     moveStreamingToHistory(status === 'complete' ? 'completed' : status === 'error' ? 'failed' : 'stopped');
@@ -6490,7 +6516,7 @@ export default function TabProvider({
             if (currentSessionIdRef.current === targetId) setAgentError(error instanceof Error ? error.message : String(error));
             return { success: false, alreadyStopped: false };
         }
-    }, [apiGetJson, postJson, tabId, sessionState, moveStreamingToHistory, clearRuntimePlanTodos, setAgentError]);
+    }, [apiGetJson, postJson, tabId, sessionState, moveStreamingToHistory, clearRuntimePlanTodos, setAgentError, setPendingDesktopMessages]);
 
   // Read and project the current Tab's persisted Session. This internal
   // function accepts an explicit target only so fence-driven recovery can

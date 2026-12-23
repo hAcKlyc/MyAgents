@@ -100,8 +100,10 @@ import {
 } from "./tool-attachments";
 import { killWithEscalation } from "./utils/kill-with-escalation";
 
-const rpcDeadline = (ms = 30_000) => ({
-  cancellationSignal: AbortSignal.timeout(ms),
+const rpcDeadline = (ms = 30_000, startup?: AbortSignal) => ({
+  cancellationSignal: startup
+    ? AbortSignal.any([startup, AbortSignal.timeout(ms)])
+    : AbortSignal.timeout(ms),
   stopWaitingOnCancel: true,
 });
 
@@ -1841,6 +1843,7 @@ export class AntigravityRuntime implements AgentRuntime {
     if (skipPermissions) args.push("--dangerously-skip-permissions");
     const binaryFingerprint = await computeAntigravityBinaryFingerprint(path);
     const catalogObservedAt = performance.timeOrigin + performance.now();
+    options.startupSignal?.throwIfAborted();
     const child = spawn(args, {
       env,
       cwd: options.workspacePath,
@@ -1874,7 +1877,7 @@ export class AntigravityRuntime implements AgentRuntime {
               ? { elicitation: { form: {} } }
               : {},
         },
-        rpcDeadline(),
+        rpcDeadline(30_000, options.startupSignal),
       );
       if (hello.protocolVersion !== 1)
         throw new Error("Antigravity 需要 ACP v1");
@@ -1988,17 +1991,20 @@ export class AntigravityRuntime implements AgentRuntime {
           },
         },
       };
+      // Binding can consume an independently warmed transport. Only this
+      // promotion owns the opening RPC, and the catch below retires its child.
+      options.startupSignal?.throwIfAborted();
       phase = options.resumeSessionId ? "session/resume" : "session/new";
       const opened = options.resumeSessionId
         ? await agent.request<ResumeSessionResponse>(
             "session/resume",
             { ...params, sessionId: options.resumeSessionId },
-            rpcDeadline(60_000),
+            rpcDeadline(60_000, options.startupSignal),
           )
         : await agent.request<NewSessionResponse>(
             "session/new",
             params,
-            rpcDeadline(60_000),
+            rpcDeadline(60_000, options.startupSignal),
           );
       s.sessionId =
         options.resumeSessionId ||

@@ -1328,10 +1328,15 @@ function publishExternalQueueAdded(
 
 function publishQueuedExternalCancellation(item: ExternalMessageOperation, retainInput = false): void {
   const { message, surfaced } = item.userProjection;
-  const retain = retainInput && (usesCliSessionMcp() || !!message.desktopQuery?.sessionQuotes?.length) && item.inputSource === 'desktop' && !surfaced;
+  const withdrawn = item.userProjection.retracted && !item.userProjection.persisted;
+  const retain = retainInput && item.inputSource === 'desktop' &&
+    (withdrawn || (!surfaced && (usesCliSessionMcp() || !!message.desktopQuery?.sessionQuotes?.length)));
   broadcast('queue:cancelled', {
     queueId: item.queueId,
     ...externalQueueIdentity(item.context),
+    ...(item.inputSource === 'desktop' && item.context.clientRequestId ? {
+      sessionId: item.context.sessionId, clientRequestId: item.context.clientRequestId,
+    } : {}),
     ...(retain ? {
       clientRequestId: message.metadata?.clientRequestId ?? item.context.clientRequestId,
       sessionId: item.context.sessionId,
@@ -5649,6 +5654,8 @@ async function _doStartExternalSession(options: {
     };
     currentEventReceiver = receive;
     const startOptions: SessionStartOptions = {
+      ...(runtimeType === 'antigravity' && options.dispatchPromotion
+        ? { startupSignal: options.dispatchPromotion.signal } : {}),
       sessionId: options.sessionId,
       workerUnattended: Boolean(existingMetadataAtStart?.workerOrigin),
       workspacePath: options.workspacePath,
@@ -6404,6 +6411,12 @@ async function dispatchExternalMessageOperation(
   // `isRunning=true` but `activeProcess=null` — falling into Case 2's resume
   // path, which calls startExternalSession again, which then hits the
   // `if (isRunning) return` early-exit and silently drops the user's message.
+  // A desktop input can already be visible while an independent prewarm
+  // owns the process. Give Stop a request to cancel before waiting for it.
+  if (operation.inputSource === 'desktop' && getCurrentRuntimeType() === 'antigravity' &&
+      isExternalLifecycleStarting() && !ensureInitialDispatchPromotion()) {
+    return { queued: false, error: 'external_busy: another turn is being promoted' };
+  }
   const lifecycleReady = await awaitDuringExternalTurnPromotion(
     awaitExternalLifecycleStarting(),
     dispatchPromotion,
@@ -7766,6 +7779,14 @@ function enqueueExternalInput(
     inputSource,
     surfaceMode: context.asyncQuestionReply ? 'queue-started' : 'chat-replay',
   });
+  // A direct desktop send is acknowledged before startup finishes. Until
+  // transcript admission its only visible identity may be the client request.
+  const cancelUnadmitted = (failed: boolean) => {
+    if (context.asyncQuestionReply || (inputSource === 'desktop' &&
+        !operation.userProjection.persisted && (context.clientRequestId || (failed && context.desktopQuery?.sessionQuotes?.length)))) {
+      publishQueuedExternalCancellation(operation, failed);
+    }
+  };
   if (context.asyncQuestionReply) publishExternalQueueAdded(operation, true);
   const generation = getExternalOperationGeneration();
   const dispatch = runExternalMessageOperation(
@@ -7787,14 +7808,11 @@ function enqueueExternalInput(
     generation,
   )
     .then((result) => {
-      if (!result.queued && (context.asyncQuestionReply || (context.desktopQuery?.sessionQuotes?.length && result.error)))
-        publishQueuedExternalCancellation(operation, !!context.desktopQuery?.sessionQuotes?.length && !!result.error);
+      if (!result.queued && !result.terminationUnconfirmed) cancelUnadmitted(!!result.error);
       return result;
     })
     .catch((err) => {
-      const retainQuote = !!context.desktopQuery?.sessionQuotes?.length && !isExternalQueueGenerationStaleError(err);
-      if (context.asyncQuestionReply || retainQuote)
-        publishQueuedExternalCancellation(operation, retainQuote);
+      cancelUnadmitted(!isExternalQueueGenerationStaleError(err));
       if (isExternalQueueGenerationStaleError(err)) {
         return { queued: false };
       }
@@ -8660,7 +8678,11 @@ export async function stopExternalSession(options?: {
   const canceledPromotion = preserveCurrentPromotion
     ? null
     : cancelExternalTurnPromotion({ preserveQueue });
-  const retiredWarm = getExternalUnbound() ? await retireExternalUnbound() : false;
+  // An independent startup remains responsible for its own process. Stop
+  // cancels the input waiting behind it without detaching its transport.
+  const waitingForWarm = canceledPromotion && getCurrentRuntimeType() === 'antigravity' &&
+    isExternalLifecycleStarting() && !getExternalActivePair();
+  const retiredWarm = !waitingForWarm && getExternalUnbound() ? await retireExternalUnbound() : false;
   const active = getExternalActivePair();
   const reason = options?.reason ?? 'user';
   const isConfigRestart = reason === 'config-restart' || reason === 'conversation-mutation';
@@ -8675,8 +8697,10 @@ export async function stopExternalSession(options?: {
     if (settlement.status === 'dispatched') {
       return getExternalActivePair() ? stopExternalSession(options) : true;
     }
-    clearExternalActiveRuntimeProcess();
-    activeExternalEnvPolicy = undefined;
+    if (!waitingForWarm) {
+      clearExternalActiveRuntimeProcess();
+      activeExternalEnvPolicy = undefined;
+    }
     clearExternalTurnStartTime();
     setExternalTurnCompleted(true);
     resetTurnAccumulators();

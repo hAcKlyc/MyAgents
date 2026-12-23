@@ -681,6 +681,44 @@ describe('TabProvider session activity ownership', () => {
     expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
   });
 
+  it('settles only the cancelled desktop send when Stop wins before V2 transcript admission', async () => {
+    const sessionId = 'pending-optimistic-stop';
+    tauriHarness.proxyFetch.mockImplementation(async () => new Response(JSON.stringify({ success: true, queued: true })));
+    render(<TabProvider tabId="stop" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2, sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(tauriHarness.proxyFetch).toHaveBeenCalled());
+    const send = tauriHarness.proxyFetch.mock.calls.find(([url]) => url.endsWith('/chat/send'));
+    const { clientRequestId } = JSON.parse(String(send?.[1]?.body));
+    const message = { id: 'server-user', role: 'user', content: 'hello', metadata: { source: 'desktop', clientRequestId }, timestamp: new Date(0).toISOString() };
+    emit('chat:message-replay', { sessionId, replayKind: 'live-user-echo', message });
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-stopped', {});
+    emit('chat:messages-retracted', { messageIds: [message.id] });
+    emit('queue:cancelled', { queueId: 'stale', sessionId, clientRequestId: 'older-send' });
+    expect(readActivity().isLoading).toBe(true);
+    emit('queue:cancelled', { queueId: 'direct', sessionId, clientRequestId });
+    expect(readActivity()).toMatchObject({ sessionState: 'idle', isLoading: false, historyCount: 0 });
+  });
+
+  it('recovers an acknowledged V2 direct send if its cancellation was lost on disconnect', async () => {
+    const sessionId = 'pending-missed-stop-receipt';
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
+      url.endsWith('/api/session-state') ? { sessionId, sessionState: 'idle', isBusy: false }
+        : url.endsWith('/chat/stop') ? { success: true, alreadyStopped: true } : { success: true, queued: true },
+    )));
+    render(<TabProvider tabId="lost" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2, sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(readActivity().isLoading).toBe(true));
+    emit('chat:status', { sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
+    await waitFor(() => expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle', historyCount: 1 }));
+    expect(screen.getByTestId('history-content').textContent).toContain('hello');
+  });
+
   it('uses stop recovery activity even when the terminal SSE arrives later', async () => {
     const sessionId = 'pending-stop-recovery-activity';
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
@@ -2281,6 +2319,7 @@ describe('TabProvider session activity ownership', () => {
   });
 
   it.each([
+    { observed: 'idle', busy: false, newer: 'title', newerBusy: false },
     { observed: 'running', busy: true, newer: 'idle', newerBusy: false },
     { observed: 'idle', busy: false, newer: 'running', newerBusy: true },
   ])('ignores delayed stop recovery $observed after newer $newer SSE', async ({ observed, busy, newer, newerBusy }) => {
@@ -2293,9 +2332,10 @@ describe('TabProvider session activity ownership', () => {
     emit('chat:status', { sessionState: 'running' });
     fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
     await waitFor(() => expect(tauriHarness.proxyFetch.mock.calls.some(([url]) => url.endsWith('/api/session-state'))).toBe(true));
-    emit('chat:status', { sessionState: newer });
+    if (newer === 'title') emit('chat:session-title-changed', { sessionId: 'pending-stop-late', title: 'Updated', titleSource: 'auto' });
+    else emit('chat:status', { sessionState: newer });
     await act(async () => finish(new Response(JSON.stringify({ sessionId: 'pending-stop-late', sessionState: observed, isBusy: busy, completionTerminal: busy ? null : { status: 'stopped' } }), { status: 200 })));
-    expect(readActivity()).toMatchObject({ sessionState: newer, isLoading: newerBusy });
+    expect(readActivity()).toMatchObject({ sessionState: newer === 'title' ? 'idle' : newer, isLoading: newerBusy });
   });
 
   it('does not guess a new identity when the lifecycle command is rejected', async () => {

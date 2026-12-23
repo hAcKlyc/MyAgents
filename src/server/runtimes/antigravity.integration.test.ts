@@ -1,4 +1,4 @@
-import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -464,6 +464,28 @@ it.each([['session/new', true], ['session/resume', true], ['session/new', false]
     expect(processHandle).toBeDefined();
   },
 );
+
+it.each(['initialize', 'session/new', 'session/resume'])('cancels a stalled %s before a prompt or native admission', async method => {
+  const { options, receive, spawn } = await setup();
+  const marker = join(directory, 'opening');
+  const script = fixture.replace("  if (f.method === 'initialize')", `  if (f.method === '${method}') {
+    require('node:fs').writeFileSync('opening', '');
+    return setTimeout(() => reply(f.method === 'initialize'
+      ? { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
+      : { sessionId: 'native', configOptions: configOptions() }), 2500);
+  }
+  if (f.method === 'initialize')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const cancel = new AbortController();
+  const start = runtime.startSession({
+    ...options, startupSignal: cancel.signal,
+    ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+  }, receive).then(handle => { processHandle = handle; return handle; });
+  await vi.waitFor(() => access(marker), { timeout: 5000 });
+  cancel.abort();
+  await expect(start).rejects.toBeDefined();
+  await expect(spawn.mock.results[0].value.exited).resolves.toEqual(expect.any(Number));
+});
 
 it("gives native model discovery 30 seconds", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
