@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { useUpdater } from './useUpdater';
 
-const mocks = vi.hoisted(() => ({ platform: 'linux-x86_64', invoke: vi.fn(), listen: vi.fn(), relaunch: vi.fn() }));
+const mocks = vi.hoisted(() => ({ platform: 'linux-x86_64', invoke: vi.fn(), listen: vi.fn(), relaunch: vi.fn(), track: vi.fn() }));
 vi.mock('@/identity/deviceIdentity', () => ({ getPlatform: () => mocks.platform }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn(async () => '0.4.17') }));
@@ -10,7 +10,7 @@ vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: mocks.relaunch }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: mocks.listen }));
 vi.mock('@/utils/browserMock', () => ({ isTauriEnvironment: () => true }));
 vi.mock('@/utils/debug', () => ({ isDebugMode: () => false }));
-vi.mock('@/analytics', () => ({ track: vi.fn() }));
+vi.mock('@/analytics', () => ({ track: mocks.track }));
 vi.mock('@/i18n', () => ({ i18n: { t: (key: string) => key } }));
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); });
 
@@ -130,4 +130,43 @@ it('coalesces checks, ignores stale results and never installs the replacement o
   await act(async () => { await result.current.restartAndUpdate('0.6.3'); });
   expect(mocks.invoke).toHaveBeenCalledWith('install_pending_update', { expectedVersion: '0.6.3' });
   unmount();
+});
+
+it('throttles repeated periodic up_to_date checks to once per day while reporting state changes', async () => {
+  mocks.platform = 'darwin-aarch64';
+  mocks.track.mockClear();
+  localStorage.clear();
+  let rev = 1;
+  let nextStatus: { revision: number; ready: string | null; transfer: null } = {
+    revision: rev,
+    ready: null,
+    transfer: null,
+  };
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'check_pending_update') return { revision: 0, ready: null, transfer: null };
+    if (command === 'check_and_download_update') return nextStatus;
+    return { revision: 0, ready: null, transfer: null };
+  });
+  vi.useFakeTimers();
+  const { unmount } = renderHook(() => useUpdater());
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60 * 1000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
+    const periodicUpToDate = mocks.track.mock.calls.filter(
+      ([name, params]) => name === 'update_check' && params?.outcome === 'up_to_date' && params?.trigger === 'periodic',
+    );
+    expect(periodicUpToDate).toHaveLength(1);
+
+    nextStatus = { revision: ++rev, ready: '0.6.5', transfer: null };
+    await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
+    const periodicReady = mocks.track.mock.calls.filter(
+      ([name, params]) => name === 'update_check' && params?.outcome === 'ready' && params?.trigger === 'periodic',
+    );
+    expect(periodicReady).toHaveLength(1);
+  } finally {
+    unmount();
+    vi.useRealTimers();
+    mocks.invoke.mockReset();
+  }
 });

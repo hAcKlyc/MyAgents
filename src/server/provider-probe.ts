@@ -28,6 +28,7 @@ import { withAbortSignal } from './utils/cancellation';
 import type { ProviderEnv } from './provider-types';
 import { TOKENDANCE_APP_URL, TOKENDANCE_PROVIDER_ID } from '../shared/tokendance';
 import { opencodeGoConversationId, opencodeGoHeaders } from './opencode-go-request';
+import type { ProviderVerifyErrorCategory } from '../shared/subscription';
 
 const PROBE_TIMEOUT_MS = 15000;
 const PROBE_BODY_MAX = 500;
@@ -55,6 +56,8 @@ export interface VerifyError {
   detail?: string;
   /** Ephemeral request guidance; never a persisted Provider status. */
   retryable?: boolean;
+  /** Low-cardinality category for privacy-safe analytics attribution. */
+  errorCategory?: ProviderVerifyErrorCategory;
 }
 
 /**
@@ -75,23 +78,29 @@ export function parseProviderError(
   // permanent billing 429 projected to 402), so presentation text must not
   // override the structured result.
   if (status === 401) {
-    return { error: 'API Key 无效或已过期', detail: raw };
+    return { error: 'API Key 无效或已过期', detail: raw, errorCategory: 'auth_failed' };
   } else if (status === 403) {
-    return { error: '访问被拒绝，请检查 API Key 权限', detail: raw };
+    return { error: '访问被拒绝，请检查 API Key 权限', detail: raw, errorCategory: 'auth_failed' };
   } else if (status === 404) {
-    return { error: '模型不存在或 API 地址错误', detail: raw };
+    return { error: '模型不存在或 API 地址错误', detail: raw, errorCategory: 'model_not_found' };
   } else if (status === 429) {
-    return { error: '请求频率限制，请稍后再试', detail: raw, retryable: true };
+    return { error: '请求频率限制，请稍后再试', detail: raw, retryable: true, errorCategory: 'rate_limited' };
   } else if (status === 402) {
-    return { error: '余额不足或账户欠费，请检查供应商账户', detail: raw };
+    return { error: '余额不足或账户欠费，请检查供应商账户', detail: raw, errorCategory: 'quota' };
+  } else if (status === 400 || status === 422) {
+    return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'invalid_config' };
+  } else if (status === 408 || status === 504) {
+    return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'timeout' };
+  } else if (status === 502 || status === 503) {
+    return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'network' };
   }
 
   if (lower.includes('authentication') || lower.includes('unauthorized') || lower.includes('401')) {
-    return { error: 'API Key 无效或已过期', detail: raw };
+    return { error: 'API Key 无效或已过期', detail: raw, errorCategory: 'auth_failed' };
   } else if (lower.includes('forbidden') || lower.includes('403')) {
-    return { error: '访问被拒绝，请检查 API Key 权限', detail: raw };
+    return { error: '访问被拒绝，请检查 API Key 权限', detail: raw, errorCategory: 'auth_failed' };
   } else if (lower.includes('rate limit') || lower.includes('rate_limit') || lower.includes('429')) {
-    return { error: '请求频率限制，请稍后再试', detail: raw, retryable: true };
+    return { error: '请求频率限制，请稍后再试', detail: raw, retryable: true, errorCategory: 'rate_limited' };
   } else if (
     // The Bridge emits 402 only for strong permanent billing evidence. Generic
     // "quota exceeded" text is deliberately insufficient: providers also use
@@ -101,13 +110,17 @@ export function parseProviderError(
     || lower.includes('billing hard limit') || lower.includes('billing_hard_limit')
     || lower.includes('balance') || lower.includes('欠费') || lower.includes('余额')
   ) {
-    return { error: '余额不足或账户欠费，请检查供应商账户', detail: raw };
-  } else if (lower.includes('network') || lower.includes('connect') || lower.includes('econnrefused')) {
-    return { error: '网络连接失败，请检查 Base URL', detail: raw };
+    return { error: '余额不足或账户欠费，请检查供应商账户', detail: raw, errorCategory: 'quota' };
+  } else if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('etimedout')) {
+    return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'timeout' };
+  } else if (lower.includes('network') || lower.includes('connect') || lower.includes('econnrefused') || lower.includes('enotfound')) {
+    return { error: '网络连接失败，请检查 Base URL', detail: raw, errorCategory: 'network' };
   } else if (lower.includes('not found') || lower.includes('404')) {
-    return { error: '模型不存在或 API 地址错误', detail: raw };
+    return { error: '模型不存在或 API 地址错误', detail: raw, errorCategory: 'model_not_found' };
+  } else if (lower.includes('invalid') || lower.includes('bad request') || lower.includes('400')) {
+    return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'invalid_config' };
   }
-  return { error: errorText.slice(0, 100) || '验证失败', detail: raw };
+  return { error: errorText.slice(0, 100) || '验证失败', detail: raw, errorCategory: 'unknown' };
 }
 
 /**

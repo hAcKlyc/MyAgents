@@ -25,6 +25,7 @@ import { useMyAgentsLogin } from "@/hooks/useMyAgentsLogin";
 import { SpaceLogin } from "@/pages/space/SpaceChrome";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { getDeviceId, preloadDeviceId } from "@/identity/deviceIdentity";
+import { track } from "@/analytics";
 import { useToastOptional } from "@/components/Toast";
 import { copyPlainText } from "@/utils/clipboard";
 import { openExternal } from "@/utils/openExternal";
@@ -99,6 +100,13 @@ function AgentNetworkContent({
     [errors, setErrors] = useState<Record<string, string>>({});
   const [catalogs, setCatalogs] = useState<Record<string, DeviceCatalog>>({});
   const flight = useRef(new Set<string>());
+  const wasActiveRef = useRef(false);
+  useEffect(() => {
+    if (isActive && !wasActiveRef.current) {
+      track("agentnet_action", { action: "page_open" });
+    }
+    wasActiveRef.current = isActive;
+  }, [isActive]);
   const toast = useToastOptional();
   // Never throws: one device's unreadable catalog must not hide the others.
   const readCatalog = useCallback(
@@ -298,12 +306,20 @@ function AgentNetworkContent({
         }),
       );
       if (generation !== networkGeneration(connectionId)) return;
+      track("agentnet_action", {
+        action: joined ? "device_join" : "device_leave",
+        ok: true,
+      });
       setLeaving(null);
       setRefresh((value) => value + 1);
       // Joining leads straight to choosing which workspaces to open.
       if (joined) setSelected(device.deviceId);
     } catch (failure) {
       if (generation !== networkGeneration(connectionId)) return;
+      track("agentnet_action", {
+        action: joined ? "device_join" : "device_leave",
+        ok: false,
+      });
       setLeaving(null);
       setErrors((current) => ({
         ...current,

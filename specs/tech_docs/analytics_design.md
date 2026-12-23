@@ -75,8 +75,12 @@
 
 ### 配置、Agent、渠道与技能
 
-- 配置变更：`provider_switch`、`model_switch`、`reasoning_effort_switch`、`mcp_add`、`mcp_remove`
+- 配置变更：`provider_switch`、`provider_verify_result`、`model_switch`、`reasoning_effort_switch`、`mcp_add`、`mcp_remove`
 - Agent、渠道与技能：`agent_add`、`agent_remove`、`agent_channel_create`、`agent_channel_remove`、`agent_channel_toggle`、`skill_use`
+
+说明：
+
+- `provider_verify_result` 在设置页 Provider / 订阅凭据校验终态上报，仅含低基数 `provider_id`（预设 ID 或 `'custom'`）、`api_protocol`（`'anthropic' | 'openai' | 'oauth'`）、`ok`、服务端归一化 `error_category` 与 `trigger`，严禁上传 API Key、自定义名、URL 或原始报错文本。
 
 #### 已废弃历史事件（Legacy）
 
@@ -86,9 +90,17 @@
 
 ### 通用功能、更新与悬浮球
 
-- 通用功能：`tab_new`、`tab_close`、`restore_last_session`、`settings_open`、`workspace_open`、`workspace_create`、`history_open`、`file_drop`、`tts_play`、`task_center_open`、`bug_report_submit`
+- 通用功能：`tab_new`、`tab_close`、`restore_last_session`、`settings_open`、`settings_section_view`、`workspace_open`、`workspace_create`、`history_open`、`history_search_action`、`runtime_context_handoff`、`agentnet_action`、`file_drop`、`tts_play`、`task_center_open`、`bug_report_submit`
 - 系统更新：`update_check`、`update_install`
 - 悬浮球：`floating_ball_toggle`、`floating_ball_summon`、`floating_ball_expand`、`floating_ball_pet_select`
+
+说明：
+
+- `settings_open` 默认落地分区为 `'providers'`；`settings_section_view` 记录同一次设置打开期间切换到的非首屏分区并按分区去重。
+- `history_search_action` 记录历史搜索执行（防抖完成，含 `has_results` 与 `scope`）、带查询词的结果跳转与消息引用确认；严禁上传搜索词、会话标题或正文。
+- `runtime_context_handoff` 记录通过新对话下拉切换 Runtime 或「接续当前会话」（`mode='continue_context' | 'new_session'`）的结果。
+- `agentnet_action` 记录 AgentNet 页面打开、设备入网/退网（`device_join` / `device_leave`）、单 Agent 开放开关（`agent_publish_toggle`）以及服务端跨设备路由调用（`remote_call`）；严禁上传设备名、账号、网络名、Agent 名或 selector。
+- `update_check` 携带 `outcome` 与 `trigger`（`'periodic' | 'manual'`）；周期检查按本机自然日 + 状态签名去重，避免每 30 分钟重复上报相同状态。
 
 ### 定时调度、任务中心与 Launcher
 
@@ -96,7 +108,7 @@
 - 任务中心：`task_create`、`task_run`、`task_stop`、`task_delete`、`task_align_discuss`
 - Launcher 模式：`launcher_mode_switch`
 
-`task_run.run_count` 取自任务执行管理方接受运行/重跑后返回的 `attemptOrdinal`（从 1 起计），不按 `sessionIds` 长度推算；派发前失败不上报。桌面与 CLI 共享同一结果，保证复用会话与新建会话路径统计一致。
+`task_create` 附带 `execution_mode`、`detector_type`（`'always' | 'command'`）与 `run_mode`，严禁上传任务标题、命令内容或路径。`task_run.run_count` 取自任务执行管理方接受运行/重跑后返回的 `attemptOrdinal`（从 1 起计），并附带 `execution_mode`、`detector_type` 与 `trigger_cause`（`'manual' | 'rerun'`），不按 `sessionIds` 长度推算；派发前失败不上报。桌面与 CLI 共享同一结果，保证复用会话与新建会话路径统计一致。
 
 ### MyAgents Space
 
@@ -128,16 +140,18 @@ Space Tools 列表加载复用 `space_open`（固定 `space_surface=tools`、`op
   - `recording_start_result` 仅记录新一次录音启动结果（不记已活跃采集槽的幂等重入或聚焦）；`recording_finish` 在归档与终态清单落盘后上报；`recording_recovery` 在进程内有界非持久缓存直至监听器注册，避免启动恢复事件丢失。
   - `speech_processing_finish` 覆盖 Record 回补与说话人区分终态；`speech_attachment_job` 覆盖 Session 级 Agent 附件任务的提交与终态；`speech_resource_mutation` 覆盖显式下载/更新/重试/卸载结果。绝不从 Worker stdout、UI 按钮点击或 CLI 格式化推断成功。
 
-### 服务端 AI 回合（`ai_turn_complete`）
+### 服务端 AI 回合（`ai_turn_complete` / `ai_turn_error`）
 
 `ai_turn_complete` 是单个主对话回合成功完成的标准用量事件：Claude Agent SDK（`builtin`）在非中止成功结果后上报，共享 Runtime 会话管理方在成功终态与会话记录完成后上报；失败、手动停止与预热操作不上报，该事件也不统计失败请求或子模型调用。
 
+`ai_turn_error` 是服务端对称的回合失败事件：在 Builtin 与外部/集成 Runtime（含 DSH）进入真实失败终态时按轮次幂等上报，严格排除用户主动停止、中断与预热退出；与 `ai_turn_complete` 共用同一套来源、Runtime 与脱敏后的 Provider 维度，并仅附带低基数归一化 `error_category`（优先消费结构化错误码与 HTTP 状态码）与 `duration_ms`，严禁上传原始报错文本或堆栈。
+
 Sidecar 记录 `source`、来源字段、Product `session_id`、`runtime`、`runtime_source`、实际模型、token 计数、工具调用次数与耗时。Provider 归因取自本次回合实际生效的配置（在异步持久化会话前捕获，不受后续配置修改影响）：
 
-- `provider_id` / `provider_name`：生效 Provider 标识与显示名（`builtin` 订阅为 `anthropic-sub` / `Anthropic (订阅)`；DSH 取解析后的 Provider，不用 Runtime 显示名）；
+- `provider_id` / `provider_name`：内置预设保留标准标识与预设显示名（`builtin` 订阅为 `anthropic-sub` / `Anthropic (订阅)`；DSH 取解析后的 Provider，不用 Runtime 显示名）；非内置预设的自定义 Provider 统一归一化为 `'custom'`，不上传用户自定义名称或随机 ID；
 - `api_protocol` / `provider_api_protocol`：生效协议 `anthropic` 或 `openai`（两字段同值）；
 - `provider_api_family`：生效请求族 `anthropic-messages`、`openai-responses` 或 `openai-completions`（DSH 读取编译后的 profile，涵盖逐模型路由、原生协议选择与 OAuth 租约）；
-- `provider_base_url`：剔除 URL 凭据、query 与 fragment 后的 HTTP(S) 端点（`builtin` 订阅固定 `https://api.anthropic.com`）。
+- `provider_base_url`：剔除 URL 凭据、query 与 fragment 后的公网 HTTP(S) 端点（`builtin` 订阅固定 `https://api.anthropic.com`）；回环地址归一化为 `'localhost'`，RFC1918 / CGNAT / ULA / `.local` / 内网单标签主机归一化为 `'private-endpoint'`，不保留端口与路径。
 
 CLI 自管凭据不向宿主暴露端点：Claude Code 与 Codex 保留其 Runtime 显示名作为 `provider_name`，未知的 Provider 标识、协议族与端点填 `null`；缺少执行归因的 DSH 报告未知 Provider 而非 CLI 标签。
 

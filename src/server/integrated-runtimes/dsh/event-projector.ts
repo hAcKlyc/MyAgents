@@ -111,13 +111,17 @@ function parseEnvelope(value: DshRpcObject): DshRuntimeEventEnvelope {
   };
 }
 
-function terminalStatus(terminal: DshRpcObject): Pick<Extract<UnifiedEvent, { kind: 'turn_complete' }>, 'status' | 'error'> {
+function terminalStatus(
+  terminal: DshRpcObject,
+): Pick<Extract<UnifiedEvent, { kind: 'turn_complete' }>, 'status' | 'error' | 'errorCode'> {
   const kind = string(terminal.kind, 'DSH turn terminal kind');
   if (kind === 'succeeded') return { status: 'success' };
   if (kind === 'aborted') return { status: 'stopped' };
+  const code = optionalString(terminal.code);
   return {
     status: kind,
-    error: optionalString(terminal.message) ?? optionalString(terminal.code) ?? kind,
+    error: optionalString(terminal.message) ?? code ?? kind,
+    ...(code ? { errorCode: code } : {}),
   };
 }
 

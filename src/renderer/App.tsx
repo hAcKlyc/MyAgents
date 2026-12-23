@@ -3398,8 +3398,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   // Optional initialSelect to open a specific item's detail (skill/command/agent)
   const handleOpenSettings = useCallback(
     async (initialSection?: string, providerId?: string) => {
-      // Track settings_open event
-      track('settings_open', { section: initialSection ?? null });
+      // Track settings_open event (default landing section is 'providers')
+      track('settings_open', { section: initialSection ?? 'providers' });
       tabWorkspaceController.open('settings', {
         title: t('tabs.settings'),
         navigationIntent: {
@@ -5204,6 +5204,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   source: 'desktop',
                   origin: taskCreateIntent.source,
                   has_workspace: !!created.workspacePath,
+                  execution_mode: created.executionMode,
+                  detector_type: created.trigger?.detector?.type ?? 'always',
+                  run_mode: created.runMode ?? 'single-session',
                 });
                 setTaskCreateIntent(null);
                 if (!taskCreateIntent.onCreated?.(created)) {

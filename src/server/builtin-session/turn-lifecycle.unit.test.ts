@@ -870,6 +870,13 @@ describe('turn-lifecycle owner', () => {
       finalPayloads: [{ text: 'localized:boom', isError: true }],
     });
     expect(deps.persistTranscript).toHaveBeenCalledTimes(1);
+    expect(deps.trackServer).toHaveBeenCalledWith(
+      'ai_turn_error',
+      expect.objectContaining({
+        runtime: 'builtin',
+        error_category: 'unknown',
+      }),
+    );
     expect(transcriptState.messages.at(-1)).toMatchObject({
       role: 'assistant',
       content: 'Error: boom',
@@ -877,9 +884,11 @@ describe('turn-lifecycle owner', () => {
 
     resetTranscriptForTest();
     vi.mocked(deps.persistTranscript).mockClear();
+    vi.mocked(deps.trackServer!).mockClear();
     lifecycle.failTurn('AbortError: interrupted');
     await waitForCurrentTurnTerminalObserver();
     expect(deps.persistTranscript).toHaveBeenCalledWith(undefined, undefined);
+    expect(deps.trackServer).not.toHaveBeenCalledWith('ai_turn_error', expect.anything());
     expect(transcriptState.messages).toEqual([]);
   });
 

@@ -6481,25 +6481,38 @@ export default function Chat({
   );
 
   const handleNewSession = useCallback(
-    (selection?: PrimaryRuntimeSelection, handoff = false) => resetSession({
-      open: onNewSession,
-      prepare: async sourceSessionId => {
-        const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
-        if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
-        return {
-          ...target,
-          initialMessage: {
-            targetSessionId: target.newSessionId,
-            text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
-          },
-        };
-      },
-    }).then(opened => {
-      // A new conversation has no row matching the previous launch request.
-      if (opened) dismissStartupOverlay();
-      return opened;
-    }),
-    [currentProject, dismissStartupOverlay, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
+    (selection?: PrimaryRuntimeSelection, handoff = false) => {
+      const fromRuntime = currentRuntime;
+      const toRuntime = selection?.runtime ?? currentRuntime;
+      const shouldTrackHandoff = Boolean(selection) || handoff;
+      return resetSession({
+        open: onNewSession,
+        prepare: async sourceSessionId => {
+          const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
+          if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
+          return {
+            ...target,
+            initialMessage: {
+              targetSessionId: target.newSessionId,
+              text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
+            },
+          };
+        },
+      }).then(opened => {
+        if (shouldTrackHandoff) {
+          track('runtime_context_handoff', {
+            from_runtime: fromRuntime,
+            to_runtime: toRuntime,
+            mode: handoff ? 'continue_context' : 'new_session',
+            ok: Boolean(opened),
+          });
+        }
+        // A new conversation has no row matching the previous launch request.
+        if (opened) dismissStartupOverlay();
+        return opened;
+      });
+    },
+    [currentProject, currentRuntime, dismissStartupOverlay, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
 
   const stagedSchedule = cronState.isEnabled && !cronState.task && cronState.config?.taskKind === 'cron';

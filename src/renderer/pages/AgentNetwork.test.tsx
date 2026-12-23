@@ -65,6 +65,8 @@ vi.mock("@/features/agent-network/store", async (original) => ({
 }));
 vi.mock("@/identity/deviceIdentity", () => ({
   getDeviceId: () => "22222222-2222-4222-8222-222222222222",
+  getPlatform: () => "darwin-aarch64",
+  getAppVersionSync: () => "0.6.4",
   preloadDeviceId: async () => undefined,
 }));
 vi.mock("@/utils/openExternal", () => ({

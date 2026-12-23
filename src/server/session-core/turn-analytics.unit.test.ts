@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildTurnProviderAnalytics,
+  classifyTurnErrorCategory,
   normalizeAnalyticsProviderId,
   runtimeProviderAnalytics,
   sanitizeAnalyticsBaseUrl,
@@ -104,5 +105,22 @@ describe('turn Provider attribution', () => {
     expect(runtimeProviderAnalytics('codex').provider_name).toBe('OpenAI Codex CLI');
     expect(buildTurnProviderAnalytics({ baseUrl: 'invalid' }).provider_base_url).toBeNull();
     expect(buildTurnProviderAnalytics({ apiProtocol: 'openai' }).provider_base_url).toBeNull();
+  });
+
+  it('classifies turn errors into low-cardinality categories preferring structured signals', () => {
+    expect(classifyTurnErrorCategory({ source: 'watchdog_timeout', rawError: '401 unauthorized' })).toBe('timeout');
+    expect(classifyTurnErrorCategory({ source: 'empty_result' })).toBe('empty_result');
+    expect(classifyTurnErrorCategory({ source: 'persist_failed' })).toBe('persist_failed');
+    expect(classifyTurnErrorCategory({ errorCode: 'PROVIDER_RATE_LIMITED' })).toBe('rate_limit');
+    expect(classifyTurnErrorCategory({ errorCode: 'INVALID_API_KEY' })).toBe('auth');
+    expect(classifyTurnErrorCategory({ errorCode: 'CONTEXT_LENGTH_EXCEEDED' })).toBe('context_length');
+    expect(classifyTurnErrorCategory({ statusCode: 401 })).toBe('auth');
+    expect(classifyTurnErrorCategory({ statusCode: 402 })).toBe('quota');
+    expect(classifyTurnErrorCategory({ statusCode: 429 })).toBe('rate_limit');
+    expect(classifyTurnErrorCategory({ statusCode: 503 })).toBe('network');
+    expect(classifyTurnErrorCategory({ rawError: 'Error: ECONNREFUSED 127.0.0.1' })).toBe('network');
+    expect(classifyTurnErrorCategory({ rawError: '余额不足，请充值' })).toBe('quota');
+    expect(classifyTurnErrorCategory({ source: 'process_crash', rawError: 'unexpected failure' })).toBe('runtime_crash');
+    expect(classifyTurnErrorCategory({ rawError: 'something completely novel' })).toBe('unknown');
   });
 });

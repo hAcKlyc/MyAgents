@@ -14,6 +14,7 @@ import {
   type NetworkDevice,
 } from "@/api/agentNetwork";
 import { isImeComposingEvent } from "@/utils/imeKeyboard";
+import { track } from "@/analytics";
 import {
   clearDescriptionDraft,
   currentNetworkGeneration as networkGeneration,
@@ -116,21 +117,34 @@ export function AgentRow({
     switchFlight.current = true;
     setSwitchBusy(true);
     setSwitchError(null);
+    const nextEnabled = !agent.enabled;
     try {
       metadataSchemas.mount.parse(
         await networkRequest({
           kind: "enabled",
           networkId: agent.networkId,
           mountId: agent.mountId,
-          enabled: !agent.enabled,
+          enabled: nextEnabled,
           expectedEnableRevision: agent.enableRevision,
           expectedMembershipRevision: device.membershipRevision,
           mutationId: crypto.randomUUID(),
         }),
       );
-      if (generation === networkGeneration(connectionId)) onChanged();
+      if (generation === networkGeneration(connectionId)) {
+        track("agentnet_action", {
+          action: "agent_publish_toggle",
+          enabled: nextEnabled,
+          ok: true,
+        });
+        onChanged();
+      }
     } catch (failure) {
       if (generation === networkGeneration(connectionId)) {
+        track("agentnet_action", {
+          action: "agent_publish_toggle",
+          enabled: nextEnabled,
+          ok: false,
+        });
         setSwitchError(
           t(`agentNetwork.errors.${networkErrorKey(failure, "mutation")}`),
         );

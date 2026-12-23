@@ -1,3 +1,13 @@
+export type ProviderVerifyErrorCategory =
+  | 'auth_failed'
+  | 'rate_limited'
+  | 'quota'
+  | 'network'
+  | 'timeout'
+  | 'model_not_found'
+  | 'invalid_config'
+  | 'unknown';
+
 export type SubscriptionVerifyFailureKind =
   | 'auth_required'
   | 'entitlement_required'
@@ -23,6 +33,7 @@ export interface SubscriptionVerifyResult {
   error?: string;
   detail?: string;
   failureKind?: SubscriptionVerifyFailureKind;
+  errorCategory?: ProviderVerifyErrorCategory;
 }
 
 export function formatSubscriptionVerifyError(

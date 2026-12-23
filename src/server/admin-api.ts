@@ -7055,10 +7055,18 @@ export async function handleTaskCreateDirect(
   const enriched = enrichTaskCreateResponse(wrapped, request, overridden, { wake: action === 'wake' });
   if (resp.startupError) return { ...enriched, success: false, code: 'ENABLE_FAILED', error: String(resp.startupError) };
   if (enriched.success && !resp.replayed) {
+    const taskRecord = (
+      (enriched.data as { task?: Record<string, unknown> } | undefined)?.task
+      ?? (plan as Record<string, unknown>)
+    );
+    const trigger = taskRecord.trigger as { detector?: { type?: string } } | undefined;
     trackServer('task_create', {
       source: taskCliAnalyticsSource(request as TaskCliCaller),
       origin: 'manual',
       has_workspace: true,
+      execution_mode: typeof taskRecord.executionMode === 'string' ? taskRecord.executionMode : 'once',
+      detector_type: trigger?.detector?.type === 'command' ? 'command' : 'always',
+      run_mode: typeof taskRecord.runMode === 'string' ? taskRecord.runMode : 'single-session',
     });
   }
   return enriched;
@@ -7087,12 +7095,20 @@ export async function handleTaskCreateAttached(
     attached: true,
   });
   if (enriched.success) {
+    const taskRecord = (
+      (enriched.data as { task?: Record<string, unknown> } | undefined)?.task
+      ?? payload
+    );
+    const trigger = taskRecord.trigger as { detector?: { type?: string } } | undefined;
     trackServer('task_create', {
       source: cliSource(),
       origin: 'space_issue_attached',
       has_workspace:
         typeof payload.workspacePath === 'string' &&
         payload.workspacePath.length > 0,
+      execution_mode: typeof taskRecord.executionMode === 'string' ? taskRecord.executionMode : 'once',
+      detector_type: trigger?.detector?.type === 'command' ? 'command' : 'always',
+      run_mode: typeof taskRecord.runMode === 'string' ? taskRecord.runMode : 'single-session',
     });
   }
   return enriched;
@@ -7108,14 +7124,21 @@ export async function handleTaskRun(payload: {
     taskId: payload.id,
   });
   if (wrapped.success) {
-    const { attemptOrdinal, changed } = wrapped.data as {
+    const { attemptOrdinal, changed, task } = wrapped.data as {
       attemptOrdinal?: number;
       changed?: boolean;
+      task?: {
+        executionMode?: string;
+        trigger?: { detector?: { type?: string } };
+      };
     };
     if (changed !== false && typeof attemptOrdinal === 'number') {
       trackServer('task_run', {
         source: taskCliAnalyticsSource(payload as TaskCliCaller),
         run_count: attemptOrdinal,
+        execution_mode: typeof task?.executionMode === 'string' ? task.executionMode : 'once',
+        detector_type: task?.trigger?.detector?.type === 'command' ? 'command' : 'always',
+        trigger_cause: 'manual',
       });
     }
   }
@@ -7132,11 +7155,20 @@ export async function handleTaskRerun(payload: {
     taskId: payload.id,
   });
   if (wrapped.success) {
-    const { attemptOrdinal } = wrapped.data as { attemptOrdinal?: number };
+    const { attemptOrdinal, task } = wrapped.data as {
+      attemptOrdinal?: number;
+      task?: {
+        executionMode?: string;
+        trigger?: { detector?: { type?: string } };
+      };
+    };
     if (typeof attemptOrdinal === 'number') {
       trackServer('task_run', {
         source: taskCliAnalyticsSource(payload as TaskCliCaller),
         run_count: attemptOrdinal,
+        execution_mode: typeof task?.executionMode === 'string' ? task.executionMode : 'once',
+        detector_type: task?.trigger?.detector?.type === 'command' ? 'command' : 'always',
+        trigger_cause: 'rerun',
       });
     }
   }

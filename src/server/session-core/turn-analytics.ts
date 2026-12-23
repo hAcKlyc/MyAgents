@@ -210,3 +210,178 @@ export function runtimeProviderAnalytics(runtime: RuntimeType): TurnProviderAnal
     provider_base_url: null,
   };
 }
+
+export type TurnErrorCategory =
+  | 'auth'
+  | 'rate_limit'
+  | 'quota'
+  | 'network'
+  | 'timeout'
+  | 'context_length'
+  | 'runtime_crash'
+  | 'protocol'
+  | 'empty_result'
+  | 'persist_failed'
+  | 'unknown';
+
+export type TurnErrorClassificationInput = {
+  errorCode?: string | null;
+  statusCode?: number | null;
+  rawError?: string | null;
+  source?:
+    | 'watchdog_timeout'
+    | 'empty_result'
+    | 'persist_failed'
+    | 'process_crash'
+    | 'transient_provider_text';
+};
+
+/**
+ * Normalize a turn failure into a low-cardinality privacy-safe category.
+ * Prefers structured codes/HTTP statuses over bounded keyword fallbacks and
+ * never emits raw provider/runtime error prose.
+ */
+export function classifyTurnErrorCategory(
+  input: TurnErrorClassificationInput,
+): TurnErrorCategory {
+  if (input.source === 'watchdog_timeout') return 'timeout';
+  if (input.source === 'empty_result') return 'empty_result';
+  if (input.source === 'persist_failed') return 'persist_failed';
+
+  const code = input.errorCode?.trim().toLowerCase();
+  if (code) {
+    if (/(auth|unauth|forbidden|invalid_api_key|credential|permission)/.test(code)) {
+      return 'auth';
+    }
+    if (/(rate_limit|too_many_requests|overloaded|throttle)/.test(code)) {
+      return 'rate_limit';
+    }
+    if (/(quota|billing|payment|insufficient_balance|balance)/.test(code)) {
+      return 'quota';
+    }
+    if (/(context_length|context_window|max_tokens|prompt_too_long|too_large)/.test(code)) {
+      return 'context_length';
+    }
+    if (/(timeout|timed_out|deadline)/.test(code)) {
+      return 'timeout';
+    }
+    if (/(network|connect|dns|econn|socket|tls|fetch_failed|upstream_unavailable)/.test(code)) {
+      return 'network';
+    }
+    if (/(protocol|invalid_request|bad_request|schema|parse|unsupported|model_not_found|invalid_model)/.test(code)) {
+      return 'protocol';
+    }
+    if (/(crash|exit|terminated|spawn|process|oom|killed|sig)/.test(code)) {
+      return 'runtime_crash';
+    }
+  }
+
+  const status = input.statusCode;
+  if (typeof status === 'number') {
+    if (status === 401 || status === 403) return 'auth';
+    if (status === 402) return 'quota';
+    if (status === 429 || status === 529) return 'rate_limit';
+    if (status === 408 || status === 504) return 'timeout';
+    if (status === 413) return 'context_length';
+    if (status === 400 || status === 404 || status === 422) return 'protocol';
+    if (status >= 500 && status <= 599) return 'network';
+  }
+
+  const raw = input.rawError?.toLowerCase() ?? '';
+  if (raw) {
+    if (
+      raw.includes('context_length')
+      || raw.includes('context length')
+      || raw.includes('maximum context')
+      || raw.includes('prompt is too long')
+      || raw.includes('too many tokens')
+      || raw.includes('input too long')
+      || raw.includes('context window')
+    ) {
+      return 'context_length';
+    }
+    if (
+      raw.includes('insufficient_quota')
+      || raw.includes('insufficient balance')
+      || raw.includes('payment required')
+      || raw.includes('billing')
+      || raw.includes('余额不足')
+      || raw.includes('欠费')
+      || /\b402\b/.test(raw)
+    ) {
+      return 'quota';
+    }
+    if (
+      raw.includes('rate_limit')
+      || raw.includes('rate limit')
+      || raw.includes('too many requests')
+      || raw.includes('overloaded')
+      || raw.includes('频率限制')
+      || /\b(429|529)\b/.test(raw)
+    ) {
+      return 'rate_limit';
+    }
+    if (
+      raw.includes('unauthorized')
+      || raw.includes('authentication')
+      || raw.includes('invalid_api_key')
+      || raw.includes('invalid api key')
+      || raw.includes('forbidden')
+      || raw.includes('token expired')
+      || raw.includes('login required')
+      || raw.includes('登录已过期')
+      || /\b(401|403)\b/.test(raw)
+    ) {
+      return 'auth';
+    }
+    if (
+      raw.includes('timeout')
+      || raw.includes('timed out')
+      || raw.includes('etimedout')
+      || raw.includes('deadline exceeded')
+      || raw.includes('watchdog')
+      || raw.includes('超时')
+      || /\b(408|504)\b/.test(raw)
+    ) {
+      return 'timeout';
+    }
+    if (
+      raw.includes('econnrefused')
+      || raw.includes('econnreset')
+      || raw.includes('enotfound')
+      || raw.includes('ehostunreach')
+      || raw.includes('socket hang up')
+      || raw.includes('fetch failed')
+      || raw.includes('network error')
+      || raw.includes('网络连接失败')
+      || /\b(502|503)\b/.test(raw)
+    ) {
+      return 'network';
+    }
+    if (
+      raw.includes('invalid_request')
+      || raw.includes('bad request')
+      || raw.includes('model_not_found')
+      || raw.includes('model not found')
+      || raw.includes('unknown variant')
+      || raw.includes('invalid json')
+      || raw.includes('json parse')
+      || /\b(400|404|422)\b/.test(raw)
+    ) {
+      return 'protocol';
+    }
+    if (
+      raw.includes('process exited')
+      || raw.includes('exited with code')
+      || raw.includes('sigsegv')
+      || raw.includes('sigabrt')
+      || raw.includes('closed unexpectedly')
+      || raw.includes('crashed')
+    ) {
+      return 'runtime_crash';
+    }
+  }
+
+  if (input.source === 'process_crash') return 'runtime_crash';
+  return 'unknown';
+}

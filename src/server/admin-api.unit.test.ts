@@ -1563,6 +1563,9 @@ describe('admin-api accepted task attempt analytics', () => {
     expect(analyticsMocks.trackServer).toHaveBeenCalledWith('task_run', {
       source: 'cli',
       run_count: 4,
+      execution_mode: 'once',
+      detector_type: 'always',
+      trigger_cause: 'manual',
     });
   });
 
@@ -1635,6 +1638,9 @@ describe('admin-api accepted task attempt analytics', () => {
     expect(analyticsMocks.trackServer).toHaveBeenCalledWith('task_run', {
       source: 'cli',
       run_count: 7,
+      execution_mode: 'once',
+      detector_type: 'always',
+      trigger_cause: 'rerun',
     });
   });
 });

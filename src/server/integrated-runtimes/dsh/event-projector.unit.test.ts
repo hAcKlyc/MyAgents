@@ -619,4 +619,38 @@ describe('DshRuntimeEventProjector', () => {
     await expect(projector.whenIdle()).rejects.toThrow(message);
   });
 
+  it('preserves structured DSH terminal.code on failed turn_complete events', async () => {
+    const events: UnifiedEvent[] = [];
+    const projector = new DshRuntimeEventProjector({
+      productSessionId: 'product-session-1',
+      runtimeGeneration: 'runtime-generation-1',
+      onEvent: (event) => events.push(event),
+    });
+    await projector.accept(
+      envelope(
+        1,
+        {
+          kind: 'turn_terminal',
+          clientOperationId: 'operation-err',
+          terminal: {
+            kind: 'failed',
+            code: 'PROVIDER_RATE_LIMITED',
+            message: 'Upstream 429',
+          },
+        },
+        { turnId: 'turn-1' },
+      ),
+    );
+    await projector.whenIdle();
+    expect(events).toEqual([
+      {
+        kind: 'turn_complete',
+        clientOperationId: 'operation-err',
+        status: 'failed',
+        error: 'Upstream 429',
+        errorCode: 'PROVIDER_RATE_LIMITED',
+      },
+    ]);
+  });
+
 });

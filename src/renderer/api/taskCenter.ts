@@ -408,7 +408,13 @@ export interface TaskRunResult {
 async function dispatchTask(id: string, rerun: boolean): Promise<TaskRunResult> {
   const result = await inv<TaskRunResult>('cmd_task_run', { id, rerun });
   if (result.changed && result.attemptOrdinal != null) {
-    track('task_run', { source: 'desktop', run_count: result.attemptOrdinal });
+    track('task_run', {
+      source: 'desktop',
+      run_count: result.attemptOrdinal,
+      execution_mode: result.task.executionMode,
+      detector_type: result.task.trigger?.detector?.type ?? 'always',
+      trigger_cause: rerun ? 'rerun' : 'manual',
+    });
   }
   return result;
 }

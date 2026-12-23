@@ -152,7 +152,10 @@ import {
 import { normalizeProxyScope } from '../../../shared/proxyScope';
 import type { ProxyScopeSettings } from '../../../shared/config-types';
 import { describeProxyScopeSummary } from './proxyScopePresentation';
-import { formatSubscriptionVerifyError } from '../../../shared/subscription';
+import {
+  formatSubscriptionVerifyError,
+  type ProviderVerifyErrorCategory,
+} from '../../../shared/subscription';
 import type { UiLanguage } from '../../../shared/i18n';
 import type { ChannelType } from '../../../shared/types/agent';
 import { reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
@@ -168,6 +171,8 @@ import {
   MYAGENTS_GITHUB_URL,
   MYAGENTS_SOURCE_CODE_URL,
   PLAYWRIGHT_DEVICE_PRESETS,
+  VALID_SECTIONS,
+  type SettingsSection,
 } from './settingsSections';
 import {
   applyVisionToolSettings,
@@ -538,6 +543,26 @@ function SettingsPage({
     floatingBallDevGate: linuxDesktop ? false : config.floatingBallDevGate,
     onSectionChange: targetProviderId || initialSelect ? undefined : onSectionChange,
   });
+  const visitedSettingsSectionsRef = useRef<Set<SettingsSection>>(
+    new Set([activeSection]),
+  );
+  const lastSettingsNavigationNonceRef = useRef(navigationNonce);
+  useEffect(() => {
+    if (mode !== 'settings') return;
+    if (navigationNonce !== lastSettingsNavigationNonceRef.current) {
+      lastSettingsNavigationNonceRef.current = navigationNonce;
+      const landingSection =
+        initialSection && VALID_SECTIONS.includes(initialSection as SettingsSection)
+          ? (initialSection as SettingsSection)
+          : activeSection;
+      visitedSettingsSectionsRef.current = new Set([landingSection]);
+      return;
+    }
+    if (!visitedSettingsSectionsRef.current.has(activeSection)) {
+      visitedSettingsSectionsRef.current.add(activeSection);
+      track('settings_section_view', { section: activeSection });
+    }
+  }, [activeSection, initialSection, mode, navigationNonce]);
   useEffect(() => {
     if (mode !== 'capabilities') return;
     if (
@@ -2562,6 +2587,23 @@ function SettingsPage({
           {},
         );
         const newStatus = result.success ? 'valid' : 'invalid';
+        const subCategory: ProviderVerifyErrorCategory | null = result.success
+          ? null
+          : (result.errorCategory
+            ?? (result.failureKind === 'auth_required' || result.failureKind === 'entitlement_required'
+              ? 'auth_failed'
+              : result.failureKind === 'rate_limited'
+                ? 'rate_limited'
+                : result.failureKind === 'network'
+                  ? 'network'
+                  : 'unknown'));
+        track('provider_verify_result', {
+          provider_id: SUBSCRIPTION_PROVIDER_ID,
+          api_protocol: 'oauth',
+          ok: result.success,
+          error_category: subCategory,
+          trigger: forceVerify ? 'manual_verify' : 'auto_save',
+        });
 
         if (result.success) {
           await saveProviderVerifyStatusRef.current(
@@ -2589,6 +2631,14 @@ function SettingsPage({
         }
       } catch (err) {
         console.error('[Settings] Subscription verify failed:', err);
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        track('provider_verify_result', {
+          provider_id: SUBSCRIPTION_PROVIDER_ID,
+          api_protocol: 'oauth',
+          ok: false,
+          error_category: msg.includes('timeout') || msg.includes('abort') ? 'timeout' : 'network',
+          trigger: forceVerify ? 'manual_verify' : 'auto_save',
+        });
         // Failed subscription verifies are intentionally not cached; the next view or retry
         // should ask the SDK again because local OAuth state may have changed out of band.
 
@@ -2814,11 +2864,18 @@ function SettingsPage({
 
   // Verify API key for a provider
   const verifyProvider = useCallback(
-    async (provider: Provider, apiKey: string) => {
+    async (
+      provider: Provider,
+      apiKey: string,
+      trigger: 'auto_save' | 'manual_verify' | 'custom_create' | 'expiry_recheck' = 'manual_verify',
+    ) => {
       if (!apiKey || !provider.config.baseUrl) {
         console.warn('[verifyProvider] Missing apiKey or baseUrl');
         return;
       }
+      const analyticsProviderId = provider.isBuiltin ? provider.id : 'custom';
+      const analyticsProtocol: 'anthropic' | 'openai' =
+        provider.apiProtocol === 'openai' ? 'openai' : 'anthropic';
 
       // Bump generation counter — any in-flight verify for this provider becomes stale.
       // Note: handleSaveApiKey ALSO bumps this counter on every keystroke (#306) so a verify
@@ -2863,6 +2920,13 @@ function SettingsPage({
         }
 
         if (!networkResult.ok) {
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: false,
+            error_category: networkResult.kind === 'timeout' ? 'timeout' : 'network',
+            trigger,
+          });
           await saveProviderVerifyStatus(provider.id, 'invalid');
           const detailParts = [
             `stage=${networkResult.stage}`,
@@ -2891,6 +2955,7 @@ function SettingsPage({
           error?: string;
           detail?: string;
           retryable?: boolean;
+          errorCategory?: ProviderVerifyErrorCategory;
         }>('/api/provider/verify', {
           providerId: provider.id,
           baseUrl: provider.config.baseUrl,
@@ -2918,8 +2983,22 @@ function SettingsPage({
         console.log('[verifyProvider] ========================');
 
         if (result.success) {
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: true,
+            error_category: null,
+            trigger,
+          });
           await saveProviderVerifyStatus(provider.id, 'valid');
         } else {
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: false,
+            error_category: result.errorCategory ?? 'unknown',
+            trigger,
+          });
           if (shouldInvalidateProviderAfterVerification(result)) {
             await saveProviderVerifyStatus(provider.id, 'invalid');
           }
@@ -2935,6 +3014,19 @@ function SettingsPage({
         if (verifyGenRef.current[provider.id] !== gen) return;
 
         console.error('[verifyProvider] Exception:', err);
+        const errLower = err instanceof Error ? err.message.toLowerCase() : '';
+        track('provider_verify_result', {
+          provider_id: analyticsProviderId,
+          api_protocol: analyticsProtocol,
+          ok: false,
+          error_category:
+            errLower.includes('timeout') || errLower.includes('abort')
+              ? 'timeout'
+              : errLower.includes('network') || errLower.includes('fetch') || errLower.includes('connect')
+                ? 'network'
+                : 'unknown',
+          trigger,
+        });
         await saveProviderVerifyStatus(provider.id, 'invalid');
         const errorMsg =
           err instanceof Error
@@ -2993,7 +3085,7 @@ function SettingsPage({
 
       // Debounce verification for the grow-the-key case
       verifyTimeoutRef.current[provider.id] = setTimeout(() => {
-        verifyProvider(provider, key);
+        verifyProvider(provider, key, 'auto_save');
       }, 500);
     },
     [saveApiKey, verifyProvider, errorDetailOpenId],
@@ -3038,7 +3130,7 @@ function SettingsPage({
       // Trigger verification directly (no debounce — unlike handleSaveApiKey which
       // debounces for keystroke input, creation is a one-shot operation)
       if (customForm.apiKey) {
-        verifyProvider(newProvider, customForm.apiKey);
+        verifyProvider(newProvider, customForm.apiKey, 'custom_create');
       }
       toast.success(tSettings('providers.toast.providerAdded'));
     } catch (error) {
@@ -3794,7 +3886,7 @@ function SettingsPage({
             console.log(
               `[Settings] Provider ${provider.id} verification expired, re-verifying...`,
             );
-            verifyProviderRef.current(provider, apiKey);
+            verifyProviderRef.current(provider, apiKey, 'expiry_recheck');
           }
         }
       });
@@ -4710,7 +4802,7 @@ function SettingsPage({
         {verifyStatus !== 'valid' && (
           <button
             type="button"
-            onClick={() => verifyProvider(provider, apiKeys[provider.id])}
+            onClick={() => verifyProvider(provider, apiKeys[provider.id], 'manual_verify')}
             disabled={isLoading}
             className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:opacity-50"
             title={tSettings('providers.reverify')}

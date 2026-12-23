@@ -12,6 +12,7 @@ import { SearchIcon, LoaderIcon, CloseIcon, LayersIcon, StarIcon } from '@/compo
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 
 import type { SessionSearchHit } from '@/api/searchClient';
+import { track } from '@/analytics';
 import { useHistorySearch } from '@/hooks/useHistorySearch';
 import { isSessionDeleted } from '@/hooks/useTaskCenterData';
 
@@ -413,7 +414,14 @@ export default memo(function HistorySearchOverlayContent({
         evidence: match?.evidence?.map(({ messageId, fingerprint }) => ({ messageId, fingerprint })),
         terms: proof?.terms,
       }, isCurrent);
-      if (result === false && isCurrent()) toast.error(t('historyOverlay.openFailed'));
+      if (result === false && isCurrent()) {
+        toast.error(t('historyOverlay.openFailed'));
+      } else if (result !== false && searchQuery.trim()) {
+        track('history_search_action', {
+          action: 'open_session',
+          scope: workspaceFilter === 'all' ? 'all_workspaces' : 'current_workspace',
+        });
+      }
     } catch {
       if (isCurrent()) toast.error(t('historyOverlay.openFailed'));
     } finally {
@@ -426,8 +434,13 @@ export default memo(function HistorySearchOverlayContent({
     try {
       await verifyQuotes([q]);
       if (attempt !== pending.current) return;
-      if (picker.accept(q)) onClose();
-      else toast.warning(t('historyOverlay.invalidQuote'));
+      if (picker.accept(q)) {
+        track('history_search_action', {
+          action: 'quote_message',
+          scope: workspaceFilter === 'all' ? 'all_workspaces' : 'current_workspace',
+        });
+        onClose();
+      } else toast.warning(t('historyOverlay.invalidQuote'));
     } catch {
       if (attempt === pending.current) toast.warning(t('historyOverlay.invalidQuote'));
     }

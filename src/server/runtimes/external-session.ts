@@ -22,7 +22,11 @@ import {
 } from './external-session/turn-lifecycle';
 import type { InboxTurnMeta } from '../inbox/types';
 import { desktopContextOf, restoreDesktopQueryText } from '../../shared/agentMentions';
-import { runtimeProviderAnalytics } from '../session-core/turn-analytics';
+import {
+  classifyTurnErrorCategory,
+  runtimeProviderAnalytics,
+  type TurnErrorClassificationInput,
+} from '../session-core/turn-analytics';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { RuntimeAgentWorkControl } from '../../shared/types/subagent-lifecycle';
 import {
@@ -3314,6 +3318,72 @@ function notifyFailedExternalTurn(
   return completionTerminal;
 }
 
+let lastReportedErrorTurnGeneration = 0;
+
+function trackExternalTurnError(
+  terminalGeneration: number,
+  errorInput: TurnErrorClassificationInput,
+  overrides?: {
+    durationMs?: number;
+    model?: string | null;
+    providerAnalytics?: ReturnType<typeof runtimeProviderAnalytics>;
+  },
+): void {
+  if (terminalGeneration > 0 && terminalGeneration <= lastReportedErrorTurnGeneration) {
+    return;
+  }
+  if (terminalGeneration > 0) {
+    lastReportedErrorTurnGeneration = terminalGeneration;
+  }
+  const runtimeType = getCurrentRuntimeType();
+  const runtimeSource = getCurrentRuntimeSource();
+  const turnAnalyticsSource =
+    currentTurnAnalyticsSource ?? getExternalLifecycleAnalyticsSource();
+  const analyticsScenario = getExternalLifecycleScenario();
+  const turnAnalyticsOrigin =
+    currentTurnAnalyticsOrigin
+    ?? getExternalLifecycleAnalyticsOrigin()
+    ?? originFromTurnAttribution({
+      source: turnAnalyticsSource,
+      scenarioType: analyticsScenario.type,
+      desktopSurface:
+        analyticsScenario.type === 'desktop'
+          ? analyticsScenario.surface
+          : undefined,
+    });
+  let providerAnalytics = overrides?.providerAnalytics ?? runtimeProviderAnalytics(runtimeType);
+  if (!overrides?.providerAnalytics) {
+    const activeRuntime = getExternalActiveRuntime();
+    const activeProcess = getExternalActiveProcess();
+    if (activeRuntime?.getTurnProviderAnalytics && activeProcess) {
+      try {
+        providerAnalytics = { ...activeRuntime.getTurnProviderAnalytics(activeProcess) };
+      } catch {
+        // Optional attribution must not affect error handling.
+      }
+    }
+  }
+  const turnStartTime = getExternalTurnStartTime();
+  const durationMs = overrides?.durationMs ?? (turnStartTime ? Date.now() - turnStartTime : 0);
+  const model = overrides?.model
+    ?? getExternalCurrentTurnUsage()?.model
+    ?? getExternalRuntimeLiveReportedModel()
+    ?? getExternalRuntimeDesiredModel()
+    ?? null;
+  trackServer('ai_turn_error', {
+    source: turnAnalyticsSource,
+    ...originAnalyticsFields(turnAnalyticsOrigin),
+    session_id: getExternalLifecycleSessionId() || null,
+    platform: analyticsScenario.type === 'im' ? analyticsScenario.platform : null,
+    runtime: runtimeType,
+    runtime_source: runtimeSource ?? null,
+    model,
+    ...providerAnalytics,
+    error_category: classifyTurnErrorCategory(errorInput),
+    duration_ms: durationMs,
+  });
+}
+
 function finalizeAcceptedExternalFailure(message: string): void {
   const terminalGenerationBefore = getExternalTurnTerminalGeneration();
   markExternalTurnComplete(
@@ -3322,6 +3392,7 @@ function finalizeAcceptedExternalFailure(message: string): void {
   );
   const terminalGeneration = getExternalTurnTerminalGeneration();
   if (terminalGeneration > terminalGenerationBefore) {
+    trackExternalTurnError(terminalGeneration, { rawError: message });
     notifyFailedExternalTurn(
       terminalGeneration,
       currentExternalTurnTextSnapshot(),
@@ -8766,8 +8837,13 @@ export async function stopExternalSession(options?: {
         { kind: 'turn_complete', status: 'failed', error: failureMessage },
         { pendingStopReason: null },
       );
+      const failureGeneration = getExternalTurnTerminalGeneration();
+      trackExternalTurnError(failureGeneration, {
+        rawError: failureMessage,
+        source: reason === 'watchdog_timeout' ? 'watchdog_timeout' : undefined,
+      });
       completionTerminal = notifyFailedExternalTurn(
-        getExternalTurnTerminalGeneration(), stoppedTurnText, failureMessage,
+        failureGeneration, stoppedTurnText, failureMessage,
       );
       if (reason === 'watchdog_timeout') {
         broadcast('chat:agent-error', { message: failureMessage });
@@ -10912,6 +10988,11 @@ async function persistTurnResult(
       if (isExternalTurnGenerationCurrent(terminalGeneration)) {
         setExternalLastTurnSucceeded(false);
       }
+      trackExternalTurnError(
+        terminalGeneration,
+        { source: 'persist_failed', rawError: persistFailureReason },
+        { durationMs: turnDurationMs, model: turnModel, providerAnalytics },
+      );
       const message = persistFailureReason
         ? `Failed to persist external runtime turn: ${persistFailureReason}`
         : 'Failed to persist external runtime turn';
@@ -12626,6 +12707,10 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
           },
         });
         if (cleanup !== 'stopped') {
+          trackExternalTurnError(terminalGeneration, {
+            errorCode: event.errorCode,
+            rawError: message,
+          });
           broadcast('chat:agent-error', {
             message,
             userMessageId: getExternalRuntimeTurnAnchor()?.rootUserMessageId,
@@ -12861,6 +12946,10 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
               },
             );
           }
+          trackExternalTurnError(terminalGeneration, {
+            source: 'process_crash',
+            rawError: errorMessage,
+          });
           broadcast('chat:agent-error', {
             message: errorMessage,
             userMessageId: getExternalRuntimeTurnAnchor()?.rootUserMessageId,

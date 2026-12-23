@@ -474,6 +474,8 @@ export type UnifiedEvent = (
     result?: string;
     status?: string;
     error?: string;
+    /** Structured low-cardinality error code exposed by the Runtime when available (e.g. DSH terminal.code). */
+    errorCode?: string;
     /** Exact durable operation owner when the Runtime exposes one. */
     clientOperationId?: string;
   }
