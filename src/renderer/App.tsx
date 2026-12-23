@@ -1445,11 +1445,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       //      it as gone if Rust has no sidecar entry for that id. A newer
       //      generation must survive even if its process is temporarily dead
       //      and waiting for health-monitor recovery.
-      //  (2) Candidates are taken from a workspace snapshot; new tabs may
-      //      appear during our async work. To avoid clearing those, we
-      //      apply cleanup tab-by-tab via `applyTerminalSessionToTabs`
-      //      against the *current* prev, and only for the exact session
-      //      ids we definitively confirmed gone.
+      //  (2) Recheck after overlapping openings and replace only current
+      //      Chat bindings whose exact session IDs were confirmed gone.
       void listenWithCleanup<{ liveSessionIds: string[] }>(
         'session:sidecar-terminal-reconcile',
         async (event) => {

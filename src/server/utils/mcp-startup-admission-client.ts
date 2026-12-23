@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-import { managementApi } from '../utils/management-api-client';
+import { managementApi } from './management-api-client';
 
 export type McpStartupPriority = 'interactive' | 'background';
 

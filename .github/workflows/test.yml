@@ -44,7 +44,9 @@ jobs:
       - run: npm run build:server
       - run: npm run build:bridge
       - run: npm run build:cli
-      - run: npm run build:web
+      # pretypecheck already checked the patches. Both preset suites run
+      # in unit/dom above. Keep the emitted CSS check after Vite.
+      - run: npm run build:web:bundle
 
   # Rust gate: cargo test plus project redline Clippy rules. We only deny
   # disallowed_methods/macros here; ordinary Clippy warnings stay non-fatal

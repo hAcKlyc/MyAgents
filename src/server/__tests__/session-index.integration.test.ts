@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 
@@ -52,6 +52,32 @@ it('consumes a single revision for multiple rows and skips no-op writes', async 
   });
   expect(catalog()).toEqual({ seq: 3, last_delete: 3 });
   expect(store.readMetadata(scope)).toEqual([expect.objectContaining({ title: 'renamed', projectId: null, extra: { keep: [null, 'a'] } })]);
+});
+
+it('uses one indexed read for a batch regardless of unrelated history', () => {
+  seedRows(home, Array.from({ length: 512 }, (_, i) => ({ id: 'id-' + i, agentDir: '/w' })));
+  store.readMetadata(['id-0']); // Open and verify the database outside the measurement.
+  // A prepared statement can still be executed once per ID.
+  const reads = [
+    vi.spyOn(StatementSync.prototype, 'all'),
+    vi.spyOn(StatementSync.prototype, 'get'),
+    vi.spyOn(StatementSync.prototype, 'iterate'),
+  ];
+  const executions = () => reads.flatMap(read => read.mock.contexts);
+  try {
+    expect(store.readMetadata([])).toEqual([]);
+    expect(executions()).toHaveLength(0);
+    const ids = ['id-4', 'id-77', 'id-500'];
+    expect(store.readMetadata([...ids, 'missing', ids[0]]).map(row => row.id)).toEqual(ids);
+    expect(executions()).toHaveLength(1);
+    const [statement] = executions() as StatementSync[];
+    // Ask SQLite about the actual bound query. A full scan followed by a JS
+    // filter (or a non-indexed WHERE) would return the same three rows.
+    const plan = peer.prepare('EXPLAIN QUERY PLAN ' + statement.expandedSQL).all();
+    expect(plan.some(row => /\bSEARCH sessions\b/i.test(String(row.detail)))).toBe(true);
+  } finally {
+    for (const read of reads) read.mockRestore();
+  }
 });
 
 it('yields on writer contention and merges against the last committed row', async () => {

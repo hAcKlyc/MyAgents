@@ -77,8 +77,8 @@ describe('horizontal tab reorder', () => {
     expect(first.style.transform).toBe('');
   });
 
-  it.each(['hover', 'pointer only'])('keeps a tap a selection when release arrives after horizontal movement (%s)', mode => {
-    const { second, props, rerender, track, reorder } = setup();
+  it.each(['next press', 'blur', 'pointer only'])('keeps a tap a selection while release is missing (%s)', mode => {
+    const { first, second, props, rerender, track, reorder } = setup();
     pointer(second, 'pointerdown', 120, { buttons: 0 });
     fireEvent.mouseDown(second, { buttons: 0 });
     expect(props.onSelectTab).toHaveBeenCalledExactlyOnceWith('b');
@@ -86,16 +86,28 @@ describe('horizontal tab reorder', () => {
     // A captured tap can be followed by hover until the next click or blur,
     // with no pointerup at all. Release it on the first pixel of hover.
     for (const x of [121, 131, 144, 245]) {
-      if (mode === 'hover') webKitMove(second, x, 0);
+      if (mode !== 'pointer only') webKitMove(second, x, 0);
       else pointer(second, 'pointermove', x, { buttons: 0 });
       paint();
       expect(track).not.toHaveAttribute('data-reordering');
       expect(second.style.transform).toBe('');
-      if (mode === 'hover') expect(second.hasPointerCapture(1)).toBe(false);
+      if (mode !== 'pointer only') expect(second.hasPointerCapture(1)).toBe(false);
     }
-    pointer(second, 'pointerup', 245);
+    if (mode === 'blur') fireEvent.blur(window);
+    if (mode === 'pointer only') pointer(second, 'pointerup', 245);
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    fireEvent.mouseDown(first, { buttons: 0 });
+    expect(props.onSelectTab).toHaveBeenLastCalledWith('a');
+    pointer(first, 'pointerup', 10);
     expect(reorder).not.toHaveBeenCalled();
     expect(second.hasPointerCapture(1)).toBe(false);
+
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    webKitMove(first, 110, 1);
+    paint();
+    expect(first).toHaveAttribute('data-dragging');
+    pointer(first, 'pointerup', 110);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('a', 'b');
   });
 
   it('tracks confirmed native drags when even the initial press reports zero buttons', () => {

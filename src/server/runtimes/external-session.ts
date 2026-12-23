@@ -15,7 +15,8 @@ import {
   prepareSiblingBoardForBinding,
 } from '../session-engine/product-session-binding';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from '../tools/channel-messaging';
-import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from '../session-core/channel-context';
+import { captureChannelTurn } from '../utils/channel-turn';
+import { effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from '../session-core/channel-context';
 import {
   getExternalChannelSnapshot,
   setExternalChannelSnapshot,

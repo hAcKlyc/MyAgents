@@ -2,10 +2,8 @@ import { composeQueryReminder } from '../../shared/agentMentions';
 import { describe, expect, it } from 'vitest';
 
 import {
-  buildHeightEstimateSeed,
   buildMessageLayoutFingerprint,
   estimateMessageRowHeight,
-  type RowLayoutContract,
 } from './chatRowLayout';
 import type { Message } from '@/types/chat';
 
@@ -105,18 +103,6 @@ describe('chatRowLayout', () => {
 
     expect(estimate.growthClass).toBe('can-grow');
     expect(estimate.estimatedHeight).toBeGreaterThan(160);
-  });
-
-  it('builds a seed with the same length as data', () => {
-    const messages = [
-      message({ id: 'u1', role: 'user', content: 'one' }),
-      message({ id: 'a1', role: 'assistant', content: 'two' }),
-    ];
-    const layout = new Map<string, RowLayoutContract>(
-      messages.map(msg => [msg.id, estimateMessageRowHeight(msg, 800)]),
-    );
-
-    expect(buildHeightEstimateSeed(messages, layout)).toHaveLength(messages.length);
   });
 
   it('scans an unchanged message row once across streaming commits (#634)', () => {

@@ -55,7 +55,7 @@ pub(super) fn decode(payload: &str) -> Option<Manifest> {
 }
 
 // Visibility is evaluated before consulting the stamp. Tags, ordering and
-// displayed metadata come from fresh sessions.json at query/page time.
+// displayed metadata come from the current SQLite session index at query/page time.
 pub(super) fn metadata_hash(meta: &Value) -> String {
     hash(
         serde_json::json!([

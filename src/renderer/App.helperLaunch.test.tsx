@@ -5,7 +5,7 @@ import { getUserSchedulerLifecycleSnapshot } from '@/api/tauriClient';
 import { TASK_ALIGNMENT_SKILL_REQUIREMENT } from "../shared/systemSkills";
 import { composeQueryReminder } from "../shared/agentMentions";
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useContext, useState } from 'react';
+import { Profiler, useContext, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
@@ -103,7 +103,7 @@ const mocks = vi.hoisted(() => {
     releaseTabSession: vi.fn(async () => false),
     getSessionPort: vi.fn(async () => null),
     hasSessionSidecar: vi.fn(async () => true),
-    getSessionGeneration: vi.fn(async () => 1 as number | null),
+    getSessionGeneration: vi.fn(async (_id: string) => 1 as number | null),
     startBackgroundCompletion: vi.fn(async () => ({ started: false, sessionId: 'session' })),
     querySessionHasPersistentOwners: vi.fn(async () => false),
     canRestoreSession: vi.fn(async (..._args: unknown[]) => true),
@@ -2241,13 +2241,26 @@ describe('App helper launch', () => {
       version: 1, tabs: tabs.slice(0, 11), activeTabId: 'tab-5',
       pendingRestore: { version: 1, tabs: [tabs[11]], activeTabId: 'tab-11' },
     }));
-    render(<App />);
+    const sidecar = { port: 31417, isNew: false };
+    let release!: (value: typeof sidecar) => void;
+    mocks.ensureSessionSidecar.mockReturnValueOnce(new Promise<typeof sidecar>(resolve => { release = resolve; }));
+    // Observe every committed layout, including frames before the first
+    // attachment. A final waitFor alone misses the stale restore button.
+    const overlaps: number[] = [];
+    render(<Profiler id="restore" onRender={() => {
+      if (mocks.tabbarProps.length && latestTabbarProps().tabs.some(tab => tab.id === 'tab-5')
+        && screen.queryByTestId('restore-session')) overlaps.push(latestTabbarProps().tabs.length);
+    }}><App /></Profiler>);
     fireEvent.click(await screen.findByTestId('restore-session'));
-    await waitFor(() => {
-      expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(tabs.map(tab => tab.id));
-      expect(latestTabbarProps().activeTabId).toBe('tab-5');
-      expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
-    });
+    await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalled());
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(tabs.map(tab => tab.id));
+    expect(latestTabbarProps().activeTabId).toBe('tab-5');
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+    act(() => latestTabbarProps().onSelectTab('tab-3'));
+    await act(async () => release(sidecar));
+    await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalledTimes(12));
+    expect(latestTabbarProps().activeTabId).toBe('tab-3');
+    expect(overlaps).toEqual([]);
   });
 
   it('uses the update durable live layout before an older pending-only offer', async () => {
@@ -2619,6 +2632,38 @@ describe('App helper launch', () => {
       expect.objectContaining({ id: 'restored-first', sidecarConfigDisposition: 'adopt' }),
       expect.objectContaining({ id: 'restored-second', sidecarConfigDisposition: 'adopt' }),
     ]));
+  });
+
+  it('reconciles only confirmed stale bindings against the current workspace after a delayed read', async () => {
+    mocks.tauriEnvironment = true;
+    render(<App />);
+    const open = (id: string) => act(async () => {
+      await latestSidebarProps().onOpenSession({
+        id, agentDir: mocks.project.path, title: id,
+      }, mocks.project);
+    });
+    for (const id of ['live', 'gone', 'restarted', 'closing']) await open(id);
+    const bound = (id: string) => latestTabbarProps().tabs.find(tab => tab.sessionId === id)!;
+    const gone = bound('gone');
+    let release!: (value: null) => void;
+    let reopened = false;
+    mocks.getSessionGeneration.mockImplementation(async id => {
+      if (id === 'closing' && !reopened) return new Promise<null>(resolve => { release = resolve; });
+      return id === 'gone' ? null : 2;
+    });
+    const reconcile = mocks.listeners.get('session:sidecar-terminal-reconcile')!;
+    const result = Promise.resolve(reconcile({ payload: { liveSessionIds: ['live'] } }));
+    await waitFor(() => expect(mocks.getSessionGeneration).toHaveBeenCalledWith('closing'));
+    expect(mocks.getSessionGeneration).not.toHaveBeenCalledWith('live');
+    await act(async () => latestTabbarProps().onCloseTab(bound('closing').id));
+    reopened = true;
+    await open('closing');
+    await act(async () => {
+      release(null);
+      await result;
+    });
+    expect(latestTabbarProps().tabs.find(tab => tab.id === gone.id)).toMatchObject({ view: 'launcher' });
+    for (const id of ['live', 'restarted', 'closing']) expect(bound(id)).toBeDefined();
   });
 
   it('keeps a restored Tab when a predecessor terminal read spans the whole opening', async () => {

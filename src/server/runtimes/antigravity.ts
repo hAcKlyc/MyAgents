@@ -65,7 +65,7 @@ import {
   writeAntigravityModelCache,
 } from "./antigravity-model-cache";
 import type { AskUserQuestionAnswers } from "../../shared/types/askUserQuestion";
-import { getSidecarPort } from "../session-core/sidecar-port";
+import { getSidecarPort } from "../utils/sidecar-port";
 import { ensureShellPath } from "../utils/shell";
 import { maybeSpill, releaseLargeValueRef } from "../utils/large-value-store";
 import { spawn, type SubprocessHandle } from "../utils/subprocess";

@@ -1,14 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   normalizeImInbound,
-  admitChannelOrigin,
-  captureChannelTurn,
   effectiveChannelDelivery,
   channelContextForInput,
   decorateChannelQuery,
   channelInputSource,
   isSingleChannelText,
 } from "./channel-context";
+import { admitChannelOrigin, captureChannelTurn } from "../utils/channel-turn";
 import nativeInputs from "../../shared/__fixtures__/channel-context/native-inputs.json";
 import { normalizePluginMessage } from "../plugin-bridge/channel-context";
 import { emptyChannelContextData } from "../../shared/channelContext";

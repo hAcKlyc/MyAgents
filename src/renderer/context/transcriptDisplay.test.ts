@@ -82,12 +82,19 @@ it.each([[80, 1], [1000, 4], [5000, 32], [10000, 64]])('filters %i rows without 
     const events = Array.from({ length: count }, (_, i) => i % 2
         ? { eventName: 'chat:subagent-tool-result-delta', data: { toolUseId: 'child', parentToolUseId: 'tool', delta: String(i) } }
         : { eventName: 'chat:tool-result-delta', data: { toolUseId: 'tool', delta: String(i) } });
-    const update = transcriptToolBatchUpdater(events);
+    let reads = 0;
+    const update = transcriptToolBatchUpdater(events.map(event => ({
+        eventName: event.eventName,
+        get data() { reads++; return event.data; },
+    })));
     for (let i = 0; i < rows; i++) {
         const message = row();
         if (i % 37) message.content = [{ type: 'text', text: 'unchanged' }];
         const expected = events.reduce((current, e) => applyTranscriptToolDisplayEvent(current, e.eventName, e.data), message);
-        if (expected === message) expect(update(message)).toBe(message);
-        else expect(update(message)).toEqual(expected);
+        if (expected === message) {
+            const before = reads;
+            expect(update(message)).toBe(message);
+            expect(reads).toBe(before);
+        } else expect(update(message)).toEqual(expected);
     }
 });

@@ -2,7 +2,8 @@ import { retrySourceFailure } from './session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor, type PreparedWorkersUpdate } from './session-engine/workspace-workers-cursor';
 import { sessionMessageToMessageWire } from './builtin-session/message-codec';
 import { projectMessagePage, type MessagePageRequest } from './session-transcript/message-page';
-import { captureChannelTurn, effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from './session-core/channel-context';
+import { captureChannelTurn } from './utils/channel-turn';
+import { effectiveChannelDelivery, channelContextForInput, decorateChannelQuery, channelInputSource, isSingleChannelText } from './session-core/channel-context';
 import { channelPromptOptionsFromScope, readChannelPromptOptions } from './tools/channel-messaging';
 import { desktopContextOf, restoreDesktopQueryText } from '../shared/agentMentions';
 import { buildTurnProviderAnalytics } from './session-core/turn-analytics';
@@ -32,7 +33,7 @@ import {
 } from './utils/background-agent-permission';
 import { registerBridge as registerBridgeInRegistry, unregisterBridge as unregisterBridgeInRegistry, type UpstreamBridgeConfig } from './openai-bridge/bridge-registry';
 import { getScriptDir } from './utils/runtime';
-import { getSidecarPort } from './session-core/sidecar-port';
+import { getSidecarPort } from './utils/sidecar-port';
 import { buildMcpStdioLaunchConfig } from './utils/mcp-command';
 import { McpTemplateResolutionError, resolveRemoteMcpTransportConfig } from './session-core/mcp-template-resolution';
 import { getCrossPlatformEnv } from './utils/platform';
@@ -51,7 +52,7 @@ import {
 import { modelAliasEnvChangesForModel, resolveSessionModelAliases } from './utils/model-aliases';
 import { isRejectedResumeAnchor, resolveEffectiveResumeAt } from './utils/rewind-anchor';
 import { NATIVE_RESUME_BOUNDARY_MESSAGE, nativeResumeBoundaryRecoveryMessage } from '../shared/nativeResumeBoundary';
-import { canResumeBuiltinBoundary } from './session-core/builtin-rewind-preflight';
+import { canResumeBuiltinBoundary } from './builtin-session/rewind-preflight';
 import { attemptFileRewind, type FileRewindStatus } from './utils/rewind-file-result';
 import { summarizeSensitiveSdkMessage } from './utils/sdk-log-summary';
 import { buildForkUuidRemap, remapStoredSdkUuids } from './utils/fork-remap';
@@ -113,7 +114,7 @@ import {
   startMcpStartupDemand,
   type McpStartupDemand,
   type McpStartupLease,
-} from './session-core/mcp-startup-admission-client';
+} from './utils/mcp-startup-admission-client';
 // Phase E (PRD 0.2.7): the sidecar file watcher (`file-watcher.ts` →
 // SSE `workspace:files-changed`) is removed. The renderer subscribes to
 // the Rust workspace_files watcher (Tauri event
@@ -352,11 +353,10 @@ import {
 } from './builtin-session/lifecycle';
 import {
   MCP_PREWARM_GRACE_MS,
-  awaitMcpPrewarm,
   formatMcpPrewarmServers,
   type McpPrewarmOutcome,
-  type McpPrewarmOwner,
 } from './session-core/mcp-prewarm-policy';
+import { awaitMcpPrewarm, type McpPrewarmOwner } from './builtin-session/mcp-prewarm';
 import {
   beginPromotedItem,
   cancelDetachedAdmissionTicket,
@@ -1668,7 +1668,7 @@ const _pendingAttachments: MessageAttachment[] = [];
  *  The builtin SDK path still sets `env.MYAGENTS_PORT` explicitly in
  *  `buildClaudeSessionEnv()` (idempotent) because pre-warm can spawn before
  *  this function is called and the process.env write would arrive too late. */
-export { getSidecarPort, setSidecarPort } from './session-core/sidecar-port';
+export { getSidecarPort, setSidecarPort } from './utils/sidecar-port';
 
 // ── Active session bridge token (PRD #124) ────────────────────────────────
 //

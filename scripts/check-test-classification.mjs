@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { load } from 'js-yaml';
 
 const ROOT = process.cwd();
-const SERVER_ROOT = join(ROOT, 'src', 'server');
 const VITEST_BIN = join(ROOT, 'node_modules', 'vitest', 'vitest.mjs');
 const ALLOWED_SUFFIXES = [
   '.unit.test.ts',
@@ -51,58 +51,28 @@ const CHILD_PROCESS_ALLOWLIST = new Set([
   // credential or external model is used, and the default test run skips it.
   'src/server/integrated-runtimes/dsh/process-host.native.integration.test.ts',
 ]);
-const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, 'g');
-
-function walk(dir, out = []) {
-  for (const entry of readdirSync(dir)) {
-    if (entry === 'node_modules') continue;
-    const path = join(dir, entry);
-    const stat = statSync(path);
-    if (stat.isDirectory()) {
-      walk(path, out);
-      continue;
-    }
-    if (entry.endsWith('.test.ts')) out.push(path);
-  }
-  return out;
-}
-
 function rel(path) {
   return relative(ROOT, path).replace(/\\/g, '/');
 }
 
-const files = walk(SERVER_ROOT).map(rel).sort();
+const allTests = globSync('src/**/*.test.{ts,tsx}', { exclude: ['**/node_modules/**'] }).map(rel).sort();
+const files = allTests.filter(file => file.startsWith('src/server/'));
 const bareServerTests = files.filter((file) => (
   !ALLOWED_SUFFIXES.some((suffix) => file.endsWith(suffix))
 ));
 
-const unit = files.filter((file) => file.endsWith('.unit.test.ts'));
-const integration = files.filter((file) => file.endsWith('.integration.test.ts'));
-const credentialed = files.filter((file) => file.endsWith('.credentialed.test.ts'));
-const overlap = integration.filter((file) => credentialed.includes(file));
+const integration = files.filter(file => file.endsWith('.integration.test.ts'));
+const credentialed = files.filter(file => file.endsWith('.credentialed.test.ts'));
+const dom = allTests.filter(file => file.endsWith('.test.tsx'));
+const unit = allTests.filter(file => file.endsWith('.test.ts')
+  && (!file.startsWith('src/server/') || file.endsWith('.unit.test.ts')));
 
-function stripAnsi(text) {
-  return text.replace(ANSI_ESCAPE_RE, '');
-}
-
-function listProjectFiles(project) {
-  // File membership is what classification owns. Runtime test collection can
-  // hide credentialed tests when every case is skipIf(...) in a no-secret CI.
-  const stdout = execFileSync(
-    process.execPath,
-    [VITEST_BIN, 'list', '--project', project, '--filesOnly'],
-    { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  const prefix = `[${project}] `;
-  const found = new Set();
-  for (const rawLine of stripAnsi(stdout).split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith(prefix)) continue;
-    const file = line.slice(prefix.length).split(' > ')[0];
-    if (file) found.add(file.replace(/\\/g, '/'));
-  }
-  return [...found].sort();
-}
+// Ask Vitest once for file membership. Collecting individual cases would
+// drop skipIf-only suites in credential-free CI and could initialize providers.
+const collected = JSON.parse(execFileSync(process.execPath,
+  [VITEST_BIN, 'list', '--filesOnly', '--json'],
+  { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 },
+));
 
 function diffSets(expected, actual) {
   const expectedSet = new Set(expected);
@@ -113,16 +83,11 @@ function diffSets(expected, actual) {
   };
 }
 
-const actualUnitServer = listProjectFiles('unit').filter((file) => file.startsWith('src/server/'));
-const actualIntegration = listProjectFiles('integration');
-const actualCredentialed = listProjectFiles('credentialed');
-const unitDiff = diffSets(unit, actualUnitServer);
-const integrationDiff = diffSets(integration, actualIntegration);
-const credentialedDiff = diffSets(credentialed, actualCredentialed);
-
 const packageJson = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8'));
 const scripts = packageJson.scripts ?? {};
-const workflowText = readFileSync(join(ROOT, '.github', 'workflows', 'test.yml'), 'utf-8');
+const workflow = load(readFileSync(join(ROOT, '.github', 'workflows', 'test.yml'), 'utf-8'));
+const commands = new Set(Object.values(workflow.jobs).flatMap(job =>
+  (job.steps ?? []).flatMap(step => (step.run ?? '').split(/\r?\n/).map(line => line.trim()))));
 
 function scriptIncludes(scriptName, parts) {
   const value = String(scripts[scriptName] ?? '');
@@ -157,26 +122,18 @@ if (bareServerTests.length > 0) {
     `Allowed suffixes: ${ALLOWED_SUFFIXES.join(', ')}`,
   ].join('\n'));
 }
-if (overlap.length > 0) {
-  errors.push([
-    'Integration and credentialed test sets overlap:',
-    ...overlap.map((file) => `  - ${file}`),
-  ].join('\n'));
-}
 if (integration.length === 0) {
   errors.push('No integration tests were found; CI would not exercise stateful server coverage.');
 }
 if (credentialed.length === 0) {
   errors.push('No credentialed tests were found; real-provider smoke tests may have been misclassified.');
 }
-for (const [project, diff] of [
-  ['unit', unitDiff],
-  ['integration', integrationDiff],
-  ['credentialed', credentialedDiff],
-]) {
+for (const [project, expected] of Object.entries({ unit, dom, integration, credentialed })) {
+  const actual = collected.filter(row => row.projectName === project).map(row => rel(row.file));
+  const diff = diffSets(expected, actual);
   if (diff.missing.length > 0 || diff.extra.length > 0) {
     errors.push([
-      `Vitest project '${project}' does not match the server test classification:`,
+      `Vitest project '${project}' does not match the test classification:`,
       ...diff.missing.map((file) => `  missing from project: ${file}`),
       ...diff.extra.map((file) => `  extra in project: ${file}`),
     ].join('\n'));
@@ -198,16 +155,20 @@ for (const scriptName of ['test:changed', 'test:watch', 'coverage']) {
   }
 }
 for (const command of [
+  'npm run typecheck',
+  'npm run lint',
   'npm run test:classification',
+  'npm run test:unit',
+  'npm run test:dom',
   'npm run test:build-scripts',
   'npm run test:integration',
   'npm run build:server',
   'npm run build:bridge',
   'npm run build:cli',
-  'npm run build:web',
+  'npm run build:web:bundle',
   'cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D clippy::disallowed_methods -D clippy::disallowed_macros',
 ]) {
-  if (!workflowText.includes(command)) {
+  if (!commands.has(command)) {
     errors.push(`.github/workflows/test.yml must run: ${command}`);
   }
 }
@@ -217,4 +178,5 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-console.log(`test classification ok: ${files.length} server tests (${integration.length} integration, ${credentialed.length} credentialed)`);
+console.log('test classification ok:', unit.length, 'unit,', dom.length, 'dom,',
+  integration.length, 'integration,', credentialed.length, 'credentialed');

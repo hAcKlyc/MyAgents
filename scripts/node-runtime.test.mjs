@@ -68,17 +68,21 @@ for (const [name, node, npm, accepted] of [
     copyFileSync(join(repo, 'setup.sh'), join(root, 'setup.sh'));
     // This matrix covers the macOS version ranges, independently of the runner.
     // Linux's setup delegation is exercised by linux-package.test.mjs.
-    put(join(root, 'bin/uname'), '#!/bin/sh\necho Darwin\n', true);
-    for (const [tool, version] of [['node', node && `v${node}`], ['npm', npm]]) {
-      put(join(root, 'bin', tool), version ? `#!/bin/sh\nprintf '%s\\n' ${quote(version)}\n` : '#!/bin/sh\nexit 127\n', true);
-    }
-    for (const tool of ['rustc', 'cargo', 'rustup']) put(join(root, 'bin', tool), '#!/bin/sh\nexit 0\n', true);
+    // Inject only the version probes into this Bash process. Recreating
+    // executables for every probe makes OS launch latency dominate this test.
+    const env = join(root, 'versions.sh');
+    put(env, [
+      'uname() { echo Darwin; }',
+      'rustc() { return 0; }', 'cargo() { return 0; }', 'rustup() { return 0; }',
+      node ? `node() { echo ${quote("v" + node)}; }` : 'node() { return 127; }',
+      npm ? `npm() { echo ${quote(npm)}; }` : 'npm() { return 127; }',
+    ].join('\n'));
     // Stop immediately after dependency admission: no downloads, installs,
     // Rust builds, or access to the real user's toolchain and home directory.
     put(join(root, 'scripts/ensure_rust_toolchain.sh'), '#!/bin/sh\necho TOOLCHAIN_ACCEPTED\nexit 91\n', true);
     const result = spawnSync('/bin/bash', [join(root, 'setup.sh')], {
       encoding: 'utf8',
-      env: { PATH: `${join(root, 'bin')}:/usr/bin:/bin`, HOME: root },
+      env: { PATH: '/usr/bin:/bin', HOME: root, BASH_ENV: env },
       timeout: 10_000,
     });
     assert.equal(result.status, accepted ? 91 : 1, result.stdout + result.stderr);

@@ -84,7 +84,8 @@
 
 **不变量。**
 - Server 测试文件名必须为 `*.unit.test.ts`、`*.integration.test.ts` 或 `*.credentialed.test.ts`；裸 `src/server/**/*.test.ts` 直接失败。
-- `integration` 与 `credentialed` 的 include 规则不重叠。
+- `test:classification` 从 Vitest 读取实际文件清单，核对 `src` 下每个 TS/TSX 测试的归属。集成套件串行运行，`npm run test:integration` 在文件之间释放进程。
+- 使用真实 SessionStore 的隔离用例可复用 [openTestSessionStore](../../src/server/__tests__/fixtures/session-store.ts)。在临时 HOME 仍生效时停止新工作、等待正文写入、关闭同一实例的索引，最后恢复环境和删除目录。故障注入须先解除阻塞，禁止吞掉排空失败。
 - `unit` 与 `integration` 禁止访问非 loopback 网络；`fetch`、undici、`http(s)`、`net`、`tls`、`dns` 出口均由 no-egress 拦截。
 - 非 `credentialed` 测试禁止直接导入 `child_process`；确需跨进程验证时必须在 `scripts/check-test-classification.mjs` 中登记窄白名单并注明理由。
 - 真实 Provider / SDK / 上游烟雾测试只进入 `credentialed`，不被 `npm test` 或公开 CI 执行。
@@ -715,6 +716,8 @@ useEffect(() => {
 - Renderer 的 Provider 历史上下文转换使用 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv`，保留宿主托管 OAuth 的 API endpoint后再交由共享历史策略判断（订阅计费方式不能替代执行身份，详见 [`third_party_providers.md#session-切换与-history-boundary`](./third_party_providers.md#session-切换与-history-boundary)）。
 
 **不变量。** `eslint.config.js` 禁止非 adapter 入口从 `agent-session` 导入 `setMcpServers`、`setAgents`、`forceReloadActiveSession`、`schedulePluginDeferredRestart` 或通过动态导入绕过（由 `session-runtime-boundary.unit.test.ts` 验证）。SDK 预热与 transcript 绑定在入口严格校验 `runtime === 'builtin'`，集成测试确保 DSH / Claude Code / Codex 不启动 SDK 且不重复发布正文。
+
+`session-core/` 只保留策略与数据契约。SDK 预检和 MCP 等待归 [内置会话](../../src/server/builtin-session/mcp-prewarm.ts)，跨 Runtime 的渠道上下文读取、端口状态和管理客户端归 `server/utils/`。dependency-cruiser 检查解析后的本地运行时依赖，ESLint 拦截直接使用 SDK、进程环境和 IO 等操作。会话元数据通过 SessionStore 读写，旧索引仅由 [Rust 迁移](session_architecture.md#session-index) 处理。
 
 **禁止事项。** 禁止在路由中自行判断 builtin/external，禁止用“不是外部 CLI”推导 SDK 归属，禁止在前端按文本去重掩盖多发布器缺陷。正文生命周期见 [`session_transcript_v2.md`](./session_transcript_v2.md)。
 

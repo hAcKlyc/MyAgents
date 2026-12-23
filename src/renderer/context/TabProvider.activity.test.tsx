@@ -640,7 +640,13 @@ describe('TabProvider session activity ownership', () => {
     emit('chat:message-chunk', 'start');
     view.rerender(tab(false));
     const hidden = screen.getByTestId('streaming-content').textContent;
-    for (let i = 0; i < 40; i++) emit('chat:message-chunk', 'a'.repeat(100));
+    const frames = vi.spyOn(window, 'requestAnimationFrame');
+    try {
+      for (let i = 0; i < 40; i++) emit('chat:message-chunk', 'a'.repeat(100));
+      expect(frames).not.toHaveBeenCalled();
+    } finally {
+      frames.mockRestore();
+    }
     view.rerender(tab(true, false));
     emit('chat:message-chunk', 'end');
     expect(screen.getByTestId('streaming-content').textContent).toBe(hidden);
@@ -1255,7 +1261,7 @@ describe('TabProvider session activity ownership', () => {
     expect(tab.historyMessages[3].attachments).toBeUndefined();
   });
 
-  it.each([1, 63, 65])('drains a hidden V2 tool tail of %i events on reveal without a frame', async count => {
+  it.each([1, 63, 64, 65])('drains a hidden V2 tool tail of %i events on reveal without a frame', async count => {
     const sessionId = 'pending-hidden-tools';
     const tab = (active: boolean) => <TabProvider tabId="hidden-tools" agentDir="/tmp/workspace" sessionId={sessionId}
       isActive={active} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>;
@@ -2942,10 +2948,15 @@ describe('TabProvider session activity ownership', () => {
     expect(targetReads).toBe(1);
   });
 
-  it('replaces the SSE subscription for an ordinary real-session switch', async () => {
+  it.each([false, true])('switches history and SSE once per session (late first history: %s)', async late => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const reads: string[] = [];
     tauriHarness.proxyFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       const match = url.match(/\/sessions\/(session-switch-[ab])\?/);
       if (match && !init?.method) {
+        reads.push(match[1]);
+        if (late && match[1] === 'session-switch-a') await pending;
         return new Response(JSON.stringify({
           success: true,
           session: {
@@ -2955,7 +2966,7 @@ describe('TabProvider session activity ownership', () => {
             createdAt: '2026-07-15T00:00:00.000Z',
             lastActiveAt: '2026-07-15T00:00:00.000Z',
             runtime: 'builtin',
-            messages: [],
+            messages: [{ id: 'm', role: 'user', content: match[1], timestamp: '2026-07-15T00:00:00.000Z' }],
             snapshotRevision: 0,
             liveSessionState: 'idle',
             liveStreamingMessage: null,
@@ -2966,36 +2977,28 @@ describe('TabProvider session activity ownership', () => {
       throw new Error(`Unexpected proxyFetch call: ${init?.method ?? 'GET'} ${url}`);
     });
 
-    const view = render(
-      <TabProvider
-        tabId="tab-switch"
-        agentDir="/tmp/workspace"
-        sessionId="session-switch-a"
-        claimSessionOpeningTransition={allowSessionOpening}
-      >
-        <Probe />
-      </TabProvider>,
+    const tab = (sessionId: string | null) => (
+      <TabProvider tabId="tab-switch" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>
     );
-
-    await waitFor(() => expect(readActivity().sessionId).toBe('session-switch-a'));
+    const view = render(tab(null));
+    expect(reads).toEqual([]);
+    view.rerender(tab('session-switch-a'));
+    await waitFor(() => expect(reads).toEqual(['session-switch-a']));
     await waitFor(() => expect(sseHarness.state.connected).toBe(true));
+    if (!late) await waitFor(() => expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-a'));
     sseHarness.connection.disconnect.mockClear();
     sseHarness.connection.connect.mockClear();
 
-    view.rerender(
-      <TabProvider
-        tabId="tab-switch"
-        agentDir="/tmp/workspace"
-        sessionId="session-switch-b"
-        claimSessionOpeningTransition={allowSessionOpening}
-      >
-        <Probe />
-      </TabProvider>,
-    );
-
+    view.rerender(tab('session-switch-b'));
     await waitFor(() => expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(sseHarness.connection.connect).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(readActivity().sessionId).toBe('session-switch-b'));
+    await waitFor(() => expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-b'));
+    await act(async () => release());
+    expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-b');
+    expect(screen.getByTestId('history-content')).not.toHaveTextContent('session-switch-a');
+    expect(reads).toEqual(['session-switch-a', 'session-switch-b']);
   });
 
   it.each(['session-retained', 'pending-retained'])(

@@ -141,7 +141,6 @@ let prevUserProfile: string | undefined;
 let prevSidecarId: string | undefined;
 
 function writeJson(path: string, value: unknown): void {
-  if (path === join(scratch, '.myagents', 'sessions.json')) return seedRows(scratch, value);
   writeFileSync(path, JSON.stringify(value, null, 2), 'utf-8');
 }
 
@@ -150,7 +149,6 @@ function readConfig(): Record<string, unknown> {
 }
 
 function readJson(path: string): Record<string, unknown>[] {
-  if (path === join(scratch, '.myagents', 'sessions.json')) return storedRows(scratch);
   return JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>[];
 }
 
@@ -4326,7 +4324,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-1',
       agentDir: '/tmp/workspace',
       createdAt: new Date().toISOString(),
@@ -4338,7 +4336,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
     const result = await handleMcpRemove({ id: 'yuandian-law' });
     const config = readConfig();
     const project = readJson(join(scratch, '.myagents', 'projects.json'))[0];
-    const session = readJson(join(scratch, '.myagents', 'sessions.json'))[0];
+    const session = storedRows(scratch)[0];
     const agent = (config.agents as Array<Record<string, unknown>>)[0];
     const bot = (config.imBotConfigs as Array<Record<string, unknown>>)[0];
 
@@ -4399,7 +4397,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-1',
       agentDir: '/tmp/workspace',
       createdAt: new Date().toISOString(),
@@ -4431,7 +4429,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), []);
+    seedRows(scratch, []);
     managementApiMocks.managementApi.mockImplementationOnce(async () => {
       writeJson(join(scratch, '.myagents', 'config.json'), {
         mcpServers: [remoteHttp],
@@ -4864,7 +4862,7 @@ describe('admin-api Agent / Session discovery', () => {
     writeJson(join(scratch, '.myagents', 'projects.json'), [{
       id: 'project-1', name: 'Workspace', path: '/tmp/workspace', agentId: 'agent-1',
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [
+    seedRows(scratch, [
       {
         id: 'session-old', agentDir: '/tmp/workspace', title: 'Old',
         createdAt: '2026-07-01T00:00:00.000Z', lastActiveAt: '2026-07-01T00:00:00.000Z',
@@ -4926,7 +4924,7 @@ describe('admin-api Agent / Session discovery', () => {
       path: '/tmp/dsh-workspace',
       agentId: 'agent-dsh',
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-dsh',
       agentDir: '/tmp/dsh-workspace',
       title: 'DSH Session',
@@ -4969,7 +4967,7 @@ describe('admin-api Agent workspace removal', () => {
     writeFileSync(join(workspace, 'keep.txt'), 'keep');
     const root = join(scratch, '.myagents');
     const session = { id: 'old-session', agentDir: workspace, title: 'Old chat', createdAt: '2026-08-01T00:00:00Z', lastActiveAt: '2026-08-01T00:00:00Z' };
-    writeJson(join(root, 'sessions.json'), [session]);
+    seedRows(scratch, [session]);
     writeJson(join(root, 'projects.json'), [{ id: 'project-1', name: 'Work', path: workspace, agentId: 'agent-1' }]);
     writeJson(join(root, 'config.json'), {
       defaultWorkspacePath: workspace,
@@ -4998,7 +4996,7 @@ describe('admin-api Agent workspace removal', () => {
     expect(readJson(join(root, 'projects.json'))).toEqual([]);
     expect(readConfig()).not.toHaveProperty('defaultWorkspaceProjectId');
     expect(readConfig().agents).toEqual([expect.objectContaining({ id: 'legacy-extra' })]);
-    expect(readJson(join(root, 'sessions.json'))).toEqual([expect.objectContaining({ ...session, projectId: 'project-1' })]);
+    expect(storedRows(scratch)).toEqual([expect.objectContaining({ ...session, projectId: 'project-1' })]);
     expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
   });
 
@@ -5121,7 +5119,7 @@ describe('0.5.19 startup cleanup of unlinked Agents', () => {
     const sessions = [{ id: 'old-chat', agentDir: workspace, title: 'Old chat' }];
     writeJson(join(root, 'config.json'), { agents: [orphan, ...retained] });
     writeFileSync(join(root, 'projects.json'), `\uFEFF${JSON.stringify(projects)}`);
-    writeJson(join(root, 'sessions.json'), sessions);
+    seedRows(scratch, sessions);
 
     await cleanupUnlinkedAgentsAtStartup(global, '0.5.18', token);
     await cleanupUnlinkedAgentsAtStartup(global, '0.5.20', token);
@@ -5135,7 +5133,7 @@ describe('0.5.19 startup cleanup of unlinked Agents', () => {
     await Promise.all([runCleanup(), runCleanup()]);
     expect(readConfig()).toMatchObject({ unlinkedAgentCleanup0519: true, agents: retained });
     expect(readFileSync(join(root, 'projects.json'), 'utf8')).toBe(`\uFEFF${JSON.stringify(projects)}`);
-    expect(readJson(join(root, 'sessions.json'))).toEqual(sessions);
+    expect(storedRows(scratch)).toEqual(sessions);
     expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
 
     const later = { id: 'later', name: 'Later', enabled: false };

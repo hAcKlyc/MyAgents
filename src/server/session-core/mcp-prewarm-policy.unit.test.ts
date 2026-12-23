@@ -2,11 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   MCP_PREWARM_GRACE_MS,
   MCP_STATUS_SNAPSHOT_TIMEOUT_MS,
-  awaitMcpPrewarm,
   classifyMcpPrewarmStatuses,
-  type McpPrewarmOwner,
   type McpServerStatusSnapshot,
 } from './mcp-prewarm-policy';
+import { awaitMcpPrewarm, type McpPrewarmOwner } from '../builtin-session/mcp-prewarm';
 
 describe('MCP soft pre-warm policy', () => {
   it('keeps the grace budget in one policy constant', () => {

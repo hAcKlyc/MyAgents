@@ -386,24 +386,6 @@ export function shouldReuseSseSubscriptionForSessionChange(args: {
 }
 
 /**
- * A real persisted-session switch must run loadSession, even if the renderer
- * still thinks the previous session is active. Pending->real and reset-birth
- * transitions are the live sidecar becoming durable; initial null->persisted
- * adoption and persisted real->real are history loads and need REST restore.
- */
-export function isExistingSessionSwitch(args: {
-  sessionChanged: boolean;
-  wasPendingSession: boolean;
-  isPendingSession: boolean;
-  isResetSessionBirth: boolean;
-}): boolean {
-  return args.sessionChanged
-    && !args.wasPendingSession
-    && !args.isPendingSession
-    && !args.isResetSessionBirth;
-}
-
-/**
  * Desktop Tab config writes always go to the session snapshot first.
  *
  * Earlier #305 logic skipped snapshot writes for pure IM sessions. That matched

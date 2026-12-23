@@ -258,31 +258,6 @@ describe('SseConnection — listener cleanup invariants', () => {
         await conn.disconnect();
     });
 
-    it('unwraps revisioned envelopes using Rust transport generation metadata', async () => {
-        const conn = new SseConnection('test-tab', { current: 'session-a' });
-        const handler = vi.fn();
-        conn.setEventHandler(handler);
-        await conn.connect();
-
-        (conn as unknown as {
-            handleTauriEnvelope(eventName: string, envelope: { transportGeneration: number; data: string }): void;
-        }).handleTauriEnvelope('chat:message-chunk', {
-            transportGeneration: 42,
-            data: JSON.stringify({
-                sessionId: 'session-a',
-                liveRevision: 9,
-                payload: 'hello',
-            }),
-        });
-
-        expect(handler).toHaveBeenCalledWith('chat:message-chunk', 'hello', {
-            connectionGeneration: 42,
-            sessionId: 'session-a',
-            liveRevision: 9,
-        });
-        await conn.disconnect();
-    });
-
     it('parses the runtime-neutral MCP effective snapshot as JSON', async () => {
         const conn = new SseConnection('test-tab', { current: 'session-a' });
         const handler = vi.fn();
@@ -457,23 +432,48 @@ describe('SseConnection — full transcript ref delivery', () => {
         return { conn, handler, send };
     }
 
+    it('parses each transport envelope once and preserves identical adjacent chunks', async () => {
+        const { conn, handler, send } = await fixture();
+        const frames = [9, 10].map(liveRevision => JSON.stringify({
+            sessionId: 'session-a', liveRevision, payload: 'hello',
+        }));
+        const parse = vi.spyOn(JSON, 'parse');
+        try {
+            for (const frame of frames) send('chat:message-chunk', frame, 42);
+            expect(handler.mock.calls).toEqual([9, 10].map(liveRevision => [
+                'chat:message-chunk', 'hello', { connectionGeneration: 42, sessionId: 'session-a', liveRevision },
+            ]));
+            expect(parse.mock.calls.map(([raw]) => raw).filter(raw => frames.includes(raw))).toEqual(frames);
+        } finally {
+            parse.mockRestore();
+            await conn.disconnect();
+        }
+    });
+
     it('automatically loads full body before following revisions', async () => {
         let finish!: (value: Response) => void;
         vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { finish = resolve; })));
         const { conn, handler, send } = await fixture();
+        const parse = vi.spyOn(JSON, 'parse');
         try {
             send('chat:message-replay', ref);
             send('chat:transcript-operation', JSON.stringify({ revision: 11 }));
             await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
             expect(handler).not.toHaveBeenCalled();
             const body = { sessionId: 'session-a', liveRevision: 10, payload: { text: '正文'.repeat(150_000) } };
-            finish(new Response(JSON.stringify(body)));
+            const rawBody = JSON.stringify(body);
+            finish(new Response(rawBody));
             await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(2));
             expect(handler.mock.calls[0]).toEqual(['chat:message-replay', body.payload, {
                 connectionGeneration: 1, sessionId: 'session-a', liveRevision: 10,
             }]);
             expect(handler.mock.calls[1][1]).toEqual({ revision: 11 });
-        } finally { await conn.disconnect(); }
+            expect(parse.mock.calls.filter(([raw]) => raw === ref)).toHaveLength(1);
+            expect(parse.mock.calls.filter(([raw]) => raw === rawBody)).toHaveLength(1);
+        } finally {
+            parse.mockRestore();
+            await conn.disconnect();
+        }
     });
 
     it.each(['disconnect', 'replacement'] as const)('rejects late body and queued deltas after %s', async boundary => {

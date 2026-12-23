@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Tab } from '@/types/tab';
-import { applyTerminalSessionToTabs } from '@/utils/sessionTermination';
+import { resetTabToLauncher } from '@/utils/sessionTermination';
 
 import {
     createSessionResourceTransitionState,
@@ -26,7 +26,8 @@ describe('deleteSessionThroughAppOwner', () => {
         return {
             getTabs: () => tabsRef.current,
             terminateTabsForSession: vi.fn((sessionId: string) => {
-                tabsRef.current = [...applyTerminalSessionToTabs(tabsRef.current, sessionId)];
+                tabsRef.current = tabsRef.current.map(tab =>
+                    tab.view === 'chat' && tab.sessionId === sessionId ? resetTabToLauncher(tab) : tab);
             }),
         };
     }

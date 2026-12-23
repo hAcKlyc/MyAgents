@@ -1,16 +1,12 @@
-import { createTestIndex } from '../../test/session-index-fixture.mjs';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { openTestSessionStore } from './fixtures/session-store';
+import { storedRows } from '../../test/session-index-fixture.mjs';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 import type { RegisteredAgentSessionOrigin } from '../../shared/session-origin';
 
 type SessionStoreModule = typeof import('../SessionStore');
 
 let home: string;
-let originalHome: string | undefined;
-let originalUserProfile: string | undefined;
 let store: SessionStoreModule;
 
 const exactOrigin: RegisteredAgentSessionOrigin = {
@@ -20,22 +16,10 @@ const exactOrigin: RegisteredAgentSessionOrigin = {
 };
 
 beforeAll(async () => {
-  home = mkdtempSync(join(tmpdir(), 'myagents-registered-origin-'));
-  createTestIndex(home);
-  originalHome = process.env.HOME;
-  originalUserProfile = process.env.USERPROFILE;
-  process.env.HOME = home;
-  process.env.USERPROFILE = home;
-  vi.resetModules();
-  store = await import('../SessionStore');
-});
-
-afterAll(() => {
-  if (originalHome === undefined) delete process.env.HOME;
-  else process.env.HOME = originalHome;
-  if (originalUserProfile === undefined) delete process.env.USERPROFILE;
-  else process.env.USERPROFILE = originalUserProfile;
-  rmSync(home, { recursive: true, force: true });
+  const fixture = await openTestSessionStore();
+  store = fixture.store;
+  home = fixture.home;
+  return fixture.dispose;
 });
 
 describe('Registered Agent Session origin persistence', () => {
@@ -54,6 +38,8 @@ describe('Registered Agent Session origin persistence', () => {
       metadataExists: true,
       adoptedLegacyOrigin: true,
     });
+    expect(await store.publishSessionForHandoff(session.id)).toBe(true);
+    expect(storedRows(home)).toEqual([expect.objectContaining({ id: session.id, origin: exactOrigin })]);
     expect(store.getPersistedSessionOrigin(session.id)).toEqual(exactOrigin);
     await expect(
       store.ensureRegisteredAgentSessionOrigin(session.id, exactOrigin),

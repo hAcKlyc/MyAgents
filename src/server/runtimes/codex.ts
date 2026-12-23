@@ -34,7 +34,7 @@ import {
   startMcpStartupDemand,
   type McpStartupDemand,
   type McpStartupLease,
-} from '../session-core/mcp-startup-admission-client';
+} from '../utils/mcp-startup-admission-client';
 import { CODEX_PERMISSION_MODES } from '../../shared/types/runtime';
 import { coerceFileChanges, formatFileChangeForResult } from '../../shared/fileChange';
 import type { AgentPlanTodo, AgentRuntime, RuntimeDetectionOptions, ConversationBranchBoundary, ConversationBranchResult, RuntimeConfigCapabilities, RuntimeProcess, SessionStartOptions, UnifiedEvent, UnifiedEventCallback, ResolvedImagePayload, SubAgentScope } from './types';

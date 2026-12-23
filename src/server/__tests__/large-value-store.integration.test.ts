@@ -33,6 +33,7 @@ vi.mock("crypto", async (importOriginal) => {
 import {
   clearExpiredRefs,
   clearSessionRefs,
+  startRefsGc,
   fetchRef,
   maybeSpill,
   type LargeValueRef,
@@ -65,6 +66,34 @@ afterEach(() => {
     delete process.env.MYAGENTS_REFS_DIR;
   } else {
     process.env.MYAGENTS_REFS_DIR = ORIGINAL_REFS_DIR;
+  }
+});
+
+it("keeps one GC timer, skips overlapping scans and stops cleanly", async () => {
+  vi.useFakeTimers();
+  const timers = vi.getTimerCount();
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const scan = vi.spyOn(fsp, "readdir").mockImplementation(async () => {
+    await blocked;
+    return [];
+  });
+  const stop = startRefsGc(100);
+  try {
+    startRefsGc(100);
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(scan).toHaveBeenCalledOnce();
+    release();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(scan).toHaveBeenCalledTimes(2);
+    stop();
+    expect(vi.getTimerCount()).toBe(timers);
+  } finally {
+    release();
+    stop();
+    scan.mockRestore();
+    vi.useRealTimers();
   }
 });
 

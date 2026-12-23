@@ -40,7 +40,7 @@ import {
 import { getHomeDir } from '../../utils/platform';
 import { getBundledNodePath } from '../../utils/runtime';
 import { ensureShellPath } from '../../utils/shell';
-import { getSidecarPort } from '../../session-core/sidecar-port';
+import { getSidecarPort } from '../../utils/sidecar-port';
 import { getGeneralProxyEnvironment, getProviderRequestProxyPolicy } from '../../proxy-state';
 import { RuntimeSteerUnavailableError } from '../../runtimes/types';
 import type {

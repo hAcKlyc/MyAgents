@@ -112,7 +112,7 @@ const GLOBAL_RESTRICTED_SYNTAX = [
 
 // Sidecar-only restrictions. Includes everything in GLOBAL plus the
 // __dirname ban (esbuild hardcodes __dirname at bundle time).
-const SIDECAR_RESTRICTED_SYNTAX = [
+const SIDECAR_BASE_SYNTAX = [
   ...GLOBAL_RESTRICTED_SYNTAX,
   {
     selector: 'ImportDeclaration > Literal[value=/^\\.\\./][value=/renderer/]',
@@ -128,6 +128,22 @@ const SIDECAR_RESTRICTED_SYNTAX = [
     selector: "Identifier[name='__dirname']",
     message:
       'esbuild hardcodes __dirname to the source file path at bundle time → at runtime the path points into a non-existent (or stale) source tree. Use fileURLToPath(import.meta.url) or getScriptDir() from @/server/utils/runtime.'
+  }
+];
+
+const sessionEffectModule = String.raw`^(?:(?:node:)?(?:fs|child_process|net|http|https|sqlite|timers|worker_threads|tls|dgram|dns)|undici|@anthropic-ai\u002fclaude-agent-sdk)(?:\u002f|$)`;
+const sessionEffectMessage = 'Keep session-core pure. Pass the result of runtime, storage or network work into the decision.';
+
+// Only the Rust upgrader may open the legacy catalog. The archive marker
+// (sessions.json.pre-sqlite) is still checked by the current store.
+const pathOperation = /^(join|resolve|open|readFile|writeFile|appendFile|exists|access|stat|unlink|rm|rename|copyFile|createReadStream|createWriteStream)(Sync)?$/;
+const pathCall = `:matches(CallExpression[callee.name=${pathOperation}], CallExpression[callee.property.name=${pathOperation}])`;
+const legacyCatalog = String.raw`/(^|[\u002f\\])sessions[.]json$/`;
+const SIDECAR_RESTRICTED_SYNTAX = [
+  ...SIDECAR_BASE_SYNTAX,
+  {
+    selector: `${pathCall} > Literal[value=${legacyCatalog}], ${pathCall} > TemplateLiteral > TemplateElement[tail=true][value.cooked=${legacyCatalog}]`,
+    message: 'Read session metadata through SessionStore. The legacy JSON catalog is no longer authoritative (specs/tech_docs/session_architecture.md#session-index).'
   }
 ];
 
@@ -474,7 +490,7 @@ export default defineConfig(
   // ban (esbuild hardcodes __dirname at bundle time → runtime path
   // resolves into a non-existent source tree).
   //
-  // SIDECAR_RESTRICTED_SYNTAX is the full set: GLOBAL + __dirname.
+  // Sidecar production restrictions include the legacy catalog guard.
   // The next block (tools/plugin-bridge) is more specific (later in the
   // file) and adds the fetch ban on top — Flat Config's later-block-wins
   // semantics mean the more specific block must respread the full set,
@@ -483,6 +499,32 @@ export default defineConfig(
     files: ['src/server/**/*.ts'],
     rules: {
       'no-restricted-syntax': ['error', ...SIDECAR_RESTRICTED_SYNTAX]
+    }
+  },
+  {
+    files: ['src/server/**/*.test.ts'],
+    rules: { 'no-restricted-syntax': ['error', ...SIDECAR_BASE_SYNTAX] }
+  },
+  // Policy decisions take data as input. SDK probes, timers and IO belong
+  // to the selected runtime or its clients (multi_agent_runtime.md).
+  {
+    files: ['src/server/session-core/**/*.ts'],
+    ignores: ['**/*.test.ts'],
+    rules: {
+      // Local server edges use resolved paths in dependency-cruiser.
+      '@typescript-eslint/no-restricted-imports': ['error', {
+        patterns: [{ regex: sessionEffectModule, allowTypeImports: true, message: sessionEffectMessage }]
+      }],
+      'no-restricted-syntax': ['error', ...SIDECAR_RESTRICTED_SYNTAX, {
+        selector: `ImportExpression[source.value=/${sessionEffectModule}/], ImportExpression > TemplateLiteral[expressions.length=0] > TemplateElement[value.cooked=/${sessionEffectModule}/]`,
+        message: sessionEffectMessage
+      }, {
+        selector: 'MemberExpression[object.name="process"][property.name="env"]',
+        message: 'Pass environment values into session-core. Process configuration belongs to the Sidecar owner.'
+      }, {
+        selector: ':matches(CallExpression[callee.name=/^(broadcast|readFileSync|writeFileSync|appendFileSync|fetch|setTimeout|setInterval)$/], CallExpression[callee.object.name="globalThis"][callee.property.name=/^(fetch|setTimeout|setInterval)$/])',
+        message: 'Keep effects and timer ownership outside session-core.'
+      }]
     }
   },
   // Admin/session routes select the SessionEngine; SDK lifecycle mutations

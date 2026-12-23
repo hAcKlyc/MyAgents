@@ -210,14 +210,6 @@ describe('Session observation CLI', () => {
   });
 });
 
-describe('myagents CLI port authority', () => {
-  it('keeps --port above inherited Session or Rust-injected Global ports', () => {
-    expect(resolveCliPort('32003', '32002')).toBe('32003');
-    expect(resolveCliPort(undefined, '32002')).toBe('32002');
-    expect(resolveCliPort(undefined, '')).toBe('');
-  });
-});
-
 describe('CLI dry-run admission', () => {
   it('rejects unsupported Agent and other mutation leaves before request building', () => {
     for (const command of [

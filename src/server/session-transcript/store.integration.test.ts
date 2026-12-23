@@ -43,6 +43,7 @@ afterEach(async () => {
   failWrites(testState.home, false);
   testState.failSyncStorage = false;
   await Promise.all(owned.map(id => store.getActiveSessionTranscript(id)?.revoke()));
+  (await import('../session-index')).closeSessionIndex();
   await rm(testState.home, { recursive: true, force: true });
 });
 
@@ -451,6 +452,40 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(store.getSessionMetadata(fork.id)).toBeNull();
     content.admitUser({ id: 'next', role: 'user', content: 'still continue', timestamp: 't' });
     expect(resumed.writer.projection.messages.has('next')).toBe(true);
+  });
+
+  it('drains the newest revision and owners admitted during the last append before releasing them', async () => {
+    const first = await create();
+    const { writer } = first.active;
+    writer.observe({ kind: 'message-create', message: { id: 'a', role: 'assistant', timestamp: 't', content: 'first' } });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const append = first.active.file.append.bind(first.active.file);
+    const writes = vi.spyOn(first.active.file, 'append').mockImplementationOnce(async (...args) => {
+      await blocked;
+      await append(...args);
+    });
+    const saved = vi.fn();
+    const draining = store.drainSessionTranscripts().then(saved);
+    let second: Awaited<ReturnType<typeof create>>;
+    try {
+      await vi.waitFor(() => expect(writes).toHaveBeenCalledOnce());
+      writer.observe({ kind: 'text-append', messageId: 'a', field: 'text', offset: 5, text: ' again' });
+      second = await create();
+      second.active.writer.observe({ kind: 'message-create', message: { id: 'b', role: 'user', timestamp: 't', content: 'last' } });
+      expect(saved).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await draining;
+    }
+    expect(first.active.isRevoked).toBe(true);
+    expect(second.active.isRevoked).toBe(true);
+    // A drained owner stays revoked. Reopen the durable history as on restart.
+    (await import('../session-index')).closeSessionIndex();
+    vi.resetModules();
+    store = await import('../SessionStore');
+    expect((await store.getSessionData(first.metadata.id))?.messages.map(m => m.content)).toEqual(['first again']);
+    expect((await store.getSessionData(second.metadata.id))?.messages.map(m => m.content)).toEqual(['last']);
   });
 
   it('retires an outgoing writer before binding changes and retains it if IO is hung', async () => {

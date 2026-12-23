@@ -1,23 +1,17 @@
-import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { openTestSessionStore } from './fixtures/session-store';
+import { seedRows, storedRows } from '../../test/session-index-fixture.mjs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { createSessionMetadata } from '../types/session';
 
 let scratch: string;
 let store: typeof import('../SessionStore');
 beforeAll(async () => {
-  scratch = mkdtempSync(join(tmpdir(), 'myagents-mcp-session-'));
-  createTestIndex(scratch);
-  vi.stubEnv('HOME', scratch);
-  vi.stubEnv('USERPROFILE', scratch);
-  vi.resetModules();
-  store = await import('../SessionStore');
-});
-afterAll(() => {
-  vi.unstubAllEnvs();
-  rmSync(scratch, { recursive: true, force: true });
+  const fixture = await openTestSessionStore();
+  store = fixture.store;
+  scratch = fixture.home;
+  return fixture.dispose;
 });
 
 describe('historical Session MCP selection authority', () => {

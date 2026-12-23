@@ -8132,7 +8132,8 @@ describe('external SessionEngine with fake runtime', () => {
       ];
       const harness = await createHarness(Array.from({length: 1 + ordinary.length}, () => ({kind: 'success' as const, text: 'done'})), {runtimeType: 'antigravity'});
       const { imRequestRegistry } = await import('../utils/im-request-registry');
-      const { normalizeImInbound, admitChannelOrigin } = await import('../session-core/channel-context');
+      const { admitChannelOrigin } = await import('../utils/channel-turn');
+      const { normalizeImInbound } = await import('../session-core/channel-context');
       const sessionId = 'agy-private-command';
       const workspacePath = join(harness.home, 'workspace');
       const send = async (requestId: string, message = '/compact') => {

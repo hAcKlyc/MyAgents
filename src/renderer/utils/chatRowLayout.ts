@@ -289,7 +289,3 @@ export function buildMessageLayoutFingerprint(message: MessageType, viewportHeig
 export function estimateMessageRowHeight(message: MessageType, viewportHeight: number): RowLayoutContract {
   return cachedPerMessage(rowHeightCache, message, viewportHeight, computeMessageRowHeight);
 }
-
-export function buildHeightEstimateSeed(messages: readonly MessageType[], layoutByMessageId: ReadonlyMap<string, RowLayoutContract>): number[] {
-  return messages.map(message => layoutByMessageId.get(message.id)?.estimatedHeight ?? 480);
-}

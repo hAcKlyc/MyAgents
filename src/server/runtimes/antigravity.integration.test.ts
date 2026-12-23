@@ -2,7 +2,7 @@ import { access, appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:f
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { setSidecarPort } from "../session-core/sidecar-port";
+import { setSidecarPort } from "../utils/sidecar-port";
 import * as envUtils from "./env-utils";
 import * as subprocess from "../utils/subprocess";
 import {
