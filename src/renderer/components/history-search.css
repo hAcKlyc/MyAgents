@@ -382,7 +382,8 @@
   gap: 2px;
   opacity: 0;
 }
-.history-message:is(:hover, :focus-within) .history-message-actions {
+.history-message:hover .history-message-actions,
+.history-message:focus-within .history-message-actions {
   opacity: 1;
 }
 .history-page {

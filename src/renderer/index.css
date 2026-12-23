@@ -642,8 +642,9 @@ html[data-color-scheme='dark'] {
 }
 
 /* Leave the live dot or attention icon visible alongside the row menu. */
-[data-global-sidebar-session-row]:is(:hover, :focus-within, [data-menu-open='true'])
-  [data-session-activity] > span:last-child {
+[data-global-sidebar-session-row]:hover [data-session-activity] > span:last-child,
+[data-global-sidebar-session-row]:focus-within [data-session-activity] > span:last-child,
+[data-global-sidebar-session-row][data-menu-open='true'] [data-session-activity] > span:last-child {
   opacity: 0;
 }
 

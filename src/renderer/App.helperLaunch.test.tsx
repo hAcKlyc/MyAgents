@@ -309,12 +309,14 @@ vi.mock('@/components/CustomTitleBar', () => ({
   default: ({
     children,
     restoreCount = 0,
+    restoreBusy,
     onRestoreSession,
     onRestartAndUpdate,
     updateInstalling,
   }: {
     children: React.ReactNode;
     restoreCount?: number;
+    restoreBusy?: boolean;
     onRestoreSession?: () => void;
     onRestartAndUpdate?: () => void;
     updateInstalling?: boolean;
@@ -324,7 +326,7 @@ vi.mock('@/components/CustomTitleBar', () => ({
     <div data-testid="titlebar">
       {mocks.readyVersion && <button data-testid="update" disabled={updateInstalling} onClick={onRestartAndUpdate} />}
       {restoreCount > 0 && (
-        <button data-testid="restore-session" onClick={onRestoreSession} />
+        <button data-testid="restore-session" disabled={restoreBusy} onClick={onRestoreSession}>{restoreCount}</button>
       )}
       {children}
     </div>
@@ -675,6 +677,7 @@ describe('App helper launch', () => {
     const props = mocks.launcherProps.at(-1);
     if (!props) throw new Error('Launcher props were not captured');
     return props as {
+      onInteraction?: () => void;
       onLaunchProject: (
         project: typeof mocks.project,
         initialMessage?: unknown,
@@ -1939,6 +1942,22 @@ describe('App helper launch', () => {
     expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
   });
 
+  it('keeps a temporary Record read failure retryable without replacing it with the list', async () => {
+    mocks.durableTabs = {
+      version: 1, activeTabId: 'retry-record',
+      tabs: [{ view: 'record', id: 'retry-record', recordId: 'restored-record', title: 'Notes' }],
+    };
+    mocks.recordGet.mockRejectedValueOnce(new Error('temporarily unavailable'));
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('restore-session'));
+    await waitFor(() => expect(screen.getByTestId('restore-session')).toBeEnabled());
+    expect(latestTabbarProps().tabs.map(tab => tab.view)).toEqual(['launcher']);
+    expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore.tabs[0].id).toBe('retry-record');
+    fireEvent.click(screen.getByTestId('restore-session'));
+    await waitFor(() => expect(latestTabbarProps().tabs.map(tab => tab.view)).toEqual(['record']));
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+  });
+
   it('falls back to the Records list when a persisted Record was deleted', async () => {
     localStorage.clear();
     mocks.recordGet.mockResolvedValueOnce(null);
@@ -2064,7 +2083,123 @@ describe('App helper launch', () => {
     ));
   });
 
-  it('consumes a restored tab closed while another Session is still attaching', async () => {
+  it('locks the restore offer during validation and respects a later focus change', async () => {
+    const sessionId = '11111111-2222-4333-8444-555555555551';
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1, activeTabId: 'late',
+      tabs: [{ view: 'chat', id: 'late', title: 'Late', agentDir: mocks.project.path, sessionId }],
+    }));
+    let complete!: (valid: boolean) => void;
+    mocks.canRestoreSession.mockImplementationOnce(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    render(<App />);
+    const restore = await screen.findByTestId('restore-session');
+    const first = latestTabbarProps().activeTabId!;
+    act(() => latestTabbarProps().onNewTab());
+    fireEvent.click(restore);
+    expect(restore).toBeDisabled();
+    fireEvent.click(restore);
+    act(() => latestTabbarProps().onSelectTab(first));
+    await act(async () => complete(true));
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toContain('late');
+    expect(latestTabbarProps().activeTabId).toBe(first);
+    expect(mocks.ensureSessionSidecar).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+  });
+
+  it('keeps the launcher active when the user starts a draft during validation', async () => {
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1, activeTabId: 'slow',
+      tabs: [{ view: 'chat', id: 'slow', title: 'Saved', agentDir: mocks.project.path, sessionId: '11111111-2222-4333-8444-555555555551' }],
+    }));
+    let complete!: (valid: boolean) => void;
+    mocks.canRestoreSession.mockImplementationOnce(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    render(<App />);
+    const restore = await screen.findByTestId('restore-session');
+    const launcher = latestTabbarProps().activeTabId;
+    fireEvent.click(restore);
+    act(() => latestLauncherProps().onInteraction!());
+    await act(async () => complete(true));
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual([launcher, 'slow']);
+    expect(latestTabbarProps().activeTabId).toBe(launcher);
+  });
+
+  it('settles overlapping live and pending identities after native recovery without losing overflow', async () => {
+    const tab = { view: 'chat', id: 'live', title: 'Live', agentDir: mocks.project.path, sessionId: '11111111-2222-4333-8444-555555555551' };
+    const overflow = { view: 'records', id: 'extra', title: 'Notes' };
+    const selected = { view: 'taskcenter', id: 'selected', title: 'Tasks' };
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1, tabs: [tab], activeTabId: tab.id,
+      pendingRestore: { version: 1, tabs: [tab, overflow, selected], activeTabId: selected.id },
+    }));
+    render(<App rendererAttachment={{
+      rendererId: 'replacement', replacement: true,
+      previousTabOwners: [{ tabId: tab.id, sessionId: tab.sessionId }],
+    }} />);
+    expect(await screen.findByTestId('restore-session')).toHaveTextContent('2');
+    expect(latestTabbarProps().activeTabId).toBe('live');
+    const pending = JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore;
+    expect(pending.tabs).toEqual([overflow, selected]);
+    expect(pending.activeTabId).toBe(selected.id);
+    fireEvent.click(screen.getByTestId('restore-session'));
+    await waitFor(() => expect(latestTabbarProps().activeTabId).toBe(selected.id));
+  });
+
+  it('does not reopen a matching page explicitly closed during restore validation', async () => {
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1, activeTabId: 'saved',
+      tabs: [
+        { view: 'records', id: 'saved', title: 'Records' },
+        { view: 'chat', id: 'chat', title: 'Chat', agentDir: mocks.project.path, sessionId: '11111111-2222-4333-8444-555555555551' },
+      ],
+    }));
+    let complete!: (valid: boolean) => void;
+    mocks.canRestoreSession.mockImplementationOnce(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('restore-session'));
+    act(() => latestSidebarProps().onOpenRecords());
+    const opened = latestTabbarProps().activeTabId!;
+    expect(latestTabbarProps().tabs.find(tab => tab.id === opened)?.view).toBe('records');
+    await act(async () => latestTabbarProps().onCloseTab(opened));
+    await act(async () => complete(true));
+    expect(latestTabbarProps().tabs.map(tab => tab.view)).not.toContain('records');
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toContain('chat');
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+  });
+
+  it.each([true, false])('only consumes an independent retry after a confirmed attachment (success: %s)', async success => {
+    const saved = ['retry', 'slow'].map((id, index) => ({
+      view: 'chat' as const, id, title: id, agentDir: mocks.project.path,
+      sessionId: `11111111-2222-4333-8444-55555555555${index}`,
+    }));
+    mocks.durableTabs = { version: 1, tabs: saved, activeTabId: 'slow' };
+    const owner = { port: 31417, isNew: false };
+    let finish!: () => void;
+    let settle!: () => void;
+    mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(owner); }))
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        settle = () => success ? resolve(owner) : reject(new Error('still offline'));
+      }));
+    render(<App />);
+    const restore = await screen.findByTestId('restore-session');
+    await act(async () => { fireEvent.click(restore); });
+    const session = { id: saved[0].sessionId, agentDir: mocks.project.path, title: 'Retry' };
+    let retry!: Promise<boolean>;
+    await act(async () => { retry = latestSidebarProps().onOpenSession(session, mocks.project); });
+    await act(async () => finish());
+    expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore?.tabs[0].id).toBe('retry');
+    await act(async () => { settle(); expect(await retry).toBe(success); });
+    const pending = JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore;
+    if (success) {
+      expect(pending).toBeUndefined();
+      expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+    } else {
+      expect(pending.tabs.map((tab: { id: string }) => tab.id)).toEqual(['retry']);
+      expect(screen.getByTestId('restore-session')).toHaveTextContent('1');
+    }
+  });
+
+  it.each([false, true])('consumes a tab closed during sibling attachment (replacement: %s)', async replacement => {
     const firstSessionId = '11111111-2222-4333-8444-555555555551';
     const secondSessionId = '11111111-2222-4333-8444-555555555552';
     localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
@@ -2079,11 +2214,18 @@ describe('App helper launch', () => {
     let finishAttachment!: (value: typeof sidecar) => void;
     const pendingAttachment = new Promise<typeof sidecar>(resolve => { finishAttachment = resolve; });
     mocks.ensureSessionSidecar.mockResolvedValueOnce(sidecar).mockReturnValueOnce(pendingAttachment);
-    render(<App />);
-
-    fireEvent.click(await screen.findByTestId('restore-session'));
+    render(<App rendererAttachment={{ rendererId: 'test-renderer', replacement, previousTabOwners: [] }} />);
+    if (!replacement) fireEvent.click(await screen.findByTestId('restore-session'));
     await waitFor(() => expect(mocks.ensureSessionSidecar).toHaveBeenCalledTimes(2));
+    expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(['restoring-0', 'restoring-1']);
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
     await act(async () => latestTabbarProps().onCloseTab('restoring-0'));
+    expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+    if (!replacement) {
+      fireEvent(window, new Event('pagehide'));
+      expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore.tabs)
+        .toEqual([expect.objectContaining({ id: 'restoring-1' })]);
+    }
     await act(async () => finishAttachment(sidecar));
 
     expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(['restoring-1']);
@@ -2355,7 +2497,8 @@ describe('App helper launch', () => {
     });
   });
 
-  it('keeps current work unchanged when an earlier deletion owns the Session transition', async () => {
+  it.each([true, false])('retains a blocked offer only if earlier deletion is refused (in use: %s)', async inUse => {
+    localStorage.clear();
     const sessionId = '66666666-7777-4888-8999-000000000000';
     let resolveOwnerCheck!: (value: boolean) => void;
     mocks.querySessionHasPersistentOwners.mockReturnValueOnce(new Promise((resolve) => {
@@ -2388,22 +2531,29 @@ describe('App helper launch', () => {
     expect(mocks.canRestoreSession).not.toHaveBeenCalled();
 
     await act(async () => {
-      resolveOwnerCheck(true);
+      resolveOwnerCheck(inUse);
     });
     await waitFor(() => {
-      expect(mocks.deleteResults).toEqual([{
-        deleted: false,
-        reason: 'in-use',
-      }]);
+      expect(mocks.deleteResults).toEqual([inUse ? { deleted: false, reason: 'in-use' } : { deleted: true }]);
     });
     const currentTabs = mocks.tabbarProps.at(-1)?.tabs as Array<{ id: string }>;
     expect(currentTabs).toHaveLength(1);
     expect(currentTabs).not.toContainEqual(expect.objectContaining({
       id: 'refused-delete-restored-tab',
     }));
+    if (!inUse) {
+      expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+      expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1') ?? '{}').pendingRestore).toBeUndefined();
+      return;
+    }
+    expect(screen.getByTestId('restore-session')).toBeEnabled();
+    expect(JSON.parse(localStorage.getItem('myagents.openTabs.v1')!).pendingRestore.tabs[0].sessionId).toBe(sessionId);
+    fireEvent.click(screen.getByTestId('restore-session'));
+    await waitFor(() => expect(latestTabbarProps().activeTabId).toBe('refused-delete-restored-tab'));
   });
 
   it('materializes every restored Tab without requiring a Tab selection', async () => {
+    localStorage.clear();
     const firstSessionId = '11111111-2222-4333-8444-555555555551';
     const secondSessionId = '11111111-2222-4333-8444-555555555552';
     mocks.durableTabs = {

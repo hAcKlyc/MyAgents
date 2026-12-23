@@ -12,8 +12,14 @@ const isLiftKey = (key: string) => key === ' ' || key === 'Enter';
 type Gesture = {
   nodes: HTMLElement[];
   width: number;
+  pressedItem?: HTMLElement;
+  revealOnRelease?: boolean;
   cancel: () => void;
 };
+
+function revealTab(item: Element) {
+  item.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+}
 
 // The strip has one row of equal-width tabs. Preview their displacement locally
 // and leave the workspace order, ownership and persistence untouched
@@ -44,6 +50,8 @@ export function useTabReorder(tabs: readonly Tab[], onReorder: (from: string, to
     let step = 0;
 
     function lift() {
+      // Stop any earlier reveal before edge scrolling takes over.
+      if (press && track.scrollWidth > width) track.scrollLeft = startScroll;
       step = item.getBoundingClientRect().width + TAB_BAR_GAP_PX;
       item.dataset.dragging = '';
       track.dataset.reordering = '';
@@ -73,20 +81,28 @@ export function useTabReorder(tabs: readonly Tab[], onReorder: (from: string, to
     }
 
     function finish(drop: boolean) {
-      controller.abort();
+      if (signal.aborted) return;
+      const reveal = gesture.current?.revealOnRelease;
       gesture.current = null;
-      if (!step) return;
+      controller.abort();
+      if (!step) {
+        if (reveal && item.isConnected) revealTab(item);
+        return;
+      }
       delete track.dataset.reordering;
       delete item.dataset.dragging;
       for (const node of nodes) node.style.removeProperty('transform');
       if (drop) revealTarget();
-      else track.scrollLeft = startScroll;
+      else {
+        track.scrollLeft = startScroll;
+        if (reveal && item.isConnected) revealTab(item);
+      }
       if (!press) setAnnouncement('');
       if (drop && from !== to) commit.current(tabs[from].id, tabs[to].id);
     }
 
     const cancel = () => finish(false);
-    gesture.current = { nodes, width, cancel };
+    gesture.current = { nodes, width, cancel, pressedItem: press ? item : undefined };
     window.addEventListener('blur', cancel, { signal });
     window.addEventListener('resize', cancel, { signal });
     document.addEventListener('visibilitychange', cancel, { signal });
@@ -146,5 +162,20 @@ export function useTabReorder(tabs: readonly Tab[], onReorder: (from: string, to
     if (active && active.width !== width) active.cancel();
   }, []);
 
-  return { onPointerDown, onKeyDown, announcement, checkWidth };
+  // Selection happens on press. Starting a smooth scroll now would race
+  // pointer movement in WebKit, even if cancelled on the first drag frame.
+  const revealSelection = useCallback((item: Element) => {
+    const active = gesture.current;
+    if (active?.pressedItem === item) {
+      active.revealOnRelease = true;
+      return;
+    }
+    if (active?.pressedItem) {
+      active.revealOnRelease = false;
+      active.cancel();
+    }
+    revealTab(item);
+  }, []);
+
+  return { onPointerDown, onKeyDown, announcement, checkWidth, revealSelection };
 }

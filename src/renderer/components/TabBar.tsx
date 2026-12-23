@@ -127,7 +127,7 @@ export default memo(function TabBar({
     menuOpen ? 260 : -1,
   );
 
-  const { onPointerDown, onKeyDown, announcement, checkWidth } = useTabReorder(tabs, onReorderTabs);
+  const { onPointerDown, onKeyDown, announcement, checkWidth, revealSelection } = useTabReorder(tabs, onReorderTabs);
 
   // Track scroll state for fade indicators
   const [scrollState, setScrollState] = useState({
@@ -202,18 +202,9 @@ export default memo(function TabBar({
     const container = scrollContainerRef.current;
     if (!container) return;
 
-    // Find the active tab element and scroll it into view
-    const activeTabElement = container.querySelector(
-      `[data-tab-id="${activeTabId}"]`,
-    );
-    if (activeTabElement) {
-      activeTabElement.scrollIntoView({
-        behavior: 'smooth',
-        block: 'nearest',
-        inline: 'nearest',
-      });
-    }
-  }, [activeTabId]);
+    const item = container.querySelector(`[data-tab-id="${activeTabId}"]`);
+    if (item) revealSelection(item);
+  }, [activeTabId, revealSelection]);
 
   const handleWheel = useCallback(
     (event: WheelEvent<HTMLDivElement>) => {

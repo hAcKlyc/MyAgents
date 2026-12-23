@@ -494,6 +494,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     activeTabId: string | null;
   } | null>(null);
   const [restorePillCount, setRestorePillCount] = useState(0);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const restoreInProgressRef = useRef(false);
 
   const handleLauncherWorkspaceSelectionChange = useCallback(
     (tabId: string, workspacePath: string | null) => {
@@ -596,6 +598,21 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     saveOpenTabs([...snapshot.tabs], snapshot.activeTabId, restoreCandidateRef.current);
   }, [tabWorkspaceController]);
 
+  const removeRestoreTargets = useCallback((matches: (tab: Tab) => boolean) => {
+    const pending = restoreCandidateRef.current;
+    if (!pending) return;
+    const remaining = pending.tabs.filter(tab => !matches(tab));
+    if (remaining.length === pending.tabs.length) return;
+    // Live and pending snapshots can each have a selection. Once the live
+    // selection is settled, preserve the pending one if it still exists.
+    const activeTabId = remaining.find(tab => tab.id === pending.activeTabId)?.id
+      ?? remaining.find(tab => tab.id === pendingRestoreCandidate?.activeTabId)?.id
+      ?? null;
+    restoreCandidateRef.current = remaining.length ? { tabs: remaining, activeTabId } : null;
+    if (tabPersistenceReadyRef.current && !restoreInProgressRef.current) setRestorePillCount(remaining.length);
+    flushOpenTabsNow();
+  }, [flushOpenTabsNow, pendingRestoreCandidate]);
+
   // Flush on window hide / pagehide — the Tauri-appropriate quit signal (the
   // analytics tracker uses the same visibilitychange→hidden hook; beforeunload
   // is unreliable here). Covers Cmd+Q / Dock-quit so a tab closed immediately
@@ -620,7 +637,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     if (bootDecisionRef.current) return;
     bootDecisionRef.current = true;
     if (rendererAttachment.replacement) {
-      restoreCandidateRef.current = pendingRestoreCandidate;
+      // Keep one mutable list across validation and owner retirement.
+      // A close during recovery must remove the resource from this list too.
+      restoreCandidateRef.current = mergeRestoreCandidates(restoreCandidate, pendingRestoreCandidate);
       return; // the automatic recovery effect enables persistence after settlement
     }
     void (async () => {
@@ -639,6 +658,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   }, [restoreCandidate, pendingRestoreCandidate, rendererAttachment]);
 
   const handleDismissRestore = useCallback(() => {
+    if (restoreInProgressRef.current) return;
     setRestorePillCount(0);
     restoreCandidateRef.current = null;
     flushOpenTabsNow();
@@ -947,19 +967,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     onDetached: (result, reason) => {
       if (reason === 'user' || reason === 'batch') remember(result.tab, result.index);
       // A tab explicitly closed during restore must never become a retry.
-      const pending = restoreCandidateRef.current;
-      if (pending) {
-        const closed = result.tab;
-        const identity = restoreResourceIdentity(closed);
-        const remaining = pending.tabs.filter(tab =>
-          tab.id !== closed.id && (identity === null || restoreResourceIdentity(tab) !== identity),
-        );
-        if (remaining.length !== pending.tabs.length) {
-          restoreCandidateRef.current = remaining.length ? { ...pending, tabs: remaining } : null;
-          setRestorePillCount(remaining.length);
-          flushOpenTabsNow();
-        }
-      }
+      const identity = restoreResourceIdentity(result.tab);
+      removeRestoreTargets(tab =>
+        tab.id === result.tab.id || (identity !== null && restoreResourceIdentity(tab) === identity),
+      );
       track('tab_close', {
         view: result.tab.view,
         tab_count: result.tabCount,
@@ -2591,6 +2602,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               }
             : tab,
         );
+        // The batch reconciles its own owners once. A later manual retry
+        // consumes the outstanding offer only after its owner is confirmed.
+        if (tabPersistenceReadyRef.current && !restoreInProgressRef.current) {
+          removeRestoreTargets(tab => tab.view === 'chat' && tab.sessionId === sessionId);
+        }
         return true;
       } catch (error) {
         console.error(
@@ -2605,7 +2621,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         setLoadingTabs((current) => ({ ...current, [tabId]: false }));
       }
     },
-    [reconcileExistingSessionTabOwner, tabWorkspaceController],
+    [reconcileExistingSessionTabOwner, removeRestoreTargets, tabWorkspaceController],
   );
 
   const setTabParking = useCallback((target: ChatTab & { sessionId: string }, parking?: ChatTab['parking']) => {
@@ -2870,6 +2886,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     if (!candidate || candidate.tabs.length === 0) return null;
 
     const initialFocusRevision = focusRevision.current;
+    const pristineLauncher = tabWorkspaceController.getSnapshot().tabs.find(
+      tab => tab.view === 'launcher' && tab.replaceOnRestore,
+    );
     const retry = new Set<string>();
     type ValidatedRestoreTarget =
       | {
@@ -2921,11 +2940,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   `[App] Restore candidate ${tab.id}: Record ${tab.recordId} is gone`,
                 );
               } catch (error) {
-                if (planRecent) retry.add(tab.id);
+                retry.add(tab.id);
                 console.error(
                   `[App] Failed to validate Record restore candidate ${tab.id}:`,
                   error,
                 );
+                return null;
               }
               if (planRecent) return null;
               return {
@@ -2949,7 +2969,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               target.id,
             );
             if (!releaseTransition) {
-              if (planRecent) retry.add(tab.id);
+              retry.add(tab.id);
               return null;
             }
             try {
@@ -2977,18 +2997,27 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     ).filter((target): target is ValidatedRestoreTarget => target !== null);
 
     if (planRecent && validated.length < candidate.tabs.length) toastRef.current.warning(t('tabs.reopenFailed'));
-    const validTabs = validated.map(({ tab }) => tab);
+    // onDetached may have consumed a matching open session during validation.
+    // Recently closed tabs have their own planner and eligibility rules.
+    const validTabs = validated.map(({ tab }) => tab).filter(tab =>
+      planRecent || restoreCandidateRef.current?.tabs.some(pending => pending.id === tab.id),
+    );
     const validActiveTabId = validTabs.some(
       (tab) => tab.id === candidate.activeTabId,
     )
       ? candidate.activeTabId
       : null;
     const remainingCandidate = () => {
-      const liveTabs = tabWorkspaceController.getSnapshot().tabs;
-      const remainingIds = new Set(validTabs.filter(tab => !liveTabs.some(live =>
+      // A concurrent manual open can still roll back. Managed discussions
+      // retain their own recovery surface even before a Session is born.
+      const liveTabs = tabWorkspaceController.getSnapshot().tabs.filter(tab =>
+        tab.view !== 'chat' || tab.sidecarConfigDisposition !== 'pending' || tab.discussionId,
+      );
+      const unresolved = [...validTabs, ...candidate.tabs.filter(tab => retry.has(tab.id))];
+      const remainingIds = new Set(unresolved.filter(tab => !liveTabs.some(live =>
         live.id === tab.id || reopenKey(live) === reopenKey(tab),
       )).map(tab => tab.id));
-      const remaining = candidate.tabs.filter(tab => retry.has(tab.id) || remainingIds.has(tab.id));
+      const remaining = candidate.tabs.filter(tab => remainingIds.has(tab.id));
       return remaining.length ? { tabs: remaining, activeTabId: candidate.activeTabId } : null;
     };
     if (validated.length === 0) return remainingCandidate();
@@ -3000,22 +3029,25 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       restoreResult = tabWorkspaceController.restoreWithPolicy(
         { tabs: validTabs, activeTabId: validActiveTabId },
         (currentTabs, restoreCandidate) => {
-          if (planRecent) {
-            const plan = planRecent(currentTabs, restoreCandidate.tabs);
-            restoreBlockedByCapacity = currentTabs.length + restoreCandidate.tabs.length > MAX_TABS;
-            if (plan && initialFocusRevision !== focusRevision.current) {
-              plan.activeTabId = tabWorkspaceController.getSnapshot().activeTabId;
-            }
-            return plan;
+          const plan = planRecent
+            ? planRecent(currentTabs, restoreCandidate.tabs)
+            : planRestoreTabs(currentTabs, restoreCandidate);
+          restoreBlockedByCapacity = planRecent
+            ? currentTabs.length + restoreCandidate.tabs.length > MAX_TABS
+            : plan === null && currentTabs.length >= MAX_TABS &&
+              planRestoreTabs(currentTabs, restoreCandidate, Infinity) !== null;
+          if (plan) {
+            const activeId = tabWorkspaceController.getSnapshot().activeTabId;
+            const active = plan.tabs.find(tab => tab.id === activeId);
+            const startedDraft = active?.view === 'launcher' && active.id === pristineLauncher?.id && !active.replaceOnRestore;
+            if (active && (initialFocusRevision !== focusRevision.current || startedDraft)) plan.activeTabId = active.id;
           }
-          const plan = planRestoreTabs(currentTabs, restoreCandidate);
-          restoreBlockedByCapacity =
-            plan === null &&
-            currentTabs.length >= MAX_TABS &&
-            planRestoreTabs(currentTabs, restoreCandidate, Infinity) !== null;
           return plan;
         },
       );
+      // Retire the offer in the same layout commit. Keep pending identities
+      // durable until each owner has attached or its tab has been removed.
+      if (!planRecent && restoreResult.kind === 'applied') setRestorePillCount(0);
     });
     const committedRestore = restoreResult;
     if (!committedRestore || committedRestore.kind === 'no-op') {
@@ -3062,9 +3094,6 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         } finally {
           try {
             if (!opened && captured && !tab.discussionId) {
-              // A parallel manual retry may still be pending when siblings
-              // settle. Only its confirmed attachment can consume this entry.
-              if (planRecent) retry.add(tab.id);
               tabWorkspaceController.removeMany([{ captured }], createRestoreLauncher, previousActiveTabId);
             }
           } finally {
@@ -3086,38 +3115,37 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     });
   }, [reopen, restoreTabs, t]);
 
-  const restoreInProgressRef = useRef(false);
+  const restorePendingTabs = useCallback(async (candidate: ReturnType<typeof buildRestoredTabs>) => {
+    if (!candidate) return;
+    const remaining = await restoreTabs(candidate);
+    // Consume only settled entries from this attempt, never overwrite
+    // changes made while validation and owner attachment were in flight.
+    const unsettled = new Set(remaining?.tabs.map(tab => tab.id));
+    const consumed = new Set(candidate.tabs.filter(tab => !unsettled.has(tab.id)).map(tab => tab.id));
+    removeRestoreTargets(tab => consumed.has(tab.id));
+  }, [restoreTabs, removeRestoreTargets]);
+
   const handleRestoreLastSession = useCallback(async () => {
     if (!tabPersistenceReadyRef.current || restoreInProgressRef.current) return;
     const candidate = restoreCandidateRef.current;
     if (!candidate) return;
     restoreInProgressRef.current = true;
+    setRestoreBusy(true);
     try {
-      const remaining = await restoreTabs(candidate);
-      // Capacity rejection or failed attachment leaves a retryable offer.
-      const pending = restoreCandidateRef.current;
-      if (pending) {
-        // Native recovery may have added other candidates during this await.
-        // Consume only this attempt's settled entries from the current offer;
-        // a user-dismissed offer stays dismissed.
-        const unsettledIds = new Set(remaining?.tabs.map(tab => tab.id));
-        const consumedIds = new Set(candidate.tabs.filter(tab => !unsettledIds.has(tab.id)).map(tab => tab.id));
-        const pendingTabs = pending.tabs.filter(tab => !consumedIds.has(tab.id));
-        restoreCandidateRef.current = pendingTabs.length ? { ...pending, tabs: pendingTabs } : null;
-        setRestorePillCount(pendingTabs.length);
-        flushOpenTabsNow();
-      }
+      await restorePendingTabs(candidate);
     } finally {
       restoreInProgressRef.current = false;
+      setRestoreBusy(false);
+      setRestorePillCount(restoreCandidateRef.current?.tabs.length ?? 0);
     }
-  }, [restoreTabs, flushOpenTabsNow]);
+  }, [restorePendingTabs]);
 
   const nativeRecoveryStartedRef = useRef(false);
   useEffect(() => {
     if (!rendererAttachment.replacement || nativeRecoveryStartedRef.current || configLoading) return;
     nativeRecoveryStartedRef.current = true;
     void (async () => {
-      const remaining = await restoreTabs(restoreCandidate);
+      await restorePendingTabs(restoreCandidate);
       for (const owner of rendererAttachment.previousTabOwners) {
         const retained = tabWorkspaceController.getSnapshot().tabs.some(tab =>
           tab.view === 'chat' && tab.id === owner.tabId && tab.sessionId === owner.sessionId);
@@ -3131,14 +3159,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
       // Publish restore offers only after old-token retirement settles. A
       // same-id retry must not race the old BackgroundCompletion/release await.
-      if (remaining) {
-        restoreCandidateRef.current = mergeRestoreCandidates(remaining, restoreCandidateRef.current);
-      }
       tabPersistenceReadyRef.current = true;
       setRestorePillCount(restoreCandidateRef.current?.tabs.length ?? 0);
       setTabPersistenceReady(true);
     })().catch(error => console.error('[App] Native Renderer recovery failed:', error));
-  }, [rendererAttachment, restoreCandidate, restoreTabs, configLoading, tabWorkspaceController]);
+  }, [rendererAttachment, restoreCandidate, restorePendingTabs, configLoading, tabWorkspaceController]);
 
   const handleOpenWorkerSession = useCallback(async (sessionId: string, projectId: string): Promise<boolean> => {
     const target = (await getSessions(undefined, [sessionId])).find(session =>
@@ -4700,7 +4725,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       }
 
       try {
-        return await deleteSessionThroughAppOwner({
+        const result = await deleteSessionThroughAppOwner({
           sessionId,
           getTabs: () => tabWorkspaceController.getSnapshot().tabs,
           terminateTabsForSession: (targetSessionId) => {
@@ -4726,11 +4751,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           deletePersistedSession: (targetSessionId, releasableTabIds) =>
             taskCenterActions.deleteSession(targetSessionId, releasableTabIds),
         });
+        if (result.deleted) removeRestoreTargets(tab => tab.view === 'chat' && tab.sessionId === sessionId);
+        return result;
       } finally {
         releaseTransition();
       }
     },
-    [tabWorkspaceController],
+    [removeRestoreTargets, tabWorkspaceController],
   );
 
   const inspectLifecycleForExit =
@@ -5152,6 +5179,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               onOpenReleaseNotes={openReleaseNotes}
               onRestartAndUpdate={() => void handleRestartAndUpdate()}
               restoreCount={restorePillCount}
+              restoreBusy={restoreBusy}
               onRestoreSession={handleRestoreLastSession}
               onDismissRestore={handleDismissRestore}
             >

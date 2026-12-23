@@ -11,6 +11,7 @@ function pointer(target: Element | Document, type: string, x: number, init: Poin
   Object.defineProperties(event, {
     isPrimary: { value: init.isPrimary ?? true },
     pointerId: { value: init.pointerId ?? 1 },
+    pointerType: { value: init.pointerType ?? 'mouse' },
   });
   fireEvent(target, event);
 }
@@ -26,6 +27,10 @@ function setup() {
   const track = screen.getByLabelText('打开的标签页');
   const items = Array.from(track.querySelectorAll<HTMLElement>('[data-tab-id]'));
   for (const item of items) {
+    let captured: number | undefined;
+    item.setPointerCapture = id => { captured = id; };
+    item.hasPointerCapture = id => captured === id;
+    item.releasePointerCapture = () => { captured = undefined; };
     item.getBoundingClientRect = () => new DOMRect(0, 0, 98, 32);
   }
   track.getBoundingClientRect = () => new DOMRect(0, 0, 298, 32);
@@ -77,6 +82,80 @@ describe('horizontal tab reorder', () => {
     pointer(first, 'lostpointercapture', 208, { buttons: 0 });
     pointer(document, 'pointerup', 208);
     expect(reorder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['mouseup', 'click'])('ends an all-zero press on %s without waiting for a late pointerup', type => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    fireEvent(document, new MouseEvent(type, { bubbles: true, button: 0, detail: 1 }));
+    pointer(document, 'pointermove', 115, { buttons: 0 });
+    paint();
+    expect(first).not.toHaveAttribute('data-dragging');
+    pointer(document, 'pointerup', 115);
+    expect(reorder).not.toHaveBeenCalled();
+    expect(first.hasPointerCapture(1)).toBe(false);
+  });
+
+  it('cancels stale previews on a new press and keeps the new gesture usable', () => {
+    const { first, second, reorder } = setup();
+    pointer(first, 'pointerdown', 10);
+    pointer(document, 'pointermove', 115);
+    paint();
+    pointer(second, 'pointerdown', 115);
+    expect(first).not.toHaveAttribute('data-dragging');
+    pointer(document, 'pointermove', 215);
+    pointer(document, 'pointerup', 215);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('b', 'c');
+  });
+
+  it('does not lift without a live capture for an all-zero drag', () => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    first.releasePointerCapture(1);
+    pointer(document, 'pointermove', 128, { buttons: 0 });
+    pointer(document, 'pointerup', 128);
+    expect(reorder).not.toHaveBeenCalled();
+  });
+
+  it('clears a lifted preview on mouseup without committing a late pointerup', () => {
+    const { first, track, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    pointer(document, 'pointermove', 110, { buttons: 0 });
+    paint();
+    expect(first).toHaveAttribute('data-dragging');
+    fireEvent.mouseUp(document);
+    pointer(document, 'pointerup', 220);
+    paint();
+    expect(track).not.toHaveAttribute('data-reordering');
+    expect(first.style.transform).toBe('');
+    expect(reorder).not.toHaveBeenCalled();
+  });
+
+  it('recovers after setPointerCapture throws and leaves selection alone', () => {
+    const { first, second, reorder, props } = setup();
+    first.setPointerCapture = () => { throw new DOMException('pointer left', 'NotFoundError'); };
+    pointer(first, 'pointerdown', 10);
+    fireEvent.mouseDown(first);
+    expect(props.onSelectTab).toHaveBeenCalledWith('a');
+    pointer(second, 'pointerdown', 115);
+    pointer(document, 'pointermove', 215);
+    pointer(document, 'pointerup', 215);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('b', 'c');
+  });
+
+  it('ignores releases from other buttons and leaves touch gestures to their own pointer', () => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { pointerType: 'touch', pointerId: 3 });
+    fireEvent.mouseUp(document);
+    fireEvent.click(document);
+    pointer(document, 'pointermove', 120, { pointerType: 'touch', pointerId: 3 });
+    pointer(document, 'pointerup', 120, { pointerType: 'touch', pointerId: 3 });
+    pointer(first, 'pointerdown', 10);
+    fireEvent.mouseUp(document, { button: 2 });
+    fireEvent.click(document, { detail: 0 });
+    pointer(document, 'pointermove', 120);
+    pointer(document, 'pointerup', 120);
+    expect(reorder).toHaveBeenCalledTimes(2);
   });
 
   it('previews the threshold-crossing move on the horizontal axis, clamps both ends and commits once', () => {
@@ -140,6 +219,34 @@ describe('horizontal tab reorder', () => {
     pointer(document, 'pointerup', 112);
     expect(first.style.transform).toBe('');
     expect(reorder).not.toHaveBeenCalled();
+  });
+
+  it.each(['click', 'drag', 'cancel', 'switch'])('waits for the pointer before revealing a selection (%s)', action => {
+    const { second, props, rerender } = setup();
+    const reveal = vi.mocked(Element.prototype.scrollIntoView);
+    reveal.mockClear();
+    pointer(second, 'pointerdown', 120);
+    rerender(<TabBar {...props} activeTabId="b" />);
+    expect(reveal).not.toHaveBeenCalled();
+    if (action !== 'click') pointer(document, 'pointermove', 60);
+    if (action === 'switch') rerender(<TabBar {...props} activeTabId="c" />);
+    pointer(document, action === 'cancel' ? 'pointercancel' : 'pointerup', 60);
+    expect(reveal).toHaveBeenCalledTimes(action === 'drag' ? 0 : 1);
+    expect(props.onReorderTabs).toHaveBeenCalledTimes(action === 'drag' ? 1 : 0);
+  });
+
+  it('takes over a selection scroll on lift without changing the drag distance', () => {
+    const { track, last, reorder } = setup();
+    Object.defineProperty(track, 'scrollWidth', { configurable: true, value: 298 });
+    Object.defineProperty(track, 'clientWidth', { configurable: true, value: 220 });
+    track.scrollLeft = 26;
+    pointer(last, 'pointerdown', 240);
+    track.scrollLeft = 60;
+    pointer(document, 'pointermove', 180);
+    paint();
+    expect(last.style.transform).toBe('translateX(-60px)');
+    pointer(document, 'pointerup', 180);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('c', 'b');
   });
 
   it('includes track scrolling in the target and does not swallow the next close click', () => {

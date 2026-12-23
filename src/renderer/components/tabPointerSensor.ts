@@ -43,7 +43,7 @@ export function trackTabPointer(
   const { pointerId, clientX: startX, clientY: startY } = press;
   const capture = { signal, capture: true };
   // Some native WebKit input sources report buttons=0 even on pointerdown.
-  // Until a held button is observed, rely on pointerup and capture loss.
+  // In that case only an active capture can justify lifting the tab.
   let sawPrimary = isPrimaryPointerButtonPressed(press.buttons);
   let x = startX;
   let bounds: DOMRect | undefined;
@@ -78,7 +78,13 @@ export function trackTabPointer(
     finish(true);
   }
 
-  item.setPointerCapture?.(pointerId);
+  try {
+    item.setPointerCapture?.(pointerId);
+  } catch {
+    // The pointer may already be gone by the time the main thread handles the press.
+    finish(false);
+    return;
+  }
   signal.addEventListener('abort', () => {
     cancelAnimationFrame(frame);
     if (item.hasPointerCapture?.(pointerId)) item.releasePointerCapture(pointerId);
@@ -87,6 +93,20 @@ export function trackTabPointer(
   const cancel = (event: PointerEvent) => {
     if (event.pointerId === pointerId) finish(false);
   };
+  // A fresh primary press supersedes a missing release. Only pointerup
+  // commits a new position; compatibility events must never initiate a drop.
+  window.addEventListener('pointerdown', event => {
+    if (event.isPrimary && event.button === 0 && event.pointerType === press.pointerType) finish(false);
+  }, capture);
+  if (press.pointerType === 'mouse') {
+    const endClick = (event: MouseEvent) => {
+      if (event.button !== 0 || (event.type === 'click' && event.detail === 0)) return;
+      if ('pointerType' in event && event.pointerType && event.pointerType !== 'mouse') return;
+      finish(false);
+    };
+    window.addEventListener('mouseup', endClick, capture);
+    window.addEventListener('click', endClick, capture);
+  }
   item.addEventListener('lostpointercapture', cancel, { signal });
   window.addEventListener('pointercancel', cancel, capture);
   window.addEventListener('pointermove', event => {
@@ -95,6 +115,7 @@ export function trackTabPointer(
     // into a new drag or use its coordinates as a drop position.
     if (isPrimaryPointerButtonPressed(event.buttons)) sawPrimary = true;
     else if (sawPrimary || event.buttons !== 0) return drop();
+    else if (!item.hasPointerCapture?.(pointerId)) return finish(false);
     x = event.clientX;
     if (!bounds) {
       const intent = getTabPointerDragDecision({ x: x - startX, y: event.clientY - startY });
