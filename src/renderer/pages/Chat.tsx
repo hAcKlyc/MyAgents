@@ -4517,6 +4517,14 @@ export default function Chat({
                 }),
           });
           if (!persisted) return;
+          track('model_switch', {
+            source: 'desktop',
+            tab_id: tabId,
+            session_id: sessionIdRef.current,
+            runtime: currentRuntime,
+            runtime_source: runtimeSourceForRuntimeType(currentRuntime, currentRuntimeSource) ?? null,
+            model: targetModel,
+          });
           setSelectedModel(targetModel);
           if (nextIntent?.kind === 'runtime-backed-provider') {
             setRuntimeModel(nextIntent.model);

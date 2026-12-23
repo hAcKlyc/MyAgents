@@ -12,6 +12,7 @@ import type { EventName, EventParams, TrackEvent } from './types';
 
 // 是否已初始化
 let initialized = false;
+let initPromise: Promise<void> | null = null;
 
 /**
  * Analytics Active Context
@@ -68,40 +69,46 @@ export async function initAnalytics(): Promise<void> {
   if (initialized) {
     return;
   }
+  if (!initPromise) {
+    initPromise = (async () => {
+      // 并行预加载设备ID、版本号和平台信息
+      await Promise.all([preloadDeviceId(), preloadAppVersion(), preloadPlatform()]);
 
-  // 并行预加载设备ID、版本号和平台信息
-  await Promise.all([preloadDeviceId(), preloadAppVersion(), preloadPlatform()]);
+      // Write analytics config to disk for Sidecar server-side tracking
+      // Sidecar reads ~/.myagents/analytics_config.json to send events directly
+      await writeAnalyticsConfigForSidecar();
 
-  // Write analytics config to disk for Sidecar server-side tracking
-  // Sidecar reads ~/.myagents/analytics_config.json to send events directly
-  await writeAnalyticsConfigForSidecar();
+      // 注册页面卸载/隐藏事件
+      if (typeof window !== 'undefined') {
+        if (isTauriEnvironment()) {
+          // Tauri 环境：使用 visibilitychange 异步发送
+          // beforeunload 在 Tauri 中使用原生 fetch 会被 CORS 阻止
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+              void flush();
+            }
+          });
+        } else {
+          // 浏览器环境：使用 beforeunload + flushSync (fetch with keepalive)
+          window.addEventListener('beforeunload', () => {
+            flushSync();
+          });
 
-  // 注册页面卸载/隐藏事件
-  if (typeof window !== 'undefined') {
-    if (isTauriEnvironment()) {
-      // Tauri 环境：使用 visibilitychange 异步发送
-      // beforeunload 在 Tauri 中使用原生 fetch 会被 CORS 阻止
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') {
-          void flush();
+          // 额外添加 visibilitychange 作为补充
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+              void flush();
+            }
+          });
         }
-      });
-    } else {
-      // 浏览器环境：使用 beforeunload + flushSync (fetch with keepalive)
-      window.addEventListener('beforeunload', () => {
-        flushSync();
-      });
+      }
 
-      // 额外添加 visibilitychange 作为补充
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') {
-          void flush();
-        }
-      });
-    }
+      initialized = true;
+    })().finally(() => {
+      if (!initialized) initPromise = null;
+    });
   }
-
-  initialized = true;
+  await initPromise;
 }
 
 // 序列化值的最大长度（防止产生过大字符串）
