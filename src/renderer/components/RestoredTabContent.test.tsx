@@ -90,6 +90,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     launcher: {
       isStarting: () => false,
       startError: () => null,
+      onInteraction: vi.fn(),
       onWorkspaceSelectionChange: vi.fn(),
       onLaunchProject: vi.fn(async () => true),
       onStartRecording: startRecordingSpy,

@@ -107,6 +107,7 @@ interface LauncherProps {
   isActive: boolean;
   attachmentSessionId?: string | null;
   selectedWorkspacePath?: string | null;
+  onInteraction?: () => void;
   onWorkspaceSelectionChange?: (workspacePath: string | null) => void;
   onStartRecording: (selection: RecordingSourceSelection) => Promise<void>;
   onOpenRecord: (recordId: string) => void;
@@ -122,6 +123,7 @@ export default function Launcher({
   isActive,
   attachmentSessionId,
   selectedWorkspacePath,
+  onInteraction,
   onWorkspaceSelectionChange,
   onStartRecording,
   onOpenRecord,
@@ -1079,7 +1081,14 @@ export default function Launcher({
   );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]">
+    <div
+      className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]"
+      onPointerDownCapture={onInteraction}
+      onKeyDownCapture={onInteraction}
+      onInputCapture={onInteraction}
+      onCompositionStartCapture={onInteraction}
+      onPasteCapture={onInteraction}
+    >
       {recordingSourceDialog && (
         <RecordingSourceDialog
           mode={recordingSourceDialog.mode}
@@ -1095,6 +1104,7 @@ export default function Launcher({
 
       <main className="flex min-h-0 flex-1 overflow-hidden">
         <BrandSection
+          onFilesDropped={onInteraction}
           projects={visibleProjects}
           selectedProject={selectedWorkspace}
           defaultWorkspacePath={config.defaultWorkspacePath}

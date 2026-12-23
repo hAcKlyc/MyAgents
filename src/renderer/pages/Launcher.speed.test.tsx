@@ -1,4 +1,4 @@
-import { act, render } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { BrandSection } from '@/components/launcher';
@@ -35,6 +35,20 @@ vi.mock('@/config/configService', () => ({
   getAllMcpServers: async () => [], getEnabledMcpServerIds: async () => [],
   isImageUnderstandingSelectionAvailable: () => false, resolveProvider: () => undefined,
 }));
+
+it('distinguishes automatic workspace resolution from editing a launcher before restore', () => {
+  const interaction = vi.fn();
+  const select = vi.fn();
+  const { getByRole } = render(<Launcher isActive={false} onLaunchProject={vi.fn()}
+    onInteraction={interaction} onWorkspaceSelectionChange={select}
+    onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+  expect(select).toHaveBeenCalledWith('/workspace');
+  expect(interaction).not.toHaveBeenCalled();
+  fireEvent.input(getByRole('main'));
+  expect(interaction).toHaveBeenCalledOnce();
+  mocks.input?.onFilesDropped?.();
+  expect(interaction).toHaveBeenCalledTimes(2);
+});
 
 it.each(['rejected', 'stopped', 'started'])('consumes a standalone schedule only after creation (%s)', async outcome => {
   mocks.create.mockClear();

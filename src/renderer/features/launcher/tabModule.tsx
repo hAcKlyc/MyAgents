@@ -18,6 +18,7 @@ export interface LauncherOpenIntent {
 export interface LauncherRenderBinding {
   isStarting: (tabId: string) => boolean;
   startError: (tabId: string) => string | null;
+  onInteraction: (tabId: string) => void;
   onWorkspaceSelectionChange: (tabId: string, workspacePath: string | null) => void;
   onLaunchProject: (
     project: Project,
@@ -58,6 +59,7 @@ const LauncherTabRenderer = memo(function LauncherTabRenderer({
         isActive={isActive}
         attachmentSessionId={createPendingSessionId(tab.id)}
         selectedWorkspacePath={tab.launcherWorkspacePath}
+        onInteraction={tab.replaceOnRestore ? () => binding.onInteraction(tab.id) : undefined}
         onWorkspaceSelectionChange={(workspacePath) => binding.onWorkspaceSelectionChange(tab.id, workspacePath)}
         onStartRecording={(selection) => binding.onStartRecording(tab.id, selection)}
         onOpenRecord={binding.onOpenRecord}

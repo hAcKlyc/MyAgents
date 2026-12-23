@@ -78,6 +78,7 @@ import type {
 import { useResolvedTheme } from '@/theme';
 
 interface BrandSectionProps {
+  onFilesDropped?: () => void;
   // Workspace
   projects: Project[];
   selectedProject: Project | null;
@@ -173,6 +174,7 @@ interface BrandSectionProps {
 const LAUNCHER_INPUT_DROP_ZONE_ID = 'launcher-input';
 
 export default memo(function BrandSection({
+  onFilesDropped,
   projects,
   selectedProject,
   defaultWorkspacePath,
@@ -352,11 +354,14 @@ export default memo(function BrandSection({
   const chatInputActive = isActive && mode === 'chat';
 
   const handleDroppedFiles = useCallback((files: File[]) => {
+    onFilesDropped?.();
     void inputRef.current?.processDroppedFiles(files);
-  }, []);
+  }, [onFilesDropped]);
   const handleDroppedFilePaths = useCallback((paths: string[]) => {
+    // Native Tauri drops bypass React pointer and input events.
+    onFilesDropped?.();
     void inputRef.current?.processDroppedFilePaths?.(paths);
-  }, []);
+  }, [onFilesDropped]);
   const {
     isDragActive: isHtmlFileDragActive,
     dragHandlers: htmlFileDragHandlers,

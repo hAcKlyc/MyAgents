@@ -2090,6 +2090,24 @@ describe('App helper launch', () => {
     expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
   });
 
+  it('keeps the last session across another cold launch after restoring eleven tabs beside a draft', async () => {
+    const tabs = Array.from({ length: 12 }, (_, i) => ({
+      view: 'chat', id: 'tab-' + i, title: 'Chat ' + i, agentDir: mocks.project.path,
+      sessionId: '11111111-2222-4333-8444-' + String(i).padStart(12, '0'),
+    }));
+    localStorage.setItem('myagents.openTabs.v1', JSON.stringify({
+      version: 1, tabs: tabs.slice(0, 11), activeTabId: 'tab-5',
+      pendingRestore: { version: 1, tabs: [tabs[11]], activeTabId: 'tab-11' },
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByTestId('restore-session'));
+    await waitFor(() => {
+      expect(latestTabbarProps().tabs.map(tab => tab.id)).toEqual(tabs.map(tab => tab.id));
+      expect(latestTabbarProps().activeTabId).toBe('tab-5');
+      expect(screen.queryByTestId('restore-session')).not.toBeInTheDocument();
+    });
+  });
+
   it('uses the update durable live layout before an older pending-only offer', async () => {
     localStorage.clear();
     localStorage.setItem('myagents.openTabs.v1', JSON.stringify({ version: 1, tabs: [], activeTabId: null,

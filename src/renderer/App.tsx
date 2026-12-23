@@ -111,7 +111,7 @@ import { reopenKey, useRecentlyClosedTabs, type RecentPlanner } from '@/tab-work
 import { useTabCloseController } from '@/tab-workspace/useTabCloseController';
 import {
   buildRestoredTabs,
-  serializeTabs,
+  mergeRestoreCandidates,
   loadPendingRestoredTabs,
   saveOpenTabs,
   hydratePersistedState,
@@ -336,6 +336,9 @@ export interface LaunchProjectAnalyticsContext {
 
 const ReleaseNotesPanel = lazy(() => import('@/features/updates/ReleaseNotesPanel'));
 
+// The fallback after every attachment fails is as empty as the boot launcher.
+const createRestoreLauncher = () => ({ ...createNewTab(), replaceOnRestore: true });
+
 export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: { rendererAttachment?: RendererAttachment } = {}) {
   const { t } = useTranslation('app');
   const updater = useUpdater();
@@ -441,7 +444,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const [tabPersistenceReady, setTabPersistenceReady] = useState(false);
   const tabPersistenceReadyRef = useRef(false);
   const [initialWorkspace] = useState(() => {
-    const tab = createNewTab();
+    const tab = createRestoreLauncher();
     return { tabs: [tab] as Tab[], activeTabId: tab.id };
   });
   const focusRevision = useRef(0);
@@ -623,7 +626,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     void (async () => {
       const durable = await loadAndClearOpenTabsDurable();
       const override = pickDurableOverride(restoreCandidate != null, durable);
-      const candidate = override ? hydratePersistedState(override) : restoreCandidate ?? pendingRestoreCandidate;
+      const candidate = override
+        ? hydratePersistedState(override)
+        : mergeRestoreCandidates(restoreCandidate, pendingRestoreCandidate);
       if (candidate?.tabs.length) {
         restoreCandidateRef.current = candidate;
         setRestorePillCount(candidate.tabs.length);
@@ -3060,7 +3065,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               // A parallel manual retry may still be pending when siblings
               // settle. Only its confirmed attachment can consume this entry.
               if (planRecent) retry.add(tab.id);
-              tabWorkspaceController.removeMany([{ captured }], createNewTab, previousActiveTabId);
+              tabWorkspaceController.removeMany([{ captured }], createRestoreLauncher, previousActiveTabId);
             }
           } finally {
             releaseTransition();
@@ -3127,13 +3132,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       // Publish restore offers only after old-token retirement settles. A
       // same-id retry must not race the old BackgroundCompletion/release await.
       if (remaining) {
-        const pending = restoreCandidateRef.current;
-        const combined = serializeTabs(
-          [...remaining.tabs, ...(pending?.tabs ?? [])],
-          remaining.activeTabId ?? pending?.activeTabId ?? null,
-          Infinity,
-        );
-        restoreCandidateRef.current = combined ? hydratePersistedState(combined) : null;
+        restoreCandidateRef.current = mergeRestoreCandidates(remaining, restoreCandidateRef.current);
       }
       tabPersistenceReadyRef.current = true;
       setRestorePillCount(restoreCandidateRef.current?.tabs.length ?? 0);
@@ -4907,6 +4906,11 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     () => ({
       isStarting: (tabId) => loadingTabs[tabId] ?? false,
       startError: (tabId) => tabErrors[tabId] ?? null,
+      onInteraction: (tabId) => {
+        tabWorkspaceController.update(tabId, 'launcher', tab =>
+          tab.replaceOnRestore ? { ...tab, replaceOnRestore: false } : tab,
+        );
+      },
       onWorkspaceSelectionChange: handleLauncherWorkspaceSelectionChange,
       onLaunchProject: handleLaunchProject,
       onStartRecording: handleStartRecording,
@@ -4917,6 +4921,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [
       handleLaunchProject,
       handleLauncherWorkspaceSelectionChange,
+      tabWorkspaceController,
       handleOpenRecord,
       handleStartRecording,
       loadingTabs,
