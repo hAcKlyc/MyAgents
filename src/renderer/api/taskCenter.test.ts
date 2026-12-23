@@ -17,12 +17,18 @@ describe('desktop task execution without a calling Session', () => {
     [taskRun, false],
     [taskRerun, true],
   ] as const)('uses the task owner for %s and counts only its accepted ordinal', async (dispatch, rerun) => {
-    const receipt = { task: { sessionIds: ['reused'] }, attemptOrdinal: 6, changed: true };
+    const receipt = {
+      task: { sessionIds: ['reused'], executionMode: 'scheduled', trigger: { detector: { type: 'command' } } },
+      attemptOrdinal: 6, changed: true,
+    };
     invoke.mockResolvedValueOnce(receipt);
     await expect(dispatch('task-1')).resolves.toEqual(receipt);
     expect(invoke).toHaveBeenCalledWith('cmd_task_run', { id: 'task-1', rerun });
     expect(invoke).toHaveBeenCalledTimes(1);
-    expect(track).toHaveBeenCalledExactlyOnceWith('task_run', { source: 'desktop', run_count: 6 });
+    expect(track).toHaveBeenCalledExactlyOnceWith('task_run', {
+      source: 'desktop', run_count: 6, execution_mode: 'scheduled',
+      detector_type: 'command', trigger_cause: rerun ? 'rerun' : 'manual',
+    });
   });
 
   it('reports neither duplicate nor rejected runs as new attempts', async () => {

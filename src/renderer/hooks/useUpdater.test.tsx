@@ -148,6 +148,8 @@ it('throttles repeated periodic up_to_date checks to once per day while reportin
     return { revision: 0, ready: null, transfer: null };
   });
   vi.useFakeTimers();
+  // Keep the first four checks on one local day, then cross midnight.
+  vi.setSystemTime(new Date(2026, 2, 7, 21, 45));
   const { unmount } = renderHook(() => useUpdater());
   try {
     await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60 * 1000); });
@@ -160,10 +162,12 @@ it('throttles repeated periodic up_to_date checks to once per day while reportin
     nextStatus = { revision: ++rev, ready: '0.6.5', transfer: null };
     await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
     await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60 * 1000); });
-    const periodicReady = mocks.track.mock.calls.filter(
+    const periodicReady = () => mocks.track.mock.calls.filter(
       ([name, params]) => name === 'update_check' && params?.outcome === 'ready' && params?.trigger === 'periodic',
     );
-    expect(periodicReady).toHaveLength(1);
+    expect(periodicReady()).toHaveLength(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60 * 60 * 1000); });
+    expect(periodicReady()).toHaveLength(2);
   } finally {
     unmount();
     vi.useRealTimers();
