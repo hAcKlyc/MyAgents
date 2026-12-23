@@ -381,3 +381,11 @@ describe('session-message-preview', () => {
     expect(result).toEqual({ found: false });
   });
 });
+
+it('keeps a complete emoji at the preview cutoff for plain text and structured blocks', () => {
+  const prefix = 'a'.repeat(59) + '😀';
+  const text = prefix + 'end';
+  for (const content of [text, JSON.stringify([{ type: 'text', text }])]) {
+    expect(resolveLastVisibleTurnPreview([{ role: 'user', content }]).preview).toBe(prefix);
+  }
+});

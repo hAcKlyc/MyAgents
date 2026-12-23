@@ -7,6 +7,7 @@ use crate::config_io::with_config_lock;
 use crate::cron_task::normalize_path;
 use crate::im::types::{HeartbeatConfig, MemoryAutoUpdateConfig};
 use crate::sidecar::{self, ManagedSidecarManager, SidecarOwner};
+#[cfg(test)]
 use crate::utils::bom::strip_bom;
 use crate::utils::system_reminder::{leading_system_reminder_kind, strip_leading_system_reminder};
 use crate::{ulog_info, ulog_warn};
@@ -779,15 +780,11 @@ pub async fn run_batch<R: Runtime>(
         // either wins first (and this stale candidate is skipped) or observes
         // the live batch and cannot remove the Session mid-update.
         let session_lifecycle = crate::sidecar::acquire_session_lifecycle(&[&candidate.id]).await;
-        match read_session_index(&data_dir) {
-            Ok(Some(rows)) if rows.iter().any(|row| row.id == candidate.id) => {}
-            Ok(Some(_)) => continue,
-            Ok(None) => {
-                summary.scan_error = Some("Session index disappeared during scan");
-                break;
-            }
-            Err(error) => {
-                summary.scan_error = Some(error);
+        match crate::session_index::one(&data_dir, &candidate.id) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(_) => {
+                summary.scan_error = Some("Cannot read session index");
                 break;
             }
         }
@@ -965,10 +962,17 @@ fn prepare_update_memory_file(workspace_path: &str) -> Result<(), String> {
 }
 
 fn read_session_index(dir: &Path) -> Result<Option<Vec<SessionMeta>>, &'static str> {
-    decode_session_index(std::fs::read_to_string(dir.join("sessions.json")))
+    let rows =
+        crate::session_index::list(dir, None, None).map_err(|_| "Cannot read session index")?;
+    rows.into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+        .map_err(|_| "Invalid session index")
 }
 
 // Never include paths, raw row values or serde error text in Task history.
+#[cfg(test)]
 fn decode_session_index(
     contents: std::io::Result<String>,
 ) -> Result<Option<Vec<SessionMeta>>, &'static str> {
@@ -1010,7 +1014,7 @@ fn collect_candidates(
         }
         summary.checked_sessions += 1;
 
-        // sessions.json is only a coarse I/O prefilter. A recent value cannot
+        // SQLite session index is only a coarse I/O prefilter. A recent value cannot
         // make a session eligible because automatic turns may have polluted
         // it; eligibility is always decided from the last human JSONL row.
         // Missing/malformed metadata fails open. A recent JSONL mtime also
@@ -1730,9 +1734,9 @@ mod tests {
         };
         let dir = PathBuf::from(home);
         assert_eq!(dirs::home_dir().unwrap(), dir);
-        let index = dir.join(".myagents/sessions.json");
+        let index = dir.join(".myagents/sessions.sqlite/identity");
         let workspace = dir.join("workspace");
-        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join(".myagents")).unwrap();
         std::fs::create_dir(&workspace).unwrap();
         let app = tauri::test::mock_app();
         let manager = ManagedSidecarManager::default();
@@ -1740,18 +1744,33 @@ mod tests {
         let task = "scan-test";
         let queue = scheduler.claim_execution_for_test(task).await.unwrap();
         let config = base_config();
-        let run = || run_batch(
-            app.handle(), "a", workspace.to_str().unwrap(), &config, &manager, task, &queue,
-        );
-        for (contents, error) in [
-            (None, None),
-            (Some("[]"), None),
-            (Some("[{\"id\":\"private-id\""), Some("Invalid session index")),
-            (Some("[{\"id\":42}]"), Some("Invalid session index")),
-            (Some("\u{feff}[]"), None),
+        let run = || {
+            run_batch(
+                app.handle(),
+                "a",
+                workspace.to_str().unwrap(),
+                &config,
+                &manager,
+                task,
+                &queue,
+            )
+        };
+        let root = dir.join(".myagents");
+        let mut identity = Vec::new();
+        for (stage, error) in [
+            (0, Some("Cannot read session index")),
+            (1, None),
+            (2, Some("Cannot read session index")),
+            (3, None),
         ] {
-            if let Some(contents) = contents {
-                std::fs::write(&index, contents).unwrap();
+            match stage {
+                1 => {
+                    crate::session_index::seed(&root, &serde_json::json!([]));
+                    identity = std::fs::read(&index).unwrap();
+                }
+                2 => std::fs::write(&index, "private-id").unwrap(),
+                3 => std::fs::write(&index, &identity).unwrap(),
+                _ => {}
             }
             let summary = run().await;
             assert!(workspace.join("UPDATE_MEMORY.md").is_file());
@@ -1776,10 +1795,11 @@ mod tests {
         std::fs::write(history.join("candidate.jsonl"), format!("{message}\n{message}\n")).unwrap();
         let rows = serde_json::json!([{"id": "candidate", "agentDir": workspace}]);
         for (replacement, expected_success) in [("[", false), ("[]", true)] {
-            std::fs::write(&index, rows.to_string()).unwrap();
+            std::fs::write(&index, &identity).unwrap();
+            crate::session_index::seed(&root, &rows);
             let guard = crate::sidecar::acquire_session_lifecycle(&["candidate"]).await;
             let (summary, ()) = tokio::join!(biased; run(), async {
-                std::fs::write(&index, replacement).unwrap();
+                if expected_success {crate::session_index::seed(&root,&serde_json::json!([]));} else {std::fs::write(&index, replacement).unwrap();}
                 drop(guard);
             });
             assert_eq!(summary.eligible_sessions, 1);

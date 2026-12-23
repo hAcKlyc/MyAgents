@@ -1,11 +1,12 @@
+import { createTestIndex, failWrites, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 import { mkdtemp, readFile, rm, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createLegacySession } from '../__tests__/fixtures/session-store';
+import { insertLegacyRow, createLegacySession } from '../__tests__/fixtures/session-store';
 import type { SessionMessage, SessionMetadata } from '../types/session';
 import { transcriptMessages } from '../../shared/sessionTranscript';
 
-const testState = vi.hoisted(() => ({ home: '', failMetadata: false, failSyncStorage: false, beforeTranscriptPublish: undefined as undefined | (() => Promise<void>) }));
+const testState = vi.hoisted(() => ({ home: '', failSyncStorage: false, beforeTranscriptPublish: undefined as undefined | (() => Promise<void>) }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => testState.home }));
 vi.mock('../utils/fs-utils', async original => {
   const actual = await original<typeof import('../utils/fs-utils')>();
@@ -19,7 +20,7 @@ vi.mock('node:fs/promises', async original => {
   return {
     ...actual,
     rename: async (...args: Parameters<typeof actual.rename>) => {
-      if (testState.failMetadata && String(args[1]).endsWith('sessions.json')) throw new Error('injected metadata failure');
+
       if (testState.beforeTranscriptPublish && String(args[1]).includes('sessions-v2') && String(args[1]).endsWith('.jsonl')) await testState.beforeTranscriptPublish();
       return actual.rename(...args);
     },
@@ -30,7 +31,8 @@ let store: typeof import('../SessionStore');
 let owned: string[];
 beforeEach(async () => {
   testState.home = await mkdtemp(join(process.cwd(), '.tmp-v2-store-'));
-  testState.failMetadata = false;
+  createTestIndex(testState.home);
+  failWrites(testState.home, false);
   testState.failSyncStorage = false;
   testState.beforeTranscriptPublish = undefined;
   owned = [];
@@ -38,7 +40,7 @@ beforeEach(async () => {
   store = await import('../SessionStore');
 });
 afterEach(async () => {
-  testState.failMetadata = false;
+  failWrites(testState.home, false);
   testState.failSyncStorage = false;
   await Promise.all(owned.map(id => store.getActiveSessionTranscript(id)?.revoke()));
   await rm(testState.home, { recursive: true, force: true });
@@ -107,7 +109,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
     })).ok).toBe(true);
     const active = store.getActiveSessionTranscript(metadata.id);
     if (active) expect(await active.writer.flush()).toBe(true);
-    const index: SessionMetadata[] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+    const index: SessionMetadata[] = storedRows(testState.home);
     expect(index.find(row => row.id === metadata.id)).toMatchObject(relaySummary);
   });
 
@@ -187,11 +189,10 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const first = { id: 'old', role: 'user' as const, content: 'old query', timestamp: 't' };
     expect((await store.appendSessionMessages(metadata.id, source.cursor, [first])).ok).toBe(true);
     await store.releaseSessionTranscriptForBinding(metadata.id);
-    const path = join(testState.home, '.myagents', 'sessions.json');
-    const rows: SessionMetadata[] = JSON.parse(await readFile(path, 'utf8'));
+    const rows: SessionMetadata[] = storedRows(testState.home);
     delete rows[0].recentUserQueries;
     delete rows[0].lastTurnPreview;
-    await writeFile(path, JSON.stringify(rows));
+    seedRows(testState.home, rows);
     expect(store.getSessionMetadata(metadata.id)?.lastTurnPreview).toBeUndefined();
     const restored = await store.loadSessionTranscript(metadata.id);
     expect((await store.appendSessionMessages(metadata.id, restored.cursor, [{ ...first, id: 'new', content: 'new query' }])).ok).toBe(true);
@@ -207,14 +208,14 @@ describe('SessionStore V2 ownership and compatibility', () => {
     vi.spyOn(active.file, 'append').mockImplementationOnce(async (...args) => {
       active.writer.observe({ kind: 'message-create', message: { id: 'later', role: 'user', content: 'later', timestamp: 't' } });
       await append(...args);
-      [firstPublication] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+      [firstPublication] = storedRows(testState.home);
     });
     expect(await active.writer.flush()).toBe(true);
     expect(firstPublication?.id).toBe(metadata.id);
     expect(firstPublication?.lastTurnPreview).toBeUndefined();
     expect(firstPublication?.recentUserQueries).toBeUndefined();
     expect(await active.writer.flush()).toBe(true);
-    const [latest] = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'));
+    const [latest] = storedRows(testState.home);
     expect(latest).toMatchObject({ lastTurnPreview: 'later', recentUserQueries: ['later'] });
   });
 
@@ -223,7 +224,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(store.getAllSessionMetadata()).toEqual([]);
     expect(store.getSessionMetadata('cold-birth')).toBeNull();
     expect((await store.loadSessionTranscript('cold-birth')).messages).toEqual([]);
-    expect(await readdir(testState.home)).toEqual([]);
+    expect(await readdir(join(testState.home, '.myagents'))).toEqual(['sessions.json.pre-sqlite', 'sessions.sqlite']);
     const { metadata, active } = await create({ id: 'cold-birth' });
     expect(metadata.transcriptFormat).toBe(2);
     active.writer.observe({ kind: 'message-create', message: { id: 'u', role: 'user', content: 'admitted', timestamp: 't' } });
@@ -364,7 +365,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const expected = { stats: { messageCount: 2, totalInputTokens: 10, totalOutputTokens: 20 }, lastMessagePreview: 'u2' };
     expect(store.getSessionMetadata(metadata.id)).toMatchObject(expected);
     expect(await active.writer.flush()).toBe(true);
-    expect(JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8'))[0]).toMatchObject(expected);
+    expect(storedRows(testState.home)[0]).toMatchObject(expected);
     content.admitUser({ id: 'u3', role: 'user', content: 'latest query', timestamp: 't' });
     content.append(content.block('next', 'text', { text: '' }), 'text', 'last answer');
     content.finishTurn('complete', { usage: { inputTokens: 3, outputTokens: 4 } });
@@ -420,7 +421,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
 
   it('admits a legitimate birth before any synchronous product directory or metadata access', async () => {
     testState.failSyncStorage = true;
-    testState.failMetadata = true;
+    failWrites(testState.home, true);
     const { metadata, active } = await create();
     const { ProductTranscriptContent } = await import('./content');
     const content = new ProductTranscriptContent(active.writer);
@@ -496,7 +497,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
   it('publishes a complete fork baseline and hands it off without a source-side target writer', async () => {
     const { createSessionMetadata } = await import('../types/session');
     const legacy: SessionMetadata = { id: 'fork-source', agentDir: '/workspace', title: 'old', createdAt: 't', lastActiveAt: 't' };
-    await store.saveSessionMetadata(legacy);
+    await insertLegacyRow(legacy);
     const rows = [
       { id: 'u', role: 'user' as const, content: 'question', timestamp: 't' },
       { id: 'a', role: 'assistant' as const, content: 'x'.repeat(1024 * 1024), timestamp: 't', sdkUuid: 'native-anchor' },
@@ -523,7 +524,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
   });
 
   it('waits for healthy slow fork IO and publishes the same target', async () => {
-    await store.saveSessionMetadata({ id: 'source', agentDir: '/workspace', title: 'source', createdAt: 't', lastActiveAt: 't' });
+    await insertLegacyRow({ id: 'source', agentDir: '/workspace', title: 'source', createdAt: 't', lastActiveAt: 't' });
     const { createSessionMetadata } = await import('../types/session');
     const target = createSessionMetadata('/workspace');
     let release!: () => void;
@@ -546,7 +547,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
   });
 
   it('gives fork user and nested tool attachments independent target copies', async () => {
-    await store.saveSessionMetadata({ id: 'source', agentDir: '/workspace', title: 'source', createdAt: 't', lastActiveAt: 't' });
+    await insertLegacyRow({ id: 'source', agentDir: '/workspace', title: 'source', createdAt: 't', lastActiveAt: 't' });
     const { createSessionMetadata } = await import('../types/session');
     const root = join(testState.home, '.myagents');
     const userPath = join(root, 'attachments', 'source', 'image.png');
@@ -597,7 +598,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
   });
 
   it('keeps accepted birth and live content available while metadata publication fails', async () => {
-    testState.failMetadata = true;
+    failWrites(testState.home, true);
     const { metadata, active } = await create({ materializationState: 'prepared', materializationSourceSessionId: 'pending-test' });
     const claim = await store.claimPreparedSessionForTurnAdmission(metadata.id, 'pending-test', { messageText: 'first' });
     expect(claim.status).toBe('claimed');
@@ -606,10 +607,10 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(await active.writer.flush(40)).toBe(false);
     expect((await store.getSessionData(metadata.id))?.messages[0].content).toBe('first');
     expect(await store.deleteSession(metadata.id, { kind: 'prepared-materialization-rollback', sourceSessionId: 'pending-test' })).toEqual({ deleted: false, reason: 'precondition-failed' });
-    testState.failMetadata = false;
+    failWrites(testState.home, false);
     expect(await active.writer.flush()).toBe(true);
     expect(active.writer.status.state).toBe('healthy');
-    const disk = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8')) as SessionMetadata[];
+    const disk = storedRows(testState.home) as SessionMetadata[];
     expect(disk[0].materializationState).toBeUndefined();
   });
 
@@ -622,7 +623,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
 
   it('preserves the legacy writer and refuses to reinterpret conflicting V2 evidence', async () => {
     const metadata: SessionMetadata = { id: 'legacy-session', agentDir: '/workspace', title: 'old', createdAt: 't', lastActiveAt: 't' };
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const snapshot = await store.loadSessionTranscript(metadata.id);
     const row = { id: 'u', role: 'user' as const, content: 'old history', timestamp: 't' };
     expect((await store.appendSessionMessages(metadata.id, snapshot.cursor, [row])).ok).toBe(true);
@@ -640,7 +641,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const rows = ['u1', 'a1', 'u2', 'a2'].map((id, i) => ({ id, role: i % 2 ? 'assistant' as const : 'user' as const, content: id, timestamp: 't' }));
     for (const message of rows) active.writer.observe({ kind: 'message-create', message });
     expect(await active.writer.flush()).toBe(true);
-    testState.failMetadata = true;
+    failWrites(testState.home, true);
     const result = await store.commitCodexConversationRewind({ sessionId: metadata.id, sourceRuntimeSessionId: 'native-old', replacementRuntimeSessionId: 'native-new', sourceMessages: rows, targetMessages: rows.slice(0, 2) });
     expect(result.success).toBe(true);
     expect(store.getSessionMetadata(metadata.id)?.runtimeSessionId).toBe('native-new');
@@ -648,10 +649,10 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(await active.writer.flush(40)).toBe(false);
     active.writer.observe({ kind: 'message-create', message: { id: 'u3', role: 'user', content: 'continue', timestamp: 't' } });
     expect((await store.getSessionData(metadata.id))?.messages.map(message => message.id)).toEqual(['u1', 'a1', 'u3']);
-    testState.failMetadata = false;
+    failWrites(testState.home, false);
     expect(await active.writer.flush()).toBe(true);
     expect(active.hasPendingMutation).toBe(false);
-    const disk = JSON.parse(await readFile(join(testState.home, '.myagents', 'sessions.json'), 'utf8')) as SessionMetadata[];
+    const disk = storedRows(testState.home) as SessionMetadata[];
     expect(disk[0]).toMatchObject({ runtimeSessionId: 'native-new' });
     expect(disk[0].pendingConversationMutation).toBeUndefined();
   });

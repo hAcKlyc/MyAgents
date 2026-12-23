@@ -1,3 +1,4 @@
+import { createTestIndex, failWrites, seedRows, storedRows } from '../test/session-index-fixture.mjs';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -140,6 +141,7 @@ let prevUserProfile: string | undefined;
 let prevSidecarId: string | undefined;
 
 function writeJson(path: string, value: unknown): void {
+  if (path === join(scratch, '.myagents', 'sessions.json')) return seedRows(scratch, value);
   writeFileSync(path, JSON.stringify(value, null, 2), 'utf-8');
 }
 
@@ -148,11 +150,13 @@ function readConfig(): Record<string, unknown> {
 }
 
 function readJson(path: string): Record<string, unknown>[] {
+  if (path === join(scratch, '.myagents', 'sessions.json')) return storedRows(scratch);
   return JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>[];
 }
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), 'myagents-admin-api-'));
+  createTestIndex(scratch);
   mkdirSync(join(scratch, '.myagents'), { recursive: true });
   prevHome = process.env.HOME;
   prevUserProfile = process.env.USERPROFILE;
@@ -4396,7 +4400,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       updatedAt: new Date().toISOString(),
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    mkdirSync(join(scratch, '.myagents', 'sessions.json.tmp'));
+    failWrites(scratch, true);
 
     const result = await handleMcpRemove({ id: 'yuandian-law' });
     const config = readConfig();

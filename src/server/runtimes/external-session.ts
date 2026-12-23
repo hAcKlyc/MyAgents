@@ -1589,7 +1589,7 @@ function applySnapshotToExternalSendContext(
   };
 }
 // Pre-warm can create a runtime thread before MyAgents has a durable
-// sessions.json entry. Keep that narrow "birth" state explicit so the first
+// SQLite session index entry. Keep that narrow "birth" state explicit so the first
 // real user turn may materialize metadata, while missing metadata for ordinary
 // resume/delete races still fails closed.
 let pendingExternalSessionBirth: PendingExternalSessionBirth | null = null;
@@ -5417,7 +5417,7 @@ async function _doStartExternalSession(options: {
         // Register session in history index BEFORE the first message persist
         // (mirrors agent-session.ts enqueueUserMessage and the Case-3 pre-warm path).
         // SessionStore enforces the index⟺data invariant (issue #336): a JSONL is
-        // never CREATED for a session without a sessions.json entry — persisting
+        // never CREATED for a session without a SQLite session index entry — persisting
         // first would get the write refused and drop the user's first message.
         const persistInitialMessage = () =>
           persistExternalUserMessageAdmission({
@@ -7823,22 +7823,19 @@ export function enqueueExternalSendForIm(
  * chat:message-complete on the SSE wire (see persistTurnResult idle-ordering notes).
  */
 function drainExternalQueueAfterTurn(): void {
-  if (
-    externalSessionMutationInFlight || hasPendingDshMutation() ||
-    (hasPendingDshNativeWork() && getExternalActiveSteerPair() === null) ||
-    hasPendingAntigravityWork() ||
-    !canDrainExternalOperations(getExternalLifecycleState(), getExternalActiveSteerPair() !== null)
-  )
-    return;
-  void drainExternalOperationsAfterTurn();
+  void drainExternalOperationsAfterTurn().catch(error => {
+    // Leave the queued item untouched if its durable authority cannot be checked.
+    console.warn('[external-session] queue drain failed', error);
+  });
 }
 
 async function drainExternalOperationsAfterTurn(): Promise<void> {
   if (
-    externalSessionMutationInFlight || hasPendingDshMutation() ||
+    externalSessionMutationInFlight ||
+    !canDrainExternalOperations(getExternalLifecycleState(), getExternalActiveSteerPair() !== null) ||
+    hasPendingDshMutation() ||
     (hasPendingDshNativeWork() && getExternalActiveSteerPair() === null) ||
-    hasPendingAntigravityWork() ||
-    !canDrainExternalOperations(getExternalLifecycleState(), getExternalActiveSteerPair() !== null)
+    hasPendingAntigravityWork()
   )
     return;
   const realtimeOnly = getExternalLifecycleState() === 'running';

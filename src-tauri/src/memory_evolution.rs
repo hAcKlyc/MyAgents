@@ -557,74 +557,11 @@ async fn backfill_system_maintenance_session_markers(
 
     let myagents_dir = crate::app_dirs::myagents_data_dir()
         .ok_or_else(|| "无法定位 MyAgents 数据目录".to_string())?;
-    let sessions_path = myagents_dir.join("sessions.json");
-    let tmp_path = myagents_dir.join("sessions.json.tmp");
-    let lock_path = myagents_dir.join("sessions.lock");
-
-    let result = crate::utils::file_lock::with_file_lock(
-        &lock_path,
-        crate::utils::file_lock::FileLockOptions::default(),
-        move || -> Result<usize, crate::utils::file_lock::FileLockError> {
-            let content = match std::fs::read_to_string(&sessions_path) {
-                Ok(content) => content,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-                Err(err) => return Err(crate::utils::file_lock::FileLockError::Io(err)),
-            };
-            let mut sessions: Value = serde_json::from_str(crate::utils::bom::strip_bom(&content))
-                .map_err(|err| {
-                    crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("parse sessions.json: {}", err),
-                    ))
-                })?;
-            let arr = sessions.as_array_mut().ok_or_else(|| {
-                crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "sessions.json must contain a SessionMetadata array",
-                ))
-            })?;
-
-            let mut changed = 0usize;
-            for session in arr.iter_mut() {
-                let Some(cron_id) = session.get("cronTaskId").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(kind) = managed_by_cron_id.get(cron_id) else {
-                    continue;
-                };
-                let Some(obj) = session.as_object_mut() else {
-                    continue;
-                };
-                if obj.get("systemMaintenanceKind").and_then(Value::as_str) == Some(kind.as_str()) {
-                    continue;
-                }
-                obj.insert(
-                    "systemMaintenanceKind".to_string(),
-                    Value::String(kind.clone()),
-                );
-                changed += 1;
-            }
-
-            if changed == 0 {
-                return Ok(0);
-            }
-
-            let new_content = serde_json::to_string_pretty(&sessions).map_err(|err| {
-                crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("serialize sessions.json: {}", err),
-                ))
-            })?;
-            std::fs::write(&tmp_path, new_content)
-                .map_err(crate::utils::file_lock::FileLockError::Io)?;
-            std::fs::rename(&tmp_path, &sessions_path)
-                .map_err(crate::utils::file_lock::FileLockError::Io)?;
-            Ok(changed)
-        },
-    )
-    .await;
-
-    result.map_err(|err| format!("sessions metadata lock/write failed: {}", err))
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::session_index::mark_maintenance(&myagents_dir, managed_by_cron_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn arm_task_for_scheduler(

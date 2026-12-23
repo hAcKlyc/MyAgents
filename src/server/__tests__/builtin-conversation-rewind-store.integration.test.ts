@@ -1,5 +1,6 @@
+import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 import { createLegacySession } from './fixtures/session-store';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -15,6 +16,7 @@ let store: SessionStoreModule;
 
 beforeAll(async () => {
   testHome = mkdtempSync(join(tmpdir(), 'myagents-builtin-rewind-store-'));
+  createTestIndex(testHome);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = testHome;
@@ -66,11 +68,10 @@ async function seedTranscript(sessionId: string, messages: SessionMessage[]) {
 }
 
 function writeIntent(sessionId: string, intent: PendingConversationMutation): void {
-  const path = join(testHome, '.myagents', 'sessions.json');
-  const sessions = JSON.parse(readFileSync(path, 'utf-8')) as SessionMetadata[];
+  const sessions = storedRows(testHome) as SessionMetadata[];
   const index = sessions.findIndex(session => session.id === sessionId);
   sessions[index] = { ...sessions[index], pendingConversationMutation: intent };
-  writeFileSync(path, JSON.stringify(sessions, null, 2), 'utf-8');
+  seedRows(testHome, sessions);
 }
 
 describe('builtin conversation rewind SessionStore transaction', () => {

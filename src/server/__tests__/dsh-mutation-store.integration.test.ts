@@ -1,5 +1,7 @@
+import { insertLegacyRow } from './fixtures/session-store';
+import { createTestIndex, storedRows } from '../../test/session-index-fixture.mjs';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -50,7 +52,7 @@ async function createDshSession(id: string): Promise<void> {
     runtimeSessionId: `runtime-${id}`,
     configSnapshotAt: '2026-08-30T00:00:00.000Z',
   });
-  await store.saveSessionMetadata(metadata);
+  await insertLegacyRow(metadata);
   const transcript = await store.loadSessionTranscript(id);
   const appended = await store.appendSessionMessages(id, transcript.cursor, messages());
   expect(appended.ok).toBe(true);
@@ -58,6 +60,7 @@ async function createDshSession(id: string): Promise<void> {
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'myagents-dsh-mutation-'));
+  createTestIndex(home);
   originalHome = process.env.HOME;
   process.env.HOME = home;
   vi.resetModules();
@@ -113,7 +116,7 @@ describe('DSH Product mutation journal', () => {
       runtimeSessionId,
       configSnapshotAt: '2026-08-30T00:00:00.000Z',
     });
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const transcript = await store.loadSessionTranscript(sessionId);
     await expect(store.appendSessionMessages(sessionId, transcript.cursor, [{
       id: 'user-crash-window',
@@ -257,7 +260,7 @@ describe('DSH Product mutation journal', () => {
       runtimeSessionId,
       configSnapshotAt: '2026-08-30T00:00:00.000Z',
     });
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const transcript = await store.loadSessionTranscript(sessionId);
     await expect(store.appendSessionMessages(sessionId, transcript.cursor, [{
       id: 'user-active-owner',
@@ -338,7 +341,7 @@ describe('DSH Product mutation journal', () => {
   it('retains an exact Product admission until native DSH terminal settlement', async () => {
     const sessionId = 'dsh-root-operation-journal';
     const runtimeSessionId = `runtime-${sessionId}`;
-    await store.saveSessionMetadata(createSessionMetadata('/tmp/dsh-workspace', {
+    await insertLegacyRow(createSessionMetadata('/tmp/dsh-workspace', {
       id: sessionId,
       runtimeBinding: createDshBinding('darwin-arm64'),
       runtimeSessionId,
@@ -455,7 +458,7 @@ describe('DSH Product mutation journal', () => {
   it('reconciles autonomous collaboration before a pending user without manufacturing a user row', async () => {
     const sessionId = 'dsh-collaboration-reconciliation';
     const runtimeSessionId = `runtime-${sessionId}`;
-    await store.saveSessionMetadata(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
+    await insertLegacyRow(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
       runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId, configSnapshotAt: '2026-08-30T00:00:00.000Z' }));
     const transcript = await store.loadSessionTranscript(sessionId);
     await store.appendSessionMessages(sessionId, transcript.cursor, [{ id: 'pending-user', role: 'user', content: 'next request', timestamp: '2026-08-30T00:00:00.000Z',
@@ -476,7 +479,7 @@ describe('DSH Product mutation journal', () => {
   it.each(['before-append', 'after-append', 'cancelled'] as const)('reconciles a durable realtime input intent across process loss (%s)', async crashWindow => {
     const sessionId = `dsh-input-journal-${crashWindow}`;
     const runtimeSessionId = `runtime-${sessionId}`;
-    await store.saveSessionMetadata(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
+    await insertLegacyRow(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
       runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId, configSnapshotAt: '2026-08-30T00:00:00.000Z' }));
     const transcript = await store.loadSessionTranscript(sessionId);
     await store.appendSessionMessages(sessionId, transcript.cursor, [{ id: 'root', role: 'user', content: 'begin', timestamp: '2026-08-30T00:00:00.000Z' }]);
@@ -522,7 +525,7 @@ describe('DSH Product mutation journal', () => {
   it.each(['user', 'collaboration'] as const)('recovers the assistant after exactly its consumed realtime users (%s)', async origin => {
     const sessionId = `dsh-realtime-${origin}`;
     const runtimeSessionId = `runtime-${sessionId}`;
-    await store.saveSessionMetadata(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
+    await insertLegacyRow(createSessionMetadata('/tmp/dsh-workspace', { id: sessionId,
       runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId, configSnapshotAt: '2026-08-30T00:00:00.000Z' }));
     const transcript = await store.loadSessionTranscript(sessionId);
     const user = (id: string): SessionMessage => ({ id, role: 'user', content: id, timestamp: '2026-08-30T00:00:00.000Z',
@@ -552,7 +555,7 @@ describe('DSH Product mutation journal', () => {
       runtimeSessionId: `runtime-${sessionId}`,
       configSnapshotAt: '2026-08-30T00:00:00.000Z',
     });
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const transcript = await store.loadSessionTranscript(sessionId);
     await expect(store.appendSessionMessages(sessionId, transcript.cursor, [{
       id: 'user-recovered',
@@ -626,7 +629,7 @@ describe('DSH Product mutation journal', () => {
       runtimeSessionId: `runtime-${sessionId}`,
       configSnapshotAt: '2026-08-30T00:00:00.000Z',
     });
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const transcript = await store.loadSessionTranscript(sessionId);
     await expect(store.appendSessionMessages(sessionId, transcript.cursor, [
       {
@@ -704,7 +707,7 @@ describe('DSH Product mutation journal', () => {
       runtimeSessionId,
       configSnapshotAt: '2026-08-30T00:00:00.000Z',
     });
-    await store.saveSessionMetadata(metadata);
+    await insertLegacyRow(metadata);
     const transcript = await store.loadSessionTranscript(sessionId);
     const content = JSON.stringify([{ type: 'text', text: 'partial native output' }]);
     await expect(store.appendSessionMessages(sessionId, transcript.cursor, [
@@ -844,7 +847,7 @@ describe('DSH Product mutation journal', () => {
       `${begun.value.targetMessages.map(message => JSON.stringify(message)).join('\n')}\n`,
       'utf8',
     );
-    expect(JSON.parse(readFileSync(join(home, '.myagents', 'sessions.json'), 'utf8')))
+    expect(storedRows(home))
       .toEqual(expect.arrayContaining([
         expect.objectContaining({ id: sessionId, pendingDshMutation: expect.any(Object) }),
       ]));

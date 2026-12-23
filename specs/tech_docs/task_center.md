@@ -104,7 +104,7 @@ Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `Sessi
 
 Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 Task 由同一调度器运行（默认从普通任务列表隐藏，保留历史与审计）：
 
-- **自动更新扫描**在首次使用时允许尚未创建 `sessions.json`。读取或解析索引失败、派发前复核时整份索引消失，均使批次失败，摘要的 `scanError` 只记录脱敏原因。单会话失败计数保持独立。复核发现单条会话已删除时跳过该条。
+- **自动更新扫描**读取已激活的 [SQLite 会话元数据](session_architecture.md#session-index)。空库表示没有候选。读取或解析索引失败、派发前复核时整份索引消失，均使批次失败，摘要的 `scanError` 只记录脱敏原因。单会话失败计数保持独立。复核发现单条会话已删除时跳过该条。
 - **默认记忆规则检测**：`workspace_files::memory_rules` 仅检查工作区 `.claude/rules/` 直接子文件中是否存在文件名含 `memory` 的普通 `.md` 文件（忽略大小写，不读正文、不递归、不跟随符号链接）；存在即整组跳过 `02-SOUL.md`、`03-USER.md`、`04-MEMORY.md` 的默认补齐（不影响 `UPDATE_MEMORY.md`）。三个记忆 Skill 以工作区现有约定为准，按忽略大小写的文件名线索盘点各层。
 - **任务正文同步与调度形态**：Gardener / Molt 的 `task.md` 由 `memory_evolution` 在启动定时器前于控制锁内同步收敛（仅更新正文，不改 Task 行与历史；系统 Skill 通过 `SYSTEM_SKILLS_VERSION` 先行同步）。`memory_auto_update_batch` 绕过 `SessionEngine` 新建流程，执行时逐个绑定存量 Session；Gardener / Molt 则独立创建隐藏执行 Session，不发桌面弹窗与跳转链接，Agent 设置的 Evo 面板直接展示两者的 `lastExecution` 摘要。
 - **配置与权限隔离**：Evo 配置以完整目标 `runtime / runtimeConfig` 语义更新（而非局部 PATCH），并在控制锁内先校验新路由再停旧重启，避免切回内置引擎残留不兼容配置。`memory_auto_update` 按精确 Agent ID 串行读盘，仅在 `Agent.enabled && memoryAutoUpdate.enabled` 时启用，关闭顶层开关不改写子配置。Agent Heartbeat 不属于 Managed Task，仍由 IM 生命周期独立调度，详见 [`im_integration_architecture.md`](im_integration_architecture.md)。
@@ -131,6 +131,7 @@ Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 
 - **原子事务边界**：`TaskStore` 写操作统一按 `获取写锁 → 克隆当前 map → 修改并校验 → 原子落盘（tmp + sync_all + rename + 父目录 fsync）→ 替换内存 map → 解锁 → 发出事件/通知/调度副作用` 执行。`tasks.jsonl` 启动解析全量校验，任一损坏或重复行均使 Store 保持只读；ID 与路径经 `validate_safe_id` 与 `task_docs_dir()` 边界校验。`trigger-state.json` 同理原子替换，禁止绕过 `TaskStore` 直接读写。
 - **通知局部更新**：字段缺失表示不变，`false` 为显式关闭，`null` 清除可选字段（desktop 恢复默认 `true`）；CLI 仅传实际指定 patch，禁止先 GET 再全量覆盖。
 - **Session 生命周期保护**：受保护范围包括 `Running` 状态的 direct single-session Task、`Todo / Running / Verifying / Blocked / Stopped` 状态的 `AttachedSession` Task，以及调度器 `executions` 中尚未附着 Sidecar owner 的活跃执行。所有将 Task 写入或变更受保护绑定的操作（含启动迁移与 `create_attached`）均按 `Session lifecycle → TaskStore` 锁序加锁。
+- 预选和附属会话需要明确的发布证据。未发布的会话由原创建方持有。索引暂不可读时保留原绑定和待确认状态，只有查明旧记录缺失才可按任务规则换用新会话。任务评论选择目标时遇到存储错误应停止，不跳到其他历史。
 - **首次创建共享租约（shared lease）**：首次创建的 Task Session 持生命周期锁直至精确 Runtime 接纳确认内存会话已建或元数据已发布（创建方与 Sidecar ensure 共享同一租约，避免同键二次加锁；`confirm_turn_admitted` 先释放出生租约再提交关联与投递评论）。仅当确认失败发生在内存建立前才立即释放；若 POST 可能已达 Node 但响应丢失，租约保留在精确执行项内，直到 `/task/stop` 返回明确的已取消或结束证据后才释放。
 
 <a id="task-通知策略与投递记录"></a>

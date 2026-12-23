@@ -11,9 +11,8 @@
 //!
 //! Use this helper at every JSON-reader site whose **source file** might be
 //! externally edited (`config.json`, `cron_tasks.json`, `sessions.json`) — the
-//! rule is keyed on the data source, not the consumer. The search indexer and
-//! IM memory-update task also read `sessions.json` directly and so must
-//! `strip_bom()` too. Pure app-internal files (Tantivy index segments,
+//! rule is keyed on the data source, not the consumer. The legacy session index
+//! importer applies this rule before parsing its source. Pure app-internal files (Tantivy index segments,
 //! ephemeral caches) don't need it.
 
 /// Strip a leading UTF-8 BOM (U+FEFF) from a string slice. Returns the input

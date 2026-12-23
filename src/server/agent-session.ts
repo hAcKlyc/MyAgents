@@ -166,7 +166,7 @@ import {
   type SessionActivityTurnFacts,
 } from './session-core/session-activity-policy';
 import { extractAssistantTextFromStoredContent } from './inbox/latest-result';
-import { resolveVisibleUserTurnText } from './utils/session-message-preview';
+import { previewPrefix, resolveVisibleUserTurnText } from './utils/session-message-preview';
 import {
   createMaterializedSessionMetadata,
   isLiveFollowScenario,
@@ -5416,7 +5416,7 @@ export async function claimPreparedMaterializationForTurnAdmission(
       messageText,
       title,
       origin,
-      lastMessagePreview: visibleText ? visibleText.slice(0, 60) : undefined,
+      lastMessagePreview: visibleText ? previewPrefix(visibleText) : undefined,
     },
   );
 
@@ -5457,7 +5457,7 @@ async function persistMessagesToStorageAndCommitPreparedFirstUserTurn(
       messageText,
       origin,
       lastActiveAt,
-      visibleText ? visibleText.slice(0, 60) : undefined,
+      visibleText ? previewPrefix(visibleText) : undefined,
     );
   } catch (error) {
     console.warn('[agent] prepared metadata commit after user message persist failed:', error);
@@ -8233,10 +8233,7 @@ export async function initializeAgent(
   setSystemInitInfo(null);
   setSdkControlReady(false);
 
-  // Memoize session metadata for the whole initialization pass. Previously this
-  // function called getSessionMetadata(initialSessionId) three times (at resume
-  // decision, message load, and MCP self-resolve); each call scans sessions.json
-  // and a large JSONL can cost ~30-100ms. Read once, reuse.
+  // Reuse one identity snapshot for resume, history and MCP resolution.
   let initMeta = initialSessionId ? getSessionMetadata(initialSessionId) : null;
   if (initialSessionId && initMeta?.pendingConversationMutation) {
     const resolved = await resolvePendingConversationMutation(initialSessionId);
@@ -14977,7 +14974,7 @@ async function* messageGenerator(
           item.messageText,
           item.sessionBirthOrigin,
           admissionActivityAt,
-          visibleText ? visibleText.slice(0, 60) : undefined,
+          visibleText ? previewPrefix(visibleText) : undefined,
         );
       } catch (error) {
         console.warn('[agent] prepared metadata commit at admission failed:', error);

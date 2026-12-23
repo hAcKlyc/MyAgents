@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { createLegacySession } from './fixtures/session-store';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,6 +37,7 @@ const row: SessionMessage = {
 
 beforeAll(async () => {
   testHome = mkdtempSync(join(tmpdir(), 'myagents-partial-append-'));
+  createTestIndex(testHome);
   originalHome = process.env.HOME;
   process.env.HOME = testHome;
   vi.resetModules();

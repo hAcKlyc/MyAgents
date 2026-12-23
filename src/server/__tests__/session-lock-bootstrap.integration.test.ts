@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { createLegacySession } from './fixtures/session-store';
 /**
  * Issue #522 — compose the real SessionStore transcript lock with the single
@@ -55,6 +56,7 @@ async function createSeededSession(): Promise<{ id: string; transcript: string }
 
 beforeAll(async () => {
   testHome = mkdtempSync(join(tmpdir(), 'myagents-issue-522-bootstrap-'));
+  createTestIndex(testHome);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = testHome;

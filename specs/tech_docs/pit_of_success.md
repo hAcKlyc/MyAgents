@@ -252,7 +252,7 @@
 
 **问题。** Session 搜索索引与侧边栏导航列表需要感知所有写入来源（Sidecar、IM、定时任务、CLI、数据迁移）的变更。如果依赖每个写入方手动发通知，新增写入路径一旦遗漏就会导致索引漂移或侧边栏长期停留在旧数据。
 
-**接口。** 两个不同延迟与生命周期的 `notify-debouncer-full` 监听器分别观察同一份权威数据目录：
+**接口。** 两个不同延迟与生命周期的 `notify-debouncer-full` 监听器分别观察 [SQLite 元数据目录](session_architecture.md#session-index)和所需正文目录。数据库主文件与 WAL 事件只触发核对。两个观察者独立维护上次成功版本，合并正文变化，发生删除再读取 ID 集合。等待超时每 5 秒核对版本。
 - 搜索 watcher：5 秒滑动去抖更新 Tantivy 索引；
 - 应用级 metadata watcher：300 毫秒去抖汇总历史元数据，发出携带受影响工作区的 `session:metadata-changed` 事件；独立于可选 `SearchEngine`，Renderer 仅定向刷新所需工作区切片。
 

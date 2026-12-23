@@ -1,3 +1,5 @@
+import { insertLegacyRow } from './fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,6 +51,7 @@ function managedCodexMeta(id: string, patch: Partial<SessionMetadata> = {}): Ses
 
 beforeAll(async () => {
     home = mkdtempSync(join(tmpdir(), 'myagents-prequery-'));
+    createTestIndex(home);
     originalHome = process.env.HOME;
     process.env.HOME = home;
     vi.resetModules();
@@ -93,7 +96,7 @@ describe('pre-query session draft visibility', () => {
 
     it('commits a prepared session on the first real user turn without losing runtime identity', async () => {
         const id = '11111111-1111-4111-8111-111111111111';
-        await store.saveSessionMetadata(managedCodexMeta(id, {
+        await insertLegacyRow(managedCodexMeta(id, {
             materializationState: 'prepared',
             materializationSourceSessionId: 'pending-tab-a',
         }));

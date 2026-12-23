@@ -1,9 +1,8 @@
+import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 import {
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   rmSync,
-  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,20 +14,18 @@ let testHome: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
 let store: SessionStoreModule;
-let sessionsPath: string;
+
 
 beforeAll(async () => {
   testHome = mkdtempSync(join(tmpdir(), "myagents-runtime-binding-migration-"));
+  createTestIndex(testHome);
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
   process.env.HOME = testHome;
   process.env.USERPROFILE = testHome;
   const myAgentsDir = join(testHome, ".myagents");
   mkdirSync(myAgentsDir, { recursive: true });
-  sessionsPath = join(myAgentsDir, "sessions.json");
-  writeFileSync(
-    sessionsPath,
-    JSON.stringify([
+  seedRows(testHome, [
       {
         id: "builtin",
         agentDir: "/workspace",
@@ -56,9 +53,7 @@ beforeAll(async () => {
           implementationVersion: "incomplete",
         },
       },
-    ]),
-    "utf8",
-  );
+    ]);
   vi.resetModules();
   store = await import("../SessionStore");
 });
@@ -77,7 +72,7 @@ describe("Session Runtime binding migration", () => {
       migratedSessions: 3,
       incompatibleSessions: 2,
     });
-    const rows = JSON.parse(readFileSync(sessionsPath, "utf8")) as Array<
+    const rows = storedRows(testHome) as Array<
       Record<string, unknown>
     >;
     expect(rows[0]).toMatchObject({

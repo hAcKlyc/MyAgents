@@ -45,7 +45,7 @@ export interface SessionStats {
 }
 
 /**
- * Session metadata stored in sessions.json
+ * Session metadata stored in SQLite session index
  */
 export interface SessionMetadata {
   id: string;

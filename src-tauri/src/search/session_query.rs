@@ -324,14 +324,7 @@ pub(super) fn read_eligible_metadata(
     if tag.is_some_and(|t| crate::session_tags::normalize_session_user_tag(t).is_none()) {
         return Err("Invalid Session Tag filter.".to_string());
     }
-    let path = data_dir.join("sessions.json");
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(e) => return Err(format!("Failed to read sessions.json for search: {e}")),
-    };
-    let sessions: Vec<Value> = serde_json::from_str(strip_bom(&content))
-        .map_err(|e| format!("Failed to parse sessions.json for search: {e}"))?;
+    let sessions = crate::session_index::list(data_dir, None, None)?;
     let scope: Option<HashSet<String>> = workspaces.map(|paths| {
         paths
             .iter()

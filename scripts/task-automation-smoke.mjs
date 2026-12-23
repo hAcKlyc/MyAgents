@@ -1,3 +1,4 @@
+import { createTestIndex } from '../src/test/session-index-fixture.mjs';
 // Launched by management_api::task_automation_smoke in an isolated home.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -14,7 +15,7 @@ await mkdir(dir);
 const save = (file, value) => writeFile(join(home, '.myagents', file), JSON.stringify(value));
 await save('projects.json', [{ id: 'w', name: 'Fixture', path: dir, agentId: 'a' }]);
 await save('config.json', { agents: [{ id: 'a', name: 'Fixture', permissionMode: 'auto', enabled: false }] });
-await save('sessions.json', [
+createTestIndex(home, [
   {
     id: 'source-session',
     source: 'desktop',

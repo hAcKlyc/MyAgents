@@ -483,7 +483,7 @@ pub(crate) async fn ensure_primary_session<R: Runtime>(
     let agent = require_personal(agent_id)?;
     let manager = app.state::<ManagedSidecarManager>();
     if let Some(id) = agent.primary_session_id.as_ref() {
-        if crate::sidecar::session_lifecycle::session_exists_for_continuation(&manager, id) {
+        if crate::sidecar::session_lifecycle::session_exists_for_continuation(&manager, id)? {
             return Ok(id.clone());
         }
     }
@@ -1161,10 +1161,18 @@ pub(super) async fn prepare_private_peer<R: Runtime>(
         return Ok(None);
     }
     let manager = app.state::<ManagedSidecarManager>();
-    if let Some(id) = agent.primary_session_id.as_ref().filter(|id| {
-        !rotate &&
-        crate::sidecar::session_lifecycle::session_exists_for_continuation(&manager, id)
-    }) {
+    let existing = match agent.primary_session_id.as_ref() {
+        Some(id)
+            if !rotate
+                && crate::sidecar::session_lifecycle::session_exists_for_continuation(
+                    &manager, id,
+                )? =>
+        {
+            Some(id)
+        }
+        _ => None,
+    };
+    if let Some(id) = existing {
         if let Some(binding) = first_private {
             let mut bindings = agent.primary_session_im_bindings.unwrap_or_default();
             bindings.push(binding);
@@ -1302,12 +1310,9 @@ mod tests {
         } else {
             row
         };
-        let mut rows: Vec<Value> = read_config_json(&fixture.index)
-            .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let mut rows = crate::session_index::list(&fixture.index, None, None).unwrap_or_default();
         rows.push(row.clone());
-        fs::write(&fixture.index, json!(rows).to_string()).unwrap();
+        crate::session_index::seed(&fixture.index, &json!(rows));
         (StatusCode::OK, Json(json!({"session": row})))
     }
 
@@ -1319,6 +1324,7 @@ mod tests {
         let home = PathBuf::from(home);
         let data = home.join(".myagents");
         fs::create_dir_all(&data).unwrap();
+        crate::session_index::seed(&data, &json!([]));
         fs::write(
             data.join("config.json"),
             json!({"agents":[
@@ -1346,7 +1352,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let fixture = Arc::new(BirthFixture {
-            index: data.join("sessions.json"),
+            index: data.to_path_buf(),
             count: AtomicUsize::new(0),
             reject: AtomicBool::new(false),
         });
@@ -1413,8 +1419,14 @@ mod tests {
         let mut legacy_router = SessionRouter::new_for_agent(home.join("legacy"), "legacy".into());
         let legacy_health = HealthManager::new(agent_channel_health_path("legacy", "old")).get_state().await;
         legacy_router.restore_peer_history(legacy_health.peer_session_history);
-        legacy_router.restore_sessions(&legacy_health.active_sessions).await;
-        assert_eq!(primary_peer_session("legacy", "old", "agent:legacy:telegram:private:known"), Some(None));
+        legacy_router
+            .restore_sessions(&legacy_health.active_sessions)
+            .await
+            .unwrap();
+        assert_eq!(
+            primary_peer_session("legacy", "old", "agent:legacy:telegram:private:known"),
+            Some(None)
+        );
         assert!(legacy_router.knows_peer("agent:legacy:telegram:private:known"));
         assert!(!legacy_router.knows_peer("im:telegram:private:known"));
         assert_eq!(candidates.len(), 1);
@@ -1554,7 +1566,8 @@ mod tests {
         .unwrap();
         restored
             .restore_sessions(std::slice::from_ref(&stale))
-            .await;
+            .await
+            .unwrap();
         assert!(restored
             .get_peer_session("agent:agent:telegram:private:other")
             .is_some());
@@ -1573,7 +1586,10 @@ mod tests {
             .await;
         oldest.active_sessions[0].last_active =
             (chrono::Utc::now() - chrono::Duration::seconds(2)).to_rfc3339();
-        restored.restore_sessions(&oldest.active_sessions).await;
+        restored
+            .restore_sessions(&oldest.active_sessions)
+            .await
+            .unwrap();
         assert!(restore_primary_bindings(
             &mut restored,
             "agent",
@@ -1666,8 +1682,21 @@ mod tests {
             "workspacePath": home, "messageCount": 4, "metadataIndexed": true,
             "lastActive": "2026-12-05T10:00:00Z",
         })).unwrap();
-        stale_router.lock().await.restore_sessions(&[prior]).await;
-        assert_eq!(stale_router.lock().await.get_peer_session(key).unwrap().session_id, "session-1");
+        stale_router
+            .lock()
+            .await
+            .restore_sessions(&[prior])
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_router
+                .lock()
+                .await
+                .get_peer_session(key)
+                .unwrap()
+                .session_id,
+            "session-1"
+        );
         let peer_locks = PeerLocks::default();
         let workspace = home.to_str().unwrap();
         let selection = json!({ "selection": { "kind": "external-cli", "runtime": "codex", "runtimeSource": "system-cli", "model": "test-model" } });
@@ -1713,7 +1742,7 @@ mod tests {
         };
         let reconnect = async {
             let mut router = SessionRouter::new(home.clone());
-            router.restore_sessions(&retained).await;
+            router.restore_sessions(&retained).await.unwrap();
             restore_primary_bindings(&mut router, "agent", "three", &retained);
             router
         };

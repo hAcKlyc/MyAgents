@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ let store: typeof import('../SessionStore');
 let id: string;
 beforeEach(async () => {
   state.home = await mkdtemp(join(tmpdir(), 'myagents-transcript-stability-'));
+  createTestIndex(state.home);
   vi.resetModules();
   store = await import('../SessionStore');
   id = (await store.createSession('/synthetic-stability')).id;

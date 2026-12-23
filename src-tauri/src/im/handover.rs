@@ -558,6 +558,7 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
                 )
             };
             let freeze_result = async {
+                let prior_metadata_disposition = prior_metadata_disposition?;
                 if !peer_binding_source_requires_freeze(prior_metadata_disposition) {
                     ulog_info!(
                         "[handover] step4b skipped freeze for unmaterialized prior session {} disposition={:?}",

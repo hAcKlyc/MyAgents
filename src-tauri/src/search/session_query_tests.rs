@@ -32,11 +32,7 @@ fn fixture(bodies: &[&str]) -> (tempfile::TempDir, Arc<SessionIndex>, Vec<Value>
 }
 
 fn write_metadata(dir: &Path, metadata: &[Value]) {
-    fs::write(
-        dir.join("sessions.json"),
-        serde_json::to_vec(metadata).unwrap(),
-    )
-    .unwrap();
+    crate::session_index::seed(&dir, &json!(metadata));
 }
 
 fn request(query: &str, generation: u64) -> SessionSearchRequest {
@@ -127,12 +123,12 @@ async fn applies_current_visibility_before_page_budget_and_drops_removed_session
     assert_eq!(second.hits.len(), 20);
     assert_eq!(second.hits[0].session_id, "session-0025");
     assert_eq!(second.hits.last().unwrap().session_id, "session-0006");
-    fs::write(temp.path().join("sessions.json"), "invalid json").unwrap();
+    fs::write(temp.path().join("sessions.sqlite/identity"), "invalid").unwrap();
     assert!(index
         .next_search_page("main", page_request(&second, 1))
         .await
         .unwrap_err()
-        .contains("parse sessions.json"));
+        .contains("Session metadata unavailable"));
 }
 
 #[tokio::test]

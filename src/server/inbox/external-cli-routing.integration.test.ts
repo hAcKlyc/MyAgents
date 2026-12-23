@@ -1,3 +1,4 @@
+import { createTestIndex, seedRows } from '../../test/session-index-fixture.mjs';
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -53,6 +54,7 @@ async function startHost(
   bundle: string,
 ) {
   const home = join(scratch, role);
+  createTestIndex(home);
   const workspace = join(home, "workspace");
   const configDir = join(home, ".myagents");
   await mkdir(workspace, { recursive: true });
@@ -342,8 +344,8 @@ describe("production external CLI Session collaboration routing", () => {
     const id = 'session-with-tool-history';
     const endpoint = `http://127.0.0.1:${port}/api/admin/session/get`;
     const timestamp = '2026-12-09T00:00:00.000Z';
-    await writeFile(join(data, 'sessions.json'), JSON.stringify([{ id, agentDir: join(home, 'workspace'),
-      title: 'Fixture history', createdAt: timestamp, lastActiveAt: timestamp }]));
+    seedRows(home, [{ id, agentDir: join(home, 'workspace'),
+      title: 'Fixture history', createdAt: timestamp, lastActiveAt: timestamp }]);
     await mkdir(join(data, 'sessions'), { recursive: true });
     await writeFile(join(data, 'sessions', `${id}.jsonl`), [
       { id: 'ask', role: 'user', timestamp, content: 'Check the files.' },
@@ -690,10 +692,10 @@ describe("shipped channel CLI through the production Session router", () => {
   });
   it('checks chat ownership for both starting and stopping a recurring Task', async () => {
     const {port,home} = hosts.session;
-    await writeFile(join(home,'.myagents','sessions.json'), JSON.stringify([{
+    seedRows(home, [{
       id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
       title:'Task trigger', createdAt:'t',lastActiveAt:'t',
-    }]));
+    }]);
     const update = async (id: string, status: unknown) => {
       const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
         method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},

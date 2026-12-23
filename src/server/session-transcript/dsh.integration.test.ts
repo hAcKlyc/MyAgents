@@ -1,3 +1,4 @@
+import { createTestIndex, failWrites, storedRows } from '../../test/session-index-fixture.mjs';
 import { mkdtemp, readFile, rm, access, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,13 +7,13 @@ import { createTranscriptProjection } from '../../shared/sessionTranscript';
 import { createDshBinding } from '../../shared/integrated-runtimes/identity';
 import type { SessionMessage, SessionMetadata } from '../types/session';
 
-const state = vi.hoisted(() => ({ home: '', denyBody: false, denyMetadata: false, denyReplacement: false, beforeBodyWrite: undefined as (() => Promise<void>) | undefined }));
+const state = vi.hoisted(() => ({ home: '', denyBody: false, denyReplacement: false, beforeBodyWrite: undefined as (() => Promise<void>) | undefined }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual, rename: (...args: Parameters<typeof actual.rename>) => {
     if (state.denyReplacement && String(args[1]).includes('sessions-v2') && String(args[1]).endsWith('.jsonl')) return Promise.reject(new Error('replacement publication denied'));
-    if (state.denyMetadata && String(args[1]).endsWith('sessions.json')) return Promise.reject(new Error('metadata publication denied'));
+
     return actual.rename(...args);
   }, mkdir: async (...args: Parameters<typeof actual.mkdir>) => {
     if (String(args[0]).endsWith('sessions-v2')) await state.beforeBodyWrite?.();
@@ -25,8 +26,9 @@ let contentModule: typeof import('./content');
 let births: typeof import('../types/session');
 beforeEach(async () => {
   state.home = await mkdtemp(join(process.cwd(), '.tmp-dsh-v2-'));
+  createTestIndex(state.home);
   state.denyBody = false;
-  state.denyMetadata = false;
+  failWrites(state.home, false);
   state.denyReplacement = false;
   state.beforeBodyWrite = undefined;
   vi.resetModules();
@@ -36,7 +38,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   state.denyBody = false;
-  state.denyMetadata = false;
+  failWrites(state.home, false);
   state.denyReplacement = false;
   await store.drainSessionTranscripts();
   await rm(state.home, { recursive: true, force: true });
@@ -58,7 +60,7 @@ async function admit(session: Awaited<ReturnType<typeof birth>>, id: string) {
   expect(result).toMatchObject({ success: true });
 }
 async function disk(id: string): Promise<SessionMetadata> {
-  return (JSON.parse(await readFile(join(state.home, '.myagents/sessions.json'), 'utf8')) as SessionMetadata[]).find(row => row.id === id)!;
+  return (storedRows(state.home) as SessionMetadata[]).find(row => row.id === id)!;
 }
 async function settle(session: Awaited<ReturnType<typeof birth>>, id: string) {
   const block = session.content.block(`answer-${id}`, 'text');
@@ -375,7 +377,7 @@ describe('DSH execution journals with V2 product history', () => {
     expect(await session.active.writer.flush()).toBe(true);
     expect(await store.beginDshRewindMutation({ sessionId: session.metadata.id, targetUserMessageId: 'two', clientMutationId: 'rewind' })).toMatchObject({ success: true });
     expect(await store.recordPreparedDshRewind({ sessionId: session.metadata.id, clientMutationId: 'rewind', token: 'token', targetStableBoundaryId: 'boundary', sourceTranscriptPostcondition: 'a'.repeat(64), targetTranscriptPostcondition: 'b'.repeat(64) })).toMatchObject({ success: true });
-    state.denyMetadata = failure === 'metadata';
+    failWrites(state.home, failure === 'metadata', true);
     state.denyReplacement = failure === 'replacement';
     expect(await store.commitDshRewindProduct({ sessionId: session.metadata.id, clientMutationId: 'rewind', token: 'token' })).toMatchObject({ success: true });
     expect(await session.active.writer.flush(50)).toBe(false);
@@ -384,8 +386,8 @@ describe('DSH execution journals with V2 product history', () => {
     expect((await disk(session.metadata.id)).pendingDshMutation).toMatchObject({ kind: 'dsh-rewind', transcript: { format: 2 } });
     await session.active.revoke();
     vi.resetModules(); store = await import('../SessionStore');
-    state.denyMetadata = false;
-  state.denyReplacement = false;
+    failWrites(state.home, false);
+    state.denyReplacement = false;
     const restored = await store.activateSessionTranscript(session.metadata.id);
     expect(await store.commitDshRewindProduct({ sessionId: session.metadata.id, clientMutationId: 'rewind', token: 'token' })).toMatchObject({ success: true });
     expect((await store.getSessionData(session.metadata.id))?.messages.map(row => row.role)).toEqual(['user', 'assistant', 'user']);

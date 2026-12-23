@@ -1,4 +1,4 @@
-//! Session index — reads sessions.json + JSONL files, builds/queries Tantivy index.
+//! Session index — reads SQLite metadata + JSONL files, builds/queries Tantivy index.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -8,7 +8,6 @@ use std::sync::{Mutex as StdMutex, RwLock};
 use crate::perf_trace::{elapsed_ms, emit_perf_trace, trace_start, PerfTrace, PerfTraceName};
 use crate::session_transcript::{self, Transcript};
 use crate::ulog_warn;
-use crate::utils::bom::strip_bom;
 
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
@@ -40,7 +39,7 @@ const INDEX_RECOVERY_REQUIRED: &str = "[recoverable-tantivy-corruption]";
 /// Normal reads and writes share the read side of `state`; Tantivy's writer
 /// mutex still serializes mutations while searches remain concurrent. The
 /// write side is used only to replace a confirmed-corrupt derived index from
-/// authoritative `sessions.json` + JSONL data.
+/// authoritative `SQLite metadata` + JSONL data.
 pub struct SessionIndex {
     queries: query::QueryControl,
     state: RwLock<Option<SessionIndexState>>,
@@ -54,6 +53,7 @@ struct SessionIndexState {
     index: Index,
     reader: IndexReader,
     writer: StdMutex<IndexWriter>,
+    version: StdMutex<Option<crate::session_index::Version>>,
     fields: SessionFields,
     /// Disposable fold cursors, never persisted without their projection. Keep
     /// at most four recently indexed sessions and 128 MiB of source log data.
@@ -260,6 +260,7 @@ impl SessionIndexState {
             index,
             reader,
             writer: StdMutex::new(writer),
+            version: StdMutex::new(None),
             fields,
             transcripts: StdMutex::new(VecDeque::new()),
         })
@@ -271,21 +272,29 @@ impl SessionIndexState {
         changed_files: Option<&HashSet<String>>,
     ) -> Result<IndexStats, String> {
         let mut writer = self.writer.lock().map_err(|e| e.to_string())?;
-        let sessions: Vec<serde_json::Value> = match fs::read_to_string(data.join("sessions.json"))
-        {
-            Ok(content) => serde_json::from_str(strip_bom(&content))
-                .map_err(|e| format!("Failed to parse sessions.json: {e}"))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(format!("Failed to read sessions.json: {e}")),
-        };
+        let mut version = self.version.lock().map_err(|e| e.to_string())?;
+        let changes = crate::session_index::changes(
+            data,
+            changed_files.and(version.as_ref()),
+            changed_files.unwrap_or(&HashSet::new()),
+        )?;
+        if changes.selected.as_ref().is_some_and(|set| set.is_empty()) {
+            return Ok(IndexStats::default());
+        }
         let mut cursors = self.transcripts.lock().map_err(|e| e.to_string())?;
         let result = self.apply_batch(
             data,
-            sessions.iter(),
+            changes.rows.iter(),
             changed_files,
+            changes.selected.as_ref(),
             &mut writer,
             &mut cursors,
         );
+        if result.as_ref().is_ok_and(|stats| stats.errors == 0) {
+            *version = Some(changes.version);
+        } else {
+            *version = None;
+        }
         if result.is_err() {
             // No subsequent batch may commit a partially applied change or
             // extend an in-memory projection that never made it to disk.
@@ -302,6 +311,7 @@ impl SessionIndexState {
         data: &Path,
         sessions: impl Iterator<Item = &'a serde_json::Value>,
         changed_files: Option<&HashSet<String>>,
+        selected: Option<&crate::session_index::Selection>,
         writer: &mut IndexWriter,
         cursors: &mut VecDeque<(String, Transcript)>,
     ) -> Result<IndexStats, String> {
@@ -314,6 +324,13 @@ impl SessionIndexState {
         // Pre-upgrade indices and broken commit payloads cannot prove any
         // binding. Reset documents in the same commit as their replacement.
         let reset = saved.is_none() && (!metas.segments.is_empty() || metas.payload.is_some());
+        // An incremental selection cannot replace a damaged baseline. Take
+        // a full snapshot before touching the writer. Advancing only to the
+        // earlier sequence is safe, concurrent changes will be observed again.
+        if reset && selected.is_some() {
+            let full = crate::session_index::list(data, None, None)?;
+            return self.apply_batch(data, full.iter(), None, None, writer, cursors);
+        }
         if reset {
             ulog_warn!(
                 "[search] Missing or invalid session fingerprints, rebuilding derived documents"
@@ -371,7 +388,7 @@ impl SessionIndexState {
         // Covers offline deletions, hidden rows, unsupported formats and
         // failed reads. Metadata deletion wins even if a JSONL file remains.
         manifest.retain(|id, _| {
-            if retained.contains(id.as_str()) {
+            if selected.is_some_and(|set| !set.affects(id)) || retained.contains(id.as_str()) {
                 return true;
             }
             writer.delete_term(Term::from_field_text(self.fields.session_id, id));
@@ -815,11 +832,11 @@ mod tests {
                 "stats": { "messageCount": 2 }
             }
         ]);
-        fs::write(data_dir.join("sessions.json"), sessions.to_string()).unwrap();
+        crate::session_index::seed(data_dir, &sessions);
     }
 
     fn write_session_metadata_value(data_dir: &Path, session: serde_json::Value) {
-        fs::write(data_dir.join("sessions.json"), json!([session]).to_string()).unwrap();
+        crate::session_index::seed(data_dir, &json!([session]));
     }
 
     fn write_session_metadata(data_dir: &Path, session_id: &str) {
@@ -839,6 +856,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_manifest_during_incremental_refresh_rebuilds_all_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir_all(data.join("sessions")).unwrap();
+        let rows: Vec<_> = ["first","second"].into_iter().map(|id| {
+            fs::write(data.join(format!("sessions/{id}.jsonl")), message_line("m","needle")).unwrap();
+            json!({"id":id,"agentDir":"/workspace","title":"test","lastActiveAt":"2026-09-01T00:00:00Z"})
+        }).collect();
+        crate::session_index::seed(data, &json!(rows));
+        let index = SessionIndex::new(data.join("index"), data.to_path_buf()).unwrap();
+        index.reconcile(None).unwrap();
+        {
+            let guard = index.state.read().unwrap();
+            let mut writer = guard.as_ref().unwrap().writer.lock().unwrap();
+            let mut commit = writer.prepare_commit().unwrap();
+            commit.set_payload("invalid");
+            commit.commit().unwrap();
+        }
+        assert_eq!(index.reindex_one("first").rebuilt, 2);
+        assert_eq!(index.search("needle", 50).unwrap().total_count, 2);
+    }
+
+    #[test]
     fn long_session_does_not_hide_other_matching_sessions_or_total() {
         let temp = tempfile::tempdir().unwrap();
         let sessions_dir = temp.path().join("sessions");
@@ -855,11 +895,7 @@ mod tests {
                 "agentDir": "/workspace", "lastActiveAt": format!("2026-09-0{}T00:00:00Z", i + 1)})
             })
             .collect();
-        fs::write(
-            temp.path().join("sessions.json"),
-            serde_json::to_vec(&metadata).unwrap(),
-        )
-        .unwrap();
+        crate::session_index::seed(&temp.path(), &json!(metadata));
         let index =
             SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap();
         index.reconcile(None).unwrap();
@@ -1207,11 +1243,7 @@ mod tests {
                 })
             })
             .collect();
-        fs::write(
-            data_dir.join("sessions.json"),
-            serde_json::to_vec(&sessions).unwrap(),
-        )
-        .unwrap();
+        crate::session_index::seed(&data_dir, &json!(sessions));
 
         let index = SessionIndex::new(
             data_dir.join("search_index").join("sessions"),
@@ -1229,11 +1261,7 @@ mod tests {
         let mut updated = sessions;
         updated[7].as_object_mut().unwrap().remove("userTags");
         updated[0]["userTags"] = json!(["跨工作区"]);
-        fs::write(
-            data_dir.join("sessions.json"),
-            serde_json::to_vec(&updated).unwrap(),
-        )
-        .unwrap();
+        crate::session_index::seed(&data_dir, &json!(updated));
 
         let refreshed = index
             .search_with_tag("sharedquery", 1, Some("跨工作区"))
@@ -1281,11 +1309,11 @@ mod tests {
             1
         );
 
-        fs::write(data_dir.join("sessions.json"), "not-json").unwrap();
+        fs::write(data_dir.join("sessions.sqlite/identity"), "invalid").unwrap();
         let error = index
             .search_with_tag("legacytagquery", 10, Some("café"))
             .unwrap_err();
-        assert!(error.contains("Failed to parse sessions.json for search"));
+        assert!(error.contains("Session metadata unavailable"));
     }
 
     #[test]
@@ -1351,9 +1379,9 @@ mod tests {
         fs::create_dir_all(&sessions_dir).unwrap();
         let session_id = "missing-delete-segment";
         let keeper_id = "missing-delete-segment-keeper";
-        fs::write(
-            data_dir.join("sessions.json"),
-            json!([
+        crate::session_index::seed(
+            &data_dir,
+            &json!([
                 {
                     "id": session_id,
                     "title": "recoverableunique",
@@ -1370,10 +1398,8 @@ mod tests {
                     "source": "desktop",
                     "stats": { "messageCount": 1 }
                 }
-            ])
-            .to_string(),
-        )
-        .unwrap();
+            ]),
+        );
         let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
         fs::write(
             &jsonl_path,
@@ -1395,12 +1421,10 @@ mod tests {
         );
         assert_eq!(index.search("keeperunique", 10).unwrap().total_count, 1);
 
-        let metadata_path = data_dir.join("sessions.json");
-        let updated_metadata = fs::read_to_string(&metadata_path)
-            .unwrap()
-            .replace("keeperunique", "recoveredkeeperunique");
-        fs::write(&metadata_path, updated_metadata).unwrap();
-        let metadata_before = fs::read(&metadata_path).unwrap();
+        let mut rows = crate::session_index::list(&data_dir, None, None).unwrap();
+        rows[1]["title"] = json!("recoveredkeeperunique");
+        crate::session_index::seed(&data_dir, &json!(rows));
+        let metadata_before = crate::session_index::list(&data_dir, None, None).unwrap();
 
         drop(index);
 
@@ -1440,7 +1464,7 @@ mod tests {
             1
         );
         assert_eq!(
-            fs::read(data_dir.join("sessions.json")).unwrap(),
+            crate::session_index::list(&data_dir, None, None).unwrap(),
             metadata_before
         );
         assert_eq!(fs::read(jsonl_path).unwrap(), transcript_before);

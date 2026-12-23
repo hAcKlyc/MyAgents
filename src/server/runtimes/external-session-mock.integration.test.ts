@@ -1,3 +1,5 @@
+import { insertLegacyRow } from '../__tests__/fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import type { UnifiedEvent } from './types';
 import {
   existsSync,
@@ -918,6 +920,7 @@ async function createHarness(
   }
   ({ createSessionMetadata } = await import('../types/session'));
   const home = mkdtempSync(join(tmpdir(), 'myagents-external-mock-'));
+  createTestIndex(home);
   mkdirSync(join(home, '.myagents'), { recursive: true });
   mkdirSync(join(home, 'workspace'));
   for (const name of REQUIRED_SYSTEM_SKILLS) {
@@ -1601,7 +1604,7 @@ describe('external SessionEngine with fake runtime', () => {
         runtimeSource: identity.runtimeSource,
         runtimeSessionId: 'native-existing',
       };
-      await harness.sessionStore.saveSessionMetadata(metadata);
+      await insertLegacyRow(metadata);
       await expect(
         harness.externalSession.restoreExternalSessionState(
           sessionId,
@@ -2808,7 +2811,7 @@ describe('external SessionEngine with fake runtime', () => {
     } as unknown as Parameters<
       typeof harness.sessionStore.saveSessionMetadata
     >[0];
-    await harness.sessionStore.saveSessionMetadata(legacyMetadata);
+    await insertLegacyRow(legacyMetadata);
 
     await expect(
       harness.externalSession.restoreExternalSessionState(
@@ -3037,7 +3040,7 @@ describe('external SessionEngine with fake runtime', () => {
     );
     const sessionId = 'session-required-native-omission';
     const workspacePath = join(harness.home, 'workspace');
-    await harness.sessionStore.saveSessionMetadata({
+    await insertLegacyRow({
       id: sessionId,
       agentDir: workspacePath,
       title: 'Required native omission',
@@ -3964,7 +3967,7 @@ describe('external SessionEngine with fake runtime', () => {
     const sessionId = 'session-codex-send-failure';
     const workspacePath = join(harness.home, 'workspace');
     mkdirSync(workspacePath, { recursive: true });
-    await harness.sessionStore.saveSessionMetadata({
+    await insertLegacyRow({
       id: sessionId, agentDir: workspacePath, title: 'existing Goal Session', createdAt: 't', lastActiveAt: 't',
       runtime: 'codex', runtimeSource: 'managed-provider',
     });
@@ -5035,7 +5038,7 @@ describe('external SessionEngine with fake runtime', () => {
     const sessionId = 'session-maintenance-recency';
     const workspacePath = join(harness.home, 'workspace');
     const originalLastActiveAt = '2026-01-01T00:00:00.000Z';
-    await harness.sessionStore.saveSessionMetadata({
+    await insertLegacyRow({
       id: sessionId,
       agentDir: workspacePath,
       title: 'Memory maintenance',

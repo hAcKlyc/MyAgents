@@ -74,7 +74,7 @@ DSH 使用应用内置的单一 Node.js，不回退系统 Node。Node 版本由 
 
 - **协议格式与磁盘编码分层**：RPC 协议层（`initialize.sessionFormat` 与 `session/read.historyFormat`）声明的会话事件格式为 `dsh-session-events-v2`，用于前后端与 Runtime 之间的结构化事件交互和历史分页读取；底层磁盘持久化则由官方 DSH JSONL codec 负责，采用官方 V4 编码与 `*.jsonl.zstd` 目录布局。
 - **`coordination.sqlite`**：每个 Runtime home 一份，只保存 locator、mutation journal、checkpoint 与文件修改前快照（preimage），不保存原生对话事件；进程内可选的派生查询索引可随时丢弃，不构成第二份历史数据源。
-- **产品历史与原生历史分离**：Host 的 `sessions.json` 与产品历史服务列表、UI、搜索与产品恢复；两份历史通过明确身份与原生 receipt 对齐，不能互相替代。V2 后台落盘与恢复规则见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+- **产品历史与原生历史分离**：Host 的 [SQLite 元数据](session_architecture.md#session-index)与正文用于列表、UI、搜索与产品恢复；两份历史通过明确身份与原生 receipt 对齐，不能互相替代。V2 后台落盘与恢复规则见 [`session_transcript_v2.md`](session_transcript_v2.md)。
 - **版本边界**：Host 仅接入匹配当前生成契约的 DSH 进程；客户端不内置旧 DSH schema 迁移或自动清理开发数据的逻辑，旧开发数据在写入进程停止后手动清理。
 
 ## 5. 模型、凭据与网络

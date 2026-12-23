@@ -586,7 +586,7 @@ pub struct ImActiveSession {
     #[serde(default)]
     pub metadata_birth_pending: bool,
     /// True after the sidecar has confirmed/created a SessionStore metadata row.
-    /// The router reconciles this cached flag against `sessions.json` on restore
+    /// The router reconciles this cached flag against the session index on restore
     /// and before sidecar wakeup. If an indexed binding no longer exists in the
     /// authoritative index, the peer rotates to a fresh birth-pending session
     /// instead of resurrecting the stale id.
@@ -657,7 +657,7 @@ pub struct PeerSession {
     pub message_count: u32,
     pub metadata_birth_pending: bool,
     /// Router-side evidence that `session_id` has been materialized into
-    /// `sessions.json`. This is a cache, not authority: restore and sidecar
+    /// the session index. This is a cache, not authority: restore and sidecar
     /// wakeup reconcile it against the SessionStore index before reusing an id.
     pub metadata_indexed: bool,
     pub last_active: Instant,

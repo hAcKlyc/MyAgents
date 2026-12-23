@@ -137,7 +137,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 | --- | --- |
 | 用户和 Agent 配置 | `config.json`，各进程按[配置锁协议](./tech_docs/pit_of_success.md#withconfiglock)读改写 |
 | 工作区与 Agent 关联、目录、用途 | `projects.json`，有独立的项目锁。涉及 Agent 默认值和 Project 兼容镜像的变更由同一写入流程协调 |
-| Product Session 元数据与对话记录 | `SessionStore`，旧会话保留原格式，新建和 Fork 目标使用 [V2](./tech_docs/session_transcript_v2.md) |
+| Product Session 元数据与对话记录 | [SQLite 元数据](./tech_docs/session_architecture.md#session-index)由 Rust 宿主激活，Node 与 Rust 共享提交版本。正文由 `SessionStore` 管理，旧会话保留原格式，新建和 Fork 目标使用 [V2](./tech_docs/session_transcript_v2.md) |
 | DSH 原生对话与协调记录 | DSH 官方 JSONL 持久化与 Runtime 协调存储（Host 不直接写原生事件） |
 | Custom MCP OAuth 凭据 | Node `mcp-oauth` 状态存储（Global Sidecar 独占定时刷新，版本号 CAS 防止并发覆盖） |
 | 自动化任务与通知 | Rust `TaskStore` 持久化任务和需恢复的通知投递记录，调度器跟踪当前执行轮次。Cron 仅作兼容入口 |

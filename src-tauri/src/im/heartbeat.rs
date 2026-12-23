@@ -1219,9 +1219,12 @@ mod tests {
         assert_eq!(saved["agents"][0]["primarySessionImBindings"], offline["agents"][0]["primarySessionImBindings"]);
         std::fs::write(data.join("config.json"), config.to_string()).unwrap();
 
-        std::fs::write(data.join("sessions.json"), json!([
-            {"id":"s", "agentDir": dir, "projectId":"p","runtime":"builtin","configSnapshotAt":"2026-01-01" }
-        ]).to_string()).unwrap();
+        crate::session_index::seed(
+            &data,
+            &json!([
+                {"id":"s", "agentDir": dir, "projectId":"p","runtime":"builtin","configSnapshotAt":"2026-01-01" }
+            ]),
+        );
         let (sent, mut received) = mpsc::channel(1);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

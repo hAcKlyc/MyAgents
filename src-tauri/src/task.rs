@@ -2178,7 +2178,7 @@ impl TaskStore {
             task_id,
             body,
             reply_to_comment_id,
-            session_metadata_exists,
+            crate::session_index::exists,
         )
         .await
     }
@@ -2188,7 +2188,7 @@ impl TaskStore {
         task_id: &str,
         body: &str,
         reply_to_comment_id: Option<&str>,
-        session_exists: impl Fn(&str) -> bool,
+        session_exists: impl Fn(&str) -> Result<bool, String>,
     ) -> Result<TaskComment, String> {
         self.ensure_writable()?;
         let body = Self::validate_comment_body(body)?;
@@ -2204,17 +2204,19 @@ impl TaskStore {
                 .conversation_session_id
                 .clone()
         } else {
-            task.session_ids
+            let mut target = None;
+            for id in task
+                .session_ids
                 .iter()
                 .rev()
-                .find(|session_id| session_exists(session_id))
-                .cloned()
-                .or_else(|| {
-                    task.preselected_session_id
-                        .as_ref()
-                        .filter(|session_id| session_exists(session_id))
-                        .cloned()
-                })
+                .chain(task.preselected_session_id.iter())
+            {
+                if session_exists(id)? {
+                    target = Some(id.clone());
+                    break;
+                }
+            }
+            target
         };
         // The persisted file is the linear timeline authority. Millisecond
         // clocks can tie during rapid replies, so advance from the last row to
@@ -5135,7 +5137,7 @@ pub(crate) fn session_metadata_matches_workspace(session_id: &str, workspace_pat
 }
 
 fn session_metadata_exists(session_id: &str) -> bool {
-    crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(session_id).is_some()
+    crate::session_index::exists(session_id).unwrap_or(false)
 }
 
 fn should_cancel_pending_after_transition(

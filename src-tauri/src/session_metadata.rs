@@ -15,7 +15,7 @@ const WATCHER_RESTART_DELAY: Duration = Duration::from_secs(2);
 
 fn sessions_path() -> Result<std::path::PathBuf, String> {
     crate::app_dirs::myagents_data_dir()
-        .map(|dir| dir.join("sessions.json"))
+        .map(|dir| dir.join(crate::session_index::DIRECTORY))
         .ok_or_else(|| "无法定位 MyAgents 数据目录".to_string())
 }
 
@@ -29,11 +29,9 @@ pub(crate) struct SessionWorkspace {
 }
 
 fn persisted_session_row(session_id: &str) -> Option<Value> {
-    let sessions = crate::config_io::read_config_json(&sessions_path().ok()?).ok()?;
-    let session = sessions.as_array()?.iter().find(|row| {
-        row.get("id").and_then(Value::as_str) == Some(session_id)
-    })?;
-    Some(session.clone())
+    crate::session_index::one(&crate::app_dirs::myagents_data_dir()?, session_id)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn persisted_session_workspace(session_id: &str) -> Option<SessionWorkspace> {
@@ -214,19 +212,6 @@ fn read_session_metadata_from(
     agent_dir: Option<String>,
     session_ids: Option<BTreeSet<String>>,
 ) -> Result<Vec<Value>, String> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(format!(
-                "读取 sessions.json 失败：{} ({})",
-                path.display(),
-                e
-            ))
-        }
-    };
-    let sessions: Vec<Value> = serde_json::from_str(crate::utils::bom::strip_bom(&content))
-        .map_err(|e| format!("解析 sessions.json 失败：{} ({})", path.display(), e))?;
     let sessions_dir = path.parent().unwrap_or(Path::new(".")).join("sessions");
     let agent_dir_identity = agent_dir
         .as_deref()
@@ -236,6 +221,25 @@ fn read_session_metadata_from(
         crate::config_io::read_config_json(&path.with_file_name("projects.json")).ok()
     });
 
+    let owners = agent_dir_identity.as_ref().map(|dir| {
+        projects
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| {
+                p["path"]
+                    .as_str()
+                    .is_some_and(|path| crate::cron_task::normalize_path(path) == *dir)
+            })
+            .filter_map(|p| p["id"].as_str())
+            .collect::<Vec<_>>()
+    });
+    let sessions = crate::session_index::list(
+        path.parent().ok_or("Missing data directory")?,
+        session_ids.as_ref(),
+        owners.as_deref(),
+    )?;
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
         if let Some(ids) = &session_ids {
@@ -300,10 +304,6 @@ fn projection_snapshot(sessions: Vec<Value>) -> SessionProjectionSnapshot {
         .collect()
 }
 
-fn read_projection_snapshot() -> Result<SessionProjectionSnapshot, String> {
-    read_session_metadata(None, None).map(projection_snapshot)
-}
-
 /// Return `None` when the visible Session projection is unchanged. `Some([])`
 /// is meaningful: a malformed historical row can change without carrying an
 /// agentDir, in which case the renderer conservatively invalidates all loaded
@@ -365,7 +365,7 @@ fn is_session_projection_path(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if file_name == "sessions.json" {
+    if crate::session_index::is_index_file(path) {
         return true;
     }
     file_name.ends_with(".jsonl")
@@ -380,8 +380,9 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
     let sessions_file = sessions_path()?;
     let data_dir = sessions_file
         .parent()
-        .ok_or_else(|| "sessions.json 缺少父目录".to_string())?
+        .ok_or_else(|| "会话数据库缺少父目录".to_string())?
         .to_path_buf();
+    let _observer = crate::session_index::observer(&data_dir)?;
     let sessions_dir = data_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir)
         .map_err(|error| format!("创建 Session 目录失败：{}", error))?;
@@ -393,10 +394,24 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
         .watch(&sessions_dir, RecursiveMode::NonRecursive)
         .map_err(|error| format!("监听 Session 消息目录失败：{}", error))?;
     debouncer
-        .watch(&data_dir, RecursiveMode::NonRecursive)
-        .map_err(|error| format!("监听 sessions.json 失败：{}", error))?;
+        .watch(&sessions_file, RecursiveMode::NonRecursive)
+        .map_err(|error| format!("监听会话数据库 失败：{}", error))?;
 
-    let mut snapshot = match read_projection_snapshot() {
+    let mut version = None;
+    let mut snapshot = match crate::session_index::changes(&data_dir, None, &Default::default())
+        .map(|changes| {
+            version = Some(changes.version);
+            projection_snapshot(
+                changes
+                    .rows
+                    .into_iter()
+                    .filter(|row| {
+                        crate::session_visibility::is_history_visible_session(row, &sessions_dir)
+                    })
+                    .filter_map(redact_session_metadata)
+                    .collect(),
+            )
+        }) {
         Ok(snapshot) => Some(snapshot),
         Err(error) => {
             // The observer must outlive a corrupt or temporarily unreadable
@@ -431,47 +446,95 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
         );
     }
 
-    for result in rx {
-        let events = match result {
-            Ok(events) => events,
-            Err(errors) => {
-                for error in errors {
-                    ulog_warn!("[session-metadata] watcher event error: {}", error);
+    loop {
+        let mut touched = std::collections::HashSet::new();
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(events)) => {
+                if events.iter().any(|event| event.event.need_rescan()) {
+                    version = None;
+                } else {
+                    let mut relevant = false;
+                    for path in events
+                        .iter()
+                        .flat_map(|e| {
+                            e.event.paths.iter().filter(move |path| {
+                                !crate::session_index::ignore_access(e.event.kind, path)
+                            })
+                        })
+                        .filter(|p| is_session_projection_path(p))
+                    {
+                        relevant = true;
+                        if path.extension().is_some_and(|v| v == "jsonl") {
+                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                                touched.insert(id.to_string());
+                            }
+                        }
+                    }
+                    if !relevant {
+                        continue;
+                    }
                 }
-                continue;
             }
-        };
-        if !events
-            .iter()
-            .flat_map(|event| event.event.paths.iter())
-            .any(|path| is_session_projection_path(path))
-        {
-            continue;
+            Ok(Err(_)) => version = None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-
-        let current = match read_projection_snapshot() {
-            Ok(current) => current,
+        let mut changes = match crate::session_index::changes(&data_dir, version.as_ref(), &touched)
+        {
+            Ok(changes) => changes,
             Err(error) => {
-                // Keep the last good baseline. Atomic SessionStore writes make
-                // this rare; retaining it ensures the next filesystem event
-                // still computes a real delta instead of accepting corruption.
+                version = None;
                 ulog_warn!("[session-metadata] projection read failed: {}", error);
                 continue;
             }
         };
-        let projects = projects_catalog().ok();
-        let change = changed_agent_dirs_from_baseline(snapshot.as_ref(), &current, projects.as_ref());
-        snapshot = Some(current);
-        let Some(agent_dirs) = change else {
+        if changes.selected.as_ref().is_some_and(|ids| ids.is_empty()) {
             continue;
-        };
-
-        if let Err(error) = app_handle.emit(
-            SESSION_METADATA_CHANGED_EVENT,
-            SessionMetadataChangedPayload { agent_dirs },
-        ) {
-            ulog_warn!("[session-metadata] projection event emit failed: {}", error);
         }
+        let current = projection_snapshot(
+            changes
+                .rows
+                .into_iter()
+                .filter(|row| {
+                    crate::session_visibility::is_history_visible_session(row, &sessions_dir)
+                })
+                .filter_map(redact_session_metadata)
+                .collect(),
+        );
+        let previous = changes.selected.as_mut().and_then(|selection| {
+            snapshot.as_ref().map(|old| {
+                selection.include_deleted(old);
+                selection
+                    .touched
+                    .iter()
+                    .filter_map(|id| old.get(id).map(|row| (id.clone(), row.clone())))
+                    .collect()
+            })
+        });
+        let projects = projects_catalog().ok();
+        if let Some(agent_dirs) = changed_agent_dirs_from_baseline(
+            previous.as_ref().or(snapshot.as_ref()),
+            &current,
+            projects.as_ref(),
+        ) {
+            if let Err(error) = app_handle.emit(
+                SESSION_METADATA_CHANGED_EVENT,
+                SessionMetadataChangedPayload { agent_dirs },
+            ) {
+                ulog_warn!("[session-metadata] projection event emit failed: {}", error);
+                version = None;
+                continue;
+            }
+        }
+        if let (Some(ids), Some(old)) = (changes.selected, &mut snapshot) {
+            for id in ids.touched {
+                old.remove(&id);
+            }
+            old.extend(current);
+        } else {
+            snapshot = Some(current);
+        }
+        version = Some(changes.version);
     }
 
     drop(debouncer);
@@ -526,11 +589,11 @@ mod tests {
     #[test]
     fn exact_lookup_finds_moved_session_without_its_workspace_slice() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sessions.json");
+        let path = dir.path().join("sessions.sqlite");
         let moved = json!({"id":"moved", "agentDir":"/work/old", "projectId":"owner"});
         let other = json!({"id":"other", "agentDir":"/work/old"});
         let prepared = json!({"id":"draft", "agentDir":"/work/old", "materializationState":"prepared"});
-        std::fs::write(&path, json!([moved, other, prepared]).to_string()).unwrap();
+        crate::session_index::seed(dir.path(), &json!([moved, other, prepared]));
         std::fs::write(path.with_file_name("projects.json"), json!([
             {"id":"owner", "path":"/work/current"},
         ]).to_string()).unwrap();
@@ -733,7 +796,7 @@ mod tests {
     #[test]
     fn projection_path_matching_is_structural_across_apfs_aliases() {
         assert!(is_session_projection_path(Path::new(
-            "/System/Volumes/Data/Users/alice/.myagents/sessions.json"
+            "/System/Volumes/Data/Users/alice/.myagents/sessions.sqlite/index.db-wal"
         )));
         assert!(is_session_projection_path(Path::new(
             "/System/Volumes/Data/Users/alice/.myagents/sessions/session-1.jsonl"

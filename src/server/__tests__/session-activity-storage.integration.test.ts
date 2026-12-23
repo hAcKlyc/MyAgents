@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { createPublishedSession } from './fixtures/session-store';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ let store: SessionStoreModule;
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'myagents-session-activity-'));
+  createTestIndex(home);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = home;

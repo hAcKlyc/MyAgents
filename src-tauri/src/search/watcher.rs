@@ -12,10 +12,7 @@ use std::time::Duration;
 
 use notify_debouncer_full::{
     new_debouncer,
-    notify::{
-        event::{AccessKind, AccessMode},
-        EventKind, RecommendedWatcher, RecursiveMode,
-    },
+    notify::{RecommendedWatcher, RecursiveMode},
     DebounceEventResult, Debouncer, RecommendedCache,
 };
 
@@ -42,9 +39,14 @@ pub(super) fn subscribe(data: &Path) -> Result<Subscription, String> {
     for dir in [
         data.join("sessions"),
         data.join("sessions-v2"),
-        data.to_owned(),
+        data.join(crate::session_index::DIRECTORY),
     ] {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        if dir
+            .file_name()
+            .is_none_or(|s| s != crate::session_index::DIRECTORY)
+        {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        }
         debouncer
             .watch(&dir, RecursiveMode::NonRecursive)
             .map_err(|e| format!("watch {dir:?}: {e}"))?;
@@ -89,17 +91,6 @@ pub(super) fn spawn_session_watcher(
     }
 }
 
-// Linux reports OPEN for the indexer's own reads. Feeding these back into
-// reconciliation would keep reading the same transcripts indefinitely.
-fn is_read_event(kind: EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Access(
-            AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read)
-        )
-    )
-}
-
 fn watch_batches(
     index: &SessionIndex,
     ready: &AtomicU8,
@@ -111,19 +102,21 @@ fn watch_batches(
     );
     loop {
         index.prune_searches();
-        let result = match rx.recv_timeout(Duration::from_secs(60)) {
+        let result = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Vec::new()),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let started = trace_start();
         let changed = match result {
+            Ok(events) if events.is_empty() => Some(HashSet::new()),
             Ok(events) if events.iter().any(|e| e.event.need_rescan()) => None,
             Ok(events) => {
-                let paths = events
-                    .iter()
-                    .filter(|e| !is_read_event(e.event.kind))
-                    .flat_map(|e| &e.event.paths);
+                let paths = events.iter().flat_map(|e| {
+                    e.event.paths.iter().filter(move |path| {
+                        !crate::session_index::ignore_access(e.event.kind, path)
+                    })
+                });
                 let Some(ids) = changed_files(paths) else {
                     continue;
                 };
@@ -207,7 +200,7 @@ fn changed_files<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<HashSet
             Classified::SessionFile(id) => {
                 changed.insert(id);
             }
-            Classified::SessionsJson => metadata = true,
+            Classified::Metadata => metadata = true,
             Classified::Other => {}
         }
     }
@@ -219,8 +212,8 @@ fn changed_files<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<HashSet
 enum Classified {
     /// A per-session JSONL file: `.../sessions/<id>.jsonl`.
     SessionFile(String),
-    /// The sessions metadata index: `.../sessions.json`.
-    SessionsJson,
+    /// SQLite database or its write-ahead log.
+    Metadata,
     /// Not our concern.
     Other,
 }
@@ -234,10 +227,8 @@ fn classify_path(path: &Path) -> Classified {
         None => return Classified::Other,
     };
 
-    // `.../sessions.json` — parent's file name is irrelevant, we only need
-    // the file name to match exactly.
-    if file_name == "sessions.json" {
-        return Classified::SessionsJson;
+    if crate::session_index::is_index_file(path) {
+        return Classified::Metadata;
     }
 
     // A legacy .json file also conflicts with a V2 binding.
@@ -285,25 +276,33 @@ mod tests {
 
     #[test]
     fn ignores_index_reads_but_keeps_write_notifications() {
-        for access in [
-            AccessKind::Open(AccessMode::Any),
-            AccessKind::Read,
-            AccessKind::Close(AccessMode::Read),
-        ] {
-            assert!(is_read_event(EventKind::Access(access)));
+        use crate::session_index::ignore_access;
+        use notify_debouncer_full::notify::{
+            event::{AccessKind, AccessMode, ModifyKind},
+            EventKind,
+        };
+        let body = Path::new("sessions/a.jsonl");
+        let wal = Path::new("sessions.sqlite/index.db-wal");
+        for path in [body, wal] {
+            for access in [
+                AccessKind::Open(AccessMode::Any),
+                AccessKind::Read,
+                AccessKind::Close(AccessMode::Read),
+            ] {
+                assert!(ignore_access(EventKind::Access(access), path));
+            }
+            assert!(!ignore_access(EventKind::Modify(ModifyKind::Any), path));
         }
-        assert!(!is_read_event(EventKind::Access(AccessKind::Close(
-            AccessMode::Write
-        ))));
-        assert!(!is_read_event(EventKind::Modify(
-            notify_debouncer_full::notify::event::ModifyKind::Any
-        )));
+        let close = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        assert!(ignore_access(close, wal));
+        assert!(ignore_access(close, Path::new("sessions.sqlite/index.db")));
+        assert!(!ignore_access(close, body));
     }
 
     #[test]
     fn metadata_alone_requests_a_diff_and_file_events_coalesce() {
         let paths = [
-            PathBuf::from("/data/sessions.json"),
+            PathBuf::from("/data/sessions.sqlite/index.db-wal"),
             PathBuf::from("/data/sessions-v2/a.jsonl"),
             PathBuf::from("/data/sessions/a.jsonl"),
         ];
@@ -323,13 +322,12 @@ mod tests {
         let files = data.join("sessions");
         std::fs::create_dir(&files).unwrap();
         let path = files.join("legacy.jsonl");
-        let metadata = data.join("sessions.json");
+        let metadata = data.join("sessions.sqlite/index.db-wal");
         let write_meta = |title: &str| {
-            std::fs::write(
-                &metadata,
-                json!([{"id":"legacy","title":title,"agentDir":"/workspace"}]).to_string(),
-            )
-            .unwrap();
+            crate::session_index::seed(
+                data,
+                &json!([{"id":"legacy","title":title,"agentDir":"/workspace"}]),
+            );
         };
         let message = |text: &str| json!({"id":"1","role":"user","content":text}).to_string();
         write_meta("beforetitle");
@@ -360,10 +358,13 @@ mod tests {
         tick(vec![path.clone(), path.clone()]);
         assert_eq!(index.search("bodybefore", 20).unwrap().total_count, 0);
         assert_eq!(index.search("bodynewest", 20).unwrap().total_count, 1);
-        std::fs::write(&metadata, "invalid").unwrap();
+        let identity = data.join("sessions.sqlite/identity");
+        let valid = std::fs::read(&identity).unwrap();
+        std::fs::write(&identity, "invalid").unwrap();
         std::fs::write(&path, message("afterfailure")).unwrap();
         tick(vec![path]);
         assert_eq!(ready.load(Ordering::Acquire), 2);
+        std::fs::write(&identity, valid).unwrap();
         write_meta("beforetitle");
         tick(vec![metadata.clone()]);
         assert_eq!(ready.load(Ordering::Acquire), 1);

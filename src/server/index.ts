@@ -631,7 +631,7 @@ import {
   getSessionData,
   getSessionDataFromMetadata,
   getSessionMetadata,
-  getSessionsByAgentDir,
+  listStoredSessions,
   isHistoryVisibleSession,
   listSessionUserTags,
   mutateGlobalSessionUserTag,
@@ -3937,18 +3937,15 @@ async function main() {
       if (pathname === '/sessions' && request.method === 'GET') {
         try {
           const agentDirParam = url.searchParams.get('agentDir');
-          const sessions = agentDirParam
-            ? getSessionsByAgentDir(agentDirParam)
-            : getAllSessionMetadata();
+          const requested = [...new Set(url.searchParams.getAll('sessionId'))];
+          const sessions = listStoredSessions(agentDirParam, requested.length ? requested : undefined);
           // Apply the shared client projection (credential redaction + wire stats names).
-          const requested = new Set(url.searchParams.getAll('sessionId'));
           const safeSessions = [];
           for (const session of sessions) {
-            if (requested.size && !requested.has(session.id)) continue;
             if (!isHistoryVisibleSession(session)) continue;
             // Exact reads match Rust metadata projection. Repairing a list
             // preview can require loading an entire external transcript.
-            safeSessions.push(toClientSessionMetadata(requested.size ? session : await normalizeSessionListPreview(session)));
+            safeSessions.push(toClientSessionMetadata(requested.length ? session : await normalizeSessionListPreview(session)));
           }
           return jsonResponse({ success: true, sessions: safeSessions });
         } catch (error) {
@@ -12213,10 +12210,11 @@ description: >
             const { migrateAgentRuntimePreferences } = await import(
               './migrations/migrate-runtime-bindings'
             );
-            const { migrateSessionRuntimeBindings } = await import(
+            const { migrateSessionRuntimeBindings, resumeSessionRemovals } = await import(
               './SessionStore'
             );
             const agentResult = await migrateAgentRuntimePreferences();
+            await resumeSessionRemovals();
             const sessionResult = await migrateSessionRuntimeBindings();
             console.log(
               `[migration] Runtime bindings: agents=${agentResult.migratedAgents} incompatibleAgents=${agentResult.incompatibleAgentIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,

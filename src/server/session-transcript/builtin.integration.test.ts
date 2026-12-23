@@ -1,3 +1,5 @@
+import { insertLegacyRow } from '../__tests__/fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -252,6 +254,7 @@ beforeEach(async () => {
   notificationReceipts = false;
   applyFlagSettings.mockReset().mockResolvedValue(undefined);
   state.home = await mkdtemp(join(tmpdir(), 'myagents-builtin-v2-'));
+  createTestIndex(state.home);
   state.events.length = 0;
   state.failProductIo = false;
   state.queryExitGate = null;
@@ -660,7 +663,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const sessionId = randomUUID();
-    if (format === 'v1') await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+    if (format === 'v1') await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
       createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
     state.failProductIo = format === 'v2';
     state.toolFrames = true;
@@ -694,7 +697,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const id = randomUUID();
-    await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
+    await insertLegacyRow({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
     await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
     let finish!: (outcome: TurnTerminalOutcome) => void;
     const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
@@ -784,7 +787,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const legacySessionId = 'legacy-non-uuid-session';
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       id: legacySessionId,
       agentDir: workspace,
       title: 'legacy',
@@ -815,7 +818,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const legacySessionId = 'legacy-cold-reload-session';
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       id: legacySessionId,
       agentDir: workspace,
       title: 'legacy',
@@ -1320,7 +1323,7 @@ it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinar
   await mkdir(workspace);
   const meta = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
     : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
-  if (format === 'v1') await store.saveSessionMetadata(meta);
+  if (format === 'v1') await insertLegacyRow(meta);
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
   const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
   const sent = await engine.sendDesktopMessage({ sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' }, text: 'original question' });
@@ -1601,7 +1604,7 @@ it.each([
   await mkdir(workspace);
   const id = randomUUID();
   if (format === 'v2') await store.createSession(workspace, { runtime: 'builtin', id });
-  else await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin', sdkSessionId: id });
+  else await insertLegacyRow({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin', sdkSessionId: id });
   const snapshot = await store.loadSessionTranscript(id);
   expect(await store.appendSessionMessages(id, snapshot.cursor, [
     { id: 'u1', role: 'user', content: 'prior', timestamp: 't', sdkUuid: 'native-user' },
@@ -2484,7 +2487,7 @@ it.each([
   await mkdir(workspace);
   const metadata = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
     : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
-  if (format === 'v1') await store.saveSessionMetadata(metadata);
+  if (format === 'v1') await insertLegacyRow(metadata);
   await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
   const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
     undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
@@ -3218,7 +3221,7 @@ it('counts the first tool of a boundary-consumed legacy turn before async plan p
   const workspace = join(state.home, 'legacy-boundary-accounting');
   await mkdir(workspace);
   const sessionId = randomUUID();
-  await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+  await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
     createdAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(), runtime: 'builtin' });
   state.queuedFollowup = true;
   state.protocolFrames = [

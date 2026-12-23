@@ -152,11 +152,15 @@ pub async fn cmd_new_desktop_session<R: Runtime>(
 pub(crate) fn session_exists_for_continuation(
     manager: &ManagedSidecarManager,
     session_id: &str,
-) -> bool {
-    manager
+) -> Result<bool, String> {
+    if manager
         .lock()
-        .is_ok_and(|state| state.session_has_owners(session_id))
-        || resolve_session_runtime_identity_full(session_id).is_some()
+        .map_err(|_| "Session manager unavailable")?
+        .session_has_owners(session_id)
+    {
+        return Ok(true);
+    }
+    crate::session_index::exists(session_id)
 }
 
 async fn has_non_tab_session_owner(
@@ -506,7 +510,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
     let owner_for_trace = format!("{:?}", owner);
     // One decision snapshot per attempt. Never reopen the metadata index
     // under the manager lock merely to test for an unpublished birth.
-    let persisted = resolve_session_runtime_identity_full(session_id);
+    let persisted = resolve_session_runtime_identity_full(session_id)?;
     let use_retained = runtime_override.is_none() && persisted.is_none();
     let mut expected_runtime_identity = resolve_expected_runtime_identity(
         persisted,

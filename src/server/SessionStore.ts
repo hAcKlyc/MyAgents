@@ -4,7 +4,7 @@ import { normalizeMcpSelection, normalizeMcpSelectionField } from '../shared/mcp
  *
  * Storage structure:
  * ~/.myagents/
- * ├── sessions.json          # Array of SessionMetadata (index)
+ * ├── sessions.sqlite/       # Activated metadata database
  * └── sessions/
  *     ├── {session-id}.jsonl  # Messages in JSONL format (append-only)
  *     └── ...
@@ -50,7 +50,7 @@ import {
     type RegisteredAgentSessionOrigin,
     type SessionOrigin,
 } from '../shared/session-origin';
-import { stripBom } from '../shared/utils';
+import { pendingRemovals, readMetadata, writeMetadata, type RemovalScope, type MetadataTransaction } from './session-index';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import { ensureDirSync } from './utils/fs-utils';
 import { withFileLock } from './utils/file-lock';
@@ -61,12 +61,11 @@ import { normalizeSessionRuntimeIdentity, resolveBuiltinSdkSessionId } from './u
 import { deriveTurnSummary, lastUserHeartbeatAckLimit, resolveLastVisibleTurnPreview } from './utils/session-message-preview';
 
 const MYAGENTS_DIR = join(homedir(), '.myagents');
-const SESSIONS_FILE = join(MYAGENTS_DIR, 'sessions.json');
+
 const SESSIONS_DIR = join(MYAGENTS_DIR, 'sessions');
 const SESSIONS_V2_DIR = join(MYAGENTS_DIR, 'sessions-v2');
 const ATTACHMENTS_DIR = join(MYAGENTS_DIR, 'attachments');
-const SESSIONS_TMP_FILE = join(MYAGENTS_DIR, 'sessions.json.tmp');
-const SESSIONS_LOCK_FILE = join(MYAGENTS_DIR, 'sessions.lock');
+
 const SESSIONS_LOCK_DIR = join(MYAGENTS_DIR, 'session-locks');
 const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
@@ -115,12 +114,9 @@ async function publishV2Metadata(
     metadata: SessionMetadata, patch: Partial<SessionMetadata>, birth: boolean, committed?: TranscriptCommitTarget,
     forkSourceSessionId?: string,
 ): Promise<SessionMetadata> {
-    return withSessionsLock(async () => {
-        let all: SessionMetadata[];
-        try { all = parseSessionsIndex(await asyncFs.readFile(SESSIONS_FILE, 'utf8')); } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            all = [];
-        }
+    return writeMetadata(tx => {
+        const all = tx.select(forkSourceSessionId ? [metadata.id, forkSourceSessionId] : [metadata.id]).map(normalizePersistedSessionMetadata);
+
         const index = all.findIndex(row => row.id === metadata.id);
         const existing = all[index];
         if ((!existing && !birth) || (existing && (existing.transcriptFormat !== 2
@@ -149,12 +145,8 @@ async function publishV2Metadata(
             relatedWorkspacePaths: existing.relatedWorkspacePaths,
         } : forkSource ? inheritForkWorkspace(metadata, forkSource) : metadata;
         if (index < 0) all.push(updated); else all[index] = updated;
-        await asyncFs.mkdir(MYAGENTS_DIR, { recursive: true });
-        const file = await asyncFs.open(SESSIONS_TMP_FILE, 'w');
-        try { await file.writeFile(JSON.stringify(all, null, 2), 'utf8'); await file.sync(); }
-        finally { await file.close(); }
-        await asyncFs.rename(SESSIONS_TMP_FILE, SESSIONS_FILE);
-        await syncTranscriptDirectory(MYAGENTS_DIR);
+        tx.save(all);
+
         return updated;
     });
 }
@@ -189,8 +181,8 @@ function createActiveTranscript(metadata: SessionMetadata, birth: boolean, decod
         withLock: run => withSessionFileLock(metadata.id, run), publishMetadata: publishV2Metadata,
         contentBoundMetadataKeys: ['lastTurnPreview', 'recentUserQueries', ...(sessionUsesDsh(metadata) ? DSH_EXECUTION_METADATA_KEYS : [])],
         prepareReplacement: sessionUsesDsh(metadata) ? async (source, target) => {
-            await withSessionsLock(async () => {
-                const rows = readSessionsIndexForWrite();
+            await writeMetadata(tx => {
+                const rows = tx.select([metadata.id]).map(normalizePersistedSessionMetadata);
                 const index = rows.findIndex(row => row.id === metadata.id);
                 const row = rows[index];
                 const intent = row?.pendingDshMutation;
@@ -199,7 +191,7 @@ function createActiveTranscript(metadata: SessionMetadata, birth: boolean, decod
                     format: 2, sourceGeneration: source.generation,
                     targetGeneration: target.generation, targetRevision: target.revision,
                 } } };
-                atomicWriteSessionsFile(JSON.stringify(rows, null, 2));
+                tx.save(rows);
             });
         } : undefined,
         publishMutationIntent: async (source, intent) => {
@@ -353,56 +345,11 @@ export type SessionTranscriptSnapshot = Readonly<{
     hasMalformedRows: boolean;
 }>;
 
-class CorruptSessionsIndexError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = 'CorruptSessionsIndexError';
-    }
-}
-
 class MalformedSessionTranscriptError extends Error {
     constructor(sessionId: string) {
         super(`Session ${sessionId} contains malformed JSONL rows`);
         this.name = 'MalformedSessionTranscriptError';
     }
-}
-
-function isSessionMetadataLike(entry: unknown): entry is SessionMetadata {
-    return Boolean(
-        entry &&
-        typeof entry === 'object' &&
-        typeof (entry as { id?: unknown }).id === 'string'
-    );
-}
-
-function dedupeSessionMetadata(sessions: SessionMetadata[]): SessionMetadata[] {
-    const byId = new Map<string, SessionMetadata>();
-    for (const session of sessions) {
-        byId.set(session.id, session);
-    }
-    return [...byId.values()];
-}
-
-/**
- * File locking for sessions.json + per-session JSONL concurrent access safety.
- *
- * Pattern 5 §5.4 invariant: no synchronous event-loop blocking. We use the
- * shared async {@link withFileLock} helper (atomic mkdir lock, polled with
- * setTimeout — never Atomics.wait, never busy-spin). This forces all writer
- * paths in SessionStore to be async, and callers cascade `await` accordingly.
- *
- * Stale-recovery rules (delegated to withFileLock):
- *   - valid Node/Rust owner with a confirmed-dead PID → break immediately.
- *   - valid live or liveness-unknown process owner → retain regardless of age.
- *   - missing, renderer, or malformed owner → break only after LOCK_STALE_MS.
- *
- * Lock hold time is ~1ms per call (single append + sessions.json stats update).
- */
-async function withSessionsLock<T>(fn: () => Promise<T>): Promise<T> {
-    return withFileLock(
-        { lockPath: SESSIONS_LOCK_FILE, timeoutMs: LOCK_TIMEOUT_MS, staleMs: LOCK_STALE_MS },
-        fn,
-    );
 }
 
 /**
@@ -431,209 +378,11 @@ async function withSessionFileLocks<T>(sessionIds: string[], fn: () => Promise<T
     return acquireNext(0);
 }
 
-/**
- * Atomic write: write to tmp file then rename.
- * Prevents data loss from partial writes (process crash / power loss during writeFileSync).
- * rename() is atomic on POSIX (macOS/Linux) and near-atomic on Windows (NTFS MoveFileEx).
- */
-function atomicWriteSessionsFile(content: string): void {
-    const start = nowMs();
-    writeFileSync(SESSIONS_TMP_FILE, content, 'utf-8');
-    renameSync(SESSIONS_TMP_FILE, SESSIONS_FILE);
-    emitPerfTrace({
-        trace: 'storage_io',
-        phase: 'sessions_metadata_write',
-        durationMs: elapsedMs(start),
-        sizeBytes: Buffer.byteLength(content, 'utf-8'),
-        status: 'ok',
-    });
-}
-
 /** Session-owned compatibility; never consults current Agent defaults. */
 function normalizePersistedSessionMetadata(session: SessionMetadata): SessionMetadata {
     const normalized = normalizeSessionRuntimeIdentity(session);
     normalizeMcpSelectionField(normalized);
     return normalized;
-}
-
-function parseSessionsIndexRaw(content: string): SessionMetadata[] {
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(stripBom(content));
-    } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new CorruptSessionsIndexError(`sessions.json is not valid JSON: ${detail}`);
-    }
-
-    if (!Array.isArray(parsed)) {
-        throw new CorruptSessionsIndexError('sessions.json must contain a SessionMetadata array.');
-    }
-
-    const malformedIndex = parsed.findIndex(entry => !isSessionMetadataLike(entry));
-    if (malformedIndex >= 0) {
-        throw new CorruptSessionsIndexError(`sessions.json entry at index ${malformedIndex} is not valid SessionMetadata.`);
-    }
-
-    return parsed as SessionMetadata[];
-}
-
-function parseSessionsIndex(content: string): SessionMetadata[] {
-    return parseSessionsIndexRaw(content).map(normalizePersistedSessionMetadata);
-}
-
-function extractCompleteSessionMetadataObjects(content: string): SessionMetadata[] {
-    const sessions: SessionMetadata[] = [];
-    const text = stripBom(content);
-    let depth = 0;
-    let objectStart = -1;
-    let inString = false;
-    let escaped = false;
-
-    for (let i = 0; i < text.length; i++) {
-        const char = text[i];
-
-        if (inString) {
-            if (escaped) {
-                escaped = false;
-            } else if (char === '\\') {
-                escaped = true;
-            } else if (char === '"') {
-                inString = false;
-            }
-            continue;
-        }
-
-        if (char === '"') {
-            inString = true;
-            continue;
-        }
-
-        if (char === '{') {
-            if (depth === 0) {
-                objectStart = i;
-            }
-            depth++;
-            continue;
-        }
-
-        if (char === '}' && depth > 0) {
-            depth--;
-            if (depth === 0 && objectStart >= 0) {
-                const candidate = text.slice(objectStart, i + 1);
-                objectStart = -1;
-                try {
-                    const parsed = JSON.parse(candidate) as unknown;
-                    if (isSessionMetadataLike(parsed)) {
-                        sessions.push(parsed);
-                    }
-                } catch {
-                    // Ignore this object; recovery is best-effort and never
-                    // mutates the original corrupt file before it is backed up.
-                }
-            }
-        }
-    }
-
-    return sessions;
-}
-
-function recoverSessionsIndexFromContent(content: string): SessionMetadata[] {
-    try {
-        const parsed = JSON.parse(stripBom(content)) as unknown;
-        if (Array.isArray(parsed)) {
-            return dedupeSessionMetadata(parsed.filter(isSessionMetadataLike).map(normalizePersistedSessionMetadata));
-        }
-    } catch {
-        // Fall through to structural scan for truncated or partially written JSON.
-    }
-
-    return dedupeSessionMetadata(
-        extractCompleteSessionMetadataObjects(content).map(normalizePersistedSessionMetadata),
-    );
-}
-
-function readTmpSessionsIndexStrict(): SessionMetadata[] | null {
-    if (!existsSync(SESSIONS_TMP_FILE)) {
-        return null;
-    }
-
-    try {
-        if (existsSync(SESSIONS_FILE)) {
-            const tmpStat = statSync(SESSIONS_TMP_FILE);
-            const mainStat = statSync(SESSIONS_FILE);
-            if (tmpStat.mtimeMs < mainStat.mtimeMs) {
-                console.warn('[SessionStore] Ignoring stale sessions.json.tmp during corrupt-index recovery.');
-                return null;
-            }
-        }
-        return parseSessionsIndex(readFileSync(SESSIONS_TMP_FILE, 'utf-8'));
-    } catch (error) {
-        console.warn('[SessionStore] Ignoring invalid sessions.json.tmp during corrupt-index recovery:', error);
-        return null;
-    }
-}
-
-function recoverSessionsIndexCandidates(): SessionMetadata[] {
-    const corruptContent = existsSync(SESSIONS_FILE) ? readFileSync(SESSIONS_FILE, 'utf-8') : '';
-    let recovered = recoverSessionsIndexFromContent(corruptContent);
-    const tmpSessions = readTmpSessionsIndexStrict();
-    if (tmpSessions && tmpSessions.length > 0) {
-        recovered = tmpSessions;
-    }
-    return recovered;
-}
-
-function createCorruptBackupPath(): string {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const base = join(MYAGENTS_DIR, `sessions.json.corrupt-${stamp}`);
-    if (!existsSync(base)) {
-        return base;
-    }
-
-    for (let i = 1; i < 1000; i++) {
-        const candidate = `${base}-${i}`;
-        if (!existsSync(candidate)) {
-            return candidate;
-        }
-    }
-
-    throw new Error('[SessionStore] Cannot allocate a unique sessions.json corrupt backup path.');
-}
-
-function readSessionsIndexStrict(): SessionMetadata[] {
-    if (!existsSync(SESSIONS_FILE)) {
-        return [];
-    }
-
-    return parseSessionsIndex(readFileSync(SESSIONS_FILE, 'utf-8'));
-}
-
-function backupCorruptSessionsIndex(error: CorruptSessionsIndexError): string {
-    const backupPath = createCorruptBackupPath();
-    try {
-        renameSync(SESSIONS_FILE, backupPath);
-    } catch (renameError) {
-        const detail = renameError instanceof Error ? renameError.message : String(renameError);
-        throw new Error(`[SessionStore] Cannot recover corrupt sessions.json (${error.message}); failed to move it aside: ${detail}`);
-    }
-    console.error(`[SessionStore] sessions.json was corrupt and has been moved to ${backupPath}. Cause: ${error.message}`);
-    return backupPath;
-}
-
-function readSessionsIndexForWrite(): SessionMetadata[] {
-    try {
-        return readSessionsIndexStrict();
-    } catch (error) {
-        if (error instanceof CorruptSessionsIndexError) {
-            const recovered = recoverSessionsIndexCandidates();
-            const backupPath = backupCorruptSessionsIndex(error);
-            atomicWriteSessionsFile(JSON.stringify(recovered, null, 2));
-            console.error(`[SessionStore] Recovered ${recovered.length} session metadata entries while repairing sessions.json. Backup: ${backupPath}`);
-            return recovered;
-        }
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new Error(`[SessionStore] Failed to read sessions.json for write: ${detail}`);
-    }
 }
 
 /**
@@ -805,18 +554,27 @@ function readSessionMessagesForMutation(sessionId: string): SessionMessage[] {
     return [];
 }
 
-function atomicRewriteSessionMessages(sessionId: string, messages: SessionMessage[]): void {
+function stageSessionMessages(sessionId: string, messages: SessionMessage[]): string {
     const filePath = getSessionFilePath(sessionId);
     const tempPath = `${filePath}.rewind-${process.pid}.tmp`;
     const content = messages.map(message => JSON.stringify(message)).join('\n')
         + (messages.length > 0 ? '\n' : '');
     try {
-        writeFileSync(tempPath, content, 'utf-8');
-        renameSync(tempPath, filePath);
+        writeFileSync(tempPath, content, { encoding: 'utf-8', flush: true });
+        return tempPath;
     } catch (error) {
         try {
             if (existsSync(tempPath)) unlinkSync(tempPath);
         } catch { /* best-effort temp cleanup */ }
+        throw error;
+    }
+}
+
+function atomicRewriteSessionMessages(sessionId: string, messages: SessionMessage[]): void {
+    const staged = stageSessionMessages(sessionId, messages);
+    try { renameSync(staged, getSessionFilePath(sessionId)); }
+    catch (error) {
+        try { unlinkSync(staged); } catch { /* best effort */ }
         throw error;
     }
 }
@@ -963,17 +721,7 @@ function migrateToJsonl(sessionId: string): SessionMessage[] {
  * Read all session metadata
  */
 export function getAllSessionMetadata(): SessionMetadata[] {
-    try {
-        return readSessionsIndexStrict();
-    } catch (error) {
-        if (error instanceof CorruptSessionsIndexError) {
-            const recovered = recoverSessionsIndexCandidates();
-            console.error(`[SessionStore] sessions.json is corrupt; returning ${recovered.length} recoverable session metadata entries. Next metadata write will move the corrupt file aside and rewrite a repaired index. Cause: ${error.message}`);
-            return recovered;
-        }
-        console.error('[SessionStore] Failed to read sessions.json:', error);
-        return [];
-    }
+    return readMetadata('all').map(normalizePersistedSessionMetadata);
 }
 
 export type SessionUserTagMutationFailureReason =
@@ -1019,11 +767,11 @@ function sessionUserTagSummaries(sessions: readonly SessionMetadata[]): SessionU
 
 /** Read-only global catalog projection. Assignments remain the sole authority. */
 export function listSessionUserTags(): SessionUserTagSummary[] {
-    return sessionUserTagSummaries(getAllSessionMetadata());
+    return sessionUserTagSummaries(readMetadata({ tagged: undefined }));
 }
 
 /**
- * Apply one idempotent assignment intent against a fresh sessions.json
+ * Apply one idempotent assignment intent against a fresh session index
  * snapshot. The Renderer never submits a replacement userTags array.
  */
 export async function mutateSessionUserTag(
@@ -1037,8 +785,8 @@ export async function mutateSessionUserTag(
 
     ensureStorageDir();
     try {
-        return await withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        return await writeMetadata(tx => {
+            const all = tx.select({ tagged: sessionId }).map(normalizePersistedSessionMetadata);
             const index = all.findIndex((session) => session.id === sessionId);
             if (index < 0) {
                 return { ok: false, reason: 'session-not-found', error: 'Session not found.' };
@@ -1073,7 +821,7 @@ export async function mutateSessionUserTag(
             const updated = replaceSessionUserTags(current, nextTags);
             if (changed) {
                 all[index] = updated;
-                atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+                tx.save(all);
             }
             return {
                 ok: true,
@@ -1092,7 +840,7 @@ export async function mutateSessionUserTag(
     }
 }
 
-/** Rename/merge/delete one global name in a single sessions.json commit. */
+/** Rename/merge/delete one global name in a single session index commit. */
 export async function mutateGlobalSessionUserTag(
     mutation: GlobalSessionUserTagMutation,
     focusSessionId?: string,
@@ -1110,8 +858,8 @@ export async function mutateGlobalSessionUserTag(
 
     ensureStorageDir();
     try {
-        return await withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        return await writeMetadata(tx => {
+            const all = tx.select({ tagged: focusSessionId }).map(normalizePersistedSessionMetadata);
             const summaries = sessionUserTagSummaries(all);
             const canonicalSource = summaries.find((summary) => summary.name.toLowerCase() === source.tag.identity);
             if (!canonicalSource) {
@@ -1184,7 +932,7 @@ export async function mutateGlobalSessionUserTag(
             if (affectedSessionCount === 0) {
                 return { ok: false, reason: 'conflict', error: 'Tag assignments changed before the operation committed.' };
             }
-            atomicWriteSessionsFile(JSON.stringify(nextAll, null, 2));
+            tx.save(nextAll);
             const focusSession = focusSessionId
                 ? nextAll.find((session) => session.id === focusSessionId)
                 : undefined;
@@ -1208,12 +956,16 @@ export async function mutateGlobalSessionUserTag(
 /**
  * Get sessions for a specific agent directory
  */
-export function getSessionsByAgentDir(agentDir: string): SessionMetadata[] {
-    const all = getAllSessionMetadata();
+/** HTTP fallback mirrors Rust's committed rows. Limit SQL by ID before
+ * checking workspace ownership, visibility and redacting the result. */
+export function listStoredSessions(agentDir: string | null, requested?: readonly string[]): SessionMetadata[] {
+    if (!agentDir) return requested ? readMetadata(requested).map(normalizePersistedSessionMetadata) : getAllSessionMetadata();
     const projects = new Map(loadProjects().map(project => [project.id, project.path]));
+    const ids = [...projects].filter(([, path]) => workspacePathsEqual(path, agentDir)).map(([id]) => id);
+    const all = readMetadata(requested ?? { projects: ids }).map(normalizePersistedSessionMetadata);
     return all
         // #320 family: session agentDir and the caller's path come from
-        // different stores (sessions.json vs projects.json/config) — on
+        // different stores (session index vs projects.json/config) — on
         // Windows they disagree on separators/drive case, so raw === drops
         // every session. Compare on the canonical identity.
         .filter(s => s.origin?.kind !== 'registered-agent'
@@ -1224,14 +976,14 @@ export function getSessionsByAgentDir(agentDir: string): SessionMetadata[] {
 /** Pin legacy history before the Project releases its exclusive path claim. */
 export async function bindLegacyWorkspaceSessions(projectId: string | null, agentDir: string): Promise<void> {
     ensureStorageDir();
-    await withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    await writeMetadata(tx => {
+        const all = tx.select('legacy').map(normalizePersistedSessionMetadata);
         const eligible = all.filter(session => session.projectId === undefined
             && workspacePathsEqual(session.agentDir, agentDir)
             && session.origin?.kind !== 'registered-agent');
         if (eligible.length === 0) return;
         for (const session of eligible) session.projectId = projectId;
-        atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+        tx.save(all);
     });
 }
 
@@ -1239,14 +991,14 @@ export async function bindLegacyWorkspaceSessions(projectId: string | null, agen
  * Get session metadata by ID
  */
 export function getSessionMetadata(sessionId: string): SessionMetadata | null {
-    return resolveSessionMetadata(sessionId, () => getAllSessionMetadata().find(row => row.id === sessionId));
+    return resolveSessionMetadata(sessionId, () => readMetadata([sessionId]).map(normalizePersistedSessionMetadata)[0]);
 }
 
 export function getSessionMetadataBatch(sessionIds: readonly string[]): SessionMetadata[] {
     const requested = new Set(sessionIds);
     if (!requested.size) return [];
     const rows = new Map<string, SessionMetadata>();
-    for (const row of getAllSessionMetadata()) {
+    for (const row of readMetadata([...requested]).map(normalizePersistedSessionMetadata)) {
         if (requested.has(row.id) && !rows.has(row.id)) rows.set(row.id, row);
     }
     const selected: SessionMetadata[] = [];
@@ -1313,13 +1065,13 @@ export async function ensureRegisteredAgentSessionOrigin(
         return result;
     }
     ensureStorageDir();
-    return withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    return writeMetadata(tx => {
+        const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
         const index = all.findIndex(session => session.id === sessionId);
         const result = checkRegisteredAgentSessionOrigin(all[index], expected);
         if (result.success && result.adoptedLegacyOrigin) {
             all[index] = { ...all[index], origin: expected };
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
         }
         return result;
     });
@@ -1366,8 +1118,8 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
     }
     ensureStorageDir();
 
-    await withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    await writeMetadata(tx => {
+        const all = tx.select([session.id]).map(normalizePersistedSessionMetadata);
 
         const index = all.findIndex(s => s.id === session.id);
 
@@ -1383,19 +1135,23 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             }
             // Full metadata callers do not own input settlement. A stale
             // snapshot must neither erase a pending intent nor resurrect one.
+            // V1 callers update native identity and fork state. Presentation,
+            // accounting and input journals belong to separate transactions.
             all[index] = {
-                ...session, projectId: current.projectId, relatedWorkspacePaths: current.relatedWorkspacePaths,
-                workerOrigin: current.workerOrigin,
-                pendingDshInputs: current.pendingDshInputs,
+                ...current,
+                sdkSessionId: session.sdkSessionId,
+                unifiedSession: session.unifiedSession,
+                runtimeSessionId: session.runtimeSessionId,
+                forkFrom: session.forkFrom,
             };
         } else {
-            all.push(session);
+            throw new TranscriptStorageError('invalid-history', 'A legacy save cannot recreate a deleted session');
         }
 
         try {
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
         } catch (error) {
-            console.error('[SessionStore] Failed to write sessions.json:', error);
+            console.error('[SessionStore] Failed to write session index:', error);
             throw error;
         }
     });
@@ -1408,17 +1164,10 @@ export async function migrateSessionRuntimeBindings(): Promise<{
     ensureStorageDir();
     let migratedSessions = 0;
     let incompatibleSessions = 0;
-    await withSessionsLock(async () => {
-        let raw: unknown = [];
-        if (existsSync(SESSIONS_FILE)) {
-            try {
-                raw = JSON.parse(stripBom(readFileSync(SESSIONS_FILE, 'utf-8'))) as unknown;
-            } catch {
-                // readSessionsIndexForWrite owns corrupt-index recovery below.
-            }
-        }
-        const rawRows = Array.isArray(raw) ? raw : [];
-        const sessions = readSessionsIndexForWrite();
+    await writeMetadata(tx => {
+        const rawRows = tx.select('all');
+        const sessions = rawRows.map(row => normalizePersistedSessionMetadata({ ...row }));
+
         for (let index = 0; index < sessions.length; index += 1) {
             const before = rawRows[index] as { runtimeBinding?: unknown; runtimeBindingCompatibility?: unknown } | undefined;
             const after = sessions[index];
@@ -1432,7 +1181,7 @@ export async function migrateSessionRuntimeBindings(): Promise<{
             }
         }
         if (JSON.stringify(rawRows) !== JSON.stringify(sessions)) {
-            atomicWriteSessionsFile(JSON.stringify(sessions, null, 2));
+            tx.save(sessions);
         }
     });
     return { migratedSessions, incompatibleSessions };
@@ -1459,6 +1208,42 @@ function rejectSessionDeletion(
     return { deleted: false, reason };
 }
 
+/** Called under the same session file lock on the initial attempt and retry.
+ * The committed reservation prevents the name being reused until cleanup ends. */
+async function finishSessionRemoval(id: string): Promise<void> {
+    try {
+        if (!isValidProductSessionId(id)) throw new Error('Invalid session removal');
+        const pending = pendingRemovals(id)[0];
+        if (!pending || pending.id !== id || readMetadata([id]).length) return;
+        if (pending.scope === 'legacy' || pending.scope === 'all') {
+            await asyncFs.rm(getSessionFilePath(id), { force: true });
+            await asyncFs.rm(getLegacySessionFilePath(id), { force: true });
+            if (existsSync(SESSIONS_DIR)) await syncTranscriptDirectory(SESSIONS_DIR);
+        }
+        if (pending.scope !== 'legacy') {
+            await asyncFs.rm(getV2SessionFilePath(id), { force: true });
+            if (existsSync(SESSIONS_V2_DIR)) await syncTranscriptDirectory(SESSIONS_V2_DIR);
+        }
+        if (pending.scope === 'all' || pending.scope === 'fork') await discardForkAttachments(id);
+        await writeMetadata(tx => tx.finishRemoval(id));
+    } catch (error) {
+        console.warn('[SessionStore] Committed removal will resume on startup', error);
+    }
+}
+
+function removeAfterCommit(tx: MetadataTransaction, id: string, scope: RemovalScope): void {
+    tx.reserveRemoval(id, scope);
+    tx.afterCommit(() => finishSessionRemoval(id));
+}
+
+export async function resumeSessionRemovals(): Promise<void> {
+    for (const { id } of pendingRemovals()) {
+        if (!isValidProductSessionId(id)) throw new Error('Invalid pending removal');
+        await withSessionFileLock(id, () => finishSessionRemoval(id)).catch(error =>
+            console.warn('[SessionStore] Session removal still locked', error));
+    }
+}
+
 /**
  * Delete session metadata and data for one of the explicitly supported
  * lifecycle transitions. The intent is validated while both the per-session
@@ -1478,6 +1263,7 @@ export async function deleteSession(
 async function deleteSessionOwned(
     sessionId: string,
     intent: SessionDeleteIntent,
+    v2Scope: 'v2' | 'fork' = 'v2',
 ): Promise<SessionDeleteResult> {
     const active = activeTranscripts.get(sessionId);
     const metadata = active?.metadata ?? getSessionMetadata(sessionId);
@@ -1489,43 +1275,25 @@ async function deleteSessionOwned(
         )) return { deleted: false, reason: 'precondition-failed' };
         if (intent.kind === 'user-delete' && isSystemMaintenanceSession(metadata)) return { deleted: false, reason: 'protected-session' };
         // Rollback and admission decide synchronously on this same instance.
-        // Revocation survives a cleanup timeout; no producer can resurrect it.
+        // Keep the lifecycle fence until the operation has actually settled.
         const outstanding = active?.revoke() ?? Promise.resolve();
-        const deletion = outstanding.then(() => withSessionFileLock(sessionId, () => withSessionsLock(async (): Promise<SessionDeleteResult> => {
-            let all: SessionMetadata[];
-            try { all = parseSessionsIndex(await asyncFs.readFile(SESSIONS_FILE, 'utf8')); } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-                all = [];
-            }
+        const deletion = outstanding.then(() => withSessionFileLock(sessionId, () => writeMetadata((tx): SessionDeleteResult => {
+            const all = tx.select([sessionId]);
+
             const disk = all.find(row => row.id === sessionId);
             if (disk && (disk.transcriptFormat !== 2 || disk.createdAt !== metadata.createdAt)) return { deleted: false, reason: 'precondition-failed' };
             if (intent.kind === 'prepared-materialization-rollback' && disk && (
                 disk.materializationState !== 'prepared' || disk.materializationSourceSessionId !== intent.sourceSessionId
             )) return { deleted: false, reason: 'precondition-failed' };
-            try {
-                await asyncFs.unlink(getV2SessionFilePath(sessionId));
-                await syncTranscriptDirectory(SESSIONS_V2_DIR);
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-            }
-            if (disk) {
-                const file = await asyncFs.open(SESSIONS_TMP_FILE, 'w');
-                try { await file.writeFile(JSON.stringify(all.filter(row => row.id !== sessionId), null, 2)); await file.sync(); }
-                finally { await file.close(); }
-                await asyncFs.rename(SESSIONS_TMP_FILE, SESSIONS_FILE);
-                await syncTranscriptDirectory(MYAGENTS_DIR);
-            }
+            tx.save([]);
+            removeAfterCommit(tx, sessionId, v2Scope);
             // Retain the revoked in-process identity until this Sidecar exits.
             return { deleted: true };
         }))).catch((error): SessionDeleteResult => {
             console.warn(`[SessionStore] V2 delete failed for ${sessionId}:`, error);
             return { deleted: false, reason: 'io-error' };
         });
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        return Promise.race([
-            deletion,
-            new Promise<SessionDeleteResult>(resolve => { timer = setTimeout(() => resolve({ deleted: false, reason: 'io-error' }), 2000); }),
-        ]).finally(() => { if (timer) clearTimeout(timer); });
+        return deletion;
     }
     ensureStorageDir();
 
@@ -1536,8 +1304,8 @@ async function deleteSessionOwned(
     // interleave with an append and leave either a half-deleted file or a
     // just-recreated one.
     try {
-        return await withSessionFileLock(sessionId, async () => withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        return await withSessionFileLock(sessionId, async () => writeMetadata(tx => {
+            const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
             const index = all.findIndex(s => s.id === sessionId);
 
             if (index < 0) {
@@ -1583,26 +1351,9 @@ async function deleteSessionOwned(
                     break;
             }
 
-            const filtered = all.filter(s => s.id !== sessionId);
+            tx.save([]);
 
-            // Remove the data files FIRST, then the index entry. If we crash
-            // between the two steps, the failure mode is "entry present, file
-            // gone" — a visible empty session the user can still see and delete
-            // again. The previous order (entry first) left "entry gone, file
-            // present": an invisible orphan that no UI can reach (issue #336).
-            console.log(
-                `[SessionStore] Deleting session id=${sessionId} intent=${intent.kind} metadataState=${current.materializationState ?? 'committed'} jsonl=${hasJsonl} legacy=${hasLegacyData}`,
-            );
-
-            if (hasJsonl) {
-                unlinkSync(jsonlFile);
-            }
-            if (hasLegacyData) {
-                unlinkSync(legacyFile);
-            }
-
-            atomicWriteSessionsFile(JSON.stringify(filtered, null, 2));
-
+            removeAfterCommit(tx, sessionId, 'legacy');
             return { deleted: true };
         }));
     } catch (error) {
@@ -1650,7 +1401,7 @@ function loadSessionTranscriptLocked(sessionId: string): SessionTranscriptSnapsh
  * Atomically hand a pending Session identity to the concrete SDK UUID without
  * discarding a transcript that may already have been persisted under the
  * pending ID. Source data remains authoritative until the target hard-link
- * staging and the single sessions.json identity replacement have both
+ * staging and the single session index identity replacement have both
  * succeeded.
  */
 export async function migratePendingSessionIdentity(
@@ -1667,13 +1418,76 @@ export async function migratePendingSessionIdentity(
     try {
         return await withSessionFileLocks(
             [sourceSessionId, targetSessionId],
-            async () => withSessionsLock(async () => {
-                if (commitPrecondition && !commitPrecondition()) {
-                    return { migrated: false, reason: 'authority-revoked' };
-                }
-                const all = readSessionsIndexForWrite();
-                const sourceIndex = all.findIndex(session => session.id === sourceSessionId);
-                if (sourceIndex < 0) {
+            async () => {
+                const staged = await writeMetadata<Extract<PendingSessionIdentityMigrationResult, { migrated: false }> | { staged: true }>(tx => {
+                    if (commitPrecondition && !commitPrecondition()) {
+                        return { migrated: false, reason: 'authority-revoked' };
+                    }
+                    const all = tx.select([sourceSessionId, targetSessionId]).map(normalizePersistedSessionMetadata);
+                    const sourceIndex = all.findIndex(session => session.id === sourceSessionId);
+                    if (sourceIndex < 0) return { staged: true };
+                    if (all.some(session => session.id === targetSessionId)) {
+                        return { migrated: false, reason: 'target-exists' };
+                    }
+
+                    const sourceJsonl = getSessionFilePath(sourceSessionId);
+                    const targetJsonl = getSessionFilePath(targetSessionId);
+                    const sourceLegacy = getLegacySessionFilePath(sourceSessionId);
+                    const targetLegacy = getLegacySessionFilePath(targetSessionId);
+                    const hasSourceJsonl = existsSync(sourceJsonl);
+                    const hasSourceLegacy = existsSync(sourceLegacy);
+
+                    const hasTargetJsonl = existsSync(targetJsonl);
+                    const hasTargetLegacy = existsSync(targetLegacy);
+                    const jsonlStagedByThisSource = hasSourceJsonl
+                        && hasTargetJsonl
+                        && pathsReferToSameFile(sourceJsonl, targetJsonl);
+                    const legacyStagedByThisSource = hasSourceLegacy
+                        && hasTargetLegacy
+                        && pathsReferToSameFile(sourceLegacy, targetLegacy);
+
+                    if (
+                        (hasTargetJsonl && !jsonlStagedByThisSource)
+                        || (hasTargetLegacy && !legacyStagedByThisSource)
+                    ) {
+                        console.warn(`[SessionStore] Refused pending identity migration source=${sourceSessionId} target=${targetSessionId}: target data exists without an indexed target`);
+                        return { migrated: false, reason: 'data-conflict' };
+                    }
+
+                    // Stage the target as a hard link before publishing metadata.
+                    // Source remains authoritative until the index commit; a crash
+                    // leaves a same-inode target that a retry can identify without
+                    // overwriting unrelated orphan data.
+                    if (hasSourceJsonl && !hasTargetJsonl) {
+                        linkSync(sourceJsonl, targetJsonl);
+                    }
+                    if (hasSourceLegacy && !hasTargetLegacy) {
+                        linkSync(sourceLegacy, targetLegacy);
+                    }
+
+                    const sourceMetadata = all[sourceIndex];
+                    const metadata: SessionMetadata = {
+                        ...sourceMetadata,
+                        ...patch,
+                        id: targetSessionId,
+                        // Keep provenance durable until source-name cleanup has
+                        // completed. Prepared sessions already use the same marker
+                        // for their admission transaction, so no new state field is
+                        // needed.
+                        materializationSourceSessionId:
+                            sourceMetadata.materializationSourceSessionId ?? sourceSessionId,
+                    };
+                    all[sourceIndex] = metadata;
+                    tx.save(all);
+
+                    return { staged: true };
+                });
+                if ('migrated' in staged) return staged;
+                // Commit the new owner before touching the last source name.
+                // Both a normal handoff and a restarted handoff use this same cleanup.
+                const result = await writeMetadata<PendingSessionIdentityMigrationResult | { ready: SessionMetadata }>(tx => {
+                    const all = tx.select([sourceSessionId, targetSessionId]).map(normalizePersistedSessionMetadata);
+                    if (all.some(row => row.id === sourceSessionId)) return { migrated: false, reason: 'data-conflict' };
                     // Crash recovery: metadata publication is atomic, but the
                     // process can die before the obsolete source hard-link is
                     // removed. The target row carries the source identity as
@@ -1712,120 +1526,16 @@ export async function migratePendingSessionIdentity(
                                 materializationSourceSessionId: undefined,
                             };
                             all[targetIndex] = recoveredMetadata;
-                            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+                            tx.save(all);
                         }
 
-                        return {
-                            migrated: true,
-                            metadata: recoveredMetadata,
-                            transcript: loadSessionTranscriptLocked(targetSessionId),
-                        };
+                        return { ready: recoveredMetadata };
                     }
                     return { migrated: false, reason: 'source-not-found' };
-                }
-                if (all.some(session => session.id === targetSessionId)) {
-                    return { migrated: false, reason: 'target-exists' };
-                }
-
-                const sourceJsonl = getSessionFilePath(sourceSessionId);
-                const targetJsonl = getSessionFilePath(targetSessionId);
-                const sourceLegacy = getLegacySessionFilePath(sourceSessionId);
-                const targetLegacy = getLegacySessionFilePath(targetSessionId);
-                const hasSourceJsonl = existsSync(sourceJsonl);
-                const hasSourceLegacy = existsSync(sourceLegacy);
-
-                const hasTargetJsonl = existsSync(targetJsonl);
-                const hasTargetLegacy = existsSync(targetLegacy);
-                const jsonlStagedByThisSource = hasSourceJsonl
-                    && hasTargetJsonl
-                    && pathsReferToSameFile(sourceJsonl, targetJsonl);
-                const legacyStagedByThisSource = hasSourceLegacy
-                    && hasTargetLegacy
-                    && pathsReferToSameFile(sourceLegacy, targetLegacy);
-
-                if (
-                    (hasTargetJsonl && !jsonlStagedByThisSource)
-                    || (hasTargetLegacy && !legacyStagedByThisSource)
-                ) {
-                    console.warn(`[SessionStore] Refused pending identity migration source=${sourceSessionId} target=${targetSessionId}: target data exists without an indexed target`);
-                    return { migrated: false, reason: 'data-conflict' };
-                }
-
-                // Stage the target as a hard link before publishing metadata.
-                // Source remains authoritative until the index commit; a crash
-                // leaves a same-inode target that a retry can identify without
-                // overwriting unrelated orphan data.
-                if (hasSourceJsonl && !hasTargetJsonl) {
-                    linkSync(sourceJsonl, targetJsonl);
-                }
-                if (hasSourceLegacy && !hasTargetLegacy) {
-                    linkSync(sourceLegacy, targetLegacy);
-                }
-
-                const sourceMetadata = all[sourceIndex];
-                const metadata: SessionMetadata = {
-                    ...sourceMetadata,
-                    ...patch,
-                    id: targetSessionId,
-                    // Keep provenance durable until source-name cleanup has
-                    // completed. Prepared sessions already use the same marker
-                    // for their admission transaction, so no new state field is
-                    // needed.
-                    materializationSourceSessionId:
-                        sourceMetadata.materializationSourceSessionId ?? sourceSessionId,
-                };
-                all[sourceIndex] = metadata;
-                atomicWriteSessionsFile(JSON.stringify(all, null, 2));
-
-                // Metadata now points at the same inode. Remove the obsolete
-                // source name before releasing either file lock. If cleanup
-                // fails, roll the metadata identity back while both names still
-                // reference identical bytes; never publish a split-writable
-                // source/target pair.
-                try {
-                    if (hasSourceJsonl) unlinkSync(sourceJsonl);
-                    if (hasSourceLegacy) unlinkSync(sourceLegacy);
-                } catch (error) {
-                    try {
-                        // One source name may already have been removed before
-                        // another unlink failed. Recreate every missing source
-                        // name from its same-inode target before restoring the
-                        // original metadata row.
-                        if (hasSourceJsonl && !existsSync(sourceJsonl) && existsSync(targetJsonl)) {
-                            linkSync(targetJsonl, sourceJsonl);
-                        }
-                        if (hasSourceLegacy && !existsSync(sourceLegacy) && existsSync(targetLegacy)) {
-                            linkSync(targetLegacy, sourceLegacy);
-                        }
-                        all[sourceIndex] = sourceMetadata;
-                        atomicWriteSessionsFile(JSON.stringify(all, null, 2));
-
-                        if (existsSync(targetJsonl)) unlinkSync(targetJsonl);
-                        if (existsSync(targetLegacy)) unlinkSync(targetLegacy);
-                    } catch (rollbackError) {
-                        console.error(`[SessionStore] Pending identity migration rollback could not fully restore source=${sourceSessionId} target=${targetSessionId}:`, rollbackError);
-                    }
-                    console.error(`[SessionStore] Pending identity migration source cleanup failed source=${sourceSessionId} target=${targetSessionId}:`, error);
-                    return { migrated: false, reason: 'io-error' };
-                }
-
-                let completedMetadata = metadata;
-                if (metadata.materializationState !== 'prepared') {
-                    completedMetadata = {
-                        ...metadata,
-                        materializationSourceSessionId: undefined,
-                    };
-                    all[sourceIndex] = completedMetadata;
-                    atomicWriteSessionsFile(JSON.stringify(all, null, 2));
-                }
-
-                console.log(`[SessionStore] Migrated pending session identity source=${sourceSessionId} target=${targetSessionId} jsonl=${hasSourceJsonl} legacy=${hasSourceLegacy}`);
-                return {
-                    migrated: true,
-                    metadata: completedMetadata,
-                    transcript: loadSessionTranscriptLocked(targetSessionId),
-                };
-            }),
+                });
+                if ('migrated' in result) return result;
+                return { migrated: true, metadata: result.ready, transcript: loadSessionTranscriptLocked(targetSessionId) };
+            },
         );
     } catch (error) {
         console.error(`[SessionStore] Failed pending identity migration source=${sourceSessionId} target=${targetSessionId}:`, error);
@@ -2057,8 +1767,12 @@ const DSH_EXECUTION_METADATA_KEYS = [
     'dshProjectionCursor', 'runtimeUsageTotals', 'lastContextUsage',
 ] as const satisfies readonly (keyof SessionMetadata)[];
 
-function readDshSessionsIndexForWrite(sessionId: string): SessionMetadata[] {
-    const rows = readSessionsIndexForWrite();
+function readDshSessionsIndexForWrite(tx: MetadataTransaction, sessionId: string, targetId?: string): SessionMetadata[] {
+    return withDshExecutionMetadata(tx.select(targetId ? [sessionId, targetId] : [sessionId]), sessionId);
+}
+
+function withDshExecutionMetadata(raw: SessionMetadata[], sessionId: string): SessionMetadata[] {
+    const rows = raw.map(normalizePersistedSessionMetadata);
     const active = getActiveSessionTranscript(sessionId);
     if (!active) return rows;
     const metadata = active.metadata;
@@ -2074,14 +1788,14 @@ function readDshSessionsIndexForWrite(sessionId: string): SessionMetadata[] {
 
 /** Caller holds the existing index lock. Retirement is saved after the V2
  * content it describes, so a crash cannot forget the only recoverable input. */
-function writeDshSessionsIndex(rows: SessionMetadata[], sessionId: string, afterContent = false): void {
+function writeDshSessionsIndex(tx: MetadataTransaction, rows: SessionMetadata[], sessionId: string, afterContent = false): void {
     const active = getActiveSessionTranscript(sessionId);
     const row = rows.find(item => item.id === sessionId);
     if (active && row && afterContent) {
         active.patchMetadata(Object.fromEntries(DSH_EXECUTION_METADATA_KEYS.map(key => [key, row[key]])));
         return;
     }
-    const prior = readSessionsIndexForWrite().find(item => item.id === sessionId);
+    const prior = readMetadata([sessionId])[0];
     const output = rows.map(item => {
         if (!active || item.id !== sessionId) return item;
         // An immediate execution write must not prematurely retire inputs
@@ -2097,8 +1811,8 @@ function writeDshSessionsIndex(rows: SessionMetadata[], sessionId: string, after
             pendingDshMutation: item.pendingDshMutation ?? (prior?.pendingDshMutation?.kind === 'dsh-rewind' ? prior.pendingDshMutation : undefined),
         };
     });
-    atomicWriteSessionsFile(JSON.stringify(output, null, 2));
-    if (active && row) active.adoptExecutionMetadata(row, DSH_EXECUTION_METADATA_KEYS);
+    tx.save(output);
+    if (active && row) tx.afterCommit(() => active.adoptExecutionMetadata(row, DSH_EXECUTION_METADATA_KEYS));
 }
 
 /** Live V2 content belongs to the active writer; execution must not wait for its
@@ -2127,38 +1841,73 @@ async function readDshMessagesForMutation(sessionId: string, options?: { allowIn
     return 'projection' in rows ? transcriptMessages(rows.projection) : rows.messages;
 }
 
-function rewriteDshMessages(sessionId: string, messages: SessionMessage[]): void {
+/** Live content stays on its owning writer. The caller holds the file lock
+ * for cold sessions. Stage large V1 replacements before taking the database
+ * lock, then revalidate the journal and row before the atomic rename. */
+async function updateDshContent<T>(
+    sessionId: string,
+    apply: (rows: SessionMetadata[], replace: (messages: SessionMessage[]) => void) => DshMutationStoreResult<T>,
+): Promise<DshMutationStoreResult<T>> {
+    const raw = readMetadata([sessionId]);
+    const before = JSON.stringify(raw);
+    const rows = withDshExecutionMetadata(raw, sessionId);
+    const previous = rows[0];
     const active = getActiveSessionTranscript(sessionId);
+    let replacement: SessionMessage[] | undefined;
+    const result = apply(rows, messages => { replacement = messages; });
+    if (!result.success || previous === rows[0]) return result;
     if (active) {
-        const projection = createTranscriptProjection();
-        for (const message of messages) projection.messages.set(message.id, fromStoredTranscriptMessage(message));
-        const ids = new Set(messages.map(message => message.id));
-        for (const [id, turn] of active.writer.projection.turns) {
-            if ((turn.rootUserMessageId ? ids.has(turn.rootUserMessageId) : messages.some(message => message.turnId === id))) projection.turns.set(id, turn);
-        }
-        for (const message of projection.messages.values()) {
-            const anchor = message.runtimeTurnAnchor;
-            if (message.role !== 'assistant' || !anchor) continue;
-            const turnId = message.turnId ?? anchor.rootUserMessageId ?? anchor.turnId;
-            message.turnId = turnId;
-            const root = anchor.rootUserMessageId ? projection.messages.get(anchor.rootUserMessageId) : undefined;
-            if (root) root.turnId = turnId;
-            projection.turns.set(turnId, {
-                id: turnId,
-                ...(anchor.origin === 'collaboration' ? { origin: 'collaboration' as const } : { rootUserMessageId: anchor.rootUserMessageId }),
-                startedAt: root?.timestamp ?? message.timestamp,
-                status: message.completionState === 'partial' ? message.terminalStatus ?? 'interrupted' : 'complete',
-                ...(message.usage ? { usage: message.usage } : {}),
-                ...(message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),
-            });
-        }
-        active.writer.replaceProjection(projection);
-        // A named baseline replacement does not emit individual content ops.
-        active.patchMetadata(deriveProjectionMetadata(projection));
-        return;
+        if (replacement) replaceDshProjection(active, replacement);
+        active.patchMetadata(Object.fromEntries(DSH_EXECUTION_METADATA_KEYS.map(key => [key, rows[0][key]])));
+        return result;
     }
-    if (getSessionMetadata(sessionId)?.transcriptFormat !== undefined) throw new Error('DSH V2 mutation requires the active Session owner');
-    atomicRewriteSessionMessages(sessionId, messages);
+    if (replacement && previous?.transcriptFormat !== undefined) throw new Error('DSH V2 mutation requires the active Session owner');
+    let staged = replacement && stageSessionMessages(sessionId, replacement);
+    try {
+        return await writeMetadata(tx => {
+            if (getActiveSessionTranscript(sessionId) || JSON.stringify(tx.select([sessionId])) !== before) {
+                return dshMutationFailure('precondition_failed', 'DSH session changed during transcript preparation');
+            }
+            tx.save(rows);
+            if (staged) {
+                renameSync(staged, getSessionFilePath(sessionId));
+                staged = undefined;
+            }
+            return result;
+        });
+    } finally {
+        if (staged) {
+            try { unlinkSync(staged); } catch { /* best effort */ }
+        }
+    }
+}
+
+function replaceDshProjection(active: SessionTranscript, messages: SessionMessage[]): void {
+    const projection = createTranscriptProjection();
+    for (const message of messages) projection.messages.set(message.id, fromStoredTranscriptMessage(message));
+    const ids = new Set(messages.map(message => message.id));
+    for (const [id, turn] of active.writer.projection.turns) {
+        if ((turn.rootUserMessageId ? ids.has(turn.rootUserMessageId) : messages.some(message => message.turnId === id))) projection.turns.set(id, turn);
+    }
+    for (const message of projection.messages.values()) {
+        const anchor = message.runtimeTurnAnchor;
+        if (message.role !== 'assistant' || !anchor) continue;
+        const turnId = message.turnId ?? anchor.rootUserMessageId ?? anchor.turnId;
+        message.turnId = turnId;
+        const root = anchor.rootUserMessageId ? projection.messages.get(anchor.rootUserMessageId) : undefined;
+        if (root) root.turnId = turnId;
+        projection.turns.set(turnId, {
+            id: turnId,
+            ...(anchor.origin === 'collaboration' ? { origin: 'collaboration' as const } : { rootUserMessageId: anchor.rootUserMessageId }),
+            startedAt: root?.timestamp ?? message.timestamp,
+            status: message.completionState === 'partial' ? message.terminalStatus ?? 'interrupted' : 'complete',
+            ...(message.usage ? { usage: message.usage } : {}),
+            ...(message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),
+        });
+    }
+    active.writer.replaceProjection(projection);
+    // A named baseline replacement does not emit individual content ops.
+    active.patchMetadata(deriveProjectionMetadata(projection));
 }
 
 /**
@@ -2216,8 +1965,8 @@ export async function beginDshRootOperation(input: {
                     input.productImageSha256,
                 ),
             };
-            return withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 if (
@@ -2241,7 +1990,7 @@ export async function beginDshRootOperation(input: {
                 all[index] = { ...current, pendingDshRootOperation: operation,
                     ...(active ? { pendingDshRootInputs: [...(current.pendingDshRootInputs ?? []), operation] } : {}),
                 };
-                writeDshSessionsIndex(all, input.sessionId);
+                writeDshSessionsIndex(tx, all, input.sessionId);
                 return { success: true, value: structuredClone(operation) };
             });
         });
@@ -2275,30 +2024,33 @@ export async function beginDshInput(input: {
             || input.userMessage.runtimeOperationAnchor.runtimeSessionId !== input.runtimeSessionId) {
             return dshMutationFailure('precondition_failed', 'The DSH input intent identity is invalid');
         }
-        return await withDshProjection(input.sessionId, () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
-            const index = all.findIndex(session => session.id === input.sessionId);
-            const current = all[index];
-            if (!current || !sessionUsesDsh(current) || current.runtimeSessionId !== input.runtimeSessionId || current.pendingDshMutation) {
-                return dshMutationFailure('precondition_failed', 'The DSH input intent lost its Product Session authority');
-            }
-            const inputs = current.pendingDshInputs ?? [];
-            const existing = inputs.find(item => item.clientUserMessageId === pending.clientUserMessageId);
-            if (existing) {
-                if (JSON.stringify({ ...existing, state: 'pending' }) !== JSON.stringify(pending)) return dshMutationFailure('precondition_failed', 'The DSH input retry changed immutable Product input');
-                return { success: true, value: structuredClone(existing) };
-            }
-            if (inputs.some(item => item.queueId === input.queueId) || inputs.length >= 32
-                || Buffer.byteLength(JSON.stringify([...inputs, pending])) > 8 * 1024 * 1024) {
-                return dshMutationFailure('precondition_failed', 'The DSH pending input journal is full or its queue identity is reused');
-            }
-            if ((await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true })).some(message => message.id === pending.clientUserMessageId)) {
-                return dshMutationFailure('precondition_failed', 'The DSH input identity is already in Product history');
-            }
-            all[index] = { ...current, pendingDshInputs: [...inputs, pending] };
-            writeDshSessionsIndex(all, input.sessionId);
-            return { success: true, value: structuredClone(pending) };
-        }));
+        return await withDshProjection(input.sessionId, async () => {
+            const messages = await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true });
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
+                const index = all.findIndex(session => session.id === input.sessionId);
+                const current = all[index];
+                if (!current || !sessionUsesDsh(current) || current.runtimeSessionId !== input.runtimeSessionId || current.pendingDshMutation) {
+                    return dshMutationFailure('precondition_failed', 'The DSH input intent lost its Product Session authority');
+                }
+                const inputs = current.pendingDshInputs ?? [];
+                const existing = inputs.find(item => item.clientUserMessageId === pending.clientUserMessageId);
+                if (existing) {
+                    if (JSON.stringify({ ...existing, state: 'pending' }) !== JSON.stringify(pending)) return dshMutationFailure('precondition_failed', 'The DSH input retry changed immutable Product input');
+                    return { success: true, value: structuredClone(existing) };
+                }
+                if (inputs.some(item => item.queueId === input.queueId) || inputs.length >= 32
+                    || Buffer.byteLength(JSON.stringify([...inputs, pending])) > 8 * 1024 * 1024) {
+                    return dshMutationFailure('precondition_failed', 'The DSH pending input journal is full or its queue identity is reused');
+                }
+                if (messages.some(message => message.id === pending.clientUserMessageId)) {
+                    return dshMutationFailure('precondition_failed', 'The DSH input identity is already in Product history');
+                }
+                all[index] = { ...current, pendingDshInputs: [...inputs, pending] };
+                writeDshSessionsIndex(tx, all, input.sessionId);
+                return { success: true, value: structuredClone(pending) };
+            });
+        });
     } catch (error) { return dshMutationFailure('write_error', error instanceof Error ? error.message : String(error)); }
 }
 
@@ -2309,28 +2061,31 @@ export async function settleDshInput(input: {
 }): Promise<DshMutationStoreResult<{ settled: boolean }>> {
     ensureStorageDir();
     try {
-        return await withDshProjection(input.sessionId, () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
-            const index = all.findIndex(session => session.id === input.sessionId);
-            const current = all[index];
-            const inputs = current?.pendingDshInputs ?? [];
-            const pending = inputs.find(item => item.clientUserMessageId === input.clientUserMessageId);
-            if (!current || !pending) return { success: true, value: { settled: false } };
-            if (!sessionUsesDsh(current) || current.runtimeSessionId !== pending.sourceRuntimeSessionId || current.pendingDshMutation
-                || pending.clientOperationId !== input.clientOperationId) return dshMutationFailure('precondition_failed', 'The DSH input settlement changed its owner');
-            const users = (await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true })).filter(message => message.id === input.clientUserMessageId);
-            if (input.state === 'projected') {
-                if (users.length !== 1) return dshMutationFailure('storage_consistency_error', 'A consumed DSH input has no exact durable Product projection');
-                assertDshProductInputMatches(pending, users[0]!);
-            } else if (input.state === 'cancelled' && users.length > 0) {
-                return dshMutationFailure('storage_consistency_error', 'A consumed Product input cannot be cancelled');
-            }
-            const next = input.state === 'cancel_requested' ? inputs.map(item => item === pending ? { ...item, state: 'cancel_requested' as const } : item)
-                : inputs.filter(item => item !== pending);
-            all[index] = { ...current, pendingDshInputs: next.length ? next : undefined };
-            writeDshSessionsIndex(all, input.sessionId, input.state !== 'cancel_requested');
-            return { success: true, value: { settled: input.state !== 'cancel_requested' } };
-        }));
+        return await withDshProjection(input.sessionId, async () => {
+            const messages = await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true });
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
+                const index = all.findIndex(session => session.id === input.sessionId);
+                const current = all[index];
+                const inputs = current?.pendingDshInputs ?? [];
+                const pending = inputs.find(item => item.clientUserMessageId === input.clientUserMessageId);
+                if (!current || !pending) return { success: true, value: { settled: false } };
+                if (!sessionUsesDsh(current) || current.runtimeSessionId !== pending.sourceRuntimeSessionId || current.pendingDshMutation
+                    || pending.clientOperationId !== input.clientOperationId) return dshMutationFailure('precondition_failed', 'The DSH input settlement changed its owner');
+                const users = messages.filter(message => message.id === input.clientUserMessageId);
+                if (input.state === 'projected') {
+                    if (users.length !== 1) return dshMutationFailure('storage_consistency_error', 'A consumed DSH input has no exact durable Product projection');
+                    assertDshProductInputMatches(pending, users[0]!);
+                } else if (input.state === 'cancelled' && users.length > 0) {
+                    return dshMutationFailure('storage_consistency_error', 'A consumed Product input cannot be cancelled');
+                }
+                const next = input.state === 'cancel_requested' ? inputs.map(item => item === pending ? { ...item, state: 'cancel_requested' as const } : item)
+                    : inputs.filter(item => item !== pending);
+                all[index] = { ...current, pendingDshInputs: next.length ? next : undefined };
+                writeDshSessionsIndex(tx, all, input.sessionId, input.state !== 'cancel_requested');
+                return { success: true, value: { settled: input.state !== 'cancel_requested' } };
+            });
+        });
     } catch (error) { return dshMutationFailure('write_error', error instanceof Error ? error.message : String(error)); }
 }
 
@@ -2350,8 +2105,8 @@ export async function discardUnpersistedDshRootOperation(input: {
             if (transcript.messages.some(message => message.id === input.clientUserMessageId)) {
                 return { success: true, value: { discarded: false } };
             }
-            return withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 const pending = current?.pendingDshRootOperation;
@@ -2365,7 +2120,7 @@ export async function discardUnpersistedDshRootOperation(input: {
                 all[index] = { ...current, pendingDshRootOperation: undefined,
                     pendingDshRootInputs: current.pendingDshRootInputs?.filter(root => root.clientOperationId !== input.clientOperationId),
                 };
-                writeDshSessionsIndex(all, input.sessionId, true);
+                writeDshSessionsIndex(tx, all, input.sessionId, true);
                 return { success: true, value: { discarded: true } };
             });
         });
@@ -2381,8 +2136,8 @@ export async function settleDshRootOperation(input: {
 }): Promise<DshMutationStoreResult<{ settled: boolean }>> {
     ensureStorageDir();
     try {
-        return await withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current?.pendingDshRootOperation;
@@ -2391,7 +2146,7 @@ export async function settleDshRootOperation(input: {
                 return dshMutationFailure('storage_consistency_error', 'The DSH terminal changed its Product operation owner');
             }
             all[index] = { ...current, pendingDshRootOperation: undefined };
-            writeDshSessionsIndex(all, input.sessionId, true);
+            writeDshSessionsIndex(tx, all, input.sessionId, true);
             return { success: true, value: { settled: true } };
         });
     } catch (error) {
@@ -2434,9 +2189,8 @@ export async function reconcileDshTurnProjections(input: {
     ensureStorageDir();
     try {
         return await withDshProjection(input.sessionId, async () => {
-            return withSessionsLock(async () => {
-                const messages = await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true });
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            const messages = await readDshMessagesForMutation(input.sessionId, { allowIncompleteLive: true });
+            return updateDshContent<{ transcriptChanged: boolean; cursor: DshProjectionCursor }>(input.sessionId, (all, replace) => {
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 if (
@@ -2825,7 +2579,7 @@ export async function reconcileDshTurnProjections(input: {
                     }
                 }
 
-                if (transcriptChanged) rewriteDshMessages(input.sessionId, target);
+                if (transcriptChanged) replace(target);
                 const { preview } = resolveLastVisibleTurnPreview(target);
                 all[index] = {
                     ...current,
@@ -2841,7 +2595,6 @@ export async function reconcileDshTurnProjections(input: {
                         ? structuredClone(input.runtimeUsageTotals)
                         : undefined,
                 };
-                writeDshSessionsIndex(all, input.sessionId, true);
                 return {
                     success: true,
                     value: { transcriptChanged, cursor: structuredClone(input.cursor) },
@@ -2864,8 +2617,8 @@ export async function beginDshDeleteMutation(input: {
     ensureStorageDir();
     try {
         return await withSessionFileLock(input.sessionId, async () => {
-            return withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 if (!current) return dshMutationFailure('precondition_failed', 'The DSH Session is unavailable');
@@ -2889,7 +2642,7 @@ export async function beginDshDeleteMutation(input: {
                     sourceRuntimeSessionId: current.runtimeSessionId,
                 };
                 all[index] = { ...current, pendingDshMutation: intent };
-                writeDshSessionsIndex(all, input.sessionId);
+                writeDshSessionsIndex(tx, all, input.sessionId);
                 return { success: true, value: intent };
             });
         });
@@ -2908,8 +2661,8 @@ export async function recordPreparedDshDelete(input: {
 }): Promise<DshMutationStoreResult<PendingDshDelete>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await withSessionFileLock(input.sessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -2921,7 +2674,7 @@ export async function recordPreparedDshDelete(input: {
             }
             const updatedIntent: PendingDshDelete = { ...pending, token: input.token };
             all[index] = { ...current, pendingDshMutation: updatedIntent };
-            writeDshSessionsIndex(all, input.sessionId);
+            writeDshSessionsIndex(tx, all, input.sessionId);
             return { success: true, value: updatedIntent };
         }));
     } catch (error) {
@@ -2936,8 +2689,8 @@ export async function recordCommittedDshDelete(input: {
 }): Promise<DshMutationStoreResult<PendingDshDelete>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await withSessionFileLock(input.sessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -2954,7 +2707,7 @@ export async function recordCommittedDshDelete(input: {
                 runtimeCommitted: true,
             };
             all[index] = { ...current, pendingDshMutation: updatedIntent };
-            writeDshSessionsIndex(all, input.sessionId);
+            writeDshSessionsIndex(tx, all, input.sessionId);
             return { success: true, value: updatedIntent };
         }));
     } catch (error) {
@@ -2976,8 +2729,8 @@ export async function deleteCommittedDshProduct(input: {
             return dshMutationFailure('precondition_failed', 'The Product delete journal is not purge-ready');
         }
         await getActiveSessionTranscript(input.sessionId)?.revoke();
-        return await withSessionFileLock(input.sessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await withSessionFileLock(input.sessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -2989,16 +2742,10 @@ export async function deleteCommittedDshProduct(input: {
             ) {
                 return dshMutationFailure('precondition_failed', 'The Product delete journal is not purge-ready');
             }
-            const jsonlFile = getSessionFilePath(input.sessionId);
-            const legacyFile = getLegacySessionFilePath(input.sessionId);
-            if (existsSync(jsonlFile)) unlinkSync(jsonlFile);
-            if (existsSync(legacyFile)) unlinkSync(legacyFile);
-            const v2File = getV2SessionFilePath(input.sessionId);
-            if (existsSync(v2File)) unlinkSync(v2File);
-            await discardForkAttachments(input.sessionId);
-            activeTranscripts.delete(input.sessionId);
             all.splice(index, 1);
-            writeDshSessionsIndex(all, input.sessionId);
+            writeDshSessionsIndex(tx, all, input.sessionId);
+            tx.afterCommit(() => { activeTranscripts.delete(input.sessionId); });
+            removeAfterCommit(tx, input.sessionId, 'all');
             return { success: true, value: { deleted: true } };
         }));
     } catch (error) {
@@ -3040,8 +2787,8 @@ export async function beginDshForkMutation(input: {
                 }
                 const sourceRuntimeTurnId = target.runtimeTurnAnchor.turnId;
                 const targetMessages = messages.slice(0, targetIndex + 1);
-                return withSessionsLock(async () => {
-                    const all = readDshSessionsIndexForWrite(input.sourceSessionId);
+                return writeMetadata(tx => {
+                    const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId, input.targetProductSessionId);
                     const sourceIndex = all.findIndex(session => session.id === input.sourceSessionId);
                     if (sourceIndex < 0) {
                         return dshMutationFailure('precondition_failed', 'The source Session is unavailable');
@@ -3082,7 +2829,7 @@ export async function beginDshForkMutation(input: {
                     };
                     const updated = { ...source, pendingDshMutation: intent };
                     all[sourceIndex] = updated;
-                    writeDshSessionsIndex(all, input.sourceSessionId);
+                    writeDshSessionsIndex(tx, all, input.sourceSessionId);
                     return {
                         success: true,
                         value: { intent, source: updated, targetMessages },
@@ -3107,8 +2854,8 @@ export async function recordPreparedDshFork(input: {
 }): Promise<DshMutationStoreResult<PendingDshFork>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sourceSessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sourceSessionId);
+        return await withSessionFileLock(input.sourceSessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId);
             const index = all.findIndex(session => session.id === input.sourceSessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -3127,7 +2874,7 @@ export async function recordPreparedDshFork(input: {
                 sourceStableBoundaryId: input.sourceStableBoundaryId,
             };
             all[index] = { ...current, pendingDshMutation: updatedIntent };
-            writeDshSessionsIndex(all, input.sourceSessionId);
+            writeDshSessionsIndex(tx, all, input.sourceSessionId);
             return { success: true, value: updatedIntent };
         }));
     } catch (error) {
@@ -3143,8 +2890,8 @@ export async function requestDshForkAbort(input: {
 }): Promise<DshMutationStoreResult<PendingDshFork>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sourceSessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sourceSessionId);
+        return await withSessionFileLock(input.sourceSessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId);
             const index = all.findIndex(session => session.id === input.sourceSessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -3153,7 +2900,7 @@ export async function requestDshForkAbort(input: {
             }
             const updatedIntent: PendingDshFork = { ...pending, settlement: 'abort' };
             all[index] = { ...current, pendingDshMutation: updatedIntent };
-            writeDshSessionsIndex(all, input.sourceSessionId);
+            writeDshSessionsIndex(tx, all, input.sourceSessionId);
             return { success: true, value: updatedIntent };
         }));
     } catch (error) {
@@ -3181,8 +2928,8 @@ export async function stageDshForkProduct(input: {
                 return dshMutationFailure('precondition_failed', 'The DSH fork transcript prefix changed');
             }
             const prefix = 'projection' in sourceRows ? selectV2Messages(sourceRows.projection, input.targetMessages.map(message => message.id)) : undefined;
-            const staged = await withSessionsLock<DshMutationStoreResult<SessionMetadata>>(async () => {
-                const all = readDshSessionsIndexForWrite(input.sourceSessionId);
+            const staged = await writeMetadata<DshMutationStoreResult<SessionMetadata>>(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId, targetSessionId);
                 const source = all.find(session => session.id === input.sourceSessionId);
                 const pending = source && exactPendingDshMutation(source, input.clientMutationId);
                 if (
@@ -3207,7 +2954,7 @@ export async function stageDshForkProduct(input: {
                 }
                 const target = { ...inheritForkWorkspace(input.targetMetadata, source), ...deriveTurnSummary(input.targetMessages, undefined, prefix) };
                 all.push(target);
-                writeDshSessionsIndex(all, input.sourceSessionId);
+                writeDshSessionsIndex(tx, all, input.sourceSessionId);
                 return { success: true, value: target };
             });
             if (!staged.success) return staged;
@@ -3256,38 +3003,41 @@ export async function commitDshForkProduct(input: {
         }
         return await withSessionFileLocks(
             [input.sourceSessionId, pending.targetProductSessionId],
-            async () => withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sourceSessionId);
-                const sourceIndex = all.findIndex(session => session.id === input.sourceSessionId);
-                const targetIndex = all.findIndex(session => session.id === pending.targetProductSessionId);
-                const currentSource = sourceIndex >= 0 ? all[sourceIndex] : undefined;
-                const currentPending = currentSource
-                    && exactPendingDshMutation(currentSource, input.clientMutationId);
-                const target = targetIndex >= 0 ? all[targetIndex] : undefined;
-                if (
-                    !currentSource
-                    || currentPending?.kind !== 'dsh-fork'
-                    || currentPending.token !== input.token
-                    || !target
-                    || target.materializationState !== 'prepared'
-                    || target.materializationSourceSessionId !== input.sourceSessionId
-                ) {
-                    return dshMutationFailure('precondition_failed', 'The staged DSH fork changed before commit');
-                }
-                const targetMessages = await readDshMessagesForMutation(target.id);
-                if (targetMessages.length !== currentPending.targetMessageCount) {
-                    return dshMutationFailure('storage_consistency_error', 'The staged DSH fork transcript is incomplete');
-                }
-                const committedTarget: SessionMetadata = {
-                    ...target,
-                    materializationState: undefined,
-                    materializationSourceSessionId: undefined,
-                };
-                all[sourceIndex] = { ...currentSource, pendingDshMutation: undefined };
-                all[targetIndex] = committedTarget;
-                writeDshSessionsIndex(all, input.sourceSessionId);
-                return { success: true, value: committedTarget };
-            }),
+            async () => {
+                const targetMessages = await readDshMessagesForMutation(pending.targetProductSessionId);
+                return writeMetadata(tx => {
+                    const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId, pending.targetProductSessionId);
+                    const sourceIndex = all.findIndex(session => session.id === input.sourceSessionId);
+                    const targetIndex = all.findIndex(session => session.id === pending.targetProductSessionId);
+                    const currentSource = sourceIndex >= 0 ? all[sourceIndex] : undefined;
+                    const currentPending = currentSource
+                        && exactPendingDshMutation(currentSource, input.clientMutationId);
+                    const target = targetIndex >= 0 ? all[targetIndex] : undefined;
+                    if (
+                        !currentSource
+                        || currentPending?.kind !== 'dsh-fork'
+                        || currentPending.token !== input.token
+                        || !target
+                        || target.materializationState !== 'prepared'
+                        || target.materializationSourceSessionId !== input.sourceSessionId
+                    ) {
+                        return dshMutationFailure('precondition_failed', 'The staged DSH fork changed before commit');
+                    }
+
+                    if (targetMessages.length !== currentPending.targetMessageCount) {
+                        return dshMutationFailure('storage_consistency_error', 'The staged DSH fork transcript is incomplete');
+                    }
+                    const committedTarget: SessionMetadata = {
+                        ...target,
+                        materializationState: undefined,
+                        materializationSourceSessionId: undefined,
+                    };
+                    all[sourceIndex] = { ...currentSource, pendingDshMutation: undefined };
+                    all[targetIndex] = committedTarget;
+                    writeDshSessionsIndex(tx, all, input.sourceSessionId);
+                    return { success: true, value: committedTarget };
+                });
+            },
         );
     } catch (error) {
         return dshMutationFailure(
@@ -3311,8 +3061,8 @@ export async function abortDshForkProduct(input: {
         }
         return await withSessionFileLocks(
             [input.sourceSessionId, pending.targetProductSessionId],
-            async () => withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sourceSessionId);
+            async () => writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sourceSessionId, pending.targetProductSessionId);
                 const sourceIndex = all.findIndex(session => session.id === input.sourceSessionId);
                 const currentSource = sourceIndex >= 0 ? all[sourceIndex] : undefined;
                 const currentPending = currentSource
@@ -3328,19 +3078,11 @@ export async function abortDshForkProduct(input: {
                 )) {
                     return dshMutationFailure('storage_consistency_error', 'The DSH fork target is no longer rollback-owned');
                 }
-                if (target) {
-                    const targetJsonl = getSessionFilePath(target.id);
-                    const targetLegacy = getLegacySessionFilePath(target.id);
-                    if (existsSync(targetJsonl)) unlinkSync(targetJsonl);
-                    if (existsSync(targetLegacy)) unlinkSync(targetLegacy);
-                    const targetV2 = getV2SessionFilePath(target.id);
-                    if (existsSync(targetV2)) unlinkSync(targetV2);
-                    await discardForkAttachments(target.id);
-                }
                 const updatedSource = { ...currentSource, pendingDshMutation: undefined };
                 all[sourceIndex] = updatedSource;
                 if (target) all.splice(targetIndex, 1);
-                writeDshSessionsIndex(all, input.sourceSessionId);
+                writeDshSessionsIndex(tx, all, input.sourceSessionId);
+                if (target) removeAfterCommit(tx, target.id, 'all');
                 return { success: true, value: updatedSource };
             }),
         );
@@ -3382,8 +3124,8 @@ export async function beginDshRewindMutation(input: {
             }
             const targetRuntimeTurnId = priorAssistant?.runtimeTurnAnchor?.turnId ?? null;
             const targetMessages = messages.slice(0, targetUserIndex);
-            return withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            return writeMetadata(tx => {
+                const all = readDshSessionsIndexForWrite(tx, input.sessionId);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 if (!current) return dshMutationFailure('precondition_failed', 'The DSH Session is unavailable');
@@ -3414,7 +3156,7 @@ export async function beginDshRewindMutation(input: {
                     targetMessageCount: targetMessages.length,
                 };
                 all[index] = { ...current, pendingDshMutation: intent };
-                writeDshSessionsIndex(all, input.sessionId);
+                writeDshSessionsIndex(tx, all, input.sessionId);
                 return {
                     success: true,
                     value: { intent, targetUserMessage, targetMessages },
@@ -3439,8 +3181,8 @@ export async function recordPreparedDshRewind(input: {
 }): Promise<DshMutationStoreResult<PendingDshRewind>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await withSessionFileLock(input.sessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -3465,7 +3207,7 @@ export async function recordPreparedDshRewind(input: {
                 targetTranscriptPostcondition: input.targetTranscriptPostcondition,
             };
             all[index] = { ...current, pendingDshMutation: updatedIntent };
-            writeDshSessionsIndex(all, input.sessionId);
+            writeDshSessionsIndex(tx, all, input.sessionId);
             return { success: true, value: updatedIntent };
         }));
     } catch (error) {
@@ -3483,8 +3225,7 @@ export async function commitDshRewindProduct(input: {
     try {
         return await withSessionFileLock(input.sessionId, async () => {
             let messages = await readDshMessagesForMutation(input.sessionId);
-            return withSessionsLock(async () => {
-                const all = readDshSessionsIndexForWrite(input.sessionId);
+            return updateDshContent<{ metadata: SessionMetadata; messages: SessionMessage[] }>(input.sessionId, (all, replace) => {
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 const pending = current && exactPendingDshMutation(current, input.clientMutationId);
@@ -3517,7 +3258,7 @@ export async function commitDshRewindProduct(input: {
                         return dshMutationFailure('storage_consistency_error', 'The DSH rewind target changed');
                     }
                     messages = [...messages.slice(0, pending.targetMessageCount), ...recoveredTail];
-                    rewriteDshMessages(input.sessionId, messages);
+                    replace(messages);
                 } else if (messages.length !== pending.targetMessageCount) {
                     return dshMutationFailure('storage_consistency_error', 'The DSH rewind transcript has an unknown length');
                 }
@@ -3532,7 +3273,6 @@ export async function commitDshRewindProduct(input: {
                     lastMessagePreview: preview,
                 };
                 all[index] = updated;
-                writeDshSessionsIndex(all, input.sessionId, true);
                 return { success: true, value: { metadata: updated, messages } };
             });
         });
@@ -3551,8 +3291,8 @@ export async function clearPendingDshMutation(input: {
 }): Promise<DshMutationStoreResult<SessionMetadata>> {
     ensureStorageDir();
     try {
-        return await withSessionFileLock(input.sessionId, async () => withSessionsLock(async () => {
-            const all = readDshSessionsIndexForWrite(input.sessionId);
+        return await withSessionFileLock(input.sessionId, async () => writeMetadata(tx => {
+            const all = readDshSessionsIndexForWrite(tx, input.sessionId);
             const index = all.findIndex(session => session.id === input.sessionId);
             const current = index >= 0 ? all[index] : undefined;
             if (!current || !exactPendingDshMutation(current, input.clientMutationId)) {
@@ -3560,8 +3300,8 @@ export async function clearPendingDshMutation(input: {
             }
             const updated = { ...current, pendingDshMutation: undefined };
             all[index] = updated;
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
-            getActiveSessionTranscript(input.sessionId)?.adoptExecutionMetadata(updated, DSH_EXECUTION_METADATA_KEYS);
+            tx.save(all);
+            tx.afterCommit(() => getActiveSessionTranscript(input.sessionId)?.adoptExecutionMetadata(updated, DSH_EXECUTION_METADATA_KEYS));
             return { success: true, value: updated };
         }));
     } catch (error) {
@@ -3633,8 +3373,8 @@ async function resolvePendingConversationMutationLocked(
     sessionId: string,
 ): Promise<ConversationMutationResult> {
     const messages = readSessionMessagesForMutation(sessionId);
-    return withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    return writeMetadata(tx => {
+        const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
         const index = all.findIndex(session => session.id === sessionId);
         if (index < 0) {
             return { success: false, reason: 'precondition_failed', error: 'Session metadata is missing' };
@@ -3660,7 +3400,7 @@ async function resolvePendingConversationMutationLocked(
         if (messages.length === intent.sourceMessageCount) {
             const restored = { ...current, pendingConversationMutation: undefined };
             all[index] = restored;
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
             return conversationMutationSuccess(sessionId, restored, messages);
         }
         if (messages.length === intent.targetMessageCount) {
@@ -3668,7 +3408,7 @@ async function resolvePendingConversationMutationLocked(
                 ? finalizeCodexRewindMetadata(current, intent, messages)
                 : finalizeBuiltinRewindMetadata(current, intent, messages);
             all[index] = completed;
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
             return conversationMutationSuccess(sessionId, completed, messages);
         }
         return {
@@ -3747,8 +3487,8 @@ export async function commitCodexConversationRewind(input: {
                 return { success: false, reason: 'precondition_failed', error: 'Session transcript changed before rewind' };
             }
 
-            const intentWritten = await withSessionsLock(async () => {
-                const all = readSessionsIndexForWrite();
+            const intentWritten = await writeMetadata(tx => {
+                const all = tx.select([input.sessionId]).map(normalizePersistedSessionMetadata);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 if (index < 0) return false;
                 const current = all[index];
@@ -3758,7 +3498,7 @@ export async function commitCodexConversationRewind(input: {
                     || current.pendingConversationMutation
                 ) return false;
                 all[index] = { ...current, pendingConversationMutation: intent };
-                atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+                tx.save(all);
                 return true;
             });
             if (!intentWritten) {
@@ -3868,8 +3608,8 @@ export async function commitBuiltinConversationRewind(input: {
                 };
             }
 
-            const intentWritten = await withSessionsLock(async () => {
-                const all = readSessionsIndexForWrite();
+            const intentWritten = await writeMetadata(tx => {
+                const all = tx.select([input.sessionId]).map(normalizePersistedSessionMetadata);
                 const index = all.findIndex(session => session.id === input.sessionId);
                 if (index < 0) return false;
                 const current = all[index];
@@ -3879,7 +3619,7 @@ export async function commitBuiltinConversationRewind(input: {
                     || current.pendingConversationMutation
                 ) return false;
                 all[index] = { ...current, pendingConversationMutation: intent };
-                atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+                tx.save(all);
                 return true;
             });
             if (!intentWritten) {
@@ -3989,8 +3729,8 @@ function appendedSuffixMatches(
 async function updateMetadataAfterAppend(sessionId: string, messages: readonly SessionMessage[], summary: ReturnType<typeof deriveTurnSummary>): Promise<void> {
     const delta = calculateSessionStats(messages);
     try {
-        await withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        await writeMetadata(tx => {
+            const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
             const index = all.findIndex(session => session.id === sessionId);
             if (index < 0) {
                 console.warn(`[SessionStore] appended ${messages.length} message(s) to unindexed session ${sessionId}; stats not updated`);
@@ -4009,7 +3749,7 @@ async function updateMetadataAfterAppend(sessionId: string, messages: readonly S
                     totalCacheCreationTokens: ((stats.totalCacheCreationTokens ?? 0) + (delta.totalCacheCreationTokens ?? 0)) || undefined,
                 },
             };
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
         });
     } catch (error) {
         console.warn(`[SessionStore] Transcript append committed for ${sessionId}, but stats update failed:`, error);
@@ -4021,8 +3761,8 @@ async function replaceDerivedTranscriptProjection(
     messages: SessionMessage[],
 ): Promise<void> {
     try {
-        await withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        await writeMetadata(tx => {
+            const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
             const index = all.findIndex(session => session.id === sessionId);
             if (index < 0) return;
             const { preview } = resolveLastVisibleTurnPreview(messages);
@@ -4032,7 +3772,7 @@ async function replaceDerivedTranscriptProjection(
                 stats: calculateSessionStats(messages),
                 lastMessagePreview: preview,
             };
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
         });
     } catch (error) {
         console.warn(`[SessionStore] Transcript mutation committed for ${sessionId}, but derived metadata update failed:`, error);
@@ -4429,7 +4169,7 @@ export async function updateSessionMetadata(
     // AI/birth lifecycle uses the active binding entrypoint below.
     if (active && !(await active.writer.flush())) return null;
     // Race-safe read-modify-write — must happen entirely under
-    // `withSessionsLock` so a concurrent updater (e.g. periodic stats /
+    // `writeMetadata` so a concurrent updater (e.g. periodic stats /
     // title patch / runtime-change freeze) doesn't get its just-applied
     // changes clobbered by us reading a pre-their-write snapshot and
     // writing back the full stale object.
@@ -4441,8 +4181,8 @@ export async function updateSessionMetadata(
     // — all atomic. (review-by-codex F3.)
     ensureStorageDir();
     let result: SessionMetadata | null = null;
-    const write = () => withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    const write = () => writeMetadata(tx => {
+        const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
         const idx = all.findIndex(s => s.id === sessionId);
         if (idx < 0) {
             // session not found — leave result=null
@@ -4459,10 +4199,7 @@ export async function updateSessionMetadata(
             if (!pinned) {
                 patch.pinnedAt = undefined;
             } else {
-                const latestPinnedAtMs = all.reduce((latest, session) => {
-                    const candidate = session.pinnedAt ? Date.parse(session.pinnedAt) : Number.NaN;
-                    return Number.isFinite(candidate) ? Math.max(latest, candidate) : latest;
-                }, 0);
+                const latestPinnedAtMs = tx.latestPin();
                 // A user can issue two pin intents inside one wall-clock millisecond. Allocate
                 // under the sessions lock so the later committed intent still sorts first.
                 patch.pinnedAt = new Date(Math.max(Date.now(), latestPinnedAtMs + 1)).toISOString();
@@ -4475,14 +4212,15 @@ export async function updateSessionMetadata(
         normalizeMcpSelectionField(updated);
         if (changesPendingDshAuthority(current, updated)) return;
         all[idx] = updated;
-        try {
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
-            result = updated;
-        } catch (error) {
-            console.error('[SessionStore] updateSessionMetadata write failed:', error);
-        }
+        tx.save(all);
+        result = updated;
     });
-    await (withAuthority ? withAuthority(write) : write());
+    try {
+        await (withAuthority ? withAuthority(write) : write());
+    } catch (error) {
+        console.error('[SessionStore] updateSessionMetadata write failed:', error);
+        return null;
+    }
     if (result && active) active.adoptPublishedMetadata(result);
     return result;
 }
@@ -4532,8 +4270,8 @@ export async function commitPreparedSessionForFirstUserTurn(
     const title = params.title ?? generateSessionTitle(params.messageText ?? '');
     let result: SessionMetadata | null = null;
 
-    await withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    await writeMetadata(tx => {
+        const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
         const idx = all.findIndex(s => s.id === sessionId);
         if (idx < 0) return;
 
@@ -4567,7 +4305,7 @@ export async function commitPreparedSessionForFirstUserTurn(
 
         const updated: SessionMetadata = { ...current, ...patch };
         all[idx] = updated;
-        atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+        tx.save(all);
         result = updated;
     });
 
@@ -4622,8 +4360,8 @@ export async function claimPreparedSessionForTurnAdmission(
     const title = params.title ?? generateSessionTitle(params.messageText ?? '');
 
     try {
-        return await withSessionsLock(async () => {
-            const all = readSessionsIndexForWrite();
+        return await writeMetadata(tx => {
+            const all = tx.select([sessionId]).map(normalizePersistedSessionMetadata);
             const idx = all.findIndex(session => session.id === sessionId);
             if (idx < 0) return { status: 'not-found' };
 
@@ -4654,7 +4392,7 @@ export async function claimPreparedSessionForTurnAdmission(
 
             const updated: SessionMetadata = { ...current, ...patch };
             all[idx] = updated;
-            atomicWriteSessionsFile(JSON.stringify(all, null, 2));
+            tx.save(all);
             return { status: 'claimed', metadata: updated };
         });
     } catch (error) {
@@ -4666,8 +4404,8 @@ export async function claimPreparedSessionForTurnAdmission(
 export async function removeMcpServerFromSessionSnapshots(serverId: string): Promise<number> {
     ensureStorageDir();
     let updatedCount = 0;
-    await withSessionsLock(async () => {
-        const all = readSessionsIndexForWrite();
+    await writeMetadata(tx => {
+        const all = tx.select('all').map(normalizePersistedSessionMetadata);
         const next = all.map(session => {
             if (!Array.isArray(session.mcpEnabledServers) || !session.mcpEnabledServers.includes(serverId)) {
                 return session;
@@ -4682,7 +4420,7 @@ export async function removeMcpServerFromSessionSnapshots(serverId: string): Pro
         if (updatedCount === 0) {
             return;
         }
-        atomicWriteSessionsFile(JSON.stringify(next, null, 2));
+        tx.save(next);
     });
     return updatedCount;
 }
@@ -4767,8 +4505,7 @@ export async function publishForkSession(
         await file.replace({ generation, revision: 0 }, projection, 0);
     } catch (error) {
         await candidate?.discardCandidate();
-        const cleanup = await deleteSession(metadata.id, { kind: 'prepared-materialization-rollback', sourceSessionId });
-        if (cleanup.deleted) await discardForkAttachments(metadata.id);
+        await deleteSessionOwned(metadata.id, { kind: 'prepared-materialization-rollback', sourceSessionId }, 'fork');
         throw error;
     }
 }

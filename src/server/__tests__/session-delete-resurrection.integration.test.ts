@@ -1,8 +1,9 @@
-import { createLegacySession } from './fixtures/session-store';
+import { createTestIndex, failWrites, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
+import { insertLegacyRow, createLegacySession } from './fixtures/session-store';
 /**
  * Issue #336 — deleteSession vs live-sidecar persist race.
  *
- * Artifact state in the wild: a session's sessions.json entry is GONE while its
+ * Artifact state in the wild: a session's session index entry is GONE while its
  * full JSONL sits on disk (10MB / 221 messages in the report). Root cause:
  * deleteSession removes the index entry + unlinks the JSONL, but a live sidecar
  * still holding the session in memory persists afterwards — the old cumulative saver
@@ -11,7 +12,7 @@ import { createLegacySession } from './fixtures/session-store';
  *
  * The fix enforces the index⟺data invariant at the single point that creates
  * JSONL files: cursor append refuses a WOULD-CREATE write when the session
- * has no sessions.json entry. Appends to an EXISTING unindexed file stay allowed
+ * has no session index entry. Appends to an EXISTING unindexed file stay allowed
  * (legacy orphans keep accumulating their data rather than losing it).
  *
  * HOME is redirected to a temp dir BEFORE a fresh (vi.resetModules) dynamic
@@ -19,7 +20,7 @@ import { createLegacySession } from './fixtures/session-store';
  * sandbox. A guard test asserts the binding before anything destructive runs.
  */
 
-import { mkdtempSync, rmSync, existsSync, linkSync, readFileSync, writeFileSync, mkdirSync, readdirSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, linkSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -32,8 +33,8 @@ let store: SessionStoreModule;
 let originalHome: string | undefined;
 
 const sessionsDir = () => join(home, '.myagents', 'sessions');
-const sessionsJson = () => join(home, '.myagents', 'sessions.json');
-const sessionsTmpJson = () => join(home, '.myagents', 'sessions.json.tmp');
+const databasePath = () => join(home, '.myagents/sessions.sqlite/index.db');
+
 const jsonlPath = (id: string) => join(sessionsDir(), `${id}.jsonl`);
 
 function msg(id: number) {
@@ -68,6 +69,7 @@ async function appendAll(sessionId: string, messages: ReturnType<typeof msg>[]) 
 
 beforeAll(async () => {
     home = mkdtempSync(join(tmpdir(), 'myagents-336-'));
+    createTestIndex(home);
     originalHome = process.env.HOME;
     process.env.HOME = home;
     vi.resetModules();
@@ -82,33 +84,23 @@ afterAll(() => {
 describe('issue #336 — delete vs persist resurrection', () => {
     it('sandbox guard: SessionStore is bound to the temp HOME', async () => {
         const meta = await createLegacySession(store, '/tmp/workspace-a');
-        // The entry must land in the sandbox sessions.json — if this fails the
+        // The entry must land in the sandbox session index — if this fails the
         // module bound to the real home dir and NOTHING below may run.
-        expect(existsSync(sessionsJson())).toBe(true);
-        const all = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
+        expect(existsSync(databasePath())).toBe(true);
+        const all = storedRows(home) as Array<{ id: string }>;
         expect(all.some(s => s.id === meta.id)).toBe(true);
     });
 
-    it('backs up a corrupt sessions.json before creating metadata for a new session', async () => {
-        writeFileSync(sessionsJson(), '{"truncated"', 'utf-8');
-
-        const meta = await createLegacySession(store, '/tmp/workspace-corrupt');
-        const recovered = store.getSessionMetadata(meta.id);
-        expect(recovered?.id).toBe(meta.id);
-
-        const backupNames = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-'));
-        expect(backupNames.length).toBeGreaterThan(0);
-        expect(readFileSync(join(home, '.myagents', backupNames[0]), 'utf-8')).toBe('{"truncated"');
-
-        const persistResult = await appendAll(meta.id, [msg(10)]);
-        expect(persistResult.ok).toBe(true);
-        expect(existsSync(jsonlPath(meta.id))).toBe(true);
+    it('refuses a late complete V1 save after deletion', async () => {
+        const meta = await createLegacySession(store, '/tmp/workspace-late');
+        expect(await store.deleteSession(meta.id, { kind: 'user-delete' })).toMatchObject({ deleted: true });
+        await expect(store.saveSessionMetadata(meta)).rejects.toThrow('cannot recreate');
+        expect(store.getSessionMetadata(meta.id)).toBeNull();
     });
 
     it('treats a durable transcript append as success when only derived stats fail', async () => {
         const meta = await createLegacySession(store, '/tmp/workspace-stats-failure');
-        mkdirSync(sessionsTmpJson());
+        failWrites(home, true);
 
         try {
             const result = await appendAll(meta.id, [msg(11)]);
@@ -120,113 +112,8 @@ describe('issue #336 — delete vs persist resurrection', () => {
             });
             expect(readFileSync(jsonlPath(meta.id), 'utf-8')).toContain('message 11');
         } finally {
-            rmSync(sessionsTmpJson(), { recursive: true, force: true });
+            failWrites(home, false);
         }
-    });
-
-    it('salvages valid metadata from a malformed sessions.json array before metadata creation', async () => {
-        const beforeBackups = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-')).length;
-        const preserved = sessionMeta('22222222-2222-2222-2222-222222222222', '/tmp/workspace-preserved-malformed');
-        writeFileSync(sessionsJson(), JSON.stringify([preserved, null], null, 2), 'utf-8');
-        expect(store.getSessionMetadata(preserved.id)?.id).toBe(preserved.id);
-
-        const meta = await createLegacySession(store, '/tmp/workspace-malformed');
-        expect(store.getSessionMetadata(meta.id)?.id).toBe(meta.id);
-        expect(store.getSessionMetadata(preserved.id)?.id).toBe(preserved.id);
-
-        const backupNames = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-'));
-        expect(backupNames.length).toBe(beforeBackups + 1);
-        const latestBackup = backupNames.sort().at(-1);
-        expect(latestBackup).toBeTruthy();
-        expect(readFileSync(join(home, '.myagents', latestBackup!), 'utf-8')).toContain(preserved.id);
-
-        const repaired = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
-        expect(repaired.some(s => s.id === preserved.id)).toBe(true);
-        expect(repaired.some(s => s.id === meta.id)).toBe(true);
-    });
-
-    it('salvages complete metadata objects from truncated sessions.json before metadata creation', async () => {
-        const beforeBackups = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-')).length;
-        const preserved = sessionMeta('33333333-3333-3333-3333-333333333333', '/tmp/workspace-preserved-truncated');
-        const corruptContent = `[\n${JSON.stringify(preserved, null, 2)},\n{"id":`;
-        writeFileSync(sessionsJson(), corruptContent, 'utf-8');
-        expect(store.getSessionMetadata(preserved.id)?.id).toBe(preserved.id);
-
-        const meta = await createLegacySession(store, '/tmp/workspace-truncated');
-        expect(store.getSessionMetadata(meta.id)?.id).toBe(meta.id);
-        expect(store.getSessionMetadata(preserved.id)?.id).toBe(preserved.id);
-
-        const backupNames = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-'));
-        expect(backupNames.length).toBe(beforeBackups + 1);
-        const latestBackup = backupNames.sort().at(-1);
-        expect(latestBackup).toBeTruthy();
-        expect(readFileSync(join(home, '.myagents', latestBackup!), 'utf-8')).toBe(corruptContent);
-
-        const repaired = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
-        expect(repaired.some(s => s.id === preserved.id)).toBe(true);
-        expect(repaired.some(s => s.id === meta.id)).toBe(true);
-    });
-
-    it('writes a repaired index even when the metadata operation is a no-op', async () => {
-        const beforeBackups = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-')).length;
-        const preserved = sessionMeta('44444444-4444-4444-4444-444444444444', '/tmp/workspace-preserved-noop');
-        writeFileSync(sessionsJson(), JSON.stringify([preserved, null], null, 2), 'utf-8');
-
-        const deletion = await store.deleteSession(
-            '55555555-5555-5555-5555-555555555555',
-            { kind: 'user-delete' },
-        );
-        expect(deletion).toEqual({ deleted: false, reason: 'not-found' });
-
-        const backupNames = readdirSync(join(home, '.myagents'))
-            .filter(name => name.startsWith('sessions.json.corrupt-'));
-        expect(backupNames.length).toBe(beforeBackups + 1);
-        expect(existsSync(sessionsJson())).toBe(true);
-        const repaired = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
-        expect(repaired).toHaveLength(1);
-        expect(repaired[0]?.id).toBe(preserved.id);
-    });
-
-    it('ignores stale sessions.json.tmp when repairing a corrupt index', async () => {
-        const stale = sessionMeta('66666666-6666-6666-6666-666666666666', '/tmp/workspace-stale-tmp');
-        writeFileSync(sessionsTmpJson(), JSON.stringify([stale], null, 2), 'utf-8');
-        writeFileSync(sessionsJson(), '{"newer-corrupt"', 'utf-8');
-        const oldDate = new Date('2026-01-01T00:00:00.000Z');
-        const newerDate = new Date('2026-01-02T00:00:00.000Z');
-        utimesSync(sessionsTmpJson(), oldDate, oldDate);
-        utimesSync(sessionsJson(), newerDate, newerDate);
-
-        const meta = await createLegacySession(store, '/tmp/workspace-ignore-stale-tmp');
-
-        expect(store.getSessionMetadata(meta.id)?.id).toBe(meta.id);
-        expect(store.getSessionMetadata(stale.id)).toBeNull();
-        const repaired = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
-        expect(repaired.some(s => s.id === stale.id)).toBe(false);
-    });
-
-    it('prefers a valid newer sessions.json.tmp over partial structural salvage', async () => {
-        const partial = sessionMeta('77777777-7777-7777-7777-777777777777', '/tmp/workspace-partial-main');
-        const tmpOnly = sessionMeta('88888888-8888-8888-8888-888888888888', '/tmp/workspace-newer-tmp');
-        writeFileSync(sessionsJson(), `[\n${JSON.stringify(partial, null, 2)},\n{"id":`, 'utf-8');
-        writeFileSync(sessionsTmpJson(), JSON.stringify([partial, tmpOnly], null, 2), 'utf-8');
-        const olderDate = new Date('2026-01-01T00:00:00.000Z');
-        const newerDate = new Date('2026-01-02T00:00:00.000Z');
-        utimesSync(sessionsJson(), olderDate, olderDate);
-        utimesSync(sessionsTmpJson(), newerDate, newerDate);
-
-        const meta = await createLegacySession(store, '/tmp/workspace-prefer-newer-tmp');
-
-        expect(store.getSessionMetadata(meta.id)?.id).toBe(meta.id);
-        expect(store.getSessionMetadata(tmpOnly.id)?.id).toBe(tmpOnly.id);
-        const repaired = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
-        expect(repaired.some(s => s.id === partial.id)).toBe(true);
-        expect(repaired.some(s => s.id === tmpOnly.id)).toBe(true);
-        expect(repaired.some(s => s.id === meta.id)).toBe(true);
     });
 
     it('a post-delete persist must NOT resurrect the JSONL (the #336 race)', async () => {
@@ -251,7 +138,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
 
         // Old code: the file is re-created with ALL messages (full orphan).
         expect(existsSync(jsonlPath(meta.id))).toBe(false);
-        const all = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as Array<{ id: string }>;
+        const all = storedRows(home) as Array<{ id: string }>;
         expect(all.some(s => s.id === meta.id)).toBe(false);
     });
 
@@ -307,7 +194,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
         const prepared = sessionMeta('12121212-1212-4212-8212-121212121212', '/tmp/workspace-prepared');
         prepared.materializationState = 'prepared';
         prepared.materializationSourceSessionId = 'pending-source';
-        await store.saveSessionMetadata(prepared);
+        await insertLegacyRow(prepared);
         expect((await appendAll(prepared.id, [msg(0)])).ok).toBe(true);
 
         const deletion = await store.deleteSession(prepared.id, {
@@ -323,7 +210,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
     it('pending identity migration atomically adopts an already-persisted transcript', async () => {
         const pending = sessionMeta('pending-identity-source', '/tmp/workspace-pending');
         const targetId = '13131313-1313-4313-8313-131313131313';
-        await store.saveSessionMetadata(pending);
+        await insertLegacyRow(pending);
         expect((await appendAll(pending.id, [msg(0), msg(1)])).ok).toBe(true);
 
         const migration = await store.migratePendingSessionIdentity(pending.id, targetId, {
@@ -345,8 +232,8 @@ describe('issue #336 — delete vs persist resurrection', () => {
     it('pending identity migration refuses to overwrite an indexed target', async () => {
         const pending = sessionMeta('pending-collision-source', '/tmp/workspace-pending');
         const target = sessionMeta('14141414-1414-4414-8414-141414141414', '/tmp/workspace-other');
-        await store.saveSessionMetadata(pending);
-        await store.saveSessionMetadata(target);
+        await insertLegacyRow(pending);
+        await insertLegacyRow(target);
 
         expect(await store.migratePendingSessionIdentity(pending.id, target.id, {
             sdkSessionId: target.id,
@@ -359,7 +246,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
     it('pending identity migration refuses to overwrite unindexed target data', async () => {
         const pending = sessionMeta('pending-data-collision-source', '/tmp/workspace-pending');
         const targetId = '16161616-1616-4616-8616-161616161616';
-        await store.saveSessionMetadata(pending);
+        await insertLegacyRow(pending);
         expect((await appendAll(pending.id, [msg(0)])).ok).toBe(true);
         writeFileSync(jsonlPath(targetId), JSON.stringify(msg(99)) + '\n', 'utf-8');
 
@@ -375,11 +262,11 @@ describe('issue #336 — delete vs persist resurrection', () => {
     it('pending identity migration resumes from a same-inode target staged before a crash', async () => {
         const pending = sessionMeta('pending-staged-source', '/tmp/workspace-pending');
         const targetId = '17171717-1717-4717-8717-171717171717';
-        await store.saveSessionMetadata(pending);
+        await insertLegacyRow(pending);
         expect((await appendAll(pending.id, [msg(0), msg(1)])).ok).toBe(true);
 
         // Simulate a process crash after hard-link staging but before the
-        // sessions.json identity commit.
+        // session index identity commit.
         linkSync(jsonlPath(pending.id), jsonlPath(targetId));
 
         const migration = await store.migratePendingSessionIdentity(pending.id, targetId, {
@@ -397,13 +284,13 @@ describe('issue #336 — delete vs persist resurrection', () => {
     it('pending identity migration finishes cleanup after metadata publication survived a crash', async () => {
         const pending = sessionMeta('pending-post-commit-source', '/tmp/workspace-pending');
         const targetId = '18181818-1818-4818-8818-181818181818';
-        await store.saveSessionMetadata(pending);
+        await insertLegacyRow(pending);
         expect((await appendAll(pending.id, [msg(0), msg(1)])).ok).toBe(true);
         linkSync(jsonlPath(pending.id), jsonlPath(targetId));
 
-        // Simulate the exact durable state after the sessions.json identity
+        // Simulate the exact durable state after the session index identity
         // commit and before source-link cleanup.
-        const all = JSON.parse(readFileSync(sessionsJson(), 'utf-8')) as SessionMetadata[];
+        const all = storedRows(home) as SessionMetadata[];
         const sourceIndex = all.findIndex(session => session.id === pending.id);
         all[sourceIndex] = {
             ...all[sourceIndex],
@@ -411,7 +298,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
             sdkSessionId: targetId,
             materializationSourceSessionId: pending.id,
         };
-        writeFileSync(sessionsJson(), JSON.stringify(all, null, 2), 'utf-8');
+        seedRows(home, all);
 
         const migration = await store.migratePendingSessionIdentity(pending.id, targetId, {
             sdkSessionId: targetId,
@@ -428,7 +315,7 @@ describe('issue #336 — delete vs persist resurrection', () => {
         const prepared = sessionMeta('15151515-1515-4515-8515-151515151515', '/tmp/workspace-race');
         prepared.materializationState = 'prepared';
         prepared.materializationSourceSessionId = 'pending-race-source';
-        await store.saveSessionMetadata(prepared);
+        await insertLegacyRow(prepared);
 
         const [commit, deletion] = await Promise.all([
             store.claimPreparedSessionForTurnAdmission(

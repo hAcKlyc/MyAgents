@@ -4,7 +4,7 @@
 
 ## 格式与创建
 
-`sessions.json` 中的 `transcriptFormat: 2` 将会话固定到 `sessions-v2/<id>.jsonl`。不含该字段的旧会话沿用 `sessions/<id>.jsonl` / `.json`（V1）原有读写与兼容路径。所有新建与 Fork 目标一律采用 V2，不提供自动迁移、双写或 V2 → V1 降级；遇到未知版本、元数据与文件冲突或文件缺失时仅报告不可安全保存，不猜测另一份历史。
+[SQLite 元数据](session_architecture.md#session-index)中的 `transcriptFormat: 2` 将会话固定到 `sessions-v2/<id>.jsonl`。不含该字段的旧会话沿用 `sessions/<id>.jsonl` / `.json`（V1）原有读写与兼容路径。所有新建与 Fork 目标一律采用 V2，不提供自动迁移、双写或 V2 → V1 降级；遇到未知版本、元数据与文件冲突或文件缺失时仅报告不可安全保存，不猜测另一份历史。
 
 - **创建与绑定**：`createSessionMetadata` 与绑定模块的 `prepare / commit` 锁定会话身份。新会话先建立内存活跃视图，文件与元数据由后台异步落盘，磁盘写故障不撤销已接收的 AI 请求。`updateSessionMetadataForBinding` 以当前执行绑定做 CAS 校验；产品编辑 `updateSessionMetadata` 仍在锁内重读磁盘；Global Sidecar 创建未打开会话时经 `publishSessionForHandoff` 发布并释放 writer。
 - **跨进程一致性**：元数据尚未落盘的窗口期内，Rust 沿活跃或恢复中的 Session Sidecar 保留既定 Runtime 与来源，不回落到 Agent 默认值。跨进程续聊优先看 `SidecarManager` 的逻辑持有者，无持有者时才以磁盘索引判断失效；IM / Heartbeat、Task single-session、Inbox / watch 与评论均遵循同一生命周期门禁。冷读元数据或空历史不创建目录。
@@ -42,7 +42,7 @@ Fork / Rewind / Retry 的跨 Runtime 通用语义与原生边界见 [`session_ar
 - **Rewind**：先检查来源并通过 `flushForMutation` 等待在途未落盘变更，再执行原生与文件操作；本次提交同样等待真实 IO 并核对游标与绑定（无业务超时截断）。目标实时/原生绑定确定后，普通对话继续使用目标，磁盘发布由后台补齐。
 - **Fork**：经 `publishForkSession` 创建隐藏的 `prepared` 目标、复制用户与工具附件、生成校验完整 V2 baseline，最后解除 `prepared`；来源不完整或附件缺失直接报错；失败仅清理未发布资源，元数据发布后不删目标。
 - **Retry**：复用 Rewind 的截断提交与普通消息写入；V2 writer 在截断时发出删除操作，V1 发布 `chat:messages-retracted`，均先删旧消息再接收重放。
-- **Delete 与进程退出**：Delete 必须先完成持有者/空闲检查并确认原 Node 进程退出后才由 Global Sidecar 删除文件。`SIGINT / SIGTERM` 执行有截止时间的 `drainSessionTranscripts`，强杀恢复已提交前缀。
+- **Delete 与进程退出**：Delete 必须先完成持有者/空闲检查并确认原 Node 进程退出后才由 Global Sidecar 提交[删除与清理记录](session_architecture.md#session-index)，随后清理文件。等待完整删除结果，不提前返回超时并留下仍可能删除数据的后台操作。`SIGINT / SIGTERM` 执行有截止时间的 `drainSessionTranscripts`，强杀恢复已提交前缀。
 
 ## DSH 原生执行与 V2 对账
 

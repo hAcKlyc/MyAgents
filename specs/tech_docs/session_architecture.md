@@ -238,7 +238,18 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 
 ### 6.1 MyAgents 历史与原生存储
 
-`SessionStore` 通过 `sessions.json` 固定每条会话的格式与元数据：旧会话沿用 `sessions/`（V1），新建与 Fork 固定使用 `sessions-v2/`（V2），无自动迁移、双写或降级回退。V2 的实时视图、后台写入、截断与 DSH 日志对账详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+<a id="session-index"></a>
+#### Session 元数据与正常升级
+
+[Rust 启动入口](../../src-tauri/src/session_index.rs)在单实例检查后、创建会话读写者前激活 `~/.myagents/sessions.sqlite/`。只有宿主可以创建库。首次正常升级检查原宿主 PID 和带原生启动标识的 Sidecar，等待退出并取得原 `sessions.lock`。仍有进程或校验失败时显示重试与退出。用户主动运行旧版、手工降级和合并两版分叉不在支持范围。
+
+1. 以原始字节保存旧索引。BOM 只在解析时去除。逐条导入同卷临时目录，核对 ID、目录、格式、冲突文件、字段原文和 SQLite 完整性。同名大小写冲突、重复字段和不能无损往返的数字会中止切换。旧预览截断留下的孤立 UTF-16 代理项仅在 Rust 显示投影中替换，库与备份保留原文。迁移不补写旧进程未提交的内容。
+2. 提交并清空候选 WAL，关闭连接并同步目录。复核原件及进程后，以不覆盖目标的目录改名发布。首次启动继续完成归档，`sessions.json.pre-sqlite` 在库外保留升级前内容，全新安装为 `[]`。库内 `original.json` 用于核对中断的发布，`identity` 对应库内 `store_id`。业务只打开已激活的 `index.db`。丢库、损坏、身份或版本不符均不能建空库或回读归档。
+3. [共享表结构](../../src-tauri/src/session_index.sql)保存产品 ID、整行 JSON 与提交版本。单条、批查和变更读取走索引。工作区筛选按稳定 ID 取候选，目录与权限仍由调用者复核。[Node 存储入口](../../src/server/session-index.ts)使用内置 SQLite，Rust 通过 rusqlite 读写。使用 WAL、FULL 和 fullfsync。普通写入在短事务内读取最新行，实际改动推进一次 `catalog.seq`。删除和换 ID 同时更新 `last_delete`。正文和异步 IO 沿用原文件锁。Node 只在获取事务前异步等待写锁。
+4. 删除元数据与登记 `pending_removals` 一起提交。Node 在原会话文件锁内清理指定格式正文及该操作拥有的附件，成功才释放文件名。提交失败不会删正文。清理中断时 Global 启动后重试，先重新读取登记记录，未完成前拒绝同名新建。换 ID 仍按原迁移协议核对两端文件身份，不能套用普通删除。
+5. 切换后备份和恢复必须先停写。完整保留数据目录、库与 WAL、正文及附件的同一时点副本，在副本上验证身份、完整性、正文格式、待恢复意图和删除结果。无可证实的最新副本时保留现场，向用户说明能确认的时点。禁止用迁移前归档覆盖生效库。详见[更新排障](auto_update.md#session-upgrade)。
+
+`SessionStore` 通过会话元数据固定正文格式。旧会话沿用 `sessions/`（V1），新建与 Fork 固定使用 `sessions-v2/`（V2），无自动迁移、双写或降级回退。V2 的实时视图、后台写入、截断与 DSH 日志对账详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
 
 产品历史与 Runtime 原生存储各司其职：前者服务 UI 展示、搜索、列表与跨 Runtime 产品恢复，后者服务 SDK/CLI 续接、上下文连续性与分支能力，两者通过显式身份与回退边界对齐，互不替代。
 

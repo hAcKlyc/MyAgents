@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ const exactOrigin: RegisteredAgentSessionOrigin = {
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'myagents-registered-origin-'));
+  createTestIndex(home);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = home;

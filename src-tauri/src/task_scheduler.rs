@@ -1632,7 +1632,7 @@ async fn reserve_claimed_execution_session(
         )
     } else {
         session_metadata_exists(&selected_session_id).await
-    };
+    }?;
     let selected_was_bound = crate::task::task_bound_session_ids(task)
         .iter()
         .any(|session_id| session_id == &selected_session_id);
@@ -1718,14 +1718,11 @@ async fn reserve_claimed_execution_session(
     }))
 }
 
-async fn session_metadata_exists(session_id: &str) -> bool {
+async fn session_metadata_exists(session_id: &str) -> Result<bool, String> {
     let session_id = session_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(&session_id)
-            .is_some()
-    })
-    .await
-    .unwrap_or(false)
+    tauri::async_runtime::spawn_blocking(move || crate::session_index::exists(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 async fn clear_pending_session_birth(
@@ -1762,7 +1759,7 @@ fn observe_reserved_session_birth(
     tauri::async_runtime::spawn(async move {
         let mut polls = 0_u32;
         loop {
-            if session_metadata_exists(&session_id).await {
+            if matches!(session_metadata_exists(&session_id).await, Ok(true)) {
                 clear_pending_session_birth(&executions, &task_id, &queue_id, &session_id).await;
                 return;
             }
@@ -1846,8 +1843,7 @@ fn should_retain_task_owner_after_attempt(
     let session_materialized = session_id.is_some_and(|value| {
         session_was_continuation
             || turn_dispatched
-            || crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(value)
-                .is_some()
+            || crate::session_index::exists(value).unwrap_or(false)
     });
     crate::task_execution::retain_owner_between_runs(task, session_materialized)
 }
@@ -3816,6 +3812,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_single_session_continues_and_accepts_comments_without_product_publication() {
+        if !crate::session_index::run_in_empty_profile() { return; }
         let mut task = matrix_task(TaskExecutionMode::Recurring);
         task.id = format!("unpublished-task-{}", uuid::Uuid::new_v4());
         task.run_mode = Some(crate::task::TaskRunMode::SingleSession);
@@ -3828,7 +3825,7 @@ mod tests {
             1234,
             crate::sidecar::SidecarOwner::Task(task.id.clone()),
         );
-        assert!(!session_metadata_exists(&session_id).await);
+        assert!(!session_metadata_exists(&session_id).await.unwrap());
         let executions: ActiveExecutions = Arc::new(RwLock::new(HashMap::new()));
         let queue_id = claim_execution(&executions, &task.id).await.unwrap();
         let reservation = reserve_claimed_execution_session(
@@ -3866,6 +3863,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_continuation_preserves_previously_admitted_unpublished_session() {
+        if !crate::session_index::run_in_empty_profile() { return; }
         let mut task = matrix_task(TaskExecutionMode::Recurring);
         task.id = format!("unpublished-retry-{}", uuid::Uuid::new_v4());
         task.run_mode = Some(crate::task::TaskRunMode::SingleSession);
@@ -3937,7 +3935,7 @@ mod tests {
             .unwrap();
             assert_eq!(continuation.session_id, session_id);
             assert!(!continuation.initialize_session);
-            assert!(!session_metadata_exists(&session_id).await);
+            assert!(!session_metadata_exists(&session_id).await.unwrap());
             assert!(
                 should_retain_task_owner_after_attempt(
                     &task,
@@ -4449,6 +4447,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_now_reservation_keeps_a_new_session_transient_until_runtime_admission() {
+        if !crate::session_index::run_in_empty_profile() { return; }
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "task-run-now",
             "name": "run now",
@@ -4501,6 +4500,7 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_birth_releases_lifecycle_while_execution_remains_active() {
+        if !crate::session_index::run_in_empty_profile() { return; }
         let session_id = format!("shared-session-{}", uuid::Uuid::new_v4());
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": "task-shared-session",
@@ -4590,6 +4590,39 @@ mod tests {
             .expect("joiner should resume after metadata birth")
             .expect("joiner task should not panic");
         release_execution(&executions, &task.id, &queue_id).await;
+    }
+
+    #[tokio::test]
+    async fn unreadable_index_never_proves_birth_or_authorizes_a_replacement() {
+        if !crate::session_index::run_in_empty_profile() { return; }
+        let root = crate::app_dirs::myagents_data_dir().unwrap();
+        let dir = root.join(crate::session_index::DIRECTORY);
+        let session_id = "pending-during-failure";
+        let task_id = "task-pending";
+        let executions: ActiveExecutions = Arc::new(RwLock::new(HashMap::new()));
+        let queue_id = claim_execution(&executions, task_id).await.unwrap();
+        let lifecycle = crate::sidecar::acquire_session_lifecycle(&[session_id]).await;
+        executions.write().await.get_mut(task_id).unwrap().pending_session_birth =
+            Some(PendingSessionBirth {
+                session_id: session_id.into(),
+                _lifecycle: Arc::new(lifecycle),
+            });
+        std::fs::rename(dir.join("identity"), dir.join("disabled")).unwrap();
+        assert!(session_metadata_exists(session_id).await.is_err());
+        assert!(crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(session_id).is_err());
+        observe_reserved_session_birth(
+            Arc::clone(&executions), task_id.into(), queue_id, session_id.into(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(executions.read().await[task_id].pending_session_birth.is_some());
+        std::fs::rename(dir.join("disabled"), dir.join("identity")).unwrap();
+        assert!(!session_metadata_exists(session_id).await.unwrap());
+        crate::session_index::seed(&root, &serde_json::json!([{"id":session_id, "agentDir":"/test"}]));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while executions.read().await[task_id].pending_session_birth.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("only a committed row releases the birth lease");
     }
 
     #[tokio::test]

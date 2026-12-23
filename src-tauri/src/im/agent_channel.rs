@@ -111,7 +111,7 @@ async fn rotate_peer_binding_for_new_command(
         router,
         health,
         manager,
-        |session_id| crate::sidecar::resolve_session_runtime_identity_full(session_id).is_some(),
+        crate::session_index::exists,
         Some((target_session_id, consumers)),
     )
     .await
@@ -127,7 +127,7 @@ async fn rotate_peer_binding_for_new_command_with_metadata_lookup<F>(
     prepared: Option<(&str, &ImConsumers)>,
 ) -> Result<String, String>
 where
-    F: FnOnce(&str) -> bool,
+    F: FnOnce(&str) -> Result<bool, String>,
 {
     // Match every other active-session projection lock order: projection ->
     // Router -> per-Session lifecycle. The caller already holds the per-peer
@@ -139,7 +139,7 @@ where
         .classify_peer_session_metadata_for_binding_rotation_with_lookup(
             session_key,
             metadata_exists,
-        );
+        )?;
 
     let _session_lifecycle = if let Some(peer) = prior.as_ref() {
         let guard = crate::sidecar::acquire_session_lifecycle(&[&peer.session_id]).await;
@@ -1012,7 +1012,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
         let previous = health.get_state().await;
         r.restore_peer_history(previous.peer_session_history);
         let prev_sessions = previous.active_sessions;
-        r.restore_sessions(&prev_sessions).await;
+        r.restore_sessions(&prev_sessions).await?;
         if agent_id.as_deref().is_some_and(|agent| super::primary_session::restore_primary_bindings(&mut r, agent, &bot_id, &prev_sessions)) {
             let _projection = health.lock_active_sessions_projection().await;
             if let Err(error) = health.persist_active_sessions_snapshot(r.active_sessions(), r.peer_history()).await {
@@ -3879,7 +3879,7 @@ mod tests {
             &missing_router,
             &missing_health,
             &manager,
-            |_| false,
+            |_| Ok(false),
             None,
         )
         .await
@@ -3924,7 +3924,7 @@ mod tests {
             &indexed_router,
             &indexed_health,
             &manager,
-            |_| true,
+            |_| Ok(true),
             None,
         )
         .await
@@ -3965,7 +3965,7 @@ mod tests {
             &router,
             &health,
             &manager,
-            |_| false,
+            |_| Ok(false),
             None,
         )
         .await

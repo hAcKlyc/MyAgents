@@ -1,3 +1,4 @@
+import { createTestIndex } from './session-index-fixture.mjs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -64,6 +65,7 @@ async function stopChild(child: ChildProcess): Promise<void> {
 export async function startGlobalSidecar(
   scratch: string, home: string, workspace: string,
 ) {
+  createTestIndex(home);
   const port = await reservePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   let output = '';

@@ -83,17 +83,16 @@ pub use proxy::cmd_propagate_proxy;
 pub use runtime_identity::cmd_can_restore_sessions;
 pub(crate) use runtime_identity::resolve_agent_runtime_identity_by_id_from_config;
 #[cfg(test)]
-use runtime_identity::resolve_session_runtime_identity_from_json;
+use runtime_identity::{
+    resolve_session_runtime_identity_from_json, resolve_session_runtime_identity_full_from_json,
+};
 #[allow(unused_imports)]
 use runtime_identity::{
     distribution_default_runtime_identity, resolve_agent_runtime_identity_from_config,
-    resolve_session_runtime_identity_full_from_json, validate_sidecar_runtime_invariant,
+    validate_sidecar_runtime_invariant,
     RuntimeIdentity,
 };
-#[allow(unused_imports)]
-pub use runtime_identity::{
-    resolve_session_runtime_identity, resolve_session_runtime_identity_full,
-};
+use runtime_identity::resolve_session_runtime_identity_full;
 pub(crate) use session_lifecycle::{
     acquire_session_lifecycle, ensure_session_sidecar_with_lifecycle,
     ensure_session_sidecar_with_runtime_identity_override,
@@ -256,7 +255,7 @@ const PORT_RANGE: u16 = 500;
 pub const GLOBAL_SIDECAR_ID: &str = "__global__";
 // Process identification marker (used to identify our sidecar processes)
 // This marker is added to all sidecar commands for reliable process identification
-const SIDECAR_MARKER: &str = "--myagents-sidecar";
+pub(crate) const SIDECAR_MARKER: &str = "--myagents-sidecar";
 const SESSION_DELETE_AUTHORITY_ENV: &str = "MYAGENTS_SESSION_DELETE_AUTHORITY";
 const SESSION_DELETE_AUTHORITY_HEADER: &str = "X-MyAgents-Session-Delete-Authority";
 

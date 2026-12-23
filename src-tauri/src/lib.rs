@@ -69,6 +69,7 @@ mod runtime_distribution_policy;
 pub mod runtime_launch_guard;
 pub mod search;
 pub mod session_goal;
+mod session_index;
 pub mod session_metadata;
 pub mod session_tags;
 pub mod session_transcript;
@@ -903,6 +904,7 @@ pub fn run() {
             wake_lock::cmd_set_force_wake_lock,
         ])
         .setup(move |app| {
+            let session_upgrade_window = session_index::startup(app);
             // Initialize logging before acquire_lock() and cleanup_stale_sidecars()
             // because those paths need a logger backend for log::warn!/info! calls.
             use tauri_plugin_log::{Target, TargetKind};
@@ -1196,6 +1198,10 @@ pub fn run() {
                     ulog_error!("[App] Failed to build main window: {}", e);
                     e
                 })?;
+
+            if let Some(window) = session_upgrade_window {
+                let _ = window.destroy();
+            }
 
             // x=15 gives the native cluster a conventional leading inset and
             // leaves the same optical gap before the fixed toggle slot. The

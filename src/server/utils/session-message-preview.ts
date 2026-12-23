@@ -127,16 +127,24 @@ function parseStructuredBlocks(content: string): Record<string, unknown>[] | nul
   }
 }
 
+/** Read at most the requested prefix, including complete surrogate pairs. */
+export function previewPrefix(text: string, maxLen = 60): string {
+  let end = 0;
+  for (let count = 0; count < maxLen && end < text.length; count++) {
+    end += text.codePointAt(end)! > 0xffff ? 2 : 1;
+  }
+  return text.slice(0, end);
+}
+
 function extractTextPreview(content: string, maxLen: number): string {
   const blocks = parseStructuredBlocks(content);
   if (blocks) {
-    return blocks
+    return previewPrefix(blocks
       .filter((block) => block.type === 'text' && typeof block.text === 'string')
       .map((block) => block.text as string)
-      .join('')
-      .slice(0, maxLen);
+      .join(''), maxLen);
   }
-  return content.slice(0, maxLen);
+  return previewPrefix(content, maxLen);
 }
 
 export function resolveVisibleUserTurnText(text: string): string | null {

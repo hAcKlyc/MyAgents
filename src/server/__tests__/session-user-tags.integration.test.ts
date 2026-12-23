@@ -1,11 +1,8 @@
+import { createTestIndex, failWrites, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 import { createPublishedSession } from './fixtures/session-store';
 import {
-  existsSync,
-  mkdirSync,
   mkdtempSync,
-  readFileSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,18 +17,19 @@ let originalHome: string | undefined;
 let originalUserProfile: string | undefined;
 let store: SessionStoreModule;
 
-const sessionsPath = () => join(scratchHome, '.myagents', 'sessions.json');
+
 
 function readSessions(): Array<Record<string, unknown>> {
-  return JSON.parse(readFileSync(sessionsPath(), 'utf-8')) as Array<Record<string, unknown>>;
+  return storedRows(scratchHome) as Array<Record<string, unknown>>;
 }
 
 function writeSessions(sessions: Array<Record<string, unknown>>): void {
-  writeFileSync(sessionsPath(), JSON.stringify(sessions, null, 2), 'utf-8');
+  seedRows(scratchHome, sessions);
 }
 
 beforeAll(async () => {
   scratchHome = mkdtempSync(join(tmpdir(), 'myagents-session-tags-'));
+  createTestIndex(scratchHome);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = scratchHome;
@@ -158,13 +156,13 @@ describe('SessionStore user Tag authority', () => {
 
   it('rejects unpaired surrogates without changing the durable index', async () => {
     const session = await createPublishedSession(store, '/tmp/tag-invalid-unicode');
-    const before = readFileSync(sessionsPath(), 'utf-8');
+    const before = JSON.stringify(readSessions());
     const result = await store.mutateSessionUserTag(session.id, {
       kind: 'add',
       name: `broken-${String.fromCharCode(0xD800)}`,
     });
     expect(result).toMatchObject({ ok: false, reason: 'invalid-name' });
-    expect(readFileSync(sessionsPath(), 'utf-8')).toBe(before);
+    expect(JSON.stringify(readSessions())).toBe(before);
   });
 
   it('preserves Tags during pending identity migration but does not inherit them into a new Session', async () => {
@@ -209,15 +207,13 @@ describe('SessionStore user Tag authority', () => {
 
     const writable = await createPublishedSession(store, '/tmp/tag-io');
     await store.mutateSessionUserTag(writable.id, { kind: 'add', name: 'Durable' });
-    const before = readFileSync(sessionsPath(), 'utf-8');
-    const tmpPath = join(scratchHome, '.myagents', 'sessions.json.tmp');
-    if (existsSync(tmpPath)) rmSync(tmpPath, { recursive: true, force: true });
-    mkdirSync(tmpPath);
+    const before = JSON.stringify(readSessions());
+    failWrites(scratchHome, true);
     const failed = await store.mutateGlobalSessionUserTag({
       kind: 'rename', name: 'Durable', newName: 'Should not commit',
     }, writable.id);
     expect(failed).toMatchObject({ ok: false, reason: 'io-error' });
-    expect(readFileSync(sessionsPath(), 'utf-8')).toBe(before);
-    rmSync(tmpPath, { recursive: true, force: true });
+    expect(JSON.stringify(readSessions())).toBe(before);
+    failWrites(scratchHome, false);
   });
 });
